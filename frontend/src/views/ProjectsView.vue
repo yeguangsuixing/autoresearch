@@ -1,0 +1,128 @@
+<template>
+  <div>
+    <div class="between" style="margin-bottom: 10px">
+      <div class="row">
+        <button v-for="s in scopes" :key="s.key" :class="{ on: scope === s.key }" :data-testid="'pv-scope-' + s.key" @click="scope = s.key; load()">
+          {{ s.label }}
+        </button>
+      </div>
+      <button class="primary" data-testid="projects-new" @click="newProject">＋ 新建项目（Agent 对话）</button>
+    </div>
+
+    <div v-if="drafts.length" class="draft-banner">
+      <b>未完成的项目筹备草稿：</b>
+      <span v-for="d in drafts" :key="d.id" style="margin-left: 10px">
+        <button class="small" :data-testid="'resume-draft-' + d.id" @click="router.push(`/chat/${d.id}`)">
+          继续筹备草稿 #{{ d.id }} {{ d.values?.[0] || '（未命名）' }}
+        </button>
+      </span>
+    </div>
+
+    <div v-if="loading" class="empty">加载项目中…</div>
+    <div v-else-if="!projects.length" class="card empty">暂无可见项目。点击「新建项目」与 Agent 对话创建第一个项目。</div>
+
+    <div class="grid">
+      <section v-for="p in projects" :key="p.id" class="card project-card" :data-testid="'project-card-' + p.id">
+        <div class="between">
+          <h2 style="margin: 0">{{ p.name }}</h2>
+          <span class="tag" :class="p.share ? 'best' : 'gray'">{{ p.share ? '企业共享' : '私有' }}</span>
+        </div>
+        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ p.domain === 1 ? '声学' : '视觉' }} · CPU 基线</small>
+        <p style="margin: 4px 0">
+          {{ p.metric_names.filter((_, i) => p.metric_keys.includes(i)).map((n, i) => `${n} ${p.base_metrics[p.metric_keys[i]]}`).join('　') }}
+        </p>
+        <div>
+          <button class="on" :data-testid="'project-open-' + p.id" @click="router.push(`/projects/${p.id}`)">项目档案与目标列表</button>
+        </div>
+        <div v-if="p.goals?.length" style="margin-top: 4px">
+          <div v-for="g in p.goals" :key="g.id" style="margin: 5px 0">
+            <button class="small" :data-testid="'goal-link-' + g.id" @click="router.push(`/goals/${g.id}`)">
+              {{ g.name }} · {{ g.state }} · 历史 {{ g.hist_count }} · 并发 {{ g.live_count }}
+            </button>
+          </div>
+        </div>
+        <div class="actions">
+          <template v-if="p.mine">
+            <button :data-testid="'edit-project-' + p.id" @click="editProject(p.id)">修改项目</button>
+            <button class="primary" :data-testid="'new-goal-' + p.id" @click="openTarget(p)">新建目标</button>
+            <button :data-testid="'share-project-' + p.id" @click="toggleShare(p)">{{ p.share ? '取消共享' : '共享到企业' }}</button>
+          </template>
+          <span v-else class="tag gray">共享只读</span>
+        </div>
+      </section>
+    </div>
+
+    <TargetDialog v-model="targetOpen" :project="targetProject" @created="(g) => router.push(`/goals/${g.id}`)" />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { api } from '../api/client'
+import type { Project } from '../api/types'
+import TargetDialog from '../components/TargetDialog.vue'
+import { errText } from '../utils/format'
+
+const router = useRouter()
+const scopes = [
+  { key: 'all', label: '全部可见项目' },
+  { key: 'mine', label: '我创建的' },
+  { key: 'shared', label: '企业共享' },
+]
+const scope = ref('all')
+const loading = ref(false)
+const projects = ref<Project[]>([])
+const drafts = ref<any[]>([])
+const targetOpen = ref(false)
+const targetProject = ref<Project | null>(null)
+
+async function load() {
+  loading.value = true
+  try {
+    const res = await api.get(`/projects?scope=${scope.value}`)
+    projects.value = res.projects
+    drafts.value = (res.drafts || []).filter((d: any) => d.kind === 'new')
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function newProject() {
+  try {
+    const d = await api.post('/projects/chat-drafts', { kind: 'new' })
+    await router.push(`/chat/${d.id}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+async function editProject(id: number) {
+  try {
+    const d = await api.post(`/projects/${id}/modify-drafts`, {})
+    await router.push(`/chat/${d.id}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+function openTarget(p: Project) {
+  targetProject.value = p
+  targetOpen.value = true
+}
+
+async function toggleShare(p: Project) {
+  try {
+    await api.patch(`/projects/${p.id}/share`, { share: !p.share })
+    ElMessage.success(p.share ? '已取消共享' : '已共享到企业')
+    await load()
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+onMounted(load)
+</script>

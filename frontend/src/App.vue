@@ -1,0 +1,198 @@
+<template>
+  <div v-if="isPublic" class="public-shell">
+    <router-view />
+  </div>
+  <div v-else class="shell">
+    <aside class="sidebar">
+      <div class="brand">◉ Orbit</div>
+      <div class="brand-sub">自主研究平台</div>
+      <nav>
+        <button
+          v-for="item in menu"
+          :key="item.key"
+          :class="{ on: activeMenu === item.key }"
+          :data-testid="'nav-' + item.key"
+          @click="goMenu(item.key)"
+        >
+          {{ item.icon }}　{{ item.label }}
+        </button>
+      </nav>
+      <footer class="side-foot">
+        <p>全栈原型 · FastAPI + Vue3</p>
+        <p>实验与 Agent 为后端模拟引擎</p>
+      </footer>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
+        <div class="top-actions">
+          <small class="muted">演示身份</small>
+          <el-select
+            :model-value="auth.user?.id"
+            style="width: 190px"
+            size="small"
+            data-testid="identity-select"
+            @change="switchIdentity"
+          >
+            <el-option
+              v-for="a in auth.accounts"
+              :key="a.id"
+              :label="`${a.firm_name} / ${a.name}`"
+              :value="a.id"
+            />
+          </el-select>
+          <button class="soft" data-testid="open-settings" @click="ui.openSettings('config')">
+            Agent 设置 · {{ settings.data?.model || '未配置' }}
+          </button>
+          <button v-if="!auth.user?.is_platform_admin" class="primary" data-testid="new-project" @click="startNewProject">
+            ＋ 新建项目
+          </button>
+          <button class="soft" data-testid="logout" @click="logout">退出</button>
+        </div>
+      </header>
+      <div class="page">
+        <router-view />
+      </div>
+    </main>
+  </div>
+  <AgentSettings v-model="ui.settingsOpen" />
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { api, connectEvents } from './api/client'
+import AgentSettings from './components/AgentSettings.vue'
+import { useAuthStore } from './stores/auth'
+import { useSettingsStore } from './stores/settings'
+import { useUiStore } from './stores/ui'
+import { errText } from './utils/format'
+
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const settings = useSettingsStore()
+const ui = useUiStore()
+
+const isPublic = computed(() => Boolean(route.meta.public))
+const menu = computed(() => {
+  const user = auth.user
+  if (!user) return []
+  if (user.is_platform_admin) return [{ key: 'admin', icon: '◎', label: '账号管理' }]
+  const items = [
+    { key: 'overview', icon: '▦', label: '全局总览' },
+    { key: 'projects', icon: '▤', label: '项目中心' },
+    { key: 'research', icon: '◈', label: '研究详情' },
+    { key: 'storage', icon: '◫', label: '存储管理' },
+  ]
+  if (user.is_admin) items.push({ key: 'admin', icon: '◎', label: '账号管理' })
+  return items
+})
+const activeMenu = computed(() => {
+  if (route.path.startsWith('/projects') || route.path.startsWith('/chat')) return 'projects'
+  if (route.path.startsWith('/goals')) return 'research'
+  if (route.path === '/storage') return 'storage'
+  if (route.path === '/admin') return 'admin'
+  if (route.path === '/') return 'overview'
+  return ''
+})
+
+let stopSse: (() => void) | null = null
+
+function startSse() {
+  stopSse?.()
+  stopSse = null
+  if (!auth.token || !auth.user || auth.user.firm_id === null) return
+  stopSse = connectEvents(
+    auth.token,
+    (ev) => window.dispatchEvent(new CustomEvent('orbit:event', { detail: ev })),
+    (connected) => (ui.sseConnected = connected),
+  )
+}
+
+async function onUnauthorized() {
+  stopSse?.()
+  stopSse = null
+  auth.logout()
+  settings.resetLocal()
+  if (route.path !== '/login') await router.push('/login')
+}
+
+onMounted(async () => {
+  window.addEventListener('orbit:unauthorized', onUnauthorized)
+  await auth.restore()
+  if (auth.token) {
+    await auth.loadAccounts()
+    await settings.load()
+    startSse()
+  }
+})
+
+watch(
+  () => auth.token,
+  async (token) => {
+    if (token) {
+      await auth.loadAccounts()
+      await settings.load(true)
+      startSse()
+    } else {
+      stopSse?.()
+      stopSse = null
+      settings.resetLocal()
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  stopSse?.()
+  window.removeEventListener('orbit:unauthorized', onUnauthorized)
+})
+
+async function switchIdentity(id: number) {
+  const acc = auth.accounts.find((a) => a.id === id)
+  if (!acc || acc.id === auth.user?.id) return
+  try {
+    await auth.loginDemo(acc)
+    await settings.load(true)
+    ui.lastGoalId = null
+    ElMessage.success(`已切换为 ${acc.firm_name} / ${acc.name}`)
+    if (route.path !== '/') await router.push('/')
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+async function goMenu(key: string) {
+  if (key === 'overview') await router.push('/')
+  else if (key === 'projects') await router.push('/projects')
+  else if (key === 'research') {
+    if (ui.lastGoalId) await router.push(`/goals/${ui.lastGoalId}`)
+    else {
+      try {
+        const ov = await api.get('/overview')
+        const first = ov.goals?.[0]
+        if (first) await router.push(`/goals/${first.id}`)
+        else ElMessage.info('暂无可查看的目标')
+      } catch (e) {
+        ElMessage.error(errText(e))
+      }
+    }
+  } else if (key === 'storage') await router.push('/storage')
+  else if (key === 'admin') await router.push('/admin')
+}
+
+async function startNewProject() {
+  try {
+    const draft = await api.post('/projects/chat-drafts', { kind: 'new' })
+    await router.push(`/chat/${draft.id}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+async function logout() {
+  auth.logout()
+  await router.push('/login')
+}
+</script>

@@ -1,0 +1,70 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { api } from '../api/client'
+
+export interface AgentConfigState {
+  configured: boolean
+  base_url: string
+  model: string
+  has_api_key: boolean
+  api_key_masked: string
+  system_prompt: string
+  roles: string[]
+  templates: string[]
+  defaults: string[]
+  shared_rule: string
+}
+
+export const useSettingsStore = defineStore('settings', () => {
+  const data = ref<AgentConfigState | null>(null)
+  const loaded = ref(false)
+  const loading = ref(false)
+
+  async function load(force = false) {
+    if (loaded.value && !force) return data.value
+    loading.value = true
+    try {
+      data.value = await api.get<AgentConfigState>('/me/agent-config')
+      loaded.value = true
+      return data.value
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function saveConfig(payload: { base_url: string; model: string; api_key?: string; system_prompt: string }) {
+    const res = await api.put<AgentConfigState>('/me/agent-config', payload)
+    data.value = res
+    loaded.value = true
+    return res
+  }
+
+  async function saveTemplate(role: number, content: string) {
+    const res = await api.put<{ roles: string[]; templates: string[]; defaults: string[] }>('/me/prompts', { role, content })
+    if (data.value) {
+      data.value.templates = res.templates
+      data.value.defaults = res.defaults
+    }
+    return res
+  }
+
+  async function resetRole(role: number) {
+    const res = await api.post<{ roles: string[]; templates: string[]; defaults: string[] }>(`/me/prompts/${role}/reset`, {})
+    if (data.value) {
+      data.value.templates = res.templates
+      data.value.defaults = res.defaults
+    }
+    return res
+  }
+
+  async function preview(role: number, template?: string, system_prompt?: string) {
+    return api.post<{ preview: string }>('/me/prompts/preview', { role, template, system_prompt })
+  }
+
+  function resetLocal() {
+    data.value = null
+    loaded.value = false
+  }
+
+  return { data, loaded, loading, load, saveConfig, saveTemplate, resetRole, preview, resetLocal }
+})

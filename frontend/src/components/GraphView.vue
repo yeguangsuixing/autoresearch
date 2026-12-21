@@ -1,0 +1,193 @@
+<template>
+  <div ref="containerRef" class="graph-wrap" :class="mini ? 'mini' : 'tall'">
+    <svg
+      ref="svgRef"
+      :data-testid="mini ? 'mini-graph-svg' : 'graph-svg'"
+      role="img"
+      aria-label="实验关系图谱"
+      @click.stop
+    >
+      <g ref="rootRef" :transform="transformAttr">
+        <text x="12" y="18" font-size="10" fill="#8a9ab0">继承代际 →</text>
+        <path
+          v-for="(e, i) in layout.edges"
+          :key="i"
+          class="gedge"
+          :class="{ best: e.best, ref: e.type === 'ref' }"
+          :d="e.path"
+        />
+        <g
+          v-for="n in layout.nodes"
+          :key="n.key"
+          class="gnode"
+          :class="'st-' + n.status"
+          :transform="`translate(${layout.positions[n.key].x},${layout.positions[n.key].y})`"
+          :data-testid="`graph-node-${n.key}`"
+          :data-node-status="n.status"
+          @click.stop="onNodeClick(n)"
+        >
+          <title>{{ n.title }}</title>
+          <circle v-if="n.status === 'top'" class="ring" r="24" />
+          <circle class="node" :r="radius(n)" />
+          <circle
+            v-if="n.status === 'live'"
+            class="prog"
+            r="24"
+            :stroke-dasharray="150.8"
+            :stroke-dashoffset="150.8 * (1 - (n.progress || 0) / 100)"
+            transform="rotate(-90)"
+          />
+          <text
+            class="nid"
+            y="4"
+            :style="{ fontSize: n.type === 'base' ? '10px' : n.type === 'ghost' ? '9.5px' : n.serial > 999 ? '9.5px' : '10.5px', fill: n.type === 'ghost' ? '#33475f' : '#fff' }"
+          >
+            {{ n.type === 'base' ? '基线' : n.label }}
+          </text>
+          <text class="nval" :y="n.type === 'ghost' ? 31 : 36">{{ n.primary_value }}</text>
+        </g>
+      </g>
+    </svg>
+    <div v-if="!layout.nodes.length" class="graph-empty">
+      <small>尚无实验记录。点击「开始研究」后，协调者派发的实验与继承关系会在这里生成图谱。</small>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { select } from 'd3-selection'
+import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom'
+import type { GraphData, GraphNode } from '../api/types'
+import { layoutGraph } from '../utils/graphLayout'
+
+const props = defineProps<{ data: GraphData; mini?: boolean }>()
+const emit = defineEmits<{ (e: 'select', node: GraphNode): void }>()
+
+const containerRef = ref<HTMLDivElement | null>(null)
+const svgRef = ref<SVGSVGElement | null>(null)
+const rootRef = ref<SVGGElement | null>(null)
+const transform = ref({ k: 1, x: 0, y: 0 })
+const layout = computed(() => layoutGraph(props.data))
+const transformAttr = computed(() => `translate(${transform.value.x},${transform.value.y}) scale(${transform.value.k})`)
+
+let zoomBehavior: ZoomBehavior<SVGSVGElement, unknown> | null = null
+let lastDragAt = 0
+let fittedOnce = false
+let resizeObserver: ResizeObserver | null = null
+
+function radius(n: GraphNode): number {
+  return n.type === 'ghost' ? 16 : n.type === 'base' ? 20 : 19
+}
+
+function onNodeClick(n: GraphNode) {
+  if (Date.now() - lastDragAt < 250) return
+  emit('select', n)
+}
+
+function applyTransform(t: ZoomTransform) {
+  transform.value = { k: t.k, x: t.x, y: t.y }
+}
+
+function fit() {
+  const svg = svgRef.value
+  const wrap = containerRef.value
+  if (!svg || !wrap || !zoomBehavior) return
+  const cw = wrap.clientWidth || 700
+  const ch = wrap.clientHeight || 320
+  const { width, height } = layout.value
+  const minK = props.mini ? 0.5 : 0.55
+  const k = Math.max(minK, Math.min((cw - 24) / width, (ch - 24) / height, 2))
+  const tx = width * k <= cw ? (cw - width * k) / 2 : 16
+  const ty = height * k <= ch ? (ch - height * k) / 2 : 16
+  select(svg).call(zoomBehavior.transform, zoomIdentity.translate(tx, ty).scale(k))
+}
+
+function zoomIn() {
+  if (!svgRef.value || !zoomBehavior) return
+  select(svgRef.value).call(zoomBehavior.scaleBy, 1.2)
+}
+
+function zoomOut() {
+  if (!svgRef.value || !zoomBehavior) return
+  select(svgRef.value).call(zoomBehavior.scaleBy, 1 / 1.2)
+}
+
+function reset100() {
+  const svg = svgRef.value
+  const wrap = containerRef.value
+  if (!svg || !wrap || !zoomBehavior) return
+  const cw = wrap.clientWidth || 700
+  const ch = wrap.clientHeight || 320
+  const { width, height } = layout.value
+  const tx = width <= cw ? (cw - width) / 2 : 12
+  const ty = height <= ch ? (ch - height) / 2 : 12
+  select(svg).call(zoomBehavior.transform, zoomIdentity.translate(tx, ty).scale(1))
+}
+
+defineExpose({ fit, zoomIn, zoomOut, reset100 })
+
+onMounted(() => {
+  const svg = svgRef.value
+  if (!svg) return
+  zoomBehavior = zoom<SVGSVGElement, unknown>()
+    .scaleExtent([0.05, 5])
+    .extent(() => {
+      const w = containerRef.value
+      return [[0, 0], [w?.clientWidth || 700, w?.clientHeight || 320]]
+    })
+    .on('zoom', (event) => {
+      applyTransform(event.transform)
+      if (event.sourceEvent) {
+        const t = String(event.sourceEvent.type)
+        if (t === 'mousemove' || t === 'touchmove' || t === 'pointermove') lastDragAt = Date.now()
+      }
+    })
+  select(svg).call(zoomBehavior)
+  select(svg).on('dblclick.zoom', null)
+  nextTick(() => {
+    if (!fittedOnce && layout.value.nodes.length) {
+      fittedOnce = true
+      fit()
+    }
+  })
+  resizeObserver = new ResizeObserver(() => {
+    if (!fittedOnce && layout.value.nodes.length) {
+      fittedOnce = true
+      fit()
+    }
+  })
+  resizeObserver.observe(containerRef.value!)
+})
+
+watch(
+  () => props.data.nodes.length,
+  (len) => {
+    if (len > 0 && !fittedOnce) {
+      nextTick(() => {
+        fittedOnce = true
+        fit()
+      })
+    }
+    if (len === 0) fittedOnce = false
+  },
+)
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  if (svgRef.value) select(svgRef.value).on('.zoom', null)
+})
+</script>
+
+<style scoped>
+.graph-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  pointer-events: none;
+}
+</style>

@@ -1,0 +1,342 @@
+<template>
+  <teleport to="body">
+    <div v-if="modelValue" class="report-overlay-wrap" data-testid="report-drawer">
+      <div class="report-backdrop" @click="close" />
+      <aside ref="panelRef" class="report-panel">
+        <div class="between" style="padding: 12px 20px; border-bottom: 1px solid #e6edf5; position: sticky; top: 0; background: #fff; z-index: 4">
+          <div class="row">
+            <small class="muted">实验研究报告 · 协调者 + 实验 Agent 联合生成</small>
+            <span v-if="report" class="tag gray">EXP-{{ report.header.serial }}</span>
+          </div>
+          <button data-testid="report-close" @click="close">关闭报告 ×</button>
+        </div>
+
+        <div v-if="loading" class="empty">加载实验报告中…</div>
+        <div v-else-if="error" class="report-body">
+          <div class="failure-box" role="alert">{{ error }}</div>
+        </div>
+
+        <div v-else-if="report" class="report-body">
+          <div class="report-head">
+            <div class="row">
+              <span class="tag gray">EXP-{{ report.header.serial }}</span>
+              <span :class="report.header.live ? 'tag run' : statusClass(report.header.status)">{{ report.header.live ? '运行中' : report.header.status }}</span>
+              <span class="tag gray">{{ report.experiment.kind_name }}</span>
+              <span v-if="report.header.benchmark" class="tag best">{{ report.header.benchmark }}</span>
+              <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
+            </div>
+            <h2>{{ report.project_name }} / {{ report.goal_name }}</h2>
+            <small>
+              实验报告 · {{ report.header.time }}（模拟时间） · {{ report.header.live ? '预计耗时 ' : '模拟耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
+            </small>
+          </div>
+
+          <p style="margin: 10px 0 6px">
+            <span class="author co">◈ 协调者 Agent</span> 任务书签发与复核　
+            <span class="author ex">⚙ 实验 Agent-{{ report.header.agent_slot }}</span> 执行与回报
+          </p>
+          <div class="report-lead">
+            本报告由研究协调者与执行本次实验的实验 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；实验 Agent 负责改动、运行信息、训练过程和实际效果。所有数值与路径均为后端确定性模拟数据。
+          </div>
+
+          <div class="metricrow">
+            <template v-if="report.header.live">
+              <div>
+                <small>执行进度</small>
+                <b>{{ report.experiment.progress }}%</b>
+                <small>{{ report.experiment.stage }} · Agent-{{ report.header.agent_slot }}</small>
+              </div>
+            </template>
+            <template v-else-if="report.header.metrics">
+              <div v-for="(m, i) in report.metric_names" :key="i">
+                <small>{{ m.split(' ')[0] }}</small>
+                <b>{{ shortVal(report.domain, i, report.header.metrics[i]) }}</b>
+                <span :class="deltaClass(report.domain, i, report.header.metrics[i] - report.header.prev[i])">
+                  {{ fmtDelta(report.domain, i, report.header.metrics[i] - report.header.prev[i]) }}
+                </span>
+                <small>相对来源</small>
+              </div>
+            </template>
+            <template v-else>
+              <div>
+                <small>执行结果</small>
+                <b>失败</b>
+                <small>未产生有效指标</small>
+              </div>
+            </template>
+          </div>
+
+          <section v-for="sec in report.sections" :key="sec.key" :data-section="sec.key">
+            <h3>
+              {{ sec.title }}
+              <span v-if="sec.author" class="author" :class="authorClass(sec.author)">{{ authorLabel(sec.author) }}</span>
+            </h3>
+
+            <template v-for="(b, bi) in sec.blocks" :key="bi">
+              <p v-if="b.type === 'p'" :class="{ muted: b.muted }">{{ b.text }}</p>
+
+              <ul v-else-if="b.type === 'list'">
+                <li v-for="(it, ii) in b.items" :key="ii">{{ it }}</li>
+              </ul>
+
+              <div v-else-if="b.type === 'refs'">
+                <div v-for="(r, ri) in b.items" :key="ri" class="refcard">
+                  <div>
+                    <b>{{ r.name }}</b>
+                    <span :class="r.status === '基线' ? 'tag gray' : statusClass(r.status)">{{ r.status }}</span>
+                    <span v-if="r.kind" class="tag gray">{{ r.kind }}</span>
+                    <span v-if="r.is_parent && r.serial" class="tag best">主继承</span>
+                  </div>
+                  <div style="margin: 5px 0">{{ r.metrics_text }}</div>
+                  <div><b>{{ r.is_parent ? '直接继承' : '借鉴成果' }}：</b>{{ r.borrow }}</div>
+                  <div v-if="r.exp_id" style="margin-top: 4px">
+                    <button class="small" :data-testid="'ref-exp-' + r.exp_id" @click="jumpTo(r.exp_id)">查看 {{ r.name }} 报告 →</button>
+                  </div>
+                </div>
+              </div>
+
+              <template v-else-if="b.type === 'diff'">
+                <pre class="diff"><code><template v-for="(ln, li) in b.lines" :key="li"><span :class="ln.startsWith('+') ? 'add' : ln.startsWith('-') ? 'del' : ''">{{ ln + '\n' }}</span></template></code></pre>
+                <div style="margin: -2px 0 8px">
+                  <button class="primary small" data-testid="open-review" @click="emit('open-review', Number(currentId))">展开变更审阅 ↗</button>
+                </div>
+              </template>
+
+              <div v-else-if="b.type === 'kv'">
+                <h4 v-if="b.title">{{ b.title }}</h4>
+                <div class="kv">
+                  <div v-for="(row, rj) in b.rows" :key="rj">
+                    <span>{{ row[0] }}</span><span>{{ row[1] }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-else-if="b.type === 'table'">
+                <h4 v-if="b.title">{{ b.title }}</h4>
+                <div class="scroll">
+                  <table>
+                    <thead><tr><th v-for="(h, hi) in b.headers" :key="hi">{{ h }}</th></tr></thead>
+                    <tbody>
+                      <tr v-for="(row, rj) in b.rows" :key="rj">
+                        <td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div v-else-if="b.type === 'code'">
+                <h4 v-if="b.title">{{ b.title }}</h4>
+                <pre class="diff"><code>{{ b.text }}</code></pre>
+              </div>
+
+              <div v-else-if="b.type === 'metrics_table'">
+                <div class="scroll">
+                  <table>
+                    <thead><tr><th v-for="(h, hi) in b.headers" :key="hi">{{ h }}</th></tr></thead>
+                    <tbody>
+                      <tr v-for="(row, rj) in b.rows" :key="rj">
+                        <td v-for="(cell, ci) in row.slice(0, 6)" :key="ci">
+                          <span v-if="ci === 3" :class="row[6] ? 'delta up' : 'delta down'">{{ cell }}</span>
+                          <span v-else-if="ci === 5 && cell !== '—'" :class="cell === '达标' ? 'tag best' : 'tag gray'">{{ cell }}</span>
+                          <b v-else-if="ci === 2">{{ cell }}</b>
+                          <template v-else>{{ cell }}</template>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div v-else-if="b.type === 'curve'">
+                <small>{{ b.metric }} · 训练曲线（模拟）</small>
+                <svg :viewBox="`0 0 ${CURVE_W} ${CURVE_H}`" style="width: 100%; max-height: 180px; display: block; margin-top: 4px">
+                  <line :x1="PAD_L" :y1="PAD_T" :x2="PAD_L" :y2="CURVE_H - PAD_B" stroke="#d8e2ee" />
+                  <line :x1="PAD_L" :y1="CURVE_H - PAD_B" :x2="CURVE_W - PAD_R" :y2="CURVE_H - PAD_B" stroke="#d8e2ee" />
+                  <text x="4" :y="PAD_T + 8" font-size="10" fill="#7a8aa0">{{ curveInfo(b).hi }}</text>
+                  <text x="4" :y="CURVE_H - PAD_B" font-size="10" fill="#7a8aa0">{{ curveInfo(b).lo }}</text>
+                  <text :x="PAD_L" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0">epoch 1</text>
+                  <text :x="CURVE_W - PAD_R" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0" text-anchor="end">epoch {{ b.points.length }}</text>
+                  <line v-if="curveInfo(b).targetY !== null" :x1="PAD_L" :x2="CURVE_W - PAD_R" :y1="curveInfo(b).targetY ?? 0" :y2="curveInfo(b).targetY ?? 0" stroke="#00a57d" stroke-dasharray="5 4" />
+                  <text v-if="curveInfo(b).targetY !== null" :x="CURVE_W - PAD_R" :y="(curveInfo(b).targetY ?? 0) - 4" text-anchor="end" font-size="10" fill="#008568">目标 {{ b.target }}</text>
+                  <polyline fill="none" stroke="#a9c0ea" stroke-width="1.6" stroke-dasharray="4 3" :points="curveInfo(b).trainPts" />
+                  <polyline fill="none" stroke="#315ee7" stroke-width="2.2" :points="curveInfo(b).valPts" />
+                </svg>
+                <small><span style="color: #315ee7">━ 验证集</span>　<span style="color: #a9c0ea">┄ 训练集</span>　（确定性模拟曲线，仅示意收敛趋势）</small>
+              </div>
+
+              <div v-else-if="b.type === 'progress'" class="progress-line">
+                <span class="bar"><span :style="{ width: b.value + '%' }" /></span>
+                <small>{{ b.stage }} · {{ b.value }}%</small>
+              </div>
+
+              <div v-else-if="b.type === 'failure'" class="failure-box">
+                <b>{{ b.title }}</b> · 失败阶段：{{ b.stage }}
+                <pre class="diff" style="margin-top: 8px"><code>{{ b.text }}</code></pre>
+              </div>
+
+              <div v-else-if="b.type === 'log'">
+                <h4>{{ b.title }}</h4>
+                <pre class="diff"><code>{{ b.lines.join('\n') }}</code></pre>
+              </div>
+
+              <div v-else-if="b.type === 'downstream'">
+                <div v-if="b.items.length" class="row">
+                  <button v-for="d in b.items" :key="d.exp_id" class="small" :data-testid="'downstream-exp-' + d.exp_id" @click="jumpTo(d.exp_id)">
+                    EXP-{{ d.serial }} · {{ d.kind }}{{ d.live ? '（运行中）' : '' }}
+                  </button>
+                </div>
+                <small v-if="b.total">共 {{ b.total }} 个后续实验直接继承或引用了本实验。</small>
+                <small v-else>暂无后续实验引用本实验（实验刚完成或结果未被采纳）。</small>
+              </div>
+
+              <div v-else-if="b.type === 'domain'" class="domain-block">
+                <template v-if="b.domain === 1">
+                  <h4>音频试听与对比（合成示意，非真实模型输出）</h4>
+                  <div class="domain-wave">
+                    <canvas ref="waveCanvas" width="480" height="110" />
+                  </div>
+                  <div class="row">
+                    <button data-testid="audio-play-noisy" @click="sound(true, true)">播放含噪样本</button>
+                    <button data-testid="audio-play-output" @click="sound(false, true)">播放本次输出（示意）</button>
+                    <small>波形为合成信号，仅用于演示声学实验的试听交互。</small>
+                  </div>
+                </template>
+                <template v-else>
+                  <h4>几何样本预览（合成示意）</h4>
+                  <svg viewBox="0 0 400 90" style="background: #102038; fill: white; max-width: 420px; width: 100%">
+                    <circle cx="50" cy="45" r="28" />
+                    <path d="M120 73L150 15L180 73Z M220 15h60v60h-60Z M322 35h19v-19h18v19h19v19h-19v19h-18v-19h-19Z" />
+                  </svg>
+                </template>
+              </div>
+            </template>
+          </section>
+
+          <div class="between" style="margin-top: 14px">
+            <small>报告快照 · EXP-{{ report.header.serial }} · 可点击文中的来源 / 后续实验链接继续追溯关系图谱</small>
+            <button data-testid="report-close-bottom" @click="close">关闭报告</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </teleport>
+</template>
+
+<script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
+import { api } from '../api/client'
+import type { ReportBlock, ReportData } from '../api/types'
+import { deltaClass, errText, fmtDelta, shortVal, statusClass } from '../utils/format'
+
+const props = defineProps<{ modelValue: boolean; experimentId: number | null }>()
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'open-review', expId: number): void }>()
+
+const report = ref<ReportData | null>(null)
+const loading = ref(false)
+const error = ref('')
+const currentId = ref<number | null>(props.experimentId)
+const panelRef = ref<HTMLElement | null>(null)
+const waveCanvas = ref<HTMLCanvasElement | null>(null)
+const CURVE_W = 560
+const CURVE_H = 140
+const PAD_L = 46
+const PAD_R = 12
+const PAD_T = 12
+const PAD_B = 22
+let audioCtx: AudioContext | null = null
+
+watch(
+  () => [props.modelValue, props.experimentId],
+  ([open, id]) => {
+    if (open && id) {
+      currentId.value = Number(id)
+      load()
+    }
+  },
+  { immediate: true },
+)
+
+async function load() {
+  if (!currentId.value) return
+  loading.value = true
+  error.value = ''
+  try {
+    report.value = await api.get<ReportData>(`/experiments/${currentId.value}/report`)
+    if (panelRef.value) panelRef.value.scrollTop = 0
+    await nextTick()
+    const hasAudio = report.value?.sections.some((s) => s.blocks.some((b) => b.type === 'domain' && b.domain === 1))
+    if (hasAudio) sound(true, false)
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+function close() {
+  emit('update:modelValue', false)
+}
+
+function jumpTo(expId: number | null | undefined) {
+  if (!expId) return
+  currentId.value = expId
+  load()
+}
+
+function authorClass(author: string) {
+  return author === 'coordinator' ? 'co' : author === 'executor' ? 'ex' : 'ver'
+}
+
+function authorLabel(author: string) {
+  return author === 'coordinator' ? '◈ 协调者 Agent' : author === 'executor' ? '⚙ 实验 Agent' : '◈ 协调者复核'
+}
+
+function curveInfo(b: ReportBlock) {
+  const pts: { val: number; train: number }[] = b.points || []
+  const values = pts.flatMap((p) => [p.val, p.train])
+  if (b.target !== null && b.target !== undefined) values.push(Number(b.target))
+  const hi = Math.max(...values) * 1.012
+  const lo = Math.min(...values) * 0.985
+  const x = (i: number) => PAD_L + ((CURVE_W - PAD_L - PAD_R) * i) / Math.max(1, pts.length - 1)
+  const y = (v: number) => CURVE_H - PAD_B - ((CURVE_H - PAD_T - PAD_B) * (v - lo)) / (hi - lo || 1)
+  const valPts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.val).toFixed(1)}`).join(' ')
+  const trainPts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.train).toFixed(1)}`).join(' ')
+  const targetVal = b.target
+  const targetY = targetVal !== null && targetVal !== undefined && Number(targetVal) <= hi && Number(targetVal) >= lo ? y(Number(targetVal)) : null
+  return { hi: hi.toFixed(1), lo: lo.toFixed(1), valPts, trainPts, targetY }
+}
+
+function sound(noise: boolean, play = true) {
+  const raw: any = waveCanvas.value
+  const c: HTMLCanvasElement | null = Array.isArray(raw) ? raw[raw.length - 1] : raw
+  const el = c || document.querySelector<HTMLCanvasElement>('.report-overlay-wrap .domain-wave canvas')
+  if (!el) return
+  const ctx = el.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, 480, 110)
+  const data = new Float32Array(32000)
+  for (let j = 0; j < data.length; j++) {
+    data[j] = Math.sin(j * 0.12) * Math.sin(j * 0.0004) * 0.48 + (noise ? Math.sin(j * 12.9898) * 0.5 * 0.35 : 0)
+  }
+  ctx.fillStyle = '#4266da'
+  for (let j = 0; j < 480; j++) {
+    const a = Math.abs(data[j * 65]) * 78
+    ctx.fillRect(j, 55 - a, 1, a * 2)
+  }
+  if (play) {
+    try {
+      audioCtx?.close()
+      audioCtx = new AudioContext()
+      const buffer = audioCtx.createBuffer(1, data.length, 16000)
+      buffer.copyToChannel(data, 0)
+      const src = audioCtx.createBufferSource()
+      src.buffer = buffer
+      src.connect(audioCtx.destination)
+      src.start()
+    } catch {
+      /* audio optional in headless environments */
+    }
+  }
+}
+</script>

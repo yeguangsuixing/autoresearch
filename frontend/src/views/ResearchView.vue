@@ -1,0 +1,525 @@
+<template>
+  <div v-if="goal">
+    <div class="between">
+      <button data-testid="goal-back" @click="router.push(`/projects/${goal.project_id}`)">← 项目目标列表</button>
+      <div class="row">
+        <button v-if="goal.from_goal_id" @click="router.push(`/goals/${goal.from_goal_id}`)">查看原目标</button>
+        <button v-if="goal.can_intervene" class="primary" data-testid="btn-intervene" @click="interventionOpen = true">人工干预</button>
+      </div>
+    </div>
+
+    <div class="between" style="margin-top: 12px; align-items: flex-start">
+      <div>
+        <h1 style="margin: 0 0 4px" data-testid="goal-title">{{ goal.project_name }} / {{ goal.name }} <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span></h1>
+        <small class="muted">{{ goal.desc }}　·　{{ goal.top ? '最佳方案 EXP-' + goal.top : '基线' }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
+      </div>
+      <div v-if="goal.mine" class="row">
+        <template v-if="!goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
+          <template v-if="!goal.slots">
+            <span>并发</span>
+            <button class="small" data-testid="concurrency-minus" :disabled="busy" @click="changeConcurrency(-1)">−</button>
+            <b data-testid="concurrency-value">{{ goal.n }}</b>
+            <button class="small" data-testid="concurrency-plus" :disabled="busy" @click="changeConcurrency(1)">+</button>
+          </template>
+          <button
+            v-if="goal.state === '待开始'"
+            class="primary"
+            data-testid="btn-start"
+            :disabled="busy"
+            @click="startResearch"
+          >
+            开始研究
+          </button>
+          <button
+            v-if="goal.state === '研究中'"
+            class="primary"
+            data-testid="btn-pause"
+            :disabled="busy"
+            @click="runAction('pause')"
+          >
+            暂停
+          </button>
+          <button
+            v-if="goal.state === '已暂停'"
+            class="primary"
+            data-testid="btn-resume"
+            :disabled="busy"
+            @click="runAction('resume')"
+          >
+            恢复
+          </button>
+          <button class="danger" data-testid="btn-terminate" :disabled="busy" @click="runAction('terminate')">终止</button>
+        </template>
+        <template v-else-if="goal.held.length">
+          <span class="side-warn" data-testid="held-warning">冻结 {{ goal.held.length }} 槽 · 当前 D{{ goal.project_dataset_version ?? goal.dataset_version }}</span>
+          <button data-testid="btn-add-data" @click="datasetOpen = true">增补数据</button>
+          <button data-testid="btn-edit-project" @click="editProject">修改项目</button>
+          <button class="primary" data-testid="btn-resume-held" :disabled="busy" @click="resumeHeld">恢复派发</button>
+          <button v-if="goal.can_revise" data-testid="btn-revise" @click="reviseOpen = true">修订目标</button>
+        </template>
+      </div>
+    </div>
+
+    <div v-if="goal.guide" class="draft-banner" style="margin-top: 10px">后续指导：{{ goal.guide }}</div>
+    <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
+
+    <div class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
+      <div v-for="(m, i) in goal.metric_names" :key="i">
+        <small>{{ m }} · 目标 {{ goal.target[i] ?? '—' }}</small>
+        <b>{{ shortVal(goal.domain, i, goal.best[i]) }}</b>
+      </div>
+      <div><small>累计实验</small><b data-testid="goal-hist-count">{{ goal.hist_count }}</b></div>
+      <div><small>正在运行</small><b data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</b></div>
+      <div><small>刷新最佳</small><b>{{ goal.refresh_count }}</b></div>
+    </div>
+
+    <div class="pair">
+      <section>
+        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" />
+      </section>
+      <section>
+        <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
+        <p style="margin: 4px 0">完成 {{ goal.hist_count }} 次　·　刷新最佳 {{ goal.refresh_count }} 次</p>
+        <p style="margin: 4px 0">{{ goal.log[0] || '尚未派发任务' }}</p>
+        <p class="muted" style="font-size: 12px">
+          设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
+        </p>
+        <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
+          <summary>目标 Prompt 快照</summary>
+          <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
+        </details>
+        <small>每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="row tabs">
+        <button
+          v-for="t in tabs"
+          :key="t.key"
+          :class="{ on: tab === t.key }"
+          :data-testid="'tab-' + t.key"
+          @click="switchTab(t.key)"
+        >
+          {{ t.label }}
+        </button>
+      </div>
+      <hr />
+
+      <div v-if="tab === 'graph'">
+        <div class="graph-toolbar">
+          <b>◈ 实验关系图谱</b>
+          <select v-model="mode" data-testid="graph-mode" @change="loadGraph">
+            <option value="focus">聚焦：近期完成 + 最佳 + 运行中</option>
+            <option value="best">最佳演化路径（最近 16 次刷新）</option>
+            <option value="recent">最近 70 个实验 + 运行中</option>
+          </select>
+          <button class="small" data-testid="graph-zoom-out" @click="graphRef?.zoomOut()">−</button>
+          <button class="small" data-testid="graph-zoom-in" @click="graphRef?.zoomIn()">+</button>
+          <button class="small" data-testid="graph-reset" @click="graphRef?.reset100()">100%</button>
+          <button class="small" data-testid="graph-fit" @click="graphRef?.fit()">适配</button>
+          <span class="legend">
+            <span><i class="best" />刷新最佳</span>
+            <span><i class="top" />当前最佳</span>
+            <span><i class="same" />未超越</span>
+            <span><i class="fail" />失败</span>
+            <span><i class="run" />运行中</span>
+            <span><i class="ghost" />历史来源</span>
+          </span>
+        </div>
+        <div class="row" style="margin: -2px 0 8px">
+          <small v-if="graph" data-testid="graph-stats">
+            当前视图 {{ graph.node_count }} 个节点（含 {{ graph.ghost_count }} 个窗口外来源）· 历史累计 {{ graph.hist_count }} 个实验 ·
+            实线＝直接继承，紫色虚线＝借鉴成果 · 可拖拽平移（支持拖出画布）与滚轮缩放 · 点击节点查看实验报告
+          </small>
+        </div>
+        <div v-if="graphLoading && !graph" class="empty">加载关系图谱…</div>
+        <GraphView
+          v-else-if="graph"
+          :key="`${goal.id}-${mode}`"
+          ref="graphRef"
+          :data="graph"
+          @select="onSelect"
+        />
+        <div v-if="goal.live.length" class="livechips" style="margin-top: 10px">
+          <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
+            <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
+            <div>
+              {{ x.stage }} · {{ x.progress }}%
+              <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
+            </div>
+            <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="tab === 'experience'">
+        <div v-if="!experience" class="empty">加载项目经验中…</div>
+        <template v-else>
+          <h3>Checkpoint 引用保护</h3>
+          <div class="scroll">
+            <table>
+              <thead><tr><th>来源权重</th><th>加载次数</th><th>保护</th><th>加载实验</th></tr></thead>
+              <tbody>
+                <tr v-for="p in experience.checkpoint_reuse" :key="p.parent_serial">
+                  <td><button class="link" @click="openReport(p.parent_id)">EXP-{{ p.parent_serial }} / best.pt</button></td>
+                  <td>{{ p.used_count }}</td>
+                  <td><span class="tag best">已保护 · 不参与自动回收</span></td>
+                  <td>
+                    <button v-for="u in p.users" :key="u.id" class="small" style="margin-right: 4px" @click="openReport(u.id)">EXP-{{ u.serial }} · {{ u.kind_name }}</button>
+                  </td>
+                </tr>
+                <tr v-if="!experience.checkpoint_reuse.length"><td colspan="4" class="empty">暂无 Checkpoint 复用记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 style="margin-top: 16px">Recipe 与经验 · 按研究方向</h3>
+          <details v-for="d in experience.directions" :key="d.kind" style="margin: 8px 0" :open="d.kind === 0">
+            <summary><b>{{ d.name }}</b> · {{ d.total }} 条经验　刷新最佳 {{ d.refresh }}　失败 {{ d.failed }}</summary>
+            <div v-if="d.items.length" class="scroll">
+              <table>
+                <thead><tr><th>编号</th><th>实验</th><th>经验类型</th><th>经验内容</th></tr></thead>
+                <tbody>
+                  <tr v-for="it in d.items" :key="it.id">
+                    <td>{{ it.code }}</td>
+                    <td><button class="link" @click="openReport(it.exp_id)">EXP-{{ it.serial }} · {{ it.result }}</button></td>
+                    <td>{{ it.kind }}</td>
+                    <td style="white-space: normal; min-width: 280px">{{ it.content }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <small v-else>暂无该方向经验。</small>
+          </details>
+        </template>
+      </div>
+
+      <div v-else-if="tab === 'logs'">
+        <p v-for="(l, i) in goal.log" :key="i" style="margin: 5px 0; font-size: 13px">{{ l }}</p>
+      </div>
+
+      <div v-else-if="tab === 'report'" data-testid="goal-report-tab">
+        <h3>{{ goal.state }} · {{ goal.hist_count }} 份实验总结</h3>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>项目指标</th><th>基准</th><th>最佳方案</th><th>目标要求</th></tr></thead>
+            <tbody>
+              <tr v-for="(n, i) in goal.metric_names" :key="i">
+                <td>{{ n }}</td>
+                <td>{{ shortVal(goal.domain, i, baseMetric(i)) }}</td>
+                <td>{{ shortVal(goal.domain, i, goal.best[i]) }}</td>
+                <td>{{ goal.target[i] === null ? '—' : (i === 2 ? '≤ ' : '≥ ') + shortVal(goal.domain, i, goal.target[i]) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted">同一方案满足全部指标才算达成。此处为后端模拟结果。</p>
+        <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
+      </div>
+    </section>
+
+    <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" @open-review="openReview" />
+    <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
+    <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
+    <DatasetEditorDialog
+      v-model="datasetOpen"
+      :rows="goal.dataset.rows"
+      mode="project"
+      :target-id="goal.project_id"
+      title="增补训练数据（生成新 D 版本）"
+      @saved="onDatasetSaved"
+    />
+    <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
+
+    <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
+      <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
+      <table>
+        <thead><tr><th>指标</th><th>基线值</th><th>目标要求</th></tr></thead>
+        <tbody>
+          <tr v-for="(n, i) in goal.metric_names" :key="i">
+            <td>{{ n }}</td>
+            <td>{{ shortVal(goal.domain, i, baseMetric(i)) }}</td>
+            <td>{{ goal.target[i] === null ? '—' : (i === 2 ? '≤ ' : '≥ ') + shortVal(goal.domain, i, goal.target[i]) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </el-dialog>
+  </div>
+  <div v-else class="empty">{{ loading ? '加载研究中…' : error || '目标不存在或不可见' }}</div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { api } from '../api/client'
+import type { GoalDetail, GraphData, GraphNode } from '../api/types'
+import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
+import GraphView from '../components/GraphView.vue'
+import InterventionDialog from '../components/InterventionDialog.vue'
+import ReportDrawer from '../components/ReportDrawer.vue'
+import ReviewDialog from '../components/ReviewDialog.vue'
+import TargetDialog from '../components/TargetDialog.vue'
+import TrendChart from '../components/TrendChart.vue'
+import { useAuthStore } from '../stores/auth'
+import { useUiStore } from '../stores/ui'
+import { errText, shortVal, stateClass } from '../utils/format'
+
+const route = useRoute()
+const router = useRouter()
+const ui = useUiStore()
+const auth = useAuthStore()
+
+const goal = ref<GoalDetail | null>(null)
+const graph = ref<GraphData | null>(null)
+const mode = ref<'focus' | 'best' | 'recent'>('focus')
+const tab = ref<'graph' | 'experience' | 'logs' | 'report'>('graph')
+const tabs = [
+  { key: 'graph', label: '实验图谱' },
+  { key: 'experience', label: '项目经验' },
+  { key: 'logs', label: '协调记录' },
+  { key: 'report', label: '研究报告' },
+]
+const loading = ref(true)
+const graphLoading = ref(false)
+const busy = ref(false)
+const error = ref('')
+const experience = ref<any | null>(null)
+const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
+const reportOpen = ref(false)
+const reportExp = ref<number | null>(null)
+const reviewOpen = ref(false)
+const reviewExp = ref(0)
+const interventionOpen = ref(false)
+const datasetOpen = ref(false)
+const reviseOpen = ref(false)
+const baselineOpen = ref(false)
+let timer: number | undefined
+
+const baseline = computed(() => {
+  if (!goal.value) return [0, 0, 0]
+  const d = goal.value.domain
+  return d === 1 ? [2.1, 0.76, 0.58] : [91, 90, 14]
+})
+
+const reviseProject = computed(() => {
+  const g = goal.value
+  if (!g) return null
+  return {
+    id: g.project_id, name: g.project_name, domain: g.domain, metric_names: g.metric_names,
+    metric_keys: g.project_metric_keys || [0, 1, 2], tests: g.project_tests || g.tests,
+  }
+})
+const revisePrevious = computed(() => {
+  const g = goal.value
+  if (!g) return null
+  return { id: g.id, name: g.name, target: g.target, tests: g.tests, slots: g.slots, n: g.n }
+})
+
+function baseMetric(i: number) {
+  return baseline.value[i]
+}
+
+async function loadGoal(initial = false) {
+  const gid = Number(route.params.id)
+  try {
+    const res = await api.get<GoalDetail>(`/goals/${gid}`)
+    if (Number(route.params.id) !== gid) return
+    goal.value = res
+    ui.lastGoalId = res.id
+    error.value = ''
+    if (initial) loading.value = false
+  } catch (e) {
+    if (Number(route.params.id) !== gid) return
+    error.value = errText(e)
+    if (initial) loading.value = false
+  }
+}
+
+async function loadGraph() {
+  if (!goal.value) return
+  const gid = goal.value.id
+  graphLoading.value = true
+  try {
+    const res = await api.get<GraphData>(`/goals/${gid}/graph?mode=${mode.value}`)
+    if (Number(route.params.id) === gid && goal.value?.id === gid) graph.value = res
+  } catch (e) {
+    if (Number(route.params.id) === gid) ElMessage.error(errText(e))
+  } finally {
+    graphLoading.value = false
+  }
+}
+
+async function loadExperience() {
+  if (!goal.value) return
+  try {
+    experience.value = await api.get(`/goals/${goal.value.id}/experience`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+async function init() {
+  loading.value = true
+  graph.value = null
+  experience.value = null
+  tab.value = 'graph'
+  mode.value = 'focus'
+  await loadGoal(true)
+  await loadGraph()
+  if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
+}
+
+async function switchTab(key: string) {
+  tab.value = key as any
+  if (key === 'experience' && !experience.value) await loadExperience()
+}
+
+async function runAction(action: 'pause' | 'resume' | 'terminate') {
+  if (!goal.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await api.post<GoalDetail>(`/goals/${goal.value.id}/${action}`, {})
+    goal.value = res
+    await loadGraph()
+    if (tab.value === 'experience') await loadExperience()
+    if (action === 'terminate') ElMessage.success('目标已终止，中断记录已保存')
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function startResearch() {
+  if (!goal.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await api.post<GoalDetail>(`/goals/${goal.value.id}/start`, {})
+    goal.value = res
+    await loadGraph()
+    ElMessage.success('研究已开始，协调者正在派发实验')
+  } catch (e) {
+    const msg = errText(e)
+    if (msg.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning('请先完成个人 Agent 配置，再点击开始研究')
+      ui.openSettings('config')
+    } else {
+      error.value = msg
+    }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function changeConcurrency(delta: number) {
+  if (!goal.value || busy.value) return
+  busy.value = true
+  try {
+    goal.value = await api.patch<GoalDetail>(`/goals/${goal.value.id}/concurrency`, { delta })
+    await loadGraph()
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function resumeHeld() {
+  if (!goal.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await api.post<GoalDetail>(`/goals/${goal.value.id}/interventions`, { action: 'resume' })
+    goal.value = res
+    await loadGraph()
+    if (tab.value === 'experience') await loadExperience()
+    ElMessage.success('已释放全部冻结槽位并按最新数据与指导派发新实验')
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function editProject() {
+  if (!goal.value) return
+  try {
+    const d = await api.post(`/projects/${goal.value.project_id}/modify-drafts`, {})
+    await router.push(`/chat/${d.id}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  }
+}
+
+function onInterventionDone(res: GoalDetail) {
+  goal.value = res
+  loadGraph()
+  if (tab.value === 'experience') loadExperience()
+}
+
+function onDatasetSaved() {
+  loadGoal()
+}
+
+function onRevised(newGoal: GoalDetail) {
+  ElMessage.success('已创建修订目标，原目标保留历史记录')
+  router.push(`/goals/${newGoal.id}`)
+}
+
+function onSelect(n: GraphNode) {
+  if (n.type === 'base') {
+    baselineOpen.value = true
+    return
+  }
+  if (n.exp_id) openReport(n.exp_id)
+}
+
+function openReport(expId: number | null | undefined) {
+  if (!expId) return
+  reportExp.value = expId
+  reportOpen.value = true
+}
+
+function openReview(expId: number) {
+  reviewExp.value = expId
+  reviewOpen.value = true
+}
+
+function onEvent(ev: Event) {
+  const detail = (ev as CustomEvent).detail
+  if (goal.value && detail?.goal_id === goal.value.id) {
+    loadGoal()
+    loadGraph()
+  }
+}
+
+onMounted(() => {
+  init()
+  timer = window.setInterval(() => {
+    if (!document.hidden && !reportOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value) {
+      loadGoal()
+      loadGraph()
+    }
+  }, 2200)
+  window.addEventListener('orbit:event', onEvent)
+})
+
+watch(
+  () => route.params.id,
+  () => init(),
+)
+watch(
+  () => auth.user?.id,
+  () => {
+    if (auth.user) init()
+  },
+)
+
+onBeforeUnmount(() => {
+  if (timer) window.clearInterval(timer)
+  window.removeEventListener('orbit:event', onEvent)
+})
+</script>

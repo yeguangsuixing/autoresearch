@@ -1,0 +1,31 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import { getToken } from '../api/client'
+
+const routes = [
+  { path: '/login', name: 'login', component: () => import('../views/LoginView.vue'), meta: { public: true, title: '登录' } },
+  { path: '/', name: 'overview', component: () => import('../views/OverviewView.vue'), meta: { title: '全局总览' } },
+  { path: '/projects', name: 'projects', component: () => import('../views/ProjectsView.vue'), meta: { title: '项目中心' } },
+  { path: '/projects/:id', name: 'project', component: () => import('../views/ProjectView.vue'), meta: { title: '项目档案' } },
+  { path: '/chat/:draftId', name: 'chat', component: () => import('../views/ChatView.vue'), meta: { title: '项目工作区' } },
+  { path: '/goals/:id', name: 'goal', component: () => import('../views/ResearchView.vue'), meta: { title: '研究详情' } },
+  { path: '/storage', name: 'storage', component: () => import('../views/StorageView.vue'), meta: { title: '存储管理' } },
+  { path: '/admin', name: 'admin', component: () => import('../views/AdminView.vue'), meta: { title: '账号管理' } },
+  { path: '/:pathMatch(.*)*', redirect: '/' },
+]
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes,
+  scrollBehavior() {
+    return { top: 0 }
+  },
+})
+
+router.beforeEach((to) => {
+  const token = getToken()
+  if (!to.meta.public && !token) return { path: '/login' }
+  if (to.path === '/login' && token) return { path: '/' }
+  return true
+})
+
+export default router
