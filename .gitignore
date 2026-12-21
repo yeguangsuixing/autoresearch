@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+backend/.venv/
+backend/*.db
+backend/*.db-*
+frontend/node_modules/
+frontend/dist/
+e2e/test-results/
+e2e/playwright-report/
+*.log
+.env

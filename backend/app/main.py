@@ -1,0 +1,94 @@
+import asyncio
+import contextlib
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api.v1.routes import router
+from app.core.config import Settings, get_settings
+from app.db.seed import seed_demo
+from app.db.session import init_schema, make_engine, make_session_factory
+from app.services.goals import run_tick
+
+log = logging.getLogger("orbit")
+
+
+def _tick_once(app: FastAPI) -> None:
+    with app.state.session_factory() as db:
+        changed = run_tick(db)
+        if changed:
+            log.debug("tick changed goals: %s", changed)
+
+
+async def _scheduler(app: FastAPI) -> None:
+    interval = max(0.05, float(app.state.settings.sim_tick_seconds))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(_tick_once, app)
+        except Exception:
+            log.exception("simulation tick failed")
+
+
+def _resolve_dist(settings: Settings) -> Path:
+    if settings.frontend_dist:
+        return Path(settings.frontend_dist)
+    return Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    engine = make_engine(settings.database_url)
+    init_schema(engine)
+    session_factory = make_session_factory(engine)
+    if settings.seed_demo:
+        with session_factory() as db:
+            seed_demo(db)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        task = None
+        if settings.sim_autostart:
+            task = asyncio.create_task(_scheduler(app))
+        yield
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(title="Orbit API", version="0.1.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+    origins = [o.strip() for o in settings.cors_origins.split(",")] if settings.cors_origins else ["*"]
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+    app.include_router(router, prefix="/api/v1")
+
+    @app.get("/healthz", include_in_schema=False)
+    def root_health():
+        return {"ok": True}
+
+    dist = _resolve_dist(settings)
+    if (dist / "index.html").exists():
+        assets = dist / "assets"
+        if assets.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (dist / full_path).resolve()
+            if full_path and candidate.is_file() and str(candidate).startswith(str(dist.resolve())):
+                return FileResponse(candidate)
+            return FileResponse(dist / "index.html")
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,161 @@
+import copy
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.core.security import hash_password
+from app.main import create_app
+from app.models import Firm, StorageAccount, User
+
+PW = "orbit123"
+DEFAULT_ROWS = [
+    ["主训练集", "图形", "/data/train", 3, 0, ""],
+    ["增强集", "合成", "/data/aug", 1, 1, "固定种子扩增"],
+]
+
+
+@pytest.fixture(scope="session")
+def pw_hash():
+    return hash_password(PW)
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        sim_autostart=False,
+        seed_demo=False,
+        jwt_secret="test-secret-key-for-jwt-signing-0123456789",
+        fernet_secret="test-fernet-secret-0123456789",
+        frontend_dist=str(tmp_path / "no-dist"),
+    )
+
+
+@pytest.fixture
+def app(settings, pw_hash):
+    application = create_app(settings)
+    with application.state.session_factory() as db:
+        f1 = Firm(name="星河智能")
+        f2 = Firm(name="云川声学")
+        db.add_all([f1, f2])
+        db.flush()
+        db.add_all([
+            User(firm_id=f1.id, name="林澈", email="admin1@test.local", password_hash=pw_hash, role="firm_admin"),
+            User(firm_id=f1.id, name="宋宁", email="member1@test.local", password_hash=pw_hash, role="member"),
+            User(firm_id=f2.id, name="沈言", email="admin2@test.local", password_hash=pw_hash, role="firm_admin"),
+            User(firm_id=None, name="平台管理员", email="platform@test.local", password_hash=pw_hash, role="platform_admin"),
+            StorageAccount(firm_id=f1.id, used_gb=872.0, auto=False, locked=False, events=[]),
+            StorageAccount(firm_id=f2.id, used_gb=500.0, auto=False, locked=False, events=[]),
+        ])
+        db.commit()
+    return application
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app) as c:
+        yield c
+
+
+def login(client, email):
+    r = client.post("/api/v1/auth/login", json={"email": email, "password": PW})
+    assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["token"]}
+
+
+@pytest.fixture
+def h_admin1(client):
+    return login(client, "admin1@test.local")
+
+
+@pytest.fixture
+def h_member1(client):
+    return login(client, "member1@test.local")
+
+
+@pytest.fixture
+def h_admin2(client):
+    return login(client, "admin2@test.local")
+
+
+@pytest.fixture
+def h_platform(client):
+    return login(client, "platform@test.local")
+
+
+def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试公共规则。", templates=None):
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=headers,
+        json={
+            "base_url": "https://api.example.invalid/v1",
+            "model": model,
+            "api_key": "demo-only",
+            "system_prompt": prompt,
+        },
+    )
+    assert r.status_code == 200, r.text
+    if templates is not None:
+        r = client.put("/api/v1/me/prompts", headers=headers, json={"templates": templates})
+        assert r.status_code == 200, r.text
+    return r.json()
+
+
+def create_project(client, headers, *, name="测试项目", task="CNN 图像分类", rows=None, tests=None, constraints="仅调整训练代码，不修改测试集"):
+    r = client.post("/api/v1/projects/chat-drafts", headers=headers, json={"kind": "new"})
+    assert r.status_code == 200, r.text
+    draft_id = r.json()["id"]
+    if rows is None:
+        rows = copy.deepcopy(DEFAULT_ROWS)
+        if "语音" in task or "降噪" in task:
+            for row in rows:
+                if row[2] == "/data/train":
+                    row[1] = "语音"
+    r = client.put(f"/api/v1/projects/chat-drafts/{draft_id}/rows", headers=headers, json={"rows": rows})
+    assert r.status_code == 200, r.text
+    messages = [
+        f"名称：{name}",
+        f"任务：{task}",
+        "环境：CPU · Python 3.11",
+        "数据：自动生成，训练/验证/测试 8:1:1",
+        "指标：" + ("PESQ、STOI、RTF" if ("语音" in task or "降噪" in task) else "准确率、F1、延迟"),
+        f"约束：{constraints}",
+    ]
+    for msg in messages:
+        r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/messages", headers=headers, json={"text": msg})
+        assert r.status_code == 200, r.text
+    for t in tests or []:
+        r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/tests", headers=headers, json={"name": t[0], "path": t[1]})
+        assert r.status_code == 200, r.text
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/confirm", headers=headers, json={})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def create_goal(client, headers, project_id, *, name="提升指标", target=None, tests=None, concurrency=2, slots=None):
+    target = target if target is not None else [96, None, None]
+    tests = tests if tests is not None else [["基准测试集", "/data/test"]]
+    payload = {"project_id": project_id, "name": name, "target": target, "tests": tests, "concurrency": concurrency}
+    if slots is not None:
+        payload["slots"] = slots
+    r = client.post("/api/v1/goals", headers=headers, json=payload)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.fixture(scope="module")
+def demo_app(tmp_path_factory):
+    db_path = tmp_path_factory.mktemp("demo") / "demo.db"
+    settings = Settings(
+        database_url=f"sqlite:///{db_path}",
+        sim_autostart=False,
+        seed_demo=True,
+        jwt_secret="test-secret-key-for-jwt-signing-0123456789",
+        fernet_secret="test-fernet-secret-0123456789",
+        frontend_dist=str(tmp_path_factory.mktemp("nodist")),
+    )
+    application = create_app(settings)
+    with TestClient(application) as c:
+        tokens = {email: login(c, email) for email in ["lin@xinghe.example", "song@xinghe.example", "shen@yunchuan.example", "admin@orbit.example"]}
+        yield application, c, tokens

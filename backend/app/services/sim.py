@@ -1,0 +1,656 @@
+import json
+import math
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.base import utcnow
+from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
+from app.services.dirs_data import DIRS, ERRORS
+
+NAMES = [["准确率 %", "F1 %", "延迟 ms"], ["PESQ", "STOI", "RTF"]]
+IDEAS = [
+    ["几何增强", "通道剪枝", "学习率衰减", "卷积核调整", "批归一化", "类别权重"],
+    ["频谱损失", "窗长调整", "噪声混合", "相位重建", "时域约束", "分帧优化"],
+]
+FIELDS = ["项目名称", "研究任务", "运行环境", "数据与划分", "指标", "执行与约束"]
+EXAMPLES = ["实验室 A", "CNN 图像分类", "CPU · Python 3.11", "自动生成，训练/验证/测试 8:1:1", "准确率、F1、延迟", "仅调整训练代码，不修改测试集"]
+QUESTIONS = [
+    "这个项目叫什么名字？",
+    "研究什么任务？支持 **CNN 图像分类** 或 **语音降噪**。",
+    "请说明运行环境、依赖和资源限制，也可粘贴配置代码。",
+    "数据来自哪里？请说明格式、路径和训练/验证/测试划分。",
+    "希望预设哪些指标？",
+    "如何启动实验？有哪些禁止改动的内容？",
+]
+BASE = {0: [91, 90, 14], 1: [2.1, 0.76, 0.58]}
+
+
+def default_dataset(domain: int) -> dict:
+    return {
+        "ver": 1,
+        "rows": [
+            ["主训练集", "语音" if domain else "图形", "/data/train", 3, 0, ""],
+            ["增强集", "合成", "/data/aug", 1, 1, "固定种子扩增"],
+        ],
+    }
+
+
+def default_tests() -> list:
+    return [["基准测试集", "/data/test"]]
+
+
+def labels(project_or_goal) -> list:
+    domain = getattr(project_or_goal, "domain", None)
+    if domain is None:
+        domain = project_or_goal.project.domain
+    return NAMES[domain]
+
+
+def ratio(rows: list, row: list) -> str:
+    total = sum(float(r[3]) for r in rows)
+    if total <= 0:
+        return "0.0%"
+    return f"{100 * float(row[3]) / total:.1f}%"
+
+
+def fmt_val(domain: int, i: int, v) -> str:
+    if v is None:
+        return "—"
+    if domain == 1:
+        return f"{float(v):.3f}"
+    return f"{float(v):.2f}%" if i < 2 else f"{float(v):.2f} ms"
+
+
+def fmt_delta(domain: int, i: int, d) -> str:
+    if d is None:
+        return "—"
+    n = f"{float(d):.3f}" if domain else (f"{float(d):.2f} pp" if i < 2 else f"{float(d):.2f} ms")
+    return ("+" if d > 0 else "") + n
+
+
+def fmt_metrics(goal: Goal, values) -> str:
+    if not values:
+        return "—"
+    domain = goal.project.domain
+    return " / ".join(f"{n} {fmt_val(domain, i, v)}" for i, (n, v) in enumerate(zip(NAMES[domain], values)))
+
+
+def desc(goal: Goal) -> str:
+    domain = goal.project.domain
+    parts = []
+    for i, t in enumerate(goal.target):
+        if t is not None:
+            parts.append(f"{NAMES[domain][i]}{' ≤ ' if i == 2 else ' ≥ '}{t}")
+    return " · ".join(parts)
+
+
+def gap_text(goal: Goal, v: list) -> str:
+    domain = goal.project.domain
+    out = []
+    for i, t in enumerate(goal.target):
+        if t is None:
+            continue
+        name = NAMES[domain][i]
+        cur = float(v[i])
+        ok = cur <= t if i == 2 else cur >= t
+        if ok:
+            out.append(f"{name} 已达标")
+            continue
+        d = abs(float(t) - cur)
+        if i == 2:
+            out.append(f"{name} 超出上限 {d:.3f}")
+        elif domain == 0:
+            out.append(f"{name} 还差 {d:.2f} 个百分点")
+        else:
+            out.append(f"{name} 还差 {d:.3f}")
+    return "，".join(out)
+
+
+def score(goal: Goal, v: list | None) -> float:
+    if v is None:
+        return 1e9
+    base = goal.project.base_metrics
+    total = 0.0
+    for i, t in enumerate(goal.target):
+        if t is None:
+            continue
+        gap = max(0.0, (v[i] - t) if i == 2 else (t - v[i]))
+        total += gap / max(0.01, abs(t - base[i]))
+    return total
+
+
+def fits(goal: Goal, v: list | None) -> bool:
+    if v is None:
+        return False
+    return all(t is None or (v[i] <= t if i == 2 else v[i] >= t) for i, t in enumerate(goal.target))
+
+
+def warm(goal: Goal, exp: Experiment, by_serial: dict | None = None) -> bool:
+    if not exp.parent or exp.serial % 3 == 0:
+        return False
+    parent = (by_serial or {}).get(exp.parent)
+    if parent is None:
+        return False
+    return bool(parent.metrics)
+
+
+def compute_refs(goal: Goal, exp: Experiment, exps: list[Experiment]) -> list[int]:
+    rs: list[int] = []
+    if exp.serial > 1:
+        completed = [e for e in exps if e.serial < exp.serial and e.metrics and e.serial != exp.parent]
+        completed.sort(key=lambda e: e.serial, reverse=True)
+        same = [e for e in completed if e.kind == exp.kind]
+        c1 = next((e for e in same if e.result == "刷新最佳"), same[0] if same else None)
+        if c1:
+            rs.append(c1.serial)
+        diff = [e for e in completed if e.kind != exp.kind and e.result == "刷新最佳"]
+        c2 = next((e for e in diff if e.serial not in rs), None)
+        if c2:
+            rs.append(c2.serial)
+    return list(dict.fromkeys(rs))[:2]
+
+
+def clock_t(exp_serial: int, off: int = 0) -> str:
+    t = (9 * 3600 + exp_serial * 53 + off) % 86400
+    return f"{t // 3600:02d}:{(t % 3600) // 60:02d}:{t % 60:02d}"
+
+
+def dur_text(exp_serial: int) -> str:
+    sec = 240 + (exp_serial * 53) % 380
+    return f"{sec // 60} 分 {sec % 60:02d} 秒"
+
+
+def hex_of(n: int, length: int = 7) -> str:
+    x = (int(n) & 0xFFFFFFFF) or 1
+    s = ""
+    for _ in range(length):
+        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        s += format((x >> 28) & 0xF, "x")
+    return s
+
+
+def param_obj(goal: Goal, exp: Experiment) -> dict:
+    a = goal.project.domain
+    k = exp.kind
+    serial = exp.serial
+    p = (
+        {
+            "epochs": 20 + (serial % 8), "批大小": 16, "优化器": "Adam", "学习率": "2.0e-4",
+            "权重衰减": "1.0e-5", "调度": "Cosine", "随机种子": 42 + (serial % 500),
+            "采样率": "16 kHz", "STFT": "n_fft 512 / hop 128", "训练设备": exp.device,
+        }
+        if a
+        else {
+            "epochs": 20 + (serial % 6), "批大小": 64, "优化器": "AdamW", "学习率": "1.0e-3",
+            "权重衰减": "1.0e-4", "调度": "Cosine", "随机种子": 42 + (serial % 500),
+            "输入尺寸": "64×64 RGB", "训练设备": exp.device,
+        }
+    )
+    if not a:
+        if k == 0:
+            p.update({"epochs": 24, "Mixup α": "0.2（50% 批次）"})
+        elif k == 1:
+            p.update({"epochs": 20 + (serial % 6), "批大小": 48, "BN 校准": "2 epoch"})
+        elif k == 2:
+            p.update({"调度": "Cosine + warmup 2", "权重衰减": "5.0e-4"})
+        elif k == 3:
+            p.update({"批大小": 48, "首层卷积核": "5×5"})
+        elif k == 4:
+            p.update({"批大小": 128, "学习率": "1.5e-3", "归一化": "GroupNorm(4)"})
+        elif k == 5:
+            p.update({"损失函数": "Focal Loss γ=1.5", "采样": "WeightedRandomSampler"})
+    else:
+        if k == 0:
+            p.update({"epochs": 24, "损失函数": "0.6 L1 + 0.4 MR-STFT"})
+        elif k == 1:
+            p.update({"STFT": "win 512 / hop 128"})
+        elif k == 2:
+            p.update({"噪声库": "7 类", "SNR 范围": "-10 ~ 5 dB"})
+        elif k == 3:
+            p.update({"输出头": "幅度掩码 + 相位修正"})
+        elif k == 4:
+            p.update({"损失函数": "MR-STFT 0.5 + L1 0.3 + SI-SDR 0.2"})
+        elif k == 5:
+            p.update({"上下文帧": "4", "GRU 隐藏维": "160", "学习率": "1.5e-4"})
+    return p
+
+
+def run_rows(goal: Goal, exp: Experiment, params: dict | None = None) -> dict:
+    project = goal.project
+    a = project.domain
+    serial = exp.serial
+    slug = f"p-{project.id}-{'audio' if a else 'vision'}"
+    root = f"/runs/{slug}/goal-{goal.id:02d}/EXP-{serial:06d}"
+    ep = (params or param_obj(goal, exp))["epochs"]
+    size = (2.6 + (serial % 9) * 0.12) if a else (2.2 + (serial % 11) * 0.14)
+    dsize = "ds-speech-v2" if a else "ds-geo-v3"
+    ck = f"best.pt（{size:.1f} MB）、last.pt、epoch-{max(1, ep - 2)}.pt … 共 {math.ceil(ep / 2)} 个"
+    cpu_h = (0.8 + (serial % 7) * 0.35) if a else (0.45 + (serial % 6) * 0.22)
+    mem_p = (3.2 + (serial % 5) * 0.4) if a else (2.4 + (serial % 4) * 0.35)
+    disk_out = math.ceil(ep / 2) * size * 1.15
+    rows = [
+        ["工作目录", root + "/"],
+        ["代码版本", f"branch exp-{serial:03d}-{hex_of(project.id * 7 + serial * 13)} @ {hex_of(project.id * 97 + serial * 131 + 11)}（模拟基线）"],
+        ["数据版本", f"{dsize} · manifest {hex_of(project.id * 31 + serial * 17, 12)} · 当前实验快照 D{exp.dataset.get('ver', 1)}"],
+        ["运行环境", f"Linux · {'GPU ' + exp.device.split()[1] if exp.device.startswith('GPU') else 'CPU 8 vCPU'} · 内存 16 GB · Python 3.11 · PyTorch（模拟）"],
+        ["随机种子", str(42 + (serial % 500))],
+        ["Checkpoint", f"{root}/checkpoints/ → {ck}"],
+        ["训练日志", f"{root}/train.log · {root}/metrics.jsonl"],
+        ["模型产物", f"{root}/best.pt（{size:.1f} MB）· {root}/config.yaml"],
+        ["资源消耗", f"CPU {cpu_h:.1f} 核时 · 峰值内存 {mem_p:.1f} GB · 磁盘产出 {disk_out:.0f} MB（含 {math.ceil(ep / 2)} 个 Checkpoint）"],
+        ["存储保护", "best.pt 与当前最佳受保护；中间 checkpoint 超出保留数量后由存储管理器按策略回收"],
+        ["执行记录", f"实验 Agent-{exp.slot} · 独立工作目录与独立分支"],
+    ]
+    return {"root": root, "rows": rows}
+
+
+def data_recipe(goal: Goal, exp: Experiment) -> str:
+    a = goal.project.domain
+    k = exp.kind
+    if not a:
+        aug = (
+            "随机旋转 ±25°、缩放 0.90–1.10、Mixup α=0.2（50% 批次）"
+            if k == 0
+            else ("类别加权 [1.0,1.0,1.8,1.8] + Focal γ=1.5" if k == 5 else "沿用基线几何增强（旋转 ±15°）")
+        )
+        return aug + "；训练/验证/测试 = 9,600 / 1,200 / 1,200 张（80:10:10）"
+    r = {
+        2: "噪声混合：7 类噪声，SNR −10~5 dB，多人说话占 25%",
+        0: "干净语音 40% + 含噪混合 60%（SNR −10~10 dB），多分辨率 STFT 损失",
+        1: "STFT 配方：win 512（32 ms）/ hop 128（8 ms）/ Hann 窗",
+        3: "含噪 + 相位扰动样本 10%，其余为常规混合",
+    }.get(k, "干净语音 40% + 含噪混合 60%（SNR −10~10 dB）")
+    return r + "；训练/验证/测试 = 12,000 / 1,500 / 1,500 段（80:10:10）"
+
+
+def data_table(goal: Goal) -> list:
+    a = goal.project.domain
+    if a:
+        return [
+            ["训练集", "12,000 段 × 8 s", "80%", "干净 4,800 段 + 含噪混合 7,200 段"],
+            ["验证集", "1,500 段", "10%", "ds-speech-v2 固定验证清单，用于实验选优"],
+            ["测试集", "1,500 段", "10%", "隔离保存，仅最终验收使用"],
+        ]
+    return [
+        ["训练集", "9,600 张", "80%", "合成几何图形 + 本次数据配方"],
+        ["验证集", "1,200 张", "10%", "ds-geo-v3 固定验证集，用于实验选优"],
+        ["测试集", "1,200 张", "10%", "隔离保存，仅最终验收使用"],
+    ]
+
+
+def _note(goal: Goal, exp: Experiment, prev, v, status: str) -> str:
+    a = goal.project.domain
+    if v is None:
+        return "内存不足，未产生有效指标；后续降低批大小。"
+    delta = " / ".join(str(round(v[i] - prev[i], 3)) for i in range(3))
+    tail = "。作为后续探索起点，仍需复验。" if status == "刷新最佳" else "。保留结果，不替换当前最佳。"
+    return f"{IDEAS[a][exp.kind]} · {status}；相对当时最佳的指标变化：{delta}{tail}"
+
+
+def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None) -> None:
+    project = goal.project
+    a = project.domain
+    k = exp.serial
+    if hist_count is None:
+        hist_count = len([e for e in (exps or []) if e.serial != exp.serial and e.state != "running"])
+    f = min(1.12, math.log(1 + hist_count / 11) / 4.1 + 0.09)
+    w = math.sin(k * 7) * 0.22
+    if k % 17 == 0:
+        v = None
+    elif a:
+        v = [round(2.1 + f + w, 3), round(0.76 + 0.17 * f + w * 0.1, 3), round(0.58 - 0.22 * f + w * 0.2, 3)]
+    else:
+        v = [round(91 + 6 * f + w * 4, 3), round(90 + 6 * f + w * 3, 3), round(14 - 4 * f + w * 6, 3)]
+    prev = list(goal.best)
+    if v is None:
+        status = "失败"
+    elif score(goal, v) < score(goal, goal.best):
+        status = "刷新最佳"
+    elif score(goal, v) == score(goal, goal.best):
+        status = "持平"
+    else:
+        status = "未超越"
+    if status == "刷新最佳":
+        goal.best = v
+        goal.top = k
+    exp.metrics = v
+    exp.prev = prev
+    exp.result = status
+    exp.state = "completed"
+    exp.note = _note(goal, exp, prev, v, status)
+    exp.t = exp.length
+    exp.finished_at = utcnow()
+    if exps is None:
+        exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    exp.refs_list = compute_refs(goal, exp, exps)
+    if exp.id is None:
+        session.flush()
+    glog = list(goal.log or [])
+    glog.insert(0, f"#{exp.serial} 已总结 · {exp.note}")
+    goal.log = glog
+    lesson_type = "正向经验" if status == "刷新最佳" else ("工程 / 资源经验" if status == "失败" else "负向 / 边界经验")
+    lesson = DIRS[a][exp.kind]["lesson"]
+    lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
+    session.add(KnowledgeEntry(
+        firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
+        code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
+        credibility="中（单次实验，待复验）",
+    ))
+    if v is not None:
+        size = (2.6000000000000001 + (k % 9) * 0.12) if a else (2.2 + (k % 11) * 0.14)
+        path = f"/runs/p-{project.id}-{'audio' if a else 'vision'}/goal-{goal.id:02d}/EXP-{k:06d}/best.pt"
+        existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
+        if not existing:
+            session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
+    if v is not None and fits(goal, v) and goal.state != "已终止":
+        goal.state = "达标收尾"
+
+
+def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool) -> dict:
+    project = goal.project
+    last = goal.log[0] if goal.log else ""
+    return {
+        "项目": project.name, "目标": goal.name, "指标": goal.target, "人工指导": goal.guide,
+        "实验": serial, "执行者": slot, "方向": IDEAS[project.domain][kind], "设备": device,
+        "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
+        "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
+    }
+
+
+def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> int:
+    from app.services.prompts import build_task_prompt
+
+    project = project or goal.project
+    exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    live = [e for e in exps if e.state == "running"]
+    added = 0
+    while goal.state == "研究中" and len(live) < goal.n:
+        slot = 1
+        used = {e.slot for e in live} | set(goal.held or [])
+        while slot in used and slot <= max(goal.n, 50):
+            slot += 1
+        if slot > goal.n:
+            break
+        serial = goal.serial + 1
+        goal.serial = serial
+        kind = (serial + goal.top) % 6
+        device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+        parent = next((e for e in exps if e.serial == goal.top), None)
+        is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
+        length = 23 + (serial * 17) % 41
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
+            refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
+            tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
+            state="running", t=0, length=length,
+        )
+        session.add(exp)
+        exp.goal = goal
+        exp.prompt_snapshot = build_task_prompt(
+            session, project.owner_id, project, goal,
+            task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm),
+        )
+        log = list(goal.log or [])
+        log.insert(0, f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线"))
+        goal.log = log
+        exps.append(exp)
+        live.append(exp)
+        added += 1
+    return added
+
+
+def tick_goal(session: Session, goal: Goal) -> bool:
+    changed = False
+    exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    for exp in list(exps):
+        if exp.state != "running":
+            continue
+        exp.t += 1
+        changed = True
+        if exp.t >= exp.length:
+            finish_experiment(session, goal, exp, exps)
+    if fill_goal(session, goal) > 0:
+        changed = True
+    if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
+        goal.state = "已达成"
+        changed = True
+    return changed
+
+
+def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
+    project = goal.project
+    a = project.domain
+    d = DIRS[a][exp.kind]
+    live = exp.state == "running"
+    by_serial = {e.serial: e for e in exps}
+    parent = by_serial.get(exp.parent)
+    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics)
+    prog = min(100, round(100 * exp.t / exp.length)) if live else 100
+    stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
+    prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
+    prior.sort(key=lambda e: e.serial, reverse=True)
+    recent = prior[:8]
+    cnt: dict[str, int] = {}
+    for h in recent:
+        key = h.result or h.state
+        cnt[key] = cnt.get(key, 0) + 1
+    stag = 0
+    for h in prior:
+        if h.result == "刷新最佳":
+            break
+        stag += 1
+    parent_label = f"EXP-{exp.parent}" if exp.parent else "项目基线"
+    bg = (
+        f"本次实验由协调者对「{goal.name}」的当前进展复盘后发起，直接继承的来源是 {parent_label}（{fmt_metrics(goal, parent_vals)}）。"
+        f"相对项目目标（{desc(goal)}），{gap_text(goal, parent_vals)}。在此前最近的 {stag or '若干'} 次实验未再刷新最佳，"
+        f"最近 {len(recent)} 次完成结果为：刷新最佳 {cnt.get('刷新最佳', 0)}、未超越 {cnt.get('未超越', 0)}、"
+        f"失败 {cnt.get('失败', 0) + cnt.get('中断', 0)}。因此本轮选择「{IDEAS[a][exp.kind]}」方向做一次受控实验，"
+        "仅改动与该方向直接相关的配置，其余变量保持不变。"
+    )
+    refs = []
+    for rid, is_parent in [(exp.parent, True)] + [(r, False) for r in (exp.refs_list or []) if r != exp.parent]:
+        if not rid:
+            refs.append({
+                "serial": 0, "is_parent": True, "name": "项目基线", "status": "基线", "kind": None,
+                "metrics_text": fmt_metrics(goal, project.base_metrics),
+                "borrow": "本次实验以项目初始代码、数据划分与训练配置作为对照基线，指标变化均相对基线计算。",
+                "exp_id": None,
+            })
+            continue
+        r = by_serial.get(rid)
+        if not r:
+            continue
+        if is_parent:
+            borrow = (
+                f"以 EXP-{rid} 的代码版本与训练配置为直接起点（{fmt_metrics(goal, r.metrics)}），"
+                f"本次仅在其基础上叠加「{IDEAS[a][exp.kind]}」方向的改动，其余配置保持不变。"
+            ) if r.metrics else f"以 EXP-{rid} 的执行记录为来源；该实验无有效指标，本次重新验证该方向。"
+        else:
+            borrow = (
+                f"该实验在「{IDEAS[a][r.kind]}」方向的结论（{fmt_metrics(goal, r.metrics) if r.metrics else '执行失败'}，"
+                f"{r.result or r.state}）被本次任务书引用，用于确定参数区间并规避重复踩坑。"
+            )
+        refs.append({
+            "serial": rid, "is_parent": is_parent, "name": f"EXP-{rid}",
+            "status": r.result or r.state, "kind": IDEAS[a][r.kind],
+            "metrics_text": fmt_metrics(goal, r.metrics) if r.metrics else "无有效指标",
+            "borrow": borrow, "exp_id": r.id,
+        })
+    params = param_obj(goal, exp)
+    run = run_rows(goal, exp, params)
+    cmd = (
+        f"cd {run['root']}\npython {'train_enhance.py' if a else 'train.py'} --config config.yaml "
+        f"--seed {42 + exp.serial % 500} --device {'gpu' if exp.device.startswith('GPU') else 'cpu'} --threads 8"
+    )
+    events = []
+    for i in range(exp.length):
+        p = i / max(1, exp.length - 1)
+        start = parent_vals[0] * (0.86 if a else 0.82)
+        end = (exp.metrics[0] if exp.metrics else parent_vals[0] * (0.995 if a else 1.018))
+        noise = math.sin((exp.serial * 13 + i * 7)) * 0.004 * (1 - p * 0.65)
+        val = start + (end - start) * (1 - (1 - p) ** 2.2) + noise
+        events.append({"epoch": i + 1, "val": round(val, 4), "train": round(val + 0.012 * (1 - p), 4)})
+    sl = exp.slot
+    logs = [
+        f"[{clock_t(exp.serial)}] [Agent-{sl}] 载入 {'ds-speech-v2（16 kHz 单声道）' if a else 'ds-geo-v3（64×64 RGB）'}：{'12,000 训练 / 1,500 验证' if a else '9,600 训练 / 1,200 验证'}",
+        f"[{clock_t(exp.serial, 5)}] [Agent-{sl}] 启动训练：epochs={params['epochs']}, batch={params['批大小']}, lr={params.get('学习率', '—')}, seed={42 + exp.serial % 500}",
+    ]
+    if live:
+        logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] epoch {max(1, round(params['epochs'] * exp.t / exp.length))}/{params['epochs']} · 阶段：{stage} · 进度 {prog}%")
+        logs.append("[等待] 训练完成后由实验 Agent 回报指标，协调者复核并写入知识库。")
+    elif exp.metrics is None:
+        logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] 异常退出（退出码 1），未能保存 best.pt。")
+        logs.append("[失败] 失败现场归档，等待协调者派发替代实验。")
+    else:
+        near = exp.metrics[0] - (0.012 if a else 0.35)
+        tl = f"{0.38 + (exp.serial % 7) * 0.014:.3f}" if a else f"{0.52 + (exp.serial % 5) * 0.021:.3f}"
+        logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] epoch {max(1, exp.length - 2):02d}/{params['epochs']} train_loss={tl} val_{NAMES[a][0].split(' ')[0]}={fmt_val(a, 0, max(0, near))}")
+        logs.append(f"[{clock_t(exp.serial, 11)}] [完成] best.pt 已保存 · 验证主指标 {fmt_val(a, 0, exp.metrics[0])} · 判定 {exp.result}")
+    sections = []
+    sections.append({"key": "background", "title": "一、实验背景与动机", "author": "coordinator", "blocks": [
+        {"type": "p", "text": bg},
+        {"type": "p", "text": f"立项摘要：连续 {stag} 次未刷新最佳；最近 {len(recent)} 次完成分布见上。协调者据此将本次任务限定在「{IDEAS[a][exp.kind]}」单一方向，避免多变量同时变化导致结论不可归因。", "muted": True},
+    ]})
+    extra_refs = len([r for r in refs if not r["is_parent"]])
+    sections.append({"key": "references", "title": "二、借鉴的已有成果", "author": "coordinator", "blocks": [
+        {"type": "p", "text": f"本次任务书列出 1 项直接继承来源{'与 ' + str(extra_refs) + ' 项旁证经验' if extra_refs else ''}，以下每项均可点击查看其原始实验报告："},
+        {"type": "refs", "items": refs},
+    ]})
+    sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": [
+        {"type": "p", "text": "核心假设：" + d["hyp"]},
+        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{NAMES[a][0]} > {fmt_val(a, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
+        {"type": "p", "text": "风险预判：" + d["risk"]},
+        {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到独立分支与独立工作目录，可追溯、可复现。"},
+    ]})
+    sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": [
+        {"type": "p", "text": f"实验 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："},
+        {"type": "list", "items": d["changes"]},
+        {"type": "diff", "lines": d["diff"]},
+        {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]},
+        {"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot},
+    ]})
+    sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [
+        {"type": "kv", "rows": run["rows"]},
+        {"type": "table", "title": "数据划分与本次配比", "headers": ["用途", "规模", "占比", "说明"], "rows": data_table(goal)},
+        {"type": "p", "text": "数据配方：" + data_recipe(goal, exp), "muted": True},
+        {"type": "table", "title": f"训练数据 · D{exp.dataset.get('ver', 1)} 快照", "headers": ["名称 / 类别", "来源", "目录", "权重", "采样占比"], "rows": [[f"{r[0]} / {r[1]}", ["本地", "Agent 生成", "公网"][int(r[4])], r[2], r[3], ratio(exp.dataset.get("rows", []), r)] for r in exp.dataset.get("rows", [])]},
+        {"type": "code", "title": "复现命令", "text": cmd},
+        {"type": "p", "text": "以上路径、版本号、体积与环境为后端确定性模拟信息。", "muted": True},
+    ]})
+    result_blocks = []
+    if live:
+        result_blocks.append({"type": "p", "text": f"实验正在执行：{stage} · {prog}%。执行 Agent 正在按任务书训练并在完成后提交回报；下面是基于当前进度的模拟曲线。"})
+        result_blocks.append({"type": "progress", "value": prog, "stage": stage})
+        result_blocks.append({"type": "curve", "metric": NAMES[a][0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": goal.target[0]})
+        result_blocks.append({"type": "p", "text": "实际指标将在实验 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
+    elif exp.metrics is None:
+        err = ERRORS[exp.serial % 4]
+        result_blocks.append({"type": "failure", "title": "执行失败", "stage": "训练中" if exp.serial % 3 == 0 else "数据加载 / 初始化", "text": err + f"\n[Agent-{sl}] 实验进程退出，退出码 1；失败现场与日志已归档。"})
+        result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
+    else:
+        result_blocks.append({"type": "curve", "metric": NAMES[a][0], "points": events, "target": goal.target[0]})
+        rows = []
+        for i, n in enumerate(NAMES[a]):
+            cur = exp.metrics[i]
+            src = parent_vals[i]
+            tgt = goal.target[i]
+            good = (cur - src) <= 0 if i == 2 else (cur - src) >= 0
+            rows.append([n, fmt_val(a, i, src), fmt_val(a, i, cur), fmt_delta(a, i, cur - src), "—" if tgt is None else (("≤ " if i == 2 else "≥ ") + fmt_val(a, i, tgt)), "—" if tgt is None else ("达标" if (cur <= tgt if i == 2 else cur >= tgt) else "未达标"), good])
+        result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
+        result_blocks.append({"type": "p", "text": f"与当时历史最佳对照：实验完成前的最佳为 {fmt_metrics(goal, exp.prev or parent_vals)}，本次为 {fmt_metrics(goal, exp.metrics)}，判定为「{exp.result}」。" + ("本次结果保留在历史记录与知识库中，但不替换当前最佳方案。" if exp.result != "刷新最佳" else "")})
+        main_d = exp.metrics[0] - parent_vals[0]
+        rest = []
+        for j in range(1, 3):
+            dd = exp.metrics[j] - parent_vals[j]
+            better = dd <= 0 if j == 2 else dd >= 0
+            rest.append(f"{NAMES[a][j]} {fmt_val(a, j, parent_vals[j])} → {fmt_val(a, j, exp.metrics[j])}（{fmt_delta(a, j, dd)}，{'改善' if better else '变差'}）")
+        obs = (
+            f"主指标 {NAMES[a][0]} 相对来源方案由 {fmt_val(a, 0, parent_vals[0])} 变为 {fmt_val(a, 0, exp.metrics[0])}（{fmt_delta(a, 0, main_d)}），"
+            + ("与假设预期方向一致" if main_d > 0 else "未达到假设预期方向")
+            + "；" + "；".join(rest) + "。"
+            + ("训练曲线后段趋于平稳，验证指标未出现发散，说明该改动在当前数据版本上有效，但仍需在后续实验中独立复验。" if exp.result == "刷新最佳" else f"该结果提示当前配置下单独调整「{IDEAS[a][exp.kind]}」的收益有限，后续应控制改动强度或与其他已验证方向组合验证。")
+        )
+        result_blocks.append({"type": "p", "text": "观察与讨论：" + obs})
+        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs})
+        result_blocks.append({"type": "domain", "domain": a, "has_metrics": True})
+    if live:
+        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs})
+        if a == 1:
+            result_blocks.append({"type": "domain", "domain": a, "has_metrics": False})
+    if not live and exp.metrics is None and a == 1:
+        result_blocks.append({"type": "domain", "domain": a, "has_metrics": False})
+    sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
+    if live:
+        verdict = "实验尚在执行中。协调者将在收到实验 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
+        summary_blocks = [
+            {"type": "p", "text": "复核判定：" + verdict},
+            {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
+        ]
+    else:
+        if exp.result == "刷新最佳":
+            verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）优于来源方案，按目标归一化缺口之和判定为刷新历史最佳。协调者复核后更新当前最佳为 EXP-{exp.serial}，并以其作为后续实验的直接继承基线。"
+        elif exp.result == "持平":
+            verdict = "本次指标与来源方案持平，未产生新增收益；记录为等价方案，后续不再优先重复相同配置。"
+        elif exp.result == "失败":
+            verdict = "本次实验执行失败，未产生可用模型与指标。失败现场已归档，不替换任何已有最佳方案；协调者已记录工程 / 资源经验，并降低同类配置的优先级。"
+        elif exp.result == "中断":
+            verdict = "实验被用户终止，结果不完整，不计入最佳；已保存中断时的日志与部分指标供后续参考。"
+        else:
+            verdict = f"本次结果（{fmt_metrics(goal, exp.metrics)}）未超过当时最佳方案（{fmt_metrics(goal, exp.prev or parent_vals)}），未更新最佳；结果与结论仍写入项目知识库，作为该方向的负向 / 边界证据，后续实验将避开相同配置。"
+        lesson_type = "正向经验" if exp.result == "刷新最佳" else ("工程 / 资源经验" if exp.result in ("失败", "中断") else "负向 / 边界经验")
+        lesson = DIRS[a][exp.kind]["lesson"]
+        lesson_txt = lesson["win"] if exp.result == "刷新最佳" else (lesson["fail"] if exp.result in ("失败", "中断") else lesson["lose"])
+        down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (e.refs_list or []))]
+        down.sort(key=lambda e: e.serial)
+        if exp.result == "刷新最佳":
+            action = f"已将当前最佳基线上移到 EXP-{exp.serial}；后续派发的实验默认以其代码与配置为父本。"
+        elif exp.result in ("失败", "中断"):
+            action = "不更新最佳；记录失败 / 中断时的参数组合，降低同类任务优先级，并由协调者立即派发替代实验补位。"
+        else:
+            action = "不更新最佳；将本次配置标记为低优先级，保留指标差值作为负向证据，后续实验避免重复该组合。"
+        summary_blocks = [
+            {"type": "p", "text": "复核判定：" + verdict},
+            {"type": "p", "text": f"知识库条目：K-{goal.id:02d}-{exp.serial} · {lesson_type} · 来源 EXP-{exp.serial}"},
+            {"type": "p", "text": lesson_txt or ""},
+            {"type": "kv", "rows": [["证据类型", lesson_type], ["可信度", "中（单次实验，待复验）"], ["反例 / 支撑", "支撑 +1，暂无明确反例" if exp.result == "刷新最佳" else "反例 +1，提示避免直接复用相同配置"], ["写入时间", clock_t(exp.serial, 7) + "（模拟时间）"], ["后续指导", goal.guide or "无"]]},
+            {"type": "p", "text": "协调者后续动作：" + action},
+            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": IDEAS[a][e.kind], "live": e.state == "running"} for e in down[:8]], "total": len(down)},
+        ]
+    sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
+    return {
+        "experiment": {
+            "id": exp.id, "serial": exp.serial, "state": exp.state, "result": exp.result,
+            "kind": exp.kind, "kind_name": IDEAS[a][exp.kind], "slot": exp.slot, "device": exp.device,
+            "parent": exp.parent, "parent_id": parent.id if parent else None,
+            "warm": warm(goal, exp, by_serial), "progress": prog, "stage": stage,
+            "t": exp.t, "length": exp.length, "metrics": exp.metrics, "prev": exp.prev,
+            "note": exp.note, "prompt_snapshot": exp.prompt_snapshot,
+        },
+        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "domain": a, "metric_names": NAMES[a], "target": goal.target, "guide": goal.guide,
+        "header": {
+            "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
+            "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "time": clock_t(exp.serial), "duration": dur_text(exp.serial), "parent_label": parent_label,
+            "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
+        },
+        "sections": sections,
+    }
+
+
+def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None) -> dict:
+    a = goal.project.domain
+    by_serial = by_serial or {e.serial: e for e in goal.experiments}
+    live = exp.state == "running"
+    stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
+    return {
+        "id": exp.id, "goal_id": goal.id, "serial": exp.serial, "kind": exp.kind, "kind_name": IDEAS[a][exp.kind],
+        "parent": exp.parent, "parent_id": by_serial.get(exp.parent).id if exp.parent in by_serial else None,
+        "refs": exp.refs_list or [], "slot": exp.slot, "device": exp.device,
+        "state": exp.state, "result": exp.result, "live": live,
+        "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
+        "stage": stage if live else None, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
+        "warm": warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
+        "prompt_snapshot": exp.prompt_snapshot, "created_at": str(exp.created_at), "finished_at": str(exp.finished_at) if exp.finished_at else None,
+    }

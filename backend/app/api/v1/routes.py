@@ -1,0 +1,600 @@
+import asyncio
+import json
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.deps import get_current_user, get_db, require_platform_admin, user_from_token
+from app.core.events import bus
+from app.core.security import (
+    create_access_token,
+    decrypt_secret,
+    encrypt_secret,
+    mask_secret,
+    verify_password,
+)
+from app.models import AgentConfig, AuditLog, Firm, Goal, Project, User
+from app.services import goals as goal_svc
+from app.services import projects as proj_svc
+from app.services import prompts, storage
+from app.services.reports import build_review
+from app.services.sim import NAMES, build_report, desc, experiment_to_dto
+
+router = APIRouter()
+
+
+# ---------- schemas ----------
+class LoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class DraftCreateBody(BaseModel):
+    kind: str = "new"
+    project_id: int | None = None
+
+
+class MessageBody(BaseModel):
+    text: str
+
+
+class RowsBody(BaseModel):
+    rows: list
+
+
+class TestBody(BaseModel):
+    name: str
+    path: str
+
+
+class ConfirmBody(BaseModel):
+    brief: str | None = None
+
+
+class ShareBody(BaseModel):
+    share: bool
+
+
+class AgentConfigBody(BaseModel):
+    base_url: str
+    model: str
+    api_key: str | None = None
+    system_prompt: str
+
+
+class PromptsBody(BaseModel):
+    templates: list[str] | None = None
+    role: int | None = None
+    content: str | None = None
+
+
+class PreviewBody(BaseModel):
+    role: int = 0
+    template: str | None = None
+    system_prompt: str | None = None
+
+
+class GoalBody(BaseModel):
+    project_id: int | None = None
+    name: str
+    target: list = []
+    tests: list = []
+    slots: list[str] | None = None
+    concurrency: int | None = 4
+
+
+class ConcurrencyBody(BaseModel):
+    n: int | None = None
+    delta: int | None = None
+
+
+class InterventionBody(BaseModel):
+    action: str
+    experiment_ids: list[int] | None = None
+    guide: str | None = None
+
+
+class StorageActionBody(BaseModel):
+    action: str
+
+
+class FirmBody(BaseModel):
+    name: str
+    admin_name: str
+    admin_email: str
+    password: str = "orbit123"
+
+
+class UserBody(BaseModel):
+    name: str
+    email: str
+    password: str = "orbit123"
+    firm_id: int | None = None
+    role: str = "member"
+
+
+# ---------- helpers ----------
+def _user_dto(db: Session, user: User) -> dict:
+    firm = db.get(Firm, user.firm_id) if user.firm_id else None
+    return {
+        "id": user.id, "name": user.name, "email": user.email, "role": user.role,
+        "firm_id": user.firm_id, "firm_name": firm.name if firm else ("平台" if user.role == "platform_admin" else ""),
+        "is_admin": user.role == "firm_admin", "is_platform_admin": user.role == "platform_admin",
+    }
+
+
+def _draft_response(db: Session, user: User, draft) -> dict:
+    project = db.get(Project, draft.project_id) if draft.project_id else None
+    domain = project.domain if project else (1 if draft.values[1] and any(w in draft.values[1] for w in ("声", "音", "降噪")) else 0)
+    return proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+
+
+def _get_draft(db: Session, user: User, draft_id: int):
+    return proj_svc.get_draft_for_user(db, user, draft_id)
+
+
+# ---------- auth ----------
+@router.get("/healthz")
+def healthz():
+    return {"ok": True, "service": "orbit-backend"}
+
+
+@router.get("/auth/demo-accounts")
+def demo_accounts(db: Session = Depends(get_db)):
+    users = db.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
+    firms = {f.id: f.name for f in db.scalars(select(Firm)).all()}
+    return [{
+        "id": u.id, "name": u.name, "email": u.email, "role": u.role,
+        "firm_id": u.firm_id, "firm_name": firms.get(u.firm_id, "平台"),
+        "role_name": "平台管理员" if u.role == "platform_admin" else ("企业管理员" if u.role == "firm_admin" else "成员"),
+        "demo_password": "orbit123",
+    } for u in users]
+
+
+@router.post("/auth/login")
+def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
+    email = body.email.strip().lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if not user or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    token = create_access_token(user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes)
+    return {"token": token, "user": _user_dto(db, user)}
+
+
+@router.get("/auth/me")
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _user_dto(db, user)
+
+
+# ---------- personal agent config & prompts ----------
+@router.get("/me/agent-config")
+def get_agent_config(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
+    templates = prompts.get_templates(db, user.id)
+    db.commit()
+    if not cfg:
+        return {
+            "configured": False, "base_url": "", "model": "", "has_api_key": False, "api_key_masked": "",
+            "system_prompt": prompts.SHARED_RULE, "roles": prompts.ROLES, "templates": templates,
+            "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+        }
+    key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret)
+    return {
+        "configured": True, "base_url": cfg.base_url, "model": cfg.model, "has_api_key": True,
+        "api_key_masked": mask_secret(key), "system_prompt": cfg.system_prompt,
+        "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+    }
+
+
+@router.put("/me/agent-config")
+def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    base_url = body.base_url.strip()
+    try:
+        u = urlparse(base_url)
+        valid = u.scheme == "https" and bool(u.hostname) and not u.username and not u.password and not u.query and not u.fragment
+    except Exception:
+        valid = False
+    if not valid:
+        raise HTTPException(status_code=422, detail="API 端点需为不含凭据、参数和片段的 HTTPS 地址")
+    if not body.model.strip() or not body.system_prompt.strip():
+        raise HTTPException(status_code=422, detail="模型名称与公共 System Prompt 不能为空")
+    cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
+    key_value = (body.api_key or "").strip()
+    if cfg is None and not key_value:
+        raise HTTPException(status_code=422, detail="首次配置需要提供 API Key（离线演示可用 demo-only）")
+    if cfg is None:
+        cfg = AgentConfig(user_id=user.id, base_url=base_url, model=body.model.strip(), api_key_enc="", system_prompt=body.system_prompt.strip())
+        db.add(cfg)
+    else:
+        cfg.base_url = base_url
+        cfg.model = body.model.strip()
+        cfg.system_prompt = body.system_prompt.strip()
+    if key_value:
+        cfg.api_key_enc = encrypt_secret(key_value, request.app.state.settings.fernet_secret)
+    prompts.get_templates(db, user.id)
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="agent.config.save", detail={"model": cfg.model, "base_url": cfg.base_url}))
+    db.commit()
+    return get_agent_config(request, user, db)
+
+
+@router.get("/me/prompts")
+def get_prompts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    templates = prompts.get_templates(db, user.id)
+    db.commit()
+    return {"roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE}
+
+
+@router.put("/me/prompts")
+def put_prompts(body: PromptsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    templates = prompts.get_templates(db, user.id)
+    if body.role is not None:
+        if body.role < 0 or body.role > 3 or body.content is None:
+            raise HTTPException(status_code=422, detail="场景编号或内容不合法")
+        templates[body.role] = body.content
+        new_templates = templates
+    elif body.templates is not None:
+        new_templates = body.templates
+    else:
+        raise HTTPException(status_code=422, detail="需提供 templates 或 role/content")
+    try:
+        saved = prompts.save_templates(db, user.id, new_templates)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    db.commit()
+    return {"roles": prompts.ROLES, "templates": saved, "defaults": prompts.DEFAULTS}
+
+
+@router.post("/me/prompts/{role}/reset")
+def reset_prompt(role: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if role < 0 or role > 3:
+        raise HTTPException(status_code=422, detail="场景编号不合法")
+    saved = prompts.reset_role(db, user.id, role)
+    db.commit()
+    return {"roles": prompts.ROLES, "templates": saved, "defaults": prompts.DEFAULTS}
+
+
+@router.post("/me/prompts/preview")
+def preview_prompt(body: PreviewBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if body.role < 0 or body.role > 3:
+        raise HTTPException(status_code=422, detail="场景编号不合法")
+    return prompts.preview_prompt(db, user.id, body.role, body.system_prompt, body.template)
+
+
+# ---------- projects & drafts ----------
+@router.get("/projects")
+def list_projects(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.firm_id is None:
+        return {"projects": [], "drafts": []}
+    projects = proj_svc.visible_projects(db, user)
+    if scope == "mine":
+        projects = [p for p in projects if p.owner_id == user.id]
+    elif scope == "shared":
+        projects = [p for p in projects if p.share]
+    drafts = [{
+        "id": d.id, "kind": d.kind, "project_id": d.project_id, "values": d.values,
+        "ready": proj_svc.draft_dto(d, None, None, None)["ready"] if d.kind == "new" else False,
+    } for d in proj_svc.list_drafts(db, user)]
+    return {"projects": [proj_svc.project_dto(db, p, user) for p in projects], "drafts": drafts}
+
+
+@router.post("/projects/chat-drafts")
+def create_draft(body: DraftCreateBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    d = proj_svc.create_draft(db, user, body.kind, body.project_id)
+    db.commit()
+    return _draft_response(db, user, d)
+
+
+@router.get("/projects/chat-drafts/{draft_id}")
+def get_draft(draft_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    d = _get_draft(db, user, draft_id)
+    return _draft_response(db, user, d)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/messages")
+def draft_message(draft_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = proj_svc.send_message(db, user, draft_id, body.text)
+    db.commit()
+    return res
+
+
+@router.put("/projects/chat-drafts/{draft_id}/rows")
+def draft_rows(draft_id: int, body: RowsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = proj_svc.update_draft_rows(db, user, draft_id, body.rows)
+    db.commit()
+    return res
+
+
+@router.post("/projects/chat-drafts/{draft_id}/tests")
+def draft_tests(draft_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = proj_svc.add_draft_test(db, user, draft_id, body.name, body.path)
+    db.commit()
+    return res
+
+
+@router.post("/projects/chat-drafts/{draft_id}/confirm")
+def draft_confirm(draft_id: int, body: ConfirmBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    d = _get_draft(db, user, draft_id)
+    if not all(d.values):
+        raise HTTPException(status_code=422, detail="项目档案尚未补齐")
+    ctx = {"档案": d.values, "目录": d.rows, "测试": d.tests, "消息": "确认创建/修改项目"}
+    brief = body.brief or prompts.build_prompt(db, user.id, 1 if d.kind == "modify" else 0, ctx)
+    result = proj_svc.confirm_draft(db, user, draft_id, brief=brief)
+    bus.publish(user.firm_id, {"type": "project.updated", "project_id": result["id"]})
+    return result
+
+
+@router.post("/projects/{project_id}/modify-drafts")
+def create_modify_draft(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    d = proj_svc.create_draft(db, user, "modify", project_id)
+    db.commit()
+    return _draft_response(db, user, d)
+
+
+@router.get("/projects/{project_id}")
+def get_project(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = proj_svc.get_project_or_404(db, user, project_id)
+    return proj_svc.project_dto(db, p, user)
+
+
+@router.patch("/projects/{project_id}/share")
+def share_project(project_id: int, body: ShareBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.set_share(db, user, project_id, body.share)
+
+
+@router.put("/projects/{project_id}/datasets")
+def update_dataset(project_id: int, body: RowsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.update_dataset(db, user, project_id, body.rows)
+
+
+@router.post("/projects/{project_id}/tests")
+def append_test(project_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.append_test(db, user, project_id, body.name, body.path)
+
+
+@router.post("/projects/{project_id}/messages")
+def project_message(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.project_message(db, user, project_id, body.text)
+
+
+# ---------- goals & research ----------
+@router.post("/goals")
+def create_goal(body: GoalBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal = goal_svc.create_goal(db, user, body.model_dump())
+    return goal_svc.goal_detail(db, user, goal.id)
+
+
+@router.post("/goals/{goal_id}/revise")
+def revise_goal(goal_id: int, body: GoalBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal = goal_svc.create_goal(db, user, body.model_dump(), from_goal_id=goal_id)
+    return goal_svc.goal_detail(db, user, goal.id)
+
+
+@router.get("/goals/{goal_id}")
+def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/start")
+def start_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.start_goal(db, user, goal_id)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/pause")
+def pause_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.pause_goal(db, user, goal_id)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/resume")
+def resume_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.resume_goal(db, user, goal_id)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/terminate")
+def terminate_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.terminate_goal(db, user, goal_id)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.patch("/goals/{goal_id}/concurrency")
+def concurrency(goal_id: int, body: ConcurrencyBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    payload = {}
+    if body.n is not None:
+        payload["n"] = body.n
+    elif body.delta is not None:
+        payload["delta"] = body.delta
+    else:
+        raise HTTPException(status_code=422, detail="需提供 n 或 delta")
+    goal_svc.adjust_concurrency(db, user, goal_id, payload)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/interventions")
+def intervention(goal_id: int, body: InterventionBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.intervene(db, user, goal_id, body.model_dump())
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.get("/goals/{goal_id}/graph")
+def graph(goal_id: int, mode: str = "focus", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if mode not in ("focus", "best", "recent"):
+        raise HTTPException(status_code=422, detail="图谱模式不合法")
+    return goal_svc.graph_data(db, user, goal_id, mode)
+
+
+@router.get("/goals/{goal_id}/experience")
+def experience(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.experience_data(db, user, goal_id)
+
+
+@router.get("/goals/{goal_id}/experiments")
+def experiments(goal_id: int, status: str | None = None, q: str | None = None, page: int = 1, page_size: int = 20,
+                user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.experiments_list(db, user, goal_id, status, q, page, page_size)
+
+
+@router.get("/goals/{goal_id}/logs")
+def goal_logs(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    g = goal_svc.get_goal_or_404(db, user, goal_id)
+    return {"logs": (g.log or [])[:200]}
+
+
+def _get_exp(db: Session, user: User, exp_id: int):
+    from app.models import Experiment
+
+    exp = db.get(Experiment, exp_id)
+    if not exp:
+        raise HTTPException(status_code=404, detail="实验不存在")
+    goal = goal_svc.get_goal_or_404(db, user, exp.goal_id)
+    return goal, exp
+
+
+@router.get("/experiments/{exp_id}")
+def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal, exp = _get_exp(db, user, exp_id)
+    exps = goal_svc._exps(db, goal)
+    dto = experiment_to_dto(goal, exp, {e.serial: e for e in exps})
+    dto["goal_id"] = goal.id
+    dto["project_name"] = goal.project.name
+    dto["goal_name"] = goal.name
+    return dto
+
+
+@router.get("/experiments/{exp_id}/report")
+def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal, exp = _get_exp(db, user, exp_id)
+    return build_report(goal, exp, goal_svc._exps(db, goal))
+
+
+@router.get("/experiments/{exp_id}/review")
+def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, page: int = 1, page_size: int = 20,
+               user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal, exp = _get_exp(db, user, exp_id)
+    return build_review(goal, exp, scope, q, file, page, page_size)
+
+
+@router.post("/sim/tick")
+def sim_tick(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.firm_id is None:
+        return {"changed": []}
+    from app.services.goals import run_tick
+
+    changed = run_tick(db, user.firm_id)
+    return {"changed": changed}
+
+
+@router.get("/overview")
+def overview(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.models import Experiment
+
+    if user.firm_id is None:
+        return {"stats": {"live_experiments": 0, "goals": 0, "hist_experiments": 0, "achieved": 0}, "goals": []}
+    projects = proj_svc.visible_projects(db, user)
+    if scope == "mine":
+        projects = [p for p in projects if p.owner_id == user.id]
+    elif scope == "shared":
+        projects = [p for p in projects if p.share]
+    out = []
+    totals = {"live_experiments": 0, "goals": 0, "hist_experiments": 0, "achieved": 0}
+    for p in projects:
+        goals = db.scalars(select(Goal).where(Goal.project_id == p.id).order_by(Goal.id)).all()
+        for g in goals:
+            exps = db.scalars(select(Experiment).where(Experiment.goal_id == g.id).order_by(Experiment.serial)).all()
+            by_serial = {e.serial: e for e in exps}
+            live = [e for e in exps if e.state == "running"]
+            hist = [e for e in exps if e.state != "running"]
+            totals["live_experiments"] += len(live)
+            totals["goals"] += 1
+            totals["hist_experiments"] += len(hist)
+            totals["achieved"] += 1 if g.state == "已达成" else 0
+            out.append({
+                "id": g.id, "name": g.name, "state": g.state, "project_id": p.id, "project_name": p.name,
+                "domain": p.domain, "metric_names": NAMES[p.domain], "target": g.target, "desc": desc(g),
+                "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
+                "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
+                "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,
+                "share": p.share, "firm_id": p.firm_id, "hist_count": len(hist), "live_count": len(live),
+                "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
+                "live": [experiment_to_dto(g, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
+                "trend": [{"serial": e.serial, "metrics": e.metrics} for e in hist if e.metrics][-60:],
+            })
+    return {"stats": totals, "goals": out}
+
+
+# ---------- storage & admin ----------
+@router.get("/storage")
+def get_storage(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return storage.storage_view(db, user)
+
+
+@router.post("/storage/actions")
+def storage_action(body: StorageActionBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return storage.perform_action(db, user, body.action)
+
+
+@router.get("/admin/firms")
+def admin_firms(user: User = Depends(require_platform_admin), db: Session = Depends(get_db)):
+    return {"firms": storage.list_firms(db, user)}
+
+
+@router.post("/admin/firms")
+def admin_create_firm(body: FirmBody, user: User = Depends(require_platform_admin), db: Session = Depends(get_db)):
+    return storage.create_firm(db, user, body.model_dump())
+
+
+@router.get("/admin/users")
+def admin_users(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return {"users": storage.list_users(db, user)}
+
+
+@router.post("/admin/users")
+def admin_create_user(body: UserBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return storage.create_user(db, user, body.model_dump())
+
+
+@router.get("/admin/audit")
+def admin_audit(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    q = select(AuditLog).order_by(AuditLog.id.desc()).limit(100)
+    if user.role != "platform_admin":
+        q = q.where(AuditLog.firm_id == user.firm_id)
+    rows = db.scalars(q).all()
+    return {"logs": [{"id": r.id, "action": r.action, "detail": r.detail, "created_at": str(r.created_at)} for r in rows]}
+
+
+# ---------- SSE ----------
+@router.get("/events/stream")
+async def events_stream(request: Request, token: str):
+    user = user_from_token(request, token)
+    if not user:
+        raise HTTPException(status_code=401, detail="SSE 需要有效的登录令牌")
+    if user.firm_id is None:
+        raise HTTPException(status_code=403, detail="平台管理员不订阅企业事件流")
+    firm_id = user.firm_id
+    q = bus.subscribe(firm_id)
+
+    async def gen():
+        try:
+            yield {"event": "connected", "data": json.dumps({"ok": True, "firm_id": firm_id})}
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                    yield {"event": "message", "data": json.dumps(ev, ensure_ascii=False)}
+                except asyncio.TimeoutError:
+                    yield {"comment": "ping"}
+        finally:
+            bus.unsubscribe(firm_id, q)
+
+    from sse_starlette.sse import EventSourceResponse
+
+    return EventSourceResponse(gen(), ping=15)

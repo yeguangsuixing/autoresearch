@@ -1,0 +1,217 @@
+from sqlalchemy import JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import relationship
+
+from app.db.base import Base, utcnow
+
+
+class Firm(Base):
+    __tablename__ = "firms"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(120), nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+    users = relationship("User", back_populates="firm")
+    projects = relationship("Project", back_populates="firm")
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=True)
+    name = Column(String(80), nullable=False)
+    email = Column(String(160), unique=True, nullable=False)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(30), nullable=False, default="member")  # platform_admin | firm_admin | member
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utcnow)
+    firm = relationship("Firm", back_populates="users")
+    agent_config = relationship("AgentConfig", uselist=False, back_populates="user", cascade="all, delete-orphan")
+    prompt_templates = relationship("PromptTemplate", back_populates="user", cascade="all, delete-orphan")
+
+
+class AgentConfig(Base):
+    __tablename__ = "agent_configs"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False)
+    base_url = Column(String(500), nullable=False)
+    model = Column(String(160), nullable=False)
+    api_key_enc = Column(Text, nullable=False)
+    system_prompt = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    user = relationship("User", back_populates="agent_config")
+
+
+class PromptTemplate(Base):
+    __tablename__ = "prompt_templates"
+    __table_args__ = (UniqueConstraint("user_id", "role", name="uq_prompt_user_role"),)
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    role = Column(Integer, nullable=False)  # 0 new, 1 modify, 2 goal, 3 dispatch
+    content = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    user = relationship("User", back_populates="prompt_templates")
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    name = Column(String(200), nullable=False)
+    domain = Column(Integer, nullable=False, default=0)  # 0 vision, 1 acoustic
+    share = Column(Boolean, default=False)
+    info = Column(JSON, nullable=False, default=list)
+    metric_keys = Column(JSON, nullable=False, default=lambda: [0, 1, 2])
+    base_metrics = Column(JSON, nullable=False, default=list)
+    current_version_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    firm = relationship("Firm", back_populates="projects")
+    owner = relationship("User")
+    versions = relationship("ProjectConfigVersion", back_populates="project", cascade="all, delete-orphan")
+
+
+class ProjectConfigVersion(Base):
+    __tablename__ = "project_config_versions"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_project_version"),)
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    version = Column(Integer, nullable=False)
+    info = Column(JSON, nullable=False)
+    metric_keys = Column(JSON, nullable=False)
+    base_metrics = Column(JSON, nullable=False)
+    dataset = Column(JSON, nullable=False)  # {ver, rows}
+    tests = Column(JSON, nullable=False)  # [[name, path]]
+    brief = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+    project = relationship("Project", back_populates="versions")
+
+
+class ConversationDraft(Base):
+    __tablename__ = "conversation_drafts"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    project_id = Column(Integer, nullable=True)
+    kind = Column(String(20), nullable=False, default="new")  # new | modify
+    values = Column(JSON, nullable=False, default=list)
+    rows = Column(JSON, nullable=False, default=list)
+    tests = Column(JSON, nullable=False, default=list)
+    messages = Column(JSON, nullable=False, default=list)
+    test_changed = Column(Boolean, default=False)
+    ds_changed = Column(Boolean, default=False)
+    index = Column(Integer, default=0)
+    status = Column(String(20), default="draft")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class ProjectMessage(Base):
+    __tablename__ = "project_messages"
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    user_id = Column(Integer, nullable=True)
+    role = Column(String(20), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False)
+    prompt_snapshot = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Goal(Base):
+    __tablename__ = "goals"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    config_version_id = Column(Integer, nullable=True)
+    version = Column(Integer, default=1)
+    name = Column(String(200), nullable=False)
+    target = Column(JSON, nullable=False, default=lambda: [None, None, None])
+    n = Column(Integer, nullable=False, default=4)
+    slots = Column(JSON, nullable=True)  # ["GPU 0", ...]
+    tests = Column(JSON, nullable=False, default=list)
+    dataset = Column(JSON, nullable=False, default=dict)
+    state = Column(String(30), nullable=False, default="待开始")
+    best = Column(JSON, nullable=False, default=list)
+    top = Column(Integer, nullable=False, default=0)  # serial of best parent
+    serial = Column(Integer, nullable=False, default=0)
+    log = Column(JSON, nullable=False, default=list)
+    guide = Column(Text, default="")
+    held = Column(JSON, nullable=False, default=list)
+    from_goal_id = Column(Integer, nullable=True)
+    brief = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    project = relationship("Project")
+    experiments = relationship("Experiment", back_populates="goal", order_by="Experiment.serial")
+
+
+class Experiment(Base):
+    __tablename__ = "experiments"
+    __table_args__ = (UniqueConstraint("goal_id", "serial", name="uq_goal_serial"),)
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    serial = Column(Integer, nullable=False)
+    kind = Column(Integer, nullable=False)
+    parent = Column(Integer, nullable=False, default=0)
+    refs_list = Column(JSON, nullable=False, default=list)
+    slot = Column(Integer, nullable=False)
+    device = Column(String(30), nullable=False, default="CPU")
+    dataset = Column(JSON, nullable=False, default=dict)
+    tests = Column(JSON, nullable=False, default=list)
+    prompt_snapshot = Column(Text, nullable=False, default="")
+    warm = Column(Boolean, default=False)
+    state = Column(String(20), nullable=False, default="running")  # running | completed | interrupted
+    t = Column(Integer, nullable=False, default=0)
+    length = Column(Integer, nullable=False, default=30)
+    metrics = Column(JSON, nullable=True)
+    prev = Column(JSON, nullable=True)
+    result = Column(String(30), nullable=True)
+    note = Column(Text, default="")
+    logs = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    goal = relationship("Goal", back_populates="experiments")
+
+
+class KnowledgeEntry(Base):
+    __tablename__ = "knowledge_entries"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
+    code = Column(String(40), nullable=False)
+    kind = Column(String(40), nullable=False)
+    content = Column(Text, nullable=False)
+    credibility = Column(String(60), nullable=False, default="中（单次实验，待复验）")
+    created_at = Column(DateTime, default=utcnow)
+
+
+class Checkpoint(Base):
+    __tablename__ = "checkpoints"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
+    path = Column(String(500), nullable=False)
+    size_mb = Column(Float, nullable=False, default=3.0)
+    protected = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class StorageAccount(Base):
+    __tablename__ = "storage_accounts"
+    firm_id = Column(Integer, primary_key=True)
+    used_gb = Column(Float, nullable=False, default=872.0)
+    auto = Column(Boolean, default=False)
+    locked = Column(Boolean, default=False)
+    events = Column(JSON, nullable=False, default=list)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True)
+    user_id = Column(Integer, nullable=True)
+    action = Column(String(80), nullable=False)
+    detail = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow)
