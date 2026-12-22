@@ -22,6 +22,7 @@ autoresearch/
 │   ├── src/components/            # GraphView(d3-zoom)、ReportDrawer、ReviewDialog、TargetDialog 等
 │   ├── src/views/                 # 登录、总览、项目、档案、对话、研究、存储、账号
 │   └── tests/                     # Vitest 单元测试
+├── tools/pack_zip.py              # 打包脚本：生成可分发的 autoresearch.zip
 └── e2e/                           # Playwright 端到端测试（本机 Chrome）
 ```
 
@@ -102,6 +103,18 @@ cd ..\e2e
 ```
 
 可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。E2E 截图输出到 `e2e/test-results/`。
+
+## 打包分发
+
+`tools/pack_zip.py` 把仓库当前提交打成可分发的 zip（跨平台，只依赖 Python 3 与 git）：
+
+```powershell
+python tools\pack_zip.py                                # 输出到仓库同级的 autoresearch.zip
+python tools\pack_zip.py --out D:\dist\autoresearch.zip
+python tools\pack_zip.py --allow-dirty                  # 工作区有未提交改动时仍只打包 HEAD
+```
+
+包内包含：HEAD 的受控源码（LF 换行）、`.git`（解压后可直接 `git log` / `git status`）、已构建的 `frontend/dist`、`e2e/visual`；不包含 `node_modules`、`.venv`、数据库、缓存与日志。zip 内路径使用正斜杠，解压后 `git status` 干净。工作区有未提交改动时脚本会拒绝打包；`frontend/src` 比 `frontend/dist` 新时会提示先 `npm run build`。
 
 ## 已实现功能
 
