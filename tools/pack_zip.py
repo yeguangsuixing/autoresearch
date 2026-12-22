@@ -32,7 +32,8 @@ EMPTY_DIRS = ("reference",)
 
 
 def git(args, cwd, check=True):
-    return subprocess.run(GIT + args, cwd=cwd, capture_output=True, text=True, check=check)
+    # 固定 UTF-8 解码：Windows 上默认用 GBK 解码中文提交信息会失败，导致 stdout 为 None
+    return subprocess.run(GIT + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=check)
 
 
 def rmtree(path):
