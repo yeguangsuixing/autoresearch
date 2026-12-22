@@ -262,6 +262,9 @@ function renderMd(text: string) {
 function toolName(name: string) {
   if (name === 'update_profile') return '更新项目档案'
   if (name === 'ask_user') return '提问用户（Question Tool）'
+  if (name === 'list_files') return '列出文件'
+  if (name === 'read_file') return '读取文件'
+  if (name === 'search_files') return '搜索文件'
   return name
 }
 
@@ -284,6 +287,9 @@ function describeToolArgs(ev: any): string {
     const keys = Object.keys(ev.arguments || {})
     return keys.length ? '记录：' + keys.join('、') : ''
   }
+  if (ev.name === 'list_files') return ev.arguments?.path || '.'
+  if (ev.name === 'read_file') return ev.arguments?.path || ''
+  if (ev.name === 'search_files') return `「${ev.arguments?.query || ''}」${ev.arguments?.path ? ' · ' + ev.arguments.path : ''}`
   return ''
 }
 

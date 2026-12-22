@@ -56,6 +56,11 @@
           公共 System Prompt
           <textarea id="instruction" v-model="form.system_prompt" rows="4" required></textarea>
         </label>
+        <label>
+          本地工作目录（Agent 只读访问范围）
+          <input id="workspace-root" v-model.trim="form.workspace_root" data-testid="workspace-root" type="text" placeholder="例如 G:\Astrwork 或 /home/user/projects" />
+          <small class="muted">Agent 可列出、读取、搜索该目录下的文本文件；用户消息中给出的本地路径也可只读访问。留空则仅能访问消息中给出的路径</small>
+        </label>
         <details class="adv-box" data-testid="advanced-options">
           <summary>高级调用参数（默认值已填好，可按需调整）</summary>
           <div class="form-grid">
@@ -170,6 +175,7 @@ const DEFAULTS = {
   compact_ratio: 0.75,
   compact_keep_messages: 8,
   thinking_mode: 'default',
+  workspace_root: '',
 }
 const form = reactive({
   base_url: '',
@@ -227,6 +233,7 @@ function apply(data: any) {
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
   form.context_tokens = data.context_tokens ?? null
+  form.workspace_root = data.workspace_root || ''
   form.temperature = data.temperature ?? DEFAULTS.temperature
   form.max_output_tokens = data.max_output_tokens ?? DEFAULTS.max_output_tokens
   form.timeout_seconds = data.timeout_seconds ?? DEFAULTS.timeout_seconds
@@ -320,6 +327,7 @@ async function saveConfig() {
       api_key: form.api_key || undefined,
       system_prompt: form.system_prompt,
       context_tokens: Math.round(ctx),
+      workspace_root: form.workspace_root,
       temperature: Number(form.temperature),
       max_output_tokens: Math.round(Number(form.max_output_tokens)),
       timeout_seconds: Number(form.timeout_seconds),

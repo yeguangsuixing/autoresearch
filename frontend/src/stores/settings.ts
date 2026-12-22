@@ -26,6 +26,8 @@ export interface AgentConfigState {
   max_retries?: number
   /** 深度思考开关：default=模型默认，on=开启，off=关闭 */
   thinking_mode?: string
+  /** Agent 本地只读工作目录 */
+  workspace_root?: string
 }
 
 export interface AgentConfigPayload {
@@ -41,6 +43,7 @@ export interface AgentConfigPayload {
   timeout_seconds?: number
   max_retries?: number
   thinking_mode?: string
+  workspace_root?: string
 }
 
 export const useSettingsStore = defineStore('settings', () => {

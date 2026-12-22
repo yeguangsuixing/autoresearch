@@ -46,6 +46,8 @@ class AgentConfig(Base):
     max_retries = Column(Integer, nullable=True)
     # 深度思考开关（enable_thinking）：None=模型默认，True=开启，False=关闭
     enable_thinking = Column(Boolean, nullable=True)
+    # Agent 本地只读工作目录（文件工具可访问的范围）
+    workspace_root = Column(String(500), nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     user = relationship("User", back_populates="agent_config")
 

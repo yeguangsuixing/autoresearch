@@ -9,11 +9,14 @@ there is no fallback to rule/template replies. When ``llm_agents_enabled`` is
 off the role integrations are skipped (offline demo / E2E).
 """
 
+import fnmatch
 import ipaddress
 import json
+import os
 import re
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
@@ -46,12 +49,14 @@ ROLE_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出�
 DRAFT_TOOL_RULE = """你可以调用以下工具：
 - update_profile：当用户在本轮明确给出或确认了项目档案字段时调用，只填入用户本轮给出的字段（名称 / 任务 / 环境 / 数据 / 指标 / 约束）。后端会校验领域与指标并写回草稿。
 - ask_user（Question Tool）：当缺少关键信息、需要用户确认或做选择时调用；提供 question 与可选的 options（每项含 label 与可选 description）。调用后本轮对话暂停，界面会弹出问题等待用户回答。
+- list_files / read_file / search_files：只读查看本地文件（列目录、读文本文件、按关键词搜索）。用户消息中给出本地路径（例如「分析一下现在的训练工程：G:\\...」）时，先用这些工具读取工程结构和关键脚本再回答，不要声称无法访问本地文件；相对路径基于本地工作目录，也可以直接使用完整路径。
 要求：
 - 回复使用中文 Markdown，简洁友好；不要输出 JSON。
 - 用户未提供的字段不要编造；同一字段的相同值不要重复记录。
 - 任务只能是「CNN 图像分类 / 计算机视觉」或「语音降噪 / 声学」之一；修改已有项目时不能改变领域。
 - 指标需落在对应领域：图像为 准确率、F1、延迟；语音为 PESQ、STOI、RTF。
-- 信息齐全时提示用户核对档案并点击确认；需要追问时优先调用 ask_user，一次只问一个最关键的问题。"""
+- 信息齐全时提示用户核对档案并点击确认；需要追问时优先调用 ask_user，一次只问一个最关键的问题。
+- 分析本地训练工程时，先用 list_files 查看根目录，再优先读取 README、入口脚本和配置文件；不要逐个列出所有无关子目录，尽量在 8 轮工具调用内给出结论。"""
 
 DRAFT_TOOLS = [
     {
@@ -96,6 +101,55 @@ DRAFT_TOOLS = [
                     },
                 },
                 "required": ["question"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "列出本地工作目录中的文件与子目录（只读）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作目录的路径，默认当前目录"},
+                    "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取本地工作目录中的文本文件内容（只读，可指定起止行号）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作目录的文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始，可选）"},
+                    "end_line": {"type": "integer", "description": "结束行号（含，可选）"},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "在本地工作目录中按关键词搜索文本文件内容（只读）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要搜索的关键词"},
+                    "path": {"type": "string", "description": "相对工作目录的子目录或文件，默认整个工作目录"},
+                    "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
         },
@@ -796,6 +850,18 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
     summary = (draft.context_summary or "").strip()
     if summary:
         text += "\n\n【早前对话摘要】\n" + summary
+    root = _workspace_root_for(db, user_id)
+    if root is not None:
+        text += (
+            f"\n\n本地工作目录：{root}\n"
+            "你可以用 list_files / read_file / search_files 只读查看该目录下的文件，也可以访问用户在本对话消息中明确给出的本地路径。"
+            "涉及本地脚本、配置或数据说明时先读取再回答，不要声称无法访问本地文件。"
+        )
+    else:
+        text += (
+            "\n\n当前未配置本地工作目录；用户在本对话消息中明确给出的本地路径可以直接用 list_files / read_file / search_files 只读访问，"
+            "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示他提供路径或在「Agent 设置」填写本地工作目录。"
+        )
     return text
 
 
@@ -812,6 +878,238 @@ def _parse_tool_args(raw: str) -> dict:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# ---------- 本地只读文件工具（范围：配置的工作目录 + 用户消息中提到的路径） ----------
+WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
+MAX_FILE_BYTES = 512 * 1024
+MAX_READ_LINES = 200
+MAX_TOOL_OUTPUT = 16000
+
+
+def normalize_workspace_root(value: str | None) -> str:
+    """规范化并校验用户配置的本地工作目录；空字符串表示不启用持久工作目录。"""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = Path(os.path.expanduser(raw)).resolve()
+    except Exception as exc:
+        raise ValueError("本地工作目录路径无效") from exc
+    if not path.exists() or not path.is_dir():
+        raise ValueError("本地工作目录不存在或不是文件夹")
+    return str(path)
+
+
+def _workspace_root_for(db: Session, user_id: int) -> Path | None:
+    cfg = _cfg(db, user_id)
+    raw = (cfg.workspace_root or "").strip() if cfg is not None else ""
+    if not raw:
+        return None
+    try:
+        path = Path(os.path.expanduser(raw)).resolve()
+    except Exception:
+        return None
+    return path if path.is_dir() else None
+
+
+def _extract_paths_from_text(text: str) -> list[str]:
+    found: list[str] = []
+    for match in re.finditer(r'["\'“”‘’]([^"\'“”‘’\n]+)["\'“”‘’]', text or ""):
+        candidate = match.group(1).strip()
+        if re.match(r"^(?:[A-Za-z]:[\\/]|/|\\\\|~[\\/])", candidate):
+            found.append(candidate)
+    for match in re.finditer(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|~[\\/]|/)[^\s，。；;、,<>\"'“”‘’|?*]+", text or ""):
+        found.append(match.group(0).rstrip(".,;:!?)）】」》"))
+    return found
+
+
+def _existing_user_paths(msgs: list[dict]) -> list[Path]:
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for msg in msgs:
+        if msg.get("role") != "user":
+            continue
+        for raw in _extract_paths_from_text(str(msg.get("content") or "")):
+            try:
+                path = Path(os.path.expanduser(raw)).resolve()
+            except Exception:
+                continue
+            key = str(path).lower() if os.name == "nt" else str(path)
+            if path.exists() and key not in seen:
+                seen.add(key)
+                paths.append(path)
+    return paths
+
+
+def _allowed_roots(db: Session, user_id: int, msgs: list[dict]) -> tuple[list[Path], Path | None]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+    configured = _workspace_root_for(db, user_id)
+    if configured is not None:
+        roots.append(configured)
+        seen.add(str(configured).lower() if os.name == "nt" else str(configured))
+    for path in _existing_user_paths(msgs):
+        key = str(path).lower() if os.name == "nt" else str(path)
+        if key not in seen:
+            seen.add(key)
+            roots.append(path)
+    if configured is not None:
+        base = configured
+    else:
+        dirs = [p for p in roots if p.is_dir()]
+        base = dirs[0] if dirs else None
+    return roots, base
+
+
+def _workspace_path(roots: list[Path], rel: str, base: Path | None) -> Path:
+    rel_text = (rel or "").strip().replace("\\", "/")
+    if not rel_text or rel_text in (".", "./"):
+        if base is not None:
+            return base
+        if roots:
+            return roots[0]
+        raise ValueError("未配置本地工作目录")
+    candidate = Path(rel_text)
+    if not candidate.is_absolute():
+        if base is None:
+            raise ValueError("未配置本地工作目录，请使用完整路径或在 Agent 设置中填写本地工作目录")
+        candidate = base / candidate
+    try:
+        resolved = candidate.resolve()
+    except Exception as exc:
+        raise ValueError("路径无效") from exc
+    for root in roots:
+        if resolved == root or root in resolved.parents:
+            return resolved
+    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在「Agent 设置」中配置本地工作目录")
+
+
+def _list_files_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+    rel = str(args.get("path") or ".")
+    pattern = str(args.get("pattern") or "").strip().lower()
+    try:
+        target = _workspace_path(roots, rel, base)
+    except ValueError as exc:
+        return False, f"列出目录失败：{exc}", ""
+    if not target.exists():
+        return False, f"目录不存在：{rel}", ""
+    if not target.is_dir():
+        return False, f"不是目录：{rel}", ""
+    entries: list[str] = []
+    try:
+        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        for child in children:
+            if child.name in WORKSPACE_SKIP_DIRS:
+                continue
+            if child.is_dir():
+                entries.append(child.name + "/")
+            else:
+                if pattern and not fnmatch.fnmatch(child.name.lower(), pattern):
+                    continue
+                try:
+                    size = child.stat().st_size
+                except OSError:
+                    size = 0
+                entries.append(f"{child.name} ({size} bytes)")
+            if len(entries) >= 200:
+                entries.append("…（仅显示前 200 项）")
+                break
+    except OSError as exc:
+        return False, f"读取目录失败：{exc}", ""
+    shown = "." if rel in ("", ".", "./") else rel
+    if not entries:
+        return True, f"目录为空：{shown}", "（空目录）"
+    return True, f"列出 {shown}：{len(entries)} 项", "\n".join(entries)
+
+
+def _read_file_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+    rel = str(args.get("path") or "").strip()
+    if not rel:
+        return False, "缺少文件路径", ""
+    try:
+        target = _workspace_path(roots, rel, base)
+    except ValueError as exc:
+        return False, f"读取失败：{exc}", ""
+    if not target.exists() or not target.is_file():
+        return False, f"文件不存在：{rel}", ""
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        return False, f"读取失败：{exc}", ""
+    if b"\x00" in data[:4096]:
+        return False, f"{rel} 是二进制文件，无法读取", ""
+    truncated = len(data) > MAX_FILE_BYTES
+    lines = data[:MAX_FILE_BYTES].decode("utf-8", errors="replace").splitlines()
+    total = len(lines)
+    try:
+        start = max(1, int(args.get("start_line"))) if args.get("start_line") is not None else 1
+    except Exception:
+        start = 1
+    try:
+        end = int(args.get("end_line")) if args.get("end_line") is not None else start + MAX_READ_LINES - 1
+    except Exception:
+        end = start + MAX_READ_LINES - 1
+    end = max(start, min(total, end, start + MAX_READ_LINES - 1))
+    selected = lines[start - 1:end]
+    body = "\n".join(f"{start + i}: {line}" for i, line in enumerate(selected))
+    if len(body) > MAX_TOOL_OUTPUT:
+        body = body[:MAX_TOOL_OUTPUT] + "\n…（内容过长，已截断）"
+    note = f"读取 {rel} 第 {start}-{end} 行（共 {total} 行" + ("，文件较大仅读取前 512KB" if truncated else "") + "）"
+    return True, note, body or "（空文件）"
+
+
+def _search_files_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return False, "缺少搜索关键词", ""
+    rel = str(args.get("path") or ".")
+    pattern = str(args.get("pattern") or "").strip().lower()
+    try:
+        target = _workspace_path(roots, rel, base)
+    except ValueError as exc:
+        return False, f"搜索失败：{exc}", ""
+    if not target.exists():
+        return False, f"路径不存在：{rel}", ""
+    results: list[str] = []
+    scanned = 0
+    needle = query.lower()
+    paths = [target] if target.is_file() else sorted(target.rglob("*"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        if any(part in WORKSPACE_SKIP_DIRS for part in path.parts):
+            continue
+        if pattern and not fnmatch.fnmatch(path.name.lower(), pattern):
+            continue
+        try:
+            if path.stat().st_size > MAX_FILE_BYTES:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        scanned += 1
+        text = raw.decode("utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if needle in line.lower():
+                shown = path
+                for root in roots:
+                    if path == root or root in path.parents:
+                        try:
+                            shown = path.relative_to(root)
+                            break
+                        except ValueError:
+                            pass
+                results.append(f"{shown}:{lineno}: {line.strip()[:200]}")
+                if len(results) >= 50:
+                    break
+        if len(results) >= 50:
+            break
+    if not results:
+        return True, f"未找到包含「{query}」的内容（扫描 {scanned} 个文件）", ""
+    return True, f"找到 {len(results)} 处匹配（扫描 {scanned} 个文件）", "\n".join(results)
 
 
 def _normalize_question_options(raw) -> list[dict]:
@@ -1036,7 +1334,7 @@ def draft_agent_turn(
 
     # ---- 4) 工具调用循环（流式） ----
     loop_rounds = 0
-    while loop_rounds < 5:
+    while loop_rounds < 12:
         loop_rounds += 1
         prompt_text = _prompt_text(build_messages())
         content = ""
@@ -1174,6 +1472,27 @@ def draft_agent_turn(
                 yield _sse_event("question", question_id=ask_pending["id"], question=question, options=options)
                 yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=ask_pending)
                 return
+            elif name in ("list_files", "read_file", "search_files"):
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
+                label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
+                roots, base = _allowed_roots(db, user.id, msgs)
+                if not roots:
+                    ok, summary, body = False, "未配置本地工作目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写本地工作目录", ""
+                elif name == "list_files":
+                    ok, summary, body = _list_files_tool(roots, base, args)
+                elif name == "read_file":
+                    ok, summary, body = _read_file_tool(roots, base, args)
+                else:
+                    ok, summary, body = _search_files_tool(roots, base, args)
+                content = (summary + "\n\n" + body) if ok and body else summary
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160]},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
             else:
                 summary = f"未知工具：{name}"
                 msgs.append({

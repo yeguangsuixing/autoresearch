@@ -71,6 +71,8 @@ class AgentConfigBody(BaseModel):
     system_prompt: str
     # 深度思考开关：default / on / off（不填保持原值）
     thinking_mode: str | None = None
+    # Agent 本地只读工作目录（不填保持原值，空字符串表示清空）
+    workspace_root: str | None = None
     # 模型上下文窗口（tokens）必须由用户填写，不使用隐藏默认值
     context_tokens: int | None = None
     # 可选调用参数（不填时用默认值，保存后回显）
@@ -225,7 +227,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
             "configured": False, "base_url": "", "model": "", "has_api_key": False, "api_key_masked": "",
             "system_prompt": prompts.SHARED_RULE, "roles": prompts.ROLES, "templates": templates,
             "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
-            "thinking_mode": "default",
+            "thinking_mode": "default", "workspace_root": "",
             "context_tokens": None, "context_ready": False, "usage_ready": False, **option_fields,
         }
     key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret)
@@ -235,6 +237,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
         "api_key_masked": mask_secret(key), "system_prompt": cfg.system_prompt,
         "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
         "thinking_mode": agent_svc.thinking_mode_of(cfg),
+        "workspace_root": cfg.workspace_root or "",
         "context_tokens": cfg.context_tokens,
         "context_ready": bool(cfg.context_tokens and cfg.context_tokens >= 1024),
         "usage_ready": not missing, **option_fields,
@@ -251,6 +254,12 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         raise HTTPException(status_code=422, detail="模型名称与公共 System Prompt 不能为空")
     if body.thinking_mode is not None and body.thinking_mode not in ("default", "on", "off"):
         raise HTTPException(status_code=422, detail="思考模式取值应为 default / on / off")
+    workspace_root: str | None = None
+    if body.workspace_root is not None:
+        try:
+            workspace_root = agent_svc.normalize_workspace_root(body.workspace_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
@@ -284,6 +293,8 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         setattr(cfg, field, val)
     if body.thinking_mode is not None:
         cfg.enable_thinking = None if body.thinking_mode == "default" else body.thinking_mode == "on"
+    if workspace_root is not None:
+        cfg.workspace_root = workspace_root
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)

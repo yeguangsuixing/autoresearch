@@ -256,6 +256,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert saved["compact_ratio"] == 0.75 and saved["compact_keep_messages"] == 8
     assert saved["timeout_seconds"] == 5.0 and saved["max_retries"] == 0
     assert saved["thinking_mode"] == "default"
+    assert saved["workspace_root"] == ""
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
@@ -297,6 +298,12 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
         json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "thinking_mode": "maybe"},
     )
     assert r.status_code == 422 and "思考模式" in r.json()["detail"]
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "workspace_root": "C:\\definitely-not-exists-orbit-xyz"},
+    )
+    assert r.status_code == 422 and "本地工作目录" in r.json()["detail"]
     # 最大输出 tokens 上限为 65536（64K）
     r = client.put(
         "/api/v1/me/agent-config",
@@ -707,6 +714,74 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     # 非流式 /messages 同样直接报错（502 + 具体原因）
     r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务：CNN 图像分类"})
     assert r.status_code == 502 and "HTTP 500" in r.json()["detail"] and "upstream down" in r.json()["detail"]
+
+
+def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, enable_roles, tmp_path):
+    configure_agent(client, h_admin1)
+    proj = tmp_path / "train_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("def main():\n    print('hello')\n", encoding="utf-8")
+    (proj / "config.yaml").write_text("epochs: 10\nlr: 0.001\n", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        state["n"] += 1
+        assert any(t["function"]["name"] == "read_file" for t in body.get("tools", []))
+        last = body["messages"][-1]
+        if state["n"] == 1:
+            return _sse_response(*_sse_tool("list_files", {"path": str(proj)}, call_id="call_1"))
+        content = last.get("content") or ""
+        if state["n"] == 2:
+            assert last.get("role") == "tool" and "train.py" in content and "config.yaml" in content
+            return _sse_response(*_sse_tool("search_files", {"query": "def main", "path": str(proj)}, call_id="call_2"))
+        if state["n"] == 3:
+            assert last.get("role") == "tool" and "train.py" in content
+            return _sse_response(*_sse_tool("read_file", {"path": str(proj / "train.py")}, call_id="call_3"))
+        assert last.get("role") == "tool" and "def main" in content
+        return _sse_response(*_sse_text("脚本入口是 main，config 里 lr=0.001。"))
+
+    install_llm(handler)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": f"分析一下现在的训练工程：{proj}"})
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert [r["name"] for r in results] == ["list_files", "search_files", "read_file"]
+    assert all(r["ok"] for r in results)
+    done = events[-1]
+    assert done["type"] == "done" and done["draft"]["messages"][-1]["role"] == "assistant"
+    assert "main" in done["draft"]["messages"][-1]["content"]
+    assert state["n"] == 4
+
+    # 未配置工作目录且用户未给出路径时，拒绝读取范围外的文件
+    def handler2(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][-1].get("role") == "tool":
+            return _sse_response(*_sse_text("无法读取该文件。"))
+        return _sse_response(*_sse_tool("read_file", {"path": str(outside)}, call_id="call_x"))
+
+    install_llm(handler2)
+    d2 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events2 = _post_stream(client, h_admin1, d2["id"], {"text": "读一下这个文件"})
+    res2 = next(e for e in events2 if e["type"] == "tool_result")
+    assert res2["ok"] is False and ("超出允许范围" in res2["summary"] or "未配置本地工作目录" in res2["summary"])
+
+    # 配置工作目录后可用相对路径读取
+    cfg = configure_agent(client, h_admin1, workspace_root=str(proj))
+    assert cfg["workspace_root"] == str(proj.resolve())
+
+    def handler3(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][-1].get("role") == "tool":
+            assert "def main" in (body["messages"][-1].get("content") or "")
+            return _sse_response(*_sse_text("已读取 train.py。"))
+        return _sse_response(*_sse_tool("read_file", {"path": "train.py"}, call_id="call_rel"))
+
+    install_llm(handler3)
+    d3 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events3 = _post_stream(client, h_admin1, d3["id"], {"text": "看一下 train.py"})
+    assert any(e["type"] == "tool_result" and e["ok"] for e in events3)
 
 
 def test_draft_question_tool_pauses_and_resumes(client, h_admin1, app, install_llm, enable_roles):
