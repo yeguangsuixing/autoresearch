@@ -46,6 +46,8 @@ cd ..\backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+> 部署更新：`frontend/dist` 已随仓库提交，Linux 上 `git pull` 后重启后端即可生效；若改动了 `frontend/src`，请先 `npm run build` 再提交。浏览器若仍显示旧界面，按 `Ctrl+F5` 强制刷新一次。
+
 打开 http://127.0.0.1:8000 。演示账号密码均为 `orbit123`：
 
 | 企业 | 用户 | 角色 |

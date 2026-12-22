@@ -78,7 +78,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     dist = _resolve_dist(settings)
-    if (dist / "index.html").exists():
+    index_file = dist / "index.html"
+    if index_file.exists():
         assets = dist / "assets"
         if assets.exists():
             app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
@@ -89,8 +90,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Not found")
             candidate = (dist / full_path).resolve()
             if full_path and candidate.is_file() and str(candidate).startswith(str(dist.resolve())):
+                # 入口 HTML 不缓存，避免升级后浏览器继续引用旧版前端资源
+                if candidate.suffix.lower() == ".html":
+                    return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
                 return FileResponse(candidate)
-            return FileResponse(dist / "index.html")
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     return app
 

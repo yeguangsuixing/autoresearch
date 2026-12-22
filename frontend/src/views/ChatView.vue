@@ -61,7 +61,7 @@
               </div>
             </div>
             <div v-if="streamText" class="bubble streaming" v-html="renderMd(streamText)" />
-            <div v-else-if="!streamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+            <div v-else-if="!streamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
           </div>
 
           <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
@@ -198,7 +198,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
@@ -246,6 +246,8 @@ const inputRef = ref<HTMLTextAreaElement | null>(null)
 const pendingUser = ref('')
 const streamText = ref('')
 const streamTools = ref<StreamTool[]>([])
+const thinkingSeconds = ref(0)
+let thinkingTimer: number | undefined
 // Question Tool 状态
 const question = ref<QuestionState | null>(null)
 const questionAnswer = ref('')
@@ -322,6 +324,21 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+function stopThinkingTimer() {
+  if (thinkingTimer !== undefined) {
+    window.clearInterval(thinkingTimer)
+    thinkingTimer = undefined
+  }
+  thinkingSeconds.value = 0
+}
+
+function startThinkingTimer() {
+  stopThinkingTimer()
+  thinkingTimer = window.setInterval(() => {
+    thinkingSeconds.value += 1
+  }, 1000)
+}
+
 async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
   if (sending.value || !draft.value) return
   sending.value = true
@@ -329,6 +346,8 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   streamText.value = ''
   streamTools.value = []
   pendingUser.value = echo
+  startThinkingTimer()
+  scrollBottom()
   const draftId = draft.value.id
   let gotEvent = false
   try {
@@ -381,6 +400,7 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
     error.value = errText(e)
   } finally {
     const failed = !!error.value
+    stopThinkingTimer()
     sending.value = false
     pendingUser.value = ''
     streamText.value = ''
@@ -501,4 +521,5 @@ async function confirm() {
 }
 
 onMounted(load)
+onBeforeUnmount(stopThinkingTimer)
 </script>
