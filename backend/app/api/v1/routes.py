@@ -69,6 +69,8 @@ class AgentConfigBody(BaseModel):
     model: str
     api_key: str | None = None
     system_prompt: str
+    # 深度思考开关：default / on / off（不填保持原值）
+    thinking_mode: str | None = None
     # 模型上下文窗口（tokens）必须由用户填写，不使用隐藏默认值
     context_tokens: int | None = None
     # 可选调用参数（不填时用默认值，保存后回显）
@@ -94,6 +96,7 @@ class AgentTestBody(BaseModel):
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
+    thinking_mode: str | None = None
 
 
 class PromptsBody(BaseModel):
@@ -222,6 +225,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
             "configured": False, "base_url": "", "model": "", "has_api_key": False, "api_key_masked": "",
             "system_prompt": prompts.SHARED_RULE, "roles": prompts.ROLES, "templates": templates,
             "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+            "thinking_mode": "default",
             "context_tokens": None, "context_ready": False, "usage_ready": False, **option_fields,
         }
     key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret)
@@ -230,6 +234,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
         "configured": True, "base_url": cfg.base_url, "model": cfg.model, "has_api_key": True,
         "api_key_masked": mask_secret(key), "system_prompt": cfg.system_prompt,
         "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+        "thinking_mode": agent_svc.thinking_mode_of(cfg),
         "context_tokens": cfg.context_tokens,
         "context_ready": bool(cfg.context_tokens and cfg.context_tokens >= 1024),
         "usage_ready": not missing, **option_fields,
@@ -244,6 +249,8 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
     base_url = agent_svc.validate_base_url(body.base_url)
     if not body.model.strip() or not body.system_prompt.strip():
         raise HTTPException(status_code=422, detail="模型名称与公共 System Prompt 不能为空")
+    if body.thinking_mode is not None and body.thinking_mode not in ("default", "on", "off"):
+        raise HTTPException(status_code=422, detail="思考模式取值应为 default / on / off")
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
@@ -275,6 +282,8 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
     cfg.context_tokens = int(context_tokens)
     for field, val in resolved.items():
         setattr(cfg, field, val)
+    if body.thinking_mode is not None:
+        cfg.enable_thinking = None if body.thinking_mode == "default" else body.thinking_mode == "on"
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)
@@ -300,6 +309,8 @@ def test_agent_config(
     from app.services import agent as agent_svc
 
     payload = body or AgentTestBody()
+    if payload.thinking_mode is not None and payload.thinking_mode not in ("default", "on", "off"):
+        raise HTTPException(status_code=422, detail="思考模式取值应为 default / on / off")
     return agent_svc.test_connection(
         db,
         user,
@@ -307,6 +318,7 @@ def test_agent_config(
         base_url=payload.base_url,
         model=payload.model,
         api_key=payload.api_key,
+        thinking_mode=payload.thinking_mode,
         transport=getattr(request.app.state, "llm_transport", None),
     )
 

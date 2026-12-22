@@ -116,6 +116,7 @@ class LLMClient:
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = 1,
         backoff_seconds: float = 0.5,
+        extra_body: dict | None = None,
         transport: httpx.BaseTransport | None = None,
         http_client: httpx.Client | None = None,
     ):
@@ -125,6 +126,7 @@ class LLMClient:
         self.timeout = float(timeout or DEFAULT_TIMEOUT)
         self.max_retries = max(0, int(max_retries))
         self.backoff_seconds = max(0.0, float(backoff_seconds))
+        self.extra_body = dict(extra_body or {})
         self.transport = transport
         self.http_client = http_client
 
@@ -159,6 +161,8 @@ class LLMClient:
         }
         if response_format:
             payload["response_format"] = response_format
+        if self.extra_body:
+            payload.update(self.extra_body)
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
         for attempt in range(self.max_retries + 1):
@@ -364,6 +368,8 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if self.extra_body:
+            payload.update(self.extra_body)
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
         for attempt in range(self.max_retries + 1):

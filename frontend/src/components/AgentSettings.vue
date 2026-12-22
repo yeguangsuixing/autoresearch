@@ -85,6 +85,15 @@
               <input id="opt-compact-keep" v-model.number="form.compact_keep_messages" data-testid="opt-compact-keep" type="number" min="2" max="100" step="1" />
               <small class="muted">更早的消息由模型滚动压缩为摘要，原文仍保留在对话记录中</small>
             </label>
+            <label class="span-all">
+              深度思考（enable_thinking）
+              <select id="opt-thinking" v-model="form.thinking_mode" data-testid="opt-thinking">
+                <option value="default">模型默认</option>
+                <option value="off">关闭（更快，推荐用于工具调用与仿真循环）</option>
+                <option value="on">开启（更强推理，耗时更长）</option>
+              </select>
+              <small class="muted">部分模型（如 Qwen3 系列）支持；思考型模型关闭后响应明显更快</small>
+            </label>
           </div>
         </details>
         <div class="between">
@@ -160,6 +169,7 @@ const DEFAULTS = {
   max_retries: 1,
   compact_ratio: 0.75,
   compact_keep_messages: 8,
+  thinking_mode: 'default',
 }
 const form = reactive({
   base_url: '',
@@ -223,6 +233,7 @@ function apply(data: any) {
   form.max_retries = data.max_retries ?? DEFAULTS.max_retries
   form.compact_ratio = data.compact_ratio ?? DEFAULTS.compact_ratio
   form.compact_keep_messages = data.compact_keep_messages ?? DEFAULTS.compact_keep_messages
+  form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
   roles.value = data.roles || []
   templates.value = [...(data.templates || ['', '', '', ''])]
   defaults.value = [...(data.defaults || ['', '', '', ''])]
@@ -253,6 +264,7 @@ async function testConnection() {
       base_url: form.base_url,
       model: form.model,
       api_key: form.api_key || undefined,
+      thinking_mode: form.thinking_mode,
     })
   } catch (e) {
     error.value = errText(e)
@@ -314,6 +326,7 @@ async function saveConfig() {
       max_retries: Math.round(Number(form.max_retries)),
       compact_ratio: Number(form.compact_ratio),
       compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
+      thinking_mode: form.thinking_mode,
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')
@@ -370,4 +383,5 @@ async function doPreview() {
 .adv-box { border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 12px; margin: 10px 0; background: #f9fbff; }
 .adv-box summary { cursor: pointer; font-size: 13px; color: #33475f; font-weight: 600; user-select: none; }
 .adv-box[open] summary { margin-bottom: 4px; }
+.span-all { grid-column: 1 / -1; }
 </style>

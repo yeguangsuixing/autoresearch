@@ -255,6 +255,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert saved["temperature"] == 0.4 and saved["max_output_tokens"] == 1600
     assert saved["compact_ratio"] == 0.75 and saved["compact_keep_messages"] == 8
     assert saved["timeout_seconds"] == 5.0 and saved["max_retries"] == 0
+    assert saved["thinking_mode"] == "default"
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
@@ -269,6 +270,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
             "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则",
             "context_tokens": 64000, "temperature": 0.9, "max_output_tokens": 2048,
             "timeout_seconds": 60, "max_retries": 2, "compact_ratio": 0.6, "compact_keep_messages": 4,
+            "thinking_mode": "off",
         },
     )
     assert r.status_code == 200, r.text
@@ -276,6 +278,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert saved["context_tokens"] == 64000 and saved["temperature"] == 0.9 and saved["max_output_tokens"] == 2048
     assert saved["timeout_seconds"] == 60.0 and saved["max_retries"] == 2
     assert saved["compact_ratio"] == 0.6 and saved["compact_keep_messages"] == 4
+    assert saved["thinking_mode"] == "off"
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
@@ -288,6 +291,12 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
         json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "temperature": 3},
     )
     assert r.status_code == 422 and "温度" in r.json()["detail"]
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "thinking_mode": "maybe"},
+    )
+    assert r.status_code == 422 and "思考模式" in r.json()["detail"]
 
     configure_agent(client, h_admin1, model="deepseek-ai/DeepSeek-V3")
     seen: list[httpx.Request] = []
@@ -313,6 +322,22 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert r.status_code == 200 and r.json()["ok"] is True
     assert str(seen[1].url) == "https://api.siliconflow.cn/v1/chat/completions"
     assert seen[1].headers["authorization"] == "Bearer sk-override"
+
+    # 深度思考开关：on 发送 enable_thinking=true，default 不发送该参数
+    r = client.post(
+        "/api/v1/me/agent-config/test",
+        headers=h_admin1,
+        json={"base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Qwen3.8-27B", "api_key": "sk-override", "thinking_mode": "on"},
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert json.loads(seen[2].content).get("enable_thinking") is True
+    r = client.post(
+        "/api/v1/me/agent-config/test",
+        headers=h_admin1,
+        json={"base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Qwen3.8-27B", "api_key": "sk-override", "thinking_mode": "default"},
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert "enable_thinking" not in json.loads(seen[3].content)
 
     def failing(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "invalid api key"}})

@@ -44,6 +44,8 @@ class AgentConfig(Base):
     max_output_tokens = Column(Integer, nullable=True)
     timeout_seconds = Column(Float, nullable=True)
     max_retries = Column(Integer, nullable=True)
+    # 深度思考开关（enable_thinking）：None=模型默认，True=开启，False=关闭
+    enable_thinking = Column(Boolean, nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     user = relationship("User", back_populates="agent_config")
 

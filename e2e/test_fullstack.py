@@ -123,6 +123,7 @@ def test_agent_settings_and_prompts(session, base_url):
     assert session.page.locator("#context-tokens").input_value() == "32000"
     assert session.page.locator("#opt-temperature").input_value() == "0.4"
     assert session.page.locator("#opt-compact-ratio").input_value() == "0.75"
+    assert session.page.locator("#opt-thinking").input_value() == "default"
     session.tid("save-agent").click()
     session.page.wait_for_timeout(600)
     assert "orbit-demo" in session.tid("open-settings").inner_text()
