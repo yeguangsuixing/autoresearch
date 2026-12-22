@@ -29,6 +29,8 @@ def settings(tmp_path):
         jwt_secret="test-secret-key-for-jwt-signing-0123456789",
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path / "no-dist"),
+        # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
+        llm_agents_enabled=False,
     )
 
 
@@ -154,6 +156,7 @@ def demo_app(tmp_path_factory):
         jwt_secret="test-secret-key-for-jwt-signing-0123456789",
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path_factory.mktemp("nodist")),
+        llm_agents_enabled=False,
     )
     application = create_app(settings)
     with TestClient(application) as c:

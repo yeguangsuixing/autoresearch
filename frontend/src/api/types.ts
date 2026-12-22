@@ -269,6 +269,14 @@ export interface ReportData {
     prev: number[]
   }
   sections: ReportSection[]
+  agent_report?: {
+    model: string
+    report: string
+    lesson: string
+    next_step: string
+    latency_ms: number
+    created_at: string
+  } | null
 }
 
 export interface ReviewData {

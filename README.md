@@ -55,7 +55,7 @@ cd ..\backend
 | 云川声学 | 沈言 `shen@yunchuan.example` | 企业管理员（车内降噪，跨企业不可见） |
 | 平台 | 平台管理员 `admin@orbit.example` | 平台管理员（企业与成员管理） |
 
-常用环境变量（前缀 `ORBIT_`）：`DATABASE_URL`（默认 `sqlite:///./orbit.db`）、`SIM_TICK_SECONDS`（默认 1.0）、`SIM_AUTOSTART`、`SEED_DEMO`、`JWT_SECRET`、`FERNET_SECRET`、`FRONTEND_DIST`、`LLM_TIMEOUT_SECONDS`（默认 45）、`LLM_MAX_RETRIES`（默认 1）、`LLM_RETRY_BACKOFF_SECONDS`（默认 0.5）。
+常用环境变量（前缀 `ORBIT_`）：`DATABASE_URL`（默认 `sqlite:///./orbit.db`）、`SIM_TICK_SECONDS`（默认 1.0）、`SIM_AUTOSTART`、`SEED_DEMO`、`JWT_SECRET`、`FERNET_SECRET`、`FRONTEND_DIST`、`LLM_TIMEOUT_SECONDS`（默认 45）、`LLM_MAX_RETRIES`（默认 1）、`LLM_RETRY_BACKOFF_SECONDS`（默认 0.5）、`LLM_AGENTS_ENABLED`（默认 true，设为 false 时四处 Agent 角色只走内置模板）、`LLM_SIM_TIMEOUT_SECONDS`（派发/实验回报在模拟线程内的超时上限，默认 20）、`LLM_CONTEXT_TOKENS`（模型上下文窗口估计，默认 32000）、`LLM_COMPACT_RATIO`（触发自动压缩的比例，默认 0.75）、`LLM_COMPACT_KEEP_MESSAGES`（压缩后保留的最近消息条数，默认 8）。
 
 ## 真实 Agent 接入（OpenAI 兼容 API）
 
@@ -79,9 +79,15 @@ cd ..\backend
 使用方式：
 
 1. 「Agent 设置」→ 选预设 → 填 Key → 「测试连接」→ 保存。
-2. 打开目标详情，在协调者面板点「Agent 规划」：后端用你的公共 System Prompt + 「协调者 → 实验 Agent」场景模板 + 目标上下文调用模型，要求返回 JSON 规划（方向判断、假设、候选方向 ideas、后续动作），结果存入 `agent_runs` 并显示在页面上。
-3. 之后每次派发实验，会按顺序采用规划中的方向（映射到项目已有的 6 个研究方向）并写入实验任务 Prompt；模型不可用或规划失败时自动回退到内置轮换逻辑，不阻塞模拟。
-4. 相关接口：`GET /api/v1/me/agent-presets`、`POST /api/v1/me/agent-config/test`、`POST /api/v1/goals/{id}/agent-plan`、`GET /api/v1/goals/{id}/agent-runs`。
+2. 配置好之后，四处角色会真实调用模型（均可单独回退，未配置、开关关闭或调用失败时自动回到原模板 / 模拟逻辑，不阻塞流程）：
+   - **新建 / 修改项目对话**：每轮消息由模型返回 JSON（`reply` + `updates`），后端校验领域与指标后写入草稿，模型回复气泡标注「Agent · 模型名」；失败时回退内置规则助手。
+   - **新建目标**：用「新建目标」模板 + 项目指标/阈值/测试集/资源上下文调用模型生成目标简报（`goal.brief`，页面「Prompt 快照」处展示）；失败时回退模板拼装文本。
+   - **训练中协调者派发**：每次派发新实验都由协调者模型给出唯一实验改动与假设（`agent_runs.kind = dispatch`），写入任务书与目标日志「协调者指派『…』」；失败时回退「Agent 规划」候选方向或内置轮换。派发调用超时上限由 `LLM_SIM_TIMEOUT_SECONDS` 控制、不重试，避免拖住调度。
+   - **实验 Agent 回报**：实验结束后由模型写回报正文、一句话经验与下一步建议（`agent_runs.kind = experiment`），经验写入知识库，报告抽屉末尾出现「实验 Agent 回报（模型生成）」章节；失败时报告与知识库沿用确定性模板。
+3. 协调者面板的「Agent 规划」按钮仍会一次性生成方向判断、假设、候选方向 ideas 与后续动作（`agent_runs.kind = plan`）。
+4. 相关接口：`GET /api/v1/me/agent-presets`、`POST /api/v1/me/agent-config/test`、`POST /api/v1/goals/{id}/agent-plan`、`GET /api/v1/goals/{id}/agent-runs`、`GET /api/v1/experiments/{id}/report`（含 `agent_report`）。
+
+**上下文超限与自动压缩**：提示按 `LLM_CONTEXT_TOKENS` 估算预算（中文按约 1 字 1 token、其余按约 3.6 字符 1 token 保守估算）。项目对话的较早消息在估算输入超过窗口的 `LLM_COMPACT_RATIO` 时自动压缩——用模型把「已有摘要 + 本轮移出的较早消息」滚动压成一段摘要存到草稿（`context_summary` / `summary_upto`），之后只发送摘要 + 最近 `LLM_COMPACT_KEEP_MESSAGES` 条原文，页面保留完整历史并在顶部显示压缩提示；摘要模型不可用时退化为确定性截断拼接。各类上下文负载（实验列表、经验、任务书等）超过预算时优先裁剪最大的列表；若上游仍返回「上下文超长」类错误（400/413，含中英文常见提示），自动把预算减半重建提示后重试一次，再失败才回退模板。已有数据库启动时会自动补上新增的可空列，无需手工迁移。
 
 请求经 httpx 发出，默认读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；超时与重试由上面的环境变量控制。失败信息（HTTP 状态、上游错误消息、超时、非 JSON 回复）会记录在目标日志和 `agent_runs` 中。
 
@@ -122,7 +128,7 @@ python tools\pack_zip.py --allow-dirty                  # 工作区有未提交�
 
 - **多租户与认证**：JWT 登录、企业/成员/平台管理员角色、跨企业 404 隔离、企业共享项目只读、审计日志。
 - **个人 Agent 配置**：Base URL / 模型 / API Key（Fernet 加密存储、脱敏返回）/ 公共 System Prompt；内置 SiliconFlow、OpenRouter、DeepSeek、百炼、方舟、智谱、Moonshot、Ollama 预设与「测试连接」；四套场景 Prompt（新建项目、修改项目、新建目标、协调者派发）支持编辑、重置、拼装预览。
-- **真实 Agent 规划**：OpenAI 兼容 Chat Completions 调用（超时、重试、`response_format` 回退、JSON 提取）；「Agent 规划」生成方向/假设/候选方案并落库，后续派发的实验采用规划方向，失败自动回退。
+- **真实 Agent 规划与角色接入**：OpenAI 兼容 Chat Completions 调用（超时、重试、`response_format` 回退、JSON 提取、上下文预算与自动压缩）；「Agent 规划」生成方向/假设/候选方案并落库；新建/修改项目对话、新建目标简报、协调者每次派发的任务方向、实验结束后的 Agent 回报与经验均真实调用模型并落库 `agent_runs`，失败自动回退模板 / 模拟。
 - **项目与对话**：新建/修改项目草稿、多轮消息、多目录训练数据源（名称/类别/目录/权重/来源）、独立测试集追加、配置版本与 D 版本快照（只影响后续派发的实验）、共享。
 - **目标与资源**：指标阈值、测试集锁定、CPU 并发或 GPU 每卡槽位（如 GPU 0×2 + GPU 2×3）、开始/暂停/恢复/终止、并发调整。
 - **模拟调度引擎**：异步补位、按槽位/设备派发、每 1 秒 tick 推进、完成即总结写入知识库、Checkpoint 保护、任务书 Prompt 快照。
@@ -134,6 +140,6 @@ python tools\pack_zip.py --allow-dirty                  # 工作区有未提交�
 
 ## 说明
 
-- 训练指标、路径、日志、Checkpoint 与资源消耗为后端确定性模拟数据；真实模型只参与「Agent 规划」，不改变打分与推进逻辑。
-- 后端测试用 `httpx.MockTransport` 模拟 OpenAI 兼容上游，不访问外网；E2E 中「测试连接 / Agent 规划」走 `api.example.invalid` 验证失败提示路径。
-- 单进程内使用全局写锁串行化目标变更与后台 tick，避免“全部停止”与自动补位交错；SQLite 开发/测试，模型保持 PostgreSQL 兼容；新增 `agent_runs` 表由 `create_all` 自动创建，已有数据库无需手工迁移。
+- 训练指标、路径、日志、Checkpoint、资源消耗、实验图谱与报告的确定性章节仍由后端模拟引擎生成；真实模型参与「Agent 规划」以及新建/修改项目对话、新建目标简报、派发任务方向、实验 Agent 回报，但不改变打分、指标与推进逻辑。
+- 后端测试用 `httpx.MockTransport` 模拟 OpenAI 兼容上游，不访问外网（`tests/conftest.py` 默认 `llm_agents_enabled=False`，`test_agent_llm.py` 中的角色用例单独打开）；E2E 中「测试连接 / Agent 规划」走 `api.example.invalid` 验证失败提示路径。
+- 单进程内使用全局写锁串行化目标变更与后台 tick，避免“全部停止”与自动补位交错；SQLite 开发/测试，模型保持 PostgreSQL 兼容；新增 `agent_runs` 表由 `create_all` 自动创建，已有数据库启动时自动补齐新增的可空列（如对话草稿的 `context_summary` / `summary_upto`），无需手工迁移。

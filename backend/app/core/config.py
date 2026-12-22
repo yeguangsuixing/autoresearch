@@ -20,6 +20,14 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 45.0
     llm_max_retries: int = 1
     llm_retry_backoff_seconds: float = 0.5
+    # 真实 Agent 角色调用：新建/修改项目对话、新建目标、协调者派发、实验 Agent 回报
+    llm_agents_enabled: bool = True
+    # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
+    llm_sim_timeout_seconds: float = 20.0
+    # 上下文预算：模型窗口估计值、自动压缩触发比例、压缩后保留的最近消息条数
+    llm_context_tokens: int = 32000
+    llm_compact_ratio: float = 0.75
+    llm_compact_keep_messages: int = 8
 
 
 @lru_cache

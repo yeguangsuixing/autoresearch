@@ -10,8 +10,15 @@
     <div class="chat-layout" style="margin-top: 12px">
       <section class="chat-box">
         <div ref="threadRef" class="thread" data-testid="chat-thread">
+          <div v-if="draft.context_summary" class="msg" data-testid="chat-compact-note">
+            <div class="who">✂ 上下文压缩</div>
+            <div class="bubble">
+              <small class="muted">较早的 {{ draft.summary_upto }} 条消息已自动压缩为摘要，原文仍保留在下方记录中：</small>
+              <div v-html="renderMd(draft.context_summary)" />
+            </div>
+          </div>
           <div v-for="(m, i) in draft.messages" :key="i" class="msg" :class="{ me: m.role === 'user' }">
-            <div class="who">{{ m.role === 'user' ? '我' : '◉ Orbit · 模拟助手' }}</div>
+            <div class="who">{{ m.role === 'user' ? '我' : m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · 模拟助手' }}</div>
             <div class="bubble" v-html="renderMd(m.content)" />
           </div>
         </div>
@@ -34,7 +41,7 @@
             @keydown="onKeydown"
           />
           <div class="between" style="margin-top: 6px">
-            <small>消息会直接由后端记录，不需要先配置 API；Prompt 注入快照可在右侧查看。</small>
+            <small>已配置模型时由真实 Agent 回复（失败或未配置回退内置助手）；Prompt 注入快照可在右侧查看。</small>
             <button class="primary" data-testid="chat-send" :disabled="sending || !input.trim()" @click="send">
               {{ sending ? '发送中…' : '发送 ↑' }}
             </button>

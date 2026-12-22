@@ -105,11 +105,15 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
+        "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
     }
 
 
-def _assistant(content: str) -> dict:
-    return {"role": "assistant", "content": content}
+def _assistant(content: str, agent: dict | None = None) -> dict:
+    msg = {"role": "assistant", "content": content}
+    if agent:
+        msg["agent"] = agent
+    return msg
 
 
 def _user(content: str) -> dict:
@@ -166,7 +170,40 @@ def _project_for_draft(db: Session, d: ConversationDraft):
     return db.get(Project, d.project_id) if d.project_id else None
 
 
-def send_message(db: Session, user: User, draft_id: int, text: str) -> dict:
+def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[list[str], list[str]]:
+    """把模型给出的档案字段更新写入草稿（逐项校验领域与指标），返回 (已记录, 未采纳)。"""
+    vals = list(d.values)
+    applied: list[str] = []
+    rejected: list[str] = []
+    short = {"名称": "项目名称", "任务": "研究任务", "环境": "运行环境", "数据": "数据与划分", "指标": "指标", "约束": "执行与约束"}
+    for raw_name, value in (updates or {}).items():
+        name = short.get(raw_name, raw_name)
+        if name not in FIELDS:
+            continue
+        idx = FIELDS.index(name)
+        v = str(value).strip()[: 80 if idx == 0 else 600]
+        if not v:
+            continue
+        if idx == 1:
+            if not ANY_DOMAIN.search(v):
+                rejected.append(name)
+                continue
+            if editing is not None and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain:
+                rejected.append(name)
+                continue
+        vals[idx] = v
+        applied.append(name)
+    if applied:
+        d.values = vals
+        domain = editing.domain if editing is not None else (1 if DOMAIN_WORDS.search(vals[1] or "") else 0)
+        nxt = next((i for i, x in enumerate(vals) if not x), -1)
+        if vals[1] and vals[4] and not keys_of(domain, vals[4]):
+            nxt = 4
+        d.index = nxt
+    return applied, rejected
+
+
+def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=None, transport=None) -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
@@ -179,32 +216,60 @@ def send_message(db: Session, user: User, draft_id: int, text: str) -> dict:
     inject = prompts.build_prompt(db, user.id, 1 if editing else 0, ctx)
     msgs = list(d.messages or [])
     msgs.append(_user(text))
-    m = PREFIX.match(text)
-    idx = ["名称", "任务", "环境", "数据", "指标", "约束"].index(m.group(1)) if m else d.index
-    v = m.group(2) if m else text
-    if idx < 0:
-        msgs.append(_assistant("请先点击要修改的资料项，或用 **环境：**、**数据：**、**指标：** 等前缀。"))
-    elif idx == 1 and (not ANY_DOMAIN.search(v) or (editing and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain)):
-        msgs.append(_assistant("请明确任务类型。已有项目不能跨领域修改。"))
+
+    llm_result = None
+    llm_error = ""
+    if settings is not None:
+        from app.providers.llm import LLMError
+        from app.services import agent as agent_svc
+
+        try:
+            llm_result = agent_svc.draft_chat_reply(db, user, d, text, settings=settings, transport=transport)
+        except LLMError as exc:
+            llm_error = exc.message[:200]
+
+    if llm_result is not None:
+        # 真实 Agent 回复：字段更新仍由后端校验后写入草稿
+        applied, rejected = _apply_agent_updates(d, editing, llm_result.get("updates") or {})
+        prefix = f"已记录 **{'、'.join(applied)}**。 " if applied else ""
+        content = (prefix + llm_result["reply"]).strip()
+        if rejected:
+            content += f"\n\n> 注意：{'、'.join(rejected)} 不符合项目领域或格式要求，未记录。"
+        meta = {"model": llm_result.get("model") or "", "latency_ms": int(llm_result.get("latency_ms") or 0)}
+        if llm_result.get("compacted"):
+            meta["compacted"] = True
+        msgs.append(_assistant(content, agent=meta))
+        inject = llm_result.get("prompt") or inject
     else:
-        vals = list(d.values)
-        vals[idx] = v
-        d.values = vals
-        domain = 1 if DOMAIN_WORDS.search(vals[1] or "") else 0
-        if editing:
-            domain = editing.domain
-        nxt = next((i for i, x in enumerate(vals) if not x), -1)
-        if vals[1] and vals[4] and not keys_of(domain, vals[4]):
-            nxt = 4
-        d.index = nxt
-        if nxt < 0:
-            reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
+        # 未配置模型 / 开关关闭 / 调用失败：沿用内置规则助手
+        m = PREFIX.match(text)
+        idx = ["名称", "任务", "环境", "数据", "指标", "约束"].index(m.group(1)) if m else d.index
+        v = m.group(2) if m else text
+        if idx < 0:
+            msgs.append(_assistant("请先点击要修改的资料项，或用 **环境：**、**数据：**、**指标：** 等前缀。"))
+        elif idx == 1 and (not ANY_DOMAIN.search(v) or (editing and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain)):
+            msgs.append(_assistant("请明确任务类型。已有项目不能跨领域修改。"))
         else:
-            extra = (" 支持 " + "、".join(NAMES[domain])) if nxt == 4 else ""
-            reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
-        msgs.append(_assistant(reply))
+            vals = list(d.values)
+            vals[idx] = v
+            d.values = vals
+            domain = 1 if DOMAIN_WORDS.search(vals[1] or "") else 0
+            if editing:
+                domain = editing.domain
+            nxt = next((i for i, x in enumerate(vals) if not x), -1)
+            if vals[1] and vals[4] and not keys_of(domain, vals[4]):
+                nxt = 4
+            d.index = nxt
+            if nxt < 0:
+                reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
+            else:
+                extra = (" 支持 " + "、".join(NAMES[domain])) if nxt == 4 else ""
+                reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
+            if llm_error:
+                reply += "\n\n（模型调用失败，已回退内置助手：" + llm_error + "）"
+            msgs.append(_assistant(reply))
     d.messages = msgs
-    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.message", detail={"draft_id": d.id, "field": idx}))
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.message", detail={"draft_id": d.id, "agent": bool(llm_result)}))
     db.flush()
     result = draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), project)
     result["last_prompt"] = inject

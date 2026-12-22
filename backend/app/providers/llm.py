@@ -26,6 +26,26 @@ class LLMError(Exception):
         self.retryable = retryable
 
 
+# Providers word "prompt exceeds the context window" differently; these hints cover
+# the common OpenAI-compatible gateways (SiliconFlow, OpenRouter, DeepSeek, DashScope,
+# Ollama, vLLM, Azure, ...), English and Chinese.
+CONTEXT_LENGTH_HINTS = (
+    "context length", "context_length", "context window", "context window is", "maximum context",
+    "max context", "too many tokens", "token limit", "reduce the length", "prompt is too long",
+    "input is too long", "exceeds the maximum", "maximum number of tokens", "prompt too long",
+    "上下文长度", "上下文超", "超出上下文", "超过最大长度", "超出最大", "token 数量超过", "输入过长",
+)
+
+
+def is_context_length_error(err: Exception) -> bool:
+    """True when the provider rejected the request because the prompt exceeded the model window."""
+    status = getattr(err, "status", None)
+    if status is not None and status not in (400, 413, 422):
+        return False
+    text = str(getattr(err, "message", err)).lower()
+    return any(h in text for h in CONTEXT_LENGTH_HINTS)
+
+
 def chat_url(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):

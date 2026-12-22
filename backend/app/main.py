@@ -20,7 +20,11 @@ log = logging.getLogger("orbit")
 
 def _tick_once(app: FastAPI) -> None:
     with app.state.session_factory() as db:
-        changed = run_tick(db)
+        changed = run_tick(
+            db,
+            settings=app.state.settings,
+            transport=getattr(app.state, "llm_transport", None),
+        )
         if changed:
             log.debug("tick changed goals: %s", changed)
 

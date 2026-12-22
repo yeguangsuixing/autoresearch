@@ -96,7 +96,8 @@ function fit() {
   const cw = wrap.clientWidth || 700
   const ch = wrap.clientHeight || 320
   const { width, height } = layout.value
-  const minK = props.mini ? 0.5 : 0.55
+  // 适配要保证整张图都进画布：行数多时允许缩到 d3-zoom 的下限，而不是卡在 0.55 导致最佳节点落在画布外
+  const minK = 0.05
   const k = Math.max(minK, Math.min((cw - 24) / width, (ch - 24) / height, 2))
   const tx = width * k <= cw ? (cw - width * k) / 2 : 16
   const ty = height * k <= ch ? (ch - height * k) / 2 : 16

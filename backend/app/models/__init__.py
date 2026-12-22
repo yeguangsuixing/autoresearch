@@ -101,6 +101,9 @@ class ConversationDraft(Base):
     ds_changed = Column(Boolean, default=False)
     index = Column(Integer, default=0)
     status = Column(String(20), default="draft")
+    # 对话历史自动压缩：较早消息的摘要，以及摘要覆盖到的消息条数（messages[0:summary_upto]）
+    context_summary = Column(Text, nullable=True)
+    summary_upto = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -223,7 +226,7 @@ class AgentRun(Base):
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    kind = Column(String(20), nullable=False, default="plan")  # plan | test
+    kind = Column(String(20), nullable=False, default="plan")  # plan | goal_brief | dispatch | experiment
     provider = Column(String(160), nullable=False, default="")
     base_url = Column(String(500), nullable=False, default="")
     model = Column(String(160), nullable=False, default="")

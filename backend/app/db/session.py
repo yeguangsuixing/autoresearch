@@ -5,7 +5,8 @@ from app.db.base import Base
 
 
 def make_engine(database_url: str):
-    connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
+    # SQLite：模型调用期间其他请求的写操作最多等待 30 秒而不是 5 秒后报 database is locked
+    connect_args = {"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite") else {}
     engine = create_engine(database_url, connect_args=connect_args, future=True)
     if database_url.startswith("sqlite"):
         from sqlalchemy import event
@@ -28,3 +29,24 @@ def init_schema(engine):
     import app.models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns(engine)
+
+
+def _add_missing_columns(engine):
+    """create_all 不会给已有表加列；这里为旧库补上后来新增的可空列（SQLite / PostgreSQL 通用）。"""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if table.name not in existing_tables:
+                continue
+            present = {c["name"] for c in inspector.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in present or not col.nullable or col.primary_key:
+                    continue
+                if col.default is not None and not col.default.is_scalar:
+                    continue
+                col_type = col.type.compile(engine.dialect)
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}'))

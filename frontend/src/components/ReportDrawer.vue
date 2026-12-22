@@ -190,6 +190,13 @@
                 <small v-else>暂无后续实验引用本实验（实验刚完成或结果未被采纳）。</small>
               </div>
 
+              <div v-else-if="b.type === 'agent_report'" class="agent-report" data-testid="agent-report-block">
+                <small class="muted">模型 {{ b.model }} · {{ b.latency_ms }} ms · {{ b.created_at }}（真实模型生成，与上方确定性模拟内容分开标注）</small>
+                <p style="white-space: pre-wrap">{{ b.text }}</p>
+                <p v-if="b.lesson"><b>写入知识库的经验：</b>{{ b.lesson }}</p>
+                <p v-if="b.next_step" class="muted"><b>下一步建议：</b>{{ b.next_step }}</p>
+              </div>
+
               <div v-else-if="b.type === 'domain'" class="domain-block">
                 <template v-if="b.domain === 1">
                   <h4>音频试听与对比（合成示意，非真实模型输出）</h4>

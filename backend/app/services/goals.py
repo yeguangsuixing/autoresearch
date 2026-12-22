@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
-from app.models import AgentConfig, AuditLog, Experiment, Goal, Project, ProjectConfigVersion, User
+from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, Project, ProjectConfigVersion, User
 from app.services import projects as proj
 from app.services import prompts
 from app.services.locks import with_goal_lock
@@ -44,7 +44,7 @@ def _publish(firm_id: int, kind: str, goal_id: int, extra: dict | None = None) -
 
 
 @with_goal_lock
-def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None) -> Goal:
+def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None, *, settings=None, transport=None) -> Goal:
     if user.firm_id is None:
         raise HTTPException(status_code=403, detail="平台管理员不能创建目标")
     previous = None
@@ -109,20 +109,29 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
             raise HTTPException(status_code=422, detail="并发数必须是整数")
         if n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
+    ctx = {
+        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": NAMES[project.domain], "阈值": target,
+        "当前基线": project.base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
+    }
+    fallback_brief = prompts.build_prompt(db, user.id, 2, ctx)
+    # 目标定义助手（真实模型）在写库前生成简报，避免模型调用期间占用数据库写事务；
+    # 未配置 / 失败时使用上面的模板文本
+    brief, brief_run = "", None
+    if settings is not None:
+        from app.services import agent as agent_svc
+
+        brief, brief_run = agent_svc.generate_goal_brief(db, user, ctx, settings=settings, transport=transport)
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=list(project.base_metrics), top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
-        held=[], from_goal_id=(previous.id if previous else None),
+        held=[], from_goal_id=(previous.id if previous else None), brief=(brief or fallback_brief),
     )
-    ctx = {
-        "项目": project.name, "目标": name, "指标": NAMES[project.domain], "阈值": target,
-        "测试": tests, "并发": n, "设备": slots,
-    }
-    goal.brief = prompts.build_prompt(db, user.id, 2, ctx)
     db.add(goal)
     db.flush()
+    if brief_run is not None:
+        db.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id, **brief_run))
     if previous:
         previous.state = "已修订"
         _log(previous, "已创建修订目标")
@@ -141,7 +150,7 @@ def _transition_error(goal: Goal, action: str) -> HTTPException:
 
 
 @with_goal_lock
-def start_goal(db: Session, user: User, goal_id: int) -> Goal:
+def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None) -> Goal:
     goal = get_owned_goal(db, user, goal_id)
     if goal.state != "待开始":
         raise _transition_error(goal, "开始研究")
@@ -149,7 +158,7 @@ def start_goal(db: Session, user: User, goal_id: int) -> Goal:
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置")
     goal.state = "研究中"
     _log(goal, "开始研究")
-    add_file = fill_goal(db, goal)
+    add_file = fill_goal(db, goal, settings=settings, transport=transport)
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.start", detail={"goal_id": goal.id, "dispatched": add_file}))
     db.commit()
     db.refresh(goal)
@@ -170,14 +179,14 @@ def pause_goal(db: Session, user: User, goal_id: int) -> Goal:
 
 
 @with_goal_lock
-def resume_goal(db: Session, user: User, goal_id: int) -> Goal:
+def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None) -> Goal:
     goal = get_owned_goal(db, user, goal_id)
     if goal.state != "已暂停":
         raise _transition_error(goal, "恢复研究")
     if goal.held:
         raise HTTPException(status_code=409, detail="存在冻结槽位，请使用人工干预的恢复派发")
     goal.state = "研究中"
-    fill_goal(db, goal)
+    fill_goal(db, goal, settings=settings, transport=transport)
     _log(goal, "恢复派发")
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)
@@ -209,7 +218,7 @@ def terminate_goal(db: Session, user: User, goal_id: int) -> Goal:
 
 
 @with_goal_lock
-def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
+def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
     goal = get_owned_goal(db, user, goal_id)
     if goal.held:
         raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
@@ -234,14 +243,14 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict) -> 
     goal.n = new
     _log(goal, f"调整并发 {cur} → {new}")
     if goal.state == "研究中":
-        fill_goal(db, goal)
+        fill_goal(db, goal, settings=settings, transport=transport)
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
 
 
 @with_goal_lock
-def intervene(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
+def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
     from app.db.base import utcnow
 
     goal = get_owned_goal(db, user, goal_id)
@@ -282,7 +291,7 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
         if len(goal.held) >= goal.n:
             goal.state = "干预中"
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
-        fill_goal(db, goal)
+        fill_goal(db, goal, settings=settings, transport=transport)
     elif action == "halt_all":
         guide = str(payload.get("guide", "") or "").strip()
         if guide:
@@ -308,7 +317,7 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
         goal.held = []
         goal.state = "研究中"
         _log(goal, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
-        fill_goal(db, goal)
+        fill_goal(db, goal, settings=settings, transport=transport)
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action=f"goal.intervene.{action}", detail={"goal_id": goal.id, "held": goal.held, "guide": goal.guide}))
     db.commit()
     db.refresh(goal)
@@ -317,14 +326,14 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
 
 
 @with_goal_lock
-def run_tick(db: Session, firm_id: int | None = None) -> list[int]:
+def run_tick(db: Session, firm_id: int | None = None, *, settings=None, transport=None) -> list[int]:
     changed: list[int] = []
     q = select(Goal).where(Goal.state.in_(["研究中", "已暂停", "干预中", "达标收尾"]))
     if firm_id is not None:
         q = q.where(Goal.firm_id == firm_id)
     goals = db.scalars(q).all()
     for goal in goals:
-        if tick_goal(db, goal):
+        if tick_goal(db, goal, settings=settings, transport=transport):
             changed.append(goal.id)
     db.commit()
     for gid in changed:

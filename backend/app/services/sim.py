@@ -288,7 +288,8 @@ def _note(goal: Goal, exp: Experiment, prev, v, status: str) -> str:
     return f"{IDEAS[a][exp.kind]} · {status}；相对当时最佳的指标变化：{delta}{tail}"
 
 
-def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None) -> None:
+def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None,
+                      *, settings=None, transport=None) -> None:
     project = goal.project
     a = project.domain
     k = exp.serial
@@ -324,14 +325,26 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if exps is None:
         exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     exp.refs_list = compute_refs(goal, exp, exps)
+    # 实验 Agent（真实模型）在实验结束后写回报与经验；未配置 / 失败时沿用确定性模板
+    report, report_run = None, None
+    if settings is not None:
+        from app.services.agent import experiment_agent_report
+
+        report, report_run = experiment_agent_report(
+            session, goal, exp, prev=prev, metrics=v, status=status, settings=settings, transport=transport
+        )
     if exp.id is None:
         session.flush()
     glog = list(goal.log or [])
+    if report and report_run is not None:
+        glog.insert(0, f"实验 Agent 回报 #{exp.serial}（{report_run.model}）· {(report.get('report') or '')[:80]}")
     glog.insert(0, f"#{exp.serial} 已总结 · {exp.note}")
     goal.log = glog
     lesson_type = "正向经验" if status == "刷新最佳" else ("工程 / 资源经验" if status == "失败" else "负向 / 边界经验")
     lesson = DIRS[a][exp.kind]["lesson"]
     lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
+    if report and report.get("lesson"):
+        lesson_txt = report["lesson"]
     session.add(KnowledgeEntry(
         firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
         code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
@@ -360,12 +373,16 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
     if agent_idea:
         title = str(agent_idea.get("title") or "").strip()
         change = str(agent_idea.get("change") or "").strip()
-        ctx["Agent 规划"] = f"{title}：{change}" if title and change else (title or change)
+        hypothesis = str(agent_idea.get("hypothesis") or "").strip()
+        text = f"{title}：{change}" if title and change else (title or change)
+        if hypothesis:
+            text = f"{text}（假设：{hypothesis}）"
+        ctx["Agent 规划"] = text
     return ctx
 
 
-def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> int:
-    from app.services.agent import plan_ideas
+def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None) -> int:
+    from app.services.agent import coordinator_dispatch, plan_ideas
     from app.services.prompts import build_task_prompt
 
     project = project or goal.project
@@ -382,15 +399,26 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> i
             break
         serial = goal.serial + 1
         goal.serial = serial
-        idea = agent_ideas[(serial - 1) % len(agent_ideas)] if agent_ideas else None
+        device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+        parent = next((e for e in exps if e.serial == goal.top), None)
+        is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
+        # 协调者（真实模型）为本次派发指定任务方向；未配置 / 失败时回退到「Agent 规划」或内置轮换
+        model_idea = None
+        if settings is not None:
+            model_idea, _run = coordinator_dispatch(
+                session, goal, serial=serial, slot=slot, device=device, warm_flag=is_warm, settings=settings, transport=transport
+            )
+        if model_idea is not None:
+            idea, idea_source = model_idea, "coordinator"
+        elif agent_ideas:
+            idea, idea_source = agent_ideas[(serial - 1) % len(agent_ideas)], "plan"
+        else:
+            idea, idea_source = None, ""
         idea_kind = idea.get("kind") if idea else None
         if isinstance(idea_kind, int) and 0 <= idea_kind < len(IDEAS[project.domain]):
             kind = idea_kind
         else:
             kind = (serial + goal.top) % 6
-        device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
-        parent = next((e for e in exps if e.serial == goal.top), None)
-        is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
         length = 23 + (serial * 17) % 41
         exp = Experiment(
             firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
@@ -406,7 +434,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> i
         )
         log = list(goal.log or [])
         dispatch = f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
-        if idea is not None:
+        if idea_source == "coordinator":
+            dispatch += f" · 协调者指派「{idea.get('title', '')}」"
+        elif idea_source == "plan":
             dispatch += f" · Agent 规划「{idea.get('title', '')}」"
         log.insert(0, dispatch)
         goal.log = log
@@ -416,7 +446,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> i
     return added
 
 
-def tick_goal(session: Session, goal: Goal) -> bool:
+def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) -> bool:
     changed = False
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     for exp in list(exps):
@@ -425,8 +455,8 @@ def tick_goal(session: Session, goal: Goal) -> bool:
         exp.t += 1
         changed = True
         if exp.t >= exp.length:
-            finish_experiment(session, goal, exp, exps)
-    if fill_goal(session, goal) > 0:
+            finish_experiment(session, goal, exp, exps, settings=settings, transport=transport)
+    if fill_goal(session, goal, settings=settings, transport=transport) > 0:
         changed = True
     if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
         goal.state = "已达成"

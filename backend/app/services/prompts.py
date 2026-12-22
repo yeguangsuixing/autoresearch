@@ -18,12 +18,16 @@ DEFAULTS = [
 def get_templates(db: Session, user_id: int) -> list[str]:
     rows = {r.role: r for r in db.scalars(select(PromptTemplate).where(PromptTemplate.user_id == user_id)).all()}
     out = []
+    added = False
     for i in range(4):
         if i not in rows:
             rows[i] = PromptTemplate(user_id=user_id, role=i, content=DEFAULTS[i])
             db.add(rows[i])
+            added = True
         out.append(rows[i].content)
-    db.flush()
+    if added:
+        # 只在首次补齐模板时 flush；常规读取不触发 flush，避免在模型调用前占用写事务
+        db.flush()
     return out
 
 

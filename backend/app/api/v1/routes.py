@@ -322,8 +322,11 @@ def get_draft(draft_id: int, user: User = Depends(get_current_user), db: Session
 
 
 @router.post("/projects/chat-drafts/{draft_id}/messages")
-def draft_message(draft_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    res = proj_svc.send_message(db, user, draft_id, body.text)
+def draft_message(draft_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = proj_svc.send_message(
+        db, user, draft_id, body.text,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     db.commit()
     return res
 
@@ -389,14 +392,20 @@ def project_message(project_id: int, body: MessageBody, user: User = Depends(get
 
 # ---------- goals & research ----------
 @router.post("/goals")
-def create_goal(body: GoalBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal = goal_svc.create_goal(db, user, body.model_dump())
+def create_goal(body: GoalBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal = goal_svc.create_goal(
+        db, user, body.model_dump(),
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal.id)
 
 
 @router.post("/goals/{goal_id}/revise")
-def revise_goal(goal_id: int, body: GoalBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal = goal_svc.create_goal(db, user, body.model_dump(), from_goal_id=goal_id)
+def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal = goal_svc.create_goal(
+        db, user, body.model_dump(), from_goal_id=goal_id,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal.id)
 
 
@@ -406,8 +415,11 @@ def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session =
 
 
 @router.post("/goals/{goal_id}/start")
-def start_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal_svc.start_goal(db, user, goal_id)
+def start_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.start_goal(
+        db, user, goal_id,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal_id)
 
 
@@ -418,8 +430,11 @@ def pause_goal(goal_id: int, user: User = Depends(get_current_user), db: Session
 
 
 @router.post("/goals/{goal_id}/resume")
-def resume_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal_svc.resume_goal(db, user, goal_id)
+def resume_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.resume_goal(
+        db, user, goal_id,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal_id)
 
 
@@ -430,7 +445,7 @@ def terminate_goal(goal_id: int, user: User = Depends(get_current_user), db: Ses
 
 
 @router.patch("/goals/{goal_id}/concurrency")
-def concurrency(goal_id: int, body: ConcurrencyBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload = {}
     if body.n is not None:
         payload["n"] = body.n
@@ -438,13 +453,19 @@ def concurrency(goal_id: int, body: ConcurrencyBody, user: User = Depends(get_cu
         payload["delta"] = body.delta
     else:
         raise HTTPException(status_code=422, detail="需提供 n 或 delta")
-    goal_svc.adjust_concurrency(db, user, goal_id, payload)
+    goal_svc.adjust_concurrency(
+        db, user, goal_id, payload,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal_id)
 
 
 @router.post("/goals/{goal_id}/interventions")
-def intervention(goal_id: int, body: InterventionBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal_svc.intervene(db, user, goal_id, body.model_dump())
+def intervention(goal_id: int, body: InterventionBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.intervene(
+        db, user, goal_id, body.model_dump(),
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
     return goal_svc.goal_detail(db, user, goal_id)
 
 
@@ -515,8 +536,33 @@ def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Sess
 
 @router.get("/experiments/{exp_id}/report")
 def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import agent as agent_svc
+
     goal, exp = _get_exp(db, user, exp_id)
-    return build_report(goal, exp, goal_svc._exps(db, goal))
+    report = build_report(goal, exp, goal_svc._exps(db, goal))
+    agent_report = agent_svc.latest_experiment_report(db, goal.id, exp.serial)
+    report["agent_report"] = agent_report
+    if agent_report:
+        # 追加到报告末尾，由报告抽屉按普通 section 渲染（模型生成内容，与确定性模拟章节区分）
+        report["sections"].append(
+            {
+                "key": "agent-report",
+                "title": "实验 Agent 回报（模型生成）",
+                "author": "executor",
+                "blocks": [
+                    {
+                        "type": "agent_report",
+                        "text": agent_report["report"],
+                        "lesson": agent_report["lesson"],
+                        "next_step": agent_report["next_step"],
+                        "model": agent_report["model"],
+                        "latency_ms": agent_report["latency_ms"],
+                        "created_at": agent_report["created_at"],
+                    }
+                ],
+            }
+        )
+    return report
 
 
 @router.get("/experiments/{exp_id}/review")
