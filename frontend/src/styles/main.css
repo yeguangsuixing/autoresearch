@@ -157,6 +157,23 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .chat-side .field{border-top:1px solid #eef1f6;padding:9px 0}
 .chat-side .field:first-of-type{border-top:0}
 .chat-side .field-val{white-space:pre-wrap;font-size:13px;color:#33475f;margin-top:4px;overflow-wrap:anywhere}
+/* 侧栏平铺展示：独立测试集 / 训练数据源 */
+.profile-stack{display:flex;flex-direction:column;gap:8px;margin:8px 0;min-width:0}
+.profile-sec{border:1px solid #dfe6f1;border-radius:10px;background:#fbfdff;padding:9px 10px;min-width:0}
+.profile-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;min-width:0}
+.profile-sec-head b{font-size:12.5px;color:#1c2f4a;min-width:0;overflow-wrap:anywhere}
+.profile-sec-head button{flex:0 0 auto;white-space:nowrap}
+.profile-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.profile-item{border:1px solid #d8e4fb;border-radius:10px;background:#fff;padding:7px 9px;font-size:12px;min-width:0;box-shadow:0 1px 2px rgba(16,32,56,.03)}
+.profile-item-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.profile-item-title b{font-weight:600;color:#1c2f4a;overflow-wrap:anywhere}
+.profile-badge{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:18px;padding:0 5px;border-radius:6px;background:#dbe7ff;color:#2455cc;font-size:10.5px;font-weight:600;flex:0 0 auto}
+.profile-tag{display:inline-block;font-size:11px;line-height:1.6;padding:0 7px;border-radius:9px;background:#eef2f8;color:#52657d;white-space:nowrap}
+.profile-source{display:inline-block;font-size:11px;line-height:1.6;padding:0 7px;border-radius:9px;background:#e8f0ff;color:#2455cc;white-space:nowrap}
+.profile-path{margin-top:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:#22344e;background:#f3f6fb;border:1px solid #e6edf6;border-radius:6px;padding:2px 6px;overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.profile-meta{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:#5a6e88}
+.profile-note{margin-top:3px;font-size:11.5px;color:#52657d;overflow-wrap:anywhere}
+.profile-empty{padding:9px 4px;text-align:center;font-size:12px;color:#7e8ea3;border:1px dashed #dbe4f2;border-radius:8px;background:#fff}
 .dataset-row{display:grid;grid-template-columns:1.1fr .8fr 1.4fr .7fr 1.1fr 1.6fr auto;gap:6px;align-items:center;margin-bottom:6px}
 .dataset-row input,.dataset-row textarea{padding:5px 8px;font-size:12px;border:1px solid #d5deeb;border-radius:7px;width:100%}
 .dataset-row select{padding:5px 24px 5px 8px;font-size:12px;border:1px solid #d5deeb;border-radius:7px;width:100%;min-height:29px;background-position:right 7px center}

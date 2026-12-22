@@ -58,6 +58,7 @@ DRAFT_TOOL_RULE = """可用工具：
 - update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），以及测试集与训练数据源，后端校验后写回草稿。
   · 测试集：[{"名称": "...", "路径": "/data/test_noise"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）。
   · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
+- read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
 - list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。
@@ -140,6 +141,15 @@ UPDATE_PROFILE_TOOL = {
             },
             "additionalProperties": False,
         },
+    },
+}
+
+READ_PROFILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_profile",
+        "description": "读取当前项目草稿的档案、训练数据源与独立测试集（只读）。修改、补充或核对档案/训练集/测试集之前，或用户询问当前已登记内容时调用。",
+        "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
     },
 }
 
@@ -298,7 +308,7 @@ RUN_BASH_TOOL = {
     },
 }
 
-DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS, RUN_BASH_TOOL]
+DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, READ_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS, RUN_BASH_TOOL]
 WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
 
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
@@ -1855,6 +1865,52 @@ def draft_agent_turn(
                     "ui": {"name": name, "label": "更新项目档案", "ok": ok, "summary": summary, "purpose": purpose},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+            elif name == "read_profile":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                from app.services.sim import FIELDS
+
+                short_names = list(PROFILE_FIELD_MAP.keys())
+                values = list(draft.values or [])
+                fields = {
+                    short: str(values[i]).strip() if i < len(values) and values[i] else ""
+                    for i, short in enumerate(short_names)
+                }
+                filled = sum(1 for v in fields.values() if v)
+                rows = [
+                    {
+                        "名称": r[0], "类别": r[1], "路径": r[2], "权重": r[3],
+                        "来源": _row_source_label(r[4]),
+                        "说明": r[5] if len(r) > 5 else "",
+                    }
+                    for r in (draft.rows or [])
+                ]
+                tests = [{"名称": t[0], "路径": t[1]} for t in (draft.tests or [])]
+                pending = (
+                    FIELDS[draft.index]
+                    if isinstance(draft.index, int) and 0 <= draft.index < len(FIELDS)
+                    else "无"
+                )
+                payload = {
+                    "kind": draft.kind,
+                    "档案": fields,
+                    "字段顺序": short_names,
+                    "已填字段数": filled,
+                    "是否齐全": filled == len(short_names),
+                    "当前待补字段": pending,
+                    "待补字段": [short for short, v in fields.items() if not v],
+                    "训练数据": rows,
+                    "测试集": tests,
+                }
+                content = json.dumps(payload, ensure_ascii=False)
+                summary = f"已填 {filled}/6 项 · {len(rows)} 个训练目录 · {len(tests)} 个测试集"
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "读取项目档案", "ok": True, "summary": summary, "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=True, summary=summary, purpose=purpose)
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({

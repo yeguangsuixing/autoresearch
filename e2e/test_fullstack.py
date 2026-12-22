@@ -118,6 +118,11 @@ def wait_until(predicate, timeout=60, interval=0.1, message="条件未在超时�
     raise AssertionError(f"{message}（最后结果：{last}）")
 
 
+def flat_text(text: str) -> str:
+    """把多行/多空白文本归一化为单空格，便于断言平铺列表内容。"""
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def test_auth_tenant_and_identity_switch(session, base_url):
     session.login_demo(1)  # 星河智能 / 林澈
     session.wait_overview()
@@ -213,23 +218,60 @@ def test_create_project_via_chat_and_modify(session, base_url):
     session.page.wait_for_url("**/chat/*")
     session.wait_for(session.tid("chat-thread"))
 
+    # 项目档案右栏平铺展示独立测试集与训练数据源，无需点击任何按钮
+    tests_section = session.wait_for(session.tid("chat-tests-section"))
+    rows_section = session.wait_for(session.tid("chat-rows-section"))
+    assert tests_section.is_visible() and rows_section.is_visible()
+    test_items = session.page.locator('[data-testid="chat-test-item"]')
+    row_items = session.page.locator('[data-testid="chat-row-item"]')
+    assert "独立测试集（1）" in flat_text(tests_section.inner_text())
+    assert test_items.count() == 1
+    first_test = flat_text(test_items.nth(0).inner_text())
+    assert "基准测试集" in first_test and "/data/test" in first_test
+    assert session.tid("chat-test-item-0").inner_text().strip() == "T1"
+    assert "测试集 · 1 / 追加" in session.tid("chat-tests-btn").inner_text()
+    # 新草稿尚无训练数据目录：平铺区显示空状态文案
+    assert row_items.count() == 0
+    assert "尚未登记训练数据目录" in rows_section.inner_text()
+    assert "编辑 · 0 个目录" in session.tid("chat-rows-btn").inner_text()
+
+    # 点击「编辑 · N 个目录」仍打开数据源编辑对话框
     session.tid("chat-rows-btn").click()
     session.wait_for(session.tid("dataset-add"))
     for i in range(3):
         session.tid("dataset-add").click()
     rows = [
-        ("主训练集", "语音", "/data/train", "3"),
-        ("增强集", "合成", "/data/aug", "1"),
-        ("补充数据", "本地", "/data/extra", "2"),
+        ("主训练集", "语音", "/data/train", "3", "0", ""),
+        ("增强集", "合成", "/data/aug", "1", "1", "固定种子扩增"),
+        ("补充数据", "本地", "/data/extra", "2", "0", ""),
     ]
-    for i, (name, cat, path, weight) in enumerate(rows):
+    for i, (name, cat, path, weight, source, note) in enumerate(rows):
         session.tid(f"ds-name-{i}").fill(name)
         session.tid(f"ds-category-{i}").fill(cat)
         session.tid(f"ds-path-{i}").fill(path)
         session.tid(f"ds-weight-{i}").fill(weight)
+        session.tid(f"ds-source-{i}").select_option(source)
+        if note:
+            session.tid(f"ds-note-{i}").fill(note)
     session.tid("dataset-save").click()
     session.wait_tid_text("chat-rows-btn", "3 个目录")
-    assert "3 个目录" in session.tid("chat-rows-btn").inner_text()
+    assert "编辑 · 3 个目录" in session.tid("chat-rows-btn").inner_text()
+
+    # 保存后无需再点按钮：右栏立即平铺 3 行训练数据源（名称/类别/来源/路径/权重/采样占比/说明）
+    session.page.wait_for_function(
+        "() => document.querySelectorAll('[data-testid=\"chat-row-item\"]').length === 3",
+        timeout=15000,
+    )
+    assert "训练数据源（3 个目录）" in flat_text(session.tid("chat-rows-section").inner_text())
+    row_texts = [flat_text(t) for t in session.page.locator('[data-testid="chat-row-item"]').all_inner_texts()]
+    assert len(row_texts) == 3
+    for token in ("主训练集", "语音", "本地目录", "/data/train", "权重 3", "采样占比 50.0%"):
+        assert token in row_texts[0], row_texts[0]
+    for token in ("增强集", "合成", "Agent 生成", "/data/aug", "权重 1", "采样占比 16.7%", "说明：固定种子扩增"):
+        assert token in row_texts[1], row_texts[1]
+    for token in ("补充数据", "本地", "本地目录", "/data/extra", "权重 2", "采样占比 33.3%"):
+        assert token in row_texts[2], row_texts[2]
+    assert "说明：" not in row_texts[0] and "说明：" not in row_texts[2]
 
     answers = [
         "名称：声学实验项目 A",
@@ -246,12 +288,23 @@ def test_create_project_via_chat_and_modify(session, base_url):
         session.wait_for(session.page.locator('[data-testid="chat-thread"] .msg').nth(before + 1))
     assert session.tid("chat-confirm").is_enabled()
 
+    # 点击「测试集 · N / 追加」仍打开追加对话框；追加后平铺列表立即刷新
     session.tid("chat-tests-btn").click()
     session.tid("chat-test-name").fill("噪声场景")
     session.tid("chat-test-path").fill("/data/test_noise")
     session.tid("chat-test-save").click()
     session.wait_tid_text("chat-tests-btn", "2 / 追加")
-    assert "2 / 追加" in session.tid("chat-tests-btn").inner_text()
+    assert "测试集 · 2 / 追加" in session.tid("chat-tests-btn").inner_text()
+    session.page.wait_for_function(
+        "() => document.querySelectorAll('[data-testid=\"chat-test-item\"]').length === 2",
+        timeout=15000,
+    )
+    test_texts = [flat_text(t) for t in session.page.locator('[data-testid="chat-test-item"]').all_inner_texts()]
+    assert "基准测试集" in test_texts[0] and "/data/test" in test_texts[0]
+    assert "噪声场景" in test_texts[1] and "/data/test_noise" in test_texts[1]
+    assert session.tid("chat-test-item-0").inner_text().strip() == "T1"
+    assert session.tid("chat-test-item-1").inner_text().strip() == "T2"
+    assert "独立测试集（2）" in flat_text(session.tid("chat-tests-section").inner_text())
 
     session.tid("chat-confirm").click()
     session.page.wait_for_url("**/projects/*")
@@ -267,6 +320,14 @@ def test_create_project_via_chat_and_modify(session, base_url):
     session.page.wait_for_url("**/chat/*")
     session.wait_for(session.tid("chat-fieldval-0"))
     assert "声学实验项目 A" in session.tid("chat-fieldval-0").inner_text()
+    # 修改草稿页同样平铺展示已有测试集与训练数据源
+    edit_rows = [flat_text(t) for t in session.page.locator('[data-testid="chat-row-item"]').all_inner_texts()]
+    edit_tests = [flat_text(t) for t in session.page.locator('[data-testid="chat-test-item"]').all_inner_texts()]
+    assert len(edit_rows) == 3 and len(edit_tests) == 2
+    assert "Agent 生成" in edit_rows[1] and "说明：固定种子扩增" in edit_rows[1]
+    assert "噪声场景" in edit_tests[1] and "/data/test_noise" in edit_tests[1]
+    assert "编辑 · 3 个目录" in session.tid("chat-rows-btn").inner_text()
+    assert "测试集 · 2 / 追加" in session.tid("chat-tests-btn").inner_text()
     before = session.page.locator('[data-testid="chat-thread"] .msg').count()
     session.tid("chat-input").fill("环境：CPU 16 核")
     session.tid("chat-send").click()

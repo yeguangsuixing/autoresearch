@@ -834,6 +834,78 @@ def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, 
     assert len(draft["rows"]) == 2 and draft["rows"][0][3] == 5.0
 
 
+def test_read_profile_tool_returns_draft_state(client, h_admin1, app, install_llm, enable_roles):
+    """read_profile 只读返回当前草稿档案、训练数据源与独立测试集。"""
+    configure_agent(client, h_admin1)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    r = client.put(
+        f"/api/v1/projects/chat-drafts/{d['id']}/rows",
+        headers=h_admin1,
+        json={"rows": [
+            ["主训练集", "语音", "/data/train", 3, 0, ""],
+            ["增强集", "合成", "/data/aug", 1, 1, "固定种子扩增"],
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{d['id']}/tests",
+        headers=h_admin1,
+        json={"name": "噪声场景", "path": "/data/test_noise"},
+    )
+    assert r.status_code == 200, r.text
+
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            params = next(
+                t["function"]["parameters"] for t in body["tools"]
+                if t["function"]["name"] == "read_profile"
+            )
+            props = params["properties"]
+            assert "purpose" in props and props["purpose"]["type"] == "string"
+            assert set(params.get("required", [])) <= {"purpose"}
+            assert params.get("additionalProperties") is False
+            return _sse_response(*_sse_tool("read_profile", {"purpose": "核对当前训练集与测试集"}, call_id="rp1"))
+        last = body["messages"][-1]
+        assert last.get("role") == "tool"
+        data = json.loads(last["content"])
+        assert data["kind"] == "new"
+        assert data["字段顺序"] == ["名称", "任务", "环境", "数据", "指标", "约束"]
+        assert data["档案"]["数据"] == "已登记训练目录，验证与测试集独立固定"
+        assert data["档案"]["名称"] == ""
+        assert data["已填字段数"] == 1 and data["是否齐全"] is False
+        assert data["当前待补字段"] == "项目名称"
+        rows = {x["路径"]: x for x in data["训练数据"]}
+        assert rows["/data/train"]["名称"] == "主训练集" and rows["/data/train"]["来源"] == "本地目录"
+        assert rows["/data/aug"]["来源"] == "Agent 生成" and rows["/data/aug"]["说明"] == "固定种子扩增"
+        assert {"名称": "噪声场景", "路径": "/data/test_noise"} in data["测试集"]
+        return _sse_response(*_sse_text("已核对当前档案。"))
+
+    install_llm(handler)
+    events = _post_stream(client, h_admin1, d["id"], {"text": "现在训练集和测试集分别是什么？"})
+    call_ev = next(e for e in events if e["type"] == "tool_call")
+    assert call_ev["name"] == "read_profile" and call_ev["purpose"] == "核对当前训练集与测试集"
+    result_ev = next(e for e in events if e["type"] == "tool_result")
+    assert result_ev["ok"] is True and result_ev["purpose"] == "核对当前训练集与测试集"
+    assert "训练目录" in result_ev["summary"] and "测试集" in result_ev["summary"]
+    assert result_ev["summary"] == "已填 1/6 项 · 2 个训练目录 · 2 个测试集"
+    done = events[-1]
+    assert done["type"] == "done"
+    tool_ui = next(
+        m["ui"] for m in done["draft"]["messages"]
+        if m["role"] == "tool" and m["ui"]["name"] == "read_profile"
+    )
+    assert tool_ui["label"] == "读取项目档案" and tool_ui["ok"] is True
+    assert tool_ui["purpose"] == "核对当前训练集与测试集"
+    assert "训练目录" in tool_ui["summary"]
+    last_msg = done["draft"]["messages"][-1]
+    assert last_msg["role"] == "assistant" and last_msg["content"] == "已核对当前档案。"
+    assert len(calls) == 2
+
+
 def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, enable_roles, tmp_path):
     configure_agent(client, h_admin1)
     proj = tmp_path / "train_proj"
@@ -1377,6 +1449,9 @@ def test_all_tools_declare_purpose_and_helper_fallbacks():
     for tool in [*DRAFT_TOOLS, *WORKSPACE_TOOLS]:
         props = tool["function"]["parameters"]["properties"]
         assert "purpose" in props and props["purpose"]["type"] == "string", tool["function"]["name"]
+    draft_names = {t["function"]["name"] for t in DRAFT_TOOLS}
+    workspace_names = {t["function"]["name"] for t in WORKSPACE_TOOLS}
+    assert "read_profile" in draft_names and "read_profile" not in workspace_names
     assert _tool_purpose({"purpose": "  查看日志  "}) == "查看日志"
     assert _tool_purpose({"description": "兼容说明"}) == "兼容说明"
     assert _tool_purpose({"purpose": "长" * 100}) == "长" * 80

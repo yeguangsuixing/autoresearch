@@ -106,11 +106,47 @@
           <h2 style="margin: 0">项目档案　{{ draft.values.filter(Boolean).length }}/6</h2>
           <span class="tag gray">{{ draft.ready ? '资料完整' : '待补齐' }}</span>
         </div>
-        <div class="row" style="margin: 8px 0">
-          <button class="small" data-testid="chat-tests-btn" @click="testOpen = true">测试集 · {{ draft.tests.length }} / 追加</button>
-          <button class="small" data-testid="chat-rows-btn" @click="rowsOpen = true">训练数据源 · {{ draft.rows.length }} 个目录</button>
+        <div class="profile-stack">
+          <div class="profile-sec" data-testid="chat-tests-section">
+            <div class="profile-sec-head">
+              <b>独立测试集（{{ draft.tests.length }}）</b>
+              <button class="small" data-testid="chat-tests-btn" @click="testOpen = true">测试集 · {{ draft.tests.length }} / 追加</button>
+            </div>
+            <div v-if="draft.tests.length" class="profile-list">
+              <div v-for="(t, i) in draft.tests" :key="i" class="profile-item" data-testid="chat-test-item">
+                <div class="profile-item-title">
+                  <span class="profile-badge" :data-testid="'chat-test-item-' + i">T{{ i + 1 }}</span>
+                  <b>{{ t[0] }}</b>
+                </div>
+                <div class="profile-path">{{ t[1] }}</div>
+              </div>
+            </div>
+            <div v-else class="profile-empty">尚未登记独立测试集</div>
+          </div>
+          <div class="profile-sec" data-testid="chat-rows-section">
+            <div class="profile-sec-head">
+              <b>训练数据源（{{ draft.rows.length }} 个目录）</b>
+              <button class="small" data-testid="chat-rows-btn" @click="rowsOpen = true">编辑 · {{ draft.rows.length }} 个目录</button>
+            </div>
+            <div v-if="draft.rows.length" class="profile-list">
+              <div v-for="(r, i) in draft.rows" :key="i" class="profile-item" data-testid="chat-row-item">
+                <div class="profile-item-title">
+                  <b>{{ r[0] }}</b>
+                  <span v-if="r[1]" class="profile-tag">{{ r[1] }}</span>
+                  <span class="profile-source">{{ sourceLabel(r[4]) }}</span>
+                </div>
+                <div class="profile-path">{{ r[2] }}</div>
+                <div class="profile-meta">
+                  <span>权重 {{ r[3] }}</span>
+                  <span>采样占比 {{ ratioOf(draft.rows, r) }}</span>
+                </div>
+                <div v-if="r[5]" class="profile-note">说明：{{ r[5] }}</div>
+              </div>
+            </div>
+            <div v-else class="profile-empty">尚未登记训练数据目录</div>
+          </div>
         </div>
-        <small>需登记至少一个训练数据目录。点击任意资料项，通过对话补充或更正。</small>
+        <small>上方已平铺展示独立测试集与训练数据源；需登记至少一个训练数据目录。点击下方任意资料项，通过对话补充或更正。</small>
         <div v-for="(f, i) in fields" :key="f" class="field">
           <button class="link" style="padding: 0; font-weight: 600" :data-testid="'chat-field-' + i" @click="pickField(i)">{{ f }} ↗</button>
           <div class="field-val" :data-testid="'chat-fieldval-' + i">{{ draft.values[i] || '待补充' }}</div>
@@ -221,12 +257,17 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamRequest } from '../api/client'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
-import { errText } from '../utils/format'
+import { errText, ratioOf } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
 const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
+const ROW_SOURCES = ['本地目录', 'Agent 生成', '公网下载']
+
+function sourceLabel(v: any) {
+  return ROW_SOURCES[Number(v)] || ROW_SOURCES[0]
+}
 
 interface QuestionItem {
   question: string
@@ -288,6 +329,7 @@ function renderMd(text: string) {
 
 function toolName(name: string) {
   if (name === 'update_profile') return '更新项目档案'
+  if (name === 'read_profile') return '读取项目档案'
   if (name === 'ask_user') return '提问用户（Question Tool）'
   if (name === 'list_files') return '列出文件'
   if (name === 'read_file') return '读取文件'
