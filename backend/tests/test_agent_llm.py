@@ -680,9 +680,13 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
         assert body["temperature"] == 0.4 and body["max_tokens"] == 1600
         tool_names = {t["function"]["name"] for t in body["tools"]}
         assert {"update_profile", "ask_user"} <= tool_names
+        # 每个工具都声明了 purpose 参数，便于模型说明调用目的
+        for t in body["tools"]:
+            props = t["function"]["parameters"]["properties"]
+            assert "purpose" in props and props["purpose"]["type"] == "string", t["function"]["name"]
         if body["messages"][-1].get("role") == "tool":
             return _sse_response(*_sse_text("好的，已了解。请问研究对象是什么任务？"))
-        return _sse_response(*_sse_tool("update_profile", {"名称": "声学实验项目 A"}))
+        return _sse_response(*_sse_tool("update_profile", {"名称": "声学实验项目 A", "purpose": "记录项目名称"}))
 
     install_llm(handler)
     d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
@@ -690,9 +694,11 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     kinds = [e["type"] for e in events]
     assert "text" in kinds and "tool_call" in kinds and "tool_result" in kinds and kinds[-1] == "done"
     call_ev = next(e for e in events if e["type"] == "tool_call")
-    assert call_ev["name"] == "update_profile" and call_ev["arguments"] == {"名称": "声学实验项目 A"}
+    assert call_ev["name"] == "update_profile" and call_ev["arguments"] == {"名称": "声学实验项目 A", "purpose": "记录项目名称"}
+    assert call_ev["purpose"] == "记录项目名称"
     result_ev = next(e for e in events if e["type"] == "tool_result")
     assert result_ev["ok"] is True and "已记录：项目名称" in result_ev["summary"]
+    assert result_ev["purpose"] == "记录项目名称"
     # 文本是逐段流式推送的，拼起来就是完整回复
     assert len([e for e in events if e["type"] == "text"]) >= 2
     streamed = "".join(e["delta"] for e in events if e["type"] == "text")
@@ -703,6 +709,10 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     assert last["role"] == "assistant" and last["agent"]["model"] == "orbit-demo"
     assert "请问研究对象" in last["content"]
     assert "【新建项目】" in done["last_prompt"] and "名称：声学实验项目 A" in done["last_prompt"]
+    assert "purpose" in done["last_prompt"]
+    # 工具结果消息的前端展示信息里带上 purpose，刷新页面后仍能看到调用目的
+    tool_ui = next(m["ui"] for m in done["draft"]["messages"] if m["role"] == "tool")
+    assert tool_ui["purpose"] == "记录项目名称"
     # 第二轮请求带上了 assistant tool_calls 与 tool 结果
     msgs = calls[1]["messages"]
     tc_msg = next(m for m in msgs if m["role"] == "assistant" and m.get("tool_calls"))
@@ -738,6 +748,90 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     # 非流式 /messages 同样直接报错（502 + 具体原因）
     r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务：CNN 图像分类"})
     assert r.status_code == 502 and "HTTP 500" in r.json()["detail"] and "upstream down" in r.json()["detail"]
+
+
+def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, install_llm, enable_roles):
+    """update_profile 支持结构化写入独立测试集与训练数据源（整体替换 / 追加更新 / 校验失败反馈）。"""
+    configure_agent(client, h_admin1)
+    calls: list[dict] = []
+    state = {"step": 0}
+    rows = [
+        {"名称": "主训练集", "类别": "语音", "路径": "/data/train", "权重": 3, "来源": "本地目录"},
+        {"名称": "增强集", "类别": "合成", "路径": "/data/aug", "权重": 1, "来源": "Agent 生成", "说明": "固定种子扩增"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if body["messages"][-1].get("role") != "tool":
+            state["step"] += 1
+            if state["step"] == 1:
+                return _sse_response(*_sse_tool("update_profile", {
+                    "purpose": "记录训练数据与测试集",
+                    "训练集": rows,
+                    "测试集": [{"名称": "噪声场景", "路径": "/data/test_noise"}],
+                }, call_id="u1"))
+            if state["step"] == 2:
+                return _sse_response(*_sse_tool("update_profile", {
+                    "purpose": "调整训练权重并更新测试集路径",
+                    "追加训练集": [{"名称": "主训练集", "类别": "语音", "路径": "/data/train", "权重": 5}],
+                    "测试集": [{"名称": "噪声场景", "路径": "/data/test_noise_v2"}],
+                }, call_id="u2"))
+            if state["step"] == 3:
+                # 测试集目录与训练目录冲突 → 拒绝且不改动草稿
+                return _sse_response(*_sse_tool("update_profile", {
+                    "purpose": "尝试登记与训练目录冲突的测试集",
+                    "测试集": [{"名称": "冲突测试", "路径": "/data/train"}],
+                }, call_id="u3"))
+            return _sse_response(*_sse_tool("update_profile", {
+                "purpose": "尝试写入零权重训练数据",
+                "训练集": [{"名称": "零权重", "类别": "语音", "路径": "/data/zero", "权重": 0}],
+            }, call_id="u4"))
+        return _sse_response(*_sse_text("已更新。"))
+
+    install_llm(handler)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": "训练目录 /data/train 权重 3，/data/aug 权重 1；测试集 /data/test_noise"})
+    props = next(
+        t["function"]["parameters"]["properties"] for t in calls[0]["tools"]
+        if t["function"]["name"] == "update_profile"
+    )
+    assert {"测试集", "追加测试集", "训练集", "追加训练集"} <= set(props)
+    assert "名称" in props["训练集"]["items"]["properties"] and "权重" in props["训练集"]["items"]["properties"]
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert result["ok"] is True and "已记录：训练集、测试集" in result["summary"]
+    draft = events[-1]["draft"]
+    assert draft["rows"] == [
+        ["主训练集", "语音", "/data/train", 3.0, 0, ""],
+        ["增强集", "合成", "/data/aug", 1.0, 1, "固定种子扩增"],
+    ]
+    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise"]]
+    assert draft["values"][3] == "已登记训练目录，验证与测试集独立固定"
+
+    events = _post_stream(client, h_admin1, d["id"], {"text": "主训练集权重改成 5，噪声测试集目录换成 /data/test_noise_v2"})
+    # 下一轮请求的上下文里完整展示训练数据源（含来源与说明）和测试集
+    ctx_prompt = calls[2]["messages"][0]["content"]
+    assert "训练数据" in ctx_prompt and "测试集" in ctx_prompt
+    assert "Agent 生成" in ctx_prompt and "固定种子扩增" in ctx_prompt and "噪声场景" in ctx_prompt
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert result["ok"] is True and "已记录：训练集、测试集" in result["summary"]
+    draft = events[-1]["draft"]
+    assert draft["rows"][0] == ["主训练集", "语音", "/data/train", 5.0, 0, ""]
+    assert draft["rows"][1][3] == 1.0
+    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise_v2"]]
+
+    events = _post_stream(client, h_admin1, d["id"], {"text": "测试集用 /data/train"})
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert result["ok"] is False and "未采纳：测试集" in result["summary"] and "与训练数据目录相同" in result["summary"]
+    draft = events[-1]["draft"]
+    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise_v2"]]
+    assert draft["rows"][0][3] == 5.0
+
+    events = _post_stream(client, h_admin1, d["id"], {"text": "训练集只保留零权重数据"})
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert result["ok"] is False and "未采纳：训练集" in result["summary"] and "权重" in result["summary"]
+    draft = events[-1]["draft"]
+    assert len(draft["rows"]) == 2 and draft["rows"][0][3] == 5.0
 
 
 def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, enable_roles, tmp_path):
@@ -1221,7 +1315,7 @@ def test_ask_user_multiple_questions(client, h_admin1, app, install_llm, enable_
         last = body["messages"][-1]
         if last.get("role") == "tool" and last.get("tool_call_id") == "ask_multi":
             return _sse_response(*_sse_text("明白了：文本分类任务，CPU 训练，不用自定义指标。"))
-        return _sse_response(*_sse_tool("ask_user", {"questions": [
+        return _sse_response(*_sse_tool("ask_user", {"purpose": "确认任务与训练环境", "questions": [
             {"question": "这个项目主要处理什么任务？", "options": [
                 {"label": "文本分类", "description": "NLP 分类"},
                 {"label": "语音降噪", "description": "声学任务"},
@@ -1240,12 +1334,15 @@ def test_ask_user_multiple_questions(client, h_admin1, app, install_llm, enable_
     assert q["questions"][2]["question"] == "是否需要自定义指标？"
     # 兼容旧字段：第一个问题
     assert q["question"] == "这个项目主要处理什么任务？" and q["options"][0]["label"] == "文本分类"
+    assert q["purpose"] == "确认任务与训练环境"
     done = events[-1]
     assert done["type"] == "done" and done["pending_question"]["id"] == q["question_id"]
     assert len(done["pending_question"]["questions"]) == 3
     assert done["pending_question"]["question"] == "这个项目主要处理什么任务？"
+    assert done["pending_question"]["purpose"] == "确认任务与训练环境"
     reloaded = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
     assert len(reloaded["pending_question"]["questions"]) == 3
+    assert reloaded["pending_question"]["purpose"] == "确认任务与训练环境"
 
     # 超过 6 个问题只保留前 6 个
     def handler_many(request: httpx.Request) -> httpx.Response:
@@ -1270,7 +1367,21 @@ def test_ask_user_multiple_questions(client, h_admin1, app, install_llm, enable_
     assert done["type"] == "done" and done["pending_question"] is None
     tool_msgs = [m for m in done["draft"]["messages"] if m["role"] == "tool"]
     assert tool_msgs[-1]["tool_call_id"] == "ask_multi" and tool_msgs[-1]["content"] == answer
+    assert tool_msgs[-1]["ui"]["purpose"] == "确认任务与训练环境"
     assert seen[-1]["messages"][-1]["role"] == "tool" and seen[-1]["messages"][-1]["content"] == answer
+
+
+def test_all_tools_declare_purpose_and_helper_fallbacks():
+    from app.services.agent import DRAFT_TOOLS, WORKSPACE_TOOLS, _tool_purpose
+
+    for tool in [*DRAFT_TOOLS, *WORKSPACE_TOOLS]:
+        props = tool["function"]["parameters"]["properties"]
+        assert "purpose" in props and props["purpose"]["type"] == "string", tool["function"]["name"]
+    assert _tool_purpose({"purpose": "  查看日志  "}) == "查看日志"
+    assert _tool_purpose({"description": "兼容说明"}) == "兼容说明"
+    assert _tool_purpose({"purpose": "长" * 100}) == "长" * 80
+    assert _tool_purpose({}) == ""
+    assert _tool_purpose(None) == ""
 
 
 def test_tool_round_limit_configurable(client, h_admin1, app, install_llm, enable_roles):

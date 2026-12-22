@@ -1,4 +1,19 @@
+# ruff: noqa: E402 —— 环境变量必须在导入 app.main 之前设置
 import copy
+import os
+import tempfile
+
+# app.main 在导入时会用默认配置执行一次 create_app()（初始化数据库并写入演示数据）。
+# 必须在导入 app.main 之前把默认环境重定向到临时目录，否则测试进程（包括 pytest-xdist 的各 worker）
+# 会打开 backend/orbit.db 或在当前目录生成 orbit.db / workspaces。测试用到的应用实例均由下面的
+# settings fixture 显式传入配置，不依赖这些环境变量。
+_IMPORT_TMP = tempfile.mkdtemp(prefix="orbit-test-import-")
+os.environ["ORBIT_DATABASE_URL"] = "sqlite:///" + os.path.join(_IMPORT_TMP, "import.db").replace("\\", "/")
+os.environ["ORBIT_SEED_DEMO"] = "false"
+os.environ["ORBIT_SIM_AUTOSTART"] = "false"
+os.environ["ORBIT_LLM_AGENTS_ENABLED"] = "false"
+os.environ["ORBIT_WORKSPACE_DIR"] = os.path.join(_IMPORT_TMP, "workspaces")
+os.environ["ORBIT_FRONTEND_DIST"] = os.path.join(_IMPORT_TMP, "no-dist")
 
 import pytest
 from fastapi.testclient import TestClient

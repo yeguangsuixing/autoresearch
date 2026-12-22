@@ -147,6 +147,7 @@
               <div class="tool-card" :class="{ warn: t.ok === false }">
                 <span class="tool-ico">⚙</span>
                 <b>{{ chatToolName(t.name) }}</b>
+                <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary }}</span>
               </div>
             </div>
@@ -158,6 +159,7 @@
               <div class="tool-card" :class="{ warn: t.status === 'warn' }">
                 <span class="tool-ico">⚙</span>
                 <b>{{ chatToolName(t.name) }}</b>
+                <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
               </div>
             </div>
@@ -371,12 +373,13 @@ interface ChatTool {
   argsText: string
   status: 'running' | 'ok' | 'warn'
   summary: string
+  purpose?: string
 }
 interface ChatMessage {
   id: number | null
   role: string
   content: string
-  tools: { name: string; ok: boolean; summary: string }[]
+  tools: { name: string; ok: boolean; summary: string; purpose?: string }[]
   pending?: boolean
 }
 
@@ -506,13 +509,17 @@ async function sendChat() {
         chatStreamText.value += ev.text || ''
         scrollChat()
       } else if (ev.type === 'tool_call') {
-        chatStreamTools.value.push({ id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '' })
+        chatStreamTools.value.push({
+          id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
+          purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
+        })
         scrollChat()
       } else if (ev.type === 'tool_result') {
         const t = chatStreamTools.value.find((x) => x.id === ev.id)
         if (t) {
           t.status = ev.ok === false ? 'warn' : 'ok'
           t.summary = ev.summary || ''
+          if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
         }
       } else if (ev.type === 'done') {
         doneMsg = ev.message

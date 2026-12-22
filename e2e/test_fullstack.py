@@ -1,9 +1,10 @@
 from pathlib import Path
+import re
 import time
 
 import httpx
 
-from conftest import Session, api_login
+from conftest import Session, api_login, http_client
 
 ROWS = [
     ["主训练集", "图形", "/data/train", 3, 0, ""],
@@ -42,8 +43,8 @@ def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests
 
 def ensure_agent_config(base_url):
     headers = api_login(base_url, "lin@xinghe.example")
-    httpx.put(
-        base_url + "/api/v1/me/agent-config",
+    http_client(base_url).put(
+        "/api/v1/me/agent-config",
         headers=headers,
         json={
             "base_url": "https://api.example.invalid/v1",
@@ -62,12 +63,51 @@ def page_token(page) -> str:
 
 def api_get(base_url, page, path):
     token = page_token(page)
-    r = httpx.get(base_url + "/api/v1" + path, headers={"Authorization": f"Bearer {token}"}, timeout=20)
+    r = http_client(base_url).get("/api/v1" + path, headers={"Authorization": f"Bearer {token}"}, timeout=20)
     assert r.status_code == 200, r.text
     return r.json()
 
 
-def wait_until(predicate, timeout=60, interval=0.4, message="条件未在超时内满足"):
+def api_post(base_url, page, path, payload=None):
+    token = page_token(page)
+    r = http_client(base_url).post("/api/v1" + path, headers={"Authorization": f"Bearer {token}"}, json=payload or {}, timeout=20)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def api_get_as(base_url, email, path):
+    headers = api_login(base_url, email)
+    r = http_client(base_url).get("/api/v1" + path, headers=headers, timeout=20)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def reset_prompt_role(base_url, role: int):
+    headers = api_login(base_url, "lin@xinghe.example")
+    r = http_client(base_url).post(f"/api/v1/me/prompts/{role}/reset", headers=headers, json={}, timeout=20)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def sim_tick(base_url, page, ticks: int = 1):
+    """通过显式 tick 接口推进模拟，避免等待真实 0.5s tick 间隔。"""
+    for _ in range(ticks):
+        api_post(base_url, page, "/sim/tick")
+
+
+def drive_sim_until(base_url, page, predicate, *, ticks: int = 3, timeout: float = 60, message: str = "条件未在超时内满足"):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        sim_tick(base_url, page, ticks)
+        last = predicate()
+        if last:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"{message}（最后结果：{last}）")
+
+
+def wait_until(predicate, timeout=60, interval=0.1, message="条件未在超时内满足"):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -81,17 +121,22 @@ def wait_until(predicate, timeout=60, interval=0.4, message="条件未在超时�
 def test_auth_tenant_and_identity_switch(session, base_url):
     session.login_demo(1)  # 星河智能 / 林澈
     session.wait_overview()
-    assert session.tid("stat-goals").inner_text() == "3"
+    overview = api_get(base_url, session.page, "/overview")
+    goal_ids = [g["id"] for g in overview["goals"]]
+    assert len(goal_ids) >= 3
+    assert {"CNN · 几何图形分类", "实时语音降噪", "远场语音增强"} <= {g["project_name"] for g in overview["goals"]}
+    assert session.tid("stat-goals").inner_text() == str(len(goal_ids))
     cards = session.page.locator('[data-testid^="overview-goal-"]')
-    assert cards.count() == 3
+    assert cards.count() == len(goal_ids)
     session.shot("01-overview.png")
 
     session.switch_identity("星河智能 / 宋宁")
-    session.page.wait_for_timeout(800)
     session.page.goto(base_url + "/projects")
     session.page.wait_for_selector('[data-testid^="project-card-"]')
     names = session.page.locator('[data-testid^="project-card-"] h2').all_inner_texts()
-    assert names == ["实时语音降噪", "远场语音增强"]
+    assert names == [p["name"] for p in api_get_as(base_url, "song@xinghe.example", "/projects")["projects"]]
+    assert "实时语音降噪" in names and "远场语音增强" in names
+    assert "CNN · 几何图形分类" not in names  # 林澈的私有项目对宋宁不可见
     cards = session.page.locator('[data-testid^="project-card-"]')
     shared_card = cards.filter(has_text="实时语音降噪")
     own_card = cards.filter(has_text="远场语音增强")
@@ -100,19 +145,20 @@ def test_auth_tenant_and_identity_switch(session, base_url):
     assert own_card.locator('[data-testid^="edit-project-"]').count() == 1
 
     session.switch_identity("云川声学 / 沈言")
-    session.page.wait_for_timeout(1000)
     session.page.goto(base_url + "/projects")
     session.page.wait_for_selector('[data-testid^="project-card-"]')
-    assert session.page.locator('[data-testid^="project-card-"] h2').all_inner_texts() == ["车内降噪"]
+    names = session.page.locator('[data-testid^="project-card-"] h2').all_inner_texts()
+    assert names == [p["name"] for p in api_get_as(base_url, "shen@yunchuan.example", "/projects")["projects"]]
+    assert "车内降噪" in names and "实时语音降噪" not in names  # 跨企业隔离
 
     session.switch_identity("平台 / 平台管理员")
-    session.page.wait_for_timeout(1000)
     assert session.tid("nav-storage").count() == 0
     assert session.tid("nav-admin").count() == 1
     assert session.tid("new-project").count() == 0
 
 
 def test_agent_settings_and_prompts(session, base_url):
+    reset_prompt_role(base_url, 3)  # 保证场景模板从默认值开始，避免受同 worker 其他用例影响
     session.login_demo(1)
     session.wait_overview()
     session.tid("open-settings").click()
@@ -127,7 +173,8 @@ def test_agent_settings_and_prompts(session, base_url):
     assert session.page.locator("#opt-tool-rounds").input_value() == "0"
     assert "训练工程目录（只读参考）" in session.page.locator('label:has(#workspace-root)').inner_text()
     session.tid("save-agent").click()
-    session.page.wait_for_timeout(600)
+    session.tid("save-agent").wait_for(state="hidden")
+    session.wait_tid_text("open-settings", "orbit-demo")
     assert "orbit-demo" in session.tid("open-settings").inner_text()
 
     session.tid("open-settings").click()
@@ -136,7 +183,7 @@ def test_agent_settings_and_prompts(session, base_url):
     marker = "E2E 派发模板：先提出单一可检验假设，再执行。"
     session.tid("role-template").fill(marker)
     session.tid("save-role").click()
-    session.page.wait_for_timeout(500)
+    session.wait_tid_text("role-notice", "已保存")
     assert "已保存" in session.tid("role-notice").inner_text()
     session.tid("preview-role").click()
     session.page.wait_for_selector('[data-testid="role-preview"]')
@@ -150,7 +197,11 @@ def test_agent_settings_and_prompts(session, base_url):
     session.tid("role-select").select_option("3")
     assert session.tid("role-template").input_value() == marker
     session.tid("reset-role").click()
-    session.page.wait_for_timeout(500)
+    session.page.wait_for_function(
+        "(prev) => { const e = document.querySelector('[data-testid=\"role-template\"]'); return !!e && e.value && e.value !== prev }",
+        arg=marker,
+        timeout=15000,
+    )
     assert session.tid("role-template").input_value() != marker
     session.page.keyboard.press("Escape")
 
@@ -177,7 +228,7 @@ def test_create_project_via_chat_and_modify(session, base_url):
         session.tid(f"ds-path-{i}").fill(path)
         session.tid(f"ds-weight-{i}").fill(weight)
     session.tid("dataset-save").click()
-    session.page.wait_for_timeout(600)
+    session.wait_tid_text("chat-rows-btn", "3 个目录")
     assert "3 个目录" in session.tid("chat-rows-btn").inner_text()
 
     answers = [
@@ -199,7 +250,7 @@ def test_create_project_via_chat_and_modify(session, base_url):
     session.tid("chat-test-name").fill("噪声场景")
     session.tid("chat-test-path").fill("/data/test_noise")
     session.tid("chat-test-save").click()
-    session.page.wait_for_timeout(500)
+    session.wait_tid_text("chat-tests-btn", "2 / 追加")
     assert "2 / 追加" in session.tid("chat-tests-btn").inner_text()
 
     session.tid("chat-confirm").click()
@@ -258,11 +309,14 @@ def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
     assert session.tid("concurrency-value").count() == 0
 
     session.tid("btn-start").click()
-    session.page.wait_for_timeout(600)
+    session.page.wait_for_function(
+        "() => !!document.querySelector('[data-testid^=\"live-chip-\"]') || !!document.querySelector('[data-testid=\"save-agent\"]')",
+        timeout=15000,
+    )
     if session.tid("save-agent").count():
         session.tid("demo-config").click()
         session.tid("save-agent").click()
-        session.page.wait_for_timeout(500)
+        session.tid("save-agent").wait_for(state="hidden")
         session.tid("btn-start").click()
     session.wait_for(session.page.locator('[data-testid^="live-chip-"]').first, timeout=15000)
     assert session.tid("goal-live-count").inner_text() == "5/5"
@@ -281,7 +335,7 @@ def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
             return d
         return None
 
-    d = wait_until(refilled, timeout=60, message="实验未完成补位")
+    d = drive_sim_until(base_url, session.page, refilled, timeout=60, message="实验未完成补位")
     slots = d["slots"]
     assert sorted(x["device"] for x in d["live"]) == sorted(slots)
     assert all(slots[x["slot"] - 1] == x["device"] for x in d["live"])
@@ -290,7 +344,16 @@ def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
     # 每个实验由平台创建独立工作目录
     assert all(x["workspace"] and Path(x["workspace"]).is_dir() for x in d["live"])
     assert all((Path(x["workspace"]) / "EXPERIMENT.md").is_file() for x in d["live"])
-    session.page.wait_for_timeout(800)
+    new_serials = sorted({x["serial"] for x in d["live"]} - initial_serials)
+    assert new_serials, "应有新实验补位"
+    session.page.wait_for_function(
+        """(sers) => {
+            const chips = [...document.querySelectorAll('[data-testid^="live-chip-"]')]
+            return chips.length === 5 && sers.some((s) => chips.some((c) => c.textContent.includes('EXP-' + s + ' ·')))
+        }""",
+        arg=new_serials,
+        timeout=15000,
+    )
     assert session.tid("goal-live-count").inner_text() == "5/5"
     session.shot("03-gpu-goal.png")
 
@@ -332,13 +395,23 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
             return dd
         return None
 
-    dd = wait_until(partial, timeout=60, message="未发生部分补位")
+    dd = drive_sim_until(base_url, session.page, partial, timeout=60, message="未发生部分补位")
     assert all(x["slot"] != victim["slot"] for x in dd["live"])
     fresh = [x for x in dd["live"] if x["serial"] > initial_max_serial]
     assert fresh, "应有新实验补位"
     assert all("优先验证新增数据" in x["prompt_snapshot"] for x in fresh)
     assert dd["guide"] == "优先验证新增数据"
-    session.page.wait_for_timeout(900)
+    fresh_serials = [x["serial"] for x in fresh]
+    session.page.wait_for_function(
+        """(sers) => {
+            const chips = [...document.querySelectorAll('[data-testid^="live-chip-"]')]
+            const count = document.querySelector('[data-testid="goal-live-count"]')
+            return !!count && count.textContent.trim() === '2/3' && chips.length === 2
+                && sers.some((s) => chips.some((c) => c.textContent.includes('EXP-' + s + ' ·')))
+        }""",
+        arg=fresh_serials,
+        timeout=15000,
+    )
     assert session.tid("goal-live-count").inner_text() == "2/3"
 
     session.tid("btn-intervene").click()
@@ -356,7 +429,7 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     session.tid("ds-path-2").fill("/data/human")
     session.tid("ds-weight-2").fill("4")
     session.tid("dataset-save").click()
-    session.page.wait_for_timeout(900)
+    session.wait_tid_text("held-warning", "D2")
     assert "D2" in session.tid("held-warning").inner_text()
 
     session.tid("btn-resume-held").click()
@@ -400,40 +473,58 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     root = svg.locator("> g").first
     assert svg.locator("g.gnode").count() >= 30
 
+    def wait_transform_changed(prev, timeout=5000):
+        session.page.wait_for_function(
+            "(prev) => { const e = document.querySelector('[data-testid=\"graph-svg\"] > g'); return !!e && e.getAttribute('transform') !== prev }",
+            arg=prev,
+            timeout=timeout,
+        )
+        return root.get_attribute("transform")
+
     t0 = root.get_attribute("transform")
     wrap.scroll_into_view_if_needed()
-    session.page.wait_for_timeout(200)
     box = wrap.bounding_box()
     cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     session.page.mouse.move(cx, cy)
     session.page.mouse.down()
     session.page.mouse.move(cx + 260, cy - 320, steps=8)
-    mid = root.get_attribute("transform")
+    mid = wait_transform_changed(t0)
     session.page.mouse.move(cx + 320, max(5, box["y"] - 60), steps=6)
+    t1 = wait_transform_changed(mid)
     session.page.mouse.up()
-    t1 = root.get_attribute("transform")
     assert mid != t0, "拖拽未平移图谱"
     assert t1 != mid, "拖出画布后应继续平移"
 
     session.page.mouse.move(cx, cy)
     session.page.mouse.wheel(0, -500)
-    session.page.wait_for_timeout(300)
-    t2 = root.get_attribute("transform")
+    t2 = wait_transform_changed(t1)
     assert t2 != t1, "滚轮未缩放图谱"
 
     session.tid("graph-fit").click()
-    session.page.wait_for_timeout(400)
-    t3 = root.get_attribute("transform")
+    t3 = wait_transform_changed(t2)
     assert t3 != t2
+
+    def top_inside():
+        return session.page.evaluate(
+            """(box) => {
+                const e = document.querySelector('[data-testid="graph-svg"] g.gnode.st-top')
+                if (!e) return false
+                const r = e.getBoundingClientRect()
+                return r.x >= box.x && r.x <= box.x + box.width + 5 && r.y >= box.y - 5 && r.y <= box.y + box.height
+            }""",
+            box,
+        )
+
     # 图谱每 2.2s 轮询刷新，节点数变化后适配结果可能过期，重试几次直到当前最佳节点落在画布内
     for _ in range(4):
-        top_box = session.page.locator('[data-testid="graph-svg"] g.gnode.st-top').first.bounding_box()
-        if top_box and box["x"] <= top_box["x"] <= box["x"] + box["width"] + 5 and box["y"] - 5 <= top_box["y"] <= box["y"] + box["height"]:
+        if top_inside():
             break
         session.tid("graph-fit").click()
-        session.page.wait_for_timeout(150)
-    assert top_box and box["x"] <= top_box["x"] <= box["x"] + box["width"] + 5 and box["y"] - 5 <= top_box["y"] <= box["y"] + box["height"]
+        session.page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
+    assert top_inside()
 
+    # 图谱在拖拽结束后 250ms 内忽略节点点击（防止拖拽误触）
+    session.page.wait_for_timeout(300)
     session.page.locator('[data-testid="graph-svg"] g.gnode.st-top').first.click()
     session.wait_for(session.tid("report-drawer"))
     session.page.wait_for_selector('[data-testid="report-drawer"] section')
@@ -444,8 +535,16 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
         assert kw in text, f"报告缺少：{kw}"
     header_before = report.locator("h2").first.inner_text()
     ref_btn = report.locator('[data-testid^="ref-exp-"]').first
-    ref_btn.click()
-    session.page.wait_for_timeout(700)
+    ref_label = ref_btn.inner_text()
+    m = re.search(r"EXP-(\d+)", ref_label)
+    assert m, f"来源实验按钮缺少编号：{ref_label}"
+    with session.page.expect_response(lambda r: "/experiments/" in r.url and r.url.endswith("/report") and r.status == 200, timeout=15000):
+        ref_btn.click()
+    session.page.wait_for_function(
+        "(s) => { const e = document.querySelector('[data-testid=\"report-drawer\"] .report-head .tag.gray'); return !!e && e.textContent.trim() === 'EXP-' + s }",
+        arg=m.group(1),
+        timeout=15000,
+    )
     assert session.page.locator('[data-testid="report-drawer"] .tag.gray').first.inner_text().startswith("EXP-")
     assert report.locator("h2").first.inner_text() == header_before
     report.locator('[data-testid="open-review"]').first.click()
@@ -453,55 +552,70 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     assert "个匹配文件" in session.tid("review-stats").inner_text()
     assert session.tid("review-files").locator("button").count() >= 1
     session.tid("review-scope").select_option("demo")
-    session.page.wait_for_timeout(900)
+    session.page.wait_for_function(
+        "() => document.querySelectorAll('[data-testid=\"review-files\"] button').length === 40",
+        timeout=15000,
+    )
     stats = session.tid("review-stats").inner_text()
     assert "40 个匹配文件" in stats and "+4800 行" in stats and "−4800 行" in stats
     assert session.tid("review-files").locator("button").count() == 40
     assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_0.yaml"
     assert session.tid("review-hunk-0").count() == 1
     session.tid("review-next").click()
-    session.page.wait_for_timeout(700)
+    session.page.wait_for_function(
+        "() => (document.querySelector('.review-pager')?.textContent || '').includes('第 2 / 6 页')",
+        timeout=15000,
+    )
     assert "第 2 / 6 页" in session.page.locator(".review-pager").inner_text()
     session.tid("review-file-1").click()
-    session.page.wait_for_timeout(700)
+    session.wait_tid_text("review-selected-path", "demo/configs/stage_1.yaml")
     assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_1.yaml"
     session.tid("review-search").fill("stage_39")
     session.tid("review-search-btn").click()
-    session.page.wait_for_timeout(700)
+    session.wait_tid_text("review-stats", "1 个匹配文件")
+    session.wait_tid_text("review-selected-path", "demo/configs/stage_39.yaml")
     assert "1 个匹配文件" in session.tid("review-stats").inner_text()
     assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_39.yaml"
     session.tid("review-fold-all").click()
-    session.page.wait_for_timeout(200)
+    session.page.wait_for_function("() => document.querySelectorAll('.hunk-body').length === 0")
     assert session.page.locator(".hunk-body").count() == 0
     session.tid("review-expand-all").click()
-    session.page.wait_for_timeout(200)
+    session.page.wait_for_function("() => document.querySelectorAll('.hunk-body').length >= 1")
     assert session.page.locator(".hunk-body").count() >= 1
     assert session.page.locator(".hunk-body").first.locator(".hunk-col.left").count() == 1
     session.tid("review-split-toggle").click()
-    session.page.wait_for_timeout(200)
+    session.page.wait_for_function("() => document.querySelectorAll('.hunk-body.unified').length >= 1")
     assert session.page.locator(".hunk-body.unified").count() >= 1
     session.tid("review-wrap-toggle").click()
-    session.page.wait_for_timeout(200)
+    session.page.wait_for_function("() => document.querySelectorAll('.hunk-body.nowrap').length >= 1")
     assert session.page.locator(".hunk-body.nowrap").count() >= 1
     session.shot("05-review.png")
     session.tid("review-back").click()
-    session.page.wait_for_timeout(300)
+    session.page.wait_for_function("() => !document.querySelector('[data-testid=\"review-overlay\"]')")
     assert session.tid("review-overlay").count() == 0
     session.tid("report-close").click()
-    session.page.wait_for_timeout(300)
+    session.page.wait_for_function("() => !document.querySelector('[data-testid=\"report-drawer\"]')")
     assert session.tid("report-drawer").count() == 0
 
-    session.tid("graph-mode").select_option("best")
-    session.page.wait_for_timeout(900)
+    with session.page.expect_response(lambda r: "/goals/1/graph" in r.url and "mode=best" in r.url and r.status == 200, timeout=15000) as resp_info:
+        session.tid("graph-mode").select_option("best")
+    best_graph = resp_info.value.json()
+    session.wait_tid_text("graph-stats", f"当前视图 {best_graph['node_count']} 个节点")
     assert "最佳演化路径" in session.tid("graph-mode").locator("option:checked").inner_text()
+    t_prev = root.get_attribute("transform")
     session.tid("graph-zoom-in").click()
-    session.page.wait_for_timeout(300)
+    t_prev = wait_transform_changed(t_prev)
     session.tid("graph-zoom-out").click()
-    session.page.wait_for_timeout(300)
+    t_prev = wait_transform_changed(t_prev)
     session.tid("graph-reset").click()
-    session.page.wait_for_timeout(300)
-    session.tid("graph-mode").select_option("focus")
-    session.page.wait_for_timeout(700)
+    session.page.wait_for_function(
+        "() => { const e = document.querySelector('[data-testid=\"graph-svg\"] > g'); return !!e && /scale\\(1\\)$/.test(e.getAttribute('transform') || '') }",
+        timeout=5000,
+    )
+    with session.page.expect_response(lambda r: "/goals/1/graph" in r.url and "mode=focus" in r.url and r.status == 200, timeout=15000) as resp_info:
+        session.tid("graph-mode").select_option("focus")
+    focus_graph = resp_info.value.json()
+    session.wait_tid_text("graph-stats", f"当前视图 {focus_graph['node_count']} 个节点")
     session.shot("06-graph.png")
 
 
@@ -509,9 +623,12 @@ def test_live_report_and_audio_domain(session, base_url):
     ensure_agent_config(base_url)
     session.login_demo(1)
     session.wait_overview()
+    # 选进度最低的种子实验，避免同 worker 其他用例推进 tick 后点击时恰好完成
+    live = api_get(base_url, session.page, "/goals/2")["live"]
+    assert live, "种子目标 2 应有运行中的实验"
+    target = min(live, key=lambda x: x["progress"])
     session.page.goto(base_url + "/goals/2")
-    session.wait_for(session.page.locator('[data-testid^="live-chip-"]').first)
-    chip = session.page.locator('[data-testid^="live-chip-"]').first
+    chip = session.wait_for(session.page.locator(f'[data-testid="live-chip-{target["id"]}"]'))
     chip.click()
     session.wait_for(session.tid("report-drawer"))
     session.page.wait_for_selector('[data-testid="report-drawer"] section')
@@ -520,8 +637,8 @@ def test_live_report_and_audio_domain(session, base_url):
     assert session.tid("report-drawer").locator("canvas").count() == 1
     assert session.tid("audio-play-output").count() == 1
     session.tid("audio-play-noisy").click()
-    session.page.wait_for_timeout(200)
     session.tid("report-close").click()
+    session.tid("report-drawer").wait_for(state="detached")
     session.tid("tab-experience").click()
     session.page.wait_for_selector("text=Checkpoint 引用保护")
     exp_text = session.page.locator("section.panel").last.inner_text()
@@ -529,52 +646,94 @@ def test_live_report_and_audio_domain(session, base_url):
     session.shot("07-experience.png")
 
 
+def ensure_storage_baseline(base_url):
+    headers = api_login(base_url, "lin@xinghe.example")
+    client = httpx.Client(base_url=base_url, headers=headers, timeout=20)
+    r = client.get("/api/v1/storage")
+    r.raise_for_status()
+    st = r.json()
+    if st["locked"]:
+        r = client.post("/api/v1/storage/actions", json={"action": "toggle_lock"})
+        r.raise_for_status()
+        st = r.json()
+    if st["auto"]:
+        r = client.post("/api/v1/storage/actions", json={"action": "toggle_auto"})
+        r.raise_for_status()
+        st = r.json()
+    while st["used_gb"] < 770:
+        r = client.post("/api/v1/storage/actions", json={"action": "grow"})
+        r.raise_for_status()
+        st = r.json()
+    assert not st["locked"] and not st["auto"], st
+    return st
+
+
 def test_storage_and_admin(session, base_url):
     ensure_agent_config(base_url)
+    st = ensure_storage_baseline(base_url)
+    used0 = float(st["used_gb"])
+    capacity = float(st["capacity_gb"])
+    fmt = lambda v: f"{v:g}"
+    cap = fmt(capacity)
+    expected_locked = min(capacity, used0 + 80.0)
+    expected_unlocked = min(capacity, expected_locked + 80.0)
+    if expected_unlocked >= 850:
+        expected_unlocked = 700.0
     session.login_demo(1)
     session.wait_overview()
     session.tid("nav-storage").click()
     session.wait_for(session.tid("storage-used"))
-    assert "872 / 1000 GB" in session.tid("storage-used").inner_text()
+    assert session.tid("storage-used").inner_text() == f"{fmt(used0)} / {cap} GB"
     session.tid("storage-lock").click()
-    session.page.wait_for_timeout(500)
+    session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-lock\"]')?.textContent || '').includes('解除锁定')")
     assert "已锁定" in session.page.locator("section.panel").first.inner_text()
     session.tid("storage-auto").click()
-    session.page.wait_for_timeout(500)
+    session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-auto\"]')?.textContent || '').includes('关闭自动清理')")
     session.tid("storage-grow").click()
-    session.page.wait_for_timeout(500)
-    assert "952 / 1000 GB" in session.tid("storage-used").inner_text()
+    session.wait_tid_text("storage-used", f"{fmt(expected_locked)} / {cap} GB")
+    assert f"{fmt(expected_locked)} / {cap} GB" in session.tid("storage-used").inner_text()
+    session.wait_tid_text("storage-events", "已锁定，跳过")
     assert "已锁定，跳过" in session.tid("storage-events").inner_text()
     session.tid("storage-lock").click()
-    session.page.wait_for_timeout(400)
+    session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-lock\"]')?.textContent || '').includes('锁定中间文件')")
     session.tid("storage-grow").click()
-    session.page.wait_for_timeout(500)
-    assert "700 / 1000 GB" in session.tid("storage-used").inner_text()
+    session.wait_tid_text("storage-used", f"{fmt(expected_unlocked)} / {cap} GB")
+    assert f"{fmt(expected_unlocked)} / {cap} GB" in session.tid("storage-used").inner_text()
+    session.wait_tid_text("storage-events", "自动回收")
     assert "自动回收" in session.tid("storage-events").inner_text()
     session.shot("08-storage.png")
 
     session.tid("nav-admin").click()
     session.wait_for(session.tid("user-name"))
     session.tid("user-name").fill("E2E 新成员")
-    session.tid("user-email").fill(f"e2e-member-{int(time.time())}@xinghe.example")
+    member_email = f"e2e-member-{int(time.time() * 1000)}@xinghe.example"
+    session.tid("user-email").fill(member_email)
     session.tid("create-user").click()
-    session.page.wait_for_timeout(700)
-    assert "E2E 新成员" in session.page.locator(".page").inner_text()
+    session.page.wait_for_function("(mail) => (document.querySelector('.page')?.textContent || '').includes(mail)", arg=member_email)
+    member_text = session.page.locator(".page").inner_text()
+    assert "E2E 新成员" in member_text and member_email in member_text
 
     session.switch_identity("平台 / 平台管理员")
-    session.page.wait_for_timeout(1000)
     session.page.goto(base_url + "/admin")
     session.wait_for(session.tid("create-firm"))
     session.page.wait_for_selector('[data-testid^="firm-row-"]')
-    rows = session.page.locator('[data-testid^="firm-row-"]')
-    assert rows.count() == 2
-    session.tid("firm-name").fill("E2E 声学科技")
+    before = session.page.locator('[data-testid^="firm-row-"]').count()
+    assert before >= 2
+    firm_name = "E2E 声学科技"
+    session.tid("firm-name").fill(firm_name)
     session.tid("firm-admin-name").fill("测试管理员")
-    session.tid("firm-admin-email").fill(f"e2e-admin-{int(time.time())}@firm.example")
+    session.tid("firm-admin-email").fill(f"e2e-admin-{int(time.time() * 1000)}@firm.example")
     session.tid("create-firm").click()
-    session.page.wait_for_timeout(800)
-    assert session.page.locator('[data-testid^="firm-row-"]').count() == 3
-    assert "E2E 声学科技" in session.page.locator(".page").inner_text()
+    session.page.wait_for_function(
+        """([name, n]) => {
+            const rows = document.querySelectorAll('[data-testid^="firm-row-"]')
+            return rows.length === n && (document.querySelector('.page')?.textContent || '').includes(name)
+        }""",
+        arg=[firm_name, before + 1],
+        timeout=15000,
+    )
+    assert session.page.locator('[data-testid^="firm-row-"]').count() == before + 1
+    assert firm_name in session.page.locator(".page").inner_text()
     session.shot("09-admin.png")
 
 
@@ -593,15 +752,15 @@ def test_agent_presets_test_connection_and_plan_failure(session, base_url):
     session.tid("test-agent").click()
     session.wait_tid_text("test-result", "连接失败", timeout=60000)
     session.tid("save-agent").click()
-    session.page.wait_for_timeout(600)
+    session.tid("save-agent").wait_for(state="hidden")
 
     session.page.goto(base_url + "/goals/1")
     session.wait_for(session.tid("btn-agent-plan"))
     session.tid("btn-agent-plan").click()
     session.wait_tid_text("plan-error", "Agent 规划失败", timeout=60000)
     detail = api_get(base_url, session.page, "/goals/1")
-    assert "Agent 规划失败" in detail["log"][0]
-    assert detail["agent_runs"][0]["status"] == "error"
+    assert any("Agent 规划失败" in line for line in detail["log"])
+    assert detail["agent_runs"] and detail["agent_runs"][0]["status"] == "error"
     session.errors = [e for e in session.errors if "/agent-plan" not in e and "502" not in e]
 
 
@@ -616,7 +775,11 @@ def test_delete_unfinished_draft_from_ui(session, base_url):
     session.tid(f"delete-draft-{d['id']}").click()
     session.wait_for(session.tid(f"delete-draft-confirm-{d['id']}"))
     session.tid(f"delete-draft-confirm-{d['id']}").click()
-    session.page.wait_for_timeout(700)
+    session.page.wait_for_function(
+        "(id) => !document.querySelector('[data-testid=\"resume-draft-' + id + '\"]')",
+        arg=d["id"],
+        timeout=15000,
+    )
     assert session.tid(f"resume-draft-{d['id']}").count() == 0
     assert client.get(f"/api/v1/projects/chat-drafts/{d['id']}").status_code == 404
 
@@ -637,7 +800,11 @@ def test_delete_unfinished_draft_from_ui(session, base_url):
     session.tid(f"delete-draft-{md['id']}").click()
     session.wait_for(session.tid(f"delete-draft-confirm-{md['id']}"))
     session.tid(f"delete-draft-confirm-{md['id']}").click()
-    session.page.wait_for_timeout(700)
+    session.page.wait_for_function(
+        "(id) => !document.querySelector('[data-testid=\"delete-draft-' + id + '\"]')",
+        arg=md["id"],
+        timeout=15000,
+    )
     assert session.tid(f"delete-draft-{md['id']}").count() == 0
     assert client.get(f"/api/v1/projects/chat-drafts/{md['id']}").status_code == 404
 
@@ -657,9 +824,7 @@ def test_mobile_layout_no_overflow(browser, base_url):
     page.wait_for_selector('[data-testid="report-drawer"]')
     overflow2 = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
     assert overflow2 <= 1
-    out = Path(__file__).resolve().parent / "test-results"
-    out.mkdir(exist_ok=True)
-    page.screenshot(path=str(out / "10-mobile-report.png"))
+    s.shot("10-mobile-report.png")
     page.locator('[data-testid="report-close"]').click()
     page.goto(base_url + "/")
     page.wait_for_function("() => { const e = document.querySelector('[data-testid=\"stat-goals\"]'); return e && e.textContent.trim() !== '—' && e.textContent.trim() !== '' }", timeout=15000)

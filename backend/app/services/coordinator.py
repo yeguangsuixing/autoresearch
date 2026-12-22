@@ -37,6 +37,7 @@ from app.services.agent import (
     _read_file_tool,
     _run_bash_tool,
     _search_files_tool,
+    _tool_purpose,
     agent_roles_enabled,
     context_budget,
     provider_name,
@@ -53,6 +54,7 @@ HISTORY_LIMIT = 20
 COORDINATOR_TOOL_RULE = """你可以使用以下工具核实细节（只读）：
 - list_files / read_file / search_files：查看实验工作目录与训练工程目录（只读）。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录或第一个实验工作目录。只用于只读查看、统计或运行只读脚本；不要修改文件，不要启停实验或服务。
+每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发或人工干预时，请提示用户在界面操作。"""
 
 _save_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="coord-save")
@@ -429,7 +431,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
-                yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args}
+                purpose = _tool_purpose(args)
+                yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args, "purpose": purpose}
                 if name == "list_files":
                     ok, summary, body = _list_files_tool(scope, args)
                 elif name == "read_file":
@@ -440,10 +443,13 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     ok, summary, body = _run_bash_tool(scope, args)
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
-                tools_used.append({"name": name, "ok": ok, "summary": summary[:160]})
+                tools_used.append({"name": name, "ok": ok, "summary": summary[:160], "purpose": purpose})
                 out = (summary + "\n\n" + body) if body else summary
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
-                yield {"type": "tool_result", "id": call_id, "name": name, "ok": ok, "summary": summary}
+                yield {
+                    "type": "tool_result", "id": call_id, "name": name, "ok": ok,
+                    "summary": summary, "purpose": purpose,
+                }
         else:
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"

@@ -212,13 +212,195 @@ def _project_for_draft(db: Session, d: ConversationDraft):
     return db.get(Project, d.project_id) if d.project_id else None
 
 
+_TEST_UPDATE_KEYS = ("测试集", "追加测试集", "测试集列表")
+_ROW_REPLACE_KEYS = ("训练集", "训练数据", "训练数据源", "训练集列表")
+_ROW_APPEND_KEYS = ("追加训练集", "追加训练数据", "追加训练数据源")
+_ROW_SOURCE_VALUES = {
+    "本地目录": 0, "本地": 0, "现有目录": 0, "0": 0,
+    "agent生成": 1, "agent生成数据": 1, "生成": 1, "1": 1,
+    "公网下载": 2, "公网数据": 2, "公网": 2, "2": 2,
+}
+
+
+def _cmp_dir(path) -> str:
+    """目录比较用规范化（去首尾空白与末尾斜杠，不改变展示用原路径）。"""
+    return str(path or "").strip().rstrip("/\\")
+
+
+def _parse_agent_row(item) -> tuple[dict | None, str]:
+    """解析 update_profile 给出的一条训练数据源；返回 (规范化条目, 错误信息)。"""
+    if not isinstance(item, dict):
+        return None, "每项训练数据需为对象（含 名称、类别、路径）"
+
+    def pick(*keys):
+        for k in keys:
+            if k in item and item[k] is not None:
+                return item[k], True
+        return "", False
+
+    name = str(pick("名称", "name")[0]).strip()
+    category = str(pick("类别", "category")[0]).strip()
+    path = str(pick("路径", "path")[0]).strip()
+    if not name or not category or not path:
+        return None, "每项训练数据需包含 名称、类别、路径"
+    weight_raw, has_weight = pick("权重", "weight")
+    if not has_weight or str(weight_raw).strip() == "":
+        weight, has_weight = 1.0, False
+    else:
+        try:
+            weight = float(weight_raw)
+        except Exception:
+            return None, f"训练数据「{name}」的权重必须是数字"
+        if weight < 0:
+            return None, f"训练数据「{name}」的权重不能为负数"
+    source_raw, has_source = pick("来源", "source")
+    if not has_source or str(source_raw).strip() == "":
+        source, has_source = 0, False
+    elif isinstance(source_raw, bool):
+        return None, f"训练数据「{name}」的来源不合法"
+    elif isinstance(source_raw, (int, float)):
+        source = int(source_raw)
+    else:
+        source = _ROW_SOURCE_VALUES.get(str(source_raw).strip().lower().replace(" ", ""), -1)
+    if source not in (0, 1, 2):
+        return None, f"训练数据「{name}」的来源只能是 本地目录 / Agent 生成 / 公网下载"
+    note_raw, has_note = pick("说明", "note", "备注")
+    note = str(note_raw or "").strip()
+    return {
+        "名称": name[:80], "类别": category[:40], "路径": path[:400], "权重": weight,
+        "来源": source, "说明": note[:300],
+        "given": {"权重": has_weight, "来源": has_source, "说明": has_note},
+    }, ""
+
+
+def _validate_agent_rows(draft: ConversationDraft, candidate: list) -> tuple[list | None, str]:
+    try:
+        clean = _validate_rows(candidate)
+    except HTTPException as exc:
+        return None, str(exc.detail)
+    test_paths = {_cmp_dir(t[1]) for t in (draft.tests or []) if isinstance(t, (list, tuple)) and len(t) >= 2}
+    for r in clean:
+        if _cmp_dir(r[2]) in test_paths:
+            return None, f"训练目录 {r[2]} 与独立测试集目录相同，请为测试集使用独立目录"
+    return clean, ""
+
+
+def _apply_agent_row_updates(draft: ConversationDraft, updates: dict) -> tuple[list[str], list[str]]:
+    """处理 update_profile 的 训练集（完整替换列表）/ 追加训练集（按名称或路径合并）。"""
+    applied: list[str] = []
+    rejected: list[str] = []
+    replace_items = next((updates[k] for k in _ROW_REPLACE_KEYS if isinstance(updates.get(k), list)), None)
+    append_items = next((updates[k] for k in _ROW_APPEND_KEYS if isinstance(updates.get(k), list)), None)
+    if replace_items is None and append_items is None:
+        return applied, rejected
+    current = [list(r) for r in (draft.rows or [])]
+    candidate = current
+    ok = True
+    if replace_items is not None:
+        parsed = []
+        for item in replace_items:
+            row, err = _parse_agent_row(item)
+            if row is None:
+                rejected.append(f"训练集（{err}）")
+                ok = False
+                break
+            parsed.append([row["名称"], row["类别"], row["路径"], row["权重"], row["来源"], row["说明"]])
+        if ok:
+            candidate = parsed
+    if ok and append_items is not None:
+        merged = [list(r) for r in candidate]
+        for item in append_items:
+            row, err = _parse_agent_row(item)
+            if row is None:
+                rejected.append(f"训练集（{err}）")
+                ok = False
+                break
+            by_name = next((i for i, r in enumerate(merged) if r[0] == row["名称"]), None)
+            by_path = next((i for i, r in enumerate(merged) if _cmp_dir(r[2]) == _cmp_dir(row["路径"])), None)
+            if by_name is not None and by_path is not None and by_name != by_path:
+                rejected.append(f"训练集（「{row['名称']}」与目录 {row['路径']} 分别属于不同数据源，无法合并）")
+                ok = False
+                break
+            idx = by_name if by_name is not None else by_path
+            if idx is None:
+                merged.append([row["名称"], row["类别"], row["路径"], row["权重"], row["来源"], row["说明"]])
+            else:
+                old = merged[idx]
+                merged[idx] = [
+                    row["名称"], row["类别"], row["路径"],
+                    row["权重"] if row["given"]["权重"] else old[3],
+                    row["来源"] if row["given"]["来源"] else old[4],
+                    row["说明"] if row["given"]["说明"] else (old[5] if len(old) > 5 else ""),
+                ]
+        if ok:
+            candidate = merged
+    if not ok:
+        return applied, rejected
+    clean, err = _validate_agent_rows(draft, candidate)
+    if clean is None:
+        rejected.append(f"训练集（{err}）")
+        return applied, rejected
+    if clean != current:
+        draft.rows = clean
+        draft.ds_changed = True
+    applied.append("训练集")
+    return applied, rejected
+
+
+def _apply_agent_test_updates(draft: ConversationDraft, updates: dict) -> tuple[list[str], list[str]]:
+    """处理 update_profile 的 测试集：按名称或路径追加/更新独立测试集（不删除已有测试集）。"""
+    applied: list[str] = []
+    rejected: list[str] = []
+    items = next((updates[k] for k in _TEST_UPDATE_KEYS if isinstance(updates.get(k), list)), None)
+    if items is None:
+        return applied, rejected
+    parsed: list[tuple[str, str]] = []
+    for item in items:
+        if isinstance(item, dict):
+            name = str(item.get("名称") or item.get("name") or "").strip()
+            path = str(item.get("路径") or item.get("path") or "").strip()
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            name, path = str(item[0]).strip(), str(item[1]).strip()
+        else:
+            rejected.append("测试集（每项需包含 名称 与 路径）")
+            return applied, rejected
+        if not name or not path:
+            rejected.append("测试集（名称与路径不能为空）")
+            return applied, rejected
+        parsed.append((name[:80], path[:400]))
+    tests = [list(t) for t in (draft.tests or [])]
+    row_paths = {_cmp_dir(r[2]) for r in (draft.rows or []) if len(r) >= 3}
+    for name, path in parsed:
+        if _cmp_dir(path) in row_paths:
+            rejected.append(f"测试集（目录 {path} 与训练数据目录相同，独立测试集需使用独立目录）")
+            return applied, rejected
+        by_name = next((i for i, t in enumerate(tests) if t[0] == name), None)
+        by_path = next((i for i, t in enumerate(tests) if _cmp_dir(t[1]) == _cmp_dir(path)), None)
+        if by_name is not None and by_path is not None and by_name != by_path:
+            rejected.append(f"测试集（「{name}」与目录 {path} 分别已被不同测试集占用）")
+            return applied, rejected
+        idx = by_name if by_name is not None else by_path
+        if idx is None:
+            tests.append([name, path])
+        else:
+            tests[idx] = [name, path]
+    if tests != [list(t) for t in (draft.tests or [])]:
+        draft.tests = tests
+        draft.test_changed = True
+    applied.append("测试集")
+    return applied, rejected
+
+
 def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[list[str], list[str]]:
-    """把模型给出的档案字段更新写入草稿（逐项校验领域与指标），返回 (已记录, 未采纳)。"""
+    """把模型给出的档案字段、训练数据源与独立测试集更新写入草稿（逐项校验），返回 (已记录, 未采纳)。"""
     vals = list(d.values)
     applied: list[str] = []
     rejected: list[str] = []
     short = {"名称": "项目名称", "任务": "研究任务", "环境": "运行环境", "数据": "数据与划分", "指标": "指标", "约束": "执行与约束"}
+    fields_applied = False
     for raw_name, value in (updates or {}).items():
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            continue
         name = short.get(raw_name, raw_name)
         if name not in FIELDS:
             continue
@@ -233,7 +415,19 @@ def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[
                 continue
         vals[idx] = v
         applied.append(name)
-    if applied:
+        fields_applied = True
+    # 训练数据源先于测试集处理：测试集校验会对照最新的训练目录
+    row_applied, row_rejected = _apply_agent_row_updates(d, updates or {})
+    test_applied, test_rejected = _apply_agent_test_updates(d, updates or {})
+    # 训练数据源写入后，若「数据与划分」尚未填写，给一个与界面一致的默认说明
+    if row_applied and not vals[3]:
+        vals[3] = "已登记训练目录，验证与测试集独立固定"
+        fields_applied = True
+    applied.extend(row_applied)
+    applied.extend(test_applied)
+    rejected.extend(row_rejected)
+    rejected.extend(test_rejected)
+    if fields_applied or applied:
         d.values = vals
         domain = editing.domain if editing is not None else detect_domain(vals[1] or "")
         nxt = next((i for i, x in enumerate(vals) if not x), -1)

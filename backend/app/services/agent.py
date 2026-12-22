@@ -48,32 +48,95 @@ PLANNABLE_STATES = ("待开始", "研究中", "已暂停", "干预中")
 
 ROLE_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 
+# 所有工具共用的 purpose 参数：模型每次调用工具时用一句简短中文说明调用目的，前端展示在工具卡片上
+TOOL_PURPOSE_PROP = {
+    "type": "string",
+    "description": "必填：用一句简短中文说明调用这个工具的目的（不超过 30 字），例如「查看训练脚本入口」，会展示给用户",
+}
+
 DRAFT_TOOL_RULE = """可用工具：
-- update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），后端校验后写回草稿。
+- update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），以及测试集与训练数据源，后端校验后写回草稿。
+  · 测试集：[{"名称": "...", "路径": "/data/test_noise"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）。
+  · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
 - list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。
 要求：
+- 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
+- 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
 - 中文 Markdown 回复，简洁友好，不输出 JSON。
 - 不编造用户未提供的字段；相同值不重复记录。
+- 用户给出训练数据目录（训练集）或独立测试集（测试目录）时，直接用 update_profile 的 训练集 / 追加训练集 / 测试集 字段写入草稿，不要回答"update_profile 不支持测试集或训练集"；当前已登记的目录与测试集见上下文中的「训练数据」「测试集」。
 - 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（图像类默认 准确率/F1/延迟，语音类默认 PESQ/STOI/RTF，其他默认 主指标/次指标/耗时 ms，也可按用户写出的指标名自定义，最多 3 个，第 3 个按越低越好）。修改已有项目不能改变领域。
 - 信息齐全时提示用户核对并确认；需要追问时优先用 ask_user。
 - 训练工程目录只是只读参考；每个实验由平台创建独立工作目录，实验 Agent 只在该工作目录修改代码/配置。"""
+
+TEST_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "名称": {"type": "string", "description": "测试集名称，例如 噪声场景"},
+        "路径": {"type": "string", "description": "测试集独立目录，例如 /data/test_noise 或 D:\\data\\test_noise"},
+    },
+    "required": ["名称", "路径"],
+    "additionalProperties": False,
+}
+
+ROW_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "名称": {"type": "string", "description": "数据源名称，例如 主训练集"},
+        "类别": {"type": "string", "description": "数据类型，例如 语音、图像、文本、合成"},
+        "路径": {"type": "string", "description": "训练数据目录，例如 /data/train 或 D:\\data\\train"},
+        "权重": {"type": "number", "description": "采样权重，默认 1；0 表示停用"},
+        "来源": {"type": "string", "enum": ["本地目录", "Agent 生成", "公网下载"], "description": "数据来源，默认 本地目录"},
+        "说明": {"type": "string", "description": "备注；来源为 Agent 生成 时填写生成规则与种子，公网下载 时填写 HTTPS 地址与授权说明（空格分隔）"},
+    },
+    "required": ["名称", "类别", "路径"],
+    "additionalProperties": False,
+}
 
 UPDATE_PROFILE_TOOL = {
     "type": "function",
     "function": {
         "name": "update_profile",
-        "description": "记录/更新用户本轮明确给出的项目档案字段（只填用户给出的字段）。字段名可用：名称、任务、环境、数据、指标、约束。",
+        "description": (
+            "记录/更新用户本轮明确给出的项目档案字段、独立测试集与训练数据源（只填用户给出的内容）。"
+            "档案字段：名称、任务、环境、数据、指标、约束；"
+            "测试集：独立测试集数组（按名称/路径追加或更新）；"
+            "训练集：训练数据源完整列表（整体替换）；追加训练集：只追加/更新指定训练数据源。"
+            "其中「数据」只是数据与划分的文字说明，结构化训练目录请用「训练集」；同一批数据不要同时填 训练集 与 追加训练集；"
+            "用户同时给出训练数据与测试集时，在同一次调用里把 测试集 一并写入，不要遗漏。"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
                 "名称": {"type": "string", "description": "项目名称（不超过 80 字）"},
                 "任务": {"type": "string", "description": "研究任务，自由填写（如 CNN 图像分类、语音降噪、文本分类、推荐模型等）"},
                 "环境": {"type": "string", "description": "运行环境，例如 CPU · Python 3.11"},
-                "数据": {"type": "string", "description": "数据与划分"},
+                "数据": {"type": "string", "description": "数据与划分的文字说明"},
                 "指标": {"type": "string", "description": "希望跟踪的指标（最多 3 个；图像类默认 准确率、F1、延迟；语音类默认 PESQ、STOI、RTF；其他任务填写自己的指标名，第 3 个按越低越好处理）"},
                 "约束": {"type": "string", "description": "执行与约束"},
+                "测试集": {
+                    "type": "array",
+                    "description": "独立测试集列表：按名称或路径追加/更新（已有测试集不会被删除；名称与路径必须唯一，目录不能与训练数据目录相同）",
+                    "items": TEST_ITEM_SCHEMA,
+                },
+                "追加测试集": {
+                    "type": "array",
+                    "description": "同「测试集」：追加或更新指定的独立测试集，已有测试集保持不变",
+                    "items": TEST_ITEM_SCHEMA,
+                },
+                "训练集": {
+                    "type": "array",
+                    "description": "训练数据源完整列表（整体替换草稿中现有训练数据源；至少 1 个，权重总和需大于 0；请把仍需保留的已有数据源一并列出。只新增或修改个别目录时用「追加训练集」）",
+                    "items": ROW_ITEM_SCHEMA,
+                },
+                "追加训练集": {
+                    "type": "array",
+                    "description": "追加或更新指定的训练数据源：按名称或路径匹配现有项并更新本次给出的字段，未提及的已有数据源保持不变",
+                    "items": ROW_ITEM_SCHEMA,
+                },
             },
             "additionalProperties": False,
         },
@@ -88,6 +151,7 @@ ASK_USER_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
                 "questions": {
                     "type": "array",
                     "minItems": 1,
@@ -130,6 +194,7 @@ FILE_READ_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "purpose": TOOL_PURPOSE_PROP,
                     "path": {"type": "string", "description": "相对基准目录的路径，默认当前目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
                 },
@@ -145,6 +210,7 @@ FILE_READ_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "purpose": TOOL_PURPOSE_PROP,
                     "path": {"type": "string", "description": "相对基准目录的文件路径"},
                     "start_line": {"type": "integer", "description": "起始行号（从 1 开始，可选）"},
                     "end_line": {"type": "integer", "description": "结束行号（含，可选）"},
@@ -162,6 +228,7 @@ FILE_READ_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "purpose": TOOL_PURPOSE_PROP,
                     "query": {"type": "string", "description": "要搜索的关键词"},
                     "path": {"type": "string", "description": "相对基准目录的子目录或文件，默认整个基准目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
@@ -182,6 +249,7 @@ FILE_WRITE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "purpose": TOOL_PURPOSE_PROP,
                     "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
                     "content": {"type": "string", "description": "完整的文件内容"},
                 },
@@ -198,6 +266,7 @@ FILE_WRITE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "purpose": TOOL_PURPOSE_PROP,
                     "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
                     "old_string": {"type": "string", "description": "要被替换的原文本（需与文件内容完全一致）"},
                     "new_string": {"type": "string", "description": "替换后的新文本"},
@@ -218,6 +287,7 @@ RUN_BASH_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
                 "command": {"type": "string", "description": "要执行的命令"},
                 "cwd": {"type": "string", "description": "工作目录（可选；相对路径基于默认工作目录）"},
                 "timeout_seconds": {"type": "integer", "description": "超时秒数（可选，默认 30，最大 120）"},
@@ -236,6 +306,7 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 训练工程目录（只读参考）：{source}
 - 用 list_files / read_file / search_files 查看工作目录与参考目录；用 write_file / edit_file 在工作目录内新建或修改文件。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
+- 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
@@ -909,6 +980,16 @@ def _api_history(draft) -> list[dict]:
     return out
 
 
+_ROW_SOURCE_LABELS = {0: "本地目录", 1: "Agent 生成", 2: "公网下载"}
+
+
+def _row_source_label(value) -> str:
+    try:
+        return _ROW_SOURCE_LABELS.get(int(value), "本地目录")
+    except Exception:  # noqa: BLE001
+        return "本地目录"
+
+
 def _draft_context(db: Session, draft) -> dict:
     from app.services.sim import FIELDS
 
@@ -916,8 +997,16 @@ def _draft_context(db: Session, draft) -> dict:
         "档案": list(draft.values or []),
         "字段顺序": FIELDS,
         "当前待补字段": FIELDS[draft.index] if isinstance(draft.index, int) and 0 <= draft.index < len(FIELDS) else "无",
-        "目录": [list(r)[:5] for r in (draft.rows or [])][:12],
-        "测试": draft.tests or [],
+        # 完整展示训练数据源（含权重、来源、说明）与独立测试集，模型据此修改 update_profile 的 训练集 / 测试集
+        "训练数据": [
+            {
+                "名称": r[0], "类别": r[1], "路径": r[2], "权重": r[3],
+                "来源": _row_source_label(r[4]),
+                "说明": r[5] if len(r) > 5 else "",
+            }
+            for r in (draft.rows or [])[:12]
+        ],
+        "测试集": [{"名称": t[0], "路径": t[1]} for t in (draft.tests or [])[:12]],
     }
     if draft.kind == "modify" and draft.project_id:
         proj = db.get(Project, draft.project_id)
@@ -973,6 +1062,14 @@ def _parse_tool_args(raw: str) -> dict:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _tool_purpose(args: dict) -> str:
+    """模型为本次工具调用生成的简短目的说明（参数 purpose；兼容 description/reason）。"""
+    if not isinstance(args, dict):
+        return ""
+    raw = args.get("purpose") or args.get("description") or args.get("reason") or ""
+    return str(raw).strip()[:80]
 
 
 # ---------- 本地文件工具 ----------
@@ -1569,7 +1666,7 @@ def draft_agent_turn(
             "tool_call_id": pending.get("tool_call_id") or "",
             "name": "ask_user",
             "content": answer_text,
-            "ui": {"name": "ask_user", "label": "提问回答", "ok": True, "summary": answer_text[:160]},
+            "ui": {"name": "ask_user", "label": "提问回答", "ok": True, "summary": answer_text[:160], "purpose": pending.get("purpose") or ""},
         })
         draft.pending_question = None
     else:
@@ -1584,7 +1681,7 @@ def draft_agent_turn(
                 "tool_call_id": pending.get("tool_call_id") or "",
                 "name": "ask_user",
                 "content": "（用户未回答该问题，直接发送了新消息）",
-                "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过"},
+                "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": pending.get("purpose") or ""},
             })
             draft.pending_question = None
         msgs.append({"role": "user", "content": text})
@@ -1722,14 +1819,21 @@ def draft_agent_turn(
         for tc in ordered:
             name = tc["name"]
             args = _parse_tool_args(tc["arguments"])
+            purpose = _tool_purpose(args)
             tools_used.append(name)
             if name == "update_profile":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
-                updates: dict[str, str] = {}
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                updates: dict = {}
                 valid_fields = set(PROFILE_FIELD_MAP.values())
+                dataset_keys = ("测试集", "追加测试集", "测试集列表", "训练集", "追加训练集", "训练数据", "追加训练数据", "训练数据源", "追加训练数据源")
                 for key, val in args.items():
+                    k = str(key)
+                    if k in dataset_keys:
+                        if isinstance(val, list) and val:
+                            updates[k] = val[:12]
+                        continue
                     if isinstance(val, (str, int, float)) and not isinstance(val, bool):
-                        mapped = PROFILE_FIELD_MAP.get(str(key), str(key))
+                        mapped = PROFILE_FIELD_MAP.get(k, k)
                         live_val = mapped if mapped in valid_fields else ""
                         if live_val and str(val).strip():
                             updates[live_val] = str(val).strip()[:600]
@@ -1748,9 +1852,9 @@ def draft_agent_turn(
                     "tool_call_id": tc["id"],
                     "name": name,
                     "content": json.dumps(result_payload, ensure_ascii=False),
-                    "ui": {"name": name, "label": "更新项目档案", "ok": ok, "summary": summary},
+                    "ui": {"name": name, "label": "更新项目档案", "ok": ok, "summary": summary, "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({
@@ -1769,12 +1873,12 @@ def draft_agent_turn(
                         "tool_call_id": tc["id"],
                         "name": name,
                         "content": summary,
-                        "ui": {"name": name, "label": "提问用户", "ok": False, "summary": summary},
+                        "ui": {"name": name, "label": "提问用户", "ok": False, "summary": summary, "purpose": purpose},
                     })
-                    yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
-                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary)
+                    yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary, purpose=purpose)
                     continue
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments={"questions": questions})
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments={"questions": questions}, purpose=purpose)
                 ask_pending = {
                     "id": uuid.uuid4().hex[:16],
                     "tool_call_id": tc["id"],
@@ -1782,6 +1886,7 @@ def draft_agent_turn(
                     # 兼容旧字段：第一个问题
                     "question": questions[0]["question"],
                     "options": questions[0]["options"],
+                    "purpose": purpose,
                 }
                 draft.pending_question = ask_pending
                 draft.messages = msgs
@@ -1792,12 +1897,12 @@ def draft_agent_turn(
                 dto = _draft_snapshot(draft, db, user)
                 yield _sse_event(
                     "question", question_id=ask_pending["id"], questions=questions,
-                    question=questions[0]["question"], options=questions[0]["options"],
+                    question=questions[0]["question"], options=questions[0]["options"], purpose=purpose,
                 )
                 yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=ask_pending)
                 return
             elif name in ("list_files", "read_file", "search_files"):
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
                 scope = _draft_file_scope(db, user.id, msgs)
                 if not scope.read_roots:
@@ -1814,11 +1919,11 @@ def draft_agent_turn(
                     "tool_call_id": tc["id"],
                     "name": name,
                     "content": content[:MAX_TOOL_OUTPUT],
-                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160]},
+                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
             elif name == "run_bash":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = "执行命令"
                 scope = _draft_file_scope(db, user.id, msgs)
                 ok, summary, body = _run_bash_tool(scope, args)
@@ -1828,9 +1933,9 @@ def draft_agent_turn(
                     "tool_call_id": tc["id"],
                     "name": name,
                     "content": content[:MAX_TOOL_OUTPUT],
-                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160]},
+                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
             else:
                 summary = f"未知工具：{name}"
                 msgs.append({
@@ -1838,10 +1943,10 @@ def draft_agent_turn(
                     "tool_call_id": tc["id"],
                     "name": name,
                     "content": summary,
-                    "ui": {"name": name, "label": "工具调用", "ok": False, "summary": summary},
+                    "ui": {"name": name, "label": "工具调用", "ok": False, "summary": summary, "purpose": purpose},
                 })
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary)
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary, purpose=purpose)
         # 工具已执行：把带 tool_calls 的 assistant 消息与工具结果写回草稿，继续下一轮模型调用
         draft.messages = msgs
     raise LLMError(

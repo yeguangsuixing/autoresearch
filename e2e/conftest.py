@@ -152,15 +152,24 @@ class Session:
             arg=name,
             timeout=15000,
         )
-        self.page.wait_for_timeout(600)
+        # 等界面身份选择器与路由切换完成（切换后非首页会回到总览）
+        self.page.wait_for_function(
+            """(label) => {
+                const e = document.querySelector('[data-testid="identity-select"]')
+                return !!e && e.textContent.includes(label) && location.pathname === '/'
+            }""",
+            arg=label,
+            timeout=15000,
+        )
 
     def wait_for(self, locator, timeout=15000):
         locator.wait_for(timeout=timeout)
         return locator
 
     def shot(self, name: str):
-        out = Path(__file__).resolve().parent / "test-results"
-        out.mkdir(exist_ok=True)
+        worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+        out = Path(__file__).resolve().parent / "test-results" / worker
+        out.mkdir(parents=True, exist_ok=True)
         self.page.screenshot(path=str(out / name), full_page=False)
 
 
@@ -187,7 +196,26 @@ def session(browser, base_url):
     context.close()
 
 
+_CLIENTS: dict[str, httpx.Client] = {}
+_LOGIN_HEADERS: dict[tuple[str, str], dict] = {}
+
+
+def http_client(base_url: str) -> httpx.Client:
+    """复用 HTTP 长连接，避免每次请求重新建连（Windows 上单次建连开销可达数百毫秒）。"""
+    client = _CLIENTS.get(base_url)
+    if client is None:
+        client = httpx.Client(base_url=base_url, timeout=30)
+        _CLIENTS[base_url] = client
+    return client
+
+
 def api_login(base_url: str, email: str, password: str = "orbit123") -> dict:
-    r = httpx.post(base_url + "/api/v1/auth/login", json={"email": email, "password": password}, timeout=20)
+    key = (base_url, email)
+    cached = _LOGIN_HEADERS.get(key)
+    if cached is not None:
+        return dict(cached)
+    r = http_client(base_url).post("/api/v1/auth/login", json={"email": email, "password": password}, timeout=20)
     assert r.status_code == 200, r.text
-    return {"Authorization": "Bearer " + r.json()["token"]}
+    headers = {"Authorization": "Bearer " + r.json()["token"]}
+    _LOGIN_HEADERS[key] = headers
+    return dict(headers)

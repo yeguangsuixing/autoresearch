@@ -30,6 +30,7 @@
               <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
                 <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
                 <b>{{ m.ui?.label || m.name }}</b>
+                <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
                 <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
               </div>
             </div>
@@ -40,6 +41,7 @@
                 <div class="tool-card" data-testid="chat-tool-card">
                   <span class="tool-ico">❝</span>
                   <b>提问用户（Question Tool）</b>
+                  <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
                   <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
                 </div>
               </div>
@@ -57,6 +59,7 @@
               <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="chat-stream-tool">
                 <span class="tool-ico">{{ t.name === 'ask_user' ? '❝' : '⚙' }}</span>
                 <b>{{ toolName(t.name) }}</b>
+                <span v-if="t.purpose" class="tool-purpose" data-testid="chat-stream-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
               </div>
             </div>
@@ -144,6 +147,7 @@
       data-testid="chat-question-dialog"
     >
       <template v-if="question">
+        <p v-if="question.purpose" class="q-purpose" data-testid="chat-question-purpose">提问目的：{{ question.purpose }}</p>
         <div v-for="(item, qi) in question.questions" :key="qi" class="q-item" :data-testid="'chat-question-item-' + qi">
           <p class="q-text" :data-testid="qi === 0 ? 'chat-question-text' : 'chat-question-text-' + qi">
             <span v-if="question.questions.length > 1" class="q-index">{{ qi + 1 }}.</span>{{ item.question }}
@@ -231,6 +235,7 @@ interface QuestionItem {
 interface QuestionState {
   question_id: string
   questions: QuestionItem[]
+  purpose: string
 }
 interface StreamTool {
   id: string
@@ -238,6 +243,7 @@ interface StreamTool {
   argsText: string
   status: 'running' | 'ok' | 'warn'
   summary: string
+  purpose: string
 }
 
 const draft = ref<any>(null)
@@ -304,6 +310,19 @@ function questionsSummary(args: any): string {
   return args?.question || ''
 }
 
+function evPurpose(ev: any): string {
+  const raw = ev?.purpose || ev?.arguments?.purpose || ''
+  return String(raw || '').trim()
+}
+
+function callPurpose(tc: any): string {
+  try {
+    return evPurpose({ arguments: JSON.parse(tc.arguments || '{}') })
+  } catch {
+    return ''
+  }
+}
+
 function toolArgsSummary(tc: any) {
   try {
     const args = JSON.parse(tc.arguments || '{}')
@@ -341,7 +360,10 @@ function normalizeQuestion(p: any): QuestionState | null {
   }
   if (!items.length && p.question) items = [{ question: p.question, options: p.options || [] }]
   if (!items.length || !(p.id || p.question_id)) return null
-  return { question_id: p.id || p.question_id, questions: items }
+  // purpose 可能在事件顶层，也可能在 tool_call 的 arguments 里；兼容旧数据（description）
+  const args = p.arguments && typeof p.arguments === 'object' ? p.arguments : {}
+  const purpose = String(p.purpose || args.purpose || args.description || '').trim()
+  return { question_id: p.id || p.question_id, questions: items, purpose }
 }
 
 function setQuestion(p: any) {
@@ -422,6 +444,7 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
           argsText: describeToolArgs(ev),
           status: 'running',
           summary: '',
+          purpose: evPurpose(ev),
         })
         scrollBottom()
       } else if (ev.type === 'tool_result') {
@@ -429,6 +452,7 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
         if (t) {
           t.status = ev.ok ? 'ok' : 'warn'
           t.summary = ev.summary || ''
+          if (!t.purpose) t.purpose = evPurpose(ev)
         }
         scrollBottom()
       } else if (ev.type === 'compaction') {
