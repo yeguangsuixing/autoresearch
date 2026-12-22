@@ -14,6 +14,30 @@ export interface AgentConfigState {
   templates: string[]
   defaults: string[]
   shared_rule: string
+  /** 模型上下文窗口（tokens），由用户在配置界面填写，未填写时为 null */
+  context_tokens: number | null
+  context_ready?: boolean
+  usage_ready?: boolean
+  compact_ratio?: number
+  compact_keep_messages?: number
+  temperature?: number
+  max_output_tokens?: number
+  timeout_seconds?: number
+  max_retries?: number
+}
+
+export interface AgentConfigPayload {
+  base_url: string
+  model: string
+  api_key?: string
+  system_prompt: string
+  context_tokens: number | null
+  compact_ratio?: number
+  compact_keep_messages?: number
+  temperature?: number
+  max_output_tokens?: number
+  timeout_seconds?: number
+  max_retries?: number
 }
 
 export const useSettingsStore = defineStore('settings', () => {
@@ -33,7 +57,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function saveConfig(payload: { base_url: string; model: string; api_key?: string; system_prompt: string }) {
+  async function saveConfig(payload: AgentConfigPayload) {
     const res = await api.put<AgentConfigState>('/me/agent-config', payload)
     data.value = res
     loaded.value = true

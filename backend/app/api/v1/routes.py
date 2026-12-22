@@ -2,6 +2,7 @@ import asyncio
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -15,7 +16,7 @@ from app.core.security import (
     mask_secret,
     verify_password,
 )
-from app.models import AgentConfig, AuditLog, Firm, Goal, Project, User
+from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, User
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import prompts, storage
@@ -40,6 +41,12 @@ class MessageBody(BaseModel):
     text: str
 
 
+class StreamMessageBody(BaseModel):
+    text: str | None = None
+    answer: str | None = None
+    question_id: str | None = None
+
+
 class RowsBody(BaseModel):
     rows: list
 
@@ -62,6 +69,25 @@ class AgentConfigBody(BaseModel):
     model: str
     api_key: str | None = None
     system_prompt: str
+    # 模型上下文窗口（tokens）必须由用户填写，不使用隐藏默认值
+    context_tokens: int | None = None
+    # 可选调用参数（不填时用默认值，保存后回显）
+    compact_ratio: float | None = None
+    compact_keep_messages: int | None = None
+    temperature: float | None = None
+    max_output_tokens: int | None = None
+    timeout_seconds: float | None = None
+    max_retries: int | None = None
+
+
+AGENT_OPTION_RANGES = {
+    "compact_ratio": ("自动压缩触发比例", 0.3, 0.95),
+    "compact_keep_messages": ("压缩后保留最近消息条数", 2, 100),
+    "temperature": ("温度 temperature", 0.0, 2.0),
+    "max_output_tokens": ("最大输出 tokens", 128, 32768),
+    "timeout_seconds": ("单次请求超时（秒）", 5.0, 600.0),
+    "max_retries": ("失败重试次数", 0, 5),
+}
 
 
 class AgentTestBody(BaseModel):
@@ -177,34 +203,68 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
 # ---------- personal agent config & prompts ----------
 @router.get("/me/agent-config")
 def get_agent_config(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import agent as agent_svc
+
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     templates = prompts.get_templates(db, user.id)
     db.commit()
+    opts = agent_svc.resolve_options(cfg, request.app.state.settings)
+    option_fields = {
+        "compact_ratio": opts["compact_ratio"],
+        "compact_keep_messages": opts["compact_keep_messages"],
+        "temperature": opts["temperature"],
+        "max_output_tokens": opts["max_output_tokens"],
+        "timeout_seconds": opts["timeout_seconds"],
+        "max_retries": opts["max_retries"],
+    }
     if not cfg:
         return {
             "configured": False, "base_url": "", "model": "", "has_api_key": False, "api_key_masked": "",
             "system_prompt": prompts.SHARED_RULE, "roles": prompts.ROLES, "templates": templates,
             "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+            "context_tokens": None, "context_ready": False, "usage_ready": False, **option_fields,
         }
     key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret)
+    missing = agent_svc.missing_config_detail(cfg, opts)
     return {
         "configured": True, "base_url": cfg.base_url, "model": cfg.model, "has_api_key": True,
         "api_key_masked": mask_secret(key), "system_prompt": cfg.system_prompt,
         "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
+        "context_tokens": cfg.context_tokens,
+        "context_ready": bool(cfg.context_tokens and cfg.context_tokens >= 1024),
+        "usage_ready": not missing, **option_fields,
     }
 
 
 @router.put("/me/agent-config")
 def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    from app.services.agent import validate_base_url
+    from app.services import agent as agent_svc
 
-    base_url = validate_base_url(body.base_url)
+    settings = request.app.state.settings
+    base_url = agent_svc.validate_base_url(body.base_url)
     if not body.model.strip() or not body.system_prompt.strip():
         raise HTTPException(status_code=422, detail="模型名称与公共 System Prompt 不能为空")
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
         raise HTTPException(status_code=422, detail="首次配置需要提供 API Key（离线演示可用 demo-only）")
+    context_tokens = body.context_tokens if body.context_tokens is not None else (cfg.context_tokens if cfg is not None else None)
+    if context_tokens is None:
+        raise HTTPException(status_code=422, detail="请填写模型上下文窗口（tokens），例如 32000 / 64000 / 128000")
+    if context_tokens < 1024 or context_tokens > 10_000_000:
+        raise HTTPException(status_code=422, detail="模型上下文窗口需在 1024–10000000 tokens 之间")
+    defaults = agent_svc.option_defaults(settings)
+    resolved: dict = {}
+    for field, (label, lo, hi) in AGENT_OPTION_RANGES.items():
+        val = getattr(body, field)
+        if val is None and cfg is not None:
+            val = getattr(cfg, field)
+        if val is None:
+            val = defaults[field]
+        val = int(val) if field in ("compact_keep_messages", "max_retries") else float(val)
+        if val < lo or val > hi:
+            raise HTTPException(status_code=422, detail=f"{label}需在 {lo}–{hi} 之间")
+        resolved[field] = val
     if cfg is None:
         cfg = AgentConfig(user_id=user.id, base_url=base_url, model=body.model.strip(), api_key_enc="", system_prompt=body.system_prompt.strip())
         db.add(cfg)
@@ -212,10 +272,13 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         cfg.base_url = base_url
         cfg.model = body.model.strip()
         cfg.system_prompt = body.system_prompt.strip()
+    cfg.context_tokens = int(context_tokens)
+    for field, val in resolved.items():
+        setattr(cfg, field, val)
     if key_value:
-        cfg.api_key_enc = encrypt_secret(key_value, request.app.state.settings.fernet_secret)
+        cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)
-    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="agent.config.save", detail={"model": cfg.model, "base_url": cfg.base_url}))
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="agent.config.save", detail={"model": cfg.model, "base_url": cfg.base_url, "context_tokens": cfg.context_tokens}))
     db.commit()
     return get_agent_config(request, user, db)
 
@@ -327,6 +390,59 @@ def draft_message(draft_id: int, body: MessageBody, request: Request, user: User
         db, user, draft_id, body.text,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
+    db.commit()
+    return res
+
+
+@router.post("/projects/chat-drafts/{draft_id}/messages/stream")
+def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """流式对话：SSE 逐段推送 text / tool_call / tool_result / compaction / question / done / error。"""
+    from app.services import agent as agent_svc
+
+    d = _get_draft(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    if body.answer is None and not (body.text or "").strip():
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.agent_roles_enabled(settings):
+        # 流式响应开始前先校验配置，未配置时直接返回 409 JSON 而不是 SSE 错误
+        cfg = agent_svc._cfg(db, user.id)
+        missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+        if missing:
+            raise HTTPException(status_code=409, detail=missing)
+    session_factory = request.app.state.session_factory
+    user_id = user.id
+    did = d.id
+    text = (body.text or "").strip()
+    answer = body.answer
+    question_id = body.question_id
+
+    def sse(ev: dict) -> str:
+        return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+
+    def gen():
+        with session_factory() as db2:
+            u = db2.get(User, user_id)
+            d2 = db2.get(ConversationDraft, did)
+            try:
+                for ev in proj_svc.stream_draft_turn(
+                    db2, u, d2, text=text, answer=answer, question_id=question_id, settings=settings, transport=transport
+                ):
+                    yield sse(ev)
+            except Exception as exc:  # noqa: BLE001
+                db2.rollback()
+                yield sse({"type": "error", "error": f"内部错误：{exc}"})
+                return
+            db2.commit()
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.delete("/projects/chat-drafts/{draft_id}")
+def delete_draft(draft_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = proj_svc.delete_draft(db, user, draft_id)
     db.commit()
     return res
 

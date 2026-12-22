@@ -106,6 +106,7 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
         "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
+        "pending_question": getattr(d, "pending_question", None),
     }
 
 
@@ -203,6 +204,49 @@ def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[
     return applied, rejected
 
 
+def _draft_result(db: Session, user: User, d: ConversationDraft, inject: str = "") -> dict:
+    project = _project_for_draft(db, d)
+    editing = project if d.kind == "modify" else None
+    result = draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), project)
+    result["last_prompt"] = inject
+    result["pending_question"] = getattr(d, "pending_question", None)
+    return result
+
+
+def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer: str | None = None,
+                      question_id: str | None = None, settings=None, transport=None):
+    """流式对话回合（生成器）：角色开关开启时走真实 Agent（流式 + 工具 + Question Tool），
+    关闭时走内置规则助手（离线演示 / E2E）。调用方负责 commit。
+    """
+    if draft is None or draft.user_id != user.id or draft.firm_id != user.firm_id:
+        yield {"type": "error", "error": "草稿不存在"}
+        return
+    if draft.status != "draft":
+        yield {"type": "error", "error": "草稿已确认或关闭"}
+        return
+    from app.providers.llm import LLMError
+    from app.services import agent as agent_svc
+
+    if settings is not None and agent_svc.agent_roles_enabled(settings):
+        try:
+            yield from agent_svc.draft_agent_turn(
+                db, user, draft, text=text, answer=answer, question_id=question_id,
+                settings=settings, transport=transport,
+            )
+        except HTTPException as exc:
+            yield {"type": "error", "error": str(exc.detail)}
+        except LLMError as exc:
+            yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
+        return
+    content_text = text if answer is None else str(answer or "")
+    try:
+        res = send_message(db, user, draft.id, content_text, settings=None, transport=transport)
+    except HTTPException as exc:
+        yield {"type": "error", "error": str(exc.detail)}
+        return
+    yield {"type": "done", "draft": res, "last_prompt": res.get("last_prompt", ""), "pending_question": None}
+
+
 def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=None, transport=None) -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
@@ -210,70 +254,77 @@ def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=
     text = (text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    if settings is not None:
+        from app.providers.llm import LLMError
+        from app.services import agent as agent_svc
+
+        if agent_svc.agent_roles_enabled(settings):
+            # 真实 Agent 回合（非流式）：收集事件；调用失败直接报错，不降级为规则助手
+            last_prompt = ""
+            out: dict | None = None
+            errors: list[str] = []
+            try:
+                for ev in agent_svc.draft_agent_turn(db, user, d, text=text, settings=settings, transport=transport):
+                    if ev.get("type") == "done":
+                        last_prompt = ev.get("last_prompt") or last_prompt
+                        out = ev.get("draft")
+                    elif ev.get("type") == "error":
+                        errors.append(str(ev.get("error") or "未知错误"))
+            except LLMError as exc:
+                errors.append(exc.message)
+            if errors:
+                raise HTTPException(status_code=502, detail=f"Agent 调用失败：{errors[-1]}")
+            if out is None:
+                out = _draft_result(db, user, d)
+            result = dict(out)
+            result["last_prompt"] = last_prompt
+            result["pending_question"] = d.pending_question
+            return result
     project = _project_for_draft(db, d)
     editing = project if d.kind == "modify" else None
     ctx = {"档案": d.values, "目录": d.rows, "测试": d.tests, "消息": text}
     inject = prompts.build_prompt(db, user.id, 1 if editing else 0, ctx)
     msgs = list(d.messages or [])
     msgs.append(_user(text))
-
-    llm_result = None
-    llm_error = ""
-    if settings is not None:
-        from app.providers.llm import LLMError
-        from app.services import agent as agent_svc
-
-        try:
-            llm_result = agent_svc.draft_chat_reply(db, user, d, text, settings=settings, transport=transport)
-        except LLMError as exc:
-            llm_error = exc.message[:200]
-
-    if llm_result is not None:
-        # 真实 Agent 回复：字段更新仍由后端校验后写入草稿
-        applied, rejected = _apply_agent_updates(d, editing, llm_result.get("updates") or {})
-        prefix = f"已记录 **{'、'.join(applied)}**。 " if applied else ""
-        content = (prefix + llm_result["reply"]).strip()
-        if rejected:
-            content += f"\n\n> 注意：{'、'.join(rejected)} 不符合项目领域或格式要求，未记录。"
-        meta = {"model": llm_result.get("model") or "", "latency_ms": int(llm_result.get("latency_ms") or 0)}
-        if llm_result.get("compacted"):
-            meta["compacted"] = True
-        msgs.append(_assistant(content, agent=meta))
-        inject = llm_result.get("prompt") or inject
+    # 角色开关关闭（ORBIT_LLM_AGENTS_ENABLED=false）：沿用内置规则助手
+    m = PREFIX.match(text)
+    idx = ["名称", "任务", "环境", "数据", "指标", "约束"].index(m.group(1)) if m else d.index
+    v = m.group(2) if m else text
+    if idx < 0:
+        msgs.append(_assistant("请先点击要修改的资料项，或用 **环境：**、**数据：**、**指标：** 等前缀。"))
+    elif idx == 1 and (not ANY_DOMAIN.search(v) or (editing and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain)):
+        msgs.append(_assistant("请明确任务类型。已有项目不能跨领域修改。"))
     else:
-        # 未配置模型 / 开关关闭 / 调用失败：沿用内置规则助手
-        m = PREFIX.match(text)
-        idx = ["名称", "任务", "环境", "数据", "指标", "约束"].index(m.group(1)) if m else d.index
-        v = m.group(2) if m else text
-        if idx < 0:
-            msgs.append(_assistant("请先点击要修改的资料项，或用 **环境：**、**数据：**、**指标：** 等前缀。"))
-        elif idx == 1 and (not ANY_DOMAIN.search(v) or (editing and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain)):
-            msgs.append(_assistant("请明确任务类型。已有项目不能跨领域修改。"))
+        vals = list(d.values)
+        vals[idx] = v
+        d.values = vals
+        domain = 1 if DOMAIN_WORDS.search(vals[1] or "") else 0
+        if editing:
+            domain = editing.domain
+        nxt = next((i for i, x in enumerate(vals) if not x), -1)
+        if vals[1] and vals[4] and not keys_of(domain, vals[4]):
+            nxt = 4
+        d.index = nxt
+        if nxt < 0:
+            reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
         else:
-            vals = list(d.values)
-            vals[idx] = v
-            d.values = vals
-            domain = 1 if DOMAIN_WORDS.search(vals[1] or "") else 0
-            if editing:
-                domain = editing.domain
-            nxt = next((i for i, x in enumerate(vals) if not x), -1)
-            if vals[1] and vals[4] and not keys_of(domain, vals[4]):
-                nxt = 4
-            d.index = nxt
-            if nxt < 0:
-                reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
-            else:
-                extra = (" 支持 " + "、".join(NAMES[domain])) if nxt == 4 else ""
-                reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
-            if llm_error:
-                reply += "\n\n（模型调用失败，已回退内置助手：" + llm_error + "）"
-            msgs.append(_assistant(reply))
+            extra = (" 支持 " + "、".join(NAMES[domain])) if nxt == 4 else ""
+            reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
+        msgs.append(_assistant(reply))
     d.messages = msgs
-    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.message", detail={"draft_id": d.id, "agent": bool(llm_result)}))
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.message", detail={"draft_id": d.id, "agent": False}))
     db.flush()
-    result = draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), project)
-    result["last_prompt"] = inject
-    return result
+    return _draft_result(db, user, d, inject)
+
+
+def delete_draft(db: Session, user: User, draft_id: int) -> dict:
+    d = get_draft_for_user(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认，不能删除")
+    db.delete(d)
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.delete", detail={"draft_id": draft_id}))
+    db.flush()
+    return {"ok": True, "id": draft_id}
 
 
 def _validate_rows(rows: list) -> list:

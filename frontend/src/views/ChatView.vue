@@ -4,7 +4,10 @@
       <h2 style="margin: 0">
         ◈ Orbit　/　{{ draft.kind === 'modify' ? `修改项目 · ${draft.values[0] || '项目'}` : '新建项目 · 筹备对话' }}
       </h2>
-      <button data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
+      <div class="row">
+        <button class="danger" data-testid="chat-delete" :disabled="deleting" @click="deleteOpen = true">删除草稿</button>
+        <button data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
+      </div>
     </div>
 
     <div class="chat-layout" style="margin-top: 12px">
@@ -17,11 +20,56 @@
               <div v-html="renderMd(draft.context_summary)" />
             </div>
           </div>
-          <div v-for="(m, i) in draft.messages" :key="i" class="msg" :class="{ me: m.role === 'user' }">
-            <div class="who">{{ m.role === 'user' ? '我' : m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · 模拟助手' }}</div>
-            <div class="bubble" v-html="renderMd(m.content)" />
+
+          <template v-for="(m, i) in draft.messages" :key="i">
+            <div v-if="m.role === 'user'" class="msg me">
+              <div class="who">我</div>
+              <div class="bubble" v-html="renderMd(m.content)" />
+            </div>
+            <div v-else-if="m.role === 'tool'" class="tool-row">
+              <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
+                <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
+                <b>{{ m.ui?.label || m.name }}</b>
+                <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
+              </div>
+            </div>
+            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length)" class="msg">
+              <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · 模拟助手' }}</div>
+              <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
+              <div v-for="tc in askCalls(m)" :key="tc.id" class="tool-row">
+                <div class="tool-card" data-testid="chat-tool-card">
+                  <span class="tool-ico">❝</span>
+                  <b>提问用户（Question Tool）</b>
+                  <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- 本轮实时流式输出：独立 class，不改变「已完成消息」的 .msg 计数 -->
+          <div v-if="pendingUser" class="turn-pending" data-testid="chat-pending-user">
+            <div class="who">我</div>
+            <div class="bubble" v-html="renderMd(pendingUser)" />
+          </div>
+          <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
+            <div class="who">◉ Orbit · Agent · 实时生成中…</div>
+            <div v-for="t in streamTools" :key="t.id" class="tool-row">
+              <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="chat-stream-tool">
+                <span class="tool-ico">{{ t.name === 'ask_user' ? '❝' : '⚙' }}</span>
+                <b>{{ toolName(t.name) }}</b>
+                <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
+              </div>
+            </div>
+            <div v-if="streamText" class="bubble streaming" v-html="renderMd(streamText)" />
+            <div v-else-if="!streamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+          </div>
+
+          <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
+            <span>❝ Agent 有一个待回答的问题：{{ pendingNotice.question }}</span>
+            <button class="small primary" data-testid="chat-reopen-question" @click="reopenQuestion">回答</button>
           </div>
         </div>
+
         <div class="composer">
           <div class="row" style="justify-content: space-between">
             <div class="row">
@@ -41,9 +89,9 @@
             @keydown="onKeydown"
           />
           <div class="between" style="margin-top: 6px">
-            <small>已配置模型时由真实 Agent 回复（失败或未配置回退内置助手）；Prompt 注入快照可在右侧查看。</small>
+            <small>已配置模型时由真实 Agent 流式回复（支持工具调用与 Question Tool 提问）；调用失败会直接显示具体错误，不降级为模板。Prompt 注入快照可在右侧查看。</small>
             <button class="primary" data-testid="chat-send" :disabled="sending || !input.trim()" @click="send">
-              {{ sending ? '发送中…' : '发送 ↑' }}
+              {{ sending ? '生成中…' : '发送 ↑' }}
             </button>
           </div>
         </div>
@@ -85,6 +133,51 @@
       </section>
     </div>
 
+    <!-- Question Tool 弹窗：Agent 调用 ask_user 时暂停并让用户回答 -->
+    <el-dialog
+      :model-value="questionOpen"
+      title="Agent 提问（Question Tool）"
+      width="min(560px, 96vw)"
+      :close-on-click-modal="false"
+      :show-close="false"
+      data-testid="chat-question-dialog"
+    >
+      <template v-if="question">
+        <p class="q-text" data-testid="chat-question-text">{{ question.question }}</p>
+        <div v-if="question.options.length" class="q-options">
+          <button
+            v-for="(o, i) in question.options"
+            :key="i"
+            type="button"
+            class="q-option"
+            :data-testid="'chat-question-option-' + i"
+            :disabled="sending"
+            @click="answerQuestion(o.label)"
+          >
+            <b>{{ o.label }}</b>
+            <small v-if="o.description">{{ o.description }}</small>
+          </button>
+        </div>
+        <label style="margin-top: 10px">
+          或者直接输入回答
+          <textarea v-model="questionAnswer" rows="3" data-testid="chat-question-input" placeholder="输入你的回答…（Ctrl+Enter 提交）" @keydown.ctrl.enter.prevent="answerQuestion()" />
+        </label>
+        <div class="between">
+          <button type="button" data-testid="chat-question-later" @click="question = null">稍后回答</button>
+          <button type="button" class="primary" data-testid="chat-question-submit" :disabled="sending || !questionAnswer.trim()" @click="answerQuestion()">提交回答</button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 删除草稿确认 -->
+    <el-dialog v-model="deleteOpen" title="删除草稿" width="min(420px, 96vw)">
+      <p>确定删除这个未完成的项目筹备草稿吗？删除后无法恢复。</p>
+      <div class="between">
+        <button type="button" @click="deleteOpen = false">取消</button>
+        <button type="button" class="danger" data-testid="chat-delete-confirm" :disabled="deleting" @click="removeDraft">{{ deleting ? '删除中…' : '确认删除' }}</button>
+      </div>
+    </el-dialog>
+
     <DatasetEditorDialog v-model="rowsOpen" :rows="draft.rows" mode="draft" :target-id="draft.id" @saved="onRowsSaved" />
 
     <el-dialog v-model="testOpen" title="追加独立测试集" width="min(460px, 96vw)">
@@ -105,11 +198,11 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api } from '../api/client'
+import { api, streamRequest } from '../api/client'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import { errText } from '../utils/format'
 
@@ -117,6 +210,19 @@ const route = useRoute()
 const router = useRouter()
 const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
+
+interface QuestionState {
+  question_id: string
+  question: string
+  options: { label: string; description?: string }[]
+}
+interface StreamTool {
+  id: string
+  name: string
+  argsText: string
+  status: 'running' | 'ok' | 'warn'
+  summary: string
+}
 
 const draft = ref<any>(null)
 const loading = ref(true)
@@ -131,11 +237,68 @@ const testName = ref('')
 const testPath = ref('')
 const testError = ref('')
 const testBusy = ref(false)
+const deleting = ref(false)
+const deleteOpen = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
 
+// 流式状态
+const pendingUser = ref('')
+const streamText = ref('')
+const streamTools = ref<StreamTool[]>([])
+// Question Tool 状态
+const question = ref<QuestionState | null>(null)
+const questionAnswer = ref('')
+
+const questionOpen = computed(() => !!question.value)
+const pendingNotice = computed(() => (sending.value || question.value ? null : draft.value?.pending_question || null))
+
 function renderMd(text: string) {
   return md.render(text || '')
+}
+
+function toolName(name: string) {
+  if (name === 'update_profile') return '更新项目档案'
+  if (name === 'ask_user') return '提问用户（Question Tool）'
+  return name
+}
+
+function askCalls(m: any) {
+  return (m.tool_calls || []).filter((tc: any) => tc.name === 'ask_user')
+}
+
+function toolArgsSummary(tc: any) {
+  try {
+    const args = JSON.parse(tc.arguments || '{}')
+    return args.question || tc.arguments || ''
+  } catch {
+    return tc.arguments || ''
+  }
+}
+
+function describeToolArgs(ev: any): string {
+  if (ev.name === 'ask_user') return ev.arguments?.question || ''
+  if (ev.name === 'update_profile') {
+    const keys = Object.keys(ev.arguments || {})
+    return keys.length ? '记录：' + keys.join('、') : ''
+  }
+  return ''
+}
+
+function openQuestionFromPending() {
+  const p = draft.value?.pending_question
+  if (!p || !p.id || !p.question) return
+  question.value = { question_id: p.id, question: p.question, options: p.options || [] }
+  questionAnswer.value = ''
+}
+
+function reopenQuestion() {
+  openQuestionFromPending()
+}
+
+async function scrollBottom() {
+  await nextTick()
+  if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
 }
 
 async function load() {
@@ -143,17 +306,13 @@ async function load() {
   error.value = ''
   try {
     draft.value = await api.get(`/projects/chat-drafts/${route.params.draftId}`)
+    openQuestionFromPending()
     await scrollBottom()
   } catch (e) {
     error.value = errText(e)
   } finally {
     loading.value = false
   }
-}
-
-async function scrollBottom() {
-  await nextTick()
-  if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -163,23 +322,115 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-async function send() {
-  const text = input.value.trim()
-  if (!text || sending.value || !draft.value) return
+async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
+  if (sending.value || !draft.value) return
   sending.value = true
   error.value = ''
+  streamText.value = ''
+  streamTools.value = []
+  pendingUser.value = echo
+  const draftId = draft.value.id
+  let gotEvent = false
   try {
-    const res = await api.post(`/projects/chat-drafts/${draft.value.id}/messages`, { text })
-    lastPrompt.value = res.last_prompt || ''
-    delete res.last_prompt
-    draft.value = res
-    input.value = ''
-    await scrollBottom()
-    if (draft.value.index >= 0) inputRef.value?.focus()
+    await streamRequest(`/projects/chat-drafts/${draftId}/messages/stream`, payload, (ev: any) => {
+      gotEvent = true
+      if (ev.type === 'text') {
+        streamText.value += ev.delta || ''
+        scrollBottom()
+      } else if (ev.type === 'tool_call') {
+        streamTools.value.push({
+          id: ev.id || `tool-${streamTools.value.length}`,
+          name: ev.name,
+          argsText: describeToolArgs(ev),
+          status: 'running',
+          summary: '',
+        })
+        scrollBottom()
+      } else if (ev.type === 'tool_result') {
+        const t = streamTools.value.find((x) => x.id === ev.id)
+        if (t) {
+          t.status = ev.ok ? 'ok' : 'warn'
+          t.summary = ev.summary || ''
+        }
+        scrollBottom()
+      } else if (ev.type === 'compaction') {
+        if (draft.value) {
+          draft.value.context_summary = ev.summary || ''
+          draft.value.summary_upto = ev.summary_upto || 0
+          lastPrompt.value = lastPrompt.value || ''
+        }
+      } else if (ev.type === 'question') {
+        question.value = { question_id: ev.question_id, question: ev.question, options: ev.options || [] }
+        questionAnswer.value = ''
+      } else if (ev.type === 'done') {
+        lastPrompt.value = ev.last_prompt || ''
+        draft.value = ev.draft
+        if (ev.pending_question && !question.value) {
+          question.value = {
+            question_id: ev.pending_question.id,
+            question: ev.pending_question.question,
+            options: ev.pending_question.options || [],
+          }
+          questionAnswer.value = ''
+        }
+      } else if (ev.type === 'error') {
+        error.value = ev.error || 'Agent 调用失败'
+      }
+    })
   } catch (e) {
     error.value = errText(e)
   } finally {
+    const failed = !!error.value
     sending.value = false
+    pendingUser.value = ''
+    streamText.value = ''
+    streamTools.value = []
+    if (failed || !gotEvent) {
+      // 刷新草稿：保留服务端已记录的消息，同时清掉失败的流式气泡
+      try {
+        draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+      } catch {
+        /* keep current state */
+      }
+    }
+    await scrollBottom()
+  }
+}
+
+async function send() {
+  const text = input.value.trim()
+  if (!text || sending.value || !draft.value) return
+  if (question.value) question.value = null
+  input.value = ''
+  await submitTurn({ text }, text)
+  inputRef.value?.focus()
+}
+
+async function answerQuestion(choice?: string) {
+  const q = question.value
+  if (!q || sending.value) return
+  const text = (choice ?? questionAnswer.value).trim()
+  if (!text) return
+  question.value = null
+  questionAnswer.value = ''
+  await submitTurn({ answer: text, question_id: q.question_id }, text)
+  inputRef.value?.focus()
+}
+
+async function removeDraft() {
+  if (!draft.value || deleting.value) return
+  deleting.value = true
+  error.value = ''
+  try {
+    await api.del(`/projects/chat-drafts/${draft.value.id}`)
+    deleteOpen.value = false
+    ElMessage.success('草稿已删除')
+    await router.push('/projects')
+  } catch (e) {
+    error.value = errText(e)
+    deleteOpen.value = false
+  } finally {
+    deleting.value = false
   }
 }
 

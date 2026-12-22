@@ -228,19 +228,66 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     r = client.post("/api/v1/me/agent-config/test", headers=h_admin1, json={})
     assert r.status_code == 422
 
-    # 本机 Ollama 允许 http，其他 http 拒绝
+    # 首次配置必须填写上下文窗口（不能用隐藏默认值），并校验取值范围
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
         json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "api_key": "ollama", "system_prompt": "规则"},
     )
-    assert r.status_code == 200
+    assert r.status_code == 422 and "上下文窗口" in r.json()["detail"]
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
-        json={"base_url": "http://api.example.com/v1", "model": "m", "api_key": "k", "system_prompt": "规则"},
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "api_key": "ollama", "system_prompt": "规则", "context_tokens": 512},
+    )
+    assert r.status_code == 422 and "上下文窗口" in r.json()["detail"]
+
+    # 本机 Ollama 允许 http，其他 http 拒绝
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "api_key": "ollama", "system_prompt": "规则", "context_tokens": 8192},
+    )
+    assert r.status_code == 200
+    saved = r.json()
+    assert saved["context_tokens"] == 8192 and saved["context_ready"] is True and saved["usage_ready"] is True
+    # 未传的高级参数回显默认值
+    assert saved["temperature"] == 0.4 and saved["max_output_tokens"] == 1600
+    assert saved["compact_ratio"] == 0.75 and saved["compact_keep_messages"] == 8
+    assert saved["timeout_seconds"] == 5.0 and saved["max_retries"] == 0
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://api.example.com/v1", "model": "m", "api_key": "k", "system_prompt": "规则", "context_tokens": 8192},
     )
     assert r.status_code == 422
+    # 高级参数可自定义并校验范围
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={
+            "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则",
+            "context_tokens": 64000, "temperature": 0.9, "max_output_tokens": 2048,
+            "timeout_seconds": 60, "max_retries": 2, "compact_ratio": 0.6, "compact_keep_messages": 4,
+        },
+    )
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["context_tokens"] == 64000 and saved["temperature"] == 0.9 and saved["max_output_tokens"] == 2048
+    assert saved["timeout_seconds"] == 60.0 and saved["max_retries"] == 2
+    assert saved["compact_ratio"] == 0.6 and saved["compact_keep_messages"] == 4
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "compact_ratio": 0.99},
+    )
+    assert r.status_code == 422 and "压缩触发比例" in r.json()["detail"]
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "temperature": 3},
+    )
+    assert r.status_code == 422 and "温度" in r.json()["detail"]
 
     configure_agent(client, h_admin1, model="deepseek-ai/DeepSeek-V3")
     seen: list[httpx.Request] = []
@@ -404,7 +451,68 @@ def _json_reply(data) -> httpx.Response:
 
 
 def _prompt_of(request: httpx.Request) -> str:
-    return "\n".join(m["content"] for m in json.loads(request.content)["messages"])
+    return "\n".join(str(m.get("content") or "") for m in json.loads(request.content)["messages"])
+
+
+def _sse_response(*chunks: dict, model: str = "orbit-demo") -> httpx.Response:
+    body = "".join("data: " + json.dumps(c, ensure_ascii=False) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+
+def _sse_text(text: str, model: str = "orbit-demo", pieces: int = 2) -> list[dict]:
+    size = max(1, (len(text) + pieces - 1) // pieces)
+    return [
+        {
+            "id": "s", "object": "chat.completion.chunk", "model": model,
+            "choices": [{"index": 0, "delta": {"content": text[i:i + size]}, "finish_reason": None}],
+        }
+        for i in range(0, len(text), size)
+    ]
+
+
+def _sse_tool(name: str, args: dict, call_id: str = "call_1", text: str = "", model: str = "orbit-demo") -> list[dict]:
+    chunks = []
+    if text:
+        chunks.append({
+            "id": "s", "object": "chat.completion.chunk", "model": model,
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+        })
+    raw = json.dumps(args, ensure_ascii=False)
+    half = len(raw) // 2
+    chunks.append({
+        "id": "s", "object": "chat.completion.chunk", "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": raw[:half]}}]},
+            "finish_reason": None,
+        }],
+    })
+    chunks.append({
+        "id": "s", "object": "chat.completion.chunk", "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{"index": 0, "function": {"arguments": raw[half:]}}]},
+            "finish_reason": "tool_calls",
+        }],
+    })
+    return chunks
+
+
+def _parse_sse(text: str) -> list[dict]:
+    events = []
+    for block in text.split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+                if raw and raw != "[DONE]":
+                    events.append(json.loads(raw))
+    return events
+
+
+def _post_stream(client, headers, draft_id, payload: dict) -> list[dict]:
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/messages/stream", headers=headers, json=payload)
+    assert r.status_code == 200, r.text
+    return _parse_sse(r.text)
 
 
 def test_context_budget_helpers():
@@ -455,10 +563,9 @@ def test_call_json_retries_with_smaller_budget_on_context_overflow():
         limits.append(limit)
         return [{"role": "user", "content": "x"}]
 
-    settings = Settings(llm_context_tokens=6000, llm_max_retries=0)
-    data, _res, _messages = _call_json(llm, build, settings, temperature=0, max_tokens=200)
+    data, _res, _messages = _call_json(llm, build, 6000, temperature=0, max_tokens=200)
     assert data == {"ok": True}
-    assert len(calls) == 2 and limits[1] == max(1024, limits[0] // 2)
+    assert len(calls) == 2 and limits[1] == max(384, limits[0] // 2)
 
 
 def test_init_schema_adds_new_columns_to_existing_db(tmp_path):
@@ -474,48 +581,147 @@ def test_init_schema_adds_new_columns_to_existing_db(tmp_path):
             'ds_changed BOOLEAN, "index" INTEGER, status VARCHAR(20), created_at DATETIME, updated_at DATETIME)'
         ))
         conn.execute(text("INSERT INTO conversation_drafts (id, firm_id, user_id, kind, status) VALUES (1, 1, 1, 'new', 'draft')"))
+        conn.execute(text(
+            'CREATE TABLE agent_configs (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, base_url VARCHAR(500) NOT NULL, '
+            'model VARCHAR(160) NOT NULL, api_key_enc TEXT NOT NULL, system_prompt TEXT NOT NULL, updated_at DATETIME)'
+        ))
     init_schema(engine)
     cols = {c["name"] for c in inspect(engine).get_columns("conversation_drafts")}
-    assert {"project_id", "context_summary", "summary_upto"} <= cols
+    assert {"project_id", "context_summary", "summary_upto", "pending_question"} <= cols
+    cfg_cols = {c["name"] for c in inspect(engine).get_columns("agent_configs")}
+    assert {"context_tokens", "compact_ratio", "compact_keep_messages", "temperature", "max_output_tokens", "timeout_seconds", "max_retries"} <= cfg_cols
     init_schema(engine)  # 幂等
     with engine.connect() as conn:
-        row = conn.execute(text("SELECT context_summary, summary_upto FROM conversation_drafts WHERE id = 1")).one()
-    assert row[0] is None and row[1] is None
+        row = conn.execute(text("SELECT context_summary, summary_upto, pending_question FROM conversation_drafts WHERE id = 1")).one()
+    assert row[0] is None and row[1] is None and row[2] is None
 
 
-def test_draft_chat_uses_llm_and_falls_back(client, h_admin1, app, install_llm, enable_roles):
+def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install_llm, enable_roles):
     configure_agent(client, h_admin1)
+    calls: list[dict] = []
 
-    def draft_handler(request: httpx.Request) -> httpx.Response:
-        prompt = _prompt_of(request)
-        assert "【新建项目】" in prompt and "updates" in prompt
-        assert "你是测试公共规则" in prompt
-        return _json_reply({"reply": "好的，项目名称已了解。请问研究对象是什么任务？", "updates": {"名称": "声学实验项目 A"}})
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        assert body["stream"] is True and body["model"] == "orbit-demo"
+        # 调用参数来自用户配置的默认值
+        assert body["temperature"] == 0.4 and body["max_tokens"] == 1600
+        tool_names = {t["function"]["name"] for t in body["tools"]}
+        assert {"update_profile", "ask_user"} <= tool_names
+        if body["messages"][-1].get("role") == "tool":
+            return _sse_response(*_sse_text("好的，已了解。请问研究对象是什么任务？"))
+        return _sse_response(*_sse_tool("update_profile", {"名称": "声学实验项目 A"}))
 
-    install_llm(draft_handler)
+    install_llm(handler)
     d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
-    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "名称：声学实验项目 A"})
-    assert r.status_code == 200, r.text
-    data = r.json()
-    assert data["values"][0] == "声学实验项目 A"
-    last = data["messages"][-1]
+    events = _post_stream(client, h_admin1, d["id"], {"text": "名称：声学实验项目 A"})
+    kinds = [e["type"] for e in events]
+    assert "text" in kinds and "tool_call" in kinds and "tool_result" in kinds and kinds[-1] == "done"
+    call_ev = next(e for e in events if e["type"] == "tool_call")
+    assert call_ev["name"] == "update_profile" and call_ev["arguments"] == {"名称": "声学实验项目 A"}
+    result_ev = next(e for e in events if e["type"] == "tool_result")
+    assert result_ev["ok"] is True and "已记录：项目名称" in result_ev["summary"]
+    # 文本是逐段流式推送的，拼起来就是完整回复
+    assert len([e for e in events if e["type"] == "text"]) >= 2
+    streamed = "".join(e["delta"] for e in events if e["type"] == "text")
+    assert streamed == "好的，已了解。请问研究对象是什么任务？"
+    done = events[-1]
+    assert done["draft"]["values"][0] == "声学实验项目 A"
+    last = done["draft"]["messages"][-1]
     assert last["role"] == "assistant" and last["agent"]["model"] == "orbit-demo"
-    assert "已记录 **项目名称**" in last["content"] and "请问研究对象" in last["content"]
-    # 返回给前端的 Prompt 快照就是实际发给模型的提示（含当前档案与本轮用户消息）
-    assert "【新建项目】" in data["last_prompt"] and "用户本轮消息：名称：声学实验项目 A" in data["last_prompt"]
+    assert "请问研究对象" in last["content"]
+    assert "【新建项目】" in done["last_prompt"] and "名称：声学实验项目 A" in done["last_prompt"]
+    # 第二轮请求带上了 assistant tool_calls 与 tool 结果
+    msgs = calls[1]["messages"]
+    tc_msg = next(m for m in msgs if m["role"] == "assistant" and m.get("tool_calls"))
+    assert tc_msg["tool_calls"][0]["function"]["name"] == "update_profile"
+    tool_msg = next(m for m in msgs if m["role"] == "tool")
+    assert tool_msg["tool_call_id"] == "call_1" and "已记录" in tool_msg["content"]
 
-    # 模型给出不符合领域的任务 → 不写入草稿并提示未记录
-    install_llm(lambda request: _json_reply({"reply": "已了解你的需求。", "updates": {"任务": "提升模型精度", "环境": "CPU · Python 3.11"}}))
-    data = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "做分类，CPU 环境"}).json()
-    assert data["values"][1] == "" and data["values"][2] == "CPU · Python 3.11"
-    assert "未记录" in data["messages"][-1]["content"] and "已记录 **运行环境**" in data["messages"][-1]["content"]
+    # 模型给出不符合领域的任务 → 工具结果标记未采纳（不写入研究任务，环境正常写入）
+    state = {"n": 0}
 
-    # 上游失败 → 回退内置规则助手，草稿仍能推进
+    def handler2(request: httpx.Request) -> httpx.Response:
+        state["n"] += 1
+        if state["n"] == 1:
+            return _sse_response(*_sse_tool("update_profile", {"任务": "提升模型精度", "环境": "CPU · Python 3.11"}, call_id="call_2"))
+        return _sse_response(*_sse_text("已了解你的需求。"))
+
+    install_llm(handler2)
+    events = _post_stream(client, h_admin1, d["id"], {"text": "做分类，CPU 环境"})
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert len(results) == 1 and results[0]["ok"] is False and "未采纳：研究任务" in results[0]["summary"]
+    done = events[-1]
+    assert done["draft"]["values"][1] == "" and done["draft"]["values"][2] == "CPU · Python 3.11"
+    tool_msgs = [m for m in done["draft"]["messages"] if m["role"] == "tool"]
+    assert "未采纳：研究任务" in tool_msgs[-1]["ui"]["summary"]
+
+    # 上游失败 → 流式 error 事件带具体报错，不回退规则助手，也不写入字段
     install_llm(lambda request: httpx.Response(500, json={"error": {"message": "upstream down"}}))
-    data = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务：CNN 图像分类"}).json()
-    assert data["values"][1] == "CNN 图像分类"
-    last = data["messages"][-1]
-    assert "已记录 **研究任务**" in last["content"] and "已回退内置助手" in last["content"] and "agent" not in last
+    events = _post_stream(client, h_admin1, d["id"], {"text": "任务：CNN 图像分类"})
+    assert events[-1]["type"] == "error"
+    assert "HTTP 500" in events[-1]["error"] and "upstream down" in events[-1]["error"]
+    assert not any(e["type"] == "done" for e in events)
+    draft = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
+    assert draft["values"][1] == ""
+    assert all("已回退内置助手" not in (m.get("content") or "") for m in draft["messages"])
+    # 非流式 /messages 同样直接报错（502 + 具体原因）
+    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务：CNN 图像分类"})
+    assert r.status_code == 502 and "HTTP 500" in r.json()["detail"] and "upstream down" in r.json()["detail"]
+
+
+def test_draft_question_tool_pauses_and_resumes(client, h_admin1, app, install_llm, enable_roles):
+    configure_agent(client, h_admin1)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        last = body["messages"][-1]
+        if last.get("role") == "tool" and last.get("tool_call_id") == "ask_1":
+            return _sse_response(*_sse_text("明白了，研究对象是语音降噪。"))
+        return _sse_response(*_sse_tool("ask_user", {
+            "question": "这个项目主要处理什么任务？",
+            "options": [
+                {"label": "CNN 图像分类", "description": "视觉任务"},
+                {"label": "语音降噪", "description": "声学任务"},
+            ],
+        }, call_id="ask_1"))
+
+    install_llm(handler)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": "帮我建个项目"})
+    q = next(e for e in events if e["type"] == "question")
+    assert q["question"] == "这个项目主要处理什么任务？" and len(q["options"]) == 2
+    assert q["options"][1]["label"] == "语音降噪" and q["options"][1]["description"] == "声学任务"
+    done = events[-1]
+    assert done["type"] == "done" and done["pending_question"]["id"] == q["question_id"]
+    assert done["pending_question"]["question"] == "这个项目主要处理什么任务？"
+    assert done["draft"]["pending_question"]["id"] == q["question_id"]
+    assert done["draft"]["messages"][-1]["tool_calls"][0]["name"] == "ask_user"
+    # 刷新草稿后仍能取到待回答问题
+    reloaded = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
+    assert reloaded["pending_question"]["question"] == "这个项目主要处理什么任务？"
+
+    # 用错误的 question_id 回答 → error，不触发模型调用
+    bad = _post_stream(client, h_admin1, d["id"], {"answer": "语音降噪", "question_id": "wrong"})
+    assert bad[-1]["type"] == "error" and "失效" in bad[-1]["error"]
+    assert len(seen) == 1
+
+    # 回答提问 → 续接对话并清除 pending_question
+    events = _post_stream(client, h_admin1, d["id"], {"answer": "语音降噪", "question_id": q["question_id"]})
+    assert any(e["type"] == "text" and "语音降噪" in e["delta"] for e in events)
+    done = events[-1]
+    assert done["type"] == "done" and done["pending_question"] is None
+    assert done["draft"]["pending_question"] is None
+    tool_msgs = [m for m in done["draft"]["messages"] if m["role"] == "tool"]
+    assert tool_msgs[-1]["tool_call_id"] == "ask_1" and tool_msgs[-1]["content"] == "语音降噪"
+    assert tool_msgs[-1]["ui"]["label"] == "提问回答"
+    # 发给模型的续接消息里 tool 结果紧跟 assistant tool_calls
+    msgs = seen[1]["messages"]
+    idx = next(i for i, m in enumerate(msgs) if m["role"] == "assistant" and m.get("tool_calls"))
+    assert msgs[idx]["tool_calls"][0]["id"] == "ask_1"
+    assert msgs[idx + 1]["role"] == "tool" and msgs[idx + 1]["tool_call_id"] == "ask_1" and msgs[idx + 1]["content"] == "语音降噪"
 
 
 def test_modify_draft_uses_llm_and_rejects_cross_domain(client, h_admin1, app, install_llm):
@@ -526,11 +732,14 @@ def test_modify_draft_uses_llm_and_rejects_cross_domain(client, h_admin1, app, i
         prompts_seen: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
             prompt = _prompt_of(request)
             prompts_seen.append(prompt)
-            if "任务" in prompt:
-                return _json_reply({"reply": "已有项目不能跨领域修改，请确认。", "updates": {"任务": "语音降噪", "环境": "CPU 16 核"}})
-            return _json_reply({"reply": "已更新运行环境。", "updates": {"环境": "CPU 16 核"}})
+            if body["messages"][-1].get("role") == "tool":
+                return _sse_response(*_sse_text("已处理，请确认。"))
+            if "任务改成语音降噪" in prompt:
+                return _sse_response(*_sse_tool("update_profile", {"任务": "语音降噪", "环境": "CPU 16 核"}, call_id="mc1"))
+            return _sse_response(*_sse_tool("update_profile", {"环境": "CPU 16 核"}, call_id="mc2"))
 
         install_llm(handler)
         d = client.post(f"/api/v1/projects/{p['id']}/modify-drafts", headers=h_admin1).json()
@@ -539,15 +748,15 @@ def test_modify_draft_uses_llm_and_rejects_cross_domain(client, h_admin1, app, i
         assert data["values"][2] == "CPU 16 核"
         data = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务改成语音降噪"}).json()
         assert data["values"][1] == p["info"][1]  # 跨领域修改被拒绝
-        assert "未记录" in data["messages"][-1]["content"]
+        tool_msgs = [m for m in data["messages"] if m["role"] == "tool"]
+        assert "未采纳：研究任务" in tool_msgs[-1]["ui"]["summary"]
     finally:
         app.state.settings.llm_agents_enabled = False
 
 
 def test_draft_context_auto_compaction(client, h_admin1, app, install_llm, enable_roles):
-    configure_agent(client, h_admin1)
-    app.state.settings.llm_compact_keep_messages = 2
-    app.state.settings.llm_context_tokens = 5000
+    # 上下文窗口、压缩触发比例与保留条数都由用户 Agent 配置决定
+    configure_agent(client, h_admin1, context_tokens=5000, compact_keep_messages=2, compact_ratio=0.75)
     d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     # 直接写入一段很长的历史对话，触发自动压缩
     history = [{"role": "assistant", "content": "### 你好，我是 Orbit\n" + "请告诉我项目名称。" }]
@@ -568,23 +777,27 @@ def test_draft_context_auto_compaction(client, h_admin1, app, install_llm, enabl
         system = body["messages"][0]["content"]
         if "对话压缩助手" in system:
             return httpx.Response(200, json=chat_body("摘要：用户已确认项目名称为声学实验项目 A。"))
-        return _json_reply({"reply": "好的，已收到名称。", "updates": {"名称": "声学实验项目 A"}})
+        if body["messages"][-1].get("role") == "tool":
+            return _sse_response(*_sse_text("好的，已收到名称。"))
+        return _sse_response(*_sse_tool("update_profile", {"名称": "声学实验项目 A"}, call_id="cc1"))
 
     install_llm(handler)
-    data = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "名称：声学实验项目 A"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": "名称：声学实验项目 A"})
+    assert any(e["type"] == "compaction" and "摘要：用户已确认" in e["summary"] for e in events)
+    data = events[-1]["draft"]
     assert data["values"][0] == "声学实验项目 A"
     assert data["context_summary"] == "摘要：用户已确认项目名称为声学实验项目 A。"
-    assert data["summary_upto"] == len(history) - 2  # 保留最近 2 条原文
-    assert len(data["messages"]) == len(history) + 2  # 页面仍保留完整历史 + 本轮用户消息 + 助手回复
+    assert data["summary_upto"] == len(history) + 1 - 2  # 保留最近 2 条原文（含本轮用户消息）
+    assert len(data["messages"]) == len(history) + 4  # 页面仍保留完整历史 + 用户消息 + tool 调用 + tool 结果 + 最终回复
     assert data["messages"][-1]["agent"].get("compacted") is True
-    # 第一次调用是摘要，第二次是主对话；主对话的 system 里带了摘要，且历史只保留最近 2 条
-    assert len(calls) == 2 and "对话压缩助手" in calls[0]["messages"][0]["content"]
+    # 第一次调用是摘要，第二次是主对话第一轮（tool call），第三次是工具结果后的最终回复
+    assert len(calls) == 3 and "对话压缩助手" in calls[0]["messages"][0]["content"]
     main = calls[1]["messages"]
     assert "【早前对话摘要】" in main[0]["content"] and "摘要：用户已确认" in main[0]["content"]
-    assert sum(1 for m in main if m["role"] in ("user", "assistant")) == 3  # 2 条历史 + 本轮用户消息
+    assert sum(1 for m in main if m["role"] in ("user", "assistant")) == 2  # 2 条历史（本轮用户消息已在其中）
 
 
-def test_goal_brief_uses_llm_and_falls_back(client, h_admin1, app, install_llm):
+def test_goal_brief_uses_llm_and_errors_without_fallback(client, h_admin1, app, install_llm):
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="目标简报项目")  # 角色默认关闭 → 内置助手建项
     app.state.settings.llm_agents_enabled = True
@@ -606,15 +819,17 @@ def test_goal_brief_uses_llm_and_falls_back(client, h_admin1, app, install_llm):
             run = db.scalars(select(AgentRun).where(AgentRun.kind == "goal_brief")).all()[-1]
             assert run.status == "ok" and run.model == "orbit-demo" and run.result["brief"].startswith("可验收目标")
 
-        # 上游失败 → 回退为模板拼装的简报，目标仍创建成功
+        # 上游失败 → 创建目标直接 502 报错（带具体错误），不再降级为模板简报，也不留下目标
         install_llm(lambda request: httpx.Response(500, json={"error": {"message": "boom"}}))
-        g2 = create_goal(client, h_admin1, p["id"], name="简报失败目标")
-        assert "【新建目标】" in g2["brief"] and "目标定义助手" in g2["brief"]
-        with app.state.session_factory() as db:
-            from app.models import AgentRun
-
-            last = db.scalars(select(AgentRun).where(AgentRun.kind == "goal_brief").order_by(AgentRun.id.desc())).first()
-            assert last.status == "error" and "boom" in last.error
+        r = client.post(
+            "/api/v1/goals", headers=h_admin1,
+            json={"project_id": p["id"], "name": "简报失败目标", "target": [96, None, None],
+                  "tests": [["基准测试集", "/data/test"]], "concurrency": 1},
+        )
+        assert r.status_code == 502
+        assert "Agent 调用失败" in r.json()["detail"] and "boom" in r.json()["detail"]
+        detail = client.get(f"/api/v1/projects/{p['id']}", headers=h_admin1).json()
+        assert all(x["name"] != "简报失败目标" for x in detail["goals"])
     finally:
         app.state.settings.llm_agents_enabled = False
 
@@ -658,19 +873,41 @@ def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, ins
             run = db.scalars(select(AgentRun).where(AgentRun.kind == "dispatch").order_by(AgentRun.id.desc())).first()
             assert run.status == "ok" and run.result["serial"] == 1 and run.result["idea"]["title"] == "通道剪枝"
 
-        # 上游失败 → 不阻塞派发，回退内置轮换
+        # 上游失败 → 接口直接 502 报错（带具体错误），不回退内置轮换或 Agent 规划
         install_llm(lambda request: httpx.Response(500, json={"error": {"message": "coordinator down"}}))
         r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
-        assert r.status_code == 200, r.text
-        detail = r.json()
-        second = sorted(detail["live"], key=lambda x: x["serial"])[1]
-        assert second["serial"] == 2 and second["kind"] == (2 + 0) % 6
-        assert "协调者指派" not in detail["log"][0] and "Agent 规划" not in second["prompt_snapshot"]
+        assert r.status_code == 502
+        assert "Agent 调用失败" in r.json()["detail"] and "coordinator down" in r.json()["detail"]
+        detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+        assert detail["n"] == 1 and len(detail["live"]) == 1  # 失败请求未提交
+        assert not any("协调者派发失败" in line for line in detail["log"])
+
+        # 后台 tick 路径：记录错误日志并跳过派发（不降级），5 秒内不重复请求
+        from app.models import Goal as GoalModel
+        from app.services import sim as sim_svc
+        from app.services.goals import run_tick
+
+        with app.state.session_factory() as db:  # 让目标有空闲并发位，模拟后台 tick 需要补位派发
+            row = db.get(GoalModel, g["id"])
+            row.n = 2
+            db.commit()
+        sim_svc._DISPATCH_BACKOFF.pop(g["id"], None)
+        with app.state.session_factory() as db:
+            run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
+        detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+        assert len(detail["live"]) == 1 and detail["serial"] == 1
+        assert detail["log"][0].startswith("协调者派发失败 #2（orbit-demo）· ") and "coordinator down" in detail["log"][0]
         with app.state.session_factory() as db:
             from app.models import AgentRun
 
-            failed = db.scalars(select(AgentRun).where(AgentRun.kind == "dispatch").order_by(AgentRun.id.desc())).first()
-            assert failed.status == "error" and "coordinator down" in failed.error
+            errors = db.scalars(select(AgentRun).where(AgentRun.kind == "dispatch", AgentRun.status == "error")).all()
+            assert len(errors) == 1 and "coordinator down" in errors[0].error
+        with app.state.session_factory() as db:
+            run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
+        with app.state.session_factory() as db:
+            from app.models import AgentRun
+
+            assert len(db.scalars(select(AgentRun).where(AgentRun.kind == "dispatch", AgentRun.status == "error")).all()) == 1
     finally:
         app.state.settings.llm_agents_enabled = False
 
@@ -721,7 +958,7 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
         detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
         assert any(line.startswith("实验 Agent 回报 #1（orbit-demo）") for line in detail["log"])
 
-        # 第二次实验：模型失败 → 报告仍生成，知识库回到模板文本，报告无 agent 章节
+        # 第二次实验：回报模型失败 → 报告仍在，但不生成 agent 章节，也不降级为模板经验；知识库与日志写明失败原因
         state = {"report": False}
 
         def flaky(request: httpx.Request) -> httpx.Response:
@@ -729,7 +966,7 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             if "向协调者提交回报" in prompt:
                 state["report"] = True
                 return httpx.Response(502, json={"error": {"message": "report model down"}})
-            return httpx.Response(500, json={"error": {"message": "dispatch down"}})
+            return _json_reply(DISPATCH_IDEA)
 
         install_llm(flaky)
         client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
@@ -747,11 +984,44 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
         assert report2["experiment"]["result"] == exp2_result
         with app.state.session_factory() as db:
             entry2 = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.goal_id == g["id"], KnowledgeEntry.experiment_id == exp2_id)).first()
-            assert entry2 is not None and entry2.content and entry2.content != "第一层剪枝 20% 延迟下降明显"
+            assert entry2 is not None and entry2.content.startswith("实验 Agent 回报失败（orbit-demo）")
+            assert "report model down" in entry2.content
             failed = db.scalars(select(AgentRun).where(AgentRun.kind == "experiment", AgentRun.status == "error").order_by(AgentRun.id.desc())).first()
             assert failed is not None and "report model down" in failed.error
+        detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+        assert any(line.startswith("实验 Agent 回报失败 #2（orbit-demo）") and "report model down" in line for line in detail["log"])
     finally:
         app.state.settings.llm_agents_enabled = False
+
+
+def test_delete_unfinished_draft(client, h_admin1, h_member1):
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    # 非所有者不能删除
+    assert client.delete(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_member1).status_code == 404
+    r = client.delete(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1)
+    assert r.status_code == 200 and r.json()["ok"] is True and r.json()["id"] == d["id"]
+    assert client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).status_code == 404
+    listed = client.get("/api/v1/projects", headers=h_admin1).json()
+    assert all(x["id"] != d["id"] for x in listed["drafts"])
+
+
+def test_draft_stream_requires_context_tokens(client, h_admin1, app, install_llm, enable_roles):
+    """旧配置没有上下文窗口时，对话/规划/启动等入口返回 409 并提示补全（不使用隐藏默认值）。"""
+    configure_agent(client, h_admin1)
+    with app.state.session_factory() as db:
+        from app.models import AgentConfig
+
+        cfg = db.scalars(select(AgentConfig)).first()
+        cfg.context_tokens = None
+        db.commit()
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages/stream", headers=h_admin1, json={"text": "你好"})
+    assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"] and "上下文窗口" in r.json()["detail"]
+    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "你好"})
+    assert r.status_code == 409 and "上下文窗口" in r.json()["detail"]
+    # GET 配置不会伪造上下文窗口默认值
+    cfg = client.get("/api/v1/me/agent-config", headers=h_admin1).json()
+    assert cfg["context_tokens"] is None and cfg["context_ready"] is False and cfg["usage_ready"] is False
 
 
 def test_roles_disabled_keeps_builtin_templates(client, h_admin1, install_llm):

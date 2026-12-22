@@ -8,7 +8,7 @@
 
     <div v-if="tab === 'config'">
       <div v-if="loading" class="empty">加载中…</div>
-      <form v-else autocomplete="off" @submit.prevent="saveConfig">
+      <form v-else autocomplete="off" novalidate @submit.prevent="saveConfig">
         <label>
           服务商预设（OpenAI 兼容）
           <select v-model="presetId" data-testid="provider-preset" @change="applyPreset">
@@ -36,9 +36,57 @@
           <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，演示可点下方按钮'" autocomplete="new-password" />
         </label>
         <label>
+          模型上下文窗口（tokens）<em class="req-dot">必填</em>
+          <input
+            id="context-tokens"
+            v-model.number="form.context_tokens"
+            data-testid="context-tokens"
+            type="number"
+            min="1024"
+            step="1"
+            required
+            placeholder="请按所用模型填写，例如 32000 / 64000 / 128000"
+          />
+          <small class="muted">用于上下文预算与自动压缩；不会使用隐藏默认值，请按模型的实际上限填写。</small>
+        </label>
+        <p v-if="settings.data?.configured && settings.data?.context_ready === false" class="warn-box" data-testid="context-missing-note">
+          当前配置尚未填写模型上下文窗口，Agent 对话 / 目标 / 协调者派发都会被拒绝（409）。请填写后保存。
+        </p>
+        <label>
           公共 System Prompt
           <textarea id="instruction" v-model="form.system_prompt" rows="4" required></textarea>
         </label>
+        <details class="adv-box" data-testid="advanced-options">
+          <summary>高级调用参数（默认值已填好，可按需调整）</summary>
+          <div class="form-grid">
+            <label>
+              温度 temperature
+              <input id="opt-temperature" v-model.number="form.temperature" data-testid="opt-temperature" type="number" min="0" max="2" step="0.1" />
+            </label>
+            <label>
+              最大输出 tokens
+              <input id="opt-max-output" v-model.number="form.max_output_tokens" data-testid="opt-max-output" type="number" min="128" max="32768" step="128" />
+            </label>
+            <label>
+              单次请求超时（秒）
+              <input id="opt-timeout" v-model.number="form.timeout_seconds" data-testid="opt-timeout" type="number" min="5" max="600" step="5" />
+            </label>
+            <label>
+              失败重试次数
+              <input id="opt-retries" v-model.number="form.max_retries" data-testid="opt-retries" type="number" min="0" max="5" step="1" />
+            </label>
+            <label>
+              自动压缩触发比例
+              <input id="opt-compact-ratio" v-model.number="form.compact_ratio" data-testid="opt-compact-ratio" type="number" min="0.3" max="0.95" step="0.05" />
+              <small class="muted">上下文估算用量超过「窗口 × 该比例」时压缩较早对话</small>
+            </label>
+            <label>
+              压缩后保留最近消息条数
+              <input id="opt-compact-keep" v-model.number="form.compact_keep_messages" data-testid="opt-compact-keep" type="number" min="2" max="100" step="1" />
+              <small class="muted">更早的消息由模型滚动压缩为摘要，原文仍保留在对话记录中</small>
+            </label>
+          </div>
+        </details>
         <div class="between">
           <div class="row">
             <button type="button" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
@@ -104,7 +152,22 @@ const saving = ref(false)
 const testing = ref(false)
 const error = ref('')
 const testResult = ref<AgentTestResult | null>(null)
-const form = reactive({ base_url: '', model: '', api_key: '', system_prompt: '' })
+const DEFAULTS = {
+  context_tokens: null as number | null,
+  temperature: 0.4,
+  max_output_tokens: 1600,
+  timeout_seconds: 45,
+  max_retries: 1,
+  compact_ratio: 0.75,
+  compact_keep_messages: 8,
+}
+const form = reactive({
+  base_url: '',
+  model: '',
+  api_key: '',
+  system_prompt: '',
+  ...DEFAULTS,
+})
 const roles = ref<string[]>([])
 const templates = ref<string[]>(['', '', '', ''])
 const defaults = ref<string[]>(['', '', '', ''])
@@ -153,6 +216,13 @@ function apply(data: any) {
   form.model = data.model || ''
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
+  form.context_tokens = data.context_tokens ?? null
+  form.temperature = data.temperature ?? DEFAULTS.temperature
+  form.max_output_tokens = data.max_output_tokens ?? DEFAULTS.max_output_tokens
+  form.timeout_seconds = data.timeout_seconds ?? DEFAULTS.timeout_seconds
+  form.max_retries = data.max_retries ?? DEFAULTS.max_retries
+  form.compact_ratio = data.compact_ratio ?? DEFAULTS.compact_ratio
+  form.compact_keep_messages = data.compact_keep_messages ?? DEFAULTS.compact_keep_messages
   roles.value = data.roles || []
   templates.value = [...(data.templates || ['', '', '', ''])]
   defaults.value = [...(data.defaults || ['', '', '', ''])]
@@ -164,6 +234,8 @@ function fillDemo() {
   form.base_url = 'https://api.example.invalid/v1'
   form.model = 'orbit-demo'
   form.api_key = 'demo-only'
+  form.context_tokens = 32000
+  Object.assign(form, { ...DEFAULTS, context_tokens: 32000 })
   if (!form.system_prompt) form.system_prompt = '你是研究助手。记录每次实验的指标与经验，明确区分实测结果和假设。'
   testResult.value = null
 }
@@ -195,6 +267,35 @@ async function saveConfig() {
     error.value = '请填写 API 端点、模型名称与公共 System Prompt。'
     return
   }
+  const ctx = Number(form.context_tokens)
+  if (!form.context_tokens || !Number.isFinite(ctx) || ctx < 1024 || ctx > 10000000) {
+    error.value = '请填写模型上下文窗口（tokens），需为 1024–10000000 之间的整数，例如 32000 / 64000 / 128000。'
+    return
+  }
+  if (!(Number(form.compact_ratio) >= 0.3 && Number(form.compact_ratio) <= 0.95)) {
+    error.value = '自动压缩触发比例需在 0.3–0.95 之间。'
+    return
+  }
+  if (!(Number(form.compact_keep_messages) >= 2 && Number(form.compact_keep_messages) <= 100)) {
+    error.value = '压缩后保留最近消息条数需在 2–100 之间。'
+    return
+  }
+  if (!(Number(form.temperature) >= 0 && Number(form.temperature) <= 2)) {
+    error.value = '温度需在 0–2 之间。'
+    return
+  }
+  if (!(Number(form.max_output_tokens) >= 128 && Number(form.max_output_tokens) <= 32768)) {
+    error.value = '最大输出 tokens 需在 128–32768 之间。'
+    return
+  }
+  if (!(Number(form.timeout_seconds) >= 5 && Number(form.timeout_seconds) <= 600)) {
+    error.value = '单次请求超时需在 5–600 秒之间。'
+    return
+  }
+  if (!(Number(form.max_retries) >= 0 && Number(form.max_retries) <= 5)) {
+    error.value = '失败重试次数需在 0–5 之间。'
+    return
+  }
   if (!settings.data?.has_api_key && !form.api_key) {
     error.value = '首次配置需要填写 API Key（可点击“使用演示配置”）。'
     return
@@ -206,6 +307,13 @@ async function saveConfig() {
       model: form.model,
       api_key: form.api_key || undefined,
       system_prompt: form.system_prompt,
+      context_tokens: Math.round(ctx),
+      temperature: Number(form.temperature),
+      max_output_tokens: Math.round(Number(form.max_output_tokens)),
+      timeout_seconds: Number(form.timeout_seconds),
+      max_retries: Math.round(Number(form.max_retries)),
+      compact_ratio: Number(form.compact_ratio),
+      compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')
@@ -257,4 +365,9 @@ async function doPreview() {
 <style scoped>
 .error-text { color: #b0322c; margin-top: 8px; }
 .ok-text { color: #0b7a58; margin-top: 8px; }
+.req-dot { font-style: normal; font-size: 11px; color: #b04a20; background: #fff0e6; border-radius: 8px; padding: 1px 6px; margin-left: 6px; }
+.warn-box { background: #fff7e5; border: 1px solid #f5dfb5; color: #8a5a00; border-radius: 9px; padding: 7px 10px; margin: 8px 0; font-size: 12px; }
+.adv-box { border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 12px; margin: 10px 0; background: #f9fbff; }
+.adv-box summary { cursor: pointer; font-size: 13px; color: #33475f; font-weight: 600; user-select: none; }
+.adv-box[open] summary { margin-bottom: 4px; }
 </style>

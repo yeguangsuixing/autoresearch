@@ -86,17 +86,16 @@ def h_platform(client):
     return login(client, "platform@test.local")
 
 
-def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试公共规则。", templates=None):
-    r = client.put(
-        "/api/v1/me/agent-config",
-        headers=headers,
-        json={
-            "base_url": "https://api.example.invalid/v1",
-            "model": model,
-            "api_key": "demo-only",
-            "system_prompt": prompt,
-        },
-    )
+def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试公共规则。", templates=None, context_tokens=32000, **options):
+    payload = {
+        "base_url": "https://api.example.invalid/v1",
+        "model": model,
+        "api_key": "demo-only",
+        "system_prompt": prompt,
+        "context_tokens": context_tokens,
+    }
+    payload.update(options)
+    r = client.put("/api/v1/me/agent-config", headers=headers, json=payload)
     assert r.status_code == 200, r.text
     if templates is not None:
         r = client.put("/api/v1/me/prompts", headers=headers, json={"templates": templates})

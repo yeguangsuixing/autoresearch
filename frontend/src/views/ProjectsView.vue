@@ -11,10 +11,11 @@
 
     <div v-if="drafts.length" class="draft-banner">
       <b>未完成的项目筹备草稿：</b>
-      <span v-for="d in drafts" :key="d.id" style="margin-left: 10px">
+      <span v-for="d in drafts" :key="d.id" class="draft-item">
         <button class="small" :data-testid="'resume-draft-' + d.id" @click="router.push(`/chat/${d.id}`)">
           继续筹备草稿 #{{ d.id }} {{ d.values?.[0] || '（未命名）' }}
         </button>
+        <button class="small danger" :data-testid="'delete-draft-' + d.id" @click="deleteTarget = d">删除</button>
       </span>
     </div>
 
@@ -53,6 +54,14 @@
     </div>
 
     <TargetDialog v-model="targetOpen" :project="targetProject" @created="(g) => router.push(`/goals/${g.id}`)" />
+
+    <el-dialog :model-value="!!deleteTarget" title="删除草稿" width="min(420px, 96vw)" @update:model-value="(v: boolean) => { if (!v) deleteTarget = null }">
+      <p>确定删除草稿 #{{ deleteTarget?.id }}（{{ deleteTarget?.values?.[0] || '未命名' }}）吗？删除后无法恢复。</p>
+      <div class="between">
+        <button type="button" @click="deleteTarget = null">取消</button>
+        <button type="button" class="danger" :data-testid="'delete-draft-confirm-' + deleteTarget?.id" :disabled="deletingDraft" @click="removeDraft">{{ deletingDraft ? '删除中…' : '确认删除' }}</button>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -77,6 +86,8 @@ const projects = ref<Project[]>([])
 const drafts = ref<any[]>([])
 const targetOpen = ref(false)
 const targetProject = ref<Project | null>(null)
+const deleteTarget = ref<any>(null)
+const deletingDraft = ref(false)
 
 async function load() {
   loading.value = true
@@ -112,6 +123,21 @@ async function editProject(id: number) {
 function openTarget(p: Project) {
   targetProject.value = p
   targetOpen.value = true
+}
+
+async function removeDraft() {
+  if (!deleteTarget.value || deletingDraft.value) return
+  deletingDraft.value = true
+  try {
+    await api.del(`/projects/chat-drafts/${deleteTarget.value.id}`)
+    ElMessage.success('草稿已删除')
+    deleteTarget.value = null
+    await load()
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    deletingDraft.value = false
+  }
 }
 
 async function toggleShare(p: Project) {

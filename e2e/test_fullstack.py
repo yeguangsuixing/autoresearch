@@ -50,6 +50,7 @@ def ensure_agent_config(base_url):
             "model": "orbit-demo",
             "api_key": "demo-only",
             "system_prompt": "你是测试公共规则。",
+            "context_tokens": 32000,
         },
         timeout=10,
     ).raise_for_status()
@@ -118,6 +119,10 @@ def test_agent_settings_and_prompts(session, base_url):
     session.wait_for(session.tid("demo-config"))
     session.tid("demo-config").click()
     assert session.page.locator("#model").input_value() == "orbit-demo"
+    # 上下文窗口由配置界面设定（演示配置填 32000），高级参数有默认值且可调整
+    assert session.page.locator("#context-tokens").input_value() == "32000"
+    assert session.page.locator("#opt-temperature").input_value() == "0.4"
+    assert session.page.locator("#opt-compact-ratio").input_value() == "0.75"
     session.tid("save-agent").click()
     session.page.wait_for_timeout(600)
     assert "orbit-demo" in session.tid("open-settings").inner_text()
@@ -592,6 +597,32 @@ def test_agent_presets_test_connection_and_plan_failure(session, base_url):
     assert "Agent 规划失败" in detail["log"][0]
     assert detail["agent_runs"][0]["status"] == "error"
     session.errors = [e for e in session.errors if "/agent-plan" not in e and "502" not in e]
+
+
+def test_delete_unfinished_draft_from_ui(session, base_url):
+    headers = api_login(base_url, "lin@xinghe.example")
+    client = httpx.Client(base_url=base_url, headers=headers, timeout=20)
+    d = client.post("/api/v1/projects/chat-drafts", json={"kind": "new"}).json()
+    session.login_demo(1)
+    session.wait_overview()
+    session.page.goto(base_url + "/projects")
+    session.wait_for(session.tid(f"resume-draft-{d['id']}"))
+    session.tid(f"delete-draft-{d['id']}").click()
+    session.wait_for(session.tid(f"delete-draft-confirm-{d['id']}"))
+    session.tid(f"delete-draft-confirm-{d['id']}").click()
+    session.page.wait_for_timeout(700)
+    assert session.tid(f"resume-draft-{d['id']}").count() == 0
+    assert client.get(f"/api/v1/projects/chat-drafts/{d['id']}").status_code == 404
+
+    # 对话页也可以删除草稿
+    d2 = client.post("/api/v1/projects/chat-drafts", json={"kind": "new"}).json()
+    session.page.goto(base_url + f"/chat/{d2['id']}")
+    session.wait_for(session.tid("chat-delete"))
+    session.tid("chat-delete").click()
+    session.wait_for(session.tid("chat-delete-confirm"))
+    session.tid("chat-delete-confirm").click()
+    session.page.wait_for_url("**/projects")
+    assert client.get(f"/api/v1/projects/chat-drafts/{d2['id']}").status_code == 404
 
 
 def test_mobile_layout_no_overflow(browser, base_url):

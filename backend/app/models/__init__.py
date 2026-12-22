@@ -36,6 +36,14 @@ class AgentConfig(Base):
     model = Column(String(160), nullable=False)
     api_key_enc = Column(Text, nullable=False)
     system_prompt = Column(Text, nullable=False)
+    # 模型上下文窗口（tokens，由用户在配置界面填写，不用隐藏默认值）与调用参数
+    context_tokens = Column(Integer, nullable=True)
+    compact_ratio = Column(Float, nullable=True)
+    compact_keep_messages = Column(Integer, nullable=True)
+    temperature = Column(Float, nullable=True)
+    max_output_tokens = Column(Integer, nullable=True)
+    timeout_seconds = Column(Float, nullable=True)
+    max_retries = Column(Integer, nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     user = relationship("User", back_populates="agent_config")
 
@@ -104,6 +112,8 @@ class ConversationDraft(Base):
     # 对话历史自动压缩：较早消息的摘要，以及摘要覆盖到的消息条数（messages[0:summary_upto]）
     context_summary = Column(Text, nullable=True)
     summary_upto = Column(Integer, nullable=True)
+    # Agent 通过 Question Tool 提出的待回答提问（{id, tool_call_id, question, options}）
+    pending_question = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 

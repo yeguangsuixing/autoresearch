@@ -184,6 +184,212 @@ class LLMClient:
         assert last_error is not None
         raise last_error
 
+    def _yield_json_completion(self, data):
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise LLMError("响应格式异常：缺少 choices")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if not isinstance(message, dict):
+            raise LLMError("响应格式异常：缺少 choices[0].message")
+        text = content_text(message.get("content"))
+        tool_calls: list[dict] = []
+        for i, tc in enumerate(message.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if not isinstance(fn, dict) or not fn.get("name"):
+                continue
+            tool_calls.append({
+                "id": str(tc.get("id") or f"call_{i + 1}"),
+                "name": str(fn["name"]),
+                "arguments": str(fn.get("arguments") or "{}"),
+            })
+        if not text.strip() and not tool_calls:
+            raise LLMError("模型返回了空内容")
+        if text:
+            yield "text", text
+        yield "done", {
+            "content": text,
+            "tool_calls": tool_calls,
+            "model": str(data.get("model") or self.model),
+            "finish_reason": choices[0].get("finish_reason"),
+        }
+
+    def _consume_stream(self, resp: httpx.Response):
+        """解析一次流式响应：逐段产出 ("text", delta)，最后产出 ("done", 汇总)。
+
+        兼容 SSE（text/event-stream）与部分中转站忽略 stream=true 直接返回 JSON 的情况。
+        """
+        if resp.status_code >= 400:
+            try:
+                resp.read()
+            except Exception:
+                pass
+            raise LLMError(
+                f"HTTP {resp.status_code}：{_error_text(resp)}",
+                status=resp.status_code,
+                retryable=resp.status_code in RETRYABLE_STATUS,
+            )
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                data = resp.json()
+            except Exception:
+                raise LLMError("响应不是合法 JSON：" + (resp.text or "")[:120])
+            yield from self._yield_json_completion(data)
+            return
+        content_parts: list[str] = []
+        calls: dict[int, dict] = {}
+        model = self.model
+        finish_reason = None
+        saw_data = False
+        for raw_line in resp.iter_lines():
+            line = raw_line.decode("utf-8", "replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str:
+                continue
+            if data_str == "[DONE]":
+                saw_data = True
+                break
+            try:
+                chunk = json.loads(data_str)
+            except Exception:
+                continue
+            saw_data = True
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                err = chunk["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise LLMError(f"流式响应错误：{str(msg)[:300]}")
+            if chunk.get("model"):
+                model = str(chunk["model"])
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
+            if choice.get("finish_reason"):
+                finish_reason = choice.get("finish_reason")
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                continue
+            text = content_text(delta.get("content"))
+            if text:
+                content_parts.append(text)
+                yield "text", text
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx = tc.get("index", 0)
+                if not isinstance(idx, int):
+                    idx = 0
+                slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                fn = tc.get("function") or {}
+                if isinstance(fn, dict):
+                    if fn.get("name") and not slot["name"]:
+                        slot["name"] = str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["arguments"] += str(fn["arguments"])
+        if not saw_data:
+            # 个别网关会忽略 stream=true 直接返回完整 JSON 响应
+            data = None
+            try:
+                resp.read()
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("choices"):
+                yield from self._yield_json_completion(data)
+                return
+        content = "".join(content_parts)
+        tool_calls = [
+            {
+                "id": calls[i]["id"] or f"call_{i + 1}",
+                "name": calls[i]["name"],
+                "arguments": calls[i]["arguments"] or "{}",
+            }
+            for i in sorted(calls)
+            if calls[i]["name"]
+        ]
+        if not content.strip() and not tool_calls:
+            raise LLMError("模型返回了空内容")
+        yield "done", {
+            "content": content,
+            "tool_calls": tool_calls,
+            "model": model,
+            "finish_reason": finish_reason,
+        }
+
+    def _stream_once(self, url: str, payload: dict):
+        timeout = httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
+        headers = self._headers()
+        headers["Accept"] = "text/event-stream"
+        client: httpx.Client | None = None
+        if self.http_client is not None:
+            ctx = self.http_client.stream("POST", url, json=payload, headers=headers, timeout=timeout)
+        else:
+            client = httpx.Client(timeout=timeout, transport=self.transport, trust_env=True)
+            ctx = client.stream("POST", url, json=payload, headers=headers)
+        try:
+            with ctx as resp:
+                yield from self._consume_stream(resp)
+        finally:
+            if client is not None:
+                client.close()
+
+    def chat_stream(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        temperature: float = 0.4,
+        max_tokens: int = 1200,
+    ):
+        """流式调用（支持 function calling）。
+
+        逐段产出 ("text", delta)；结束时产出 ("done", {"content", "tool_calls", "model", "finish_reason"})；
+        失败抛出 LLMError（只对尚未输出任何文本且可重试的错误重试）。
+        """
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        url = chat_url(self.base_url)
+        last_error: LLMError | None = None
+        for attempt in range(self.max_retries + 1):
+            started = False
+            try:
+                for kind, data in self._stream_once(url, payload):
+                    if kind == "text":
+                        if data:
+                            started = True
+                            yield "text", data
+                    elif kind == "done":
+                        yield "done", data
+                return
+            except LLMError as exc:
+                last_error = exc
+            except httpx.TimeoutException as exc:
+                last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
+            except httpx.HTTPError as exc:
+                last_error = LLMError(f"网络错误：{exc}", retryable=True)
+            if started or attempt >= self.max_retries or last_error is None or not last_error.retryable:
+                break
+            if self.backoff_seconds:
+                time.sleep(self.backoff_seconds * (attempt + 1))
+        assert last_error is not None
+        raise last_error
+
     def _parse(self, resp: httpx.Response) -> dict:
         try:
             data = resp.json()

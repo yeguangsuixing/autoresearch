@@ -38,11 +38,11 @@ def test_agent_config_validation_and_encryption(client, h_admin1, app):
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
-        json={"base_url": "https://api.example.invalid/v1", "model": "orbit-demo", "api_key": "secret-key-1234", "system_prompt": "规则"},
+        json={"base_url": "https://api.example.invalid/v1", "model": "orbit-demo", "api_key": "secret-key-1234", "system_prompt": "规则", "context_tokens": 32000},
     )
     assert r.status_code == 200
     data = r.json()
-    assert data["configured"] is True
+    assert data["configured"] is True and data["context_tokens"] == 32000 and data["usage_ready"] is True
     assert "secret-key-1234" not in str(data)
     assert data["api_key_masked"].endswith("1234")
     with app.state.session_factory() as db:

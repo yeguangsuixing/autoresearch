@@ -1,6 +1,8 @@
 import json
 import math
+import time
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -325,7 +327,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if exps is None:
         exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     exp.refs_list = compute_refs(goal, exp, exps)
-    # 实验 Agent（真实模型）在实验结束后写回报与经验；未配置 / 失败时沿用确定性模板
+    # 实验 Agent（真实模型）在实验结束后写回报与经验；调用失败时记录错误（不降级为确定性模板经验）
     report, report_run = None, None
     if settings is not None:
         from app.services.agent import experiment_agent_report
@@ -333,11 +335,14 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         report, report_run = experiment_agent_report(
             session, goal, exp, prev=prev, metrics=v, status=status, settings=settings, transport=transport
         )
+    report_error = report_run is not None and report_run.status == "error"
     if exp.id is None:
         session.flush()
     glog = list(goal.log or [])
     if report and report_run is not None:
         glog.insert(0, f"实验 Agent 回报 #{exp.serial}（{report_run.model}）· {(report.get('report') or '')[:80]}")
+    elif report_error and report_run is not None:
+        glog.insert(0, f"实验 Agent 回报失败 #{exp.serial}（{report_run.model}）· {(report_run.error or '未知错误')[:160]}")
     glog.insert(0, f"#{exp.serial} 已总结 · {exp.note}")
     goal.log = glog
     lesson_type = "正向经验" if status == "刷新最佳" else ("工程 / 资源经验" if status == "失败" else "负向 / 边界经验")
@@ -345,6 +350,9 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
     if report and report.get("lesson"):
         lesson_txt = report["lesson"]
+    elif report_error and report_run is not None:
+        # 不再退回模板经验：知识库条目如实写明模型回报失败及原因
+        lesson_txt = f"实验 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"
     session.add(KnowledgeEntry(
         firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
         code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
@@ -381,7 +389,27 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
     return ctx
 
 
-def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None) -> int:
+_DISPATCH_BACKOFF: dict[int, float] = {}
+_DISPATCH_BACKOFF_SECONDS = 5.0
+
+
+def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
+    log = list(goal.log or [])
+    if dedupe and log and log[0] == line:
+        return
+    log.insert(0, line)
+    goal.log = log
+
+
+def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
+              raise_on_agent_error: bool = False) -> int:
+    """按并发补齐在途实验。
+
+    Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
+    - 请求路径（raise_on_agent_error=True）抛 502，由接口返回具体错误；
+    - 后台 tick 路径记录错误日志并跳过本轮派发（5 秒内不重复请求，避免刷屏）。
+    """
+    from app.services import agent as agent_svc
     from app.services.agent import coordinator_dispatch, plan_ideas
     from app.services.prompts import build_task_prompt
 
@@ -398,22 +426,39 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if slot > goal.n:
             break
         serial = goal.serial + 1
-        goal.serial = serial
         device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
         parent = next((e for e in exps if e.serial == goal.top), None)
         is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
-        # 协调者（真实模型）为本次派发指定任务方向；未配置 / 失败时回退到「Agent 规划」或内置轮换
         model_idea = None
-        if settings is not None:
-            model_idea, _run = coordinator_dispatch(
+        agent_run = None
+        if settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+            if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
+                break
+            model_idea, agent_run = coordinator_dispatch(
                 session, goal, serial=serial, slot=slot, device=device, warm_flag=is_warm, settings=settings, transport=transport
             )
+            if agent_run is not None and agent_run.status == "error":
+                err = (agent_run.error or "未知错误")[:200]
+                _DISPATCH_BACKOFF[goal.id] = time.monotonic() + _DISPATCH_BACKOFF_SECONDS
+                if raise_on_agent_error:
+                    raise HTTPException(status_code=502, detail=f"Agent 调用失败（协调者派发）：{err}")
+                _goal_log_insert(goal, f"协调者派发失败 #{serial}（{agent_run.model}）· {err}", dedupe=True)
+                break
+            _DISPATCH_BACKOFF.pop(goal.id, None)
+        elif settings is not None and agent_svc.agent_roles_enabled(settings) and raise_on_agent_error:
+            # 交互式路径：角色开启但 Agent 未配置完整（如缺少上下文窗口）→ 直接报 409，不降级
+            cfg = agent_svc._cfg(session, project.owner_id)
+            opts = agent_svc.resolve_options(cfg, settings)
+            missing = agent_svc.missing_config_detail(cfg, opts)
+            if missing:
+                raise HTTPException(status_code=409, detail=missing)
         if model_idea is not None:
             idea, idea_source = model_idea, "coordinator"
         elif agent_ideas:
             idea, idea_source = agent_ideas[(serial - 1) % len(agent_ideas)], "plan"
         else:
             idea, idea_source = None, ""
+        goal.serial = serial
         idea_kind = idea.get("kind") if idea else None
         if isinstance(idea_kind, int) and 0 <= idea_kind < len(IDEAS[project.domain]):
             kind = idea_kind

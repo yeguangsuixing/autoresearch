@@ -24,10 +24,8 @@ class Settings(BaseSettings):
     llm_agents_enabled: bool = True
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
-    # 上下文预算：模型窗口估计值、自动压缩触发比例、压缩后保留的最近消息条数
-    llm_context_tokens: int = 32000
-    llm_compact_ratio: float = 0.75
-    llm_compact_keep_messages: int = 8
+    # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
+    # （见 AgentConfig），这里不再提供隐藏默认值。
 
 
 @lru_cache

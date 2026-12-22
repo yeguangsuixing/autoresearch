@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, getToken, request, setToken } from '../src/api/client'
+import { ApiError, api, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -39,5 +39,49 @@ describe('api client', () => {
       expect(e.status).toBe(409)
       expect(e.message).toContain('AGENT_NOT_CONFIGURED')
     }
+  })
+
+  it('parses SSE events from streamRequest across chunks', async () => {
+    setToken('tok')
+    const enc = new TextEncoder()
+    const chunks = [
+      'data: {"type":"text","delta":"你"}\n\ndata: {"type":"tool_call","id":"c1","name":"update_profile","arguments":{"名称":"A"}}\n\n',
+      'data: {"type":"question","question_id":"q1","question":"任务？","options":[]}\n\ndata: {"type":"done","draft":{"id":1}}\n\n',
+    ]
+    const body = new ReadableStream({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(enc.encode(c))
+        controller.close()
+      },
+    })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'text/event-stream' },
+      body,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const events: any[] = []
+    await streamRequest('/projects/chat-drafts/1/messages/stream', { text: 'hi' }, (ev) => events.push(ev))
+    expect(events.map((e) => e.type)).toEqual(['text', 'tool_call', 'question', 'done'])
+    expect(events[0].delta).toBe('你')
+    expect(events[1].arguments).toEqual({ 名称: 'A' })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/projects/chat-drafts/1/messages/stream')
+    expect(init.method).toBe('POST')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+    expect(JSON.parse(init.body)).toEqual({ text: 'hi' })
+  })
+
+  it('streamRequest throws ApiError with backend detail', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      statusText: 'Conflict',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: 'AGENT_NOT_CONFIGURED: 请填写上下文窗口' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(streamRequest('/projects/chat-drafts/1/messages/stream', { text: 'hi' }, () => {})).rejects.toBeInstanceOf(ApiError)
   })
 })
