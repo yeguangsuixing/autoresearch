@@ -297,6 +297,20 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
         json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "thinking_mode": "maybe"},
     )
     assert r.status_code == 422 and "思考模式" in r.json()["detail"]
+    # 最大输出 tokens 上限为 65536（64K）
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "max_output_tokens": 65536},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["max_output_tokens"] == 65536
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "max_output_tokens": 65537},
+    )
+    assert r.status_code == 422 and "最大输出 tokens" in r.json()["detail"]
 
     configure_agent(client, h_admin1, model="deepseek-ai/DeepSeek-V3")
     seen: list[httpx.Request] = []
@@ -1028,6 +1042,18 @@ def test_delete_unfinished_draft(client, h_admin1, h_member1):
     assert client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).status_code == 404
     listed = client.get("/api/v1/projects", headers=h_admin1).json()
     assert all(x["id"] != d["id"] for x in listed["drafts"])
+
+    # 修改项目草稿：出现在草稿列表、重复点击复用同一条、同样可以删除
+    p = create_project(client, h_admin1, name="草稿修改项目")
+    md1 = client.post(f"/api/v1/projects/{p['id']}/modify-drafts", headers=h_admin1).json()
+    md2 = client.post(f"/api/v1/projects/{p['id']}/modify-drafts", headers=h_admin1).json()
+    assert md1["id"] == md2["id"]
+    listed = client.get("/api/v1/projects", headers=h_admin1).json()
+    row = next(x for x in listed["drafts"] if x["id"] == md1["id"])
+    assert row["kind"] == "modify" and row["values"][0] == "草稿修改项目"
+    r = client.delete(f"/api/v1/projects/chat-drafts/{md1['id']}", headers=h_admin1)
+    assert r.status_code == 200
+    assert client.get(f"/api/v1/projects/chat-drafts/{md1['id']}", headers=h_admin1).status_code == 404
 
 
 def test_draft_stream_requires_context_tokens(client, h_admin1, app, install_llm, enable_roles):

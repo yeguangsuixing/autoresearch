@@ -65,7 +65,7 @@
             </label>
             <label>
               最大输出 tokens
-              <input id="opt-max-output" v-model.number="form.max_output_tokens" data-testid="opt-max-output" type="number" min="128" max="32768" step="128" />
+              <input id="opt-max-output" v-model.number="form.max_output_tokens" data-testid="opt-max-output" type="number" min="128" max="65536" step="128" />
             </label>
             <label>
               单次请求超时（秒）
@@ -296,8 +296,8 @@ async function saveConfig() {
     error.value = '温度需在 0–2 之间。'
     return
   }
-  if (!(Number(form.max_output_tokens) >= 128 && Number(form.max_output_tokens) <= 32768)) {
-    error.value = '最大输出 tokens 需在 128–32768 之间。'
+  if (!(Number(form.max_output_tokens) >= 128 && Number(form.max_output_tokens) <= 65536)) {
+    error.value = '最大输出 tokens 需在 128–65536 之间。'
     return
   }
   if (!(Number(form.timeout_seconds) >= 5 && Number(form.timeout_seconds) <= 600)) {

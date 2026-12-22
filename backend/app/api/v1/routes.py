@@ -86,7 +86,7 @@ AGENT_OPTION_RANGES = {
     "compact_ratio": ("自动压缩触发比例", 0.3, 0.95),
     "compact_keep_messages": ("压缩后保留最近消息条数", 2, 100),
     "temperature": ("温度 temperature", 0.0, 2.0),
-    "max_output_tokens": ("最大输出 tokens", 128, 32768),
+    "max_output_tokens": ("最大输出 tokens", 128, 65536),
     "timeout_seconds": ("单次请求超时（秒）", 5.0, 600.0),
     "max_retries": ("失败重试次数", 0, 5),
 }
@@ -487,6 +487,20 @@ def draft_confirm(draft_id: int, body: ConfirmBody, user: User = Depends(get_cur
 
 @router.post("/projects/{project_id}/modify-drafts")
 def create_modify_draft(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj_svc.get_owned_project(db, user, project_id)
+    # 同一项目已有未完成的修改草稿时直接复用，避免重复点击产生多条草稿
+    existing = db.scalar(
+        select(ConversationDraft)
+        .where(
+            ConversationDraft.user_id == user.id,
+            ConversationDraft.kind == "modify",
+            ConversationDraft.project_id == project_id,
+            ConversationDraft.status == "draft",
+        )
+        .order_by(ConversationDraft.id.desc())
+    )
+    if existing is not None:
+        return _draft_response(db, user, existing)
     d = proj_svc.create_draft(db, user, "modify", project_id)
     db.commit()
     return _draft_response(db, user, d)

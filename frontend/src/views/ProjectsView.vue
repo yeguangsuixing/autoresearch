@@ -10,10 +10,10 @@
     </div>
 
     <div v-if="drafts.length" class="draft-banner">
-      <b>未完成的项目筹备草稿：</b>
+      <b>未完成的草稿：</b>
       <span v-for="d in drafts" :key="d.id" class="draft-item">
         <button class="small" :data-testid="'resume-draft-' + d.id" @click="router.push(`/chat/${d.id}`)">
-          继续筹备草稿 #{{ d.id }} {{ d.values?.[0] || '（未命名）' }}
+          {{ d.kind === 'modify' ? '继续修改草稿' : '继续筹备草稿' }} #{{ d.id }} {{ d.values?.[0] || '（未命名）' }}
         </button>
         <button class="small danger" :data-testid="'delete-draft-' + d.id" @click="deleteTarget = d">删除</button>
       </span>
@@ -94,7 +94,7 @@ async function load() {
   try {
     const res = await api.get(`/projects?scope=${scope.value}`)
     projects.value = res.projects
-    drafts.value = (res.drafts || []).filter((d: any) => d.kind === 'new')
+    drafts.value = res.drafts || []
   } catch (e) {
     ElMessage.error(errText(e))
   } finally {

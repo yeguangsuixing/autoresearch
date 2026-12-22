@@ -625,6 +625,17 @@ def test_delete_unfinished_draft_from_ui(session, base_url):
     session.page.wait_for_url("**/projects")
     assert client.get(f"/api/v1/projects/chat-drafts/{d2['id']}").status_code == 404
 
+    # 修改项目草稿也会出现在草稿栏并可删除
+    md = client.post("/api/v1/projects/1/modify-drafts").json()
+    session.page.goto(base_url + "/projects")
+    session.wait_for(session.tid(f"delete-draft-{md['id']}"))
+    session.tid(f"delete-draft-{md['id']}").click()
+    session.wait_for(session.tid(f"delete-draft-confirm-{md['id']}"))
+    session.tid(f"delete-draft-confirm-{md['id']}").click()
+    session.page.wait_for_timeout(700)
+    assert session.tid(f"delete-draft-{md['id']}").count() == 0
+    assert client.get(f"/api/v1/projects/chat-drafts/{md['id']}").status_code == 404
+
 
 def test_mobile_layout_no_overflow(browser, base_url):
     context = browser.new_context(viewport={"width": 390, "height": 844})
