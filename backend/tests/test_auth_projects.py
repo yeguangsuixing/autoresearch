@@ -72,9 +72,9 @@ def test_prompt_templates_save_reset_preview(client, h_admin1):
     r = client.get("/api/v1/me/prompts", headers=h_admin1)
     assert r.status_code == 200
     data = r.json()
-    assert len(data["templates"]) == 4
-    assert len(data["defaults"]) == 4
-    custom = ["新项目模板X", "改项目模板X", "新目标模板X", "派发模板X"]
+    assert len(data["templates"]) == 5
+    assert len(data["defaults"]) == 5
+    custom = ["新项目模板X", "改项目模板X", "新目标模板X", "派发模板X", "协调者对话模板X"]
     r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": custom})
     assert r.status_code == 200 and r.json()["templates"] == custom
     r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": ["", "b", "c", "d"]})
@@ -87,6 +87,8 @@ def test_prompt_templates_save_reset_preview(client, h_admin1):
     assert r.status_code == 200
     preview = r.json()["preview"]
     assert "系统规则" in preview and "【新建目标】" in preview and "预览目标模板" in preview
+    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 4, "template": "预览对话模板", "system_prompt": "系统规则"})
+    assert r.status_code == 200 and "【协调者对话】" in r.json()["preview"] and "预览对话模板" in r.json()["preview"]
 
 
 def test_create_project_via_chat_and_visibility(client, h_admin1, h_member1, h_admin2, h_platform, app):
@@ -182,7 +184,14 @@ def test_test_suite_append_and_snapshots(client, h_admin1, h_member1, app):
     assert r.status_code == 200 and r.json()["state"] == "干预中"
     r = client.post(f"/api/v1/goals/{g2['id']}/interventions", headers=h_admin1, json={"action": "resume"})
     assert r.status_code == 200
-    body = r.json()
+    assert r.json()["state"] in ("恢复中", "研究中")
+    import time
+
+    for _ in range(100):
+        body = client.get(f"/api/v1/goals/{g2['id']}", headers=h_admin1).json()
+        if body["state"] == "研究中":
+            break
+        time.sleep(0.05)
     assert body["state"] == "研究中" and body["held"] == []
     assert len(body["live"]) == 2 and all(x["dataset"]["ver"] == 2 for x in body["live"])
     assert all("使用新数据" in x["prompt_snapshot"] for x in body["live"])

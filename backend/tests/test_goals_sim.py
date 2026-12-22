@@ -18,6 +18,19 @@ def _detail(client, headers, goal_id):
     return r.json()
 
 
+def _wait_state(client, headers, goal_id, state, timeout=8.0):
+    """暂停 / 恢复 / 终止在后台执行：轮询直到到达最终状态。"""
+    import time
+
+    deadline = time.time() + timeout
+    d = _detail(client, headers, goal_id)
+    while d["state"] != state and time.time() < deadline:
+        time.sleep(0.05)
+        d = _detail(client, headers, goal_id)
+    assert d["state"] == state, f"state={d['state']} expected {state}"
+    return d
+
+
 def test_goal_validation_and_start_requires_agent(client, h_admin1):
     p = create_project(client, h_admin1, name="校验项目")
     pid = p["id"]
@@ -35,7 +48,7 @@ def test_goal_validation_and_start_requires_agent(client, h_admin1):
     assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
     assert client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1).status_code == 409
     assert client.post(f"/api/v1/goals/{g['id']}/resume", headers=h_admin1).status_code == 409
-    configure_agent(client, h_admin1, templates=["A0", "A1", "A2", "派发模板-自定义"])
+    configure_agent(client, h_admin1, templates=["A0", "A1", "A2", "派发模板-自定义", "对话模板-自定义"])
     r = _start(client, h_admin1, g["id"])
     assert r.status_code == 200
     body = r.json()
@@ -85,8 +98,8 @@ def test_gpu_slots_dispatch_and_refill_keep_devices(client, h_admin1):
     r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1})
     assert r.status_code == 409
     r = client.post(f"/api/v1/goals/{g['id']}/terminate", headers=h_admin1)
-    assert r.status_code == 200 and r.json()["state"] == "已终止"
-    assert r.json()["live"] == []
+    assert r.status_code == 200 and r.json()["state"] in ("终止中", "已终止")
+    assert _wait_state(client, h_admin1, g["id"], "已终止")["live"] == []
     listr = client.get(f"/api/v1/goals/{g['id']}/experiments?page_size=100", headers=h_admin1).json()
     assert any(x["result"] == "中断" for x in listr["items"])
 
@@ -102,7 +115,8 @@ def test_cpu_concurrency_pause_resume_and_terminate(client, h_admin1):
     r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
     assert r.status_code == 200 and r.json()["n"] == 2 and len(r.json()["live"]) == 3
     r = client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1)
-    assert r.status_code == 200 and r.json()["state"] == "已暂停"
+    assert r.status_code == 200 and r.json()["state"] in ("暂停中", "已暂停")
+    assert _wait_state(client, h_admin1, g["id"], "已暂停")["state"] == "已暂停"
     for _ in range(100):
         _tick(client, h_admin1)
         d = _detail(client, h_admin1, g["id"])
@@ -116,10 +130,13 @@ def test_cpu_concurrency_pause_resume_and_terminate(client, h_admin1):
             break
     assert d["live_count"] == 0 and d["state"] == "已暂停"
     r = client.post(f"/api/v1/goals/{g['id']}/resume", headers=h_admin1)
-    assert r.status_code == 200 and r.json()["state"] == "研究中" and r.json()["live_count"] == 2
+    assert r.status_code == 200 and r.json()["state"] in ("恢复中", "研究中")
+    d = _wait_state(client, h_admin1, g["id"], "研究中")
+    assert d["live_count"] == 2
     r = client.post(f"/api/v1/goals/{g['id']}/terminate", headers=h_admin1)
-    assert r.status_code == 200 and r.json()["state"] == "已终止"
-    assert r.json()["live_count"] == 0
+    assert r.status_code == 200 and r.json()["state"] in ("终止中", "已终止")
+    d = _wait_state(client, h_admin1, g["id"], "已终止")
+    assert d["live_count"] == 0
     assert client.post(f"/api/v1/goals/{g['id']}/resume", headers=h_admin1).status_code == 409
     assert client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1}).status_code == 409
 
@@ -165,8 +182,9 @@ def test_partial_halt_freeze_slot_and_resume_with_new_dataset(client, h_admin1, 
     assert r.status_code == 200 and r.json()["dataset_version"] == 2
     r = client.post(f"/api/v1/goals/{g['id']}/interventions", headers=h_admin1, json={"action": "resume"})
     assert r.status_code == 200
-    resumed = r.json()
-    assert resumed["state"] == "研究中" and resumed["held"] == []
+    assert r.json()["state"] in ("恢复中", "研究中")
+    resumed = _wait_state(client, h_admin1, g["id"], "研究中")
+    assert resumed["held"] == [] and resumed["live_count"] == 3
     assert len(resumed["live"]) == 3
     assert all(x["dataset"]["ver"] == 2 for x in resumed["live"])
     assert all("优先验证新增数据" in x["prompt_snapshot"] for x in resumed["live"])

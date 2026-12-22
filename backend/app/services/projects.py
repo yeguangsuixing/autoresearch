@@ -118,13 +118,16 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
 
 def goal_summary(db: Session, goal) -> dict:
     from app.models import Experiment
+    from app.services import controls
     from app.services.sim import desc
 
+    pending = controls.pending_action(goal.id)
     exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
     live = [e for e in exps if e.state == "running"]
     hist = [e for e in exps if e.state != "running"]
     return {
-        "id": goal.id, "project_id": goal.project_id, "name": goal.name, "state": goal.state,
+        "id": goal.id, "project_id": goal.project_id, "name": goal.name,
+        "state": controls.apply_pending(goal.state, pending),
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
         "slots": goal.slots, "tests": goal.tests, "live_count": len(live), "hist_count": len(hist),
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,

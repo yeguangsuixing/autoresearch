@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import logging
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -6,10 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, Project, ProjectConfigVersion, User
+from app.services import controls, prompts
 from app.services import projects as proj
-from app.services import prompts
-from app.services.locks import with_goal_lock
+from app.services.locks import goal_lock, with_goal_lock
 from app.services.sim import IDEAS, desc, experiment_to_dto, fill_goal, metric_names, tick_goal
+
+log = logging.getLogger("orbit")
 
 
 def get_goal_or_404(db: Session, user: User, goal_id: int) -> Goal:
@@ -50,6 +54,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     previous = None
     if from_goal_id is not None:
         previous = get_owned_goal(db, user, from_goal_id)
+        _ensure_no_pending(previous)
         if previous.state != "干预中":
             raise HTTPException(status_code=409, detail="请先全部停止并锁定实验后再修订目标")
         project = previous.project
@@ -158,12 +163,33 @@ def agent_svc_roles_enabled(settings) -> bool:
 
 
 def _transition_error(goal: Goal, action: str) -> HTTPException:
-    return HTTPException(status_code=409, detail=f"目标当前状态为「{goal.state}」，不能执行「{action}」")
+    state = controls.effective_state(goal.id, goal.state)
+    return HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能执行「{action}」")
+
+
+def _ensure_no_pending(goal: Goal) -> None:
+    action = controls.pending_action(goal.id)
+    if action:
+        state = controls.effective_state(goal.id, goal.state)
+        label = controls.ACTION_LABELS.get(action, action)
+        raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，正在{label}，请等待操作完成")
+
+
+@contextlib.contextmanager
+def _session_scope(runtime, db: Session):
+    """后台任务使用独立 Session；直接调用服务层（无运行时）时复用传入的 Session。"""
+    factory = getattr(runtime, "session_factory", None) if runtime is not None else None
+    if factory is None:
+        yield db
+    else:
+        with factory() as db2:
+            yield db2
 
 
 @with_goal_lock
 def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None) -> Goal:
     goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
     if goal.state != "待开始":
         raise _transition_error(goal, "开始研究")
     if not db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id)):
@@ -178,60 +204,132 @@ def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
     return goal
 
 
-@with_goal_lock
-def pause_goal(db: Session, user: User, goal_id: int) -> Goal:
+def pause_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None, runtime=None) -> Goal:
+    """暂停派发：只做只读校验并登记待执行动作，立即返回「暂停中」；写库在后台等目标锁后完成。"""
     goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
     if goal.state != "研究中":
         raise _transition_error(goal, "暂停派发")
-    goal.state = "已暂停"
-    _log(goal, "暂停派发新实验（在途实验继续完成）")
-    db.commit()
-    _publish(goal.firm_id, "goal.updated", goal.id)
+    controls.set_pending(goal.id, "pause")
+    gid, firm_id = goal.id, goal.firm_id
+
+    def work():
+        error = ""
+        try:
+            with _session_scope(runtime, db) as db2:
+                with goal_lock:
+                    g = db2.get(Goal, gid)
+                    if g is not None and g.state == "研究中":
+                        g.state = "已暂停"
+                        _log(g, "暂停派发新实验（在途实验继续完成）")
+                        db2.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("pause goal %s failed", gid)
+            error = f"暂停失败：{exc}"
+        finally:
+            controls.clear_pending(gid, "pause")
+        if error:
+            _publish(firm_id, "goal.error", gid, {"detail": error})
+        else:
+            _publish(firm_id, "goal.updated", gid)
+
+    controls.schedule(runtime, work)
     return goal
 
 
-@with_goal_lock
-def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None) -> Goal:
+def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None, runtime=None) -> Goal:
+    """恢复研究：登记「恢复中」后立即返回；后台在目标锁内派发新实验，失败则回退为已暂停并推送错误。"""
     goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
     if goal.state != "已暂停":
         raise _transition_error(goal, "恢复研究")
     if goal.held:
         raise HTTPException(status_code=409, detail="存在冻结槽位，请使用人工干预的恢复派发")
-    goal.state = "研究中"
-    fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
-    _log(goal, "恢复派发")
-    db.commit()
-    _publish(goal.firm_id, "goal.updated", goal.id)
+    controls.set_pending(goal.id, "resume")
+    gid, firm_id = goal.id, goal.firm_id
+
+    def work():
+        error = ""
+        try:
+            with _session_scope(runtime, db) as db2:
+                with goal_lock:
+                    g = db2.get(Goal, gid)
+                    if g is not None and g.state == "已暂停":
+                        try:
+                            g.state = "研究中"
+                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True)
+                            _log(g, "恢复派发")
+                            db2.commit()
+                        except HTTPException as exc:
+                            db2.rollback()
+                            g = db2.get(Goal, gid)
+                            _log(g, f"恢复派发失败：{exc.detail}")
+                            db2.commit()
+                            error = str(exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("resume goal %s failed", gid)
+            error = f"恢复失败：{exc}"
+        finally:
+            controls.clear_pending(gid, "resume")
+        if error:
+            _publish(firm_id, "goal.error", gid, {"detail": error})
+        else:
+            _publish(firm_id, "goal.updated", gid)
+
+    controls.schedule(runtime, work)
     return goal
 
 
-@with_goal_lock
-def terminate_goal(db: Session, user: User, goal_id: int) -> Goal:
+def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Goal:
+    """终止研究：登记「终止中」后立即返回；后台在目标锁内中断在途实验并保存记录。"""
     from app.db.base import utcnow
 
     goal = get_owned_goal(db, user, goal_id)
-    if goal.state not in ("待开始", "研究中", "已暂停", "干预中"):
+    _ensure_no_pending(goal)
+    if goal.state not in ("待开始", "研究中", "已暂停", "干预中", "达标收尾"):
         raise _transition_error(goal, "终止")
-    exps = _exps(db, goal)
-    stopped = 0
-    for e in exps:
-        if e.state == "running":
-            e.state = "interrupted"
-            e.result = "中断"
-            e.note = "用户终止，结果不完整，不计入最佳"
-            e.finished_at = utcnow()
-            stopped += 1
-    goal.state = "已终止"
-    _log(goal, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
-    db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.terminate", detail={"goal_id": goal.id, "stopped": stopped}))
-    db.commit()
-    _publish(goal.firm_id, "goal.updated", goal.id)
+    controls.set_pending(goal.id, "terminate")
+    gid, firm_id, uid = goal.id, goal.firm_id, user.id
+
+    def work():
+        error = ""
+        try:
+            with _session_scope(runtime, db) as db2:
+                with goal_lock:
+                    g = db2.get(Goal, gid)
+                    if g is not None and g.state in ("待开始", "研究中", "已暂停", "干预中", "达标收尾"):
+                        exps = _exps(db2, g)
+                        stopped = 0
+                        for e in exps:
+                            if e.state == "running":
+                                e.state = "interrupted"
+                                e.result = "中断"
+                                e.note = "用户终止，结果不完整，不计入最佳"
+                                e.finished_at = utcnow()
+                                stopped += 1
+                        g.state = "已终止"
+                        _log(g, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
+                        db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
+                                         detail={"goal_id": gid, "stopped": stopped}))
+                        db2.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("terminate goal %s failed", gid)
+            error = f"终止失败：{exc}"
+        finally:
+            controls.clear_pending(gid, "terminate")
+        if error:
+            _publish(firm_id, "goal.error", gid, {"detail": error})
+        else:
+            _publish(firm_id, "goal.updated", gid)
+
+    controls.schedule(runtime, work)
     return goal
 
 
 @with_goal_lock
 def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
     goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
     if goal.held:
         raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
     if goal.slots:
@@ -261,14 +359,70 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     return goal
 
 
-@with_goal_lock
-def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
-    from app.db.base import utcnow
-
+def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None, runtime=None) -> Goal:
+    """人工干预：指导 / 停止实验同步生效；释放冻结槽位（resume）在后台执行并显示「恢复中」。"""
     goal = get_owned_goal(db, user, goal_id)
     action = payload.get("action")
     if action not in ("guidance", "halt_selected", "halt_all", "resume"):
         raise HTTPException(status_code=422, detail="未知的人工干预动作")
+    if goal.state in ("已终止", "已修订", "已达成"):
+        raise _transition_error(goal, "人工干预")
+    _ensure_no_pending(goal)
+    if action == "resume":
+        return _intervene_resume(db, user, goal, settings=settings, transport=transport, runtime=runtime)
+    return _intervene_sync(db, user, goal_id, payload, settings=settings, transport=transport)
+
+
+def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, transport=None, runtime=None) -> Goal:
+    if not goal.held:
+        raise HTTPException(status_code=409, detail="当前没有冻结槽位")
+    controls.set_pending(goal.id, "resume")
+    gid, firm_id, uid = goal.id, goal.firm_id, user.id
+
+    def work():
+        error = ""
+        try:
+            with _session_scope(runtime, db) as db2:
+                with goal_lock:
+                    g = db2.get(Goal, gid)
+                    if g is not None and g.state in ("干预中", "已暂停", "研究中") and g.held:
+                        try:
+                            project = g.project
+                            ver = proj.current_version(db2, project)
+                            g.dataset = copy.deepcopy(ver.dataset)
+                            g.held = []
+                            g.state = "研究中"
+                            _log(g, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
+                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True)
+                            db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.intervene.resume",
+                                             detail={"goal_id": gid, "held": g.held, "guide": g.guide}))
+                            db2.commit()
+                        except HTTPException as exc:
+                            db2.rollback()
+                            g = db2.get(Goal, gid)
+                            _log(g, f"恢复派发失败：{exc.detail}")
+                            db2.commit()
+                            error = str(exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("intervene resume %s failed", gid)
+            error = f"恢复失败：{exc}"
+        finally:
+            controls.clear_pending(gid, "resume")
+        if error:
+            _publish(firm_id, "goal.error", gid, {"detail": error})
+        else:
+            _publish(firm_id, "goal.updated", gid)
+
+    controls.schedule(runtime, work)
+    return goal
+
+
+@with_goal_lock
+def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
+    from app.db.base import utcnow
+
+    goal = get_owned_goal(db, user, goal_id)
+    action = payload.get("action")
     if goal.state in ("已终止", "已修订", "已达成"):
         raise _transition_error(goal, "人工干预")
     exps = _exps(db, goal)
@@ -304,7 +458,7 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=
             goal.state = "干预中"
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
         fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
-    elif action == "halt_all":
+    else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
         if guide:
             goal.guide = guide
@@ -320,16 +474,6 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=
         goal.held = sorted(held)
         goal.state = "干预中"
         _log(goal, f"人工干预 · 全部停止并锁定 {len(running)} 个实验 · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
-    else:  # resume
-        if not goal.held:
-            raise HTTPException(status_code=409, detail="当前没有冻结槽位")
-        project = goal.project
-        ver = proj.current_version(db, project)
-        goal.dataset = copy.deepcopy(ver.dataset)
-        goal.held = []
-        goal.state = "研究中"
-        _log(goal, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action=f"goal.intervene.{action}", detail={"goal_id": goal.id, "held": goal.held, "guide": goal.guide}))
     db.commit()
     db.refresh(goal)
@@ -345,6 +489,9 @@ def run_tick(db: Session, firm_id: int | None = None, *, settings=None, transpor
         q = q.where(Goal.firm_id == firm_id)
     goals = db.scalars(q).all()
     for goal in goals:
+        if controls.pending_action(goal.id):
+            # 有暂停 / 恢复 / 终止操作排队时让出目标锁，优先执行用户操作
+            continue
         if tick_goal(db, goal, settings=settings, transport=transport):
             changed.append(goal.id)
     db.commit()
@@ -355,6 +502,7 @@ def run_tick(db: Session, firm_id: int | None = None, *, settings=None, transpor
 
 
 def goal_detail(db: Session, user: User, goal_id: int) -> dict:
+    pending = controls.pending_action(goal_id)  # 先读待执行动作，再读数据库状态，避免二者交错造成旧状态
     goal = get_goal_or_404(db, user, goal_id)
     project = goal.project
     exps = _exps(db, goal)
@@ -380,10 +528,11 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     runs = recent_runs(db, goal.id, 5)
     agent_runs = [run_dto(r, owner) for r in runs]
     latest_plan = next((run_dto(r, owner) for r in runs if r.status == "ok"), None)
+    state = controls.apply_pending(goal.state, pending)
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
         "metric_names": metric_names(project), "labels": metric_names(project), "target": goal.target, "desc": desc(goal),
-        "state": goal.state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
+        "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),
         "best": goal.best, "top": goal.top, "top_exp_id": goal.top and by_serial[goal.top].id if goal.top in by_serial else None,
@@ -397,8 +546,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "max_concurrency": 50, "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "trend": trend, "log": (goal.log or [])[:100],
-        "can_intervene": owner and goal.state in ("研究中", "已暂停", "干预中"),
-        "can_revise": owner and goal.state == "干预中",
+        "can_intervene": owner and state in ("研究中", "已暂停", "干预中"),
+        "can_revise": owner and state == "干预中",
         "prompt_snapshot": goal.brief if owner else "",
         "project_tests": cur_ver.tests,
         "project_dataset_version": cur_ver.dataset.get("ver", 1),

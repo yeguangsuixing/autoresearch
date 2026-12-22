@@ -348,7 +348,7 @@ def get_prompts(user: User = Depends(get_current_user), db: Session = Depends(ge
 def put_prompts(body: PromptsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     templates = prompts.get_templates(db, user.id)
     if body.role is not None:
-        if body.role < 0 or body.role > 3 or body.content is None:
+        if body.role < 0 or body.role >= len(prompts.ROLES) or body.content is None:
             raise HTTPException(status_code=422, detail="场景编号或内容不合法")
         templates[body.role] = body.content
         new_templates = templates
@@ -366,7 +366,7 @@ def put_prompts(body: PromptsBody, user: User = Depends(get_current_user), db: S
 
 @router.post("/me/prompts/{role}/reset")
 def reset_prompt(role: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if role < 0 or role > 3:
+    if role < 0 or role >= len(prompts.ROLES):
         raise HTTPException(status_code=422, detail="场景编号不合法")
     saved = prompts.reset_role(db, user.id, role)
     db.commit()
@@ -375,7 +375,7 @@ def reset_prompt(role: int, user: User = Depends(get_current_user), db: Session 
 
 @router.post("/me/prompts/preview")
 def preview_prompt(body: PreviewBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if body.role < 0 or body.role > 3:
+    if body.role < 0 or body.role >= len(prompts.ROLES):
         raise HTTPException(status_code=422, detail="场景编号不合法")
     return prompts.preview_prompt(db, user.id, body.role, body.system_prompt, body.template)
 
@@ -579,10 +579,21 @@ def start_goal(goal_id: int, request: Request, user: User = Depends(get_current_
     return goal_svc.goal_detail(db, user, goal_id)
 
 
-@router.post("/goals/{goal_id}/pause")
-def pause_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal_svc.pause_goal(db, user, goal_id)
+def _fresh_goal_detail(db: Session, user: User, goal_id: int) -> dict:
+    """异步控制操作登记后返回详情：结束只读事务并重新读取，避免返回旧快照。"""
+    db.rollback()
+    db.expire_all()
     return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/pause")
+def pause_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.pause_goal(
+        db, user, goal_id,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+        runtime=request.app.state,
+    )
+    return _fresh_goal_detail(db, user, goal_id)
 
 
 @router.post("/goals/{goal_id}/resume")
@@ -590,14 +601,15 @@ def resume_goal(goal_id: int, request: Request, user: User = Depends(get_current
     goal_svc.resume_goal(
         db, user, goal_id,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+        runtime=request.app.state,
     )
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _fresh_goal_detail(db, user, goal_id)
 
 
 @router.post("/goals/{goal_id}/terminate")
-def terminate_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    goal_svc.terminate_goal(db, user, goal_id)
-    return goal_svc.goal_detail(db, user, goal_id)
+def terminate_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.terminate_goal(db, user, goal_id, runtime=request.app.state)
+    return _fresh_goal_detail(db, user, goal_id)
 
 
 @router.patch("/goals/{goal_id}/concurrency")
@@ -621,8 +633,57 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
     goal_svc.intervene(
         db, user, goal_id, body.model_dump(),
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+        runtime=request.app.state,
     )
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _fresh_goal_detail(db, user, goal_id)
+
+
+@router.get("/goals/{goal_id}/coordinator/messages")
+def coordinator_messages(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import coordinator as coord_svc
+
+    return coord_svc.list_messages(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/coordinator/messages/stream")
+def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """与目标协调者对话：SSE 逐段推送 text / tool_call / tool_result / done / error。"""
+    from app.services import agent as agent_svc
+    from app.services import coordinator as coord_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.agent_roles_enabled(settings):
+        # 流式响应开始前先校验配置，未配置时直接返回 409 JSON 而不是 SSE 错误
+        cfg = agent_svc._cfg(db, user.id)
+        missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+        if missing:
+            raise HTTPException(status_code=409, detail=missing)
+    session_factory = request.app.state.session_factory
+    user_id = user.id
+    gid = goal.id
+
+    def sse(ev: dict) -> str:
+        return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+
+    def gen():
+        with session_factory() as db2:
+            u = db2.get(User, user_id)
+            try:
+                for ev in coord_svc.stream_chat(
+                    db2, u, gid, text, settings=settings, transport=transport, session_factory=session_factory
+                ):
+                    yield sse(ev)
+            except HTTPException as exc:
+                yield sse({"type": "error", "error": str(exc.detail)})
+            except Exception as exc:  # noqa: BLE001
+                yield sse({"type": "error", "error": f"内部错误：{exc}"})
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.get("/goals/{goal_id}/graph")
@@ -741,6 +802,7 @@ def sim_tick(user: User = Depends(get_current_user), db: Session = Depends(get_d
 @router.get("/overview")
 def overview(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.models import Experiment
+    from app.services import controls
 
     if user.firm_id is None:
         return {"stats": {"live_experiments": 0, "goals": 0, "hist_experiments": 0, "achieved": 0}, "goals": []}
@@ -763,7 +825,7 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
             totals["hist_experiments"] += len(hist)
             totals["achieved"] += 1 if g.state == "已达成" else 0
             out.append({
-                "id": g.id, "name": g.name, "state": g.state, "project_id": p.id, "project_name": p.name,
+                "id": g.id, "name": g.name, "state": controls.effective_state(g.id, g.state), "project_id": p.id, "project_name": p.name,
                 "domain": p.domain, "metric_names": metric_names(p), "target": g.target, "desc": desc(g),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,

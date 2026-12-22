@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
+from app.services import controls
 from app.services.dirs_data import DIRS, ERRORS
 
 # 领域（指标模板）：0 视觉、1 声学、2 通用。领域由研究任务自动匹配，不再要求用户二选一。
@@ -466,7 +467,11 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     live = [e for e in exps if e.state == "running"]
     agent_ideas = plan_ideas(session, goal.id)
     added = 0
-    while goal.state == "研究中" and len(live) < goal.n:
+    while (
+        goal.state == "研究中"
+        and len(live) < goal.n
+        and controls.pending_action(goal.id) not in ("pause", "terminate")
+    ):
         slot = 1
         used = {e.slot for e in live} | set(goal.held or [])
         while slot in used and slot <= max(goal.n, 50):
@@ -559,6 +564,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
 
 def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) -> bool:
+    if controls.pending_action(goal.id) in ("pause", "terminate"):
+        # 已排队暂停 / 终止：本轮不再推进或派发
+        return False
     changed = False
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     for exp in list(exps):

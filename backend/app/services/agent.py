@@ -9,11 +9,13 @@ there is no fallback to rule/template replies. When ``llm_agents_enabled`` is
 off the role integrations are skipped (offline demo / E2E).
 """
 
+import base64
 import fnmatch
 import ipaddress
 import json
 import os
 import re
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -27,7 +29,7 @@ from app.core.events import bus
 from app.core.security import decrypt_secret
 from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, KnowledgeEntry, Project, User
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import prompts
+from app.services import controls, prompts
 from app.services.context import clip_text, estimate_tokens, fit_context
 
 PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
@@ -50,6 +52,7 @@ DRAFT_TOOL_RULE = """可用工具：
 - update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），后端校验后写回草稿。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
 - list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。
+- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。
 要求：
 - 中文 Markdown 回复，简洁友好，不输出 JSON。
 - 不编造用户未提供的字段；相同值不重复记录。
@@ -207,13 +210,32 @@ FILE_WRITE_TOOLS = [
     },
 ]
 
-DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS]
-WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS]
+RUN_BASH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "run_bash",
+        "description": "在平台后端主机上执行 shell 命令并返回输出（Windows 使用 PowerShell，Linux/macOS 使用 bash）。可用于运行脚本、查看环境、执行测试、批量处理文件等。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要执行的命令"},
+                "cwd": {"type": "string", "description": "工作目录（可选；相对路径基于默认工作目录）"},
+                "timeout_seconds": {"type": "integer", "description": "超时秒数（可选，默认 30，最大 120）"},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS, RUN_BASH_TOOL]
+WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
 
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 实验工作目录（唯一可写）：{workspace}
 - 训练工程目录（只读参考）：{source}
 - 用 list_files / read_file / search_files 查看工作目录与参考目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
@@ -683,8 +705,9 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
     from app.services.goals import get_owned_goal
 
     goal = get_owned_goal(db, user, goal_id)
-    if goal.state not in PLANNABLE_STATES:
-        raise HTTPException(status_code=409, detail=f"目标当前状态为「{goal.state}」，不能生成 Agent 规划")
+    if controls.pending_action(goal.id) or goal.state not in PLANNABLE_STATES:
+        state = controls.effective_state(goal.id, goal.state)
+        raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能生成 Agent 规划")
     cfg = _cfg(db, user.id)
     opts = resolve_options(cfg, settings)
     missing = missing_config_detail(cfg, opts)
@@ -1277,6 +1300,105 @@ def _edit_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
     return True, f"修改 {rel}：替换 {count if replace_all else 1} 处", ""
 
 
+BASH_DEFAULT_TIMEOUT = 30
+BASH_MAX_TIMEOUT = 120
+
+
+def _decode_bash_output(data: bytes | str | None) -> str:
+    if not data:
+        return ""
+    if isinstance(data, str):
+        return data
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            return data.decode("gbk", errors="replace")
+        return data.decode("utf-8", errors="replace")
+
+
+def _clip_bash_output(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = max(0, limit - head - 40)
+    return text[:head] + "\n…（输出过长，中间已截断）…\n" + (text[-tail:] if tail else "")
+
+
+def _run_bash_tool(scope: FileScope | None, args: dict) -> tuple[bool, str, str]:
+    """在平台后端主机执行 shell 命令：Windows 用 PowerShell，其他系统用 bash。
+
+    限制只写在提示词里（用户要求 Agent 可自由执行）；默认工作目录为当前文件范围基准目录，
+    可显式传 cwd，超时与输出长度有上限。
+    """
+    command = str(args.get("command") or "").strip()
+    if not command:
+        return False, "缺少命令 command", ""
+    timeout = BASH_DEFAULT_TIMEOUT
+    if args.get("timeout_seconds") is not None:
+        try:
+            timeout = int(args["timeout_seconds"])
+        except Exception:
+            timeout = BASH_DEFAULT_TIMEOUT
+    timeout = max(1, min(BASH_MAX_TIMEOUT, timeout))
+    base = scope.base if scope is not None and scope.base is not None else Path.cwd()
+    raw_cwd = str(args.get("cwd") or "").strip()
+    try:
+        cwd = Path(raw_cwd) if raw_cwd else base
+        if not cwd.is_absolute():
+            cwd = base / cwd
+        cwd = cwd.resolve()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"工作目录无效：{exc}", ""
+    if not cwd.is_dir():
+        return False, f"工作目录不存在：{raw_cwd or cwd}", ""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    if os.name == "nt":
+        wrapped = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; " + command
+        )
+        encoded = base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
+        argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+    else:
+        argv = ["/bin/bash", "-lc", command]
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            argv, cwd=str(cwd), env=env, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = _decode_bash_output(exc.stdout)
+        err = _decode_bash_output(exc.stderr)
+        body = _combine_bash_output(out, err)
+        note = f"命令执行超时（{timeout} 秒），已中止"
+        if body:
+            note += "，已有输出如下"
+        return False, note, _clip_bash_output(body)
+    except OSError as exc:
+        return False, f"命令启动失败：{exc}", ""
+    elapsed = time.perf_counter() - started
+    out = _decode_bash_output(proc.stdout)
+    err = _decode_bash_output(proc.stderr)
+    body = _combine_bash_output(out, err)
+    ok = proc.returncode == 0
+    summary = f"退出码 {proc.returncode}（{elapsed:.1f}s，目录 {cwd}）"
+    if not body.strip():
+        return ok, summary, "（无输出）"
+    return ok, summary, _clip_bash_output(body)
+
+
+def _combine_bash_output(out: str, err: str) -> str:
+    parts: list[str] = []
+    if out.strip():
+        parts.append(out.rstrip())
+    if err.strip():
+        parts.append(("[stderr]\n" if parts else "") + err.rstrip())
+    return "\n".join(parts)
+
+
 def _normalize_question_options(raw) -> list[dict]:
     out: list[dict] = []
     if isinstance(raw, list):
@@ -1695,6 +1817,20 @@ def draft_agent_turn(
                     "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160]},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
+            elif name == "run_bash":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
+                label = "执行命令"
+                scope = _draft_file_scope(db, user.id, msgs)
+                ok, summary, body = _run_bash_tool(scope, args)
+                content = (summary + "\n\n" + body) if body else summary
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160]},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary)
             else:
                 summary = f"未知工具：{name}"
                 msgs.append({
@@ -2015,13 +2151,15 @@ def experiment_workspace_agent(
                     ok, note, body = _write_file_tool(scope, args)
                 elif name == "edit_file":
                     ok, note, body = _edit_file_tool(scope, args)
+                elif name == "run_bash":
+                    ok, note, body = _run_bash_tool(scope, args)
                 else:
                     ok, note, body = False, f"未知工具：{name}", ""
                 if ok and name in ("write_file", "edit_file"):
                     rel = str(args.get("path") or "").strip()
                     if rel and rel not in files_changed:
                         files_changed.append(rel)
-                out = (note + "\n\n" + body) if ok and body else note
+                out = (note + "\n\n" + body) if body else note
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
         else:
             error = f"已达到工具调用轮次上限（{max_rounds}）"

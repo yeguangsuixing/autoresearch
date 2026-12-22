@@ -288,6 +288,7 @@ function toolName(name: string) {
   if (name === 'search_files') return '搜索文件'
   if (name === 'write_file') return '写入文件'
   if (name === 'edit_file') return '修改文件'
+  if (name === 'run_bash') return '执行命令'
   return name
 }
 
@@ -323,6 +324,10 @@ function describeToolArgs(ev: any): string {
   if (ev.name === 'search_files') return `「${ev.arguments?.query || ''}」${ev.arguments?.path ? ' · ' + ev.arguments.path : ''}`
   if (ev.name === 'write_file') return ev.arguments?.path || ''
   if (ev.name === 'edit_file') return ev.arguments?.path || ''
+  if (ev.name === 'run_bash') {
+    const cmd = String(ev.arguments?.command || '')
+    return cmd.length > 120 ? cmd.slice(0, 120) + '…' : cmd
+  }
   return ''
 }
 

@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -499,8 +500,12 @@ def test_agent_plan_failure_is_logged_and_keeps_simulation(client, h_admin1, ins
     r = client.post(f"/api/v1/goals/{g['id']}/agent-plan", headers=h_admin1)
     assert r.status_code == 502 and "有效 JSON" in r.json()["detail"]
 
-    # 终止后的目标不能再规划
+    # 终止后的目标不能再规划（终止在后台执行，等待完成）
     client.post(f"/api/v1/goals/{g['id']}/terminate", headers=h_admin1)
+    for _ in range(100):
+        if client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()["state"] == "已终止":
+            break
+        time.sleep(0.05)
     r = client.post(f"/api/v1/goals/{g['id']}/agent-plan", headers=h_admin1)
     assert r.status_code == 409
 
@@ -1375,8 +1380,13 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         # 拒绝写只读参考目录 / 越界路径的提示确实回传给了模型
         ws_msgs = ws_state["n"]
         assert ws_msgs == 5
-        # 暂停目标，避免实验完成后后台 tick 自动派发下一个实验
+        # 暂停目标，避免实验完成后后台 tick 自动派发下一个实验（暂停在后台执行，等待完成）
         assert client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1).status_code == 200
+        for _ in range(100):
+            if client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()["state"] == "已暂停":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()["state"] == "已暂停"
 
         with app.state.session_factory() as db:
             for _ in range(60):

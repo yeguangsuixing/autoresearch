@@ -667,3 +667,64 @@ def test_mobile_layout_no_overflow(browser, base_url):
     assert overflow3 <= 1
     assert not errors, errors
     context.close()
+
+
+def test_async_controls_and_coordinator_chat(session, base_url):
+    _, project = create_project_api(base_url, "控制与对话 E2E 项目")
+    ensure_agent_config(base_url)
+    session.login_demo(1)
+    session.wait_overview()
+    session.page.goto(base_url + f"/projects/{project['id']}")
+    session.wait_for(session.tid("project-new-goal"))
+    session.tid("project-new-goal").click()
+    session.wait_for(session.tid("target-name"))
+    session.tid("target-name").fill("控制对话目标")
+    session.tid("target-concurrency").fill("2")
+    session.tid("target-submit").click()
+    session.page.wait_for_url("**/goals/*")
+    session.wait_for(session.tid("btn-start"))
+    goal_id = int(session.page.url.rstrip("/").split("/")[-1])
+    session.tid("btn-start").click()
+    session.wait_for(session.page.locator('[data-testid^="live-chip-"]').first)
+    assert session.tid("goal-live-count").inner_text() == "2/2"
+
+    # 协调者对话：询问进展，得到基于实时状态的回复并持久化
+    session.tid("tab-chat").click()
+    session.wait_for(session.tid("goal-chat-input"))
+    session.tid("goal-chat-input").fill("现在进展如何？")
+    session.tid("goal-chat-send").click()
+    session.page.wait_for_function(
+        "() => document.querySelectorAll('[data-testid=\"goal-chat-msg\"]').length >= 2",
+        timeout=15000,
+    )
+    msgs = session.page.locator('[data-testid="goal-chat-msg"]')
+    assert msgs.count() >= 2
+    last = msgs.last.inner_text()
+    assert "控制对话目标" in last and "在途实验" in last
+    session.shot("05-coordinator-chat.png")
+    # 等后台保存完成（消息带数据库 id）后刷新页面，对话仍在
+    wait_until(
+        lambda: all(m["id"] for m in api_get(base_url, session.page, f"/goals/{goal_id}/coordinator/messages")["messages"]),
+        timeout=15, message="协调者对话未保存",
+    )
+    session.page.reload()
+    session.wait_for(session.tid("tab-chat"))
+    session.tid("tab-chat").click()
+    session.page.wait_for_function(
+        "() => document.querySelectorAll('[data-testid=\"goal-chat-msg\"]').length >= 2",
+        timeout=15000,
+    )
+    assert "现在进展如何？" in session.page.locator('[data-testid="goal-chat-msg"]').first.inner_text()
+
+    # 暂停 → 已暂停；恢复 → 研究中；终止 → 已终止（过渡状态由轮询 / SSE 自动刷新）
+    session.tid("btn-pause").click()
+    session.wait_tid_text("goal-title", "已暂停")
+    session.wait_for(session.tid("btn-resume"))
+    session.tid("btn-resume").click()
+    session.wait_tid_text("goal-title", "研究中")
+    session.wait_tid_text("goal-live-count", "2/2")
+    session.wait_for(session.tid("btn-terminate"))
+    session.tid("btn-terminate").click()
+    session.wait_tid_text("goal-title", "已终止")
+    session.wait_tid_text("goal-live-count", "0/2")
+    session.shot("06-goal-terminated.png")

@@ -13,10 +13,10 @@ export function shortVal(domain: number, index: number, value: number | null | u
 }
 
 export function stateClass(state: string): string {
-  if (state === '研究中') return 'state-run'
+  if (state === '研究中' || state === '恢复中') return 'state-run'
   if (state === '已达成') return 'state-done'
-  if (state === '已终止' || state === '已修订') return 'state-stop'
-  if (state === '干预中' || state === '已暂停') return 'state-warn'
+  if (state === '已终止' || state === '已修订' || state === '终止中') return 'state-stop'
+  if (state === '干预中' || state === '已暂停' || state === '暂停中') return 'state-warn'
   return 'state-idle'
 }
 

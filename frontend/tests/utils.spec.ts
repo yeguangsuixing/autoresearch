@@ -93,6 +93,10 @@ describe('format utils', () => {
   it('maps state and status classes', () => {
     expect(stateClass('研究中')).toBe('state-run')
     expect(stateClass('干预中')).toBe('state-warn')
+    // 异步控制操作的过渡状态
+    expect(stateClass('暂停中')).toBe('state-warn')
+    expect(stateClass('恢复中')).toBe('state-run')
+    expect(stateClass('终止中')).toBe('state-stop')
     expect(statusClass('刷新最佳')).toBe('tag best')
     expect(statusClass('失败')).toBe('tag fail')
     expect(statusClass('未超越')).toBe('tag gray')

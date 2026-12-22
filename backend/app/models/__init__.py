@@ -197,6 +197,20 @@ class Experiment(Base):
     goal = relationship("Goal", back_populates="experiments")
 
 
+class GoalChatMessage(Base):
+    """用户与目标协调者的对话记录（按目标保存，可随时询问最新进展）。"""
+
+    __tablename__ = "goal_chat_messages"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    role = Column(String(20), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False, default="")
+    tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
+    created_at = Column(DateTime, default=utcnow)
+
+
 class KnowledgeEntry(Base):
     __tablename__ = "knowledge_entries"
     id = Column(Integer, primary_key=True)

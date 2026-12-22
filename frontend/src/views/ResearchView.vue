@@ -50,7 +50,7 @@
           </button>
           <button class="danger" data-testid="btn-terminate" :disabled="busy" @click="runAction('terminate')">终止</button>
         </template>
-        <template v-else-if="goal.held.length">
+        <template v-else-if="goal.held.length && !['暂停中', '恢复中', '终止中'].includes(goal.state)">
           <span class="side-warn" data-testid="held-warning">冻结 {{ goal.held.length }} 槽 · 当前 D{{ goal.project_dataset_version ?? goal.dataset_version }}</span>
           <button data-testid="btn-add-data" @click="datasetOpen = true">增补数据</button>
           <button data-testid="btn-edit-project" @click="editProject">修改项目</button>
@@ -132,7 +132,61 @@
       </div>
       <hr />
 
-      <div v-if="tab === 'graph'">
+      <div v-if="tab === 'chat'" data-testid="goal-chat-tab">
+        <div class="row" style="justify-content: space-between; align-items: baseline">
+          <b>◈ 与协调者对话</b>
+          <small class="muted">随时询问最新进展、实验安排或下一步计划；协调者可查看工作目录并执行只读命令。</small>
+        </div>
+        <div ref="chatThreadRef" class="thread" data-testid="goal-chat-thread" style="margin-top: 10px; max-height: 460px; min-height: 160px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px">
+          <div v-if="!chatMessages.length && !chatSending" class="empty" data-testid="goal-chat-empty">
+            还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
+          </div>
+          <div v-for="(m, i) in chatMessages" :key="m.id ?? 'local-' + i" class="msg" :class="{ me: m.role === 'user' }" data-testid="goal-chat-msg">
+            <div class="who">{{ m.role === 'user' ? '我' : '◉ 协调者' }}{{ m.pending ? ' · 保存中' : '' }}</div>
+            <div v-for="(t, ti) in m.tools || []" :key="ti" class="tool-row">
+              <div class="tool-card" :class="{ warn: t.ok === false }">
+                <span class="tool-ico">⚙</span>
+                <b>{{ chatToolName(t.name) }}</b>
+                <span class="tool-summary">{{ t.summary }}</span>
+              </div>
+            </div>
+            <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
+          </div>
+          <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
+            <div class="who">◉ 协调者 · 实时生成中…</div>
+            <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
+              <div class="tool-card" :class="{ warn: t.status === 'warn' }">
+                <span class="tool-ico">⚙</span>
+                <b>{{ chatToolName(t.name) }}</b>
+                <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
+              </div>
+            </div>
+            <div v-if="chatStreamText" class="bubble streaming" v-html="renderMd(chatStreamText)" />
+            <div v-else-if="!chatStreamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+          </div>
+        </div>
+        <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
+        <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
+          <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
+          <textarea
+            v-model="chatInput"
+            data-testid="goal-chat-input"
+            rows="2"
+            placeholder="向协调者询问最新进展，例如：现在进展如何？下一步准备做什么？"
+            style="margin-top: 6px"
+            @keydown="onChatKeydown"
+          />
+          <div class="between" style="margin-top: 6px">
+            <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
+            <button class="primary" data-testid="goal-chat-send" :disabled="chatSending || !chatInput.trim()" @click="sendChat">
+              {{ chatSending ? '生成中…' : '发送 ↑' }}
+            </button>
+          </div>
+        </div>
+        <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
+      </div>
+
+      <div v-else-if="tab === 'graph'">
         <div class="graph-toolbar">
           <b>◈ 实验关系图谱</b>
           <select v-model="mode" data-testid="graph-mode" @change="loadGraph">
@@ -277,10 +331,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api } from '../api/client'
+import MarkdownIt from 'markdown-it'
+import { api, streamRequest } from '../api/client'
 import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import GraphView from '../components/GraphView.vue'
@@ -301,13 +356,39 @@ const auth = useAuthStore()
 const goal = ref<GoalDetail | null>(null)
 const graph = ref<GraphData | null>(null)
 const mode = ref<'focus' | 'best' | 'recent'>('focus')
-const tab = ref<'graph' | 'experience' | 'logs' | 'report'>('graph')
+const tab = ref<'graph' | 'chat' | 'experience' | 'logs' | 'report'>('graph')
 const tabs = [
   { key: 'graph', label: '实验图谱' },
+  { key: 'chat', label: '协调者对话' },
   { key: 'experience', label: '项目经验' },
   { key: 'logs', label: '协调记录' },
   { key: 'report', label: '研究报告' },
 ]
+
+interface ChatTool {
+  id: string
+  name: string
+  argsText: string
+  status: 'running' | 'ok' | 'warn'
+  summary: string
+}
+interface ChatMessage {
+  id: number | null
+  role: string
+  content: string
+  tools: { name: string; ok: boolean; summary: string }[]
+  pending?: boolean
+}
+
+const md = MarkdownIt({ html: false, breaks: true })
+const chatMessages = ref<ChatMessage[]>([])
+const chatInput = ref('')
+const chatSending = ref(false)
+const chatStreamText = ref('')
+const chatStreamTools = ref<ChatTool[]>([])
+const chatError = ref('')
+const chatThreadRef = ref<HTMLElement | null>(null)
+let chatTimer: number | undefined
 const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
@@ -353,14 +434,135 @@ function baseMetric(i: number) {
   return baseline.value[i]
 }
 
+function renderMd(text: string) {
+  return md.render(text || '')
+}
+
+function chatToolName(name: string) {
+  if (name === 'list_files') return '列出文件'
+  if (name === 'read_file') return '读取文件'
+  if (name === 'search_files') return '搜索文件'
+  if (name === 'run_bash') return '执行命令'
+  return name
+}
+
+function describeChatToolArgs(ev: any): string {
+  const args = ev.arguments || {}
+  if (ev.name === 'list_files') return args.path || '.'
+  if (ev.name === 'read_file') return args.path || ''
+  if (ev.name === 'search_files') return `「${args.query || ''}」${args.path ? ' · ' + args.path : ''}`
+  if (ev.name === 'run_bash') {
+    const cmd = String(args.command || '')
+    return cmd.length > 120 ? cmd.slice(0, 120) + '…' : cmd
+  }
+  return ''
+}
+
+function scrollChat() {
+  nextTick(() => {
+    if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
+  })
+}
+
+async function loadChat() {
+  if (!goal.value || chatSending.value) return
+  const gid = goal.value.id
+  try {
+    const res = await api.get<{ messages: ChatMessage[] }>(`/goals/${gid}/coordinator/messages`)
+    if (goal.value?.id === gid && !chatSending.value) {
+      chatMessages.value = res.messages || []
+      scrollChat()
+    }
+  } catch (e) {
+    if (goal.value?.id === gid) chatError.value = errText(e)
+  }
+}
+
+function onChatKeydown(e: KeyboardEvent) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    sendChat()
+  }
+}
+
+async function sendChat() {
+  if (!goal.value || chatSending.value) return
+  const text = chatInput.value.trim()
+  if (!text) return
+  const gid = goal.value.id
+  chatSending.value = true
+  chatError.value = ''
+  chatStreamText.value = ''
+  chatStreamTools.value = []
+  chatInput.value = ''
+  chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content: text, tools: [] }]
+  scrollChat()
+  let failed = ''
+  let doneMsg: any = null
+  try {
+    await streamRequest(`/goals/${gid}/coordinator/messages/stream`, { text }, (ev) => {
+      if (goal.value?.id !== gid) return
+      if (ev.type === 'text') {
+        chatStreamText.value += ev.text || ''
+        scrollChat()
+      } else if (ev.type === 'tool_call') {
+        chatStreamTools.value.push({ id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '' })
+        scrollChat()
+      } else if (ev.type === 'tool_result') {
+        const t = chatStreamTools.value.find((x) => x.id === ev.id)
+        if (t) {
+          t.status = ev.ok === false ? 'warn' : 'ok'
+          t.summary = ev.summary || ''
+        }
+      } else if (ev.type === 'done') {
+        doneMsg = ev.message
+      } else if (ev.type === 'error') {
+        failed = ev.error || '对话失败'
+      }
+    })
+  } catch (e) {
+    failed = errText(e)
+    chatInput.value = text
+    if (failed.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
+      ui.openSettings('config')
+    }
+  }
+  if (goal.value?.id === gid) {
+    chatSending.value = false
+    chatStreamText.value = ''
+    chatStreamTools.value = []
+    if (failed) chatError.value = failed
+    await loadChat()
+    if (!failed && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === (doneMsg?.content || ''))) {
+      // 后台保存尚未反映到列表时，先保留本地助手回复
+      const content = doneMsg?.content || ''
+      if (content) {
+        chatMessages.value = [...chatMessages.value, { id: null, role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+      }
+    }
+  } else {
+    chatSending.value = false
+  }
+}
+
+function notifyStateChange(prev: string, next: string) {
+  if (prev === next) return
+  if (prev === '暂停中' && next === '已暂停') ElMessage.success('已暂停派发新实验（在途实验继续完成）')
+  else if (prev === '恢复中' && next === '研究中') ElMessage.success('已恢复研究，协调者正在派发实验')
+  else if (prev === '终止中' && next === '已终止') ElMessage.success('目标已终止，中断记录已保存')
+}
+
 async function loadGoal(initial = false) {
   const gid = Number(route.params.id)
   try {
     const res = await api.get<GoalDetail>(`/goals/${gid}`)
     if (Number(route.params.id) !== gid) return
+    const prevState = goal.value?.id === res.id ? goal.value.state : ''
     goal.value = res
     ui.lastGoalId = res.id
     error.value = ''
+    if (!initial) notifyStateChange(prevState, res.state)
     if (initial) loading.value = false
   } catch (e) {
     if (Number(route.params.id) !== gid) return
@@ -399,6 +601,11 @@ async function init() {
   graph.value = null
   experience.value = null
   planError.value = ''
+  chatMessages.value = []
+  chatError.value = ''
+  chatInput.value = ''
+  chatStreamText.value = ''
+  chatStreamTools.value = []
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
@@ -409,6 +616,7 @@ async function init() {
 async function switchTab(key: string) {
   tab.value = key as any
   if (key === 'experience' && !experience.value) await loadExperience()
+  if (key === 'chat') await loadChat()
 }
 
 async function runAction(action: 'pause' | 'resume' | 'terminate') {
@@ -417,10 +625,14 @@ async function runAction(action: 'pause' | 'resume' | 'terminate') {
   error.value = ''
   try {
     const res = await api.post<GoalDetail>(`/goals/${goal.value.id}/${action}`, {})
+    const prevState = goal.value.state
     goal.value = res
+    notifyStateChange(prevState, res.state)
     await loadGraph()
     if (tab.value === 'experience') await loadExperience()
-    if (action === 'terminate') ElMessage.success('目标已终止，中断记录已保存')
+    if (res.state === '暂停中' || res.state === '恢复中' || res.state === '终止中') {
+      ElMessage.info(res.state === '暂停中' ? '正在暂停派发…' : res.state === '恢复中' ? '正在恢复研究…' : '正在终止研究…')
+    }
   } catch (e) {
     error.value = errText(e)
   } finally {
@@ -491,10 +703,12 @@ async function resumeHeld() {
   error.value = ''
   try {
     const res = await api.post<GoalDetail>(`/goals/${goal.value.id}/interventions`, { action: 'resume' })
+    const prevState = goal.value.state
     goal.value = res
+    notifyStateChange(prevState, res.state)
     await loadGraph()
     if (tab.value === 'experience') await loadExperience()
-    ElMessage.success('已释放全部冻结槽位并按最新数据与指导派发新实验')
+    if (res.state === '恢复中') ElMessage.info('正在按最新数据与指导恢复派发…')
   } catch (e) {
     error.value = errText(e)
   } finally {
@@ -548,10 +762,17 @@ function openReview(expId: number) {
 
 function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
-  if (goal.value && detail?.goal_id === goal.value.id) {
+  if (!goal.value || detail?.goal_id !== goal.value.id) return
+  if (detail?.type === 'goal.error') {
+    const msg = detail.detail || '操作失败'
+    error.value = msg
+    ElMessage.error(msg)
     loadGoal()
-    loadGraph()
+    return
   }
+  loadGoal()
+  loadGraph()
+  if (detail?.type === 'goal.chat' && tab.value === 'chat') loadChat()
 }
 
 onMounted(() => {
@@ -562,6 +783,9 @@ onMounted(() => {
       loadGraph()
     }
   }, 2200)
+  chatTimer = window.setInterval(() => {
+    if (tab.value === 'chat' && !document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
+  }, 1500)
   window.addEventListener('orbit:event', onEvent)
 })
 
@@ -578,6 +802,7 @@ watch(
 
 onBeforeUnmount(() => {
   if (timer) window.clearInterval(timer)
+  if (chatTimer) window.clearInterval(chatTimer)
   window.removeEventListener('orbit:event', onEvent)
 })
 </script>
