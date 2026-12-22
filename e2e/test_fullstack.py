@@ -390,6 +390,8 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     assert svg.locator("g.gnode").count() >= 30
 
     t0 = root.get_attribute("transform")
+    wrap.scroll_into_view_if_needed()
+    session.page.wait_for_timeout(200)
     box = wrap.bounding_box()
     cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     session.page.mouse.move(cx, cy)
@@ -412,7 +414,13 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     session.page.wait_for_timeout(400)
     t3 = root.get_attribute("transform")
     assert t3 != t2
-    top_box = session.page.locator('[data-testid="graph-svg"] g.gnode.st-top').first.bounding_box()
+    # 图谱每 2.2s 轮询刷新，节点数变化后适配结果可能过期，重试几次直到当前最佳节点落在画布内
+    for _ in range(4):
+        top_box = session.page.locator('[data-testid="graph-svg"] g.gnode.st-top').first.bounding_box()
+        if top_box and box["x"] <= top_box["x"] <= box["x"] + box["width"] + 5 and box["y"] - 5 <= top_box["y"] <= box["y"] + box["height"]:
+            break
+        session.tid("graph-fit").click()
+        session.page.wait_for_timeout(150)
     assert top_box and box["x"] <= top_box["x"] <= box["x"] + box["width"] + 5 and box["y"] - 5 <= top_box["y"] <= box["y"] + box["height"]
 
     session.page.locator('[data-testid="graph-svg"] g.gnode.st-top').first.click()
@@ -557,6 +565,33 @@ def test_storage_and_admin(session, base_url):
     assert session.page.locator('[data-testid^="firm-row-"]').count() == 3
     assert "E2E 声学科技" in session.page.locator(".page").inner_text()
     session.shot("09-admin.png")
+
+
+def test_agent_presets_test_connection_and_plan_failure(session, base_url):
+    ensure_agent_config(base_url)
+    session.login_demo(1)
+    session.wait_overview()
+    session.tid("open-settings").click()
+    session.wait_for(session.tid("provider-preset"))
+    session.tid("provider-preset").select_option("siliconflow")
+    assert session.page.locator("#endpoint").input_value() == "https://api.siliconflow.cn/v1"
+    assert "DeepSeek" in session.tid("preset-note").inner_text()
+    session.tid("provider-preset").select_option("custom")
+    session.tid("demo-config").click()
+    assert session.page.locator("#endpoint").input_value() == "https://api.example.invalid/v1"
+    session.tid("test-agent").click()
+    session.wait_tid_text("test-result", "连接失败", timeout=60000)
+    session.tid("save-agent").click()
+    session.page.wait_for_timeout(600)
+
+    session.page.goto(base_url + "/goals/1")
+    session.wait_for(session.tid("btn-agent-plan"))
+    session.tid("btn-agent-plan").click()
+    session.wait_tid_text("plan-error", "Agent 规划失败", timeout=60000)
+    detail = api_get(base_url, session.page, "/goals/1")
+    assert "Agent 规划失败" in detail["log"][0]
+    assert detail["agent_runs"][0]["status"] == "error"
+    session.errors = [e for e in session.errors if "/agent-plan" not in e and "502" not in e]
 
 
 def test_mobile_layout_no_overflow(browser, base_url):

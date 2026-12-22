@@ -3,19 +3,32 @@
     <div class="row" style="margin-bottom: 10px">
       <button :class="{ on: tab === 'config' }" data-testid="settings-tab-config" @click="tab = 'config'">Agent 配置</button>
       <button :class="{ on: tab === 'prompts' }" data-testid="settings-tab-prompts" @click="tab = 'prompts'">场景 Prompt</button>
-      <small class="muted">仅本次登录账号有效；API Key 加密保存、脱敏返回，离线演示请勿填真实凭据。</small>
+      <small class="muted">仅本次登录账号有效；API Key 加密保存、脱敏返回，不会回显。推荐官方 API 或正规聚合平台（如硅基流动、OpenRouter），不要使用来源不明的转售 Key。</small>
     </div>
 
     <div v-if="tab === 'config'">
       <div v-if="loading" class="empty">加载中…</div>
       <form v-else autocomplete="off" @submit.prevent="saveConfig">
         <label>
+          服务商预设（OpenAI 兼容）
+          <select v-model="presetId" data-testid="provider-preset" @change="applyPreset">
+            <option value="custom">自定义 / 其他 OpenAI 兼容服务</option>
+            <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </label>
+        <small v-if="currentPreset" class="muted" data-testid="preset-note">
+          {{ currentPreset.note }}<template v-if="currentPreset.models.length"> 模型示例：{{ currentPreset.models.join('、') }}</template>
+        </small>
+        <label>
           API 端点 · OpenAI 兼容 Base URL
-          <input id="endpoint" v-model.trim="form.base_url" type="url" required placeholder="https://api.example.invalid/v1" />
+          <input id="endpoint" v-model.trim="form.base_url" type="url" required placeholder="https://api.siliconflow.cn/v1" />
         </label>
         <label>
           模型名称
-          <input id="model" v-model.trim="form.model" required placeholder="orbit-demo" />
+          <input id="model" v-model.trim="form.model" required placeholder="deepseek-ai/DeepSeek-V3" list="model-options" />
+          <datalist id="model-options">
+            <option v-for="m in currentPreset?.models || []" :key="m" :value="m" />
+          </datalist>
         </label>
         <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
@@ -28,10 +41,14 @@
         <div class="between">
           <div class="row">
             <button type="button" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
+            <button type="button" data-testid="test-agent" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连接' }}</button>
             <button type="button" @click="tab = 'prompts'">编辑场景 Prompt</button>
           </div>
           <button type="submit" class="primary" data-testid="save-agent" :disabled="saving">{{ saving ? '保存中…' : '保存配置' }}</button>
         </div>
+        <p v-if="testResult" :class="testResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="test-result">
+          {{ testResult.ok ? `连接成功 · ${testResult.model} · ${testResult.latency_ms} ms · 回复「${testResult.reply}」` : `连接失败：${testResult.error}` }}
+        </p>
         <p v-if="error" class="error-text" role="alert" data-testid="settings-error">{{ error }}</p>
       </form>
     </div>
@@ -68,8 +85,9 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import type { AgentPreset, AgentTestResult } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
@@ -82,7 +100,9 @@ const ui = useUiStore()
 const tab = ref<'config' | 'prompts'>('config')
 const loading = ref(false)
 const saving = ref(false)
+const testing = ref(false)
 const error = ref('')
+const testResult = ref<AgentTestResult | null>(null)
 const form = reactive({ base_url: '', model: '', api_key: '', system_prompt: '' })
 const roles = ref<string[]>([])
 const templates = ref<string[]>(['', '', '', ''])
@@ -90,6 +110,23 @@ const defaults = ref<string[]>(['', '', '', ''])
 const selectedRole = ref(0)
 const previewText = ref('')
 const notice = ref('')
+const presetId = ref('custom')
+
+const presets = computed<AgentPreset[]>(() => settings.presets)
+const currentPreset = computed<AgentPreset | null>(() => presets.value.find((p) => p.id === presetId.value) || null)
+
+function detectPreset(url: string) {
+  const hit = presets.value.find((p) => p.base_url === (url || '').trim())
+  presetId.value = hit ? hit.id : 'custom'
+}
+
+function applyPreset() {
+  const p = currentPreset.value
+  if (!p) return
+  form.base_url = p.base_url
+  if (p.models.length && !p.models.includes(form.model)) form.model = p.models[0]
+  testResult.value = null
+}
 
 watch(visible, async (open) => {
   if (!open) return
@@ -97,8 +134,10 @@ watch(visible, async (open) => {
   error.value = ''
   notice.value = ''
   previewText.value = ''
+  testResult.value = null
   loading.value = true
   try {
+    await settings.loadPresets().catch(() => [])
     const data = await settings.load(true)
     if (data) apply(data)
   } catch (e) {
@@ -116,13 +155,37 @@ function apply(data: any) {
   roles.value = data.roles || []
   templates.value = [...(data.templates || ['', '', '', ''])]
   defaults.value = [...(data.defaults || ['', '', '', ''])]
+  detectPreset(form.base_url)
 }
 
 function fillDemo() {
+  presetId.value = 'custom'
   form.base_url = 'https://api.example.invalid/v1'
   form.model = 'orbit-demo'
   form.api_key = 'demo-only'
   if (!form.system_prompt) form.system_prompt = '你是研究助手。记录每次实验的指标与经验，明确区分实测结果和假设。'
+  testResult.value = null
+}
+
+async function testConnection() {
+  error.value = ''
+  testResult.value = null
+  if (!form.base_url || !form.model) {
+    error.value = '请先填写 API 端点与模型名称，再测试连接。'
+    return
+  }
+  testing.value = true
+  try {
+    testResult.value = await settings.testConfig({
+      base_url: form.base_url,
+      model: form.model,
+      api_key: form.api_key || undefined,
+    })
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    testing.value = false
+  }
 }
 
 async function saveConfig() {
@@ -192,4 +255,5 @@ async function doPreview() {
 
 <style scoped>
 .error-text { color: #b0322c; margin-top: 8px; }
+.ok-text { color: #0b7a58; margin-top: 8px; }
 </style>

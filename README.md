@@ -54,7 +54,33 @@ cd ..\backend
 | 云川声学 | 沈言 `shen@yunchuan.example` | 企业管理员（车内降噪，跨企业不可见） |
 | 平台 | 平台管理员 `admin@orbit.example` | 平台管理员（企业与成员管理） |
 
-常用环境变量（前缀 `ORBIT_`）：`DATABASE_URL`（默认 `sqlite:///./orbit.db`）、`SIM_TICK_SECONDS`（默认 1.0）、`SIM_AUTOSTART`、`SEED_DEMO`、`JWT_SECRET`、`FERNET_SECRET`、`FRONTEND_DIST`。
+常用环境变量（前缀 `ORBIT_`）：`DATABASE_URL`（默认 `sqlite:///./orbit.db`）、`SIM_TICK_SECONDS`（默认 1.0）、`SIM_AUTOSTART`、`SEED_DEMO`、`JWT_SECRET`、`FERNET_SECRET`、`FRONTEND_DIST`、`LLM_TIMEOUT_SECONDS`（默认 45）、`LLM_MAX_RETRIES`（默认 1）、`LLM_RETRY_BACKOFF_SECONDS`（默认 0.5）。
+
+## 真实 Agent 接入（OpenAI 兼容 API）
+
+平台通过统一的 **OpenAI 兼容 Chat Completions** 接口（`POST {base_url}/chat/completions`）调用真实模型，任何兼容该协议的服务都能直接接入。在「个人 Agent 设置」里选择服务商预设或手填 Base URL / 模型 / API Key，点「测试连接」验证后保存即可。
+
+| 服务商 | Base URL | 说明 |
+|---|---|---|
+| 硅基流动 SiliconFlow（推荐，国内直连） | `https://api.siliconflow.cn/v1` | 国内可直连、人民币充值、需实名；DeepSeek / Qwen 等开源模型 |
+| OpenRouter | `https://openrouter.ai/api/v1` | 一个 Key 调多家模型；国内访问可能需要代理 |
+| DeepSeek 官方 | `https://api.deepseek.com/v1` | `deepseek-chat` / `deepseek-reasoner` |
+| 阿里云百炼（兼容模式） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` 等 |
+| 火山方舟 Ark | `https://ark.cn-beijing.volces.com/api/v3` | 模型名填推理接入点 ID（`ep-...`） |
+| 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` 等 |
+| Moonshot Kimi | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` 等 |
+| 本地 Ollama | `http://127.0.0.1:11434/v1` | 本机模型，Key 填任意值；仅本机地址允许 http |
+
+> 安全提示：不建议使用非官方「中转站」转售的 Key——转售通常违反模型厂商条款，且 Key 与请求内容会经过第三方，存在泄露和随时失效的风险。优先使用官方 API 或上述正规聚合平台。API Key 只保存在本地数据库并用 Fernet 加密，接口返回脱敏值。
+
+使用方式：
+
+1. 「Agent 设置」→ 选预设 → 填 Key → 「测试连接」→ 保存。
+2. 打开目标详情，在协调者面板点「Agent 规划」：后端用你的公共 System Prompt + 「协调者 → 实验 Agent」场景模板 + 目标上下文调用模型，要求返回 JSON 规划（方向判断、假设、候选方向 ideas、后续动作），结果存入 `agent_runs` 并显示在页面上。
+3. 之后每次派发实验，会按顺序采用规划中的方向（映射到项目已有的 6 个研究方向）并写入实验任务 Prompt；模型不可用或规划失败时自动回退到内置轮换逻辑，不阻塞模拟。
+4. 相关接口：`GET /api/v1/me/agent-presets`、`POST /api/v1/me/agent-config/test`、`POST /api/v1/goals/{id}/agent-plan`、`GET /api/v1/goals/{id}/agent-runs`。
+
+请求经 httpx 发出，默认读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；超时与重试由上面的环境变量控制。失败信息（HTTP 状态、上游错误消息、超时、非 JSON 回复）会记录在目标日志和 `agent_runs` 中。
 
 ## 测试
 
@@ -80,7 +106,8 @@ cd ..\e2e
 ## 已实现功能
 
 - **多租户与认证**：JWT 登录、企业/成员/平台管理员角色、跨企业 404 隔离、企业共享项目只读、审计日志。
-- **个人 Agent 配置**：Base URL / 模型 / API Key（Fernet 加密存储、脱敏返回）/ 公共 System Prompt；四套场景 Prompt（新建项目、修改项目、新建目标、协调者派发）支持编辑、重置、拼装预览。
+- **个人 Agent 配置**：Base URL / 模型 / API Key（Fernet 加密存储、脱敏返回）/ 公共 System Prompt；内置 SiliconFlow、OpenRouter、DeepSeek、百炼、方舟、智谱、Moonshot、Ollama 预设与「测试连接」；四套场景 Prompt（新建项目、修改项目、新建目标、协调者派发）支持编辑、重置、拼装预览。
+- **真实 Agent 规划**：OpenAI 兼容 Chat Completions 调用（超时、重试、`response_format` 回退、JSON 提取）；「Agent 规划」生成方向/假设/候选方案并落库，后续派发的实验采用规划方向，失败自动回退。
 - **项目与对话**：新建/修改项目草稿、多轮消息、多目录训练数据源（名称/类别/目录/权重/来源）、独立测试集追加、配置版本与 D 版本快照（只影响后续派发的实验）、共享。
 - **目标与资源**：指标阈值、测试集锁定、CPU 并发或 GPU 每卡槽位（如 GPU 0×2 + GPU 2×3）、开始/暂停/恢复/终止、并发调整。
 - **模拟调度引擎**：异步补位、按槽位/设备派发、每 1 秒 tick 推进、完成即总结写入知识库、Checkpoint 保护、任务书 Prompt 快照。
@@ -92,5 +119,6 @@ cd ..\e2e
 
 ## 说明
 
-- 训练指标、路径、日志、Checkpoint 与资源消耗为后端确定性模拟数据。
-- 单进程内使用全局写锁串行化目标变更与后台 tick，避免“全部停止”与自动补位交错；SQLite 开发/测试，模型保持 PostgreSQL 兼容。
+- 训练指标、路径、日志、Checkpoint 与资源消耗为后端确定性模拟数据；真实模型只参与「Agent 规划」，不改变打分与推进逻辑。
+- 后端测试用 `httpx.MockTransport` 模拟 OpenAI 兼容上游，不访问外网；E2E 中「测试连接 / Agent 规划」走 `api.example.invalid` 验证失败提示路径。
+- 单进程内使用全局写锁串行化目标变更与后台 tick，避免“全部停止”与自动补位交错；SQLite 开发/测试，模型保持 PostgreSQL 兼容；新增 `agent_runs` 表由 `create_all` 自动创建，已有数据库无需手工迁移。

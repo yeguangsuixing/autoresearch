@@ -354,6 +354,11 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         devices[e.device]["running"] += 1
     trend = [{"serial": e.serial, "metrics": e.metrics, "result": e.result} for e in hist if e.metrics]
     cur_ver = proj.current_version(db, project)
+    from app.services.agent import recent_runs, run_dto
+
+    runs = recent_runs(db, goal.id, 5)
+    agent_runs = [run_dto(r, owner) for r in runs]
+    latest_plan = next((run_dto(r, owner) for r in runs if r.status == "ok"), None)
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
         "metric_names": NAMES[a], "labels": NAMES[a], "target": goal.target, "desc": desc(goal),
@@ -377,6 +382,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "project_tests": cur_ver.tests,
         "project_dataset_version": cur_ver.dataset.get("ver", 1),
         "project_metric_keys": cur_ver.metric_keys,
+        "agent_runs": agent_runs,
+        "latest_plan": latest_plan,
     }
 
 

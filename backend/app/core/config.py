@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     seed_demo: bool = True
     cors_origins: str = "*"
     frontend_dist: str = ""
+    llm_timeout_seconds: float = 45.0
+    llm_max_retries: int = 1
+    llm_retry_backoff_seconds: float = 0.5
 
 
 @lru_cache

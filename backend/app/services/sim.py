@@ -347,23 +347,31 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         goal.state = "达标收尾"
 
 
-def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool) -> dict:
+def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
+                        agent_idea: dict | None = None) -> dict:
     project = goal.project
     last = goal.log[0] if goal.log else ""
-    return {
+    ctx = {
         "项目": project.name, "目标": goal.name, "指标": goal.target, "人工指导": goal.guide,
         "实验": serial, "执行者": slot, "方向": IDEAS[project.domain][kind], "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
     }
+    if agent_idea:
+        title = str(agent_idea.get("title") or "").strip()
+        change = str(agent_idea.get("change") or "").strip()
+        ctx["Agent 规划"] = f"{title}：{change}" if title and change else (title or change)
+    return ctx
 
 
 def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> int:
+    from app.services.agent import plan_ideas
     from app.services.prompts import build_task_prompt
 
     project = project or goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     live = [e for e in exps if e.state == "running"]
+    agent_ideas = plan_ideas(session, goal.id)
     added = 0
     while goal.state == "研究中" and len(live) < goal.n:
         slot = 1
@@ -374,7 +382,12 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> i
             break
         serial = goal.serial + 1
         goal.serial = serial
-        kind = (serial + goal.top) % 6
+        idea = agent_ideas[(serial - 1) % len(agent_ideas)] if agent_ideas else None
+        idea_kind = idea.get("kind") if idea else None
+        if isinstance(idea_kind, int) and 0 <= idea_kind < len(IDEAS[project.domain]):
+            kind = idea_kind
+        else:
+            kind = (serial + goal.top) % 6
         device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
         parent = next((e for e in exps if e.serial == goal.top), None)
         is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
@@ -389,10 +402,13 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None) -> i
         exp.goal = goal
         exp.prompt_snapshot = build_task_prompt(
             session, project.owner_id, project, goal,
-            task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm),
+            task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea),
         )
         log = list(goal.log or [])
-        log.insert(0, f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线"))
+        dispatch = f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
+        if idea is not None:
+            dispatch += f" · Agent 规划「{idea.get('title', '')}」"
+        log.insert(0, dispatch)
         goal.log = log
         exps.append(exp)
         live.append(exp)

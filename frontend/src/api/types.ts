@@ -132,6 +132,57 @@ export interface GoalDetail {
   project_tests?: [string, string][]
   project_dataset_version?: number
   project_metric_keys?: number[]
+  agent_runs?: AgentRun[]
+  latest_plan?: AgentRun | null
+}
+
+export interface AgentPlanIdea {
+  title: string
+  direction: string
+  kind: number | null
+  change: string
+  rationale: string
+  risk: string
+}
+
+export interface AgentPlan {
+  summary: string
+  hypotheses: string[]
+  ideas: AgentPlanIdea[]
+  next_steps: string[]
+}
+
+export interface AgentRun {
+  id: number
+  goal_id: number
+  kind: string
+  status: string
+  provider: string
+  base_url: string
+  model: string
+  result: Partial<AgentPlan> & Record<string, any>
+  error: string
+  latency_ms: number
+  created_at: string
+  prompt: string
+  response: string
+}
+
+export interface AgentPreset {
+  id: string
+  name: string
+  base_url: string
+  models: string[]
+  key_hint: string
+  note: string
+}
+
+export interface AgentTestResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+  reply: string
+  error: string
 }
 
 export interface OverviewGoal extends GoalSummary {

@@ -215,3 +215,22 @@ class AuditLog(Base):
     action = Column(String(80), nullable=False)
     detail = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, default=utcnow)
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    kind = Column(String(20), nullable=False, default="plan")  # plan | test
+    provider = Column(String(160), nullable=False, default="")
+    base_url = Column(String(500), nullable=False, default="")
+    model = Column(String(160), nullable=False, default="")
+    status = Column(String(20), nullable=False, default="ok")  # ok | error
+    prompt = Column(Text, nullable=False, default="")
+    response = Column(Text, nullable=False, default="")
+    result = Column(JSON, nullable=False, default=dict)
+    error = Column(Text, nullable=False, default="")
+    latency_ms = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow)

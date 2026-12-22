@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '../api/client'
+import type { AgentPreset, AgentTestResult } from '../api/types'
 
 export interface AgentConfigState {
   configured: boolean
@@ -61,10 +62,23 @@ export const useSettingsStore = defineStore('settings', () => {
     return api.post<{ preview: string }>('/me/prompts/preview', { role, template, system_prompt })
   }
 
+  const presets = ref<AgentPreset[]>([])
+
+  async function loadPresets() {
+    if (presets.value.length) return presets.value
+    const res = await api.get<{ presets: AgentPreset[] }>('/me/agent-presets')
+    presets.value = res.presets || []
+    return presets.value
+  }
+
+  async function testConfig(payload: { base_url?: string; model?: string; api_key?: string }) {
+    return api.post<AgentTestResult>('/me/agent-config/test', payload)
+  }
+
   function resetLocal() {
     data.value = null
     loaded.value = false
   }
 
-  return { data, loaded, loading, load, saveConfig, saveTemplate, resetRole, preview, resetLocal }
+  return { data, loaded, loading, load, saveConfig, saveTemplate, resetRole, preview, presets, loadPresets, testConfig, resetLocal }
 })

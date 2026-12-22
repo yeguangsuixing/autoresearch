@@ -1,6 +1,5 @@
 import asyncio
 import json
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -63,6 +62,12 @@ class AgentConfigBody(BaseModel):
     model: str
     api_key: str | None = None
     system_prompt: str
+
+
+class AgentTestBody(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
 
 
 class PromptsBody(BaseModel):
@@ -191,14 +196,9 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
 
 @router.put("/me/agent-config")
 def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    base_url = body.base_url.strip()
-    try:
-        u = urlparse(base_url)
-        valid = u.scheme == "https" and bool(u.hostname) and not u.username and not u.password and not u.query and not u.fragment
-    except Exception:
-        valid = False
-    if not valid:
-        raise HTTPException(status_code=422, detail="API 端点需为不含凭据、参数和片段的 HTTPS 地址")
+    from app.services.agent import validate_base_url
+
+    base_url = validate_base_url(body.base_url)
     if not body.model.strip() or not body.system_prompt.strip():
         raise HTTPException(status_code=422, detail="模型名称与公共 System Prompt 不能为空")
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
@@ -218,6 +218,34 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="agent.config.save", detail={"model": cfg.model, "base_url": cfg.base_url}))
     db.commit()
     return get_agent_config(request, user, db)
+
+
+@router.get("/me/agent-presets")
+def agent_presets(user: User = Depends(get_current_user)):
+    from app.providers.presets import PRESETS
+
+    return {"presets": PRESETS}
+
+
+@router.post("/me/agent-config/test")
+def test_agent_config(
+    request: Request,
+    body: AgentTestBody | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services import agent as agent_svc
+
+    payload = body or AgentTestBody()
+    return agent_svc.test_connection(
+        db,
+        user,
+        request.app.state.settings,
+        base_url=payload.base_url,
+        model=payload.model,
+        api_key=payload.api_key,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
 
 
 @router.get("/me/prompts")
@@ -442,6 +470,26 @@ def experiments(goal_id: int, status: str | None = None, q: str | None = None, p
 def goal_logs(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     g = goal_svc.get_goal_or_404(db, user, goal_id)
     return {"logs": (g.log or [])[:200]}
+
+
+@router.post("/goals/{goal_id}/agent-plan")
+def goal_agent_plan(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import agent as agent_svc
+
+    return agent_svc.generate_plan(
+        db,
+        user,
+        goal_id,
+        request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
+
+
+@router.get("/goals/{goal_id}/agent-runs")
+def goal_agent_runs(goal_id: int, limit: int = 10, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import agent as agent_svc
+
+    return agent_svc.list_runs(db, user, goal_id, limit)
 
 
 def _get_exp(db: Session, user: User, exp_id: int):

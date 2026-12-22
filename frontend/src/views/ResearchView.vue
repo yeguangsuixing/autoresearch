@@ -84,6 +84,32 @@
         <p class="muted" style="font-size: 12px">
           设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
         </p>
+        <div v-if="goal.mine" class="row" style="margin: 8px 0">
+          <button class="small primary" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
+            {{ planning ? 'Agent 规划中…' : 'Agent 规划' }}
+          </button>
+          <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
+        </div>
+        <p v-if="planError" class="error-text" role="alert" data-testid="plan-error" style="margin: 4px 0; color: #b0322c">{{ planError }}</p>
+        <details v-if="plan" open style="margin-top: 6px" data-testid="agent-plan">
+          <summary>
+            <b>Agent 规划</b>
+            <span class="tag run">{{ plan.model }}</span>
+            <small class="muted">{{ plan.latency_ms }} ms · {{ plan.created_at }}</small>
+          </summary>
+          <p style="margin: 6px 0" data-testid="plan-summary">{{ plan.result.summary }}</p>
+          <ul v-if="plan.result.hypotheses?.length" style="margin: 4px 0 6px 18px; padding: 0">
+            <li v-for="(h, i) in plan.result.hypotheses" :key="i">{{ h }}</li>
+          </ul>
+          <div v-for="(idea, i) in plan.result.ideas || []" :key="i" data-testid="plan-idea" style="margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fafcff">
+            <b>{{ i + 1 }}. {{ idea.title }}</b>
+            <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
+            <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
+            <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
+            <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
+          </div>
+          <small v-if="plan.result.next_steps?.length" class="muted">后续动作：{{ plan.result.next_steps.join('；') }}</small>
+        </details>
         <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
           <summary>目标 Prompt 快照</summary>
           <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
@@ -253,7 +279,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
-import type { GoalDetail, GraphData, GraphNode } from '../api/types'
+import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import InterventionDialog from '../components/InterventionDialog.vue'
@@ -284,6 +310,8 @@ const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
 const error = ref('')
+const planning = ref(false)
+const planError = ref('')
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
 const reportOpen = ref(false)
@@ -301,6 +329,9 @@ const baseline = computed(() => {
   const d = goal.value.domain
   return d === 1 ? [2.1, 0.76, 0.58] : [91, 90, 14]
 })
+
+const plan = computed<AgentRun | null>(() => goal.value?.latest_plan || null)
+const canPlan = computed(() => !!goal.value && ['待开始', '研究中', '已暂停', '干预中'].includes(goal.value.state))
 
 const reviseProject = computed(() => {
   const g = goal.value
@@ -360,9 +391,12 @@ async function loadExperience() {
 }
 
 async function init() {
+  const rid = Number(route.params.id)
+  if (goal.value && goal.value.id !== rid) goal.value = null
   loading.value = true
   graph.value = null
   experience.value = null
+  planError.value = ''
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
@@ -424,6 +458,28 @@ async function changeConcurrency(delta: number) {
     error.value = errText(e)
   } finally {
     busy.value = false
+  }
+}
+
+async function runAgentPlan() {
+  if (!goal.value || planning.value) return
+  planning.value = true
+  planError.value = ''
+  try {
+    const res = await api.post<{ ok: boolean; run: AgentRun; plan: AgentPlan }>(`/goals/${goal.value.id}/agent-plan`, {})
+    await loadGoal()
+    ElMessage.success(`Agent 规划已生成（${res.plan.ideas.length} 个候选方向），后续派发将采用规划方向`)
+  } catch (e) {
+    const msg = errText(e)
+    if (msg.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning('请先完成个人 Agent 配置，再生成 Agent 规划')
+      ui.openSettings('config')
+    } else {
+      planError.value = msg
+    }
+    await loadGoal()
+  } finally {
+    planning.value = false
   }
 }
 

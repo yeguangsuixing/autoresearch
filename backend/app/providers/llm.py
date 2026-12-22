@@ -1,0 +1,203 @@
+"""OpenAI-compatible Chat Completions provider.
+
+Works with any service exposing ``POST {base_url}/chat/completions`` such as
+SiliconFlow, OpenRouter, DeepSeek, DashScope compatible mode, Ark, BigModel,
+Moonshot or a local Ollama instance. Network access goes through httpx, which
+honours HTTP_PROXY / HTTPS_PROXY from the environment by default.
+"""
+
+import json
+import re
+import time
+
+import httpx
+
+DEFAULT_TIMEOUT = 45.0
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+class LLMError(Exception):
+    """Raised when the upstream model service fails or returns an unusable body."""
+
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.retryable = retryable
+
+
+def chat_url(base_url: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+
+def _error_text(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+    except Exception:
+        text = (resp.text or "").strip()
+        return text[:300] if text else f"HTTP {resp.status_code}"
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])[:300]
+        if isinstance(err, str) and err:
+            return err[:300]
+        for key in ("detail", "message", "msg"):
+            if data.get(key):
+                return str(data[key])[:300]
+    return json.dumps(data, ensure_ascii=False)[:300]
+
+
+def content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("text") is not None:
+                parts.append(str(item["text"]))
+        return "".join(parts)
+    return "" if content is None else str(content)
+
+
+def parse_json_object(text: str) -> dict:
+    raw = (text or "").strip()
+    if not raw:
+        raise LLMError("模型返回了空内容")
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw, re.S)
+    if fence:
+        raw = fence.group(1).strip()
+    candidates = [raw]
+    start, end = raw.find("{"), raw.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(raw[start:end + 1])
+    for cand in candidates:
+        try:
+            data = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    raise LLMError("模型未返回有效 JSON：" + raw[:120].replace("\n", " "))
+
+
+class LLMClient:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = 1,
+        backoff_seconds: float = 0.5,
+        transport: httpx.BaseTransport | None = None,
+        http_client: httpx.Client | None = None,
+    ):
+        self.base_url = (base_url or "").strip()
+        self.api_key = api_key or ""
+        self.model = model or ""
+        self.timeout = float(timeout or DEFAULT_TIMEOUT)
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_seconds = max(0.0, float(backoff_seconds))
+        self.transport = transport
+        self.http_client = http_client
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _post(self, url: str, payload: dict) -> httpx.Response:
+        timeout = httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
+        if self.http_client is not None:
+            return self.http_client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+        with httpx.Client(timeout=timeout, transport=self.transport, trust_env=True) as client:
+            return client.post(url, json=payload, headers=self._headers())
+
+    def chat(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float = 0.4,
+        max_tokens: int = 1200,
+        response_format: dict | None = None,
+    ) -> dict:
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if response_format:
+            payload["response_format"] = response_format
+        url = chat_url(self.base_url)
+        last_error: LLMError | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = self._post(url, payload)
+            except httpx.TimeoutException as exc:
+                last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
+            except httpx.HTTPError as exc:
+                last_error = LLMError(f"网络错误：{exc}", retryable=True)
+            else:
+                if resp.status_code < 400:
+                    return self._parse(resp)
+                last_error = LLMError(
+                    f"HTTP {resp.status_code}：{_error_text(resp)}",
+                    status=resp.status_code,
+                    retryable=resp.status_code in RETRYABLE_STATUS,
+                )
+            if attempt < self.max_retries and last_error.retryable:
+                if self.backoff_seconds:
+                    time.sleep(self.backoff_seconds * (attempt + 1))
+                continue
+            break
+        assert last_error is not None
+        raise last_error
+
+    def _parse(self, resp: httpx.Response) -> dict:
+        try:
+            data = resp.json()
+        except Exception:
+            raise LLMError("响应不是合法 JSON：" + (resp.text or "")[:120])
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise LLMError("响应格式异常：缺少 choices")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if not isinstance(message, dict):
+            raise LLMError("响应格式异常：缺少 choices[0].message")
+        text = content_text(message.get("content"))
+        if not text.strip():
+            raise LLMError("模型返回了空内容")
+        return {
+            "content": text,
+            "model": str(data.get("model") or self.model),
+            "usage": data.get("usage") or {},
+            "finish_reason": choices[0].get("finish_reason"),
+        }
+
+    def chat_json(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1500,
+    ) -> tuple[dict, dict]:
+        try:
+            res = self.chat(messages, temperature=temperature, max_tokens=max_tokens, response_format={"type": "json_object"})
+        except LLMError as exc:
+            text = str(exc).lower()
+            if exc.status in (400, 422) and "response_format" in text:
+                res = self.chat(messages, temperature=temperature, max_tokens=max_tokens)
+            else:
+                raise
+        return parse_json_object(res["content"]), res
