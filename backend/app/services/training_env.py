@@ -1,0 +1,399 @@
+"""训练环境（SSH 远端裸机）服务层：凭据加密存储、DTO、CRUD 与连接测试。
+
+凭据（密码 / 私钥 / 私钥口令）复用 ``core/security.py`` 的 Fernet 加解密，只存密文；
+任何 DTO 都不返回密文或明文，仅返回 has_password / has_private_key 布尔标记。
+"""
+
+from __future__ import annotations
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.security import decrypt_secret, encrypt_secret
+from app.db.base import utcnow
+from app.models import ConversationDraft, Project, TrainingEnv, User
+from app.services import remote_ssh
+
+AUTH_TYPES = ("password", "key")
+DEFAULT_REMOTE_ROOT = "/tmp/orbit"
+
+
+# ---------------------------------------------------------------- 凭据工具
+def _secret(secret: str | None) -> str:
+    return secret or get_settings().fernet_secret
+
+
+def _decrypt_credential(value: str | None, secret: str) -> str | None:
+    if not value:
+        return None
+    try:
+        return decrypt_secret(value, secret)
+    except Exception as exc:
+        raise ValueError("凭据解密失败，请重新填写密码或私钥") from exc
+
+
+def target_for(env: TrainingEnv, *, secret: str | None = None) -> remote_ssh.RemoteTarget:
+    """把 TrainingEnv 转成 RemoteTarget（解密凭据；返回值含敏感信息，切勿写日志或返回给前端）。"""
+    key = _secret(secret)
+    auth_type = (env.auth_type or "password").strip().lower()
+    password = _decrypt_credential(env.password_enc, key) if auth_type == "password" else None
+    private_key = _decrypt_credential(env.private_key_enc, key) if auth_type == "key" else None
+    passphrase = _decrypt_credential(env.passphrase_enc, key) if auth_type == "key" else None
+    return remote_ssh.RemoteTarget(
+        host=env.host or "",
+        port=int(env.port or 22),
+        username=env.username or "",
+        auth_type=auth_type,
+        password=password,
+        private_key=private_key,
+        passphrase=passphrase,
+        host_key_fp=env.host_key_fp or None,
+        cache_key=f"env:{env.id}" if env.id else None,
+    )
+
+
+# ---------------------------------------------------------------- DTO
+def _dt(value):
+    return str(value) if value else None
+
+
+def env_dto(env: TrainingEnv) -> dict:
+    """前端用 DTO：只暴露是否已设置凭据，不含任何密文/明文。"""
+    return {
+        "id": env.id,
+        "name": env.name,
+        "host": env.host,
+        "port": env.port,
+        "username": env.username,
+        "auth_type": env.auth_type,
+        "has_password": bool(env.password_enc),
+        "has_private_key": bool(env.private_key_enc),
+        "host_key_fp": env.host_key_fp,
+        "remote_root": env.remote_root,
+        "reference_dir": env.reference_dir or "",
+        "activate_cmd": env.activate_cmd,
+        "max_parallel": env.max_parallel,
+        "note": env.note,
+        "last_status": env.last_status,
+        "last_error": env.last_error,
+        "last_check_at": _dt(env.last_check_at),
+        "last_probe": env.last_probe,
+        "created_at": _dt(env.created_at),
+        "updated_at": _dt(env.updated_at),
+    }
+
+
+def env_summary(env: TrainingEnv | None) -> dict | None:
+    """草稿/项目响应里展示用的精简摘要（不含凭据）。"""
+    if env is None:
+        return None
+    return {
+        "id": env.id,
+        "name": env.name,
+        "host": env.host,
+        "port": env.port,
+        "username": env.username,
+        "remote_root": env.remote_root,
+        "reference_dir": env.reference_dir or "",
+    }
+
+
+# ---------------------------------------------------------------- 校验
+def _clean_optional(value) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _validate_name(value) -> str:
+    name = str(value).strip() if value is not None else ""
+    if not name:
+        raise HTTPException(status_code=422, detail="请填写训练环境名称")
+    if len(name) > 120:
+        raise HTTPException(status_code=422, detail="训练环境名称不能超过 120 个字符")
+    return name
+
+
+def _validate_host(value) -> str:
+    host = str(value).strip() if value is not None else ""
+    if not host:
+        raise HTTPException(status_code=422, detail="请填写 SSH 主机地址")
+    if any(ch.isspace() for ch in host):
+        raise HTTPException(status_code=422, detail="SSH 主机地址不能包含空白字符")
+    if len(host) > 255:
+        raise HTTPException(status_code=422, detail="SSH 主机地址不能超过 255 个字符")
+    return host
+
+
+def _validate_port(value) -> int:
+    if value is None or value == "":
+        return 22
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="SSH 端口必须是整数") from exc
+    if not 1 <= port <= 65535:
+        raise HTTPException(status_code=422, detail="SSH 端口必须在 1-65535 之间")
+    return port
+
+
+def _validate_username(value) -> str:
+    username = str(value).strip() if value is not None else ""
+    if not username:
+        raise HTTPException(status_code=422, detail="请填写 SSH 用户名")
+    if any(ch.isspace() for ch in username):
+        raise HTTPException(status_code=422, detail="SSH 用户名不能包含空白字符")
+    if len(username) > 120:
+        raise HTTPException(status_code=422, detail="SSH 用户名不能超过 120 个字符")
+    return username
+
+
+def _validate_auth_type(value) -> str:
+    auth_type = str(value).strip().lower() if value is not None else "password"
+    if auth_type not in AUTH_TYPES:
+        raise HTTPException(status_code=422, detail="认证方式只能是 password（密码）或 key（私钥）")
+    return auth_type
+
+
+def _validate_remote_root(value, default: str) -> str:
+    root = str(value).strip() if value is not None else ""
+    if not root:
+        root = default or DEFAULT_REMOTE_ROOT
+    if len(root) > 500:
+        raise HTTPException(status_code=422, detail="远端工作根目录不能超过 500 个字符")
+    return root
+
+
+def _validate_reference_dir(value) -> str:
+    ref = str(value).strip() if value is not None else ""
+    if len(ref) > 500:
+        raise HTTPException(status_code=422, detail="参考训练工程目录不能超过 500 个字符")
+    return ref
+
+
+def _validate_activate_cmd(value) -> str | None:
+    cmd = _clean_optional(value)
+    if cmd is not None and len(cmd) > 500:
+        raise HTTPException(status_code=422, detail="环境激活命令不能超过 500 个字符")
+    return cmd
+
+
+def _validate_max_parallel(value) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="并发实验上限必须是正整数或留空") from exc
+    if n < 1:
+        raise HTTPException(status_code=422, detail="并发实验上限必须为正整数（留空表示不额外限制）")
+    return n
+
+
+# ---------------------------------------------------------------- CRUD
+def list_envs(db: Session, user_id: int) -> list[TrainingEnv]:
+    return list(
+        db.scalars(select(TrainingEnv).where(TrainingEnv.owner_id == user_id).order_by(TrainingEnv.id)).all()
+    )
+
+
+def get_env(db: Session, user_id: int, env_id: int) -> TrainingEnv:
+    """取当前用户自己的训练环境；他人的环境视为不存在（404）。"""
+    env = db.get(TrainingEnv, env_id)
+    if env is None or env.owner_id != user_id:
+        raise HTTPException(status_code=404, detail="训练环境不存在或无权访问")
+    return env
+
+
+def create_env(db: Session, user: User, payload: dict, *, secret: str | None = None) -> TrainingEnv:
+    key = _secret(secret)
+    payload = payload or {}
+    name = _validate_name(payload.get("name"))
+    host = _validate_host(payload.get("host"))
+    port = _validate_port(payload.get("port", 22))
+    username = _validate_username(payload.get("username"))
+    auth_type = _validate_auth_type(payload.get("auth_type", "password"))
+    password = str(payload.get("password") or "")
+    private_key = str(payload.get("private_key") or "").strip()
+    passphrase = str(payload.get("passphrase") or "")
+    if auth_type == "password" and not password:
+        raise HTTPException(status_code=422, detail="密码认证需要填写 SSH 密码")
+    if auth_type == "key" and not private_key:
+        raise HTTPException(status_code=422, detail="密钥认证需要填写 SSH 私钥")
+    remote_root = _validate_remote_root(payload.get("remote_root"), DEFAULT_REMOTE_ROOT)
+    reference_dir = _validate_reference_dir(payload.get("reference_dir"))
+    activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
+    max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    note = _clean_optional(payload.get("note"))
+    env = TrainingEnv(
+        owner_id=user.id,
+        name=name,
+        host=host,
+        port=port,
+        username=username,
+        auth_type=auth_type,
+        password_enc=encrypt_secret(password, key) if auth_type == "password" else None,
+        private_key_enc=encrypt_secret(private_key, key) if auth_type == "key" else None,
+        passphrase_enc=encrypt_secret(passphrase, key) if (auth_type == "key" and passphrase) else None,
+        remote_root=remote_root,
+        reference_dir=reference_dir,
+        activate_cmd=activate_cmd,
+        max_parallel=max_parallel,
+        note=note,
+    )
+    db.add(env)
+    db.flush()
+    return env
+
+
+def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: str | None = None) -> TrainingEnv:
+    """更新训练环境。凭据字段为空字符串或 None 时保持原值；切换 auth_type 时清理无关凭据字段。"""
+    key = _secret(secret)
+    env = get_env(db, user.id, env_id)
+    payload = payload or {}
+
+    old_host, old_port = env.host, env.port
+    if "name" in payload:
+        env.name = _validate_name(payload.get("name"))
+    if "host" in payload:
+        env.host = _validate_host(payload.get("host"))
+    if "port" in payload:
+        env.port = _validate_port(payload.get("port"))
+    if "username" in payload:
+        env.username = _validate_username(payload.get("username"))
+    if "auth_type" in payload and payload.get("auth_type") is not None:
+        env.auth_type = _validate_auth_type(payload.get("auth_type"))
+    if "remote_root" in payload:
+        env.remote_root = _validate_remote_root(payload.get("remote_root"), env.remote_root or DEFAULT_REMOTE_ROOT)
+    if "reference_dir" in payload:
+        env.reference_dir = _validate_reference_dir(payload.get("reference_dir"))
+    if "activate_cmd" in payload:
+        env.activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
+    if "max_parallel" in payload:
+        env.max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    if "note" in payload:
+        env.note = _clean_optional(payload.get("note"))
+
+    auth_type = (env.auth_type or "password").strip().lower()
+    password = payload.get("password")
+    private_key = payload.get("private_key")
+    passphrase = payload.get("passphrase")
+    if auth_type == "password":
+        if password:
+            env.password_enc = encrypt_secret(str(password), key)
+        env.private_key_enc = None
+        env.passphrase_enc = None
+        if not env.password_enc:
+            raise HTTPException(status_code=422, detail="密码认证需要填写 SSH 密码")
+    else:
+        if private_key and str(private_key).strip():
+            env.private_key_enc = encrypt_secret(str(private_key).strip(), key)
+        if passphrase:
+            env.passphrase_enc = encrypt_secret(str(passphrase), key)
+        env.password_enc = None
+        if not env.private_key_enc:
+            raise HTTPException(status_code=422, detail="密钥认证需要填写 SSH 私钥")
+
+    if env.host != old_host or env.port != old_port:
+        # 换了主机，旧主机指纹与探测结果不再可信，清空后下次测试连接重新记录
+        env.host_key_fp = None
+        env.last_status = None
+        env.last_error = None
+        env.last_check_at = None
+        env.last_probe = None
+    db.flush()
+    return env
+
+
+def delete_env(db: Session, user: User, env_id: int) -> None:
+    """删除训练环境：解绑所有引用它的项目与草稿，并关闭缓存的 SSH 连接。"""
+    env = get_env(db, user.id, env_id)
+    env_key = env.id
+    for project in db.scalars(select(Project).where(Project.env_id == env.id)).all():
+        project.env_id = None
+    for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.env_id == env.id)).all():
+        draft.env_id = None
+    db.flush()
+    db.delete(env)
+    db.flush()
+    try:
+        remote_ssh.close(f"env:{env_key}")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 连接测试
+def _fail(db: Session, env: TrainingEnv, message: str, now) -> dict:
+    env.last_status = "error"
+    env.last_error = message
+    env.last_check_at = now
+    db.commit()
+    return {
+        "ok": False,
+        "message": message,
+        "fingerprint": env.host_key_fp,
+        "probe": env.last_probe,
+        "env": env_dto(env),
+    }
+
+
+def test_connection(db: Session, env: TrainingEnv, *, secret: str | None = None) -> dict:
+    """探测远端并更新 env 的检查状态；任何异常都转为 ok:false 结果，不抛 500。
+
+    - 首次成功且 env.host_key_fp 为空时写回 probe 返回的 fingerprint；
+    - 之后连接使用已保存指纹校验，不匹配时 probe 抛 RemoteHostKeyError（或 probe 返回的指纹
+      不一致），记为失败且不覆盖原指纹。
+    """
+    key = _secret(secret)
+    now = utcnow()
+    try:
+        target = target_for(env, secret=key)
+    except Exception as exc:
+        return _fail(db, env, str(exc) or "读取训练环境凭据失败", now)
+    try:
+        result = remote_ssh.probe(
+            target,
+            remote_root=env.remote_root or DEFAULT_REMOTE_ROOT,
+            reference_dir=env.reference_dir or "",
+            activate_cmd=env.activate_cmd or None,
+        )
+    except remote_ssh.RemoteError as exc:
+        return _fail(db, env, str(exc).strip() or "SSH 连接失败", now)
+    except Exception as exc:
+        return _fail(db, env, f"测试连接失败：{exc}", now)
+
+    probe_result = result if isinstance(result, dict) else {}
+    reported_fp = str(probe_result.get("fingerprint") or "").strip()
+    if env.host_key_fp and reported_fp and not remote_ssh.fingerprints_match(env.host_key_fp, reported_fp):
+        return _fail(
+            db,
+            env,
+            f"远端主机指纹已变化：期望 {env.host_key_fp}，实际 {reported_fp}，已拒绝连接。",
+            now,
+        )
+    if not env.host_key_fp and reported_fp:
+        env.host_key_fp = reported_fp
+    env.last_status = "ok"
+    env.last_error = None
+    env.last_check_at = now
+    env.last_probe = probe_result
+    db.commit()
+    return {
+        "ok": True,
+        "message": "连接成功",
+        "fingerprint": env.host_key_fp or reported_fp or None,
+        "probe": probe_result,
+        "env": env_dto(env),
+    }
+
+
+def env_dir_exists(env: TrainingEnv, path: str, *, secret: str | None = None) -> bool:
+    """检查远端目录是否存在（供草稿/项目校验使用）；连接失败时抛 RemoteError 子类。"""
+    if not (path or "").strip():
+        return False
+    target = target_for(env, secret=secret)
+    info = remote_ssh.stat(target, path)
+    return bool(info and info.get("is_dir"))

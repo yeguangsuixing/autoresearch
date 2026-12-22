@@ -1,0 +1,641 @@
+"""远端真实训练执行引擎（SSH 远端裸机，平台直连，无调度器）。
+
+真实模式的实验生命周期：
+1. 派发时由 ``workspace.create_experiment_workspace`` 在远端创建独立工作目录并从参考工程复制代码；
+2. 工作区 Agent 修改代码并写 ``orbit_metrics.py`` 后，本模块 ``submit_remote_job`` 生成 ``run.sh``
+   并通过 ``setsid nohup bash run.sh`` 提交后台训练（run.sh 写 ``orbit.pid`` / ``orbit.exit`` /
+   ``train.log``）；
+3. ``tick_goal`` 每轮调用 ``poll_goal``：一条批量 bash 命令轮询该环境下全部活跃实验的退出码、
+   进程存活、日志大小与 ``orbit_metrics.py`` 是否存在；按需拉取 ``train.log`` 增量并执行
+   ``python orbit_metrics.py`` 采集指标；
+4. 退出后由 ``sim.finish_experiment(..., real=True)`` 按真实指标走完成逻辑；
+5. 取消 / 终止时 ``kill_remote_experiment`` 在远端 kill 进程组。
+
+约束：
+- 所有远端访问都走 ``remote_ssh`` 的 run / read_file / read_range / write_file / stat / listdir，
+  便于测试 monkeypatch；
+- 任何 SSH 异常都在本模块内捕获并记录，不向调度线程抛出；
+- 轮询间隔、失败退避与指标采集节奏用模块级 dict + threading.Lock 保护（tick 可能被后台线程
+  与 /sim/tick 并发调用）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import shlex
+import threading
+import time
+
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.db.base import utcnow
+from app.models import Experiment, Goal, Project, TrainingEnv
+from app.services import remote_ssh
+from app.services import training_env as training_env_svc
+
+log = logging.getLogger("orbit")
+
+REMOTE_LOG_LIMIT = 32 * 1024  # exp.remote_log 保留的文本尾部上限（字符）
+REMOTE_LOG_CHUNK = 64 * 1024  # 每次 read_range 拉取日志增量上限（字节）
+METRIC_POINTS_LIMIT = 5000  # remote_metrics.points 最多保留的指标点数
+METRICS_TIMEOUT_SECONDS = 15.0  # 执行 orbit_metrics.py 的超时
+METRICS_FORCE_INTERVAL_SECONDS = 20.0  # 距上次指标采集超过该秒数时强制再采集
+VANISH_GRACE_SECONDS = 30.0  # 提交后多少秒内未发现进程仍视为启动中
+POLL_BACKOFF_SECONDS = 5.0  # SSH 轮询失败后的最短退避时间
+
+_poll_lock = threading.Lock()
+_last_poll: dict[tuple[int, int], float] = {}  # (env_id, goal_id) -> 上次轮询 monotonic
+_backoff: dict[tuple[int, int], float] = {}  # (env_id, goal_id) -> 退避截止 monotonic
+_metrics_rhythm: dict[tuple[int, int], dict] = {}  # (goal_id, exp_serial) -> {"at", "polls"}
+
+
+# ---------------------------------------------------------------- 通用工具
+def _effective_settings(settings):
+    return settings if settings is not None else get_settings()
+
+
+def _secret_of(settings) -> str | None:
+    if settings is None:
+        return None
+    return getattr(settings, "fernet_secret", None) or None
+
+
+def _command_timeout(settings) -> float:
+    raw = getattr(settings, "ssh_command_timeout_seconds", 20.0) if settings is not None else 20.0
+    try:
+        value = float(raw) if raw is not None else 20.0
+    except (TypeError, ValueError):
+        value = 20.0
+    return value if value > 0 else 20.0
+
+
+def _poll_interval(settings) -> float:
+    raw = getattr(settings, "ssh_poll_interval_seconds", 5.0) if settings is not None else 5.0
+    try:
+        return float(raw) if raw is not None else 5.0
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def reset_poll_state() -> None:
+    """清空模块级轮询缓存（测试 / 冒烟脚本用）。"""
+    with _poll_lock:
+        _last_poll.clear()
+        _backoff.clear()
+        _metrics_rhythm.clear()
+
+
+def experiment_remote_dir(env: TrainingEnv, project_id: int, goal_id: int, serial: int) -> str:
+    """实验远端工作目录：``<remote_root>/p<project>/g<goal>/exp-<序号>``。"""
+    root = str(getattr(env, "remote_root", "") or "").strip() or "/tmp/orbit"
+    root = root.rstrip("/")
+    return f"{root}/p{int(project_id)}/g{int(goal_id)}/exp-{int(serial):06d}"
+
+
+def _goal_log(goal: Goal, line: str, *, dedupe: bool = False) -> bool:
+    """向 goal.log 头部插入一行；dedupe=True 且与当前首行相同时不重复插入。返回是否插入。"""
+    log_lines = list(goal.log or [])
+    if dedupe and log_lines and log_lines[0] == line:
+        return False
+    log_lines.insert(0, line)
+    goal.log = log_lines
+    return True
+
+
+def _last_log_line(text: str | None, limit: int = 200) -> str:
+    for line in reversed((text or "").splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped if len(stripped) <= limit else stripped[: limit - 1] + "…"
+    return ""
+
+
+def _finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _metric_names(project: Project) -> list[str]:
+    from app.services.sim import metric_names
+
+    return metric_names(project)
+
+
+# ---------------------------------------------------------------- 提交远端任务
+def build_run_command(project: Project, exp: Experiment) -> str:
+    """训练启动命令（与模拟模式 build_report 中的命令保持一致）。"""
+    script = "train_enhance.py" if int(project.domain or 0) == 1 else "train.py"
+    device = "gpu" if str(exp.device or "").startswith("GPU") else "cpu"
+    return (
+        f"python {script} --config config.yaml --seed {42 + int(exp.serial) % 500} "
+        f"--device {device} --threads 8"
+    )
+
+
+def build_run_script(env: TrainingEnv, command: str) -> str:
+    """生成远端 ``run.sh`` 内容（LF 换行）。"""
+    lines = [
+        "#!/usr/bin/env bash",
+        'cd "$(dirname "$0")" || exit 1',
+        "echo $$ > orbit.pid",
+    ]
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    if activate:
+        lines.append(activate)
+    lines.extend([
+        f"{command} > train.log 2>&1",
+        "code=$?",
+        'echo "$code" > orbit.exit',
+        'exit "$code"',
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: Experiment, env: TrainingEnv) -> bool:
+    """在远端目录写入 run.sh 并以 setsid/nohup 后台启动训练；失败时置 remote_status='error' 并返回 False。"""
+    if env is None:
+        exp.remote_status = "error"
+        return False
+    remote_dir = exp.remote_dir or experiment_remote_dir(env, project.id, goal.id, exp.serial)
+    command = build_run_command(project, exp)
+    script = build_run_script(env, command)
+    try:
+        target = training_env_svc.target_for(env, secret=_secret_of(settings))
+    except Exception as exc:  # noqa: BLE001 凭据解密 / 目标构造失败
+        log.warning("提交远端任务失败 #%s：%s", exp.serial, exc)
+        exp.remote_status = "error"
+        return False
+    try:
+        remote_ssh.write_file(target, f"{remote_dir}/run.sh", script)
+        # 优先用 setsid 让训练脱离会话（Linux 上 kill -TERM -- -$pid 可按进程组终止）；没有 setsid 的环境
+        # （如 Git Bash / 精简容器）退回 nohup 后台启动，命令本身仍返回 launched。
+        launch = (
+            f"cd {shlex.quote(remote_dir)} && rm -f orbit.exit train.log && "
+            "( if command -v setsid >/dev/null 2>&1; "
+            "then setsid nohup bash run.sh </dev/null >/dev/null 2>&1 & "
+            "else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi ) ; echo launched"
+        )
+        result = remote_ssh.run(target, launch, timeout=_command_timeout(settings))
+    except Exception as exc:  # noqa: BLE001 远端写入 / 执行失败
+        log.warning("提交远端任务失败 #%s：%s", exp.serial, exc)
+        exp.remote_status = "error"
+        return False
+    if result.exit_code != 0 or "launched" not in (result.stdout or ""):
+        detail = (result.stderr or result.stdout or "").strip()[:200]
+        log.warning("提交远端任务失败 #%s（退出码 %s）：%s", exp.serial, result.exit_code, detail)
+        exp.remote_status = "error"
+        return False
+    exp.env_id = env.id
+    exp.remote_dir = remote_dir
+    exp.remote_status = "submitted"
+    exp.remote_started_at = utcnow()
+    exp.remote_command = f"cd {remote_dir}\n{command}"
+    exp.remote_pid = None
+    exp.remote_exit = None
+    exp.remote_finished_at = None
+    exp.remote_log = None
+    exp.remote_log_bytes = None
+    exp.remote_metrics = None
+    exp.remote_check_at = None
+    exp.workspace = remote_dir
+    return True
+
+
+# ---------------------------------------------------------------- 批量轮询远端状态
+def _build_poll_script(entries: list[tuple[int, str]]) -> str:
+    """生成一条批量 bash 命令：输出每个实验目录的 exit / pid / alive / logsize / metrics。
+
+    输出格式（每个实验一段，行标记便于解析）::
+
+        @@EXP 1
+        exit=0            # 或 missing
+        pid=12345         # 或 missing
+        alive=1           # kill -0 存活为 1，否则 0
+        logsize=2048      # train.log 字节数（不存在为 0）
+        metrics=1         # orbit_metrics.py 是否存在
+    """
+    lines: list[str] = []
+    for serial, remote_dir in entries:
+        q = shlex.quote(remote_dir)
+        lines.extend([
+            f"d={q}",
+            f"printf '@@EXP {int(serial)}\\n'",
+            "if [ -f \"$d/orbit.exit\" ]; then printf 'exit=%s\\n' \"$(tr -d '[:space:]' < \"$d/orbit.exit\" 2>/dev/null)\"; "
+            "else printf 'exit=missing\\n'; fi",
+            "if [ -f \"$d/orbit.pid\" ]; then p=$(tr -dc '0-9' < \"$d/orbit.pid\" 2>/dev/null); "
+            "if [ -n \"$p\" ]; then printf 'pid=%s\\n' \"$p\"; "
+            "if kill -0 \"$p\" 2>/dev/null; then printf 'alive=1\\n'; else printf 'alive=0\\n'; fi; "
+            "else printf 'pid=missing\\nalive=0\\n'; fi; else printf 'pid=missing\\nalive=0\\n'; fi",
+            "if [ -f \"$d/train.log\" ]; then printf 'logsize=%s\\n' "
+            "\"$(wc -c < \"$d/train.log\" 2>/dev/null | tr -d '[:space:]')\"; "
+            "else printf 'logsize=0\\n'; fi",
+            "if [ -f \"$d/orbit_metrics.py\" ]; then printf 'metrics=1\\n'; else printf 'metrics=0\\n'; fi",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _parse_poll_output(stdout: str) -> dict[int, dict]:
+    parsed: dict[int, dict] = {}
+    current: dict | None = None
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if line.startswith("@@EXP "):
+            try:
+                serial = int(line[6:].strip())
+            except ValueError:
+                current = None
+                continue
+            current = {"exit": None, "pid": None, "alive": False, "logsize": 0, "metrics": False}
+            parsed[serial] = current
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key == "exit":
+            if value and value != "missing":
+                try:
+                    current["exit"] = int(value)
+                except ValueError:
+                    current["exit"] = -1
+        elif key == "pid":
+            if value and value != "missing":
+                try:
+                    current["pid"] = int(value)
+                except ValueError:
+                    current["pid"] = None
+        elif key == "alive":
+            current["alive"] = value == "1"
+        elif key == "logsize":
+            try:
+                current["logsize"] = max(0, int(value))
+            except ValueError:
+                current["logsize"] = 0
+        elif key == "metrics":
+            current["metrics"] = value == "1"
+    return parsed
+
+
+# ---------------------------------------------------------------- 指标采集与解析
+def parse_metric_lines(stdout: str) -> list[dict]:
+    """解析 orbit_metrics.py 的 stdout：每行一个 JSON 指标点，解析失败的行忽略。"""
+    points: list[dict] = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:  # noqa: BLE001 非法 JSON 行忽略
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name")
+        value = obj.get("value")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not _finite_number(value):
+            continue
+        point: dict = {"name": name.strip(), "value": float(value)}
+        for key in ("step", "epoch", "total_epochs"):
+            raw_num = obj.get(key)
+            if not _finite_number(raw_num):
+                continue
+            if key in ("epoch", "total_epochs") or float(raw_num).is_integer():
+                point[key] = int(raw_num)
+            else:
+                point[key] = float(raw_num)
+        points.append(point)
+    return points
+
+
+def _point_key(point: dict):
+    name = point.get("name")
+    step = point.get("step")
+    epoch = point.get("epoch")
+    if step is None and epoch is None:
+        return None
+    return (name, step, epoch)
+
+
+def _metrics_key(goal: Goal, exp: Experiment) -> tuple[int, int]:
+    return (int(goal.id or 0), int(exp.serial or 0))
+
+
+def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
+    current = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+    points = [dict(p) for p in (current.get("points") or []) if isinstance(p, dict)]
+    latest: dict = dict(current.get("latest") or {}) if isinstance(current.get("latest"), dict) else {}
+    index: dict = {}
+    for i, point in enumerate(points):
+        key = _point_key(point)
+        if key is not None:
+            index[key] = i
+    for point in new_points:
+        key = _point_key(point)
+        if key is not None and key in index:
+            points[index[key]] = dict(point)
+        else:
+            if key is not None:
+                index[key] = len(points)
+            points.append(dict(point))
+        latest[point["name"]] = point["value"]
+    if len(points) > METRIC_POINTS_LIMIT:
+        points = points[-METRIC_POINTS_LIMIT:]
+    series: dict[str, list] = {}
+    for point in points:
+        item = {k: point[k] for k in ("step", "epoch", "total_epochs", "value") if k in point}
+        item["name"] = point.get("name")
+        series.setdefault(str(point.get("name")), []).append(item)
+    exp.remote_metrics = {
+        "points": points,
+        "latest": latest,
+        "series": series,
+        "updated_at": now.isoformat() if hasattr(now, "isoformat") else str(now),
+    }
+    _update_progress(exp, new_points, points)
+
+
+def _update_progress(exp: Experiment, new_points: list[dict], all_points: list[dict]) -> None:
+    for source in (list(reversed(new_points or [])), list(reversed(all_points or []))):
+        for point in source:
+            epoch = point.get("epoch")
+            total = point.get("total_epochs")
+            if not _finite_number(epoch) or not _finite_number(total):
+                continue
+            if float(total) <= 0 or float(epoch) < 0:
+                continue
+            pct = int(round(100.0 * float(epoch) / float(total)))
+            exp.length = 100
+            exp.t = max(1, min(99, pct))
+            return
+
+
+def _collect_metrics(target, env: TrainingEnv, remote_dir: str) -> tuple[list[dict], bool]:
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} && " if activate else ""
+    command = f"cd {shlex.quote(remote_dir)} && {prefix}python orbit_metrics.py"
+    try:
+        result = remote_ssh.run(target, command, timeout=METRICS_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("采集远端指标失败（%s）：%s", remote_dir, exc)
+        return [], False
+    points = parse_metric_lines(result.stdout)
+    if result.exit_code != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:200]
+        log.warning("orbit_metrics.py 退出码 %s（%s）：%s", result.exit_code, remote_dir, detail)
+        return points, bool(points)
+    return points, True
+
+
+def _should_collect_metrics(goal: Goal, exp: Experiment, *, exited: bool, log_changed: bool, now_mono: float) -> bool:
+    if exited:
+        return True
+    key = _metrics_key(goal, exp)
+    with _poll_lock:
+        state = _metrics_rhythm.get(key)
+    last_at = float(state.get("at") or 0.0) if state else 0.0
+    polls = int(state.get("polls") or 0) if state else 0
+    has_data = isinstance(exp.remote_metrics, dict) and bool(exp.remote_metrics)
+    if not has_data:
+        # 首次采集；若刚尝试过但失败，至少间隔 20 秒再重试
+        return last_at <= 0.0 or (now_mono - last_at) > METRICS_FORCE_INTERVAL_SECONDS
+    if last_at <= 0.0 or (now_mono - last_at) > METRICS_FORCE_INTERVAL_SECONDS:
+        return True
+    if log_changed and polls >= 2:
+        return True
+    return False
+
+
+def _bump_metrics_poll(goal: Goal, exp: Experiment) -> None:
+    key = _metrics_key(goal, exp)
+    with _poll_lock:
+        state = _metrics_rhythm.setdefault(key, {"at": 0.0, "polls": 0})
+        state["polls"] = int(state.get("polls") or 0) + 1
+
+
+def _mark_metrics_collected(goal: Goal, exp: Experiment) -> None:
+    key = _metrics_key(goal, exp)
+    with _poll_lock:
+        _metrics_rhythm[key] = {"at": time.monotonic(), "polls": 0}
+
+
+def _drop_metrics_rhythm(goal: Goal, exp: Experiment) -> None:
+    key = _metrics_key(goal, exp)
+    with _poll_lock:
+        _metrics_rhythm.pop(key, None)
+
+
+# ---------------------------------------------------------------- 轮询失败处理
+def _note_poll_failure(goal: Goal, key: tuple[int, int], exc: Exception, interval: float) -> bool:
+    with _poll_lock:
+        _backoff[key] = time.monotonic() + max(POLL_BACKOFF_SECONDS, interval)
+    message = str(exc).strip() or exc.__class__.__name__
+    log.warning("goal %s 远端状态轮询失败：%s", getattr(goal, "id", None), message)
+    return _goal_log(goal, f"远端状态轮询失败：{message[:200]}", dedupe=True)
+
+
+# ---------------------------------------------------------------- 轮询主流程
+def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], project: Project,
+              env: TrainingEnv, *, transport=None) -> bool:
+    """轮询该训练环境下目标内全部活跃真实实验；返回是否有状态变化（完成 / 日志 / 指标 / 状态）。"""
+    if env is None:
+        return False
+    env_id = env.id
+    active = [
+        e for e in exps
+        if e.state == "running" and e.env_id
+        and (env_id is None or int(e.env_id) == int(env_id))
+    ]
+    if not active:
+        return False
+    eff_settings = _effective_settings(settings)
+    interval = _poll_interval(eff_settings)
+    key = (int(env_id or 0), int(goal.id or 0))
+    now_mono = time.monotonic()
+    with _poll_lock:
+        if now_mono < _backoff.get(key, 0.0):
+            return False
+        if interval > 0:
+            last = _last_poll.get(key)
+            if last is not None and (now_mono - last) < interval:
+                return False
+        _last_poll[key] = now_mono
+    try:
+        target = training_env_svc.target_for(env, secret=_secret_of(settings))
+    except Exception as exc:  # noqa: BLE001 凭据解密 / 目标构造失败
+        return _note_poll_failure(goal, key, exc, interval)
+    entries = [
+        (exp, exp.remote_dir or experiment_remote_dir(env, project.id, goal.id, exp.serial))
+        for exp in active
+    ]
+    script = _build_poll_script([(exp.serial, rdir) for exp, rdir in entries])
+    try:
+        result = remote_ssh.run(target, script, timeout=_command_timeout(eff_settings))
+    except Exception as exc:  # noqa: BLE001 远端执行 / 连接失败
+        return _note_poll_failure(goal, key, exc, interval)
+    status = _parse_poll_output(result.stdout)
+    if result.exit_code != 0 and not status:
+        detail = (result.stderr or result.stdout or "").strip()[:200] or f"退出码 {result.exit_code}"
+        return _note_poll_failure(goal, key, RuntimeError(detail), interval)
+
+    from app.services.sim import finish_experiment
+
+    changed = False
+    now = utcnow()
+    for exp, remote_dir in entries:
+        if exp.state != "running":
+            continue
+        info = status.get(exp.serial)
+        exp.remote_check_at = now
+        if info is None:
+            continue
+        log_changed = False
+        logsize = int(info.get("logsize") or 0)
+        prev_bytes = int(exp.remote_log_bytes or 0)
+        if logsize > prev_bytes:
+            offset = prev_bytes if (logsize - prev_bytes) <= REMOTE_LOG_CHUNK else logsize - REMOTE_LOG_CHUNK
+            try:
+                data = remote_ssh.read_range(
+                    target, f"{remote_dir}/train.log", offset=offset, max_bytes=REMOTE_LOG_CHUNK
+                )
+            except Exception as exc:  # noqa: BLE001 单个实验日志读取失败不影响其它实验
+                log.warning("读取远端日志失败 #%s：%s", exp.serial, exc)
+                data = None
+            if data is not None:
+                text = (data or b"").decode("utf-8", errors="replace")
+                if text:
+                    combined = (exp.remote_log or "") + text
+                    if len(combined) > REMOTE_LOG_LIMIT:
+                        combined = combined[-REMOTE_LOG_LIMIT:]
+                    exp.remote_log = combined
+                    log_changed = True
+                    changed = True
+                exp.remote_log_bytes = logsize
+
+        exited = info.get("exit") is not None
+        has_metrics_file = bool(info.get("metrics"))
+        if has_metrics_file:
+            _bump_metrics_poll(goal, exp)
+            if _should_collect_metrics(goal, exp, exited=exited, log_changed=log_changed, now_mono=now_mono):
+                points, ok = _collect_metrics(target, env, remote_dir)
+                _mark_metrics_collected(goal, exp)
+                if ok:
+                    _apply_metrics(exp, points, now)
+                    changed = True
+
+        exit_code = info.get("exit")
+        pid = info.get("pid")
+        if pid is not None and exp.remote_pid != pid:
+            exp.remote_pid = pid
+            changed = True
+
+        if exit_code is not None:
+            exp.remote_exit = int(exit_code)
+            if exp.remote_finished_at is None:
+                exp.remote_finished_at = now
+            exp.remote_status = "exited"
+            if int(exit_code) == 0:
+                names = _metric_names(project)
+                metrics_data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+                latest = metrics_data.get("latest") if isinstance(metrics_data.get("latest"), dict) else {}
+                values: list[float] = []
+                missing: list[str] = []
+                for name in names:
+                    value = latest.get(name)
+                    if not _finite_number(value):
+                        missing.append(name)
+                    else:
+                        values.append(float(value))
+                if not missing:
+                    finish_experiment(
+                        session, goal, exp, exps, settings=settings, transport=transport,
+                        metrics=values, real=True,
+                    )
+                else:
+                    tail = _last_log_line(exp.remote_log)
+                    note = f"远端训练退出码 0，但缺少指标：{'、'.join(missing)}"
+                    if tail:
+                        note += f"；日志末尾：{tail}"
+                    finish_experiment(
+                        session, goal, exp, exps, settings=settings, transport=transport,
+                        metrics=None, real=True, note=note,
+                    )
+                changed = True
+            else:
+                tail = _last_log_line(exp.remote_log)
+                note = f"远端训练失败，退出码 {int(exit_code)}"
+                if tail:
+                    note += f"；日志末尾：{tail}"
+                finish_experiment(
+                    session, goal, exp, exps, settings=settings, transport=transport,
+                    metrics=None, real=True, note=note,
+                )
+                changed = True
+            _drop_metrics_rhythm(goal, exp)
+            continue
+
+        if info.get("alive"):
+            if exp.remote_status != "running":
+                exp.remote_status = "running"
+                changed = True
+            continue
+
+        started = exp.remote_started_at
+        elapsed = (now - started).total_seconds() if started is not None else 0.0
+        if elapsed <= VANISH_GRACE_SECONDS:
+            # 提交初期尚未生成 orbit.pid 属正常，继续等待
+            continue
+        if exp.remote_status == "vanished":
+            tail = _last_log_line(exp.remote_log)
+            note = "远端训练进程已消失（无 orbit.exit，连续两次轮询未发现运行中的进程）"
+            if tail:
+                note += f"；日志末尾：{tail}"
+            if exp.remote_finished_at is None:
+                exp.remote_finished_at = now
+            finish_experiment(
+                session, goal, exp, exps, settings=settings, transport=transport,
+                metrics=None, real=True, note=note,
+            )
+            _drop_metrics_rhythm(goal, exp)
+            changed = True
+        else:
+            exp.remote_status = "vanished"
+            changed = True
+    return changed
+
+
+# ---------------------------------------------------------------- 取消 / 终止
+def kill_remote_experiment(exp: Experiment | None, env: TrainingEnv | None, settings=None) -> bool:
+    """终止远端真实实验：kill 进程组（TERM → 1 秒后 KILL）并写 orbit.cancelled 标记。"""
+    if exp is None or env is None:
+        return False
+    if not getattr(exp, "env_id", None) and not getattr(exp, "remote_dir", None):
+        return False
+    remote_dir = exp.remote_dir or (exp.workspace if getattr(exp, "env_id", None) else None)
+    if not remote_dir:
+        return False
+    settings = _effective_settings(settings)
+    try:
+        target = training_env_svc.target_for(env, secret=_secret_of(settings))
+        script = (
+            f"cd {shlex.quote(remote_dir)} && "
+            "{ if [ -f orbit.pid ]; then pid=$(cat orbit.pid 2>/dev/null | tr -dc '0-9'); "
+            "if [ -n \"$pid\" ]; then kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null || true; "
+            "sleep 1; kill -KILL -- -$pid 2>/dev/null || kill -KILL $pid 2>/dev/null || true; fi; fi; "
+            "touch orbit.cancelled; }"
+        )
+        timeout = max(_command_timeout(settings), 10.0)
+        result = remote_ssh.run(target, script, timeout=timeout)
+        if result.exit_code != 0:
+            detail = (result.stderr or result.stdout or "").strip()[:200]
+            log.warning("取消远端实验 #%s 返回退出码 %s：%s", exp.serial, result.exit_code, detail)
+            return False
+        exp.remote_status = "cancelled"
+        return True
+    except Exception as exc:  # noqa: BLE001 取消失败不影响调用方流程
+        log.warning("取消远端实验 #%s 失败：%s", getattr(exp, "serial", None), exc)
+        return False

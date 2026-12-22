@@ -312,3 +312,39 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
   .kv{grid-template-columns:1fr}
   .stats b{font-size:22px}
 }
+
+/* real training badges (真实训练) */
+.tag.real{background:#e0f7f0;color:#0b7a58;border:1px solid #c9edde}
+.report-mode-badge{display:inline-block;max-width:100%;white-space:normal;overflow-wrap:anywhere;line-height:1.6;vertical-align:middle}
+.chip .report-mode-badge{margin-left:4px}
+
+/* training environments */
+.env-card{display:flex;flex-direction:column;gap:6px}
+.env-card .env-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.env-card .env-head h2{margin:0;font-size:16px;overflow-wrap:anywhere}
+.env-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;color:#1c2f4a;background:#f3f6fb;border:1px solid #e6edf6;border-radius:6px;padding:3px 7px;overflow-wrap:anywhere;word-break:break-word}
+.env-kv{grid-template-columns:repeat(2,minmax(0,1fr));margin:2px 0}
+.env-kv span:first-child{flex:0 0 104px}
+.env-last{margin-top:2px}
+.env-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:6px}
+.env-error-inline{display:inline-block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;color:#b0322c}
+.env-field{margin:10px 0;color:#42546c;font-size:13px}
+.env-radio-row{display:flex;gap:18px;flex-wrap:wrap;margin-top:5px}
+.env-radio-row label{display:inline-flex;align-items:center;gap:4px;margin:0;cursor:pointer}
+.env-req{font-style:normal;font-size:11px;color:#b04a20;background:#fff0e6;border-radius:8px;padding:1px 6px;margin-left:6px}
+.env-hint{display:block;margin-top:4px;font-size:12px;color:#7e8ea3;line-height:1.5}
+.env-mono-input{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.env-key-input{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical}
+.env-result-banner{display:inline-block;font-weight:600;border-radius:999px;padding:3px 12px;margin:0 0 8px;font-size:13px}
+.env-result-banner.ok{background:#e0f7f0;color:#0b7a58}
+.env-result-banner.fail{background:#ffe9e8;color:#b0322c}
+.env-result-msg{overflow-wrap:anywhere}
+.env-probe-ok{color:#0b7a58 !important;font-weight:600}
+.env-probe-bad{color:#b0322c !important;font-weight:600}
+.span-all{grid-column:1 / -1}
+.project-env-select{min-width:min(340px,100%);max-width:100%;flex:1 1 260px}
+@media(max-width:900px){
+  .env-kv{grid-template-columns:1fr}
+  .env-error-inline{max-width:180px}
+  .project-env-select{flex-basis:100%}
+}

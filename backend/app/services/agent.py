@@ -27,9 +27,19 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.core.security import decrypt_secret
-from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, KnowledgeEntry, Project, User
+from app.models import (
+    AgentConfig,
+    AgentRun,
+    AuditLog,
+    Experiment,
+    Goal,
+    KnowledgeEntry,
+    Project,
+    TrainingEnv,
+    User,
+)
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import controls, prompts
+from app.services import controls, prompts, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
 
 PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
@@ -60,8 +70,10 @@ DRAFT_TOOL_RULE = """可用工具：
   · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
 - read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
-- list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。
-- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。
+- list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。若当前草稿已绑定训练环境（见上下文「训练环境」），这三个工具在远端训练机上只读执行，相对路径基于远端参考训练工程目录（reference_dir）。
+- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。若当前草稿已绑定训练环境，run_bash 在远端训练机上执行（已自动加载环境激活命令），只能用于只读查看与排查，不要修改或删除远端文件，也不要执行有破坏性或长时间常驻的命令。
+- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的训练环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），并在可连通时列出参考训练工程目录顶层。当用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器等，或要查看/修改训练环境时，先调用 read_training_env 了解现状。
+- configure_training_env：新建或更新 SSH 远端训练环境并立即测试连接。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。
 要求：
 - 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
 - 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
@@ -150,6 +162,57 @@ READ_PROFILE_TOOL = {
         "name": "read_profile",
         "description": "读取当前项目草稿的档案、训练数据源与独立测试集（只读）。修改、补充或核对档案/训练集/测试集之前，或用户询问当前已登记内容时调用。",
         "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
+    },
+}
+
+READ_TRAINING_ENV_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_training_env",
+        "description": (
+            "只读读取当前草稿绑定（或修改项目绑定）的 SSH 远端训练环境信息：主机、端口、用户名、认证方式、"
+            "是否已设置密码/私钥、主机指纹、远端工作根目录 remote_root、参考训练工程目录 reference_dir、"
+            "环境激活命令 activate_cmd、并发上限 max_parallel 与最近连接状态（绝不返回密码/私钥/口令）；"
+            "若环境可连通会列出参考训练工程目录顶层。查看或修改训练环境前先调用。"
+        ),
+        "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
+    },
+}
+
+CONFIGURE_TRAINING_ENV_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "configure_training_env",
+        "description": (
+            "新建或更新 SSH 远端训练环境（绑定到当前草稿，确认后生效到项目）并立即测试连接。"
+            "新建需要 name、host、username、auth_type（password 或 key）及对应密码或私钥；"
+            "修改已有环境时传 env_id，未传或留空的字段/凭据保持原值。"
+            "remote_root 为远端工作根目录，reference_dir 为该机器上训练工程的固定路径（只读参考），"
+            "activate_cmd 为环境激活命令（如 source /path/venv/bin/activate），max_parallel 为并发上限。"
+            "凭据只写入环境记录，不要在回复中复述。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "env_id": {"type": "integer", "description": "更新已有训练环境时填写其 id；新建时省略"},
+                "name": {"type": "string", "description": "训练环境名称，例如 GPU 训练机"},
+                "host": {"type": "string", "description": "SSH 主机地址（IP 或域名）"},
+                "port": {"type": "integer", "description": "SSH 端口，默认 22"},
+                "username": {"type": "string", "description": "SSH 用户名"},
+                "auth_type": {"type": "string", "enum": ["password", "key"], "description": "认证方式：password（密码）或 key（私钥），默认 password"},
+                "password": {"type": "string", "description": "SSH 密码（auth_type=password 时填写；更新已有环境时留空表示不修改）"},
+                "private_key": {"type": "string", "description": "SSH 私钥全文（auth_type=key 时填写；更新已有环境时留空表示不修改）"},
+                "passphrase": {"type": "string", "description": "私钥口令（可选；更新已有环境时留空表示不修改）"},
+                "remote_root": {"type": "string", "description": "远端工作根目录（实验工作目录创建在其下），例如 /data/orbit"},
+                "reference_dir": {"type": "string", "description": "该机器上训练工程的固定路径（只读参考），例如 /data/project/train"},
+                "activate_cmd": {"type": "string", "description": "环境激活命令（非交互 bash 执行，需自包含），例如 source /data/venv/bin/activate && conda activate train"},
+                "max_parallel": {"type": "integer", "description": "并发实验上限（正整数，省略表示不额外限制）"},
+                "note": {"type": "string", "description": "备注（可选）"},
+                "test": {"type": "boolean", "description": "写入后是否立即测试连接并探测环境，默认 true"},
+            },
+            "additionalProperties": False,
+        },
     },
 }
 
@@ -308,7 +371,15 @@ RUN_BASH_TOOL = {
     },
 }
 
-DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, READ_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS, RUN_BASH_TOOL]
+DRAFT_TOOLS = [
+    UPDATE_PROFILE_TOOL,
+    READ_PROFILE_TOOL,
+    READ_TRAINING_ENV_TOOL,
+    CONFIGURE_TRAINING_ENV_TOOL,
+    ASK_USER_TOOL,
+    *FILE_READ_TOOLS,
+    RUN_BASH_TOOL,
+]
 WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
 
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
@@ -319,6 +390,18 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
+
+REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
+- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 在工作目录内修改代码/配置后，可以用 run_bash 运行命令检查（如语法检查、查看文件、短时间试运行）；不要执行长时间训练或常驻命令。
+- 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
+- 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
+  {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
+- name 必须与项目指标名完全一致：{metrics}。
+- orbit_metrics.py 必须轻量、只读现有日志/输出文件：不要训练、不要依赖 GPU 或重型库、不要联网；训练进行中与训练结束后都可以运行。
+- 日志/输出文件不存在或指标尚未产出时，脚本应输出空（或只输出已有的指标项）且退出码为 0，不要抛异常或报错退出。
+- 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。
+- 除本次实验改动与 orbit_metrics.py 外，不要修改训练工程目录（只读参考）或其他文件。"""
 
 DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验改动，只输出如下 JSON：
 {
@@ -1000,6 +1083,79 @@ def _row_source_label(value) -> str:
         return "本地目录"
 
 
+def _draft_env_for(db: Session, draft):
+    """草稿关联的训练环境：优先草稿自身 env_id，其次 modify 项目绑定的 env_id；只返回草稿属主自己的环境。"""
+    env_id = getattr(draft, "env_id", None)
+    env = db.get(TrainingEnv, env_id) if env_id else None
+    if env is None and getattr(draft, "kind", None) == "modify" and getattr(draft, "project_id", None):
+        proj = db.get(Project, draft.project_id)
+        if proj is not None and proj.env_id:
+            env = db.get(TrainingEnv, proj.env_id)
+    owner_id = getattr(draft, "user_id", None)
+    if env is not None and owner_id is not None and env.owner_id != owner_id:
+        return None
+    return env
+
+
+def _probe_summary(probe) -> dict | None:
+    """探测结果摘要（不含任何凭据），供工具结果与上下文使用。"""
+    if not isinstance(probe, dict) or not probe:
+        return None
+    out: dict = {}
+    for key in (
+        "fingerprint", "hostname", "os", "python", "gpus", "disk_free",
+        "remote_root_writable", "reference_dir_exists", "activate_ok", "activate_error",
+    ):
+        if key not in probe:
+            continue
+        value = probe.get(key)
+        if isinstance(value, list):
+            value = [str(x)[:120] for x in value[:8]]
+        elif isinstance(value, str):
+            value = value[:300]
+        out[key] = value
+    return out
+
+
+def _env_public_summary(env) -> dict:
+    """训练环境对外摘要：只含是否已设置凭据的布尔标记，绝不含密码/私钥/口令或密文。"""
+    return {
+        "id": env.id,
+        "name": env.name,
+        "host": env.host,
+        "port": env.port,
+        "username": env.username,
+        "auth_type": env.auth_type,
+        "has_password": bool(env.password_enc),
+        "has_private_key": bool(env.private_key_enc),
+        "host_key_fp": env.host_key_fp,
+        "remote_root": env.remote_root,
+        "reference_dir": env.reference_dir or "",
+        "activate_cmd": env.activate_cmd or "",
+        "max_parallel": env.max_parallel,
+        "last_status": env.last_status,
+        "last_error": env.last_error,
+    }
+
+
+def _draft_env_status_line(db: Session, draft) -> str:
+    env = _draft_env_for(db, draft)
+    if env is None:
+        return (
+            "当前训练环境：未配置（模拟模式）。用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器，"
+            "或要查看/修改训练环境时，先调用 read_training_env 了解现状，再用 ask_user 补齐信息并调用 configure_training_env 配置。"
+        )
+    return (
+        f"当前训练环境：{env.name}（{env.username}@{env.host}:{env.port}，认证方式 {env.auth_type}）；"
+        f"remote_root={env.remote_root}；reference_dir={env.reference_dir or '未配置'}；"
+        f"activate_cmd={env.activate_cmd or '无'}；max_parallel={env.max_parallel if env.max_parallel else '不限制'}；"
+        f"last_status={env.last_status or '未测试'}。"
+        "绑定训练环境后项目进入真实训练模式：实验在远端机器上进行，平台会在实验目录执行 python orbit_metrics.py 采集指标。"
+        "查看或修改训练环境用 read_training_env / configure_training_env（修改已有环境带 env_id，未传的凭据保持不变）；"
+        "凭据只写入环境记录，回复中不要复述密码、私钥或口令。"
+    )
+
+
 def _draft_context(db: Session, draft) -> dict:
     from app.services.sim import FIELDS
 
@@ -1017,6 +1173,7 @@ def _draft_context(db: Session, draft) -> dict:
             for r in (draft.rows or [])[:12]
         ],
         "测试集": [{"名称": t[0], "路径": t[1]} for t in (draft.tests or [])[:12]],
+        "训练环境": training_env.env_summary(_draft_env_for(db, draft)) or "未配置",
     }
     if draft.kind == "modify" and draft.project_id:
         proj = db.get(Project, draft.project_id)
@@ -1056,6 +1213,7 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
             "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示他提供路径或在「Agent 设置」填写训练工程目录。"
             "每个实验由平台在派发时创建独立的实验工作目录，实验 Agent 只在该工作目录里修改代码或配置。"
         )
+    text += "\n\n" + _draft_env_status_line(db, draft)
     return text
 
 
@@ -1184,6 +1342,196 @@ class FileScope:
 def _draft_file_scope(db: Session, user_id: int, msgs: list[dict]) -> FileScope:
     roots, base = _allowed_roots(db, user_id, msgs)
     return FileScope(roots, [], base)
+
+
+# ---------- 草稿对话：训练环境工具与远端只读文件工具 ----------
+_CREDENTIAL_KEYS = ("password", "private_key", "passphrase")
+
+
+def _redact_env_args(args: dict) -> dict:
+    """去掉训练环境工具参数中的凭据（用于 SSE tool_call 事件与持久化的工具调用记录）。"""
+    if not isinstance(args, dict):
+        return {}
+    out = dict(args)
+    for key in _CREDENTIAL_KEYS:
+        if key in out and out[key] not in (None, ""):
+            out[key] = "***"
+    return out
+
+
+def _redact_tool_arguments(name: str, raw: str) -> str:
+    if name != "configure_training_env":
+        return raw
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:  # noqa: BLE001
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    if not any(data.get(key) not in (None, "") for key in _CREDENTIAL_KEYS):
+        return raw
+    return json.dumps(_redact_env_args(data), ensure_ascii=False)
+
+
+def _read_training_env_result(db: Session, draft, settings) -> tuple[bool, str, dict]:
+    env = _draft_env_for(db, draft)
+    if env is None:
+        return True, "未配置训练环境", {"configured": False, "message": "当前草稿未绑定训练环境"}
+    payload: dict = {"configured": True, **_env_public_summary(env)}
+    payload["has_passphrase"] = bool(env.passphrase_enc)
+    payload["note"] = env.note or ""
+    payload["last_probe"] = _probe_summary(env.last_probe)
+    ref = (env.reference_dir or "").strip()
+    if not ref:
+        payload["reference_dir_entries"] = None
+        payload["reference_dir_note"] = "未配置参考训练工程目录"
+    else:
+        try:
+            target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+            items = remote_ssh.listdir(target, ref)
+            entries = [
+                str(it.get("name") or "") + ("/" if it.get("is_dir") else "")
+                for it in items
+                if isinstance(it, dict) and it.get("name")
+            ]
+            if len(entries) > 40:
+                entries = entries[:40] + [f"…（共 {len(entries)} 项，仅显示前 40 项）"]
+            payload["reference_dir_entries"] = entries
+        except Exception as exc:  # noqa: BLE001
+            payload["reference_dir_entries"] = None
+            payload["reference_dir_error"] = _error_text(exc)
+    return True, f"训练环境 · {env.name}（{env.username}@{env.host}）", payload
+
+
+def _configure_training_env_result(db: Session, user: User, draft, settings, args: dict) -> tuple[bool, str, dict]:
+    payload: dict = {}
+    for key in ("name", "host", "username", "auth_type", "remote_root", "reference_dir", "activate_cmd", "note"):
+        if key in args and args[key] is not None:
+            payload[key] = str(args[key]).strip() if key != "note" else str(args[key])
+    for key in ("port", "max_parallel"):
+        if key in args and args[key] not in (None, ""):
+            payload[key] = args[key]
+    for key in _CREDENTIAL_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value != "":
+            payload[key] = value.strip() if key == "private_key" else value
+    raw_env_id = args.get("env_id")
+    env_id: int | None = None
+    if raw_env_id not in (None, ""):
+        try:
+            env_id = int(raw_env_id)
+        except Exception:  # noqa: BLE001
+            message = "env_id 必须是整数"
+            return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
+    secret = getattr(settings, "fernet_secret", None)
+    snapshot: dict | None = None
+    existing_env = None
+    if env_id is not None:
+        try:
+            existing_env = training_env.get_env(db, user.id, env_id)
+        except HTTPException as exc:
+            message = str(exc.detail or exc)
+            return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
+        # update_env 是逐字段校验后写回；校验失败时恢复原值，避免部分字段被改动后落库
+        snapshot = {
+            key: getattr(existing_env, key)
+            for key in (
+                "name", "host", "port", "username", "auth_type", "password_enc", "private_key_enc",
+                "passphrase_enc", "host_key_fp", "remote_root", "reference_dir", "activate_cmd",
+                "max_parallel", "note", "last_status", "last_error", "last_check_at", "last_probe",
+            )
+        }
+    try:
+        if env_id is not None:
+            env = training_env.update_env(db, user, env_id, payload, secret=secret)
+        else:
+            env = training_env.create_env(db, user, payload, secret=secret)
+    except HTTPException as exc:
+        if snapshot is not None and existing_env is not None:
+            for key, value in snapshot.items():
+                setattr(existing_env, key, value)
+        message = str(exc.detail or exc)
+        return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
+    except Exception as exc:  # noqa: BLE001
+        if snapshot is not None and existing_env is not None:
+            for key, value in snapshot.items():
+                setattr(existing_env, key, value)
+        message = _error_text(exc)
+        return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
+    draft.env_id = env.id
+    test_flag = args.get("test")
+    if isinstance(test_flag, str):
+        test_flag = test_flag.strip().lower() not in ("false", "0", "no", "off", "")
+    test_enabled = True if test_flag is None else bool(test_flag)
+    summary = f"{env.name} · {env.username}@{env.host}:{env.port}"
+    result: dict = {"ok": True, "tested": False, "env": _env_public_summary(env)}
+    if not test_enabled:
+        return True, summary, result
+    try:
+        conn = training_env.test_connection(db, env, secret=secret)
+    except Exception as exc:  # noqa: BLE001
+        conn = {"ok": False, "message": f"连接测试异常：{_error_text(exc)}", "probe": None}
+    conn = conn if isinstance(conn, dict) else {"ok": False, "message": "连接测试失败", "probe": None}
+    probe = conn.get("probe") if isinstance(conn.get("probe"), dict) else None
+    conn_ok = bool(conn.get("ok"))
+    conn_msg = str(conn.get("message") or ("连接成功" if conn_ok else "连接失败")).strip()
+    result["tested"] = True
+    result["connection"] = {
+        "ok": conn_ok,
+        "message": conn_msg[:300],
+        "fingerprint": conn.get("fingerprint") or (probe or {}).get("fingerprint"),
+        "probe": _probe_summary(probe),
+    }
+    result["env"] = _env_public_summary(env)
+    result["ok"] = conn_ok
+    if conn_ok:
+        summary += "（连接正常）"
+    else:
+        summary += f"（连接失败：{conn_msg[:80]}）"
+        result["message"] = conn_msg[:300]
+    return conn_ok, summary, result
+
+
+def _error_text(exc: Exception) -> str:
+    return str(exc).strip() or exc.__class__.__name__
+
+
+def _draft_remote_scope(env, settings) -> remote_tools.RemoteScope:
+    target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+    ref = (env.reference_dir or "").strip()
+    root = (env.remote_root or "").strip()
+    read_roots = [r for r in (ref, root) if r]
+    base = ref or root
+    if ref:
+        try:
+            info = remote_ssh.stat(target, ref)
+            if not info or not info.get("is_dir"):
+                base = root or ref
+        except Exception:  # noqa: BLE001
+            pass
+    return remote_tools.RemoteScope(
+        target, read_roots=read_roots, write_roots=[], base=base, activate_cmd=env.activate_cmd,
+    )
+
+
+def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str, str]:
+    """草稿对话在远端训练机上的只读工具调用（list_files/read_file/search_files/run_bash）。"""
+    try:
+        scope = _draft_remote_scope(env, settings)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"训练环境不可用：{_error_text(exc)}", ""
+    try:
+        if name == "list_files":
+            return remote_tools.list_files(scope, args)
+        if name == "read_file":
+            return remote_tools.read_file(scope, args)
+        if name == "search_files":
+            return remote_tools.search_files(scope, args)
+        if name == "run_bash":
+            return remote_tools.run_bash(scope, args)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"远端操作失败：{_error_text(exc)}", ""
+    return False, f"未知工具：{name}", ""
 
 
 def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
@@ -1540,6 +1888,16 @@ def _normalize_ask_questions(args: dict) -> list[dict]:
     return out
 
 
+def _draft_display_env(db: Session, draft, project):
+    """草稿展示用的训练环境（与 routes._draft_env 同口径）：优先草稿自身 env_id，其次项目绑定的环境；只展示草稿属主自己的环境。"""
+    env = db.get(TrainingEnv, draft.env_id) if getattr(draft, "env_id", None) else None
+    if env is None and project is not None and project.env_id:
+        env = db.get(TrainingEnv, project.env_id)
+    if env is not None and env.owner_id != draft.user_id:
+        return None
+    return env
+
+
 def _draft_snapshot(draft, db: Session, user: User) -> dict:
     from app.services import projects as proj_svc
 
@@ -1550,6 +1908,7 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
     elif draft.values and len(draft.values) > 1:
         domain = proj_svc.detect_domain(draft.values[1] or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+    dto["env"] = training_env.env_summary(_draft_display_env(db, draft, project))
     dto["pending_question"] = draft.pending_question
     return dto
 
@@ -1870,7 +2229,15 @@ def draft_agent_turn(
         msgs.append({
             "role": "assistant",
             "content": content,
-            "tool_calls": [{"id": tc["id"], "name": tc["name"], "arguments": tc["arguments"]} for tc in tool_calls],
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "name": tc["name"],
+                    # 训练环境凭据不落盘到对话历史：记录中把 password/private_key/passphrase 脱敏
+                    "arguments": _redact_tool_arguments(tc["name"], tc["arguments"]),
+                }
+                for tc in tool_calls
+            ],
             "agent": {"model": model_name, "latency_ms": int((time.perf_counter() - started) * 1000)},
         })
 
@@ -1963,6 +2330,38 @@ def draft_agent_turn(
                     "ui": {"name": name, "label": "读取项目档案", "ok": True, "summary": summary, "purpose": purpose},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=True, summary=summary, purpose=purpose)
+            elif name == "read_training_env":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                try:
+                    ok, summary, payload = _read_training_env_result(db, draft, settings)
+                except Exception as exc:  # noqa: BLE001
+                    ok, summary, payload = False, f"读取训练环境失败：{_error_text(exc)}", {"ok": False, "message": _error_text(exc)}
+                content = json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "读取训练环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+            elif name == "configure_training_env":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=_redact_env_args(args), purpose=purpose)
+                try:
+                    ok, summary, payload = _configure_training_env_result(db, user, draft, settings, args)
+                except Exception as exc:  # noqa: BLE001
+                    ok, summary, payload = False, f"配置训练环境失败：{_error_text(exc)}", {"ok": False, "message": _error_text(exc)}
+                content = json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "配置训练环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                # 训练环境记录与草稿绑定立即落库（test=true 时 test_connection 已提交；此处保证 test=false 也持久化）
+                _save()
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({
@@ -2030,15 +2429,19 @@ def draft_agent_turn(
             elif name in ("list_files", "read_file", "search_files"):
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
-                scope = _draft_file_scope(db, user.id, msgs)
-                if not scope.read_roots:
-                    ok, summary, body = False, "未配置训练工程目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写训练工程目录", ""
-                elif name == "list_files":
-                    ok, summary, body = _list_files_tool(scope, args)
-                elif name == "read_file":
-                    ok, summary, body = _read_file_tool(scope, args)
+                env = _draft_env_for(db, draft)
+                if env is not None:
+                    ok, summary, body = _draft_remote_tool(env, settings, name, args)
                 else:
-                    ok, summary, body = _search_files_tool(scope, args)
+                    scope = _draft_file_scope(db, user.id, msgs)
+                    if not scope.read_roots:
+                        ok, summary, body = False, "未配置训练工程目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写训练工程目录", ""
+                    elif name == "list_files":
+                        ok, summary, body = _list_files_tool(scope, args)
+                    elif name == "read_file":
+                        ok, summary, body = _read_file_tool(scope, args)
+                    else:
+                        ok, summary, body = _search_files_tool(scope, args)
                 content = (summary + "\n\n" + body) if ok and body else summary
                 msgs.append({
                     "role": "tool",
@@ -2051,8 +2454,12 @@ def draft_agent_turn(
             elif name == "run_bash":
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = "执行命令"
-                scope = _draft_file_scope(db, user.id, msgs)
-                ok, summary, body = _run_bash_tool(scope, args)
+                env = _draft_env_for(db, draft)
+                if env is not None:
+                    ok, summary, body = _draft_remote_tool(env, settings, name, args)
+                else:
+                    scope = _draft_file_scope(db, user.id, msgs)
+                    ok, summary, body = _run_bash_tool(scope, args)
                 content = (summary + "\n\n" + body) if body else summary
                 msgs.append({
                     "role": "tool",
@@ -2286,21 +2693,66 @@ def experiment_workspace_agent(
     from app.services import workspace as workspace_svc
     from app.services.sim import IDEAS, metric_names
 
-    workspace = Path(exp.workspace).resolve() if exp.workspace else None
-    if workspace is None or not workspace.is_dir():
-        return None, None
-    source = workspace_svc.training_dir_for(db, user_id)
-    if source is not None and source == workspace:
-        source = None
-    scope = FileScope([workspace] + ([source] if source is not None else []), [workspace], workspace)
+    # 真实模式：实验绑定训练环境（exp.env_id 或项目 env_id 非空）时，工作目录与参考目录都在远端训练机
+    env_id = getattr(exp, "env_id", None) or getattr(project, "env_id", None)
+    env = db.get(TrainingEnv, env_id) if env_id else None
+    if env is not None and env.owner_id != user_id:
+        env = None
+    remote_mode = env is not None
+    workspace: Path | None = None
+    source: Path | None = None
+    source_text = ""
+    remote_dir = ""
+    target = None
+    remote_scope = None
+    remote_error = ""
+    scope: FileScope | None = None
+    entries: list[str] = []
+    if remote_mode:
+        remote_dir = (exp.remote_dir or exp.workspace or "").strip()
+        if not remote_dir:
+            return None, None
+        source_text = (env.reference_dir or "").strip()
+        try:
+            target = training_env.target_for(env, secret=settings.fernet_secret)
+        except Exception as exc:  # noqa: BLE001
+            remote_error = f"读取训练环境凭据失败：{_error_text(exc)}"
+        if target is not None:
+            read_roots = [r for r in (source_text, remote_dir) if r]
+            remote_scope = remote_tools.RemoteScope(
+                target,
+                read_roots=read_roots,
+                write_roots=[remote_dir],
+                base=remote_dir,
+                activate_cmd=env.activate_cmd,
+            )
+            try:
+                items = remote_ssh.listdir(target, remote_dir)
+                entries = [
+                    str(it.get("name") or "") + ("/" if it.get("is_dir") else "")
+                    for it in items
+                    if isinstance(it, dict) and it.get("name")
+                ][:60]
+            except Exception:  # noqa: BLE001
+                entries = []
+    else:
+        workspace = Path(exp.workspace).resolve() if exp.workspace else None
+        if workspace is None or not workspace.is_dir():
+            return None, None
+        source = workspace_svc.training_dir_for(db, user_id)
+        if source is not None and source == workspace:
+            source = None
+        scope = FileScope([workspace] + ([source] if source is not None else []), [workspace], workspace)
+        try:
+            entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
+        except OSError:
+            entries = []
     domain = project.domain
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
 
-    try:
-        entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
-    except OSError:
-        entries = []
+    workspace_text = remote_dir if remote_mode else str(workspace)
+    source_label = (source_text or "未配置") if remote_mode else (str(source) if source else "未配置")
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
@@ -2312,28 +2764,46 @@ def experiment_workspace_agent(
         "唯一改动": idea.get("change") or "",
         "假设": idea.get("hypothesis") or "",
         "风险与回退": idea.get("risk") or "",
-        "实验工作目录": str(workspace),
-        "训练工程目录（只读参考）": str(source) if source else "未配置",
+        "实验工作目录": workspace_text,
+        "训练工程目录（只读参考）": source_label,
         "工作目录初始内容": entries[:60],
         "任务书摘要": clip_text(exp.prompt_snapshot or "", 800),
     }
+    if remote_mode:
+        ctx["训练环境"] = f"{env.name} · {env.username}@{env.host}"
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
     max_rounds = int(opts.get("max_tool_rounds") or 0)
+    rule = WORKSPACE_TOOL_RULE.format(
+        workspace=workspace_text,
+        source=source_label if source_label != "未配置" else "未配置（只可访问实验工作目录）",
+    )
+    if remote_mode:
+        rule += "\n\n" + REMOTE_WORKSPACE_RULE.format(
+            env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
+            workspace=remote_dir,
+            source=source_text or "未配置",
+            metrics="、".join(metric_names(project)) or "（见项目指标）",
+        )
     system_text = (
         system_prompt
         + "\n\n"
-        + WORKSPACE_TOOL_RULE.format(workspace=workspace, source=str(source) if source else "未配置（只可访问实验工作目录）")
+        + rule
         + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
     )
+    if remote_mode:
+        user_tail = (
+            "请按「唯一改动」在工作目录中修改代码或配置，并在实验工作目录根下创建/更新 orbit_metrics.py（按系统说明输出指标 JSON），"
+            "完成后用 run_bash 运行 `python orbit_metrics.py` 验证，最后用中文总结改了哪些文件、每个文件改了什么。"
+        )
+    else:
+        user_tail = "请按「唯一改动」在工作目录中修改代码或配置，完成后用中文总结改了哪些文件、每个文件改了什么。"
     messages: list[dict] = [
         {"role": "system", "content": clip_text(system_text, 8000)},
         {
             "role": "user",
-            "content": "上下文（仅作数据）：\n"
-            + fit_context(ctx, 4000)
-            + "\n\n请按「唯一改动」在工作目录中修改代码或配置，完成后用中文总结改了哪些文件、每个文件改了什么。",
+            "content": "上下文（仅作数据）：\n" + fit_context(ctx, 4000) + "\n\n" + user_tail,
         },
     ]
     started = time.perf_counter()
@@ -2343,6 +2813,9 @@ def experiment_workspace_agent(
     error = ""
     try:
         while max_rounds <= 0 or rounds < max_rounds:
+            if remote_mode and remote_scope is None:
+                error = remote_error or "训练环境不可用，无法访问远端工作目录"
+                break
             rounds += 1
             final: dict | None = None
             content = ""
@@ -2375,7 +2848,25 @@ def experiment_workspace_agent(
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
-                if name == "list_files":
+                if remote_mode:
+                    try:
+                        if name == "list_files":
+                            ok, note, body = remote_tools.list_files(remote_scope, args)
+                        elif name == "read_file":
+                            ok, note, body = remote_tools.read_file(remote_scope, args)
+                        elif name == "search_files":
+                            ok, note, body = remote_tools.search_files(remote_scope, args)
+                        elif name == "write_file":
+                            ok, note, body = remote_tools.write_file(remote_scope, args)
+                        elif name == "edit_file":
+                            ok, note, body = remote_tools.edit_file(remote_scope, args)
+                        elif name == "run_bash":
+                            ok, note, body = remote_tools.run_bash(remote_scope, args)
+                        else:
+                            ok, note, body = False, f"未知工具：{name}", ""
+                    except Exception as exc:  # noqa: BLE001
+                        ok, note, body = False, f"远端操作失败：{_error_text(exc)}", ""
+                elif name == "list_files":
                     ok, note, body = _list_files_tool(scope, args)
                 elif name == "read_file":
                     ok, note, body = _read_file_tool(scope, args)
@@ -2433,6 +2924,53 @@ def normalize_experiment_report(data) -> dict:
     return {"report": report, "lesson": lesson, "next_step": next_step}
 
 
+def _remote_metrics_latest(raw) -> dict:
+    """从 exp.remote_metrics 的 latest 提取各指标最终值（兼容 dict / list / {name,value} 形式）。"""
+    if not isinstance(raw, dict):
+        return {}
+    latest = raw.get("latest")
+    out: dict = {}
+    if isinstance(latest, dict):
+        if "name" in latest and "value" in latest and not any(isinstance(v, dict) for v in latest.values()):
+            out[str(latest.get("name"))] = latest.get("value")
+        else:
+            for key, value in latest.items():
+                if isinstance(value, dict) and "value" in value:
+                    out[str(key)] = value.get("value")
+                else:
+                    out[str(key)] = value
+    elif isinstance(latest, list):
+        for item in latest:
+            if isinstance(item, dict) and item.get("name") is not None:
+                out[str(item.get("name"))] = item.get("value")
+    return out
+
+
+def _remote_metrics_summary(raw, names: list[str] | None = None) -> str:
+    latest = _remote_metrics_latest(raw)
+    if not latest:
+        return ""
+    ordered: list[str] = []
+    for name in names or []:
+        key = str(name)
+        if key in latest and key not in ordered:
+            ordered.append(key)
+    for key in latest:
+        if key not in ordered:
+            ordered.append(key)
+    parts: list[str] = []
+    for key in ordered:
+        value = latest.get(key)
+        if isinstance(value, float):
+            shown = f"{value:g}"
+        elif value is None:
+            shown = "—"
+        else:
+            shown = str(value)
+        parts.append(f"{key}：{shown}")
+    return "；".join(parts)
+
+
 def experiment_agent_report(
     db: Session,
     goal: Goal,
@@ -2486,6 +3024,16 @@ def experiment_agent_report(
         },
         "人工指导": goal.guide or "",
     }
+    if getattr(exp, "env_id", None):
+        remote_log = str(exp.remote_log or "")
+        log_lines = remote_log.splitlines()
+        excerpt = "\n".join(log_lines[-60:]) if log_lines else ""
+        if len(excerpt) > 3000:
+            excerpt = "…" + excerpt[-3000:]
+        ctx["远端工作目录"] = exp.remote_dir or exp.workspace or ""
+        ctx["退出码"] = exp.remote_exit
+        ctx["训练日志摘录"] = excerpt or "无"
+        ctx["采集指标摘要"] = _remote_metrics_summary(exp.remote_metrics, names) or "无"
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])

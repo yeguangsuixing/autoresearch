@@ -41,6 +41,22 @@ export function fmtDelta(domain: number, index: number, delta: number): string {
   return (delta > 0 ? '+' : '') + n
 }
 
+/** 真实训练（SSH 远端）状态的简短中文标签；无状态或未知状态时返回原值 / 空串 */
+export function remoteStatusLabel(status?: string | null, exitCode?: number | null): string {
+  if (!status) return ''
+  if (status === 'submitted') return '远端已提交'
+  if (status === 'running') return '远端运行中'
+  if (status === 'vanished') return '远端状态丢失'
+  if (status === 'error') return '远端执行失败'
+  if (status === 'cancelled') return '远端已取消'
+  if (status === 'exited') {
+    if (exitCode === 0) return '远端已完成'
+    if (exitCode !== null && exitCode !== undefined) return `远端退出码 ${exitCode}`
+    return '远端已退出'
+  }
+  return status
+}
+
 export function errText(e: any): string {
   if (!e) return '操作失败'
   if (typeof e === 'string') return e

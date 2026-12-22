@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     llm_sim_timeout_seconds: float = 20.0
     # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录
     workspace_dir: str = "./workspaces"
+    # SSH 远端训练环境（平台直连远端裸机）连接参数：默认值保持不启用远端时不产生任何影响
+    ssh_connect_timeout_seconds: float = 8.0
+    ssh_banner_timeout_seconds: float = 10.0
+    ssh_auth_timeout_seconds: float = 12.0
+    ssh_command_timeout_seconds: float = 20.0
+    # 真实模式远端状态轮询间隔（秒）：<=0 表示每个 tick 都轮询
+    ssh_poll_interval_seconds: float = 5.0
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 

@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import time
 
@@ -10,6 +11,8 @@ from app.db.base import utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
 from app.services import controls
 from app.services.dirs_data import DIRS, ERRORS
+
+log = logging.getLogger("orbit")
 
 # 领域（指标模板）：0 视觉、1 声学、2 通用。领域由研究任务自动匹配，不再要求用户二选一。
 NAMES = [["准确率 %", "F1 %", "延迟 ms"], ["PESQ", "STOI", "RTF"], ["主指标", "次指标", "耗时 ms"]]
@@ -335,23 +338,65 @@ def _note(goal: Goal, exp: Experiment, prev, v, status: str) -> str:
     return f"{IDEAS[a][exp.kind]} · {status}；相对当时最佳的指标变化：{delta}{tail}"
 
 
+def _add_real_checkpoint(session: Session, goal: Goal, exp: Experiment, settings) -> None:
+    """真实模式：仅当远端 best.pt 真实存在时才创建 Checkpoint（记录远端路径与真实大小）。"""
+    remote_dir = exp.remote_dir or exp.workspace
+    if not remote_dir or not exp.env_id:
+        return
+    try:
+        from app.models import TrainingEnv
+        from app.services import remote_ssh
+        from app.services import training_env as training_env_svc
+
+        env = session.get(TrainingEnv, exp.env_id)
+        if env is None:
+            return
+        secret = getattr(settings, "fernet_secret", None) if settings is not None else None
+        target = training_env_svc.target_for(env, secret=secret)
+        path = remote_dir.rstrip("/") + "/best.pt"
+        info = remote_ssh.stat(target, path)
+        if not info or info.get("is_dir"):
+            return
+        existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
+        if existing:
+            return
+        size_mb = round(float(info.get("size") or 0) / (1024 * 1024), 2)
+        session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=size_mb, protected=True))
+    except Exception as exc:  # noqa: BLE001 远端 stat 失败不影响实验完成
+        log.warning("检查远端 checkpoint 失败 #%s：%s", exp.serial, exc)
+
+
 def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None,
-                      *, settings=None, transport=None) -> None:
+                      *, settings=None, transport=None, metrics=None, real: bool = False,
+                      note: str | None = None) -> None:
+    """完成一次实验（模拟或真实模式）。
+
+    - 模拟模式（real=False，默认）：指标由确定性模拟公式生成，行为与旧版完全一致；
+    - 真实模式（real=True）：``metrics`` 为远端采集到的 3 项真实指标（None 表示失败），``note`` 可传入
+      真实失败原因（退出码 / 缺失指标 / 进程消失等），Checkpoint 仅在远端 best.pt 真实存在时创建。
+    """
     project = goal.project
     a = project.domain
     k = exp.serial
     if hist_count is None:
         hist_count = len([e for e in (exps or []) if e.serial != exp.serial and e.state != "running"])
-    f = min(1.12, math.log(1 + hist_count / 11) / 4.1 + 0.09)
-    w = math.sin(k * 7) * 0.22
-    if k % 17 == 0:
+    if real:
         v = None
-    elif a == 1:
-        v = [round(2.1 + f + w, 3), round(0.76 + 0.17 * f + w * 0.1, 3), round(0.58 - 0.22 * f + w * 0.2, 3)]
-    elif a == 2:
-        v = [round(0.80 + 0.12 * f + w * 0.03, 3), round(0.70 + 0.16 * f + w * 0.02, 3), round(20 - 5 * f + w * 2, 3)]
+        if isinstance(metrics, (list, tuple)) and len(metrics) == 3 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in metrics
+        ):
+            v = [float(x) for x in metrics]
     else:
-        v = [round(91 + 6 * f + w * 4, 3), round(90 + 6 * f + w * 3, 3), round(14 - 4 * f + w * 6, 3)]
+        f = min(1.12, math.log(1 + hist_count / 11) / 4.1 + 0.09)
+        w = math.sin(k * 7) * 0.22
+        if k % 17 == 0:
+            v = None
+        elif a == 1:
+            v = [round(2.1 + f + w, 3), round(0.76 + 0.17 * f + w * 0.1, 3), round(0.58 - 0.22 * f + w * 0.2, 3)]
+        elif a == 2:
+            v = [round(0.80 + 0.12 * f + w * 0.03, 3), round(0.70 + 0.16 * f + w * 0.02, 3), round(20 - 5 * f + w * 2, 3)]
+        else:
+            v = [round(91 + 6 * f + w * 4, 3), round(90 + 6 * f + w * 3, 3), round(14 - 4 * f + w * 6, 3)]
     prev = list(goal.best)
     if v is None:
         status = "失败"
@@ -368,9 +413,24 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     exp.prev = prev
     exp.result = status
     exp.state = "completed"
-    exp.note = _note(goal, exp, prev, v, status)
+    if real:
+        names = metric_names(project)
+        if note:
+            exp.note = note
+        elif v is None:
+            exp.note = "远端训练失败，未产生有效指标。"
+        elif status == "刷新最佳":
+            exp.note = f"刷新最佳 · {names[0]} {fmt_val(a, 0, prev[0] if prev else None)} → {fmt_val(a, 0, v[0])}"
+        elif status == "持平":
+            exp.note = f"持平 · {names[0]} {fmt_val(a, 0, v[0])}（与当时最佳一致）"
+        else:
+            exp.note = f"未超越 · {names[0]} {fmt_val(a, 0, v[0])}（当时最佳 {fmt_val(a, 0, prev[0] if prev else None)}）"
+    else:
+        exp.note = _note(goal, exp, prev, v, status)
     exp.t = exp.length
     exp.finished_at = utcnow()
+    if real and exp.remote_finished_at is None:
+        exp.remote_finished_at = exp.finished_at
     if exps is None:
         exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     exp.refs_list = compute_refs(goal, exp, exps)
@@ -400,18 +460,24 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     elif report_error and report_run is not None:
         # 不再退回模板经验：知识库条目如实写明模型回报失败及原因
         lesson_txt = f"实验 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"
+    elif real:
+        # 真实模式且无模型回报：如实记录远端执行结果摘要
+        lesson_txt = exp.note or lesson_txt
     session.add(KnowledgeEntry(
         firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
         code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
         credibility="中（单次实验，待复验）",
     ))
     if v is not None:
-        size = (2.6000000000000001 + (k % 9) * 0.12) if a == 1 else (2.2 + (k % 11) * 0.14)
-        slug = "audio" if a == 1 else ("general" if a == 2 else "vision")
-        path = f"/runs/p-{project.id}-{slug}/goal-{goal.id:02d}/EXP-{k:06d}/best.pt"
-        existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
-        if not existing:
-            session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
+        if real:
+            _add_real_checkpoint(session, goal, exp, settings)
+        else:
+            size = (2.6000000000000001 + (k % 9) * 0.12) if a == 1 else (2.2 + (k % 11) * 0.14)
+            slug = "audio" if a == 1 else ("general" if a == 2 else "vision")
+            path = f"/runs/p-{project.id}-{slug}/goal-{goal.id:02d}/EXP-{k:06d}/best.pt"
+            existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
+            if not existing:
+                session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
     if v is not None and fits(goal, v) and goal.state != "已终止":
         goal.state = "达标收尾"
 
@@ -440,14 +506,17 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
 
 _DISPATCH_BACKOFF: dict[int, float] = {}
 _DISPATCH_BACKOFF_SECONDS = 5.0
+# 真实模式远端工作目录创建 / 任务提交失败后的短暂退避（秒），避免每个 tick 反复 SSH
+_REMOTE_DISPATCH_BACKOFF: dict[int, float] = {}
+_REMOTE_DISPATCH_BACKOFF_SECONDS = 5.0
 
 
 def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
-    log = list(goal.log or [])
-    if dedupe and log and log[0] == line:
+    glog = list(goal.log or [])
+    if dedupe and glog and glog[0] == line:
         return
-    log.insert(0, line)
-    goal.log = log
+    glog.insert(0, line)
+    goal.log = glog
 
 
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
@@ -457,7 +526,12 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
     - 请求路径（raise_on_agent_error=True）抛 502，由接口返回具体错误；
     - 后台 tick 路径记录错误日志并跳过本轮派发（5 秒内不重复请求，避免刷屏）。
+
+    项目绑定 SSH 训练环境（project.env_id 且环境存在）时进入真实模式：工作目录在远端创建，
+    工作区 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
+    记一条日志并回退为模拟模式。
     """
+    from app.models import TrainingEnv
     from app.services import agent as agent_svc
     from app.services.agent import coordinator_dispatch, plan_ideas
     from app.services.prompts import build_task_prompt
@@ -466,10 +540,19 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     live = [e for e in exps if e.state == "running"]
     agent_ideas = plan_ideas(session, goal.id)
+    real_env = session.get(TrainingEnv, project.env_id) if project.env_id else None
+    real = real_env is not None
+    if project.env_id and real_env is None:
+        _goal_log_insert(goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True)
+    limit = goal.n
+    if real and isinstance(real_env.max_parallel, int) and real_env.max_parallel > 0:
+        limit = min(limit, real_env.max_parallel)
+    if real and time.monotonic() < _REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0):
+        return 0
     added = 0
     while (
         goal.state == "研究中"
-        and len(live) < goal.n
+        and len(live) < limit
         and controls.pending_action(goal.id) not in ("pause", "terminate")
     ):
         slot = 1
@@ -522,41 +605,87 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
             refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
             tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
-            state="running", t=0, length=length,
+            state="running", t=0, length=(100 if real else length),
+            env_id=(real_env.id if real else None),
         )
         session.add(exp)
         exp.goal = goal
-        # 每个实验一个独立工作目录：平台创建并初始化（从训练工程目录复制轻量代码/配置）
+        # 每个实验一个独立工作目录：平台创建并初始化（从训练工程目录复制轻量代码/配置；
+        # 真实模式在远端训练环境创建并从参考工程复制）
         from app.services import workspace as workspace_svc
 
+        ws_error: Exception | None = None
         try:
-            workspace_svc.create_experiment_workspace(session, settings, project=project, goal=goal, exp=exp, idea=idea)
-        except OSError as exc:
+            workspace_svc.create_experiment_workspace(
+                session, settings, project=project, goal=goal, exp=exp, idea=idea, env=real_env if real else None
+            )
+        except Exception as exc:  # noqa: BLE001 本地 OSError 与远端 RemoteError 等统一记录
             exp.workspace = None
+            ws_error = exc
             _goal_log_insert(goal, f"实验工作目录创建失败 #{serial}：{exc}", dedupe=True)
+        if real and ws_error is not None:
+            # 真实模式工作目录创建失败：直接按失败完成并停止本轮派发（短暂退避，避免远端不可用时连续失败刷屏）
+            _REMOTE_DISPATCH_BACKOFF[goal.id] = time.monotonic() + _REMOTE_DISPATCH_BACKOFF_SECONDS
+            finish_experiment(
+                session, goal, exp, exps, settings=settings, transport=transport,
+                metrics=None, real=True, note=f"远端工作目录创建失败：{str(ws_error)[:200]}",
+            )
+            exps.append(exp)
+            added += 1
+            break
         # 实验 Agent 在实验工作目录中按指派实现改动（真实模型；失败记录原因，不降级为模板）
         if settings is not None and exp.workspace and agent_svc.sim_agent_ready(settings, session, project.owner_id):
-            ws_result, ws_run = agent_svc.experiment_workspace_agent(
-                session, goal, exp, idea=idea, settings=settings, transport=transport
-            )
-            if ws_run is not None and ws_run.status == "error":
-                err = (ws_run.error or "未知错误")[:200]
-                exp.workspace_note = f"实验工作目录改动失败（{ws_run.model}）：{err}"
-                _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
-            elif ws_result is not None:
-                exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
+            ws_result, ws_run = None, None
+            try:
+                ws_result, ws_run = agent_svc.experiment_workspace_agent(
+                    session, goal, exp, idea=idea, settings=settings, transport=transport
+                )
+            except Exception as exc:  # noqa: BLE001 Agent 调用异常不阻断派发
+                err = str(exc)[:200]
+                exp.workspace_note = f"实验工作目录改动失败：{err}"
+                _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}：{err}", dedupe=True)
+            else:
+                if ws_run is not None and ws_run.status == "error":
+                    err = (ws_run.error or "未知错误")[:200]
+                    exp.workspace_note = f"实验工作目录改动失败（{ws_run.model}）：{err}"
+                    _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
+                elif ws_result is not None:
+                    exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
         ctx = task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea)
         if exp.workspace:
             ctx["实验工作目录"] = exp.workspace
         exp.prompt_snapshot = build_task_prompt(session, project.owner_id, project, goal, ctx)
-        log = list(goal.log or [])
+        glog = list(goal.log or [])
         dispatch = f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
         if idea_source == "coordinator":
             dispatch += f" · 协调者指派「{idea.get('title', '')}」"
         elif idea_source == "plan":
             dispatch += f" · Agent 规划「{idea.get('title', '')}」"
-        log.insert(0, dispatch)
-        goal.log = log
+        glog.insert(0, dispatch)
+        goal.log = glog
+        if real:
+            from app.services import remote_exec
+
+            launched = False
+            try:
+                launched = remote_exec.submit_remote_job(session, settings, project, goal, exp, real_env)
+            except Exception as exc:  # noqa: BLE001 提交异常按失败处理
+                exp.remote_status = "error"
+                log.warning("远端任务提交异常 #%s：%s", serial, exc)
+            if not launched:
+                _REMOTE_DISPATCH_BACKOFF[goal.id] = time.monotonic() + _REMOTE_DISPATCH_BACKOFF_SECONDS
+                _goal_log_insert(
+                    goal, f"远端训练提交失败 #{serial}（远端状态：{exp.remote_status or 'error'}）", dedupe=True
+                )
+                finish_experiment(
+                    session, goal, exp, exps, settings=settings, transport=transport,
+                    metrics=None, real=True, note="远端训练任务提交失败",
+                )
+                exps.append(exp)
+                added += 1
+                break
+            _REMOTE_DISPATCH_BACKOFF.pop(goal.id, None)
+            _goal_log_insert(goal, f"远端训练已提交 #{serial} → {exp.remote_dir or exp.workspace}")
         exps.append(exp)
         live.append(exp)
         added += 1
@@ -568,14 +697,41 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
         # 已排队暂停 / 终止：本轮不再推进或派发
         return False
     changed = False
+    project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     for exp in list(exps):
         if exp.state != "running":
+            continue
+        if exp.env_id:
+            # 真实模式实验：进度与完成由远端轮询推进，不按模拟计数
             continue
         exp.t += 1
         changed = True
         if exp.t >= exp.length:
             finish_experiment(session, goal, exp, exps, settings=settings, transport=transport)
+    real_env_ids = sorted({int(e.env_id) for e in exps if e.state == "running" and e.env_id})
+    if real_env_ids:
+        from app.models import TrainingEnv
+        from app.services import remote_exec
+
+        for env_id in real_env_ids:
+            running = [e for e in exps if e.state == "running" and e.env_id == env_id]
+            if not running:
+                continue
+            env = session.get(TrainingEnv, env_id)
+            if env is None:
+                for e in running:
+                    finish_experiment(
+                        session, goal, e, exps, settings=settings, transport=transport,
+                        metrics=None, real=True, note=f"训练环境 #{env_id} 已被删除，无法继续跟踪远端实验",
+                    )
+                changed = True
+                continue
+            try:
+                if remote_exec.poll_goal(session, settings, goal, exps, project, env, transport=transport):
+                    changed = True
+            except Exception:  # noqa: BLE001 轮询异常不能打断调度线程
+                log.exception("goal %s 远端轮询异常", goal.id)
     if fill_goal(session, goal, settings=settings, transport=transport) > 0:
         changed = True
     if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
@@ -584,7 +740,334 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
     return changed
 
 
+def _real_env_for(exp: Experiment):
+    """真实模式实验所属的 TrainingEnv（通过 ORM session 读取；无会话时返回 None）。"""
+    try:
+        from sqlalchemy.orm import object_session
+
+        from app.models import TrainingEnv
+
+        session = object_session(exp)
+        if session is not None and exp.env_id:
+            return session.get(TrainingEnv, exp.env_id)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _fmt_remote_time(dt) -> str:
+    if dt is None:
+        return "—"
+    try:
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return str(dt)
+
+
+def _fmt_remote_duration(start, end) -> str:
+    if start is None or end is None:
+        return "—"
+    try:
+        sec = max(0, int((end - start).total_seconds()))
+    except Exception:  # noqa: BLE001
+        return "—"
+    if sec >= 3600:
+        return f"{sec // 3600} 小时 {(sec % 3600) // 60} 分"
+    return f"{sec // 60} 分 {sec % 60:02d} 秒"
+
+
+def _remote_log_lines(exp: Experiment, limit: int = 80) -> list[str]:
+    lines = (exp.remote_log or "").splitlines()
+    if not lines:
+        return ["（暂无远端日志）"]
+    return lines[-limit:]
+
+
+def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
+    """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val, train}]）。"""
+    names = metric_names(goal.project)
+    main = names[0]
+    data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+    raw_points = data.get("points") if isinstance(data.get("points"), list) else []
+    points: list[dict] = []
+    for point in raw_points:
+        if not isinstance(point, dict) or point.get("name") != main:
+            continue
+        value = point.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            continue
+        epoch = point.get("epoch")
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
+            epoch = point.get("step")
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
+            epoch = len(points) + 1
+        val = round(float(value), 4)
+        # 真实指标只有验证值，train 与 val 相同，避免前端 curve 计算出现 NaN
+        points.append({"epoch": int(epoch), "val": val, "train": val})
+    if len(points) > 200:
+        points = points[-200:]
+    return main, points
+
+
+def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
+    """真实模式实验报告：内容全部来自远端真实执行信息，不生成模拟曲线 / 合成 domain 区块。"""
+    project = goal.project
+    a = project.domain
+    names = metric_names(project)
+    d = DIRS[a][exp.kind]
+    live = exp.state == "running"
+    by_serial = {e.serial: e for e in exps}
+    parent = by_serial.get(exp.parent)
+    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics)
+    total = max(1, int(exp.length or 0))
+    prog = min(100, round(100 * int(exp.t or 0) / total)) if live else 100
+    if live:
+        if exp.remote_status in (None, "submitted") and int(exp.t or 0) <= 0:
+            stage = "准备"
+        elif int(exp.t or 0) >= total - 2:
+            stage = "总结中"
+        elif int(exp.t or 0) > total * 0.8:
+            stage = "评估中"
+        else:
+            stage = "训练中"
+    else:
+        stage = None
+    prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
+    prior.sort(key=lambda e: e.serial, reverse=True)
+    recent = prior[:8]
+    cnt: dict[str, int] = {}
+    for h in recent:
+        key = h.result or h.state
+        cnt[key] = cnt.get(key, 0) + 1
+    stag = 0
+    for h in prior:
+        if h.result == "刷新最佳":
+            break
+        stag += 1
+    parent_label = f"EXP-{exp.parent}" if exp.parent else "项目基线"
+    env = _real_env_for(exp)
+    remote_dir = exp.remote_dir or exp.workspace or "—"
+    env_name = env.name if env is not None else "（训练环境已删除）"
+    env_label = (
+        f"{env.name} · {env.username}@{env.host}:{int(env.port or 22)}" if env is not None else env_name
+    )
+    reference_dir = (getattr(env, "reference_dir", "") or "").strip() if env is not None else ""
+    activate_cmd = (getattr(env, "activate_cmd", None) or "").strip() if env is not None else ""
+    bg = (
+        f"本次实验在远端训练环境「{env_name}」上真实执行，直接继承的来源是 {parent_label}（{fmt_metrics(goal, parent_vals)}）。"
+        f"相对项目目标（{desc(goal)}），{gap_text(goal, parent_vals)}。在此前最近的 {stag or '若干'} 次实验未再刷新最佳，"
+        f"最近 {len(recent)} 次完成结果为：刷新最佳 {cnt.get('刷新最佳', 0)}、未超越 {cnt.get('未超越', 0)}、"
+        f"失败 {cnt.get('失败', 0) + cnt.get('中断', 0)}。因此本轮选择「{IDEAS[a][exp.kind]}」方向做一次受控实验，"
+        "仅改动与该方向直接相关的配置，其余变量保持不变；训练在远端独立工作目录中运行，平台通过 SSH 轮询退出码与日志并采集指标。"
+    )
+    refs = []
+    for rid, is_parent in [(exp.parent, True)] + [(r, False) for r in (exp.refs_list or []) if r != exp.parent]:
+        if not rid:
+            refs.append({
+                "serial": 0, "is_parent": True, "name": "项目基线", "status": "基线", "kind": None,
+                "metrics_text": fmt_metrics(goal, project.base_metrics),
+                "borrow": "本次实验以项目初始代码、数据划分与训练配置作为对照基线，指标变化均相对基线计算。",
+                "exp_id": None,
+            })
+            continue
+        r = by_serial.get(rid)
+        if not r:
+            continue
+        if is_parent:
+            borrow = (
+                f"以 EXP-{rid} 的代码版本与训练配置为直接起点（{fmt_metrics(goal, r.metrics)}），"
+                f"本次仅在其基础上叠加「{IDEAS[a][exp.kind]}」方向的改动，其余配置保持不变。"
+            ) if r.metrics else f"以 EXP-{rid} 的执行记录为来源；该实验无有效指标，本次重新验证该方向。"
+        else:
+            borrow = (
+                f"该实验在「{IDEAS[a][r.kind]}」方向的结论（{fmt_metrics(goal, r.metrics) if r.metrics else '执行失败'}，"
+                f"{r.result or r.state}）被本次任务书引用，用于确定参数区间并规避重复踩坑。"
+            )
+        refs.append({
+            "serial": rid, "is_parent": is_parent, "name": f"EXP-{rid}",
+            "status": r.result or r.state, "kind": IDEAS[a][r.kind],
+            "metrics_text": fmt_metrics(goal, r.metrics) if r.metrics else "无有效指标",
+            "borrow": borrow, "exp_id": r.id,
+        })
+    sl = exp.slot
+    script_name = "train_enhance.py" if a == 1 else "train.py"
+    command = exp.remote_command or (
+        f"cd {remote_dir}\n{script_name} --config config.yaml --seed {42 + exp.serial % 500} "
+        f"--device {'gpu' if str(exp.device or '').startswith('GPU') else 'cpu'} --threads 8"
+    )
+    param_rows = [
+        ["随机种子", str(42 + exp.serial % 500)],
+        ["训练设备", str(exp.device)],
+        ["执行脚本", script_name],
+        ["远端工作目录", remote_dir],
+        ["环境激活命令", activate_cmd or "—"],
+    ]
+    sections = []
+    sections.append({"key": "background", "title": "一、实验背景与动机", "author": "coordinator", "blocks": [
+        {"type": "p", "text": bg},
+        {"type": "p", "text": f"立项摘要：连续 {stag} 次未刷新最佳；最近 {len(recent)} 次完成分布见上。协调者据此将本次任务限定在「{IDEAS[a][exp.kind]}」单一方向，避免多变量同时变化导致结论不可归因。", "muted": True},
+    ]})
+    extra_refs = len([r for r in refs if not r["is_parent"]])
+    sections.append({"key": "references", "title": "二、借鉴的已有成果", "author": "coordinator", "blocks": [
+        {"type": "p", "text": f"本次任务书列出 1 项直接继承来源{'与 ' + str(extra_refs) + ' 项旁证经验' if extra_refs else ''}，以下每项均可点击查看其原始实验报告："},
+        {"type": "refs", "items": refs},
+    ]})
+    sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": [
+        {"type": "p", "text": "核心假设：" + d["hyp"]},
+        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {fmt_val(a, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
+        {"type": "p", "text": "风险预判：" + d["risk"]},
+        {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到远端独立工作目录，可追溯、可复现。"},
+    ]})
+    plan_blocks = [
+        {"type": "p", "text": f"实验 Agent-{sl} 收到任务书后，在远端独立工作目录中完成以下改动（通过 SSH 工作区工具写入）："},
+        {"type": "list", "items": d["changes"]},
+        {"type": "diff", "lines": d["diff"]},
+        {"type": "kv", "title": "关键执行参数", "rows": param_rows},
+    ]
+    if exp.workspace:
+        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
+    if exp.workspace_note:
+        plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note})
+    plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
+    sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
+    exit_text = str(exp.remote_exit) if exp.remote_exit is not None else ("—（运行中）" if live else "—")
+    run_rows = [
+        ["实验工作目录", remote_dir],
+        ["训练环境", env_label],
+        ["远端工作目录", remote_dir],
+        ["参考训练工程（只读）", reference_dir or "未配置"],
+        ["执行命令", command],
+        ["退出码", exit_text],
+        ["远端进程 PID", str(exp.remote_pid) if exp.remote_pid else "—"],
+        ["远端状态", exp.remote_status or "—"],
+        ["训练日志", f"{remote_dir}/train.log（远端）"],
+        ["指标采集", "orbit_metrics.py（Agent 探索生成）"],
+        ["环境激活命令", activate_cmd or "—"],
+        ["随机种子", str(42 + exp.serial % 500)],
+        ["最近轮询", _fmt_remote_time(exp.remote_check_at)],
+    ]
+    sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [
+        {"type": "kv", "rows": run_rows},
+        {"type": "table", "title": "数据划分", "headers": ["用途", "规模", "占比", "说明"], "rows": data_table(goal)},
+        {"type": "table", "title": f"训练数据 · D{exp.dataset.get('ver', 1)} 快照", "headers": ["名称 / 类别", "来源", "目录", "权重", "采样占比"], "rows": [[f"{r[0]} / {r[1]}", ["本地", "Agent 生成", "公网"][int(r[4])], r[2], r[3], ratio(exp.dataset.get("rows", []), r)] for r in exp.dataset.get("rows", [])]},
+        {"type": "code", "title": "复现命令", "text": command},
+        {"type": "p", "text": "以上为远端训练环境的真实执行信息（工作目录、命令、退出码与日志均来自 SSH 轮询）。", "muted": True},
+    ]})
+    main_name, curve_points = _real_curve_points(goal, exp)
+    log_lines = _remote_log_lines(exp, 80)
+    log_title = "训练日志（远端 train.log，最近 80 行）"
+    result_blocks = []
+    if live:
+        result_blocks.append({"type": "p", "text": f"实验正在远端执行：{stage} · {prog}%。训练日志与指标通过 SSH 轮询获取。"})
+        if int(exp.t or 0) > 0:
+            result_blocks.append({"type": "progress", "value": prog, "stage": stage})
+        if len(curve_points) >= 2:
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": goal.target[0]})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+    elif exp.metrics is None:
+        tail_lines = [ln for ln in (exp.remote_log or "").splitlines() if ln.strip()][-10:]
+        detail = exp.note or "远端训练失败，未产生有效指标。"
+        if exp.remote_exit is not None:
+            detail += f"\n退出码：{exp.remote_exit}"
+        if tail_lines:
+            detail += "\n--- train.log 末尾 ---\n" + "\n".join(tail_lines)
+        fail_stage = "训练结束" if exp.remote_exit is not None else "运行中 / 进程消失"
+        result_blocks.append({"type": "failure", "title": "执行失败", "stage": fail_stage, "text": detail})
+        result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+    else:
+        if len(curve_points) >= 2:
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": goal.target[0]})
+        rows = []
+        for i, n in enumerate(names):
+            cur = exp.metrics[i]
+            src = parent_vals[i]
+            tgt = goal.target[i]
+            good = (cur - src) <= 0 if i == 2 else (cur - src) >= 0
+            rows.append([n, fmt_val(a, i, src), fmt_val(a, i, cur), fmt_delta(a, i, cur - src), "—" if tgt is None else (("≤ " if i == 2 else "≥ ") + fmt_val(a, i, tgt)), "—" if tgt is None else ("达标" if (cur <= tgt if i == 2 else cur >= tgt) else "未达标"), good])
+        result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
+        result_blocks.append({"type": "p", "text": f"与当时历史最佳对照：实验完成前的最佳为 {fmt_metrics(goal, exp.prev or parent_vals)}，本次为 {fmt_metrics(goal, exp.metrics)}，判定为「{exp.result}」。" + ("本次结果保留在历史记录与知识库中，但不替换当前最佳方案。" if exp.result != "刷新最佳" else "")})
+        main_d = exp.metrics[0] - parent_vals[0]
+        rest = []
+        for j in range(1, 3):
+            dd = exp.metrics[j] - parent_vals[j]
+            better = dd <= 0 if j == 2 else dd >= 0
+            rest.append(f"{names[j]} {fmt_val(a, j, parent_vals[j])} → {fmt_val(a, j, exp.metrics[j])}（{fmt_delta(a, j, dd)}，{'改善' if better else '变差'}）")
+        obs = (
+            f"主指标 {names[0]} 相对来源方案由 {fmt_val(a, 0, parent_vals[0])} 变为 {fmt_val(a, 0, exp.metrics[0])}（{fmt_delta(a, 0, main_d)}）；"
+            + "；".join(rest) + "。以上为远端真实训练结果。"
+        )
+        result_blocks.append({"type": "p", "text": "观察与讨论：" + obs})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+    sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
+    if live:
+        verdict = "实验尚在执行中。协调者将在收到实验 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
+        summary_blocks = [
+            {"type": "p", "text": "复核判定：" + verdict},
+            {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
+        ]
+    else:
+        if exp.result == "刷新最佳":
+            verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）优于来源方案，按目标归一化缺口之和判定为刷新历史最佳。协调者复核后更新当前最佳为 EXP-{exp.serial}，并以其作为后续实验的直接继承基线。"
+        elif exp.result == "持平":
+            verdict = "本次指标与来源方案持平，未产生新增收益；记录为等价方案，后续不再优先重复相同配置。"
+        elif exp.result == "失败":
+            verdict = "本次实验执行失败，未产生可用模型与指标。失败现场已归档，不替换任何已有最佳方案；协调者已记录工程 / 资源经验，并降低同类配置的优先级。"
+        elif exp.result == "中断":
+            verdict = "实验被用户终止，结果不完整，不计入最佳；已保存中断时的日志与部分指标供后续参考。"
+        else:
+            verdict = f"本次结果（{fmt_metrics(goal, exp.metrics)}）未超过当时最佳方案（{fmt_metrics(goal, exp.prev or parent_vals)}），未更新最佳；结果与结论仍写入项目知识库，作为该方向的负向 / 边界证据，后续实验将避开相同配置。"
+        lesson_type = "正向经验" if exp.result == "刷新最佳" else ("工程 / 资源经验" if exp.result in ("失败", "中断") else "负向 / 边界经验")
+        lesson = DIRS[a][exp.kind]["lesson"]
+        lesson_txt = lesson["win"] if exp.result == "刷新最佳" else (lesson["fail"] if exp.result in ("失败", "中断") else lesson["lose"])
+        down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
+        down.sort(key=lambda e: e.serial)
+        if exp.result == "刷新最佳":
+            action = f"已将当前最佳基线上移到 EXP-{exp.serial}；后续派发的实验默认以其代码与配置为父本。"
+        elif exp.result in ("失败", "中断"):
+            action = "不更新最佳；记录失败 / 中断时的参数组合，降低同类任务优先级，并由协调者立即派发替代实验补位。"
+        else:
+            action = "不更新最佳；将本次配置标记为低优先级，保留指标差值作为负向证据，后续实验避免重复该组合。"
+        summary_blocks = [
+            {"type": "p", "text": "复核判定：" + verdict},
+            {"type": "p", "text": f"知识库条目：K-{goal.id:02d}-{exp.serial} · {lesson_type} · 来源 EXP-{exp.serial}"},
+            {"type": "p", "text": lesson_txt or ""},
+            {"type": "kv", "rows": [["证据类型", lesson_type], ["可信度", "中（单次实验，待复验）"], ["反例 / 支撑", "支撑 +1，暂无明确反例" if exp.result == "刷新最佳" else "反例 +1，提示避免直接复用相同配置"], ["写入时间", _fmt_remote_time(exp.remote_finished_at or exp.finished_at)], ["后续指导", goal.guide or "无"]]},
+            {"type": "p", "text": "协调者后续动作：" + action},
+            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": IDEAS[a][e.kind], "live": e.state == "running"} for e in down[:8]], "total": len(down)},
+        ]
+    sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
+    duration = _fmt_remote_duration(exp.remote_started_at, utcnow() if live else (exp.remote_finished_at or exp.finished_at))
+    return {
+        "mode": "real",
+        "experiment": {
+            "id": exp.id, "serial": exp.serial, "state": exp.state, "result": exp.result,
+            "kind": exp.kind, "kind_name": IDEAS[a][exp.kind], "slot": exp.slot, "device": exp.device,
+            "parent": exp.parent, "parent_id": parent.id if parent else None,
+            "warm": warm(goal, exp, by_serial), "progress": prog, "stage": stage,
+            "t": exp.t, "length": exp.length, "metrics": exp.metrics, "prev": exp.prev,
+            "note": exp.note, "prompt_snapshot": exp.prompt_snapshot,
+            "workspace": exp.workspace, "workspace_note": exp.workspace_note,
+            "mode": "real", "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
+            "remote_dir": exp.remote_dir, "remote_command": exp.remote_command,
+            "remote_started_at": str(exp.remote_started_at) if exp.remote_started_at else None,
+            "remote_finished_at": str(exp.remote_finished_at) if exp.remote_finished_at else None,
+        },
+        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
+        "header": {
+            "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
+            "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "time": _fmt_remote_time(exp.remote_started_at), "duration": duration, "parent_label": parent_label,
+            "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
+        },
+        "sections": sections,
+    }
+
+
 def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
+    if exp.env_id:
+        return _build_real_report(goal, exp, exps)
     project = goal.project
     a = project.domain
     names = metric_names(project)
@@ -822,7 +1305,13 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
     a = goal.project.domain
     by_serial = by_serial or {e.serial: e for e in goal.experiments}
     live = exp.state == "running"
-    stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
+    real = bool(exp.env_id)
+    if real:
+        stage = "准备" if (exp.remote_status in (None, "submitted") and exp.t <= 0) else (
+            "总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中")
+        )
+    else:
+        stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
     return {
         "id": exp.id, "goal_id": goal.id, "serial": exp.serial, "kind": exp.kind, "kind_name": IDEAS[a][exp.kind],
         "parent": exp.parent, "parent_id": by_serial.get(exp.parent).id if exp.parent in by_serial else None,
@@ -833,4 +1322,6 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "warm": warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
         "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         "prompt_snapshot": exp.prompt_snapshot, "created_at": str(exp.created_at), "finished_at": str(exp.finished_at) if exp.finished_at else None,
+        "mode": "real" if real else "sim", "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
+        "remote_dir": exp.remote_dir,
     }

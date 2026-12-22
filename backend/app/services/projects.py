@@ -5,8 +5,17 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, ConversationDraft, Goal, Project, ProjectConfigVersion, ProjectMessage, User
-from app.services import prompts
+from app.models import (
+    AuditLog,
+    ConversationDraft,
+    Goal,
+    Project,
+    ProjectConfigVersion,
+    ProjectMessage,
+    TrainingEnv,
+    User,
+)
+from app.services import prompts, training_env
 from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
@@ -101,6 +110,11 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         for r in ds["rows"]:
             r[2] = "（共享项目隐藏路径）"
     goals = db.scalars(select(Goal).where(Goal.project_id == project.id).order_by(Goal.id)).all()
+    # 训练环境：env_id 对所有可见 viewer 返回（共享成员据此知道项目是否处于真实训练模式）；
+    # env 摘要含主机/用户名，仅在项目属主查看且环境同属该项目属主时返回，避免向共享成员泄露。
+    env = db.get(TrainingEnv, project.env_id) if project.env_id else None
+    if env is not None and env.owner_id != project.owner_id:
+        env = None
     dto = {
         "id": project.id, "firm_id": project.firm_id, "owner_id": project.owner_id,
         "owner_name": project.owner.name if project.owner else "",
@@ -109,6 +123,8 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "base_metrics": ver.base_metrics, "metric_names": metric_names(project),
         "labels": ver.metric_keys, "dataset": ds, "dataset_version": ds["ver"],
         "tests": ver.tests, "brief": ver.brief if owner else "",
+        "env_id": env.id if env is not None else None,
+        "env": training_env.env_summary(env) if owner else None,
         "created_at": str(project.created_at), "updated_at": str(project.updated_at),
     }
     if with_goals:
@@ -140,9 +156,15 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
     complete = all(d.values) and len(d.rows) > 0 and len(keys) > 0
     changed = True
     if d.kind == "modify" and project is not None and current_info is not None:
-        changed = bool(d.test_changed or d.ds_changed or any(d.values[i] != current_info[i] for i in range(6)))
+        env_changed = getattr(d, "env_id", None) is not None and getattr(d, "env_id", None) != getattr(project, "env_id", None)
+        changed = bool(
+            d.test_changed or d.ds_changed
+            or any(d.values[i] != current_info[i] for i in range(6))
+            or env_changed
+        )
     return {
-        "id": d.id, "kind": d.kind, "project_id": d.project_id, "values": d.values, "rows": d.rows,
+        "id": d.id, "kind": d.kind, "project_id": d.project_id, "env_id": getattr(d, "env_id", None),
+        "values": d.values, "rows": d.rows,
         "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
@@ -175,6 +197,7 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         "content": "### 你好，我是 Orbit\n我们一起补齐实验资料。可以分多轮回答，也可以用 Markdown 和代码块。\n\n" + QUESTIONS[0],
     }]
     index = 0
+    env_id = None
     if kind == "modify":
         if project_id is None:
             raise HTTPException(status_code=422, detail="修改项目需要 project_id")
@@ -185,8 +208,9 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         tests = copy.deepcopy(ver.tests)
         messages = [{"role": "assistant", "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。"}]
         index = -1
+        env_id = project.env_id  # 保留项目已有的训练环境绑定
     d = ConversationDraft(
-        firm_id=user.firm_id, user_id=user.id, project_id=project_id, kind=kind, values=values,
+        firm_id=user.firm_id, user_id=user.id, project_id=project_id, env_id=env_id, kind=kind, values=values,
         rows=rows, tests=tests, messages=messages, index=index, status="draft",
     )
     db.add(d)
@@ -711,6 +735,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     if d.kind == "new":
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
+            env_id=d.env_id,
             info=list(d.values), metric_keys=keys, base_metrics=list(BASE[domain]), metric_names=custom_names,
         )
         db.add(project)
@@ -726,7 +751,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     else:
         project = get_owned_project(db, user, d.project_id)
         prev = current_version(db, project)
-        changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6))
+        env_changed = d.env_id is not None and d.env_id != project.env_id
+        changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6)) or env_changed
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
         dataset = {"ver": (prev.dataset["ver"] + 1 if d.ds_changed else prev.dataset["ver"]), "rows": clean_rows}
@@ -741,6 +767,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         project.info = list(d.values)
         project.metric_keys = keys
         project.metric_names = custom_names
+        if d.env_id is not None:
+            project.env_id = d.env_id
     for m in d.messages:
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
                               role=m.get("role", "assistant"), content=m.get("content", "")))

@@ -29,7 +29,7 @@
             <div v-else-if="m.role === 'tool'" class="tool-row">
               <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
                 <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
-                <b>{{ m.ui?.label || m.name }}</b>
+                <b>{{ m.ui?.label || toolName(m.name) }}</b>
                 <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
                 <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
               </div>
@@ -116,6 +116,18 @@
           <span class="tag gray">{{ draft.ready ? '资料完整' : '待补齐' }}</span>
         </div>
         <div class="profile-stack">
+          <div v-if="draft.env" class="profile-sec" data-testid="chat-env-line">
+            <div class="profile-sec-head">
+              <b>训练环境</b>
+              <span class="profile-tag">真实训练</span>
+            </div>
+            <div class="profile-item-title">
+              <b>{{ draft.env.name }}</b>
+              <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
+            </div>
+            <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
+            <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
+          </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
@@ -357,6 +369,8 @@ function toolName(name: string) {
   if (name === 'write_file') return '写入文件'
   if (name === 'edit_file') return '修改文件'
   if (name === 'run_bash') return '执行命令'
+  if (name === 'configure_training_env') return '配置训练环境'
+  if (name === 'read_training_env') return '读取训练环境'
   return name
 }
 
@@ -408,6 +422,21 @@ function describeToolArgs(ev: any): string {
   if (ev.name === 'run_bash') {
     const cmd = String(ev.arguments?.command || '')
     return cmd.length > 120 ? cmd.slice(0, 120) + '…' : cmd
+  }
+  if (ev.name === 'configure_training_env') {
+    const a = ev.arguments || {}
+    const name = String(a.name || '').trim()
+    const host = String(a.host || '').trim()
+    if (name && host) return `${name} · ${host}`
+    if (name) return name
+    if (host) return host
+    return '配置远端训练环境'
+  }
+  if (ev.name === 'read_training_env') {
+    const a = ev.arguments || {}
+    if (a.name) return String(a.name)
+    if (a.env_id !== undefined && a.env_id !== null && a.env_id !== '') return `#${a.env_id}`
+    return '当前训练环境'
   }
   return ''
 }

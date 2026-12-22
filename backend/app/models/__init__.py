@@ -65,11 +65,41 @@ class PromptTemplate(Base):
     user = relationship("User", back_populates="prompt_templates")
 
 
+class TrainingEnv(Base):
+    """SSH 远端训练环境：平台直连远端裸机的连接信息、远端工作根目录与参考训练工程目录。"""
+
+    __tablename__ = "training_envs"
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    name = Column(String(120), nullable=False)
+    host = Column(String(255), nullable=False)
+    port = Column(Integer, nullable=False, default=22)
+    username = Column(String(120), nullable=False)
+    auth_type = Column(String(20), nullable=False, default="password")  # password | key
+    password_enc = Column(Text, nullable=True)
+    private_key_enc = Column(Text, nullable=True)
+    passphrase_enc = Column(Text, nullable=True)
+    host_key_fp = Column(String(255), nullable=True)  # SHA256 指纹，首次测试连接时记录，之后不匹配则拒绝
+    remote_root = Column(String(500), nullable=False, default="/tmp/orbit")
+    reference_dir = Column(String(500), nullable=False, default="")
+    activate_cmd = Column(String(500), nullable=True)
+    max_parallel = Column(Integer, nullable=True)  # 并发实验上限；None=不额外限制
+    note = Column(Text, nullable=True)
+    last_status = Column(String(20), nullable=True)  # ok | error
+    last_error = Column(Text, nullable=True)
+    last_check_at = Column(DateTime, nullable=True)
+    last_probe = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Project(Base):
     __tablename__ = "projects"
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # 绑定的 SSH 远端训练环境；非空表示项目进入「真实训练模式」（Wave 2 实现真实执行）
+    env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     name = Column(String(200), nullable=False)
     domain = Column(Integer, nullable=False, default=0)  # 0 视觉, 1 声学, 2 通用（按任务自动匹配的指标模板）
     share = Column(Boolean, default=False)
@@ -108,6 +138,7 @@ class ConversationDraft(Base):
     firm_id = Column(Integer, nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     project_id = Column(Integer, nullable=True)
+    env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)
@@ -191,6 +222,19 @@ class Experiment(Base):
     # 该实验独立的工作目录（平台创建；实验 Agent 只在此目录内修改代码/配置）与 Agent 改动摘要
     workspace = Column(String(500), nullable=True)
     workspace_note = Column(Text, nullable=True)
+    # SSH 远端训练（Wave 1 仅占位列，Wave 2 真实执行时写入）
+    env_id = Column(Integer, nullable=True)
+    remote_dir = Column(String(500), nullable=True)
+    remote_pid = Column(Integer, nullable=True)
+    remote_status = Column(String(20), nullable=True)
+    remote_exit = Column(Integer, nullable=True)
+    remote_started_at = Column(DateTime, nullable=True)
+    remote_finished_at = Column(DateTime, nullable=True)
+    remote_command = Column(Text, nullable=True)
+    remote_log = Column(Text, nullable=True)
+    remote_log_bytes = Column(Integer, nullable=True)
+    remote_metrics = Column(JSON, nullable=True)
+    remote_check_at = Column(DateTime, nullable=True)
     logs = Column(JSON, nullable=False, default=list)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)

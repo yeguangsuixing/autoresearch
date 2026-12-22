@@ -15,10 +15,11 @@ from app.core.security import (
     mask_secret,
     verify_password,
 )
-from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, User
+from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
 from app.services import chat_runtime, prompts, storage
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
+from app.services import training_env as training_env_svc
 from app.services.reports import build_review
 from app.services.sim import build_report, desc, experiment_to_dto, metric_names
 
@@ -163,11 +164,22 @@ def _user_dto(db: Session, user: User) -> dict:
     }
 
 
+def _draft_env(db: Session, draft, project: Project | None) -> TrainingEnv | None:
+    """草稿展示用的训练环境：优先草稿自身绑定的 env_id，其次项目绑定的环境；只展示草稿属主自己的环境。"""
+    env = db.get(TrainingEnv, draft.env_id) if getattr(draft, "env_id", None) else None
+    if env is None and project is not None and project.env_id:
+        env = db.get(TrainingEnv, project.env_id)
+    if env is not None and env.owner_id != draft.user_id:
+        return None
+    return env
+
+
 def _draft_response(db: Session, user: User, draft) -> dict:
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
+    dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
     return dto
 
 
@@ -826,12 +838,17 @@ def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, p
 
 
 @router.post("/sim/tick")
-def sim_tick(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def sim_tick(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if user.firm_id is None:
         return {"changed": []}
     from app.services.goals import run_tick
 
-    changed = run_tick(db, user.firm_id)
+    changed = run_tick(
+        db,
+        user.firm_id,
+        settings=request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
     return {"changed": changed}
 
 
@@ -946,3 +963,75 @@ async def events_stream(request: Request, token: str):
     from sse_starlette.sse import EventSourceResponse
 
     return EventSourceResponse(gen(), ping=15)
+
+
+# ---------- training environments (SSH remote) ----------
+class TrainingEnvBody(BaseModel):
+    name: str | None = None
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
+    auth_type: str | None = None
+    password: str | None = None
+    private_key: str | None = None
+    passphrase: str | None = None
+    remote_root: str | None = None
+    reference_dir: str | None = None
+    activate_cmd: str | None = None
+    max_parallel: int | None = None
+    note: str | None = None
+
+
+class ProjectTrainingEnvBody(BaseModel):
+    env_id: int | None = None
+
+
+@router.get("/training-envs")
+def list_training_envs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"items": [training_env_svc.env_dto(e) for e in training_env_svc.list_envs(db, user.id)]}
+
+
+@router.post("/training-envs")
+def create_training_env(body: TrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    env = training_env_svc.create_env(
+        db, user, body.model_dump(exclude_unset=True), secret=request.app.state.settings.fernet_secret,
+    )
+    db.commit()
+    return training_env_svc.env_dto(env)
+
+
+@router.get("/training-envs/{env_id}")
+def get_training_env(env_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return training_env_svc.env_dto(training_env_svc.get_env(db, user.id, env_id))
+
+
+@router.put("/training-envs/{env_id}")
+def update_training_env(env_id: int, body: TrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    env = training_env_svc.update_env(
+        db, user, env_id, body.model_dump(exclude_unset=True), secret=request.app.state.settings.fernet_secret,
+    )
+    db.commit()
+    return training_env_svc.env_dto(env)
+
+
+@router.delete("/training-envs/{env_id}")
+def delete_training_env(env_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    training_env_svc.delete_env(db, user, env_id)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/training-envs/{env_id}/test")
+def test_training_env(env_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    env = training_env_svc.get_env(db, user.id, env_id)
+    return training_env_svc.test_connection(db, env, secret=request.app.state.settings.fernet_secret)
+
+
+@router.put("/projects/{project_id}/training-env")
+def bind_project_training_env(project_id: int, body: ProjectTrainingEnvBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    project = proj_svc.get_owned_project(db, user, project_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    project.env_id = body.env_id
+    db.commit()
+    return {"ok": True, "env_id": project.env_id}

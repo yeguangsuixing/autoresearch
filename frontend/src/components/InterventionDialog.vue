@@ -7,7 +7,7 @@
       <div v-for="x in snapshot" :key="x.id" style="margin: 5px 0">
         <label style="margin: 0; display: flex; align-items: center; gap: 6px">
           <input v-model="selectedIds" type="checkbox" :value="x.id" :data-testid="'halt-exp-' + x.id" />
-          <span><b>EXP-{{ x.serial }}</b> · {{ x.device }} / 槽 {{ x.slot }} · {{ x.kind_name }} · {{ x.progress }}%</span>
+          <span><b>EXP-{{ x.serial }}</b> · {{ x.device }} / 槽 {{ x.slot }} · {{ x.kind_name }} · {{ x.progress }}%<span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="halt-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span></span>
         </label>
       </div>
       <div v-if="!snapshot.length" class="empty"><small>当前没有正在执行的实验</small></div>
@@ -34,7 +34,12 @@ import { ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { GoalDetail } from '../api/types'
-import { errText } from '../utils/format'
+import { errText, remoteStatusLabel } from '../utils/format'
+
+function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
+  const label = remoteStatusLabel(status, exitCode)
+  return label ? ` · ${label}` : ''
+}
 
 const props = defineProps<{ modelValue: boolean; goal: GoalDetail | null }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'done', goal: GoalDetail): void }>()

@@ -19,7 +19,7 @@
       </nav>
       <footer class="side-foot">
         <p>全栈原型 · FastAPI + Vue3</p>
-        <p>实验与 Agent 为后端模拟引擎</p>
+        <p>实验与 Agent 由 Orbit 后端引擎驱动</p>
       </footer>
     </aside>
     <main class="main">
@@ -83,6 +83,7 @@ const menu = computed(() => {
   const items = [
     { key: 'overview', icon: '▦', label: '全局总览' },
     { key: 'projects', icon: '▤', label: '项目中心' },
+    { key: 'environments', icon: '⚙', label: '训练环境' },
     { key: 'research', icon: '◈', label: '研究详情' },
     { key: 'storage', icon: '◫', label: '存储管理' },
   ]
@@ -92,6 +93,7 @@ const menu = computed(() => {
 const activeMenu = computed(() => {
   if (route.path.startsWith('/projects') || route.path.startsWith('/chat')) return 'projects'
   if (route.path.startsWith('/goals')) return 'research'
+  if (route.path === '/environments') return 'environments'
   if (route.path === '/storage') return 'storage'
   if (route.path === '/admin') return 'admin'
   if (route.path === '/') return 'overview'
@@ -178,7 +180,8 @@ async function goMenu(key: string) {
         ElMessage.error(errText(e))
       }
     }
-  } else if (key === 'storage') await router.push('/storage')
+  } else if (key === 'environments') await router.push('/environments')
+  else if (key === 'storage') await router.push('/storage')
   else if (key === 'admin') await router.push('/admin')
 }
 

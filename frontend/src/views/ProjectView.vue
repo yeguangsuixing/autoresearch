@@ -62,6 +62,38 @@
       </details>
     </section>
 
+    <section class="panel" data-testid="project-env-section">
+      <div class="between">
+        <h2 style="margin: 0">训练环境</h2>
+        <span class="tag" :class="boundEnvId === null ? 'gray' : 'run'" data-testid="project-env-current">{{ boundLabel }}</span>
+      </div>
+      <template v-if="project.mine">
+        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境在「训练环境」页面维护。</small>
+        <div class="row" style="margin-top: 8px">
+          <select v-model="selectedEnvId" class="project-env-select" data-testid="project-env-select">
+            <option value="">未绑定（模拟模式）</option>
+            <option v-for="e in envs" :key="e.id" :value="String(e.id)">
+              {{ e.name }} · {{ e.username }}@{{ e.host }}:{{ e.port }}
+            </option>
+          </select>
+          <button class="primary" data-testid="project-env-save" :disabled="envSaving" @click="saveEnv">{{ envSaving ? '保存中…' : '保存绑定' }}</button>
+          <button data-testid="project-env-unbind" :disabled="envSaving || boundEnvId === null" @click="unbindEnv">解绑</button>
+          <button data-testid="project-env-manage" @click="router.push('/environments')">管理训练环境</button>
+        </div>
+        <small v-if="envLoadError" style="color: #b0322c; display: block; margin-top: 6px" data-testid="project-env-error">{{ envLoadError }}</small>
+        <div v-if="boundEnv" class="kv" style="margin-top: 8px">
+          <div><span>SSH</span><span>{{ boundEnv.username }}@{{ boundEnv.host }}:{{ boundEnv.port }}</span></div>
+          <div><span>远端工作目录</span><span>{{ boundEnv.remote_root }}</span></div>
+          <div><span>参考工程目录</span><span>{{ boundEnv.reference_dir }}</span></div>
+        </div>
+      </template>
+      <template v-else>
+        <p style="margin: 6px 0 0">
+          {{ boundEnv ? `当前绑定：${boundEnv.name}（${boundEnv.username}@${boundEnv.host}）` : '当前未绑定训练环境（模拟模式）。' }}
+        </p>
+      </template>
+    </section>
+
     <section class="panel">
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
@@ -102,8 +134,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api } from '../api/client'
-import type { Project } from '../api/types'
+import { api, bindProjectEnv, listTrainingEnvs } from '../api/client'
+import type { Project, TrainingEnv, TrainingEnvRef } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, ratioOf, stateClass } from '../utils/format'
@@ -118,7 +150,57 @@ const newTestName = ref('')
 const newTestPath = ref('')
 const testBusy = ref(false)
 const testError = ref('')
+const envs = ref<TrainingEnv[]>([])
+const selectedEnvId = ref('')
+const envSaving = ref(false)
+const envLoadError = ref('')
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
+
+const boundEnvId = computed<number | null>(() => {
+  const p = project.value
+  if (!p) return null
+  if (p.env_id !== undefined && p.env_id !== null) return p.env_id
+  if (p.env && p.env.id !== undefined && p.env.id !== null) return p.env.id
+  return null
+})
+
+const boundEnv = computed<TrainingEnvRef | null>(() => {
+  const p = project.value
+  if (!p) return null
+  const id = boundEnvId.value
+  if (id !== null) {
+    const found = envs.value.find((e) => e.id === id)
+    if (found) return found
+  }
+  if (p.env && (id === null || p.env.id === id)) return p.env
+  return null
+})
+
+const boundLabel = computed(() => {
+  if (boundEnv.value) return `已绑定 · ${boundEnv.value.name}`
+  if (boundEnvId.value !== null) return `已绑定 · 环境 #${boundEnvId.value}`
+  return '未绑定（模拟模式）'
+})
+
+function syncSelectedEnv() {
+  selectedEnvId.value = boundEnvId.value !== null ? String(boundEnvId.value) : ''
+}
+
+function toEnvRef(e: TrainingEnv | undefined): TrainingEnvRef | null {
+  if (!e) return null
+  return { id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: e.reference_dir }
+}
+
+async function loadEnvs() {
+  envLoadError.value = ''
+  try {
+    const res = await listTrainingEnvs()
+    envs.value = Array.isArray(res?.items) ? res.items : []
+  } catch (e) {
+    envLoadError.value = `加载训练环境列表失败：${errText(e)}`
+  }
+  syncSelectedEnv()
+}
 
 const targetForDialog = computed(() => {
   if (!project.value) return null
@@ -130,11 +212,53 @@ async function load() {
   loading.value = true
   try {
     project.value = await api.get<Project>(`/projects/${route.params.id}`)
+    syncSelectedEnv()
+    if (project.value?.mine) await loadEnvs()
   } catch (e) {
     project.value = null
     ElMessage.error(errText(e))
   } finally {
     loading.value = false
+  }
+}
+
+async function saveEnv() {
+  if (!project.value || envSaving.value) return
+  const envId = selectedEnvId.value ? Number(selectedEnvId.value) : null
+  if (envId !== null && (!Number.isInteger(envId) || envId <= 0)) {
+    envLoadError.value = '请选择有效的训练环境'
+    return
+  }
+  envSaving.value = true
+  envLoadError.value = ''
+  try {
+    const res = await bindProjectEnv(project.value.id, envId)
+    const newId = res && res.env_id !== undefined ? res.env_id : envId
+    project.value.env_id = newId
+    project.value.env = newId === null ? null : toEnvRef(envs.value.find((e) => e.id === newId))
+    syncSelectedEnv()
+    ElMessage.success(newId === null ? '已解绑训练环境，项目回到模拟模式' : '训练环境已绑定，项目进入真实训练模式')
+  } catch (e) {
+    envLoadError.value = errText(e)
+  } finally {
+    envSaving.value = false
+  }
+}
+
+async function unbindEnv() {
+  if (!project.value || envSaving.value) return
+  envSaving.value = true
+  envLoadError.value = ''
+  try {
+    const res = await bindProjectEnv(project.value.id, null)
+    project.value.env_id = res && res.env_id !== undefined ? res.env_id : null
+    project.value.env = null
+    syncSelectedEnv()
+    ElMessage.success('已解绑训练环境，项目回到模拟模式')
+  } catch (e) {
+    envLoadError.value = errText(e)
+  } finally {
+    envSaving.value = false
   }
 }
 

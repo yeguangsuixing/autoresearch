@@ -47,6 +47,23 @@ def _publish(firm_id: int, kind: str, goal_id: int, extra: dict | None = None) -
     bus.publish(firm_id, {"type": kind, "goal_id": goal_id, **(extra or {})})
 
 
+def _kill_remote_experiment(db: Session, goal: Goal, exp: Experiment, settings=None) -> None:
+    """终止 / 中断远端真实实验时，尽力 kill 远端进程组（模拟实验无操作，不抛异常）。"""
+    if not getattr(exp, "env_id", None) and not getattr(exp, "remote_dir", None):
+        return
+    from app.models import TrainingEnv
+    from app.services import remote_exec
+
+    try:
+        env_id = exp.env_id or (goal.project.env_id if goal.project is not None else None)
+        env = db.get(TrainingEnv, env_id) if env_id else None
+        if env is None:
+            return
+        remote_exec.kill_remote_experiment(exp, env, settings=settings)
+    except Exception:  # noqa: BLE001 取消失败不影响中断 / 终止流程
+        log.exception("kill remote experiment %s failed", getattr(exp, "id", None))
+
+
 @with_goal_lock
 def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None, *, settings=None, transport=None) -> Goal:
     if user.firm_id is None:
@@ -290,6 +307,7 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
         raise _transition_error(goal, "终止")
     controls.set_pending(goal.id, "terminate")
     gid, firm_id, uid = goal.id, goal.firm_id, user.id
+    settings = getattr(runtime, "settings", None) if runtime is not None else None
 
     def work():
         error = ""
@@ -302,6 +320,7 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                         stopped = 0
                         for e in exps:
                             if e.state == "running":
+                                _kill_remote_experiment(db2, g, e, settings)
                                 e.state = "interrupted"
                                 e.result = "中断"
                                 e.note = "用户终止，结果不完整，不计入最佳"
@@ -446,6 +465,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.guide = guide
         held = list(goal.held or [])
         for e in targets:
+            _kill_remote_experiment(db, goal, e, settings)
             pct = int(e.t / e.length * 100)
             e.state = "interrupted"
             e.result = "中断"
@@ -464,6 +484,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.guide = guide
         held = list(goal.held or [])
         for e in running:
+            _kill_remote_experiment(db, goal, e, settings)
             pct = int(e.t / e.length * 100)
             e.state = "interrupted"
             e.result = "中断"

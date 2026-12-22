@@ -227,6 +227,7 @@
         <div v-if="goal.live.length" class="livechips" style="margin-top: 10px">
           <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
             <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
+            <span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="live-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span>
             <div>
               {{ x.stage }} · {{ x.progress }}%
               <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
@@ -298,7 +299,7 @@
             </tbody>
           </table>
         </div>
-        <p class="muted">同一方案满足全部指标才算达成。此处为后端模拟结果。</p>
+        <p class="muted">同一方案满足全部指标才算达成。{{ goalRealMode ? '此处为远端真实训练结果。' : '此处为后端模拟结果。' }}</p>
         <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
     </section>
@@ -339,7 +340,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode } from '../api/types'
+import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import InterventionDialog from '../components/InterventionDialog.vue'
@@ -349,7 +350,7 @@ import TargetDialog from '../components/TargetDialog.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
-import { errText, shortVal, stateClass } from '../utils/format'
+import { errText, remoteStatusLabel, shortVal, stateClass } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -414,7 +415,32 @@ const interventionOpen = ref(false)
 const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const baselineOpen = ref(false)
+const projectRealMode = ref(false)
 let timer: number | undefined
+
+// 当前目标是否按真实训练展示：有运行中的真实实验，或项目已绑定训练环境（且无运行中实验可判断）
+const goalRealMode = computed(() => {
+  const live = goal.value?.live || []
+  if (live.some((x) => x.mode === 'real')) return true
+  return projectRealMode.value && live.length === 0
+})
+
+function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
+  const label = remoteStatusLabel(status, exitCode)
+  return label ? ` · ${label}` : ''
+}
+
+async function loadProjectMode() {
+  const pid = goal.value?.project_id
+  if (!pid) return
+  try {
+    const p = await api.get<Project>(`/projects/${pid}`)
+    if (goal.value?.project_id !== pid) return
+    projectRealMode.value = !!(p && ((p.env_id !== undefined && p.env_id !== null) || p.env))
+  } catch {
+    /* 项目档案读取失败时保持模拟模式默认文案，不影响研究页主流程 */
+  }
+}
 
 const baseline = computed(() => {
   if (!goal.value) return [0, 0, 0]
@@ -778,6 +804,7 @@ async function init() {
   graph.value = null
   experience.value = null
   planError.value = ''
+  projectRealMode.value = false
   chatReconnectAbort?.abort()
   chatReconnectAbort = null
   chatRunSeq += 1
@@ -793,6 +820,7 @@ async function init() {
   mode.value = 'focus'
   await loadGoal(true)
   await loadGraph()
+  void loadProjectMode()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
 }
 

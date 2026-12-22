@@ -1,3 +1,5 @@
+import type { TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
+
 const TOKEN_KEY = 'orbit_token'
 
 export function getToken(): string {
@@ -54,6 +56,32 @@ export const api = {
   put: <T = any>(path: string, body?: any) => request<T>('PUT', path, body ?? {}),
   patch: <T = any>(path: string, body?: any) => request<T>('PATCH', path, body ?? {}),
   del: <T = any>(path: string) => request<T>('DELETE', path),
+}
+
+/* ---------- SSH 远端训练环境 API ---------- */
+
+export function listTrainingEnvs(): Promise<{ items: TrainingEnv[] }> {
+  return api.get<{ items: TrainingEnv[] }>('/training-envs')
+}
+
+export function createTrainingEnv(payload: TrainingEnvInput): Promise<TrainingEnv> {
+  return api.post<TrainingEnv>('/training-envs', payload)
+}
+
+export function updateTrainingEnv(id: number, payload: TrainingEnvInput): Promise<TrainingEnv> {
+  return api.put<TrainingEnv>(`/training-envs/${id}`, payload)
+}
+
+export function deleteTrainingEnv(id: number): Promise<{ ok: boolean }> {
+  return api.del<{ ok: boolean }>(`/training-envs/${id}`)
+}
+
+export function testTrainingEnv(id: number): Promise<TrainingEnvTestResult> {
+  return api.post<TrainingEnvTestResult>(`/training-envs/${id}/test`, {})
+}
+
+export function bindProjectEnv(projectId: number, envId: number | null): Promise<{ ok: boolean; env_id: number | null }> {
+  return api.put<{ ok: boolean; env_id: number | null }>(`/projects/${projectId}/training-env`, { env_id: envId })
 }
 
 async function throwStreamError(res: Response): Promise<never> {

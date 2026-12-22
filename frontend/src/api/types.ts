@@ -59,6 +59,10 @@ export interface Project {
   tests: [string, string][]
   brief: string
   goals?: GoalSummary[]
+  /** 绑定的训练环境 id；null 表示未绑定（模拟模式）。后端后续补充，前端做兼容读取 */
+  env_id?: number | null
+  /** 绑定的训练环境摘要（兼容后端直接内嵌 env 的情况） */
+  env?: TrainingEnvRef | null
 }
 
 export interface ExperimentDTO {
@@ -89,6 +93,19 @@ export interface ExperimentDTO {
   workspace?: string | null
   /** 实验 Agent 在工作目录中的改动记录 / 失败原因 */
   workspace_note?: string | null
+  /** 运行模式：real = SSH 远端真实训练，sim = 模拟模式（缺省按 sim 处理） */
+  mode?: 'sim' | 'real'
+  /** 远端训练状态：submitted / running / vanished / exited / error / cancelled */
+  remote_status?: string | null
+  /** 远端训练退出码 */
+  remote_exit?: number | null
+  /** 远端实验目录（真实模式为远端路径） */
+  remote_dir?: string | null
+  /** 远端训练命令（报告 experiment 区块可能返回） */
+  remote_command?: string | null
+  /** 远端训练开始 / 结束时间（报告 experiment 区块可能返回） */
+  remote_started_at?: string | null
+  remote_finished_at?: string | null
   prompt_snapshot: string
 }
 
@@ -249,12 +266,14 @@ export interface ReportSection {
 }
 
 export interface ReportData {
+  /** 报告模式：real = 远端真实训练，缺省或 sim = 模拟模式 */
+  mode?: 'sim' | 'real'
   experiment: ExperimentDTO
   goal_id: number
   project_id: number
   project_name: string
   goal_name: string
-  domain: number
+  domain?: number
   metric_names: string[]
   target: (number | null)[]
   guide: string
@@ -301,4 +320,82 @@ export interface ReviewData {
     hunks: { index: number; lines: { kind: string; text: string }[]; removed: string[]; added: string[] }[]
   }
   note: string
+}
+
+/* ---------- SSH 远端训练环境 ---------- */
+
+export type TrainingEnvAuthType = 'password' | 'key'
+
+/** 远端探测结果（test 接口返回的 probe） */
+export interface TrainingEnvProbe {
+  fingerprint?: string | null
+  hostname?: string
+  os?: string
+  python?: string
+  gpus?: string[]
+  disk_free?: string
+  remote_root_writable?: boolean
+  reference_dir_exists?: boolean
+  activate_ok?: boolean
+  activate_error?: string
+}
+
+/** 训练环境 DTO（不含任何明文凭据） */
+export interface TrainingEnv {
+  id: number
+  name: string
+  host: string
+  port: number
+  username: string
+  auth_type: TrainingEnvAuthType
+  has_password: boolean
+  has_private_key: boolean
+  host_key_fp: string | null
+  remote_root: string
+  reference_dir: string
+  activate_cmd: string | null
+  max_parallel: number | null
+  note: string | null
+  last_status: 'ok' | 'error' | null
+  last_error: string | null
+  last_check_at: string | null
+  last_probe: TrainingEnvProbe | null
+  created_at: string
+  updated_at: string
+}
+
+/** 新建 / 更新训练环境的请求体；编辑时 password / private_key 留空表示保持原值 */
+export interface TrainingEnvInput {
+  name: string
+  host: string
+  port?: number
+  username: string
+  auth_type: TrainingEnvAuthType
+  password?: string
+  private_key?: string
+  passphrase?: string
+  remote_root?: string
+  reference_dir?: string
+  activate_cmd?: string | null
+  max_parallel?: number | null
+  note?: string | null
+}
+
+export interface TrainingEnvTestResult {
+  ok: boolean
+  message: string
+  fingerprint?: string
+  probe?: TrainingEnvProbe
+  env?: TrainingEnv
+}
+
+/** 草稿 / 项目 DTO 中内嵌的训练环境摘要 */
+export interface TrainingEnvRef {
+  id: number
+  name: string
+  host: string
+  port: number
+  username: string
+  remote_root: string
+  reference_dir: string
 }
