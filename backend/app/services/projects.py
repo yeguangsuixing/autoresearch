@@ -447,9 +447,11 @@ def _draft_result(db: Session, user: User, d: ConversationDraft, inject: str = "
 
 
 def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer: str | None = None,
-                      question_id: str | None = None, settings=None, transport=None):
+                      question_id: str | None = None, settings=None, transport=None,
+                      drain=None, claim_done=None, persist=None):
     """流式对话回合（生成器）：角色开关开启时走真实 Agent（流式 + 工具 + Question Tool），
     关闭时走内置规则助手（离线演示 / E2E）。调用方负责 commit。
+    后台运行时模式下传入 drain（取走排队用户消息）/ claim_done（回合收尾原子关闭）/ persist（提交数据库）。
     """
     if draft is None or draft.user_id != user.id or draft.firm_id != user.firm_id:
         yield {"type": "error", "error": "草稿不存在"}
@@ -460,15 +462,49 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
     from app.providers.llm import LLMError
     from app.services import agent as agent_svc
 
+    def _take_queued() -> list[str]:
+        if drain is None:
+            return []
+        return [str(x).strip() for x in (drain() or []) if str(x).strip()]
+
+    def _persist_error_queued(queued: list[str]) -> None:
+        """出错时把已排队的用户消息也保留为草稿中的用户消息，避免丢失。"""
+        if not queued:
+            return
+        msgs = list(draft.messages or [])
+        pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
+        if pending:
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": pending.get("tool_call_id") or "",
+                "name": "ask_user",
+                "content": "（用户未回答该问题，直接发送了新消息）",
+                "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": pending.get("purpose") or ""},
+            })
+            draft.pending_question = None
+        for qt in queued:
+            msgs.append({"role": "user", "content": qt})
+        draft.messages = msgs
+        if persist is not None:
+            persist()
+
     if settings is not None and agent_svc.agent_roles_enabled(settings):
         try:
             yield from agent_svc.draft_agent_turn(
                 db, user, draft, text=text, answer=answer, question_id=question_id,
-                settings=settings, transport=transport,
+                settings=settings, transport=transport, drain=drain, claim_done=claim_done, persist=persist,
             )
         except HTTPException as exc:
+            queued = _take_queued()
+            _persist_error_queued(queued)
+            for qt in queued:
+                yield {"type": "user_message", "content": qt}
             yield {"type": "error", "error": str(exc.detail)}
         except LLMError as exc:
+            queued = _take_queued()
+            _persist_error_queued(queued)
+            for qt in queued:
+                yield {"type": "user_message", "content": qt}
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
         return
     content_text = text if answer is None else str(answer or "")
@@ -477,6 +513,13 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
     except HTTPException as exc:
         yield {"type": "error", "error": str(exc.detail)}
         return
+    for qt in _take_queued():
+        yield {"type": "user_message", "content": qt}
+        try:
+            res = send_message(db, user, draft.id, qt, settings=None, transport=transport)
+        except HTTPException as exc:
+            yield {"type": "error", "error": str(exc.detail)}
+            return
     yield {"type": "done", "draft": res, "last_prompt": res.get("last_prompt", ""), "pending_question": None}
 
 

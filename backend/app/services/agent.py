@@ -1643,13 +1643,44 @@ def draft_agent_turn(
     question_id: str | None = None,
     settings,
     transport=None,
+    drain=None,
+    claim_done=None,
+    persist=None,
 ):
     """项目筹备 / 变更对话的真实 Agent 回合（生成器）：逐段产出前端事件。
 
-    事件：text / tool_call / tool_result / compaction / question / done / error。
+    事件：text / tool_call / tool_result / compaction / user_message / question / done / error。
     工具：update_profile（写回档案字段，后端校验领域与指标）、ask_user（Question Tool，暂停等待用户回答）。
     调用方负责 commit；本函数只修改 draft 的字段（不 flush，模型调用期间不占写锁）。
+    后台运行时模式下由调用方传入 drain / claim_done / persist：每轮 LLM 请求前取走排队的用户消息，
+    最终答复后若又有排队消息则继续下一轮请求，并在关键节点落库。
     """
+    def _drain_now() -> list[str]:
+        if drain is None:
+            return []
+        return [str(x).strip() for x in (drain() or []) if str(x).strip()]
+
+    def _claim_now() -> list[str]:
+        if claim_done is None:
+            return []
+        return [str(x).strip() for x in (claim_done() or []) if str(x).strip()]
+
+    def _save() -> None:
+        if persist is not None:
+            persist()
+
+    def _append_skip_question(msgs: list[dict], pending: dict, purpose: str = "") -> dict:
+        """用户未回答提问而直接发送了新消息：补齐 tool 结果保证消息序列合法。"""
+        msg = {
+            "role": "tool",
+            "tool_call_id": (pending or {}).get("tool_call_id") or "",
+            "name": "ask_user",
+            "content": "（用户未回答该问题，直接发送了新消息）",
+            "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": purpose or (pending or {}).get("purpose") or ""},
+        }
+        msgs.append(msg)
+        return msg
+
     found = get_agent_client(db, user.id, settings, transport)
     if not found:
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置（含上下文窗口）")
@@ -1686,16 +1717,12 @@ def draft_agent_turn(
         pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
         if pending:
             # 用户没有回答问题而直接发送新消息：补齐 tool 结果以保证消息序列合法
-            msgs.append({
-                "role": "tool",
-                "tool_call_id": pending.get("tool_call_id") or "",
-                "name": "ask_user",
-                "content": "（用户未回答该问题，直接发送了新消息）",
-                "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": pending.get("purpose") or ""},
-            })
+            _append_skip_question(msgs, pending)
             draft.pending_question = None
         msgs.append({"role": "user", "content": text})
-    draft.messages = msgs
+    draft.messages = list(msgs)
+    # 用户消息（或提问回答）立即落库：页面刷新后仍能看到，后台回合继续执行
+    _save()
 
     # ---- 2) 自动压缩（触发比例与保留条数来自用户配置） ----
     max_out = int(opts["max_output_tokens"])
@@ -1751,6 +1778,19 @@ def draft_agent_turn(
     loop_rounds = 0
     while max_rounds <= 0 or loop_rounds < max_rounds:
         loop_rounds += 1
+        # 每次请求模型前取走排队中的用户消息，作为用户消息追加到对话里
+        queued_in = _drain_now()
+        if queued_in:
+            pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
+            if pending:
+                _append_skip_question(msgs, pending)
+                draft.pending_question = None
+            for qt in queued_in:
+                msgs.append({"role": "user", "content": qt})
+            draft.messages = list(msgs)
+            _save()
+            for qt in queued_in:
+                yield _sse_event("user_message", content=qt)
         prompt_text = _prompt_text(build_messages())
         content = ""
         final: dict | None = None
@@ -1795,11 +1835,22 @@ def draft_agent_turn(
             if compacted_rounds:
                 meta["compacted"] = True
             msgs.append({"role": "assistant", "content": content, "agent": meta})
-            draft.messages = msgs
+            queued_now = _claim_now()
+            if queued_now:
+                # 模型已给出最终答复但用户又发了消息：保留本轮答复，带上新消息继续请求模型
+                for qt in queued_now:
+                    msgs.append({"role": "user", "content": qt})
+                draft.messages = list(msgs)
+                _save()
+                for qt in queued_now:
+                    yield _sse_event("user_message", content=qt)
+                continue
+            draft.messages = list(msgs)
             db.add(AuditLog(
                 firm_id=user.firm_id, user_id=user.id, action="draft.message",
                 detail={"draft_id": draft.id, "agent": True, "model": model_name, "tools": tools_used},
             ))
+            _save()
             dto = _draft_snapshot(draft, db, user)
             yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=None)
             return
@@ -1826,6 +1877,7 @@ def draft_agent_turn(
         # ask_user 放到最后处理：同批的 update_profile 先执行并写回结果
         ordered = [tc for tc in tool_calls if tc["name"] != "ask_user"] + [tc for tc in tool_calls if tc["name"] == "ask_user"]
         ask_pending: dict | None = None
+        queued_after_ask: list[str] = []
         for tc in ordered:
             name = tc["name"]
             args = _parse_tool_args(tc["arguments"])
@@ -1944,12 +1996,30 @@ def draft_agent_turn(
                     "options": questions[0]["options"],
                     "purpose": purpose,
                 }
+                queued_now = _claim_now()
+                if queued_now:
+                    # 用户在本轮生成期间已发送新消息：按「未回答直接发新消息」处理，跳过提问并继续对话
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": "（用户未回答该问题，直接发送了新消息）",
+                        "ui": {"name": name, "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": purpose},
+                    })
+                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary="用户未回答，已跳过", purpose=purpose)
+                    for qt in queued_now:
+                        msgs.append({"role": "user", "content": qt})
+                    draft.pending_question = None
+                    queued_after_ask = queued_now
+                    ask_pending = {"skipped": True}
+                    continue
                 draft.pending_question = ask_pending
-                draft.messages = msgs
+                draft.messages = list(msgs)
                 db.add(AuditLog(
                     firm_id=user.firm_id, user_id=user.id, action="draft.message",
                     detail={"draft_id": draft.id, "agent": True, "model": model_name, "tools": tools_used, "question": True, "questions": len(questions)},
                 ))
+                _save()
                 dto = _draft_snapshot(draft, db, user)
                 yield _sse_event(
                     "question", question_id=ask_pending["id"], questions=questions,
@@ -2004,7 +2074,10 @@ def draft_agent_turn(
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary, purpose=purpose)
         # 工具已执行：把带 tool_calls 的 assistant 消息与工具结果写回草稿，继续下一轮模型调用
-        draft.messages = msgs
+        draft.messages = list(msgs)
+        _save()
+        for qt in queued_after_ask:
+            yield _sse_event("user_message", content=qt)
     raise LLMError(
         f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
     )

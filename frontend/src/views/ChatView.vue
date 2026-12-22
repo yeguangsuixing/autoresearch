@@ -55,6 +55,10 @@
           </div>
           <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
             <div class="who">◉ Orbit · Agent · 实时生成中…</div>
+            <div v-for="u in streamUsers" :key="'su-' + u.id" class="turn-user" data-testid="chat-stream-user">
+              <div class="who">我 <span class="queued-chip delivered">排队消息 · 已送入本轮</span></div>
+              <div class="bubble" v-html="renderMd(u.content)" />
+            </div>
             <div v-for="t in streamTools" :key="t.id" class="tool-row">
               <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="chat-stream-tool">
                 <span class="tool-ico">{{ t.name === 'ask_user' ? '❝' : '⚙' }}</span>
@@ -64,7 +68,11 @@
               </div>
             </div>
             <div v-if="streamText" class="bubble streaming" v-html="renderMd(streamText)" />
-            <div v-else-if="!streamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
+            <div v-else-if="!streamTools.length && !streamUsers.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
+          </div>
+          <div v-for="q in queuedUsers" :key="'q-' + q.id" class="turn-queued" data-testid="chat-queued-user">
+            <div class="who">我 <span class="queued-chip">排队中 · 下一次模型请求前发送</span></div>
+            <div class="bubble" v-html="renderMd(q.content)" />
           </div>
 
           <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
@@ -83,6 +91,7 @@
             </div>
             <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
           </div>
+          <small v-if="sending" class="queue-hint" data-testid="chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <textarea
             ref="inputRef"
             v-model="input"
@@ -94,8 +103,8 @@
           />
           <div class="between" style="margin-top: 6px">
             <small>已配置模型时由真实 Agent 流式回复（支持工具调用与 Question Tool 提问）；调用失败会直接显示具体错误，不降级为模板。Prompt 注入快照可在右侧查看。</small>
-            <button class="primary" data-testid="chat-send" :disabled="sending || !input.trim()" @click="send">
-              {{ sending ? '生成中…' : '发送 ↑' }}
+            <button class="primary" data-testid="chat-send" :disabled="!input.trim()" @click="send">
+              {{ sending ? '排队发送 ↑' : '发送 ↑' }}
             </button>
           </div>
         </div>
@@ -255,7 +264,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, streamRequest } from '../api/client'
+import { api, streamGet, streamRequest } from '../api/client'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import { errText, ratioOf } from '../utils/format'
 
@@ -286,6 +295,10 @@ interface StreamTool {
   summary: string
   purpose: string
 }
+interface QueuedUser {
+  id: number
+  content: string
+}
 
 const draft = ref<any>(null)
 const loading = ref(true)
@@ -309,8 +322,15 @@ const inputRef = ref<HTMLTextAreaElement | null>(null)
 const pendingUser = ref('')
 const streamText = ref('')
 const streamTools = ref<StreamTool[]>([])
+// 生成中排队发送的用户消息 / 已送入当前轮次的排队消息
+const queuedUsers = ref<QueuedUser[]>([])
+const streamUsers = ref<QueuedUser[]>([])
 const thinkingSeconds = ref(0)
 let thinkingTimer: number | undefined
+let queuedSeq = 0
+let streamRunSeq = 0
+let activeStreamRun = 0
+let reconnectAbort: AbortController | null = null
 // Question Tool 状态（一次可提多个问题，answers 与 questions 一一对应）
 const question = ref<QuestionState | null>(null)
 const answers = ref<string[]>([])
@@ -433,6 +453,10 @@ async function load() {
     draft.value = await api.get(`/projects/chat-drafts/${route.params.draftId}`)
     openQuestionFromPending()
     await scrollBottom()
+    if (draft.value?.generating && !sending.value) {
+      // 刷新/重开页面时后台仍在生成：重新接入 SSE 流以继续显示实时进度
+      void attachStream(draft.value.id)
+    }
   } catch (e) {
     error.value = errText(e)
   } finally {
@@ -462,68 +486,112 @@ function startThinkingTimer() {
   }, 1000)
 }
 
+function resetStreamState() {
+  stopThinkingTimer()
+  pendingUser.value = ''
+  streamText.value = ''
+  streamTools.value = []
+  queuedUsers.value = []
+  streamUsers.value = []
+}
+
+function markUserDelivered(content: string) {
+  const idx = queuedUsers.value.findIndex((q) => q.content === content)
+  if (idx >= 0) {
+    const [item] = queuedUsers.value.splice(idx, 1)
+    streamUsers.value.push(item)
+    return
+  }
+  if (content) streamUsers.value.push({ id: ++queuedSeq, content })
+}
+
+// POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
+function handleStreamEvent(ev: any) {
+  if (!draft.value) return
+  if (ev.type === 'text') {
+    streamText.value += ev.delta || ''
+    scrollBottom()
+  } else if (ev.type === 'user_message') {
+    markUserDelivered(String(ev.content || ''))
+    scrollBottom()
+  } else if (ev.type === 'tool_call') {
+    streamTools.value.push({
+      id: ev.id || `tool-${streamTools.value.length}`,
+      name: ev.name,
+      argsText: describeToolArgs(ev),
+      status: 'running',
+      summary: '',
+      purpose: evPurpose(ev),
+    })
+    scrollBottom()
+  } else if (ev.type === 'tool_result') {
+    const t = streamTools.value.find((x) => x.id === ev.id)
+    if (t) {
+      t.status = ev.ok ? 'ok' : 'warn'
+      t.summary = ev.summary || ''
+      if (!t.purpose) t.purpose = evPurpose(ev)
+    }
+    scrollBottom()
+  } else if (ev.type === 'compaction') {
+    if (draft.value) {
+      draft.value.context_summary = ev.summary || ''
+      draft.value.summary_upto = ev.summary_upto || 0
+      lastPrompt.value = lastPrompt.value || ''
+    }
+  } else if (ev.type === 'question') {
+    setQuestion(ev)
+  } else if (ev.type === 'done') {
+    lastPrompt.value = ev.last_prompt || ''
+    if (ev.draft) draft.value = ev.draft
+    // done 草稿已包含全部排队消息（按顺序），清空本地排队/已送达气泡避免重复
+    pendingUser.value = ''
+    queuedUsers.value = []
+    streamUsers.value = []
+    if (ev.pending_question && !question.value) {
+      setQuestion(ev.pending_question)
+    }
+  } else if (ev.type === 'error') {
+    error.value = ev.error || 'Agent 调用失败'
+  }
+}
+
 async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
   if (sending.value || !draft.value) return
+  const draftId = draft.value.id
+  streamRunSeq += 1
+  const run = streamRunSeq
+  activeStreamRun = run
+  reconnectAbort?.abort()
+  reconnectAbort = null
   sending.value = true
   error.value = ''
   streamText.value = ''
   streamTools.value = []
+  streamUsers.value = []
   pendingUser.value = echo
   startThinkingTimer()
   scrollBottom()
-  const draftId = draft.value.id
   let gotEvent = false
   try {
     await streamRequest(`/projects/chat-drafts/${draftId}/messages/stream`, payload, (ev: any) => {
       gotEvent = true
-      if (ev.type === 'text') {
-        streamText.value += ev.delta || ''
-        scrollBottom()
-      } else if (ev.type === 'tool_call') {
-        streamTools.value.push({
-          id: ev.id || `tool-${streamTools.value.length}`,
-          name: ev.name,
-          argsText: describeToolArgs(ev),
-          status: 'running',
-          summary: '',
-          purpose: evPurpose(ev),
-        })
-        scrollBottom()
-      } else if (ev.type === 'tool_result') {
-        const t = streamTools.value.find((x) => x.id === ev.id)
-        if (t) {
-          t.status = ev.ok ? 'ok' : 'warn'
-          t.summary = ev.summary || ''
-          if (!t.purpose) t.purpose = evPurpose(ev)
-        }
-        scrollBottom()
-      } else if (ev.type === 'compaction') {
-        if (draft.value) {
-          draft.value.context_summary = ev.summary || ''
-          draft.value.summary_upto = ev.summary_upto || 0
-          lastPrompt.value = lastPrompt.value || ''
-        }
-      } else if (ev.type === 'question') {
-        setQuestion(ev)
-      } else if (ev.type === 'done') {
-        lastPrompt.value = ev.last_prompt || ''
-        draft.value = ev.draft
-        if (ev.pending_question && !question.value) {
-          setQuestion(ev.pending_question)
-        }
-      } else if (ev.type === 'error') {
-        error.value = ev.error || 'Agent 调用失败'
-      }
+      if (activeStreamRun !== run) return
+      if (!draft.value || draft.value.id !== draftId) return
+      handleStreamEvent(ev)
     })
   } catch (e) {
-    error.value = errText(e)
+    if (activeStreamRun === run) error.value = errText(e)
   } finally {
+    if (activeStreamRun !== run) return
+    activeStreamRun = 0
     const failed = !!error.value
-    stopThinkingTimer()
+    const undelivered = queuedUsers.value.map((q) => q.content)
+    resetStreamState()
     sending.value = false
-    pendingUser.value = ''
-    streamText.value = ''
-    streamTools.value = []
+    if (failed && undelivered.length && !input.value.trim()) {
+      // 未送达的排队消息放回输入框，避免丢失
+      input.value = undelivered[undelivered.length - 1]
+    }
     if (failed || !gotEvent) {
       // 刷新草稿：保留服务端已记录的消息，同时清掉失败的流式气泡
       try {
@@ -536,9 +604,133 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   }
 }
 
+// 页面刷新后后台仍在生成：GET 重连流会从头重放事件并继续实时推送，直到 done
+async function attachStream(draftId: number) {
+  if (!draft.value || draft.value.id !== draftId || sending.value) return
+  streamRunSeq += 1
+  const run = streamRunSeq
+  activeStreamRun = run
+  sending.value = true
+  error.value = ''
+  pendingUser.value = ''
+  streamText.value = ''
+  streamTools.value = []
+  streamUsers.value = []
+  queuedUsers.value = []
+  startThinkingTimer()
+  scrollBottom()
+  const ctrl = new AbortController()
+  reconnectAbort = ctrl
+  // 若当前轮次的排队消息已被后台在 GET 时持久化（位于最后一条助手消息之后），
+  // 重放 user_message 时不再重复追加气泡。
+  const baseMessages = Array.isArray(draft.value.messages) ? draft.value.messages.slice() : []
+  const claimedTail = new Set<number>()
+  const existingTailUser = (content: string) => {
+    if (!content) return false
+    let lastAssistant = -1
+    for (let i = baseMessages.length - 1; i >= 0; i--) {
+      if (baseMessages[i]?.role === 'assistant') {
+        lastAssistant = i
+        break
+      }
+    }
+    for (let i = baseMessages.length - 1; i > lastAssistant; i--) {
+      const m = baseMessages[i]
+      if (!claimedTail.has(i) && m?.role === 'user' && String(m.content || '') === content) {
+        claimedTail.add(i)
+        return true
+      }
+    }
+    return false
+  }
+  try {
+    await streamGet(
+      `/projects/chat-drafts/${draftId}/stream`,
+      (ev: any) => {
+        if (activeStreamRun !== run) return
+        if (!draft.value || draft.value.id !== draftId) return
+        if (ev.type === 'idle') return
+        if (ev.type === 'user_message' && existingTailUser(String(ev.content || ''))) return
+        handleStreamEvent(ev)
+      },
+      { signal: ctrl.signal },
+    )
+  } catch (e) {
+    if (activeStreamRun === run && !ctrl.signal.aborted) error.value = errText(e)
+  } finally {
+    if (reconnectAbort === ctrl) reconnectAbort = null
+    if (activeStreamRun !== run) return
+    activeStreamRun = 0
+    if (ctrl.signal.aborted) return
+    const failed = !!error.value
+    const undelivered = queuedUsers.value.map((q) => q.content)
+    resetStreamState()
+    sending.value = false
+    if (failed && undelivered.length && !input.value.trim()) {
+      input.value = undelivered[undelivered.length - 1]
+    }
+    // 无论 done / idle / error，都重新拉取草稿获取最终状态
+    if (draft.value?.id === draftId) {
+      try {
+        draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+      } catch {
+        /* keep current state */
+      }
+    }
+    await scrollBottom()
+  }
+}
+
+async function fallbackSend(draftId: number, text: string) {
+  if (!draft.value || draft.value.id !== draftId) return
+  // 后端表示当前没有进行中的轮次：结束本地重连/流式状态后走普通发送流程
+  reconnectAbort?.abort()
+  reconnectAbort = null
+  streamRunSeq += 1
+  activeStreamRun = 0
+  resetStreamState()
+  sending.value = false
+  if (question.value) {
+    question.value = null
+    answers.value = []
+  }
+  input.value = ''
+  await submitTurn({ text }, text)
+  inputRef.value?.focus()
+}
+
+async function queueMessage(text: string) {
+  if (!draft.value) return
+  const draftId = draft.value.id
+  error.value = ''
+  try {
+    const res = await api.post<{ ok: boolean; active: boolean; queued: number }>(
+      `/projects/chat-drafts/${draftId}/messages/queue`,
+      { text },
+    )
+    if (!draft.value || draft.value.id !== draftId) return
+    if (res?.active) {
+      input.value = ''
+      queuedUsers.value.push({ id: ++queuedSeq, content: text })
+      await scrollBottom()
+      inputRef.value?.focus()
+      return
+    }
+    await fallbackSend(draftId, text)
+  } catch (e) {
+    const msg = errText(e)
+    error.value = msg
+    ElMessage.error(msg)
+  }
+}
+
 async function send() {
   const text = input.value.trim()
-  if (!text || sending.value || !draft.value) return
+  if (!text || !draft.value) return
+  if (sending.value) {
+    await queueMessage(text)
+    return
+  }
   if (question.value) {
     question.value = null
     answers.value = []
@@ -666,5 +858,11 @@ async function confirm() {
 }
 
 onMounted(load)
-onBeforeUnmount(stopThinkingTimer)
+onBeforeUnmount(() => {
+  stopThinkingTimer()
+  streamRunSeq += 1
+  activeStreamRun = 0
+  reconnectAbort?.abort()
+  reconnectAbort = null
+})
 </script>

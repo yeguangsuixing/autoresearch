@@ -142,7 +142,7 @@
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
           <div v-for="(m, i) in chatMessages" :key="m.id ?? 'local-' + i" class="msg" :class="{ me: m.role === 'user' }" data-testid="goal-chat-msg">
-            <div class="who">{{ m.role === 'user' ? '我' : '◉ 协调者' }}{{ m.pending ? ' · 保存中' : '' }}</div>
+            <div class="who">{{ m.role === 'user' ? '我' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span></div>
             <div v-for="(t, ti) in m.tools || []" :key="ti" class="tool-row">
               <div class="tool-card" :class="{ warn: t.ok === false }">
                 <span class="tool-ico">⚙</span>
@@ -156,7 +156,7 @@
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
             <div class="who">◉ 协调者 · 实时生成中…</div>
             <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
-              <div class="tool-card" :class="{ warn: t.status === 'warn' }">
+              <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="goal-chat-stream-tool">
                 <span class="tool-ico">⚙</span>
                 <b>{{ chatToolName(t.name) }}</b>
                 <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ t.purpose }}</span>
@@ -169,6 +169,7 @@
         </div>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
         <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
+          <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
           <textarea
             v-model="chatInput"
@@ -180,8 +181,8 @@
           />
           <div class="between" style="margin-top: 6px">
             <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
-            <button class="primary" data-testid="goal-chat-send" :disabled="chatSending || !chatInput.trim()" @click="sendChat">
-              {{ chatSending ? '生成中…' : '发送 ↑' }}
+            <button class="primary" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
+              {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
             </button>
           </div>
         </div>
@@ -337,7 +338,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, streamRequest } from '../api/client'
+import { api, streamGet, streamRequest } from '../api/client'
 import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import GraphView from '../components/GraphView.vue'
@@ -381,6 +382,7 @@ interface ChatMessage {
   content: string
   tools: { name: string; ok: boolean; summary: string; purpose?: string }[]
   pending?: boolean
+  queued?: boolean
 }
 
 const md = MarkdownIt({ html: false, breaks: true })
@@ -392,6 +394,10 @@ const chatStreamTools = ref<ChatTool[]>([])
 const chatError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
 let chatTimer: number | undefined
+let chatRunSeq = 0
+let chatActiveRun = 0
+let chatStreamActive = false
+let chatReconnectAbort: AbortController | null = null
 const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
@@ -467,14 +473,18 @@ function scrollChat() {
   })
 }
 
-async function loadChat() {
-  if (!goal.value || chatSending.value) return
+async function loadChat(opts: { force?: boolean; skipReattach?: boolean } = {}) {
+  if (!goal.value || (chatSending.value && !opts.force)) return
   const gid = goal.value.id
   try {
-    const res = await api.get<{ messages: ChatMessage[] }>(`/goals/${gid}/coordinator/messages`)
-    if (goal.value?.id === gid && !chatSending.value) {
-      chatMessages.value = res.messages || []
-      scrollChat()
+    const res = await api.get<{ messages: ChatMessage[]; generating?: boolean }>(`/goals/${gid}/coordinator/messages`)
+    if (goal.value?.id !== gid) return
+    if (chatSending.value) return
+    chatMessages.value = res.messages || []
+    scrollChat()
+    if (res.generating && !opts.skipReattach && !chatStreamActive) {
+      // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
+      void attachChatStream(gid)
     }
   } catch (e) {
     if (goal.value?.id === gid) chatError.value = errText(e)
@@ -488,11 +498,102 @@ function onChatKeydown(e: KeyboardEvent) {
   }
 }
 
+function clearChatQueuedFlags() {
+  chatMessages.value = chatMessages.value.map((m) => (m.queued || m.pending ? { ...m, pending: false, queued: false } : m))
+}
+
+function markChatUserDelivered(content: string) {
+  const idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
+  if (idx >= 0) {
+    const item = chatMessages.value[idx]
+    chatMessages.value.splice(idx, 1, { ...item, pending: false, queued: false })
+    return
+  }
+  if (content) chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content, tools: [] }]
+}
+
+// POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
+function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean } {
+  if (goal.value?.id !== gid) return {}
+  if (ev.type === 'text') {
+    chatStreamText.value += ev.text || ''
+    scrollChat()
+  } else if (ev.type === 'tool_call') {
+    chatStreamTools.value.push({
+      id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
+      purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
+    })
+    scrollChat()
+  } else if (ev.type === 'tool_result') {
+    const t = chatStreamTools.value.find((x) => x.id === ev.id)
+    if (t) {
+      t.status = ev.ok === false ? 'warn' : 'ok'
+      t.summary = ev.summary || ''
+      if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
+    }
+  } else if (ev.type === 'user_message') {
+    markChatUserDelivered(String(ev.content || ''))
+    scrollChat()
+  } else if (ev.type === 'done') {
+    clearChatQueuedFlags()
+    return { done: true, doneMsg: ev.message }
+  } else if (ev.type === 'error') {
+    return { error: ev.error || '对话失败' }
+  } else if (ev.type === 'idle') {
+    return { idle: true }
+  }
+  return {}
+}
+
 async function sendChat() {
-  if (!goal.value || chatSending.value) return
+  if (!goal.value) return
   const text = chatInput.value.trim()
   if (!text) return
+  if (chatSending.value) {
+    await queueChatMessage(text)
+    return
+  }
+  await submitChat(text)
+}
+
+async function queueChatMessage(text: string) {
+  if (!goal.value) return
   const gid = goal.value.id
+  chatError.value = ''
+  try {
+    const res = await api.post<{ ok: boolean; active: boolean; queued: number }>(
+      `/goals/${gid}/coordinator/messages/queue`,
+      { text },
+    )
+    if (goal.value?.id !== gid) return
+    if (res?.active) {
+      chatInput.value = ''
+      chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content: text, tools: [], pending: true, queued: true }]
+      scrollChat()
+      return
+    }
+    // 当前没有进行中的轮次：回退为普通流式发送
+    chatInput.value = ''
+    await submitChat(text)
+  } catch (e) {
+    const msg = errText(e)
+    chatError.value = msg
+    if (msg.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
+      ui.openSettings('config')
+    }
+  }
+}
+
+async function submitChat(text: string) {
+  if (!goal.value) return
+  const gid = goal.value.id
+  chatRunSeq += 1
+  const run = chatRunSeq
+  chatActiveRun = run
+  chatReconnectAbort?.abort()
+  chatReconnectAbort = null
+  chatStreamActive = false
   chatSending.value = true
   chatError.value = ''
   chatStreamText.value = ''
@@ -504,30 +605,13 @@ async function sendChat() {
   let doneMsg: any = null
   try {
     await streamRequest(`/goals/${gid}/coordinator/messages/stream`, { text }, (ev) => {
-      if (goal.value?.id !== gid) return
-      if (ev.type === 'text') {
-        chatStreamText.value += ev.text || ''
-        scrollChat()
-      } else if (ev.type === 'tool_call') {
-        chatStreamTools.value.push({
-          id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
-          purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
-        })
-        scrollChat()
-      } else if (ev.type === 'tool_result') {
-        const t = chatStreamTools.value.find((x) => x.id === ev.id)
-        if (t) {
-          t.status = ev.ok === false ? 'warn' : 'ok'
-          t.summary = ev.summary || ''
-          if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
-        }
-      } else if (ev.type === 'done') {
-        doneMsg = ev.message
-      } else if (ev.type === 'error') {
-        failed = ev.error || '对话失败'
-      }
+      if (chatActiveRun !== run) return
+      const r = handleChatStreamEvent(ev, gid)
+      if (r.done) doneMsg = r.doneMsg
+      if (r.error) failed = r.error
     })
   } catch (e) {
+    if (chatActiveRun !== run) return
     failed = errText(e)
     chatInput.value = text
     if (failed.includes('AGENT_NOT_CONFIGURED')) {
@@ -535,12 +619,17 @@ async function sendChat() {
       ui.openSettings('config')
     }
   }
+  if (chatActiveRun !== run) return
+  chatActiveRun = 0
   if (goal.value?.id === gid) {
     chatSending.value = false
     chatStreamText.value = ''
     chatStreamTools.value = []
-    if (failed) chatError.value = failed
-    await loadChat()
+    if (failed) {
+      chatError.value = failed
+      clearChatQueuedFlags()
+    }
+    await loadChat({ force: true, skipReattach: true })
     if (!failed && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === (doneMsg?.content || ''))) {
       // 后台保存尚未反映到列表时，先保留本地助手回复
       const content = doneMsg?.content || ''
@@ -550,6 +639,87 @@ async function sendChat() {
     }
   } else {
     chatSending.value = false
+  }
+}
+
+// 页面刷新后后台仍在生成：GET 重连流会从头重放事件并继续实时推送，直到 done
+async function attachChatStream(gid: number) {
+  if (!goal.value || goal.value.id !== gid || chatStreamActive || chatSending.value) return
+  chatRunSeq += 1
+  const run = chatRunSeq
+  chatActiveRun = run
+  chatStreamActive = true
+  chatSending.value = true
+  chatStreamText.value = ''
+  chatStreamTools.value = []
+  const ctrl = new AbortController()
+  chatReconnectAbort = ctrl
+  let failed = ''
+  let doneMsg: any = null
+  // 若排队消息已被后台持久化在最后一条助手消息之后，重放 user_message 时不再重复追加
+  const baseMessages = chatMessages.value.slice()
+  const claimedTail = new Set<number>()
+  const existingTailUser = (content: string) => {
+    if (!content) return false
+    let lastAssistant = -1
+    for (let i = baseMessages.length - 1; i >= 0; i--) {
+      if (baseMessages[i]?.role === 'assistant') {
+        lastAssistant = i
+        break
+      }
+    }
+    for (let i = baseMessages.length - 1; i > lastAssistant; i--) {
+      const m = baseMessages[i]
+      if (!claimedTail.has(i) && m?.role === 'user' && String(m.content || '') === content) {
+        claimedTail.add(i)
+        return true
+      }
+    }
+    return false
+  }
+  try {
+    await streamGet(
+      `/goals/${gid}/coordinator/stream`,
+      (ev: any) => {
+        if (chatActiveRun !== run) return
+        if (goal.value?.id !== gid) return
+        if (ev.type === 'user_message' && existingTailUser(String(ev.content || ''))) {
+          scrollChat()
+          return
+        }
+        const r = handleChatStreamEvent(ev, gid)
+        if (r.done) doneMsg = r.doneMsg
+        if (r.error) failed = r.error
+      },
+      { signal: ctrl.signal },
+    )
+  } catch (e) {
+    if (chatActiveRun === run && !ctrl.signal.aborted) failed = errText(e)
+  }
+  if (chatReconnectAbort === ctrl) chatReconnectAbort = null
+  if (chatActiveRun !== run) return
+  chatActiveRun = 0
+  chatStreamActive = false
+  if (ctrl.signal.aborted) return
+  if (goal.value?.id !== gid) {
+    chatSending.value = false
+    chatStreamText.value = ''
+    chatStreamTools.value = []
+    return
+  }
+  chatSending.value = false
+  chatStreamText.value = ''
+  chatStreamTools.value = []
+  if (failed) {
+    chatError.value = failed
+    clearChatQueuedFlags()
+  }
+  await loadChat({ force: true, skipReattach: true })
+  if (!failed) {
+    const content = doneMsg?.content || ''
+    if (content && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === content)) {
+      chatMessages.value = [...chatMessages.value, { id: null, role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+    }
   }
 }
 
@@ -608,6 +778,12 @@ async function init() {
   graph.value = null
   experience.value = null
   planError.value = ''
+  chatReconnectAbort?.abort()
+  chatReconnectAbort = null
+  chatRunSeq += 1
+  chatActiveRun = 0
+  chatStreamActive = false
+  chatSending.value = false
   chatMessages.value = []
   chatError.value = ''
   chatInput.value = ''
@@ -810,6 +986,10 @@ watch(
 onBeforeUnmount(() => {
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
+  chatRunSeq += 1
+  chatActiveRun = 0
+  chatReconnectAbort?.abort()
+  chatReconnectAbort = null
   window.removeEventListener('orbit:event', onEvent)
 })
 </script>

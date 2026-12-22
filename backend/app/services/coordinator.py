@@ -98,6 +98,8 @@ def _message_dto(r: GoalChatMessage) -> dict:
 
 
 def list_messages(db: Session, user: User, goal_id: int) -> dict:
+    from app.services import chat_runtime
+
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
     rows = db.scalars(
         select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id).order_by(GoalChatMessage.id)
@@ -108,6 +110,14 @@ def list_messages(db: Session, user: User, goal_id: int) -> dict:
             "id": None, "role": p["role"], "content": p["content"], "tools": p["tools"],
             "created_at": "", "pending": True,
         })
+    # 已排队但尚未取走的下一条用户消息（进行中的后台回合）
+    rt = chat_runtime.hub.get(("coordinator", goal.id))
+    if rt is not None:
+        for text in rt.pending_snapshot():
+            msgs.append({
+                "id": None, "role": "user", "content": text, "tools": [],
+                "created_at": "", "pending": True,
+            })
     return {"messages": msgs[-200:]}
 
 
@@ -123,8 +133,16 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
 
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id: int, user_id: int,
-                   items: list[tuple[str, str, list]], run_fields: dict | None = None) -> None:
-    tokens = [_pending_add(goal_id, role, content, tools) for role, content, tools in items]
+                   items: list[tuple[str, str, list]], run_fields: dict | None = None,
+                   pending_tokens: list[int] | None = None) -> None:
+    if pending_tokens is None:
+        tokens = [_pending_add(goal_id, role, content, tools) for role, content, tools in items]
+    else:
+        # 用户消息已提前登记待写（刷新立即可见），这里只补充尚未待写的条目（如助手回复）
+        tokens = list(pending_tokens)
+        extra = len(items) - len(tokens)
+        if extra > 0:
+            tokens += [_pending_add(goal_id, role, content, tools) for role, content, tools in items[len(tokens):]]
 
     def finish() -> None:
         _pending_remove(goal_id, tokens)
@@ -317,7 +335,10 @@ def _offline_summary(ctx: dict) -> str:
 
 
 # ---------- 流式对话 ----------
-def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None):
+def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
+                drain=None, claim_done=None, pending_tokens=None):
+    """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
+    claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。"""
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
     project = goal.project
     owner_id = project.owner_id
@@ -327,6 +348,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
     firm_id, gid = goal.firm_id, goal.id
+    user_texts: list[str] = [text]
     ctx, scope = _build_context(db, goal, owner_id)
     history_rows = db.scalars(
         select(GoalChatMessage)
@@ -334,12 +356,15 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         .order_by(GoalChatMessage.id.desc())
         .limit(HISTORY_LIMIT)
     ).all()
+    own_tokens = set(pending_tokens or [])
     history = [
         {"role": r.role, "content": r.content or ""}
         for r in reversed(history_rows)
         if r.role in ("user", "assistant") and (r.content or "").strip()
     ]
     for p in _pending_list(goal.id):
+        if p.get("token") in own_tokens:
+            continue
         if p["role"] in ("user", "assistant") and (p["content"] or "").strip():
             history.append({"role": p["role"], "content": p["content"]})
     history = history[-HISTORY_LIMIT:]
@@ -352,12 +377,27 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     model = cfg.model if cfg is not None else ""
     db.commit()  # 结束只读事务（同时保留首次补齐的场景模板），模型调用期间不占用数据库快照
 
+    def _drain_queued() -> list[str]:
+        if drain is None:
+            return []
+        return [str(x).strip() for x in (drain() or []) if str(x).strip()]
+
+    def _claim_queued() -> list[str]:
+        if claim_done is None:
+            return []
+        return [str(x).strip() for x in (claim_done() or []) if str(x).strip()]
+
     if not agent_roles_enabled(settings) or found is None:
+        queued = _drain_queued()
+        for qt in queued:
+            user_texts.append(qt)
+            yield {"type": "user_message", "content": qt}
         answer = _offline_summary(ctx)
         yield {"type": "text", "text": answer}
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-            items=[("user", text, []), ("assistant", answer, [])],
+            items=[("user", t, []) for t in user_texts] + [("assistant", answer, [])],
+            pending_tokens=pending_tokens,
         )
         yield {
             "type": "done",
@@ -398,6 +438,14 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
+            # 每次请求模型前取走排队中的用户消息，作为用户消息追加到对话里
+            queued_in = _drain_queued()
+            if queued_in:
+                for qt in queued_in:
+                    messages.append({"role": "user", "content": qt})
+                    user_texts.append(qt)
+                for qt in queued_in:
+                    yield {"type": "user_message", "content": qt}
             prompt_text = _prompt_text(messages)
             content = ""
             final = None
@@ -414,6 +462,17 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
                 answer = (content or final.get("content") or "").strip()
+                queued_now = _claim_queued()
+                if queued_now:
+                    # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
+                    messages.append({"role": "assistant", "content": answer})
+                    for qt in queued_now:
+                        messages.append({"role": "user", "content": qt})
+                        user_texts.append(qt)
+                    for qt in queued_now:
+                        yield {"type": "user_message", "content": qt}
+                    answer = ""
+                    continue
                 break
             messages.append({
                 "role": "assistant",
@@ -455,9 +514,14 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
             )
     except LLMError as exc:
-        # 保留用户消息，便于稍后重试；助手回复不写入（不编造失败时的回复）
+        # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入（不编造失败时的回复）
+        queued_err = _drain_queued()
+        for qt in queued_err:
+            user_texts.append(qt)
+            yield {"type": "user_message", "content": qt}
         _schedule_save(
-            session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id, items=[("user", text, [])],
+            session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
+            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -474,7 +538,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     }
     _schedule_save(
         session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-        items=[("user", text, []), ("assistant", answer, tools_used)], run_fields=run_fields,
+        items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used)],
+        run_fields=run_fields, pending_tokens=pending_tokens,
     )
     yield {
         "type": "done",

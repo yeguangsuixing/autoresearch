@@ -2,7 +2,6 @@ import asyncio
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -17,9 +16,9 @@ from app.core.security import (
     verify_password,
 )
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, User
+from app.services import chat_runtime, prompts, storage
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
-from app.services import prompts, storage
 from app.services.reports import build_review
 from app.services.sim import build_report, desc, experiment_to_dto, metric_names
 
@@ -167,7 +166,9 @@ def _user_dto(db: Session, user: User) -> dict:
 def _draft_response(db: Session, user: User, draft) -> dict:
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
-    return proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+    dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+    dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
+    return dto
 
 
 def _get_draft(db: Session, user: User, draft_id: int):
@@ -422,14 +423,28 @@ def draft_message(draft_id: int, body: MessageBody, request: Request, user: User
 
 @router.post("/projects/chat-drafts/{draft_id}/messages/stream")
 def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """流式对话：SSE 逐段推送 text / tool_call / tool_result / compaction / question / done / error。"""
+    """流式对话：SSE 逐段推送 text / tool_call / tool_result / compaction / user_message / question / done / error。
+    生成在后台线程中执行，与 HTTP 连接解耦（刷新/断开后继续并落库）；回合进行中再发送文本消息会排队，
+    在下一次模型请求前作为用户消息带上。"""
     from app.services import agent as agent_svc
 
     d = _get_draft(db, user, draft_id)
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
-    if body.answer is None and not (body.text or "").strip():
+    text = (body.text or "").strip()
+    answer = body.answer
+    question_id = body.question_id
+    if answer is None and not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    key = ("draft", d.id)
+    existing = chat_runtime.hub.get(key)
+    if existing is not None and not existing.is_closed():
+        if text:
+            ok, _queued = existing.enqueue(text)
+            if ok:
+                return chat_runtime.sse_response(existing)
+        else:
+            raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
     if agent_svc.agent_roles_enabled(settings):
@@ -438,32 +453,41 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
         missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
         if missing:
             raise HTTPException(status_code=409, detail=missing)
-    session_factory = request.app.state.session_factory
-    user_id = user.id
-    did = d.id
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "draft_id": d.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, action = chat_runtime.hub.submit_or_enqueue(
+        key, chat_runtime.draft_turn, ctx,
+        lambda: {"text": text, "answer": answer, "question_id": question_id},
+        enqueue_text=text if text else None,
+    )
+    if action == "busy":
+        raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
+    return chat_runtime.sse_response(rt)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/messages/queue")
+def draft_message_queue(draft_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false（前端回退到普通流式请求）。"""
+    d = _get_draft(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     text = (body.text or "").strip()
-    answer = body.answer
-    question_id = body.question_id
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    active, queued = chat_runtime.hub.enqueue(("draft", d.id), text)
+    return {"ok": True, "active": active, "queued": queued}
 
-    def sse(ev: dict) -> str:
-        return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
 
-    def gen():
-        with session_factory() as db2:
-            u = db2.get(User, user_id)
-            d2 = db2.get(ConversationDraft, did)
-            try:
-                for ev in proj_svc.stream_draft_turn(
-                    db2, u, d2, text=text, answer=answer, question_id=question_id, settings=settings, transport=transport
-                ):
-                    yield sse(ev)
-            except Exception as exc:  # noqa: BLE001
-                db2.rollback()
-                yield sse({"type": "error", "error": f"内部错误：{exc}"})
-                return
-            db2.commit()
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+@router.get("/projects/chat-drafts/{draft_id}/stream")
+def draft_stream_reconnect(draft_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重新连接进行中的后台回合：从头回放已有事件并继续推送实时事件；空闲时返回单个 idle 事件。"""
+    d = _get_draft(db, user, draft_id)
+    rt = chat_runtime.hub.get(("draft", d.id))
+    if rt is None:
+        return chat_runtime.idle_response()
+    return chat_runtime.sse_response(rt)
 
 
 @router.delete("/projects/chat-drafts/{draft_id}")
@@ -642,14 +666,37 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
 def coordinator_messages(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import coordinator as coord_svc
 
-    return coord_svc.list_messages(db, user, goal_id)
+    res = coord_svc.list_messages(db, user, goal_id)
+    res["generating"] = chat_runtime.hub.is_active(("coordinator", goal_id))
+    return res
+
+
+@router.post("/goals/{goal_id}/coordinator/messages/queue")
+def coordinator_message_queue(goal_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    active, queued = chat_runtime.hub.enqueue(("coordinator", goal.id), text)
+    return {"ok": True, "active": active, "queued": queued}
+
+
+@router.get("/goals/{goal_id}/coordinator/stream")
+def coordinator_stream_reconnect(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重新连接进行中的协调者回合：从头回放已有事件并继续推送实时事件；空闲时返回单个 idle 事件。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    rt = chat_runtime.hub.get(("coordinator", goal.id))
+    if rt is None:
+        return chat_runtime.idle_response()
+    return chat_runtime.sse_response(rt)
 
 
 @router.post("/goals/{goal_id}/coordinator/messages/stream")
 def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """与目标协调者对话：SSE 逐段推送 text / tool_call / tool_result / done / error。"""
+    """与目标协调者对话：SSE 逐段推送 text / tool_call / tool_result / user_message / done / error。
+    生成在后台线程中执行（刷新/断开后继续），回合进行中再发送的消息会排队并在下一次模型请求前带上。"""
     from app.services import agent as agent_svc
-    from app.services import coordinator as coord_svc
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
     text = (body.text or "").strip()
@@ -663,27 +710,16 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
         missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
         if missing:
             raise HTTPException(status_code=409, detail=missing)
-    session_factory = request.app.state.session_factory
-    user_id = user.id
-    gid = goal.id
-
-    def sse(ev: dict) -> str:
-        return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
-
-    def gen():
-        with session_factory() as db2:
-            u = db2.get(User, user_id)
-            try:
-                for ev in coord_svc.stream_chat(
-                    db2, u, gid, text, settings=settings, transport=transport, session_factory=session_factory
-                ):
-                    yield sse(ev)
-            except HTTPException as exc:
-                yield sse({"type": "error", "error": str(exc.detail)})
-            except Exception as exc:  # noqa: BLE001
-                yield sse({"type": "error", "error": f"内部错误：{exc}"})
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, _action = chat_runtime.hub.submit_or_enqueue(
+        ("coordinator", goal.id), chat_runtime.coordinator_turn, ctx,
+        lambda: chat_runtime.coordinator_initial_params(goal.id, text),
+        enqueue_text=text,
+    )
+    return chat_runtime.sse_response(rt)
 
 
 @router.get("/goals/{goal_id}/graph")

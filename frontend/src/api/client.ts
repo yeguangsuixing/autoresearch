@@ -56,34 +56,27 @@ export const api = {
   del: <T = any>(path: string) => request<T>('DELETE', path),
 }
 
-/**
- * POST 请求并按 SSE（`data: {...}\n\n`）逐条回调事件。
- * 用于 Agent 对话的流式文本 / 工具调用 / Question Tool 事件。
- */
-export async function streamRequest(path: string, body: any, onEvent: (ev: any) => void): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
-  const token = getToken()
-  if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}) })
-  if (!res.ok) {
-    let detail: any = res.statusText
-    const ct = res.headers.get('content-type') || ''
-    try {
-      if (ct.includes('application/json')) {
-        const data = await res.json()
-        detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
-      } else {
-        detail = (await res.text()) || res.statusText
-      }
-    } catch {
-      /* keep statusText */
+async function throwStreamError(res: Response): Promise<never> {
+  let detail: any = res.statusText
+  const ct = res.headers.get('content-type') || ''
+  try {
+    if (ct.includes('application/json')) {
+      const data = await res.json()
+      detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
+    } else {
+      detail = (await res.text()) || res.statusText
     }
-    if (res.status === 401) {
-      setToken('')
-      window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
-    }
-    throw new ApiError(res.status, detail || res.statusText)
+  } catch {
+    /* keep statusText */
   }
+  if (res.status === 401) {
+    setToken('')
+    window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
+  }
+  throw new ApiError(res.status, detail || res.statusText)
+}
+
+async function consumeSSE(res: Response, onEvent: (ev: any) => void, signal?: AbortSignal): Promise<void> {
   if (!res.body) return
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -101,15 +94,60 @@ export async function streamRequest(path: string, body: any, onEvent: (ev: any) 
       }
     }
   }
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    const parts = buf.split(/\r?\n\r?\n/)
-    buf = parts.pop() || ''
-    for (const part of parts) handleBlock(part)
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        try {
+          await reader.cancel()
+        } catch {
+          /* ignore */
+        }
+        return
+      }
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const parts = buf.split(/\r?\n\r?\n/)
+      buf = parts.pop() || ''
+      for (const part of parts) handleBlock(part)
+    }
+    if (buf.trim()) handleBlock(buf)
+  } catch (e) {
+    if (signal?.aborted) return
+    throw e
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      /* ignore */
+    }
   }
-  if (buf.trim()) handleBlock(buf)
+}
+
+/**
+ * POST 请求并按 SSE（`data: {...}\n\n`）逐条回调事件。
+ * 用于 Agent 对话的流式文本 / 工具调用 / Question Tool 事件。
+ */
+export async function streamRequest(path: string, body: any, onEvent: (ev: any) => void): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}) })
+  if (!res.ok) await throwStreamError(res)
+  await consumeSSE(res, onEvent)
+}
+
+/**
+ * GET 请求并按 SSE 逐条回调事件。
+ * 用于页面刷新后重新接入后台正在进行的 Agent 生成（重放已有事件并继续实时接收）。
+ */
+export async function streamGet(path: string, onEvent: (ev: any) => void, opts: { signal?: AbortSignal } = {}): Promise<void> {
+  const headers: Record<string, string> = { Accept: 'text/event-stream' }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch('/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
+  if (!res.ok) await throwStreamError(res)
+  await consumeSSE(res, onEvent, opts.signal)
 }
 
 export function connectEvents(token: string, onEvent: (ev: any) => void, onState?: (connected: boolean) => void): () => void {
