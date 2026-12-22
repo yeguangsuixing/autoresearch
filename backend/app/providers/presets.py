@@ -68,6 +68,6 @@ PRESETS = [
         "base_url": "http://127.0.0.1:11434/v1",
         "models": ["qwen2.5:7b", "llama3.1:8b"],
         "key_hint": "ollama",
-        "note": "本机模型，无需真实 Key（填任意值，如 ollama）；仅本机地址允许 http。",
+        "note": "本机模型，无需真实 Key（填任意值，如 ollama）；本机或局域网地址（127.0.0.1、192.168.x.x 等）可用 http。",
     },
 ]

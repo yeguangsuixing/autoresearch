@@ -9,6 +9,7 @@ model call fails, the failure is logged and the simulation falls back to its
 built-in direction rotation.
 """
 
+import ipaddress
 import json
 import time
 from urllib.parse import urlparse
@@ -38,26 +39,48 @@ PLAN_SCHEMA_HINT = """请以协调者身份，基于以上上下文给出下一�
 PLANNABLE_STATES = ("待开始", "研究中", "已暂停", "干预中")
 
 
+# 内网主机名后缀：允许对这些主机使用 http://（局域网部署、Docker 网络等）
+PRIVATE_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home", ".localdomain", ".intranet", ".corp")
+
+
+def _is_local_or_private_host(host: str) -> bool:
+    """判断主机是否属于本机 / 局域网 / 保留网段（这些地址允许用 http://）。
+
+    - IP：回环、私有网段（10/8、172.16/12、192.168/16 等）、链路本地及任何非公网保留地址
+    - 主机名：localhost、单标签名（Docker 服务名如 ollama、host.docker.internal）或内网后缀
+    """
+    host = (host or "").strip("[]").lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith(PRIVATE_HOST_SUFFIXES)
+    return ip.is_loopback or ip.is_private or ip.is_link_local or not ip.is_global
+
+
 def validate_base_url(base_url: str) -> str:
     base_url = (base_url or "").strip()
     try:
         u = urlparse(base_url)
         host = (u.hostname or "").lower()
-        local_http = u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
-        valid = (
-            bool(u.hostname)
-            and (u.scheme == "https" or local_http)
-            and not u.username
-            and not u.password
-            and not u.query
-            and not u.fragment
-        )
     except Exception:
-        valid = False
-    if not valid:
+        u, host = None, ""
+    if u is None or u.scheme not in ("http", "https") or not host:
         raise HTTPException(
             status_code=422,
-            detail="API 端点需为不含凭据、参数和片段的 HTTPS 地址（本机 Ollama 可用 http://127.0.0.1:端口/v1）",
+            detail="API 端点格式不正确，请填写完整地址，例如 https://api.siliconflow.cn/v1 或 http://192.168.1.10:11434/v1",
+        )
+    if u.username or u.password:
+        raise HTTPException(status_code=422, detail="API 端点不能包含用户名或密码，凭据请填到 API Key 一栏")
+    if u.query or u.fragment:
+        raise HTTPException(status_code=422, detail="API 端点不能包含 ? 参数或 # 片段，请只填写到 /v1 这类版本路径为止")
+    if u.scheme == "http" and not _is_local_or_private_host(host):
+        raise HTTPException(
+            status_code=422,
+            detail="公网地址请使用 https://；http:// 仅允许本机或局域网地址（如 127.0.0.1、192.168.x.x、10.x.x.x、主机名）",
         )
     return base_url
 

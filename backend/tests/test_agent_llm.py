@@ -2,10 +2,11 @@ import json
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from app.core.config import Settings
 from app.providers.llm import LLMClient, LLMError, chat_url, parse_json_object
-from app.services.agent import normalize_plan
+from app.services.agent import normalize_plan, validate_base_url
 from tests.conftest import configure_agent, create_goal, create_project
 
 
@@ -170,6 +171,48 @@ def test_normalize_plan_validates_and_maps_direction():
 
 
 # ---------- API tests ----------
+def test_validate_base_url_rules():
+    ok = [
+        "https://api.siliconflow.cn/v1",
+        "  https://api.siliconflow.cn/v1/  ",
+        "https://x.example/openai/deployments/gpt-4o/v1",
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:11434/v1",
+        "http://[::1]:11434/v1",
+        "http://192.168.1.10:11434/v1",
+        "http://10.0.0.8:11434/v1",
+        "http://172.16.5.4:8000/v1",
+        "http://ollama:11434/v1",
+        "http://host.docker.internal:11434/v1",
+        "http://gpu-box.lan:8000/v1",
+        "http://relay.internal/v1",
+    ]
+    for url in ok:
+        assert validate_base_url(url) == url.strip()
+
+    bad_format = ["", "api.siliconflow.cn/v1", "ftp://192.168.1.10/v1", "http://", "https：//api.siliconflow.cn/v1"]
+    for url in bad_format:
+        with pytest.raises(HTTPException) as ei:
+            validate_base_url(url)
+        assert ei.value.status_code == 422 and "格式不正确" in ei.value.detail
+
+    for url in ["https://user:pass@api.example.com/v1", "http://key@192.168.1.10/v1"]:
+        with pytest.raises(HTTPException) as ei:
+            validate_base_url(url)
+        assert ei.value.status_code == 422 and "用户名或密码" in ei.value.detail
+
+    for url in ["https://api.example.com/v1?api-version=1", "https://api.example.com/v1#frag"]:
+        with pytest.raises(HTTPException) as ei:
+            validate_base_url(url)
+        assert ei.value.status_code == 422 and "参数" in ei.value.detail
+
+    # 公网地址不允许明文 http，局域网 / 本机允许
+    for url in ["http://api.example.com/v1", "http://8.8.8.8/v1", "http://example.org/v1"]:
+        with pytest.raises(HTTPException) as ei:
+            validate_base_url(url)
+        assert ei.value.status_code == 422 and "https://" in ei.value.detail
+
+
 def test_presets_and_connection_test(client, h_admin1, install_llm):
     presets = client.get("/api/v1/me/agent-presets", headers=h_admin1)
     assert presets.status_code == 200

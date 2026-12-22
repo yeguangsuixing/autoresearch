@@ -26,7 +26,7 @@ def test_agent_config_validation_and_encryption(client, h_admin1, app):
     r = client.put(
         "/api/v1/me/agent-config",
         headers=h_admin1,
-        json={"base_url": "http://bad", "model": "m", "api_key": "secret-key-1234", "system_prompt": "规则"},
+        json={"base_url": "http://api.example.com/v1", "model": "m", "api_key": "secret-key-1234", "system_prompt": "规则"},
     )
     assert r.status_code == 422
     r = client.put(
@@ -59,6 +59,13 @@ def test_agent_config_validation_and_encryption(client, h_admin1, app):
         cfg = db.scalar(select(AgentConfig))
         assert decrypt_secret(cfg.api_key_enc, app.state.settings.fernet_secret) == "secret-key-1234"
     assert client.get("/api/v1/me/agent-config", headers=login(client, "member1@test.local")).json()["configured"] is False
+    # 局域网地址（如内网中转 / 局域网 Ollama）允许 http
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://192.168.1.10:3000/v1", "model": "m", "system_prompt": "规则"},
+    )
+    assert r.status_code == 200 and r.json()["base_url"] == "http://192.168.1.10:3000/v1"
 
 
 def test_prompt_templates_save_reset_preview(client, h_admin1):

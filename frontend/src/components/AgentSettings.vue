@@ -22,6 +22,7 @@
         <label>
           API 端点 · OpenAI 兼容 Base URL
           <input id="endpoint" v-model.trim="form.base_url" type="url" required placeholder="https://api.siliconflow.cn/v1" />
+          <small class="muted" data-testid="endpoint-hint">公网服务用 https://；本机或局域网服务可用 http://（如 http://192.168.1.10:11434/v1）。</small>
         </label>
         <label>
           模型名称

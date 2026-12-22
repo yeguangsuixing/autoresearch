@@ -70,7 +70,9 @@ cd ..\backend
 | 火山方舟 Ark | `https://ark.cn-beijing.volces.com/api/v3` | 模型名填推理接入点 ID（`ep-...`） |
 | 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` 等 |
 | Moonshot Kimi | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` 等 |
-| 本地 Ollama | `http://127.0.0.1:11434/v1` | 本机模型，Key 填任意值；仅本机地址允许 http |
+| 本地或局域网 Ollama | `http://127.0.0.1:11434/v1` | 本机模型，Key 填任意值；换台机器时改成 `http://<模型所在机器IP>:11434/v1` |
+
+> 地址规则：公网服务必须用 `https://`；`http://` 仅允许本机或局域网/内网地址（`127.0.0.1`、`localhost`、`10.x.x.x`、`172.16–31.x.x`、`192.168.x.x`、单标签主机名如 `ollama`、`host.docker.internal`，以及 `.local` / `.lan` / `.internal` 等内网后缀）。端点不能包含用户名密码、`?` 参数或 `#` 片段。后端与模型不在同一台机器时，把端点写成 `http://<模型所在机器IP>:11434/v1`；Ollama 需以 `OLLAMA_HOST=0.0.0.0` 启动并放行端口，后端机器若设置了 `HTTP_PROXY`，请把该地址加入 `NO_PROXY`。
 
 > 安全提示：不建议使用非官方「中转站」转售的 Key——转售通常违反模型厂商条款，且 Key 与请求内容会经过第三方，存在泄露和随时失效的风险。优先使用官方 API 或上述正规聚合平台。API Key 只保存在本地数据库并用 Fernet 加密，接口返回脱敏值。
 
