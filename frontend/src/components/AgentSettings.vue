@@ -57,9 +57,9 @@
           <textarea id="instruction" v-model="form.system_prompt" rows="4" required></textarea>
         </label>
         <label>
-          本地工作目录（Agent 只读访问范围）
-          <input id="workspace-root" v-model.trim="form.workspace_root" data-testid="workspace-root" type="text" placeholder="例如 G:\Astrwork 或 /home/user/projects" />
-          <small class="muted">Agent 可列出、读取、搜索该目录下的文本文件；用户消息中给出的本地路径也可只读访问。留空则仅能访问消息中给出的路径</small>
+          训练工程目录（只读参考）
+          <input id="workspace-root" v-model.trim="form.workspace_root" data-testid="workspace-root" type="text" placeholder="例如 G:\Astrwork\train 或 /home/user/projects" />
+          <small class="muted">Agent 可列出、读取、搜索该目录下的文本文件，但不会修改它；每次派发实验时，平台会在服务器工作区为该实验单独创建工作目录（并复制其中的轻量代码 / 配置），实验 Agent 只在自己的实验工作目录里改代码或配置。留空则仅能访问用户消息中给出的路径</small>
         </label>
         <details class="adv-box" data-testid="advanced-options">
           <summary>高级调用参数（默认值已填好，可按需调整）</summary>
@@ -90,7 +90,12 @@
               <input id="opt-compact-keep" v-model.number="form.compact_keep_messages" data-testid="opt-compact-keep" type="number" min="2" max="100" step="1" />
               <small class="muted">更早的消息由模型滚动压缩为摘要，原文仍保留在对话记录中</small>
             </label>
-            <label class="span-all">
+            <label>
+              工具调用轮次上限
+              <input id="opt-tool-rounds" v-model.number="form.max_tool_rounds" data-testid="opt-tool-rounds" type="number" min="0" max="200" step="1" />
+              <small class="muted">单次对话 / 实验中 Agent 连续调用工具的最大轮数；0 表示不限制</small>
+            </label>
+            <label>
               深度思考（enable_thinking）
               <select id="opt-thinking" v-model="form.thinking_mode" data-testid="opt-thinking">
                 <option value="default">模型默认</option>
@@ -176,6 +181,7 @@ const DEFAULTS = {
   compact_keep_messages: 8,
   thinking_mode: 'default',
   workspace_root: '',
+  max_tool_rounds: 0,
 }
 const form = reactive({
   base_url: '',
@@ -241,6 +247,7 @@ function apply(data: any) {
   form.compact_ratio = data.compact_ratio ?? DEFAULTS.compact_ratio
   form.compact_keep_messages = data.compact_keep_messages ?? DEFAULTS.compact_keep_messages
   form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
+  form.max_tool_rounds = data.max_tool_rounds ?? DEFAULTS.max_tool_rounds
   roles.value = data.roles || []
   templates.value = [...(data.templates || ['', '', '', ''])]
   defaults.value = [...(data.defaults || ['', '', '', ''])]
@@ -315,6 +322,10 @@ async function saveConfig() {
     error.value = '失败重试次数需在 0–5 之间。'
     return
   }
+  if (!(Number(form.max_tool_rounds) >= 0 && Number(form.max_tool_rounds) <= 200 && Number.isInteger(Number(form.max_tool_rounds)))) {
+    error.value = '工具调用轮次上限需在 0–200 之间的整数（0 表示不限制）。'
+    return
+  }
   if (!settings.data?.has_api_key && !form.api_key) {
     error.value = '首次配置需要填写 API Key（可点击“使用演示配置”）。'
     return
@@ -335,6 +346,7 @@ async function saveConfig() {
       compact_ratio: Number(form.compact_ratio),
       compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
       thinking_mode: form.thinking_mode,
+      max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')

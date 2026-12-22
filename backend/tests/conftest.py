@@ -29,6 +29,7 @@ def settings(tmp_path):
         jwt_secret="test-secret-key-for-jwt-signing-0123456789",
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path / "no-dist"),
+        workspace_dir=str(tmp_path / "workspaces"),
         # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
         llm_agents_enabled=False,
     )
@@ -103,7 +104,7 @@ def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试
     return r.json()
 
 
-def create_project(client, headers, *, name="测试项目", task="CNN 图像分类", rows=None, tests=None, constraints="仅调整训练代码，不修改测试集"):
+def create_project(client, headers, *, name="测试项目", task="CNN 图像分类", rows=None, tests=None, constraints="仅调整训练代码，不修改测试集", metrics=None):
     r = client.post("/api/v1/projects/chat-drafts", headers=headers, json={"kind": "new"})
     assert r.status_code == 200, r.text
     draft_id = r.json()["id"]
@@ -115,12 +116,14 @@ def create_project(client, headers, *, name="测试项目", task="CNN 图像分�
                     row[1] = "语音"
     r = client.put(f"/api/v1/projects/chat-drafts/{draft_id}/rows", headers=headers, json={"rows": rows})
     assert r.status_code == 200, r.text
+    if metrics is None:
+        metrics = "PESQ、STOI、RTF" if ("语音" in task or "降噪" in task) else "准确率、F1、延迟"
     messages = [
         f"名称：{name}",
         f"任务：{task}",
         "环境：CPU · Python 3.11",
         "数据：自动生成，训练/验证/测试 8:1:1",
-        "指标：" + ("PESQ、STOI、RTF" if ("语音" in task or "降噪" in task) else "准确率、F1、延迟"),
+        "指标：" + metrics,
         f"约束：{constraints}",
     ]
     for msg in messages:

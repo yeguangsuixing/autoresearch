@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     llm_agents_enabled: bool = True
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
+    # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录
+    workspace_dir: str = "./workspaces"
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 

@@ -8,6 +8,7 @@ export function ratioOf(rows: any[], row: any): string {
 export function shortVal(domain: number, index: number, value: number | null | undefined): string {
   if (value === null || value === undefined) return '—'
   if (domain === 1) return Number(value).toFixed(3)
+  if (domain === 2) return index === 2 ? `${Number(value).toFixed(2)} ms` : Number(value).toFixed(3)
   return index < 2 ? `${Number(value).toFixed(2)}%` : `${Number(value).toFixed(2)} ms`
 }
 
@@ -33,7 +34,10 @@ export function deltaClass(domain: number, index: number, delta: number): string
 }
 
 export function fmtDelta(domain: number, index: number, delta: number): string {
-  const n = domain === 1 ? delta.toFixed(3) : index < 2 ? `${delta.toFixed(2)} pp` : `${delta.toFixed(2)} ms`
+  let n: string
+  if (domain === 1) n = delta.toFixed(3)
+  else if (domain === 2) n = index === 2 ? `${delta.toFixed(2)} ms` : delta.toFixed(3)
+  else n = index < 2 ? `${delta.toFixed(2)} pp` : `${delta.toFixed(2)} ms`
   return (delta > 0 ? '+' : '') + n
 }
 

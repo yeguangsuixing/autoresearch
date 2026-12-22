@@ -197,6 +197,11 @@
                 <p v-if="b.next_step" class="muted"><b>下一步建议：</b>{{ b.next_step }}</p>
               </div>
 
+              <details v-else-if="b.type === 'prompt'" class="prompt-block" :data-testid="'report-prompt-' + bi">
+                <summary>{{ b.title || 'Prompt 快照' }}</summary>
+                <pre class="plain">{{ b.text }}</pre>
+              </details>
+
               <div v-else-if="b.type === 'domain'" class="domain-block">
                 <template v-if="b.domain === 1">
                   <h4>音频试听与对比（合成示意，非真实模型输出）</h4>
@@ -209,12 +214,16 @@
                     <small>波形为合成信号，仅用于演示声学实验的试听交互。</small>
                   </div>
                 </template>
-                <template v-else>
+                <template v-else-if="b.domain === 0">
                   <h4>几何样本预览（合成示意）</h4>
                   <svg viewBox="0 0 400 90" style="background: #102038; fill: white; max-width: 420px; width: 100%">
                     <circle cx="50" cy="45" r="28" />
                     <path d="M120 73L150 15L180 73Z M220 15h60v60h-60Z M322 35h19v-19h18v19h19v19h-19v19h-18v-19h-19Z" />
                   </svg>
+                </template>
+                <template v-else>
+                  <h4>通用领域</h4>
+                  <small class="muted">当前任务不属于内置的视觉 / 声学模板，数据、指标与日志按项目自定义信息展示，无专用样本预览。</small>
                 </template>
               </div>
             </template>

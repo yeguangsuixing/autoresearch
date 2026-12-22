@@ -56,7 +56,7 @@ function render() {
       grid: { left: 46, right: 14, top: 16, bottom: 24 },
       tooltip: { trigger: 'axis' },
       xAxis: { type: 'value', name: '完成序号', axisLabel: { fontSize: 10 }, splitLine: { show: false } },
-      yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 10, formatter: (v: number) => (props.domain === 1 ? v.toFixed(3) : v.toFixed(1)) }, splitLine: { lineStyle: { color: '#eef2f8' } } },
+      yAxis: { type: 'value', scale: true, axisLabel: { fontSize: 10, formatter: (v: number) => (props.domain === 1 ? v.toFixed(3) : props.domain === 2 ? v.toFixed(2) : v.toFixed(1)) }, splitLine: { lineStyle: { color: '#eef2f8' } } },
       series: [
         {
           type: 'scatter',

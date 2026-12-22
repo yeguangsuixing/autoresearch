@@ -156,10 +156,13 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .dataset-row input,.dataset-row textarea{padding:5px 8px;font-size:12px;border:1px solid #d5deeb;border-radius:7px;width:100%}
 .dataset-row select{padding:5px 24px 5px 8px;font-size:12px;border:1px solid #d5deeb;border-radius:7px;width:100%;min-height:29px;background-position:right 7px center}
 /* Question Tool 弹窗 */
+.q-item + .q-item{margin-top:14px;padding-top:12px;border-top:1px dashed #dbe4f2}
+.q-index{display:inline-block;min-width:20px;margin-right:4px;color:#2f61dc}
 .q-text{font-size:15px;font-weight:600;color:#1c2f4a;margin:2px 0 12px;line-height:1.6}
 .q-options{display:grid;gap:8px}
 .q-option{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:10px 13px;border-radius:11px;border:1px solid #d7e2f5;background:#f8faff}
 .q-option:hover{background:#eef3ff;border-color:#b9cdf5}
+.q-option.selected{background:#e8f0ff;border-color:#2f61dc;box-shadow:0 0 0 1px #2f61dc inset}
 .q-option b{font-weight:600;color:#1f3a63}
 .q-option small{color:#667890}
 
@@ -195,6 +198,10 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .chip{border:1px solid #d9e5f4;background:#f7fbff;border-radius:9px;padding:6px 10px;font-size:12px;min-width:170px;flex:1 1 170px;cursor:pointer}
 .chip b{font-weight:600;color:#1c4fb8}
 .chip .bar{width:56px;display:inline-block;margin-left:6px}
+.chip .ws-line{display:block;color:#5a6e88;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.prompt-block{margin:8px 0}
+.prompt-block summary{cursor:pointer;font-size:13px;color:#33475f;font-weight:600;user-select:none}
+.prompt-block pre{margin-top:6px}
 .tabs{display:flex;gap:8px;flex-wrap:wrap}
 .side-warn{color:#ab6110;background:#fff3de;padding:4px 9px;border-radius:20px;font-size:12px}
 

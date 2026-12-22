@@ -50,6 +50,7 @@ def base_url(tmp_path_factory):
             "ORBIT_SIM_TICK_SECONDS": "0.5",
             "ORBIT_SIM_AUTOSTART": "true",
             "ORBIT_SEED_DEMO": "true",
+            "ORBIT_WORKSPACE_DIR": str(db_path.parent / "workspaces"),
             # E2E 不访问外网：关闭真实 Agent 角色（对话/目标简报/派发/实验回报走内置规则与模板），
             # 真实流式对话 / 工具调用 / Question Tool / 报错行为由后端单测（MockTransport）覆盖
             "ORBIT_LLM_AGENTS_ENABLED": "false",

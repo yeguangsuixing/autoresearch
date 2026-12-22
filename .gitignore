@@ -6,6 +6,7 @@ htmlcov/
 backend/.venv/
 backend/*.db
 backend/*.db-*
+backend/workspaces/
 frontend/node_modules/
 e2e/test-results/
 e2e/playwright-report/

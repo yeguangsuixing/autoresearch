@@ -73,6 +73,11 @@ describe('format utils', () => {
     expect(shortVal(0, 0, null)).toBe('—')
     expect(fmtDelta(0, 0, 0.123)).toBe('+0.12 pp')
     expect(fmtDelta(1, 2, -0.04)).toBe('-0.040')
+    // 通用领域（domain=2）：前两个指标按 3 位小数，第 3 个按毫秒
+    expect(shortVal(2, 0, 0.9123)).toBe('0.912')
+    expect(shortVal(2, 2, 18.5)).toBe('18.50 ms')
+    expect(fmtDelta(2, 0, 0.0123)).toBe('+0.012')
+    expect(fmtDelta(2, 2, -1.5)).toBe('-1.50 ms')
     expect(deltaClass(0, 0, 0.2)).toBe('delta up')
     expect(deltaClass(0, 2, 0.2)).toBe('delta down')
   })

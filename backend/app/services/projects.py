@@ -7,9 +7,10 @@ from sqlalchemy.orm import Session
 
 from app.models import AuditLog, ConversationDraft, Goal, Project, ProjectConfigVersion, ProjectMessage, User
 from app.services import prompts
-from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, ratio
+from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
+VISION_WORDS = re.compile(r"图|视觉|cnn|vision|image|检测|分割", re.I)
 ANY_DOMAIN = re.compile(r"声|音|降噪|图|视觉|cnn", re.I)
 PREFIX = re.compile(r"^(名称|任务|环境|数据|指标|约束)[：:]\s*([\s\S]+)")
 
@@ -17,6 +18,43 @@ PREFIX = re.compile(r"^(名称|任务|环境|数据|指标|约束)[：:]\s*([\s\
 def keys_of(domain: int, text: str) -> list[int]:
     pats = [r"pesq", r"stoi", r"rtf"] if domain else [r"准确|accuracy", r"f1", r"延迟|耗时|latency"]
     return [i for i, p in enumerate(pats) if re.search(p, text or "", re.I)]
+
+
+def detect_domain(task: str) -> int:
+    """按研究任务自动匹配指标模板：声学→1，视觉→0，其他→2（通用）。"""
+    text = task or ""
+    if DOMAIN_WORDS.search(text):
+        return 1
+    if VISION_WORDS.search(text):
+        return 0
+    return 2
+
+
+def parse_metric_names(text: str) -> list[str]:
+    parts = [re.sub(r"\s+", " ", p).strip(" 。.;；:：") for p in re.split(r"[、，,;；/|\n]+", text or "")]
+    parts = [p for p in parts if p and len(p) <= 30]
+    return parts[:3]
+
+
+def resolve_metrics(domain: int, text: str) -> tuple[list[str] | None, list[int]]:
+    """解析项目指标：返回 (自定义指标名或 None 表示用领域默认, 启用的指标下标)。
+
+    视觉/声学领域优先匹配领域默认指标关键词；匹配不到或通用领域时，按用户写出的指标名自定义
+    （最多 3 个，前两个按越高越好、第 3 个按越低越好处理）。
+    """
+    text = (text or "").strip()
+    if not text:
+        return None, []
+    if domain in (0, 1):
+        keys = keys_of(domain, text)
+        if keys:
+            return None, keys
+    names = parse_metric_names(text)
+    if not names:
+        return None, []
+    default = NAMES[domain] if 0 <= domain < len(NAMES) else NAMES[2]
+    full = names + [default[i] for i in range(len(names), 3)]
+    return full, list(range(len(names)))
 
 
 def can_view(user: User, project: Project) -> bool:
@@ -68,7 +106,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "owner_name": project.owner.name if project.owner else "",
         "name": project.name, "domain": project.domain, "share": project.share, "mine": owner,
         "version": ver.version, "info": ver.info, "metric_keys": ver.metric_keys,
-        "base_metrics": ver.base_metrics, "metric_names": NAMES[project.domain],
+        "base_metrics": ver.base_metrics, "metric_names": metric_names(project),
         "labels": ver.metric_keys, "dataset": ds, "dataset_version": ds["ver"],
         "tests": ver.tests, "brief": ver.brief if owner else "",
         "created_at": str(project.created_at), "updated_at": str(project.updated_at),
@@ -95,7 +133,7 @@ def goal_summary(db: Session, goal) -> dict:
 
 
 def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: int | None = None, project=None) -> dict:
-    keys = keys_of(domain, d.values[4]) if domain is not None else []
+    _, keys = resolve_metrics(domain, d.values[4]) if domain is not None else (None, [])
     complete = all(d.values) and len(d.rows) > 0 and len(keys) > 0
     changed = True
     if d.kind == "modify" and project is not None and current_info is not None:
@@ -164,7 +202,7 @@ def _draft_domain(db: Session, user: User, d: ConversationDraft) -> int:
     if d.kind == "modify" and d.project_id:
         p = db.get(Project, d.project_id)
         return p.domain if p else 0
-    return 1 if DOMAIN_WORDS.search(d.values[1] or "") else 0
+    return detect_domain(d.values[1] or "")
 
 
 def _project_for_draft(db: Session, d: ConversationDraft):
@@ -186,19 +224,17 @@ def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[
         if not v:
             continue
         if idx == 1:
-            if not ANY_DOMAIN.search(v):
-                rejected.append(name)
-                continue
-            if editing is not None and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain:
+            # 研究任务自由填写，不限领域；修改已有项目时不能改变领域（指标模板不同）
+            if editing is not None and detect_domain(v) != editing.domain:
                 rejected.append(name)
                 continue
         vals[idx] = v
         applied.append(name)
     if applied:
         d.values = vals
-        domain = editing.domain if editing is not None else (1 if DOMAIN_WORDS.search(vals[1] or "") else 0)
+        domain = editing.domain if editing is not None else detect_domain(vals[1] or "")
         nxt = next((i for i, x in enumerate(vals) if not x), -1)
-        if vals[1] and vals[4] and not keys_of(domain, vals[4]):
+        if vals[1] and vals[4] and not resolve_metrics(domain, vals[4])[1]:
             nxt = 4
         d.index = nxt
     return applied, rejected
@@ -292,23 +328,25 @@ def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=
     v = m.group(2) if m else text
     if idx < 0:
         msgs.append(_assistant("请先点击要修改的资料项，或用 **环境：**、**数据：**、**指标：** 等前缀。"))
-    elif idx == 1 and (not ANY_DOMAIN.search(v) or (editing and (1 if DOMAIN_WORDS.search(v) else 0) != editing.domain)):
-        msgs.append(_assistant("请明确任务类型。已有项目不能跨领域修改。"))
+    elif idx == 1 and editing and detect_domain(v) != editing.domain:
+        msgs.append(_assistant("已有项目不能跨领域修改；如需更换任务类型，请新建项目。"))
     else:
         vals = list(d.values)
         vals[idx] = v
         d.values = vals
-        domain = 1 if DOMAIN_WORDS.search(vals[1] or "") else 0
+        domain = detect_domain(vals[1] or "")
         if editing:
             domain = editing.domain
         nxt = next((i for i, x in enumerate(vals) if not x), -1)
-        if vals[1] and vals[4] and not keys_of(domain, vals[4]):
+        if vals[1] and vals[4] and not resolve_metrics(domain, vals[4])[1]:
             nxt = 4
         d.index = nxt
         if nxt < 0:
             reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
         else:
-            extra = (" 支持 " + "、".join(NAMES[domain])) if nxt == 4 else ""
+            custom, _keys = resolve_metrics(domain, vals[4]) if vals[4] else (None, [])
+            names = custom or NAMES[domain]
+            extra = (" 可用指标：" + "、".join(names)) if nxt == 4 else ""
             reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
         msgs.append(_assistant(reply))
     d.messages = msgs
@@ -418,13 +456,13 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     if not all(d.values):
         raise HTTPException(status_code=422, detail="项目档案尚未补齐")
     clean_rows = _validate_rows(d.rows)
-    domain = 1 if DOMAIN_WORDS.search(d.values[1]) else 0
+    domain = detect_domain(d.values[1])
     if d.kind == "modify":
         p = get_owned_project(db, user, d.project_id)
         if domain != p.domain:
             raise HTTPException(status_code=422, detail="已有项目不能跨领域修改")
         domain = p.domain
-    keys = keys_of(domain, d.values[4])
+    custom_names, keys = resolve_metrics(domain, d.values[4])
     if not keys:
         raise HTTPException(status_code=422, detail="未识别到可用指标")
     if not d.tests:
@@ -433,7 +471,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     if d.kind == "new":
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
-            info=list(d.values), metric_keys=keys, base_metrics=list(BASE[domain]),
+            info=list(d.values), metric_keys=keys, base_metrics=list(BASE[domain]), metric_names=custom_names,
         )
         db.add(project)
         db.flush()
@@ -462,6 +500,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         project.name = d.values[0]
         project.info = list(d.values)
         project.metric_keys = keys
+        project.metric_names = custom_names
     for m in d.messages:
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
                               role=m.get("role", "assistant"), content=m.get("content", "")))

@@ -65,7 +65,8 @@
           </div>
 
           <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
-            <span>❝ Agent 有一个待回答的问题：{{ pendingNotice.question }}</span>
+            <span v-if="pendingNotice.questions && pendingNotice.questions.length > 1">❝ Agent 有 {{ pendingNotice.questions.length }} 个待回答的问题：{{ pendingNotice.questions[0].question }} 等</span>
+            <span v-else>❝ Agent 有一个待回答的问题：{{ pendingNotice.question }}</span>
             <button class="small primary" data-testid="chat-reopen-question" @click="reopenQuestion">回答</button>
           </div>
         </div>
@@ -143,28 +144,40 @@
       data-testid="chat-question-dialog"
     >
       <template v-if="question">
-        <p class="q-text" data-testid="chat-question-text">{{ question.question }}</p>
-        <div v-if="question.options.length" class="q-options">
-          <button
-            v-for="(o, i) in question.options"
-            :key="i"
-            type="button"
-            class="q-option"
-            :data-testid="'chat-question-option-' + i"
-            :disabled="sending"
-            @click="answerQuestion(o.label)"
-          >
-            <b>{{ o.label }}</b>
-            <small v-if="o.description">{{ o.description }}</small>
-          </button>
+        <div v-for="(item, qi) in question.questions" :key="qi" class="q-item" :data-testid="'chat-question-item-' + qi">
+          <p class="q-text" :data-testid="qi === 0 ? 'chat-question-text' : 'chat-question-text-' + qi">
+            <span v-if="question.questions.length > 1" class="q-index">{{ qi + 1 }}.</span>{{ item.question }}
+          </p>
+          <div v-if="item.options.length" class="q-options">
+            <button
+              v-for="(o, i) in item.options"
+              :key="i"
+              type="button"
+              class="q-option"
+              :class="{ selected: answers[qi] === o.label }"
+              :data-testid="(qi === 0 ? 'chat-question-option-' : `chat-question-option-${qi}-`) + i"
+              :disabled="sending"
+              @click="pickOption(qi, o.label)"
+            >
+              <b>{{ o.label }}</b>
+              <small v-if="o.description">{{ o.description }}</small>
+            </button>
+          </div>
+          <label v-if="!item.options.length || question.questions.length === 1" style="margin-top: 10px">
+            {{ item.options.length ? '或者直接输入回答' : '你的回答' }}
+            <textarea
+              v-model="answers[qi]"
+              rows="3"
+              :data-testid="qi === 0 ? 'chat-question-input' : `chat-question-input-${qi}`"
+              placeholder="输入你的回答…（Ctrl+Enter 提交）"
+              @keydown.ctrl.enter.prevent="answerQuestion()"
+            />
+          </label>
         </div>
-        <label style="margin-top: 10px">
-          或者直接输入回答
-          <textarea v-model="questionAnswer" rows="3" data-testid="chat-question-input" placeholder="输入你的回答…（Ctrl+Enter 提交）" @keydown.ctrl.enter.prevent="answerQuestion()" />
-        </label>
+        <small v-if="question.questions.length > 1" class="muted" data-testid="chat-question-hint">共 {{ question.questions.length }} 个问题，全部回答后一起提交给 Agent。</small>
         <div class="between">
           <button type="button" data-testid="chat-question-later" @click="question = null">稍后回答</button>
-          <button type="button" class="primary" data-testid="chat-question-submit" :disabled="sending || !questionAnswer.trim()" @click="answerQuestion()">提交回答</button>
+          <button type="button" class="primary" data-testid="chat-question-submit" :disabled="sending || !allAnswered" @click="answerQuestion()">提交回答</button>
         </div>
       </template>
     </el-dialog>
@@ -211,10 +224,13 @@ const router = useRouter()
 const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
 
-interface QuestionState {
-  question_id: string
+interface QuestionItem {
   question: string
   options: { label: string; description?: string }[]
+}
+interface QuestionState {
+  question_id: string
+  questions: QuestionItem[]
 }
 interface StreamTool {
   id: string
@@ -248,11 +264,16 @@ const streamText = ref('')
 const streamTools = ref<StreamTool[]>([])
 const thinkingSeconds = ref(0)
 let thinkingTimer: number | undefined
-// Question Tool 状态
+// Question Tool 状态（一次可提多个问题，answers 与 questions 一一对应）
 const question = ref<QuestionState | null>(null)
-const questionAnswer = ref('')
+const answers = ref<string[]>([])
 
 const questionOpen = computed(() => !!question.value)
+const allAnswered = computed(() => {
+  const q = question.value
+  if (!q || !q.questions.length) return false
+  return q.questions.every((_, i) => !!(answers.value[i] || '').trim())
+})
 const pendingNotice = computed(() => (sending.value || question.value ? null : draft.value?.pending_question || null))
 
 function renderMd(text: string) {
@@ -265,6 +286,8 @@ function toolName(name: string) {
   if (name === 'list_files') return '列出文件'
   if (name === 'read_file') return '读取文件'
   if (name === 'search_files') return '搜索文件'
+  if (name === 'write_file') return '写入文件'
+  if (name === 'edit_file') return '修改文件'
   return name
 }
 
@@ -272,17 +295,25 @@ function askCalls(m: any) {
   return (m.tool_calls || []).filter((tc: any) => tc.name === 'ask_user')
 }
 
+function questionsSummary(args: any): string {
+  const list = Array.isArray(args?.questions) ? args.questions : []
+  const names = list.map((x: any) => (typeof x === 'string' ? x : x?.question || '')).filter(Boolean)
+  if (names.length > 1) return `共 ${names.length} 个问题：${names[0]} …`
+  if (names.length === 1) return names[0]
+  return args?.question || ''
+}
+
 function toolArgsSummary(tc: any) {
   try {
     const args = JSON.parse(tc.arguments || '{}')
-    return args.question || tc.arguments || ''
+    return questionsSummary(args) || tc.arguments || ''
   } catch {
     return tc.arguments || ''
   }
 }
 
 function describeToolArgs(ev: any): string {
-  if (ev.name === 'ask_user') return ev.arguments?.question || ''
+  if (ev.name === 'ask_user') return questionsSummary(ev.arguments)
   if (ev.name === 'update_profile') {
     const keys = Object.keys(ev.arguments || {})
     return keys.length ? '记录：' + keys.join('、') : ''
@@ -290,14 +321,31 @@ function describeToolArgs(ev: any): string {
   if (ev.name === 'list_files') return ev.arguments?.path || '.'
   if (ev.name === 'read_file') return ev.arguments?.path || ''
   if (ev.name === 'search_files') return `「${ev.arguments?.query || ''}」${ev.arguments?.path ? ' · ' + ev.arguments.path : ''}`
+  if (ev.name === 'write_file') return ev.arguments?.path || ''
+  if (ev.name === 'edit_file') return ev.arguments?.path || ''
   return ''
 }
 
+function normalizeQuestion(p: any): QuestionState | null {
+  if (!p) return null
+  let items: QuestionItem[] = []
+  if (Array.isArray(p.questions)) {
+    items = p.questions
+      .map((x: any) => (typeof x === 'string' ? { question: x, options: [] } : { question: x?.question || '', options: x?.options || [] }))
+      .filter((x: QuestionItem) => !!x.question)
+  }
+  if (!items.length && p.question) items = [{ question: p.question, options: p.options || [] }]
+  if (!items.length || !(p.id || p.question_id)) return null
+  return { question_id: p.id || p.question_id, questions: items }
+}
+
+function setQuestion(p: any) {
+  question.value = normalizeQuestion(p)
+  answers.value = question.value ? question.value.questions.map(() => '') : []
+}
+
 function openQuestionFromPending() {
-  const p = draft.value?.pending_question
-  if (!p || !p.id || !p.question) return
-  question.value = { question_id: p.id, question: p.question, options: p.options || [] }
-  questionAnswer.value = ''
+  setQuestion(draft.value?.pending_question)
 }
 
 function reopenQuestion() {
@@ -385,18 +433,12 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
           lastPrompt.value = lastPrompt.value || ''
         }
       } else if (ev.type === 'question') {
-        question.value = { question_id: ev.question_id, question: ev.question, options: ev.options || [] }
-        questionAnswer.value = ''
+        setQuestion(ev)
       } else if (ev.type === 'done') {
         lastPrompt.value = ev.last_prompt || ''
         draft.value = ev.draft
         if (ev.pending_question && !question.value) {
-          question.value = {
-            question_id: ev.pending_question.id,
-            question: ev.pending_question.question,
-            options: ev.pending_question.options || [],
-          }
-          questionAnswer.value = ''
+          setQuestion(ev.pending_question)
         }
       } else if (ev.type === 'error') {
         error.value = ev.error || 'Agent 调用失败'
@@ -426,19 +468,42 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
 async function send() {
   const text = input.value.trim()
   if (!text || sending.value || !draft.value) return
-  if (question.value) question.value = null
+  if (question.value) {
+    question.value = null
+    answers.value = []
+  }
   input.value = ''
   await submitTurn({ text }, text)
   inputRef.value?.focus()
 }
 
+function pickOption(qi: number, label: string) {
+  const q = question.value
+  if (!q || sending.value) return
+  if (q.questions.length === 1 && q.questions[0].options.length) {
+    // 单问题：点击选项直接提交（保持原有交互）
+    answerQuestion(label)
+    return
+  }
+  answers.value[qi] = label
+}
+
 async function answerQuestion(choice?: string) {
   const q = question.value
   if (!q || sending.value) return
-  const text = (choice ?? questionAnswer.value).trim()
+  let text = ''
+  if (choice !== undefined) {
+    text = choice.trim()
+  } else if (q.questions.length === 1) {
+    text = (answers.value[0] || '').trim()
+  } else {
+    text = q.questions
+      .map((item, i) => `${i + 1}. ${item.question}：${(answers.value[i] || '').trim()}`)
+      .join('\n')
+  }
   if (!text) return
   question.value = null
-  questionAnswer.value = ''
+  answers.value = []
   await submitTurn({ answer: text, question_id: q.question_id }, text)
   inputRef.value?.focus()
 }
@@ -467,12 +532,15 @@ function pickField(i: number) {
 
 function fillSample() {
   const i = draft.value?.index ?? 0
+  const task = draft.value?.values?.[1] || ''
+  const isAudio = /声|音|降噪/.test(task)
+  const isVision = /图|视觉|cnn|image|vision/i.test(task)
   const samples: Record<number, string> = {
     0: '声学实验项目 A',
-    1: draft.value?.values?.[1]?.match(/声|音|降噪/) ? '语音降噪' : 'CNN 图像分类',
+    1: isAudio ? '语音降噪' : isVision ? 'CNN 图像分类' : '文本分类模型微调',
     2: 'CPU · Python 3.11',
     3: '自动生成，训练/验证/测试 8:1:1',
-    4: draft.value?.values?.[1]?.match(/声|音|降噪/) ? 'PESQ、STOI、RTF' : '准确率、F1、延迟',
+    4: isAudio ? 'PESQ、STOI、RTF' : isVision ? '准确率、F1、延迟' : '准确率、困惑度、延迟',
     5: '仅调整训练代码，不修改测试集',
   }
   const idx = i >= 0 ? i : 0

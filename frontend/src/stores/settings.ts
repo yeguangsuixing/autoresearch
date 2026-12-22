@@ -26,7 +26,9 @@ export interface AgentConfigState {
   max_retries?: number
   /** 深度思考开关：default=模型默认，on=开启，off=关闭 */
   thinking_mode?: string
-  /** Agent 本地只读工作目录 */
+  /** 工具调用轮次上限（0 表示不限制） */
+  max_tool_rounds?: number
+  /** 训练工程目录（只读参考；实验改动写入平台为每个实验创建的工作目录） */
   workspace_root?: string
 }
 
@@ -43,6 +45,7 @@ export interface AgentConfigPayload {
   timeout_seconds?: number
   max_retries?: number
   thinking_mode?: string
+  max_tool_rounds?: number
   workspace_root?: string
 }
 

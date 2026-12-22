@@ -124,6 +124,8 @@ def test_agent_settings_and_prompts(session, base_url):
     assert session.page.locator("#opt-temperature").input_value() == "0.4"
     assert session.page.locator("#opt-compact-ratio").input_value() == "0.75"
     assert session.page.locator("#opt-thinking").input_value() == "default"
+    assert session.page.locator("#opt-tool-rounds").input_value() == "0"
+    assert "训练工程目录（只读参考）" in session.page.locator('label:has(#workspace-root)').inner_text()
     session.tid("save-agent").click()
     session.page.wait_for_timeout(600)
     assert "orbit-demo" in session.tid("open-settings").inner_text()
@@ -285,6 +287,9 @@ def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
     assert all(slots[x["slot"] - 1] == x["device"] for x in d["live"])
     assert sum(x["device"] == "GPU 0" for x in d["live"]) == 2
     assert sum(x["device"] == "GPU 2" for x in d["live"]) == 3
+    # 每个实验由平台创建独立工作目录
+    assert all(x["workspace"] and Path(x["workspace"]).is_dir() for x in d["live"])
+    assert all((Path(x["workspace"]) / "EXPERIMENT.md").is_file() for x in d["live"])
     session.page.wait_for_timeout(800)
     assert session.tid("goal-live-count").inner_text() == "5/5"
     session.shot("03-gpu-goal.png")

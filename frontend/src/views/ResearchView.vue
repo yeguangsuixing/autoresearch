@@ -175,6 +175,8 @@
               <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
             </div>
             <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
+            <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
+            <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
           </div>
         </div>
       </div>

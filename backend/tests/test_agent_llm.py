@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ def settings(tmp_path):
         jwt_secret="test-secret-key-for-jwt-signing-0123456789",
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path / "no-dist"),
+        workspace_dir=str(tmp_path / "workspaces"),
         llm_timeout_seconds=5.0,
         llm_max_retries=0,
         llm_retry_backoff_seconds=0.0,
@@ -303,7 +305,26 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
         headers=h_admin1,
         json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "workspace_root": "C:\\definitely-not-exists-orbit-xyz"},
     )
-    assert r.status_code == 422 and "本地工作目录" in r.json()["detail"]
+    assert r.status_code == 422 and "训练工程目录" in r.json()["detail"]
+    # 工具调用轮次上限：默认 0（不限制），可配置且校验范围
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则"},
+    )
+    assert r.status_code == 200 and r.json()["max_tool_rounds"] == 0
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "max_tool_rounds": 5},
+    )
+    assert r.status_code == 200 and r.json()["max_tool_rounds"] == 5
+    r = client.put(
+        "/api/v1/me/agent-config",
+        headers=h_admin1,
+        json={"base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "system_prompt": "规则", "max_tool_rounds": -1},
+    )
+    assert r.status_code == 422 and "工具调用轮次上限" in r.json()["detail"]
     # 最大输出 tokens 上限为 65536（64K）
     r = client.put(
         "/api/v1/me/agent-config",
@@ -684,23 +705,21 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     tool_msg = next(m for m in msgs if m["role"] == "tool")
     assert tool_msg["tool_call_id"] == "call_1" and "已记录" in tool_msg["content"]
 
-    # 模型给出不符合领域的任务 → 工具结果标记未采纳（不写入研究任务，环境正常写入）
+    # 研究任务不再限定图像/声学：任意任务描述都可写入，后端自动匹配通用指标模板
     state = {"n": 0}
 
     def handler2(request: httpx.Request) -> httpx.Response:
         state["n"] += 1
         if state["n"] == 1:
-            return _sse_response(*_sse_tool("update_profile", {"任务": "提升模型精度", "环境": "CPU · Python 3.11"}, call_id="call_2"))
+            return _sse_response(*_sse_tool("update_profile", {"任务": "文本分类模型微调", "环境": "CPU · Python 3.11"}, call_id="call_2"))
         return _sse_response(*_sse_text("已了解你的需求。"))
 
     install_llm(handler2)
-    events = _post_stream(client, h_admin1, d["id"], {"text": "做分类，CPU 环境"})
+    events = _post_stream(client, h_admin1, d["id"], {"text": "做文本分类，CPU 环境"})
     results = [e for e in events if e["type"] == "tool_result"]
-    assert len(results) == 1 and results[0]["ok"] is False and "未采纳：研究任务" in results[0]["summary"]
+    assert len(results) == 1 and results[0]["ok"] is True and "已记录：研究任务、运行环境" in results[0]["summary"]
     done = events[-1]
-    assert done["draft"]["values"][1] == "" and done["draft"]["values"][2] == "CPU · Python 3.11"
-    tool_msgs = [m for m in done["draft"]["messages"] if m["role"] == "tool"]
-    assert "未采纳：研究任务" in tool_msgs[-1]["ui"]["summary"]
+    assert done["draft"]["values"][1] == "文本分类模型微调" and done["draft"]["values"][2] == "CPU · Python 3.11"
 
     # 上游失败 → 流式 error 事件带具体报错，不回退规则助手，也不写入字段
     install_llm(lambda request: httpx.Response(500, json={"error": {"message": "upstream down"}}))
@@ -709,7 +728,7 @@ def test_draft_chat_streams_with_tools_and_errors(client, h_admin1, app, install
     assert "HTTP 500" in events[-1]["error"] and "upstream down" in events[-1]["error"]
     assert not any(e["type"] == "done" for e in events)
     draft = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
-    assert draft["values"][1] == ""
+    assert draft["values"][1] == "文本分类模型微调"  # 失败调用不写入字段，保留此前已记录的任务
     assert all("已回退内置助手" not in (m.get("content") or "") for m in draft["messages"])
     # 非流式 /messages 同样直接报错（502 + 具体原因）
     r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": "任务：CNN 图像分类"})
@@ -765,7 +784,7 @@ def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, ena
     d2 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     events2 = _post_stream(client, h_admin1, d2["id"], {"text": "读一下这个文件"})
     res2 = next(e for e in events2 if e["type"] == "tool_result")
-    assert res2["ok"] is False and ("超出允许范围" in res2["summary"] or "未配置本地工作目录" in res2["summary"])
+    assert res2["ok"] is False and ("超出允许范围" in res2["summary"] or "未配置训练工程目录" in res2["summary"])
 
     # 配置工作目录后可用相对路径读取
     cfg = configure_agent(client, h_admin1, workspace_root=str(proj))
@@ -795,11 +814,13 @@ def test_draft_question_tool_pauses_and_resumes(client, h_admin1, app, install_l
         if last.get("role") == "tool" and last.get("tool_call_id") == "ask_1":
             return _sse_response(*_sse_text("明白了，研究对象是语音降噪。"))
         return _sse_response(*_sse_tool("ask_user", {
-            "question": "这个项目主要处理什么任务？",
-            "options": [
-                {"label": "CNN 图像分类", "description": "视觉任务"},
-                {"label": "语音降噪", "description": "声学任务"},
-            ],
+            "questions": [{
+                "question": "这个项目主要处理什么任务？",
+                "options": [
+                    {"label": "CNN 图像分类", "description": "视觉任务"},
+                    {"label": "语音降噪", "description": "声学任务"},
+                ],
+            }],
         }, call_id="ask_1"))
 
     install_llm(handler)
@@ -807,10 +828,12 @@ def test_draft_question_tool_pauses_and_resumes(client, h_admin1, app, install_l
     events = _post_stream(client, h_admin1, d["id"], {"text": "帮我建个项目"})
     q = next(e for e in events if e["type"] == "question")
     assert q["question"] == "这个项目主要处理什么任务？" and len(q["options"]) == 2
+    assert len(q["questions"]) == 1 and q["questions"][0]["question"] == "这个项目主要处理什么任务？"
     assert q["options"][1]["label"] == "语音降噪" and q["options"][1]["description"] == "声学任务"
     done = events[-1]
     assert done["type"] == "done" and done["pending_question"]["id"] == q["question_id"]
     assert done["pending_question"]["question"] == "这个项目主要处理什么任务？"
+    assert done["pending_question"]["questions"][0]["question"] == "这个项目主要处理什么任务？"
     assert done["draft"]["pending_question"]["id"] == q["question_id"]
     assert done["draft"]["messages"][-1]["tool_calls"][0]["name"] == "ask_user"
     # 刷新草稿后仍能取到待回答问题
@@ -968,6 +991,8 @@ def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, ins
         def handler(request: httpx.Request) -> httpx.Response:
             prompt = _prompt_of(request)
             seen.append(prompt)
+            if "你在实验工作目录中工作" in prompt:
+                return httpx.Response(200, json=chat_body("已检查工作目录，无需改动。"))
             assert "指派唯一实验改动" in prompt
             return _json_reply(DISPATCH_IDEA)
 
@@ -981,11 +1006,19 @@ def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, ins
         assert "假设：剪枝后延迟下降" in live[0]["prompt_snapshot"]
         assert "协调者指派「通道剪枝」" in detail["log"][0]
         assert "可选方向" in seen[0] and "几何增强" in seen[0] and "【协调者 → 实验 Agent】" in seen[0]
+        # 派发后会创建实验工作目录并调用实验 Agent 在工作目录中实现改动
+        ws_prompt = next(p for p in seen if "你在实验工作目录中工作" in p)
+        assert "实验工作目录（唯一可写）" in ws_prompt and "训练工程目录（只读参考）" in ws_prompt
+        assert live[0]["workspace"] and Path(live[0]["workspace"]).is_dir()
+        assert (Path(live[0]["workspace"]) / "EXPERIMENT.md").is_file()
+        assert live[0]["workspace_note"] == "已检查工作目录，无需改动。"
         with app.state.session_factory() as db:
             from app.models import AgentRun
 
             run = db.scalars(select(AgentRun).where(AgentRun.kind == "dispatch").order_by(AgentRun.id.desc())).first()
             assert run.status == "ok" and run.result["serial"] == 1 and run.result["idea"]["title"] == "通道剪枝"
+            ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
+            assert ws_run is not None and ws_run.status == "ok" and ws_run.result["serial"] == 1
 
         # 上游失败 → 接口直接 502 报错（带具体错误），不回退内置轮换或 Agent 规划
         install_llm(lambda request: httpx.Response(500, json={"error": {"message": "coordinator down"}}))
@@ -1042,6 +1075,8 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             if "向协调者提交回报" in prompt:
                 report_calls.append(prompt)
                 return _json_reply({"report": "本次实验验证了剪枝假设，延迟下降。", "lesson": "第一层剪枝 20% 延迟下降明显", "next_step": "建议复验"})
+            if "你在实验工作目录中工作" in prompt:
+                return httpx.Response(200, json=chat_body("已检查工作目录，无需改动。"))
             return _json_reply(DISPATCH_IDEA)
 
         install_llm(handler)
@@ -1080,6 +1115,8 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             if "向协调者提交回报" in prompt:
                 state["report"] = True
                 return httpx.Response(502, json={"error": {"message": "report model down"}})
+            if "你在实验工作目录中工作" in prompt:
+                return httpx.Response(200, json=chat_body("已检查工作目录，无需改动。"))
             return _json_reply(DISPATCH_IDEA)
 
         install_llm(flaky)
@@ -1166,3 +1203,254 @@ def test_roles_disabled_keeps_builtin_templates(client, h_admin1, install_llm):
     detail = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1).json()
     assert "协调者指派" not in detail["log"][0] and "Agent 规划" not in detail["live"][0]["prompt_snapshot"]
     assert calls == []
+
+
+def test_ask_user_multiple_questions(client, h_admin1, app, install_llm, enable_roles):
+    """ask_user 一次可以提多个问题：SSE/pending_question 带 questions 数组，回答后整体回传给模型。"""
+    configure_agent(client, h_admin1)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        last = body["messages"][-1]
+        if last.get("role") == "tool" and last.get("tool_call_id") == "ask_multi":
+            return _sse_response(*_sse_text("明白了：文本分类任务，CPU 训练，不用自定义指标。"))
+        return _sse_response(*_sse_tool("ask_user", {"questions": [
+            {"question": "这个项目主要处理什么任务？", "options": [
+                {"label": "文本分类", "description": "NLP 分类"},
+                {"label": "语音降噪", "description": "声学任务"},
+            ]},
+            {"question": "你希望在什么硬件上训练？"},
+            {"question": "是否需要自定义指标？", "options": [{"label": "是"}, {"label": "否"}]},
+        ]}, call_id="ask_multi"))
+
+    install_llm(handler)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": "帮我建个项目"})
+    q = next(e for e in events if e["type"] == "question")
+    assert len(q["questions"]) == 3
+    assert q["questions"][0]["question"] == "这个项目主要处理什么任务？" and len(q["questions"][0]["options"]) == 2
+    assert q["questions"][1] == {"question": "你希望在什么硬件上训练？", "options": []}
+    assert q["questions"][2]["question"] == "是否需要自定义指标？"
+    # 兼容旧字段：第一个问题
+    assert q["question"] == "这个项目主要处理什么任务？" and q["options"][0]["label"] == "文本分类"
+    done = events[-1]
+    assert done["type"] == "done" and done["pending_question"]["id"] == q["question_id"]
+    assert len(done["pending_question"]["questions"]) == 3
+    assert done["pending_question"]["question"] == "这个项目主要处理什么任务？"
+    reloaded = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
+    assert len(reloaded["pending_question"]["questions"]) == 3
+
+    # 超过 6 个问题只保留前 6 个
+    def handler_many(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["messages"][-1].get("role") == "tool":
+            return _sse_response(*_sse_text("收到。"))
+        return _sse_response(*_sse_tool("ask_user", {"questions": [f"问题 {i}" for i in range(1, 9)]}, call_id="ask_many"))
+
+    install_llm(handler_many)
+    d_many = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    ev_many = _post_stream(client, h_admin1, d_many["id"], {"text": "多问几个"})
+    q_many = next(e for e in ev_many if e["type"] == "question")
+    assert [x["question"] for x in q_many["questions"]] == [f"问题 {i}" for i in range(1, 7)]
+
+    # 回答（前端把多个答案合成一段文本）→ 作为 ask_user 的 tool 结果续接
+    install_llm(handler)
+    answer = "1. 这个项目主要处理什么任务？：文本分类\n2. 你希望在什么硬件上训练？：CPU\n3. 是否需要自定义指标？：否"
+    events = _post_stream(client, h_admin1, d["id"], {"answer": answer, "question_id": q["question_id"]})
+    text = "".join(e.get("delta", "") for e in events if e["type"] == "text")
+    assert "明白了" in text and events[-1]["type"] == "done"
+    done = events[-1]
+    assert done["type"] == "done" and done["pending_question"] is None
+    tool_msgs = [m for m in done["draft"]["messages"] if m["role"] == "tool"]
+    assert tool_msgs[-1]["tool_call_id"] == "ask_multi" and tool_msgs[-1]["content"] == answer
+    assert seen[-1]["messages"][-1]["role"] == "tool" and seen[-1]["messages"][-1]["content"] == answer
+
+
+def test_tool_round_limit_configurable(client, h_admin1, app, install_llm, enable_roles):
+    """工具调用轮次上限由用户配置：达到上限报错并提示设置入口；0 表示不限制。"""
+    configure_agent(client, h_admin1, max_tool_rounds=2)
+    calls = {"n": 0}
+
+    def always_tool(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _sse_response(*_sse_tool("list_files", {"path": "."}, call_id=f"lf{calls['n']}"))
+
+    install_llm(always_tool)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d["id"], {"text": "看看目录"})
+    assert events[-1]["type"] == "error"
+    assert "已达到工具调用轮次上限（2）" in events[-1]["error"]
+    assert "工具调用轮次上限" in events[-1]["error"] and "设为 0 表示不限制" in events[-1]["error"]
+    assert calls["n"] == 2
+
+    # 设为 0：连续 3 轮工具调用后仍可继续，直到模型给出最终回复
+    configure_agent(client, h_admin1, max_tool_rounds=0)
+    calls["n"] = 0
+
+    def three_then_text(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            return _sse_response(*_sse_tool("list_files", {"path": "."}, call_id=f"lf{calls['n']}"))
+        return _sse_response(*_sse_text("查看完成。"))
+
+    install_llm(three_then_text)
+    d2 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events = _post_stream(client, h_admin1, d2["id"], {"text": "看看目录"})
+    assert events[-1]["type"] == "done" and calls["n"] == 4
+    text = "".join(e.get("delta", "") for e in events if e["type"] == "text")
+    assert "查看完成" in text
+
+
+def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app, install_llm, tmp_path):
+    """每个实验由平台创建独立工作目录：从训练工程目录复制轻量代码/配置（只读参考），实验 Agent 只能在工作目录内写文件。"""
+    from app.models import AgentRun, Experiment
+    from app.services.goals import run_tick
+
+    train_dir = tmp_path / "train_project"
+    (train_dir / "sub").mkdir(parents=True)
+    (train_dir / "data").mkdir()
+    (train_dir / "train.py").write_text("def main():\n    print('train')\n", encoding="utf-8")
+    (train_dir / "config.yaml").write_text("lr: 0.001\nbatch: 32\n", encoding="utf-8")
+    (train_dir / "sub" / "model.py").write_text("class Net:\n    pass\n", encoding="utf-8")
+    (train_dir / "data" / "raw.bin").write_bytes(b"\x00\x01\x02")
+    (train_dir / "weights.pt").write_bytes(b"not copied")
+    (train_dir / "big.txt").write_text("x" * (200 * 1024), encoding="utf-8")
+    (train_dir / ".hidden").write_text("skip", encoding="utf-8")
+
+    configure_agent(client, h_admin1, workspace_root=str(train_dir))
+    p = create_project(client, h_admin1, name="工作目录项目")
+    g = create_goal(client, h_admin1, p["id"], name="工作目录目标", target=[99.9, None, None], concurrency=1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        ws_state = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            prompt = _prompt_of(request)
+            if "向协调者提交回报" in prompt:
+                return _json_reply({"report": "已在工作目录内完成改动。", "lesson": "在工作目录内调整学习率", "next_step": "复验"})
+            if "你在实验工作目录中工作" in prompt:
+                ws_state["n"] += 1
+                n = ws_state["n"]
+                if n == 1:
+                    return _sse_response(*_sse_tool("edit_file", {
+                        "path": "config.yaml", "old_string": "lr: 0.001", "new_string": "lr: 0.002",
+                    }, call_id="ws1"))
+                if n == 2:  # 写训练工程目录 → 只读参考，拒绝
+                    return _sse_response(*_sse_tool("write_file", {
+                        "path": str(train_dir / "hack.py"), "content": "x = 1\n",
+                    }, call_id="ws2"))
+                if n == 3:  # 写到工作目录之外 → 拒绝
+                    return _sse_response(*_sse_tool("write_file", {
+                        "path": "../escape.txt", "content": "x = 1\n",
+                    }, call_id="ws3"))
+                if n == 4:
+                    return _sse_response(*_sse_tool("write_file", {
+                        "path": "notes/plan.md", "content": "# 计划\n- 学习率 0.002\n",
+                    }, call_id="ws4"))
+                return _sse_response(*_sse_text("已修改 config.yaml 并新建 notes/plan.md。"))
+            assert "指派唯一实验改动" in prompt
+            return _json_reply(DISPATCH_IDEA)
+
+        install_llm(handler)
+        r = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1)
+        assert r.status_code == 200, r.text
+        live = r.json()["live"][0]
+        ws = Path(live["workspace"])
+        assert ws.is_dir() and ws == Path(app.state.settings.workspace_dir).resolve() / f"p{p['id']}" / f"g{g['id']}" / "exp-000001"
+        assert live["workspace_note"] == "已修改 config.yaml 并新建 notes/plan.md。"
+        # 轻量代码/配置被复制，数据、权重、大文件与隐藏文件不复制
+        assert (ws / "train.py").read_text(encoding="utf-8").startswith("def main")
+        assert (ws / "sub" / "model.py").is_file() and (ws / "sub" / "model.py").read_text(encoding="utf-8").startswith("class Net")
+        assert not (ws / "data").exists() and not (ws / "weights.pt").exists() and not (ws / "big.txt").exists() and not (ws / ".hidden").exists()
+        manifest = (ws / "EXPERIMENT.md").read_text(encoding="utf-8")
+        assert "工作目录项目" in manifest and "通道剪枝" in manifest and "对第一层卷积剪掉 20% 通道" in manifest
+        assert str(train_dir.resolve()) in manifest and "复制了 3 个文本/代码文件" in manifest and "跳过了 1 个超过" in manifest
+        # 实验 Agent 的改动只落在工作目录；训练工程目录保持原样
+        assert (ws / "config.yaml").read_text(encoding="utf-8") == "lr: 0.002\nbatch: 32\n"
+        assert (train_dir / "config.yaml").read_text(encoding="utf-8") == "lr: 0.001\nbatch: 32\n"
+        assert (ws / "notes" / "plan.md").is_file() and not (train_dir / "hack.py").exists()
+        assert not (ws.parent / "escape.txt").exists()
+        # 拒绝写只读参考目录 / 越界路径的提示确实回传给了模型
+        ws_msgs = ws_state["n"]
+        assert ws_msgs == 5
+        # 暂停目标，避免实验完成后后台 tick 自动派发下一个实验
+        assert client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1).status_code == 200
+
+        with app.state.session_factory() as db:
+            for _ in range(60):
+                run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
+                exp = db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).first()
+                if exp and exp.state == "completed":
+                    break
+            assert exp is not None and exp.state == "completed"
+            exp_id = exp.id
+            ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
+            assert ws_run is not None and ws_run.status == "ok"
+            assert ws_run.result["files"] == ["config.yaml", "notes/plan.md"] and ws_run.result["rounds"] == 5
+            assert "训练工程目录是只读参考，不能修改" in (ws_run.prompt or "") and "只能修改实验工作目录内的文件" in (ws_run.prompt or "")
+
+        report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
+        assert report["experiment"]["workspace"] == str(ws)
+        assert report["experiment"]["workspace_note"] == "已修改 config.yaml 并新建 notes/plan.md。"
+        plan = next(s for s in report["sections"] if s["key"] == "plan")
+        assert any(b["type"] == "p" and str(ws) in b["text"] for b in plan["blocks"])
+        assert any(b["type"] == "prompt" and b["title"] == "实验 Agent 在工作目录中的改动记录" for b in plan["blocks"])
+        run_sec = next(s for s in report["sections"] if s["key"] == "run")
+        kv = next(b for b in run_sec["blocks"] if b["type"] == "kv")
+        assert ["实验工作目录", str(ws)] in kv["rows"]
+        assert f"cd {ws}" in next(b for b in run_sec["blocks"] if b["type"] == "code")["text"]
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_generic_domain_project_and_custom_metrics(client, h_admin1, app):
+    """研究任务不再限定图像/声学：其他任务自动归为通用领域，并按用户写出的指标名自定义指标。"""
+    from app.models import Experiment
+    from app.services.goals import run_tick
+    from app.services.projects import detect_domain, resolve_metrics
+
+    assert detect_domain("CNN 图像分类") == 0 and detect_domain("语音降噪") == 1 and detect_domain("文本分类模型微调") == 2
+    assert resolve_metrics(2, "准确率、困惑度、延迟") == (["准确率", "困惑度", "延迟"], [0, 1, 2])
+    assert resolve_metrics(2, "ROUGE-L；BLEU") == (["ROUGE-L", "BLEU", "耗时 ms"], [0, 1])
+    assert resolve_metrics(0, "准确率、F1、延迟") == (None, [0, 1, 2])
+    assert resolve_metrics(1, "PESQ、STOI") == (None, [0, 1])
+
+    configure_agent(client, h_admin1)  # 角色默认关闭 → 内置模板仿真（不访问模型）
+    p = create_project(client, h_admin1, name="文本分类项目", task="文本分类模型微调", metrics="准确率、困惑度、延迟")
+    assert p["domain"] == 2 and p["metric_names"] == ["准确率", "困惑度", "延迟"] and p["metric_keys"] == [0, 1, 2]
+    g = create_goal(client, h_admin1, p["id"], name="提升文本分类效果", target=[0.95, None, None], concurrency=1)
+    assert g["metric_names"] == ["准确率", "困惑度", "延迟"] and g["labels"] == ["准确率", "困惑度", "延迟"]
+    assert "准确率" in g["desc"] and "F1" not in g["desc"]
+
+    r = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    assert detail["metric_names"] == ["准确率", "困惑度", "延迟"]
+    live = detail["live"][0]
+    assert live["workspace"] and (Path(live["workspace"]) / "EXPERIMENT.md").is_file()
+    # 任务书与报告都使用用户自定义的指标名
+    assert "准确率" in live["prompt_snapshot"] and "困惑度" in live["prompt_snapshot"]
+
+    with app.state.session_factory() as db:
+        for _ in range(80):
+            run_tick(db, settings=app.state.settings, transport=None)
+            exp = db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).first()
+            if exp and exp.state == "completed":
+                break
+        assert exp is not None and exp.state == "completed"
+        exp_id = exp.id
+
+    report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
+    assert report["metric_names"] == ["准确率", "困惑度", "延迟"]
+    result_sec = next(s for s in report["sections"] if s["key"] == "result")
+    table = next(b for b in result_sec["blocks"] if b["type"] == "metrics_table")
+    assert [row[0] for row in table["rows"]] == ["准确率", "困惑度", "延迟"]
+    # 第 3 个指标按越低越好处理（≤ 目标）
+    assert table["rows"][2][4].startswith("≤ ") or table["rows"][2][4] == "—"
+    curve = next(b for b in result_sec["blocks"] if b["type"] == "curve")
+    assert curve["metric"] == "准确率"
+    detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+    assert detail["metric_names"] == ["准确率", "困惑度", "延迟"]
+

@@ -46,8 +46,10 @@ class AgentConfig(Base):
     max_retries = Column(Integer, nullable=True)
     # 深度思考开关（enable_thinking）：None=模型默认，True=开启，False=关闭
     enable_thinking = Column(Boolean, nullable=True)
-    # Agent 本地只读工作目录（文件工具可访问的范围）
+    # 训练工程目录（只读参考）：Agent 只读探索用户自己的训练目录，派发实验时作为实验工作目录的初始代码来源
     workspace_root = Column(String(500), nullable=True)
+    # 工具调用轮次上限：0 或 NULL 表示不限制
+    max_tool_rounds = Column(Integer, nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     user = relationship("User", back_populates="agent_config")
 
@@ -69,10 +71,12 @@ class Project(Base):
     firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     name = Column(String(200), nullable=False)
-    domain = Column(Integer, nullable=False, default=0)  # 0 vision, 1 acoustic
+    domain = Column(Integer, nullable=False, default=0)  # 0 视觉, 1 声学, 2 通用（按任务自动匹配的指标模板）
     share = Column(Boolean, default=False)
     info = Column(JSON, nullable=False, default=list)
     metric_keys = Column(JSON, nullable=False, default=lambda: [0, 1, 2])
+    # 自定义指标名（3 项，与 metric_keys 下标对应）；为空时使用领域默认指标名
+    metric_names = Column(JSON, nullable=True)
     base_metrics = Column(JSON, nullable=False, default=list)
     current_version_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
@@ -184,6 +188,9 @@ class Experiment(Base):
     prev = Column(JSON, nullable=True)
     result = Column(String(30), nullable=True)
     note = Column(Text, default="")
+    # 该实验独立的工作目录（平台创建；实验 Agent 只在此目录内修改代码/配置）与 Agent 改动摘要
+    workspace = Column(String(500), nullable=True)
+    workspace_note = Column(Text, nullable=True)
     logs = Column(JSON, nullable=False, default=list)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
@@ -240,7 +247,7 @@ class AgentRun(Base):
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    kind = Column(String(20), nullable=False, default="plan")  # plan | goal_brief | dispatch | experiment
+    kind = Column(String(20), nullable=False, default="plan")  # plan | goal_brief | dispatch | workspace | experiment
     provider = Column(String(160), nullable=False, default="")
     base_url = Column(String(500), nullable=False, default="")
     model = Column(String(160), nullable=False, default="")

@@ -46,74 +46,88 @@ PLANNABLE_STATES = ("待开始", "研究中", "已暂停", "干预中")
 
 ROLE_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 
-DRAFT_TOOL_RULE = """你可以调用以下工具：
-- update_profile：当用户在本轮明确给出或确认了项目档案字段时调用，只填入用户本轮给出的字段（名称 / 任务 / 环境 / 数据 / 指标 / 约束）。后端会校验领域与指标并写回草稿。
-- ask_user（Question Tool）：当缺少关键信息、需要用户确认或做选择时调用；提供 question 与可选的 options（每项含 label 与可选 description）。调用后本轮对话暂停，界面会弹出问题等待用户回答。
-- list_files / read_file / search_files：只读查看本地文件（列目录、读文本文件、按关键词搜索）。用户消息中给出本地路径（例如「分析一下现在的训练工程：G:\\...」）时，先用这些工具读取工程结构和关键脚本再回答，不要声称无法访问本地文件；相对路径基于本地工作目录，也可以直接使用完整路径。
+DRAFT_TOOL_RULE = """可用工具：
+- update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），后端校验后写回草稿。
+- ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
+- list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。
 要求：
-- 回复使用中文 Markdown，简洁友好；不要输出 JSON。
-- 用户未提供的字段不要编造；同一字段的相同值不要重复记录。
-- 任务只能是「CNN 图像分类 / 计算机视觉」或「语音降噪 / 声学」之一；修改已有项目时不能改变领域。
-- 指标需落在对应领域：图像为 准确率、F1、延迟；语音为 PESQ、STOI、RTF。
-- 信息齐全时提示用户核对档案并点击确认；需要追问时优先调用 ask_user，一次只问一个最关键的问题。
-- 分析本地训练工程时，先用 list_files 查看根目录，再优先读取 README、入口脚本和配置文件；不要逐个列出所有无关子目录，尽量在 8 轮工具调用内给出结论。"""
+- 中文 Markdown 回复，简洁友好，不输出 JSON。
+- 不编造用户未提供的字段；相同值不重复记录。
+- 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（图像类默认 准确率/F1/延迟，语音类默认 PESQ/STOI/RTF，其他默认 主指标/次指标/耗时 ms，也可按用户写出的指标名自定义，最多 3 个，第 3 个按越低越好）。修改已有项目不能改变领域。
+- 信息齐全时提示用户核对并确认；需要追问时优先用 ask_user。
+- 训练工程目录只是只读参考；每个实验由平台创建独立工作目录，实验 Agent 只在该工作目录修改代码/配置。"""
 
-DRAFT_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "update_profile",
-            "description": "记录/更新用户本轮明确给出的项目档案字段（只填用户给出的字段）。字段名可用：名称、任务、环境、数据、指标、约束。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "名称": {"type": "string", "description": "项目名称（不超过 80 字）"},
-                    "任务": {"type": "string", "description": "研究任务：CNN 图像分类 或 语音降噪"},
-                    "环境": {"type": "string", "description": "运行环境，例如 CPU · Python 3.11"},
-                    "数据": {"type": "string", "description": "数据与划分"},
-                    "指标": {"type": "string", "description": "图像：准确率、F1、延迟；语音：PESQ、STOI、RTF"},
-                    "约束": {"type": "string", "description": "执行与约束"},
-                },
-                "additionalProperties": False,
+UPDATE_PROFILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "update_profile",
+        "description": "记录/更新用户本轮明确给出的项目档案字段（只填用户给出的字段）。字段名可用：名称、任务、环境、数据、指标、约束。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "名称": {"type": "string", "description": "项目名称（不超过 80 字）"},
+                "任务": {"type": "string", "description": "研究任务，自由填写（如 CNN 图像分类、语音降噪、文本分类、推荐模型等）"},
+                "环境": {"type": "string", "description": "运行环境，例如 CPU · Python 3.11"},
+                "数据": {"type": "string", "description": "数据与划分"},
+                "指标": {"type": "string", "description": "希望跟踪的指标（最多 3 个；图像类默认 准确率、F1、延迟；语音类默认 PESQ、STOI、RTF；其他任务填写自己的指标名，第 3 个按越低越好处理）"},
+                "约束": {"type": "string", "description": "执行与约束"},
             },
+            "additionalProperties": False,
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "ask_user",
-            "description": "Question Tool：向用户提出一个问题并暂停等待回答。用于缺少关键信息、需要确认或让用户在选项中选择。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "给用户看的问题"},
-                    "options": {
-                        "type": "array",
-                        "description": "可选选项（最多 6 个）；用户也可以在界面自由输入回答",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {"type": "string"},
-                                "description": {"type": "string"},
+}
+
+ASK_USER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "ask_user",
+        "description": "Question Tool：向用户提问并暂停等待回答。一次可提出 1–6 个问题（questions 数组），每个问题可带 options；用户也可以在界面自由输入回答。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "description": "要问用户的问题列表（一次可以问多个）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "给用户看的问题"},
+                            "options": {
+                                "type": "array",
+                                "description": "可选选项（最多 6 个）；用户也可以在界面自由输入回答",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
+                                    },
+                                    "required": ["label"],
+                                },
                             },
-                            "required": ["label"],
                         },
+                        "required": ["question"],
+                        "additionalProperties": False,
                     },
                 },
-                "required": ["question"],
-                "additionalProperties": False,
             },
+            "required": ["questions"],
+            "additionalProperties": False,
         },
     },
+}
+
+FILE_READ_TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "列出本地工作目录中的文件与子目录（只读）。",
+            "description": "列出目录中的文件与子目录（只读）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "相对工作目录的路径，默认当前目录"},
+                    "path": {"type": "string", "description": "相对基准目录的路径，默认当前目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
                 },
                 "additionalProperties": False,
@@ -124,11 +138,11 @@ DRAFT_TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "读取本地工作目录中的文本文件内容（只读，可指定起止行号）。",
+            "description": "读取文本文件内容（只读，可指定起止行号）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "相对工作目录的文件路径"},
+                    "path": {"type": "string", "description": "相对基准目录的文件路径"},
                     "start_line": {"type": "integer", "description": "起始行号（从 1 开始，可选）"},
                     "end_line": {"type": "integer", "description": "结束行号（含，可选）"},
                 },
@@ -141,12 +155,12 @@ DRAFT_TOOLS = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "在本地工作目录中按关键词搜索文本文件内容（只读）。",
+            "description": "按关键词搜索文本文件内容（只读）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "要搜索的关键词"},
-                    "path": {"type": "string", "description": "相对工作目录的子目录或文件，默认整个工作目录"},
+                    "path": {"type": "string", "description": "相对基准目录的子目录或文件，默认整个基准目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
                 },
                 "required": ["query"],
@@ -155,6 +169,53 @@ DRAFT_TOOLS = [
         },
     },
 ]
+
+FILE_WRITE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "在实验工作目录内新建或覆盖文本文件（自动创建父目录）。只能写入实验工作目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
+                    "content": {"type": "string", "description": "完整的文件内容"},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "在实验工作目录内对已有文本文件做精确字符串替换（old_string 必须在文件中唯一，或用 replace_all 替换全部）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
+                    "old_string": {"type": "string", "description": "要被替换的原文本（需与文件内容完全一致）"},
+                    "new_string": {"type": "string", "description": "替换后的新文本"},
+                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配项，默认 false"},
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+DRAFT_TOOLS = [UPDATE_PROFILE_TOOL, ASK_USER_TOOL, *FILE_READ_TOOLS]
+WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS]
+
+WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
+- 实验工作目录（唯一可写）：{workspace}
+- 训练工程目录（只读参考）：{source}
+- 用 list_files / read_file / search_files 查看工作目录与参考目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
+- 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验改动，只输出如下 JSON：
 {
@@ -274,6 +335,8 @@ DEFAULT_OPTIONS = {
     "max_output_tokens": 1600,
     "timeout_seconds": 45.0,
     "max_retries": 1,
+    # 工具调用轮次上限：0 表示不限制
+    "max_tool_rounds": 0,
 }
 
 
@@ -291,6 +354,7 @@ def option_defaults(settings) -> dict:
         "max_output_tokens": DEFAULT_OPTIONS["max_output_tokens"],
         "timeout_seconds": float(getattr(settings, "llm_timeout_seconds", 45.0) or 45.0),
         "max_retries": int(getattr(settings, "llm_max_retries", 1) or 0),
+        "max_tool_rounds": DEFAULT_OPTIONS["max_tool_rounds"],
     }
 
 
@@ -313,6 +377,8 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
         opts["timeout_seconds"] = float(cfg.timeout_seconds)
     if cfg.max_retries is not None:
         opts["max_retries"] = int(cfg.max_retries)
+    if getattr(cfg, "max_tool_rounds", None) is not None:
+        opts["max_tool_rounds"] = int(cfg.max_tool_rounds)
     return opts
 
 
@@ -503,7 +569,7 @@ def test_connection(
 
 
 def _plan_context(db: Session, goal: Goal) -> dict:
-    from app.services.sim import IDEAS, NAMES, fmt_metrics
+    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
 
     project = goal.project
     domain = project.domain
@@ -516,9 +582,9 @@ def _plan_context(db: Session, goal: Goal) -> dict:
     return {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
-        "领域": "语音降噪" if domain == 1 else "图像分类",
+        "领域": domain_label(domain),
         "可选方向": list(IDEAS[domain]),
-        "指标": list(NAMES[domain]),
+        "指标": metric_names(project),
         "目标阈值": goal.target,
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "实验统计": {
@@ -833,8 +899,10 @@ def _draft_context(db: Session, draft) -> dict:
     if draft.kind == "modify" and draft.project_id:
         proj = db.get(Project, draft.project_id)
         if proj:
+            from app.services.sim import domain_label
+
             ctx["项目原档案"] = list(proj.info or [])
-            ctx["项目领域"] = "语音降噪" if proj.domain else "图像分类"
+            ctx["项目领域"] = domain_label(proj.domain)
     return ctx
 
 
@@ -842,25 +910,29 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
     role_idx = 1 if draft.kind == "modify" else 0
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
-    text = (
-        system_prompt
-        + "\n\n" + DRAFT_TOOL_RULE
-        + f"\n\n【{prompts.ROLES[role_idx]}】角色说明（模板）：\n{templates[role_idx]}"
-    )
+    # 摘要放在靠前位置：上下文窗口较小时系统提示会被裁剪，摘要不能丢
+    text = system_prompt
     summary = (draft.context_summary or "").strip()
     if summary:
         text += "\n\n【早前对话摘要】\n" + summary
+    text += (
+        "\n\n" + DRAFT_TOOL_RULE
+        + f"\n\n【{prompts.ROLES[role_idx]}】角色说明（模板）：\n{templates[role_idx]}"
+    )
     root = _workspace_root_for(db, user_id)
     if root is not None:
         text += (
-            f"\n\n本地工作目录：{root}\n"
+            f"\n\n训练工程目录（只读参考）：{root}\n"
             "你可以用 list_files / read_file / search_files 只读查看该目录下的文件，也可以访问用户在本对话消息中明确给出的本地路径。"
             "涉及本地脚本、配置或数据说明时先读取再回答，不要声称无法访问本地文件。"
+            "该目录只是只读参考，不能修改；每个实验由平台在派发时创建独立的实验工作目录（训练工程目录中的代码/配置文件会复制过去），"
+            "实验 Agent 只在该工作目录里修改代码或配置。"
         )
     else:
         text += (
-            "\n\n当前未配置本地工作目录；用户在本对话消息中明确给出的本地路径可以直接用 list_files / read_file / search_files 只读访问，"
-            "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示他提供路径或在「Agent 设置」填写本地工作目录。"
+            "\n\n当前未配置训练工程目录（只读参考）；用户在本对话消息中明确给出的本地路径可以直接用 list_files / read_file / search_files 只读访问，"
+            "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示他提供路径或在「Agent 设置」填写训练工程目录。"
+            "每个实验由平台在派发时创建独立的实验工作目录，实验 Agent 只在该工作目录里修改代码或配置。"
         )
     return text
 
@@ -880,24 +952,27 @@ def _parse_tool_args(raw: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-# ---------- 本地只读文件工具（范围：配置的工作目录 + 用户消息中提到的路径） ----------
+# ---------- 本地文件工具 ----------
+# 草稿对话：只读（训练工程目录 + 用户消息中提到的路径）；
+# 实验 Agent：只读训练工程目录与实验工作目录，只写实验工作目录。
 WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
 MAX_FILE_BYTES = 512 * 1024
 MAX_READ_LINES = 200
 MAX_TOOL_OUTPUT = 16000
+MAX_WRITE_BYTES = 256 * 1024
 
 
 def normalize_workspace_root(value: str | None) -> str:
-    """规范化并校验用户配置的本地工作目录；空字符串表示不启用持久工作目录。"""
+    """规范化并校验用户配置的训练工程目录（只读参考）；空字符串表示不配置。"""
     raw = (value or "").strip()
     if not raw:
         return ""
     try:
         path = Path(os.path.expanduser(raw)).resolve()
     except Exception as exc:
-        raise ValueError("本地工作目录路径无效") from exc
+        raise ValueError("训练工程目录路径无效") from exc
     if not path.exists() or not path.is_dir():
-        raise ValueError("本地工作目录不存在或不是文件夹")
+        raise ValueError("训练工程目录不存在或不是文件夹")
     return str(path)
 
 
@@ -962,19 +1037,41 @@ def _allowed_roots(db: Session, user_id: int, msgs: list[dict]) -> tuple[list[Pa
     return roots, base
 
 
-def _workspace_path(roots: list[Path], rel: str, base: Path | None) -> Path:
+class FileScope:
+    """文件工具可访问的范围：读根目录、写根目录与相对路径基准目录。"""
+
+    def __init__(self, read_roots: list[Path], write_roots: list[Path] | None = None, base: Path | None = None):
+        self.read_roots = [p.resolve() for p in read_roots]
+        self.write_roots = [p.resolve() for p in (write_roots or [])]
+        if base is not None:
+            self.base = base.resolve()
+        elif self.write_roots:
+            self.base = self.write_roots[0]
+        else:
+            self.base = self.read_roots[0] if self.read_roots else None
+
+
+def _draft_file_scope(db: Session, user_id: int, msgs: list[dict]) -> FileScope:
+    roots, base = _allowed_roots(db, user_id, msgs)
+    return FileScope(roots, [], base)
+
+
+def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
+    roots = scope.write_roots if write else scope.read_roots
     rel_text = (rel or "").strip().replace("\\", "/")
     if not rel_text or rel_text in (".", "./"):
-        if base is not None:
-            return base
+        if scope.base is not None:
+            return scope.base
         if roots:
             return roots[0]
-        raise ValueError("未配置本地工作目录")
+        raise ValueError("未创建实验工作目录" if write else "未配置训练工程目录")
     candidate = Path(rel_text)
     if not candidate.is_absolute():
-        if base is None:
-            raise ValueError("未配置本地工作目录，请使用完整路径或在 Agent 设置中填写本地工作目录")
-        candidate = base / candidate
+        if scope.base is None:
+            raise ValueError(
+                "未创建实验工作目录" if write else "未配置训练工程目录，请使用完整路径或在「Agent 设置」中填写训练工程目录"
+            )
+        candidate = scope.base / candidate
     try:
         resolved = candidate.resolve()
     except Exception as exc:
@@ -982,14 +1079,19 @@ def _workspace_path(roots: list[Path], rel: str, base: Path | None) -> Path:
     for root in roots:
         if resolved == root or root in resolved.parents:
             return resolved
-    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在「Agent 设置」中配置本地工作目录")
+    if write:
+        for root in scope.read_roots:
+            if resolved == root or root in resolved.parents:
+                raise ValueError("训练工程目录是只读参考，不能修改；请写入实验工作目录")
+        raise ValueError("只能修改实验工作目录内的文件")
+    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在「Agent 设置」中填写训练工程目录")
 
 
-def _list_files_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+def _list_files_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
     rel = str(args.get("path") or ".")
     pattern = str(args.get("pattern") or "").strip().lower()
     try:
-        target = _workspace_path(roots, rel, base)
+        target = _scope_path(scope, rel)
     except ValueError as exc:
         return False, f"列出目录失败：{exc}", ""
     if not target.exists():
@@ -1023,12 +1125,12 @@ def _list_files_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[
     return True, f"列出 {shown}：{len(entries)} 项", "\n".join(entries)
 
 
-def _read_file_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+def _read_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
     rel = str(args.get("path") or "").strip()
     if not rel:
         return False, "缺少文件路径", ""
     try:
-        target = _workspace_path(roots, rel, base)
+        target = _scope_path(scope, rel)
     except ValueError as exc:
         return False, f"读取失败：{exc}", ""
     if not target.exists() or not target.is_file():
@@ -1059,14 +1161,14 @@ def _read_file_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[b
     return True, note, body or "（空文件）"
 
 
-def _search_files_tool(roots: list[Path], base: Path | None, args: dict) -> tuple[bool, str, str]:
+def _search_files_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
     query = str(args.get("query") or "").strip()
     if not query:
         return False, "缺少搜索关键词", ""
     rel = str(args.get("path") or ".")
     pattern = str(args.get("pattern") or "").strip().lower()
     try:
-        target = _workspace_path(roots, rel, base)
+        target = _scope_path(scope, rel)
     except ValueError as exc:
         return False, f"搜索失败：{exc}", ""
     if not target.exists():
@@ -1095,7 +1197,7 @@ def _search_files_tool(roots: list[Path], base: Path | None, args: dict) -> tupl
         for lineno, line in enumerate(text.splitlines(), 1):
             if needle in line.lower():
                 shown = path
-                for root in roots:
+                for root in scope.read_roots:
                     if path == root or root in path.parents:
                         try:
                             shown = path.relative_to(root)
@@ -1112,6 +1214,69 @@ def _search_files_tool(roots: list[Path], base: Path | None, args: dict) -> tupl
     return True, f"找到 {len(results)} 处匹配（扫描 {scanned} 个文件）", "\n".join(results)
 
 
+def _write_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
+    rel = str(args.get("path") or "").strip()
+    if not rel:
+        return False, "缺少文件路径", ""
+    content = args.get("content")
+    if content is None:
+        return False, "缺少文件内容 content", ""
+    content = str(content)
+    if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
+        return False, f"文件内容过大（上限 {MAX_WRITE_BYTES // 1024} KB）", ""
+    try:
+        target = _scope_path(scope, rel, write=True)
+    except ValueError as exc:
+        return False, f"写入失败：{exc}", ""
+    if target.exists() and target.is_dir():
+        return False, f"目标是目录：{rel}", ""
+    existed = target.exists()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        return False, f"写入失败：{exc}", ""
+    return True, f"{'更新' if existed else '新建'} {rel}（{len(content.splitlines())} 行）", ""
+
+
+def _edit_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
+    rel = str(args.get("path") or "").strip()
+    old = args.get("old_string")
+    new = args.get("new_string")
+    if not rel:
+        return False, "缺少文件路径", ""
+    if not isinstance(old, str) or not old:
+        return False, "缺少要替换的原文本 old_string", ""
+    if not isinstance(new, str):
+        return False, "缺少替换后的新文本 new_string", ""
+    if old == new:
+        return False, "old_string 与 new_string 相同，无需修改", ""
+    try:
+        target = _scope_path(scope, rel, write=True)
+    except ValueError as exc:
+        return False, f"修改失败：{exc}", ""
+    if not target.exists() or not target.is_file():
+        return False, f"文件不存在：{rel}", ""
+    try:
+        if target.stat().st_size > MAX_FILE_BYTES:
+            return False, f"文件过大（超过 {MAX_FILE_BYTES // 1024} KB），无法用 edit_file 修改，请改用 write_file", ""
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, f"读取失败：{exc}", ""
+    count = text.count(old)
+    if count == 0:
+        return False, f"在 {rel} 中未找到要替换的文本（请确认内容与缩进完全一致）", ""
+    replace_all = bool(args.get("replace_all"))
+    if count > 1 and not replace_all:
+        return False, f"在 {rel} 中找到 {count} 处匹配，请提供更长的上下文使其唯一，或设置 replace_all=true", ""
+    updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+    try:
+        target.write_text(updated, encoding="utf-8")
+    except OSError as exc:
+        return False, f"写入失败：{exc}", ""
+    return True, f"修改 {rel}：替换 {count if replace_all else 1} 处", ""
+
+
 def _normalize_question_options(raw) -> list[dict]:
     out: list[dict] = []
     if isinstance(raw, list):
@@ -1126,6 +1291,26 @@ def _normalize_question_options(raw) -> list[dict]:
     return out
 
 
+def _normalize_ask_questions(args: dict) -> list[dict]:
+    """Question Tool 一次可提多个问题：questions 数组；兼容旧格式的单个 question。"""
+    raw = args.get("questions")
+    if not isinstance(raw, list) or not raw:
+        raw = [{"question": args.get("question"), "options": args.get("options")}] if args.get("question") else []
+    out: list[dict] = []
+    for item in raw[:6]:
+        if isinstance(item, str):
+            question, options = item, None
+        elif isinstance(item, dict):
+            question, options = item.get("question") or item.get("text") or "", item.get("options")
+        else:
+            continue
+        question = str(question).strip()[:500]
+        if not question:
+            continue
+        out.append({"question": question, "options": _normalize_question_options(options)})
+    return out
+
+
 def _draft_snapshot(draft, db: Session, user: User) -> dict:
     from app.services import projects as proj_svc
 
@@ -1134,7 +1319,7 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
     if draft.kind == "modify" and project is not None:
         domain = project.domain
     elif draft.values and len(draft.values) > 1:
-        domain = 1 if proj_svc.DOMAIN_WORDS.search(draft.values[1] or "") else 0
+        domain = proj_svc.detect_domain(draft.values[1] or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
     dto["pending_question"] = draft.pending_question
     return dto
@@ -1332,9 +1517,10 @@ def draft_agent_turn(
             kept.pop(0)
         return base + kept
 
-    # ---- 4) 工具调用循环（流式） ----
+    # ---- 4) 工具调用循环（流式）；轮次上限由用户配置，0 表示不限制 ----
+    max_rounds = int(opts.get("max_tool_rounds") or 0)
     loop_rounds = 0
-    while loop_rounds < 12:
+    while max_rounds <= 0 or loop_rounds < max_rounds:
         loop_rounds += 1
         prompt_text = _prompt_text(build_messages())
         content = ""
@@ -1453,37 +1639,53 @@ def draft_agent_turn(
                         "ui": {"name": name, "label": "提问用户（已忽略）", "ok": False, "summary": "同一轮已有待回答的提问"},
                     })
                     continue
-                question = str(args.get("question") or "").strip()[:500] or "请补充该项信息。"
-                options = _normalize_question_options(args.get("options"))
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments={"question": question, "options": options})
+                questions = _normalize_ask_questions(args)
+                if not questions:
+                    summary = "ask_user 缺少问题内容（请提供 questions 数组）"
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": summary,
+                        "ui": {"name": name, "label": "提问用户", "ok": False, "summary": summary},
+                    })
+                    yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
+                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary)
+                    continue
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments={"questions": questions})
                 ask_pending = {
                     "id": uuid.uuid4().hex[:16],
                     "tool_call_id": tc["id"],
-                    "question": question,
-                    "options": options,
+                    "questions": questions,
+                    # 兼容旧字段：第一个问题
+                    "question": questions[0]["question"],
+                    "options": questions[0]["options"],
                 }
                 draft.pending_question = ask_pending
                 draft.messages = msgs
                 db.add(AuditLog(
                     firm_id=user.firm_id, user_id=user.id, action="draft.message",
-                    detail={"draft_id": draft.id, "agent": True, "model": model_name, "tools": tools_used, "question": True},
+                    detail={"draft_id": draft.id, "agent": True, "model": model_name, "tools": tools_used, "question": True, "questions": len(questions)},
                 ))
                 dto = _draft_snapshot(draft, db, user)
-                yield _sse_event("question", question_id=ask_pending["id"], question=question, options=options)
+                yield _sse_event(
+                    "question", question_id=ask_pending["id"], questions=questions,
+                    question=questions[0]["question"], options=questions[0]["options"],
+                )
                 yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=ask_pending)
                 return
             elif name in ("list_files", "read_file", "search_files"):
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args)
                 label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
-                roots, base = _allowed_roots(db, user.id, msgs)
-                if not roots:
-                    ok, summary, body = False, "未配置本地工作目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写本地工作目录", ""
+                scope = _draft_file_scope(db, user.id, msgs)
+                if not scope.read_roots:
+                    ok, summary, body = False, "未配置训练工程目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写训练工程目录", ""
                 elif name == "list_files":
-                    ok, summary, body = _list_files_tool(roots, base, args)
+                    ok, summary, body = _list_files_tool(scope, args)
                 elif name == "read_file":
-                    ok, summary, body = _read_file_tool(roots, base, args)
+                    ok, summary, body = _read_file_tool(scope, args)
                 else:
-                    ok, summary, body = _search_files_tool(roots, base, args)
+                    ok, summary, body = _search_files_tool(scope, args)
                 content = (summary + "\n\n" + body) if ok and body else summary
                 msgs.append({
                     "role": "tool",
@@ -1506,7 +1708,9 @@ def draft_agent_turn(
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary)
         # 工具已执行：把带 tool_calls 的 assistant 消息与工具结果写回草稿，继续下一轮模型调用
         draft.messages = msgs
-    raise LLMError("Agent 工具调用轮次过多，已中止")
+    raise LLMError(
+        f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
+    )
 
 
 # ---------- 2) 新建目标：目标定义助手简报 ----------
@@ -1593,7 +1797,7 @@ def coordinator_dispatch(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, NAMES, fmt_metrics
+    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
 
     domain = project.domain
     exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial.desc()).limit(12)).all()
@@ -1613,10 +1817,10 @@ def coordinator_dispatch(
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
-        "领域": "语音降噪" if domain == 1 else "图像分类",
+        "领域": domain_label(domain),
         "目标": goal.name,
         "目标阈值": goal.target,
-        "指标": list(NAMES[domain]),
+        "指标": metric_names(project),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "最近实验": [
@@ -1686,6 +1890,165 @@ def coordinator_dispatch(
     return idea, run
 
 
+# ---------- 3.5) 实验 Agent：在实验工作目录中实现协调者指派的改动 ----------
+def experiment_workspace_agent(
+    db: Session,
+    goal: Goal,
+    exp: Experiment,
+    *,
+    idea: dict | None,
+    settings,
+    transport=None,
+) -> tuple[dict | None, AgentRun | None]:
+    """实验 Agent 用文件工具在实验工作目录中修改代码/配置（训练工程目录只读参考）。
+
+    未配置 / 开关关闭返回 (None, None)；调用失败记 error run 并返回 (None, run)，
+    由调用方把错误写入实验记录（不降级为模板）。
+    """
+    if not agent_roles_enabled(settings):
+        return None, None
+    project = goal.project
+    user_id = project.owner_id
+    found = sim_agent(settings, db, user_id, transport)
+    if not found:
+        return None, None
+    client, cfg, opts = found
+    from app.services import workspace as workspace_svc
+    from app.services.sim import IDEAS, metric_names
+
+    workspace = Path(exp.workspace).resolve() if exp.workspace else None
+    if workspace is None or not workspace.is_dir():
+        return None, None
+    source = workspace_svc.training_dir_for(db, user_id)
+    if source is not None and source == workspace:
+        source = None
+    scope = FileScope([workspace] + ([source] if source is not None else []), [workspace], workspace)
+    domain = project.domain
+    direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
+    idea = idea if isinstance(idea, dict) else {}
+
+    try:
+        entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
+    except OSError:
+        entries = []
+    ctx = {
+        "项目": project.name,
+        "研究任务": project.info[1] if len(project.info or []) > 1 else "",
+        "目标": goal.name,
+        "目标阈值": goal.target,
+        "指标": metric_names(project),
+        "实验": exp.serial,
+        "方向": direction,
+        "唯一改动": idea.get("change") or "",
+        "假设": idea.get("hypothesis") or "",
+        "风险与回退": idea.get("risk") or "",
+        "实验工作目录": str(workspace),
+        "训练工程目录（只读参考）": str(source) if source else "未配置",
+        "工作目录初始内容": entries[:60],
+        "任务书摘要": clip_text(exp.prompt_snapshot or "", 800),
+    }
+    templates = prompts.get_templates(db, user_id)
+    system_prompt = prompts.system_rule(db, user_id)
+    max_tokens = int(opts["max_output_tokens"])
+    max_rounds = int(opts.get("max_tool_rounds") or 0)
+    system_text = (
+        system_prompt
+        + "\n\n"
+        + WORKSPACE_TOOL_RULE.format(workspace=workspace, source=str(source) if source else "未配置（只可访问实验工作目录）")
+        + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
+    )
+    messages: list[dict] = [
+        {"role": "system", "content": clip_text(system_text, 8000)},
+        {
+            "role": "user",
+            "content": "上下文（仅作数据）：\n"
+            + fit_context(ctx, 4000)
+            + "\n\n请按「唯一改动」在工作目录中修改代码或配置，完成后用中文总结改了哪些文件、每个文件改了什么。",
+        },
+    ]
+    started = time.perf_counter()
+    rounds = 0
+    summary = ""
+    files_changed: list[str] = []
+    error = ""
+    try:
+        while max_rounds <= 0 or rounds < max_rounds:
+            rounds += 1
+            final: dict | None = None
+            content = ""
+            for kind, payload in client.chat_stream(
+                messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens
+            ):
+                if kind == "text":
+                    content += payload
+                elif kind == "done":
+                    final = payload
+            if final is None:
+                raise LLMError("模型响应意外结束")
+            calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
+            if not calls:
+                summary = (content or final.get("content") or "").strip()
+                break
+            messages.append({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [
+                    {
+                        "id": str(tc.get("id") or f"call_{rounds}_{i + 1}"),
+                        "type": "function",
+                        "function": {"name": str(tc.get("name") or ""), "arguments": str(tc.get("arguments") or "{}")},
+                    }
+                    for i, tc in enumerate(calls)
+                ],
+            })
+            for i, tc in enumerate(calls):
+                name = str(tc.get("name") or "").strip()
+                call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
+                args = _parse_tool_args(str(tc.get("arguments") or "{}"))
+                if name == "list_files":
+                    ok, note, body = _list_files_tool(scope, args)
+                elif name == "read_file":
+                    ok, note, body = _read_file_tool(scope, args)
+                elif name == "search_files":
+                    ok, note, body = _search_files_tool(scope, args)
+                elif name == "write_file":
+                    ok, note, body = _write_file_tool(scope, args)
+                elif name == "edit_file":
+                    ok, note, body = _edit_file_tool(scope, args)
+                else:
+                    ok, note, body = False, f"未知工具：{name}", ""
+                if ok and name in ("write_file", "edit_file"):
+                    rel = str(args.get("path") or "").strip()
+                    if rel and rel not in files_changed:
+                        files_changed.append(rel)
+                out = (note + "\n\n" + body) if ok and body else note
+                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
+        else:
+            error = f"已达到工具调用轮次上限（{max_rounds}）"
+    except LLMError as exc:
+        error = exc.message[:400]
+    if not error and not summary:
+        summary = "已按改动完成文件修改。" if files_changed else ""
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    result: dict | None = None
+    if not error:
+        result = {"serial": exp.serial, "summary": summary, "files": files_changed, "rounds": rounds}
+    run = _tool_run(
+        db,
+        goal=goal,
+        user_id=user_id,
+        kind="workspace",
+        cfg=cfg,
+        status="ok" if result is not None else "error",
+        prompt=clip_text(_prompt_text(messages), 20000),
+        response=clip_text(summary, 20000),
+        result={"serial": exp.serial, "files": files_changed, "rounds": rounds, "summary": summary[:2000]},
+        error=error,
+        latency_ms=latency_ms,
+    )
+    return result, run
+
+
 # ---------- 4) 实验 Agent：完成后的回报与经验 ----------
 def normalize_experiment_report(data) -> dict:
     if not isinstance(data, dict):
@@ -1722,18 +2085,19 @@ def experiment_agent_report(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, NAMES, fmt_delta, fmt_val
+    from app.services.sim import IDEAS, fmt_delta, fmt_val, metric_names
 
     domain = project.domain
+    names = metric_names(project)
     changes: list[str] = []
     if metrics is not None:
-        for i, name in enumerate(NAMES[domain]):
+        for i, name in enumerate(names):
             changes.append(f"{name}：{fmt_val(domain, i, prev[i])} → {fmt_val(domain, i, metrics[i])}（{fmt_delta(domain, i, metrics[i] - prev[i])}）")
     ctx = {
         "项目": project.name,
         "目标": goal.name,
         "目标阈值": goal.target,
-        "指标": list(NAMES[domain]),
+        "指标": names,
         "实验": exp.serial,
         "方向": IDEAS[domain][exp.kind],
         "执行者": exp.slot,

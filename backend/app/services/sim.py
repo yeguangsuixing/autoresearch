@@ -10,29 +10,46 @@ from app.db.base import utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
 from app.services.dirs_data import DIRS, ERRORS
 
-NAMES = [["准确率 %", "F1 %", "延迟 ms"], ["PESQ", "STOI", "RTF"]]
+# 领域（指标模板）：0 视觉、1 声学、2 通用。领域由研究任务自动匹配，不再要求用户二选一。
+NAMES = [["准确率 %", "F1 %", "延迟 ms"], ["PESQ", "STOI", "RTF"], ["主指标", "次指标", "耗时 ms"]]
 IDEAS = [
     ["几何增强", "通道剪枝", "学习率衰减", "卷积核调整", "批归一化", "类别权重"],
     ["频谱损失", "窗长调整", "噪声混合", "相位重建", "时域约束", "分帧优化"],
+    ["数据增强", "学习率调整", "模型结构", "损失函数", "正则化", "训练策略"],
 ]
+DOMAIN_NAMES = ["视觉", "声学", "通用"]
 FIELDS = ["项目名称", "研究任务", "运行环境", "数据与划分", "指标", "执行与约束"]
 EXAMPLES = ["实验室 A", "CNN 图像分类", "CPU · Python 3.11", "自动生成，训练/验证/测试 8:1:1", "准确率、F1、延迟", "仅调整训练代码，不修改测试集"]
 QUESTIONS = [
     "这个项目叫什么名字？",
-    "研究什么任务？支持 **CNN 图像分类** 或 **语音降噪**。",
+    "研究什么任务？不限领域，例如 **CNN 图像分类**、**语音降噪**、**文本分类**、**推荐模型** 等。",
     "请说明运行环境、依赖和资源限制，也可粘贴配置代码。",
     "数据来自哪里？请说明格式、路径和训练/验证/测试划分。",
-    "希望预设哪些指标？",
+    "希望预设哪些指标？（最多 3 个；图像类默认 准确率、F1、延迟，语音类默认 PESQ、STOI、RTF，其他任务可填写自己的指标，第 3 个按越低越好处理）",
     "如何启动实验？有哪些禁止改动的内容？",
 ]
-BASE = {0: [91, 90, 14], 1: [2.1, 0.76, 0.58]}
+BASE = {0: [91, 90, 14], 1: [2.1, 0.76, 0.58], 2: [0.80, 0.70, 20.0]}
+
+
+def domain_label(domain: int) -> str:
+    return DOMAIN_NAMES[domain] if isinstance(domain, int) and 0 <= domain < len(DOMAIN_NAMES) else DOMAIN_NAMES[2]
+
+
+def metric_names(project_or_goal) -> list[str]:
+    """项目使用的 3 个指标名：优先项目自定义指标名，否则使用领域默认模板。"""
+    project = getattr(project_or_goal, "project", None) or project_or_goal
+    names = getattr(project, "metric_names", None)
+    if isinstance(names, list) and len(names) == 3 and all(str(n).strip() for n in names):
+        return [str(n) for n in names]
+    domain = getattr(project, "domain", 0) or 0
+    return list(NAMES[domain] if 0 <= domain < len(NAMES) else NAMES[2])
 
 
 def default_dataset(domain: int) -> dict:
     return {
         "ver": 1,
         "rows": [
-            ["主训练集", "语音" if domain else "图形", "/data/train", 3, 0, ""],
+            ["主训练集", "语音" if domain == 1 else ("通用" if domain == 2 else "图形"), "/data/train", 3, 0, ""],
             ["增强集", "合成", "/data/aug", 1, 1, "固定种子扩增"],
         ],
     }
@@ -43,10 +60,7 @@ def default_tests() -> list:
 
 
 def labels(project_or_goal) -> list:
-    domain = getattr(project_or_goal, "domain", None)
-    if domain is None:
-        domain = project_or_goal.project.domain
-    return NAMES[domain]
+    return metric_names(project_or_goal)
 
 
 def ratio(rows: list, row: list) -> str:
@@ -61,13 +75,18 @@ def fmt_val(domain: int, i: int, v) -> str:
         return "—"
     if domain == 1:
         return f"{float(v):.3f}"
+    if domain == 2:
+        return f"{float(v):.2f} ms" if i == 2 else f"{float(v):.3f}"
     return f"{float(v):.2f}%" if i < 2 else f"{float(v):.2f} ms"
 
 
 def fmt_delta(domain: int, i: int, d) -> str:
     if d is None:
         return "—"
-    n = f"{float(d):.3f}" if domain else (f"{float(d):.2f} pp" if i < 2 else f"{float(d):.2f} ms")
+    if domain == 2:
+        n = f"{float(d):.2f} ms" if i == 2 else f"{float(d):.3f}"
+    else:
+        n = f"{float(d):.3f}" if domain else (f"{float(d):.2f} pp" if i < 2 else f"{float(d):.2f} ms")
     return ("+" if d > 0 else "") + n
 
 
@@ -75,25 +94,26 @@ def fmt_metrics(goal: Goal, values) -> str:
     if not values:
         return "—"
     domain = goal.project.domain
-    return " / ".join(f"{n} {fmt_val(domain, i, v)}" for i, (n, v) in enumerate(zip(NAMES[domain], values)))
+    return " / ".join(f"{n} {fmt_val(domain, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal.project), values)))
 
 
 def desc(goal: Goal) -> str:
-    domain = goal.project.domain
+    names = metric_names(goal.project)
     parts = []
     for i, t in enumerate(goal.target):
         if t is not None:
-            parts.append(f"{NAMES[domain][i]}{' ≤ ' if i == 2 else ' ≥ '}{t}")
+            parts.append(f"{names[i]}{' ≤ ' if i == 2 else ' ≥ '}{t}")
     return " · ".join(parts)
 
 
 def gap_text(goal: Goal, v: list) -> str:
     domain = goal.project.domain
+    names = metric_names(goal.project)
     out = []
     for i, t in enumerate(goal.target):
         if t is None:
             continue
-        name = NAMES[domain][i]
+        name = names[i]
         cur = float(v[i])
         ok = cur <= t if i == 2 else cur >= t
         if ok:
@@ -176,33 +196,12 @@ def param_obj(goal: Goal, exp: Experiment) -> dict:
     a = goal.project.domain
     k = exp.kind
     serial = exp.serial
-    p = (
-        {
+    if a == 1:
+        p = {
             "epochs": 20 + (serial % 8), "批大小": 16, "优化器": "Adam", "学习率": "2.0e-4",
             "权重衰减": "1.0e-5", "调度": "Cosine", "随机种子": 42 + (serial % 500),
             "采样率": "16 kHz", "STFT": "n_fft 512 / hop 128", "训练设备": exp.device,
         }
-        if a
-        else {
-            "epochs": 20 + (serial % 6), "批大小": 64, "优化器": "AdamW", "学习率": "1.0e-3",
-            "权重衰减": "1.0e-4", "调度": "Cosine", "随机种子": 42 + (serial % 500),
-            "输入尺寸": "64×64 RGB", "训练设备": exp.device,
-        }
-    )
-    if not a:
-        if k == 0:
-            p.update({"epochs": 24, "Mixup α": "0.2（50% 批次）"})
-        elif k == 1:
-            p.update({"epochs": 20 + (serial % 6), "批大小": 48, "BN 校准": "2 epoch"})
-        elif k == 2:
-            p.update({"调度": "Cosine + warmup 2", "权重衰减": "5.0e-4"})
-        elif k == 3:
-            p.update({"批大小": 48, "首层卷积核": "5×5"})
-        elif k == 4:
-            p.update({"批大小": 128, "学习率": "1.5e-3", "归一化": "GroupNorm(4)"})
-        elif k == 5:
-            p.update({"损失函数": "Focal Loss γ=1.5", "采样": "WeightedRandomSampler"})
-    else:
         if k == 0:
             p.update({"epochs": 24, "损失函数": "0.6 L1 + 0.4 MR-STFT"})
         elif k == 1:
@@ -215,6 +214,42 @@ def param_obj(goal: Goal, exp: Experiment) -> dict:
             p.update({"损失函数": "MR-STFT 0.5 + L1 0.3 + SI-SDR 0.2"})
         elif k == 5:
             p.update({"上下文帧": "4", "GRU 隐藏维": "160", "学习率": "1.5e-4"})
+        return p
+    if a == 2:
+        p = {
+            "epochs": 20 + (serial % 6), "批大小": 32, "优化器": "AdamW", "学习率": "3.0e-4",
+            "权重衰减": "1.0e-4", "调度": "Cosine", "随机种子": 42 + (serial % 500), "训练设备": exp.device,
+        }
+        if k == 0:
+            p.update({"epochs": 24, "增强强度": "0.8", "Mixup α": "0.2（50% 批次）"})
+        elif k == 1:
+            p.update({"调度": "Cosine + warmup 2", "权重衰减": "5.0e-4"})
+        elif k == 2:
+            p.update({"隐藏层宽度": "320", "归一化": "LayerNorm", "批大小": 48})
+        elif k == 3:
+            p.update({"损失函数": "Focal Loss γ=1.5", "困难样本权重": "1.5"})
+        elif k == 4:
+            p.update({"dropout": "0.2", "权重衰减": "3.0e-4", "标签平滑": "0.1"})
+        elif k == 5:
+            p.update({"批大小": 32, "梯度累积": "2", "梯度裁剪": "1.0"})
+        return p
+    p = {
+        "epochs": 20 + (serial % 6), "批大小": 64, "优化器": "AdamW", "学习率": "1.0e-3",
+        "权重衰减": "1.0e-4", "调度": "Cosine", "随机种子": 42 + (serial % 500),
+        "输入尺寸": "64×64 RGB", "训练设备": exp.device,
+    }
+    if k == 0:
+        p.update({"epochs": 24, "Mixup α": "0.2（50% 批次）"})
+    elif k == 1:
+        p.update({"epochs": 20 + (serial % 6), "批大小": 48, "BN 校准": "2 epoch"})
+    elif k == 2:
+        p.update({"调度": "Cosine + warmup 2", "权重衰减": "5.0e-4"})
+    elif k == 3:
+        p.update({"批大小": 48, "首层卷积核": "5×5"})
+    elif k == 4:
+        p.update({"批大小": 128, "学习率": "1.5e-3", "归一化": "GroupNorm(4)"})
+    elif k == 5:
+        p.update({"损失函数": "Focal Loss γ=1.5", "采样": "WeightedRandomSampler"})
     return p
 
 
@@ -222,17 +257,18 @@ def run_rows(goal: Goal, exp: Experiment, params: dict | None = None) -> dict:
     project = goal.project
     a = project.domain
     serial = exp.serial
-    slug = f"p-{project.id}-{'audio' if a else 'vision'}"
+    slug = f"p-{project.id}-{'audio' if a == 1 else ('general' if a == 2 else 'vision')}"
     root = f"/runs/{slug}/goal-{goal.id:02d}/EXP-{serial:06d}"
     ep = (params or param_obj(goal, exp))["epochs"]
-    size = (2.6 + (serial % 9) * 0.12) if a else (2.2 + (serial % 11) * 0.14)
-    dsize = "ds-speech-v2" if a else "ds-geo-v3"
+    size = (2.6 + (serial % 9) * 0.12) if a == 1 else (2.2 + (serial % 11) * 0.14)
+    dsize = "ds-speech-v2" if a == 1 else ("ds-custom" if a == 2 else "ds-geo-v3")
     ck = f"best.pt（{size:.1f} MB）、last.pt、epoch-{max(1, ep - 2)}.pt … 共 {math.ceil(ep / 2)} 个"
-    cpu_h = (0.8 + (serial % 7) * 0.35) if a else (0.45 + (serial % 6) * 0.22)
-    mem_p = (3.2 + (serial % 5) * 0.4) if a else (2.4 + (serial % 4) * 0.35)
+    cpu_h = (0.8 + (serial % 7) * 0.35) if a == 1 else (0.45 + (serial % 6) * 0.22)
+    mem_p = (3.2 + (serial % 5) * 0.4) if a == 1 else (2.4 + (serial % 4) * 0.35)
     disk_out = math.ceil(ep / 2) * size * 1.15
     rows = [
-        ["工作目录", root + "/"],
+        ["实验工作目录", exp.workspace or (root + "/")],
+        ["模拟运行目录", root + "/"],
         ["代码版本", f"branch exp-{serial:03d}-{hex_of(project.id * 7 + serial * 13)} @ {hex_of(project.id * 97 + serial * 131 + 11)}（模拟基线）"],
         ["数据版本", f"{dsize} · manifest {hex_of(project.id * 31 + serial * 17, 12)} · 当前实验快照 D{exp.dataset.get('ver', 1)}"],
         ["运行环境", f"Linux · {'GPU ' + exp.device.split()[1] if exp.device.startswith('GPU') else 'CPU 8 vCPU'} · 内存 16 GB · Python 3.11 · PyTorch（模拟）"],
@@ -250,7 +286,9 @@ def run_rows(goal: Goal, exp: Experiment, params: dict | None = None) -> dict:
 def data_recipe(goal: Goal, exp: Experiment) -> str:
     a = goal.project.domain
     k = exp.kind
-    if not a:
+    if a == 2:
+        return "沿用项目基线数据配方与划分；验证与测试集保持固定（通用领域）。"
+    if a == 0:
         aug = (
             "随机旋转 ±25°、缩放 0.90–1.10、Mixup α=0.2（50% 批次）"
             if k == 0
@@ -268,11 +306,17 @@ def data_recipe(goal: Goal, exp: Experiment) -> str:
 
 def data_table(goal: Goal) -> list:
     a = goal.project.domain
-    if a:
+    if a == 1:
         return [
             ["训练集", "12,000 段 × 8 s", "80%", "干净 4,800 段 + 含噪混合 7,200 段"],
             ["验证集", "1,500 段", "10%", "ds-speech-v2 固定验证清单，用于实验选优"],
             ["测试集", "1,500 段", "10%", "隔离保存，仅最终验收使用"],
+        ]
+    if a == 2:
+        return [
+            ["训练集", "按项目数据登记", "80%", "使用本次实验的数据快照"],
+            ["验证集", "固定验证集", "10%", "用于实验选优"],
+            ["测试集", "隔离保存", "10%", "仅最终验收使用"],
         ]
     return [
         ["训练集", "9,600 张", "80%", "合成几何图形 + 本次数据配方"],
@@ -301,8 +345,10 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     w = math.sin(k * 7) * 0.22
     if k % 17 == 0:
         v = None
-    elif a:
+    elif a == 1:
         v = [round(2.1 + f + w, 3), round(0.76 + 0.17 * f + w * 0.1, 3), round(0.58 - 0.22 * f + w * 0.2, 3)]
+    elif a == 2:
+        v = [round(0.80 + 0.12 * f + w * 0.03, 3), round(0.70 + 0.16 * f + w * 0.02, 3), round(20 - 5 * f + w * 2, 3)]
     else:
         v = [round(91 + 6 * f + w * 4, 3), round(90 + 6 * f + w * 3, 3), round(14 - 4 * f + w * 6, 3)]
     prev = list(goal.best)
@@ -359,8 +405,9 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         credibility="中（单次实验，待复验）",
     ))
     if v is not None:
-        size = (2.6000000000000001 + (k % 9) * 0.12) if a else (2.2 + (k % 11) * 0.14)
-        path = f"/runs/p-{project.id}-{'audio' if a else 'vision'}/goal-{goal.id:02d}/EXP-{k:06d}/best.pt"
+        size = (2.6000000000000001 + (k % 9) * 0.12) if a == 1 else (2.2 + (k % 11) * 0.14)
+        slug = "audio" if a == 1 else ("general" if a == 2 else "vision")
+        path = f"/runs/p-{project.id}-{slug}/goal-{goal.id:02d}/EXP-{k:06d}/best.pt"
         existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
         if not existing:
             session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
@@ -373,7 +420,8 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
     project = goal.project
     last = goal.log[0] if goal.log else ""
     ctx = {
-        "项目": project.name, "目标": goal.name, "指标": goal.target, "人工指导": goal.guide,
+        "项目": project.name, "目标": goal.name, "指标": goal.target, "指标名称": metric_names(project),
+        "人工指导": goal.guide,
         "实验": serial, "执行者": slot, "方向": IDEAS[project.domain][kind], "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
@@ -473,10 +521,29 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         )
         session.add(exp)
         exp.goal = goal
-        exp.prompt_snapshot = build_task_prompt(
-            session, project.owner_id, project, goal,
-            task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea),
-        )
+        # 每个实验一个独立工作目录：平台创建并初始化（从训练工程目录复制轻量代码/配置）
+        from app.services import workspace as workspace_svc
+
+        try:
+            workspace_svc.create_experiment_workspace(session, settings, project=project, goal=goal, exp=exp, idea=idea)
+        except OSError as exc:
+            exp.workspace = None
+            _goal_log_insert(goal, f"实验工作目录创建失败 #{serial}：{exc}", dedupe=True)
+        # 实验 Agent 在实验工作目录中按指派实现改动（真实模型；失败记录原因，不降级为模板）
+        if settings is not None and exp.workspace and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+            ws_result, ws_run = agent_svc.experiment_workspace_agent(
+                session, goal, exp, idea=idea, settings=settings, transport=transport
+            )
+            if ws_run is not None and ws_run.status == "error":
+                err = (ws_run.error or "未知错误")[:200]
+                exp.workspace_note = f"实验工作目录改动失败（{ws_run.model}）：{err}"
+                _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
+            elif ws_result is not None:
+                exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
+        ctx = task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea)
+        if exp.workspace:
+            ctx["实验工作目录"] = exp.workspace
+        exp.prompt_snapshot = build_task_prompt(session, project.owner_id, project, goal, ctx)
         log = list(goal.log or [])
         dispatch = f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
         if idea_source == "coordinator":
@@ -512,6 +579,7 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
 def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     project = goal.project
     a = project.domain
+    names = metric_names(project)
     d = DIRS[a][exp.kind]
     live = exp.state == "running"
     by_serial = {e.serial: e for e in exps}
@@ -571,20 +639,26 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     params = param_obj(goal, exp)
     run = run_rows(goal, exp, params)
     cmd = (
-        f"cd {run['root']}\npython {'train_enhance.py' if a else 'train.py'} --config config.yaml "
+        f"cd {exp.workspace or run['root']}\npython {'train_enhance.py' if a == 1 else 'train.py'} --config config.yaml "
         f"--seed {42 + exp.serial % 500} --device {'gpu' if exp.device.startswith('GPU') else 'cpu'} --threads 8"
     )
     events = []
     for i in range(exp.length):
         p = i / max(1, exp.length - 1)
-        start = parent_vals[0] * (0.86 if a else 0.82)
-        end = (exp.metrics[0] if exp.metrics else parent_vals[0] * (0.995 if a else 1.018))
+        start = parent_vals[0] * (0.86 if a == 1 else 0.82)
+        end = (exp.metrics[0] if exp.metrics else parent_vals[0] * (0.995 if a == 1 else 1.018))
         noise = math.sin((exp.serial * 13 + i * 7)) * 0.004 * (1 - p * 0.65)
         val = start + (end - start) * (1 - (1 - p) ** 2.2) + noise
         events.append({"epoch": i + 1, "val": round(val, 4), "train": round(val + 0.012 * (1 - p), 4)})
     sl = exp.slot
+    if a == 1:
+        first_log = f"[{clock_t(exp.serial)}] [Agent-{sl}] 载入 ds-speech-v2（16 kHz 单声道）：12,000 训练 / 1,500 验证"
+    elif a == 2:
+        first_log = f"[{clock_t(exp.serial)}] [Agent-{sl}] 载入项目数据快照 D{exp.dataset.get('ver', 1)}：按项目数据登记"
+    else:
+        first_log = f"[{clock_t(exp.serial)}] [Agent-{sl}] 载入 ds-geo-v3（64×64 RGB）：9,600 训练 / 1,200 验证"
     logs = [
-        f"[{clock_t(exp.serial)}] [Agent-{sl}] 载入 {'ds-speech-v2（16 kHz 单声道）' if a else 'ds-geo-v3（64×64 RGB）'}：{'12,000 训练 / 1,500 验证' if a else '9,600 训练 / 1,200 验证'}",
+        first_log,
         f"[{clock_t(exp.serial, 5)}] [Agent-{sl}] 启动训练：epochs={params['epochs']}, batch={params['批大小']}, lr={params.get('学习率', '—')}, seed={42 + exp.serial % 500}",
     ]
     if live:
@@ -594,9 +668,9 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] 异常退出（退出码 1），未能保存 best.pt。")
         logs.append("[失败] 失败现场归档，等待协调者派发替代实验。")
     else:
-        near = exp.metrics[0] - (0.012 if a else 0.35)
-        tl = f"{0.38 + (exp.serial % 7) * 0.014:.3f}" if a else f"{0.52 + (exp.serial % 5) * 0.021:.3f}"
-        logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] epoch {max(1, exp.length - 2):02d}/{params['epochs']} train_loss={tl} val_{NAMES[a][0].split(' ')[0]}={fmt_val(a, 0, max(0, near))}")
+        near = exp.metrics[0] - (0.012 if a == 1 else (0.004 if a == 2 else 0.35))
+        tl = f"{0.38 + (exp.serial % 7) * 0.014:.3f}" if a == 1 else f"{0.52 + (exp.serial % 5) * 0.021:.3f}"
+        logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] epoch {max(1, exp.length - 2):02d}/{params['epochs']} train_loss={tl} val_{names[0].split(' ')[0]}={fmt_val(a, 0, max(0, near))}")
         logs.append(f"[{clock_t(exp.serial, 11)}] [完成] best.pt 已保存 · 验证主指标 {fmt_val(a, 0, exp.metrics[0])} · 判定 {exp.result}")
     sections = []
     sections.append({"key": "background", "title": "一、实验背景与动机", "author": "coordinator", "blocks": [
@@ -610,17 +684,22 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     ]})
     sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": [
         {"type": "p", "text": "核心假设：" + d["hyp"]},
-        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{NAMES[a][0]} > {fmt_val(a, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
+        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {fmt_val(a, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
         {"type": "p", "text": "风险预判：" + d["risk"]},
         {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到独立分支与独立工作目录，可追溯、可复现。"},
     ]})
-    sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": [
+    plan_blocks = [
         {"type": "p", "text": f"实验 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："},
         {"type": "list", "items": d["changes"]},
         {"type": "diff", "lines": d["diff"]},
         {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]},
-        {"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot},
-    ]})
+    ]
+    if exp.workspace:
+        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
+    if exp.workspace_note:
+        plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note})
+    plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
+    sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
     sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [
         {"type": "kv", "rows": run["rows"]},
         {"type": "table", "title": "数据划分与本次配比", "headers": ["用途", "规模", "占比", "说明"], "rows": data_table(goal)},
@@ -633,16 +712,16 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     if live:
         result_blocks.append({"type": "p", "text": f"实验正在执行：{stage} · {prog}%。执行 Agent 正在按任务书训练并在完成后提交回报；下面是基于当前进度的模拟曲线。"})
         result_blocks.append({"type": "progress", "value": prog, "stage": stage})
-        result_blocks.append({"type": "curve", "metric": NAMES[a][0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": goal.target[0]})
+        result_blocks.append({"type": "curve", "metric": names[0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": goal.target[0]})
         result_blocks.append({"type": "p", "text": "实际指标将在实验 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
     elif exp.metrics is None:
         err = ERRORS[exp.serial % 4]
         result_blocks.append({"type": "failure", "title": "执行失败", "stage": "训练中" if exp.serial % 3 == 0 else "数据加载 / 初始化", "text": err + f"\n[Agent-{sl}] 实验进程退出，退出码 1；失败现场与日志已归档。"})
         result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
     else:
-        result_blocks.append({"type": "curve", "metric": NAMES[a][0], "points": events, "target": goal.target[0]})
+        result_blocks.append({"type": "curve", "metric": names[0], "points": events, "target": goal.target[0]})
         rows = []
-        for i, n in enumerate(NAMES[a]):
+        for i, n in enumerate(names):
             cur = exp.metrics[i]
             src = parent_vals[i]
             tgt = goal.target[i]
@@ -655,9 +734,9 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         for j in range(1, 3):
             dd = exp.metrics[j] - parent_vals[j]
             better = dd <= 0 if j == 2 else dd >= 0
-            rest.append(f"{NAMES[a][j]} {fmt_val(a, j, parent_vals[j])} → {fmt_val(a, j, exp.metrics[j])}（{fmt_delta(a, j, dd)}，{'改善' if better else '变差'}）")
+            rest.append(f"{names[j]} {fmt_val(a, j, parent_vals[j])} → {fmt_val(a, j, exp.metrics[j])}（{fmt_delta(a, j, dd)}，{'改善' if better else '变差'}）")
         obs = (
-            f"主指标 {NAMES[a][0]} 相对来源方案由 {fmt_val(a, 0, parent_vals[0])} 变为 {fmt_val(a, 0, exp.metrics[0])}（{fmt_delta(a, 0, main_d)}），"
+            f"主指标 {names[0]} 相对来源方案由 {fmt_val(a, 0, parent_vals[0])} 变为 {fmt_val(a, 0, exp.metrics[0])}（{fmt_delta(a, 0, main_d)}），"
             + ("与假设预期方向一致" if main_d > 0 else "未达到假设预期方向")
             + "；" + "；".join(rest) + "。"
             + ("训练曲线后段趋于平稳，验证指标未出现发散，说明该改动在当前数据版本上有效，但仍需在后续实验中独立复验。" if exp.result == "刷新最佳" else f"该结果提示当前配置下单独调整「{IDEAS[a][exp.kind]}」的收益有限，后续应控制改动强度或与其他已验证方向组合验证。")
@@ -717,9 +796,10 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
             "warm": warm(goal, exp, by_serial), "progress": prog, "stage": stage,
             "t": exp.t, "length": exp.length, "metrics": exp.metrics, "prev": exp.prev,
             "note": exp.note, "prompt_snapshot": exp.prompt_snapshot,
+            "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
-        "domain": a, "metric_names": NAMES[a], "target": goal.target, "guide": goal.guide,
+        "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
             "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
@@ -743,5 +823,6 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
         "stage": stage if live else None, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
         "warm": warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
+        "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         "prompt_snapshot": exp.prompt_snapshot, "created_at": str(exp.created_at), "finished_at": str(exp.finished_at) if exp.finished_at else None,
     }

@@ -28,9 +28,9 @@
           <h2 style="margin: 0">{{ p.name }}</h2>
           <span class="tag" :class="p.share ? 'best' : 'gray'">{{ p.share ? '企业共享' : '私有' }}</span>
         </div>
-        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ p.domain === 1 ? '声学' : '视觉' }} · CPU 基线</small>
+        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ domainLabel(p.domain) }} · CPU 基线</small>
         <p style="margin: 4px 0">
-          {{ p.metric_names.filter((_, i) => p.metric_keys.includes(i)).map((n, i) => `${n} ${p.base_metrics[p.metric_keys[i]]}`).join('　') }}
+          {{ p.metric_keys.map((k) => `${p.metric_names[k] ?? ''} ${shortVal(p.domain, k, p.base_metrics[k])}`).join('　') }}
         </p>
         <div>
           <button class="on" :data-testid="'project-open-' + p.id" @click="router.push(`/projects/${p.id}`)">项目档案与目标列表</button>
@@ -72,7 +72,11 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { Project } from '../api/types'
 import TargetDialog from '../components/TargetDialog.vue'
-import { errText } from '../utils/format'
+import { errText, shortVal } from '../utils/format'
+
+function domainLabel(domain: number) {
+  return domain === 1 ? '声学' : domain === 2 ? '通用' : '视觉'
+}
 
 const router = useRouter()
 const scopes = [

@@ -9,7 +9,7 @@ from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, Projec
 from app.services import projects as proj
 from app.services import prompts
 from app.services.locks import with_goal_lock
-from app.services.sim import IDEAS, NAMES, desc, experiment_to_dto, fill_goal, tick_goal
+from app.services.sim import IDEAS, desc, experiment_to_dto, fill_goal, metric_names, tick_goal
 
 
 def get_goal_or_404(db: Session, user: User, goal_id: int) -> Goal:
@@ -110,7 +110,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         if n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
     ctx = {
-        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": NAMES[project.domain], "阈值": target,
+        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names(project), "阈值": target,
         "当前基线": project.base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
     }
     fallback_brief = prompts.build_prompt(db, user.id, 2, ctx)
@@ -382,7 +382,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     latest_plan = next((run_dto(r, owner) for r in runs if r.status == "ok"), None)
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
-        "metric_names": NAMES[a], "labels": NAMES[a], "target": goal.target, "desc": desc(goal),
+        "metric_names": metric_names(project), "labels": metric_names(project), "target": goal.target, "desc": desc(goal),
         "state": goal.state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),

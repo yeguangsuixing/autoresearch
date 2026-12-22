@@ -21,7 +21,7 @@ from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import prompts, storage
 from app.services.reports import build_review
-from app.services.sim import NAMES, build_report, desc, experiment_to_dto
+from app.services.sim import build_report, desc, experiment_to_dto, metric_names
 
 router = APIRouter()
 
@@ -71,7 +71,7 @@ class AgentConfigBody(BaseModel):
     system_prompt: str
     # 深度思考开关：default / on / off（不填保持原值）
     thinking_mode: str | None = None
-    # Agent 本地只读工作目录（不填保持原值，空字符串表示清空）
+    # 训练工程目录（只读参考；不填保持原值，空字符串表示清空）
     workspace_root: str | None = None
     # 模型上下文窗口（tokens）必须由用户填写，不使用隐藏默认值
     context_tokens: int | None = None
@@ -82,6 +82,7 @@ class AgentConfigBody(BaseModel):
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
     max_retries: int | None = None
+    max_tool_rounds: int | None = None
 
 
 AGENT_OPTION_RANGES = {
@@ -91,6 +92,7 @@ AGENT_OPTION_RANGES = {
     "max_output_tokens": ("最大输出 tokens", 128, 65536),
     "timeout_seconds": ("单次请求超时（秒）", 5.0, 600.0),
     "max_retries": ("失败重试次数", 0, 5),
+    "max_tool_rounds": ("工具调用轮次上限（0 表示不限制）", 0, 200),
 }
 
 
@@ -164,7 +166,7 @@ def _user_dto(db: Session, user: User) -> dict:
 
 def _draft_response(db: Session, user: User, draft) -> dict:
     project = db.get(Project, draft.project_id) if draft.project_id else None
-    domain = project.domain if project else (1 if draft.values[1] and any(w in draft.values[1] for w in ("声", "音", "降噪")) else 0)
+    domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     return proj_svc.draft_dto(draft, project.info if project else None, domain, project)
 
 
@@ -221,6 +223,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
         "max_output_tokens": opts["max_output_tokens"],
         "timeout_seconds": opts["timeout_seconds"],
         "max_retries": opts["max_retries"],
+        "max_tool_rounds": opts["max_tool_rounds"],
     }
     if not cfg:
         return {
@@ -277,7 +280,7 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
             val = getattr(cfg, field)
         if val is None:
             val = defaults[field]
-        val = int(val) if field in ("compact_keep_messages", "max_retries") else float(val)
+        val = int(val) if field in ("compact_keep_messages", "max_retries", "max_tool_rounds") else float(val)
         if val < lo or val > hi:
             raise HTTPException(status_code=422, detail=f"{label}需在 {lo}–{hi} 之间")
         resolved[field] = val
@@ -761,7 +764,7 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
             totals["achieved"] += 1 if g.state == "已达成" else 0
             out.append({
                 "id": g.id, "name": g.name, "state": g.state, "project_id": p.id, "project_name": p.name,
-                "domain": p.domain, "metric_names": NAMES[p.domain], "target": g.target, "desc": desc(g),
+                "domain": p.domain, "metric_names": metric_names(p), "target": g.target, "desc": desc(g),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
                 "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,

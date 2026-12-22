@@ -85,6 +85,10 @@ export interface ExperimentDTO {
   warm: boolean
   dataset: { ver: number; rows: (string | number)[][] }
   tests: [string, string][]
+  /** 平台为该实验创建的独立工作目录（实验 Agent 只在此目录内改代码/配置） */
+  workspace?: string | null
+  /** 实验 Agent 在工作目录中的改动记录 / 失败原因 */
+  workspace_note?: string | null
   prompt_snapshot: string
 }
 
