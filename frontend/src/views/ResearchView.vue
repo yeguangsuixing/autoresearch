@@ -8,13 +8,29 @@
       </div>
     </div>
 
-    <div v-if="canEditGoal" class="row" style="margin-top: 8px">
-      <button data-testid="btn-edit-goal" @click="editOpen = true">编辑目标</button>
-    </div>
 
     <div class="between" style="margin-top: 12px; align-items: flex-start">
       <div>
-        <h1 style="margin: 0 0 4px" data-testid="goal-title">{{ goal.project_name }} / {{ goal.name }} <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span></h1>
+        <h1 style="margin: 0 0 4px" data-testid="goal-title">
+          {{ goal.project_name }} / {{ goal.name }}
+          <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span>
+          <button
+            v-if="canEditGoal"
+            type="button"
+            class="goal-edit-icon"
+            data-testid="btn-edit-goal"
+            title="编辑目标"
+            aria-label="编辑目标"
+            @click="editOpen = true"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z"
+              />
+            </svg>
+          </button>
+        </h1>
         <div v-if="goal.archived" class="side-warn" style="margin: 4px 0" data-testid="goal-archived">该目标已归档：实验、报告与知识库只读保留</div>
         <small class="muted">{{ goal.desc }}　·　{{ bestSummary }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
       </div>
@@ -1710,6 +1726,22 @@ onBeforeUnmount(() => {
 @media (max-width: 1080px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
 }
+.goal-edit-icon {
+  margin-left: 6px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: #9aa7b8;
+  line-height: 0;
+  border-radius: 4px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.goal-edit-icon:hover {
+  color: #2455cc;
+  background: #eef4ff;
+}
+
 .cond-strip {
   display: flex;
   flex-wrap: wrap;
