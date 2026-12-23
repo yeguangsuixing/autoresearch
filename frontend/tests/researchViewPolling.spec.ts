@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { reactive } from 'vue'
+import { defineComponent, h, reactive } from 'vue'
 
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
@@ -77,7 +77,7 @@ function goalDetail(id = 4, overrides: Record<string, any> = {}): any {
   }
 }
 
-function graphData(goalId = 4): any {
+function graphData(goalId = 4, overrides: Record<string, any> = {}): any {
   return {
     goal_id: goalId,
     mode: 'focus',
@@ -88,6 +88,7 @@ function graphData(goalId = 4): any {
     hidden_count: 0,
     nodes: [],
     edges: [],
+    ...overrides,
   }
 }
 
@@ -243,6 +244,234 @@ describe('ResearchView 轮询请求保护', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-title"]').text()).toContain('新目标')
     expect(wrapper.find('[data-testid="goal-title"]').text()).not.toContain('旧目标迟到响应')
+
+    wrapper.unmount()
+  })
+
+  it('图谱请求未结束时定时轮询跳过 /graph，完成后恢复轮询', async () => {
+    let graphCalls = 0
+    const pending: ReturnType<typeof deferred<any>>[] = []
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail())
+      if (url.startsWith('/goals/4/graph')) {
+        graphCalls += 1
+        if (graphCalls === 1) return Promise.resolve(graphData())
+        const d = deferred<any>()
+        pending.push(d)
+        return d.promise
+      }
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [] })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(graphCalls).toBe(1)
+
+    // 第一次定时触发：图谱慢请求保持未完成
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(graphCalls).toBe(2)
+
+    // 未完成期间多次定时触发都不再发出新的 /graph 请求
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(2200)
+      await flushPromises()
+    }
+    expect(graphCalls).toBe(2)
+
+    // 完成后下一轮定时触发恢复轮询
+    pending[0].resolve(graphData(4, { hist_count: 7 }))
+    await flushPromises()
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(graphCalls).toBe(3)
+
+    wrapper.unmount()
+  })
+
+  it('图谱请求失败后在 finally 释放在飞状态，下一次定时触发仍会重试', async () => {
+    let graphCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail())
+      if (url.startsWith('/goals/4/graph')) {
+        graphCalls += 1
+        if (graphCalls === 1) return Promise.resolve(graphData())
+        if (graphCalls === 2) return Promise.reject(new Error('图谱接口抖动'))
+        return Promise.resolve(graphData())
+      }
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [] })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(graphCalls).toBe(1)
+
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(graphCalls).toBe(2)
+
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(graphCalls).toBe(3)
+
+    wrapper.unmount()
+  })
+
+  it('已有 goal/graph 请求在飞时 onEvent 不造成并发重叠，完成后恢复', async () => {
+    let goalCalls = 0
+    let graphCalls = 0
+    const pendingGoal: ReturnType<typeof deferred<any>>[] = []
+    const pendingGraph: ReturnType<typeof deferred<any>>[] = []
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') {
+        goalCalls += 1
+        if (goalCalls === 1) return Promise.resolve(goalDetail())
+        const d = deferred<any>()
+        pendingGoal.push(d)
+        return d.promise
+      }
+      if (url.startsWith('/goals/4/graph')) {
+        graphCalls += 1
+        if (graphCalls === 1) return Promise.resolve(graphData())
+        const d = deferred<any>()
+        pendingGraph.push(d)
+        return d.promise
+      }
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [] })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(goalCalls).toBe(1)
+    expect(graphCalls).toBe(1)
+
+    // 发起一轮慢请求，保持 goal 与 graph 都在飞
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(goalCalls).toBe(2)
+    expect(graphCalls).toBe(2)
+
+    // 在飞期间派发事件：不应产生新的并发请求
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { goal_id: 4, type: 'goal.updated' } }))
+    await flushPromises()
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { goal_id: 4, type: 'goal.updated' } }))
+    await flushPromises()
+    expect(goalCalls).toBe(2)
+    expect(graphCalls).toBe(2)
+
+    // 请求完成后事件再次触发，各恢复一次刷新
+    pendingGoal[0].resolve(goalDetail(4))
+    pendingGraph[0].resolve(graphData())
+    await flushPromises()
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { goal_id: 4, type: 'goal.updated' } }))
+    await flushPromises()
+    expect(goalCalls).toBe(3)
+    expect(graphCalls).toBe(3)
+
+    wrapper.unmount()
+  })
+
+  it('document.hidden=true 时定时器不轮询，恢复可见后重新轮询', async () => {
+    let goalCalls = 0
+    let graphCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') {
+        goalCalls += 1
+        return Promise.resolve(goalDetail())
+      }
+      if (url.startsWith('/goals/4/graph')) {
+        graphCalls += 1
+        return Promise.resolve(graphData())
+      }
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [] })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    let hidden = false
+    const hadOwnHidden = Object.prototype.hasOwnProperty.call(document, 'hidden')
+    const ownHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden')
+    const setHidden = (v: boolean) => {
+      hidden = v
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+    }
+    setHidden(false)
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    try {
+      await flushPromises()
+      expect(goalCalls).toBe(1)
+      expect(graphCalls).toBe(1)
+
+      setHidden(true)
+      for (let i = 0; i < 4; i++) {
+        vi.advanceTimersByTime(2200)
+        await flushPromises()
+      }
+      expect(goalCalls).toBe(1)
+      expect(graphCalls).toBe(1)
+
+      setHidden(false)
+      vi.advanceTimersByTime(2200)
+      await flushPromises()
+      expect(goalCalls).toBe(2)
+      expect(graphCalls).toBe(2)
+    } finally {
+      wrapper.unmount()
+      if (hadOwnHidden && ownHiddenDesc) Object.defineProperty(document, 'hidden', ownHiddenDesc)
+      else delete (document as any).hidden
+    }
+  })
+
+  it('切换目标后旧图谱迟到响应不覆盖新目标图谱', async () => {
+    const oldGraphDeferred = deferred<any>()
+    let graph4Calls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4))
+      if (url === '/goals/5') return Promise.resolve(goalDetail(5, { name: '新目标' }))
+      if (url.startsWith('/goals/4/graph')) {
+        graph4Calls += 1
+        if (graph4Calls === 1) return Promise.resolve(graphData(4))
+        return oldGraphDeferred.promise
+      }
+      if (url.startsWith('/goals/5/graph')) return Promise.resolve(graphData(5, { hist_count: 5 }))
+      if (url.endsWith('/coordinator/messages')) return Promise.resolve({ messages: [] })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const GraphStub = defineComponent({
+      name: 'GraphView',
+      props: { data: { type: Object, default: null } },
+      setup(props) {
+        return () => h('div', { class: 'graph-stub', 'data-goal': String((props.data as any)?.goal_id ?? '') })
+      },
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs: { ...stubs, GraphView: GraphStub } } })
+    await flushPromises()
+    expect(wrapper.find('.graph-stub').attributes('data-goal')).toBe('4')
+
+    // 旧目标发起一次未完成的图谱请求
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(graph4Calls).toBe(2)
+
+    // 切换到新目标，新图谱请求完成
+    route.params.id = '5'
+    await flushPromises()
+    expect(wrapper.find('.graph-stub').attributes('data-goal')).toBe('5')
+
+    // 旧目标图谱迟到响应不得覆盖新目标图谱
+    oldGraphDeferred.resolve(graphData(4, { hist_count: 999 }))
+    await flushPromises()
+    expect(wrapper.find('.graph-stub').attributes('data-goal')).toBe('5')
 
     wrapper.unmount()
   })
