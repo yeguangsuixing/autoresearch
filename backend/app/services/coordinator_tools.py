@@ -14,6 +14,7 @@ from app.services.sim import fill_goal, metric_names
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
+NUMBER_FLOAT = {"type": "number", "minimum": 0}
 
 
 def _tool(name, description, fields, required=()):
@@ -42,6 +43,18 @@ TOOLS = [
     _tool("write_guidance", "更新当前目标的方向指导，不停止实验", {"guide": TEXT}, ["guide"]),
     _tool("read_strategy", "只读读取项目研究总监最新研究战略：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
     _tool("read_plan", "读取当前目标的研究战略（旧称呼，等价于 read_strategy）", {}),
+    _tool(
+        "list_data_breeding",
+        "查看本项目数据繁衍配置（是否已配置繁衍命令、黑名单条目/路径数量）、运行环境是否绑定，以及最近 10 个繁衍任务的状态与汇总",
+        {},
+    ),
+    _tool(
+        "start_data_breeding",
+        "按项目配置的繁衍命令在绑定的训练环境上启动数据繁衍任务（远端输入目录 -> 输出目录）；source_path 必填且不能是独立测试集目录。成功后平台自动把输出目录登记为新训练数据源并生成新数据版本 D{n+1}",
+        {"source_path": TEXT, "name": TEXT, "weight": NUMBER_FLOAT, "params": {"type": "object"}},
+        ["source_path"],
+    ),
+    _tool("cancel_data_breeding", "取消排队中或运行中的数据繁衍任务", {"task_id": NUMBER}, ["task_id"]),
 ]
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
 
@@ -267,6 +280,37 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             finally:
                 db.info.pop("orbit_source_goal", None)
             return True, "项目已更新，其他研究中目标将收到通知", ""
+        if name in ("list_data_breeding", "start_data_breeding", "cancel_data_breeding"):
+            from app.services import data_breeding
+
+            project = goal.project
+            if name == "list_data_breeding":
+                data = data_breeding.tool_overview(db, project)
+                return True, "数据繁衍状态", json.dumps(data, ensure_ascii=False)
+            if name == "start_data_breeding":
+                raw_params = args.get("params")
+                if isinstance(raw_params, str):
+                    try:
+                        raw_params = json.loads(raw_params) if raw_params.strip() else {}
+                    except Exception as exc:  # noqa: BLE001
+                        raise ValueError("params 必须是 JSON 对象") from exc
+                if raw_params is not None and not isinstance(raw_params, dict):
+                    raise ValueError("params 必须是对象")
+                payload = {k: args.get(k) for k in ("source_path", "name", "weight") if k in args}
+                if raw_params is not None:
+                    payload["params"] = raw_params
+                task = data_breeding.start_task(db, user, project.id, payload, settings=settings)
+                ok = task["status"] == "running"
+                if ok:
+                    summary = f"已启动繁衍任务 #{task['id']}（{task['name']}）"
+                else:
+                    summary = f"繁衍任务 #{task['id']} 启动失败：{task['error']}"
+                return ok, summary, json.dumps(task, ensure_ascii=False)
+            task_id = args.get("task_id")
+            if type(task_id) is not int or task_id < 1:
+                raise ValueError("任务序号必须为正整数")
+            task = data_breeding.cancel_task(db, user, project.id, task_id, settings=settings)
+            return True, f"已取消繁衍任务 #{task['id']}", json.dumps(task, ensure_ascii=False)
         if name == "freeze_slot":
             return _freeze_slot(db, user, goal_id, args, instruction)
         if name == "start_experiment":

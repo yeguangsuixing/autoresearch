@@ -792,3 +792,68 @@ export interface ProjectStrategyOverview {
   job: StrategyJobStatus
   stagnation?: Record<string, StrategyStagnation>
 }
+
+/* ---------- 数据繁衍（GET /projects/{id}/breeding） ---------- */
+
+export interface BreedingBlacklist {
+  entries: string[]
+  paths: string[]
+}
+
+export interface BreedingConfig {
+  /** 繁衍命令模板，可用占位符 {input} {output} {work_dir} {config} {blacklist} {quarantine} */
+  command: string
+  command_cwd: string
+  blacklist: BreedingBlacklist
+  /** 隔离样本保留天数；0 表示永久保留 */
+  quarantine_retention_days: number
+  timeout_seconds: number
+}
+
+export interface DataBreedingTaskSummary {
+  kept?: number
+  rejected?: number
+  total?: number
+  stats?: Record<string, any>
+  [key: string]: any
+}
+
+export type DataBreedingTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+
+export interface DataBreedingTask {
+  id: number
+  project_id: number
+  name: string
+  status: DataBreedingTaskStatus
+  source_path: string
+  output_dir: string
+  work_dir: string
+  env_id: number | null
+  category: string
+  weight: number
+  params: Record<string, any>
+  is_registered: boolean
+  dataset_version: number | null
+  summary: DataBreedingTaskSummary | null
+  error: string
+  log_tail: string
+  exit_code: number | null
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface DataBreedingEnv {
+  id: number
+  name: string
+  host: string
+  remote_root: string
+}
+
+export interface DataBreedingResponse {
+  config: BreedingConfig
+  tasks: DataBreedingTask[]
+  can_manage: boolean
+  env_bound: boolean
+  env: DataBreedingEnv | null
+}

@@ -19,6 +19,7 @@ from app.db.base import local_str
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
 from app.services import chat_runtime, prompts, storage
+from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import training_env as training_env_svc
@@ -58,6 +59,22 @@ class StreamMessageBody(BaseModel):
     text: str | None = None
     answer: str | None = None
     question_id: str | None = None
+
+
+class BreedingConfigBody(BaseModel):
+    command: str | None = None
+    command_cwd: str | None = None
+    blacklist: dict | None = None
+    quarantine_retention_days: int | None = None
+    timeout_seconds: int | None = None
+
+
+class BreedingTaskBody(BaseModel):
+    source_path: str | None = None
+    name: str | None = None
+    weight: float | None = None
+    category: str | None = None
+    params: dict | None = None
 
 
 class RowsBody(BaseModel):
@@ -156,11 +173,13 @@ class GoalBody(BaseModel):
     tests: list = []
     slots: list[str] | None = None
     concurrency: int | None = 4
+    repeats: int | None = None  # 同一改动的重复次数（1..5），默认 1
 
 
 class GoalUpdateBody(BaseModel):
     """修改目标：名称 / 指标值 / 条件；tests 与 project_id 仅用于检测测试集冲突。"""
     name: str | None = None
+    repeats: int | None = None
     target: list | None = None
     conditions: list | None = None
     tests: list | None = None
@@ -750,6 +769,49 @@ def update_task_type(project_id: int, body: TaskTypeBody, user: User = Depends(g
 @router.post("/projects/{project_id}/messages")
 def project_message(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.project_message(db, user, project_id, body.text)
+
+
+# ---------- data breeding（数据繁衍） ----------
+@router.get("/projects/{project_id}/breeding")
+def get_breeding(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    project = proj_svc.get_project_or_404(db, user, project_id)
+    return breeding_svc.breeding_view(db, project, user)
+
+
+@router.put("/projects/{project_id}/breeding/config")
+def put_breeding_config(
+    project_id: int, body: BreedingConfigBody,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    cfg = breeding_svc.save_config(db, user, project_id, body.model_dump(exclude_unset=True))
+    return {"config": cfg}
+
+
+@router.post("/projects/{project_id}/breeding/tasks", status_code=201)
+def start_breeding_task(
+    project_id: int, body: BreedingTaskBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    payload = body.model_dump(exclude_unset=True)
+    return breeding_svc.start_task(
+        db, user, project_id, payload, settings=getattr(request.app.state, "settings", None),
+    )
+
+
+@router.get("/projects/{project_id}/breeding/tasks/{task_id}")
+def get_breeding_task(project_id: int, task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = breeding_svc.get_task(db, user, project_id, task_id)
+    return breeding_svc.task_dto(task)
+
+
+@router.post("/projects/{project_id}/breeding/tasks/{task_id}/cancel")
+def cancel_breeding_task(
+    project_id: int, task_id: int, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return breeding_svc.cancel_task(
+        db, user, project_id, task_id, settings=getattr(request.app.state, "settings", None),
+    )
 
 
 # ---------- goals & research ----------

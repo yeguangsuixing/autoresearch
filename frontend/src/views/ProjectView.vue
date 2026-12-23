@@ -50,6 +50,163 @@
       <small>按目录相对权重采样，验证与测试集不参与。追加数据会生成新的 D 版本，仅影响之后派发的实验；已派发实验保留启动时的数据快照。</small>
     </section>
 
+    <section class="panel" data-testid="project-breeding-section">
+      <div class="between">
+        <div class="row" style="gap: 8px">
+          <h2 style="margin: 0">数据繁衍</h2>
+          <span v-if="breeding && breeding.env_bound" class="tag run" data-testid="breeding-env-badge">
+            {{ breeding.env ? `已绑定 · ${breeding.env.name}` : '已绑定训练环境' }}
+          </span>
+          <span v-else-if="breeding" class="tag gray" data-testid="breeding-env-badge">未绑定训练环境</span>
+        </div>
+        <button
+          v-if="breeding && breeding.can_manage"
+          class="primary small"
+          data-testid="breeding-new-task-btn"
+          :disabled="!breedingCanCreate"
+          :title="breedingCreateDisabledReason"
+          @click="openBreedingTaskDialog"
+        >
+          ＋ 新建繁衍任务
+        </button>
+      </div>
+      <small class="muted" style="display: block; margin-top: 4px">
+        基于选定的原始语料目录调用项目自己的繁衍命令，输入/输出都是目录；项目级黑名单会随任务传入工具；成功后平台自动把输出目录登记为新的训练数据源并生成新的数据版本 D（无需人工审核）。
+      </small>
+      <p v-if="breedingError" class="failure-box" role="alert" data-testid="breeding-error">{{ breedingError }}</p>
+      <p v-if="breedingLoading && !breeding" class="muted" data-testid="breeding-loading">加载数据繁衍信息中…</p>
+      <template v-if="breeding">
+        <p v-if="!breeding.env_bound" class="failure-box" role="alert" data-testid="breeding-env-missing">
+          需先在项目绑定训练环境（真实训练模式）后才能运行数据繁衍。
+        </p>
+        <p
+          v-else-if="!breeding.config.command.trim() && breeding.can_manage"
+          class="muted"
+          style="margin: 6px 0 0"
+          data-testid="breeding-command-missing"
+        >
+          请先配置并保存繁衍命令后再新建任务。
+        </p>
+
+        <div v-if="breeding.can_manage" style="margin-top: 8px" data-testid="breeding-config">
+          <h3 style="margin: 0 0 2px">繁衍配置</h3>
+          <small class="muted">
+            命令模板支持占位符
+            <span class="code-inline">{input}</span>
+            <span class="code-inline">{output}</span>
+            <span class="code-inline">{work_dir}</span>
+            <span class="code-inline">{config}</span>
+            <span class="code-inline">{blacklist}</span>
+            <span class="code-inline">{quarantine}</span>
+            ；输入与输出均为目录。
+          </small>
+          <div class="form-grid" style="margin-top: 6px">
+            <label style="grid-column: 1 / -1">
+              繁衍命令模板
+              <textarea
+                v-model="breedingCommand"
+                rows="3"
+                data-testid="breeding-command"
+                placeholder="python /opt/breed/run.py --input {input} --output {output} --blacklist {blacklist}"
+              />
+            </label>
+            <label style="grid-column: 1 / -1">
+              命令工作目录（可选，留空使用任务工作目录）
+              <input v-model="breedingCommandCwd" data-testid="breeding-command-cwd" placeholder="例如 /opt/breed" maxlength="500" />
+            </label>
+            <label style="grid-column: 1 / -1">
+              项目级黑名单条目（每行一条）
+              <textarea
+                v-model="breedingBlacklistEntries"
+                rows="3"
+                data-testid="breeding-blacklist-entries"
+                placeholder="每行一条黑名单条目"
+              />
+            </label>
+            <label style="grid-column: 1 / -1">
+              黑名单远端路径（每行一个）
+              <textarea
+                v-model="breedingBlacklistPaths"
+                rows="2"
+                data-testid="breeding-blacklist-paths"
+                placeholder="每行一个远端黑名单路径"
+              />
+            </label>
+            <label>
+              隔离样本保留天数（0 表示永久保留）
+              <input v-model.number="breedingRetentionDays" type="number" min="0" step="1" data-testid="breeding-retention-days" />
+            </label>
+            <label>
+              超时秒数
+              <input v-model.number="breedingTimeout" type="number" min="0" step="1" data-testid="breeding-timeout" />
+            </label>
+          </div>
+          <p v-if="breedingConfigError" role="alert" data-testid="breeding-config-error" style="color: #b0322c; margin: 6px 0 0">
+            {{ breedingConfigError }}
+          </p>
+          <div class="row" style="margin-top: 8px">
+            <button class="primary small" data-testid="breeding-save-config-btn" :disabled="breedingSaving" @click="saveBreedingConfig">
+              {{ breedingSaving ? '保存中…' : '保存配置' }}
+            </button>
+          </div>
+        </div>
+        <p v-else class="muted" style="margin: 8px 0 0" data-testid="breeding-readonly-note">
+          仅项目所有者可配置数据繁衍并新建繁衍任务。
+        </p>
+
+        <div style="margin-top: 12px">
+          <div class="between">
+            <h3 style="margin: 0">繁衍任务</h3>
+            <small v-if="breedingHasActive" class="muted">存在进行中的任务，每 3 秒自动刷新</small>
+          </div>
+          <div data-testid="breeding-tasks" style="margin-top: 8px">
+            <div v-if="!breeding.tasks.length" class="empty" data-testid="breeding-empty">尚未运行数据繁衍任务</div>
+            <div v-for="t in breeding.tasks" :key="t.id" class="breeding-task" :data-testid="'breeding-task-' + t.id">
+              <div class="between">
+                <div class="row" style="gap: 6px">
+                  <b>{{ t.name }}</b>
+                  <span
+                    class="tag breeding-status"
+                    :class="'is-' + t.status"
+                    :data-testid="'breeding-task-status-' + t.id"
+                  >{{ breedingStatusLabel(t.status) }}</span>
+                  <span v-if="t.is_registered" class="tag run" :data-testid="'breeding-task-version-' + t.id">
+                    {{ breedingRegisteredLabel(t) }}
+                  </span>
+                  <small v-if="t.category" class="muted">{{ t.category }}</small>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <button
+                    v-if="breeding.can_manage && breedingTaskActive(t)"
+                    class="small danger"
+                    data-testid="breeding-cancel-btn"
+                    :disabled="breedingCancelId !== null"
+                    @click="cancelBreedingTask(t)"
+                  >{{ breedingCancelId === t.id ? '取消中…' : '取消' }}</button>
+                </div>
+              </div>
+              <div class="breeding-task-meta">
+                <div><span>源目录</span><span class="code-inline">{{ t.source_path }}</span></div>
+                <div v-if="t.status === 'succeeded' && t.output_dir">
+                  <span>输出目录</span><span class="code-inline">{{ t.output_dir }}</span>
+                </div>
+                <div v-if="breedingSummaryText(t)">
+                  <span>样本统计</span><span :data-testid="'breeding-task-summary-' + t.id">{{ breedingSummaryText(t) }}</span>
+                </div>
+                <div v-if="t.error">
+                  <span>失败原因</span><span class="breeding-task-error" :data-testid="'breeding-task-error-' + t.id">{{ t.error }}</span>
+                </div>
+              </div>
+              <details v-if="t.log_tail" style="margin-top: 4px" :data-testid="'breeding-task-log-' + t.id">
+                <summary>日志末尾</summary>
+                <pre class="plain">{{ t.log_tail }}</pre>
+              </details>
+            </div>
+          </div>
+        </div>
+      </template>
+    </section>
+
     <section class="panel">
       <div class="between">
         <div class="row" style="gap: 8px">
@@ -410,6 +567,55 @@
         <button class="primary" data-testid="project-test-env-save" :disabled="testEnvSaving" @click="saveTestEnv">{{ testEnvSaving ? '保存中…' : '保存绑定' }}</button>
       </div>
     </el-dialog>
+    <el-dialog
+      v-model="breedingTaskOpen"
+      title="新建数据繁衍任务"
+      width="min(640px, 96vw)"
+      destroy-on-close
+      data-testid="breeding-task-dialog"
+      :close-on-click-modal="!breedingCreating"
+      @closed="resetBreedingTaskForm"
+    >
+      <p class="muted" style="margin-top: 0">
+        基于选定的原始语料目录运行项目繁衍命令；成功后自动登记输出目录为新的训练数据源并生成新的数据版本 D。
+      </p>
+      <label>
+        原始语料目录
+        <select v-model="breedingSourcePath" data-testid="breeding-source-select">
+          <option value="">请选择训练数据源目录</option>
+          <option v-for="o in breedingSourceOptions" :key="o.path" :value="o.path">
+            {{ o.name }} / {{ o.category || '未分类' }} · {{ o.path }}
+          </option>
+        </select>
+      </label>
+      <label>
+        自定义目录（可选，填写后优先于上方选择）
+        <input v-model="breedingSourceCustom" data-testid="breeding-source-custom" placeholder="例如 /data/raw_audio" maxlength="500" />
+      </label>
+      <div class="form-grid">
+        <label>
+          任务名称（可选）
+          <input v-model="breedingTaskName" data-testid="breeding-task-name" placeholder="留空自动命名" maxlength="120" />
+        </label>
+        <label>
+          采样权重
+          <input v-model.number="breedingWeight" type="number" min="0" step="any" data-testid="breeding-weight" />
+        </label>
+      </div>
+      <label>
+        任务参数 params（可选，JSON 对象；留空为 {}）
+        <textarea v-model="breedingTaskParams" rows="3" data-testid="breeding-task-params" placeholder='例如 {"seed": 42}' />
+      </label>
+      <p v-if="breedingCreateError" role="alert" data-testid="breeding-create-error" style="color: #b0322c; margin: 6px 0 0">
+        {{ breedingCreateError }}
+      </p>
+      <div class="row" style="justify-content: flex-end; margin-top: 14px; gap: 8px">
+        <button data-testid="breeding-create-cancel" :disabled="breedingCreating" @click="breedingTaskOpen = false">取消</button>
+        <button class="primary" data-testid="breeding-create-task-btn" :disabled="breedingCreating" @click="createBreedingTask">
+          {{ breedingCreating ? '创建中…' : '开始繁衍' }}
+        </button>
+      </div>
+    </el-dialog>
     <DatasetEditorDialog
       v-model="datasetOpen"
       :rows="project.dataset.rows"
@@ -423,13 +629,25 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
-import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TaskTypeOption, TestItem, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
+import type {
+  BreedingConfig,
+  DataBreedingResponse,
+  DataBreedingTask,
+  Project,
+  ProjectTestsCheck,
+  ProjectTestsCheckItem,
+  TaskTypeOption,
+  TestItem,
+  TestKindOption,
+  TrainingEnv,
+  TrainingEnvRef,
+} from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
@@ -784,15 +1002,402 @@ const targetForDialog = computed(() => {
   }
 })
 
+/* ---------- 数据繁衍 ---------- */
+const BREEDING_POLL_MS = 3000
+
+const breeding = ref<DataBreedingResponse | null>(null)
+const breedingLoading = ref(true)
+const breedingError = ref('')
+const breedingCommand = ref('')
+const breedingCommandCwd = ref('')
+const breedingBlacklistEntries = ref('')
+const breedingBlacklistPaths = ref('')
+const breedingRetentionDays = ref<number | string>(7)
+const breedingTimeout = ref<number | string>(86400)
+const breedingSaving = ref(false)
+const breedingConfigError = ref('')
+const breedingCancelId = ref<number | null>(null)
+const breedingTaskOpen = ref(false)
+const breedingSourcePath = ref('')
+const breedingSourceCustom = ref('')
+const breedingTaskName = ref('')
+const breedingWeight = ref<number | string>(1)
+const breedingTaskParams = ref('')
+const breedingCreating = ref(false)
+const breedingCreateError = ref('')
+
+let breedingPollTimer: number | null = null
+let breedingFetchInFlight = false
+let breedingSeq = 0
+let breedingDisposed = false
+
+function defaultBreedingConfig(): BreedingConfig {
+  return {
+    command: '',
+    command_cwd: '',
+    blacklist: { entries: [], paths: [] },
+    quarantine_retention_days: 7,
+    timeout_seconds: 86400,
+  }
+}
+
+function normalizeBreedingConfig(raw: any): BreedingConfig {
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  const bl = cfg.blacklist && typeof cfg.blacklist === 'object' ? cfg.blacklist : {}
+  const strList = (v: any): string[] =>
+    Array.isArray(v) ? v.map((x: any) => String(x ?? '').trim()).filter(Boolean) : []
+  const intOr = (v: any, fallback: number): number => {
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v)) return v
+    if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) {
+      const n = Number(v.trim())
+      if (Number.isSafeInteger(n)) return n
+    }
+    return fallback
+  }
+  const defaults = defaultBreedingConfig()
+  return {
+    command: typeof cfg.command === 'string' ? cfg.command : '',
+    command_cwd: typeof cfg.command_cwd === 'string' ? cfg.command_cwd : '',
+    blacklist: { entries: strList(bl.entries), paths: strList(bl.paths) },
+    quarantine_retention_days: intOr(cfg.quarantine_retention_days, defaults.quarantine_retention_days),
+    timeout_seconds: intOr(cfg.timeout_seconds, defaults.timeout_seconds),
+  }
+}
+
+function hasBreedingConfigShape(raw: any): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  return ['command', 'command_cwd', 'blacklist', 'quarantine_retention_days', 'timeout_seconds'].some((k) => k in raw)
+}
+
+function syncBreedingForm(cfg: BreedingConfig) {
+  breedingCommand.value = cfg.command
+  breedingCommandCwd.value = cfg.command_cwd
+  breedingBlacklistEntries.value = (cfg.blacklist.entries || []).join('\n')
+  breedingBlacklistPaths.value = (cfg.blacklist.paths || []).join('\n')
+  breedingRetentionDays.value = cfg.quarantine_retention_days
+  breedingTimeout.value = cfg.timeout_seconds
+}
+
+function applyBreedingResponse(res: any, opts: { syncForm?: boolean } = {}) {
+  const p = project.value
+  const cfg = normalizeBreedingConfig(res?.config)
+  const tasks: DataBreedingTask[] = Array.isArray(res?.tasks)
+    ? res.tasks.filter((t: any) => t && typeof t === 'object')
+    : []
+  const wasEmpty = breeding.value === null
+  breeding.value = {
+    config: cfg,
+    tasks,
+    can_manage: typeof res?.can_manage === 'boolean' ? res.can_manage : !!p?.mine,
+    env_bound: typeof res?.env_bound === 'boolean' ? res.env_bound : boundEnvId.value !== null,
+    env: res?.env && typeof res.env === 'object' ? res.env : null,
+  }
+  if (wasEmpty || opts.syncForm) syncBreedingForm(cfg)
+}
+
+const breedingHasActive = computed(() =>
+  (breeding.value?.tasks || []).some((t) => t.status === 'pending' || t.status === 'running'),
+)
+
+const breedingCanCreate = computed(() => {
+  const b = breeding.value
+  if (!b || !b.can_manage) return false
+  if (!b.env_bound) return false
+  if (!String(b.config.command || '').trim()) return false
+  return true
+})
+
+const breedingCreateDisabledReason = computed(() => {
+  const b = breeding.value
+  if (!b) return ''
+  if (!b.env_bound) return '需先在项目绑定训练环境（真实训练模式）'
+  if (!String(b.config.command || '').trim()) return '请先配置并保存繁衍命令'
+  return ''
+})
+
+const breedingSourceOptions = computed<{ name: string; category: string; path: string }[]>(() => {
+  const rows = project.value?.dataset?.rows
+  if (!Array.isArray(rows)) return []
+  const out: { name: string; category: string; path: string }[] = []
+  const seen = new Set<string>()
+  for (const r of rows as any[]) {
+    let name = ''
+    let category = ''
+    let path = ''
+    if (Array.isArray(r)) {
+      name = String(r[0] ?? '').trim()
+      category = String(r[1] ?? '').trim()
+      path = String(r[2] ?? '').trim()
+    } else if (r && typeof r === 'object') {
+      name = String(r.name ?? '').trim()
+      category = String(r.category ?? '').trim()
+      path = String(r.path ?? '').trim()
+    }
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    out.push({ name: name || path, category, path })
+  }
+  return out
+})
+
+const breedingEffectiveSource = computed(() => breedingSourceCustom.value.trim() || breedingSourcePath.value.trim())
+
+function breedingStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    pending: '排队中',
+    running: '运行中',
+    succeeded: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+  }
+  return labels[status] || status || '未知'
+}
+
+function breedingTaskActive(t: DataBreedingTask): boolean {
+  return t.status === 'pending' || t.status === 'running'
+}
+
+function breedingRegisteredLabel(t: DataBreedingTask): string {
+  const v = t.dataset_version
+  return v !== null && v !== undefined && String(v) !== '' ? `已登记 D${v}` : '已登记'
+}
+
+function breedingSummaryText(t: DataBreedingTask): string {
+  const s = t.summary
+  if (!s || typeof s !== 'object') return ''
+  const parts: string[] = []
+  if (s.kept !== null && s.kept !== undefined && Number.isFinite(Number(s.kept))) parts.push(`保留 ${Number(s.kept)}`)
+  if (s.rejected !== null && s.rejected !== undefined && Number.isFinite(Number(s.rejected))) parts.push(`过滤 ${Number(s.rejected)}`)
+  if (s.total !== null && s.total !== undefined && Number.isFinite(Number(s.total))) parts.push(`总计 ${Number(s.total)}`)
+  return parts.join(' · ')
+}
+
+function breedingLines(text: string): string[] {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function parseBreedingNonNegInt(value: number | string): number | null {
+  const text = String(value ?? '').trim()
+  if (!/^\d+$/.test(text)) return null
+  const n = Number(text)
+  return Number.isSafeInteger(n) ? n : null
+}
+
+function stopBreedingPoll() {
+  if (breedingPollTimer !== null) {
+    window.clearTimeout(breedingPollTimer)
+    breedingPollTimer = null
+  }
+}
+
+function scheduleBreedingPoll() {
+  stopBreedingPoll()
+  if (breedingDisposed) return
+  if (!breedingHasActive.value) return
+  breedingPollTimer = window.setTimeout(() => {
+    breedingPollTimer = null
+    void pollBreeding()
+  }, BREEDING_POLL_MS)
+}
+
+async function pollBreeding() {
+  if (breedingDisposed) return
+  if (!breedingHasActive.value) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    scheduleBreedingPoll()
+    return
+  }
+  if (breedingFetchInFlight) {
+    scheduleBreedingPoll()
+    return
+  }
+  await loadBreeding({ fromPoll: true })
+}
+
+async function loadBreeding(opts: { fromPoll?: boolean } = {}) {
+  const p = project.value
+  if (!p) return
+  if (opts.fromPoll) {
+    if (breedingFetchInFlight || (typeof document !== 'undefined' && document.hidden)) {
+      scheduleBreedingPoll()
+      return
+    }
+  }
+  const pid = p.id
+  const seq = ++breedingSeq
+  breedingFetchInFlight = true
+  if (!opts.fromPoll) breedingLoading.value = true
+  try {
+    const res = await api.get<DataBreedingResponse>(`/projects/${pid}/breeding`)
+    if (seq !== breedingSeq || breedingDisposed) return
+    if (!project.value || project.value.id !== pid) return
+    applyBreedingResponse(res)
+    breedingError.value = ''
+  } catch (e) {
+    if (seq !== breedingSeq || breedingDisposed) return
+    if (!opts.fromPoll) breedingError.value = `加载数据繁衍信息失败：${errText(e)}`
+  } finally {
+    if (seq === breedingSeq) {
+      breedingFetchInFlight = false
+      if (!opts.fromPoll) breedingLoading.value = false
+      scheduleBreedingPoll()
+    }
+  }
+}
+
+async function saveBreedingConfig() {
+  const p = project.value
+  const b = breeding.value
+  if (!p || !b || !b.can_manage || breedingSaving.value) return
+  breedingConfigError.value = ''
+  const days = parseBreedingNonNegInt(breedingRetentionDays.value)
+  if (days === null) {
+    breedingConfigError.value = '隔离样本保留天数必须是非负整数'
+    return
+  }
+  const timeout = parseBreedingNonNegInt(breedingTimeout.value)
+  if (timeout === null) {
+    breedingConfigError.value = '超时秒数必须是非负整数'
+    return
+  }
+  const payload: BreedingConfig = {
+    command: breedingCommand.value.trim(),
+    command_cwd: breedingCommandCwd.value.trim(),
+    blacklist: {
+      entries: breedingLines(breedingBlacklistEntries.value),
+      paths: breedingLines(breedingBlacklistPaths.value),
+    },
+    quarantine_retention_days: days,
+    timeout_seconds: timeout,
+  }
+  breedingSaving.value = true
+  try {
+    const res = await api.put<any>(`/projects/${p.id}/breeding/config`, payload)
+    const rawCfg = res && typeof res === 'object' && 'config' in res ? (res as any).config : res
+    const nextCfg = hasBreedingConfigShape(rawCfg) ? normalizeBreedingConfig(rawCfg) : payload
+    if (breeding.value) breeding.value = { ...breeding.value, config: nextCfg }
+    syncBreedingForm(nextCfg)
+    breedingConfigError.value = ''
+    ElMessage.success('数据繁衍配置已保存')
+  } catch (e) {
+    breedingConfigError.value = errText(e)
+  } finally {
+    breedingSaving.value = false
+  }
+}
+
+function resetBreedingTaskForm() {
+  breedingSourcePath.value = ''
+  breedingSourceCustom.value = ''
+  breedingTaskName.value = ''
+  breedingWeight.value = 1
+  breedingTaskParams.value = ''
+  breedingCreateError.value = ''
+}
+
+function openBreedingTaskDialog() {
+  if (!breedingCanCreate.value) return
+  resetBreedingTaskForm()
+  breedingTaskOpen.value = true
+}
+
+async function createBreedingTask() {
+  if (breedingCreating.value) return
+  const p = project.value
+  if (!p) return
+  breedingCreateError.value = ''
+  const sourcePath = breedingEffectiveSource.value
+  if (!sourcePath) {
+    breedingCreateError.value = '请选择或填写原始语料目录'
+    return
+  }
+  const weightText = String(breedingWeight.value ?? '').trim()
+  const weight = Number(weightText)
+  if (!weightText || !Number.isFinite(weight) || weight < 0) {
+    breedingCreateError.value = '采样权重必须是非负数字'
+    return
+  }
+  let params: Record<string, any> = {}
+  const rawParams = breedingTaskParams.value.trim()
+  if (rawParams) {
+    let parsed: any
+    try {
+      parsed = JSON.parse(rawParams)
+    } catch {
+      breedingCreateError.value = '任务参数不是合法的 JSON'
+      return
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      breedingCreateError.value = '任务参数必须是 JSON 对象'
+      return
+    }
+    params = parsed
+  }
+  const body: { source_path: string; name?: string; weight: number; params: Record<string, any> } = {
+    source_path: sourcePath,
+    weight,
+    params,
+  }
+  const name = breedingTaskName.value.trim()
+  if (name) body.name = name
+  breedingCreating.value = true
+  try {
+    await api.post<DataBreedingTask>(`/projects/${p.id}/breeding/tasks`, body)
+    breedingTaskOpen.value = false
+    resetBreedingTaskForm()
+    ElMessage.success('已创建数据繁衍任务')
+    await loadBreeding()
+  } catch (e) {
+    breedingCreateError.value = errText(e)
+  } finally {
+    breedingCreating.value = false
+  }
+}
+
+async function cancelBreedingTask(t: DataBreedingTask) {
+  const p = project.value
+  if (!p || breedingCancelId.value !== null) return
+  breedingCancelId.value = t.id
+  try {
+    const res = await api.post<DataBreedingTask>(`/projects/${p.id}/breeding/tasks/${t.id}/cancel`)
+    if (res && typeof res === 'object' && res.id === t.id && breeding.value) {
+      breeding.value = {
+        ...breeding.value,
+        tasks: breeding.value.tasks.map((x) => (x.id === t.id ? { ...x, ...res } : x)),
+      }
+    }
+    ElMessage.success('已取消数据繁衍任务')
+    await loadBreeding()
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    breedingCancelId.value = null
+  }
+}
+
 async function load() {
+  stopBreedingPoll()
+  breedingSeq++
+  breedingFetchInFlight = false
+  breedingLoading.value = true
   loading.value = true
   try {
-    project.value = await api.get<Project>(`/projects/${route.params.id}`)
+    const nextProject = await api.get<Project>(`/projects/${route.params.id}`)
+    if (project.value && project.value.id !== nextProject.id) {
+      breeding.value = null
+      breedingError.value = ''
+    }
+    project.value = nextProject
     syncSelectedEnv()
     syncSelectedTestEnv()
     if (project.value?.mine) await loadEnvs()
+    await loadBreeding()
   } catch (e) {
     project.value = null
+    breeding.value = null
     ElMessage.error(errText(e))
   } finally {
     loading.value = false
@@ -1043,7 +1648,16 @@ async function confirmDeleteTest() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  breedingDisposed = false
+  void load()
+})
+onBeforeUnmount(() => {
+  breedingDisposed = true
+  stopBreedingPoll()
+  breedingSeq++
+  breedingFetchInFlight = false
+})
 watch(
   () => route.params.id,
   () => load(),
@@ -1064,5 +1678,67 @@ watch(
 .env-edit-icon:hover {
   color: #2455cc;
   background: #eef4ff;
+}
+.breeding-task {
+  border: 1px solid #e8eef6;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 8px;
+  background: #fbfdff;
+  min-width: 0;
+}
+.breeding-task:first-child {
+  margin-top: 0;
+}
+.breeding-task-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 4px 16px;
+  margin-top: 6px;
+}
+.breeding-task-meta > div {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.breeding-task-meta > div > span:first-child {
+  flex: 0 0 auto;
+  color: #6c7c90;
+  font-size: 12px;
+}
+.breeding-task-meta > div > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.breeding-task-error {
+  color: #b0322c;
+  font-size: 12px;
+}
+.breeding-task details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #52657d;
+}
+.breeding-status.is-pending {
+  background: #fff1d2;
+  color: #8a5a00;
+}
+.breeding-status.is-running {
+  background: #e6eeff;
+  color: #2455cc;
+}
+.breeding-status.is-succeeded {
+  background: #e6f7ef;
+  color: #0b7a58;
+}
+.breeding-status.is-failed {
+  background: #ffe9e8;
+  color: #b0322c;
+}
+.breeding-status.is-cancelled {
+  background: #eef2f8;
+  color: #52657d;
 }
 </style>

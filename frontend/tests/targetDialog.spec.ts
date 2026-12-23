@@ -302,10 +302,12 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await wrapper.find('[data-testid="req-remove-4"]').trigger('click')
     expect(wrapper.find('[data-testid="req-4"]').exists()).toBe(false)
 
+    await wrapper.find('[data-testid="target-repeats"]').setValue('3')
     await submitForm(wrapper)
     expect(api.post).toHaveBeenCalledTimes(1)
     const [path, payload] = vi.mocked(api.post).mock.calls[0]
     expect(path).toBe('/goals')
+    expect(payload.repeats).toBe(3)
     expect(payload.project_id).toBe(11)
     expect(payload.target).toEqual([95, 5])
     expect(payload.conditions).toEqual([
