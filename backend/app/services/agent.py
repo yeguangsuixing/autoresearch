@@ -875,6 +875,16 @@ HISTORY_SUMMARY_SYSTEM_RULE = (
 )
 
 
+HISTORY_SUMMARY_EXECUTION_RULE = (
+    "修改实验工作目录前，先阅读上下文中的「全部历史实验总结」（覆盖该目标全部既往成功、失败、中断实验与知识条目），"
+    "参考全部经验教训，避免重复已经验证无效的改动。"
+)
+HISTORY_SUMMARY_REPORT_RULE = (
+    "写回报、lesson 与 next_step 前，先阅读上下文中的「全部历史实验总结」（覆盖该实验之前的全部成功、失败、中断实验与知识条目），"
+    "与本实验结果对照全部历史去重纠偏，避免给出重复且已验证无效的建议。"
+)
+
+
 def _plan_context(
     db: Session,
     goal: Goal,
@@ -3752,6 +3762,15 @@ def experiment_workspace_agent(
         ctx["优化策略"] = hint
     if remote_mode:
         ctx["运行环境"] = f"{env.name} · {env.username}@{env.host}"
+    try:
+        ws_summary = history_summary.history_summary_payload(
+            db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
+            allow_model=False,
+        )
+        # 工作区提示总预算固定 4000 tokens：限制总结长度，避免被 fit_context/clip 截断掉其他关键字段
+        ctx["全部历史实验总结"] = history_summary.clip_summary_payload(ws_summary, 1200)
+    except Exception as exc:  # noqa: BLE001 总结失败不阻断执行 Agent
+        log.warning("实验工作区 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
@@ -3785,6 +3804,8 @@ def experiment_workspace_agent(
         )
     system_text = (
         system_prompt
+        + "\n\n"
+        + HISTORY_SUMMARY_EXECUTION_RULE
         + "\n\n"
         + rule
         + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
@@ -4198,6 +4219,15 @@ def experiment_agent_report(
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
+    try:
+        # 该实验之前的全部已完成实验（与派发/工作区总结同一指纹，复用缓存）
+        prior_summary = history_summary.history_summary_payload(
+            db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
+            allow_model=False,
+        )
+        ctx["全部历史实验总结"] = prior_summary
+    except Exception as exc:  # noqa: BLE001 总结失败不阻断实验回报
+        log.warning("实验回报 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
     if getattr(exp, "env_id", None):
         remote_log = str(exp.remote_log or "")
         log_lines = remote_log.splitlines()
@@ -4213,7 +4243,12 @@ def experiment_agent_report(
     max_tokens = int(opts["max_output_tokens"])
 
     def build_messages(limit: int) -> list[dict]:
-        ctx_text = fit_context(ctx, max(200, int(limit * 0.6)))
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.6
+        ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
         user_text = "\n".join(
             [
                 f"【{prompts.ROLES[3]}】",
@@ -4225,7 +4260,10 @@ def experiment_agent_report(
             ]
         )
         return [
-            {"role": "system", "content": system_prompt + "\n\n" + ROLE_JSON_RULE},
+            {
+                "role": "system",
+                "content": system_prompt + "\n\n" + HISTORY_SUMMARY_REPORT_RULE + "\n\n" + ROLE_JSON_RULE,
+            },
             {"role": "user", "content": user_text},
         ]
 

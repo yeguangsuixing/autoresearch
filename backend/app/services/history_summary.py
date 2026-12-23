@@ -713,11 +713,19 @@ def get_history_summary(
     client=None,
     cfg=None,
     opts=None,
+    allow_model: bool = True,
 ) -> dict:
-    """获取（或生成并缓存）目标全量历史总结。永不抛出：模型失败自动降级为规则总结。"""
+    """获取（或生成并缓存）目标全量历史总结。永不抛出：模型失败自动降级为规则总结。
+
+    ``allow_model=False`` 时只读缓存，未命中则生成规则总结（不发起模型调用），
+    供任务书/工作区/回报等高频路径复用派发阶段已生成的总结。
+    """
     data = collect_history(db, goal, up_to_serial)
     fingerprint = data["fingerprint"]
-    client, cfg, opts = _resolve_client(db, goal, settings, transport, client, cfg, opts)
+    if allow_model:
+        client, cfg, opts = _resolve_client(db, goal, settings, transport, client, cfg, opts)
+    else:
+        client, cfg, opts = None, None, None
     context_tokens = int((opts or {}).get("context_tokens") or 0) if opts else 0
     budget = summary_budget_tokens(context_tokens)
 
@@ -780,6 +788,7 @@ def history_summary_payload(
     client=None,
     cfg=None,
     opts=None,
+    allow_model: bool = True,
 ) -> dict:
     """注入上下文的总结结构；任何异常都退化为最小安全结构，不影响协调者派发。"""
     try:
@@ -792,6 +801,7 @@ def history_summary_payload(
             client=client,
             cfg=cfg,
             opts=opts,
+            allow_model=allow_model,
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("目标 %s 历史总结生成异常：%s", goal.id, exc)

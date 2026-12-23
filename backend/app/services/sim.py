@@ -845,7 +845,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
-                        agent_idea: dict | None = None, *, real: bool = False) -> dict:
+                        agent_idea: dict | None = None, *, real: bool = False, settings=None, transport=None) -> dict:
     project = goal.project
     last = goal.log[0] if goal.log else ""
     tt = goal_task_type(goal)
@@ -866,7 +866,23 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
         "实验": serial, "执行者": slot, "方向": direction, "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
+        "最近动态": last,
     }
+    # 全量历史实验总结（真实与模拟模式都生效）：优先复用协调者派发/规划生成的缓存
+    try:
+        from sqlalchemy.orm import object_session
+
+        from app.services import history_summary
+
+        db = object_session(goal)
+        if db is not None:
+            payload = history_summary.history_summary_payload(
+                db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(serial) - 1),
+                allow_model=False,
+            )
+            ctx["全部历史实验总结"] = history_summary.clip_summary_payload(payload, 1500)
+    except Exception as exc:  # noqa: BLE001 总结生成失败不影响任务书生成
+        log.warning("任务书注入全量历史总结失败 goal=%s serial=%s：%s", getattr(goal, "id", None), serial, exc)
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
@@ -1041,7 +1057,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                     _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
                 elif ws_result is not None:
                     exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
-        ctx = task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea, real=real)
+        ctx = task_prompt_context(
+            goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea, real=real,
+            settings=settings, transport=transport,
+        )
         if exp.workspace:
             ctx["实验工作目录"] = exp.workspace
         exp.prompt_snapshot = build_task_prompt(session, project.owner_id, project, goal, ctx)

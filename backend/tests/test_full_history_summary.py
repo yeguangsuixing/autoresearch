@@ -9,6 +9,8 @@ from app.models import Goal, GoalHistorySummary, Experiment, KnowledgeEntry, Use
 from app.services import agent as agent_svc
 from app.services import coordinator as coord_svc
 from app.services import history_summary
+from app.services import sim as sim_svc
+from app.services.prompts import build_task_prompt
 from tests.conftest import configure_agent, create_goal, create_project
 
 
@@ -492,3 +494,147 @@ def test_coordinator_chat_context_and_offline_summary_include_history(client, h_
         assert "早期失败原因-01" in summary
         assert "最近完成明细" in summary
         assert "最近完成（5 个）" not in summary
+
+
+# ---------- g) 任务书上下文（模拟/真实）含全量总结与最近动态 ----------
+def test_task_prompt_context_includes_full_history(client, h_admin1, app):
+    _p, g = _make_goal(client, h_admin1)
+    _seed_history(app, g["id"], count=15)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.log = ["最近动态-第16次派发前"]
+        db.commit()
+        ctx = sim_svc.task_prompt_context(
+            goal, 16, 1, 0, "CPU", dict(goal.dataset or {}), False, real=False
+        )
+        assert ctx["最近动态"] == "最近动态-第16次派发前"
+        assert ctx["经验"] == "最近动态-第16次派发前"
+        full = ctx["全部历史实验总结"]
+        assert full["覆盖实验数"] == 15
+        assert full["生成方式"] == "rule"
+        assert "覆盖 #1–#15 共 15 个实验" in full["总结"]
+        for marker in ("早期失败原因-01", "被中断-02", "K-01"):
+            assert marker in full["总结"]
+
+        # 真实模式同样生效
+        ctx_real = sim_svc.task_prompt_context(
+            goal, 16, 1, 0, "CPU", dict(goal.dataset or {}), False, agent_idea={"title": "真实改动"}, real=True
+        )
+        assert ctx_real["全部历史实验总结"]["覆盖实验数"] == 15
+        assert "覆盖 #1–#15 共 15 个实验" in ctx_real["全部历史实验总结"]["总结"]
+
+        # 写入任务书 Prompt 后同样携带
+        project = goal.project
+        owner_id = project.owner_id
+        text = build_task_prompt(db, owner_id, project, goal, ctx)
+        assert "全部历史实验总结" in text and "覆盖 #1–#15 共 15 个实验" in text
+        assert "早期失败原因-01" in text
+
+
+def _sse_reply(text: str) -> httpx.Response:
+    obj = {"choices": [{"delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+    raw = "data: " + json.dumps(obj, ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=raw.encode("utf-8"))
+
+
+# ---------- h) 实验工作区 Agent 提示包含全量历史总结 ----------
+def test_workspace_agent_prompt_includes_full_history(client, h_admin1, app, install_llm, tmp_path):
+    configure_agent(client, h_admin1, model="mock-model")
+    _p, g = _make_goal(client, h_admin1)
+    _seed_history(app, g["id"], count=15)
+    ws = tmp_path / "ws-exp16"
+    ws.mkdir()
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        # 预置与派发/工作区相同指纹的规则总结缓存，验证复用缓存且不额外调用模型
+        history_summary.history_summary_payload(db, goal, up_to_serial=15)
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=16, kind=0, parent=0, refs_list=[],
+            slot=1, device="CPU", dataset=dict(goal.dataset or {}), tests=list(goal.tests or []),
+            prompt_snapshot="任务书摘要", warm=False, state="running", t=0, length=30,
+            workspace=str(ws),
+        )
+        db.add(exp)
+        db.commit()
+        exp_id = exp.id
+    app.state.settings.llm_agents_enabled = True
+    try:
+        prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            prompt = request_prompt(request)
+            prompts.append(prompt)
+            assert "历史经验总结助手" not in prompt  # 应命中缓存，不重新生成总结
+            return _sse_reply("已检查历史教训，无需改动。")
+
+        install_llm(handler)
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, g["id"])
+            exp = db.get(Experiment, exp_id)
+            result, run = agent_svc.experiment_workspace_agent(
+                db, goal, exp, idea={"title": "测试改动", "change": "微调"}, settings=app.state.settings,
+                transport=app.state.llm_transport,
+            )
+            db.commit()
+        assert run is not None and run.status == "ok" and result is not None
+        assert prompts, "工作区 Agent 应发出模型请求"
+        prompt = prompts[0]
+        assert "全部历史实验总结" in prompt
+        assert "覆盖 #1–#15 共 15 个实验" in prompt
+        for marker in ("早期失败原因-01", "被中断-02", "K-01"):
+            assert marker in prompt
+        assert "修改实验工作目录前，先阅读上下文中的「全部历史实验总结」" in prompt
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+# ---------- i) 实验回报 Agent 上下文包含该实验之前的全量历史总结 ----------
+def test_report_agent_context_includes_full_history(client, h_admin1, app, install_llm):
+    configure_agent(client, h_admin1, model="mock-model")
+    _p, g = _make_goal(client, h_admin1)
+    _seed_history(app, g["id"], count=15)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        history_summary.history_summary_payload(db, goal, up_to_serial=15)
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=16, kind=1, parent=15, refs_list=[],
+            slot=1, device="CPU", dataset=dict(goal.dataset or {}), tests=list(goal.tests or []),
+            prompt_snapshot="任务书摘要", warm=False, state="completed", t=30, length=30,
+            metrics=[96.0, 0.79, 10.0], result="未超越", note="本轮未超越",
+        )
+        db.add(exp)
+        db.commit()
+        exp_id = exp.id
+    app.state.settings.llm_agents_enabled = True
+    try:
+        prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            prompt = request_prompt(request)
+            prompts.append(prompt)
+            assert "历史经验总结助手" not in prompt  # 复用缓存
+            return httpx.Response(
+                200,
+                json=chat_body(json.dumps({"report": "回报正文", "lesson": "去重后的经验", "next_step": "避免重复无效方向"}, ensure_ascii=False)),
+            )
+
+        install_llm(handler)
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, g["id"])
+            exp = db.get(Experiment, exp_id)
+            parsed, run = agent_svc.experiment_agent_report(
+                db, goal, exp, prev=[96.1, 0.8, 10.0], metrics=[96.0, 0.79, 10.0], status="未超越",
+                settings=app.state.settings, transport=app.state.llm_transport,
+            )
+            db.commit()
+        assert parsed is not None and run is not None and run.status == "ok"
+        assert prompts
+        prompt = prompts[0]
+        assert "全部历史实验总结" in prompt
+        assert "覆盖 #1–#15 共 15 个实验" in prompt
+        # 不是只有最近 5 条：早期失败/中断与旧知识编号都出现
+        for marker in ("早期失败原因-01", "被中断-02", "早期失败原因-03", "K-01", "K-02"):
+            assert marker in prompt
+        assert "写回报、lesson 与 next_step 前，先阅读上下文中的「全部历史实验总结」" in prompt
+    finally:
+        app.state.settings.llm_agents_enabled = False
