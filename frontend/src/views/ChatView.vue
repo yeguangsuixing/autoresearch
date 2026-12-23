@@ -847,6 +847,11 @@ async function answerQuestion(choice?: string) {
   question.value = null
   answers.value = []
   await submitTurn({ answer: text, question_id: q.question_id }, text)
+  // 服务端已清掉该问题（例如会话被重置）时，退化为普通消息再发一次，避免弹窗卡死
+  if (error.value && error.value.includes('已失效')) {
+    error.value = ''
+    await submitTurn({ text }, text)
+  }
   inputRef.value?.focus()
 }
 

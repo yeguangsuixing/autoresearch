@@ -552,7 +552,9 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     state = controls.apply_pending(goal.state, pending)
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
-        "metric_names": metric_names(project), "labels": metric_names(project), "target": goal.target, "desc": desc(goal),
+        "metric_names": metric_names(goal), "labels": metric_names(goal), "target": goal.target, "desc": desc(goal),
+        "archived": goal.archived_at is not None,
+        "archived_at": str(goal.archived_at) if goal.archived_at else None,
         "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),
@@ -642,3 +644,40 @@ def experiments_list(db: Session, user: User, goal_id: int, status: str | None =
         "items": [experiment_to_dto(goal, e, by_serial) for e in page_items],
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted([x for x in exps if x.state == "running"], key=lambda e: e.slot)],
     }
+
+
+def delete_goal(db: Session, user: User, goal_id: int) -> dict:
+    """删除尚未开始研究、且没有任何实验的目标。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.state != "待开始":
+        raise HTTPException(status_code=409, detail="只有尚未开始研究的目标可以删除；已开始的请使用归档")
+    if db.scalar(select(Experiment.id).where(Experiment.goal_id == goal.id).limit(1)) is not None:
+        raise HTTPException(status_code=409, detail="该目标已产生实验，不能删除；请改为归档")
+    from app.db.base import utcnow
+    from app.models import GoalChatMessage
+    db.query(GoalChatMessage).filter(GoalChatMessage.goal_id == goal.id).delete()
+    db.query(AgentRun).filter(AgentRun.goal_id == goal.id).delete()
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="goal.delete",
+                    detail={"goal_id": goal.id, "name": goal.name, "at": str(utcnow())}))
+    db.delete(goal)
+    db.commit()
+    return {"ok": True, "id": goal_id}
+
+
+def archive_goal(db: Session, user: User, goal_id: int) -> dict:
+    """归档已结束的目标：保留实验、报告与知识库，列表默认隐藏，详情只读。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.archived_at is not None:
+        return goal_detail(db, user, goal.id)
+    if goal.state == "待开始":
+        raise HTTPException(status_code=409, detail="尚未开始研究的目标请直接删除")
+    if goal.state in ("研究中", "初始化中", "验证中"):
+        raise HTTPException(status_code=409, detail="目标仍在研究中，请先终止研究后再归档")
+    from app.db.base import utcnow
+    goal.archived_at = utcnow()
+    _log(goal, "目标已归档：实验、报告与知识库只读保留")
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="goal.archive",
+                    detail={"goal_id": goal.id, "name": goal.name, "at": str(goal.archived_at)}))
+    db.commit()
+    db.refresh(goal)
+    return goal_detail(db, user, goal.id)
