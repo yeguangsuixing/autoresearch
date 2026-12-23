@@ -269,7 +269,7 @@ function storagePayload(extra: Record<string, any> = {}) {
 }
 
 describe('StorageView 真实磁盘展示', () => {
-  it('标题为“企业磁盘”，未标记 simulated 时不显示模拟容量；真实模式无 grow 支持时禁用并说明未接入真实磁盘采集', async () => {
+  it('标题为“企业磁盘”，未标记 simulated 时不显示模拟容量；未声明 available_actions 时 grow/cleanup 禁用并说明未接入真实存储管理', async () => {
     vi.mocked(api.get).mockResolvedValue(storagePayload({ simulated: false }))
     const wrapper = mount(StorageView)
     await flushPromises()
@@ -278,12 +278,45 @@ describe('StorageView 真实磁盘展示', () => {
     expect(wrapper.text()).not.toContain('模拟新增 80 GB')
     const grow = wrapper.find('[data-testid="storage-grow"]')
     expect(grow.attributes('disabled')).toBeDefined()
-    expect(wrapper.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实磁盘采集')
+    expect(wrapper.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实存储管理')
+    expect(wrapper.find('[data-testid="storage-cleanup"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="storage-cleanup-note"]').text()).toContain('未接入真实存储管理')
+    expect(wrapper.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="storage-auto"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
-  it('simulated=true 才显示模拟容量提示，按钮不写死 80 GB；无返回消息时不虚构成功文案', async () => {
-    vi.mocked(api.get).mockResolvedValue(storagePayload({ simulated: true, can_manage: true }))
+  it('capacity/used 为 null 时显示未接入真实磁盘采集与 note，不做 null 计算/阈值判断；reclaimable 显示 —', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      storagePayload({
+        simulated: false,
+        capacity_gb: null,
+        used_gb: null,
+        reclaimable_gb: null,
+        protected_gb: null,
+        note: '尚未接入真实磁盘采集，以下为占位信息',
+      }),
+    )
+    const wrapper = mount(StorageView)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="storage-used"]').text()).toBe('未接入真实磁盘采集')
+    expect(wrapper.text()).not.toContain('null')
+    expect(wrapper.find('[data-testid="storage-note"]').text()).toBe('尚未接入真实磁盘采集，以下为占位信息')
+    const bar = wrapper.find('.bar > span')
+    expect(bar.attributes('style')).toContain('width: 0%')
+    expect(wrapper.text()).not.toContain('存储水位达到 85% 预警阈值')
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0].text()).toContain('—')
+    expect(rows[1].text()).toContain('—')
+    expect(wrapper.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="storage-auto"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="storage-grow"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="storage-cleanup"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('后端 available_actions 声明 grow 时启用按钮，不写死 80 GB；无返回消息时不虚构成功文案', async () => {
+    vi.mocked(api.get).mockResolvedValue(storagePayload({ simulated: true, can_manage: true, available_actions: ['grow', 'toggle_lock', 'toggle_auto'] }))
     vi.mocked(api.post).mockResolvedValue(storagePayload({ simulated: true }))
     const wrapper = mount(StorageView)
     await flushPromises()
@@ -299,12 +332,13 @@ describe('StorageView 真实磁盘展示', () => {
     wrapper.unmount()
   })
 
-  it('后端返回 available_actions 不含 grow 时禁用并说明；返回 message 时按其文案提示', async () => {
+  it('后端返回 available_actions 不含 grow/cleanup 时禁用并说明；返回 message 时按其文案提示', async () => {
     vi.mocked(api.get).mockResolvedValue(storagePayload({ available_actions: ['toggle_lock'] }))
     const disabled = mount(StorageView)
     await flushPromises()
     expect(disabled.find('[data-testid="storage-grow"]').attributes('disabled')).toBeDefined()
-    expect(disabled.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实磁盘采集')
+    expect(disabled.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实存储管理')
+    expect(disabled.find('[data-testid="storage-cleanup"]').attributes('disabled')).toBeDefined()
     expect(disabled.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()
     disabled.unmount()
 

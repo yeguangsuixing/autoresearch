@@ -11,30 +11,32 @@
       </div>
       <div class="row" style="margin: 10px 0">
         <span class="bar" style="width: 100%; max-width: 720px; height: 10px">
-          <span :style="{ width: Math.min(100, (data.used_gb / data.capacity_gb) * 100) + '%' }" />
+          <span :style="{ width: usagePercent + '%' }" />
         </span>
-        <b data-testid="storage-used">{{ data.used_gb }} / {{ data.capacity_gb }} GB</b>
+        <b data-testid="storage-used">{{ usageText }}</b>
       </div>
+      <p v-if="!hasCapacity && data.note" class="muted" data-testid="storage-note" style="margin: 2px 0 6px">{{ data.note }}</p>
       <p>保护基准、最佳、运行恢复点及被引用的模型。只回收未锁定的过期中间文件。</p>
       <div class="row">
         <span v-if="data.locked" class="tag fail">中间文件已锁定</span>
         <span v-if="data.auto" class="tag run">自动清理已开启</span>
-        <span v-if="data.used_gb >= data.capacity_gb * 0.85" class="em warn">存储水位达到 85% 预警阈值</span>
+        <span v-if="highWater" class="em warn">存储水位达到 85% 预警阈值</span>
       </div>
       <div v-if="data.can_manage" class="row" style="margin-top: 10px">
-        <button data-testid="storage-lock" :disabled="!actionSupported('toggle_lock')" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
-        <button data-testid="storage-auto" :disabled="!actionSupported('toggle_auto')" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
+        <button data-testid="storage-lock" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
+        <button data-testid="storage-auto" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
         <button data-testid="storage-grow" class="primary" :disabled="!growSupported" @click="act('grow')">{{ growLabel }}</button>
-        <button data-testid="storage-cleanup" :disabled="!actionSupported('cleanup')" @click="act('cleanup')">执行手动清理</button>
+        <button data-testid="storage-cleanup" :disabled="!cleanupSupported" @click="act('cleanup')">执行手动清理</button>
       </div>
       <p v-if="data.can_manage && growNote" class="muted" data-testid="storage-grow-note" style="margin: 4px 0 0">{{ growNote }}</p>
+      <p v-if="data.can_manage && cleanupNote" class="muted" data-testid="storage-cleanup-note" style="margin: 4px 0 0">{{ cleanupNote }}</p>
       <p style="font-size: 12px" class="muted">达到 85% 自动回收到 70%；中间文件锁定时停止回收，受保护的 Checkpoint 不会被删除。</p>
       <div class="scroll">
         <table>
           <thead><tr><th>资产组</th><th>占用 GB</th><th>策略</th></tr></thead>
           <tbody>
-            <tr><td>数据及受保护成果（含 {{ data.protected_checkpoints }} 个 Checkpoint）</td><td>{{ data.protected_gb }}</td><td><span class="tag best">禁止删除</span></td></tr>
-            <tr><td>过期中间 Checkpoint</td><td>{{ data.reclaimable_gb }}</td><td><span class="tag" :class="data.locked ? 'fail' : 'gray'">{{ data.locked ? '已锁定' : '可回收' }}</span></td></tr>
+            <tr><td>数据及受保护成果（含 {{ data.protected_checkpoints }} 个 Checkpoint）</td><td>{{ gbText(data.protected_gb) }}</td><td><span class="tag best">禁止删除</span></td></tr>
+            <tr><td>过期中间 Checkpoint</td><td>{{ gbText(data.reclaimable_gb) }}</td><td><span class="tag" :class="data.locked ? 'fail' : 'gray'">{{ data.locked ? '已锁定' : '可回收' }}</span></td></tr>
           </tbody>
         </table>
       </div>
@@ -78,7 +80,42 @@ import { errText } from '../utils/format'
 
 const data = ref<any | null>(null)
 
-/** 后端可选返回的可用操作列表；缺省时按操作语义保守判断 */
+/** 容量数值：null/undefined/非数字显示「—」，不直接渲染 null */
+function gbText(v: any): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  return Number.isFinite(n) ? String(n) : '—'
+}
+
+/** 是否具备真实容量数据（used_gb 与 capacity_gb 都有效且容量 > 0）；缺失时不做任何计算/比较 */
+const hasCapacity = computed(() => {
+  const d: any = data.value
+  if (!d) return false
+  const used = d.used_gb
+  const cap = d.capacity_gb
+  if (used === null || used === undefined || cap === null || cap === undefined) return false
+  const u = Number(used)
+  const c = Number(cap)
+  return Number.isFinite(u) && Number.isFinite(c) && c > 0
+})
+const usagePercent = computed(() => {
+  const d: any = data.value
+  if (!hasCapacity.value || !d) return 0
+  return Math.max(0, Math.min(100, (Number(d.used_gb) / Number(d.capacity_gb)) * 100))
+})
+const highWater = computed(() => {
+  const d: any = data.value
+  if (!hasCapacity.value || !d) return false
+  return Number(d.used_gb) >= Number(d.capacity_gb) * 0.85
+})
+const usageText = computed(() => {
+  const d: any = data.value
+  if (!d) return ''
+  if (!hasCapacity.value) return '未接入真实磁盘采集'
+  return `${d.used_gb} / ${d.capacity_gb} GB`
+})
+
+/** 后端可选返回的可用操作列表 */
 const actionList = computed<string[] | null>(() => {
   const d: any = data.value
   if (!d) return null
@@ -87,16 +124,17 @@ const actionList = computed<string[] | null>(() => {
   return null
 })
 
+/** lock/auto 保持可用；grow/cleanup 必须由后端 available_actions 明确声明支持才启用 */
 function actionSupported(action: string): boolean {
   const d: any = data.value
   if (!d) return false
+  if (action === 'toggle_lock' || action === 'toggle_auto') return true
   const list = actionList.value
-  if (list) return list.includes(action)
-  if (action === 'grow') return d.simulated === true || d.grow_supported === true
-  return true
+  return !!list && list.includes(action)
 }
 
 const growSupported = computed(() => actionSupported('grow'))
+const cleanupSupported = computed(() => actionSupported('cleanup'))
 const growLabel = computed(() => {
   const d: any = data.value
   if (!d) return '新增容量'
@@ -107,7 +145,12 @@ const growLabel = computed(() => {
 const growNote = computed(() => {
   const d: any = data.value
   if (!d || growSupported.value) return ''
-  return '未接入真实磁盘采集，无法新增容量'
+  return '未接入真实存储管理，无法新增容量'
+})
+const cleanupNote = computed(() => {
+  const d: any = data.value
+  if (!d || cleanupSupported.value) return ''
+  return '未接入真实存储管理，无法执行手动清理'
 })
 
 async function load() {
