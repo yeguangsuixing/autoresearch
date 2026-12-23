@@ -25,6 +25,7 @@ def test_goal_tools(app, client, h_admin1, h_admin2):
         assert json.loads(execute(db, user, gid, "get_experiments", {})[2])[0]["serial"] == 1
         assert not execute(db, user, gid, "get_agent_messages", {"serial": 999})[0]
         coordinator.developer_feedback(db, user, gid, "review")
+        assert coordinator.list_messages(db, user, gid)["messages"][-1]["created_at"]
         assert coordinator.list_messages(db, user, gid)["messages"][-1]["role"] == "developer"
 
 
@@ -32,3 +33,48 @@ def test_compact():
     history = [{"role": "user", "content": str(i)} for i in range(40)]
     output = coordinator.compact_history(history, 500)
     assert len(output) < len(history) and output[-1] == history[-1]
+
+
+def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch):
+    from app.models import Experiment
+    from app.services import goals
+
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "停止测试")
+    gid = g["id"]
+    url = f"/api/v1/goals/{gid}/coordinator/messages"
+    assert not client.get(url, headers=h_admin1).json()["available_tools"]
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    data = client.get(url, headers=h_admin1).json()
+    assert "stop_experiment" in data["system_prompt"]
+    assert any(t["name"] == "stop_experiment" for t in data["available_tools"])
+    assert "exampleSecret" not in coordinator._public_prompt("api_key=exampleSecret")
+    calls = []
+    monkeypatch.setattr(goals, "_kill_remote_experiment", lambda *a: calls.append(a[2].serial))
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        other = db.get(User, _me(client, h_admin2)["id"])
+        exp = db.query(Experiment).filter_by(goal_id=gid, serial=1).one()
+        exp.remote_dir = "/mock"
+        db.commit()
+
+        def stop(text, actor=user, **extra):
+            args = {"serial": 1, "reason": "调整方向", **extra}
+            return execute(db, actor, gid, "stop_experiment", args, instruction=text)
+
+        cmd = "请停止实验 #1"
+        for text in ("", "不要停止实验 #1", "停止实验 #2", "停止实验 #1？"):
+            assert not stop(text)[0]
+        assert not stop(cmd, other)[0]
+        assert not stop(cmd, goal_id=gid + 1)[0]
+        assert not stop(cmd, reason=" ")[0]
+        assert not calls
+        ok, msg, _ = stop(cmd)
+        assert ok and "远端取消未确认" in msg
+        assert exp.state == "interrupted" and "调整方向" in exp.note
+        assert exp.slot in db.get(Goal, gid).held
+        assert stop(cmd)[0] and calls == [1]
+        pid = db.get(Goal, gid).project.id
+    client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
+    shared = client.get(url, headers=h_member1).json()
+    assert not shared["system_prompt"] and not shared["available_tools"]

@@ -118,12 +118,28 @@
           <b>◈ 与协调者对话</b>
           <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
         </div>
+        <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
+          <details v-if="chatTools.length" data-testid="goal-chat-tools">
+            <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
+            <ul>
+              <li v-for="tool in chatTools" :key="tool.name">
+                <code>{{ tool.name }}</code> {{ tool.description }}
+              </li>
+            </ul>
+          </details>
+          <details v-if="chatPrompt.trim()" data-testid="goal-chat-system-prompt">
+            <summary>系统提示词</summary>
+            <pre>{{ chatPrompt }}</pre>
+          </details>
+        </div>
         <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread" data-testid="goal-chat-thread" style="margin-top: 10px; height: clamp(240px, 40vh, 460px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px">
           <div v-if="!chatMessages.length && !chatSending" class="empty" data-testid="goal-chat-empty">
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
           <div v-for="(m, i) in chatMessages" :key="m.id ?? 'local-' + i" class="msg" :class="{ me: m.role === 'user' }" data-testid="goal-chat-msg">
-            <div class="who">{{ m.role === 'user' ? '我' : m.role === 'compaction' ? '上下文压缩' : m.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span></div>
+            <div class="who">{{ m.role === 'user' ? '我' : m.role === 'compaction' ? '上下文压缩' : m.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+              <time v-if="m.created_at" :datetime="m.created_at">{{ fmtDateTime(m.created_at) }}</time>
+            </div>
             <div v-for="(t, ti) in m.tools || []" :key="ti" class="tool-row">
               <div class="tool-card" :class="{ warn: t.ok === false }">
                 <span class="tool-ico">⚙</span>
@@ -581,7 +597,7 @@ import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
-import { allMetricsBlank, errText, remoteStatusLabel, stateClass } from '../utils/format'
+import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import {
   conditionActualFromMetrics,
   conditionChipClass,
@@ -674,7 +690,15 @@ interface ChatTool {
   summary: string
   purpose?: string
 }
+interface CoordinatorHistory {
+  messages?: ChatMessage[] | null
+  generating?: boolean
+  system_prompt?: string | null
+  available_tools?: { name: string; description?: string | null }[] | null
+}
+
 interface ChatMessage {
+  created_at?: string | null
   id: number | null
   role: string
   content: string
@@ -684,6 +708,8 @@ interface ChatMessage {
 }
 
 const md = MarkdownIt({ html: false, breaks: true })
+const chatPrompt = ref('')
+const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
 const chatMessages = ref<ChatMessage[]>([])
 const chatInput = ref('')
 const chatSending = ref(false)
@@ -965,14 +991,21 @@ function scrollChat() {
   })
 }
 
+function localChatTime() {
+  const now = new Date()
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
+}
+
 async function loadChat(opts: { force?: boolean; skipReattach?: boolean } = {}) {
   if (!goal.value || (chatSending.value && !opts.force)) return
   const gid = goal.value.id
   try {
-    const res = await api.get<{ messages: ChatMessage[]; generating?: boolean }>(`/goals/${gid}/coordinator/messages`)
+    const res = await api.get<CoordinatorHistory>(`/goals/${gid}/coordinator/messages`)
     if (goal.value?.id !== gid) return
     if (chatSending.value) return
     chatMessages.value = res.messages || []
+    chatPrompt.value = res.system_prompt ?? ''
+    chatTools.value = res.available_tools ?? []
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -1001,7 +1034,7 @@ function markChatUserDelivered(content: string) {
     chatMessages.value.splice(idx, 1, { ...item, pending: false, queued: false })
     return
   }
-  if (content) chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content, tools: [] }]
+  if (content) chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content, tools: [] }]
 }
 
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
@@ -1109,7 +1142,7 @@ async function queueChatMessage(text: string) {
     if (goal.value?.id !== gid) return
     if (res?.active) {
       chatInput.value = ''
-      chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content: text, tools: [], pending: true, queued: true }]
+      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [], pending: true, queued: true }]
       scrollChat()
       return
     }
@@ -1141,7 +1174,7 @@ async function submitChat(text: string) {
   chatStreamText.value = ''
   chatStreamTools.value = []
   chatInput.value = ''
-  chatMessages.value = [...chatMessages.value, { id: null, role: 'user', content: text, tools: [] }]
+  chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [] }]
   scrollChat()
   let failed = ''
   let doneMsg: any = null
@@ -1176,7 +1209,7 @@ async function submitChat(text: string) {
       // 后台保存尚未反映到列表时，先保留本地助手回复
       const content = doneMsg?.content || ''
       if (content) {
-        chatMessages.value = [...chatMessages.value, { id: null, role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+        chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
       }
     }
   } else {
@@ -1261,7 +1294,7 @@ async function attachChatStream(gid: number) {
   if (!failed) {
     const content = doneMsg?.content || ''
     if (content && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === content)) {
-      chatMessages.value = [...chatMessages.value, { id: null, role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
     }
   }
 }
@@ -1336,6 +1369,8 @@ async function init() {
   chatStreamActive = false
   chatSending.value = false
   chatMessages.value = []
+  chatPrompt.value = ''
+  chatTools.value = []
   chatError.value = ''
   chatInput.value = ''
   chatStreamText.value = ''
@@ -1707,6 +1742,12 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
+.chat-info ul, .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
+.chat-info ul { padding-left: 18px; }
+.chat-info pre { white-space: pre-wrap; font: inherit; }
+.who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
 .workbench {
   display: grid;
   grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);

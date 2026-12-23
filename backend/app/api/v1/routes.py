@@ -860,10 +860,10 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
 
 
 @router.get("/goals/{goal_id}/coordinator/messages")
-def coordinator_messages(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def coordinator_messages(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import coordinator as coord_svc
 
-    res = coord_svc.list_messages(db, user, goal_id)
+    res = coord_svc.list_messages(db, user, goal_id, settings=request.app.state.settings)
     res["generating"] = chat_runtime.hub.is_active(("coordinator", goal_id))
     return res
 

@@ -1,5 +1,6 @@
 """Goal-bound coordinator tools. Never take the goal or actor from model arguments."""
 import json
+import re
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -8,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models import AgentRun, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import agent, goals
+from app.services.locks import with_goal_lock
 from app.services.sim import metric_names
 
 TEXT = {"type": "string"}
@@ -27,6 +29,8 @@ def _tool(name, description, fields, required=()):
 
 
 TOOLS = [
+    _tool("stop_experiment", "仅按所有者最新明确指令停止当前目标指定序号实验并冻结槽位，说明原因",
+          {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
     _tool("get_experiments", "查询当前目标实验状态、进度与结果；按序号倒序，before 为翻页上界（不含）",
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
@@ -67,7 +71,36 @@ def _query(db, goal, name, args):
             for e in db.scalars(query.order_by(Experiment.serial.desc()).limit(12))]
 
 
-def execute(db, user, goal_id, name, args):
+@with_goal_lock
+def _stop(db, user, goal_id, args, instruction, settings, transport):
+    serial = args.get("serial")
+    reason = args.get("reason")
+    if not serial or not isinstance(reason, str) or not 0 < len(reason.strip()) <= 500:
+        raise ValueError("须指定实验序号及 1 至 500 字停止原因")
+    target = rf"(?:当前目标的?)?(?:实验)?(?:编号)?第?[#＃]?0*{serial}(?:号)?(?:实验)?"
+    verb = r"(?:停止|停掉|中断|终止|停下)"
+    command = rf"(?:请)?(?:帮我)?(?:立即)?(?:{verb}{target}|把{target}{verb})"
+    if not re.fullmatch(command + r"(?:[，,](?:原因[:：]?|因为)[^，,。？！?!\n]+)?[。！!]?",
+                        re.sub(r"[ \t]", "", instruction.strip())):
+        raise ValueError(f"需所有者明确指令，例如：停止实验 #{serial}")
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
+    if exp is None:
+        raise ValueError("当前目标中未找到实验")
+    if exp.state != "running":
+        return exp.state == "interrupted", f"实验 #{serial} 状态为 {exp.state}，未再次停止", ""
+    goals.intervene(db, user, goal_id, {
+        "action": "halt_selected", "experiment_ids": [exp.id], "reason": reason.strip(),
+    }, settings=settings, transport=transport)
+    db.refresh(exp)
+    summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已冻结"
+    if exp.env_id or exp.remote_dir:
+        summary += "；远端取消命令已执行" if exp.remote_status == "cancelled" else "；远端取消未确认，请人工核查"
+    return True, summary, ""
+
+
+def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None):
     try:
         db.expire_all()
         goal = goals.get_owned_goal(db, user, goal_id)
@@ -76,6 +109,8 @@ def execute(db, user, goal_id, name, args):
         for key in ("serial", "before"):
             if key in args and (type(args[key]) is not int or not 0 < args[key] < 2**63):
                 raise ValueError("序号必须为正整数")
+        if name == "stop_experiment":
+            return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "write_guidance":
             guide = args.get("guide")
             if not isinstance(guide, str) or not 0 < len(guide.strip()) <= 2000:

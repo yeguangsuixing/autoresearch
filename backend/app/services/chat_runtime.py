@@ -290,7 +290,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
                 stop_requested=rt.stop_requested, stop_info=rt.stop_info,
-                pending_tokens=tokens,
+                pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
             ):
                 yield ev
         except HTTPException as exc:
