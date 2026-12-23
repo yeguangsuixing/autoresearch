@@ -11,11 +11,18 @@ ROWS = [
     ["增强集", "合成", "/data/aug", 1, 1, "固定种子扩增"],
 ]
 
+DEFAULT_TEST = ["基准测试集", "/data/test", ""]
+
 
 def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests=None):
     headers = api_login(base_url, "lin@xinghe.example")
     client = httpx.Client(base_url=base_url, headers=headers, timeout=30)
     draft = client.post("/api/v1/projects/chat-drafts", json={"kind": "new"}).json()
+    # 新建草稿不再自带默认测试集：必须显式登记（否则 confirm 返回 422「请至少保留一个测试集」）。
+    # helper 统一登记基准测试集，再按项目版本顺序追加调用方要求的测试集。
+    requested = [list(t) for t in (tests or [])]
+    if not any(t[0] == DEFAULT_TEST[0] and t[1] == DEFAULT_TEST[1] for t in requested):
+        requested = [list(DEFAULT_TEST)] + requested
     rows = rows or [list(r) for r in ROWS]
     if "语音" in task or "降噪" in task:
         for r in rows:
@@ -33,7 +40,7 @@ def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests
     ]:
         r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/messages", json={"text": text})
         assert r.status_code == 200, r.text
-    for t in tests or []:
+    for t in requested:
         body = {"name": t[0], "path": t[1]}
         if len(t) > 2:
             body["description"] = t[2]
@@ -41,7 +48,11 @@ def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests
         assert r.status_code == 200, r.text
     r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/confirm", json={})
     assert r.status_code == 200, r.text
-    return client, r.json()
+    created = r.json()
+    expected = [[t[0], t[1], t[2] if len(t) > 2 else ""] for t in requested]
+    actual = [[t[0], t[1], t[2] if len(t) > 2 else ""] for t in (created.get("tests") or [])]
+    assert actual == expected, f"项目测试集未按显式登记结果落库：{actual}"
+    return client, created
 
 
 def ensure_agent_config(base_url):
@@ -58,6 +69,27 @@ def ensure_agent_config(base_url):
         },
         timeout=10,
     ).raise_for_status()
+
+
+def create_unprobed_env_api(base_url, name):
+    """创建一个未探测的 SSH 运行环境（本机拒绝连接的端口），用于验证没有探测结果时不展示假 GPU。"""
+    headers = api_login(base_url, "lin@xinghe.example")
+    payload = {
+        "name": name,
+        "host": "127.0.0.1",
+        "port": 1,
+        "username": "trainer",
+        "auth_type": "password",
+        "password": "secret123",
+        "remote_root": "/data/orbit",
+        "reference_dir": "/data/train-project",
+        "activate_cmd": "source ~/miniconda3/etc/profile.d/conda.sh && conda activate train",
+        "max_parallel": 5,
+        "note": "E2E GPU 目标资源探测",
+    }
+    r = http_client(base_url).post("/api/v1/training-envs", headers=headers, json=payload, timeout=20)
+    assert r.status_code == 200, r.text
+    return r.json()
 
 
 def page_token(page) -> str:
@@ -230,12 +262,11 @@ def test_create_project_via_chat_and_modify(session, base_url):
     assert tests_section.is_visible() and rows_section.is_visible()
     test_items = session.page.locator('[data-testid="chat-test-item"]')
     row_items = session.page.locator('[data-testid="chat-row-item"]')
-    assert "独立测试集（1）" in flat_text(tests_section.inner_text())
-    assert test_items.count() == 1
-    first_test = flat_text(test_items.nth(0).inner_text())
-    assert "基准测试集" in first_test and "/data/test" in first_test
-    assert session.tid("chat-test-item-0").inner_text().strip() == "T1"
-    assert "测试集 · 1 / 追加" in session.tid("chat-tests-btn").inner_text()
+    # 新草稿不再自动带「基准测试集」：平铺区显示空状态，测试集必须显式登记
+    assert "独立测试集（0）" in flat_text(tests_section.inner_text())
+    assert "尚未登记独立测试集" in flat_text(tests_section.inner_text())
+    assert test_items.count() == 0
+    assert "测试集 · 0 / 追加" in session.tid("chat-tests-btn").inner_text()
     # 新草稿尚无训练数据目录：平铺区显示空状态文案
     assert row_items.count() == 0
     assert "尚未登记训练数据目录" in rows_section.inner_text()
@@ -294,17 +325,21 @@ def test_create_project_via_chat_and_modify(session, base_url):
         session.wait_for(session.page.locator('[data-testid="chat-thread"] .msg').nth(before + 1))
     assert session.tid("chat-confirm").is_enabled()
 
-    # 点击「测试集 · N / 追加」仍打开追加对话框；追加后平铺列表立即刷新
-    session.tid("chat-tests-btn").click()
-    session.tid("chat-test-name").fill("噪声场景")
-    session.tid("chat-test-path").fill("/data/test_noise")
-    session.tid("chat-test-save").click()
-    session.wait_tid_text("chat-tests-btn", "2 / 追加")
+    # 点击「测试集 · N / 追加」仍打开追加对话框；显式登记基准与噪声两个测试集后平铺列表立即刷新
+    appended = [("基准测试集", "/data/test"), ("噪声场景", "/data/test_noise")]
+    for i, (tname, tpath) in enumerate(appended, start=1):
+        session.tid("chat-tests-btn").click()
+        session.wait_for(session.tid("chat-test-name"))
+        session.tid("chat-test-name").fill(tname)
+        session.tid("chat-test-path").fill(tpath)
+        session.tid("chat-test-save").click()
+        session.wait_tid_text("chat-tests-btn", f"{i} / 追加")
+        session.page.wait_for_function(
+            "(n) => document.querySelectorAll('[data-testid=\"chat-test-item\"]').length === n",
+            arg=i,
+            timeout=15000,
+        )
     assert "测试集 · 2 / 追加" in session.tid("chat-tests-btn").inner_text()
-    session.page.wait_for_function(
-        "() => document.querySelectorAll('[data-testid=\"chat-test-item\"]').length === 2",
-        timeout=15000,
-    )
     test_texts = [flat_text(t) for t in session.page.locator('[data-testid="chat-test-item"]').all_inner_texts()]
     assert "基准测试集" in test_texts[0] and "/data/test" in test_texts[0]
     assert "噪声场景" in test_texts[1] and "/data/test_noise" in test_texts[1]
@@ -352,25 +387,47 @@ def test_create_project_via_chat_and_modify(session, base_url):
 def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
     client, project = create_project_api(base_url, "GPU E2E 项目")
     ensure_agent_config(base_url)
+    env = create_unprobed_env_api(base_url, "GPU E2E 未探测环境")
+    env_id = env["id"]
+    bind = client.put(f"/api/v1/projects/{project['id']}/training-env", json={"env_id": env_id})
+    assert bind.status_code == 200, bind.text
+
     session.login_demo(1)
     session.wait_overview()
     session.page.goto(base_url + f"/projects/{project['id']}")
     session.wait_for(session.tid("project-new-goal"))
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
-    session.tid("target-name").fill("GPU 目标")
-    session.tid("req-value-0").fill("99.9")
-    session.tid("resource-mode").select_option("GPU")
-    session.tid("gpu-use-0").check()
-    session.tid("gpu-limit-0").fill("2")
-    session.tid("gpu-use-2").check()
-    session.tid("gpu-limit-2").fill("3")
+    # 运行环境尚未探测：不展示写死的 4 张假 GPU，只能使用 CPU 并发
+    env_info = session.tid("target-env-info").inner_text()
+    assert "尚未探测" in env_info and "GPU 槽位上限" not in env_info, env_info
+    assert session.tid("resource-mode").count() == 0
+    assert session.page.locator('[data-testid^="gpu-use-"]').count() == 0
+    assert "尚未探测" in session.tid("target-resource-note").inner_text()
     total = session.tid("target-total").inner_text()
-    assert "5 个槽位" in total and "GPU 0×2" in total and "GPU 2×3" in total
-    session.tid("target-submit").click()
-    session.page.wait_for_url("**/goals/*")
+    assert "合计 4 个并发槽位" in total, total
+    session.page.keyboard.press("Escape")
+    session.tid("target-name").wait_for(state="hidden", timeout=15000)
+
+    # 解绑后按真实 API 创建 GPU 槽位目标（项目处于模拟模式，后端允许显式 GPU 槽位），
+    # 再验证目标页的 5 槽派发、补位与实时标签（不再依赖目标弹窗里的假 GPU）。
+    assert client.put(f"/api/v1/projects/{project['id']}/training-env", json={"env_id": None}).status_code == 200
+    assert client.delete(f"/api/v1/training-envs/{env_id}").status_code == 200
+    tests = [[t[0], t[1]] for t in project["tests"]]
+    payload = {
+        "project_id": project["id"],
+        "name": "GPU 目标",
+        "target": [99.9, None, None],
+        "tests": tests,
+        "slots": ["GPU 0", "GPU 0", "GPU 2", "GPU 2", "GPU 2"],
+    }
+    r = client.post("/api/v1/goals", json=payload)
+    assert r.status_code == 200, r.text
+    goal = r.json()
+    goal_id = goal["id"]
+    assert goal["slots"] == payload["slots"] and goal["n"] == 5, goal
+    session.page.goto(base_url + f"/goals/{goal_id}")
     session.wait_for(session.tid("goal-title"))
-    goal_id = int(session.page.url.rstrip("/").split("/")[-1])
     assert "待开始" in session.tid("goal-title").inner_text()
     assert session.tid("goal-live-count").inner_text() == "0/5"
     assert session.tid("concurrency-value").count() == 0
@@ -435,6 +492,9 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
     session.tid("target-name").fill("干预目标")
+    # 新建目标不再预填任何写死的目标值，必须显式填写整体要求；
+    # 取不可达阈值，避免目标在补位观察期内提前达标收尾而停止派发
+    session.tid("req-value-0").fill("99.99")
     session.tid("target-concurrency").fill("3")
     session.tid("target-submit").click()
     session.page.wait_for_url("**/goals/*")
@@ -624,35 +684,65 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     )
     assert session.page.locator('[data-testid="report-drawer"] .tag.gray').first.inner_text().startswith("EXP-")
     assert report.locator("h2").first.inner_text() == header_before
-    report.locator('[data-testid="open-review"]').first.click()
+    with session.page.expect_response(
+        lambda r: "/experiments/" in r.url and "/review" in r.url and r.status == 200, timeout=15000
+    ) as review_resp:
+        report.locator('[data-testid="open-review"]').first.click()
+    review = review_resp.value.json()
+    assert review["scope"] == "actual", review
+    assert re.search(r"/experiments/(\d+)/review", review_resp.value.url), review_resp.value.url
+    assert review["mode"] in ("sim", "real"), review.get("mode")
     session.wait_for(session.tid("review-overlay"))
-    assert "个匹配文件" in session.tid("review-stats").inner_text()
-    assert session.tid("review-files").locator("button").count() >= 1
-    session.tid("review-scope").select_option("demo")
-    session.page.wait_for_function(
-        "() => document.querySelectorAll('[data-testid=\"review-files\"] button').length === 40",
-        timeout=15000,
-    )
-    stats = session.tid("review-stats").inner_text()
-    assert "40 个匹配文件" in stats and "+4800 行" in stats and "−4800 行" in stats
-    assert session.tid("review-files").locator("button").count() == 40
-    assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_0.yaml"
+    # 已移除「大型变更样例」下拉：只审阅当前实验的实际改动，界面上不再有 scope 选择器
+    assert session.tid("review-scope").count() == 0
+    overlay_text = session.tid("review-overlay").inner_text()
+    assert "大型变更样例" not in overlay_text and "9,600" not in overlay_text
+    assert "当前实验改动" in session.tid("review-scope-label").inner_text()
+    if review.get("simulated"):
+        sim_note = session.wait_for(session.tid("review-simulated-note"))
+        assert "非真实工具改动" in sim_note.inner_text()
+    else:
+        assert session.tid("review-simulated-note").count() == 0
+
+    files = review["files"]
+    selected = review["selected"]
+    assert files and selected, f"实际改动审阅应至少包含一个文件：{review}"
+    stats_text = flat_text(session.tid("review-stats").inner_text())
+    for token in (
+        f"{review['stats']['files']} 个匹配文件",
+        f"+{review['stats']['additions']} 行",
+        f"−{review['stats']['deletions']} 行",
+    ):
+        assert token in stats_text, f"审阅统计缺少 {token!r}：{stats_text}"
+    assert session.tid("review-files").locator("button").count() == len(files)
+    assert session.tid("review-selected-path").inner_text() == selected["path"]
     assert session.tid("review-hunk-0").count() == 1
-    session.tid("review-next").click()
-    session.page.wait_for_function(
-        "() => (document.querySelector('.review-pager')?.textContent || '').includes('第 2 / 6 页')",
-        timeout=15000,
-    )
-    assert "第 2 / 6 页" in session.page.locator(".review-pager").inner_text()
-    session.tid("review-file-1").click()
-    session.wait_tid_text("review-selected-path", "demo/configs/stage_1.yaml")
-    assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_1.yaml"
-    session.tid("review-search").fill("stage_39")
+    pager_text = flat_text(session.page.locator(".review-pager").inner_text())
+    assert f"第 {selected['page']} / {selected['total_pages']} 页" in pager_text, pager_text
+    assert f"每页 {selected['page_size']} 个变更块" in pager_text
+    if selected["total_pages"] > 1:
+        session.tid("review-next").click()
+        session.page.wait_for_function(
+            "(n) => (document.querySelector('.review-pager')?.textContent || '').includes('第 2 / ' + n + ' 页')",
+            arg=selected["total_pages"],
+            timeout=15000,
+        )
+        assert f"第 2 / {selected['total_pages']} 页" in flat_text(session.page.locator(".review-pager").inner_text())
+    else:
+        assert session.tid("review-next").is_disabled()
+
+    file_idx = 1 if len(files) > 1 else 0
+    if len(files) > 1:
+        session.tid("review-file-1").click()
+        session.wait_tid_text("review-selected-path", files[1]["path"])
+        assert session.tid("review-selected-path").inner_text() == files[1]["path"]
+    search_path = files[file_idx]["path"]
+    session.tid("review-search").fill(search_path)
     session.tid("review-search-btn").click()
     session.wait_tid_text("review-stats", "1 个匹配文件")
-    session.wait_tid_text("review-selected-path", "demo/configs/stage_39.yaml")
+    session.wait_tid_text("review-selected-path", search_path)
     assert "1 个匹配文件" in session.tid("review-stats").inner_text()
-    assert session.tid("review-selected-path").inner_text() == "demo/configs/stage_39.yaml"
+    assert session.tid("review-selected-path").inner_text() == search_path
     session.tid("review-fold-all").click()
     session.page.wait_for_function("() => document.querySelectorAll('.hunk-body').length === 0")
     assert session.page.locator(".hunk-body").count() == 0
@@ -724,6 +814,7 @@ def test_live_report_and_audio_domain(session, base_url):
 
 
 def ensure_storage_baseline(base_url):
+    """确认存储页处于真实数据模式：容量/占用/可回收均为空值，grow/cleanup 后端明确 501。"""
     headers = api_login(base_url, "lin@xinghe.example")
     client = httpx.Client(base_url=base_url, headers=headers, timeout=20)
     r = client.get("/api/v1/storage")
@@ -737,48 +828,54 @@ def ensure_storage_baseline(base_url):
         r = client.post("/api/v1/storage/actions", json={"action": "toggle_auto"})
         r.raise_for_status()
         st = r.json()
-    while st["used_gb"] < 770:
-        r = client.post("/api/v1/storage/actions", json={"action": "grow"})
-        r.raise_for_status()
-        st = r.json()
     assert not st["locked"] and not st["auto"], st
+    for key in ("used_gb", "capacity_gb", "reclaimable_gb"):
+        assert st.get(key) is None, f"未接入真实磁盘采集时 {key} 应为空值：{st}"
+    assert st.get("simulated") is False, st
+    assert "未接入真实磁盘采集" in (st.get("note") or ""), st
+    # 后端未接入真实存储管理：扩容/清理必须明确 501，不能静默伪造容量
+    for action in ("grow", "cleanup"):
+        r = client.post("/api/v1/storage/actions", json={"action": action})
+        assert r.status_code == 501, f"{action} 应返回 501：{r.status_code} {r.text}"
     return st
 
 
 def test_storage_and_admin(session, base_url):
     ensure_agent_config(base_url)
-    st = ensure_storage_baseline(base_url)
-    used0 = float(st["used_gb"])
-    capacity = float(st["capacity_gb"])
-    fmt = lambda v: f"{v:g}"
-    cap = fmt(capacity)
-    expected_locked = min(capacity, used0 + 80.0)
-    expected_unlocked = min(capacity, expected_locked + 80.0)
-    if expected_unlocked >= 850:
-        expected_unlocked = 700.0
+    ensure_storage_baseline(base_url)
     session.login_demo(1)
     session.wait_overview()
     session.tid("nav-storage").click()
     session.wait_for(session.tid("storage-used"))
-    assert session.tid("storage-used").inner_text() == f"{fmt(used0)} / {cap} GB"
+    # 不再展示 872 / 1000 / 80 等模拟容量：明确提示未接入真实磁盘采集
+    assert session.tid("storage-used").inner_text().strip() == "未接入真实磁盘采集"
+    note = session.tid("storage-note")
+    assert "未接入真实磁盘采集" in note.inner_text()
+    assert session.tid("storage-simulated").count() == 0
+    page_text = session.page.locator(".page").inner_text()
+    assert "null" not in page_text.lower() and "None" not in page_text, page_text
+    # grow/cleanup 未接入真实存储管理：按钮禁用并说明原因，不能点击伪造扩容
+    assert session.tid("storage-grow").is_disabled()
+    assert session.tid("storage-cleanup").is_disabled()
+    assert "未接入真实存储管理" in session.tid("storage-grow-note").inner_text()
+    assert "未接入真实存储管理" in session.tid("storage-cleanup-note").inner_text()
+    # 可回收容量为空值 → 表格显示「—」，不渲染 null
+    rows = session.page.locator("section.panel").first.locator("tbody tr")
+    assert "过期中间 Checkpoint" in rows.nth(1).inner_text()
+    assert "—" in rows.nth(1).inner_text()
+    session.shot("08-storage.png")
+
+    # lock / auto 仍可用（真实状态写入并产生记录），结束前恢复基线
     session.tid("storage-lock").click()
     session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-lock\"]')?.textContent || '').includes('解除锁定')")
     assert "已锁定" in session.page.locator("section.panel").first.inner_text()
     session.tid("storage-auto").click()
     session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-auto\"]')?.textContent || '').includes('关闭自动清理')")
-    session.tid("storage-grow").click()
-    session.wait_tid_text("storage-used", f"{fmt(expected_locked)} / {cap} GB")
-    assert f"{fmt(expected_locked)} / {cap} GB" in session.tid("storage-used").inner_text()
-    session.wait_tid_text("storage-events", "已锁定，跳过")
-    assert "已锁定，跳过" in session.tid("storage-events").inner_text()
+    assert "自动清理已开启" in session.page.locator("section.panel").first.inner_text()
+    session.tid("storage-auto").click()
+    session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-auto\"]')?.textContent || '').includes('启用自动清理')")
     session.tid("storage-lock").click()
     session.page.wait_for_function("() => (document.querySelector('[data-testid=\"storage-lock\"]')?.textContent || '').includes('锁定中间文件')")
-    session.tid("storage-grow").click()
-    session.wait_tid_text("storage-used", f"{fmt(expected_unlocked)} / {cap} GB")
-    assert f"{fmt(expected_unlocked)} / {cap} GB" in session.tid("storage-used").inner_text()
-    session.wait_tid_text("storage-events", "自动回收")
-    assert "自动回收" in session.tid("storage-events").inner_text()
-    session.shot("08-storage.png")
 
     session.tid("nav-admin").click()
     session.wait_for(session.tid("user-name"))
@@ -921,6 +1018,9 @@ def test_async_controls_and_coordinator_chat(session, base_url):
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
     session.tid("target-name").fill("控制对话目标")
+    # 新建目标不再预填任何写死的目标值，必须显式填写整体要求；
+    # 取不可达阈值，避免目标提前达标收尾影响暂停/恢复/终止流程
+    session.tid("req-value-0").fill("99.99")
     session.tid("target-concurrency").fill("2")
     session.tid("target-submit").click()
     session.page.wait_for_url("**/goals/*")

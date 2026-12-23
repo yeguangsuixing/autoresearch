@@ -100,7 +100,7 @@ def test_wake_word_project_goal_conditions(session, base_url):
     session.page.goto(base_url + f"/projects/{project_id}")
     session.wait_for(session.tid("project-title"))
 
-    # 1) 项目类型徽标与测试集类型徽标（草稿默认含「基准测试集」，追加的 3 个测试集在其后）
+    # 1) 项目类型徽标与测试集类型徽标（helper 显式登记「基准测试集」，追加的 3 个测试集在其后）
     badge = session.wait_for(session.tid("project-type-badge"))
     assert "语音唤醒" in badge.inner_text()
     session.wait_for(session.tid("project-test-kind-3"))

@@ -350,9 +350,18 @@ def test_chat_draft_test_desc_and_test_env_line(session, base_url):
         assert r.status_code == 200, r.text
         draft = r.json()
         draft_id = draft["id"]
-        # 新草稿默认测试集：名称/路径正常；兼容性方面下面会用 2 元旧格式响应验证前端不崩溃
-        assert draft["tests"][0][0] == "基准测试集" and draft["tests"][0][1] == "/data/test"
+        # 新建草稿不再自动带测试集：必须显式登记；兼容性方面下面会用 2 元旧格式响应验证前端不崩溃
+        assert draft["tests"] == [], draft["tests"]
         assert draft.get("env") is None and draft.get("test_env") is None
+        r = client.post(
+            f"/api/v1/projects/chat-drafts/{draft_id}/tests",
+            headers=headers,
+            json={"name": "基准测试集", "path": "/data/test"},
+            timeout=20,
+        )
+        assert r.status_code == 200, r.text
+        draft = r.json()
+        assert draft["tests"] == [["基准测试集", "/data/test", ""]], draft["tests"]
 
         session.login_demo(1)
         session.wait_overview()
