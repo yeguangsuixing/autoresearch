@@ -882,6 +882,10 @@ def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: l
     if _group_judged(session, goal, group_serial):
         return False
     total = max(repeat_total(goal), len(members))
+    # 重复组按槽位串行派发：还没派满且目标仍在推进时，不要提前按"部分完成"结算
+    dispatched_all = int(goal.serial or 0) >= int(group_serial) + total - 1
+    if not dispatched_all and goal.state in ("研究中", "待开始", "达标收尾"):
+        return False
     ok = [m for m in members if has_baseline(m.metrics)]
     k = len(ok)
     med, med_tm = _group_medians(goal, members)
