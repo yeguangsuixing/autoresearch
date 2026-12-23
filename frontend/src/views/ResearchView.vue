@@ -8,13 +8,19 @@
       </div>
     </div>
 
+    <div v-if="goal.mine && (goal.state === '待开始' || canArchive)" class="row" style="margin-top: 8px">
+      <button v-if="goal.state === '待开始'" class="danger" data-testid="btn-delete-goal" :disabled="busy" @click="deleteGoal">删除目标</button>
+      <button v-if="canArchive" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
+    </div>
+
     <div class="between" style="margin-top: 12px; align-items: flex-start">
       <div>
         <h1 style="margin: 0 0 4px" data-testid="goal-title">{{ goal.project_name }} / {{ goal.name }} <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span></h1>
+        <div v-if="goal.archived" class="side-warn" style="margin: 4px 0" data-testid="goal-archived">该目标已归档：实验、报告与知识库只读保留</div>
         <small class="muted">{{ goal.desc }}　·　{{ goal.top ? '最佳方案 EXP-' + goal.top : '基线' }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
       </div>
       <div v-if="goal.mine" class="row">
-        <template v-if="!goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
+        <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
           <template v-if="!goal.slots">
             <span>并发</span>
             <button class="small" data-testid="concurrency-minus" :disabled="busy" @click="changeConcurrency(-1)">−</button>
@@ -338,6 +344,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
 import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
@@ -358,6 +365,50 @@ const ui = useUiStore()
 const auth = useAuthStore()
 
 const goal = ref<GoalDetail | null>(null)
+
+const canArchive = computed(() => {
+  const g = goal.value
+  return !!g && !g.archived && ['已终止', '已达成', '受阻'].includes(g.state)
+})
+
+async function deleteGoal() {
+  if (!goal.value) return
+  const id = goal.value.id
+  const pid = goal.value.project_id
+  try {
+    await ElMessageBox.confirm('删除后无法恢复；只有尚未开始研究的目标可以删除。', '删除目标', { type: 'warning' })
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    await api.del(`/goals/${id}`)
+    ElMessage.success('目标已删除')
+    router.push(`/projects/${pid}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+async function archiveGoal() {
+  if (!goal.value) return
+  try {
+    await ElMessageBox.confirm('归档后实验、报告与知识库只读保留，可在项目目标列表的「已归档」中查看。', '归档目标', { type: 'info' })
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    goal.value = await api.post<GoalDetail>(`/goals/${goal.value.id}/archive`, {})
+    ElMessage.success('目标已归档')
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    busy.value = false
+  }
+}
 const graph = ref<GraphData | null>(null)
 const mode = ref<'focus' | 'best' | 'recent'>('focus')
 const tab = ref<'graph' | 'chat' | 'experience' | 'logs' | 'report'>('graph')
