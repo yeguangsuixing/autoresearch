@@ -28,6 +28,9 @@
               <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
               <button class="small" data-testid="open-exp-agent" @click="agentOpen = true">Agent 过程</button>
               <button class="small" data-testid="open-exp-ops" @click="opsOpen = true">运维</button>
+              <button v-if="report.header.unstarted" class="small" data-testid="redispatch-exp" :disabled="redispatching" @click="redispatch">
+                {{ redispatching ? '重派中…' : '重派实验' }}
+              </button>
             </div>
             <h2>{{ report.project_name }} / {{ report.goal_name }}</h2>
             <small v-if="isReal">
@@ -41,6 +44,9 @@
             </small>
           </div>
 
+          <div v-if="report.header.unstarted" class="failure-box" role="alert" data-testid="report-unstarted-note" style="margin-top: 8px">
+            本次实验未启动（服务重启时尚未提交训练），没有训练过程与指标；可以重派一个实验继续研究。
+          </div>
           <p style="margin: 10px 0 6px">
             <span class="author co">◈ 协调者 Agent</span> 任务书签发与复核　
             <span class="author ex">⚙ 实验 Agent-{{ report.header.agent_slot }}</span> 执行与回报
@@ -308,6 +314,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
@@ -327,7 +334,12 @@ import {
 } from '../utils/metricFormat'
 
 const props = defineProps<{ modelValue: boolean; experimentId: number | null; metricDefs?: any[] }>()
-const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'open-review', expId: number): void }>()
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  (e: 'open-review', expId: number): void
+  (e: 'redispatch', expId: number): void
+}>()
+const redispatching = ref(false)
 
 const report = ref<ReportData | null>(null)
 const loading = ref(false)
@@ -462,6 +474,21 @@ async function load() {
     error.value = errText(e)
   } finally {
     loading.value = false
+  }
+}
+
+async function redispatch() {
+  if (!props.experimentId) return
+  redispatching.value = true
+  try {
+    await api.post(`/experiments/${props.experimentId}/redispatch`, {})
+    ElMessage.success('已重派实验，新实验已开始')
+    emit('update:modelValue', false)
+    emit('redispatch', Number(props.experimentId))
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    redispatching.value = false
   }
 }
 

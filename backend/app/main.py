@@ -57,6 +57,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             seed_demo(db)
     # 启动对账：进程重启会带走正在执行的 Agent 调用，把库里仍为 running 的会话收尾为中断
     try:
+        from app.services import sim as sim_svc
+
+        with session_factory() as db:
+            stats = sim_svc.reconcile_experiments_on_startup(db, settings=settings)
+        if any(stats.values()):
+            log.info("reconciled experiments on startup: %s", stats)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup reconcile of experiments failed")
+    try:
         from app.services import experiment_trace
 
         with session_factory() as db:

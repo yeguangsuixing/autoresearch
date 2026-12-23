@@ -152,11 +152,10 @@ def finish_session(
 
 
 def reconcile_interrupted_sessions(db: Session) -> int:
-    """服务启动对账：把仍标记为 running 的会话收尾为 error，并在目标日志里记一行。
+    """服务启动对账：把仍标记为 running 的会话按实验真实状态收尾，避免误判。
 
-    进程重启时正在执行的 Agent 调用会随进程结束而消失，但这些会话在库里仍是
-    ``running``，前端会一直显示「运行中」并持续轮询。启动时统一收尾，避免误判。
-    返回处理的会话数。
+    进程重启时正在执行的 Agent 调用会随进程结束而消失；实验本身可能仍在远端训练、
+    模拟仍在推进，也可能从未启动。这里按实验状态给出不同结论。
     """
     rows = db.scalars(
         select(ExperimentAgentSession).where(ExperimentAgentSession.status == "running")
@@ -165,26 +164,44 @@ def reconcile_interrupted_sessions(db: Session) -> int:
         return 0
     for row in rows:
         exp = db.get(Experiment, row.experiment_id)
-        # 远端训练若仍在进行（已提交且未退出），实验本身会被平台继续跟踪：
-        # 这时只说明「Agent 执行结束」，不要把会话记成失败，避免误判实验失败。
+        note = str(getattr(exp, "note", "") or "")
         remote_live = bool(
             exp is not None
             and getattr(exp, "env_id", None)
             and str(getattr(exp, "remote_status", "") or "") in ("submitted", "running")
             and getattr(exp, "remote_exit", None) is None
         )
-        if remote_live:
+        sim_running = bool(exp is not None and exp.state == "running" and not getattr(exp, "env_id", None))
+        unstarted = bool(
+            exp is not None
+            and exp.state == "interrupted"
+            and ("未启动" in note or "服务重启" in note)
+        )
+        if unstarted:
+            row.status = "error"
+            row.error = "服务重启：本次实验未启动（Agent 执行中断），已标记为未启动，可在实验报告里重派"
+            event_type = "error"
+            event_text = row.error
+            log_line = "服务重启 · 实验 #{serial} 未启动（Agent 执行中断，可重派）"
+        elif remote_live:
             row.status = "done"
-            row.summary = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪"
+            row.summary = "服务重启：Agent 执行已结束；远端训练仍在进行，结果将自动回收"
             row.error = ""
             event_type = "status"
-            event_text = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪"
+            event_text = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪，完成后自动回收结果"
             log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（远端训练继续）"
+        elif sim_running:
+            row.status = "done"
+            row.summary = "服务重启：Agent 执行已结束；模拟实验由平台继续推进（Agent 改动未生效）"
+            row.error = ""
+            event_type = "status"
+            event_text = row.summary
+            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（模拟继续，改动未生效）"
         else:
             row.status = "error"
-            row.error = "服务重启，本次 Agent 执行已中断（实验本身状态不受影响）"
+            row.error = "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留）"
             event_type = "error"
-            event_text = "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留；实验本身状态不受影响）"
+            event_text = row.error
             log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已中断"
         row.finished_at = utcnow()
         seq = _next_seq(db, row.experiment_id)

@@ -1053,7 +1053,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
             tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
             state="running", t=0, length=(100 if real else length),
-            env_id=(real_env.id if real else None),
+            env_id=(real_env.id if real else None), launch_state="preparing",
         )
         session.add(exp)
         exp.goal = goal
@@ -1101,6 +1101,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                     _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
                 elif ws_result is not None:
                     exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
+        if not real:
+            exp.launch_state = "sim"
         ctx = task_prompt_context(
             goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea, real=real,
             settings=settings, transport=transport,
@@ -1143,6 +1145,67 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         live.append(exp)
         added += 1
     return added
+
+
+def is_unstarted(exp: Experiment) -> bool:
+    """实验因服务重启未真正启动（状态中断且备注来自启动对账）。"""
+    note = str(exp.note or "")
+    return exp.state == "interrupted" and ("未启动" in note or "服务重启" in note)
+
+
+def mark_experiment_unstarted(session: Session, goal: Goal | None, exp: Experiment, note: str) -> None:
+    """把从未真正启动的实验收口为「中断（未启动）」：不计指标与最佳，可在报告里重派。"""
+    exp.state = "interrupted"
+    exp.result = "中断"
+    exp.note = note
+    exp.metrics = None
+    exp.test_metrics = None
+    exp.finished_at = utcnow()
+    if getattr(exp, "env_id", None) and exp.remote_finished_at is None:
+        exp.remote_finished_at = exp.finished_at
+    if goal is not None:
+        _goal_log_insert(goal, f"#{exp.serial} 未启动 · {note}")
+
+
+def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict:
+    """服务启动对账：收口无法继续跟踪的实验；模拟实验在 Agent 中断后继续推进并标注。"""
+    timeout = float(getattr(settings, "remote_launch_timeout_seconds", 600.0) or 600.0)
+    stats = {"sim_continue": 0, "unstarted": 0, "untracked": 0}
+    rows = session.scalars(select(Experiment).where(Experiment.state == "running")).all()
+    for exp in rows:
+        goal = session.get(Goal, exp.goal_id)
+        if goal is None or goal.state not in ("研究中", "已暂停", "干预中", "达标收尾"):
+            mark_experiment_unstarted(session, goal, exp, "服务重启：目标已结束或归档，实验停止跟踪")
+            stats["untracked"] += 1
+            continue
+        if exp.env_id:
+            if exp.launch_state == "preparing":
+                mark_experiment_unstarted(
+                    session, goal, exp,
+                    "服务重启：实验尚未提交（Agent 正在准备工作区），本次实验未启动；可在实验报告里重派",
+                )
+                stats["unstarted"] += 1
+            elif (
+                exp.launch_state is None
+                and exp.remote_status is None
+                and exp.remote_started_at is None
+                and exp.created_at is not None
+                and (utcnow() - exp.created_at).total_seconds() > timeout
+            ):
+                mark_experiment_unstarted(
+                    session, goal, exp,
+                    "服务重启：未发现远端提交记录，本次实验未启动；可在实验报告里重派",
+                )
+                stats["unstarted"] += 1
+            continue
+        if exp.launch_state == "preparing":
+            exp.launch_state = "sim"
+            note = "服务重启：派发时 Agent 执行中断，代码改动未落地；模拟实验继续推进，结果仅代表模拟引擎"
+            prev = str(exp.workspace_note or "").strip()
+            exp.workspace_note = f"{note}（原记录：{prev}）" if prev else note
+            stats["sim_continue"] += 1
+    session.commit()
+    return stats
 
 
 def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) -> bool:
@@ -1946,7 +2009,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {direction_label} · 实验报告",
-            "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
             "time": _fmt_remote_time(exp.remote_started_at), "duration": duration, "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
             "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
@@ -2218,7 +2281,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
-            "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
             "time": clock_t(exp.serial), "duration": dur_text(exp.serial), "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
             "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),

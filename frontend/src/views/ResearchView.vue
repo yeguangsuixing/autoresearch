@@ -523,7 +523,7 @@
       </div>
     </template>
 
-    <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" />
+    <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" @redispatch="onRedispatch" />
     <ExperimentAgentDialog v-model="agentOpen" :experiment-id="agentExp" :serial="agentSerial" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
     <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
@@ -1687,6 +1687,11 @@ function openAgentTrace(expId: number | null | undefined, serial?: number | null
 function openReview(expId: number) {
   reviewExp.value = expId
   reviewOpen.value = true
+}
+
+async function onRedispatch() {
+  await loadGoal()
+  await loadGraph()
 }
 
 function onEvent(ev: Event) {

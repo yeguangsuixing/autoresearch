@@ -45,6 +45,7 @@ from app.services.sim import (
     direction_name,
     experiment_to_dto,
     fill_goal,
+    is_unstarted,
     metric_names,
     metric_names_for_version,
     tick_goal,
@@ -601,6 +602,34 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
 
     controls.schedule(runtime, work)
     return goal
+
+
+def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settings=None, transport=None) -> dict:
+    """重派一个「未启动 / 服务重启中断」的实验：按目标当前配置补一个实验。"""
+    exp = db.get(Experiment, experiment_id)
+    if exp is None:
+        raise HTTPException(status_code=404, detail="实验不存在")
+    goal = get_owned_goal(db, user, exp.goal_id)
+    if not is_unstarted(exp):
+        raise HTTPException(status_code=409, detail="只有未启动 / 服务重启中断的实验可以重派")
+    if goal.state != "研究中":
+        raise HTTPException(status_code=409, detail="目标当前不是研究中，请先恢复研究再重派")
+    if controls.pending_action(goal.id):
+        raise HTTPException(status_code=409, detail="目标有排队操作，请稍后再试")
+    with goal_lock:
+        added = fill_goal(db, goal, settings=settings, transport=transport)
+    if added <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="当前没有空闲槽位或派发条件未满足（请检查并发、Agent 配置与训练环境）",
+        )
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="experiment.redispatch",
+        detail={"experiment_id": exp.id, "goal_id": goal.id, "added": added},
+    ))
+    db.commit()
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return {"ok": True, "added": added, "goal_id": goal.id}
 
 
 def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Goal:

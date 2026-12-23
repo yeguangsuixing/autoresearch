@@ -1059,6 +1059,15 @@ def post_experiment_agent_message(
     return experiment_trace.post_message(db, exp.id, text)
 
 
+@router.post("/experiments/{exp_id}/redispatch")
+def redispatch_experiment(exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重派未启动 / 服务重启中断的实验（按目标当前配置补一个实验）。"""
+    return goal_svc.redispatch_experiment(
+        db, user, exp_id,
+        settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+    )
+
+
 @router.get("/experiments/{exp_id}/report")
 def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import agent as agent_svc
