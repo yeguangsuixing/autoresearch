@@ -55,6 +55,7 @@ const OPS = {
     finished_at: '2026-12-23T17:21:00',
     context: {},
     summary: '',
+    error: '',
   },
 }
 
@@ -82,5 +83,25 @@ describe('ExperimentOpsDialog 时间展示', () => {
     expect(text).toContain('2026-12-23 17:20:30')
     expect(text).toContain('2026-12-23 17:21:00')
     expect(text).not.toContain('T17:20')
+  })
+})
+
+describe('ExperimentOpsDialog 停止原因', () => {
+  it('Agent 会话有错误时显示停止原因', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      ...OPS,
+      agent: { ...OPS.agent, error: '服务重启，本次 Agent 执行已中断' },
+    } as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    const box = wrapper.find('[data-testid="exp-ops-agent-error"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('停止原因')
+    expect(box.text()).toContain('服务重启')
   })
 })

@@ -55,6 +55,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.info("seed_demo enabled: writing demo data")
         with session_factory() as db:
             seed_demo(db)
+    # 启动对账：进程重启会带走正在执行的 Agent 调用，把库里仍为 running 的会话收尾为中断
+    try:
+        from app.services import experiment_trace
+
+        with session_factory() as db:
+            stale = experiment_trace.reconcile_interrupted_sessions(db)
+        if stale:
+            log.info("reconciled %s interrupted agent session(s) on startup", stale)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup reconcile of agent sessions failed")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

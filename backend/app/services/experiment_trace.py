@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.base import local_str, utcnow
-from app.models import ExperimentAgentEvent, ExperimentAgentSession, Project
+from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, Project
 
 EVENT_TYPES = ("user", "assistant", "tool_call", "tool_result", "compaction", "error", "status")
 
@@ -149,6 +149,39 @@ def finish_session(
     if context is not None:
         fields["context"] = context
     update_session(db, experiment_id, **fields)
+
+
+def reconcile_interrupted_sessions(db: Session) -> int:
+    """服务启动对账：把仍标记为 running 的会话收尾为 error，并在目标日志里记一行。
+
+    进程重启时正在执行的 Agent 调用会随进程结束而消失，但这些会话在库里仍是
+    ``running``，前端会一直显示「运行中」并持续轮询。启动时统一收尾，避免误判。
+    返回处理的会话数。
+    """
+    rows = db.scalars(
+        select(ExperimentAgentSession).where(ExperimentAgentSession.status == "running")
+    ).all()
+    if not rows:
+        return 0
+    for row in rows:
+        row.status = "error"
+        row.error = "服务重启，本次 Agent 执行已中断"
+        row.finished_at = utcnow()
+        seq = _next_seq(db, row.experiment_id)
+        db.add(ExperimentAgentEvent(
+            experiment_id=row.experiment_id,
+            seq=seq,
+            type="error",
+            data={"content": "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留）"},
+            created_at=utcnow(),
+        ))
+        goal = db.get(Goal, row.goal_id)
+        if goal is not None:
+            exp = db.get(Experiment, row.experiment_id)
+            serial = exp.serial if exp is not None else row.experiment_id
+            goal.log = [f"服务重启 · 实验 #{serial} 的 Agent 执行已中断"] + list(goal.log or [])
+    db.commit()
+    return len(rows)
 
 
 def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None:

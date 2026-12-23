@@ -126,7 +126,7 @@
 
       <div class="exp-agent-body">
         <div v-if="loadError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-load-error">{{ loadError }}</div>
-        <div v-if="trace?.error" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-trace-error">{{ trace.error }}</div>
+        <div v-if="trace?.error" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-trace-error">停止原因：{{ trace.error }}</div>
 
         <div v-if="loading && !trace" class="empty">加载执行记录中…</div>
         <div v-else-if="!loadError && !timeline.length" class="empty" data-testid="exp-agent-empty">该实验暂无 Agent 执行记录</div>

@@ -230,7 +230,7 @@ describe('ExperimentAgentDialog 头部与状态', () => {
 
     const w2 = await mountDialogReady(makeTrace({ status: 'error', error: '训练进程异常退出', events: [] }))
     expect(w2.find('[data-testid="exp-agent-status"]').text()).toBe('失败')
-    expect(w2.find('[data-testid="exp-agent-trace-error"]').text()).toBe('训练进程异常退出')
+    expect(w2.find('[data-testid="exp-agent-trace-error"]').text()).toBe('停止原因：训练进程异常退出')
   })
 
   it('加载失败显示错误行并保留输入区禁用状态', async () => {

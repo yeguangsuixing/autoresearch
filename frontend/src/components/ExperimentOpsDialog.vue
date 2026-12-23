@@ -68,6 +68,9 @@
         <div class="agent" data-testid="exp-ops-agent">
           <p>模型 {{ data.agent.model || '—' }} · 状态 {{ data.agent.status || '—' }} · 事件 {{ data.agent.events }} 条</p>
           <p class="muted">开始 {{ fmtDateTime(data.agent.started_at) || '—' }} · 结束 {{ fmtDateTime(data.agent.finished_at) || '—' }}</p>
+          <p v-if="data.agent.error" class="failure-box" role="alert" data-testid="exp-ops-agent-error">
+            停止原因：{{ data.agent.error }}
+          </p>
           <p v-if="contextText" class="muted">{{ contextText }}</p>
           <details v-if="data.agent.summary"><summary>执行摘要</summary><p style="white-space: pre-wrap">{{ data.agent.summary }}</p></details>
         </div>

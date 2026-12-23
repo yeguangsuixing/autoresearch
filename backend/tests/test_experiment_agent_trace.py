@@ -533,3 +533,38 @@ def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, ins
     assert "上下文自动压缩失败" in err["content"] and "compact down" in err["content"]
     assert err["meta"].get("stage") == "compaction"
     assert data["events"][-1]["type"] == "status" and data["events"][-1]["content"] == "压缩失败但实验继续完成。"
+
+
+def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):
+    """服务重启对账：running 会话收尾为 error，追加一条 error 事件，并在目标日志里记一行。"""
+    from app.models import ExperimentAgentEvent, ExperimentAgentSession
+    from app.services import experiment_trace
+
+    project = create_project(client, h_admin1, name="重启对账项目")
+    goal_dto = create_goal(client, h_admin1, project["id"], name="重启对账目标")
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="", state="running",
+        )
+        db.add(exp)
+        db.commit()
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
+            status="running", model="mock", context={}, summary="", error="",
+        ))
+        db.commit()
+
+        assert experiment_trace.reconcile_interrupted_sessions(db) == 1
+
+        row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id))
+        assert row.status == "error" and "服务重启" in row.error and row.finished_at is not None
+        events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp.id)).all()
+        assert any(e.type == "error" and "服务重启" in str((e.data or {}).get("content") or "") for e in events)
+        db.refresh(goal)
+        assert any("服务重启" in line and "#1" in line for line in (goal.log or []))
+
+        # 幂等：已收尾的会话不会被重复处理
+        assert experiment_trace.reconcile_interrupted_sessions(db) == 0
