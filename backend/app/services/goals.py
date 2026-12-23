@@ -342,8 +342,14 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     initial_best = list(project.base_metrics or [])
     if len(initial_best) != len(defs):
         initial_best = (initial_best + [None] * len(defs))[: len(defs)]
+    try:
+        repeats = int(payload.get("repeats") or 1)
+    except Exception:
+        raise HTTPException(status_code=422, detail="重复次数必须是整数")
+    if repeats < 1 or repeats > 5:
+        raise HTTPException(status_code=422, detail="重复次数需在 1–5 之间")
     goal = Goal(
-        firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id,
+        firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id, repeats=repeats,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
@@ -965,6 +971,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "task_type": tt, "task_type_label": task_type_label(tt), "metric_defs": defs,
         "conditions": conditions, "condition_results": condition_results, "best_test_metrics": tm_top,
         "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
+        "repeats": int(goal.repeats or 1),
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),
         "best": goal.best, "top": goal.top, "top_exp_id": goal.top and by_serial[goal.top].id if goal.top in by_serial else None,
@@ -1175,6 +1182,15 @@ def update_goal_meta(db: Session, user: User, goal_id: int, payload: dict) -> di
     defs = version_metric_defs(ver, project)
     task_type = version_task_type(ver, project)
     goal_test_names = [test_parts(t)[0] for t in (goal.tests or [])]
+
+    if payload.get("repeats") is not None:
+        try:
+            repeats = int(payload["repeats"])
+        except Exception:
+            raise HTTPException(status_code=422, detail="重复次数必须是整数")
+        if repeats < 1 or repeats > 5:
+            raise HTTPException(status_code=422, detail="重复次数需在 1–5 之间")
+        goal.repeats = repeats
 
     # tests / project_id 只用于冲突检测：测试集选择在创建目标时已锁定，不能通过本接口修改。
     raw_tests = payload.get("tests")

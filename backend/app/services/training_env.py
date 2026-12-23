@@ -85,6 +85,7 @@ def env_dto(env: TrainingEnv) -> dict:
         "last_error": env.last_error,
         "last_check_at": _dt(env.last_check_at),
         "last_probe": env.last_probe,
+        "env_lock": env.env_lock or "",
         "created_at": _dt(env.created_at),
         "updated_at": _dt(env.updated_at),
     }
@@ -437,6 +438,25 @@ def _fail(db: Session, env: TrainingEnv, message: str, now) -> dict:
     }
 
 
+ENV_LOCK_COMMAND = (
+    "echo '== pip freeze =='; (pip freeze 2>/dev/null || true) | head -n 200; "
+    "echo '== conda list =='; (conda list 2>/dev/null || true) | head -n 200"
+)
+ENV_LOCK_MAX_BYTES = 20 * 1024
+
+
+def collect_env_lock(target) -> str | None:
+    """采集远端依赖快照（pip freeze / conda list），失败返回 None。"""
+    try:
+        res = remote_ssh.run(target, ENV_LOCK_COMMAND, timeout=8.0, max_output=40000)
+    except Exception:  # noqa: BLE001 快照失败不影响连接结论
+        return None
+    text = (getattr(res, "stdout", "") or "").strip()
+    if not text:
+        return None
+    return text[:ENV_LOCK_MAX_BYTES]
+
+
 def test_connection(db: Session, env: TrainingEnv, *, secret: str | None = None) -> dict:
     """探测远端并更新 env 的检查状态；任何异常都转为 ok:false 结果，不抛 500。
 
@@ -477,6 +497,10 @@ def test_connection(db: Session, env: TrainingEnv, *, secret: str | None = None)
     env.last_error = None
     env.last_check_at = now
     env.last_probe = probe_result
+    # 顺带记录依赖快照，便于复现（失败不影响连接成功）
+    lock = collect_env_lock(target)
+    if lock:
+        env.env_lock = lock
     db.commit()
     return {
         "ok": True,

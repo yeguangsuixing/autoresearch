@@ -33,6 +33,11 @@ from app.services.sim import experiment_to_dto
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.fake_ssh import FakeSSHServer, find_bash
 
+pytestmark = pytest.mark.skipif(
+    os.environ.get("ORBIT_TEST_SSH") != "1",
+    reason="需要真实 SSH 训练机：设置 ORBIT_TEST_SSH=1 后再运行",
+)
+
 # conftest.create_project 默认任务「CNN 图像分类」→ 视觉领域默认三项指标
 DEFAULT_METRIC_NAMES = ["准确率 %", "F1 %", "延迟 ms"]
 SUCCESS_METRICS = [96.5, 95.2, 12.3]  # 主指标 96.5 ≥ 目标 96 → 达标收尾
