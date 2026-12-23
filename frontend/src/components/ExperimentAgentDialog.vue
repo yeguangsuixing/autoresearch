@@ -84,8 +84,22 @@
           </section>
 
           <section v-if="tools.length" class="exp-agent-info-sec" data-testid="exp-agent-info-tools">
-            <h4 class="exp-agent-info-title">可用工具（{{ tools.length }}）</h4>
-            <ul class="exp-agent-tools">
+            <h4 class="exp-agent-info-title">
+              可用工具（{{ tools.length }}）
+              <button
+                type="button"
+                class="exp-agent-tools-toggle"
+                data-testid="exp-agent-tools-toggle"
+                :aria-expanded="toolsOpen"
+                @click="toolsOpen = !toolsOpen"
+              >
+                {{ toolsOpen ? '收起工具清单 ▴' : '查看工具清单 ▾' }}
+              </button>
+            </h4>
+            <small v-if="!toolsOpen" class="exp-agent-tools-preview" data-testid="exp-agent-tools-preview">
+              {{ toolNames }}
+            </small>
+            <ul v-if="toolsOpen" class="exp-agent-tools" data-testid="exp-agent-tools-list">
               <li
                 v-for="(tool, idx) in tools"
                 :key="tool.name + '-' + idx"
@@ -234,7 +248,7 @@ import type {
   ExperimentAgentTool,
   ExperimentAgentTrace,
 } from '../api/types'
-import { errText } from '../utils/format'
+import { errText, fmtDateTime } from '../utils/format'
 
 const props = defineProps<{
   modelValue: boolean
@@ -260,6 +274,8 @@ const inputText = ref('')
 const sending = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const infoOpen = ref(false)
+// 工具清单默认收起：标题只显示数量，按钮展开后才列出全部工具
+const toolsOpen = ref(false)
 const promptCopied = ref(false)
 
 let pollTimer: number | undefined
@@ -365,7 +381,8 @@ function formatDateTime(ts?: string | null): string {
 }
 
 function eventClock(ev?: { ts?: string } | null): string {
-  return formatClock(ev?.ts)
+  // 消息时间带日期（跨天运行也能分辨），形如 12-23 21:03:15
+  return fmtDateTime(ev?.ts, { short: true })
 }
 
 /** 毫秒 → 易读耗时；无效或负数返回空串 */
@@ -444,6 +461,8 @@ const tools = computed<ExperimentAgentTool[]>(() => {
       parameters: t.parameters && typeof t.parameters === 'object' ? (t.parameters as Record<string, any>) : undefined,
     }))
 })
+
+const toolNames = computed(() => tools.value.map((tool) => tool.name).filter(Boolean).join(' · '))
 
 function numText(value: any): string {
   if (value === null || value === undefined || value === '') return ''
@@ -796,6 +815,7 @@ function resetState() {
   inputText.value = ''
   sending.value = false
   infoOpen.value = false
+  toolsOpen.value = false
   promptCopied.value = false
   if (copyTimer !== undefined) {
     window.clearTimeout(copyTimer)
@@ -1191,6 +1211,27 @@ onBeforeUnmount(() => {
 }
 .exp-agent-copy:hover {
   background: #eaf1fc;
+}
+.exp-agent-tools-toggle {
+  margin-left: auto;
+  border: 1px solid #e2e9f4;
+  background: #f7faff;
+  color: #2455cc;
+  border-radius: 6px;
+  padding: 1px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.exp-agent-tools-toggle:hover {
+  background: #eef4ff;
+}
+.exp-agent-tools-preview {
+  display: block;
+  margin-top: 4px;
+  color: #5a6b86;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  word-break: break-all;
 }
 .exp-agent-tools {
   list-style: none;

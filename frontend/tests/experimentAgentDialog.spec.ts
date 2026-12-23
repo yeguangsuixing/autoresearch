@@ -53,7 +53,8 @@ function localClock(iso: string, withDate = false): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso)
   if (!m) return ''
   const clock = `${m[4]}:${m[5]}:${m[6] ?? '00'}`
-  return withDate ? `${m[1]}-${m[2]}-${m[3]} ${clock}` : clock
+  // 消息时间带日期：short 形态是「月-日 时:分:秒」
+  return withDate ? `${m[1]}-${m[2]}-${m[3]} ${clock}` : `${m[2]}-${m[3]} ${clock}`
 }
 
 let wrappers: any[] = []
@@ -526,9 +527,18 @@ describe('ExperimentAgentDialog 运行信息', () => {
     expect(prompt.text()).toContain('你是实验 Agent')
     expect(panel.find('[data-testid="exp-agent-user-prompt"]').text()).toBe('请帮我训练模型')
 
+    // 工具清单默认只显示数量与名字预览，点按钮才展开
+    const toolsSection = panel.find('[data-testid="exp-agent-info-tools"]')
+    expect(toolsSection.text()).toContain('可用工具（2）')
+    expect(panel.findAll('[data-testid="exp-agent-tool-item"]')).toHaveLength(0)
+    expect(panel.find('[data-testid="exp-agent-tools-preview"]').text()).toContain('run_bash')
+    expect(panel.find('[data-testid="exp-agent-tools-preview"]').text()).toContain('read_file')
+
+    await panel.find('[data-testid="exp-agent-tools-toggle"]').trigger('click')
+    expect(panel.find('[data-testid="exp-agent-tools-toggle"]').text()).toContain('收起工具清单')
+
     const tools = panel.findAll('[data-testid="exp-agent-tool-item"]')
     expect(tools.length).toBe(2)
-    expect(panel.find('[data-testid="exp-agent-info-tools"]').text()).toContain('可用工具（2）')
     expect(tools[0].text()).toContain('run_bash')
     expect(tools[0].text()).toContain('执行 shell 命令')
     const paramsDetails = tools[0].find('[data-testid="exp-agent-tool-params"]')

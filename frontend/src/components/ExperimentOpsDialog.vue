@@ -33,7 +33,7 @@
             <div class="stage-line">
               <b>{{ s.label }}</b>
               <span class="tag" :class="s.status === 'done' ? 'best' : (s.status === 'running' ? 'run' : 'gray')">{{ statusText(s.status) }}</span>
-              <small class="muted">{{ s.at || '无时间戳' }}<template v-if="s.end_at"> → {{ s.end_at }}</template><template v-if="s.duration_ms !== null"> · {{ fmtDuration(s.duration_ms) }}</template></small>
+              <small class="muted">{{ fmtDateTime(s.at) || '无时间戳' }}<template v-if="s.end_at"> → {{ fmtDateTime(s.end_at) }}</template><template v-if="s.duration_ms !== null"> · {{ fmtDuration(s.duration_ms) }}</template></small>
             </div>
             <small v-if="s.note" class="muted">{{ s.note }}</small>
           </div>
@@ -55,7 +55,7 @@
               <tr v-for="(t, i) in data.tools" :key="i">
                 <td><code>{{ t.name }}</code></td>
                 <td class="wrap">{{ t.purpose || '—' }}</td>
-                <td>{{ t.started_at || '—' }}</td>
+                <td>{{ fmtDateTime(t.started_at) || '—' }}</td>
                 <td>{{ t.duration_ms !== null ? fmtDuration(t.duration_ms) : '—' }}</td>
                 <td><span v-if="t.ok === null" class="tag gray">执行中</span><span v-else class="tag" :class="t.ok ? 'best' : 'fail'">{{ t.ok ? '成功' : '失败' }}</span></td>
               </tr>
@@ -67,7 +67,7 @@
         <h4>Agent 会话</h4>
         <div class="agent" data-testid="exp-ops-agent">
           <p>模型 {{ data.agent.model || '—' }} · 状态 {{ data.agent.status || '—' }} · 事件 {{ data.agent.events }} 条</p>
-          <p class="muted">开始 {{ data.agent.started_at || '—' }} · 结束 {{ data.agent.finished_at || '—' }}</p>
+          <p class="muted">开始 {{ fmtDateTime(data.agent.started_at) || '—' }} · 结束 {{ fmtDateTime(data.agent.finished_at) || '—' }}</p>
           <p v-if="contextText" class="muted">{{ contextText }}</p>
           <details v-if="data.agent.summary"><summary>执行摘要</summary><p style="white-space: pre-wrap">{{ data.agent.summary }}</p></details>
         </div>
@@ -78,6 +78,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { fmtDateTime } from '../utils/format'
 import { api } from '../api/client'
 import { errText, stateClass } from '../utils/format'
 
