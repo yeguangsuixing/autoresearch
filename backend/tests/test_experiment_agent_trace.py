@@ -602,3 +602,34 @@ def test_reconcile_keeps_remote_running_session_as_done(client, h_admin1, app):
         assert events and events[-1].type == "status" and "远端训练仍在进行" in str(events[-1].data.get("content"))
         db.refresh(goal)
         assert any("远端训练继续" in line for line in (goal.log or []))
+
+
+def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+    from app.providers.llm import LLMClient
+
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    original = LLMClient.chat_stream
+
+    def stream(self, *args, **kwargs):
+        self.max_retries = 2
+        self.backoff_seconds = 0
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    replies = iter([
+        httpx.Response(200, json=chat_body("")),
+        httpx.Response(503, text="upstream-private-marker"),
+        httpx.Response(200, json=chat_body("完成")),
+    ])
+    install_llm(lambda request: next(replies))
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert "error" not in out
+    data = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    events = [e for e in data["events"] if e["meta"].get("kind") == "empty_retry"]
+    assert [(e["meta"]["outcome"], e["meta"]["attempt"]) for e in events] == [
+        ("empty", 0), ("start", 1), ("error", 1), ("start", 2), ("success", 2),
+    ]
+    assert all(e["type"] == "status" and e["ts"] and e["content"] for e in events)
+    assert "upstream-private-marker" not in json.dumps(data)

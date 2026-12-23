@@ -1701,3 +1701,39 @@ def test_generic_domain_project_and_custom_metrics(client, h_admin1, app):
     detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
     assert detail["metric_names"] == ["准确率", "困惑度", "延迟"]
 
+
+
+@pytest.mark.parametrize("retries, replies, expected", [
+    (0, [""], [("empty", 0, "skipped")]),
+    (2, ["length"], [("empty", 0, "skipped")]),
+    (1, ["", ""], [("empty", 0, ""), ("start", 1, ""), ("empty", 1, "exhausted")]),
+    (2, ["", "error", "ok"], [
+        ("empty", 0, ""), ("start", 1, ""), ("error", 1, ""), ("start", 2, ""), ("success", 2, ""),
+    ]),
+])
+def test_empty_retry_observer(retries, replies, expected):
+    events = []
+    calls = []
+
+    def handler(request):
+        if calls:
+            assert events[-1] == ("start", len(calls), retries, "")
+        reply = replies[len(calls)]
+        calls.append(reply)
+        if reply == "error":
+            return httpx.Response(503, text="private upstream response")
+        body = chat_body("ok" if reply == "ok" else "")
+        if reply == "length":
+            body["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=body)
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=retries,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    stream = client.chat_stream([], on_empty_retry=lambda *args: events.append(args))
+    if replies[-1] == "ok":
+        assert list(stream)[-1][1]["content"] == "ok"
+    else:
+        with pytest.raises(LLMError):
+            list(stream)
+    assert calls == replies
+    assert events == [(phase, n, retries, terminal) for phase, n, terminal in expected]
