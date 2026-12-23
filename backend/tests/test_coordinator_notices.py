@@ -1,7 +1,8 @@
-from tests.conftest import create_project, create_goal
 from sqlalchemy import select
+
 from app.models import CoordinatorNotice, Goal, User
-from app.services import notices, chat_runtime, coordinator_tools, agent
+from app.services import agent, chat_runtime, coordinator_tools, notices
+from tests.conftest import create_goal, create_project
 
 
 def test_busy_cross_goal(client, h_admin1, monkeypatch):

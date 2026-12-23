@@ -1,9 +1,12 @@
 """目标事件收件箱：与业务变更同一事务；由目标对话运行时串行消费。"""
 import logging
+
 from sqlalchemy import event, inspect, select, update
 from sqlalchemy.orm import Session
-from app.models import CoordinatorNotice as Notice, Goal, Project, Experiment
+
 from app.db.base import local_str
+from app.models import CoordinatorNotice as Notice
+from app.models import Experiment, Goal, Project
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +57,8 @@ def timeline(db, goal):
 
 
 def deliver(state):
-    from app.services import agent, chat_runtime as chat
+    from app.services import agent
+    from app.services import chat_runtime as chat
     with state.session_factory() as db:
         ids = db.scalars(select(Notice.goal_id).where(Notice.state == "排队中").distinct()).all()
     for gid in ids:

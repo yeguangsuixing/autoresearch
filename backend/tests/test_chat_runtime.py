@@ -481,6 +481,12 @@ def test_coordinator_queued_message_during_tool_round(client, h_admin1, app):
         assert [m["role"] for m in msgs] == ["user", "user", "assistant"]
         assert [m["content"] for m in msgs[:2]] == ["看看训练目录", "顺便看看磁盘空间"]
         assert msgs[2]["tools"] and msgs[2]["tools"][0]["name"] == "run_bash" and msgs[2]["tools"][0]["ok"] is True
+        tool = msgs[2]["tools"][0]
+        assert tool.get("args", {}).get("command") == "echo hello-queue"
+        assert "hello-queue" in (tool.get("output") or "")
+        tool_result = next(e for e in events if e["type"] == "tool_result")
+        assert tool_result.get("args", {}).get("command") == "echo hello-queue"
+        assert "hello-queue" in (tool_result.get("output") or "")
         data = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
         assert data["generating"] is False
         assert chat_runtime.hub.get(("coordinator", gid)) is None

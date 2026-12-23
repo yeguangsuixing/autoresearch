@@ -129,10 +129,12 @@
     <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
 
     <section class="panel workbench" data-testid="goal-workbench">
-      <div class="conversation" data-testid="goal-chat-tab">
+      <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
+      <div class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
         <div class="row" style="justify-content: space-between; align-items: baseline">
           <b>◈ 与协调者对话</b>
           <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
+          <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
         </div>
         <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
           <details v-if="chatTools.length" data-testid="goal-chat-tools">
@@ -148,7 +150,7 @@
             <pre>{{ chatPrompt }}</pre>
           </details>
         </div>
-        <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread" data-testid="goal-chat-thread" style="margin-top: 10px; height: clamp(240px, 40vh, 460px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px">
+        <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
           <div v-if="!chatMessages.length && !chatSending" class="empty" data-testid="goal-chat-empty">
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
@@ -162,6 +164,17 @@
                 <b>{{ chatToolName(t.name) }}</b>
                 <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary }}</span>
+                <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                  <summary>参数与输出</summary>
+                  <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                    <small>参数</small>
+                    <pre>{{ toolArgsJson(t) }}</pre>
+                  </div>
+                  <div v-if="t.output" class="tool-detail-block">
+                    <small>输出</small>
+                    <pre>{{ t.output }}</pre>
+                  </div>
+                </details>
               </div>
             </div>
             <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
@@ -175,6 +188,17 @@
                 <b>{{ chatToolName(t.name) }}</b>
                 <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
+                <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                  <summary>参数与输出</summary>
+                  <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                    <small>参数</small>
+                    <pre>{{ toolArgsJson(t) }}</pre>
+                  </div>
+                  <div v-if="t.output" class="tool-detail-block">
+                    <small>输出</small>
+                    <pre>{{ t.output }}</pre>
+                  </div>
+                </details>
               </div>
             </div>
             <div v-if="chatStreamText" class="bubble streaming" v-html="renderMd(chatStreamText)" />
@@ -725,6 +749,8 @@ interface ChatTool {
   status: 'running' | 'ok' | 'warn'
   summary: string
   purpose?: string
+  args?: any
+  output?: string
 }
 interface CoordinatorHistory {
   messages?: ChatMessage[] | null
@@ -738,7 +764,7 @@ interface ChatMessage {
   id: number | null
   role: string
   content: string
-  tools: { name: string; ok: boolean; summary: string; purpose?: string }[]
+  tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string }[]
   pending?: boolean
   queued?: boolean
 }
@@ -766,6 +792,7 @@ const STOP_REASONS = [
 ]
 const chatStreamText = ref('')
 const chatStreamTools = ref<ChatTool[]>([])
+const chatExpanded = ref(false)
 const chatError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
 let chatTimer: number | undefined
@@ -994,6 +1021,17 @@ function renderMd(text: string) {
   return md.render(text || '')
 }
 
+function toolArgsJson(t: { args?: any; argsText?: string }): string {
+  if (t.args && typeof t.args === 'object' && Object.keys(t.args).length) {
+    try {
+      return JSON.stringify(t.args, null, 2).slice(0, 4000)
+    } catch {
+      return ''
+    }
+  }
+  return String(t.argsText || '').slice(0, 4000)
+}
+
 function chatToolName(name: string) {
   if (name === 'list_files') return '列出文件'
   if (name === 'read_file') return '读取文件'
@@ -1091,6 +1129,7 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     chatStreamTools.value.push({
       id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
       purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
+      args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
     })
     scrollChat()
   } else if (ev.type === 'tool_result') {
@@ -1098,6 +1137,8 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     if (t) {
       t.status = ev.ok === false ? 'warn' : 'ok'
       t.summary = ev.summary || ''
+      if (ev.args && typeof ev.args === 'object') t.args = ev.args
+      if (typeof ev.output === 'string') t.output = ev.output
       if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
     }
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
@@ -1826,6 +1867,22 @@ async function confirmTerminate() {
 .chat-info ul { padding-left: 18px; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
+.chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }
+.conversation.chat-expanded {
+  position: fixed; inset: 16px; z-index: 1501; display: flex; flex-direction: column;
+  background: #fff; border-radius: 14px; padding: 16px 18px;
+  box-shadow: 0 18px 50px rgba(16, 32, 56, 0.28); overflow: hidden;
+}
+.conversation.chat-expanded .chat-info { flex: none; }
+.conversation.chat-expanded .goal-chat-thread { flex: 1; min-height: 0; height: auto; }
+.conversation.chat-expanded .composer { flex: none; }
+.conversation.chat-expanded .events { flex: none; max-height: 120px; overflow: auto; }
+.goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
+.tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
+.tool-detail-block { margin-top: 6px; }
+.tool-detail-block small { display: block; color: #6b7c93; margin-bottom: 2px; }
+.tool-detail-block pre { margin: 0; max-height: 220px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .workbench {
   display: grid;
   grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
