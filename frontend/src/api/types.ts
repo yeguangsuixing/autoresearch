@@ -256,7 +256,7 @@ export interface GoalDetail {
   /** 趋势点指标；未测量项为 null（趋势图跳过这些点）；mode 由后端补充（缺省未知） */
   trend: { serial: number; metrics: (number | null)[]; result: string | null; mode?: 'sim' | 'real' }[]
   log: string[]
-  can_intervene: boolean
+
   can_revise: boolean
   prompt_snapshot: string
   /** 新建目标响应中可能携带：后台正在生成目标简报（缺省按 false 处理） */

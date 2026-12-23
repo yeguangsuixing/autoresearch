@@ -957,7 +957,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
             for e in exps
         ],
         "trend": trend, "log": (goal.log or [])[:100],
-        "can_intervene": owner and state in ("研究中", "已暂停", "干预中"),
+
         "can_revise": owner and state == "干预中",
         "prompt_snapshot": goal.brief if owner else "",
         "project_tests": cur_ver.tests,

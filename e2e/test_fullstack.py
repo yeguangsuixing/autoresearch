@@ -507,11 +507,10 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     d = api_get(base_url, session.page, f"/goals/{goal_id}")
     victim = d["live"][1]
     initial_max_serial = max(x["serial"] for x in d["live"])
-    session.tid("btn-intervene").click()
-    session.wait_for(session.tid(f"halt-exp-{victim['id']}"))
-    session.tid(f"halt-exp-{victim['id']}").check()
-    session.tid("intervention-guide").fill("优先验证新增数据")
-    session.tid("intervention-halt-selected").click()
+    api_post(base_url, session.page, f"/goals/{goal_id}/interventions", {
+        "action": "halt_selected", "experiment_ids": [victim["id"]], "guide": "优先验证新增数据",
+    })
+    session.page.reload()
     session.wait_for(session.tid("held-warning"))
     assert "冻结 1 槽" in session.tid("held-warning").inner_text()
     assert session.tid("goal-live-count").inner_text() == "2/3"
@@ -541,10 +540,10 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     )
     assert session.tid("goal-live-count").inner_text() == "2/3"
 
-    session.tid("btn-intervene").click()
-    session.wait_for(session.tid("intervention-halt-all"))
-    session.tid("intervention-halt-all").click()
+    api_post(base_url, session.page, f"/goals/{goal_id}/interventions", {"action": "halt_all"})
     session.wait_tid_text("held-warning", "冻结 3 槽")
+    session.wait_tid_text("goal-live-count", "0/3")
+    session.tid("held-more-actions").click()
     # 页面每 2.2s 轮询目标详情：停止前发出的请求可能晚到并短暂覆盖状态，
     # 因此等「0/3 + 修订按钮」在同一帧同时成立，避免两次独立读取落在不同渲染上（断言强度不变）。
     session.page.wait_for_function(
@@ -578,9 +577,9 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     assert all("优先验证新增数据" in x["prompt_snapshot"] for x in resumed["live"])
     session.shot("04-intervention-resumed.png")
 
-    session.tid("btn-intervene").click()
-    session.wait_for(session.tid("intervention-halt-all"))
-    session.tid("intervention-halt-all").click()
+    api_post(base_url, session.page, f"/goals/{goal_id}/interventions", {"action": "halt_all"})
+    session.wait_tid_text("held-warning", "冻结 3 槽")
+    session.tid("held-more-actions").click()
     session.wait_for(session.tid("btn-revise"))
     session.tid("btn-revise").click()
     session.wait_for(session.tid("target-name"))

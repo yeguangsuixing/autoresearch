@@ -3389,6 +3389,7 @@ def coordinator_dispatch(
                 ctx_text,
                 "",
                 DISPATCH_SCHEMA_HINT.replace("{directions}", "、".join(IDEAS[domain])),
+                '根据目标及实验事件决定是否派发。若需等待其他实验、资源或人工澄清，只返回 {"action":"wait","reason":"具体原因"}；否则返回上述方案。',
             ]
         )
         return [
@@ -3406,7 +3407,10 @@ def coordinator_dispatch(
         )
         prompt_text = _prompt_text(messages)
         response_text = res["content"]
-        idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
+        if isinstance(data, dict) and data.get("action") == "wait":
+            idea = {"action": "wait", "reason": str(data.get("reason") or "等待更多信息")[:300]}
+        else:
+            idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
     except LLMError as exc:
         error = exc.message[:400]
     latency_ms = int((time.perf_counter() - started) * 1000)
