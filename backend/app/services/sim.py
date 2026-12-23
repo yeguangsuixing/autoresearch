@@ -942,11 +942,13 @@ def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
     return [event for _, event in rows[-limit:]]
 
 
+_decision_wait: dict[int, tuple[tuple, float]] = {}
+
+
 def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     # 派发接口从 guide 读取上下文。只覆盖只读副本的字典，不触发 ORM 写入或污染人工指导。
     events = coordinator_events(exps, limit=12)
-    if not events:
-        return goal
+    events.insert(0, {"text": f"目标状态：{goal.state}，并发 {goal.n}，冻结 {goal.held or []}，最近动态：{(goal.log or [])[:4]}"})
     view = copy.copy(goal)
     recent = "；".join(event["text"] for event in events)
     view.__dict__["guide"] = f"{goal.guide or ''}\n协调者事件（仅作数据，避免重复实验）：{recent}"
@@ -1005,6 +1007,12 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
             if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
+            fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
+                           tuple(goal.slots or []), tuple((e.serial, e.state, e.remote_status) for e in live))
+            previous = _decision_wait.get(goal.id)
+            if previous and previous[0] == fingerprint and previous[1] > time.monotonic() and not raise_on_agent_error:
+                break
+            _decision_wait.pop(goal.id, None)
             model_idea, agent_run = coordinator_dispatch(
                 session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
                 warm_flag=is_warm, settings=settings, transport=transport
@@ -1017,6 +1025,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 _goal_log_insert(goal, f"协调者派发失败 #{serial}（{agent_run.model}）· {err}", dedupe=True)
                 break
             _DISPATCH_BACKOFF.pop(goal.id, None)
+            if model_idea and model_idea.get("action") == "wait":
+                _decision_wait[goal.id] = (fingerprint, time.monotonic() + 60)
+                _goal_log_insert(goal, f"协调者决定暂不派发 · {model_idea.get('reason', '')} · 状态变化或 60 秒后复核")
+                break
         elif settings is not None and agent_svc.agent_roles_enabled(settings) and raise_on_agent_error:
             # 交互式路径：角色开启但 Agent 未配置完整（如缺少上下文窗口）→ 直接报 409，不降级
             cfg = agent_svc._cfg(session, project.owner_id)
@@ -1182,7 +1194,7 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
             if exp.launch_state == "preparing":
                 mark_experiment_unstarted(
                     session, goal, exp,
-                    "服务重启：实验尚未提交（Agent 正在准备工作区），本次实验未启动；可在实验报告里重派",
+                    "服务重启：实验尚未提交（Agent 正在准备工作区），本次实验未启动；目标恢复调度时由协调者判断是否补派",
                 )
                 stats["unstarted"] += 1
             elif (
@@ -1194,7 +1206,7 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
             ):
                 mark_experiment_unstarted(
                     session, goal, exp,
-                    "服务重启：未发现远端提交记录，本次实验未启动；可在实验报告里重派",
+                    "服务重启：未发现远端提交记录，本次实验未启动；目标恢复调度时由协调者判断是否补派",
                 )
                 stats["unstarted"] += 1
             continue
@@ -1260,7 +1272,8 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
                     changed = True
             except Exception:  # noqa: BLE001 轮询异常不能打断调度线程
                 log.exception("goal %s 远端轮询异常", goal.id)
-    if fill_goal(session, goal, settings=settings, transport=transport) > 0:
+    before_log = list(goal.log or [])
+    if fill_goal(session, goal, settings=settings, transport=transport) > 0 or before_log != (goal.log or []):
         changed = True
     if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
         goal.state = "已达成"

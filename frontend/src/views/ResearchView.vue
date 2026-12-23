@@ -4,7 +4,7 @@
       <button class="link" data-testid="goal-back" @click="router.push(`/projects/${goal.project_id}`)">← 项目目标列表</button>
       <div class="row">
         <button v-if="goal.from_goal_id" class="link" @click="router.push(`/goals/${goal.from_goal_id}`)">查看原目标</button>
-        <button v-if="goal.can_intervene" class="small" data-testid="btn-intervene" @click="interventionOpen = true">人工干预</button>
+
       </div>
     </div>
 
@@ -556,7 +556,7 @@
     <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" @redispatch="onRedispatch" />
     <ExperimentAgentDialog v-model="agentOpen" :experiment-id="agentExp" :serial="agentSerial" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
-    <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
+
     <DatasetEditorDialog
       v-model="datasetOpen"
       :rows="goal.dataset.rows"
@@ -609,6 +609,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
+import 'element-plus/theme-chalk/el-dropdown.css'
+import 'element-plus/theme-chalk/el-dropdown-menu.css'
+import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
@@ -618,7 +622,7 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
-import InterventionDialog from '../components/InterventionDialog.vue'
+
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
@@ -795,7 +799,7 @@ const agentExp = ref<number | null>(null)
 const agentSerial = ref<number | null>(null)
 const reviewOpen = ref(false)
 const reviewExp = ref(0)
-const interventionOpen = ref(false)
+
 const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
@@ -1678,11 +1682,6 @@ async function editProject() {
   }
 }
 
-function onInterventionDone(res: GoalDetail) {
-  goal.value = res
-  loadGraph()
-  if (tab.value === 'experience') loadExperience()
-}
 
 function onDatasetSaved() {
   loadGoal()
@@ -1750,7 +1749,7 @@ onMounted(() => {
   init()
   window.setTimeout(() => void resumePlanStatus(), 1200)
   timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !agentOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
+    if (!document.hidden && !reportOpen.value && !agentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
       loadGoal()
       loadGraph()
     }
