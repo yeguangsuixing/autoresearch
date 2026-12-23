@@ -4,7 +4,8 @@
 2. UI 登录进入项目页，把项目类型从声学改为「语音唤醒」：
    - 下拉选 wake_word，点击「修改类型」，在 ElMessageBox 确认框确认；
    - 断言项目类型徽标显示「语音唤醒」、测试集类型控件出现（test-kind-0 / add-test-kind）；
-   - 打开新建目标弹窗，只有 2 个指标输入（唤醒率 / 误唤醒次数）且出现条件构建器。
+   - 打开新建目标弹窗，统一目标要求区默认 1 条整体要求，类型下拉含 2 个整体指标与 4 个按测试集选项
+     （legacy 3 指标项目只有 3 个整体选项），添加要求后测试集选择区可见。
 3. 通过 API 校验旧目标详情仍为旧 3 指标，项目当前 task_type == wake_word 且配置版本号增加。
 
 测试数据带时间戳 + 随机后缀，可与其他用例并行运行。
@@ -134,19 +135,32 @@ def test_project_change_task_type_to_wake_word(session, base_url):
     assert session.tid("add-test-kind").count() == 1
     _shot(session, "project-type-changed.png", full_page=True)
 
-    # 3) 新建目标弹窗：仅 2 个指标输入 + 条件构建器
+    # 3) 新建目标弹窗：统一目标要求区，仅 2 个整体指标 + 按测试集选项
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
-    assert session.tid("target-value-0").count() == 1
-    assert session.tid("target-value-1").count() == 1
-    assert session.tid("target-value-2").count() == 0
-    assert session.tid("target-conditions").count() == 1
-    add_cond = session.wait_for(session.tid("target-add-condition"))
-    add_cond.click()
-    session.wait_for(session.tid("cond-type-0"))
-    cond_values = session.tid("cond-type-0").locator("option").evaluate_all("els => els.map((e) => e.value)")
-    for expected in ("wake_rate|single", "wake_rate|avg", "false_wake_count|single", "false_wake_count|sum"):
-        assert expected in cond_values, f"缺少条件类型 {expected}：{cond_values}"
+    assert session.tid("target-requirements").count() == 1
+    assert session.tid("target-add-req").count() == 1
+    assert session.tid("req-type-0").count() == 1
+    assert session.tid("req-value-0").count() == 1
+    assert session.tid("req-value-1").count() == 0
+    assert session.tid("req-value-2").count() == 0
+    req_values = session.tid("req-type-0").locator("option").evaluate_all("els => els.map((e) => e.value)")
+    for expected in (
+        "overall:0",
+        "overall:1",
+        "wake_rate|single",
+        "wake_rate|avg",
+        "false_wake_count|single",
+        "false_wake_count|sum",
+    ):
+        assert expected in req_values, f"缺少要求类型 {expected}：{req_values}"
+    assert "overall:2" not in req_values, f"唤醒项目不应出现第 3 个整体指标：{req_values}"
+    session.tid("target-add-req").click()
+    session.wait_for(session.tid("req-type-1"))
+    # 新增要求默认按测试集条件，测试集选择区始终可见（项目测试集未设类型时给出明确提示）
+    assert session.tid("req-test-1").count() == 1
+    empty_hint = session.wait_for(session.tid("req-tests-empty-1"))
+    assert "唤醒测试集" in empty_hint.inner_text() and "类型" in empty_hint.inner_text()
     _shot(session, "project-type-target-dialog.png", full_page=True)
     dialog = session.page.locator(".el-dialog").filter(has=session.tid("target-name"))
     dialog.get_by_role("button", name="取消").click()

@@ -2,18 +2,72 @@
   <el-dialog :model-value="modelValue" :title="previousGoal ? '修订目标 · ' + previousGoal.name : '新建目标 · ' + project?.name" width="min(680px, 96vw)" @update:model-value="emit('update:modelValue', $event)">
     <form v-if="project" @submit.prevent="submit">
       <label>目标名称<input v-model.trim="name" data-testid="target-name" required placeholder="例如：提升分类准确率" /></label>
-      <p style="margin: 12px 0 4px"><b>选择要同时满足的目标指标</b></p>
-      <div v-for="(label, i) in project.metric_names" :key="i" v-show="(project.metric_keys || []).includes(i)" class="row" style="margin: 6px 0">
-        <label style="margin: 0; flex: 0 0 170px">
-          <input v-model="enabled[i]" type="checkbox" :data-testid="'target-enable-' + i" :disabled="!(project.metric_keys || []).includes(i)" /> {{ label }}
-        </label>
-        <span style="width: 24px; text-align: center">{{ opSymbol(op[i]) }}</span>
-        <input v-model.number="values[i]" type="number" :step="defs[i]?.format === 'integer' ? 1 : 'any'" min="0" :disabled="!enabled[i]" :data-testid="'target-value-' + i" style="width: 120px" />
-        <span v-if="defs[i]?.unit" class="muted" data-testid="'target-unit-' + i">{{ defs[i]?.unit }}</span>
+
+      <div data-testid="target-requirements" style="margin-top: 12px">
+        <div class="row" style="justify-content: space-between; margin-bottom: 6px">
+          <b>目标要求（全部满足，可添加多条）</b>
+          <button type="button" class="small" data-testid="target-add-req" @click="addRequirement">＋ 添加要求</button>
+        </div>
+        <p v-if="!requirements.length" class="muted" data-testid="target-requirements-empty" style="margin: 2px 0 6px">暂未添加目标要求</p>
+        <div v-for="(r, ri) in requirements" :key="ri" :data-testid="'req-' + ri" class="req-box">
+          <div class="row" style="flex-wrap: wrap; gap: 6px">
+            <select v-model="r.key" :data-testid="'req-type-' + ri" style="min-width: 260px" @change="onReqTypeChange(r)">
+              <option v-for="o in reqTypeOptions" :key="o.key" :value="o.key">{{ o.label }}</option>
+            </select>
+            <button type="button" class="small" :data-testid="'req-remove-' + ri" @click="removeRequirement(ri)">删除</button>
+          </div>
+
+          <div v-if="isCondReq(r)" class="row req-tests" style="flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; align-items: center">
+            <span class="muted">测试集：</span>
+            <select
+              v-if="reqScope(r) === 'single'"
+              :value="r.tests[0] || ''"
+              :data-testid="'req-test-' + ri"
+              style="min-width: 200px"
+              @change="onReqSingleTestChange(r, ($event.target as HTMLSelectElement).value)"
+            >
+              <option value="">请选择测试集</option>
+              <option v-for="t in reqTestOptions(r)" :key="t.name" :value="t.name">
+                {{ t.name }}（{{ testKindLabel(t.kind, project.test_kind_options) }}）
+              </option>
+            </select>
+            <template v-else-if="reqTestOptions(r).length">
+              <label v-for="t in reqTestOptions(r)" :key="t.name" style="margin: 0">
+                <input
+                  type="checkbox"
+                  :checked="r.tests.includes(t.name)"
+                  :data-testid="'req-tests-' + ri + '-' + t.name"
+                  @change="toggleReqTest(r, t.name, ($event.target as HTMLInputElement).checked)"
+                />
+                {{ t.name }}
+              </label>
+            </template>
+            <small v-if="!reqTestOptions(r).length" class="muted" :data-testid="'req-tests-empty-' + ri">{{ emptyTestsHint(reqDef(r)) }}</small>
+            <small v-if="reqScope(r) !== 'single' && r.tests.length === 1" class="muted" :data-testid="'req-hint-' + ri">建议选择 2 个及以上测试集</small>
+          </div>
+
+          <div class="row" style="margin-top: 6px; gap: 6px">
+            <span>{{ reqOpSymbol(r) }}</span>
+            <input
+              v-model="r.value"
+              type="number"
+              :step="reqStep(r)"
+              min="0"
+              placeholder="目标值"
+              :data-testid="'req-value-' + ri"
+              style="width: 110px"
+            />
+            <span class="muted">{{ reqUnit(r) }}</span>
+          </div>
+          <small class="muted req-preview" :data-testid="'req-preview-' + ri">{{ reqPreview(r) }}</small>
+        </div>
       </div>
 
       <hr />
-      <p><b>选择独立测试集（至少一项）</b></p>
+      <p><b>参与评测的独立测试集（至少一项）</b></p>
+      <p class="muted" data-testid="target-tests-note" style="margin: 2px 0 6px">
+        整体指标按这里勾选的独立测试集计算；按测试集条件会自动勾选对应测试集。
+      </p>
       <div class="row" style="flex-wrap: wrap">
         <label v-for="(t, i) in project.tests" :key="t[0]" style="margin: 2px 10px 2px 0">
           <input v-model="selectedTests" type="checkbox" :value="t[0]" :data-testid="'target-test-' + i" />
@@ -24,54 +78,6 @@
       <p v-if="project.task_type === 'wake_word' && !hasWakeTests" class="muted" data-testid="target-test-kind-hint" style="margin: 4px 0 0">
         请先在项目页把测试集标记为唤醒测试集或误唤醒测试集
       </p>
-
-      <template v-if="showConditions">
-        <hr />
-        <div data-testid="target-conditions">
-          <div class="row" style="justify-content: space-between; margin-bottom: 6px">
-            <b>目标条件（全部满足，可添加多条）</b>
-            <button type="button" class="small" data-testid="target-add-condition" @click="addCondition">＋ 添加条件</button>
-          </div>
-          <p v-if="!conditions.length" class="muted" style="margin: 2px 0 6px">暂未添加条件；可只按上方目标指标判定，也可添加多条测试集条件（全部满足）。</p>
-          <div v-for="(c, ci) in conditions" :key="ci" :data-testid="'target-condition-' + ci" class="cond-box">
-            <div class="row" style="flex-wrap: wrap; gap: 6px">
-              <select v-model="c.key" :data-testid="'cond-type-' + ci" style="min-width: 220px" @change="onCondTypeChange(c)">
-                <option v-for="o in condTypeOptions" :key="o.key" :value="o.key">{{ o.label }}</option>
-              </select>
-              <button type="button" class="small" :data-testid="'cond-remove-' + ci" @click="removeCondition(ci)">删除</button>
-            </div>
-            <div class="row cond-tests" style="flex-wrap: wrap; gap: 4px 10px; margin-top: 6px">
-              <template v-if="condTestOptions(c).length">
-                <label v-for="t in condTestOptions(c)" :key="t.name" style="margin: 0">
-                  <input
-                    type="checkbox"
-                    :checked="c.tests.includes(t.name)"
-                    :data-testid="'cond-tests-' + ci + '-' + t.name"
-                    @change="toggleCondTest(c, t.name, ($event.target as HTMLInputElement).checked)"
-                  />
-                  {{ t.name }}
-                </label>
-              </template>
-              <small v-else class="muted" :data-testid="'cond-tests-empty-' + ci">暂无可选测试集</small>
-            </div>
-            <div class="row" style="margin-top: 6px; gap: 6px">
-              <span>{{ condOpSymbol(c) }}</span>
-              <input
-                v-model="c.value"
-                type="number"
-                :step="condStep(c)"
-                min="0"
-                placeholder="目标值"
-                :data-testid="'cond-value-' + ci"
-                style="width: 110px"
-              />
-              <span class="muted">{{ condUnit(c) }}</span>
-              <small v-if="condScope(c) !== 'single' && c.tests.length === 1" class="muted" :data-testid="'cond-hint-' + ci">建议选择 2 个及以上测试集</small>
-            </div>
-            <small class="muted cond-preview" :data-testid="'cond-preview-' + ci">{{ condPreview(c) }}</small>
-          </div>
-        </div>
-      </template>
 
       <hr />
       <p><b>计算资源</b></p>
@@ -117,7 +123,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { GoalCondition, MetricDef, ResourceOptions, TestItem, TestKindOption } from '../api/types'
-import { conditionText, errText, opSymbol, testKind, testKindLabel } from '../utils/format'
+import { conditionText, conditionValueText, errText, opSymbol, testKind, testKindLabel } from '../utils/format'
 
 interface ProjectLite {
   id: number
@@ -142,8 +148,8 @@ interface PreviousGoal {
   concurrency?: number | null
   conditions?: GoalCondition[]
 }
-interface CondDraft {
-  /** `${metric}|${scope}` */
+/** 一条目标要求：`overall:{metricIndex}` 或 `${metricKey}|${scope}` */
+interface ReqDraft {
   key: string
   tests: string[]
   value: number | string | null
@@ -157,11 +163,8 @@ const props = defineProps<{ modelValue: boolean; project: ProjectLite | null; pr
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'created', goal: any): void }>()
 
 const name = ref('')
-const enabled = reactive<boolean[]>([])
-const op = reactive<string[]>([])
-const values = reactive<any[]>([])
+const requirements = ref<ReqDraft[]>([])
 const selectedTests = ref<string[]>([])
-const conditions = ref<CondDraft[]>([])
 const mode = ref<'CPU' | 'GPU'>('CPU')
 const concurrency = ref(4)
 const gpuUse = reactive<Record<number, boolean>>({})
@@ -176,8 +179,15 @@ const metricCount = computed(() => {
   return n || 3
 })
 const defs = computed<MetricDef[]>(() => (Array.isArray(props.project?.metric_defs) ? props.project!.metric_defs! : []))
-const condMetrics = computed(() => defs.value.filter((d) => !!d && !!d.test_metric))
-const showConditions = computed(() => condMetrics.value.length > 0)
+/** 当前项目可用的指标下标（metric_keys 为空时回退到全部指标） */
+const metricIndices = computed<number[]>(() => {
+  const p = props.project
+  if (!p) return []
+  const n = metricCount.value
+  const keys = (p.metric_keys || []).filter((i) => Number.isInteger(i) && i >= 0 && i < n)
+  if (keys.length) return [...new Set(keys)].sort((a, b) => a - b)
+  return Array.from({ length: n }, (_, i) => i)
+})
 const hasWakeTests = computed(() => (props.project?.tests || []).some((t) => testKind(t) === 'wake' || testKind(t) === 'false_wake'))
 
 const ro = computed<ResourceOptions | null>(() => props.project?.resource_options || null)
@@ -242,7 +252,7 @@ const totalText = computed(() => {
   return s
 })
 
-/* ---------- 目标条件构建 ---------- */
+/* ---------- 目标要求构建 ---------- */
 
 function kindNoun(kind?: string): string {
   if (kind === 'wake') return '唤醒测试集'
@@ -258,9 +268,23 @@ function condTypeLabel(d: MetricDef, scope: 'single' | 'avg' | 'sum'): string {
   const totalName = name.endsWith('次数') ? name.slice(0, -2) + '总次数' : '总' + name
   return `多个${noun}的${totalName}`
 }
-const condTypeOptions = computed(() => {
+function metricLabel(i: number): string {
+  return String(defs.value[i]?.name || props.project?.metric_names?.[i] || `目标指标 ${i + 1}`)
+}
+function metricDir(i: number): 'ge' | 'le' {
+  const d = defs.value[i]
+  if (d) return d.direction === 'le' ? 'le' : 'ge'
+  return i === 2 ? 'le' : 'ge'
+}
+/** 统一要求类型选项：先所有整体指标，再按指标追加 single/avg/sum */
+const reqTypeOptions = computed(() => {
   const out: { key: string; label: string }[] = []
-  for (const d of condMetrics.value) {
+  for (const i of metricIndices.value) {
+    out.push({ key: `overall:${i}`, label: `整体 · ${metricLabel(i)}` })
+  }
+  for (const i of metricIndices.value) {
+    const d = defs.value[i]
+    if (!d || !d.test_metric) continue
     const metric = String(d.key)
     out.push({ key: `${metric}|single`, label: condTypeLabel(d, 'single') })
     if (d.aggregate === 'avg' || !d.summable) out.push({ key: `${metric}|avg`, label: condTypeLabel(d, 'avg') })
@@ -268,50 +292,83 @@ const condTypeOptions = computed(() => {
   }
   return out
 })
-function condParts(c: CondDraft): { metric: string; scope: 'single' | 'avg' | 'sum' } {
-  const raw = String(c.key || '')
+function isCondReq(r: ReqDraft): boolean {
+  return !String(r.key || '').startsWith('overall:')
+}
+function overallIndex(r: ReqDraft): number {
+  const raw = String(r.key || '')
+  if (!raw.startsWith('overall:')) return -1
+  const idx = Number(raw.slice('overall:'.length))
+  return Number.isInteger(idx) ? idx : -1
+}
+function condParts(r: ReqDraft): { metric: string; scope: 'single' | 'avg' | 'sum' } {
+  const raw = String(r.key || '')
   const idx = raw.indexOf('|')
   const metric = idx >= 0 ? raw.slice(0, idx) : raw
   const sc = idx >= 0 ? raw.slice(idx + 1) : 'single'
   const scope: 'single' | 'avg' | 'sum' = sc === 'avg' || sc === 'sum' ? sc : 'single'
   return { metric, scope }
 }
-function condScope(c: CondDraft): 'single' | 'avg' | 'sum' {
-  return condParts(c).scope
+function reqScope(r: ReqDraft): 'single' | 'avg' | 'sum' {
+  return condParts(r).scope
 }
-function condDef(c: CondDraft): MetricDef | undefined {
-  const { metric } = condParts(c)
+function reqDef(r: ReqDraft): MetricDef | undefined {
+  const { metric } = condParts(r)
   return defs.value.find((d) => d.key === metric && !!d.test_metric)
 }
-function condTestOptions(c: CondDraft): { name: string; kind: string }[] {
-  const d = condDef(c)
+function reqTestOptions(r: ReqDraft): { name: string; kind: string }[] {
+  const d = reqDef(r)
   const tests = props.project?.tests || []
   const tk = String(d?.test_kind ?? '')
   if (tk === 'wake') return tests.filter((t) => testKind(t) === 'wake').map((t) => ({ name: t[0], kind: 'wake' }))
   if (tk === 'false_wake') return tests.filter((t) => testKind(t) === 'false_wake').map((t) => ({ name: t[0], kind: 'false_wake' }))
   return tests.map((t) => ({ name: t[0], kind: testKind(t) }))
 }
-function condOpSymbol(c: CondDraft): string {
-  return opSymbol(condDef(c)?.direction)
+function emptyTestsHint(d?: MetricDef): string {
+  const tk = String(d?.test_kind ?? '')
+  if (tk === 'wake' || tk === 'false_wake') {
+    const label = testKindLabel(tk, props.project?.test_kind_options)
+    return `暂无可选的${kindNoun(tk)}：请先在项目页把测试集类型设为「${label}」`
+  }
+  return '暂无可选的测试集'
 }
-function condUnit(c: CondDraft): string {
-  return String(condDef(c)?.unit ?? '')
+function reqOpSymbol(r: ReqDraft): string {
+  if (isCondReq(r)) return opSymbol(reqDef(r)?.direction)
+  return opSymbol(metricDir(overallIndex(r)))
 }
-function condStep(c: CondDraft): number | 'any' {
-  return condDef(c)?.format === 'integer' ? 1 : 'any'
+function reqUnit(r: ReqDraft): string {
+  if (isCondReq(r)) return String(reqDef(r)?.unit ?? '')
+  return String(defs.value[overallIndex(r)]?.unit ?? '')
 }
-function condPreview(c: CondDraft): string {
-  const d = condDef(c)
+function reqStep(r: ReqDraft): number | 'any' {
+  const d = isCondReq(r) ? reqDef(r) : defs.value[overallIndex(r)]
+  return d?.format === 'integer' ? 1 : 'any'
+}
+function overallPreview(r: ReqDraft): string {
+  const idx = overallIndex(r)
+  if (idx < 0) return ''
+  const def = defs.value[idx]
+  const label = metricLabel(idx)
+  const raw = r.value
+  const val = raw === '' || raw === null || raw === undefined ? null : Number(raw)
+  let valText = conditionValueText(val as any, def)
+  const unit = String(def?.unit ?? '')
+  if (valText !== '—' && unit && unit !== '%' && unit !== '次' && !valText.endsWith(unit)) valText = `${valText} ${unit}`
+  else if (valText !== '—' && unit === '%' && !valText.endsWith('%')) valText = `${valText}%`
+  return `整体 ${label} ${opSymbol(metricDir(idx))} ${valText}`
+}
+function condPreview(r: ReqDraft): string {
+  const d = reqDef(r)
   if (!d) return ''
-  const { scope } = condParts(c)
-  const raw = c.value
+  const { scope } = condParts(r)
+  const raw = r.value
   const val = raw === '' || raw === null || raw === undefined ? null : Number(raw)
   return conditionText(
     {
       metric: d.key,
       metric_label: d.name,
       scope,
-      tests: c.tests,
+      tests: r.tests,
       op: d.direction === 'le' ? 'le' : 'ge',
       value: val as any,
       unit: d.unit,
@@ -319,66 +376,91 @@ function condPreview(c: CondDraft): string {
     defs.value,
   )
 }
-function addCondition() {
-  if (!condTypeOptions.value.length) return
-  conditions.value.push({ key: condTypeOptions.value[0].key, tests: [], value: '' })
+function reqPreview(r: ReqDraft): string {
+  return isCondReq(r) ? condPreview(r) : overallPreview(r)
 }
-function removeCondition(ci: number) {
-  conditions.value.splice(ci, 1)
+function addRequirement() {
+  const opts = reqTypeOptions.value
+  if (!opts.length) return
+  const used = new Set(requirements.value.map((r) => r.key))
+  const preferred =
+    opts.find((o) => o.key.includes('|') && !used.has(o.key)) ||
+    opts.find((o) => o.key.includes('|')) ||
+    opts.find((o) => !used.has(o.key)) ||
+    opts[0]
+  requirements.value.push({ key: preferred.key, tests: [], value: '' })
 }
-function onCondTypeChange(c: CondDraft) {
-  c.tests = []
+function removeRequirement(ri: number) {
+  requirements.value.splice(ri, 1)
 }
-function toggleCondTest(c: CondDraft, testName: string, checked: boolean) {
+function onReqTypeChange(r: ReqDraft) {
+  r.tests = []
+}
+function onReqSingleTestChange(r: ReqDraft, testName: string) {
+  if (!testName) {
+    r.tests = []
+    return
+  }
+  r.tests = [testName]
+  if (!selectedTests.value.includes(testName)) selectedTests.value = [...selectedTests.value, testName]
+}
+function toggleReqTest(r: ReqDraft, testName: string, checked: boolean) {
   if (checked) {
-    if (condScope(c) === 'single') c.tests = [testName]
-    else if (!c.tests.includes(testName)) c.tests = [...c.tests, testName]
+    if (reqScope(r) === 'single') r.tests = [testName]
+    else if (!r.tests.includes(testName)) r.tests = [...r.tests, testName]
     if (!selectedTests.value.includes(testName)) selectedTests.value = [...selectedTests.value, testName]
   } else {
-    c.tests = c.tests.filter((x) => x !== testName)
+    r.tests = r.tests.filter((x) => x !== testName)
   }
 }
 
 /* ---------- 表单初始化 ---------- */
 
-function resetArrays(n: number, defsList: MetricDef[], task: string, prev: PreviousGoal | null | undefined) {
-  enabled.splice(0, enabled.length)
-  op.splice(0, op.length)
-  values.splice(0, values.length)
-  const p = props.project!
-  let defaults: number[]
-  if (task === 'wake_word') defaults = [95, 5]
-  else if (task === 'asr') defaults = [12, 5]
-  else if (p.domain === 1) defaults = [3, 0.9, 0.32]
-  else defaults = [96, 95, 12]
-  const keys = p.metric_keys || []
-  const firstKey = keys.length ? keys[0] : 0
-  for (let i = 0; i < n; i++) {
-    const allowed = keys.includes(i)
-    const pv = prev && Array.isArray(prev.target) ? prev.target[i] : null
-    const hasPrev = pv !== null && pv !== undefined
-    enabled.push(prev ? hasPrev && allowed : allowed && i === firstKey)
-    const d = defsList[i]
-    op.push(d?.direction === 'le' ? 'le' : d ? 'ge' : i === 2 ? 'le' : 'ge')
-    values.push(prev && hasPrev ? Number(pv) : Number(defaults[i] ?? 0))
-  }
+function defaultValues(task: string, domain: number): number[] {
+  if (task === 'wake_word') return [95, 5]
+  if (task === 'asr') return [12, 5]
+  if (domain === 1) return [3, 0.9, 0.32]
+  return [96, 95, 12]
 }
 
-function initConditions(prev: PreviousGoal | null | undefined) {
-  conditions.value = []
-  if (!showConditions.value) return
-  const raw = prev?.conditions
-  if (!Array.isArray(raw)) return
-  for (const c of raw) {
-    if (!c) continue
-    const metric = String(c.metric || '')
-    const scope: 'single' | 'avg' | 'sum' = c.scope === 'avg' || c.scope === 'sum' ? c.scope : 'single'
-    const key = `${metric}|${scope}`
-    if (!condTypeOptions.value.some((o) => o.key === key)) continue
-    const tests = Array.isArray(c.tests) ? c.tests.map((x) => String(x)) : []
-    conditions.value.push({ key, tests, value: c.value === null || c.value === undefined ? '' : c.value })
-    for (const t of tests) {
-      if (!selectedTests.value.includes(t)) selectedTests.value = [...selectedTests.value, t]
+function initRequirements(prev: PreviousGoal | null | undefined) {
+  requirements.value = []
+  const opts = reqTypeOptions.value
+  if (!prev) {
+    const p = props.project!
+    const defaults = defaultValues(p.task_type || '', p.domain)
+    const first = metricIndices.value[0]
+    if (first !== undefined && opts.some((o) => o.key === `overall:${first}`)) {
+      requirements.value.push({ key: `overall:${first}`, tests: [], value: Number(defaults[first] ?? 0) })
+    }
+    return
+  }
+  // 修订回填：非 null 的 target 指标按顺序转为整体要求
+  const targetArr = Array.isArray(prev.target) ? prev.target : []
+  const seen = new Set<number>()
+  for (let i = 0; i < targetArr.length; i++) {
+    const pv = targetArr[i]
+    if (pv === null || pv === undefined) continue
+    if (!metricIndices.value.includes(i) || seen.has(i)) continue
+    const key = `overall:${i}`
+    if (!opts.some((o) => o.key === key)) continue
+    seen.add(i)
+    requirements.value.push({ key, tests: [], value: Number(pv) })
+  }
+  // 已有 conditions 转为按测试集要求
+  const raw = prev.conditions
+  if (Array.isArray(raw)) {
+    for (const c of raw) {
+      if (!c) continue
+      const metric = String(c.metric || '')
+      const scope: 'single' | 'avg' | 'sum' = c.scope === 'avg' || c.scope === 'sum' ? c.scope : 'single'
+      const key = `${metric}|${scope}`
+      if (!opts.some((o) => o.key === key)) continue
+      const tests = Array.isArray(c.tests) ? c.tests.map((x) => String(x)) : []
+      requirements.value.push({ key, tests, value: c.value === null || c.value === undefined ? '' : c.value })
+      for (const t of tests) {
+        if (!selectedTests.value.includes(t)) selectedTests.value = [...selectedTests.value, t]
+      }
     }
   }
 }
@@ -418,11 +500,10 @@ watch(
     const p = props.project
     const prev = props.previousGoal
     name.value = prev ? prev.name + ' · 修订' : ''
-    resetArrays(metricCount.value, defs.value, p.task_type || '', prev)
     selectedTests.value = prev
       ? (p.tests || []).filter((t) => (prev.tests || []).some((pt) => pt[0] === t[0])).map((t) => t[0])
       : (p.tests || []).map((t) => t[0])
-    initConditions(prev)
+    initRequirements(prev)
     initResource(prev)
   },
   { immediate: true },
@@ -436,79 +517,88 @@ async function submit() {
     error.value = '请填写目标名称'
     return
   }
-  const n = metricCount.value
-  const keys = p.metric_keys || []
-  const target: (number | null)[] = []
-  for (let i = 0; i < n; i++) {
-    const on = !!enabled[i] && keys.includes(i)
-    const label = p.metric_names?.[i] || `目标指标 ${i + 1}`
-    if (!on) {
-      target.push(null)
-      continue
-    }
-    const raw = values[i]
-    const num = Number(raw)
-    if (raw === '' || raw === null || raw === undefined || !Number.isFinite(num)) {
-      error.value = `请填写「${label}」的目标值`
-      return
-    }
-    if (num < 0) {
-      error.value = `「${label}」的目标值不能小于 0`
-      return
-    }
-    if (defs.value[i]?.format === 'integer' && !Number.isInteger(num)) {
-      error.value = `「${label}」的目标值必须为整数`
-      return
-    }
-    target.push(num)
+  if (!requirements.value.length) {
+    error.value = '请至少添加一条目标要求'
+    return
   }
-
+  const n = metricCount.value
+  const target: (number | null)[] = Array.from({ length: n }, () => null)
+  const seenOverall = new Set<number>()
   const condPayload: { metric: string; scope: string; tests: string[]; op: 'ge' | 'le'; value: number }[] = []
   const condTestNames = new Set<string>()
-  if (showConditions.value) {
-    for (let ci = 0; ci < conditions.value.length; ci++) {
-      const c = conditions.value[ci]
-      const d = condDef(c)
-      const scope = condScope(c)
-      const prefix = `第 ${ci + 1} 条条件`
-      if (!d) {
-        error.value = `${prefix}：指标不可用`
+
+  for (let ri = 0; ri < requirements.value.length; ri++) {
+    const r = requirements.value[ri]
+    const prefix = `第 ${ri + 1} 条要求`
+    if (!isCondReq(r)) {
+      const idx = overallIndex(r)
+      if (idx < 0 || idx >= n || !metricIndices.value.includes(idx)) {
+        error.value = `${prefix}：整体指标不可用`
         return
       }
-      const allowed = condTestOptions(c).map((x) => x.name)
-      const picked = (c.tests || []).filter((t) => allowed.includes(t))
-      if (picked.length !== (c.tests || []).length) {
-        error.value = `${prefix}：所选测试集类型与条件指标不匹配`
+      if (seenOverall.has(idx)) {
+        error.value = `${prefix}：同一整体指标只能添加一条要求`
         return
       }
-      if (scope === 'single' && picked.length !== 1) {
-        error.value = `${prefix}：请选择 1 个测试集`
-        return
-      }
-      if (scope !== 'single' && picked.length < 1) {
-        error.value = `${prefix}：请至少选择 1 个测试集`
-        return
-      }
-      const raw = c.value
+      seenOverall.add(idx)
+      const label = metricLabel(idx)
+      const raw = r.value
       const num = Number(raw)
       if (raw === '' || raw === null || raw === undefined || !Number.isFinite(num)) {
-        error.value = `${prefix}：请填写目标值`
+        error.value = `${prefix}：请填写「${label}」的目标值`
         return
       }
       if (num < 0) {
-        error.value = `${prefix}：目标值不能小于 0`
+        error.value = `${prefix}：「${label}」的目标值不能小于 0`
         return
       }
-      if (d.format === 'integer' && !Number.isInteger(num)) {
-        error.value = `${prefix}：目标值必须为整数`
+      if (defs.value[idx]?.format === 'integer' && !Number.isInteger(num)) {
+        error.value = `${prefix}：「${label}」的目标值必须为整数`
         return
       }
-      condPayload.push({ metric: d.key, scope, tests: picked, op: d.direction === 'le' ? 'le' : 'ge', value: num })
-      picked.forEach((t) => condTestNames.add(t))
+      target[idx] = num
+      continue
     }
+
+    const d = reqDef(r)
+    const scope = reqScope(r)
+    if (!d) {
+      error.value = `${prefix}：指标不可用`
+      return
+    }
+    const allowed = reqTestOptions(r).map((x) => x.name)
+    const picked = (r.tests || []).filter((t) => allowed.includes(t))
+    if (picked.length !== (r.tests || []).length) {
+      error.value = `${prefix}：所选测试集类型与要求指标不匹配`
+      return
+    }
+    if (scope === 'single' && picked.length !== 1) {
+      error.value = `${prefix}：请选择 1 个测试集`
+      return
+    }
+    if (scope !== 'single' && picked.length < 1) {
+      error.value = `${prefix}：请至少选择 1 个测试集`
+      return
+    }
+    const raw = r.value
+    const num = Number(raw)
+    if (raw === '' || raw === null || raw === undefined || !Number.isFinite(num)) {
+      error.value = `${prefix}：请填写目标值`
+      return
+    }
+    if (num < 0) {
+      error.value = `${prefix}：目标值不能小于 0`
+      return
+    }
+    if (d.format === 'integer' && !Number.isInteger(num)) {
+      error.value = `${prefix}：目标值必须为整数`
+      return
+    }
+    condPayload.push({ metric: d.key, scope, tests: picked, op: d.direction === 'le' ? 'le' : 'ge', value: num })
+    picked.forEach((t) => condTestNames.add(t))
   }
   if (target.every((t) => t === null) && !condPayload.length) {
-    error.value = '请至少选择一个目标指标或添加一条目标条件'
+    error.value = '请至少添加一条目标要求'
     return
   }
 
@@ -572,6 +662,6 @@ async function submit() {
 
 <style scoped>
 .error-text { color: #b0322c; }
-.cond-box { border: 1px solid #e3eaf4; border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: #fafcff; }
-.cond-preview { display: block; margin-top: 4px; }
+.req-box { border: 1px solid #e3eaf4; border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: #fafcff; }
+.req-preview { display: block; margin-top: 4px; }
 </style>
