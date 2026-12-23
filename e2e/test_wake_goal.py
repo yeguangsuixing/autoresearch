@@ -100,23 +100,25 @@ def test_wake_word_project_goal_conditions(session, base_url):
     session.page.goto(base_url + f"/projects/{project_id}")
     session.wait_for(session.tid("project-title"))
 
-    # 1) 项目类型徽标与测试集类型徽标
+    # 1) 项目类型徽标与测试集类型徽标（草稿默认含「基准测试集」，追加的 3 个测试集在其后）
     badge = session.wait_for(session.tid("project-type-badge"))
     assert "语音唤醒" in badge.inner_text()
-    session.wait_for(session.tid("project-test-kind-0"))
-    assert "普通测试集" in session.tid("project-test-kind-0").inner_text()
+    session.wait_for(session.tid("project-test-kind-3"))
+    for i in range(4):
+        assert "普通测试集" in session.tid(f"project-test-kind-{i}").inner_text()
 
-    # 2) 修改测试集类型：唤醒 / 误唤醒
-    session.tid("test-kind-0").select_option("wake")
-    session.wait_tid_text("project-test-kind-0", "唤醒测试集")
-    session.tid("test-kind-1").select_option("false_wake")
-    session.wait_tid_text("project-test-kind-1", "误唤醒测试集")
-    assert "普通测试集" in session.tid("project-test-kind-2").inner_text()
+    # 2) 修改测试集类型：唤醒（wake_a）/ 误唤醒（false_wake_x）
+    session.tid("test-kind-1").select_option("wake")
+    session.wait_tid_text("project-test-kind-1", "唤醒测试集")
+    session.tid("test-kind-2").select_option("false_wake")
+    session.wait_tid_text("project-test-kind-2", "误唤醒测试集")
+    assert "普通测试集" in session.tid("project-test-kind-3").inner_text()
 
     proj = _get_project_api(base_url, project_id)
-    assert _test_kind(proj["tests"][0]) == "wake", proj["tests"][0]
-    assert _test_kind(proj["tests"][1]) == "false_wake", proj["tests"][1]
-    assert _test_kind(proj["tests"][2]) == ""
+    assert len(proj["tests"]) == 4, proj["tests"]
+    assert _test_kind(proj["tests"][1]) == "wake", proj["tests"][1]
+    assert _test_kind(proj["tests"][2]) == "false_wake", proj["tests"][2]
+    assert _test_kind(proj["tests"][3]) == ""
 
     # 追加带类型的新测试集（唤醒测试集 B）
     session.tid("add-test-name").fill(wake_b)
@@ -124,10 +126,10 @@ def test_wake_word_project_goal_conditions(session, base_url):
     session.tid("add-test-desc").fill("唤醒场景 B")
     session.tid("add-test-kind").select_option("wake")
     session.tid("append-test-btn").click()
-    _wait_tid_contains(session, "project-test-kind-3", "唤醒测试集")
+    _wait_tid_contains(session, "project-test-kind-4", "唤醒测试集")
     proj = _get_project_api(base_url, project_id)
-    assert len(proj["tests"]) == 4
-    assert proj["tests"][3][0] == wake_b and _test_kind(proj["tests"][3]) == "wake", proj["tests"][3]
+    assert len(proj["tests"]) == 5, proj["tests"]
+    assert proj["tests"][4][0] == wake_b and _test_kind(proj["tests"][4]) == "wake", proj["tests"][4]
     _shot(session, "wake-goal-project-tests.png", full_page=True)
 
     # 3) 新建目标：动态指标 + 条件构建器
