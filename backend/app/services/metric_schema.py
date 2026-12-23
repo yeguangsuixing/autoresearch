@@ -168,6 +168,19 @@ def goal_task_type(goal) -> str:
     return version_task_type(getattr(goal, "config_version", None), getattr(goal, "project", None))
 
 
+WAKE_OPTIMIZATION_HINT = (
+    "先保证误唤醒达标（整体误唤醒次数目标与误唤醒测试集条件全部满足），再尽量提高唤醒率；"
+    "误唤醒未达标时优先降低误唤醒，且唤醒率不应低于基线。"
+)
+
+
+def optimization_hint(goal) -> str | None:
+    """任务级优化优先级提示：仅语音唤醒任务返回固定说明，其余任务返回 None。"""
+    if goal_task_type(goal) != "wake_word":
+        return None
+    return WAKE_OPTIMIZATION_HINT
+
+
 def goal_metric_defs(goal) -> list[dict]:
     """目标自己的指标定义：按目标配置版本冻结，不读项目当前定义。"""
     return version_metric_defs(getattr(goal, "config_version", None), getattr(goal, "project", None))
