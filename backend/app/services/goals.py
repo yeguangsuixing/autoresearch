@@ -988,3 +988,129 @@ def archive_goal(db: Session, user: User, goal_id: int) -> dict:
     db.commit()
     db.refresh(goal)
     return goal_detail(db, user, goal.id)
+
+
+
+GOAL_EDITABLE_STATES = ("待开始", "研究中", "已暂停")
+
+
+def _test_selection_names(raw_tests) -> list[str]:
+    """把请求里的测试集选择归一化为名称列表（仅用于与目标现有选择比对）。"""
+    names: list[str] = []
+    for item in raw_tests:
+        if isinstance(item, str):
+            name = item.strip()
+        elif isinstance(item, dict):
+            name = str(item.get("name") or item.get("名称") or "").strip()
+        elif isinstance(item, (list, tuple)) and item:
+            name = str(item[0] or "").strip()
+        else:
+            name = ""
+        names.append(name)
+    return names
+
+
+@with_goal_lock
+def update_goal_meta(db: Session, user: User, goal_id: int, payload: dict) -> dict:
+    """开始研究前或研究进行中修改目标名称 / 指标值 / 条件；测试集选择锁定不可改。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.archived_at is not None:
+        raise HTTPException(status_code=409, detail="已归档目标不可修改")
+    if goal.state not in GOAL_EDITABLE_STATES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"目标当前状态为「{goal.state}」，不可修改；仅待开始 / 研究中 / 已暂停的目标可修改",
+        )
+    project = goal.project
+    ver = db.get(ProjectConfigVersion, goal.config_version_id) if goal.config_version_id else None
+    if ver is None:
+        ver = proj.current_version(db, project)
+    if ver is None:
+        raise HTTPException(status_code=422, detail="目标所属项目版本不存在，无法修改")
+    defs = version_metric_defs(ver, project)
+    task_type = version_task_type(ver, project)
+    goal_test_names = [test_parts(t)[0] for t in (goal.tests or [])]
+
+    # tests / project_id 只用于冲突检测：测试集选择在创建目标时已锁定，不能通过本接口修改。
+    raw_tests = payload.get("tests")
+    if raw_tests is not None:
+        if not isinstance(raw_tests, (list, tuple)):
+            raise HTTPException(status_code=422, detail="测试集选择不可修改")
+        names = _test_selection_names(raw_tests)
+        if not (names == goal_test_names or sorted(set(names)) == sorted(set(goal_test_names))):
+            raise HTTPException(status_code=422, detail="测试集选择不可修改")
+    if payload.get("project_id") is not None:
+        try:
+            same_project = int(payload["project_id"]) == goal.project_id
+        except (TypeError, ValueError):
+            same_project = False
+        if not same_project:
+            raise HTTPException(status_code=422, detail="测试集选择不可修改")
+
+    changed: list[str] = []
+    raw_name = payload.get("name")
+    if raw_name is not None:
+        name = str(raw_name).strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="目标名称不能为空")
+        if len(name) > 200:
+            raise HTTPException(status_code=422, detail="目标名称不能超过 200 个字符")
+        if name != goal.name:
+            goal.name = name
+            changed.append("名称")
+
+    raw_target = payload.get("target")
+    if raw_target is not None:
+        if not isinstance(raw_target, (list, tuple)) or len(raw_target) != len(defs):
+            raise HTTPException(status_code=422, detail="目标指标格式错误")
+        target: list = []
+        for item in raw_target:
+            if item is None or item == "":
+                target.append(None)
+                continue
+            if isinstance(item, bool):
+                raise HTTPException(status_code=422, detail="目标值必须是数字")
+            try:
+                value = float(item)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="目标值必须是数字")
+            if not math.isfinite(value):
+                raise HTTPException(status_code=422, detail="目标值必须是数字")
+            if value < 0:
+                raise HTTPException(status_code=422, detail="目标值不能为负")
+            target.append(value)
+        if any(t is not None and i not in project.metric_keys for i, t in enumerate(target)):
+            raise HTTPException(status_code=422, detail="目标指标必须在项目已定义指标中")
+        if target != list(goal.target or []):
+            goal.target = target
+            changed.append("指标值")
+
+    raw_conditions = payload.get("conditions")
+    if raw_conditions is not None:
+        conditions = _normalize_conditions(raw_conditions, project, ver, defs, task_type)
+        selected = set(goal_test_names)
+        if any(name not in selected for c in conditions for name in c.get("tests", [])):
+            raise HTTPException(status_code=422, detail="条件引用了目标未选择的测试集")
+        if conditions != list(goal.conditions or []):
+            goal.conditions = conditions or None
+            changed.append("目标条件")
+
+    if raw_target is not None or raw_conditions is not None:
+        if all(t is None for t in (goal.target or [])) and not (goal.conditions or []):
+            raise HTTPException(status_code=422, detail="请至少选择一个目标指标或添加目标条件")
+
+    if not changed:
+        return goal_detail(db, user, goal.id)
+
+    from app.db.base import utcnow
+
+    _log(goal, "修改目标：" + "、".join(changed))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.update",
+        detail={"goal_id": goal.id, "fields": changed, "name": goal.name,
+                "target": list(goal.target or []), "conditions": list(goal.conditions or []),
+                "at": str(utcnow())},
+    ))
+    db.commit()
+    _publish(project.firm_id, "goal.updated", goal.id)
+    return goal_detail(db, user, goal.id)

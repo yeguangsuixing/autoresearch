@@ -120,12 +120,15 @@ def test_wake_word_project_goal_conditions(session, base_url):
     assert _test_kind(proj["tests"][2]) == "false_wake", proj["tests"][2]
     assert _test_kind(proj["tests"][3]) == ""
 
-    # 追加带类型的新测试集（唤醒测试集 B）
+    # 追加带类型的新测试集（唤醒测试集 B）：先打开追加弹窗，提交成功后弹窗自动关闭
+    session.tid("open-append-test").click()
+    session.wait_for(session.tid("add-test-kind"))
     session.tid("add-test-name").fill(wake_b)
     session.tid("add-test-path").fill("/data/test_wake_b")
     session.tid("add-test-desc").fill("唤醒场景 B")
     session.tid("add-test-kind").select_option("wake")
     session.tid("append-test-btn").click()
+    session.tid("append-test-dialog").wait_for(state="hidden", timeout=15000)
     _wait_tid_contains(session, "project-test-kind-4", "唤醒测试集")
     proj = _get_project_api(base_url, project_id)
     assert len(proj["tests"]) == 5, proj["tests"]

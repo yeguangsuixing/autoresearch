@@ -2,7 +2,7 @@
 
 1. 个人 Agent 设置不再提供「训练工程目录」输入（#workspace-root）。
 2. 独立测试集可选描述（条目 [name, path, description]）：项目页与对话草稿页的展示与追加。
-3. 项目独立测试环境绑定面板（与运行环境相同 / 单独绑定 / 解除）与「校验测试集」按钮。
+3. 项目独立测试环境绑定面板（与训练环境相同 / 单独绑定 / 解除）与「校验测试集」按钮。
 
 测试数据带时间戳 + 随机后缀，全部在 finally 中通过 API 兜底清理，可与其他用例并行运行。
 截图保存在 e2e/test-results/<worker>/（已在 .gitignore 中忽略）。
@@ -120,6 +120,16 @@ def _wait_desc_contains(session, testid, text, timeout=15000):
     )
 
 
+def _goto_last_tests_page(session):
+    """测试集表格分页：翻到最后一页，避免断言假设所有测试集都在第一页。"""
+    for _ in range(50):
+        nxt = session.tid("tests-next")
+        if nxt.count() == 0 or nxt.is_disabled():
+            return
+        nxt.click()
+        session.page.wait_for_timeout(100)
+
+
 def test_agent_settings_without_workspace_root(session, base_url):
     session.login_demo(1)
     session.wait_overview()
@@ -181,37 +191,49 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         session.wait_for(session.tid("project-title"))
         session.wait_for(session.tid("project-test-env-section"))
 
-        # 1) 测试集描述展示（初始两个描述）
+        # 1) 测试集描述展示（初始两个描述；列表为表格 + 分页，默认每页 5 条）
         _wait_desc_contains(session, "project-test-desc", desc0)
         _wait_desc_contains(session, "project-test-desc", desc1)
-        body = _flat(session.page.locator(".page").inner_text())
-        assert "T2 · 验收基准集（/data/test_e2e_base）" in body
-        assert "T3 · 噪声场景（/data/test_noise）" in body
-        assert f"描述：{desc0}" in body and f"描述：{desc1}" in body
+        table = session.wait_for(session.tid("project-tests-table"))
+        assert "共 3 个" in _flat(session.tid("project-tests-count").inner_text())
+        row2_text = _flat(table.locator("tbody tr", has_text="验收基准集").first.inner_text())
+        assert "T2 · 验收基准集" in row2_text and "/data/test_e2e_base" in row2_text, row2_text
+        assert desc0 in row2_text, row2_text
+        row3_text = _flat(table.locator("tbody tr", has_text="噪声场景").first.inner_text())
+        assert "T3 · 噪声场景" in row3_text and "/data/test_noise" in row3_text, row3_text
+        assert desc1 in row3_text, row3_text
         _assert_no_overflow(session, "项目页测试集描述")
 
-        # 2) 追加带描述的测试集
+        # 2) 追加带描述的测试集：先打开追加弹窗，提交成功后弹窗自动关闭
+        session.tid("open-append-test").click()
+        session.wait_for(session.tid("add-test-name"))
         session.tid("add-test-name").fill("压力测试集")
         session.tid("add-test-path").fill("/data/test_stress")
         session.tid("add-test-desc").fill(desc2)
         session.tid("append-test-btn").click()
+        session.tid("append-test-dialog").wait_for(state="hidden", timeout=15000)
         _wait_desc_contains(session, "project-test-desc", desc2)
-        assert session.tid("test-error").count() == 0
-        body = _flat(session.page.locator(".page").inner_text())
-        assert "T4 · 压力测试集（/data/test_stress）" in body
-        assert f"描述：{desc2}" in body
+        assert "共 4 个" in _flat(session.tid("project-tests-count").inner_text())
+        # 追加后页面自动跳到最后一页，新行应在当前页可见
+        _goto_last_tests_page(session)
+        row4_text = _flat(table.locator("tbody tr", has_text="压力测试集").first.inner_text())
+        assert "T4 · 压力测试集" in row4_text and "/data/test_stress" in row4_text, row4_text
+        assert desc2 in row4_text, row4_text
         saved = _get_project_api(base_url, project_id)
         assert saved["tests"][3] == ["压力测试集", "/data/test_stress", desc2]
         assert len(saved["tests"]) == 4
 
-        # 3) 测试环境面板：初始与运行环境相同
+        # 3) 测试环境面板：初始与训练环境相同（编辑入口在弹窗内）
         section = session.tid("project-test-env-section")
         assert section.is_visible()
-        assert session.tid("project-test-env-current").inner_text().strip() == "与运行环境相同"
+        assert session.tid("project-test-env-current").inner_text().strip() == "与训练环境相同"
+        assert "未单独绑定，测试环境与训练环境相同" in _flat(section.inner_text())
+        session.tid("test-env-edit").click()
+        session.wait_for(session.tid("project-test-env-select"))
         assert session.tid("project-test-env-unbind").is_disabled()
         first_opt = session.tid("project-test-env-select").locator("option").first
         assert first_opt.get_attribute("value") == ""
-        assert "与运行环境相同" in first_opt.inner_text()
+        assert "与训练环境相同" in first_opt.inner_text()
         # 下拉包含两个环境
         session.page.wait_for_function(
             """([n1, n2]) => {
@@ -222,15 +244,20 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
             timeout=15000,
         )
 
-        # 4) 选择测试环境并保存 → 当前显示环境名，详情区显示测试机
+        # 4) 选择测试环境并保存 → 弹窗自动关闭；卡片显示「已绑定 · 环境名」，详情区显示测试机
         session.tid("project-test-env-select").select_option(str(env_test_id))
         session.tid("project-test-env-save").click()
-        session.wait_tid_text("project-test-env-current", env_test_name)
-        assert session.tid("project-test-env-current").inner_text().strip() == env_test_name
-        assert not session.tid("project-test-env-unbind").is_disabled()
+        session.tid("test-env-dialog").wait_for(state="hidden", timeout=15000)
+        session.wait_tid_text("project-test-env-current", f"已绑定 · {env_test_name}")
+        assert session.tid("project-test-env-current").inner_text().strip() == f"已绑定 · {env_test_name}"
         section_text = _flat(section.inner_text())
         for token in ("tester@127.0.0.1:1", "/data/orbit", "/data/train-project"):
             assert token in section_text, f"测试环境面板缺少 {token!r}：{section_text}"
+        # 解绑按钮在弹窗内：重新打开弹窗断言可用且当前选中测试机
+        session.tid("test-env-edit").click()
+        session.wait_for(session.tid("project-test-env-select"))
+        assert session.tid("project-test-env-select").input_value() == str(env_test_id)
+        assert not session.tid("project-test-env-unbind").is_disabled()
         assert session.tid("project-test-env-error").count() == 0
         wait_until(
             lambda: _get_project_api(base_url, project_id)["test_env_id"] == env_test_id,
@@ -242,7 +269,13 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         assert saved["env_id"] == env_train_id and saved["test_env_id"] != saved["env_id"]
         _assert_no_overflow(session, "项目页绑定独立测试环境")
 
-        # 5) 校验测试集：连接被拒绝时给出错误信息，不卡死、不崩溃
+        # 关闭测试环境弹窗，避免与追加弹窗叠加
+        session.tid("test-env-cancel").click()
+        session.tid("project-test-env-select").wait_for(state="hidden", timeout=15000)
+
+        # 5) 校验测试集：在追加弹窗内执行；连接被拒绝时给出错误信息，不卡死、不崩溃
+        session.tid("open-append-test").click()
+        session.wait_for(session.tid("check-tests-btn"))
         session.tid("check-tests-btn").click()
         session.page.wait_for_function(
             """() => {
@@ -269,26 +302,37 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         ):
             assert token in joined, f"校验结果缺少 {token!r}：{joined}"
         assert session.tid("check-tests-btn").inner_text().strip() == "校验测试集"
-        assert session.tid("project-test-env-error").count() == 0
+        _shot(session, "test-env-desc-append-dialog.png")
+        # 校验后取消关闭弹窗（不实际追加）
+        session.tid("append-test-cancel").click()
+        session.tid("append-test-dialog").wait_for(state="hidden", timeout=15000)
         _assert_no_overflow(session, "项目页校验测试集后")
         _shot(session, "test-env-desc-project-desktop.png", full_page=True)
         _shot_locator(session, section, "test-env-desc-project-testenv-section.png")
-        tests_panel = session.page.locator('section.panel:has([data-testid="add-test-desc"])')
+        tests_panel = session.page.locator('section.panel:has([data-testid="open-append-test"])')
         _shot_locator(session, tests_panel, "test-env-desc-project-tests-section.png")
 
-        # 6) 解除独立测试环境 → 恢复「与运行环境相同」
+        # 6) 解除独立测试环境 → 恢复「与训练环境相同」
+        session.tid("test-env-edit").click()
+        session.wait_for(session.tid("project-test-env-select"))
         session.tid("project-test-env-unbind").click()
-        session.wait_tid_text("project-test-env-current", "与运行环境相同")
-        assert session.tid("project-test-env-current").inner_text().strip() == "与运行环境相同"
-        assert session.tid("project-test-env-select").input_value() == ""
-        assert session.tid("project-test-env-unbind").is_disabled()
+        session.tid("test-env-dialog").wait_for(state="hidden", timeout=15000)
+        session.wait_tid_text("project-test-env-current", "与训练环境相同")
+        assert session.tid("project-test-env-current").inner_text().strip() == "与训练环境相同"
         assert section.locator(".kv").count() == 0
         wait_until(
             lambda: _get_project_api(base_url, project_id)["test_env_id"] is None,
             timeout=15,
             message="项目测试环境未解除",
         )
+        # 重新打开弹窗：下拉为空、解绑按钮禁用、无错误提示
+        session.tid("test-env-edit").click()
+        session.wait_for(session.tid("project-test-env-select"))
+        assert session.tid("project-test-env-select").input_value() == ""
+        assert session.tid("project-test-env-unbind").is_disabled()
         assert session.tid("project-test-env-error").count() == 0
+        session.tid("test-env-cancel").click()
+        session.tid("project-test-env-select").wait_for(state="hidden", timeout=15000)
     finally:
         _delete_env_api(base_url, env_test_id)
         _delete_env_api(base_url, env_train_id)
@@ -443,7 +487,7 @@ def test_test_env_and_desc_mobile_layout_no_overflow(browser, base_url):
             arg=long_desc,
             timeout=15000,
         )
-        assert s.tid("project-test-env-current").inner_text().strip() == env_name
+        assert s.tid("project-test-env-current").inner_text().strip() == f"已绑定 · {env_name}"
         overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert overflow <= 1, f"手机宽度项目页出现横向溢出：{overflow}px"
         _shot(s, "test-env-desc-project-mobile.png", full_page=True)
@@ -453,7 +497,7 @@ def test_test_env_and_desc_mobile_layout_no_overflow(browser, base_url):
         _shot_locator(s, s.tid("project-test-env-section"), "test-env-desc-project-testenv-mobile.png")
         _shot_locator(
             s,
-            page.locator('section.panel:has([data-testid="add-test-desc"])'),
+            page.locator('section.panel:has([data-testid="open-append-test"])'),
             "test-env-desc-project-tests-mobile.png",
         )
 

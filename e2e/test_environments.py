@@ -267,6 +267,10 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         session.wait_for(session.tid("project-title"))
         section = session.wait_for(session.tid("project-env-section"))
         assert session.tid("project-env-current").inner_text().strip() == "未绑定（模拟模式）"
+        assert "尚未绑定训练环境" in _flat(section.inner_text())
+        # 训练环境编辑改为弹窗：卡片只展示状态，绑定 / 解绑都在弹窗内完成
+        session.tid("train-env-edit").click()
+        session.wait_for(session.tid("project-env-select"))
         assert session.tid("project-env-unbind").is_disabled()
         session.page.wait_for_function(
             """(name) => [...document.querySelectorAll('[data-testid="project-env-select"] option')]
@@ -280,26 +284,39 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         assert "trainer@10.0.0.9:2222" in option_text
         session.tid("project-env-select").select_option(str(env_id))
         session.tid("project-env-save").click()
+        session.tid("train-env-dialog").wait_for(state="hidden", timeout=15000)
         session.wait_tid_text("project-env-current", "已绑定")
         assert session.tid("project-env-current").inner_text().strip() == f"已绑定 · {env_name2}"
         section_text = _flat(section.inner_text())
         for token in ("trainer@10.0.0.9:2222", "/data/orbit", "/data/train-project"):
-            assert token in section_text, f"项目运行环境面板缺少 {token!r}：{section_text}"
+            assert token in section_text, f"项目训练环境面板缺少 {token!r}：{section_text}"
+        assert "训练环境" in section_text and "运行环境" not in section_text, section_text
+        # 解绑按钮在弹窗内：重新打开弹窗断言可用
+        session.tid("train-env-edit").click()
+        session.wait_for(session.tid("project-env-select"))
         assert not session.tid("project-env-unbind").is_disabled()
         assert_no_overflow(session, "项目页绑定后")
         session.shot("env-05-project-bound.png")
 
         session.tid("project-env-unbind").click()
+        session.tid("train-env-dialog").wait_for(state="hidden", timeout=15000)
         session.wait_tid_text("project-env-current", "未绑定")
         assert session.tid("project-env-current").inner_text().strip() == "未绑定（模拟模式）"
-        assert session.tid("project-env-select").input_value() == ""
-        assert session.tid("project-env-unbind").is_disabled()
         # 下拉选项仍包含已建环境，但已绑定的详情区（SSH / 目录）应消失
         assert section.locator(".kv").count() == 0
         assert "远端工作目录" not in _flat(section.inner_text())
+        assert "尚未绑定训练环境" in _flat(section.inner_text())
         session.shot("env-06-project-unbound.png")
+        # 重新打开弹窗：下拉回到空选项、解绑按钮禁用，然后取消关闭
+        session.tid("train-env-edit").click()
+        session.wait_for(session.tid("project-env-select"))
+        assert session.tid("project-env-select").input_value() == ""
+        assert session.tid("project-env-unbind").is_disabled()
+        assert session.tid("project-env-select").locator("option", has_text=env_name2).count() == 1
+        session.tid("train-env-cancel").click()
+        session.tid("project-env-select").wait_for(state="hidden", timeout=15000)
 
-        # 从项目页「管理运行环境」回到环境页并删除
+        # 从项目页「管理训练环境」回到环境页并删除
         session.tid("project-env-manage").click()
         session.page.wait_for_url("**/environments", timeout=15000)
         card = env_card(session, env_id)
@@ -349,15 +366,19 @@ def test_project_env_binding_survives_reload(session, base_url):
         session.page.goto(base_url + f"/projects/{project_id}")
         session.wait_for(session.tid("project-title"))
         session.wait_for(session.tid("project-env-section"))
+        current = session.tid("project-env-current").inner_text().strip()
+        assert current == f"已绑定 · {env_name}", f"刷新后项目页未显示已绑定环境（实际：{current}）"
+        session.shot("env-reload-binding.png")
+        # 下拉与解绑按钮在弹窗内：打开弹窗核对选项与当前选中值
+        session.tid("train-env-edit").click()
+        session.wait_for(session.tid("project-env-select"))
         session.page.wait_for_function(
             """(name) => [...document.querySelectorAll('[data-testid="project-env-select"] option')]
                 .some((o) => o.textContent.includes(name))""",
             arg=env_name,
             timeout=15000,
         )
-        session.shot("env-reload-binding.png")
-        current = session.tid("project-env-current").inner_text().strip()
-        assert current == f"已绑定 · {env_name}", f"刷新后项目页未显示已绑定环境（实际：{current}）"
+        assert session.tid("project-env-select").input_value() == str(env_id)
         assert not session.tid("project-env-unbind").is_disabled()
     finally:
         delete_env_api(base_url, env_id)

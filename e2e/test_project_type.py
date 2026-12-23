@@ -132,7 +132,12 @@ def test_project_change_task_type_to_wake_word(session, base_url):
     # 测试集类型控件出现（草稿默认带 1 个「基准测试集」）
     session.wait_for(session.tid("test-kind-0"))
     assert "普通测试集" in session.tid("project-test-kind-0").inner_text()
+    # 追加弹窗内才有 add-test-kind：打开弹窗确认后取消
+    session.tid("open-append-test").click()
+    session.wait_for(session.tid("add-test-kind"))
     assert session.tid("add-test-kind").count() == 1
+    session.tid("append-test-cancel").click()
+    session.tid("append-test-dialog").wait_for(state="hidden", timeout=15000)
     _shot(session, "project-type-changed.png", full_page=True)
 
     # 3) 新建目标弹窗：统一目标要求区，仅 2 个整体指标 + 按测试集选项

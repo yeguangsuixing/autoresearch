@@ -8,9 +8,8 @@
       </div>
     </div>
 
-    <div v-if="goal.mine && (goal.state === '待开始' || canArchive)" class="row" style="margin-top: 8px">
-      <button v-if="goal.state === '待开始'" class="danger" data-testid="btn-delete-goal" :disabled="busy" @click="deleteGoal">删除目标</button>
-      <button v-if="canArchive" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
+    <div v-if="canEditGoal" class="row" style="margin-top: 8px">
+      <button data-testid="btn-edit-goal" @click="editOpen = true">编辑目标</button>
     </div>
 
     <div class="between" style="margin-top: 12px; align-items: flex-start">
@@ -289,8 +288,8 @@
         />
         <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
           <h3 style="margin: 4px 0 8px">目标条件核对（当前最佳实验 EXP-{{ goal.top }}）</h3>
-          <div v-if="conditionRows.length" class="scroll">
-            <table data-testid="condition-results-table">
+          <div v-if="conditionRows.length" class="cond-table-wrap">
+            <table class="cond-table" data-testid="condition-results-table">
               <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
               <tbody>
                 <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
@@ -306,8 +305,8 @@
 
           <div v-if="selectedNodeConditions.length" style="margin-top: 10px" data-testid="selected-node-conditions">
             <h4 style="margin: 4px 0">已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
-            <div class="scroll">
-              <table>
+            <div class="cond-table-wrap">
+              <table class="cond-table">
                 <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
                 <tbody>
                   <tr v-for="(c, i) in selectedNodeConditions" :key="i">
@@ -458,6 +457,15 @@
       </div>
     </section>
 
+    <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
+      <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
+      <div class="row goal-danger-actions" data-testid="goal-danger-actions">
+        <small class="muted">危险操作：删除或归档目标不可撤销</small>
+        <button v-if="goal.state === '待开始'" class="danger" data-testid="btn-delete-goal" :disabled="busy" @click="deleteGoal">删除目标</button>
+        <button v-if="canArchive" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
+      </div>
+    </template>
+
     <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
     <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
@@ -470,6 +478,7 @@
       @saved="onDatasetSaved"
     />
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
+    <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
 
     <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
       <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
@@ -497,6 +506,7 @@ import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
 import type { AgentPlan, AgentRun, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
+import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import InterventionDialog from '../components/InterventionDialog.vue'
 import ReportDrawer from '../components/ReportDrawer.vue'
@@ -532,6 +542,12 @@ const goal = ref<GoalDetail | null>(null)
 const canArchive = computed(() => {
   const g = goal.value
   return !!g && !g.archived && ['已终止', '已达成', '受阻'].includes(g.state)
+})
+
+/** 编辑目标：属主、未归档、且处于可编辑状态（待开始/研究中/已暂停）；测试集在弹窗内只读 */
+const canEditGoal = computed(() => {
+  const g = goal.value
+  return !!g && g.mine && !g.archived && ['待开始', '研究中', '已暂停'].includes(g.state)
 })
 
 async function deleteGoal() {
@@ -639,6 +655,7 @@ const reviewExp = ref(0)
 const interventionOpen = ref(false)
 const datasetOpen = ref(false)
 const reviseOpen = ref(false)
+const editOpen = ref(false)
 const baselineOpen = ref(false)
 const projectRealMode = ref(false)
 let timer: number | undefined
@@ -1440,6 +1457,12 @@ function onRevised(newGoal: GoalDetail) {
   router.push(`/goals/${newGoal.id}`)
 }
 
+/** 编辑目标保存成功：用 PATCH 返回的目标详情替换当前目标，页面立即反映新名称与目标值 */
+function onGoalSaved(updated: GoalDetail) {
+  goal.value = updated
+  ElMessage.success('目标已更新')
+}
+
 function onSelect(n: GraphNode) {
   selectedNode.value = n
   if (n.type === 'base') {
@@ -1479,7 +1502,7 @@ onMounted(() => {
   init()
   window.setTimeout(() => void resumePlanStatus(), 1200)
   timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value) {
+    if (!document.hidden && !reportOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
       loadGoal()
       loadGraph()
     }
@@ -1595,6 +1618,35 @@ onBeforeUnmount(() => {
   border: 1px solid #e0e7f1;
   border-radius: 12px;
   background: #fff;
+}
+/* 目标条件核对表 / 已选节点条件核对表：铺满宽度并换行，不出现横向滚动条 */
+.cond-table-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: visible;
+}
+.cond-table {
+  width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
+  white-space: normal;
+}
+.cond-table th,
+.cond-table td {
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.goal-danger-actions {
+  margin-top: 0;
+}
+@media (max-width: 480px) {
+  .cond-table th,
+  .cond-table td {
+    padding: 6px 6px;
+    font-size: 12px;
+  }
 }
 .brief-status {
   display: flex;

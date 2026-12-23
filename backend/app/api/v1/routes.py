@@ -146,6 +146,15 @@ class GoalBody(BaseModel):
     concurrency: int | None = 4
 
 
+class GoalUpdateBody(BaseModel):
+    """修改目标：名称 / 指标值 / 条件；tests 与 project_id 仅用于检测测试集冲突。"""
+    name: str | None = None
+    target: list | None = None
+    conditions: list | None = None
+    tests: list | None = None
+    project_id: int | None = None
+
+
 class ConcurrencyBody(BaseModel):
     n: int | None = None
     delta: int | None = None
@@ -733,6 +742,12 @@ def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Dep
 @router.get("/goals/{goal_id}")
 def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.patch("/goals/{goal_id}")
+def update_goal(goal_id: int, body: GoalUpdateBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """修改目标名称 / 指标值 / 条件；测试集选择锁定，与现状不一致时 422。"""
+    return goal_svc.update_goal_meta(db, user, goal_id, body.model_dump(exclude_unset=True))
 
 
 @router.post("/goals/{goal_id}/start")
