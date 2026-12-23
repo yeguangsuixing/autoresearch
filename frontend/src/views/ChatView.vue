@@ -167,6 +167,7 @@
                 <div class="profile-item-title">
                   <span class="profile-badge" :data-testid="'chat-test-item-' + i">T{{ i + 1 }}</span>
                   <b>{{ t[0] }}</b>
+                  <span class="profile-tag" :data-testid="'chat-test-kind-' + i">{{ testKindLabel(testKind(t), draft.test_kind_options) }}</span>
                 </div>
                 <div class="profile-path">{{ t[1] }}</div>
                 <span v-if="testDesc(t)" class="profile-note" data-testid="chat-test-desc">描述：{{ testDesc(t) }}</span>
@@ -291,6 +292,11 @@
       <label>测试集名称<input v-model.trim="testName" data-testid="chat-test-name" placeholder="例如 噪声场景" /></label>
       <label>独立目录<input v-model.trim="testPath" data-testid="chat-test-path" placeholder="例如 /data/test_noise" /></label>
       <label>描述（可选）<input v-model.trim="testDescription" data-testid="chat-test-desc" maxlength="300" placeholder="例如 噪声场景，仅用于最终验收" /></label>
+      <label v-if="draft.task_type === 'wake_word'">测试集类型
+        <select v-model="testKindValue" data-testid="chat-test-kind">
+          <option v-for="o in chatTestKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
       <p style="font-size: 12px" class="muted">仅追加；不覆盖既有集合、指标或历史实验。</p>
       <p v-if="testError" class="failure-box" role="alert" data-testid="chat-test-error">{{ testError }}</p>
       <div class="between">
@@ -310,7 +316,7 @@ import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
 import ContextMeter from '../components/ContextMeter.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
-import { errText, ratioOf } from '../utils/format'
+import { errText, ratioOf, testKind, testKindLabel } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -359,6 +365,16 @@ const testOpen = ref(false)
 const testName = ref('')
 const testPath = ref('')
 const testDescription = ref('')
+const testKindValue = ref('')
+const chatTestKindOptions = computed(() => {
+  const opts = draft.value?.test_kind_options
+  if (Array.isArray(opts) && opts.length) return opts
+  return [
+    { value: 'wake', label: '唤醒测试集' },
+    { value: 'false_wake', label: '误唤醒测试集' },
+    { value: '', label: '普通测试集' },
+  ]
+})
 const testError = ref('')
 const testBusy = ref(false)
 const deleting = ref(false)
@@ -927,14 +943,17 @@ async function addTest() {
   }
   testBusy.value = true
   try {
-    draft.value = await api.post(`/projects/chat-drafts/${draft.value.id}/tests`, {
+    const body: any = {
       name: testName.value,
       path: testPath.value,
       description: testDescription.value,
-    })
+    }
+    if (draft.value?.task_type === 'wake_word') body.kind = testKindValue.value
+    draft.value = await api.post(`/projects/chat-drafts/${draft.value.id}/tests`, body)
     testName.value = ''
     testPath.value = ''
     testDescription.value = ''
+    testKindValue.value = ''
     testOpen.value = false
     await scrollBottom()
   } catch (e) {

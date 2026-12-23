@@ -1,3 +1,5 @@
+import type { GoalCondition, MetricDef, TestItem, TestKind, TestKindOption } from '../api/types'
+
 export function ratioOf(rows: any[], row: any): string {
   const weight = (r: any) => Number(Array.isArray(r) ? r[3] || 0 : r.weight || 0)
   const total = rows.reduce((s, r) => s + weight(r), 0)
@@ -62,4 +64,116 @@ export function errText(e: any): string {
   if (typeof e === 'string') return e
   if (e instanceof Error) return e.message
   return String(e)
+}
+
+/* ---------- 指标定义 / 目标条件格式化 ---------- */
+
+/** 指标单位（如 % / 次 / ms），无定义时返回空串 */
+export function metricUnit(def?: MetricDef | null): string {
+  if (!def) return ''
+  return String(def.unit ?? '')
+}
+
+/** 指标优化方向：ge（越大越好）/ le（越小越好），缺省为 ge */
+export function metricDirection(def?: MetricDef | null): 'ge' | 'le' {
+  return def?.direction === 'le' ? 'le' : 'ge'
+}
+
+/** 比较符展示：ge → ≥，le → ≤ */
+export function opSymbol(op?: string | null): string {
+  return op === 'le' ? '≤' : '≥'
+}
+
+function trimFixed(n: number, decimals: number): string {
+  const d = Number.isFinite(decimals) && decimals >= 0 ? Math.floor(decimals) : 2
+  return String(Number(n.toFixed(d)))
+}
+
+/**
+ * 按指标定义格式化数值。
+ * defs 缺失（或该下标无定义）时回退到 shortVal(domain, i, value)，保持旧组件行为不变。
+ * withUnit=false 时不追加单位（percent / ms 的 % / ms 属于数值格式本身，仍保留）。
+ */
+export function fmtMetric(
+  defs: MetricDef[] | null | undefined,
+  i: number,
+  value: number | null | undefined,
+  domain = 0,
+  withUnit = true,
+): string {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
+  const def = Array.isArray(defs) ? defs[i] : undefined
+  if (!def) return shortVal(domain, i, value)
+  const n = Number(value)
+  const dec = Number.isFinite(def.decimals) ? Math.max(0, Math.floor(def.decimals)) : 2
+  const fmt = String(def.format || '')
+  if (fmt === 'percent') return `${n.toFixed(dec)}%`
+  if (fmt === 'integer') return `${Math.round(n)}${withUnit && def.unit ? ' ' + def.unit : ''}`
+  if (fmt === 'ms') return `${n.toFixed(dec)} ms`
+  const base = n.toFixed(dec)
+  return withUnit && def.unit ? `${base} ${def.unit}` : base
+}
+
+/** 条件文本中的数值格式：percent 带 %，integer 取整，其余按 decimals 且去掉多余尾零 */
+export function conditionValueText(value: number | string | null | undefined, def?: MetricDef | null): string {
+  if (value === null || value === undefined || value === '') return '—'
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '—'
+  if (!def) return String(n)
+  const dec = Number.isFinite(def.decimals) ? Math.max(0, Math.floor(def.decimals)) : 2
+  if (def.format === 'integer') return String(Math.round(n))
+  if (def.format === 'percent') return `${trimFixed(n, dec)}%`
+  if (def.format === 'ms') return `${trimFixed(n, dec)} ms`
+  return trimFixed(n, dec)
+}
+
+/**
+ * 生成目标条件摘要文本，例如：
+ * - single：唤醒测试集A 唤醒率 ≥ 95%
+ * - avg：A、B 平均唤醒率 ≥ 93%
+ * - sum：A、B 总误唤醒次数 ≤ 8
+ */
+export function conditionText(cond: Partial<GoalCondition>, defs?: MetricDef[] | null): string {
+  if (!cond) return ''
+  const def = (defs || []).find((d) => d.key === cond.metric)
+  const label = String(cond.metric_label || def?.name || cond.metric || '')
+  const tests = Array.isArray(cond.tests) ? cond.tests.map((t) => String(t)) : []
+  const op = opSymbol(cond.op || def?.direction)
+  const unit = String(cond.unit ?? def?.unit ?? '')
+  let valText = conditionValueText(cond.value as any, def)
+  if (valText !== '—' && unit && unit !== '%' && unit !== '次' && !valText.endsWith(unit)) {
+    valText = `${valText} ${unit}`
+  } else if (valText !== '—' && unit === '%' && !valText.endsWith('%')) {
+    valText = `${valText}%`
+  }
+  const scope = cond.scope || 'single'
+  if (scope === 'avg') {
+    return `${tests.join('、') || '测试集'} 平均${label} ${op} ${valText}`
+  }
+  if (scope === 'sum') {
+    return `${tests.join('、') || '测试集'} 总${label} ${op} ${valText}`
+  }
+  return `${tests[0] || '测试集'} ${label} ${op} ${valText}`
+}
+
+/** 判断指标定义中是否存在可用于目标条件的指标（带 test_metric） */
+export function hasConditionMetrics(defs?: MetricDef[] | null): boolean {
+  return Array.isArray(defs) && defs.some((d) => !!d && !!d.test_metric)
+}
+
+/** 读取测试集条目的类型（兼容 3/4 元组） */
+export function testKind(t: TestItem | any[] | null | undefined): TestKind {
+  if (!Array.isArray(t)) return ''
+  const k = String(t[3] ?? '')
+  return k === 'wake' || k === 'false_wake' ? k : ''
+}
+
+/** 测试集类型中文标签；优先使用后端 test_kind_options */
+export function testKindLabel(kind: string | null | undefined, options?: TestKindOption[] | null): string {
+  const k = String(kind ?? '')
+  const found = Array.isArray(options) ? options.find((o) => String(o.value ?? '') === k) : undefined
+  if (found?.label) return found.label
+  if (k === 'wake') return '唤醒测试集'
+  if (k === 'false_wake') return '误唤醒测试集'
+  return '普通测试集'
 }

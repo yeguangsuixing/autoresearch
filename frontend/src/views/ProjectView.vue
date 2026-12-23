@@ -40,16 +40,31 @@
         <h2 style="margin: 0">独立测试集</h2>
         <small>只追加，不覆盖既有集合、指标或历史实验。</small>
       </div>
-      <div class="row" style="margin-top: 8px">
+      <div class="row" style="margin-top: 8px; flex-wrap: wrap; align-items: center">
         <template v-for="(t, i) in project.tests" :key="i">
-          <span class="tag gray">T{{ i + 1 }} · {{ t[0] }}（{{ t[1] }}）</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px; margin-right: 8px">
+            <span class="tag gray">T{{ i + 1 }} · {{ t[0] }}（{{ t[1] }}）</span>
+            <span class="tag" :class="kindTagClass(testKind(t))" :data-testid="'project-test-kind-' + i">{{ testKindLabel(testKind(t), project.test_kind_options) }}</span>
+            <select
+              v-if="project.mine && project.task_type === 'wake_word'"
+              :value="testKind(t)"
+              :data-testid="'test-kind-' + i"
+              :disabled="testKindBusy === i"
+              @change="changeTestKind(i, ($event.target as HTMLSelectElement).value, $event.target as HTMLSelectElement)"
+            >
+              <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+          </span>
           <span v-if="testDesc(t)" class="muted" data-testid="project-test-desc" style="margin-right: 8px">描述：{{ testDesc(t) }}</span>
         </template>
       </div>
-      <div v-if="project.mine" class="row" style="margin-top: 10px">
+      <div v-if="project.mine" class="row" style="margin-top: 10px; flex-wrap: wrap">
         <input v-model.trim="newTestName" data-testid="add-test-name" placeholder="测试集名称，例如 噪声场景" style="width: 200px" />
         <input v-model.trim="newTestPath" data-testid="add-test-path" placeholder="独立目录，例如 /data/test_noise" style="width: 240px" />
         <input v-model.trim="newTestDesc" data-testid="add-test-desc" placeholder="描述（可选）" maxlength="300" style="width: 200px" />
+        <select v-if="project.task_type === 'wake_word'" v-model="newTestKind" data-testid="add-test-kind">
+          <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
         <button data-testid="append-test-btn" :disabled="testBusy" @click="appendTest">追加测试集</button>
         <button data-testid="check-tests-btn" :disabled="testChecking" @click="checkTests">{{ testChecking ? '校验中…' : '校验测试集' }}</button>
         <small v-if="testError" style="color: #b0322c" data-testid="test-error">{{ testError }}</small>
@@ -70,7 +85,10 @@
 
     <section class="panel">
       <div class="between">
-        <h2 style="margin: 0">项目档案</h2>
+        <div class="row" style="gap: 8px">
+          <h2 style="margin: 0">项目档案</h2>
+          <span class="tag gray" data-testid="project-type-badge">{{ projectTypeLabel }}</span>
+        </div>
         <button v-if="project.mine" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
       </div>
       <div class="info-grid">
@@ -216,10 +234,10 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, listTrainingEnvs } from '../api/client'
-import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TrainingEnv, TrainingEnvRef } from '../api/types'
+import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
-import { errText, ratioOf, stateClass } from '../utils/format'
+import { errText, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -230,6 +248,8 @@ const targetOpen = ref(false)
 const newTestName = ref('')
 const newTestPath = ref('')
 const newTestDesc = ref('')
+const newTestKind = ref('wake')
+const testKindBusy = ref<number | null>(null)
 const testBusy = ref(false)
 const testError = ref('')
 const testChecking = ref(false)
@@ -251,6 +271,60 @@ const fields = ['项目名称', '研究任务', '运行环境', '数据与划分
 function testDesc(t: any): string {
   if (!Array.isArray(t)) return ''
   return String(t[2] ?? '').trim()
+}
+
+const PROJECT_TYPE_LABELS: Record<string, string> = {
+  vision: '视觉',
+  acoustic: '声学',
+  generic: '通用',
+  wake_word: '语音唤醒',
+  asr: '语音识别',
+}
+
+const projectTypeLabel = computed(() => {
+  const p = project.value
+  if (!p) return ''
+  if (p.task_type_label) return p.task_type_label
+  if (p.task_type) return PROJECT_TYPE_LABELS[p.task_type] || p.task_type
+  return '通用'
+})
+
+const testKindOptions = computed<TestKindOption[]>(() => {
+  const opts = project.value?.test_kind_options
+  if (Array.isArray(opts) && opts.length) return opts
+  return [
+    { value: 'wake', label: '唤醒测试集' },
+    { value: 'false_wake', label: '误唤醒测试集' },
+    { value: '', label: '普通测试集' },
+  ]
+})
+
+function kindTagClass(kind: string): string {
+  if (kind === 'wake') return 'run'
+  if (kind === 'false_wake') return 'best'
+  return 'gray'
+}
+
+async function changeTestKind(i: number, kind: string, el?: HTMLSelectElement | null) {
+  const p = project.value
+  if (!p || testKindBusy.value !== null) return
+  const prevKind = testKind(p.tests[i])
+  if (kind === prevKind) return
+  testKindBusy.value = i
+  try {
+    const res = await api.put<Project>(`/projects/${p.id}/tests/${i}/kind`, { kind })
+    if (res && Array.isArray((res as any).tests)) {
+      project.value = res
+    } else if (Array.isArray(p.tests[i])) {
+      p.tests[i] = [p.tests[i][0], p.tests[i][1], p.tests[i][2] ?? '', kind]
+    }
+    ElMessage.success('测试集类型已更新')
+  } catch (e) {
+    if (el) el.value = prevKind
+    ElMessage.error(errText(e))
+  } finally {
+    testKindBusy.value = null
+  }
 }
 
 const boundEnvId = computed<number | null>(() => {
@@ -354,7 +428,19 @@ async function loadEnvs() {
 const targetForDialog = computed(() => {
   if (!project.value) return null
   const p = project.value
-  return { id: p.id, name: p.name, domain: p.domain, metric_names: p.metric_names, metric_keys: p.metric_keys, tests: p.tests }
+  return {
+    id: p.id,
+    name: p.name,
+    domain: p.domain,
+    metric_names: p.metric_names,
+    metric_keys: p.metric_keys,
+    tests: p.tests,
+    task_type: p.task_type,
+    task_type_label: p.task_type_label,
+    metric_defs: p.metric_defs,
+    test_kind_options: p.test_kind_options,
+    resource_options: p.resource_options ?? null,
+  }
 })
 
 async function load() {
@@ -524,14 +610,17 @@ async function appendTest() {
   }
   testBusy.value = true
   try {
-    project.value = await api.post(`/projects/${project.value.id}/tests`, {
+    const body: any = {
       name: newTestName.value,
       path: newTestPath.value,
       description: newTestDesc.value,
-    })
+    }
+    if (project.value.task_type === 'wake_word') body.kind = newTestKind.value
+    project.value = await api.post(`/projects/${project.value.id}/tests`, body)
     newTestName.value = ''
     newTestPath.value = ''
     newTestDesc.value = ''
+    newTestKind.value = 'wake'
     ElMessage.success('已追加独立测试集；旧目标与旧实验不受影响')
   } catch (e) {
     testError.value = errText(e)
