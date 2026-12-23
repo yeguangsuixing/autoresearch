@@ -122,6 +122,7 @@ class Project(Base):
     firm = relationship("Firm", back_populates="projects")
     owner = relationship("User")
     versions = relationship("ProjectConfigVersion", back_populates="project", cascade="all, delete-orphan")
+    strategies = relationship("ProjectStrategy", back_populates="project", cascade="all, delete-orphan", order_by="ProjectStrategy.id")
 
 
 class ProjectConfigVersion(Base):
@@ -142,6 +143,27 @@ class ProjectConfigVersion(Base):
     task_type = Column(String(40), nullable=True)
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="versions")
+
+
+class ProjectStrategy(Base):
+    __tablename__ = "project_strategies"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # 每个项目从 1 递增的版本号（只有成功/失败读取记录，均占版本）
+    version = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default="ok")  # ok | error
+    provider = Column(String(160), nullable=False, default="")
+    base_url = Column(String(500), nullable=False, default="")
+    model = Column(String(160), nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    result = Column(JSON, nullable=False, default=dict)
+    prompt = Column(Text, nullable=False, default="")
+    response = Column(Text, nullable=False, default="")
+    latency_ms = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow)
+    project = relationship("Project", back_populates="strategies")
 
 
 class ConversationDraft(Base):

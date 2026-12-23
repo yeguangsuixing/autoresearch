@@ -2,7 +2,7 @@ import json
 
 from app.models import Goal, User
 from app.services import coordinator
-from app.services.coordinator_tools import execute
+from app.services.coordinator_tools import FIELDS, execute
 from tests.conftest import configure_agent
 from tests.test_coordinator_stop import _goal, _me
 
@@ -19,9 +19,11 @@ def test_goal_tools(app, client, h_admin1, h_admin2):
         assert not execute(db, user, gid, "get_experiments", {"goal_id": gid + 1})[0]
         assert execute(db, user, gid, "write_guidance", {"guide": "check"})[0]
         assert db.get(Goal, gid).guide == "check"
-        assert execute(db, user, gid, "write_plan", {"ideas": [{"title": "A", "change": "B"}]})[0]
-        assert not execute(db, user, gid, "write_plan", {"ideas": []})[0]
-        assert json.loads(execute(db, user, gid, "read_plan", {})[2])["plan"]["ideas"][0]["title"] == "A"
+        # 规划改由项目研究总监独占：协调者不再有 write_plan，只能只读读取研究战略
+        assert "write_plan" not in FIELDS and "read_strategy" in FIELDS and "read_plan" in FIELDS
+        assert not execute(db, user, gid, "write_plan", {"ideas": [{"title": "A", "change": "B"}]})[0]
+        ok, _msg, data = execute(db, user, gid, "read_strategy", {})
+        assert ok and json.loads(data) is None  # 尚未生成项目研究战略
         assert json.loads(execute(db, user, gid, "get_experiments", {})[2])[0]["serial"] == 1
         assert not execute(db, user, gid, "get_agent_messages", {"serial": 999})[0]
         coordinator.developer_feedback(db, user, gid, "review")

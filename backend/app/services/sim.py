@@ -1069,9 +1069,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         else:
             idea, idea_source = None, ""
         if real and idea is None:
-            # 真实模式禁止用公式轮转伪造方向：既无协调者指派也无 Agent 规划时记录日志并跳过本轮派发
+            # 真实模式禁止用公式轮转伪造方向：既无协调者指派也无研究战略/规划方向时记录日志并跳过本轮派发
             _goal_log_insert(
-                goal, f"真实模式未派发 #{serial}：未获取到协调者指派或 Agent 规划的实验方向", dedupe=True
+                goal, f"真实模式未派发 #{serial}：未获取到协调者指派或研究战略的实验方向", dedupe=True
             )
             break
         if goal.state != "研究中" or slot in (goal.held or []) or controls.pending_action(goal.id) in ("pause", "terminate"):
@@ -1153,7 +1153,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if idea_source == "coordinator":
             dispatch += f" · 协调者指派「{idea.get('title', '')}」"
         elif idea_source == "plan":
-            dispatch += f" · Agent 规划「{idea.get('title', '')}」"
+            dispatch += f" · 研究战略「{idea.get('title', '')}」"
         glog.insert(0, dispatch)
         goal.log = glog
         if real:
