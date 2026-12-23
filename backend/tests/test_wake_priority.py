@@ -88,30 +88,82 @@ def test_both_false_wake_passing_higher_wake_rate_wins(client, h_admin1, app):
 
 def test_degenerate_zero_wake_zero_false_wake_does_not_beat_baseline(client, h_admin1, app):
     p = _wake_project(client, h_admin1, name="退化解项目")
-    # 仅整体目标：基线约束差距约 1.0，退化解的唤醒率地板项同样为 1.0，再按唤醒率目标落败
+    # 仅整体目标：基线约束差距 1.0（误唤醒目标差距），退化解地板项为 1.0 + 86/86 = 2.0，再按唤醒率目标落败
     g = _wake_goal(client, h_admin1, p["id"], [95, 5], [], name="仅目标")
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
         assert goal.best == [86.0, 16.0] and goal.top == 0
         degenerate_key = sim.rank_key(goal, [0.0, 0.0])
-        baseline_key = sim.rank_key(goal, goal.best)
-        assert degenerate_key == (1.0, 95.0 / 9.0)
+        baseline_key = sim.rank_key(goal, goal.best, baseline=True)
+        assert degenerate_key == (2.0, 95.0 / 9.0)
+        assert baseline_key == (1.0, 1.0)
         assert degenerate_key > baseline_key
         exps: list = []
         exp = _finish(db, goal, exps, 1, [0.0, 0.0], None)
         assert exp.result == "未超越"
         assert goal.top == 0 and goal.best == [86.0, 16.0]
 
-    # 含误唤醒条件但退化解缺测试集数据：条件缺数据 2.0 与基线持平，仍按唤醒率落败
+    # 含误唤醒条件但退化解缺测试集数据：条件缺数据 2.0 与地板 2.0 叠加，仍落败
     p2 = _wake_project(client, h_admin1, name="退化解条件项目")
     g2 = _wake_goal(client, h_admin1, p2["id"], [95, 5], [C_FW], name="条件目标")
     with app.state.session_factory() as db:
         goal2 = db.get(Goal, g2["id"])
-        assert sim.rank_key(goal2, [0.0, 0.0]) > sim.rank_key(goal2, goal2.best)
+        assert sim.rank_key(goal2, [0.0, 0.0]) > sim.rank_key(goal2, goal2.best, baseline=True)
         exps2: list = []
         exp2 = _finish(db, goal2, exps2, 1, [0.0, 0.0], None)
         assert exp2.result == "未超越"
         assert goal2.top == 0 and goal2.best == [86.0, 16.0]
+        db.rollback()
+
+
+def test_baseline_ignores_condition_missing_data_for_wake_goal(client, h_admin1, app):
+    p = _wake_project(client, h_admin1, name="基线条件项目")
+    g = _wake_goal(client, h_admin1, p["id"], [95, 5], [C_FW], name="条件目标")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        assert goal.best == [86.0, 16.0] and goal.top == 0
+        # 基线不带测试集实测数据：忽略误唤醒条件（否则会按缺数据 +2.0）
+        assert sim.rank_key(goal, goal.best, None, baseline=True) == (1.0, 1.0)
+        # 退化解唤醒率 0、误唤醒 0 且误唤醒条件满足：地板项 1.0 + 86/86 = 2.0 > 基线约束差距 1.0
+        tm = {"误唤醒测试集B": {"false_wake_count": 0}}
+        assert sim.rank_key(goal, [0.0, 0.0], tm) == (2.0, 95.0 / 9.0)
+        assert sim.rank_key(goal, [0.0, 0.0], tm) > sim.rank_key(goal, goal.best, baseline=True)
+        exps: list = []
+        exp = _finish(db, goal, exps, 1, [0.0, 0.0], tm)
+        assert exp.result == "未超越"
+        assert goal.top == 0 and goal.best == [86.0, 16.0]
+
+    # 纯条件目标（无整体目标）下条件本身就是目标：基线仍按缺数据 2.0 计，避免不可被超越
+    g3 = _wake_goal(client, h_admin1, p["id"], [None, None], [C_FW], name="纯条件目标")
+    with app.state.session_factory() as db:
+        goal3 = db.get(Goal, g3["id"])
+        assert sim.rank_key(goal3, goal3.best, None, baseline=True) == (2.0, 0.0)
+        db.rollback()
+
+
+def test_wake_rate_below_baseline_cannot_beat_baseline_even_if_false_wake_passes(client, h_admin1, app):
+    p = _wake_project(client, h_admin1, name="唤醒率地板项目")
+    g = _wake_goal(client, h_admin1, p["id"], [95, 5], [C_FW], name="地板目标")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        assert goal.best == [86.0, 16.0] and goal.top == 0
+        tm = {"误唤醒测试集B": {"false_wake_count": 3}}
+        # 唤醒率 85 低于基线 86：地板项 1.0 + 1/86，约束差距严格大于基线的 1.0，即使误唤醒达标也不刷新
+        low = sim.rank_key(goal, [85.0, 4.0], tm)
+        assert low[0] == 1.0 + 1.0 / 86.0
+        assert low > sim.rank_key(goal, goal.best, baseline=True)
+        exps: list = []
+        exp = _finish(db, goal, exps, 1, [85.0, 4.0], tm)
+        assert exp.result == "未超越"
+        assert goal.top == 0 and goal.best == [86.0, 16.0]
+        # 唤醒率等于基线 86 且误唤醒达标：地板项为 0，约束差距 0 < 基线 1.0 → 刷新最佳
+        eq = _finish(db, goal, exps, 2, [86.0, 4.0], tm)
+        assert eq.result == "刷新最佳"
+        assert goal.top == 2 and goal.best == [86.0, 4.0]
+        # 唤醒率高于基线 92 且误唤醒达标 → 刷新最佳
+        high = _finish(db, goal, exps, 3, [92.0, 4.0], tm)
+        assert high.result == "刷新最佳"
+        assert goal.top == 3 and goal.best == [92.0, 4.0]
         db.rollback()
 
 
@@ -173,6 +225,7 @@ def test_non_wake_rank_key_and_refresh_unchanged(client, h_admin1, app):
         goal = db.get(Goal, lg["id"])
         v1 = [97.0, 90.0, 14.0]
         assert sim.rank_key(goal, v1) == (sim.score(goal, v1),)
+        assert sim.rank_key(goal, v1, baseline=True) == (sim.score(goal, v1),)
         exps: list = []
         first = _finish(db, goal, exps, 1, v1, None)
         assert first.result == "刷新最佳"
@@ -188,6 +241,7 @@ def test_non_wake_rank_key_and_refresh_unchanged(client, h_admin1, app):
         goal = db.get(Goal, ag["id"])
         v = [8.0, 5.0]
         assert sim.rank_key(goal, v) == (sim.score(goal, v),)
+        assert sim.rank_key(goal, v, baseline=True) == (sim.score(goal, v),)
         assert optimization_hint(goal) is None
 
 

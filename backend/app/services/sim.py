@@ -324,12 +324,14 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
     return total
 
 
-def rank_key(goal: Goal, v: list | None, test_metrics=None) -> tuple[float, ...]:
+def rank_key(goal: Goal, v: list | None, test_metrics=None, *, baseline: bool = False) -> tuple[float, ...]:
     """实验优劣排序键（元组字典序，越小越好）。
 
     - 非语音唤醒任务：沿用 score() 的单值排序，行为不变；
     - 语音唤醒任务：(误唤醒约束差距, 唤醒率目标差距)。先保证误唤醒达标（整体误唤醒次数目标、
-      误唤醒测试集条件，以及唤醒率不低于基线的地板），再比较唤醒率目标与唤醒测试集条件。
+      误唤醒测试集条件，以及唤醒率不低于基线的地板），再比较唤醒率目标与唤醒测试集条件；
+    - baseline=True 表示初始基线（尚无测试集实测数据）：对应指标已有整体目标时忽略该指标的测试集条件差距；
+      该指标没有整体目标时条件本身就是目标，仍按缺数据计入（否则纯条件目标的基线不可被超越）。
     """
     if v is None or not v:
         return (1e9, 1e9)
@@ -346,15 +348,19 @@ def rank_key(goal: Goal, v: list | None, test_metrics=None) -> tuple[float, ...]
             constraint_gap += max(0.0, float(v[1]) - t) / max(0.01, abs(t - base_fw))
         else:
             constraint_gap += 2.0
-    constraint_gap += _condition_gap(conditions, test_metrics, "false_wake_count")
+    has_fw_target = len(targets) > 1 and targets[1] is not None
+    if not baseline or not has_fw_target:
+        constraint_gap += _condition_gap(conditions, test_metrics, "false_wake_count")
     wake_rate = float(v[0])
     if wake_rate < base_wake:
-        constraint_gap += (base_wake - wake_rate) / max(0.01, abs(base_wake))
+        constraint_gap += 1.0 + (base_wake - wake_rate) / max(0.01, abs(base_wake))
     objective_gap = 0.0
     if targets and targets[0] is not None:
         t = float(targets[0])
         objective_gap += max(0.0, t - wake_rate) / max(0.01, abs(t - base_wake))
-    objective_gap += _condition_gap(conditions, test_metrics, "wake_rate")
+    has_wake_target = bool(targets) and targets[0] is not None
+    if not baseline or not has_wake_target:
+        objective_gap += _condition_gap(conditions, test_metrics, "wake_rate")
     return (constraint_gap, objective_gap)
 
 
@@ -707,7 +713,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         best_exp = next((e for e in exps if e.serial == goal.top), None)
         best_tm = best_exp.test_metrics if best_exp is not None else None
     cur_key = rank_key(goal, v, tm)
-    best_key = rank_key(goal, goal.best, best_tm)
+    best_key = rank_key(goal, goal.best, best_tm, baseline=not goal.top)
     if v is None:
         status = "失败"
     elif cur_key < best_key:
