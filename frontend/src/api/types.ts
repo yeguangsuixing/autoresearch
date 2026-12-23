@@ -31,6 +31,12 @@ export interface TestKindOption {
   label: string
 }
 
+/** 项目类型下拉选项（视觉/声学/通用/语音唤醒/语音识别） */
+export interface TaskTypeOption {
+  value: string
+  label: string
+}
+
 /** 项目指标定义（后端按项目类型返回；legacy 项目也会返回 3 项） */
 export interface MetricDef {
   key: string
@@ -144,6 +150,8 @@ export interface Project {
   task_type?: string
   /** 项目类型中文标签（视觉/声学/通用/语音唤醒/语音识别） */
   task_type_label?: string
+  /** 项目类型可修改选项（仅属主返回；缺省时前端回退内置列表） */
+  task_type_options?: TaskTypeOption[]
   /** 指标定义（含格式、方向、条件指标映射等） */
   metric_defs?: MetricDef[]
   /** 测试集类型下拉选项 */

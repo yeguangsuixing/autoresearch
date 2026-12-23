@@ -68,6 +68,10 @@ class TestDeleteBody(BaseModel):
     path: str = ""  # 可选：同时给出时按「名称 + 路径」精确匹配
 
 
+class TaskTypeBody(BaseModel):
+    task_type: str
+
+
 class ConfirmBody(BaseModel):
     brief: str | None = None
 
@@ -668,6 +672,11 @@ def delete_test(project_id: int, body: TestDeleteBody, user: User = Depends(get_
     return proj_svc.delete_test(db, user, project_id, body.name, body.path)
 
 
+@router.put("/projects/{project_id}/task-type")
+def update_task_type(project_id: int, body: TaskTypeBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.update_task_type(db, user, project_id, body.task_type)
+
+
 @router.post("/projects/{project_id}/messages")
 def project_message(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.project_message(db, user, project_id, body.text)
@@ -687,6 +696,23 @@ def _goal_create_response(request: Request, db: Session, user: User, goal) -> di
     return detail
 
 
+
+@router.get("/goals/{goal_id}/brief/status")
+def goal_brief_status(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """目标简报后台生成状态（前端轮询）：running / elapsed_seconds / error / brief。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return goal_svc.goal_brief_status(goal.id, db)
+
+
+@router.post("/goals/{goal_id}/brief/generate")
+def goal_brief_generate(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重新启动目标简报后台生成（失败重试）；目标不在「待开始」或未启用模型时 409。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return goal_svc.generate_goal_brief_async(
+        request.app.state, user, goal.id, request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
+
 @router.post("/goals")
 def create_goal(body: GoalBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal = goal_svc.create_goal(
@@ -703,7 +729,6 @@ def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Dep
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
     return _goal_create_response(request, db, user, goal)
-
 
 @router.get("/goals/{goal_id}")
 def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -870,23 +895,6 @@ def experiments(goal_id: int, status: str | None = None, q: str | None = None, p
 def goal_logs(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     g = goal_svc.get_goal_or_404(db, user, goal_id)
     return {"logs": (g.log or [])[:200]}
-
-
-@router.get("/goals/{goal_id}/brief/status")
-def goal_brief_status(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """目标简报后台生成状态（前端轮询）：running / elapsed_seconds / error / brief。"""
-    goal = goal_svc.get_owned_goal(db, user, goal_id)
-    return goal_svc.goal_brief_status(goal.id, db)
-
-
-@router.post("/goals/{goal_id}/brief/generate")
-def goal_brief_generate(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """重新启动目标简报后台生成（失败重试）；目标不在「待开始」或未启用模型时 409。"""
-    goal = goal_svc.get_owned_goal(db, user, goal_id)
-    return goal_svc.generate_goal_brief_async(
-        request.app.state, user, goal.id, request.app.state.settings,
-        transport=getattr(request.app.state, "llm_transport", None),
-    )
 
 
 @router.post("/goals/{goal_id}/agent-plan")
@@ -1210,3 +1218,25 @@ def bind_project_test_env(project_id: int, body: ProjectTrainingEnvBody, user: U
     project.test_env_id = body.env_id
     db.commit()
     return {"ok": True, "test_env_id": project.test_env_id}
+
+
+@router.put("/projects/chat-drafts/{draft_id}/training-env")
+def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    draft.env_id = body.env_id
+    db.commit()
+    return _draft_response(db, user, draft, request.app.state.settings)
+
+
+@router.put("/projects/chat-drafts/{draft_id}/test-env")
+def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/切换/解绑测试环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    draft.test_env_id = body.env_id
+    db.commit()
+    return _draft_response(db, user, draft, request.app.state.settings)
