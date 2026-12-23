@@ -50,8 +50,8 @@
 
         <p v-if="error" class="failure-box" role="alert" data-testid="goal-edit-error">{{ error }}</p>
 
-        <div class="row" style="justify-content: flex-end; margin-top: 10px">
-          <button type="button" data-testid="goal-edit-cancel" :disabled="saving" @click="emit('update:modelValue', false)">取消</button>
+        <div class="dialog-actions">
+          <button type="button" class="small" data-testid="goal-edit-cancel" :disabled="saving" @click="emit('update:modelValue', false)">取消</button>
           <button type="submit" class="primary" data-testid="goal-edit-save" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
         </div>
       </form>
@@ -200,6 +200,7 @@ async function save() {
 </script>
 
 <style scoped>
+.dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .edit-metric {
   margin: 6px 0;
   padding: 6px 9px;

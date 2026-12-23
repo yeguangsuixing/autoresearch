@@ -9,6 +9,7 @@
     <div v-if="tab === 'config'">
       <div v-if="loading" class="empty">加载中…</div>
       <form v-else autocomplete="off" novalidate @submit.prevent="saveConfig">
+        <h4 class="group-title">连接与模型</h4>
         <label>
           服务商预设（OpenAI 兼容）
           <select v-model="presetId" data-testid="provider-preset" @change="applyPreset">
@@ -33,8 +34,15 @@
         </label>
         <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
-          <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，演示可点下方按钮'" autocomplete="new-password" />
+          <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，可在「更多」中使用演示配置'" autocomplete="new-password" />
         </label>
+        <div class="field-action">
+          <small class="muted">保存前可先验证端点、模型与密钥是否可用。</small>
+          <button type="button" class="small" data-testid="test-agent" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连接' }}</button>
+        </div>
+        <p v-if="testResult" :class="testResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="test-result">
+          {{ testResult.ok ? `连接成功 · ${testResult.model} · ${testResult.latency_ms} ms · 回复「${testResult.reply}」` : `连接失败：${testResult.error}` }}
+        </p>
         <label>
           模型上下文窗口（tokens）<em class="req-dot">必填</em>
           <input
@@ -52,12 +60,13 @@
         <p v-if="settings.data?.configured && settings.data?.context_ready === false" class="warn-box" data-testid="context-missing-note">
           当前配置尚未填写模型上下文窗口，Agent 对话 / 目标 / 协调者派发都会被拒绝（409）。请填写后保存。
         </p>
+        <h4 class="group-title">系统提示词</h4>
         <label>
           公共 System Prompt
           <textarea id="instruction" v-model="form.system_prompt" rows="4" required></textarea>
         </label>
         <details class="adv-box" data-testid="advanced-options">
-          <summary>高级调用参数（默认值已填好，可按需调整）</summary>
+          <summary>高级调用参数（温度 / 输出 / 压缩 / 工具轮次）</summary>
           <div class="form-grid">
             <label>
               温度 temperature
@@ -101,17 +110,19 @@
             </label>
           </div>
         </details>
-        <div class="between">
-          <div class="row">
-            <button type="button" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
-            <button type="button" data-testid="test-agent" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连接' }}</button>
-            <button type="button" @click="tab = 'prompts'">编辑场景 Prompt</button>
+        <div class="dialog-actions">
+          <details class="more-menu" data-testid="settings-more-actions">
+            <summary class="more-trigger" title="更多配置操作" aria-label="更多配置操作">更多 ⋯</summary>
+            <div class="more-list">
+              <button type="button" class="small" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
+              <button type="button" class="small" @click="tab = 'prompts'">编辑场景 Prompt</button>
+            </div>
+          </details>
+          <div class="actions-right">
+            <button type="button" class="small" data-testid="settings-cancel" @click="close">取消</button>
+            <button type="submit" class="primary" data-testid="save-agent" :disabled="saving">{{ saving ? '保存中…' : '保存配置' }}</button>
           </div>
-          <button type="submit" class="primary" data-testid="save-agent" :disabled="saving">{{ saving ? '保存中…' : '保存配置' }}</button>
         </div>
-        <p v-if="testResult" :class="testResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="test-result">
-          {{ testResult.ok ? `连接成功 · ${testResult.model} · ${testResult.latency_ms} ms · 回复「${testResult.reply}」` : `连接失败：${testResult.error}` }}
-        </p>
         <p v-if="error" class="error-text" role="alert" data-testid="settings-error">{{ error }}</p>
       </form>
     </div>
@@ -126,12 +137,18 @@
           </select>
         </div>
         <textarea v-model="templates[selectedRole]" rows="7" data-testid="role-template" @input="notice = '有未保存的修改'"></textarea>
-        <div class="between" style="margin-top: 8px">
-          <div class="row">
-            <button type="button" data-testid="reset-role" @click="resetRole">恢复当前默认</button>
-            <button type="button" data-testid="preview-role" @click="doPreview">预览拼装</button>
+        <div class="dialog-actions">
+          <details class="more-menu" data-testid="prompt-more-actions">
+            <summary class="more-trigger" title="更多模板操作" aria-label="更多模板操作">更多 ⋯</summary>
+            <div class="more-list">
+              <button type="button" class="small danger" data-testid="reset-role" @click="confirmResetRole">恢复当前默认</button>
+              <button type="button" class="small" data-testid="preview-role" @click="doPreview">预览拼装</button>
+            </div>
+          </details>
+          <div class="actions-right">
+            <button type="button" class="small" data-testid="settings-cancel-prompts" @click="close">取消</button>
+            <button type="button" class="primary" data-testid="save-role" @click="saveTemplate">保存场景模板</button>
           </div>
-          <button type="button" class="primary" data-testid="save-role" @click="saveTemplate">保存场景模板</button>
         </div>
         <small data-testid="role-notice">{{ notice }}</small>
         <details v-if="previewText" open style="margin-top: 10px">
@@ -139,9 +156,9 @@
           <pre class="plain" data-testid="role-preview">{{ previewText }}</pre>
         </details>
       </section>
-      <div class="between">
+      <div class="between prompt-footnote">
         <small>五套模板分别用于：新建项目、修改项目、新建目标、协调者派发实验、协调者对话。</small>
-        <button type="button" @click="tab = 'config'">返回 Agent 配置</button>
+        <button type="button" class="link small" @click="tab = 'config'">← 返回 Agent 配置</button>
       </div>
     </div>
   </el-dialog>
@@ -150,6 +167,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import type { AgentPreset, AgentTestResult } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
@@ -351,6 +369,23 @@ async function saveConfig() {
   }
 }
 
+function close() {
+  visible.value = false
+}
+
+async function confirmResetRole() {
+  try {
+    await ElMessageBox.confirm('恢复当前场景的默认模板会覆盖尚未保存的修改，确定继续？', '恢复默认模板', {
+      type: 'warning',
+      confirmButtonText: '恢复',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  await resetRole()
+}
+
 async function saveTemplate() {
   if (!templates.value[selectedRole.value]?.trim()) {
     notice.value = '场景模板不能为空'
@@ -396,4 +431,17 @@ async function doPreview() {
 .adv-box summary { cursor: pointer; font-size: 13px; color: #33475f; font-weight: 600; user-select: none; }
 .adv-box[open] summary { margin-bottom: 4px; }
 .span-all { grid-column: 1 / -1; }
+.group-title { margin: 16px 0 6px; font-size: 13px; color: #33475f; letter-spacing: .2px; }
+.group-title:first-of-type { margin-top: 2px; }
+.field-action { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -2px 0 8px; flex-wrap: wrap; }
+.dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.actions-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.more-menu { position: relative; }
+.more-trigger { display: inline-flex; align-items: center; gap: 4px; list-style: none; cursor: pointer; padding: 3px 8px; border: 1px solid #d7e0ec; border-radius: 9px; font-size: 12px; color: #667890; background: #fff; user-select: none; }
+.more-trigger::-webkit-details-marker { display: none; }
+.more-trigger:hover { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-menu[open] .more-trigger { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-list { position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 150px; padding: 6px; background: #fff; border: 1px solid #dde6f2; border-radius: 10px; box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35); }
+.more-list button { text-align: left; white-space: nowrap; }
+.prompt-footnote { margin-top: 10px; }
 </style>
