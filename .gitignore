@@ -14,3 +14,7 @@ e2e/playwright-report/
 .env
 
 e2e/visual/
+
+backend/_t.txt
+backend/_p.txt
+backend/_j.xml
