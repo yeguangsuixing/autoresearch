@@ -743,9 +743,11 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     session.wait_tid_text("review-selected-path", search_path)
     assert "1 个匹配文件" in session.tid("review-stats").inner_text()
     assert session.tid("review-selected-path").inner_text() == search_path
+    session.tid("review-more-actions").click()  # 折叠/换行等低频操作收进「更多 ⋯」，先展开
     session.tid("review-fold-all").click()
     session.page.wait_for_function("() => document.querySelectorAll('.hunk-body').length === 0")
     assert session.page.locator(".hunk-body").count() == 0
+    session.tid("review-more-actions").click()
     session.tid("review-expand-all").click()
     session.page.wait_for_function("() => document.querySelectorAll('.hunk-body').length >= 1")
     assert session.page.locator(".hunk-body").count() >= 1
@@ -753,6 +755,7 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     session.tid("review-split-toggle").click()
     session.page.wait_for_function("() => document.querySelectorAll('.hunk-body.unified').length >= 1")
     assert session.page.locator(".hunk-body.unified").count() >= 1
+    session.tid("review-more-actions").click()
     session.tid("review-wrap-toggle").click()
     session.page.wait_for_function("() => document.querySelectorAll('.hunk-body.nowrap').length >= 1")
     assert session.page.locator(".hunk-body.nowrap").count() >= 1

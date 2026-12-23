@@ -1,0 +1,173 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('../src/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+}))
+
+vi.mock('element-plus/es/components/message/index', () => ({
+  ElMessage: { success: vi.fn(), error: vi.fn() },
+}))
+
+vi.mock('element-plus/es/components/message-box/index', () => ({
+  ElMessageBox: { confirm: vi.fn() },
+}))
+
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { api } from '../src/api/client'
+import ReportDrawer from '../src/components/ReportDrawer.vue'
+
+function reportData(unstarted = false) {
+  return {
+    mode: 'sim',
+    experiment: { id: 5, progress: 100, stage: '训练', kind_name: '参数调整', warm: false, mode: 'sim' },
+    goal_id: 1,
+    project_id: 2,
+    project_name: '唤醒项目',
+    goal_name: '提升唤醒率',
+    domain: 0,
+    metric_names: [],
+    target: [],
+    guide: '',
+    header: {
+      id: 5,
+      serial: 12,
+      title: '参数调整',
+      status: '失败',
+      live: false,
+      unstarted,
+      benchmark: null,
+      time: '2026-01-01 10:00',
+      duration: '12 分钟',
+      parent_label: '基线',
+      agent_slot: 1,
+      metrics: null,
+      prev: [],
+    },
+    sections: [
+      {
+        key: 'plan',
+        title: '四、实验方案与具体改动',
+        author: 'executor',
+        blocks: [
+          { type: 'p', text: '调整学习率与批次大小。' },
+          { type: 'diff', lines: ['-lr = 0.001', '+lr = 0.0005'] },
+        ],
+      },
+    ],
+  }
+}
+
+const OpsStub = {
+  name: 'ExperimentOpsDialog',
+  props: { modelValue: Boolean, experimentId: [Number, String], serial: Number },
+  template: '<div class="ops-stub" :data-open="String(modelValue)"></div>',
+}
+
+const AgentStub = {
+  name: 'ExperimentAgentDialog',
+  props: { modelValue: Boolean, experimentId: [Number, String], serial: Number },
+  template: '<div class="agent-stub" :data-open="String(modelValue)"></div>',
+}
+
+function mountDrawer(unstarted = false) {
+  vi.mocked(api.get).mockResolvedValue(reportData(unstarted) as any)
+  return mount(ReportDrawer, {
+    props: { modelValue: true, experimentId: 5 },
+    global: {
+      stubs: {
+        teleport: true,
+        ExperimentOpsDialog: OpsStub,
+        ExperimentAgentDialog: AgentStub,
+      },
+    },
+  })
+}
+
+describe('ReportDrawer 顶部按钮层级', () => {
+  beforeEach(() => {
+    vi.mocked(api.get).mockReset()
+    vi.mocked(api.post).mockReset()
+    vi.mocked(ElMessageBox.confirm).mockReset()
+  })
+
+  it('顶部只留高频动作 + 「更多 ⋯」，低频操作收进菜单且 testid 保留', async () => {
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    const topBar = wrapper.find('.report-actions')
+    expect(topBar.exists()).toBe(true)
+    expect(topBar.find('[data-testid="open-exp-agent"]').exists()).toBe(true)
+    const more = topBar.find('[data-testid="report-more-actions"]')
+    expect(more.exists()).toBe(true)
+    expect(more.find('[data-testid="open-exp-ops"]').exists()).toBe(true)
+    // 未启动实验才有重派，且收在「更多」里
+    expect(more.find('[data-testid="redispatch-exp"]').exists()).toBe(false)
+
+    // 顶部动作行最多 3 个可见按钮（Agent 过程 + 更多）
+    const directButtons = Array.from(topBar.element.children).filter((el) => el.tagName === 'BUTTON')
+    expect(directButtons.length).toBeLessThanOrEqual(3)
+  })
+
+  it('抽屉唯一 primary 是「展开变更审阅」，关闭按钮降为 small', async () => {
+    const wrapper = mountDrawer()
+    await flushPromises()
+    const primaries = wrapper.findAll('button.primary')
+    expect(primaries).toHaveLength(1)
+    expect(primaries[0].attributes('data-testid')).toBe('open-review')
+    expect(wrapper.find('[data-testid="report-close"]').classes()).toContain('small')
+    expect(wrapper.find('[data-testid="report-close-bottom"]').classes()).toContain('small')
+
+    await wrapper.find('[data-testid="open-review"]').trigger('click')
+    expect(wrapper.emitted('open-review')?.[0]).toEqual([5])
+  })
+
+  it('「Agent 过程」「运维」仍能打开对应对话框，点击后菜单收起', async () => {
+    const wrapper = mountDrawer()
+    await flushPromises()
+    const details = wrapper.find('[data-testid="report-more-actions"]').element as HTMLDetailsElement
+    details.open = true
+    await wrapper.find('[data-testid="open-exp-ops"]').trigger('click')
+    expect(details.open).toBe(false)
+    expect(wrapper.find('.ops-stub').attributes('data-open')).toBe('true')
+
+    await wrapper.find('[data-testid="open-exp-agent"]').trigger('click')
+    expect(wrapper.find('.agent-stub').attributes('data-open')).toBe('true')
+  })
+
+  it('重派为 danger 且必须先二次确认；取消则不调用接口', async () => {
+    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
+    const wrapper = mountDrawer(true)
+    await flushPromises()
+
+    const btn = wrapper.find('[data-testid="redispatch-exp"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.classes()).toEqual(expect.arrayContaining(['danger', 'small']))
+
+    await btn.trigger('click')
+    await flushPromises()
+    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+    expect(api.post).not.toHaveBeenCalled()
+    expect(wrapper.emitted('redispatch')).toBeUndefined()
+  })
+
+  it('确认重派后才调用接口并通知外层刷新', async () => {
+    vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm' as any)
+    const wrapper = mountDrawer(true)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="redispatch-exp"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/experiments/5/redispatch', {})
+    expect(wrapper.emitted('redispatch')?.[0]).toEqual([5])
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
+  })
+
+  it('关闭按钮（顶部 / 底部）都能关闭抽屉', async () => {
+    const wrapper = mountDrawer()
+    await flushPromises()
+    await wrapper.find('[data-testid="report-close"]').trigger('click')
+    await wrapper.find('[data-testid="report-close-bottom"]').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[false], [false]])
+  })
+})
