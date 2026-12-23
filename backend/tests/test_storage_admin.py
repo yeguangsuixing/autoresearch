@@ -1,6 +1,19 @@
+from sqlalchemy import select
 import asyncio
 
 from app.core.events import EventBus
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clear_storage_scan_cache():
+    """存储扫描有 60 秒缓存；用例间造文件后必须失效，否则读到上一例的结果。"""
+    from app.services.storage import invalidate_firm_cache
+
+    invalidate_firm_cache()
+    yield
+    invalidate_firm_cache()
 
 
 def test_storage_permissions_and_no_fake_capacity(client, h_admin1, h_member1, h_admin2):
@@ -266,3 +279,40 @@ def test_storage_delete_guard_blocks_paths_outside_workspace(app):
         assert outside.exists()
     finally:
         outside.unlink(missing_ok=True)
+
+
+def test_storage_environments_split_local_and_remote(client, h_admin1, app):
+    """存储按运行环境统计：本地一条，每个训练环境各一条；远端不可达时给出状态而不是报错。"""
+    from app.models import TrainingEnv, User
+
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert isinstance(d["environments"], list) and d["environments"]
+    local = d["environments"][0]
+    assert local["kind"] == "local" and local["status"] == "ok"
+    assert isinstance(local["capacity_gb"], (int, float)) and local["capacity_gb"] > 0
+    assert local["orbit_used_gb"] is not None and local["reclaimable_gb"] is not None
+
+    with app.state.session_factory() as db:
+        owner = db.scalar(select(User).where(User.email == "admin1@test.local"))
+        env = TrainingEnv(
+            owner_id=owner.id, name="离线训练机", host="127.0.0.1", port=1,
+            username="root", remote_root="/data/orbit", reference_dir="/data/ref",
+        )
+        db.add(env)
+        db.commit()
+        env_id = env.id
+
+    try:
+        d2 = client.get("/api/v1/storage", headers=h_admin1).json()
+        ids = [e["id"] for e in d2["environments"]]
+        assert 0 in ids and env_id in ids
+        remote = next(e for e in d2["environments"] if e["id"] == env_id)
+        assert remote["kind"] == "remote" and remote["name"] == "离线训练机"
+        # 连接被拒：状态标为不可达，容量为 None，不影响页面其它数据
+        assert remote["status"] == "unreachable" and remote["capacity_gb"] is None
+    finally:
+        with app.state.session_factory() as db:
+            row = db.get(TrainingEnv, env_id)
+            if row is not None:
+                db.delete(row)
+                db.commit()

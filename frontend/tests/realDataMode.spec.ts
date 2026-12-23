@@ -305,7 +305,7 @@ describe('StorageView 真实磁盘展示', () => {
     const bar = wrapper.find('.bar > span')
     expect(bar.attributes('style')).toContain('width: 0%')
     expect(wrapper.text()).not.toContain('存储水位达到 85% 预警阈值')
-    const rows = wrapper.findAll('tbody tr')
+    const rows = wrapper.find('[data-testid="storage-assets"]').findAll('tbody tr')
     expect(rows[0].text()).toContain('—')
     expect(rows[1].text()).toContain('—')
     expect(wrapper.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()

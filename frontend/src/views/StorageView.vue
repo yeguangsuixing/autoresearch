@@ -5,6 +5,7 @@
       <div class="between">
         <h2 style="margin: 0">
           企业磁盘
+          <small class="muted" style="font-weight: 400; font-size: 12px">全部运行环境合计</small>
           <span v-if="data.simulated === true" class="tag gray" data-testid="storage-simulated">模拟容量</span>
         </h2>
         <span class="tag gray">{{ data.can_manage ? '企业管理员可操作' : '仅企业管理员可操作' }}</span>
@@ -38,8 +39,39 @@
       <p v-if="data.can_manage && growNote" class="muted" data-testid="storage-grow-note" style="margin: 4px 0 0">{{ growNote }}</p>
       <p v-if="data.can_manage && cleanupNote" class="muted" data-testid="storage-cleanup-note" style="margin: 4px 0 0">{{ cleanupNote }}</p>
       <p style="font-size: 12px" class="muted">达到 85% 自动回收到 70%；中间文件锁定时停止回收，受保护的 Checkpoint 不会被删除。</p>
+      <h3 style="margin: 12px 0 6px; font-size: 14px">按运行环境统计</h3>
       <div class="scroll">
-        <table>
+        <table data-testid="storage-envs">
+          <thead>
+            <tr>
+              <th>运行环境</th><th>状态</th><th>容量 GB</th><th>已用 GB</th>
+              <th>Orbit 占用</th><th>受保护</th><th>可回收</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="env in environments" :key="'env-' + env.id" :data-testid="'storage-env-' + env.id">
+              <td>
+                {{ env.name }}
+                <br /><small class="muted">{{ env.host }}<template v-if="env.root"> · {{ env.root }}</template></small>
+              </td>
+              <td>
+                <span class="tag" :class="env.status === 'ok' ? 'best' : 'gray'">
+                  {{ env.status === 'ok' ? '在线' : (env.status === 'unknown' ? '未知' : '不可达') }}
+                </span>
+              </td>
+              <td>{{ gbText(env.capacity_gb) }}</td>
+              <td>{{ gbText(env.used_gb) }}</td>
+              <td>{{ gbText(env.orbit_used_gb) }}</td>
+              <td>{{ gbText(env.protected_gb) }}</td>
+              <td>{{ env.reclaimable_gb === null || env.reclaimable_gb === undefined ? '需在远端执行' : gbText(env.reclaimable_gb) }}</td>
+            </tr>
+            <tr v-if="!environments.length"><td colspan="7">尚未配置运行环境</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3 style="margin: 12px 0 6px; font-size: 14px">本机工作目录资产组</h3>
+      <div class="scroll">
+        <table data-testid="storage-assets">
           <thead><tr><th>资产组</th><th>占用 GB</th><th>策略</th></tr></thead>
           <tbody>
             <tr><td>数据及受保护成果（含 {{ data.protected_checkpoints }} 个 Checkpoint）</td><td>{{ gbText(data.protected_gb) }}</td><td><span class="tag best">禁止删除</span></td></tr>
@@ -109,6 +141,11 @@ function gbText(v: any): string {
 }
 
 /** 是否具备真实容量数据（used_gb 与 capacity_gb 都有效且容量 > 0）；缺失时不做任何计算/比较 */
+const environments = computed(() => {
+  const list = (data.value as any)?.environments
+  return Array.isArray(list) ? list : []
+})
+
 const hasCapacity = computed(() => {
   const d: any = data.value
   if (!d) return false
