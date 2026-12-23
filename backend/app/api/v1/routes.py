@@ -63,6 +63,11 @@ class TestKindBody(BaseModel):
     kind: str = ""
 
 
+class TestDeleteBody(BaseModel):
+    name: str
+    path: str = ""  # 可选：同时给出时按「名称 + 路径」精确匹配
+
+
 class ConfirmBody(BaseModel):
     brief: str | None = None
 
@@ -656,6 +661,11 @@ def append_test(project_id: int, body: TestBody, user: User = Depends(get_curren
 @router.put("/projects/{project_id}/tests/{index}/kind")
 def update_test_kind(project_id: int, index: int, body: TestKindBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.update_test_kind(db, user, project_id, index, body.kind)
+
+
+@router.delete("/projects/{project_id}/tests")
+def delete_test(project_id: int, body: TestDeleteBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.delete_test(db, user, project_id, body.name, body.path)
 
 
 @router.post("/projects/{project_id}/messages")

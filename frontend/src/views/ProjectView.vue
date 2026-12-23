@@ -22,64 +22,101 @@
         <table>
           <thead><tr><th>名称 / 类别</th><th>来源</th><th>目录</th><th>权重</th><th>采样占比</th></tr></thead>
           <tbody>
-            <tr v-for="(r, i) in project.dataset.rows" :key="i">
+            <tr v-for="(r, i) in pagedDatasetRows" :key="datasetStart + i">
               <td>{{ r[0] }} / {{ r[1] }}</td>
               <td>{{ ['本地', 'Agent 生成', '公网'][Number(r[4])] }}</td>
               <td><span class="code-inline">{{ r[2] }}</span></td>
               <td>{{ r[3] }}</td>
               <td>{{ ratioOf(project.dataset.rows, r) }}</td>
             </tr>
+            <tr v-if="!pagedDatasetRows.length"><td colspan="5" class="empty">尚无训练数据目录。</td></tr>
           </tbody>
         </table>
+      </div>
+      <div class="review-pager" data-testid="dataset-pager">
+        <button class="small" data-testid="dataset-prev" :disabled="datasetPage <= 1" @click="goDatasetPage(-1)">‹ 上一页</button>
+        <el-select
+          :model-value="datasetPageSize"
+          size="small"
+          style="width: 112px"
+          data-testid="dataset-page-size"
+          @change="(v: any) => setDatasetPageSize(Number(v))"
+        >
+          <el-option v-for="n in PAGE_SIZES" :key="n" :label="`${n} 条 / 页`" :value="n" />
+        </el-select>
+        <button class="small" data-testid="dataset-next" :disabled="datasetPage >= datasetPages" @click="goDatasetPage(1)">下一页 ›</button>
+        <small class="muted" data-testid="dataset-page-info">{{ pagerText(datasetRangeStart, datasetRangeEnd, datasetTotal, datasetPage, datasetPages) }}</small>
       </div>
       <small>按目录相对权重采样，验证与测试集不参与。追加数据会生成新的 D 版本，仅影响之后派发的实验；已派发实验保留启动时的数据快照。</small>
     </section>
 
     <section class="panel">
-      <div class="row" style="justify-content: space-between">
-        <h2 style="margin: 0">独立测试集</h2>
-        <small>只追加，不覆盖既有集合、指标或历史实验。</small>
-      </div>
-      <div class="row" style="margin-top: 8px; flex-wrap: wrap; align-items: center">
-        <template v-for="(t, i) in project.tests" :key="i">
-          <span style="display: inline-flex; align-items: center; gap: 4px; margin-right: 8px">
-            <span class="tag gray">T{{ i + 1 }} · {{ t[0] }}（{{ t[1] }}）</span>
-            <span class="tag" :class="kindTagClass(testKind(t))" :data-testid="'project-test-kind-' + i">{{ testKindLabel(testKind(t), project.test_kind_options) }}</span>
-            <select
-              v-if="project.mine && project.task_type === 'wake_word'"
-              :value="testKind(t)"
-              :data-testid="'test-kind-' + i"
-              :disabled="testKindBusy === i"
-              @change="changeTestKind(i, ($event.target as HTMLSelectElement).value, $event.target as HTMLSelectElement)"
-            >
-              <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-          </span>
-          <span v-if="testDesc(t)" class="muted" data-testid="project-test-desc" style="margin-right: 8px">描述：{{ testDesc(t) }}</span>
-        </template>
-      </div>
-      <div v-if="project.mine" class="row" style="margin-top: 10px; flex-wrap: wrap">
-        <input v-model.trim="newTestName" data-testid="add-test-name" placeholder="测试集名称，例如 噪声场景" style="width: 200px" />
-        <input v-model.trim="newTestPath" data-testid="add-test-path" placeholder="独立目录，例如 /data/test_noise" style="width: 240px" />
-        <input v-model.trim="newTestDesc" data-testid="add-test-desc" placeholder="描述（可选）" maxlength="300" style="width: 200px" />
-        <select v-if="project.task_type === 'wake_word'" v-model="newTestKind" data-testid="add-test-kind">
-          <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-        </select>
-        <button data-testid="append-test-btn" :disabled="testBusy" @click="appendTest">追加测试集</button>
-        <button data-testid="check-tests-btn" :disabled="testChecking" @click="checkTests">{{ testChecking ? '校验中…' : '校验测试集' }}</button>
-        <small v-if="testError" style="color: #b0322c" data-testid="test-error">{{ testError }}</small>
-      </div>
-      <div v-if="testCheck || testCheckError" style="margin-top: 10px" data-testid="test-check-panel">
-        <small data-testid="test-check-msg" :class="testCheckError ? '' : 'muted'" :style="testCheckError ? 'color: #b0322c' : ''">{{ testCheckError || testCheckMessage }}</small>
-        <div v-if="testCheck && testCheck.items.length" style="margin-top: 6px">
-          <div v-for="(it, i) in testCheck.items" :key="i" class="row" data-testid="test-check-item" style="gap: 6px; margin: 4px 0; flex-wrap: wrap">
-            <span class="tag" :class="checkTagClass(it)">{{ checkIcon(it) }}</span>
-            <b>{{ it.name }}</b>
-            <span class="code-inline">{{ it.path }}</span>
-            <small v-if="it.description" class="muted">{{ it.description }}</small>
-            <small v-if="it.error" style="color: #b0322c">{{ it.error }}</small>
-          </div>
+      <div class="between">
+        <div class="row" style="gap: 8px">
+          <h2 style="margin: 0">独立测试集</h2>
+          <span class="tag gray" data-testid="project-tests-count">共 {{ testsTotal }} 个</span>
         </div>
+        <div class="row" style="gap: 8px">
+          <small>只追加，不覆盖既有集合、指标或历史实验。</small>
+          <button v-if="project.mine" class="primary" data-testid="open-append-test" @click="openTestDialog">＋ 追加测试集</button>
+        </div>
+      </div>
+      <div class="scroll" style="margin-top: 8px">
+        <table data-testid="project-tests-table">
+          <thead><tr><th>名称</th><th>目录</th><th>描述</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="(t, i) in pagedTests" :key="testsStart + i">
+              <td>
+                <b>T{{ testsStart + i + 1 }} · {{ t[0] }}</b>
+                <span class="tag" :class="kindTagClass(testKind(t))" :data-testid="'project-test-kind-' + (testsStart + i)">{{ testKindLabel(testKind(t), project.test_kind_options) }}</span>
+              </td>
+              <td><span class="code-inline">{{ t[1] }}</span></td>
+              <td style="white-space: normal; min-width: 120px">
+                <span v-if="testDesc(t)" data-testid="project-test-desc">{{ testDesc(t) }}</span>
+                <span v-else class="muted">—</span>
+              </td>
+              <td>
+                <div class="row" style="gap: 6px">
+                  <select
+                    v-if="project.mine && project.task_type === 'wake_word'"
+                    :value="testKind(t)"
+                    :data-testid="'test-kind-' + (testsStart + i)"
+                    :disabled="testKindBusy === testsStart + i"
+                    @change="changeTestKind(testsStart + i, ($event.target as HTMLSelectElement).value, $event.target as HTMLSelectElement)"
+                  >
+                    <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                  <button
+                    v-if="project.mine"
+                    class="small"
+                    :data-testid="'project-test-delete-' + (testsStart + i)"
+                    :disabled="testDeleting !== null"
+                    @click="deleteTest(t, testsStart + i)"
+                  >
+                    {{ testDeleting === testsStart + i ? '删除中…' : '删除' }}
+                  </button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!pagedTests.length">
+              <td colspan="4" class="empty">{{ testsTotal ? '本页暂无数据' : '尚无独立测试集，点击「＋ 追加测试集」添加。' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="review-pager" data-testid="tests-pager">
+        <button class="small" data-testid="tests-prev" :disabled="testsPage <= 1" @click="goTestsPage(-1)">‹ 上一页</button>
+        <el-select
+          :model-value="testsPageSize"
+          size="small"
+          style="width: 112px"
+          data-testid="tests-page-size"
+          @change="(v: any) => setTestsPageSize(Number(v))"
+        >
+          <el-option v-for="n in PAGE_SIZES" :key="n" :label="`${n} 条 / 页`" :value="n" />
+        </el-select>
+        <button class="small" data-testid="tests-next" :disabled="testsPage >= testsPages" @click="goTestsPage(1)">下一页 ›</button>
+        <small class="muted" data-testid="tests-page-info">{{ pagerText(testsRangeStart, testsRangeEnd, testsTotal, testsPage, testsPages) }}</small>
       </div>
     </section>
 
@@ -222,6 +259,56 @@
         </div>
       </form>
     </el-dialog>
+    <el-dialog
+      v-model="testOpen"
+      title="追加独立测试集"
+      width="min(560px, 96vw)"
+      destroy-on-close
+      data-testid="append-test-dialog"
+      @closed="resetTestForm"
+    >
+      <p class="muted" style="margin-top: 0">
+        只追加，不覆盖既有集合、指标或历史实验；追加会生成新的配置版本，旧目标与旧实验保留启动时的快照。
+      </p>
+      <label>
+        测试集名称
+        <input v-model.trim="newTestName" data-testid="add-test-name" placeholder="例如 噪声场景" maxlength="80" />
+      </label>
+      <label>
+        独立目录
+        <input v-model.trim="newTestPath" data-testid="add-test-path" placeholder="例如 /data/test_noise" maxlength="300" />
+      </label>
+      <label>
+        描述（可选）
+        <input v-model.trim="newTestDesc" data-testid="add-test-desc" placeholder="例如 噪声场景，仅用于最终验收" maxlength="300" />
+      </label>
+      <label v-if="project.task_type === 'wake_word'">
+        测试集类型
+        <select v-model="newTestKind" data-testid="add-test-kind">
+          <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
+      <p v-if="testError" role="alert" data-testid="test-error" style="color: #b0322c; margin: 6px 0 0">{{ testError }}</p>
+      <div v-if="testCheck || testCheckError" style="margin-top: 8px; max-height: 240px; overflow: auto" data-testid="test-check-panel">
+        <small data-testid="test-check-msg" :class="testCheckError ? '' : 'muted'" :style="testCheckError ? 'color: #b0322c' : ''">{{ testCheckError || testCheckMessage }}</small>
+        <div v-if="testCheck && testCheck.items.length" style="margin-top: 6px">
+          <div v-for="(it, i) in testCheck.items" :key="i" class="row" data-testid="test-check-item" style="gap: 6px; margin: 4px 0; flex-wrap: wrap">
+            <span class="tag" :class="checkTagClass(it)">{{ checkIcon(it) }}</span>
+            <b>{{ it.name }}</b>
+            <span class="code-inline">{{ it.path }}</span>
+            <small v-if="it.description" class="muted">{{ it.description }}</small>
+            <small v-if="it.error" style="color: #b0322c">{{ it.error }}</small>
+          </div>
+        </div>
+      </div>
+      <div class="row" style="justify-content: flex-end; margin-top: 14px">
+        <button data-testid="check-tests-btn" :disabled="testChecking" @click="checkTests">{{ testChecking ? '校验中…' : '校验测试集' }}</button>
+        <button data-testid="append-test-cancel" :disabled="testBusy" @click="testOpen = false">取消</button>
+        <button class="primary" data-testid="append-test-btn" :disabled="testBusy" @click="appendTest">
+          {{ testBusy ? '追加中…' : '追加测试集' }}
+        </button>
+      </div>
+    </el-dialog>
     <DatasetEditorDialog
       v-model="datasetOpen"
       :rows="project.dataset.rows"
@@ -236,10 +323,12 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, listTrainingEnvs } from '../api/client'
-import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
+import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TestItem, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
@@ -261,6 +350,8 @@ const newTestName = ref('')
 const newTestPath = ref('')
 const newTestDesc = ref('')
 const newTestKind = ref('wake')
+const testOpen = ref(false)
+const testDeleting = ref<number | null>(null)
 const testKindBusy = ref<number | null>(null)
 const testBusy = ref(false)
 const testError = ref('')
@@ -279,6 +370,68 @@ const profileValues = ref<string[]>(['', '', '', '', '', ''])
 const profileSaving = ref(false)
 const profileError = ref('')
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
+
+/* ---------- 手写分页（不引入 el-pagination，复用全局 .review-pager 样式） ---------- */
+const PAGE_SIZES = [5, 10, 20]
+
+function usePager<T>(items: ComputedRef<T[]>, defaultSize = 5) {
+  const pageSize = ref(defaultSize)
+  const page = ref(1)
+  const total = computed(() => items.value.length)
+  const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+  const start = computed(() => (page.value - 1) * pageSize.value)
+  const rows = computed(() => items.value.slice(start.value, start.value + pageSize.value))
+  const rangeStart = computed(() => (total.value ? start.value + 1 : 0))
+  const rangeEnd = computed(() => Math.min(total.value, start.value + pageSize.value))
+  // 数据变少或每页数量变化后把页码夹回有效范围
+  watch([total, pageSize], () => {
+    if (page.value > pages.value) page.value = pages.value
+    if (page.value < 1) page.value = 1
+  })
+  function setPageSize(n: number) {
+    pageSize.value = PAGE_SIZES.includes(Number(n)) ? Number(n) : defaultSize
+    page.value = 1
+  }
+  function go(delta: number) {
+    const next = page.value + delta
+    if (next < 1 || next > pages.value) return
+    page.value = next
+  }
+  return { pageSize, page, total, pages, start, rows, rangeStart, rangeEnd, setPageSize, go }
+}
+
+const datasetItems = computed<(string | number)[][]>(() => (project.value?.dataset.rows || []) as (string | number)[][])
+const {
+  page: datasetPage,
+  pageSize: datasetPageSize,
+  total: datasetTotal,
+  pages: datasetPages,
+  start: datasetStart,
+  rows: pagedDatasetRows,
+  rangeStart: datasetRangeStart,
+  rangeEnd: datasetRangeEnd,
+  setPageSize: setDatasetPageSize,
+  go: goDatasetPage,
+} = usePager(datasetItems)
+
+const testItems = computed<TestItem[]>(() => (project.value?.tests || []) as TestItem[])
+const {
+  page: testsPage,
+  pageSize: testsPageSize,
+  total: testsTotal,
+  pages: testsPages,
+  start: testsStart,
+  rows: pagedTests,
+  rangeStart: testsRangeStart,
+  rangeEnd: testsRangeEnd,
+  setPageSize: setTestsPageSize,
+  go: goTestsPage,
+} = usePager(testItems)
+
+function pagerText(start: number, end: number, total: number, page: number, pages: number): string {
+  const range = total ? `第 ${start}-${end} 条 / 共 ${total} 条` : '共 0 条'
+  return `${range} · 第 ${page} / ${pages} 页`
+}
 
 function testDesc(t: any): string {
   if (!Array.isArray(t)) return ''
@@ -613,6 +766,23 @@ async function editProject() {
   }
 }
 
+function openTestDialog() {
+  testError.value = ''
+  testCheck.value = null
+  testCheckError.value = ''
+  testOpen.value = true
+}
+
+function resetTestForm() {
+  newTestName.value = ''
+  newTestPath.value = ''
+  newTestDesc.value = ''
+  newTestKind.value = 'wake'
+  testError.value = ''
+  testCheck.value = null
+  testCheckError.value = ''
+}
+
 async function appendTest() {
   testError.value = ''
   if (!project.value) return
@@ -629,15 +799,49 @@ async function appendTest() {
     }
     if (project.value.task_type === 'wake_word') body.kind = newTestKind.value
     project.value = await api.post(`/projects/${project.value.id}/tests`, body)
-    newTestName.value = ''
-    newTestPath.value = ''
-    newTestDesc.value = ''
-    newTestKind.value = 'wake'
+    testOpen.value = false
+    resetTestForm()
     ElMessage.success('已追加独立测试集；旧目标与旧实验不受影响')
+    await load()
+    // 追加上一条后跳到末页，便于确认新行
+    testsPage.value = testsPages.value
   } catch (e) {
     testError.value = errText(e)
   } finally {
     testBusy.value = false
+  }
+}
+
+async function deleteTest(t: TestItem, index: number) {
+  const p = project.value
+  if (!p || testDeleting.value !== null) return
+  const name = String((t && t[0]) ?? '').trim()
+  if (!name) return
+  try {
+    await ElMessageBox.confirm(
+      `删除后该测试集不再参与后续实验；已派发实验与旧目标保留启动时的测试集快照。确认删除「${name}」？`,
+      '删除测试集',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  testDeleting.value = index
+  try {
+    const res = await deleteProjectTest(p.id, name)
+    if (res && Array.isArray((res as any).tests)) {
+      // 后端返回更新后的项目 DTO，先就地刷新，再拉一次保证聚合字段（版本、目标等）一致
+      project.value = res as Project
+      syncSelectedEnv()
+      syncSelectedTestEnv()
+    }
+    ElMessage.success(`已删除测试集「${name}」`)
+    await load()
+  } catch (e) {
+    // 409（目标仍引用）/ 404（已不存在）均展示后端中文 detail
+    ElMessage.error(errText(e))
+  } finally {
+    testDeleting.value = null
   }
 }
 

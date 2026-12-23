@@ -1,4 +1,4 @@
-import type { ProjectTestsCheck, TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
+import type { Project, ProjectTestsCheck, TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
 
 const TOKEN_KEY = 'orbit_token'
 
@@ -92,6 +92,14 @@ export function bindProjectTestEnv(projectId: number, envId: number | null): Pro
 /** 校验项目当前配置版本的独立测试集路径在测试环境（或回退的训练环境）中是否存在 */
 export function checkProjectTests(projectId: number): Promise<ProjectTestsCheck> {
   return api.post<ProjectTestsCheck>(`/projects/${projectId}/tests/check`, {})
+}
+
+/**
+ * 删除项目的独立测试集（按名称匹配）。
+ * 成功返回更新后的项目 DTO；目标仍引用该测试集时后端返回 409（detail 为中文说明），不存在返回 404。
+ */
+export function deleteProjectTest(projectId: number, name: string): Promise<Project> {
+  return request<Project>('DELETE', `/projects/${projectId}/tests`, { name })
 }
 
 async function throwStreamError(res: Response): Promise<never> {

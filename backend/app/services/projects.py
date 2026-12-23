@@ -981,7 +981,7 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str, 
 
 
 def update_test_kind(db: Session, user: User, project_id: int, index: int, kind: str) -> dict:
-    """修改既有测试集的类型（唤醒 / 误唤醒 / 普通），生成新的配置版本（测试集只追加不删除）。"""
+    """修改既有测试集的类型（唤醒 / 误唤醒 / 普通），生成新的配置版本（历史版本只读不变）。"""
     project = get_owned_project(db, user, project_id)
     prev = current_version(db, project)
     tests = copy.deepcopy(prev.tests or [])
@@ -1009,6 +1009,65 @@ def update_test_kind(db: Session, user: User, project_id: int, index: int, kind:
     project.current_version_id = ver.id
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.test_kind",
                     detail={"project_id": project.id, "index": index, "name": name, "kind": norm}))
+    db.commit()
+    db.refresh(project)
+    return project_dto(db, project, user)
+
+
+def delete_test(db: Session, user: User, project_id: int, name: str, path: str = "") -> dict:
+    """删除一个独立测试集并生成新的配置版本。
+
+    - 仅项目属主可操作（不存在 / 不可见 404，非属主 403）；
+    - 按名称匹配，同时给出 path 时按「名称 + 路径」精确匹配；
+    - 目标（含已归档目标）仍引用该测试集时拒绝删除（409）；
+    - 历史配置版本保持只读不变，只把项目指向新版本。
+    """
+    from app.db.base import utcnow
+
+    project = get_owned_project(db, user, project_id)
+    name = (name or "").strip()
+    path = (path or "").strip().rstrip("/")
+    if not name and not path:
+        raise HTTPException(status_code=422, detail="测试集名称不能为空")
+    prev = current_version(db, project)
+    tests = copy.deepcopy(prev.tests or [])
+
+    def matched(item) -> bool:
+        t_name, t_path, _ = test_parts(item)
+        if name and t_name != name:
+            return False
+        if path and t_path.rstrip("/") != path:
+            return False
+        return True
+
+    hits = [i for i, t in enumerate(tests) if matched(t)]
+    if not hits:
+        raise HTTPException(status_code=404, detail="测试集不存在")
+
+    # 目标引用写的是删除前的整条快照，按名称（或显式给出的路径）判定引用关系
+    def referenced(item) -> bool:
+        t_name, t_path, _ = test_parts(item)
+        if name and t_name == name:
+            return True
+        return bool(path) and t_path.rstrip("/") == path
+
+    goals = db.scalars(select(Goal).where(Goal.project_id == project.id).order_by(Goal.id)).all()
+    if any(referenced(t) for g in goals for t in (g.tests or [])):
+        raise HTTPException(status_code=409, detail="该测试集已被目标引用，不能删除")
+
+    drop = set(hits)
+    kept = [t for i, t in enumerate(tests) if i not in drop]
+    ver = ProjectConfigVersion(
+        project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
+        metric_names=list(prev.metric_names) if prev.metric_names else None,
+        task_type=version_task_type(prev, project),
+        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=kept, brief=prev.brief,
+    )
+    db.add(ver)
+    db.flush()
+    project.current_version_id = ver.id
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.test_delete",
+                    detail={"project_id": project.id, "name": name, "version": ver.version, "at": str(utcnow())}))
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)

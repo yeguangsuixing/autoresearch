@@ -88,8 +88,8 @@
       </div>
       <p v-if="resourceNote" class="muted" data-testid="target-resource-note" style="margin: 4px 0 0">{{ resourceNote }}</p>
       <div v-if="canUseGpu && mode === 'GPU'" style="margin-top: 8px">
-        <div v-for="g in gpuList" :key="g.index" class="row" style="margin: 5px 0">
-          <label style="margin: 0; width: 150px">
+        <div v-for="g in gpuList" :key="g.index" class="row gpu-row">
+          <label class="gpu-name" :title="g.label">
             <input v-model="gpuUse[g.index]" type="checkbox" :data-testid="'gpu-use-' + g.index" /> {{ g.label }}
           </label>
           <span>每卡</span>
@@ -574,4 +574,17 @@ async function submit() {
 .error-text { color: #b0322c; }
 .cond-box { border: 1px solid #e3eaf4; border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: #fafcff; }
 .cond-preview { display: block; margin-top: 4px; }
+/* GPU rows: keep name on one line, let it shrink with ellipsis, never wrap the row */
+.gpu-row { flex-wrap: nowrap; margin: 5px 0; }
+.gpu-row > span { flex: 0 0 auto; white-space: nowrap; }
+.gpu-row > input { flex: 0 0 auto; }
+.gpu-row > label {
+  margin: 0;
+  flex: 0 1 auto;
+  min-width: 140px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 </style>
