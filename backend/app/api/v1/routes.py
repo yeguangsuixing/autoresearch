@@ -859,6 +859,13 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
     return _fresh_goal_detail(db, user, goal_id)
 
 
+@router.post("/goals/{goal_id}/slots/{slot}/unfreeze")
+def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动解冻单个槽位（只释放冻结，不停止实验）。"""
+    goal_svc.unfreeze_slot(db, user, goal_id, slot)
+    return _fresh_goal_detail(db, user, goal_id)
+
+
 @router.get("/goals/{goal_id}/coordinator/messages")
 def coordinator_messages(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import coordinator as coord_svc

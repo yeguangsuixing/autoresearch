@@ -19,7 +19,7 @@
           :data-testid="'ds-note-' + i"
           :placeholder="r.source === 1 ? '生成规则、种子' : r.source === 2 ? 'HTTPS 地址及授权说明（空格分隔）' : '备注（可选）'"
         />
-        <button type="button" class="small danger" :data-testid="'ds-remove-' + i" @click="local.splice(i, 1)">移除</button>
+        <button type="button" class="small danger" :data-testid="'ds-remove-' + i" title="移除该训练目录" aria-label="移除该训练目录" @click="confirmRemove(i)">移除</button>
         <div style="grid-column: 1 / -1; font-size: 11px; color: #7e8ea3; margin: -2px 0 4px">
           采样占比：<b>{{ ratioOf(local, r) }}</b>
         </div>
@@ -27,10 +27,10 @@
       <div v-if="!local.length" class="empty"><small>尚无训练数据目录，请点击「添加目录」。</small></div>
     </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="dataset-error" style="margin-top: 8px">{{ error }}</div>
-    <div class="between" style="margin-top: 12px">
-      <button type="button" data-testid="dataset-add" @click="addRow">＋ 添加目录</button>
-      <div class="row">
-        <button type="button" @click="emit('update:modelValue', false)">取消</button>
+    <div class="between dialog-foot">
+      <button type="button" class="small" data-testid="dataset-add" @click="addRow">＋ 添加目录</button>
+      <div class="dialog-actions">
+        <button type="button" class="small" @click="emit('update:modelValue', false)">取消</button>
         <button type="button" class="primary" data-testid="dataset-save" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
       </div>
     </div>
@@ -40,6 +40,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api } from '../api/client'
 import { errText, ratioOf } from '../utils/format'
 
@@ -87,6 +88,21 @@ function addRow() {
   local.value.push({ name: '', category: '', path: '', weight: 1, source: 0, note: '' })
 }
 
+async function confirmRemove(i: number) {
+  const row = local.value[i]
+  const label = row?.name?.trim() || row?.path?.trim() || `第 ${i + 1} 个目录`
+  try {
+    await ElMessageBox.confirm(`将从训练配方中移除「${label}」，保存后生效。确定移除？`, '移除训练目录', {
+      type: 'warning',
+      confirmButtonText: '移除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  local.value.splice(i, 1)
+}
+
 async function save() {
   error.value = ''
   if (!local.value.length) {
@@ -108,3 +124,8 @@ async function save() {
   }
 }
 </script>
+
+<style scoped>
+.dialog-foot { margin-top: 12px; }
+.dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+</style>

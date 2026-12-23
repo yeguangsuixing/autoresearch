@@ -39,7 +39,7 @@
             @change="switchIdentity"
           >
             <el-option
-              v-for="a in auth.accounts"
+              v-for="a in identityAccounts"
               :key="a.id"
               :label="`${a.firm_name} / ${a.name}`"
               :value="a.id"
@@ -76,6 +76,23 @@ import { errText } from './utils/format'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+// 演示账号列表由后端白名单接口返回；若当前部署未开启 seed_demo，接口会返回空数组，
+// 下拉框就会退化成显示用户 id（例如 "1"）。这里兜底成"当前登录人"，保证可读。
+const identityAccounts = computed(() => {
+  if (auth.accounts.length) return auth.accounts
+  const u = auth.user
+  if (!u) return []
+  return [{
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    firm_id: u.firm_id ?? null,
+    firm_name: u.firm_name || '当前账号',
+    role_name: '',
+    demo_password: '',
+  }]
+})
 const settings = useSettingsStore()
 const ui = useUiStore()
 

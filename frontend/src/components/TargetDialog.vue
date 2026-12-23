@@ -14,7 +14,7 @@
             <select v-model="r.key" :data-testid="'req-type-' + ri" style="min-width: 260px" @change="onReqTypeChange(r)">
               <option v-for="o in reqTypeOptions" :key="o.key" :value="o.key">{{ o.label }}</option>
             </select>
-            <button type="button" class="small" :data-testid="'req-remove-' + ri" @click="removeRequirement(ri)">删除</button>
+            <button type="button" class="small danger" :data-testid="'req-remove-' + ri" title="删除这条目标要求" aria-label="删除这条目标要求" @click="removeRequirement(ri)">删除</button>
           </div>
 
           <div v-if="isCondReq(r)" class="row req-tests" style="flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; align-items: center">
@@ -110,10 +110,10 @@
         {{ totalText }}
       </p>
       <p v-if="error" class="error-text" role="alert" data-testid="target-error">{{ error }}</p>
-      <div class="between">
+      <div class="between dialog-foot">
         <small>创建后需手动点击「开始研究」，不会自动消耗资源。</small>
-        <div class="row">
-          <button type="button" @click="emit('update:modelValue', false)">取消</button>
+        <div class="dialog-actions">
+          <button type="button" class="small" @click="emit('update:modelValue', false)">取消</button>
           <button type="submit" class="primary" data-testid="target-submit" :disabled="saving">{{ saving ? '提交中…' : previousGoal ? '创建修订目标' : '创建目标' }}</button>
         </div>
       </div>
@@ -665,6 +665,8 @@ async function submit() {
 </script>
 
 <style scoped>
+.dialog-foot { margin-top: 12px; }
+.dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .error-text { color: #b0322c; }
 .req-box { border: 1px solid #e3eaf4; border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: #fafcff; }
 .req-preview { display: block; margin-top: 4px; }

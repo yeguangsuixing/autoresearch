@@ -9,20 +9,25 @@
         <button class="primary" data-testid="review-back" @click="close">返回报告</button>
       </div>
 
-      <div class="row" style="margin-top: 10px">
+      <div class="row review-tools" style="margin-top: 10px">
         <span class="tag gray" data-testid="review-scope-label">当前实验改动</span>
         <input
           v-model.trim="q"
+          class="review-search"
           data-testid="review-search"
           placeholder="搜索文件路径或代码关键词，例如 stage_39"
-          style="flex: 1; min-width: 200px"
           @keyup.enter="reloadAll"
         />
-        <button data-testid="review-search-btn" @click="reloadAll">搜索</button>
-        <button data-testid="review-split-toggle" @click="split = !split">{{ split ? '切换统一视图' : '切换左右对照' }}</button>
-        <button data-testid="review-fold-all" @click="foldAll">全部折叠</button>
-        <button data-testid="review-expand-all" @click="expandPage">展开本页</button>
-        <button data-testid="review-wrap-toggle" @click="wrap = !wrap">{{ wrap ? '关闭换行' : '自动换行' }}</button>
+        <button class="small" data-testid="review-search-btn" @click="reloadAll">搜索</button>
+        <button class="small" :class="{ on: split }" data-testid="review-split-toggle" @click="split = !split">{{ split ? '左右对照' : '统一视图' }}</button>
+        <details class="more-menu" data-testid="review-more-actions">
+          <summary class="more-trigger" title="更多视图操作" aria-label="更多视图操作">更多 ⋯</summary>
+          <div class="more-list" @click="closeMore">
+            <button class="small" data-testid="review-fold-all" @click="foldAll">全部折叠</button>
+            <button class="small" data-testid="review-expand-all" @click="expandPage">展开本页</button>
+            <button class="small" data-testid="review-wrap-toggle" @click="wrap = !wrap">{{ wrap ? '关闭换行' : '自动换行' }}</button>
+          </div>
+        </details>
       </div>
 
       <div v-if="isSimulated" class="draft-banner" data-testid="review-simulated-note" style="margin-top: 8px">
@@ -59,8 +64,8 @@
             <b data-testid="review-selected-path">{{ data.selected.path }}</b>
             <div class="row">
               <small>+{{ data.selected.additions }} / −{{ data.selected.deletions }} · {{ data.selected.hunks_total }} 个变更块</small>
-              <button class="small" :disabled="data.selected.index <= 0" @click="selectFile(data.selected.index - 1)">‹ 上一文件</button>
-              <button class="small" :disabled="data.selected.index >= data.files.length - 1" @click="selectFile(data.selected.index + 1)">下一文件 ›</button>
+              <button class="icon-btn" data-testid="review-prev-file" :disabled="data.selected.index <= 0" title="上一个文件" aria-label="上一个文件" @click="selectFile(data.selected.index - 1)">‹</button>
+              <button class="icon-btn" data-testid="review-next-file" :disabled="data.selected.index >= data.files.length - 1" title="下一个文件" aria-label="下一个文件" @click="selectFile(data.selected.index + 1)">›</button>
             </div>
           </div>
 
@@ -94,9 +99,9 @@
           </div>
 
           <div class="review-pager">
-            <button :disabled="data.selected.page <= 1" data-testid="review-prev" @click="goPage(data.selected.page - 1)">‹ 上一页</button>
+            <button class="small" :disabled="data.selected.page <= 1" data-testid="review-prev" @click="goPage(data.selected.page - 1)">‹ 上一页</button>
             <span>第 {{ data.selected.page }} / {{ data.selected.total_pages }} 页 · 每页 {{ data.selected.page_size }} 个变更块</span>
-            <button :disabled="data.selected.page >= data.selected.total_pages" data-testid="review-next" @click="goPage(data.selected.page + 1)">下一页 ›</button>
+            <button class="small" :disabled="data.selected.page >= data.selected.total_pages" data-testid="review-next" @click="goPage(data.selected.page + 1)">下一页 ›</button>
           </div>
         </div>
         <div v-else class="empty">选择左侧文件查看变更</div>
@@ -203,7 +208,70 @@ function expandPage() {
   openSet.value = new Set(data.value?.selected?.hunks.map((h) => h.index) || [])
 }
 
+/** 收进「更多 ⋯」的低频操作点击后自动收起菜单 */
+function closeMore(e: MouseEvent) {
+  const d = (e.currentTarget as HTMLElement | null)?.closest('details') as HTMLDetailsElement | null
+  if (d) d.open = false
+}
+
 function close() {
   emit('update:modelValue', false)
 }
 </script>
+
+<style scoped>
+.review-tools { gap: 8px; }
+.review-search { flex: 1; min-width: 200px; }
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #dce5ef;
+  border-radius: 6px;
+  background: #fff;
+  color: #9aa7b8;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) { border-color: #b9cdf0; background: #f7faff; color: #2455cc; }
+.icon-btn:disabled { opacity: .5; cursor: default; }
+.more-menu { position: relative; }
+.more-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  cursor: pointer;
+  padding: 3px 8px;
+  border: 1px solid #d7e0ec;
+  border-radius: 9px;
+  font-size: 12px;
+  color: #667890;
+  background: #fff;
+  user-select: none;
+}
+.more-trigger::-webkit-details-marker { display: none; }
+.more-trigger:hover { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-menu[open] .more-trigger { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 140px;
+  padding: 6px;
+  background: #fff;
+  border: 1px solid #dde6f2;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35);
+}
+.more-list button { text-align: left; white-space: nowrap; }
+</style>

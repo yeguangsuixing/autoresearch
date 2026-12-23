@@ -2,7 +2,8 @@
 import { computed } from 'vue'
 import type { GoalDetail } from '../api/types'
 
-const props = defineProps<{ goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live'> }>()
+const props = defineProps<{ goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live'>; unfreezingSlot?: number | null }>()
+const emit = defineEmits<{ (e: 'unfreeze', slot: number): void }>()
 
 const rows = computed(() => {
   const { n, slots, held, live } = props.goal
@@ -29,7 +30,18 @@ const rows = computed(() => {
           <span v-if="row.frozen" class="frozen-badge">人工冻结</span>
         </div>
         <template v-if="row.frozen">
-          <small class="frozen-note">已停止派发，等待恢复</small>
+          <div class="slot-foot">
+            <small class="frozen-note">已停止派发，等待恢复</small>
+            <button
+              class="small"
+              type="button"
+              :data-testid="'unfreeze-slot-' + row.slot"
+              :disabled="unfreezingSlot === row.slot"
+              @click="emit('unfreeze', row.slot)"
+            >
+              {{ unfreezingSlot === row.slot ? '解冻中…' : '解冻' }}
+            </button>
+          </div>
         </template>
         <template v-else-if="row.exp">
           <span>EXP-{{ row.exp.serial }} · {{ row.exp.stage || '阶段未上报' }} · {{ row.exp.progress }}%</span>
@@ -72,6 +84,7 @@ const rows = computed(() => {
   white-space: nowrap;
 }
 .frozen-note { color: #9a6a33; }
+.slot-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .warning { background: #fff5df; color: #883c08; border-color: #e7ad55; }
 progress { width: 100%; height: 8px; accent-color: #2473cf; }
 </style>
