@@ -7,7 +7,9 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, User
+from app.models import (
+    AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, TrainingEnv, User,
+)
 
 # 真实磁盘采集口径：
 # - capacity_gb / used_gb / free_gb：WORKSPACE_DIR 所在分区的真实容量与占用（本机磁盘）；
@@ -25,6 +27,101 @@ DISK_SOURCE_NOTE = (
     "容量与占用来自 WORKSPACE_DIR 所在磁盘的实时统计；受保护量与可回收量按企业工作目录与 "
     "Checkpoint 记录实算（含 env_id 非空的真实实验）。"
 )
+
+
+ENV_CACHE_SECONDS = 60
+ENV_SSH_TIMEOUT = 6.0
+_ENV_DISK_CACHE: dict[int, tuple[float, dict]] = {}
+
+
+def _parse_df(output: str) -> dict:
+    """解析 ``df -Pk`` 的末行：1024 块 -> GB。"""
+    for line in reversed((output or "").strip().splitlines()):
+        parts = line.split()
+        if len(parts) >= 4 and parts[1].isdigit() and parts[2].isdigit() and parts[3].isdigit():
+            gb = 1024 ** 2  # 1024-blocks -> GB
+            return {
+                "capacity_gb": round(int(parts[1]) / gb, 1),
+                "used_gb": round(int(parts[2]) / gb, 1),
+                "free_gb": round(int(parts[3]) / gb, 1),
+            }
+    return {}
+
+
+def _parse_du_kb(output: str) -> int | None:
+    """解析 ``du -sk`` 输出（KB）。"""
+    for line in (output or "").strip().splitlines():
+        parts = line.split()
+        if parts and parts[0].isdigit():
+            return int(parts[0]) * 1024
+    return None
+
+
+def _remote_disk(env: TrainingEnv, settings) -> dict:
+    """通过 SSH 采集远端磁盘容量与 remote_root 占用（带 60 秒缓存，失败返回 unreachable）。"""
+    now = time.monotonic()
+    cached = _ENV_DISK_CACHE.get(env.id)
+    if cached and now - cached[0] < ENV_CACHE_SECONDS:
+        return dict(cached[1])
+    result = {"status": "unreachable", "capacity_gb": None, "used_gb": None, "free_gb": None,
+              "orbit_used_gb": None, "error": ""}
+    try:
+        from app.services import remote_ssh, training_env
+
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+        root = str(env.remote_root or "/tmp/orbit").rstrip("/") or "/"
+        quoted = "'" + root.replace("'", "'\\''") + "'"
+        res = remote_ssh.run(
+            target,
+            f"df -Pk {quoted} | tail -n 1; echo __DU__; du -sk {quoted} 2>/dev/null | tail -n 1",
+            timeout=ENV_SSH_TIMEOUT,
+            max_output=4000,
+        )
+        if res.exit_code != 0:
+            result["error"] = (res.stderr or "").strip()[:200] or f"退出码 {res.exit_code}"
+            _ENV_DISK_CACHE[env.id] = (now, dict(result))
+            return result
+        head, _, tail = (res.stdout or "").partition("__DU__")
+        disk = _parse_df(head)
+        used_bytes = _parse_du_kb(tail)
+        result.update(disk)
+        result["status"] = "ok" if disk else "unreachable"
+        if used_bytes is not None:
+            result["orbit_used_gb"] = round(used_bytes / 1024 ** 3, 3)
+    except Exception as exc:  # noqa: BLE001 远端不可达不阻断页面
+        result["error"] = str(exc)[:200]
+    _ENV_DISK_CACHE[env.id] = (now, dict(result))
+    return result
+
+
+def _protected_for_env(db: Session, firm_id: int, env_id: int | None) -> dict:
+    """按运行环境统计受保护 Checkpoint（env_id 为 None 表示本地/模拟）。"""
+    # 两步查询：先取本企业受保护 Checkpoint（表很小），再按 id 取实验，避免和大表做大 join
+    cps = db.scalars(
+        select(Checkpoint).where(Checkpoint.firm_id == firm_id, Checkpoint.protected.is_(True))
+    ).all()
+    if not cps:
+        return {"protected_checkpoints": 0, "protected_gb": 0.0}
+    exp_ids = {cp.experiment_id for cp in cps}
+    exps = {e.id: e for e in db.scalars(select(Experiment).where(Experiment.id.in_(exp_ids))).all()}
+    matched = []
+    for cp in cps:
+        exp = exps.get(cp.experiment_id)
+        if exp is None:
+            continue
+        if env_id is None:
+            if exp.env_id is None:
+                matched.append(cp)
+        elif exp.env_id == env_id:
+            matched.append(cp)
+    gb = sum(float(cp.size_mb or 0) for cp in matched) / 1024.0
+    return {"protected_checkpoints": len(matched), "protected_gb": round(gb, 3)}
+
+
+def _firm_envs(db: Session, firm_id: int) -> list[TrainingEnv]:
+    return db.scalars(
+        select(TrainingEnv).join(User, TrainingEnv.owner_id == User.id).where(User.firm_id == firm_id)
+    ).all()
 
 
 def _workspace_root(settings) -> Path | None:
@@ -134,6 +231,37 @@ def _reclaimable_files(db: Session, firm_id: int, root: Path | None) -> tuple[in
     return total, targets
 
 
+_FIRM_SCAN_CACHE: dict[int, tuple[float, dict]] = {}
+FIRM_SCAN_SECONDS = 60
+
+
+def _firm_scan(db: Session, firm_id: int, root: Path | None) -> dict:
+    """企业工作目录扫描结果（占用/可回收），60 秒缓存，避免每次打开存储页都扫全盘。"""
+    now = time.monotonic()
+    cached = _FIRM_SCAN_CACHE.get(firm_id)
+    if cached and now - cached[0] < FIRM_SCAN_SECONDS:
+        return dict(cached[1])
+    firm_bytes, firm_files = _firm_footprint(db, firm_id, root)
+    reclaim_bytes, targets = _reclaimable_files(db, firm_id, root)
+    result = {
+        "firm_bytes": firm_bytes,
+        "firm_files": firm_files,
+        "reclaim_bytes": reclaim_bytes,
+        "reclaim_files": len(targets),
+        "targets": targets,
+    }
+    _FIRM_SCAN_CACHE[firm_id] = (now, dict(result))
+    return result
+
+
+def invalidate_firm_cache(firm_id: int | None = None) -> None:
+    """清理后让缓存立即失效（供测试与手动清理调用）。"""
+    if firm_id is None:
+        _FIRM_SCAN_CACHE.clear()
+    else:
+        _FIRM_SCAN_CACHE.pop(firm_id, None)
+
+
 def _firm_footprint(db: Session, firm_id: int, root: Path | None) -> tuple[int, int]:
     total = 0
     files = 0
@@ -219,16 +347,64 @@ def storage_view(db: Session, user: User, settings=None) -> dict:
     stats = _real_protection(db, user.firm_id)
     root = _workspace_root(settings)
     disk = _disk_info(settings)
-    firm_bytes, firm_files = _firm_footprint(db, user.firm_id, root)
-    reclaim_bytes, targets = _reclaimable_files(db, user.firm_id, root)
+    scan = _firm_scan(db, user.firm_id, root)
+    firm_bytes, firm_files = scan["firm_bytes"], scan["firm_files"]
+    reclaim_bytes, targets = scan["reclaim_bytes"], scan["targets"]
     actions = ["toggle_lock", "toggle_auto"]
     if reclaim_bytes > 0:
         actions.append("cleanup")
-    return {
-        "firm_id": user.firm_id,
+
+    # 按运行环境分别统计：本地（模拟）算一个，每台 SSH 训练机各算一个
+    # 本地（模拟）环境的 Checkpoint 属于模拟产物，按既定口径不计入受保护量
+    local_prot = {"protected_gb": 0.0, "protected_checkpoints": 0}
+    environments: list[dict] = [{
+        "id": 0,
+        "kind": "local",
+        "name": "本地（模拟）",
+        "host": "本机",
+        "root": str(root) if root else "",
+        "status": "ok" if disk else "unknown",
         "capacity_gb": disk.get("capacity_gb"),
         "used_gb": disk.get("used_gb"),
         "free_gb": disk.get("free_gb"),
+        "orbit_used_gb": round(firm_bytes / 1024 ** 3, 3),
+        "protected_gb": local_prot["protected_gb"],
+        "protected_checkpoints": local_prot["protected_checkpoints"],
+        "reclaimable_gb": round(reclaim_bytes / 1024 ** 3, 3),
+        "reclaimable_files": len(targets),
+        "note": "",
+    }]
+    for env in _firm_envs(db, user.firm_id):
+        remote = _remote_disk(env, settings)
+        prot = _protected_for_env(db, user.firm_id, env.id)
+        environments.append({
+            "id": env.id,
+            "kind": "remote",
+            "name": env.name,
+            "host": f"{env.username}@{env.host}:{env.port}",
+            "root": env.remote_root or "",
+            "status": remote["status"],
+            "capacity_gb": remote["capacity_gb"],
+            "used_gb": remote["used_gb"],
+            "free_gb": remote["free_gb"],
+            "orbit_used_gb": remote["orbit_used_gb"],
+            "protected_gb": prot["protected_gb"],
+            "protected_checkpoints": prot["protected_checkpoints"],
+            "reclaimable_gb": None,
+            "reclaimable_files": None,
+            "note": "" if remote["status"] == "ok" else (remote["error"] or "远端不可达"),
+        })
+
+    def _sum(key: str) -> float | None:
+        vals = [e[key] for e in environments if isinstance(e.get(key), (int, float))]
+        return round(sum(vals), 1) if vals else None
+
+    return {
+        "firm_id": user.firm_id,
+        "environments": environments,
+        "capacity_gb": _sum("capacity_gb"),
+        "used_gb": _sum("used_gb"),
+        "free_gb": _sum("free_gb"),
         "disk_path": disk.get("disk_path", ""),
         "firm_used_gb": round(firm_bytes / 1024 ** 3, 3),
         "firm_used_bytes": firm_bytes,
@@ -302,6 +478,7 @@ def perform_action(db: Session, user: User, action: str, settings=None) -> dict:
         for base in _firm_roots(db, user.firm_id, root):
             _prune_empty_dirs(base, root)
         gb = round(size / 1024 ** 3, 3)
+        invalidate_firm_cache(user.firm_id)
         _append(acc, f"手动清理完成：删除 {removed} 个过期中间文件，释放约 {gb} GB")
         db.add(AuditLog(
             firm_id=user.firm_id, user_id=user.id, action="storage.cleanup",
