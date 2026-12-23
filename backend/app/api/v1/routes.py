@@ -717,6 +717,16 @@ def terminate_goal(goal_id: int, request: Request, user: User = Depends(get_curr
     return _fresh_goal_detail(db, user, goal_id)
 
 
+@router.delete("/goals/{goal_id}")
+def delete_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.delete_goal(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/archive")
+def archive_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.archive_goal(db, user, goal_id)
+
+
 @router.patch("/goals/{goal_id}/concurrency")
 def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload = {}
