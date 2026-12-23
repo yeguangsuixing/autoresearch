@@ -84,6 +84,8 @@ class TrainingEnv(Base):
     reference_dir = Column(String(500), nullable=False, default="")
     activate_cmd = Column(String(500), nullable=True)
     max_parallel = Column(Integer, nullable=True)  # 并发实验上限；None=不额外限制
+    # 实验工作目录模式：auto（优先 overlay → worktree → copy）| overlay | worktree | copy
+    workspace_mode = Column(String(20), nullable=True)
     note = Column(Text, nullable=True)
     last_status = Column(String(20), nullable=True)  # ok | error
     last_error = Column(Text, nullable=True)

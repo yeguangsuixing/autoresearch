@@ -20,6 +20,7 @@ from app.services import remote_ssh
 
 AUTH_TYPES = ("password", "key")
 DEFAULT_REMOTE_ROOT = "/tmp/orbit"
+WORKSPACE_MODES = ("auto", "overlay", "worktree", "copy")
 
 
 # ---------------------------------------------------------------- 凭据工具
@@ -77,6 +78,7 @@ def env_dto(env: TrainingEnv) -> dict:
         "reference_dir": env.reference_dir or "",
         "activate_cmd": env.activate_cmd,
         "max_parallel": env.max_parallel,
+        "workspace_mode": env.workspace_mode or "auto",
         "note": env.note,
         "last_status": env.last_status,
         "last_error": env.last_error,
@@ -228,6 +230,15 @@ def _validate_activate_cmd(value) -> str | None:
     return cmd
 
 
+def _validate_workspace_mode(value, default: str = "auto") -> str:
+    raw = str(value).strip().lower() if value is not None else default
+    if not raw:
+        raw = default
+    if raw not in WORKSPACE_MODES:
+        raise HTTPException(status_code=422, detail="工作目录模式仅支持 auto / overlay / worktree / copy")
+    return raw
+
+
 def _validate_max_parallel(value) -> int | None:
     if value is None or value == "":
         return None
@@ -274,6 +285,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
     reference_dir = _validate_reference_dir(payload.get("reference_dir"))
     activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"))
     note = _clean_optional(payload.get("note"))
     env = TrainingEnv(
         owner_id=user.id,
@@ -286,6 +298,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
         private_key_enc=encrypt_secret(private_key, key) if auth_type == "key" else None,
         passphrase_enc=encrypt_secret(passphrase, key) if (auth_type == "key" and passphrase) else None,
         remote_root=remote_root,
+        workspace_mode=workspace_mode,
         reference_dir=reference_dir,
         activate_cmd=activate_cmd,
         max_parallel=max_parallel,
@@ -321,6 +334,8 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         env.activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     if "max_parallel" in payload:
         env.max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    if "workspace_mode" in payload:
+        env.workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"), env.workspace_mode or "auto")
     if "note" in payload:
         env.note = _clean_optional(payload.get("note"))
 

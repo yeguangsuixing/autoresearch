@@ -1286,6 +1286,7 @@ class TrainingEnvBody(BaseModel):
     remote_root: str | None = None
     reference_dir: str | None = None
     activate_cmd: str | None = None
+    workspace_mode: str | None = None
     max_parallel: int | None = None
     note: str | None = None
 

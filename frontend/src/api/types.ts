@@ -494,6 +494,7 @@ export interface TrainingEnv {
   reference_dir: string
   activate_cmd: string | null
   max_parallel: number | null
+  workspace_mode?: TrainingEnvWorkspaceMode
   note: string | null
   last_status: 'ok' | 'error' | null
   last_error: string | null
@@ -504,6 +505,8 @@ export interface TrainingEnv {
 }
 
 /** 新建 / 更新训练环境的请求体；编辑时 password / private_key 留空表示保持原值 */
+export type TrainingEnvWorkspaceMode = "auto" | "overlay" | "worktree" | "copy"
+
 export interface TrainingEnvInput {
   name: string
   host: string
@@ -517,6 +520,7 @@ export interface TrainingEnvInput {
   reference_dir?: string
   activate_cmd?: string | null
   max_parallel?: number | null
+  workspace_mode?: TrainingEnvWorkspaceMode
   note?: string | null
 }
 

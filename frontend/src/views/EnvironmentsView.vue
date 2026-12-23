@@ -59,6 +59,7 @@
           <div><span>认证方式</span><span>{{ e.auth_type === 'key' ? 'SSH 私钥' : 'SSH 密码' }}</span></div>
           <div><span>远端工作目录</span><span>{{ e.remote_root || '—' }}</span></div>
           <div><span>参考工程目录</span><span>{{ e.reference_dir || '—' }}</span></div>
+          <div><span>工作目录模式</span><span>{{ workspaceModeLabel(e.workspace_mode) }}</span></div>
           <div><span>激活命令</span><span>{{ e.activate_cmd || '未配置' }}</span></div>
           <div><span>并发上限</span><span>{{ e.max_parallel ?? '不限制' }}</span></div>
           <div>
@@ -168,6 +169,19 @@
             <small class="env-hint">该机器上训练工程的固定路径，仅作只读参考。</small>
           </label>
         </div>
+        <label>
+          实验工作目录模式
+          <select v-model="form.workspace_mode" data-testid="env-workspace-mode-select">
+            <option value="auto">auto · 优先 overlay，其次 git worktree，最后复制</option>
+            <option value="overlay">overlay · 零复制，参考工程只读，改动写入实验目录</option>
+            <option value="worktree">git worktree · 参考工程需为 Git 仓库，每个实验独立工作树</option>
+            <option value="copy">copy · 复制轻量代码（单文件 128 KB / 300 个文件 / 6 MB 上限）</option>
+          </select>
+          <small class="env-hint">
+            auto 会按 overlay → worktree → copy 顺序自动选择；显式选择时失败会直接报错，不会静默降级。
+          </small>
+        </label>
+
 
         <label>
           环境激活命令（可选）
@@ -296,7 +310,7 @@ import {
   testTrainingEnv,
   updateTrainingEnv,
 } from '../api/client'
-import type { TrainingEnv, TrainingEnvInput, TrainingEnvProbe } from '../api/types'
+import type { TrainingEnv, TrainingEnvInput, TrainingEnvProbe, TrainingEnvWorkspaceMode } from '../api/types'
 import { errText } from '../utils/format'
 
 interface EnvForm {
@@ -312,6 +326,7 @@ interface EnvForm {
   reference_dir: string
   activate_cmd: string
   max_parallel: number | string
+  workspace_mode: TrainingEnvWorkspaceMode
   note: string
 }
 
@@ -321,6 +336,14 @@ interface TestResultView {
   message: string
   fingerprint?: string
   probe?: TrainingEnvProbe
+}
+
+function workspaceModeLabel(mode?: string | null): string {
+  const key = (mode || 'auto').toLowerCase()
+  if (key === 'overlay') return 'overlay（零复制）'
+  if (key === 'worktree') return 'git worktree'
+  if (key === 'copy') return '复制代码'
+  return 'auto（自动选择）'
 }
 
 function emptyForm(): EnvForm {
@@ -337,6 +360,7 @@ function emptyForm(): EnvForm {
     reference_dir: '',
     activate_cmd: '',
     max_parallel: '',
+    workspace_mode: 'auto',
     note: '',
   }
 }
@@ -435,6 +459,7 @@ function openEdit(e: TrainingEnv) {
     reference_dir: e.reference_dir || '',
     activate_cmd: e.activate_cmd || '',
     max_parallel: e.max_parallel ?? '',
+    workspace_mode: (e.workspace_mode || 'auto') as TrainingEnvWorkspaceMode,
     note: e.note || '',
   }
   dialogOpen.value = true
@@ -505,6 +530,7 @@ function buildPayload(): TrainingEnvInput | null {
     reference_dir: f.reference_dir.trim(),
     activate_cmd: f.activate_cmd.trim() || null,
     max_parallel: maxParallel,
+    workspace_mode: f.workspace_mode || 'auto',
     note: f.note.trim() || null,
   }
   if (f.auth_type === 'password') {

@@ -1,0 +1,57 @@
+........................................................................ [ 19%]
+........................................................................ [ 38%]
+........................................................................ [ 58%]
+...........FFFFF....F...F.F......F................FF.................... [ 77%]
+........................................................................ [ 96%]
+............                                                             [100%]
+================================== FAILURES ===================================
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_flow.py:320: assert False is True
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_flow.py:320: assert False is True
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_flow.py:320: assert False is True
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_flow.py:320: assert False is True
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_flow.py:320: assert False is True
+E   FileNotFoundError: [Errno 2] No such file
+
+The above exception was the direct cause of the following exception:
+E   app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E:\projects\_pr\backend\app\services\remote_ssh.py:515: app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E   FileNotFoundError: [Errno 2] No such file
+
+The above exception was the direct cause of the following exception:
+E   app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E:\projects\_pr\backend\app\services\remote_ssh.py:515: app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E   FileNotFoundError: [Errno 2] No such file
+
+The above exception was the direct cause of the following exception:
+E   app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E:\projects\_pr\backend\app\services\remote_ssh.py:515: app.services.remote_ssh.RemoteError: SSH ²Ù×÷Ê§°Ü£º[Errno 2] No such file
+E   assert False is True
+E:\projects\_pr\backend\tests\test_remote_ssh_live.py:393: assert False is True
+E   AssertionError: Â·¾¶²»´æÔÚ£º../ref
+    assert False is True
+E:\projects\_pr\backend\tests\test_remote_tools.py:551: AssertionError: Â·¾¶²»´æÔÚ£º../ref
+E   assert (False is True)
+E:\projects\_pr\backend\tests\test_remote_tools.py:589: assert (False is True)
+============================== warnings summary ===============================
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\testclient.py:1
+  E:\projects\autoresearch\backend\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_remote_flow.py::test_real_training_success_full_flow - asse...
+FAILED tests/test_remote_flow.py::test_real_training_nonzero_exit_code_fails
+FAILED tests/test_remote_flow.py::test_real_training_missing_metrics_fails - ...
+FAILED tests/test_remote_flow.py::test_real_training_vanished_process_fails
+FAILED tests/test_remote_flow.py::test_terminate_goal_interrupts_remote_experiment
+FAILED tests/test_remote_ssh_live.py::test_sftp_and_bash_share_remote_root - ...
+FAILED tests/test_remote_ssh_live.py::test_file_roundtrip - app.services.remo...
+FAILED tests/test_remote_ssh_live.py::test_missing_paths - app.services.remot...
+FAILED tests/test_remote_ssh_live.py::test_probe_environment - assert False i...
+FAILED tests/test_remote_tools.py::test_fake_ssh_e2e_tools - AssertionError: ...
+FAILED tests/test_remote_tools.py::test_fake_ssh_search_single_file_should_keep_matches

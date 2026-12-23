@@ -302,6 +302,15 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         "- 本目录位于远端训练主机上，是本次实验独立的工作目录；实验 Agent 只在本目录内修改代码或配置，不会改动参考训练工程目录。",
         f"- 初始化时从参考训练工程目录复制了 {seed['copied']} 个文本/代码文件（{seed['bytes'] / 1024:.1f} KB）；训练数据、权重、日志与大型文件不会复制。",
     ]
+    mode = str(seed.get("mode") or "copy")
+    mode_label = {
+        "overlay": "overlay（参考工程只读，改动与训练产物写入 upper/）",
+        "worktree": "git worktree（代码基线 HEAD" + (f" {seed.get('base_commit')}" if seed.get("base_commit") else "") + "；参考工程未提交改动不会带入）",
+        "copy": "复制轻量文本/代码（有文件数与体积上限）",
+    }.get(mode, mode)
+    lines.append(f"- 工作目录模式：{mode_label}")
+    if mode == "overlay":
+        lines.append("- 参考工程以只读 lowerdir 挂载；本实验的修改只写入本目录的 upper/，不会改动参考工程。")
     if seed.get("truncated"):
         lines.append(
             f"- 达到复制上限（{MAX_SEED_FILES} 个文件 / {MAX_SEED_TOTAL_BYTES // (1024 * 1024)} MB），其余文件未复制；需要时请从参考训练工程目录只读查看。"
@@ -325,6 +334,68 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
     return "\n".join(lines) + "\n"
 
 
+WS_MODES = ("auto", "overlay", "worktree", "copy")
+
+
+def workspace_mode_candidates(mode) -> list[str]:
+    requested = str(mode or "auto").strip().lower()
+    if requested not in WS_MODES:
+        requested = "auto"
+    return ["overlay", "worktree", "copy"] if requested == "auto" else [requested]
+
+
+def remote_overlay_script(remote_dir: str, source_dir: str) -> str:
+    """在远端用 overlay（fuse-overlayfs / root mount）挂一个参考工程只读、实验目录可写的合并视图。"""
+    src = shlex.quote(source_dir)
+    dst = shlex.quote(remote_dir)
+    return (
+        "set -u\n"
+        f"src={src}\n"
+        f"dst={dst}\n"
+        "if [ ! -d \"$src\" ]; then echo ORBIT_WS_ERROR=reference dir missing; exit 4; fi\n"
+        "mkdir -p \"$dst/upper\" \"$dst/work\" \"$dst/merged\" || { echo ORBIT_WS_ERROR=mkdir failed; exit 3; }\n"
+        "opts=\"lowerdir=$src,upperdir=$dst/upper,workdir=$dst/work\"\n"
+        "if command -v fuse-overlayfs >/dev/null 2>&1; then\n"
+        "  if fuse-overlayfs -o \"$opts\" \"$dst/merged\"; then echo ORBIT_WS_MODE=overlay; exit 0; fi\n"
+        "fi\n"
+        "if [ \"$(id -u)\" = \"0\" ] && mount -t overlay overlay -o \"$opts\" \"$dst/merged\"; then echo ORBIT_WS_MODE=overlay; exit 0; fi\n"
+        "if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && sudo mount -t overlay overlay -o \"$opts\" \"$dst/merged\"; then echo ORBIT_WS_MODE=overlay; exit 0; fi\n"
+        "umount \"$dst/merged\" 2>/dev/null || true\n"
+        "echo ORBIT_WS_ERROR=overlay unavailable; exit 5\n"
+    )
+
+
+def remote_worktree_script(remote_dir: str, source_dir: str) -> str:
+    """在参考工程（git 仓库）上创建一个 detach worktree 作为实验目录。"""
+    src = shlex.quote(source_dir)
+    dst = shlex.quote(remote_dir)
+    return (
+        "set -u\n"
+        f"src={src}\n"
+        f"dst={dst}\n"
+        "if [ ! -d \"$src\" ]; then echo ORBIT_WS_ERROR=reference dir missing; exit 4; fi\n"
+        "if ! git -C \"$src\" rev-parse --git-dir >/dev/null 2>&1; then echo ORBIT_WS_ERROR=not a git repo; exit 6; fi\n"
+        "if ! git -C \"$src\" worktree add --detach \"$dst\" HEAD >/dev/null 2>&1; then echo ORBIT_WS_ERROR=worktree add failed; exit 7; fi\n"
+        "echo ORBIT_WS_MODE=worktree\n"
+        "base=$(git -C \"$dst\" rev-parse --short HEAD 2>/dev/null || true)\n"
+        "echo \"ORBIT_WS_BASE=$base\"\n"
+        "exit 0\n"
+    )
+
+
+def _parse_ws_output(stdout: str) -> dict:
+    stats: dict = {}
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if line.startswith("ORBIT_WS_MODE="):
+            stats["mode"] = line.split("=", 1)[1].strip()
+        elif line.startswith("ORBIT_WS_BASE="):
+            stats["base_commit"] = line.split("=", 1)[1].strip()
+        elif line.startswith("ORBIT_WS_ERROR="):
+            stats["ws_error"] = line.split("=", 1)[1].strip()
+    return stats
+
+
 def _create_remote_workspace(db: Session, settings: Settings | None, *, project: Project, goal: Goal,
                              exp: Experiment, idea: dict | None, env: TrainingEnv) -> tuple[str, dict]:
     from app.services import training_env as training_env_svc
@@ -334,30 +405,75 @@ def _create_remote_workspace(db: Session, settings: Settings | None, *, project:
     target = training_env_svc.target_for(env, secret=secret)
     timeout = _remote_seed_timeout(settings)
     source = (getattr(env, "reference_dir", "") or "").strip()
-    stats = {"source": source, "copied": 0, "bytes": 0, "skipped_big": 0, "truncated": False}
-    if source:
-        res = remote_ssh.run(target, remote_seed_script(remote_dir, source), timeout=timeout)
-        if res.exit_code != 0 or "ORBIT_SEED_ERROR=reference dir missing" in (res.stdout or ""):
-            detail = (res.stderr or res.stdout or "").strip()[:300] or f"退出码 {res.exit_code}"
-            if res.exit_code == 4 or "ORBIT_SEED_ERROR=reference dir missing" in (res.stdout or ""):
-                raise remote_ssh.RemoteError(f"远端参考训练工程目录不存在：{source}")
-            raise remote_ssh.RemoteError(f"远端工作目录初始化失败：{detail}")
-        stats.update(_parse_seed_output(res.stdout))
-    else:
+    requested = str(getattr(env, "workspace_mode", "") or "auto").strip().lower()
+    candidates = workspace_mode_candidates(requested)
+    parent = os.path.dirname(remote_dir.rstrip("/")) or "/tmp"
+
+    workspace = remote_dir
+    stats: dict = {"source": source, "mode": "copy", "copied": 0, "bytes": 0, "skipped_big": 0, "truncated": False}
+    last_error = ""
+    chosen = False
+    for mode in candidates:
+        reset = (
+            f"umount {shlex.quote(remote_dir + '/merged')} 2>/dev/null || true; "
+            f"rm -rf {shlex.quote(remote_dir)}; mkdir -p {shlex.quote(parent)}"
+        )
+        remote_ssh.run(target, reset, timeout=timeout)
+        if mode == "overlay":
+            script = remote_overlay_script(remote_dir, source) if source else "echo ORBIT_WS_ERROR=reference dir missing; exit 4\n"
+            res = remote_ssh.run(target, script, timeout=timeout)
+            info = _parse_ws_output(res.stdout)
+            if res.exit_code == 0 and info.get("mode") == "overlay":
+                workspace = remote_dir.rstrip("/") + "/merged"
+                stats.update(mode="overlay", copied=0, bytes=0, base_commit="")
+                chosen = True
+                break
+            last_error = info.get("ws_error") or (res.stderr or res.stdout or "").strip()[:200] or f"exit {res.exit_code}"
+            continue
+        if mode == "worktree":
+            script = remote_worktree_script(remote_dir, source) if source else "echo ORBIT_WS_ERROR=reference dir missing; exit 4\n"
+            res = remote_ssh.run(target, script, timeout=timeout)
+            info = _parse_ws_output(res.stdout)
+            if res.exit_code == 0 and info.get("mode") == "worktree":
+                workspace = remote_dir
+                stats.update(mode="worktree", copied=0, bytes=0, base_commit=info.get("base_commit") or "")
+                chosen = True
+                break
+            last_error = info.get("ws_error") or (res.stderr or res.stdout or "").strip()[:200] or f"exit {res.exit_code}"
+            continue
+        # copy（现有方案，作为兜底）
+        if source:
+            res = remote_ssh.run(target, remote_seed_script(remote_dir, source), timeout=timeout)
+            if res.exit_code != 0 or "ORBIT_SEED_ERROR=reference dir missing" in (res.stdout or ""):
+                detail = (res.stderr or res.stdout or "").strip()[:300] or f"退出码 {res.exit_code}"
+                last_error = f"参考目录复制失败：{detail}"
+                continue
+            stats.update(_parse_seed_output(res.stdout))
+            stats["mode"] = "copy"
+            workspace = remote_dir
+            chosen = True
+            break
         res = remote_ssh.run(target, "mkdir -p " + shlex.quote(remote_dir), timeout=timeout)
         if res.exit_code != 0:
-            detail = (res.stderr or res.stdout or "").strip()[:300] or f"退出码 {res.exit_code}"
-            raise remote_ssh.RemoteError(f"无法创建远端工作目录：{detail}")
+            last_error = "无法创建远端工作目录"
+            continue
+        stats["mode"] = "copy"
+        workspace = remote_dir
+        chosen = True
+        break
+
+    if not chosen:
+        raise remote_ssh.RemoteError(f"实验工作目录初始化失败（workspace_mode={requested}）：{last_error or '未知原因'}")
+
     manifest = remote_manifest_text(
-        project=project, goal=goal, exp=exp, idea=idea, seed=stats, source=source, env=env, remote_dir=remote_dir
+        project=project, goal=goal, exp=exp, idea=idea, seed=stats, source=source, env=env, remote_dir=workspace
     )
-    remote_ssh.write_file(target, f"{remote_dir}/EXPERIMENT.md", manifest)
-    exp.workspace = remote_dir
-    exp.remote_dir = remote_dir
+    remote_ssh.write_file(target, f"{workspace.rstrip('/')}/EXPERIMENT.md", manifest)
+    exp.workspace = workspace
+    exp.remote_dir = workspace
     if exp.env_id is None:
         exp.env_id = env.id
-    return remote_dir, stats
-
+    return workspace, stats
 
 def create_experiment_workspace(db: Session, settings: Settings | None, *, project: Project, goal: Goal,
                                 exp: Experiment, idea: dict | None = None,
