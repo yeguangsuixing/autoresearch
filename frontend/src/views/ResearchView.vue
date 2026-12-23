@@ -94,6 +94,8 @@
       </span>
     </div>
 
+    <GoalSlotPanel :goal="goal" />
+
     <div class="pair">
       <section>
         <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
@@ -543,6 +545,7 @@ import InterventionDialog from '../components/InterventionDialog.vue'
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
+import GoalSlotPanel from '../components/GoalSlotPanel.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
