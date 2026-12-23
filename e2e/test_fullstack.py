@@ -485,6 +485,16 @@ def test_intervention_freeze_data_version_and_revise(session, base_url):
     session.wait_for(session.tid("intervention-halt-all"))
     session.tid("intervention-halt-all").click()
     session.wait_tid_text("held-warning", "冻结 3 槽")
+    # 页面每 2.2s 轮询目标详情：停止前发出的请求可能晚到并短暂覆盖状态，
+    # 因此等「0/3 + 修订按钮」在同一帧同时成立，避免两次独立读取落在不同渲染上（断言强度不变）。
+    session.page.wait_for_function(
+        """() => {
+            const count = document.querySelector('[data-testid="goal-live-count"]')
+            const revise = document.querySelector('[data-testid="btn-revise"]')
+            return !!count && count.textContent.trim() === '0/3' && !!revise
+        }""",
+        timeout=15000,
+    )
     assert session.tid("goal-live-count").inner_text() == "0/3"
     assert session.tid("btn-revise").count() == 1
 
