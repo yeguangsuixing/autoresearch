@@ -81,11 +81,11 @@
 
     <section class="panel" data-testid="project-env-section">
       <div class="between">
-        <h2 style="margin: 0">训练环境</h2>
+        <h2 style="margin: 0">运行环境</h2>
         <span class="tag" :class="boundEnvId === null ? 'gray' : 'run'" data-testid="project-env-current">{{ boundLabel }}</span>
       </div>
       <template v-if="project.mine">
-        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境在「训练环境」页面维护。测试环境可与训练环境不同；未单独绑定则测试集与测试环境使用训练环境。</small>
+        <small class="muted">绑定 SSH 远端运行环境后，本项目进入真实训练模式；解绑后退回模拟模式。运行环境在「运行环境」页面维护。测试环境可与运行环境不同；未单独绑定则测试集与测试环境使用运行环境。</small>
         <div class="row" style="margin-top: 8px">
           <select v-model="selectedEnvId" class="project-env-select" data-testid="project-env-select">
             <option value="">未绑定（模拟模式）</option>
@@ -95,7 +95,7 @@
           </select>
           <button class="primary" data-testid="project-env-save" :disabled="envSaving" @click="saveEnv">{{ envSaving ? '保存中…' : '保存绑定' }}</button>
           <button data-testid="project-env-unbind" :disabled="envSaving || boundEnvId === null" @click="unbindEnv">解绑</button>
-          <button data-testid="project-env-manage" @click="router.push('/environments')">管理训练环境</button>
+          <button data-testid="project-env-manage" @click="router.push('/environments')">管理运行环境</button>
         </div>
         <small v-if="envLoadError" style="color: #b0322c; display: block; margin-top: 6px" data-testid="project-env-error">{{ envLoadError }}</small>
         <div v-if="boundEnv" class="kv" style="margin-top: 8px">
@@ -106,7 +106,7 @@
       </template>
       <template v-else>
         <p style="margin: 6px 0 0">
-          {{ boundEnv ? `当前绑定：${boundEnv.name}（${boundEnv.username}@${boundEnv.host}）` : '当前未绑定训练环境（模拟模式）。' }}
+          {{ boundEnv ? `当前绑定：${boundEnv.name}（${boundEnv.username}@${boundEnv.host}）` : '当前未绑定运行环境（模拟模式）。' }}
         </p>
       </template>
     </section>
@@ -117,16 +117,16 @@
         <span class="tag" :class="boundTestEnvId === null ? 'gray' : 'run'" data-testid="project-test-env-current">{{ testEnvLabel }}</span>
       </div>
       <template v-if="project.mine">
-        <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与训练环境相同。</small>
+        <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与运行环境相同。</small>
         <div class="row" style="margin-top: 8px">
           <select v-model="selectedTestEnvId" class="project-env-select" data-testid="project-test-env-select">
-            <option value="">与训练环境相同</option>
+            <option value="">与运行环境相同</option>
             <option v-for="e in envs" :key="e.id" :value="String(e.id)">
               {{ e.name }} · {{ e.username }}@{{ e.host }}:{{ e.port }}
             </option>
           </select>
           <button class="primary" data-testid="project-test-env-save" :disabled="testEnvSaving" @click="saveTestEnv">{{ testEnvSaving ? '保存中…' : '保存绑定' }}</button>
-          <button data-testid="project-test-env-unbind" :disabled="testEnvSaving || boundTestEnvId === null" @click="unbindTestEnv">解除（与训练环境相同）</button>
+          <button data-testid="project-test-env-unbind" :disabled="testEnvSaving || boundTestEnvId === null" @click="unbindTestEnv">解除（与运行环境相同）</button>
         </div>
         <small v-if="testEnvError" style="color: #b0322c; display: block; margin-top: 6px" data-testid="project-test-env-error">{{ testEnvError }}</small>
         <div v-if="boundTestEnv" class="kv" style="margin-top: 8px">
@@ -137,7 +137,7 @@
       </template>
       <template v-else>
         <p style="margin: 6px 0 0">
-          {{ boundTestEnv ? `当前测试环境：${boundTestEnv.name}（${boundTestEnv.username}@${boundTestEnv.host}）` : boundTestEnvId !== null ? `当前测试环境：环境 #${boundTestEnvId}` : '当前测试环境：与训练环境相同' }}
+          {{ boundTestEnv ? `当前测试环境：${boundTestEnv.name}（${boundTestEnv.username}@${boundTestEnv.host}）` : boundTestEnvId !== null ? `当前测试环境：环境 #${boundTestEnvId}` : '当前测试环境：与运行环境相同' }}
         </p>
       </template>
     </section>
@@ -269,16 +269,16 @@ const boundTestEnv = computed<TrainingEnvRef | null>(() => {
 const testEnvLabel = computed(() => {
   if (boundTestEnv.value) return boundTestEnv.value.name
   if (boundTestEnvId.value !== null) return `环境 #${boundTestEnvId.value}`
-  return '与训练环境相同'
+  return '与运行环境相同'
 })
 
 const testCheckMessage = computed(() => {
   const c = testCheck.value
   if (!c) return ''
   const parts: string[] = []
-  if (c.env_name) parts.push(`环境：${c.env_name}${c.is_separate ? '（独立测试环境）' : '（与训练环境相同）'}`)
+  if (c.env_name) parts.push(`环境：${c.env_name}${c.is_separate ? '（独立测试环境）' : '（与运行环境相同）'}`)
   if (c.message) parts.push(c.message)
-  return parts.join(' · ') || (c.available ? '校验完成' : '未绑定训练环境或测试环境')
+  return parts.join(' · ') || (c.available ? '校验完成' : '未绑定运行环境或测试环境')
 })
 
 function checkIcon(it: ProjectTestsCheckItem): string {
@@ -308,7 +308,7 @@ async function loadEnvs() {
     const res = await listTrainingEnvs()
     envs.value = Array.isArray(res?.items) ? res.items : []
   } catch (e) {
-    envLoadError.value = `加载训练环境列表失败：${errText(e)}`
+    envLoadError.value = `加载运行环境列表失败：${errText(e)}`
   }
   syncSelectedEnv()
   syncSelectedTestEnv()
@@ -339,7 +339,7 @@ async function saveEnv() {
   if (!project.value || envSaving.value) return
   const envId = selectedEnvId.value ? Number(selectedEnvId.value) : null
   if (envId !== null && (!Number.isInteger(envId) || envId <= 0)) {
-    envLoadError.value = '请选择有效的训练环境'
+    envLoadError.value = '请选择有效的运行环境'
     return
   }
   envSaving.value = true
@@ -350,7 +350,7 @@ async function saveEnv() {
     project.value.env_id = newId
     project.value.env = newId === null ? null : toEnvRef(envs.value.find((e) => e.id === newId))
     syncSelectedEnv()
-    ElMessage.success(newId === null ? '已解绑训练环境，项目回到模拟模式' : '训练环境已绑定，项目进入真实训练模式')
+    ElMessage.success(newId === null ? '已解绑运行环境，项目回到模拟模式' : '运行环境已绑定，项目进入真实训练模式')
   } catch (e) {
     envLoadError.value = errText(e)
   } finally {
@@ -367,7 +367,7 @@ async function unbindEnv() {
     project.value.env_id = res && res.env_id !== undefined ? res.env_id : null
     project.value.env = null
     syncSelectedEnv()
-    ElMessage.success('已解绑训练环境，项目回到模拟模式')
+    ElMessage.success('已解绑运行环境，项目回到模拟模式')
   } catch (e) {
     envLoadError.value = errText(e)
   } finally {
@@ -390,7 +390,7 @@ async function saveTestEnv() {
     project.value.test_env_id = newId
     project.value.test_env = newId === null ? null : toEnvRef(envs.value.find((e) => e.id === newId))
     syncSelectedTestEnv()
-    ElMessage.success(newId === null ? '测试环境已设为与训练环境相同' : '测试环境已绑定')
+    ElMessage.success(newId === null ? '测试环境已设为与运行环境相同' : '测试环境已绑定')
   } catch (e) {
     testEnvError.value = errText(e)
   } finally {
@@ -407,7 +407,7 @@ async function unbindTestEnv() {
     project.value.test_env_id = res && res.test_env_id !== undefined ? res.test_env_id : null
     project.value.test_env = null
     syncSelectedTestEnv()
-    ElMessage.success('已解除独立测试环境，测试环境与训练环境相同')
+    ElMessage.success('已解除独立测试环境，测试环境与运行环境相同')
   } catch (e) {
     testEnvError.value = errText(e)
   } finally {

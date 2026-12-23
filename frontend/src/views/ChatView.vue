@@ -118,7 +118,7 @@
         <div class="profile-stack">
           <div v-if="draft.env" class="profile-sec" data-testid="chat-env-line">
             <div class="profile-sec-head">
-              <b>训练环境</b>
+              <b>运行环境</b>
               <span class="profile-tag">真实训练</span>
             </div>
             <div class="profile-item-title">
@@ -141,7 +141,7 @@
             <div v-if="draft.test_env.reference_dir" class="profile-note">参考工程：{{ draft.test_env.reference_dir }}</div>
           </div>
           <div v-else-if="draft.env" class="profile-sec" data-testid="chat-test-env-line">
-            <div class="profile-note">测试环境：与训练环境相同</div>
+            <div class="profile-note">测试环境：与运行环境相同</div>
           </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
@@ -388,8 +388,8 @@ function toolName(name: string, args?: any) {
   if (name === 'write_file') return '写入文件'
   if (name === 'edit_file') return '修改文件'
   if (name === 'run_bash') return '执行命令'
-  if (name === 'configure_training_env') return String(args?.role || '').trim().toLowerCase() === 'test' ? '配置测试环境' : '配置训练环境'
-  if (name === 'read_training_env') return '读取训练环境'
+  if (name === 'configure_training_env') return String(args?.role || '').trim().toLowerCase() === 'test' ? '配置测试环境' : '配置运行环境'
+  if (name === 'read_training_env') return '读取运行环境'
   return name
 }
 
@@ -457,13 +457,13 @@ function describeToolArgs(ev: any): string {
     if (name && host) return isTest ? `测试环境 · ${name} · ${host}` : `${name} · ${host}`
     if (name) return isTest ? `测试环境 · ${name}` : name
     if (host) return isTest ? `测试环境 · ${host}` : host
-    return isTest ? '配置测试环境' : '配置远端训练环境'
+    return isTest ? '配置测试环境' : '配置远端运行环境'
   }
   if (ev.name === 'read_training_env') {
     const a = ev.arguments || {}
     if (a.name) return String(a.name)
     if (a.env_id !== undefined && a.env_id !== null && a.env_id !== '') return `#${a.env_id}`
-    return '当前训练环境'
+    return '当前运行环境'
   }
   return ''
 }

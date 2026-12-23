@@ -1,6 +1,6 @@
 # Orbit · 自主研究平台（全栈重构版）
 
-将原单文件原型 `reference/Orbit-Control.html` 重构为 **Python FastAPI + SQLAlchemy 后端** 与 **Vue 3 + Vite + TypeScript 前端** 的可运行全栈应用。项目、目标、实验、知识库、存储、租户与 Prompt 配置均由数据库持久化；实验推进与 Agent 行为默认由后端确定性模拟引擎驱动，已接入真实 LLM（OpenAI 兼容 API）与 SSH 远端训练环境（项目绑定训练环境后，实验在远端裸机真实执行，见「SSH 远端训练环境」）。
+将原单文件原型 `reference/Orbit-Control.html` 重构为 **Python FastAPI + SQLAlchemy 后端** 与 **Vue 3 + Vite + TypeScript 前端** 的可运行全栈应用。项目、目标、实验、知识库、存储、租户与 Prompt 配置均由数据库持久化；实验推进与 Agent 行为默认由后端确定性模拟引擎驱动，已接入真实 LLM（OpenAI 兼容 API）与 SSH 远端运行环境（项目绑定运行环境后，实验在远端裸机真实执行，见「SSH 远端运行环境」）。
 
 ## 目录结构
 
@@ -15,12 +15,12 @@ autoresearch/
 │   │   ├── models/                # 全部 ORM 表
 │   │   ├── api/v1/routes.py       # REST + SSE 接口
 │   │   └── services/              # sim / projects / goals / reports / storage / prompts / locks / agent / workspace / remote_ssh / training_env / remote_exec / remote_tools
-│   └── tests/                     # pytest：认证、项目对话、调度、干预、报告、图谱、审阅、存储、管理、训练环境、fake SSH
+│   └── tests/                     # pytest：认证、项目对话、调度、干预、报告、图谱、审阅、存储、管理、运行环境、fake SSH
 ├── frontend/                      # Vue 3 + Vite + TS
 │   ├── src/api/                   # fetch 客户端、SSE、类型
 │   ├── src/stores/                # Pinia：auth / settings / ui
 │   ├── src/components/            # GraphView(d3-zoom)、ReportDrawer、ReviewDialog、TargetDialog 等
-│   ├── src/views/                 # 登录、总览、项目、项目档案（含训练环境绑定）、对话、研究、训练环境（/environments）、存储、账号
+│   ├── src/views/                 # 登录、总览、项目、项目档案（含运行环境绑定）、对话、研究、运行环境（/environments）、存储、账号
 │   └── tests/                     # Vitest 单元测试
 ├── tools/pack_zip.py              # 打包脚本：生成可分发的 autoresearch.zip
 └── e2e/                           # Playwright 端到端测试（本机 Chrome）
@@ -97,19 +97,19 @@ cd ..\backend
 
 请求经 httpx 发出，默认读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；超时与重试取自用户 Agent 配置（未填写时使用环境变量默认值）。失败信息（HTTP 状态、上游错误消息、超时、非 JSON 回复）直接返回给界面并记录在目标日志和 `agent_runs` 中。
 
-## SSH 远端训练环境
+## SSH 远端运行环境
 
 平台可通过 SSH 直连远端裸机（不经跳板机）执行真实训练，传输层基于 `paramiko`，不读取本机 `~/.ssh` 或 ssh-agent。
 
 ### 两种模式
 
-- **未绑定训练环境**：项目保持原有确定性模拟模式，实验指标由模拟引擎生成，本地实验工作目录位于 `WORKSPACE_DIR`。
-- **项目绑定训练环境**：进入**真实训练模式**——平台在远端机器创建实验工作目录、从该机器上固定的参考训练工程目录复制代码，实验 Agent 在远端改代码并生成指标采集脚本，平台提交后台训练并轮询状态与指标；本地不保存实验代码。
-- 绑定的训练环境被删除时，项目自动退回模拟模式并在目标日志中记录；在项目页解绑后同样退回模拟模式。
+- **未绑定运行环境**：项目保持原有确定性模拟模式，实验指标由模拟引擎生成，本地实验工作目录位于 `WORKSPACE_DIR`。
+- **项目绑定运行环境**：进入**真实训练模式**——平台在远端机器创建实验工作目录、从该机器上固定的参考训练工程目录复制代码，实验 Agent 在远端改代码并生成指标采集脚本，平台提交后台训练并轮询状态与指标；本地不保存实验代码。
+- 绑定的运行环境被删除时，项目自动退回模拟模式并在目标日志中记录；在项目页解绑后同样退回模拟模式。
 
-### 训练环境管理（`/environments`）
+### 运行环境管理（`/environments`）
 
-侧边栏「训练环境」页面可新建 / 编辑 / 测试连接 / 删除。训练环境仅属主可见（他人的环境视为不存在，返回 404）。一条环境包含：
+侧边栏「运行环境」页面可新建 / 编辑 / 测试连接 / 删除。运行环境仅属主可见（他人的环境视为不存在，返回 404）。一条环境包含：
 
 - `name`、`host`、`port`（默认 22）、`username`。
 - `auth_type`：`password`（密码）或 `key`（私钥 + 可选口令 passphrase）。凭据用 Fernet 加密后存储，接口只返回 `has_password` / `has_private_key` 布尔标记，编辑时密码、私钥、口令留空表示保持原值。
@@ -124,12 +124,12 @@ cd ..\backend
 
 ### 与 Agent 对话配置
 
-- 在新建 / 修改项目草稿对话中，可直接告诉 Agent 机器、凭证与路径。Agent 用 `read_training_env` 读取当前草稿（修改项目时为项目）绑定的训练环境摘要（主机、端口、用户名、认证方式、是否已设置凭据、主机指纹、`remote_root`、`reference_dir`、`activate_cmd`、`max_parallel`、最近连接状态，可连通时并列出参考工程顶层），用 `configure_training_env` 新建或更新环境（修改已有环境带 `env_id`，未传的字段与凭据保持原值）并立即测试连接；信息不全时先用 `ask_user` 补齐。
+- 在新建 / 修改项目草稿对话中，可直接告诉 Agent 机器、凭证与路径。Agent 用 `read_training_env` 读取当前草稿（修改项目时为项目）绑定的运行环境摘要（主机、端口、用户名、认证方式、是否已设置凭据、主机指纹、`remote_root`、`reference_dir`、`activate_cmd`、`max_parallel`、最近连接状态，可连通时并列出参考工程顶层），用 `configure_training_env` 新建或更新环境（修改已有环境带 `env_id`，未传的字段与凭据保持原值）并立即测试连接；信息不全时先用 `ask_user` 补齐。
 - 凭据只写入环境记录，工具调用事件与持久化记录中的 `password` / `private_key` / `passphrase` 以 `***` 脱敏，工具结果与回复不回显密码、私钥或口令。
-- 草稿绑定的环境在**确认草稿**时生效（新建项目写入 `project.env_id`；修改项目仅当草稿选择了不同环境时更新绑定）。项目档案页「训练环境」面板也可手动绑定 / 解绑（选择「未绑定」即模拟模式）。
-- **独立测试环境**：项目可单独绑定测试环境（项目档案页「测试环境」面板，或 `PUT /api/v1/projects/{id}/test-env`，body `{"env_id": int | null}`，`null` 表示与训练环境相同）。未单独绑定时测试环境沿用训练环境；草稿对话页在绑定了测试环境（或修改草稿所属项目已绑定测试环境）时展示「测试环境」行。项目 DTO / 草稿 DTO 均包含 `test_env_id` 与 `test_env` 摘要。
-- **测试集描述与校验**：独立测试集条目为 `[name, path, description]`（兼容旧格式 `[name, path]`，描述可省略，最长 300 字符）；项目页与草稿对话页的追加表单均可填写描述并在列表展示。项目页「校验测试集」按钮调用 `POST /api/v1/projects/{id}/tests/check`，在有效测试环境（独立测试环境优先，否则训练环境）上检查各测试集目录是否存在，连接失败时返回具体错误信息而不抛 500。
-- 草稿已绑定训练环境时，对话中的只读文件工具 `list_files` / `read_file` / `search_files` 与 `run_bash` 改为在远端训练机上执行（只读，范围限定 `reference_dir` 与 `remote_root`）。
+- 草稿绑定的环境在**确认草稿**时生效（新建项目写入 `project.env_id`；修改项目仅当草稿选择了不同环境时更新绑定）。项目档案页「运行环境」面板也可手动绑定 / 解绑（选择「未绑定」即模拟模式）。
+- **独立测试环境**：项目可单独绑定测试环境（项目档案页「测试环境」面板，或 `PUT /api/v1/projects/{id}/test-env`，body `{"env_id": int | null}`，`null` 表示与运行环境相同）。未单独绑定时测试环境沿用运行环境；草稿对话页在绑定了测试环境（或修改草稿所属项目已绑定测试环境）时展示「测试环境」行。项目 DTO / 草稿 DTO 均包含 `test_env_id` 与 `test_env` 摘要。
+- **测试集描述与校验**：独立测试集条目为 `[name, path, description]`（兼容旧格式 `[name, path]`，描述可省略，最长 300 字符）；项目页与草稿对话页的追加表单均可填写描述并在列表展示。项目页「校验测试集」按钮调用 `POST /api/v1/projects/{id}/tests/check`，在有效测试环境（独立测试环境优先，否则运行环境）上检查各测试集目录是否存在，连接失败时返回具体错误信息而不抛 500。
+- 草稿已绑定运行环境时，对话中的只读文件工具 `list_files` / `read_file` / `search_files` 与 `run_bash` 改为在远端训练机上执行（只读，范围限定 `reference_dir` 与 `remote_root`）。
 
 ### REST API
 
@@ -140,7 +140,7 @@ cd ..\backend
 - `GET /api/v1/training-envs/{id}`、`PUT /api/v1/training-envs/{id}`、`DELETE /api/v1/training-envs/{id}`：读取 / 更新 / 删除（删除会解绑引用它的项目与草稿，并关闭缓存连接）。
 - `POST /api/v1/training-envs/{id}/test`：测试连接，返回 `{ok, message, fingerprint, probe, env}`。
 - `PUT /api/v1/projects/{id}/training-env`：body `{"env_id": int | null}`，绑定或解绑（`null` 解绑），返回 `{ok, env_id}`。
-- `PUT /api/v1/projects/{id}/test-env`：body `{"env_id": int | null}`，绑定或解除独立测试环境（`null` 表示与训练环境相同），返回 `{ok, test_env_id}`。
+- `PUT /api/v1/projects/{id}/test-env`：body `{"env_id": int | null}`，绑定或解除独立测试环境（`null` 表示与运行环境相同），返回 `{ok, test_env_id}`。
 - `POST /api/v1/projects/{id}/tests/check`：在有效测试环境上校验当前版本各独立测试集目录，返回 `{env_id, effective_env_id, env_name, is_separate, available, message, items: [{name, path, description, exists, is_dir, error}]}`；连接失败时 `available=false` 并在 `message` 中返回错误原因。
 
 环境 DTO 字段：`id`、`name`、`host`、`port`、`username`、`auth_type`、`has_password`、`has_private_key`、`host_key_fp`、`remote_root`、`reference_dir`、`activate_cmd`、`max_parallel`、`note`、`last_status`、`last_error`、`last_check_at`、`last_probe`、`created_at`、`updated_at`。
@@ -185,7 +185,7 @@ cd ..\e2e
 
 可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。E2E 截图输出到 `e2e/test-results/`（并发时按 worker 分子目录）。
 
-远端训练相关测试：`tests/test_training_env.py` 覆盖训练环境 CRUD、凭据加密与不回显、跨用户隔离、项目绑定 / 解绑、`probe` 解析、主机指纹记录与变化拒绝、连接错误不返回 500、草稿响应内嵌环境摘要等（SSH 调用以 monkeypatch 模拟）；`tests/test_remote_ssh_live.py` 使用 `tests/fake_ssh.py`（基于 paramiko 服务端模式的本地假 SSH/SFTP 服务器，exec 由本机 POSIX bash 执行、SFTP 映射到临时目录）走真实 SSH/SFTP 协议验证 `run` 输出与截断、超时、SFTP 往返、认证、主机指纹与 `probe` 等，只连接本机 `127.0.0.1`，不访问外网。fake SSH 测试需要本机有可用的 bash（Windows 上优先 Git for Windows 的 `C:\Program Files\Git\bin\bash.exe`，可用环境变量 `ORBIT_TEST_BASH` 指定），找不到可用 bash 时相关用例自动跳过。
+远端训练相关测试：`tests/test_training_env.py` 覆盖运行环境 CRUD、凭据加密与不回显、跨用户隔离、项目绑定 / 解绑、`probe` 解析、主机指纹记录与变化拒绝、连接错误不返回 500、草稿响应内嵌环境摘要等（SSH 调用以 monkeypatch 模拟）；`tests/test_remote_ssh_live.py` 使用 `tests/fake_ssh.py`（基于 paramiko 服务端模式的本地假 SSH/SFTP 服务器，exec 由本机 POSIX bash 执行、SFTP 映射到临时目录）走真实 SSH/SFTP 协议验证 `run` 输出与截断、超时、SFTP 往返、认证、主机指纹与 `probe` 等，只连接本机 `127.0.0.1`，不访问外网。fake SSH 测试需要本机有可用的 bash（Windows 上优先 Git for Windows 的 `C:\Program Files\Git\bin\bash.exe`，可用环境变量 `ORBIT_TEST_BASH` 指定），找不到可用 bash 时相关用例自动跳过。
 
 ```powershell
 # 仅运行后端测试（不加 pytest.ini 的默认 -q 选项）
@@ -211,20 +211,20 @@ python tools\pack_zip.py --allow-dirty                  # 工作区有未提交�
 
 - **多租户与认证**：JWT 登录、企业/成员/平台管理员角色、跨企业 404 隔离、企业共享项目只读、审计日志。
 - **个人 Agent 配置**：Base URL / 模型 / API Key（Fernet 加密存储、脱敏返回）/ 公共 System Prompt / 模型上下文窗口（必填）；高级调用参数（温度、最大输出 tokens、超时、失败重试次数、自动压缩触发比例、压缩后保留消息条数、工具调用轮次上限（0=不限制）、深度思考开关）开放给用户调整并带默认值；内置 SiliconFlow、OpenRouter、DeepSeek、百炼、方舟、智谱、Moonshot、Ollama 预设与「测试连接」；五套场景 Prompt（新建项目、修改项目、新建目标、协调者派发、协调者对话）支持编辑、重置、拼装预览。
-- **真实 Agent 规划与角色接入**：OpenAI 兼容 Chat Completions 调用（流式 SSE + function calling、超时、重试、`response_format` 回退、JSON 提取、按用户配置的上下文预算与自动压缩）；「Agent 规划」生成方向/假设/候选方案并落库；新建/修改项目对话（流式文本、工具调用 `update_profile` / `read_profile`（只读读取草稿档案、训练数据源与独立测试集）、Question Tool `ask_user` 多问题弹窗问答、只读文件工具 `list_files` / `read_file` / `search_files`、shell 工具 `run_bash`、训练环境工具 `read_training_env` / `configure_training_env`（凭据脱敏））、新建目标简报、协调者每次派发的任务方向、实验 Agent 在工作目录中按改动写代码 / 配置（`write_file` / `edit_file` / `run_bash`，只限实验工作目录）、实验结束后的 Agent 回报与经验、目标协调者对话（随时询问最新进展，`list_files` / `read_file` / `search_files` / `run_bash`）均真实调用模型并落库 `agent_runs`；远端调用失败直接展示具体错误，不再降级为规则或模板。
+- **真实 Agent 规划与角色接入**：OpenAI 兼容 Chat Completions 调用（流式 SSE + function calling、超时、重试、`response_format` 回退、JSON 提取、按用户配置的上下文预算与自动压缩）；「Agent 规划」生成方向/假设/候选方案并落库；新建/修改项目对话（流式文本、工具调用 `update_profile` / `read_profile`（只读读取草稿档案、训练数据源与独立测试集）、Question Tool `ask_user` 多问题弹窗问答、只读文件工具 `list_files` / `read_file` / `search_files`、shell 工具 `run_bash`、运行环境工具 `read_training_env` / `configure_training_env`（凭据脱敏））、新建目标简报、协调者每次派发的任务方向、实验 Agent 在工作目录中按改动写代码 / 配置（`write_file` / `edit_file` / `run_bash`，只限实验工作目录）、实验结束后的 Agent 回报与经验、目标协调者对话（随时询问最新进展，`list_files` / `read_file` / `search_files` / `run_bash`）均真实调用模型并落库 `agent_runs`；远端调用失败直接展示具体错误，不再降级为规则或模板。
 - **每实验独立工作目录**：派发时平台自动创建 `workspaces/p<项目>/g<目标>/exp-<序号>/`，从用户「训练工程目录」复制轻量代码 / 配置并写入 `EXPERIMENT.md`；训练工程目录只读，实验 Agent 只改实验工作目录；改动记录与路径显示在目标页运行卡片与实验报告中。
-- **SSH 远端训练环境**：训练环境管理页面（`/environments`：密码 / 私钥认证、Fernet 加密凭据、主机指纹校验、`remote_root` / `reference_dir` / `activate_cmd` / `max_parallel`、测试连接探测主机 / 系统 / Python / GPU / 磁盘 / 目录 / 激活命令）；草稿对话工具 `read_training_env` / `configure_training_env` 与项目页手动绑定 / 解绑；绑定后项目进入真实训练模式——远端创建实验目录并从参考工程复制轻量代码、工作区 Agent 在远端改代码并生成 `orbit_metrics.py`、`run.sh` 后台训练（`orbit.pid` / `orbit.exit` / `train.log`）、批量轮询日志与真实指标、按真实指标对比 `goal.best` 完成（报告 `mode=real`、达标收尾、真实 Checkpoint）、终止时 kill 远端进程组并写 `orbit.cancelled`；未绑定保持原模拟模式。
+- **SSH 远端运行环境**：运行环境管理页面（`/environments`：密码 / 私钥认证、Fernet 加密凭据、主机指纹校验、`remote_root` / `reference_dir` / `activate_cmd` / `max_parallel`、测试连接探测主机 / 系统 / Python / GPU / 磁盘 / 目录 / 激活命令）；草稿对话工具 `read_training_env` / `configure_training_env` 与项目页手动绑定 / 解绑；绑定后项目进入真实训练模式——远端创建实验目录并从参考工程复制轻量代码、工作区 Agent 在远端改代码并生成 `orbit_metrics.py`、`run.sh` 后台训练（`orbit.pid` / `orbit.exit` / `train.log`）、批量轮询日志与真实指标、按真实指标对比 `goal.best` 完成（报告 `mode=real`、达标收尾、真实 Checkpoint）、终止时 kill 远端进程组并写 `orbit.cancelled`；未绑定保持原模拟模式。
 - **项目与对话**：新建/修改项目草稿、多轮消息、多目录训练数据源（名称/类别/目录/权重/来源）、独立测试集追加、配置版本与 D 版本快照（只影响后续派发的实验）、共享；未完成的项目筹备草稿可在项目中心或对话页删除。
 - **目标与资源**：指标阈值、测试集锁定、CPU 并发或 GPU 每卡槽位（如 GPU 0×2 + GPU 2×3）、开始/暂停/恢复/终止、并发调整。暂停 / 恢复 / 终止（含干预后的恢复派发）由后端异步执行：接口只做只读校验并登记待执行动作后立即返回，界面先显示过渡状态「暂停中 / 恢复中 / 终止中」（`goal_detail`、项目目标列表与总览接口一致返回），后台线程池排队等待全局目标锁后写库；恢复失败会回退原状态、写目标日志并通过 SSE `goal.error` 推送具体错误。过渡期间按钮隐藏、重复操作返回 409，后台 tick 会跳过有待执行动作的目标且不再派发新实验。
 - **模拟调度引擎**：异步补位、按槽位/设备派发、每 1 秒 tick 推进、完成即总结写入知识库、Checkpoint 保护、任务书 Prompt 快照。
 - **人工干预**：方向指导、停止选中实验并冻结槽位（其余继续补位）、全部停止并锁定、增补数据后恢复派发（新实验使用最新 D 版本）、修订目标（关联新目标，原目标保留）。
 - **实验图谱**：聚焦/最佳路径/最近模式、窗口外历史来源、运行中进度环、d3-zoom 自由拖拽（可拖出画布）与滚轮缩放、适配找回、点击节点打开报告。
-- **实验报告**：协调者 + 实验 Agent 七章节结构化报告（背景、借鉴成果、目标假设、方案改动与 diff、运行信息与数据快照、训练曲线与结果、复核结论与经验）、来源/下游跳转、声学波形与试听；展示实验工作目录路径与实验 Agent 改动记录（`prompt` 块以折叠面板展示）；真实模式报告 `mode=real`，展示远端工作目录、训练环境、退出码、远端 PID、训练日志与指标采集说明。
+- **实验报告**：协调者 + 实验 Agent 七章节结构化报告（背景、借鉴成果、目标假设、方案改动与 diff、运行信息与数据快照、训练曲线与结果、复核结论与经验）、来源/下游跳转、声学波形与试听；展示实验工作目录路径与实验 Agent 改动记录（`prompt` 块以折叠面板展示）；真实模式报告 `mode=real`，展示远端工作目录、运行环境、退出码、远端 PID、训练日志与指标采集说明。
 - **变更审阅**：按文件/变更块查看、左右对照与统一视图、折叠、换行、搜索、分页、40 文件 / 9,600 行大型样例。
 - **存储与管理**：磁盘水位、Checkpoint 引用保护、锁定与自动清理模拟、企业/成员管理。
 
 ## 说明
 
-- 未绑定训练环境的项目仍为模拟模式：训练指标、路径、日志、Checkpoint、资源消耗、实验图谱与报告的确定性章节由后端模拟引擎生成；绑定训练环境后实验在远端真实执行，指标来自远端 `orbit_metrics.py`，报告 `mode=real`，Checkpoint 仅在远端 `best.pt` 真实存在时创建。真实模型参与「Agent 规划」以及新建/修改项目对话、新建目标简报、派发任务方向、实验 Agent 在工作目录（真实模式为远端实验目录）中改代码 / 配置、实验 Agent 回报、协调者对话。本地文件工具与 `run_bash` 的限制按需求只写在 Prompt 中（后端只限制默认工作目录、超时与输出长度）；远端文件工具与 `run_bash` 的路径范围在后端强制限制在实验工作目录与参考训练工程目录内，请只在可信环境使用。
+- 未绑定运行环境的项目仍为模拟模式：训练指标、路径、日志、Checkpoint、资源消耗、实验图谱与报告的确定性章节由后端模拟引擎生成；绑定运行环境后实验在远端真实执行，指标来自远端 `orbit_metrics.py`，报告 `mode=real`，Checkpoint 仅在远端 `best.pt` 真实存在时创建。真实模型参与「Agent 规划」以及新建/修改项目对话、新建目标简报、派发任务方向、实验 Agent 在工作目录（真实模式为远端实验目录）中改代码 / 配置、实验 Agent 回报、协调者对话。本地文件工具与 `run_bash` 的限制按需求只写在 Prompt 中（后端只限制默认工作目录、超时与输出长度）；远端文件工具与 `run_bash` 的路径范围在后端强制限制在实验工作目录与参考训练工程目录内，请只在可信环境使用。
 - 后端测试用 `httpx.MockTransport` 模拟 OpenAI 兼容上游（含 SSE 流式分片与工具调用），不访问外网（`tests/conftest.py` 默认 `llm_agents_enabled=False`，`test_agent_llm.py` 中的角色用例单独打开）；`test_remote_ssh_live.py` 只连接本机 `127.0.0.1` 的假 SSH 服务器；E2E 关闭真实 Agent 角色以验证离线模板路径，并通过 `api.example.invalid` 验证「测试连接 / Agent 规划」的失败提示路径。
 - 单进程内使用全局写锁串行化目标变更与后台 tick，避免“全部停止”与自动补位交错；SQLite 开发/测试，模型保持 PostgreSQL 兼容；新增 `agent_runs`、`goal_chat_messages`、`training_envs` 表由 `create_all` 自动创建，已有数据库启动时自动补齐新增的可空列（对话草稿的 `context_summary` / `summary_upto` / `pending_question` / `env_id`，项目与实验的 `env_id`，实验的 `remote_*` 列，Agent 配置的上下文窗口与调用参数等），无需手工迁移。待执行的暂停 / 恢复 / 终止动作保存在进程内存中，服务重启即清空（不会留下半完成状态）。

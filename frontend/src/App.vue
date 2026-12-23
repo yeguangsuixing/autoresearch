@@ -83,7 +83,7 @@ const menu = computed(() => {
   const items = [
     { key: 'overview', icon: '▦', label: '全局总览' },
     { key: 'projects', icon: '▤', label: '项目中心' },
-    { key: 'environments', icon: '⚙', label: '训练环境' },
+    { key: 'environments', icon: '⚙', label: '运行环境' },
     { key: 'research', icon: '◈', label: '研究详情' },
     { key: 'storage', icon: '◫', label: '存储管理' },
   ]

@@ -2,7 +2,7 @@
 
 覆盖：configure_training_env(role=test) 绑定/标签/结果、read_training_env 返回 test_env、
 草稿状态行/上下文/快照、草稿远端只读工具按 env/路径路由、实验 Agent env=test 只读访问与未配置报错、
-独立测试环境 SSH target 构造失败容错、训练环境与测试环境相同时测试集路径并入训练只读根。
+独立测试环境 SSH target 构造失败容错、运行环境与测试环境相同时测试集路径并入训练只读根。
 全部走真实 FastAPI 路由 + 假 LLM（httpx.MockTransport）与 monkeypatch 的 remote_ssh 层。
 """
 
@@ -168,7 +168,7 @@ def _create_env(client, headers, payload: dict) -> dict:
 
 
 class RecordingRemote:
-    """按 target.host 记录调用的假远端，用于断言工具被路由到训练环境还是测试环境。"""
+    """按 target.host 记录调用的假远端，用于断言工具被路由到运行环境还是测试环境。"""
 
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
@@ -239,7 +239,7 @@ def fake_remote(monkeypatch):
 
 
 def _setup_project_with_test_env(client, headers, app, *, separate=True, tests=None):
-    """创建项目、训练环境（+可选独立测试环境），返回 (project, env, test_env_or_none)。"""
+    """创建项目、运行环境（+可选独立测试环境），返回 (project, env, test_env_or_none)。"""
     project = create_project(client, headers, name="测试环境项目")
     pid = project["id"]
     for name, path, desc in tests or []:
@@ -354,7 +354,7 @@ def test_configure_training_env_role_training_default_and_invalid_role(client, h
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     args = {
         "name": "训练机", "host": "10.1.1.1", "username": "trainer", "password": "pw-1",
-        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置训练环境",
+        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置运行环境",
     }
     seen: list[dict] = []
 
@@ -363,12 +363,12 @@ def test_configure_training_env_role_training_default_and_invalid_role(client, h
         last = body["messages"][-1]
         if last.get("role") == "tool":
             seen.append(json.loads(last["content"]))
-            return _sse_response(*_sse_text("训练环境已配置。"))
+            return _sse_response(*_sse_text("运行环境已配置。"))
         return _sse_response(*_sse_tool("configure_training_env", args, call_id="tr1"))
 
     install_llm(handler)
     with _roles_on(app):
-        events = _post_stream(client, h_admin1, draft["id"], {"text": "配置训练环境"})
+        events = _post_stream(client, h_admin1, draft["id"], {"text": "配置运行环境"})
     result_ev = next(e for e in events if e["type"] == "tool_result")
     assert result_ev["ok"] is True
     assert result_ev["summary"] == "训练机 · trainer@10.1.1.1:22"
@@ -377,7 +377,7 @@ def test_configure_training_env_role_training_default_and_invalid_role(client, h
     done = events[-1]
     assert done["draft"]["env_id"] is not None and done["draft"]["test_env_id"] is None
     tool_msg = next(m for m in done["draft"]["messages"] if m.get("role") == "tool")
-    assert tool_msg["ui"]["label"] == "配置训练环境"
+    assert tool_msg["ui"]["label"] == "配置运行环境"
     env_id = done["draft"]["env_id"]
 
     # 非法 role：报错且不创建环境、不改绑定
@@ -400,7 +400,7 @@ def test_configure_training_env_role_training_default_and_invalid_role(client, h
         events_bad = _post_stream(client, h_admin1, draft["id"], {"text": "用错误角色配置"})
     res_bad = next(e for e in events_bad if e["type"] == "tool_result")
     assert res_bad["ok"] is False
-    assert res_bad["summary"] == "配置训练环境失败：role 只能是 training 或 test"
+    assert res_bad["summary"] == "配置运行环境失败：role 只能是 training 或 test"
     assert seen_bad and seen_bad[0]["ok"] is False and seen_bad[0]["message"] == "role 只能是 training 或 test"
     done_bad = events_bad[-1]
     assert done_bad["draft"]["env_id"] == env_id and done_bad["draft"]["test_env_id"] is None
@@ -426,28 +426,28 @@ def test_read_training_env_returns_test_env_fields(client, h_admin1, app, instal
             if last.get("role") == "tool":
                 seen.append(json.loads(last["content"]))
                 return _sse_response(*_sse_text("已读取。"))
-            return _sse_response(*_sse_tool("read_training_env", {"purpose": "查看训练环境"}, call_id="rd1"))
+            return _sse_response(*_sse_tool("read_training_env", {"purpose": "查看运行环境"}, call_id="rd1"))
 
         install_llm(handler)
         with _roles_on(app):
-            events = _post_stream(client, h_admin1, draft["id"], {"text": "查看训练环境"})
+            events = _post_stream(client, h_admin1, draft["id"], {"text": "查看运行环境"})
         return events
 
     # 1) 未配置任何环境：configured=False，且带 test_env_id/test_env 字段
     events0 = run_read()
     res0 = next(e for e in events0 if e["type"] == "tool_result")
-    assert res0["ok"] is True and res0["summary"] == "未配置训练环境"
+    assert res0["ok"] is True and res0["summary"] == "未配置运行环境"
     assert seen[-1]["configured"] is False
     assert seen[-1]["test_env_id"] is None and seen[-1]["test_env"] is None
 
-    # 2) 仅训练环境：test_env 为空
+    # 2) 仅运行环境：test_env 为空
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, draft["id"])
         d.env_id = env["id"]
         db.commit()
     events1 = run_read()
     res1 = next(e for e in events1 if e["type"] == "tool_result")
-    assert res1["summary"] == "训练环境 · A100 训练机（trainer@10.0.0.5）"
+    assert res1["summary"] == "运行环境 · A100 训练机（trainer@10.0.0.5）"
     assert seen[-1]["configured"] is True
     assert seen[-1]["test_env_id"] is None and seen[-1]["test_env"] is None
 
@@ -458,7 +458,7 @@ def test_read_training_env_returns_test_env_fields(client, h_admin1, app, instal
         db.commit()
     events2 = run_read()
     res2 = next(e for e in events2 if e["type"] == "tool_result")
-    assert res2["summary"] == "训练环境 · A100 训练机（trainer@10.0.0.5）"
+    assert res2["summary"] == "运行环境 · A100 训练机（trainer@10.0.0.5）"
     payload = seen[-1]
     assert payload["configured"] is True
     assert payload["test_env_id"] == test_env["id"]
@@ -489,14 +489,14 @@ def test_draft_status_context_snapshot_with_separate_test_env(client, h_admin1, 
         snap0 = _draft_snapshot(d, db, user)
         assert snap0["test_env"] is None and snap0["test_env_id"] is None
 
-        # 仅训练环境：提示测试环境未单独配置
+        # 仅运行环境：提示测试环境未单独配置
         d.env_id = env["id"]
         db.commit()
         line = _draft_env_status_line(db, d)
-        assert "当前训练环境：A100 训练机" in line
-        assert "测试环境未单独配置（与训练环境相同）；配置/修改测试环境用 configure_training_env(role='test')" in line
+        assert "当前运行环境：A100 训练机" in line
+        assert "测试环境未单独配置（与运行环境相同）；配置/修改测试环境用 configure_training_env(role='test')" in line
         assert "当前测试环境：" not in line
-        assert _draft_context(db, d)["测试环境"] == "与训练环境相同"
+        assert _draft_context(db, d)["测试环境"] == "与运行环境相同"
         snap1 = _draft_snapshot(d, db, user)
         assert snap1["test_env"] is None and snap1["test_env_id"] is None
 
@@ -570,8 +570,8 @@ def test_draft_remote_tool_for_routes_by_env_and_test_paths(client, h_admin1, ap
 
         # 未单独配置测试环境：env=test 明确报错
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"env": "test"})
-        assert ok is False and summary == "未配置独立测试环境（与训练环境相同或未配置）"
-        # 未传 env：默认训练环境
+        assert ok is False and summary == "未配置独立测试环境（与运行环境相同或未配置）"
+        # 未传 env：默认运行环境
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"path": "/data/ref-project"})
         assert ok is True
         assert fake_remote.calls[-1][:2] == ("listdir", "10.0.0.5")
@@ -598,11 +598,11 @@ def test_draft_remote_tool_for_routes_by_env_and_test_paths(client, h_admin1, ap
         assert lines[0] == "source /opt/test-env.sh"
         assert "cd /data/test || exit 97" in lines
 
-        # 未传 env 且不命中测试集路径 → 训练环境
+        # 未传 env 且不命中测试集路径 → 运行环境
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"path": "/data/ref-project"})
         assert ok is True and fake_remote.calls[-1][:2] == ("listdir", "10.0.0.5")
 
-        # env=training 强制训练环境：测试集路径不在训练 scope 读根内 → 拒绝
+        # env=training 强制运行环境：测试集路径不在训练 scope 读根内 → 拒绝
         before_listdir = len([c for c in fake_remote.calls if c[0] == "listdir"])
         ok, summary, _ = _draft_remote_tool_for(
             db, d, settings, "list_files", {"env": "training", "path": "/data/test_noise"}
@@ -640,7 +640,7 @@ def test_draft_stream_routes_test_env_tool_and_reports_error(client, h_admin1, a
     with _roles_on(app):
         events = _post_stream(client, h_admin1, draft["id"], {"text": "看一下测试集"})
     res = next(e for e in events if e["type"] == "tool_result")
-    assert res["ok"] is False and "未配置独立测试环境（与训练环境相同或未配置）" in res["summary"]
+    assert res["ok"] is False and "未配置独立测试环境（与运行环境相同或未配置）" in res["summary"]
     assert events[-1]["type"] == "done"
 
     # 绑定独立测试环境后同一调用成功
@@ -677,11 +677,11 @@ def test_dispatch_remote_workspace_tool_test_env_guards():
         ok, summary, _ = _dispatch_remote_workspace_tool(None, object(), name, args)
         assert ok is False and summary == "测试环境只读，仅支持读取测试集", name
     ok, summary, _ = _dispatch_remote_workspace_tool(None, None, "read_file", {"env": "test", "path": "/x"})
-    assert ok is False and summary == "未配置独立测试环境（测试环境与训练环境相同或未配置）"
+    assert ok is False and summary == "未配置独立测试环境（测试环境与运行环境相同或未配置）"
     ok, summary, _ = _dispatch_remote_workspace_tool(None, None, "list_files", {"env": "bogus"})
     assert ok is False and summary == "env 只能是 training 或 test"
     ok, summary, _ = _dispatch_remote_workspace_tool(None, None, "list_files", {})
-    assert ok is False and summary == "训练环境不可用，无法访问远端工作目录"
+    assert ok is False and summary == "运行环境不可用，无法访问远端工作目录"
 
 
 def test_experiment_workspace_agent_separate_test_env_readonly(client, h_admin1, app, install_llm, fake_remote):
@@ -764,7 +764,7 @@ def test_experiment_workspace_agent_separate_test_env_readonly(client, h_admin1,
     assert "测试环境只读，仅支持读取测试集" in tool_outputs["c4"]
     assert not any(call[0] in ("write_file", "run") and call[1] == "10.0.0.6" for call in fake_remote.calls)
 
-    # 默认 env=training：写入与命令都在训练环境工作目录
+    # 默认 env=training：写入与命令都在运行环境工作目录
     assert len(fake_remote.write_calls) == 1
     write_host, write_path, write_payload = fake_remote.write_calls[0]
     assert write_host == "10.0.0.5" and write_path == f"{remote_dir}/orbit_metrics.py"
@@ -783,7 +783,7 @@ def test_experiment_workspace_agent_separate_test_env_readonly(client, h_admin1,
 def test_experiment_workspace_agent_same_env_includes_test_paths_in_training_scope(
     client, h_admin1, app, install_llm, fake_remote,
 ):
-    """测试环境与训练环境相同时回退训练环境：测试集路径加入训练只读根；env=test 报未配置。"""
+    """测试环境与运行环境相同时回退运行环境：测试集路径加入训练只读根；env=test 报未配置。"""
     configure_agent(client, h_admin1)
     project, env, _ = _setup_project_with_test_env(
         client, h_admin1, app,
@@ -838,16 +838,16 @@ def test_experiment_workspace_agent_same_env_includes_test_paths_in_training_sco
     assert '"label": 1' in tool_outputs["s2"]
     assert ("listdir", "10.0.0.5", "/data/test_noise") in fake_remote.calls
     assert ("read_file", "10.0.0.5", "/data/test_noise/gt.json") in fake_remote.calls
-    assert "未配置独立测试环境（测试环境与训练环境相同或未配置）" in tool_outputs["s3"]
+    assert "未配置独立测试环境（测试环境与运行环境相同或未配置）" in tool_outputs["s3"]
     assert "独立测试环境说明" not in prompts[0]
-    assert "与训练环境相同" in prompts[0]
+    assert "与运行环境相同" in prompts[0]
     assert "噪声场景" in prompts[0] and TEST_SET_DESC in prompts[0]
 
 
 def test_experiment_workspace_agent_test_env_target_error_is_tolerated(
     client, h_admin1, app, install_llm, fake_remote,
 ):
-    """测试环境凭据损坏（target_for 失败）不影响训练环境上的实验 Agent。"""
+    """测试环境凭据损坏（target_for 失败）不影响运行环境上的实验 Agent。"""
     configure_agent(client, h_admin1)
     project, env, test_env = _setup_project_with_test_env(
         client, h_admin1, app,
@@ -880,7 +880,7 @@ def test_experiment_workspace_agent_test_env_target_error_is_tolerated(
             name, args, call_id = steps[state["n"]]
             state["n"] += 1
             return _sse_response(*_sse_tool(name, args, call_id=call_id))
-        return _sse_response(*_sse_text("测试环境不可用，但训练环境上的改动已完成。"))
+        return _sse_response(*_sse_text("测试环境不可用，但运行环境上的改动已完成。"))
 
     install_llm(handler)
     with _roles_on(app):

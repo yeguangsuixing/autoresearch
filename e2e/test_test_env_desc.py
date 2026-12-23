@@ -2,7 +2,7 @@
 
 1. 个人 Agent 设置不再提供「训练工程目录」输入（#workspace-root）。
 2. 独立测试集可选描述（条目 [name, path, description]）：项目页与对话草稿页的展示与追加。
-3. 项目独立测试环境绑定面板（与训练环境相同 / 单独绑定 / 解除）与「校验测试集」按钮。
+3. 项目独立测试环境绑定面板（与运行环境相同 / 单独绑定 / 解除）与「校验测试集」按钮。
 
 测试数据带时间戳 + 随机后缀，全部在 finally 中通过 API 兜底清理，可与其他用例并行运行。
 截图保存在 e2e/test-results/<worker>/（已在 .gitignore 中忽略）。
@@ -34,7 +34,7 @@ def _flat(text: str) -> str:
 
 
 def _create_env_api(base_url, name, **overrides):
-    """创建训练环境；默认 host/port 指向本机立即拒绝连接的端口，避免测试等待超时。"""
+    """创建运行环境；默认 host/port 指向本机立即拒绝连接的端口，避免测试等待超时。"""
     payload = {
         "name": name,
         "host": "127.0.0.1",
@@ -172,7 +172,7 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         assert project["tests"][0] == ["基准测试集", "/data/test", ""]
         assert project["tests"][1] == ["验收基准集", "/data/test_e2e_base", desc0]
         assert project["tests"][2] == ["噪声场景", "/data/test_noise", desc1]
-        # 训练环境绑定到 env_train，便于验证「独立测试环境」
+        # 运行环境绑定到 env_train，便于验证「独立测试环境」
         _bind_project_env_api(base_url, project_id, "training-env", env_train_id)
 
         session.login_demo(1)
@@ -204,14 +204,14 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         assert saved["tests"][3] == ["压力测试集", "/data/test_stress", desc2]
         assert len(saved["tests"]) == 4
 
-        # 3) 测试环境面板：初始与训练环境相同
+        # 3) 测试环境面板：初始与运行环境相同
         section = session.tid("project-test-env-section")
         assert section.is_visible()
-        assert session.tid("project-test-env-current").inner_text().strip() == "与训练环境相同"
+        assert session.tid("project-test-env-current").inner_text().strip() == "与运行环境相同"
         assert session.tid("project-test-env-unbind").is_disabled()
         first_opt = session.tid("project-test-env-select").locator("option").first
         assert first_opt.get_attribute("value") == ""
-        assert "与训练环境相同" in first_opt.inner_text()
+        assert "与运行环境相同" in first_opt.inner_text()
         # 下拉包含两个环境
         session.page.wait_for_function(
             """([n1, n2]) => {
@@ -276,10 +276,10 @@ def test_project_test_desc_and_separate_test_env(session, base_url):
         tests_panel = session.page.locator('section.panel:has([data-testid="add-test-desc"])')
         _shot_locator(session, tests_panel, "test-env-desc-project-tests-section.png")
 
-        # 6) 解除独立测试环境 → 恢复「与训练环境相同」
+        # 6) 解除独立测试环境 → 恢复「与运行环境相同」
         session.tid("project-test-env-unbind").click()
-        session.wait_tid_text("project-test-env-current", "与训练环境相同")
-        assert session.tid("project-test-env-current").inner_text().strip() == "与训练环境相同"
+        session.wait_tid_text("project-test-env-current", "与运行环境相同")
+        assert session.tid("project-test-env-current").inner_text().strip() == "与运行环境相同"
         assert session.tid("project-test-env-select").input_value() == ""
         assert session.tid("project-test-env-unbind").is_disabled()
         assert section.locator(".kv").count() == 0

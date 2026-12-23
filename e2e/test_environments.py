@@ -1,4 +1,4 @@
-"""训练环境（/environments）与项目绑定面板的端到端验证。
+"""运行环境（/environments）与项目绑定面板的端到端验证。
 
 覆盖：登录进入环境页、空状态、表单校验、新建、编辑（凭据留空保持原值且不回显）、
 项目绑定 / 解绑、删除、桌面与手机宽度无横向溢出。
@@ -100,7 +100,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         cards_before = session.tid("env-card").count()
         if cards_before == 0:
             assert session.tid("env-empty").is_visible()
-            assert "尚未配置训练环境" in session.tid("env-empty").inner_text()
+            assert "尚未配置运行环境" in session.tid("env-empty").inner_text()
         else:
             assert cards_before >= 1
         assert_no_overflow(session, "/environments 空状态")
@@ -118,7 +118,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         session.tid("env-cancel-btn").click()
         session.tid("env-name-input").wait_for(state="hidden", timeout=15000)
 
-        # 新建训练环境
+        # 新建运行环境
         session.tid("env-new-btn").click()
         session.wait_for(session.tid("env-name-input"))
         session.tid("env-name-input").fill(env_name)
@@ -138,7 +138,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         env = wait_until(
             lambda: next((e for e in list_envs_api(base_url) if e["name"] == env_name), None),
             timeout=15,
-            message="新建的训练环境未出现在列表中",
+            message="新建的运行环境未出现在列表中",
         )
         env_id = env["id"]
         assert env["host"] == "10.0.0.9" and env["port"] == 2222 and env["username"] == "trainer"
@@ -196,7 +196,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         wait_until(
             lambda: next((e for e in list_envs_api(base_url) if e["id"] == env_id and e["name"] == env_name2), None),
             timeout=15,
-            message="编辑后的训练环境未保存",
+            message="编辑后的运行环境未保存",
         )
         updated = get_env_api(base_url, env_id).json()
         assert updated["name"] == env_name2 and updated["note"] == note2
@@ -245,7 +245,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         assert session.tid("project-env-current").inner_text().strip() == f"已绑定 · {env_name2}"
         section_text = _flat(section.inner_text())
         for token in ("trainer@10.0.0.9:2222", "/data/orbit", "/data/train-project"):
-            assert token in section_text, f"项目训练环境面板缺少 {token!r}：{section_text}"
+            assert token in section_text, f"项目运行环境面板缺少 {token!r}：{section_text}"
         assert not session.tid("project-env-unbind").is_disabled()
         assert_no_overflow(session, "项目页绑定后")
         session.shot("env-05-project-bound.png")
@@ -260,7 +260,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         assert "远端工作目录" not in _flat(section.inner_text())
         session.shot("env-06-project-unbound.png")
 
-        # 从项目页「管理训练环境」回到环境页并删除
+        # 从项目页「管理运行环境」回到环境页并删除
         session.tid("project-env-manage").click()
         session.page.wait_for_url("**/environments", timeout=15000)
         card = env_card(session, env_id)
@@ -268,7 +268,7 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         card.locator('[data-testid="env-delete-btn"]').click()
         session.wait_for(session.tid("env-delete-confirm"))
         confirm_text = _flat(session.page.locator("body").inner_text())
-        assert f"确定删除训练环境「{env_name2}」" in confirm_text
+        assert f"确定删除运行环境「{env_name2}」" in confirm_text
         assert "trainer@10.0.0.9" in confirm_text
         session.shot("env-07-delete-confirm.png")
         session.tid("env-delete-confirm").click()
@@ -330,7 +330,7 @@ def test_environments_mobile_layout_no_overflow(browser, base_url):
     env = _create_env_api(
         base_url,
         env_name,
-        note="很长的备注用于验证手机宽度下训练环境卡片不会撑出横向滚动条 " * 3,
+        note="很长的备注用于验证手机宽度下运行环境卡片不会撑出横向滚动条 " * 3,
     )
     env_id = env["id"]
     context = browser.new_context(viewport={"width": 390, "height": 844})

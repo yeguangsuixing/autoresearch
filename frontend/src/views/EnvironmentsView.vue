@@ -2,18 +2,18 @@
   <div>
     <div class="between" style="margin-bottom: 10px">
       <div>
-        <h1 style="margin: 0">训练环境</h1>
+        <h1 style="margin: 0">运行环境</h1>
         <small class="muted">配置 SSH 远端训练机（平台直连远端，不经跳板机）。项目绑定后进入真实训练模式。</small>
       </div>
       <div class="row">
         <button data-testid="env-refresh-btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
-        <button class="primary" data-testid="env-new-btn" @click="openCreate">＋ 新建训练环境</button>
+        <button class="primary" data-testid="env-new-btn" @click="openCreate">＋ 新建运行环境</button>
       </div>
     </div>
 
-    <div v-if="loading && !envs.length" class="empty">加载训练环境中…</div>
+    <div v-if="loading && !envs.length" class="empty">加载运行环境中…</div>
     <div v-else-if="!envs.length" class="card empty" data-testid="env-empty">
-      尚未配置训练环境。点击「新建训练环境」填写 SSH 连接与远端工作目录；测试连接通过后，可在项目档案中绑定，进入真实训练模式。
+      尚未配置运行环境。点击「新建运行环境」填写 SSH 连接与远端工作目录；测试连接通过后，可在项目档案中绑定，进入真实训练模式。
     </div>
 
     <div v-else class="grid">
@@ -59,10 +59,10 @@
       </section>
     </div>
 
-    <!-- 新建 / 编辑训练环境 -->
+    <!-- 新建 / 编辑运行环境 -->
     <el-dialog
       :model-value="dialogOpen"
-      :title="editing ? '编辑训练环境' : '新建训练环境'"
+      :title="editing ? '编辑运行环境' : '新建运行环境'"
       width="min(760px, 96vw)"
       :close-on-click-modal="false"
       @update:model-value="(v: boolean) => { if (!v) closeDialog() }"
@@ -187,12 +187,12 @@
     <!-- 删除确认 -->
     <el-dialog
       :model-value="!!deleteTarget"
-      title="删除训练环境"
+      title="删除运行环境"
       width="min(440px, 96vw)"
       @update:model-value="(v: boolean) => { if (!v) deleteTarget = null }"
     >
       <p>
-        确定删除训练环境「{{ deleteTarget?.name }}」（{{ deleteTarget?.username }}@{{ deleteTarget?.host }}）吗？
+        确定删除运行环境「{{ deleteTarget?.name }}」（{{ deleteTarget?.username }}@{{ deleteTarget?.host }}）吗？
         删除后已绑定该环境的项目将退回模拟模式。
       </p>
       <div class="between">
@@ -245,7 +245,7 @@
           <p v-else class="muted">未获取到远端探测详情。</p>
         </div>
         <div class="between">
-          <small class="muted">测试结果已记录到该训练环境的最近状态。</small>
+          <small class="muted">测试结果已记录到该运行环境的最近状态。</small>
           <button type="button" class="primary" data-testid="env-test-result-close" @click="testResult = null">关闭</button>
         </div>
       </template>
@@ -485,7 +485,7 @@ async function save() {
   try {
     if (edit) await updateTrainingEnv(edit.id, payload)
     else await createTrainingEnv(payload)
-    ElMessage.success(edit ? '训练环境已更新' : '训练环境已创建')
+    ElMessage.success(edit ? '运行环境已更新' : '运行环境已创建')
     dialogOpen.value = false
     editing.value = null
     await load()
@@ -532,7 +532,7 @@ async function removeEnv() {
   deleting.value = true
   try {
     await deleteTrainingEnv(target.id)
-    ElMessage.success('训练环境已删除')
+    ElMessage.success('运行环境已删除')
     deleteTarget.value = null
     await load()
   } catch (e) {

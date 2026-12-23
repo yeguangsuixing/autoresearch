@@ -1,4 +1,4 @@
-"""草稿 Agent 训练环境工具、草稿绑定/确认、远端实验工作区 Agent 与远端实验回报测试。
+"""草稿 Agent 运行环境工具、草稿绑定/确认、远端实验工作区 Agent 与远端实验回报测试。
 
 全部走真实 FastAPI 路由 + 假 LLM（``httpx.MockTransport``）与 monkeypatch 的 ``remote_ssh`` 层，
 不访问真实 SSH / 外网。
@@ -283,7 +283,7 @@ def test_configure_training_env_stream_redacts_password_and_persists(client, h_a
         "name": "A100 训练机", "host": "10.0.0.5", "port": 2222, "username": "trainer",
         "auth_type": "password", "password": "s3cret-pw!", "remote_root": "/data/orbit",
         "reference_dir": "/data/ref-project", "activate_cmd": "source /opt/env.sh",
-        "max_parallel": 2, "test": True, "purpose": "配置训练环境",
+        "max_parallel": 2, "test": True, "purpose": "配置运行环境",
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -297,18 +297,18 @@ def test_configure_training_env_stream_redacts_password_and_persists(client, h_a
             assert payload["ok"] is True and payload["connection"]["ok"] is True
             assert payload["env"]["has_password"] is True
             assert "s3cret-pw!" not in last["content"]
-            return _sse_response(*_sse_text("已配置训练环境并测试连接成功。"))
+            return _sse_response(*_sse_text("已配置运行环境并测试连接成功。"))
         return _sse_response(*_sse_tool("configure_training_env", args, call_id="env1"))
 
     install_llm(handler)
     with _roles_on(app):
-        events = _post_stream(client, h_admin1, draft["id"], {"text": "配置训练环境 10.0.0.5"})
+        events = _post_stream(client, h_admin1, draft["id"], {"text": "配置运行环境 10.0.0.5"})
     assert len(calls) == 2
     assert "s3cret-pw!" not in json.dumps(events, ensure_ascii=False)
 
     call_ev = next(e for e in events if e["type"] == "tool_call")
     assert call_ev["name"] == "configure_training_env"
-    assert call_ev["purpose"] == "配置训练环境"
+    assert call_ev["purpose"] == "配置运行环境"
     # SSE 中密码脱敏为 ***，其余参数保留
     assert call_ev["arguments"]["password"] == "***"
     assert call_ev["arguments"]["host"] == "10.0.0.5"
@@ -318,7 +318,7 @@ def test_configure_training_env_stream_redacts_password_and_persists(client, h_a
     result_ev = next(e for e in events if e["type"] == "tool_result")
     assert result_ev["name"] == "configure_training_env"
     assert result_ev["ok"] is True
-    assert result_ev["purpose"] == "配置训练环境"
+    assert result_ev["purpose"] == "配置运行环境"
     assert "A100 训练机" in result_ev["summary"]
     assert "trainer@10.0.0.5:2222" in result_ev["summary"]
     assert "连接正常" in result_ev["summary"]
@@ -330,8 +330,8 @@ def test_configure_training_env_stream_redacts_password_and_persists(client, h_a
 
     tool_msg = next(m for m in done["draft"]["messages"] if m.get("role") == "tool" and m.get("name") == "configure_training_env")
     assert tool_msg["ui"]["name"] == "configure_training_env"
-    assert tool_msg["ui"]["label"] == "配置训练环境"
-    assert tool_msg["ui"]["ok"] is True and tool_msg["ui"]["purpose"] == "配置训练环境"
+    assert tool_msg["ui"]["label"] == "配置运行环境"
+    assert tool_msg["ui"]["ok"] is True and tool_msg["ui"]["purpose"] == "配置运行环境"
     assert "A100 训练机" in tool_msg["ui"]["summary"] and "连接正常" in tool_msg["ui"]["summary"]
     assert "s3cret-pw!" not in json.dumps(done["draft"]["messages"], ensure_ascii=False)
 
@@ -385,7 +385,7 @@ def test_configure_training_env_missing_params_returns_model_readable_error(clie
         body = json.loads(request.content)
         state["n"] += 1
         if state["n"] == 1:
-            return _sse_response(*_sse_tool("configure_training_env", {"host": "10.0.0.5", "purpose": "配置训练环境"}, call_id="bad1"))
+            return _sse_response(*_sse_tool("configure_training_env", {"host": "10.0.0.5", "purpose": "配置运行环境"}, call_id="bad1"))
         last = body["messages"][-1]
         assert last.get("role") == "tool"
         payload = json.loads(last["content"])
@@ -398,7 +398,7 @@ def test_configure_training_env_missing_params_returns_model_readable_error(clie
         events = _post_stream(client, h_admin1, draft["id"], {"text": "配置环境"})
     result_ev = next(e for e in events if e["type"] == "tool_result")
     assert result_ev["ok"] is False
-    assert "配置训练环境失败" in result_ev["summary"] and "名称" in result_ev["summary"]
+    assert "配置运行环境失败" in result_ev["summary"] and "名称" in result_ev["summary"]
     assert seen_tool_payload and seen_tool_payload[0]["ok"] is False
 
     done = events[-1]
@@ -426,7 +426,7 @@ def test_configure_training_env_probe_failure_is_captured(client, h_admin1, app,
     state = {"n": 0}
     args = {
         "name": "失败环境", "host": "10.0.0.8", "username": "trainer", "password": "pw-x",
-        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": True, "purpose": "配置训练环境",
+        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": True, "purpose": "配置运行环境",
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -488,14 +488,14 @@ def test_configure_training_env_update_keeps_password_without_test(client, h_adm
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     calls: list[dict] = []
     args = {
-        "env_id": env["id"], "name": "改名机器", "host": "10.0.0.99", "test": False, "purpose": "更新训练环境",
+        "env_id": env["id"], "name": "改名机器", "host": "10.0.0.99", "test": False, "purpose": "更新运行环境",
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         calls.append(body)
         if body["messages"][-1].get("role") == "tool":
-            return _sse_response(*_sse_text("已更新训练环境。"))
+            return _sse_response(*_sse_text("已更新运行环境。"))
         return _sse_response(*_sse_tool("configure_training_env", args, call_id="u1"))
 
     install_llm(handler)
@@ -580,20 +580,20 @@ def test_read_training_env_tool_unconfigured_configured_and_listdir_error(client
         body = json.loads(request.content)
         state["n"] += 1
         if state["n"] == 1:
-            return _sse_response(*_sse_tool("read_training_env", {"purpose": "查看训练环境"}, call_id="r1"))
+            return _sse_response(*_sse_tool("read_training_env", {"purpose": "查看运行环境"}, call_id="r1"))
         payload = json.loads(body["messages"][-1]["content"])
         seen.append(payload)
         assert payload["configured"] is False
-        return _sse_response(*_sse_text("当前未配置训练环境。"))
+        return _sse_response(*_sse_text("当前未配置运行环境。"))
 
     install_llm(handler1)
     with _roles_on(app):
-        events = _post_stream(client, h_admin1, draft["id"], {"text": "看看训练环境"})
+        events = _post_stream(client, h_admin1, draft["id"], {"text": "看看运行环境"})
     result = next(e for e in events if e["type"] == "tool_result")
     assert result["name"] == "read_training_env" and result["ok"] is True
-    assert "未配置训练环境" in result["summary"] and result["purpose"] == "查看训练环境"
+    assert "未配置运行环境" in result["summary"] and result["purpose"] == "查看运行环境"
     tool_msg = next(m for m in events[-1]["draft"]["messages"] if m.get("role") == "tool")
-    assert tool_msg["ui"]["label"] == "读取训练环境" and tool_msg["ui"]["purpose"] == "查看训练环境"
+    assert tool_msg["ui"]["label"] == "读取运行环境" and tool_msg["ui"]["purpose"] == "查看运行环境"
     assert json.loads(tool_msg["content"])["configured"] is False
     assert seen and seen[0]["configured"] is False
 
@@ -615,20 +615,20 @@ def test_read_training_env_tool_unconfigured_configured_and_listdir_error(client
         body = json.loads(request.content)
         state2["n"] += 1
         if state2["n"] == 1:
-            return _sse_response(*_sse_tool("read_training_env", {"purpose": "读取训练环境"}, call_id="r2"))
+            return _sse_response(*_sse_tool("read_training_env", {"purpose": "读取运行环境"}, call_id="r2"))
         payload = json.loads(body["messages"][-1]["content"])
         seen2.append(payload)
         assert payload["configured"] is True
-        return _sse_response(*_sse_text("已读取训练环境。"))
+        return _sse_response(*_sse_text("已读取运行环境。"))
 
     install_llm(handler2)
     with _roles_on(app):
-        events2 = _post_stream(client, h_admin1, draft["id"], {"text": "读取训练环境"})
+        events2 = _post_stream(client, h_admin1, draft["id"], {"text": "读取运行环境"})
     raw2 = json.dumps(events2, ensure_ascii=False)
     assert "s3cret-pw!" not in raw2  # 明文密码绝不出现在响应中
     result2 = next(e for e in events2 if e["type"] == "tool_result")
     assert result2["ok"] is True
-    assert result2["summary"] == "训练环境 · A100 训练机（trainer@10.0.0.5）"
+    assert result2["summary"] == "运行环境 · A100 训练机（trainer@10.0.0.5）"
     assert seen2 and seen2[0]["configured"] is True
     payload = seen2[0]
     assert payload["name"] == "A100 训练机" and payload["host"] == "10.0.0.5" and payload["port"] == 2222
@@ -652,7 +652,7 @@ def test_read_training_env_tool_unconfigured_configured_and_listdir_error(client
         body = json.loads(request.content)
         state3["n"] += 1
         if state3["n"] == 1:
-            return _sse_response(*_sse_tool("read_training_env", {"purpose": "读取训练环境"}, call_id="r3"))
+            return _sse_response(*_sse_tool("read_training_env", {"purpose": "读取运行环境"}, call_id="r3"))
         payload = json.loads(body["messages"][-1]["content"])
         seen3.append(payload)
         return _sse_response(*_sse_text("参考目录暂时不可访问。"))
@@ -673,7 +673,7 @@ def test_draft_confirm_binds_env_to_new_project(client, h_admin1, app, install_l
     _fill_draft(client, h_admin1, draft["id"])
     args = {
         "name": "绑定环境", "host": "10.1.1.1", "username": "trainer", "password": "bind-pw",
-        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置训练环境",
+        "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置运行环境",
     }
     state = {"n": 0}
 
@@ -685,7 +685,7 @@ def test_draft_confirm_binds_env_to_new_project(client, h_admin1, app, install_l
 
     install_llm(handler)
     with _roles_on(app):
-        events = _post_stream(client, h_admin1, draft["id"], {"text": "绑定训练环境"})
+        events = _post_stream(client, h_admin1, draft["id"], {"text": "绑定运行环境"})
     assert events[-1]["type"] == "done"
     env_id = events[-1]["draft"]["env_id"]
     assert env_id is not None
@@ -723,7 +723,7 @@ def test_modify_draft_env_only_change_confirmed_and_untouched_env_preserved(clie
         if state["n"] == 1:
             return _sse_response(*_sse_tool("configure_training_env", {
                 "name": "环境B", "host": "10.2.2.2", "username": "trainer", "password": "pw-b",
-                "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置训练环境",
+                "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置运行环境",
             }, call_id="m1"))
         return _sse_response(*_sse_text("已改绑到环境B。"))
 
