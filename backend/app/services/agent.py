@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -886,6 +887,89 @@ def normalize_plan(data, domain: int) -> dict:
     raw_next = data.get("next_steps")
     next_steps = [str(s).strip()[:300] for s in raw_next if str(s).strip()][:5] if isinstance(raw_next, list) else []
     return {"summary": summary, "hypotheses": hypotheses, "ideas": ideas, "next_steps": next_steps}
+
+
+_plan_jobs: dict[int, dict] = {}
+_plan_jobs_lock = threading.Lock()
+PLAN_JOB_KEEP_SECONDS = 900.0
+
+
+def plan_job_status(goal_id: int) -> dict:
+    """Agent 规划的异步任务状态：running / elapsed / error。"""
+    with _plan_jobs_lock:
+        job = dict(_plan_jobs.get(goal_id) or {})
+    if not job:
+        return {"running": False, "started_at": None, "elapsed_seconds": 0, "error": "", "finished": False}
+    running = not job.get("done")
+    started = float(job.get("started_at") or 0.0)
+    seconds = (time.time() - started) if running else float(job.get("duration") or 0.0)
+    return {
+        "running": running,
+        "started_at": started or None,
+        "elapsed_seconds": int(max(0.0, seconds)),
+        "error": job.get("error") or "",
+        "finished": bool(job.get("done")),
+    }
+
+
+def start_plan_async(app_state, user: User, goal_id: int, settings, *, transport=None) -> dict:
+    """异步生成 Agent 规划：先做同步校验并立即返回，后台线程调用模型。
+
+    同一目标已有任务在跑时直接复用，避免重复点击/刷新造成并发调用。
+    """
+    from app.services.goals import get_owned_goal
+
+    with app_state.session_factory() as db:
+        goal = get_owned_goal(db, user, goal_id)
+        if controls.pending_action(goal.id) or goal.state not in PLANNABLE_STATES:
+            state = controls.effective_state(goal.id, goal.state)
+            raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能生成 Agent 规划")
+        cfg = _cfg(db, user.id)
+        missing = missing_config_detail(cfg, resolve_options(cfg, settings))
+        if missing:
+            raise HTTPException(status_code=409, detail=missing)
+        firm_id = goal.firm_id
+        user_id = user.id
+
+    with _plan_jobs_lock:
+        job = _plan_jobs.get(goal_id)
+        if job and not job.get("done"):
+            started = float(job.get("started_at") or 0.0)
+            return {
+                "running": True,
+                "already": True,
+                "started_at": started,
+                "elapsed_seconds": int(max(0.0, time.time() - started)),
+                "error": job.get("error") or "",
+                "finished": False,
+            }
+        job = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
+        _plan_jobs[goal_id] = job
+
+    def worker() -> None:
+        started = time.time()
+        error = ""
+        try:
+            with app_state.session_factory() as db2:
+                u = db2.get(User, user_id)
+                generate_plan(db2, u, goal_id, settings, transport=transport)
+        except HTTPException as exc:
+            error = str(exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            error = f"内部错误：{exc}"
+        finally:
+            job["done"] = True
+            job["error"] = error[:400]
+            job["duration"] = time.time() - started
+            bus.publish(firm_id, {"type": "goal.updated", "goal_id": goal_id})
+            cutoff = time.time() - PLAN_JOB_KEEP_SECONDS
+            with _plan_jobs_lock:
+                for gid, item in list(_plan_jobs.items()):
+                    if item.get("done") and float(item.get("started_at") or 0.0) < cutoff:
+                        _plan_jobs.pop(gid, None)
+
+    threading.Thread(target=worker, name=f"orbit-plan-{goal_id}", daemon=True).start()
+    return {"running": True, "already": False, **plan_job_status(goal_id)}
 
 
 def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=None) -> dict:
