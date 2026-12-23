@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindProjectTestEnv, checkProjectTests, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -109,6 +109,31 @@ describe('api client', () => {
     const [checkUrl, checkInit] = fetchMock.mock.calls[2]
     expect(checkUrl).toBe('/api/v1/projects/7/tests/check')
     expect(checkInit.method).toBe('POST')
+  })
+
+  it('binds project / draft breeding envs with env_ids list', async () => {
+    setToken('tok')
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () =>
+        url.includes('/chat-drafts/')
+          ? { id: 5, breed_env_ids: [2] }
+          : { ok: true, breed_env_ids: [3, 1] },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(bindProjectBreedEnvs(7, [3, 1])).resolves.toEqual({ ok: true, breed_env_ids: [3, 1] })
+    const [pUrl, pInit] = fetchMock.mock.calls[0]
+    expect(pUrl).toBe('/api/v1/projects/7/breeding-envs')
+    expect(pInit.method).toBe('PUT')
+    expect(JSON.parse(pInit.body)).toEqual({ env_ids: [3, 1] })
+
+    await expect(bindDraftBreedEnvs(5, [])).resolves.toEqual({ id: 5, breed_env_ids: [2] })
+    const [dUrl, dInit] = fetchMock.mock.calls[1]
+    expect(dUrl).toBe('/api/v1/projects/chat-drafts/5/breeding-envs')
+    expect(dInit.method).toBe('PUT')
+    expect(JSON.parse(dInit.body)).toEqual({ env_ids: [] })
   })
 
   it('streamRequest throws ApiError with backend detail', async () => {

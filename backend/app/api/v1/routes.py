@@ -1,5 +1,6 @@
 import asyncio
 import json
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -75,6 +76,13 @@ class BreedingTaskBody(BaseModel):
     weight: float | None = None
     category: str | None = None
     params: dict | None = None
+    # 可选：指定已绑定的繁衍环境 id；用 Any 接收，由服务层严格校验必须为整数（bool 不算）
+    env_id: Any = None
+
+
+class BreedingEnvsBody(BaseModel):
+    # 用 Any 接收，由服务层严格校验每项必须是整数（拒绝 bool / 字符串）；缺失或非数组由 Pydantic 返回 422
+    env_ids: list[Any]
 
 
 class RowsBody(BaseModel):
@@ -251,7 +259,7 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
 
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
-    dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+    dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project, db=db)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
     dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
     dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
@@ -771,7 +779,7 @@ def start_breeding_task(
 @router.get("/projects/{project_id}/breeding/tasks/{task_id}")
 def get_breeding_task(project_id: int, task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     task = breeding_svc.get_task(db, user, project_id, task_id)
-    return breeding_svc.task_dto(task)
+    return breeding_svc.task_dto_for(db, task)
 
 
 @router.post("/projects/{project_id}/breeding/tasks/{task_id}/cancel")
@@ -1419,6 +1427,13 @@ def bind_project_test_env(project_id: int, body: ProjectTrainingEnvBody, user: U
     return {"ok": True, "test_env_id": project.test_env_id}
 
 
+@router.put("/projects/{project_id}/breeding-envs")
+def bind_project_breeding_envs(project_id: int, body: BreedingEnvsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """绑定/解绑项目繁衍环境（可多选，env_ids=[] 解绑全部）；返回去重并保持提交顺序的 id 列表。"""
+    ids = proj_svc.set_project_breeding_envs(db, user, project_id, body.env_ids)
+    return {"ok": True, "breed_env_ids": ids}
+
+
 @router.put("/projects/chat-drafts/{draft_id}/training-env")
 def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
@@ -1438,4 +1453,11 @@ def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Re
         training_env_svc.get_env(db, user.id, body.env_id)
     draft.test_env_id = body.env_id
     db.commit()
+    return _draft_response(db, user, draft, request.app.state.settings)
+
+
+@router.put("/projects/chat-drafts/{draft_id}/breeding-envs")
+def bind_draft_breeding_envs(draft_id: int, body: BreedingEnvsBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/解绑繁衍环境（可多选，env_ids=[] 解绑全部）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.set_draft_breeding_envs(db, user, draft_id, body.env_ids)
     return _draft_response(db, user, draft, request.app.state.settings)

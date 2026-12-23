@@ -150,6 +150,10 @@ export interface Project {
   test_env_id?: number | null
   /** 独立测试环境摘要（仅属主返回；null 表示与训练环境相同或未配置） */
   test_env?: TrainingEnvRef | null
+  /** 绑定的繁衍环境 id 列表（按绑定顺序；与训练/测试环境相互独立） */
+  breed_env_ids?: number[]
+  /** 绑定的繁衍环境摘要（仅属主返回；非属主为空数组，后端旧响应可能缺省） */
+  breed_envs?: TrainingEnvRef[]
   /** 项目类型：vision / acoustic / generic / wake_word / asr */
   task_type?: string
   /** 项目类型中文标签（视觉/声学/通用/语音唤醒/语音识别） */
@@ -768,6 +772,8 @@ export interface DataBreedingTask {
   output_dir: string
   work_dir: string
   env_id: number | null
+  /** 执行该任务的繁衍环境名称（前端补充显示用，可为空） */
+  env_name?: string
   category: string
   weight: number
   params: Record<string, any>
@@ -787,6 +793,10 @@ export interface DataBreedingEnv {
   name: string
   host: string
   remote_root: string
+  username?: string
+  port?: number
+  /** 该环境上进行中的繁衍任务数（owner 响应附带） */
+  running?: number
 }
 
 export interface DataBreedingResponse {
@@ -794,5 +804,8 @@ export interface DataBreedingResponse {
   tasks: DataBreedingTask[]
   can_manage: boolean
   env_bound: boolean
+  /** 已绑定的有效繁衍环境列表（仅属主返回；非属主为 []，旧响应可能缺省） */
+  envs?: DataBreedingEnv[]
+  /** 兼容旧字段：首个繁衍环境或 null；前端改用 envs */
   env: DataBreedingEnv | null
 }

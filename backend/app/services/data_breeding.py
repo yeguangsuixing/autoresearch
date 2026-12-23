@@ -4,7 +4,9 @@
 - 繁衍命令完全由项目配置（Project.breeding_config），平台只负责调度与约定：
   输入目录 -> 输出目录，命令模板占位符 ``{input}`` ``{output}`` ``{work_dir}`` ``{config}``
   ``{blacklist}`` ``{quarantine}`` 全部以 ``shlex.quote`` 替换；
-- 任务在项目绑定的 TrainingEnv（project.env_id）上执行，不把数据拉回后端本机；
+- 任务在项目绑定的繁衍环境（Project.breed_env_ids，独立于训练环境 / 测试环境）上执行，
+  同一项目可绑定多台繁衍环境：请求可指定 env_id，未指定时自动选择当前 running/pending
+  繁衍任务最少的一台（并列按项目绑定顺序），不把数据拉回后端本机；
 - 远端任务工作目录 ``<env.remote_root>/p<project_id>/breed/<task_id>`` 内写入
   config.json / blacklist.json / blacklist.txt / run.sh / manifest.json；
 - 轮询仅使用 remote_ssh 的 run / read_file / read_range / write_file，便于测试 monkeypatch；
@@ -24,7 +26,7 @@ import shlex
 from datetime import timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -256,8 +258,38 @@ def save_config(db: Session, user: User, project_id: int, payload: dict) -> dict
     return cfg
 
 
+# ---------------------------------------------------------------- 繁衍环境
+def breeding_envs(db: Session, project: Project) -> list[TrainingEnv]:
+    """项目绑定的有效繁衍环境（存在且属于项目属主），按 project.breed_env_ids 绑定顺序返回。"""
+    return training_env_svc.valid_envs_for_owner(db, project.owner_id, project.breed_env_ids)
+
+
+def _active_counts(db: Session, env_ids) -> dict[int, int]:
+    """统计各环境当前 pending/running 繁衍任务数（跨项目、跨用户，仅按 env_id 聚合）。"""
+    ids = [int(i) for i in (env_ids or []) if i]
+    if not ids:
+        return {}
+    rows = db.execute(
+        select(DataBreedingTask.env_id, func.count(DataBreedingTask.id))
+        .where(
+            DataBreedingTask.env_id.in_(ids),
+            DataBreedingTask.status.in_(("pending", "running")),
+        )
+        .group_by(DataBreedingTask.env_id)
+    ).all()
+    return {int(env_id): int(count) for env_id, count in rows}
+
+
+def _env_name_map(db: Session, env_ids) -> dict[int, str]:
+    ids = {int(i) for i in (env_ids or []) if i}
+    if not ids:
+        return {}
+    envs = db.scalars(select(TrainingEnv).where(TrainingEnv.id.in_(ids))).all()
+    return {e.id: e.name for e in envs}
+
+
 # ---------------------------------------------------------------- DTO
-def task_dto(task: DataBreedingTask) -> dict:
+def task_dto(task: DataBreedingTask, env_name: str = "") -> dict:
     return {
         "id": task.id,
         "project_id": task.project_id,
@@ -267,6 +299,7 @@ def task_dto(task: DataBreedingTask) -> dict:
         "output_dir": task.output_dir,
         "work_dir": task.work_dir,
         "env_id": task.env_id,
+        "env_name": env_name or "",
         "category": task.category,
         "weight": float(task.weight) if task.weight is not None else 1.0,
         "params": task.params if isinstance(task.params, dict) else {},
@@ -282,6 +315,11 @@ def task_dto(task: DataBreedingTask) -> dict:
     }
 
 
+def task_dto_for(db: Session, task: DataBreedingTask) -> dict:
+    env = db.get(TrainingEnv, task.env_id) if task.env_id else None
+    return task_dto(task, env.name if env is not None else "")
+
+
 def breeding_view(db: Session, project: Project, user: User) -> dict:
     owner = project.owner_id == user.id
     cfg = normalize_config(project.breeding_config) if owner else normalize_config(None)
@@ -291,18 +329,29 @@ def breeding_view(db: Session, project: Project, user: User) -> dict:
         .order_by(DataBreedingTask.id.desc())
         .limit(TASK_LIST_LIMIT)
     ).all()
-    env = db.get(TrainingEnv, project.env_id) if project.env_id else None
-    if env is not None and env.owner_id != project.owner_id:
-        env = None
-    env_dto = None
-    if owner and env is not None:
-        env_dto = {"id": env.id, "name": env.name, "host": env.host, "remote_root": env.remote_root}
+    envs = breeding_envs(db, project)
+    counts = _active_counts(db, [e.id for e in envs]) if owner else {}
+    env_items: list[dict] = []
+    if owner:
+        for e in envs:
+            env_items.append({
+                "id": e.id,
+                "name": e.name,
+                "host": e.host,
+                "username": e.username,
+                "port": e.port,
+                "remote_root": e.remote_root,
+                "running": counts.get(e.id, 0),
+            })
+    names = _env_name_map(db, [t.env_id for t in tasks])
     return {
         "config": cfg,
-        "tasks": [task_dto(t) for t in tasks],
+        "tasks": [task_dto(t, names.get(t.env_id, "")) for t in tasks],
         "can_manage": owner,
-        "env_bound": bool(project.env_id),
-        "env": env_dto,
+        "env_bound": bool(envs),
+        "envs": env_items,
+        # 兼容旧字段：第一台繁衍环境的摘要（前端改用 envs）
+        "env": env_items[0] if env_items else None,
     }
 
 
@@ -499,12 +548,25 @@ def start_task(
     project = proj_svc.get_owned_project(db, user, project_id)
     payload = payload or {}
 
-    # 1) 绑定训练环境
-    if not project.env_id:
-        raise HTTPException(status_code=409, detail="项目未绑定训练环境，请先绑定运行环境后再启动数据繁衍")
-    env = db.get(TrainingEnv, project.env_id)
-    if env is None or env.owner_id != project.owner_id:
-        raise HTTPException(status_code=409, detail="项目绑定的训练环境不存在或不可用，请重新绑定运行环境")
+    # 1) 繁衍环境（独立于训练环境 / 测试环境）：必须已绑定；可指定 env_id，否则按活跃任务数最少自动选择
+    envs = breeding_envs(db, project)
+    if not envs:
+        raise HTTPException(
+            status_code=409,
+            detail="项目未绑定繁衍环境，请先在项目页绑定繁衍环境后再启动数据繁衍",
+        )
+    raw_env_id = payload.get("env_id")
+    if raw_env_id is not None:
+        if isinstance(raw_env_id, bool) or not isinstance(raw_env_id, int):
+            raise HTTPException(status_code=422, detail="所选繁衍环境未绑定到该项目或不可用")
+        by_id = {e.id: e for e in envs}
+        env = by_id.get(raw_env_id)
+        if env is None:
+            raise HTTPException(status_code=422, detail="所选繁衍环境未绑定到该项目或不可用")
+    else:
+        counts = _active_counts(db, [e.id for e in envs])
+        # min 在并列时返回迭代顺序中的第一个，即项目绑定顺序
+        env = min(envs, key=lambda e: counts.get(e.id, 0))
 
     # 2) 繁衍命令配置
     cfg = normalize_config(project.breeding_config)
@@ -623,12 +685,13 @@ def start_task(
             "name": task.name,
             "source_path": task.source_path,
             "env_id": env.id,
+            "env_name": env.name,
             "status": task.status,
         },
     ))
     db.commit()
     db.refresh(task)
-    return task_dto(task)
+    return task_dto(task, env.name)
 
 
 # ---------------------------------------------------------------- 轮询
@@ -891,7 +954,7 @@ def _poll_one(db: Session, settings, task: DataBreedingTask, now) -> bool:
     env = db.get(TrainingEnv, task.env_id) if task.env_id else None
     if env is None:
         task.status = "failed"
-        task.error = "训练环境不存在或已删除"
+        task.error = "繁衍环境不存在或已删除"
         task.finished_at = now
         return True
     if not task.work_dir:
@@ -1096,7 +1159,7 @@ def cancel_task(db: Session, user: User, project_id: int, task_id: int, *, setti
     ))
     db.commit()
     db.refresh(task)
-    return task_dto(task)
+    return task_dto_for(db, task)
 
 
 # ---------------------------------------------------------------- Agent / 协调者概览
@@ -1108,6 +1171,8 @@ def tool_overview(db: Session, project: Project) -> dict:
         .order_by(DataBreedingTask.id.desc())
         .limit(10)
     ).all()
+    envs = breeding_envs(db, project)
+    names = _env_name_map(db, [t.env_id for t in tasks])
     return {
         "configured": bool(cfg["command"]),
         "command_configured": bool(cfg["command"]),
@@ -1116,13 +1181,16 @@ def tool_overview(db: Session, project: Project) -> dict:
         "blacklist_paths": len(cfg["blacklist"]["paths"]),
         "quarantine_retention_days": cfg["quarantine_retention_days"],
         "timeout_seconds": cfg["timeout_seconds"],
-        "env_bound": bool(project.env_id),
+        "env_bound": bool(envs),
+        "envs": [{"id": e.id, "name": e.name} for e in envs],
         "tasks": [
             {
                 "id": t.id,
                 "name": t.name,
                 "status": t.status,
                 "source_path": t.source_path,
+                "env_id": t.env_id,
+                "env_name": names.get(t.env_id, ""),
                 "is_registered": bool(t.is_registered),
                 "dataset_version": t.dataset_version,
                 "summary": t.summary,

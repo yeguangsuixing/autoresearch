@@ -54,10 +54,10 @@
       <div class="between">
         <div class="row" style="gap: 8px">
           <h2 style="margin: 0">数据繁衍</h2>
-          <span v-if="breeding && breeding.env_bound" class="tag run" data-testid="breeding-env-badge">
-            {{ breeding.env ? `已绑定 · ${breeding.env.name}` : '已绑定训练环境' }}
+          <span v-if="breeding && breedingEnvBound" class="tag run" data-testid="breeding-env-badge">
+            {{ breedingEnvBadgeLabel }}
           </span>
-          <span v-else-if="breeding" class="tag gray" data-testid="breeding-env-badge">未绑定训练环境</span>
+          <span v-else-if="breeding" class="tag gray" data-testid="breeding-env-badge">未绑定繁衍环境</span>
         </div>
         <button
           v-if="breeding && breeding.can_manage"
@@ -76,8 +76,8 @@
       <p v-if="breedingError" class="failure-box" role="alert" data-testid="breeding-error">{{ breedingError }}</p>
       <p v-if="breedingLoading && !breeding" class="muted" data-testid="breeding-loading">加载数据繁衍信息中…</p>
       <template v-if="breeding">
-        <p v-if="!breeding.env_bound" class="failure-box" role="alert" data-testid="breeding-env-missing">
-          需先在项目绑定训练环境（真实训练模式）后才能运行数据繁衍。
+        <p v-if="!breedingEnvBound" class="failure-box" role="alert" data-testid="breeding-env-missing">
+          需先在项目绑定繁衍环境后才能运行数据繁衍。
         </p>
         <p
           v-else-if="!breeding.config.command.trim() && breeding.can_manage"
@@ -87,6 +87,14 @@
         >
           请先配置并保存繁衍命令后再新建任务。
         </p>
+        <div v-if="breedingEnvs.length" style="margin-top: 8px" data-testid="breeding-env-list">
+          <small class="muted">已绑定繁衍环境（任务会分配到以下环境并行执行）：</small>
+          <div class="row" style="gap: 6px; flex-wrap: wrap; margin-top: 4px">
+            <span v-for="e in breedingEnvs" :key="e.id" class="tag run" :data-testid="'breeding-env-item-' + e.id">
+              {{ e.name }}（进行中 {{ breedingEnvRunning(e) }}）
+            </span>
+          </div>
+        </div>
 
         <div v-if="breeding.can_manage" style="margin-top: 8px" data-testid="breeding-config">
           <h3 style="margin: 0 0 2px">繁衍配置</h3>
@@ -98,7 +106,7 @@
             <span class="code-inline">{config}</span>
             <span class="code-inline">{blacklist}</span>
             <span class="code-inline">{quarantine}</span>
-            ；输入与输出均为目录。
+            ；输入与输出均为目录。任务会分配到项目已绑定的繁衍环境；多绑定几台可并行提速，未指定环境时自动选择当前进行中任务最少的繁衍环境。
           </small>
           <div class="form-grid" style="margin-top: 6px">
             <label style="grid-column: 1 / -1">
@@ -187,6 +195,9 @@
               </div>
               <div class="breeding-task-meta">
                 <div><span>源目录</span><span class="code-inline">{{ t.source_path }}</span></div>
+                <div v-if="breedingTaskEnvLabel(t)" :data-testid="'breeding-task-env-' + t.id">
+                  <span>繁衍环境</span><span>{{ breedingTaskEnvLabel(t) }}</span>
+                </div>
                 <div v-if="t.status === 'succeeded' && t.output_dir">
                   <span>输出目录</span><span class="code-inline">{{ t.output_dir }}</span>
                 </div>
@@ -386,6 +397,51 @@
       </template>
     </section>
 
+    <section class="panel" data-testid="project-breed-env-section">
+      <div class="between">
+        <h2 style="margin: 0">繁衍环境</h2>
+        <div class="row" style="gap: 4px; align-items: center">
+          <span class="tag" :class="breedEnvIds.length ? 'run' : 'gray'" data-testid="project-breed-env-current">{{ breedEnvCurrentLabel }}</span>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="env-edit-icon"
+            data-testid="breed-env-edit"
+            title="修改繁衍环境"
+            aria-label="修改繁衍环境"
+            @click="openBreedEnvDialog"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path fill="currentColor" d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <template v-if="project.mine">
+        <small class="muted">繁衍环境用于运行数据繁衍任务，与训练环境、测试环境相互独立；可绑定多台并行执行繁衍任务，任务会分配到已绑定的繁衍环境。繁衍环境统一在环境管理页维护。</small>
+        <div class="row" style="margin-top: 6px">
+          <button class="link" data-testid="project-breed-env-manage" @click="router.push('/environments')">管理运行环境 →</button>
+        </div>
+        <div v-if="boundBreedEnvs.length" class="kv" style="margin-top: 8px" data-testid="project-breed-env-detail">
+          <div v-for="e in boundBreedEnvs" :key="e.id" data-testid="project-breed-env-item">
+            <span>{{ e.name }}</span>
+            <span>{{ e.username }}@{{ e.host }}{{ e.port ? ':' + e.port : '' }} · {{ e.remote_root }}</span>
+          </div>
+        </div>
+        <p v-else-if="breedEnvIds.length" class="muted" style="margin: 8px 0 0" data-testid="project-breed-env-detail-missing">
+          已绑定 {{ breedEnvIds.length }} 台繁衍环境，主机信息未加载。
+        </p>
+        <p v-else class="muted" style="margin: 8px 0 0" data-testid="project-breed-env-empty">
+          尚未绑定繁衍环境，绑定后才能运行数据繁衍任务。
+        </p>
+      </template>
+      <template v-else>
+        <p style="margin: 6px 0 0" data-testid="project-breed-env-readonly">
+          {{ breedEnvIds.length ? `已绑定 ${breedEnvIds.length} 台繁衍环境` : '未绑定繁衍环境' }}
+        </p>
+      </template>
+    </section>
+
     <section class="panel">
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
@@ -568,6 +624,40 @@
       </div>
     </el-dialog>
     <el-dialog
+      v-model="breedEnvOpen"
+      title="修改繁衍环境"
+      width="min(560px, 96vw)"
+      destroy-on-close
+      data-testid="breed-env-dialog"
+      :close-on-click-modal="!breedEnvSaving"
+    >
+      <p class="muted" style="margin-top: 0">
+        可同时勾选多台繁衍环境；数据繁衍任务会分配到这些环境并行执行，未指定环境时自动选择当前进行中任务最少的繁衍环境。繁衍环境在环境管理页维护。
+      </p>
+      <small v-if="envLoadError" style="color: #b0322c; display: block; margin-bottom: 6px" data-testid="breed-env-load-error">{{ envLoadError }}</small>
+      <p v-if="!envs.length" class="muted" style="margin: 6px 0" data-testid="breed-env-empty-hint">
+        暂无可用运行环境，请先前往环境管理页新建运行环境。
+      </p>
+      <div v-else class="breed-env-options" data-testid="breed-env-options">
+        <label v-for="e in envs" :key="e.id" class="breed-env-option" :data-testid="'breed-env-option-' + e.id">
+          <input v-model="selectedBreedEnvIds" type="checkbox" :value="e.id" :disabled="breedEnvSaving" />
+          <span>
+            <b>{{ e.name }}</b>
+            <small class="muted">{{ e.username }}@{{ e.host }}{{ e.port ? ':' + e.port : '' }}</small>
+          </span>
+        </label>
+      </div>
+      <p v-if="breedEnvError" role="alert" data-testid="project-breed-env-error" style="color: #b0322c; margin: 6px 0 0">
+        {{ breedEnvError }}
+      </p>
+      <div class="row" style="justify-content: flex-end; margin-top: 14px; gap: 8px">
+        <button data-testid="breed-env-cancel" :disabled="breedEnvSaving" @click="breedEnvOpen = false">取消</button>
+        <button class="primary" data-testid="project-breed-env-save" :disabled="breedEnvSaving || !envs.length" @click="saveBreedEnvs">
+          {{ breedEnvSaving ? '保存中…' : '保存绑定' }}
+        </button>
+      </div>
+    </el-dialog>
+    <el-dialog
       v-model="breedingTaskOpen"
       title="新建数据繁衍任务"
       width="min(640px, 96vw)"
@@ -579,6 +669,15 @@
       <p class="muted" style="margin-top: 0">
         基于选定的原始语料目录运行项目繁衍命令；成功后自动登记输出目录为新的训练数据源并生成新的数据版本 D。
       </p>
+      <label>
+        繁衍环境（可选）
+        <select v-model="breedingEnvId" data-testid="breeding-env-select">
+          <option value="">自动分配（优先任务最少的繁衍环境）</option>
+          <option v-for="e in breedingEnvs" :key="e.id" :value="String(e.id)">
+            {{ e.name }} · {{ e.host }}（进行中 {{ breedingEnvRunning(e) }}）
+          </option>
+        </select>
+      </label>
       <label>
         原始语料目录
         <select v-model="breedingSourcePath" data-testid="breeding-source-select">
@@ -634,7 +733,7 @@ import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
+import { api, bindProjectBreedEnvs, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
 import type {
   BreedingConfig,
   DataBreedingResponse,
@@ -688,6 +787,10 @@ const selectedTestEnvId = ref('')
 const testEnvSaving = ref(false)
 const testEnvError = ref('')
 const testEnvOpen = ref(false)
+const breedEnvOpen = ref(false)
+const selectedBreedEnvIds = ref<number[]>([])
+const breedEnvSaving = ref(false)
+const breedEnvError = ref('')
 const profileOpen = ref(false)
 const profileValues = ref<string[]>(['', '', '', '', '', ''])
 const profileSaving = ref(false)
@@ -967,6 +1070,79 @@ function syncSelectedTestEnv() {
   selectedTestEnvId.value = boundTestEnvId.value !== null ? String(boundTestEnvId.value) : ''
 }
 
+/* ---------- 项目繁衍环境（多选，独立于训练/测试环境） ---------- */
+const breedEnvIds = computed<number[]>(() => {
+  const p = project.value
+  if (!p) return []
+  const out: number[] = []
+  const push = (v: any) => {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n)
+  }
+  if (Array.isArray(p.breed_env_ids)) p.breed_env_ids.forEach(push)
+  else if (Array.isArray(p.breed_envs)) p.breed_envs.forEach((e) => e && push(e.id))
+  return out
+})
+
+const boundBreedEnvs = computed<TrainingEnvRef[]>(() => {
+  const p = project.value
+  if (!p) return []
+  const ids = breedEnvIds.value
+  if (!ids.length) return []
+  const embedded = Array.isArray(p.breed_envs) ? p.breed_envs : []
+  const out: TrainingEnvRef[] = []
+  for (const id of ids) {
+    const fromProject = embedded.find((e) => e && e.id === id)
+    if (fromProject) {
+      out.push(fromProject)
+      continue
+    }
+    const fromList = envs.value.find((e) => e.id === id)
+    if (fromList) {
+      const ref = toEnvRef(fromList)
+      if (ref) out.push(ref)
+    }
+  }
+  return out
+})
+
+const breedEnvCurrentLabel = computed(() => (breedEnvIds.value.length ? `已绑定 ${breedEnvIds.value.length} 台` : '未绑定'))
+
+function openBreedEnvDialog() {
+  if (!project.value || !project.value.mine) return
+  breedEnvError.value = ''
+  selectedBreedEnvIds.value = [...breedEnvIds.value]
+  breedEnvOpen.value = true
+}
+
+async function saveBreedEnvs() {
+  const p = project.value
+  if (!p || breedEnvSaving.value) return
+  breedEnvError.value = ''
+  const chosen = new Set(selectedBreedEnvIds.value.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  // 保持 envs 顺序（同时去重），不在当前列表中的 id 不提交
+  const envIds: number[] = []
+  for (const e of envs.value) {
+    if (chosen.has(e.id) && !envIds.includes(e.id)) envIds.push(e.id)
+  }
+  breedEnvSaving.value = true
+  try {
+    const res = await bindProjectBreedEnvs(p.id, envIds)
+    const savedIds = res && Array.isArray(res.breed_env_ids) ? res.breed_env_ids : envIds
+    p.breed_env_ids = savedIds
+    p.breed_envs = savedIds
+      .map((id) => toEnvRef(envs.value.find((e) => e.id === id)))
+      .filter((e): e is TrainingEnvRef => !!e)
+    breedEnvOpen.value = false
+    ElMessage.success('繁衍环境已保存')
+    await load()
+  } catch (e) {
+    breedEnvError.value = errText(e)
+  } finally {
+    breedEnvSaving.value = false
+  }
+}
+
 function toEnvRef(e: TrainingEnv | undefined): TrainingEnvRef | null {
   if (!e) return null
   return { id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: e.reference_dir }
@@ -978,7 +1154,7 @@ async function loadEnvs() {
     const res = await listTrainingEnvs()
     envs.value = Array.isArray(res?.items) ? res.items : []
   } catch (e) {
-    envLoadError.value = `加载训练环境列表失败：${errText(e)}`
+    envLoadError.value = `加载运行环境列表失败：${errText(e)}`
   }
   syncSelectedEnv()
   syncSelectedTestEnv()
@@ -1018,6 +1194,7 @@ const breedingSaving = ref(false)
 const breedingConfigError = ref('')
 const breedingCancelId = ref<number | null>(null)
 const breedingTaskOpen = ref(false)
+const breedingEnvId = ref('')
 const breedingSourcePath = ref('')
 const breedingSourceCustom = ref('')
 const breedingTaskName = ref('')
@@ -1089,10 +1266,45 @@ function applyBreedingResponse(res: any, opts: { syncForm?: boolean } = {}) {
     config: cfg,
     tasks,
     can_manage: typeof res?.can_manage === 'boolean' ? res.can_manage : !!p?.mine,
-    env_bound: typeof res?.env_bound === 'boolean' ? res.env_bound : boundEnvId.value !== null,
+    env_bound: typeof res?.env_bound === 'boolean' ? res.env_bound : Array.isArray(res?.envs) && res.envs.length > 0,
+    envs: Array.isArray(res?.envs) ? res.envs.filter((e: any) => e && typeof e === 'object') : [],
     env: res?.env && typeof res.env === 'object' ? res.env : null,
   }
   if (wasEmpty || opts.syncForm) syncBreedingForm(cfg)
+}
+
+/** 项目已绑定的繁衍环境列表（缺省按 [] 处理；非 owner 后端返回 []） */
+const breedingEnvs = computed(() => breeding.value?.envs || [])
+
+/** 是否已绑定繁衍环境：以 breeding.env_bound 为准（非 owner 不返回 envs 列表但仍返回 env_bound） */
+const breedingEnvBound = computed(() => {
+  const b = breeding.value
+  if (!b) return false
+  if (typeof b.env_bound === 'boolean') return b.env_bound
+  return (b.envs || []).length > 0
+})
+
+function breedingEnvRunning(e: { running?: number }): number {
+  const n = Number(e?.running)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+const breedingEnvBadgeLabel = computed(() => {
+  const envs = breedingEnvs.value
+  if (envs.length) return `已绑定 ${envs.length} 台繁衍环境`
+  const ids = Array.isArray(project.value?.breed_env_ids) ? project.value!.breed_env_ids! : []
+  if (ids.length) return `已绑定 ${ids.length} 台繁衍环境`
+  return '已绑定繁衍环境'
+})
+
+function breedingTaskEnvLabel(t: DataBreedingTask): string {
+  const name = String(t?.env_name || '').trim()
+  if (name) return name
+  const id = t?.env_id
+  if (id === null || id === undefined) return ''
+  const found = breedingEnvs.value.find((e) => e.id === id)
+  if (found?.name) return found.name
+  return `环境 #${id}`
 }
 
 const breedingHasActive = computed(() =>
@@ -1102,7 +1314,7 @@ const breedingHasActive = computed(() =>
 const breedingCanCreate = computed(() => {
   const b = breeding.value
   if (!b || !b.can_manage) return false
-  if (!b.env_bound) return false
+  if (!breedingEnvBound.value) return false
   if (!String(b.config.command || '').trim()) return false
   return true
 })
@@ -1110,7 +1322,7 @@ const breedingCanCreate = computed(() => {
 const breedingCreateDisabledReason = computed(() => {
   const b = breeding.value
   if (!b) return ''
-  if (!b.env_bound) return '需先在项目绑定训练环境（真实训练模式）'
+  if (!breedingEnvBound.value) return '需先在项目绑定繁衍环境'
   if (!String(b.config.command || '').trim()) return '请先配置并保存繁衍命令'
   return ''
 })
@@ -1290,6 +1502,7 @@ async function saveBreedingConfig() {
 }
 
 function resetBreedingTaskForm() {
+  breedingEnvId.value = ''
   breedingSourcePath.value = ''
   breedingSourceCustom.value = ''
   breedingTaskName.value = ''
@@ -1336,13 +1549,24 @@ async function createBreedingTask() {
     }
     params = parsed
   }
-  const body: { source_path: string; name?: string; weight: number; params: Record<string, any> } = {
+  const body: {
+    source_path: string
+    name?: string
+    weight: number
+    params: Record<string, any>
+    env_id?: number
+  } = {
     source_path: sourcePath,
     weight,
     params,
   }
   const name = breedingTaskName.value.trim()
   if (name) body.name = name
+  const envIdText = String(breedingEnvId.value || '').trim()
+  if (envIdText) {
+    const envId = Number(envIdText)
+    if (Number.isInteger(envId) && envId > 0) body.env_id = envId
+  }
   breedingCreating.value = true
   try {
     await api.post<DataBreedingTask>(`/projects/${p.id}/breeding/tasks`, body)
@@ -1678,6 +1902,28 @@ watch(
 .env-edit-icon:hover {
   color: #2455cc;
   background: #eef4ff;
+}
+.breed-env-options {
+  display: grid;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+}
+.breed-env-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #e8eef6;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.breed-env-option span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
 }
 .breeding-task {
   border: 1px solid #e8eef6;

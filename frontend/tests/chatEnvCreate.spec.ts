@@ -13,6 +13,8 @@ vi.mock('../src/api/client', () => ({
   streamRequest: vi.fn(),
   bindProjectEnv: vi.fn(),
   bindProjectTestEnv: vi.fn(),
+  bindProjectBreedEnvs: vi.fn(),
+  bindDraftBreedEnvs: vi.fn(),
 }))
 
 vi.mock('element-plus/es/components/message/index', () => ({

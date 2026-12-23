@@ -2498,7 +2498,7 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
         domain = project.domain
     elif draft.values and len(draft.values) > 1:
         domain = proj_svc.detect_domain(draft.values[1] or "")
-    dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
+    dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project, db=db)
     dto["env"] = training_env.env_summary(_draft_display_env(db, draft, project))
     dto["test_env"] = training_env.env_summary(_draft_display_test_env(db, draft, project))
     dto["test_env_id"] = getattr(draft, "test_env_id", None)
