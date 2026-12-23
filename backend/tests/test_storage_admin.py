@@ -88,6 +88,9 @@ def test_admin_firm_and_user_management(client, h_admin1, h_member1, h_admin2, h
     assert client.post("/api/v1/admin/users", headers=h_member1, json={"name": "非法", "email": "x@test.local"}).status_code == 403
     firms = client.get("/api/v1/admin/firms", headers=h_platform).json()["firms"]
     assert len(firms) == 2 and {f["name"] for f in firms} == {"星河智能", "云川声学"}
+    # 平台视角也走真实采集：容量为数字、占用为各企业工作区实算
+    assert all(isinstance(f["capacity_gb"], (int, float)) and f["capacity_gb"] > 0 for f in firms)
+    assert all(isinstance(f["used_gb"], (int, float)) for f in firms)
     r = client.post("/api/v1/admin/firms", headers=h_platform, json={"name": "未来声学", "admin_name": "王五", "admin_email": "wang@future.test"})
     assert r.status_code == 200
     assert r.json()["name"] == "未来声学"
@@ -176,3 +179,90 @@ def test_storage_reclaim_and_cleanup_deletes_old_checkpoints(client, h_admin1, a
     out = res.json()
     assert out["reclaimable_files"] == 0
     assert any("手动清理" in str(e) for e in out["events"])
+
+
+def _seed_workspace_file(app, project_id: int, name: str, age_days: float, size: int = 4096):
+    """在工作目录里造一个文件并设置修改时间（用于可回收量测试）。"""
+    import os
+    import time
+    from pathlib import Path
+
+    path = Path(app.state.settings.workspace_dir) / f"p{project_id}" / "g1" / "exp-000001" / "models" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    ts = time.time() - age_days * 86400
+    os.utime(path, (ts, ts))
+    return path
+
+
+def test_storage_protected_checkpoint_not_reclaimable(client, h_admin1, app):
+    """登记为受保护的真实 Checkpoint 即使过期也不能进入可回收量。"""
+    from app.models import Checkpoint, Experiment, Goal
+    from tests.conftest import create_goal, create_project
+
+    project = create_project(client, h_admin1, name="受保护项目")
+    goal_dto = create_goal(client, h_admin1, project["id"], name="受保护目标", concurrency=1)
+    keep = _seed_workspace_file(app, project["id"], "keep.pt", age_days=30)
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, parent=0, refs_list=[], slot=1,
+            device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=False, state="completed",
+            t=10, length=10, env_id=1,
+        )
+        db.add(exp)
+        db.flush()
+        db.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp.id, path=str(keep), size_mb=4.0, protected=True,
+        ))
+        db.commit()
+
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert d["protected_checkpoints"] == 1
+    assert d["reclaimable_files"] == 0 and "cleanup" not in d["available_actions"]
+    assert keep.exists()
+
+
+def test_storage_recent_files_not_reclaimable(client, h_admin1, app):
+    """未超过保留期（7 天）的中间文件不进入可回收量。"""
+    from tests.conftest import create_project
+
+    project = create_project(client, h_admin1, name="近期文件项目")
+    fresh = _seed_workspace_file(app, project["id"], "fresh.pt", age_days=1)
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert d["reclaimable_files"] == 0
+    assert fresh.exists()
+
+
+def test_storage_cleanup_refused_when_locked(client, h_admin1, app):
+    """锁定中间文件时拒绝清理，文件保持原样。"""
+    from tests.conftest import create_project
+
+    project = create_project(client, h_admin1, name="锁定项目")
+    stale = _seed_workspace_file(app, project["id"], "stale.pt", age_days=30)
+
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    if not d["locked"]:
+        client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"})
+    res = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"})
+    assert res.status_code == 409 and "锁定" in res.json()["detail"]
+    assert stale.exists()
+
+
+def test_storage_delete_guard_blocks_paths_outside_workspace(app):
+    """删除守卫：工作目录之外的文件一律拒绝删除。"""
+    import tempfile
+    from pathlib import Path
+
+    from app.services.storage import _delete_file
+
+    root = Path(app.state.settings.workspace_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(delete=False) as fh:
+        outside = Path(fh.name)
+    try:
+        assert _delete_file(outside, root) is False
+        assert outside.exists()
+    finally:
+        outside.unlink(missing_ok=True)

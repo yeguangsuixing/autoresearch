@@ -142,3 +142,24 @@ describe('fmtDateTime', () => {
     expect(fmtDateTime('17:20:26')).toBe('17:20:26')
   })
 })
+
+describe('identityAccounts', () => {
+  it('有演示账号列表时原样返回', async () => {
+    const { identityAccounts } = await import('../src/utils/identity')
+    const accounts = [{ id: 1, name: '林澈', firm_name: '星河智能' } as any]
+    expect(identityAccounts(accounts, { id: 1, name: '林澈' })).toBe(accounts)
+  })
+
+  it('列表为空时兜底为当前登录人，不再显示裸 id', async () => {
+    const { identityAccounts } = await import('../src/utils/identity')
+    const out = identityAccounts([], { id: 7, name: '宋宁', email: 'song@x.com', firm_name: '星河智能', role: 'member', firm_id: 1 })
+    expect(out).toHaveLength(1)
+    expect(out[0]).toMatchObject({ id: 7, name: '宋宁', firm_name: '星河智能', email: 'song@x.com' })
+  })
+
+  it('没有用户时返回空数组', async () => {
+    const { identityAccounts } = await import('../src/utils/identity')
+    expect(identityAccounts([], null)).toEqual([])
+    expect(identityAccounts([], undefined)).toEqual([])
+  })
+})

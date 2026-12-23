@@ -71,28 +71,15 @@ import AgentSettings from './components/AgentSettings.vue'
 import { useAuthStore } from './stores/auth'
 import { useSettingsStore } from './stores/settings'
 import { useUiStore } from './stores/ui'
+import { identityAccounts as identityAccountsOf } from './utils/identity'
 import { errText } from './utils/format'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-// 演示账号列表由后端白名单接口返回；若当前部署未开启 seed_demo，接口会返回空数组，
-// 下拉框就会退化成显示用户 id（例如 "1"）。这里兜底成"当前登录人"，保证可读。
-const identityAccounts = computed(() => {
-  if (auth.accounts.length) return auth.accounts
-  const u = auth.user
-  if (!u) return []
-  return [{
-    id: u.id,
-    name: u.name,
-    email: u.email,
-    role: u.role,
-    firm_id: u.firm_id ?? null,
-    firm_name: u.firm_name || '当前账号',
-    role_name: '',
-    demo_password: '',
-  }]
-})
+// 演示账号列表由后端白名单接口返回；未开启 seed_demo 时为空数组，
+// 兜底成「当前登录人」，避免下拉框退化成显示用户 id（例如 "1"）。
+const identityAccounts = computed(() => identityAccountsOf(auth.accounts, auth.user))
 const settings = useSettingsStore()
 const ui = useUiStore()
 
