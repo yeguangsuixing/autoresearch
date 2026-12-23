@@ -191,6 +191,63 @@ describe('ExperimentAgentDialog 时间线', () => {
     expect(wrapper.findAll('[data-testid="exp-agent-event"]').length).toBe(3)
   })
 
+  it('空回复重试 status 事件按时间顺序渲染，并显示东八区完整日期时间', async () => {
+    const events: ExperimentAgentEvent[] = [
+      {
+        seq: 1,
+        type: 'status',
+        content: '模型首次返回空内容',
+        ts: '2026-12-24T00:10:00+08:00',
+        meta: { kind: 'empty_retry', outcome: 'empty', attempt: 0, limit: 2, terminal: '' },
+      },
+      {
+        seq: 2,
+        type: 'status',
+        content: '空内容重试第 1/2 次：开始',
+        ts: '2026-12-24T00:10:01+08:00',
+        meta: { kind: 'empty_retry', outcome: 'start', attempt: 1, limit: 2, terminal: '' },
+      },
+      {
+        seq: 3,
+        type: 'status',
+        content: '空内容重试第 1/2 次：成功',
+        ts: '2026-12-24T00:10:03+08:00',
+        meta: { kind: 'empty_retry', outcome: 'success', attempt: 1, limit: 2, terminal: '' },
+      },
+      {
+        seq: 4,
+        type: 'status',
+        content: '实验 Agent 已结束：训练完成',
+        ts: '2026-12-24T00:10:04+08:00',
+      },
+    ]
+    const wrapper = await mountDialogReady(makeTrace({ events }))
+
+    const statusEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="status"]')
+    expect(statusEvents).toHaveLength(4)
+    const lines = statusEvents.map((ev) => ev.find('[data-testid="exp-agent-status-event"]').text())
+    expect(lines).toEqual([
+      '模型首次返回空内容',
+      '空内容重试第 1/2 次：开始',
+      '空内容重试第 1/2 次：成功',
+      '实验 Agent 已结束：训练完成',
+    ])
+
+    const times = statusEvents.map((ev) => ev.find('[data-testid="exp-agent-event-time"]').text())
+    expect(times).toEqual([
+      localClock('2026-12-24T00:10:00+08:00'),
+      localClock('2026-12-24T00:10:01+08:00'),
+      localClock('2026-12-24T00:10:03+08:00'),
+      localClock('2026-12-24T00:10:04+08:00'),
+    ])
+    expect(times).toEqual([
+      '12-24 00:10:00',
+      '12-24 00:10:01',
+      '12-24 00:10:03',
+      '12-24 00:10:04',
+    ])
+  })
+
   it('无记录时显示空提示，未配置上下文窗口时显示对应文案', async () => {
     const wrapper = await mountDialogReady(
       makeTrace({

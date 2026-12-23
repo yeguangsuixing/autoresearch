@@ -633,3 +633,93 @@ def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeyp
     ]
     assert all(e["type"] == "status" and e["ts"] and e["content"] for e in events)
     assert "upstream-private-marker" not in json.dumps(data)
+
+
+def test_empty_retry_trace_skipped_when_no_retries(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+    """max_retries=0 时模型首次空回复直接跳过重试，落库文案带「未重试」。"""
+    from app.providers.llm import LLMClient
+
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    original = LLMClient.chat_stream
+
+    def stream(self, *args, **kwargs):
+        self.max_retries = 0
+        self.backoff_seconds = 0
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=chat_body(""))
+
+    install_llm(handler)
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert "error" not in out
+    assert out["run"].status == "error"
+    assert len(calls) == 1
+
+    data = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    _assert_contract(data)
+    assert data["status"] == "error"
+    assert "模型返回了空内容" in data["error"]
+    events = [e for e in data["events"] if e["meta"].get("kind") == "empty_retry"]
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["type"] == "status"
+    assert ev["content"] == "模型首次返回空内容，未重试"
+    assert ev["meta"] == {
+        "kind": "empty_retry",
+        "outcome": "empty",
+        "attempt": 0,
+        "limit": 0,
+        "terminal": "skipped",
+    }
+
+
+def test_empty_retry_trace_exhausted_after_consecutive_empty(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+    """max_retries=1 且连续两次空回复时，最后一次重试落库为「重试次数已耗尽」。"""
+    from app.providers.llm import LLMClient
+
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    original = LLMClient.chat_stream
+
+    def stream(self, *args, **kwargs):
+        self.max_retries = 1
+        self.backoff_seconds = 0
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "chat_stream", stream)
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=chat_body(""))
+
+    install_llm(handler)
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert "error" not in out
+    assert out["run"].status == "error"
+    assert len(calls) == 2
+
+    data = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    _assert_contract(data)
+    assert data["status"] == "error"
+    assert "模型返回了空内容" in data["error"]
+    events = [e for e in data["events"] if e["meta"].get("kind") == "empty_retry"]
+    assert [(e["meta"]["outcome"], e["meta"]["attempt"], e["meta"]["limit"], e["meta"]["terminal"]) for e in events] == [
+        ("empty", 0, 1, ""),
+        ("start", 1, 1, ""),
+        ("empty", 1, 1, "exhausted"),
+    ]
+    assert [e["content"] for e in events] == [
+        "模型首次返回空内容",
+        "空内容重试第 1/1 次：开始",
+        "空内容重试第 1/1 次：仍为空内容，重试次数已耗尽",
+    ]
+    assert all(e["type"] == "status" and e["ts"] for e in events)
