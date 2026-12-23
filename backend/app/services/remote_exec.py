@@ -28,12 +28,11 @@ import shlex
 import threading
 import time
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.base import local_str, utcnow
-from sqlalchemy import select
-
 from app.models import Checkpoint, Experiment, Goal, Project, TrainingEnv
 from app.services import remote_ssh
 from app.services import training_env as training_env_svc
@@ -255,7 +254,7 @@ def register_checkpoints(session: Session, goal: Goal, exp: Experiment, target, 
         existing.add(path)
         added += 1
     if added:
-        _goal_log(goal, f"#%s 已登记 %s 个权重文件" % (exp.serial, added), dedupe=True)
+        _goal_log(goal, "#%s 已登记 %s 个权重文件" % (exp.serial, added), dedupe=True)
     return added
 
 

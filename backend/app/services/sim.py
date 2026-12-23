@@ -715,6 +715,221 @@ def arm_dispatch_hold(session: Session, goal: Goal, settings) -> None:
     goal.dispatch_hold_until = utcnow() + timedelta(seconds=seconds)
 
 
+# ---------- 重复实验组：同一改动的 N 次重复 + 中位数判定 ----------
+REPEAT_MIN = 1
+REPEAT_MAX = 5
+
+
+def repeat_total(goal: Goal) -> int:
+    """目标的重复次数（1..5）。历史数据字段为空时按 1 处理；越界值收敛到区间内。"""
+    try:
+        n = int(getattr(goal, "repeats", None) or REPEAT_MIN)
+    except (TypeError, ValueError):
+        return REPEAT_MIN
+    return max(REPEAT_MIN, min(REPEAT_MAX, n))
+
+
+def _median(values) -> float | None:
+    xs = sorted(float(x) for x in values if _is_num(x))
+    if not xs:
+        return None
+    mid = len(xs) // 2
+    return xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
+def _repeat_members(exps: list[Experiment], group_serial: int) -> list[Experiment]:
+    """同一重复组的全部实验（按组内序号排序）。"""
+    return sorted(
+        [e for e in exps if e.group_serial is not None and int(e.group_serial) == int(group_serial)],
+        key=lambda e: (e.repeat_index if e.repeat_index is not None else 0, e.serial),
+    )
+
+
+def _open_repeat_group(goal: Goal, exps: list[Experiment]):
+    """尚未派发完整的重复组：返回 (组长, 成员, 组大小)；没有待补的组返回 None。"""
+    total = repeat_total(goal)
+    if total <= 1:
+        return None
+    latest = None
+    for e in sorted(exps, key=lambda x: x.serial, reverse=True):
+        if e.group_serial is not None:
+            latest = e.group_serial
+            break
+    if latest is None:
+        return None
+    members = _repeat_members(exps, latest)
+    if not members or len(members) >= total:
+        return None
+    return members[0], members, total
+
+
+def _group_medians(goal: Goal, members: list[Experiment]):
+    """组内成功实验的分指标中位数（含独立测试集指标中位数）。无有效指标时返回 (None, None)。"""
+    names = metric_names(goal)
+    ok = [m for m in members if has_baseline(m.metrics)]
+    if not ok:
+        return None, None
+    med: list = []
+    for i in range(len(names)):
+        vals = [float(m.metrics[i]) for m in ok if m.metrics and i < len(m.metrics) and _is_num(m.metrics[i])]
+        med.append(None if not vals else round(float(_median(vals)), 6))
+    med = pad_values(med, len(names))
+    tm = None
+    dicts = [m.test_metrics for m in ok if isinstance(m.test_metrics, dict)]
+    if dicts:
+        out: dict = {}
+        for name in sorted({k for d in dicts for k in d}):
+            keys = sorted({k for d in dicts for k in ((d.get(name) or {}) if isinstance(d.get(name), dict) else {})})
+            vals_by_key: dict = {}
+            for key in keys:
+                xs = [
+                    d[name][key] for d in dicts
+                    if isinstance(d.get(name), dict) and _is_num(d[name].get(key))
+                ]
+                if xs:
+                    vals_by_key[key] = round(float(_median(xs)), 6)
+            if vals_by_key:
+                out[name] = vals_by_key
+        tm = out or None
+    return med, tm
+
+
+def _current_best_vector(goal: Goal, exps: list[Experiment]):
+    """当前最佳对照向量：goal.top 所属重复组的中位数；否则该实验单次指标；top 为空时用 goal.best。"""
+    top = int(goal.top or 0)
+    if top:
+        top_exp = next((e for e in exps if e.serial == top), None)
+        if top_exp is not None:
+            if top_exp.group_serial is not None:
+                med, tm = _group_medians(goal, _repeat_members(exps, top_exp.group_serial))
+                if med is not None and has_baseline(med):
+                    return med, tm
+            if has_baseline(top_exp.metrics):
+                return list(top_exp.metrics), top_exp.test_metrics
+    return list(goal.best or []), None
+
+
+def _group_stats_text(goal: Goal, members: list[Experiment]) -> str:
+    """组内「中位数 + 离散程度（极差）」文本；无有效指标时返回空串。"""
+    ok = [m for m in members if has_baseline(m.metrics)]
+    if not ok:
+        return ""
+    parts: list[str] = []
+    for i, name in enumerate(metric_names(goal)):
+        vals = [float(m.metrics[i]) for m in ok if m.metrics and i < len(m.metrics) and _is_num(m.metrics[i])]
+        if not vals:
+            continue
+        parts.append(
+            f"{name} 中位数 {fmt_value(goal, i, _median(vals))}（极差 {fmt_value(goal, i, max(vals) - min(vals))}）"
+        )
+    return "；".join(parts)
+
+
+def _repeat_group_text(goal: Goal, exp: Experiment, exps: list[Experiment]) -> str:
+    """实验报告中的重复组说明（中位数 + 极差）；非组内实验返回空串。"""
+    if exp.group_serial is None:
+        return ""
+    members = _repeat_members(exps, exp.group_serial)
+    total = max(repeat_total(goal), len(members))
+    ok = len([m for m in members if has_baseline(m.metrics)])
+    idx = (exp.repeat_index if exp.repeat_index is not None else 0) + 1
+    text = (
+        f"本次实验是同一改动的第 {idx}/{total} 次重复（组 #{exp.group_serial}，成功 {ok} 次）；"
+        "组内结论按中位数判定，单次结果不直接替换最佳。"
+    )
+    stats = _group_stats_text(goal, members)
+    if stats:
+        text += f" 组内统计：{stats}。"
+    if exp.result:
+        text += f" 组判定：{exp.result}。"
+    return text
+
+
+def _group_judged(db: Session, goal: Goal, group_serial: int) -> bool:
+    """该重复组是否已完成中位数判定（以组长唯一的知识库条目作为落库标记）。"""
+    if db is None:
+        return False
+    try:
+        row = db.scalar(select(KnowledgeEntry.id).where(
+            KnowledgeEntry.goal_id == goal.id,
+            KnowledgeEntry.code == f"K-{goal.id:02d}-{int(group_serial)}",
+        ))
+    except Exception:  # noqa: BLE001 查询失败按未判定处理
+        return False
+    return row is not None
+
+
+def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: list[Experiment] | None = None,
+                        *, settings=None, transport=None) -> bool:
+    """重复组内全部实验结束后统一判定（中位数）。返回本次是否完成了一次判定。
+
+    - 组内全部成功：与当前最佳比较，更优则组内全部实验记为「刷新最佳（中位）」并更新 goal.top / 最佳快照，
+      否则记为「未超越（中位）」；
+    - 组内存在失败 / 中断：按完成者计算，组内成功实验记为「部分完成（k/N）」，不刷新最佳；
+    - 经验只在组长实验写一条，内容包含中位数与离散程度（极差）。
+    """
+    if group_serial is None:
+        return False
+    if exps is None:
+        exps = session.scalars(
+            select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)
+        ).all()
+    members = _repeat_members(exps, group_serial)
+    if not members:
+        return False
+    if any(m.state == "running" for m in members):
+        return False
+    if _group_judged(session, goal, group_serial):
+        return False
+    total = max(repeat_total(goal), len(members))
+    ok = [m for m in members if has_baseline(m.metrics)]
+    k = len(ok)
+    med, med_tm = _group_medians(goal, members)
+    prev_vec, prev_tm = _current_best_vector(goal, exps)
+    full = k == len(members) == total and med is not None and has_baseline(med)
+    better = False
+    if full:
+        if not has_baseline(prev_vec):
+            better = True
+        else:
+            better = rank_key(goal, med, med_tm) < rank_key(goal, prev_vec, prev_tm, baseline=not goal.top)
+    if full and better:
+        label = "刷新最佳（中位）"
+        goal.best = pad_values(med, len(metric_names(goal)))
+        goal.top = members[0].serial
+    elif full:
+        label = "未超越（中位）"
+    else:
+        label = f"部分完成（{k}/{total}）"
+    stats = _group_stats_text(goal, members)
+    for m in members:
+        idx = (m.repeat_index if m.repeat_index is not None else 0) + 1
+        if has_baseline(m.metrics):
+            m.result = label
+            m.note = f"组内重复 {idx}/{total} · {label}" + (f" · {stats}" if stats else "")
+        elif m.state != "running":
+            head = (m.note or "实验未产生有效指标").rstrip("。")
+            m.note = f"{head}（组内重复 {idx}/{total}，组判定 {label}）"
+    leader = members[0]
+    if leader.id is None:
+        session.flush()
+    lesson_type = "正向经验" if (full and better) else ("工程 / 资源经验" if k == 0 else "负向 / 边界经验")
+    content = f"重复实验组 #{group_serial}：同一改动重复 {total} 次，成功 {k} 次；判定「{label}」。"
+    content += f"组内中位数与离散程度：{stats}。" if stats else "组内无有效指标，未产生中位数。"
+    content += f"判定依据为组内中位数（不是单次结果），当前最佳来源 EXP-{goal.top or '基线'}。"
+    session.add(KnowledgeEntry(
+        firm_id=goal.firm_id, goal_id=goal.id, experiment_id=leader.id,
+        code=f"K-{goal.id:02d}-{int(group_serial)}", kind=lesson_type, content=content,
+        credibility=(f"中（{total} 次重复，中位数）" if k == total else f"低（{k}/{total} 次完成，中位数）"),
+    ))
+    if full and better and has_baseline(med) and fits(goal, med, med_tm) and goal.state != "已终止":
+        goal.state = "达标收尾"
+    _goal_log_insert(goal, f"重复组 #{group_serial} 判定 · {label} · {stats or '无有效指标'}", dedupe=True)
+    if settings is not None:
+        arm_dispatch_hold(session, goal, settings)
+    return True
+
+
 def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None,
                       *, settings=None, transport=None, metrics=None, test_metrics=None, real: bool = False,
                       note: str | None = None) -> None:
@@ -769,7 +984,12 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if goal.top:
         best_exp = next((e for e in exps if e.serial == goal.top), None)
         best_tm = best_exp.test_metrics if best_exp is not None else None
-    if v is None:
+    in_group = exp.group_serial is not None
+    if in_group:
+        # 重复组：单次完成只记录本次指标，不改 goal.top / 最佳快照；
+        # 组内全部结束后由 settle_repeat_group 按中位数统一判定。
+        status = "失败" if v is None else "待汇总"
+    elif v is None:
         status = "失败"
     elif not has_baseline(prev):
         # 空基线（新项目 / 刚切换任务类型）：没有可比较的历史最佳，首个有效实验直接作为当前最佳
@@ -791,7 +1011,17 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     exp.prev = prev
     exp.result = status
     exp.state = "completed"
-    if real:
+    if in_group:
+        idx = (exp.repeat_index if exp.repeat_index is not None else 0) + 1
+        total = max(repeat_total(goal), idx)
+        if v is None:
+            exp.note = (note or "本次实验未产生有效指标。") + f"（组内重复 {idx}/{total}）"
+        else:
+            exp.note = (
+                f"组内重复 {idx}/{total} · 已记录本次指标；"
+                "等待组内全部完成后按中位数统一判定（不提前替换最佳）。"
+            )
+    elif real:
         names = metric_names(goal)
         prev0 = prev[0] if prev else None
         if note:
@@ -846,11 +1076,12 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     elif real:
         # 真实模式且无模型回报：如实记录远端执行结果摘要
         lesson_txt = exp.note or lesson_txt
-    session.add(KnowledgeEntry(
-        firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
-        code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
-        credibility="中（单次实验，待复验）",
-    ))
+    if not in_group:
+        session.add(KnowledgeEntry(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
+            code=f"K-{goal.id:02d}-{exp.serial}", kind=lesson_type, content=lesson_txt,
+            credibility="中（单次实验，待复验）",
+        ))
     if v is not None:
         if real:
             _add_real_checkpoint(session, goal, exp, settings)
@@ -861,10 +1092,14 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
             existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
             if not existing:
                 session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
-    if v is not None and fits(goal, v, tm) and goal.state != "已终止":
+    if not in_group and v is not None and fits(goal, v, tm) and goal.state != "已终止":
         goal.state = "达标收尾"
-    if settings is not None:
+    if not in_group and settings is not None:
         arm_dispatch_hold(session, goal, settings)
+    if in_group:
+        # 组内最后一个实验完成（或因失败 / 中断全部收口）时做一次中位数判定
+        if settle_repeat_group(session, goal, exp.group_serial, exps, settings=settings, transport=transport):
+            exp.refs_list = compute_refs(goal, exp, exps)
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
@@ -1030,7 +1265,14 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         is_warm = False if real else bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
         model_idea = None
         agent_run = None
-        if settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+        # 重复实验组：若上一组还没派满，沿用组长方向继续派发（不重新调用协调者/规划）
+        repeat_leader = None
+        repeat_members: list = []
+        if repeat_total(goal) > 1:
+            grp = _open_repeat_group(goal, exps)
+            if grp is not None:
+                repeat_leader, repeat_members, _repeat_total = grp
+        if repeat_leader is None and settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
             if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
             fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
@@ -1062,7 +1304,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             missing = agent_svc.missing_config_detail(cfg, opts)
             if missing:
                 raise HTTPException(status_code=409, detail=missing)
-        if model_idea is not None:
+        if repeat_leader is not None:
+            idea = dict(repeat_leader.idea or {})
+            idea_source = "repeat"
+        elif model_idea is not None:
             idea, idea_source = model_idea, "coordinator"
         elif agent_ideas:
             idea, idea_source = agent_ideas[(serial - 1) % len(agent_ideas)], "plan"
@@ -1077,8 +1322,12 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if goal.state != "研究中" or slot in (goal.held or []) or controls.pending_action(goal.id) in ("pause", "terminate"):
             break
         goal.serial = serial
+        if repeat_leader is not None:
+            kind = repeat_leader.kind
         idea_kind = idea.get("kind") if idea else None
-        if isinstance(idea_kind, int) and not isinstance(idea_kind, bool) and 0 <= idea_kind < len(IDEAS[project.domain]):
+        if repeat_leader is not None:
+            pass  # 组内沿用组长 kind，忽略方向里的整型占位
+        elif isinstance(idea_kind, int) and not isinstance(idea_kind, bool) and 0 <= idea_kind < len(IDEAS[project.domain]):
             kind = idea_kind
         elif real:
             # 真实方向来自 dispatch idea / 任务书，kind 仅作整型内部占位（用户可见方向名不取模板）
@@ -1093,6 +1342,14 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             state="running", t=0, length=(100 if real else length),
             env_id=(real_env.id if real else None), launch_state="preparing",
         )
+        if repeat_total(goal) > 1:
+            if repeat_leader is not None:
+                exp.group_serial = int(repeat_leader.group_serial or repeat_leader.serial)
+                exp.repeat_index = len(repeat_members)
+            else:
+                exp.group_serial = serial
+                exp.repeat_index = 0
+        exp.idea = dict(idea) if isinstance(idea, dict) else None
         session.add(exp)
         exp.goal = goal
         # 每个实验一个独立工作目录：平台创建并初始化（从训练工程目录复制轻量代码/配置；

@@ -229,6 +229,7 @@ class Goal(Base):
 
 
 class Experiment(Base):
+    idea = Column(JSON, nullable=True)  # 派发时的实验方向/改动，重复组复用
     repeat_index = Column(Integer, nullable=True)  # 组内第几次重复（0 起）
     group_serial = Column(Integer, nullable=True)  # 同组首个实验的序号，用于聚合判定
     __tablename__ = "experiments"

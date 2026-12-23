@@ -156,11 +156,13 @@ class GoalBody(BaseModel):
     tests: list = []
     slots: list[str] | None = None
     concurrency: int | None = 4
+    repeats: int | None = None  # 同一改动的重复次数（1..5），默认 1
 
 
 class GoalUpdateBody(BaseModel):
     """修改目标：名称 / 指标值 / 条件；tests 与 project_id 仅用于检测测试集冲突。"""
     name: str | None = None
+    repeats: int | None = None
     target: list | None = None
     conditions: list | None = None
     tests: list | None = None
