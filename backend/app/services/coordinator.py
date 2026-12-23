@@ -24,7 +24,7 @@ from app.core.events import bus
 from app.db.base import local_str
 from app.models import AgentRun, Goal, GoalChatMessage, KnowledgeEntry, User
 from app.providers.llm import LLMError
-from app.services import controls, prompts
+from app.services import controls, history_summary, prompts
 from app.services import goals as goal_svc
 from app.services import workspace as workspace_svc
 from app.services.agent import (
@@ -52,7 +52,7 @@ from app.services.metric_schema import (
     task_type_label,
     test_kind_label,
 )
-from app.services.sim import IDEAS, metric_direction, metric_names
+from app.services.sim import IDEAS, direction_name, metric_direction, metric_names
 from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
@@ -65,6 +65,12 @@ COORDINATOR_TOOL_RULE = """你可以使用以下工具核实细节（只读）�
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录或第一个实验工作目录。只用于只读查看、统计或运行只读脚本；不要修改文件，不要启停实验或服务。
 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发或人工干预时，请提示用户在界面操作。"""
+
+HISTORY_SUMMARY_CHAT_RULE = (
+    "回答进展、经验教训与下一步问题时，必须先阅读上下文中的「全部历史实验总结」"
+    "（覆盖该目标全部已完成实验，含成功、失败、中断与无指标实验），结合它归纳全部历史经验，"
+    "不要只看最近几条；「最近完成」只是少量明细。"
+)
 
 _save_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="coord-save")
 _pending_lock = threading.Lock()
@@ -205,7 +211,14 @@ def _direction(domain: int, kind: int) -> str:
     return names[kind] if 0 <= kind < len(names) else ""
 
 
-def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileScope]:
+def _build_context(
+    db: Session,
+    goal: Goal,
+    owner_id: int,
+    *,
+    settings=None,
+    transport=None,
+) -> tuple[dict, FileScope]:
     project = goal.project
     domain = project.domain
     names = metric_names(goal)
@@ -217,7 +230,7 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
     for e in live:
         pct = int(e.t / e.length * 100) if e.length else 0
         item = {
-            "实验": f"#{e.serial}", "方向": _direction(domain, e.kind), "设备": e.device, "槽位": e.slot,
+            "实验": f"#{e.serial}", "方向": direction_name(goal, e, db), "设备": e.device, "槽位": e.slot,
             "进度": f"{pct}%（{e.t}/{e.length}）", "阶段": _stage(e),
         }
         if e.workspace:
@@ -228,7 +241,7 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
 
     recent_items = []
     for e in hist[:10]:
-        item = {"实验": f"#{e.serial}", "方向": _direction(domain, e.kind), "结果": e.result or ""}
+        item = {"实验": f"#{e.serial}", "方向": direction_name(goal, e, db), "结果": e.result or ""}
         if e.metrics:
             item["指标"] = {names[i]: e.metrics[i] for i in range(min(len(names), len(e.metrics)))}
         if e.note:
@@ -241,6 +254,9 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
         select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(10)
     ).all()
     kb_items = [{"编号": k.code, "类型": k.kind, "内容": clip_text(k.content, 160)} for k in knowledge]
+    summary = history_summary.history_summary_payload(
+        db, goal, settings=settings, transport=transport
+    )
 
     plan_run = db.scalar(
         select(AgentRun)
@@ -298,7 +314,10 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
         },
         "在途实验": live_items,
         "最近完成": recent_items,
+        "最近完成说明": "仅最近 10 条明细；全部已完成实验的经验教训见「全部历史实验总结」",
+        "全部历史实验总结": summary,
         "知识库（最新）": kb_items,
+        "知识库说明": "仅最新 10 条明细；全部知识条目已纳入「全部历史实验总结」",
         "最新规划": plan,
         "最新日志": (goal.log or [])[:15],
         "工作目录": {
@@ -345,9 +364,16 @@ def _offline_summary(ctx: dict) -> str:
             lines.append(f"- {x['实验']} {x['方向']} · {x['阶段']} {x['进度']} · {x['设备']} 槽 {x['槽位']}{extra}")
     else:
         lines.append("\n当前没有在途实验。")
-    recent = ctx["最近完成"]
+    full = ctx.get("全部历史实验总结") or {}
+    if isinstance(full, dict) and str(full.get("总结") or "").strip():
+        lines.append(
+            f"\n**全部历史实验总结（覆盖 {full.get('覆盖实验数', 0)} 个实验，截至 #{full.get('截至', 0)}，"
+            f"生成方式：{full.get('生成方式', 'rule')}）**"
+        )
+        lines.append(clip_text(str(full.get("总结") or ""), 1800))
+    recent = ctx.get("最近完成") or []
     if recent:
-        lines.append(f"\n**最近完成（{len(recent)} 个）**")
+        lines.append(f"\n**最近完成明细（最近 {min(5, len(recent))} 条，完整历史见上方总结）**")
         for x in recent[:5]:
             m = "、".join(f"{k}={v}" for k, v in (x.get("指标") or {}).items())
             note = f" · {x['备注']}" if x.get("备注") else ""
@@ -376,7 +402,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         raise HTTPException(status_code=422, detail="消息不能为空")
     firm_id, gid = goal.firm_id, goal.id
     user_texts: list[str] = [text]
-    ctx, scope = _build_context(db, goal, owner_id)
+    ctx, scope = _build_context(db, goal, owner_id, settings=settings, transport=transport)
     history_rows = db.scalars(
         select(GoalChatMessage)
         .where(GoalChatMessage.goal_id == goal.id)
@@ -440,10 +466,17 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         system_prompt
         + "\n\n"
         + COORDINATOR_TOOL_RULE
+        + "\n\n"
+        + HISTORY_SUMMARY_CHAT_RULE
         + f"\n\n【{prompts.ROLES[COORDINATOR_ROLE]}】角色说明（模板）：\n{templates[COORDINATOR_ROLE]}"
     )
     system_text = clip_text(system_text, max(256, limit // 3))
-    ctx_text = fit_context(ctx, max(200, int(limit * 0.35)))
+    ctx_view = dict(ctx)
+    ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+        ctx.get("全部历史实验总结"), max(200, int(limit * 0.35))
+    )
+    ctx_share = 0.55 if ctx_view.get("全部历史实验总结") else 0.35
+    ctx_text = fit_context(ctx_view, max(200, int(limit * ctx_share)))
     messages: list[dict] = [
         {"role": "system", "content": system_text},
         {

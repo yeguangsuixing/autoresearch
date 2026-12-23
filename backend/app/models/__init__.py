@@ -288,6 +288,25 @@ class KnowledgeEntry(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class GoalHistorySummary(Base):
+    """目标全部已完成实验的全量经验总结缓存（按历史与知识库指纹失效重算）。"""
+
+    __tablename__ = "goal_history_summaries"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), unique=True, nullable=False)
+    fingerprint = Column(String(64), nullable=False, default="")
+    up_to_serial = Column(Integer, nullable=False, default=0)
+    experiment_count = Column(Integer, nullable=False, default=0)
+    knowledge_count = Column(Integer, nullable=False, default=0)
+    content = Column(Text, nullable=False, default="")
+    method = Column(String(20), nullable=False, default="rule")  # model | rule
+    model = Column(String(160), nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Checkpoint(Base):
     __tablename__ = "checkpoints"
     id = Column(Integer, primary_key=True)
