@@ -183,6 +183,22 @@ def build_run_script(env: TrainingEnv, command: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def build_launch_command(env, remote_dir: str) -> str:
+    """生成远端启动命令：激活命令同样作用于启动 shell 本身。
+
+    macOS 等环境没有 util-linux ``setsid``，需要在 PATH 里放一个垫片，
+    因此激活命令必须前置到启动命令，而不只是写在 run.sh 里。
+    """
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} ; " if activate else ""
+    return (
+        f"{prefix}cd {shlex.quote(remote_dir)} && rm -f orbit.exit train.log && "
+        "( if command -v setsid >/dev/null 2>&1; "
+        "then setsid nohup bash run.sh </dev/null >/dev/null 2>&1 & "
+        "else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi ) ; echo launched"
+    )
+
+
 def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: Experiment, env: TrainingEnv) -> bool:
     """在远端目录写入 run.sh 并以 setsid/nohup 后台启动训练；失败时置 remote_status='error' 并返回 False。"""
     if env is None:
@@ -201,12 +217,7 @@ def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: 
         remote_ssh.write_file(target, f"{remote_dir}/run.sh", script)
         # 优先用 setsid 让训练脱离会话（Linux 上 kill -TERM -- -$pid 可按进程组终止）；没有 setsid 的环境
         # （如 Git Bash / 精简容器）退回 nohup 后台启动，命令本身仍返回 launched。
-        launch = (
-            f"cd {shlex.quote(remote_dir)} && rm -f orbit.exit train.log && "
-            "( if command -v setsid >/dev/null 2>&1; "
-            "then setsid nohup bash run.sh </dev/null >/dev/null 2>&1 & "
-            "else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi ) ; echo launched"
-        )
+        launch = build_launch_command(env, remote_dir)
         result = remote_ssh.run(target, launch, timeout=_command_timeout(settings))
     except Exception as exc:  # noqa: BLE001 远端写入 / 执行失败
         log.warning("提交远端任务失败 #%s：%s", exp.serial, exc)
