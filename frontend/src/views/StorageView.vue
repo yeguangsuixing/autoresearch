@@ -69,6 +69,23 @@
           </tbody>
         </table>
       </div>
+      <h3 style="margin: 12px 0 6px; font-size: 14px">存储趋势</h3>
+      <div class="row" style="gap: 8px; align-items: center; margin-bottom: 6px">
+        <select v-model.number="historyEnv" data-testid="storage-history-env" @change="loadHistory">
+          <option v-for="env in environments" :key="'opt-' + env.id" :value="env.id">{{ env.name }}</option>
+        </select>
+        <select v-model.number="historyHours" data-testid="storage-history-range" @change="loadHistory">
+          <option :value="24">近 24 小时</option>
+          <option :value="168">近 7 天</option>
+          <option :value="720">近 30 天</option>
+        </select>
+        <small v-if="historyLoading" class="muted">加载中…</small>
+        <small v-else-if="!historyPoints.length" class="muted" data-testid="storage-history-empty">
+          暂无采样数据（每 15 分钟记录一次，服务启动后先采一次基线）
+        </small>
+      </div>
+      <div ref="chartEl" class="storage-history-chart" data-testid="storage-history-chart" />
+
       <h3 style="margin: 12px 0 6px; font-size: 14px">本机工作目录资产组</h3>
       <div class="scroll">
         <table data-testid="storage-assets">
@@ -125,9 +142,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+
+echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 import { errText } from '../utils/format'
 
 const data = ref<any | null>(null)
@@ -141,6 +164,89 @@ function gbText(v: any): string {
 }
 
 /** 是否具备真实容量数据（used_gb 与 capacity_gb 都有效且容量 > 0）；缺失时不做任何计算/比较 */
+const chartEl = ref<HTMLElement | null>(null)
+const historyEnv = ref(0)
+const historyHours = ref(24)
+const historyPoints = ref<any[]>([])
+const historyLoading = ref(false)
+let historyChart: echarts.ECharts | null = null
+
+function canRenderChart(): boolean {
+  try {
+    const probe = document.createElement('canvas')
+    return !!probe.getContext('2d')
+  } catch {
+    return false
+  }
+}
+
+function renderHistory() {
+  if (!chartEl.value || !canRenderChart()) return
+  if (!historyChart) {
+    try {
+      historyChart = echarts.init(chartEl.value)
+    } catch {
+      // 无 canvas 上下文（jsdom / 老旧浏览器）时降级为不渲染图表，不影响数据展示
+      historyChart = null
+      return
+    }
+  }
+  const points = historyPoints.value
+  const labels = points.map((p) => (p.at || '').replace('T', ' ').slice(5, 16))
+  const series = (name: string, key: string, color: string) => ({
+    name,
+    type: 'line',
+    showSymbol: false,
+    smooth: true,
+    lineStyle: { width: 2, color },
+    itemStyle: { color },
+    data: points.map((p) => (typeof p[key] === 'number' ? p[key] : null)),
+  })
+  if (!historyChart) return
+  historyChart.setOption(
+    {
+      animation: false,
+      grid: { left: 52, right: 16, top: 28, bottom: 28 },
+      tooltip: { trigger: 'axis' },
+      legend: { top: 0, textStyle: { fontSize: 11 } },
+      xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 }, boundaryGap: false },
+      yAxis: {
+        type: 'value',
+        name: 'GB',
+        nameTextStyle: { fontSize: 10 },
+        axisLabel: { fontSize: 10 },
+        splitLine: { lineStyle: { color: '#eef2f8' } },
+      },
+      series: [
+        series('已用', 'used_gb', '#315ee7'),
+        series('Orbit 占用', 'orbit_used_gb', '#19a974'),
+        series('可回收', 'reclaimable_gb', '#e0a21c'),
+      ],
+    },
+    true,
+  )
+  historyChart.resize()
+}
+
+async function loadHistory() {
+  historyLoading.value = true
+  try {
+    const res = await api.get<{ points: any[] }>(
+      `/storage/history?env_id=${historyEnv.value}&hours=${historyHours.value}`,
+    )
+    historyPoints.value = res?.points || []
+  } catch {
+    historyPoints.value = []
+  } finally {
+    historyLoading.value = false
+    renderHistory()
+  }
+}
+
+function onResize() {
+  historyChart?.resize()
+}
+
 const environments = computed(() => {
   const list = (data.value as any)?.environments
   return Array.isArray(list) ? list : []
@@ -249,10 +355,24 @@ async function confirmCleanup() {
   await act('cleanup')
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await loadHistory()
+  window.addEventListener('resize', onResize)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  historyChart?.dispose()
+  historyChart = null
+})
 </script>
 
 <style scoped>
+.storage-history-chart {
+  width: 100%;
+  height: 220px;
+}
 .storage-actions {
   display: flex;
   flex-wrap: wrap;

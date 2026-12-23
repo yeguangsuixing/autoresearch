@@ -7,8 +7,12 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from datetime import timedelta
+
+from app.db.base import utcnow
 from app.models import (
-    AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, TrainingEnv, User,
+    AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, StorageSample,
+    TrainingEnv, User,
 )
 
 # 真实磁盘采集口径：
@@ -337,6 +341,89 @@ def _real_protection(db: Session, firm_id: int) -> dict:
         "protected_sources": total_sources,
         "reuse_count": total_reuse,
         "protection": protection,
+    }
+
+
+def _sample_rows(db: Session, firm_id: int, settings) -> list[dict]:
+    """采集一次该企业全部运行环境的存储数据（本地 + 各 SSH 训练机）。"""
+    root = _workspace_root(settings)
+    disk = _disk_info(settings)
+    scan = _firm_scan(db, firm_id, root)
+    rows: list[dict] = [{
+        "env_id": 0,
+        "capacity_gb": disk.get("capacity_gb"),
+        "used_gb": disk.get("used_gb"),
+        "free_gb": disk.get("free_gb"),
+        "orbit_used_gb": round(scan["firm_bytes"] / 1024 ** 3, 3),
+        "protected_gb": 0.0,
+        "reclaimable_gb": round(scan["reclaim_bytes"] / 1024 ** 3, 3),
+    }]
+    for env in _firm_envs(db, firm_id):
+        remote = _remote_disk(env, settings)
+        prot = _protected_for_env(db, firm_id, env.id)
+        rows.append({
+            "env_id": env.id,
+            "capacity_gb": remote["capacity_gb"],
+            "used_gb": remote["used_gb"],
+            "free_gb": remote["free_gb"],
+            "orbit_used_gb": remote["orbit_used_gb"],
+            "protected_gb": prot["protected_gb"],
+            "reclaimable_gb": None,
+        })
+    return rows
+
+
+def collect_samples(db: Session, settings=None) -> int:
+    """为所有企业落一条采样（后台任务每 storage_sample_seconds 调用一次）。"""
+    firms = db.scalars(select(Firm)).all()
+    created = 0
+    now = utcnow()
+    for firm in firms:
+        for row in _sample_rows(db, firm.id, settings):
+            db.add(StorageSample(firm_id=firm.id, sampled_at=now, **row))
+            created += 1
+    db.commit()
+    return created
+
+
+def prune_samples(db: Session, settings=None) -> int:
+    days = int(getattr(settings, "storage_sample_days", 30) or 30)
+    cutoff = utcnow() - timedelta(days=days)
+    stale = db.scalars(select(StorageSample).where(StorageSample.sampled_at < cutoff)).all()
+    for row in stale:
+        db.delete(row)
+    if stale:
+        db.commit()
+    return len(stale)
+
+
+def storage_history(db: Session, user: User, env_id: int = 0, hours: int = 24) -> dict:
+    """返回指定运行环境最近 N 小时的采样点（按时间升序）。"""
+    if user.firm_id is None:
+        raise HTTPException(status_code=403, detail="平台管理员无企业存储")
+    hours = max(1, min(int(hours or 24), 24 * 30))
+    since = utcnow() - timedelta(hours=hours)
+    rows = db.scalars(
+        select(StorageSample)
+        .where(
+            StorageSample.firm_id == user.firm_id,
+            StorageSample.env_id == int(env_id),
+            StorageSample.sampled_at >= since,
+        )
+        .order_by(StorageSample.sampled_at)
+    ).all()
+    return {
+        "env_id": int(env_id),
+        "hours": hours,
+        "points": [{
+            "at": row.sampled_at.isoformat() if row.sampled_at else "",
+            "capacity_gb": row.capacity_gb,
+            "used_gb": row.used_gb,
+            "free_gb": row.free_gb,
+            "orbit_used_gb": row.orbit_used_gb,
+            "protected_gb": row.protected_gb,
+            "reclaimable_gb": row.reclaimable_gb,
+        } for row in rows],
     }
 
 

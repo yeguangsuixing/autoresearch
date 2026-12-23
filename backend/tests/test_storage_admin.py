@@ -316,3 +316,50 @@ def test_storage_environments_split_local_and_remote(client, h_admin1, app):
             if row is not None:
                 db.delete(row)
                 db.commit()
+
+
+def test_storage_sampling_and_history(client, h_admin1, h_admin2, app):
+    """每 15 分钟的采样落库，历史接口按环境返回趋势点，过期样本被清理。"""
+    from datetime import timedelta
+
+    from app.models import StorageSample
+    from app.services import storage as storage_svc
+
+    with app.state.session_factory() as db:
+        created = storage_svc.collect_samples(db, app.state.settings)
+        assert created >= 1
+        rows = db.scalars(select(StorageSample).where(StorageSample.firm_id == 1)).all()
+        assert rows and any(r.env_id == 0 for r in rows)
+
+        # 造一条 40 天前的旧样本，prune 后应被删除
+        stale = StorageSample(
+            firm_id=1, env_id=0, capacity_gb=1.0, used_gb=0.5, free_gb=0.5,
+            orbit_used_gb=0.0, protected_gb=0.0, reclaimable_gb=0.0,
+            sampled_at=storage_svc.utcnow() - timedelta(days=40),
+        ) if hasattr(storage_svc, "utcnow") else None
+        if stale is None:
+            from app.db.base import utcnow
+            stale = StorageSample(
+                firm_id=1, env_id=0, capacity_gb=1.0, used_gb=0.5, free_gb=0.5,
+                orbit_used_gb=0.0, protected_gb=0.0, reclaimable_gb=0.0,
+                sampled_at=utcnow() - timedelta(days=40),
+            )
+        db.add(stale)
+        db.commit()
+        assert storage_svc.prune_samples(db, app.state.settings) >= 1
+
+    res = client.get("/api/v1/storage/history?env_id=0&hours=24", headers=h_admin1)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["env_id"] == 0 and body["hours"] == 24
+    assert isinstance(body["points"], list) and body["points"]
+    point = body["points"][0]
+    assert set(point) >= {"at", "capacity_gb", "used_gb", "orbit_used_gb", "reclaimable_gb"}
+    assert isinstance(point["capacity_gb"], (int, float))
+    # 其他企业看不到本企业样本：清掉企业 2 自己的采样后再查
+    with app.state.session_factory() as db:
+        for row in db.scalars(select(StorageSample).where(StorageSample.firm_id == 2)).all():
+            db.delete(row)
+        db.commit()
+    other = client.get("/api/v1/storage/history?env_id=0&hours=24", headers=h_admin2)
+    assert other.status_code == 200 and other.json()["points"] == []
