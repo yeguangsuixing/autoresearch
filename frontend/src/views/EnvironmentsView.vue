@@ -6,7 +6,7 @@
         <small class="muted">配置 SSH 远端训练机（平台直连远端，不经跳板机）。项目绑定后进入真实训练模式。</small>
       </div>
       <div class="row">
-        <button data-testid="env-refresh-btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
+        <button class="small" data-testid="env-refresh-btn" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
         <button class="primary" data-testid="env-new-btn" @click="openCreate">＋ 新建运行环境</button>
       </div>
     </div>
@@ -20,9 +20,38 @@
       <section v-for="e in envs" :key="e.id" class="card env-card" data-testid="env-card" :data-env-id="e.id">
         <div class="env-head">
           <h2>{{ e.name }}</h2>
-          <div class="row">
+          <div class="row env-head-actions">
             <span class="tag" :class="e.auth_type === 'key' ? 'best' : 'gray'">{{ e.auth_type === 'key' ? '私钥' : '密码' }}</span>
             <span class="tag" :class="statusTagClass(e.last_status)" data-testid="env-status">{{ statusText(e.last_status) }}</span>
+            <span class="env-head-sep" aria-hidden="true" />
+            <button
+              class="icon-btn"
+              data-testid="env-edit-btn"
+              title="编辑运行环境"
+              aria-label="编辑运行环境"
+              @click="openEdit(e)"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z"
+                />
+              </svg>
+            </button>
+            <button
+              class="icon-btn danger"
+              data-testid="env-delete-btn"
+              title="删除运行环境"
+              aria-label="删除运行环境"
+              @click="deleteTarget = e"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M6.5 2h3a1 1 0 0 1 1 1v1H13a.75.75 0 0 1 0 1.5h-.6l-.6 8.1a1.5 1.5 0 0 1-1.5 1.4H5.7a1.5 1.5 0 0 1-1.5-1.4L3.6 5.5H3a.75.75 0 0 1 0-1.5h2.5V3a1 1 0 0 1 1-1Zm.5 2h2v-.5H7V4Zm-2.2 1.5.6 8h5.2l.6-8H4.8Zm1.7 1.5h1v5h-1v-5Zm2.5 0h1v5h-1v-5Z"
+                />
+              </svg>
+            </button>
           </div>
         </div>
         <div class="env-mono">{{ e.username }}@{{ e.host }}:{{ e.port }}</div>
@@ -48,10 +77,6 @@
               · <span class="env-error-inline" :title="e.last_error">{{ e.last_error }}</span>
             </template>
           </small>
-        </div>
-        <div class="env-actions">
-          <button data-testid="env-edit-btn" @click="openEdit(e)">编辑</button>
-          <button class="danger" data-testid="env-delete-btn" @click="deleteTarget = e">删除</button>
         </div>
       </section>
     </div>
@@ -175,6 +200,7 @@
             <small v-if="!editing" class="muted" data-testid="env-test-hint">保存后可测试连接</small>
             <button
               type="button"
+              class="small"
               data-testid="env-test-btn"
               :disabled="!editing || saving || testing"
               :title="!editing ? '保存后可测试连接' : '保存当前表单配置并测试连接'"
@@ -182,8 +208,8 @@
             >
               {{ testing ? '测试中…' : '测试连接' }}
             </button>
-            <button type="button" data-testid="env-cancel-btn" @click="closeDialog">取消</button>
-            <button type="submit" class="primary" data-testid="env-save-btn" :disabled="saving || testing">
+            <button type="button" class="small" data-testid="env-cancel-btn" @click="closeDialog">取消</button>
+            <button type="submit" class="small" data-testid="env-save-btn" :disabled="saving || testing">
               {{ saving ? '保存中…' : editing ? '保存修改' : '创建' }}
             </button>
           </div>
@@ -203,8 +229,8 @@
         删除后已绑定该环境的项目将退回模拟模式。
       </p>
       <div class="between">
-        <button type="button" @click="deleteTarget = null">取消</button>
-        <button type="button" class="danger" data-testid="env-delete-confirm" :disabled="deleting" @click="removeEnv">
+        <button type="button" class="small" @click="deleteTarget = null">取消</button>
+        <button type="button" class="small danger" data-testid="env-delete-confirm" :disabled="deleting" @click="removeEnv">
           {{ deleting ? '删除中…' : '确认删除' }}
         </button>
       </div>
@@ -253,7 +279,7 @@
         </div>
         <div class="between">
           <small class="muted">测试结果已记录到该运行环境的最近状态。</small>
-          <button type="button" class="primary" data-testid="env-test-result-close" @click="testResult = null">关闭</button>
+          <button type="button" class="small" data-testid="env-test-result-close" @click="testResult = null">关闭</button>
         </div>
       </template>
     </el-dialog>
@@ -576,3 +602,48 @@ async function removeEnv() {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.env-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.env-head .row,
+.env-head-actions {
+  gap: 8px;
+  align-items: center;
+}
+.env-head-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.env-head-sep {
+  width: 1px;
+  height: 16px;
+  background: #dbe4f0;
+  margin: 0 2px;
+}
+.icon-btn {
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: #9aa7b8;
+  line-height: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.icon-btn:hover {
+  color: #2455cc;
+  background: #eef4ff;
+}
+.icon-btn.danger {
+  color: #b0322c;
+}
+.icon-btn.danger:hover {
+  color: #c0392b;
+  background: #fdeeee;
+}
+</style>

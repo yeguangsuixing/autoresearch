@@ -1,11 +1,11 @@
 <template>
   <div v-if="project">
     <div class="between">
-      <button @click="router.push('/projects')">← 项目中心</button>
+      <button class="link" @click="router.push('/projects')">← 项目中心</button>
       <div class="row">
         <span v-if="!project.mine" class="tag gray">共享只读</span>
         <template v-if="project.mine">
-          <button data-testid="project-edit-chat" @click="editProject">与 Agent 对话修改</button>
+          <button class="small" data-testid="project-edit-chat" @click="editProject">与 Agent 对话修改</button>
           <button class="primary" data-testid="project-new-goal" @click="targetOpen = true">新建目标</button>
         </template>
       </div>
@@ -16,7 +16,7 @@
     <section class="panel" style="margin-top: 14px">
       <div class="between">
         <h2 style="margin: 0">训练数据 · D{{ project.dataset.ver }}</h2>
-        <button v-if="project.mine" data-testid="add-dataset-btn" @click="datasetOpen = true">通过对话增补数据</button>
+        <button v-if="project.mine" class="small" data-testid="add-dataset-btn" @click="datasetOpen = true">通过对话增补数据</button>
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
@@ -58,7 +58,7 @@
         </div>
         <div class="row" style="gap: 8px">
           <small>只追加，不覆盖既有集合、指标或历史实验。</small>
-          <button v-if="project.mine" class="primary" data-testid="open-append-test" @click="openTestDialog">＋ 追加测试集</button>
+          <button v-if="project.mine" class="small" data-testid="open-append-test" @click="openTestDialog">＋ 追加测试集</button>
         </div>
       </div>
       <div class="scroll" style="margin-top: 8px">
@@ -88,7 +88,7 @@
                   </select>
                   <button
                     v-if="project.mine"
-                    class="small"
+                    class="small danger"
                     :data-testid="'project-test-delete-' + (testsStart + i)"
                     :disabled="testDeleting !== null"
                     @click="deleteTest(t, testsStart + i)"
@@ -129,12 +129,12 @@
             <select v-model="typeDraft" data-testid="project-type-select" :disabled="typeSaving">
               <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
-            <button data-testid="project-type-save" :disabled="!typeCanSave" @click="saveProjectType">
+            <button class="small" data-testid="project-type-save" :disabled="!typeCanSave" @click="saveProjectType">
               {{ typeSaving ? '保存中…' : '修改类型' }}
             </button>
           </template>
         </div>
-        <button v-if="project.mine" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
+        <button v-if="project.mine" class="small" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
       </div>
       <div class="info-grid" data-testid="project-info-grid">
         <div v-for="(f, i) in fields" :key="f" class="info-row" :data-testid="'project-info-row-' + i">
@@ -151,13 +151,27 @@
     <section class="panel" data-testid="project-env-section">
       <div class="between">
         <h2 style="margin: 0">训练环境</h2>
-        <span class="tag" :class="boundEnvId === null ? 'gray' : 'run'" data-testid="project-env-current">{{ boundLabel }}</span>
+        <div class="row" style="gap: 4px; align-items: center">
+          <span class="tag" :class="boundEnvId === null ? 'gray' : 'run'" data-testid="project-env-current">{{ boundLabel }}</span>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="env-edit-icon"
+            data-testid="train-env-edit"
+            title="修改训练环境"
+            aria-label="修改训练环境"
+            @click="openTrainEnvDialog"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path fill="currentColor" d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z" />
+            </svg>
+          </button>
+        </div>
       </div>
       <template v-if="project.mine">
         <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境统一在环境管理页维护。测试环境可与训练环境不同；未单独绑定则测试集与测试环境使用训练环境。</small>
-        <div class="row" style="margin-top: 8px; gap: 8px">
-          <button class="primary" data-testid="train-env-edit" @click="openTrainEnvDialog">修改训练环境</button>
-          <button data-testid="project-env-manage" @click="router.push('/environments')">管理训练环境</button>
+        <div class="row" style="margin-top: 6px">
+          <button class="link" data-testid="project-env-manage" @click="router.push('/environments')">管理训练环境 →</button>
         </div>
         <div v-if="boundEnv" class="kv" style="margin-top: 8px" data-testid="project-env-detail">
           <div><span>SSH 主机</span><span>{{ boundEnv.username }}@{{ boundEnv.host }}:{{ boundEnv.port }}</span></div>
@@ -179,13 +193,25 @@
     <section class="panel" data-testid="project-test-env-section">
       <div class="between">
         <h2 style="margin: 0">测试环境</h2>
-        <span class="tag" :class="boundTestEnvId === null ? 'gray' : 'run'" data-testid="project-test-env-current">{{ testEnvLabel }}</span>
+        <div class="row" style="gap: 4px; align-items: center">
+          <span class="tag" :class="boundTestEnvId === null ? 'gray' : 'run'" data-testid="project-test-env-current">{{ testEnvLabel }}</span>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="env-edit-icon"
+            data-testid="test-env-edit"
+            title="修改测试环境"
+            aria-label="修改测试环境"
+            @click="openTestEnvDialog"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path fill="currentColor" d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z" />
+            </svg>
+          </button>
+        </div>
       </div>
       <template v-if="project.mine">
         <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与训练环境相同。</small>
-        <div class="row" style="margin-top: 8px; gap: 8px">
-          <button class="primary" data-testid="test-env-edit" @click="openTestEnvDialog">修改测试环境</button>
-        </div>
         <div v-if="boundTestEnv" class="kv" style="margin-top: 8px" data-testid="project-test-env-detail">
           <div><span>SSH 主机</span><span>{{ boundTestEnv.username }}@{{ boundTestEnv.host }}:{{ boundTestEnv.port }}</span></div>
           <div><span>远端工作目录</span><span>{{ boundTestEnv.remote_root }}</span></div>
@@ -207,11 +233,10 @@
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
         <div class="row" style="gap: 6px; margin-left: auto">
-          <button class="small" :class="{ primary: goalFilter === 'active' }" @click="goalFilter = 'active'">进行中</button>
-          <button class="small" :class="{ primary: goalFilter === 'archived' }" @click="goalFilter = 'archived'">已归档</button>
-          <button class="small" :class="{ primary: goalFilter === 'all' }" @click="goalFilter = 'all'">全部</button>
+          <button class="small" data-testid="goal-filter-active" :class="{ on: goalFilter === 'active' }" @click="goalFilter = 'active'">进行中</button>
+          <button class="small" data-testid="goal-filter-archived" :class="{ on: goalFilter === 'archived' }" @click="goalFilter = 'archived'">已归档</button>
+          <button class="small" data-testid="goal-filter-all" :class="{ on: goalFilter === 'all' }" @click="goalFilter = 'all'">全部</button>
         </div>
-        <button v-if="project.mine" class="primary" @click="targetOpen = true">新建目标</button>
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
@@ -224,7 +249,7 @@
               <td><span class="em" :class="stateClass(g.state)">{{ g.state }}</span></td>
               <td>{{ g.live_count }}/{{ g.n }}</td>
               <td>{{ g.hist_count }}</td>
-              <td><button class="small" :data-testid="'project-goal-graph-' + g.id" @click="router.push(`/goals/${g.id}`)">查看实验图谱 →</button></td>
+              <td><button class="link" :data-testid="'project-goal-graph-' + g.id" @click="router.push(`/goals/${g.id}`)">查看实验图谱 →</button></td>
             </tr>
             <tr v-if="!visibleGoals.length"><td colspan="7" class="empty">尚无研究目标，点击「新建目标」开始。</td></tr>
           </tbody>
@@ -1024,3 +1049,20 @@ watch(
   () => load(),
 )
 </script>
+
+<style scoped>
+.env-edit-icon {
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: #9aa7b8;
+  line-height: 0;
+  border-radius: 4px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.env-edit-icon:hover {
+  color: #2455cc;
+  background: #eef4ff;
+}
+</style>

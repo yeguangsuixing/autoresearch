@@ -23,9 +23,14 @@ const rows = computed(() => {
       · 人工干预停止了对应实验。冻结槽位不会自动派发新实验，需由目标所有者点击「恢复派发」。
     </p>
     <div class="slot-grid">
-      <div v-for="row in rows" :key="row.slot" class="slot-card" :class="{ warning: row.frozen }">
-        <b>槽 {{ row.slot }} · {{ row.device }}</b>
-        <strong v-if="row.frozen">人工冻结</strong>
+      <div v-for="row in rows" :key="row.slot" class="slot-card" :class="{ frozen: row.frozen }">
+        <div class="slot-head">
+          <b>槽 {{ row.slot }} · {{ row.device }}</b>
+          <span v-if="row.frozen" class="frozen-badge">人工冻结</span>
+        </div>
+        <template v-if="row.frozen">
+          <small class="frozen-note">已停止派发，等待恢复</small>
+        </template>
         <template v-else-if="row.exp">
           <span>EXP-{{ row.exp.serial }} · {{ row.exp.stage || '阶段未上报' }} · {{ row.exp.progress }}%</span>
           <progress :aria-label="'槽 ' + row.slot + ' 实验进度'" :value="row.exp.progress" max="100" />
@@ -49,6 +54,24 @@ const rows = computed(() => {
   overflow-wrap: anywhere;
 }
 .slot-card { display: grid; align-content: start; gap: 6px; font-size: 13px; }
+.slot-card.frozen {
+  border-color: #efd3ac;
+  background: #fffdf8;
+  box-shadow: inset 3px 0 0 #e7ad55;
+}
+.slot-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.frozen-badge {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid #efd3ac;
+  border-radius: 999px;
+  background: #fff4df;
+  color: #883c08;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.frozen-note { color: #9a6a33; }
 .warning { background: #fff5df; color: #883c08; border-color: #e7ad55; }
 progress { width: 100%; height: 8px; accent-color: #2473cf; }
 </style>
