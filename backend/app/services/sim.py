@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.base import utcnow
+from app.db.base import local_str, to_local, utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
 from app.services import controls, experiment_trace
 from app.services.dirs_data import DIRS, ERRORS
@@ -1161,7 +1161,7 @@ def _fmt_remote_time(dt) -> str:
     if dt is None:
         return "—"
     try:
-        return dt.strftime("%m-%d %H:%M")
+        return to_local(dt).strftime("%m-%d %H:%M")
     except Exception:  # noqa: BLE001
         return str(dt)
 
@@ -1866,8 +1866,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             "workspace": exp.workspace, "workspace_note": exp.workspace_note,
             "mode": "real", "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
             "remote_dir": exp.remote_dir, "remote_command": exp.remote_command,
-            "remote_started_at": str(exp.remote_started_at) if exp.remote_started_at else None,
-            "remote_finished_at": str(exp.remote_finished_at) if exp.remote_finished_at else None,
+            "remote_started_at": local_str(exp.remote_started_at),
+            "remote_finished_at": local_str(exp.remote_finished_at),
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
@@ -2184,7 +2184,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "conditions_passed": len([r for r in cond_results if r["satisfied"]]), "conditions_total": len(cond_results),
         "warm": bool(exp.warm) if real else warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
         "workspace": exp.workspace, "workspace_note": exp.workspace_note,
-        "prompt_snapshot": exp.prompt_snapshot, "created_at": str(exp.created_at), "finished_at": str(exp.finished_at) if exp.finished_at else None,
+        "prompt_snapshot": exp.prompt_snapshot, "created_at": local_str(exp.created_at), "finished_at": local_str(exp.finished_at),
         "mode": "real" if real else "sim", "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
         "remote_dir": exp.remote_dir,
     }

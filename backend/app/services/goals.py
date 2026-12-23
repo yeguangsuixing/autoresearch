@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
+from app.db.base import local_str
 from app.models import (
     AgentConfig,
     AgentRun,
@@ -873,7 +874,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
         "metric_names": metric_names(goal), "labels": metric_names(goal), "target": goal.target, "desc": desc(goal),
         "archived": goal.archived_at is not None,
-        "archived_at": str(goal.archived_at) if goal.archived_at else None,
+        "archived_at": local_str(goal.archived_at),
         "task_type": tt, "task_type_label": task_type_label(tt), "metric_defs": defs,
         "conditions": conditions, "condition_results": condition_results, "best_test_metrics": tm_top,
         "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,

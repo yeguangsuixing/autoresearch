@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.db.base import utcnow
+from app.db.base import local_str, utcnow
 from app.models import ExperimentAgentEvent, ExperimentAgentSession, Project
 
 EVENT_TYPES = ("user", "assistant", "tool_call", "tool_result", "compaction", "error", "status")
@@ -196,7 +196,7 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
     return {
         "seq": int(ev.seq),
         "type": str(ev.type or ""),
-        "ts": ev.created_at.isoformat() if ev.created_at else "",
+        "ts": local_str(ev.created_at) or "",
         "content": str(data.get("content") or ""),
         "call_id": str(data.get("call_id") or ""),
         "name": str(data.get("name") or ""),
@@ -268,8 +268,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
         "status": status,
         "active": status == "running",
         "model": str(row.model or ""),
-        "started_at": row.started_at.isoformat() if row.started_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "started_at": local_str(row.started_at),
+        "finished_at": local_str(row.finished_at),
         "summary": str(row.summary or ""),
         "error": str(row.error or ""),
         "context": ctx,

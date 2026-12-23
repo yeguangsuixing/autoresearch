@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.core.security import decrypt_secret
+from app.db.base import local_str
 from app.models import (
     AgentConfig,
     AgentRun,
@@ -1143,7 +1144,7 @@ def run_dto(run: AgentRun, owner: bool) -> dict:
         "result": run.result or {},
         "error": run.error,
         "latency_ms": run.latency_ms,
-        "created_at": str(run.created_at) if run.created_at else "",
+        "created_at": local_str(run.created_at) or "",
         "prompt": run.prompt if owner else "",
         "response": run.response if owner else "",
     }
@@ -1833,7 +1834,7 @@ def _env_public_list_item(env, draft) -> dict:
         "max_parallel": env.max_parallel,
         "note": env.note or "",
         "last_status": env.last_status,
-        "last_check_at": str(env.last_check_at) if env.last_check_at else None,
+        "last_check_at": local_str(env.last_check_at),
         "last_probe": _probe_summary(env.last_probe),
         "bound": bound,
     }
@@ -1887,7 +1888,7 @@ def _bind_training_env_result(db: Session, user: User, draft, args: dict) -> tup
         draft.env_id = env.id
     env_data = _env_public_summary(env)
     env_data["note"] = env.note or ""
-    env_data["last_check_at"] = str(env.last_check_at) if env.last_check_at else None
+    env_data["last_check_at"] = local_str(env.last_check_at)
     env_data["last_probe"] = _probe_summary(env.last_probe)
     result = {
         "ok": True,
@@ -4156,6 +4157,6 @@ def latest_experiment_report(db: Session, goal_id: int, serial: int) -> dict | N
                 "lesson": res.get("lesson") or "",
                 "next_step": res.get("next_step") or "",
                 "latency_ms": run.latency_ms,
-                "created_at": str(run.created_at) if run.created_at else "",
+                "created_at": local_str(run.created_at) or "",
             }
     return None

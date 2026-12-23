@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db.base import local_str
 from app.models import (
     AuditLog,
     ConversationDraft,
@@ -221,7 +222,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "env": training_env.env_summary(env) if owner else None,
         "test_env_id": project.test_env_id,
         "test_env": training_env.env_summary(test_env) if owner else None,
-        "created_at": str(project.created_at), "updated_at": str(project.updated_at),
+        "created_at": local_str(project.created_at), "updated_at": local_str(project.updated_at),
     }
     if with_goals:
         dto["goals"] = [goal_summary(db, g) for g in goals]

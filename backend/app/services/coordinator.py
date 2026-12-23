@@ -21,6 +21,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
+from app.db.base import local_str
 from app.models import AgentRun, Goal, GoalChatMessage, KnowledgeEntry, User
 from app.providers.llm import LLMError
 from app.services import controls, prompts
@@ -101,7 +102,7 @@ def _pending_list(goal_id: int) -> list[dict]:
 def _message_dto(r: GoalChatMessage) -> dict:
     return {
         "id": r.id, "role": r.role, "content": r.content or "", "tools": r.tools or [],
-        "created_at": str(r.created_at) if r.created_at else "",
+        "created_at": local_str(r.created_at) or "",
     }
 
 

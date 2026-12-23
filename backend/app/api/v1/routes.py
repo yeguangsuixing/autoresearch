@@ -16,6 +16,7 @@ from app.core.security import (
     mask_secret,
     verify_password,
 )
+from app.db.base import local_str
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
 from app.services import chat_runtime, prompts, storage
 from app.services import goals as goal_svc
@@ -1181,7 +1182,7 @@ def admin_audit(user: User = Depends(get_current_user), db: Session = Depends(ge
     if user.role != "platform_admin":
         q = q.where(AuditLog.firm_id == user.firm_id)
     rows = db.scalars(q).all()
-    return {"logs": [{"id": r.id, "action": r.action, "detail": r.detail, "created_at": str(r.created_at)} for r in rows]}
+    return {"logs": [{"id": r.id, "action": r.action, "detail": r.detail, "created_at": local_str(r.created_at)} for r in rows]}
 
 
 # ---------- SSE ----------
