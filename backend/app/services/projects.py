@@ -19,6 +19,8 @@ from app.services import prompts, remote_ssh, training_env
 from app.services.metric_schema import (
     DEFAULT_BASE_METRICS,
     DEFAULT_METRIC_NAMES,
+    DOMAIN_TASK_TYPES,
+    TASK_TYPE_LABELS,
     defs_for_task,
     is_custom_metric_task,
     project_metric_defs,
@@ -35,6 +37,36 @@ DOMAIN_WORDS = re.compile(r"声|音|降噪")
 VISION_WORDS = re.compile(r"图|视觉|cnn|vision|image|检测|分割", re.I)
 ANY_DOMAIN = re.compile(r"声|音|降噪|图|视觉|cnn", re.I)
 PREFIX = re.compile(r"^(名称|任务|环境|数据|指标|约束)[：:]\s*([\s\S]+)")
+
+TASK_TYPE_ALIASES = {
+    "vision": "vision", "视觉": "vision",
+    "acoustic": "acoustic", "声学": "acoustic",
+    "generic": "generic", "通用": "generic",
+    "wake_word": "wake_word", "wake-word": "wake_word", "wake word": "wake_word",
+    "wakeword": "wake_word", "wake": "wake_word", "唤醒": "wake_word",
+    "唤醒词": "wake_word", "语音唤醒": "wake_word",
+    "asr": "asr", "语音识别": "asr", "语音转写": "asr",
+}
+
+
+def normalize_task_type_input(value) -> str:
+    """归一化用户输入的任务类型（大小写不敏感，支持中文别名）；未知值抛 ValueError。"""
+    text = str(value or "").strip()
+    key = text.lower() if text.isascii() else text
+    if key in TASK_TYPE_ALIASES:
+        return TASK_TYPE_ALIASES[key]
+    raise ValueError(f"未知项目类型：{text}")
+
+
+def task_type_options(domain: int | None) -> list[dict]:
+    """可切换的任务类型选项：语音唤醒 / 语音识别 / 当前领域对应的 legacy 类型（去重）。"""
+    legacy = DOMAIN_TASK_TYPES.get(domain if isinstance(domain, int) else 2, "generic")
+    out: list[dict] = []
+    for tt in ("wake_word", "asr", legacy):
+        if any(item["value"] == tt for item in out):
+            continue
+        out.append({"value": tt, "label": TASK_TYPE_LABELS[tt]})
+    return out
 
 
 def keys_of(domain: int, text: str) -> list[int]:
@@ -158,6 +190,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "version": ver.version, "info": ver.info, "metric_keys": ver.metric_keys,
         "base_metrics": ver.base_metrics, "metric_names": metric_names(project),
         "task_type": tt, "task_type_label": task_type_label(tt),
+        "task_type_options": task_type_options(project.domain),
         "metric_defs": project_metric_defs(project), "test_kind_options": test_kind_options(tt),
         "resource_options": resource_options,
         "labels": ver.metric_keys, "dataset": ds, "dataset_version": ds["ver"],
@@ -214,6 +247,7 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "task_type": tt, "task_type_label": task_type_label(tt),
+        "task_type_options": task_type_options(domain if domain is not None else getattr(project, "domain", None)),
         "metric_defs": defs_for_task(project, tt), "test_kind_options": test_kind_options(tt),
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
         "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
@@ -1009,6 +1043,58 @@ def update_test_kind(db: Session, user: User, project_id: int, index: int, kind:
     project.current_version_id = ver.id
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.test_kind",
                     detail={"project_id": project.id, "index": index, "name": name, "kind": norm}))
+    db.commit()
+    db.refresh(project)
+    return project_dto(db, project, user)
+
+
+def update_task_type(db: Session, user: User, project_id: int, task_type: str) -> dict:
+    """手动修改已有项目的任务类型，生成新的配置版本（已有目标仍按各自版本冻结，不受影响）。"""
+    project = get_owned_project(db, user, project_id)
+    try:
+        tt = normalize_task_type_input(task_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    old_tt = project_task_type(project)
+    if tt == old_tt:
+        return project_dto(db, project, user)
+    if tt not in ("wake_word", "asr") and DOMAIN_TASK_TYPES.get(project.domain) != tt:
+        raise HTTPException(status_code=422, detail="已有项目不能跨领域修改项目类型")
+    prev = current_version(db, project)
+    if tt == "wake_word":
+        names = list(DEFAULT_METRIC_NAMES["wake_word"])
+        keys = [0, 1]
+        base = list(DEFAULT_BASE_METRICS["wake_word"])
+        tests = copy.deepcopy(prev.tests or [])
+    elif tt == "asr":
+        names = list(DEFAULT_METRIC_NAMES["asr"])
+        keys = [0, 1]
+        base = list(DEFAULT_BASE_METRICS["asr"])
+        tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
+    else:
+        names = list(NAMES[project.domain])
+        keys = [0, 1, 2]
+        base = list(BASE[project.domain])
+        tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
+    info = list(prev.info or [])
+    while len(info) < 5:
+        info.append("")
+    info[4] = "，".join(names)
+    ver = ProjectConfigVersion(
+        project_id=project.id, version=prev.version + 1, info=info, metric_keys=keys,
+        metric_names=names, task_type=tt, base_metrics=base,
+        dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
+    )
+    db.add(ver)
+    db.flush()
+    project.current_version_id = ver.id
+    project.task_type = tt
+    project.metric_keys = keys
+    project.metric_names = names
+    project.base_metrics = base
+    project.info = info
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.task_type",
+                    detail={"project_id": project.id, "version": ver.version, "task_type": tt, "previous_task_type": old_tt}))
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)

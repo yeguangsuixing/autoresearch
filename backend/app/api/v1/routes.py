@@ -63,6 +63,10 @@ class TestKindBody(BaseModel):
     kind: str = ""
 
 
+class TaskTypeBody(BaseModel):
+    task_type: str
+
+
 class ConfirmBody(BaseModel):
     brief: str | None = None
 
@@ -656,6 +660,11 @@ def append_test(project_id: int, body: TestBody, user: User = Depends(get_curren
 @router.put("/projects/{project_id}/tests/{index}/kind")
 def update_test_kind(project_id: int, index: int, body: TestKindBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.update_test_kind(db, user, project_id, index, body.kind)
+
+
+@router.put("/projects/{project_id}/task-type")
+def update_task_type(project_id: int, body: TaskTypeBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.update_task_type(db, user, project_id, body.task_type)
 
 
 @router.post("/projects/{project_id}/messages")
