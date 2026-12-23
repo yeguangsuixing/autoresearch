@@ -65,6 +65,11 @@ class ShareBody(BaseModel):
     share: bool
 
 
+class ProfileBody(BaseModel):
+    values: list[str]
+    brief: str = ""
+
+
 class AgentConfigBody(BaseModel):
     base_url: str
     model: str
@@ -582,6 +587,11 @@ def share_project(project_id: int, body: ShareBody, user: User = Depends(get_cur
 @router.put("/projects/{project_id}/datasets")
 def update_dataset(project_id: int, body: RowsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.update_dataset(db, user, project_id, body.rows)
+
+
+@router.put("/projects/{project_id}/profile")
+def update_profile(project_id: int, body: ProfileBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.update_profile(db, user, project_id, body.values, brief=body.brief)
 
 
 @router.post("/projects/{project_id}/tests/check")

@@ -824,6 +824,43 @@ def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: 
     return project_dto(db, project, user)
 
 
+def update_profile(db: Session, user: User, project_id: int, values: list[str], brief: str = "") -> dict:
+    """在项目页手动编辑 6 个档案字段并生成新的配置版本（数据版本、测试集与环境绑定保持不变）。"""
+    project = get_owned_project(db, user, project_id)
+    if not isinstance(values, list) or len(values) != 6:
+        raise HTTPException(status_code=422, detail="项目档案需包含 6 个字段")
+    clean: list[str] = []
+    for i, raw in enumerate(values):
+        v = str(raw).strip() if raw is not None else ""
+        if not v:
+            raise HTTPException(status_code=422, detail="项目档案 6 个字段都不能为空")
+        clean.append(v[: 80 if i == 0 else 600])
+    if detect_domain(clean[1]) != project.domain:
+        raise HTTPException(status_code=422, detail="已有项目不能跨领域修改")
+    custom_names, keys = resolve_metrics(project.domain, clean[4])
+    if not keys:
+        raise HTTPException(status_code=422, detail="未识别到可用指标")
+    prev = current_version(db, project)
+    if list(prev.info) == clean:
+        raise HTTPException(status_code=409, detail="未检测到项目变更")
+    ver = ProjectConfigVersion(
+        project_id=project.id, version=prev.version + 1, info=list(clean), metric_keys=keys,
+        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset),
+        tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
+    )
+    db.add(ver)
+    db.flush()
+    project.current_version_id = ver.id
+    project.name = clean[0]
+    project.info = list(clean)
+    project.metric_keys = keys
+    project.metric_names = custom_names
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.profile", detail={"project_id": project.id, "version": ver.version}))
+    db.commit()
+    db.refresh(project)
+    return project_dto(db, project, user)
+
+
 def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "") -> dict:
     project = get_owned_project(db, user, project_id)
     name = (name or "").strip()

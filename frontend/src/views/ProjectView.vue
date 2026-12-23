@@ -69,7 +69,10 @@
     </section>
 
     <section class="panel">
-      <h2>项目档案</h2>
+      <div class="between">
+        <h2 style="margin: 0">项目档案</h2>
+        <button v-if="project.mine" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
+      </div>
       <div class="info-grid">
         <p v-for="(f, i) in fields" :key="f"><b>{{ f }}　</b>{{ project.info[i] }}</p>
       </div>
@@ -166,6 +169,36 @@
       </div>
     </section>
 
+    <el-dialog
+      v-model="profileOpen"
+      title="编辑项目档案"
+      width="min(640px, 96vw)"
+      data-testid="project-profile-dialog"
+      @closed="profileSaving = false"
+    >
+      <form @submit.prevent="saveProfile">
+        <p class="muted" style="margin-top: 0">
+          修改会生成新的配置版本；已有目标继续沿用原配置版本，新目标使用修改后的版本；训练数据、测试集与环境绑定保持不变；研究任务不能跨领域修改。
+        </p>
+        <template v-for="(f, i) in fields" :key="f">
+          <label v-if="i === 0">
+            {{ f }}
+            <input v-model="profileValues[0]" data-testid="project-profile-field-0" maxlength="80" />
+          </label>
+          <label v-else>
+            {{ f }}
+            <textarea v-model="profileValues[i]" :data-testid="'project-profile-field-' + i" rows="2" maxlength="600" />
+          </label>
+        </template>
+        <p v-if="profileError" role="alert" data-testid="project-profile-error" style="color: #b0322c">{{ profileError }}</p>
+        <div class="row" style="justify-content: flex-end">
+          <button type="button" data-testid="project-profile-cancel" :disabled="profileSaving" @click="profileOpen = false">取消</button>
+          <button type="submit" class="primary" data-testid="project-profile-save" :disabled="!profileCanSave || profileSaving">
+            {{ profileSaving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </el-dialog>
     <DatasetEditorDialog
       v-model="datasetOpen"
       :rows="project.dataset.rows"
@@ -209,6 +242,10 @@ const envLoadError = ref('')
 const selectedTestEnvId = ref('')
 const testEnvSaving = ref(false)
 const testEnvError = ref('')
+const profileOpen = ref(false)
+const profileValues = ref<string[]>(['', '', '', '', '', ''])
+const profileSaving = ref(false)
+const profileError = ref('')
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
 
 function testDesc(t: any): string {
@@ -426,6 +463,45 @@ async function checkTests() {
     testCheckError.value = errText(e)
   } finally {
     testChecking.value = false
+  }
+}
+
+function openProfileEdit() {
+  if (!project.value) return
+  const info = project.value.info || []
+  profileValues.value = fields.map((_, i) => String(info[i] ?? ''))
+  profileError.value = ''
+  profileOpen.value = true
+}
+
+const profileCanSave = computed(() => {
+  const cur = project.value?.info || []
+  if (profileValues.value.length !== 6) return false
+  let changed = false
+  for (let i = 0; i < 6; i++) {
+    const v = String(profileValues.value[i] ?? '').trim()
+    if (!v) return false
+    if (v !== String(cur[i] ?? '').trim()) changed = true
+  }
+  return changed
+})
+
+async function saveProfile() {
+  if (!project.value || !profileCanSave.value || profileSaving.value) return
+  profileSaving.value = true
+  profileError.value = ''
+  try {
+    const values = profileValues.value.map((v) => String(v ?? '').trim())
+    const res = await api.put<Project>(`/projects/${project.value.id}/profile`, { values })
+    project.value = res
+    syncSelectedEnv()
+    syncSelectedTestEnv()
+    profileOpen.value = false
+    ElMessage.success('项目档案已更新，已生成配置版本 v' + res.version)
+  } catch (e) {
+    profileError.value = errText(e)
+  } finally {
+    profileSaving.value = false
   }
 }
 
