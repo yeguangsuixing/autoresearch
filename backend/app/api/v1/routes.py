@@ -1179,3 +1179,25 @@ def bind_project_test_env(project_id: int, body: ProjectTrainingEnvBody, user: U
     project.test_env_id = body.env_id
     db.commit()
     return {"ok": True, "test_env_id": project.test_env_id}
+
+
+@router.put("/projects/chat-drafts/{draft_id}/training-env")
+def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    draft.env_id = body.env_id
+    db.commit()
+    return _draft_response(db, user, draft, request.app.state.settings)
+
+
+@router.put("/projects/chat-drafts/{draft_id}/test-env")
+def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/切换/解绑测试环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    draft.test_env_id = body.env_id
+    db.commit()
+    return _draft_response(db, user, draft, request.app.state.settings)
