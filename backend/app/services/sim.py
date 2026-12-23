@@ -1702,6 +1702,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             ]
         if exp.workspace:
             plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
+    from app.services.agent import latest_experiment_report
+    response = latest_experiment_report(db, goal.id, exp.serial) if db is not None and not live else None
+    summary = (response or {}).get("implementation_summary")
+    if not summary:
+        summary = "实验进行中，等待执行者回报。" if live else "未记录独立方案总结，以下为执行记录。"
+    plan_blocks.insert(0, {"type": "p", "text": f"实验 Agent 方案总结：{summary}"})
     plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
 

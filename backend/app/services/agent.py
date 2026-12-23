@@ -528,6 +528,7 @@ DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验
 
 EXPERIMENT_SCHEMA_HINT = """请以实验 Agent 身份，根据任务书与本次运行结果向协调者提交回报，只输出如下 JSON：
 {
+  "implementation_summary": "说明本次方案选择的依据、关键改动如何实现、与计划的偏差。以本次执行记录为准，区分已执行与计划，证据不足留空，不罗列文件",
   "report": "回报正文（中文，180–400 字）：假设是否成立、实际改动、结果对比、结论与后续建议；失败时写明失败原因",
   "lesson": "可写入知识库的一句话经验（不超过 80 字）",
   "next_step": "给协调者的下一步建议（一句话）"
@@ -4097,7 +4098,11 @@ def normalize_experiment_report(data) -> dict:
     next_step = str(data.get("next_step") or "").strip()[:300]
     if not report and not lesson:
         raise LLMError("实验回报缺少 report 与 lesson")
-    return {"report": report, "lesson": lesson, "next_step": next_step}
+    result = {"report": report, "lesson": lesson, "next_step": next_step}
+    summary = data.get("implementation_summary")
+    if isinstance(summary, str) and summary.strip():
+        result["implementation_summary"] = summary.strip()[:3000]
+    return result
 
 
 def _remote_metrics_latest(raw) -> dict:
@@ -4234,6 +4239,10 @@ def experiment_agent_report(
         excerpt = "\n".join(log_lines[-60:]) if log_lines else ""
         if len(excerpt) > 3000:
             excerpt = "…" + excerpt[-3000:]
+        from app.services import experiment_trace
+        evidence = experiment_trace.actual_changes(db, exp)
+        ctx = {"本次执行记录": str(getattr(exp, "workspace_note", "") or "")[:1200],
+               "本次工具改动": str(evidence.get("summary") or "")[:1600], **ctx}
         ctx["远端工作目录"] = exp.remote_dir or exp.workspace or ""
         ctx["退出码"] = exp.remote_exit
         ctx["训练日志摘录"] = excerpt or "无"
@@ -4309,6 +4318,7 @@ def latest_experiment_report(db: Session, goal_id: int, serial: int) -> dict | N
         if res.get("serial") == serial:
             return {
                 "model": run.model,
+                "implementation_summary": res.get("implementation_summary") or "",
                 "report": res.get("report") or "",
                 "lesson": res.get("lesson") or "",
                 "next_step": res.get("next_step") or "",
