@@ -736,6 +736,67 @@ export interface CoordinatorHistory {
   agent_ready?: boolean
 }
 
+/* ---------- 研究总监战略（项目级，GET /projects/{project_id}/strategy） ---------- */
+
+export interface StrategyIdea {
+  title: string
+  direction: string
+  kind?: number | null
+  change: string
+  hypothesis?: string
+  rationale?: string
+  risk?: string
+}
+
+export interface StrategyGoal {
+  goal_id: number
+  assessment: string
+  focus: string
+  ideas: StrategyIdea[]
+  avoid: string[]
+  next_steps: string[]
+}
+
+export interface ProjectStrategy {
+  id: number
+  project_id: number
+  version: number
+  status: string
+  provider: string
+  model: string
+  summary: string
+  diagnosis: string
+  hypotheses: string[]
+  goals: StrategyGoal[]
+  next_steps: string[]
+  error: string
+  latency_ms: number
+  created_at: string
+}
+
+export interface StrategyJobStatus {
+  running: boolean
+  already?: boolean
+  started_at?: number | null
+  elapsed_seconds: number
+  error: string
+  finished?: boolean
+}
+
+export interface StrategyStagnation {
+  streak: number
+  threshold: number
+  stagnant: boolean
+}
+
+export interface ProjectStrategyOverview {
+  latest: ProjectStrategy | null
+  last_run: ProjectStrategy | null
+  history: ProjectStrategy[]
+  job: StrategyJobStatus
+  stagnation?: Record<string, StrategyStagnation>
+}
+
 /* ---------- 数据繁衍（GET /projects/{id}/breeding） ---------- */
 
 export interface BreedingBlacklist {

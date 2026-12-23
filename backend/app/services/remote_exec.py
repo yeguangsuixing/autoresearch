@@ -43,6 +43,16 @@ REMOTE_LOG_LIMIT = 32 * 1024  # exp.remote_log 保留的文本尾部上限（字
 REMOTE_LOG_CHUNK = 64 * 1024  # 每次 read_range 拉取日志增量上限（字节）
 METRIC_POINTS_LIMIT = 5000  # remote_metrics.points 最多保留的指标点数
 METRICS_TIMEOUT_SECONDS = 15.0  # 执行 orbit_metrics.py 的超时
+
+CHECKPOINT_GLOB = "epoch-*.pt"
+CHECKPOINT_EVAL_SCRIPT = "orbit_eval.py"
+CHECKPOINT_EVAL_TIMEOUT_SECONDS = 600.0
+CHECKPOINT_SCAN_INTERVAL_SECONDS = 15.0
+CHECKPOINT_MAX_EVAL = 12
+TEST_EVAL_MAX_BYTES = 200 * 1024 * 1024  # 传给测试环境的 checkpoint 上限
+TEST_EVAL_TIMEOUT_SECONDS = 600.0
+_ckpt_scan_at: dict[tuple[int, int], float] = {}
+_ckpt_tried: dict[tuple[int, int], set[str]] = {}
 METRICS_FORCE_INTERVAL_SECONDS = 20.0  # 距上次指标采集超过该秒数时强制再采集
 VANISH_GRACE_SECONDS = 30.0  # 提交后多少秒内未发现进程仍视为启动中
 POLL_BACKOFF_SECONDS = 5.0  # SSH 轮询失败后的最短退避时间
@@ -333,6 +343,7 @@ def _build_poll_script(entries: list[tuple[int, str]]) -> str:
             "\"$(wc -c < \"$d/train.log\" 2>/dev/null | tr -d '[:space:]')\"; "
             "else printf 'logsize=0\\n'; fi",
             "if [ -f \"$d/orbit_metrics.py\" ]; then printf 'metrics=1\\n'; else printf 'metrics=0\\n'; fi",
+            "if [ -f \"$d/orbit_eval.py\" ]; then printf 'eval=1\\n'; else printf 'eval=0\\n'; fi",
         ])
     return "\n".join(lines) + "\n"
 
@@ -348,7 +359,7 @@ def _parse_poll_output(stdout: str) -> dict[int, dict]:
             except ValueError:
                 current = None
                 continue
-            current = {"exit": None, "pid": None, "alive": False, "logsize": 0, "metrics": False}
+            current = {"exit": None, "pid": None, "alive": False, "logsize": 0, "metrics": False, "eval": False}
             parsed[serial] = current
             continue
         if current is None or "=" not in line:
@@ -377,6 +388,8 @@ def _parse_poll_output(stdout: str) -> dict[int, dict]:
                 current["logsize"] = 0
         elif key == "metrics":
             current["metrics"] = value == "1"
+        elif key == "eval":
+            current["eval"] = value == "1"
     return parsed
 
 
@@ -472,6 +485,241 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
         "updated_at": local_str(now) or str(now),
     }
     _update_progress(exp, new_points, points)
+
+
+def _checkpoint_scan_script(remote_dir: str) -> str:
+    q = shlex.quote(remote_dir)
+    return (
+        f"cd {q} || exit 0\n"
+        f"for f in {CHECKPOINT_GLOB}; do\n"
+        "  [ -f \"$f\" ] || continue\n"
+        "  printf '%s %s\\n' \"$f\" \"$(wc -c < \"$f\" 2>/dev/null | tr -d '[:space:]')\"\n"
+        "done | sort | head -" + str(CHECKPOINT_MAX_EVAL) + "\n"
+    )
+
+
+def _list_checkpoints(target, remote_dir: str) -> list[tuple[str, int]]:
+    try:
+        res = remote_ssh.run(target, _checkpoint_scan_script(remote_dir), timeout=_command_timeout(get_settings()))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("扫描 checkpoint 失败 %s：%s", remote_dir, exc)
+        return []
+    out: list[tuple[str, int]] = []
+    for raw in (res.stdout or "").splitlines():
+        parts = raw.strip().split()
+        if len(parts) != 2 or not parts[0].endswith(".pt"):
+            continue
+        try:
+            out.append((parts[0], max(0, int(parts[1]))))
+        except ValueError:
+            continue
+    return out
+
+
+def _parse_eval_output(stdout: str) -> tuple[dict, int | None, float | None]:
+    metrics: dict[str, float] = {}
+    epoch = None
+    loss = None
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if epoch is None and isinstance(obj.get("epoch"), int):
+            epoch = obj["epoch"]
+        if loss is None and isinstance(obj.get("loss"), (int, float)) and not isinstance(obj.get("loss"), bool):
+            loss = float(obj["loss"])
+        name = str(obj.get("name") or "").strip()
+        value = obj.get("value")
+        if name and isinstance(value, (int, float)) and not isinstance(value, bool):
+            metrics[name] = float(value)
+    return metrics, epoch, loss
+
+
+def _eval_checkpoint(target, env: TrainingEnv, remote_dir: str, name: str) -> tuple[dict, int | None, float | None, bool]:
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} && " if activate else ""
+    command = (
+        f"cd {shlex.quote(remote_dir)} && {prefix}"
+        f"python {CHECKPOINT_EVAL_SCRIPT} --checkpoint {shlex.quote(name)} --split dev"
+    )
+    try:
+        res = remote_ssh.run(target, command, timeout=CHECKPOINT_EVAL_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("评估 checkpoint 失败 %s/%s：%s", remote_dir, name, exc)
+        return {}, None, None, False
+    metrics, epoch, loss = _parse_eval_output(res.stdout)
+    if res.exit_code != 0 or not metrics:
+        detail = (res.stderr or res.stdout or "").strip()[:200]
+        log.warning("评估 checkpoint 失败 %s/%s（退出码 %s）：%s", remote_dir, name, res.exit_code, detail)
+        return metrics, epoch, loss, False
+    return metrics, epoch, loss, True
+
+
+def _sync_checkpoints(session: Session, goal: Goal, exp: Experiment, target, env: TrainingEnv,
+                      remote_dir: str, *, limit: int = 1) -> bool:
+    """扫描新 checkpoint 并逐个评估（每次最多 limit 个，结果写库）。"""
+    files = _list_checkpoints(target, remote_dir)
+    if not files:
+        return False
+    key = _metrics_key(goal, exp)
+    tried = _ckpt_tried.setdefault(key, set())
+    existing = set(session.scalars(
+        select(Checkpoint.path).where(Checkpoint.experiment_id == exp.id)
+    ).all())
+    created = 0
+    for name, size in files:
+        path = remote_dir.rstrip("/") + "/" + name
+        if path in existing or name in tried:
+            continue
+        metrics, epoch, loss, ok = _eval_checkpoint(target, env, remote_dir, name)
+        tried.add(name)
+        if not ok:
+            continue
+        session.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp.id, path=path,
+            size_mb=round(size / (1024 * 1024), 3), protected=False,
+            epoch=epoch, loss=loss, metrics=metrics, role="other", evaluated_at=utcnow(),
+        ))
+        created += 1
+        if created >= limit:
+            break
+    return created > 0
+
+
+def _evaluate_on_test_env(session: Session, goal: Goal, exp: Experiment, project: Project,
+                           source_target, source_dir: str, settings) -> dict | None:
+    """把选出的 best.pt 送到项目绑定的测试环境，跑 orbit_eval --split test，返回结果。"""
+    test_id = getattr(project, "test_env_id", None)
+    if not test_id or int(test_id) == int(exp.env_id or 0):
+        return None
+    test_env = session.get(TrainingEnv, test_id)
+    if test_env is None:
+        return {"status": "error", "error": "测试环境不存在"}
+    secret = getattr(settings, "fernet_secret", None) if settings is not None else None
+    try:
+        target = training_env_svc.target_for(test_env, secret=secret)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"测试环境连接配置失败：{exc}"}
+
+    best_path = source_dir.rstrip("/") + "/best.pt"
+    try:
+        info = remote_ssh.stat(source_target, best_path)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"读取 best.pt 失败：{exc}"}
+    if not info or info.get("is_dir"):
+        return {"status": "missing", "error": "best.pt 不存在"}
+    size = int(info.get("size") or 0)
+    if size <= 0:
+        return {"status": "missing", "error": "best.pt 为空"}
+    if size > TEST_EVAL_MAX_BYTES:
+        return {"status": "skipped", "error": f"checkpoint {size // (1024 * 1024)} MB 超过传输上限"}
+    try:
+        data = remote_ssh.read_file(source_target, best_path, max_bytes=size + 1)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"传输 best.pt 失败：{exc}"}
+
+    root = str(getattr(test_env, "remote_root", "") or "/tmp/orbit").rstrip("/")
+    eval_dir = f"{root}/p{int(project.id)}/g{int(goal.id)}/exp-{int(exp.serial):06d}-testeval"
+    base = (getattr(test_env, "reference_dir", "") or "").strip().rstrip("/")
+    try:
+        if base:
+            from app.services import workspace as workspace_svc
+
+            seed = remote_ssh.run(target, workspace_svc.remote_seed_script(eval_dir, base, []), timeout=60.0)
+            if seed.exit_code != 0:
+                detail = (seed.stderr or seed.stdout or "").strip()[:200]
+                return {"status": "error", "error": f"测试环境工作目录初始化失败：{detail}"}
+        else:
+            remote_ssh.run(target, f"mkdir -p {shlex.quote(eval_dir)}", timeout=30.0)
+        remote_ssh.write_file(target, f"{eval_dir}/best.pt", data)
+        activate = (getattr(test_env, "activate_cmd", None) or "").strip()
+        prefix = f"{activate} && " if activate else ""
+        command = (
+            f"cd {shlex.quote(eval_dir)} && {prefix}"
+            f"python {CHECKPOINT_EVAL_SCRIPT} --checkpoint best.pt --split test"
+        )
+        res = remote_ssh.run(target, command, timeout=TEST_EVAL_TIMEOUT_SECONDS)
+        metrics, _epoch, _loss = _parse_eval_output(res.stdout)
+        if res.exit_code != 0 or not metrics:
+            detail = (res.stderr or res.stdout or "").strip()[:200]
+            return {"status": "error", "error": f"测试环境评估失败：{detail}"}
+        return {
+            "status": "ok",
+            "metrics": metrics,
+            "env": test_env.name,
+            "eval_dir": eval_dir,
+            "checkpoint_bytes": size,
+            "at": local_str(utcnow()),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"测试环境评估异常：{exc}"}
+
+
+def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, target, remote_dir: str):
+    """按目标主指标选 best（方向感知），并把指标最优/loss 最低复制成 best.pt / loss-best.pt。"""
+    from app.services import sim as sim_svc
+
+    session.flush()  # 确保本轮刚评估出的 checkpoint 参与选优（会话 autoflush 关闭）
+    rows = list(session.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all())
+    if not rows:
+        return None
+    names = sim_svc.metric_names(goal)
+    if not names:
+        return None
+    primary = names[0]
+
+    def metric_value(row: Checkpoint):
+        data = row.metrics if isinstance(row.metrics, dict) else {}
+        value = data.get(primary)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    candidates = [r for r in rows if metric_value(r) is not None]
+    if not candidates:
+        return None
+    direction = sim_svc.metric_direction(goal, 0)
+    best = (max if direction == "ge" else min)(candidates, key=metric_value)
+    loss_rows = [r for r in candidates if isinstance(r.loss, (int, float))]
+    loss_best = min(loss_rows, key=lambda r: float(r.loss)) if loss_rows else None
+
+    try:
+        q = shlex.quote
+        remote_ssh.run(
+            target,
+            f"cp -f {q(best.path)} {q(remote_dir.rstrip('/') + '/best.pt')}"
+            + (f" && cp -f {q(loss_best.path)} {q(remote_dir.rstrip('/') + '/loss-best.pt')}" if loss_best else ""),
+            timeout=_command_timeout(get_settings()),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("复制最佳 checkpoint 失败 %s：%s", remote_dir, exc)
+        return None
+
+    for row in rows:
+        if row is best:
+            row.role = "metric_best"
+            row.protected = True
+        elif loss_best is not None and row is loss_best:
+            row.role = "loss_best"
+            row.protected = True
+        else:
+            row.role = row.role if row.role in ("metric_best", "loss_best") else "other"
+            row.protected = row.role in ("metric_best", "loss_best")
+    values = []
+    missing = []
+    data = best.metrics if isinstance(best.metrics, dict) else {}
+    for name in names:
+        value = data.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(float(value))
+        else:
+            values.append(None)
+            missing.append(name)
+    return values, missing
 
 
 def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[float], list[str], dict | None]:
@@ -604,6 +852,8 @@ def _mark_metrics_collected(goal: Goal, exp: Experiment) -> None:
 
 def _drop_metrics_rhythm(goal: Goal, exp: Experiment) -> None:
     key = _metrics_key(goal, exp)
+    _ckpt_scan_at.pop(key, None)
+    _ckpt_tried.pop(key, None)
     with _poll_lock:
         _metrics_rhythm.pop(key, None)
 
@@ -706,6 +956,13 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                     _apply_metrics(exp, points, now)
                     changed = True
 
+        if info.get("eval"):
+            key = _metrics_key(goal, exp)
+            if now_mono - _ckpt_scan_at.get(key, 0.0) >= CHECKPOINT_SCAN_INTERVAL_SECONDS:
+                _ckpt_scan_at[key] = now_mono
+                if _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
+                    changed = True
+
         exit_code = info.get("exit")
         pid = info.get("pid")
         if pid is not None and exp.remote_pid != pid:
@@ -718,7 +975,21 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                 exp.remote_finished_at = now
             exp.remote_status = "exited"
             if int(exit_code) == 0:
+                if info.get("eval"):
+                    for _ in range(5):
+                        if not _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
+                            break
                 values, missing, tm = _exit_metrics(project, goal, exp)
+                best = _select_best_checkpoint(session, goal, exp, target, remote_dir)
+                if best is not None:
+                    best_values, best_missing = best
+                    if all(v is not None for v in best_values):
+                        values, missing = [float(v) for v in best_values], []
+                test_eval = _evaluate_on_test_env(session, goal, exp, project, target, remote_dir, settings)
+                if test_eval is not None:
+                    merged = dict(exp.remote_metrics or {})
+                    merged["test_env"] = test_eval
+                    exp.remote_metrics = merged
                 if not missing:
                     register_checkpoints(session, goal, exp, target, remote_dir)
                     finish_experiment(

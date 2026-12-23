@@ -1,0 +1,522 @@
+"""研究总监（项目级研究战略）后端单测：规范化、生成与版本、API、工具、协调者上下文与派发整合。"""
+
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from app.models import AgentRun, Experiment, Goal, Project, ProjectStrategy, User
+from app.providers.llm import LLMError
+from app.services import agent, coordinator
+from app.services import research_director as rd
+from app.services.coordinator_tools import FIELDS, execute
+from tests.conftest import configure_agent, create_goal, create_project
+from tests.test_agent_llm import chat_body
+
+
+@pytest.fixture
+def install_llm(app):
+    def install(handler):
+        app.state.llm_transport = httpx.MockTransport(handler)
+        return app.state.llm_transport
+
+    yield install
+    app.state.llm_transport = None
+
+
+def _me(client, headers):
+    r = client.get("/api/v1/auth/me", headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def strategy_json(goal_id, **overrides) -> str:
+    data = {
+        "summary": "项目整体稳步推进，目标一接近阈值",
+        "diagnosis": "近期方向重复，缺少跨方向探索",
+        "hypotheses": ["降低学习率可稳定后期收敛", "换卷积核可提升感受野"],
+        "goals": [
+            {
+                "goal_id": goal_id,
+                "assessment": "准确率接近阈值但波动",
+                "focus": "尝试学习率衰减与卷积核调整",
+                "ideas": [
+                    {
+                        "title": "学习率衰减",
+                        "direction": "学习率衰减",
+                        "change": "加入余弦退火调度",
+                        "hypothesis": "后期收敛更稳",
+                        "rationale": "近期指标波动",
+                        "risk": "收敛变慢",
+                    },
+                    {
+                        "title": "卷积核调整",
+                        "direction": "卷积核调整",
+                        "change": "把 3x3 卷积核改为 5x5",
+                        "hypothesis": "感受野增大提升准确率",
+                        "rationale": "早前实验有效",
+                        "risk": "延迟上升",
+                    },
+                ],
+                "avoid": ["批归一化（已验证无效）"],
+                "next_steps": ["先验证学习率衰减"],
+            }
+        ],
+        "next_steps": ["统一整理各目标方向"],
+    }
+    data.update(overrides)
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _wait_status(client, headers, pid, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = client.get(f"/api/v1/projects/{pid}/strategy/status", headers=headers).json()
+        if st["finished"]:
+            return st
+        time.sleep(0.02)
+    raise AssertionError("研究战略后台任务未在超时内结束")
+
+
+def _add_strategy(app, project, goal_ids, *, version=None, summary="项目级摘要", diagnosis="诊断",
+                  focus="聚焦学习率衰减", ideas=None, avoid=None, next_steps=None, status="ok",
+                  model="director-model", error=""):
+    with app.state.session_factory() as db:
+        pid = project["id"] if isinstance(project, dict) else project.id
+        project = db.get(Project, pid)
+        if version is None:
+            versions = [r.version for r in db.query(ProjectStrategy).filter_by(project_id=project.id).all()]
+            version = max(versions, default=0) + 1
+        result = {}
+        if status == "ok":
+            result = {
+                "summary": summary,
+                "diagnosis": diagnosis,
+                "hypotheses": ["跨实验假设甲"],
+                "goals": [
+                    {
+                        "goal_id": gid,
+                        "assessment": "目标现状",
+                        "focus": focus,
+                        "ideas": ideas if ideas is not None else [
+                            {"title": "学习率衰减", "direction": "学习率衰减", "kind": 2,
+                             "change": "加入余弦退火调度", "hypothesis": "收敛更稳", "rationale": "波动", "risk": "变慢"}
+                        ],
+                        "avoid": avoid if avoid is not None else ["批归一化"],
+                        "next_steps": next_steps if next_steps is not None else ["验证学习率衰减"],
+                    }
+                    for gid in goal_ids
+                ],
+                "next_steps": ["项目后续动作"],
+            }
+        row = ProjectStrategy(
+            firm_id=project.firm_id, project_id=project.id,
+            user_id=project.owner_id, version=version, status=status,
+            provider="api.example.invalid", base_url="https://api.example.invalid/v1",
+            model=model, error=error, result=result,
+            prompt="prompt", response="response", latency_ms=12,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row.id
+
+
+# ---------- 1. normalize_strategy ----------
+def test_normalize_strategy_mapping_filter_and_truncate():
+    project = SimpleNamespace(domain=0)
+    goals = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
+    data = {
+        "summary": "长" * 400,
+        "diagnosis": "诊" * 600,
+        "hypotheses": ["假设"] * 10,
+        "goals": [
+            {
+                "goal_id": 999,
+                "assessment": "不存在的目标",
+                "ideas": [{"title": "会被丢弃", "change": "x"}],
+            },
+            {
+                "goal_id": 1,
+                "assessment": "评" * 500,
+                "focus": "聚" * 300,
+                "ideas": [
+                    {"title": "卷积核调整", "direction": "卷积核调整", "change": "改 5x5"},
+                    {"title": "学习率", "direction": "学习率衰减调度", "change": "余弦退火"},
+                    {"title": "猜测", "direction": "完全未知方向", "change": "未知改动"},
+                    {"title": "", "change": ""},
+                    {"title": "", "change": "只有改动内容没有标题"},
+                    {"title": "批归一化", "direction": "批归一化", "change": "加 BN"},
+                    {"title": "通道剪枝", "direction": "通道剪枝", "change": "剪 10%"},
+                    {"title": "几何增强", "direction": "几何增强", "change": "翻转"},
+                    {"title": "类别权重", "direction": "类别权重", "change": "调权重"},
+                    {"title": "第九条", "direction": "几何增强", "change": "应被截断"},
+                ],
+                "avoid": ["避" * 300] * 12,
+                "next_steps": ["步骤"] * 8,
+            },
+            {"goal_id": 1, "assessment": "重复目标应丢弃"},
+            {"goal_id": "2", "assessment": "字符串 id 也识别", "ideas": []},
+            "非法条目",
+        ],
+        "next_steps": ["项目动作"] * 8,
+    }
+    res = rd.normalize_strategy(data, project, goals)
+    assert len(res["summary"]) == 300 and len(res["diagnosis"]) == 500
+    assert len(res["hypotheses"]) == 6 and len(res["next_steps"]) == 5
+    assert [g["goal_id"] for g in res["goals"]] == [1, 2]
+    g1, g2 = res["goals"]
+    assert len(g1["assessment"]) == 400 and len(g1["focus"]) == 200
+    assert len(g1["ideas"]) == 8  # 每目标最多 8 条
+    assert len(g1["avoid"]) == 10 and len(g1["avoid"][0]) == 200
+    assert len(g1["next_steps"]) == 5
+    kinds = [i["kind"] for i in g1["ideas"]]
+    assert kinds[0] == 3 and g1["ideas"][0]["direction"] == "卷积核调整"
+    assert kinds[1] == 2 and g1["ideas"][1]["direction"] == "学习率衰减"
+    assert kinds[2] is None and g1["ideas"][2]["direction"] == ""  # 未知方向不猜测
+    assert g1["ideas"][3]["title"] == "只有改动内容没有标题"[:12]
+    assert g1["ideas"][3]["change"] == "只有改动内容没有标题"
+    assert g2["ideas"] == []
+
+
+def test_normalize_strategy_rejects_invalid_input():
+    project = SimpleNamespace(domain=0)
+    goals = [SimpleNamespace(id=1)]
+    with pytest.raises(LLMError):
+        rd.normalize_strategy("not a dict", project, goals)
+    with pytest.raises(LLMError):
+        rd.normalize_strategy({"summary": "x", "goals": [{"goal_id": 999}]}, project, goals)
+    with pytest.raises(LLMError):
+        rd.normalize_strategy({"summary": "x", "goals": []}, project, goals)
+    with pytest.raises(LLMError):
+        rd.normalize_strategy({"goals": "bad"}, project, goals)
+
+
+# ---------- 4. direction_ledger / stagnation_stats ----------
+def test_direction_ledger_and_stagnation_stats(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="台账项目")
+    g = create_goal(client, h_admin1, p["id"], name="台账目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        assert rd.direction_ledger(db, goal) == []
+        assert rd.stagnation_stats(db, goal) == {
+            "streak": 0, "threshold": 10, "stagnant": False, "completed": 0,
+            "last_best_serial": 0, "distinct_directions_recent": 0,
+        }
+        rows = [
+            (1, 0, "completed", "失败"),
+            (2, 1, "completed", "刷新最佳"),
+            (3, 1, "interrupted", "中断"),
+            (4, 2, "completed", "失败"),
+            (5, 0, "running", None),
+        ]
+        for serial, kind, state, result in rows:
+            db.add(Experiment(
+                firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=0, refs_list=[],
+                slot=1, device="CPU", dataset={}, tests=[], prompt_snapshot="", state=state,
+                t=0, length=30, result=result,
+            ))
+        db.commit()
+        ledger = rd.direction_ledger(db, goal)
+        by_name = {item["direction"]: item for item in ledger}
+        assert by_name["几何增强"]["attempts"] == 2  # kind 0：serial 1 + running 的 5
+        assert by_name["几何增强"]["failures"] == 1
+        assert by_name["几何增强"]["last_serial"] == 5
+        assert by_name["几何增强"]["last_result"] == "running"
+        assert by_name["通道剪枝"] == {
+            "direction": "通道剪枝", "attempts": 2, "best_refreshes": 1, "failures": 1,
+            "last_serial": 3, "last_result": "中断",
+        }
+        assert by_name["学习率衰减"]["attempts"] == 1 and by_name["学习率衰减"]["failures"] == 1
+        assert [i["direction"] for i in ledger][0] == "几何增强"  # 最近活跃排前
+        stats = rd.stagnation_stats(db, goal)
+        assert stats["streak"] == 2  # serial 3、4 连续未刷新最佳（running 的 5 不计）
+        assert stats["threshold"] == 10 and stats["stagnant"] is False
+        assert stats["completed"] == 4 and stats["last_best_serial"] == 2
+        assert stats["distinct_directions_recent"] == 3
+
+
+def test_stagnation_detects_threshold(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="停滞项目")
+    g = create_goal(client, h_admin1, p["id"], name="停滞目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        for serial in range(1, 12):
+            db.add(Experiment(
+                firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=(serial - 1) % 6, parent=0,
+                refs_list=[], slot=1, device="CPU", dataset={}, tests=[], prompt_snapshot="",
+                state="completed", t=0, length=30,
+                result="刷新最佳" if serial == 1 else "失败",
+            ))
+        db.commit()
+        stats = rd.stagnation_stats(db, goal)
+        assert stats["streak"] == 10 and stats["threshold"] == rd.STAGNATION_THRESHOLD == 10
+        assert stats["stagnant"] is True
+        assert stats["last_best_serial"] == 1 and stats["completed"] == 11
+        assert stats["distinct_directions_recent"] == 6
+
+# ---------- 3. plan_ideas 优先研究战略，无战略回退旧规划 ----------
+def test_plan_ideas_prefers_strategy_and_falls_back_to_old_plan(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="候选池项目")
+    g = create_goal(client, h_admin1, p["id"], name="候选池目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        assert agent.plan_ideas(db, goal.id) == []
+        db.add(AgentRun(
+            firm_id=goal.firm_id, goal_id=goal.id, user_id=goal.project.owner_id, kind="plan",
+            status="ok", provider="coordinator", model="old-model",
+            result={"summary": "旧规划", "hypotheses": [], "ideas": [
+                {"title": "旧规划方向", "direction": "几何增强", "kind": 0, "change": "旧改动"},
+            ]},
+        ))
+        db.commit()
+        # 无研究战略 → 回退旧 AgentRun 规划
+        ideas = agent.plan_ideas(db, goal.id)
+        assert [i["title"] for i in ideas] == ["旧规划方向"]
+
+    _add_strategy(app, p, [goal.id], ideas=[
+        {"title": "研究战略方向", "direction": "学习率衰减", "kind": 2, "change": "新改动"},
+    ])
+    with app.state.session_factory() as db:
+        ideas = agent.plan_ideas(db, goal.id)
+        assert [i["title"] for i in ideas] == ["研究战略方向"]
+        assert ideas[0]["kind"] == 2
+
+    # 最新战略不包含本目标 → strategy_for_goal 无 goal 条目，回退旧规划
+    _add_strategy(app, p, [], ideas=[])
+    with app.state.session_factory() as db:
+        strat = rd.strategy_for_goal(db, goal.id)
+        assert strat is not None and strat["goal"] is None
+        assert [i["title"] for i in agent.plan_ideas(db, goal.id)] == ["旧规划方向"]
+
+
+# ---------- 2 + 5. generate_strategy / API ----------
+def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admin2, h_member1, install_llm):
+    p = create_project(client, h_admin1, name="研究战略项目")
+    g = create_goal(client, h_admin1, p["id"], name="战略目标", target=[99.9, None, None], concurrency=1)
+    pid, gid = p["id"], g["id"]
+    base = f"/api/v1/projects/{pid}/strategy"
+
+    # 初始总览
+    r = client.get(base, headers=h_admin1)
+    assert r.status_code == 200, r.text
+    ov = r.json()
+    assert ov["latest"] is None and ov["last_run"] is None and ov["history"] == []
+    assert ov["job"]["running"] is False and ov["job"]["finished"] is False
+    assert ov["stagnation"][str(gid)]["threshold"] == 10
+    assert ov["stagnation"][str(gid)]["streak"] == 0
+    assert client.get(f"{base}/status", headers=h_admin1).json()["running"] is False
+
+    # 未配置 Agent → 409
+    r = client.post(f"{base}/generate", headers=h_admin1)
+    assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
+
+    # 非属主/跨企业不可见
+    assert client.get(base, headers=h_admin2).status_code == 404
+    assert client.post(f"{base}/generate", headers=h_admin2).status_code == 404
+    assert client.get(base, headers=h_member1).status_code == 404
+    assert client.post(f"{base}/generate", headers=h_member1).status_code == 404
+    assert client.get(f"{base}/status", headers=h_member1).status_code == 404
+
+    configure_agent(client, h_admin1, model="director-model", context_tokens=32000)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=chat_body(strategy_json(gid), model="director-model"))
+
+    install_llm(handler)
+    r = client.post(f"{base}/generate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["running"] is True and body["already"] is False
+    st = _wait_status(client, h_admin1, pid)
+    assert st["running"] is False and st["error"] == "" and st["finished"] is True
+
+    ov = client.get(base, headers=h_admin1).json()
+    latest = ov["latest"]
+    assert latest is not None and latest["version"] == 1 and latest["status"] == "ok"
+    assert latest["project_id"] == pid and latest["model"] == "director-model"
+    assert latest["provider"] == "api.example.invalid"
+    assert latest["summary"].startswith("项目整体稳步推进")
+    assert latest["diagnosis"] and latest["hypotheses"] and latest["next_steps"]
+    assert latest["goals"][0]["goal_id"] == gid
+    assert latest["goals"][0]["ideas"][0]["kind"] == 2
+    assert "prompt" not in latest and "response" not in latest
+    assert ov["last_run"]["id"] == latest["id"]
+    assert len(ov["history"]) == 1 and "diagnosis" not in ov["history"][0]
+
+    # 请求内容：用户公共规则 + 研究总监规则 + JSON 约束 + 项目上下文与 schema
+    req = seen[0]
+    sys_text = req["messages"][0]["content"]
+    user_text = req["messages"][1]["content"]
+    assert "你是测试公共规则" in sys_text and "研究总监" in sys_text and "只输出一个合法的 JSON 对象" in sys_text
+    assert req["response_format"] == {"type": "json_object"}
+    assert "【研究总监】" in user_text and "战略目标" in user_text
+    assert "方向台账" in user_text and "停滞检测" in user_text and "历史实验总结" in user_text
+    assert "上一版战略摘要" in user_text
+
+    # 第二版：版本递增，上下文带上一版摘要
+    seen.clear()
+    r = client.post(f"{base}/generate", headers=h_admin1)
+    assert r.status_code == 200
+    _wait_status(client, h_admin1, pid)
+    ov = client.get(base, headers=h_admin1).json()
+    assert ov["latest"]["version"] == 2
+    assert [h["version"] for h in ov["history"]] == [2, 1]
+    assert "上一版战略摘要" in seen[0]["messages"][1]["content"]
+
+    # 同一项目已有任务在跑时复用（already=True）
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        rd._strategy_jobs[pid] = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
+        try:
+            reused = rd.start_strategy_async(app.state, user, pid, app.state.settings, transport=app.state.llm_transport)
+            assert reused["running"] is True and reused["already"] is True
+        finally:
+            rd._strategy_jobs.pop(pid, None)
+
+    # 模型调用失败：写 error 行（version 3）、仍返回 502 语义，latest 保持上一版 ok
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        install_llm(lambda request: httpx.Response(500, json={"error": {"message": "director exploded"}}))
+        with pytest.raises(HTTPException) as ei:
+            rd.generate_strategy(db, user, pid, app.state.settings, transport=app.state.llm_transport)
+        assert ei.value.status_code == 502
+        assert ei.value.detail.startswith("研究总监生成失败：") and "director exploded" in ei.value.detail
+
+        # 模型返回非法 JSON 同样写 error 行并 502
+        install_llm(lambda request: httpx.Response(200, json=chat_body("抱歉，我无法输出 JSON")))
+        with pytest.raises(HTTPException) as ei2:
+            rd.generate_strategy(db, user, pid, app.state.settings, transport=app.state.llm_transport)
+        assert ei2.value.status_code == 502 and "研究总监生成失败：" in ei2.value.detail
+
+    ov = client.get(base, headers=h_admin1).json()
+    assert ov["latest"]["version"] == 2  # 最新 ok 仍是第二版
+    assert ov["last_run"]["status"] == "error" and ov["last_run"]["version"] == 4
+    assert "director exploded" in ov["history"][1]["error"]  # history: v4 error, v3 error, v2, v1
+    assert [h["version"] for h in ov["history"]] == [4, 3, 2, 1]
+    with app.state.session_factory() as db:
+        rows = db.query(ProjectStrategy).filter_by(project_id=pid).order_by(ProjectStrategy.version).all()
+        assert [r.version for r in rows] == [1, 2, 3, 4]
+        assert rows[0].model == "director-model" and rows[0].result["summary"]
+        assert rows[0].prompt and rows[0].response
+        assert rows[2].status == "error" and rows[2].result == {} and "director exploded" in rows[2].error
+
+    # 共享后成员可读总览与状态，但不能生成
+    client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
+    assert client.get(base, headers=h_member1).status_code == 200
+    assert client.get(f"{base}/status", headers=h_member1).status_code == 200
+    assert client.post(f"{base}/generate", headers=h_member1).status_code == 403
+
+# ---------- 6. coordinator_tools：write_plan 移除，read_strategy 只读 ----------
+def test_coordinator_tools_read_strategy_and_no_write_plan(app, client, h_admin1, h_admin2):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="工具战略项目")
+    g = create_goal(client, h_admin1, p["id"], name="工具战略目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    assert "write_plan" not in FIELDS
+    assert "read_strategy" in FIELDS and "read_plan" in FIELDS
+    assert all(t["function"]["name"] != "write_plan" for t in __import__(
+        "app.services.coordinator_tools", fromlist=["TOOLS"]).TOOLS)
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        other = db.get(User, _me(client, h_admin2)["id"])
+        # 无战略时返回 None；旧 write_plan 调用被拒绝
+        ok, _msg, data = execute(db, user, gid, "read_strategy", {})
+        assert ok and json.loads(data) is None
+        ok, _msg, data = execute(db, user, gid, "read_plan", {})
+        assert ok and json.loads(data) is None
+        assert not execute(db, user, gid, "write_plan", {"ideas": [{"title": "A", "change": "B"}]})[0]
+        assert not execute(db, other, gid, "read_strategy", {})[0]
+
+    _add_strategy(app, p, [gid], focus="聚焦学习率衰减", avoid=["批归一化（无效）"])
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        ok, _msg, data = execute(db, user, gid, "read_strategy", {})
+        assert ok
+        strategy = json.loads(data)
+        assert strategy["version"] == 1 and strategy["model"] == "director-model"
+        assert strategy["summary"] == "项目级摘要" and strategy["diagnosis"] == "诊断"
+        assert strategy["goal"]["focus"] == "聚焦学习率衰减"
+        assert strategy["goal"]["avoid"] == ["批归一化（无效）"]
+        assert strategy["goal"]["ideas"][0]["title"] == "学习率衰减"
+        # read_plan 兼容旧称呼，读取同一份最新研究战略
+        ok, _msg, legacy = execute(db, user, gid, "read_plan", {})
+        assert ok and json.loads(legacy) == strategy
+        # 目标落库内容不变（只读工具）
+        db.expire_all()
+        assert db.get(Goal, gid).guide == ""
+
+
+# ---------- 7. coordinator 上下文与研究战略 ----------
+def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="战略上下文项目")
+    g = create_goal(client, h_admin1, p["id"], name="战略上下文目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        ctx, _scope = coordinator._build_context(db, goal, goal.project.owner_id)
+        assert ctx["研究总监战略"] is None and "研究总监战略说明" in ctx
+        assert "最新规划" not in ctx
+
+    _add_strategy(
+        app, p, [g["id"]], summary="战略摘要甲", diagnosis="战略诊断乙",
+        focus="下一阶段聚焦丙", avoid=["避免丁"], next_steps=["目标动作戊"],
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        ctx, _scope = coordinator._build_context(db, goal, goal.project.owner_id)
+        strat = ctx["研究总监战略"]
+        assert strat["来源"].startswith("研究总监战略") and strat["版本"] == 1
+        assert strat["模型"] == "director-model" and strat["时间"]
+        assert strat["项目摘要"] == "战略摘要甲" and strat["项目诊断"] == "战略诊断乙"
+        assert strat["跨实验假设"] == ["跨实验假设甲"]
+        assert strat["本目标现状"] == "目标现状" and strat["下一阶段聚焦"] == "下一阶段聚焦丙"
+        assert strat["候选方向"][0]["标题"] == "学习率衰减"
+        assert strat["候选方向"][0]["改动"] == "加入余弦退火调度"
+        assert strat["应避免"] == ["避免丁"]
+        assert strat["后续动作"] == ["目标动作戊"] and strat["项目后续动作"] == ["项目后续动作"]
+        # 离线摘要可基于上下文生成
+        summary = coordinator._offline_summary(ctx)
+        assert "战略上下文目标" in summary
+
+    # 协调者工具规则：只读战略，不能修改，提示去项目页生成
+    rule = coordinator.COORDINATOR_TOOL_RULE
+    assert "read_strategy" in rule and "不能修改" in rule
+    assert "只读" in rule and "项目页" in rule
+
+
+def test_coordinator_dispatch_includes_strategy_focus_and_avoid(app, client, h_admin1, install_llm):
+    p = create_project(client, h_admin1, name="派发战略项目")
+    g = create_goal(client, h_admin1, p["id"], name="派发战略目标", target=[99.9, None, None], concurrency=1)
+    configure_agent(client, h_admin1, model="coord-model", context_tokens=32000)
+    _add_strategy(app, p, [g["id"]], focus="下一阶段聚焦丙", avoid=["应避免丁"])
+    app.state.settings.llm_agents_enabled = True
+    seen: list[str] = []
+    try:
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            seen.append("\n".join(str(m.get("content") or "") for m in payload["messages"]))
+            return httpx.Response(200, json=chat_body(json.dumps({
+                "title": "学习率衰减", "direction": "学习率衰减", "change": "加入余弦退火调度",
+                "hypothesis": "收敛更稳", "risk": "变慢",
+            }, ensure_ascii=False)))
+
+        install_llm(handler)
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, g["id"])
+            idea, run = agent.coordinator_dispatch(
+                db, goal, serial=1, slot=1, device="CPU", warm_flag=False,
+                settings=app.state.settings, transport=app.state.llm_transport,
+            )
+        assert run is not None and run.status == "ok"
+        assert idea is not None and idea["title"] == "学习率衰减"
+        prompt = seen[0]
+        assert "研究战略" in prompt and "研究总监战略" in prompt
+        assert "下一阶段聚焦丙" in prompt and "应避免丁" in prompt
+        assert "加入余弦退火调度" in prompt
+    finally:
+        app.state.settings.llm_agents_enabled = False

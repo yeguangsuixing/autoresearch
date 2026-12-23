@@ -47,6 +47,52 @@
           <div class="card"><span>磁盘剩余</span><b>{{ data.resources.disk_free_bytes ? fmtBytes(data.resources.disk_free_bytes) : '未知' }}</b><small>工作目录所在盘</small></div>
         </div>
 
+        <h4>测试环境评估</h4>
+        <div class="tools" data-testid="exp-ops-test-env">
+          <template v-if="data.test_env_eval">
+            <p>
+              状态
+              <span class="tag" :class="data.test_env_eval.status === 'ok' ? 'best' : (data.test_env_eval.status === 'missing' ? 'gray' : 'fail')">
+                {{ testEvalStatusText(data.test_env_eval.status) }}
+              </span>
+              <template v-if="data.test_env_eval.env"> · 环境 {{ data.test_env_eval.env }}</template>
+              <template v-if="data.test_env_eval.at"> · {{ fmtDateTime(data.test_env_eval.at) }}</template>
+            </p>
+            <p v-if="data.test_env_eval.error" class="failure-box" role="alert">{{ data.test_env_eval.error }}</p>
+            <table v-if="data.test_env_eval.metrics && Object.keys(data.test_env_eval.metrics).length">
+              <thead><tr><th>指标</th><th>值</th></tr></thead>
+              <tbody>
+                <tr v-for="(value, name) in data.test_env_eval.metrics" :key="name">
+                  <td>{{ name }}</td>
+                  <td>{{ Number(value).toFixed(3) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+          <div v-else class="empty">项目未绑定独立的测试环境，或尚未执行测试环境评估</div>
+        </div>
+
+        <h4>Checkpoints</h4>
+        <div class="tools" data-testid="exp-ops-checkpoints">
+          <table v-if="data.checkpoints?.length">
+            <thead><tr><th>文件</th><th>Epoch</th><th>Loss</th><th>指标</th><th>角色</th></tr></thead>
+            <tbody>
+              <tr v-for="(c, i) in data.checkpoints" :key="i">
+                <td><code>{{ c.name || c.path }}</code></td>
+                <td>{{ c.epoch ?? '—' }}</td>
+                <td>{{ c.loss !== null && c.loss !== undefined ? Number(c.loss).toFixed(4) : '—' }}</td>
+                <td class="wrap">{{ metricSummary(c.metrics) }}</td>
+                <td>
+                  <span v-if="c.role === 'metric_best'" class="tag best">指标最佳</span>
+                  <span v-else-if="c.role === 'loss_best'" class="tag run">Loss 最低</span>
+                  <span v-else class="tag gray">候选</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="empty">暂无 Checkpoint 评估记录</div>
+        </div>
+
         <h4>工具调用</h4>
         <div class="tools" data-testid="exp-ops-tools">
           <table v-if="data.tools.length">
@@ -102,6 +148,21 @@ const contextText = computed(() => {
   const total = ctx.total ?? ctx.context_tokens ?? null
   return used !== null && total ? `上下文 ${used}/${total} tokens` : ''
 })
+
+function testEvalStatusText(status: string | null | undefined): string {
+  if (status === 'ok') return '评估完成'
+  if (status === 'missing') return '缺少 checkpoint'
+  if (status === 'skipped') return '已跳过'
+  if (status === 'error') return '评估失败'
+  return '未评估'
+}
+
+function metricSummary(metrics: Record<string, number> | null | undefined): string {
+  if (!metrics || !Object.keys(metrics).length) return '—'
+  return Object.entries(metrics)
+    .map(([name, value]) => `${name} ${Number(value).toFixed(3)}`)
+    .join(' · ')
+}
 
 function fmtBytes(n: number | null | undefined): string {
   if (n === null || n === undefined) return '—'

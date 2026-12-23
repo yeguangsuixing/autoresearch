@@ -82,6 +82,7 @@ def test_median_verdict_promotes_group(client, h_admin1, app):
         goal = db.get(Goal, goal_dto["id"])
         goal.best = [90.0, 80.0, 100.0]
         goal.top = 0
+        goal.serial = 102  # 组内 3 次均已派发
         members = _seed_group(db, goal, [[92.0, 81.0, 50.0], [96.0, 85.0, 40.0], [94.0, 83.0, 45.0]])
         db.commit()
 
@@ -105,6 +106,7 @@ def test_partial_group_does_not_promote(client, h_admin1, app):
         goal = db.get(Goal, goal_dto["id"])
         goal.best = [90.0, 80.0, 100.0]
         goal.top = 0
+        goal.serial = 202
         members = _seed_group(
             db, goal, [[99.0, 90.0, 30.0], None, [98.0, 89.0, 31.0]],
             states=["completed", "failed", "completed"], serialize=200,
@@ -118,3 +120,18 @@ def test_partial_group_does_not_promote(client, h_admin1, app):
             db.refresh(m)
             assert "部分完成（2/3）" in m.result
         assert goal.best[0] == 90.0  # 未刷新最佳
+
+
+def test_group_not_settled_before_all_repeats_dispatched(client, h_admin1, app):
+    """串行派发下，第一次完成时后两次还没派发，不能按「部分完成」提前结算。"""
+    project, goal_dto = _project_goal(client, h_admin1, repeats=3, concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        goal.state = "研究中"
+        goal.serial = 1  # 只派发了第 1 次
+        members = _seed_group(db, goal, [[92.0, 81.0, 50.0]], serialize=1)
+        db.commit()
+        assert sim.settle_repeat_group(db, goal, 1) is False
+        for m in members:
+            db.refresh(m)
+            assert m.result == "未超越"  # 保持原值，未被提前改写

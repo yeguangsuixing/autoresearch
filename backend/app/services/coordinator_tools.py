@@ -6,19 +6,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
+from app.models import AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
-from app.services import agent, controls, goals
+from app.services import controls, goals, research_director
 from app.services.locks import with_goal_lock
 from app.services.sim import fill_goal, metric_names
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
 NUMBER_FLOAT = {"type": "number", "minimum": 0}
-STRINGS = {"type": "array", "items": TEXT}
-IDEA = {"type": "object", "properties": dict.fromkeys(
-    ("title", "change", "hypothesis", "direction", "risk", "rationale"), TEXT
-), "required": ["title", "change"]}
 
 
 def _tool(name, description, fields, required=()):
@@ -45,11 +41,8 @@ TOOLS = [
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
     _tool("write_guidance", "更新当前目标的方向指导，不停止实验", {"guide": TEXT}, ["guide"]),
-    _tool("read_plan", "读取当前目标 Agent 规划看板", {}),
-    _tool("write_plan", "保存完整规划为新版本，至少一条候选方向", {
-        "summary": TEXT, "hypotheses": STRINGS, "ideas": {"type": "array", "items": IDEA},
-        "next_steps": STRINGS,
-    }, ["ideas"]),
+    _tool("read_strategy", "只读读取项目研究总监最新研究战略：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
+    _tool("read_plan", "读取当前目标的研究战略（旧称呼，等价于 read_strategy）", {}),
     _tool(
         "list_data_breeding",
         "查看本项目数据繁衍配置（是否已配置繁衍命令、黑名单条目/路径数量）、绑定的繁衍环境（env_bound / envs），以及最近 10 个繁衍任务的状态与汇总",
@@ -67,9 +60,8 @@ FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t
 
 
 def _query(db, goal, name, args):
-    if name == "read_plan":
-        run = agent.latest_ok_plan(db, goal.id)
-        return {"plan": run.result if run else None, "guide": goal.guide}
+    if name in ("read_strategy", "read_plan"):
+        return research_director.strategy_for_goal(db, goal.id)
     query = select(Experiment).where(Experiment.goal_id == goal.id)
     if "serial" in args:
         query = query.where(Experiment.serial == args["serial"])
@@ -337,15 +329,6 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 raise ValueError("指导须为 1 至 2000 字")
             goals.intervene(db, user, goal_id, {"action": "guidance", "guide": guide})
             return True, "已更新方向指导", ""
-        if name == "write_plan":
-            if goal.state in ("已终止", "已修订", "已达成"):
-                raise ValueError("目标已结束")
-            plan = agent.normalize_plan(args, goal.project.domain)
-            db.add(AgentRun(goal_id=goal.id, firm_id=goal.firm_id, user_id=user.id, kind="plan",
-                            status="ok", provider="coordinator", result=plan,
-                            response=json.dumps(plan, ensure_ascii=False)))
-            db.commit()
-            return True, "已更新 Agent 规划看板", ""
         data = _query(db, goal, name, args)
         db.commit()
         return True, "当前目标查询完成", json.dumps(data, ensure_ascii=False)

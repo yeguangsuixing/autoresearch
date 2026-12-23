@@ -95,6 +95,15 @@
           <input v-model.number="concurrency" type="number" min="1" :max="cpuMax" data-testid="target-concurrency" style="width: 90px" />
         </template>
       </div>
+      <div class="row" style="margin-top: 8px; align-items: center; gap: 8px">
+        <span>每方向重复次数</span>
+        <select v-model.number="repeats" data-testid="target-repeats" style="width: 90px">
+          <option v-for="n in 5" :key="'rep-' + n" :value="n">{{ n }}</option>
+        </select>
+        <small class="muted">
+          同一改动连续跑 N 次，结论按<strong>组内中位数</strong>判定；1 表示与旧行为一致
+        </small>
+      </div>
       <p v-if="resourceNote" class="muted" data-testid="target-resource-note" style="margin: 4px 0 0">{{ resourceNote }}</p>
       <div v-if="canUseGpu && mode === 'GPU'" style="margin-top: 8px">
         <div v-for="g in gpuList" :key="g.index" class="row gpu-row">
@@ -170,6 +179,7 @@ const requirements = ref<ReqDraft[]>([])
 const selectedTests = ref<string[]>([])
 const mode = ref<'CPU' | 'GPU'>('CPU')
 const concurrency = ref(4)
+const repeats = ref(1)
 const gpuUse = reactive<Record<number, boolean>>({})
 const gpuLimit = reactive<Record<number, number>>({})
 const saving = ref(false)
@@ -486,6 +496,7 @@ function initResource(prev: PreviousGoal | null | undefined) {
     }
   } else {
     mode.value = 'CPU'
+    repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
     const rawConc = prev ? Number(prev.concurrency ?? prev.n ?? 4) : 4
     const wanted = Number.isFinite(rawConc) && rawConc >= 1 ? Math.floor(rawConc) : 4
     const base = ssh && prev ? Math.min(wanted, cpuMax.value) : ssh ? Math.min(4, cpuMax.value) : wanted
@@ -612,7 +623,7 @@ async function submit() {
   }
 
   const ssh = isSsh.value
-  const payload: any = { name: name.value, target, tests }
+  const payload: any = { name: name.value, target, tests, repeats: Math.max(1, Math.min(5, Number(repeats.value) || 1)) }
   if (condPayload.length) payload.conditions = condPayload
 
   if (mode.value === 'GPU') {

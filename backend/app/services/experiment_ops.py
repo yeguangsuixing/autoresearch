@@ -183,6 +183,22 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
         "stages": stages,
         "current_stage": _sim_stage(exp),
         "tools": tools,
+        "test_env_eval": (exp.remote_metrics or {}).get("test_env")
+        if isinstance(exp.remote_metrics, dict) else None,
+        "checkpoints": [
+            {
+                "path": cp.path,
+                "name": os.path.basename(cp.path or ""),
+                "size_mb": cp.size_mb,
+                "epoch": cp.epoch,
+                "loss": cp.loss,
+                "role": cp.role,
+                "protected": bool(cp.protected),
+                "metrics": cp.metrics or {},
+                "evaluated_at": _iso(cp.evaluated_at),
+            }
+            for cp in cps
+        ],
         "resources": {
             "workspace_bytes": workspace_stats["bytes"],
             "workspace_files": workspace_stats["files"],
