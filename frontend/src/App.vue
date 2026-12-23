@@ -3,6 +3,10 @@
     <router-view />
   </div>
   <div v-else class="shell">
+    <div v-if="updateAvailable" class="update-banner" data-testid="update-banner">
+      <span>系统已更新</span>
+      <button class="primary" data-testid="update-reload" @click="reloadForUpdate">点击刷新</button>
+    </div>
     <aside class="sidebar">
       <div class="brand">◉ Orbit</div>
       <div class="brand-sub">自主研究平台</div>
@@ -59,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, connectEvents } from './api/client'
@@ -121,8 +125,40 @@ async function onUnauthorized() {
   if (route.path !== '/login') await router.push('/login')
 }
 
+const updateAvailable = ref(false)
+let currentBuild = ''
+let buildTimer: number | undefined
+
+async function checkBuild() {
+  try {
+    const res = await fetch('/api/v1/meta/build', { cache: 'no-store' })
+    if (!res.ok) return
+    const data = await res.json()
+    const id = String(data.build || '')
+    if (!id || id === 'unknown') return
+    if (!currentBuild) {
+      currentBuild = id
+      return
+    }
+    if (id !== currentBuild) updateAvailable.value = true
+  } catch {
+    /* 网络抖动不打扰用户 */
+  }
+}
+
+function reloadForUpdate() {
+  window.location.reload()
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) void checkBuild()
+}
+
 onMounted(async () => {
   window.addEventListener('orbit:unauthorized', onUnauthorized)
+  void checkBuild()
+  buildTimer = window.setInterval(checkBuild, 30000)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   await auth.restore()
   if (auth.token) {
     await auth.loadAccounts()
@@ -147,6 +183,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  if (buildTimer) window.clearInterval(buildTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
   window.removeEventListener('orbit:unauthorized', onUnauthorized)
 })

@@ -938,6 +938,16 @@ def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, p
     return build_review(goal, exp, scope, q, file, page, page_size)
 
 
+@router.get("/meta/build", include_in_schema=False)
+def meta_build(request: Request):
+    """前端构建标识：前端每 30 秒比对，变化时提示刷新（不自动打断页面）。"""
+    from app.services.build_info import frontend_build
+
+    settings = getattr(request.app.state, "settings", None)
+    dist = getattr(settings, "frontend_dist", "") or None
+    return frontend_build(dist)
+
+
 @router.post("/sim/tick")
 def sim_tick(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if user.firm_id is None:
