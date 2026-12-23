@@ -36,8 +36,10 @@ def _snapshot(app, draft_id):
 
 def test_draft_snapshot_includes_env_summary(client, h_admin1, h_admin2, app):
     r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
-    assert r.status_code == 200 and r.json()["env"] is None
-    draft_id = r.json()["id"]
+    created = r.json()
+    assert r.status_code == 200 and created["env"] is None and created["test_env"] is None
+    assert "env" in created and "test_env" in created
+    draft_id = created["id"]
     assert _snapshot(app, draft_id)["env"] is None
 
     e1 = _create_env(client, h_admin1)
@@ -69,7 +71,9 @@ def test_draft_snapshot_includes_env_summary(client, h_admin1, h_admin2, app):
     ).status_code == 200
     m = client.post(f"/api/v1/projects/{pid}/modify-drafts", headers=h_admin1)
     assert m.status_code == 200, m.text
-    modify_id = m.json()["id"]
+    modify_created = m.json()
+    assert "env" in modify_created and "test_env" in modify_created
+    modify_id = modify_created["id"]
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, modify_id)
         d.env_id = None

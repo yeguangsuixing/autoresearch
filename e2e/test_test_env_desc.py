@@ -330,7 +330,15 @@ def test_chat_draft_test_desc_and_test_env_line(session, base_url):
         session.page.route(draft_url, _legacy_tests)
         session.page.goto(base_url + f"/chat/{draft_id}")
         session.wait_for(session.tid("chat-tests-section"))
-        assert session.tid("chat-test-env-line").count() == 0  # 未配置环境时不显示
+        # 未配置环境时项目档案仍始终显示运行环境与测试环境信息（未绑定文案）
+        env_line = session.wait_for(session.tid("chat-env-line"))
+        env_line_text = _flat(env_line.inner_text())
+        assert "运行环境" in env_line_text and "模拟模式" in env_line_text, env_line_text
+        assert "未绑定运行环境" in env_line_text and "配置 SSH 运行环境" in env_line_text, env_line_text
+        test_env_line = session.wait_for(session.tid("chat-test-env-line"))
+        test_env_line_text = _flat(test_env_line.inner_text())
+        assert "测试环境" in test_env_line_text and "与运行环境相同" in test_env_line_text, test_env_line_text
+        assert "未单独配置" in test_env_line_text, test_env_line_text
         assert "1 / 追加" in session.tid("chat-tests-btn").inner_text()
         first_item = session.tid("chat-test-item").first
         assert "基准测试集" in first_item.inner_text() and "/data/test" in first_item.inner_text()
@@ -379,6 +387,11 @@ def test_chat_draft_test_desc_and_test_env_line(session, base_url):
         line_text = _flat(line.inner_text())
         assert env_name in line_text and "独立测试环境" in line_text, line_text
         assert "trainer@127.0.0.1:1" in line_text
+        # 修改项目草稿同样始终显示运行环境信息（该项目未绑定运行环境 → 未绑定模拟模式）
+        modify_env_line = session.wait_for(session.tid("chat-env-line"))
+        modify_env_text = _flat(modify_env_line.inner_text())
+        assert "运行环境" in modify_env_text and "模拟模式" in modify_env_text, modify_env_text
+        assert "未绑定运行环境" in modify_env_text, modify_env_text
         _assert_no_overflow(session, "ChatView 修改草稿测试环境行")
     finally:
         _delete_draft_api(base_url, modify_draft_id)

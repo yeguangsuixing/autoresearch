@@ -116,32 +116,44 @@
           <span class="tag gray">{{ draft.ready ? '资料完整' : '待补齐' }}</span>
         </div>
         <div class="profile-stack">
-          <div v-if="draft.env" class="profile-sec" data-testid="chat-env-line">
-            <div class="profile-sec-head">
-              <b>运行环境</b>
-              <span class="profile-tag">真实训练</span>
-            </div>
-            <div class="profile-item-title">
-              <b>{{ draft.env.name }}</b>
-              <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
-            </div>
-            <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
-            <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
+          <div class="profile-sec" data-testid="chat-env-line">
+            <template v-if="draft.env">
+              <div class="profile-sec-head">
+                <b>运行环境</b>
+                <span class="profile-tag">真实训练</span>
+              </div>
+              <div class="profile-item-title">
+                <b>{{ draft.env.name }}</b>
+                <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
+              </div>
+              <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
+              <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
+            </template>
+            <template v-else>
+              <div class="profile-sec-head">
+                <b>运行环境</b>
+                <span class="profile-tag">模拟模式</span>
+              </div>
+              <div class="profile-note" data-testid="chat-env-unbound">未绑定运行环境（模拟模式）</div>
+              <div class="profile-note">可在对话中让 Agent 配置 SSH 运行环境</div>
+            </template>
           </div>
-          <div v-if="draft.test_env" class="profile-sec" data-testid="chat-test-env-line">
-            <div class="profile-sec-head">
-              <b>测试环境</b>
-              <span class="profile-tag">独立测试环境</span>
+          <div class="profile-sec" data-testid="chat-test-env-line">
+            <template v-if="draft.test_env">
+              <div class="profile-sec-head">
+                <b>测试环境</b>
+                <span class="profile-tag">独立测试环境</span>
+              </div>
+              <div class="profile-item-title">
+                <b>{{ draft.test_env.name }}</b>
+                <span class="profile-source">{{ draft.test_env.username }}@{{ draft.test_env.host }}{{ draft.test_env.port ? ':' + draft.test_env.port : '' }}</span>
+              </div>
+              <div v-if="draft.test_env.remote_root" class="profile-path">{{ draft.test_env.remote_root }}</div>
+              <div v-if="draft.test_env.reference_dir" class="profile-note">参考工程：{{ draft.test_env.reference_dir }}</div>
+            </template>
+            <div v-else class="profile-note">
+              {{ draft.env ? '测试环境：与运行环境相同' : '测试环境：未单独配置（与运行环境相同）' }}
             </div>
-            <div class="profile-item-title">
-              <b>{{ draft.test_env.name }}</b>
-              <span class="profile-source">{{ draft.test_env.username }}@{{ draft.test_env.host }}{{ draft.test_env.port ? ':' + draft.test_env.port : '' }}</span>
-            </div>
-            <div v-if="draft.test_env.remote_root" class="profile-path">{{ draft.test_env.remote_root }}</div>
-            <div v-if="draft.test_env.reference_dir" class="profile-note">参考工程：{{ draft.test_env.reference_dir }}</div>
-          </div>
-          <div v-else-if="draft.env" class="profile-sec" data-testid="chat-test-env-line">
-            <div class="profile-note">测试环境：与运行环境相同</div>
           </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">

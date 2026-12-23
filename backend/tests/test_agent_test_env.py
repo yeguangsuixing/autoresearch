@@ -524,7 +524,11 @@ def test_draft_snapshot_falls_back_to_project_test_env_for_modify_draft(client, 
     assert client.put(f"/api/v1/projects/{pid}/test-env", headers=h_admin1, json={"env_id": test_env["id"]}).status_code == 200
     m = client.post(f"/api/v1/projects/{pid}/modify-drafts", headers=h_admin1)
     assert m.status_code == 200, m.text
-    modify_id = m.json()["id"]
+    modify_dto = m.json()
+    modify_id = modify_dto["id"]
+    # 修改项目草稿创建响应同样带 env / test_env 摘要
+    assert modify_dto["env"]["id"] == env["id"]
+    assert modify_dto["test_env"]["id"] == test_env["id"]
     # 模拟旧草稿：草稿自身未保存 test_env_id，回退项目绑定
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, modify_id)
