@@ -123,6 +123,15 @@ def _metric_names(project: Project) -> list[str]:
     return metric_names(project)
 
 
+def _metric_keys(project: Project) -> list[str]:
+    """orbit_metrics.py 输出的指标键：唤醒 / 识别项目使用 schema 键名，其余沿用项目指标名。"""
+    from app.services.metric_schema import is_custom_metric_task, project_metric_defs, project_task_type
+
+    if is_custom_metric_task(project_task_type(project)):
+        return [d.get("test_metric") or d["name"] for d in project_metric_defs(project)]
+    return _metric_names(project)
+
+
 # ---------------------------------------------------------------- 提交远端任务
 def build_run_command(project: Project, exp: Experiment) -> str:
     """训练启动命令（与模拟模式 build_report 中的命令保持一致）。"""
@@ -300,6 +309,9 @@ def parse_metric_lines(stdout: str) -> list[dict]:
         if not _finite_number(value):
             continue
         point: dict = {"name": name.strip(), "value": float(value)}
+        test_name = obj.get("test")
+        if isinstance(test_name, str) and test_name.strip():
+            point["test"] = test_name.strip()
         for key in ("step", "epoch", "total_epochs"):
             raw_num = obj.get(key)
             if not _finite_number(raw_num):
@@ -314,11 +326,12 @@ def parse_metric_lines(stdout: str) -> list[dict]:
 
 def _point_key(point: dict):
     name = point.get("name")
+    test = point.get("test") or ""
     step = point.get("step")
     epoch = point.get("epoch")
     if step is None and epoch is None:
         return None
-    return (name, step, epoch)
+    return (name, test, step, epoch)
 
 
 def _metrics_key(goal: Goal, exp: Experiment) -> tuple[int, int]:
@@ -329,6 +342,10 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
     current = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
     points = [dict(p) for p in (current.get("points") or []) if isinstance(p, dict)]
     latest: dict = dict(current.get("latest") or {}) if isinstance(current.get("latest"), dict) else {}
+    raw_test_latest = current.get("test_latest")
+    test_latest: dict = {
+        str(k): dict(v) for k, v in raw_test_latest.items() if isinstance(v, dict)
+    } if isinstance(raw_test_latest, dict) else {}
     index: dict = {}
     for i, point in enumerate(points):
         key = _point_key(point)
@@ -342,21 +359,87 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
             if key is not None:
                 index[key] = len(points)
             points.append(dict(point))
-        latest[point["name"]] = point["value"]
+        test_name = point.get("test")
+        if isinstance(test_name, str) and test_name.strip():
+            bucket = test_latest.setdefault(test_name.strip(), {})
+            bucket[point["name"]] = point["value"]
+        else:
+            latest[point["name"]] = point["value"]
     if len(points) > METRIC_POINTS_LIMIT:
         points = points[-METRIC_POINTS_LIMIT:]
     series: dict[str, list] = {}
     for point in points:
-        item = {k: point[k] for k in ("step", "epoch", "total_epochs", "value") if k in point}
+        item = {k: point[k] for k in ("step", "epoch", "total_epochs", "value", "test") if k in point}
         item["name"] = point.get("name")
         series.setdefault(str(point.get("name")), []).append(item)
     exp.remote_metrics = {
         "points": points,
         "latest": latest,
+        "test_latest": test_latest,
         "series": series,
         "updated_at": now.isoformat() if hasattr(now, "isoformat") else str(now),
     }
     _update_progress(exp, new_points, points)
+
+
+def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[float], list[str], dict | None]:
+    """退出码 0 时构造项目指标与按测试集指标：唤醒 / 识别项目优先用 test_latest 聚合，缺失项回退 latest。"""
+    from app.services.metric_schema import (
+        is_custom_metric_task,
+        overall_from_test_metrics,
+        project_metric_defs,
+        project_task_type,
+    )
+    from app.services.test_sets import test_kind, test_parts
+
+    names = _metric_names(project)
+    tt = project_task_type(project)
+    metrics_data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+    latest = metrics_data.get("latest") if isinstance(metrics_data.get("latest"), dict) else {}
+    raw_test_latest = metrics_data.get("test_latest") if isinstance(metrics_data.get("test_latest"), dict) else {}
+    keys = _metric_keys(project)
+    tm: dict | None = None
+    overall = None
+    if is_custom_metric_task(tt) and raw_test_latest:
+        defs = project_metric_defs(project)
+        kind_by_name = {test_parts(t)[0]: test_kind(t) for t in (goal.tests or [])}
+        built: dict = {}
+        for tname, bucket in raw_test_latest.items():
+            if not isinstance(bucket, dict):
+                continue
+            if tt == "wake_word":
+                # 唤醒 / 误唤醒测试集只取对应指标（唤醒率 / 误唤醒次数）
+                allowed = [
+                    d.get("test_metric") or d["name"] for d in defs
+                    if d.get("test_kind") == kind_by_name.get(str(tname), "")
+                ]
+            else:
+                allowed = keys
+            entry = {k: float(bucket[k]) for k in allowed if _finite_number(bucket.get(k))}
+            if entry:
+                built[str(tname)] = entry
+        tm = built or None
+        if tm:
+            overall = overall_from_test_metrics(tt, tm, goal.tests)
+    values: list[float] = []
+    missing: list[str] = []
+    for i, name in enumerate(names):
+        value = None
+        if overall is not None and i < len(overall) and _finite_number(overall[i]):
+            value = overall[i]
+        elif is_custom_metric_task(tt):
+            # 回退：优先 latest 中与指标键同名的值，再尝试显示名
+            for candidate in (keys[i] if i < len(keys) else None, name):
+                if candidate and _finite_number(latest.get(candidate)):
+                    value = latest.get(candidate)
+                    break
+        else:
+            value = latest.get(name)
+        if not _finite_number(value):
+            missing.append(name)
+        else:
+            values.append(float(value))
+    return values, missing, tm
 
 
 def _update_progress(exp: Experiment, new_points: list[dict], all_points: list[dict]) -> None:
@@ -539,21 +622,11 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                 exp.remote_finished_at = now
             exp.remote_status = "exited"
             if int(exit_code) == 0:
-                names = _metric_names(project)
-                metrics_data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
-                latest = metrics_data.get("latest") if isinstance(metrics_data.get("latest"), dict) else {}
-                values: list[float] = []
-                missing: list[str] = []
-                for name in names:
-                    value = latest.get(name)
-                    if not _finite_number(value):
-                        missing.append(name)
-                    else:
-                        values.append(float(value))
+                values, missing, tm = _exit_metrics(project, goal, exp)
                 if not missing:
                     finish_experiment(
                         session, goal, exp, exps, settings=settings, transport=transport,
-                        metrics=values, real=True,
+                        metrics=values, test_metrics=tm, real=True,
                     )
                 else:
                     tail = _last_log_line(exp.remote_log)
