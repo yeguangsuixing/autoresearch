@@ -88,6 +88,14 @@
         <div class="row" style="gap: 8px">
           <h2 style="margin: 0">项目档案</h2>
           <span class="tag gray" data-testid="project-type-badge">{{ projectTypeLabel }}</span>
+          <template v-if="project.mine">
+            <select v-model="typeDraft" data-testid="project-type-select" :disabled="typeSaving">
+              <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <button data-testid="project-type-save" :disabled="!typeCanSave" @click="saveProjectType">
+              {{ typeSaving ? '保存中…' : '修改类型' }}
+            </button>
+          </template>
         </div>
         <button v-if="project.mine" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
       </div>
@@ -238,8 +246,9 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, listTrainingEnvs } from '../api/client'
-import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
+import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TaskTypeOption, TestKindOption, TrainingEnv, TrainingEnvRef } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
@@ -300,6 +309,77 @@ const projectTypeLabel = computed(() => {
   if (p.task_type) return PROJECT_TYPE_LABELS[p.task_type] || p.task_type
   return '通用'
 })
+
+const DEFAULT_TYPE_OPTIONS: TaskTypeOption[] = [
+  { value: 'vision', label: '视觉' },
+  { value: 'acoustic', label: '声学' },
+  { value: 'generic', label: '通用' },
+  { value: 'wake_word', label: '语音唤醒' },
+  { value: 'asr', label: '语音识别' },
+]
+
+const typeDraft = ref('')
+const typeSaving = ref(false)
+
+const typeOptions = computed<TaskTypeOption[]>(() => {
+  const p = project.value
+  const raw = p?.task_type_options
+  const base: TaskTypeOption[] = Array.isArray(raw) && raw.length
+    ? raw.map((o) => ({ value: String(o.value ?? ''), label: String(o.label ?? o.value ?? '') }))
+    : DEFAULT_TYPE_OPTIONS.map((o) => ({ ...o }))
+  const cur = String(p?.task_type ?? '')
+  if (cur && !base.some((o) => o.value === cur)) {
+    base.push({ value: cur, label: PROJECT_TYPE_LABELS[cur] || p?.task_type_label || cur })
+  }
+  return base
+})
+
+const typeCanSave = computed(() => {
+  const p = project.value
+  if (!p || !p.mine || typeSaving.value) return false
+  return typeDraft.value !== String(p.task_type ?? '')
+})
+
+watch(
+  () => project.value?.task_type,
+  (v) => {
+    typeDraft.value = String(v ?? '')
+  },
+  { immediate: true },
+)
+
+async function saveProjectType() {
+  const p = project.value
+  if (!p || !typeCanSave.value) return
+  const next = typeDraft.value
+  try {
+    await ElMessageBox.confirm(
+      '修改项目类型将生成新的配置版本；已有目标保持原指标定义，新建目标按新类型配置；切离语音唤醒会清空测试集类型。',
+      '修改项目类型',
+      { type: 'warning', confirmButtonText: '确认修改', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  if (!project.value || project.value.id !== p.id) return
+  typeSaving.value = true
+  try {
+    const res = await api.put<Project>(`/projects/${p.id}/task-type`, { task_type: next })
+    if (res && typeof res === 'object' && (res as any).id != null) {
+      project.value = res
+      syncSelectedEnv()
+      syncSelectedTestEnv()
+    } else {
+      await load()
+    }
+    ElMessage.success('项目类型已更新')
+  } catch (e) {
+    typeDraft.value = String(project.value?.task_type ?? p.task_type ?? '')
+    ElMessage.error(errText(e))
+  } finally {
+    typeSaving.value = false
+  }
+}
 
 const testKindOptions = computed<TestKindOption[]>(() => {
   const opts = project.value?.test_kind_options
