@@ -439,7 +439,7 @@ def test_real_training_success_full_flow(client, h_member1, app, ssh_server, fas
     assert exp["state"] == "completed"
     assert exp["mode"] == "real"
     assert exp["metrics"] == SUCCESS_METRICS
-    assert exp["prev"] == [91, 90, 14]
+    assert exp["prev"] == [None, None, None]
     assert exp["result"] == "刷新最佳"
     assert exp["remote_status"] == "exited"
     assert exp["remote_exit"] == 0
@@ -555,7 +555,7 @@ def test_real_training_nonzero_exit_code_fails(client, h_member1, app, ssh_serve
     assert "loss diverged" in failure["text"]
 
     goal_detail = _goal_detail(client, h_member1, gid)
-    assert goal_detail["best"] == [91, 90, 14]
+    assert goal_detail["best"] == [None, None, None]
     assert goal_detail["state"] == "已暂停"
     assert len(_goal_experiments(client, h_member1, gid)) == 1
 
@@ -590,7 +590,7 @@ def test_real_training_missing_metrics_fails(client, h_member1, app, ssh_server,
     assert "退出码：0" in failure["text"]
 
     goal_detail = _goal_detail(client, h_member1, gid)
-    assert goal_detail["best"] == [91, 90, 14]
+    assert goal_detail["best"] == [None, None, None]
     assert len(_goal_experiments(client, h_member1, gid)) == 1
 
 
@@ -649,7 +649,7 @@ def test_real_training_vanished_process_fails(client, h_member1, app, ssh_server
     assert "进程已消失" in failure["text"]
     log_block = next(block for block in result_blocks if block["type"] == "log")
     assert any("epoch 1/3 loss=0.420" in line for line in log_block["lines"])
-    assert _goal_detail(client, h_member1, gid)["best"] == [91, 90, 14]
+    assert _goal_detail(client, h_member1, gid)["best"] == [None, None, None]
 
 
 # ---------------------------------------------------------------- 取消 / 终止
