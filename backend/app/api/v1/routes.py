@@ -862,6 +862,28 @@ def goal_agent_plan(goal_id: int, request: Request, user: User = Depends(get_cur
     )
 
 
+@router.post("/goals/{goal_id}/agent-plan/async")
+def goal_agent_plan_async(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """异步版 Agent 规划：立刻返回任务状态，前端轮询 /agent-plan/status。"""
+    from app.services import agent as agent_svc
+
+    return agent_svc.start_plan_async(
+        request.app.state,
+        user,
+        goal_id,
+        request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
+
+
+@router.get("/goals/{goal_id}/agent-plan/status")
+def goal_agent_plan_status(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import agent as agent_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return agent_svc.plan_job_status(goal.id)
+
+
 @router.get("/goals/{goal_id}/agent-runs")
 def goal_agent_runs(goal_id: int, limit: int = 10, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import agent as agent_svc

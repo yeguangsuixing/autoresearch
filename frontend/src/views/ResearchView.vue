@@ -108,7 +108,7 @@
         </p>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
           <button class="small primary" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
-            {{ planning ? 'Agent 规划中…' : 'Agent 规划' }}
+            {{ planning ? `Agent 规划中… ${planElapsed}s` : 'Agent 规划' }}
           </button>
           <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
         </div>
@@ -600,6 +600,8 @@ const graphLoading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const planning = ref(false)
+const planElapsed = ref(0)
+let planTimer: number | undefined
 const planError = ref('')
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
@@ -1203,25 +1205,74 @@ async function changeConcurrency(delta: number) {
   }
 }
 
+function stopPlanPolling() {
+  if (planTimer) {
+    window.clearTimeout(planTimer)
+    planTimer = undefined
+  }
+}
+
+async function pollPlanStatus() {
+  if (!goal.value) return
+  stopPlanPolling()
+  try {
+    const st = await api.get<{ running: boolean; elapsed_seconds: number; error: string }>(
+      `/goals/${goal.value.id}/agent-plan/status`,
+    )
+    planElapsed.value = st.elapsed_seconds
+    if (st.running) {
+      planTimer = window.setTimeout(pollPlanStatus, 4000)
+      return
+    }
+    planning.value = false
+    if (st.error) {
+      planError.value = st.error
+      ElMessage.error(st.error)
+      return
+    }
+    await loadGoal()
+    const ideas = goal.value?.latest_plan?.result?.ideas?.length ?? 0
+    ElMessage.success(ideas ? `Agent 规划已生成（${ideas} 个候选方向），后续派发将采用规划方向` : 'Agent 规划已完成')
+  } catch (e) {
+    planning.value = false
+    planError.value = errText(e)
+  }
+}
+
+async function resumePlanStatus() {
+  if (!goal.value) return
+  try {
+    const st = await api.get<{ running: boolean; elapsed_seconds: number }>(
+      `/goals/${goal.value.id}/agent-plan/status`,
+    )
+    if (st.running) {
+      planning.value = true
+      planElapsed.value = st.elapsed_seconds
+      planTimer = window.setTimeout(pollPlanStatus, 2000)
+    }
+  } catch {
+    /* 状态查询失败不影响页面 */
+  }
+}
+
 async function runAgentPlan() {
   if (!goal.value || planning.value) return
   planning.value = true
   planError.value = ''
+  planElapsed.value = 0
   try {
-    const res = await api.post<{ ok: boolean; run: AgentRun; plan: AgentPlan }>(`/goals/${goal.value.id}/agent-plan`, {})
-    await loadGoal()
-    ElMessage.success(`Agent 规划已生成（${res.plan.ideas.length} 个候选方向），后续派发将采用规划方向`)
+    await api.post(`/goals/${goal.value.id}/agent-plan/async`, {})
+    planTimer = window.setTimeout(pollPlanStatus, 1500)
   } catch (e) {
+    planning.value = false
     const msg = errText(e)
     if (msg.includes('AGENT_NOT_CONFIGURED')) {
       ElMessage.warning('请先完成个人 Agent 配置，再生成 Agent 规划')
       ui.openSettings('config')
     } else {
       planError.value = msg
+      ElMessage.error(msg)
     }
-    await loadGoal()
-  } finally {
-    planning.value = false
   }
 }
 
@@ -1306,6 +1357,7 @@ function onEvent(ev: Event) {
 
 onMounted(() => {
   init()
+  window.setTimeout(() => void resumePlanStatus(), 1200)
   timer = window.setInterval(() => {
     if (!document.hidden && !reportOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value) {
       loadGoal()
@@ -1330,6 +1382,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  stopPlanPolling()
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
   chatRunSeq += 1
