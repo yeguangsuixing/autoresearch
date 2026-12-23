@@ -28,9 +28,9 @@
           <h2 style="margin: 0">{{ p.name }}</h2>
           <span class="tag" :class="p.share ? 'best' : 'gray'">{{ p.share ? '企业共享' : '私有' }}</span>
         </div>
-        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ domainLabel(p.domain) }} · CPU 基线</small>
+        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ projTypeLabel(p) }} · CPU 基线</small>
         <p style="margin: 4px 0">
-          {{ p.metric_keys.map((k) => `${p.metric_names[k] ?? ''} ${shortVal(p.domain, k, p.base_metrics[k])}`).join('　') }}
+          {{ (p.metric_keys || []).map((k, i) => metricSummaryItem(p, k, i)).join('　') }}
         </p>
         <div>
           <button class="on" :data-testid="'project-open-' + p.id" @click="router.push(`/projects/${p.id}`)">项目档案与目标列表</button>
@@ -73,9 +73,27 @@ import { api } from '../api/client'
 import type { Project } from '../api/types'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, shortVal } from '../utils/format'
+import { formatMetricValue } from '../utils/metricFormat'
 
 function domainLabel(domain: number) {
   return domain === 1 ? '声学' : domain === 2 ? '通用' : '视觉'
+}
+
+/** 项目类型标签：新 DTO 提供 task_type_label（如「语音唤醒」），缺省回退领域名 */
+function projTypeLabel(p: any): string {
+  return p?.task_type_label || domainLabel(p?.domain ?? 0)
+}
+
+/** 项目卡片上的指标摘要：有 metric_defs 时按新格式（含方向/单位/小数位），否则保持 legacy 显示 */
+function metricSummaryItem(p: any, k: number, i: number): string {
+  const defs: any[] = Array.isArray(p?.metric_defs) ? p.metric_defs : []
+  if (defs.length) {
+    const def = defs[i] || defs[k] || defs.find((d: any) => d && d.key === p.metric_names?.[i])
+    const name = p.metric_names?.[i] ?? def?.label ?? def?.name ?? ''
+    const raw = Array.isArray(p.base_metrics) ? p.base_metrics[i] : undefined
+    return `${name} ${formatMetricValue(def, raw, { domain: p.domain, index: i })}`
+  }
+  return `${p.metric_names?.[k] ?? ''} ${shortVal(p.domain, k, p.base_metrics?.[k])}`
 }
 
 const router = useRouter()

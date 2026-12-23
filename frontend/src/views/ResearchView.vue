@@ -71,17 +71,33 @@
 
     <div class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
       <div v-for="(m, i) in goal.metric_names" :key="i">
-        <small>{{ m }} · 目标 {{ goal.target[i] ?? '—' }}</small>
-        <b>{{ shortVal(goal.domain, i, goal.best[i]) }}</b>
+        <small>{{ m }} · 目标 {{ defAt(i) ? targetText(i) : (goal.target[i] ?? '—') }}</small>
+        <b>{{ metricValue(i, goal.best[i]) }}</b>
       </div>
       <div><small>累计实验</small><b data-testid="goal-hist-count">{{ goal.hist_count }}</b></div>
       <div><small>正在运行</small><b data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</b></div>
       <div><small>刷新最佳</small><b>{{ goal.refresh_count }}</b></div>
     </div>
 
+    <div v-if="goalConditions.length" class="cond-strip" data-testid="goal-condition-strip">
+      <span class="cond-strip-title">目标条件</span>
+      <span
+        v-for="(r, i) in conditionRows"
+        :key="r.id || i"
+        class="cond-chip"
+        :class="conditionChipClass(r)"
+        :data-testid="`goal-condition-${i}`"
+        :title="condText(r)"
+      >
+        <b>{{ condText(r) }}</b>
+        <span class="cond-actual">最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
+        <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
+      </span>
+    </div>
+
     <div class="pair">
       <section>
-        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" />
+        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
       </section>
       <section>
         <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
@@ -214,12 +230,35 @@
             <span><i class="fail" />失败</span>
             <span><i class="run" />运行中</span>
             <span><i class="ghost" />历史来源</span>
+            <span><i style="background: #0b7a58" />条件 k/n</span>
           </span>
+        </div>
+        <div class="cond-overview" data-testid="graph-condition-overview">
+          <div class="row" style="justify-content: space-between; align-items: baseline">
+            <b>◈ 目标条件达成概览</b>
+            <small class="muted">节点右上角 k/n 表示目标条件满足数</small>
+          </div>
+          <div v-if="graphConditionRows.length" class="cond-overview-list">
+            <div
+              v-for="(r, i) in graphConditionRows"
+              :key="r.id || i"
+              class="cond-chip"
+              :class="conditionChipClass(r)"
+              :data-testid="`graph-condition-chip-${i}`"
+              :title="condText(r)"
+            >
+              <b>{{ condText(r) }}</b>
+              <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
+              <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
+              <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
+            </div>
+          </div>
+          <small v-else class="muted">本目标未设置按测试集条件</small>
         </div>
         <div class="row" style="margin: -2px 0 8px">
           <small v-if="graph" data-testid="graph-stats">
             当前视图 {{ graph.node_count }} 个节点（含 {{ graph.ghost_count }} 个窗口外来源）· 历史累计 {{ graph.hist_count }} 个实验 ·
-            实线＝直接继承，紫色虚线＝借鉴成果 · 可拖拽平移（支持拖出画布）与滚轮缩放 · 点击节点查看实验报告
+            实线＝直接继承，紫色虚线＝借鉴成果 · 节点右上角 k/n 表示目标条件满足数 · 可拖拽平移（支持拖出画布）与滚轮缩放 · 点击节点查看实验报告
           </small>
         </div>
         <div v-if="graphLoading && !graph" class="empty">加载关系图谱…</div>
@@ -230,10 +269,66 @@
           :data="graph"
           @select="onSelect"
         />
+        <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
+          <h3 style="margin: 4px 0 8px">目标条件核对（当前最佳实验 EXP-{{ goal.top }}）</h3>
+          <div v-if="conditionRows.length" class="scroll">
+            <table data-testid="condition-results-table">
+              <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
+                  <td>{{ conditionName(r, metricDefs) }}</td>
+                  <td>{{ conditionRequirement(r, metricDefs) }}</td>
+                  <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
+                  <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <small v-else class="muted">本目标未设置按测试集条件。</small>
+
+          <div v-if="selectedNodeConditions.length" style="margin-top: 10px" data-testid="selected-node-conditions">
+            <h4 style="margin: 4px 0">已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
+            <div class="scroll">
+              <table>
+                <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
+                <tbody>
+                  <tr v-for="(c, i) in selectedNodeConditions" :key="i">
+                    <td>{{ c.text || conditionSummary(c) }}</td>
+                    <td>{{ c.missing || c.actual === null || c.actual === undefined ? '—' : `${c.actual}${c.unit || ''}` }}</td>
+                    <td>{{ c.op }} {{ c.value }}{{ c.unit || '' }}</td>
+                    <td><span class="cond-state" :class="conditionStateClass(c)">{{ conditionIcon(c) }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <h4 style="margin: 10px 0 4px">最佳实验各测试集指标</h4>
+          <div class="scroll">
+            <table data-testid="test-metrics-table">
+              <thead>
+                <tr>
+                  <th>测试集</th>
+                  <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!testMetricRows.length">
+                  <td :colspan="testMetricColumns.length + 1" class="empty">暂无测试集指标</td>
+                </tr>
+                <tr v-for="row in testMetricRows" :key="row.test" :data-testid="`test-metrics-row-${row.test}`">
+                  <td>{{ row.test }}</td>
+                  <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
         <div v-if="goal.live.length" class="livechips" style="margin-top: 10px">
           <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
             <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
             <span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="live-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span>
+            <span v-if="liveCond(x)" class="tag" :class="liveCond(x)!.all ? 'best' : 'gray'" data-testid="live-cond-badge">条件 {{ liveCond(x)!.passed }}/{{ liveCond(x)!.total }}</span>
             <div>
               {{ x.stage }} · {{ x.progress }}%
               <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
@@ -298,19 +393,54 @@
             <tbody>
               <tr v-for="(n, i) in goal.metric_names" :key="i">
                 <td>{{ n }}</td>
-                <td>{{ shortVal(goal.domain, i, baseMetric(i)) }}</td>
-                <td>{{ shortVal(goal.domain, i, goal.best[i]) }}</td>
-                <td>{{ goal.target[i] === null ? '—' : (i === 2 ? '≤ ' : '≥ ') + shortVal(goal.domain, i, goal.target[i]) }}</td>
+                <td>{{ metricValue(i, baseMetric(i)) }}</td>
+                <td>{{ metricValue(i, goal.best[i]) }}</td>
+                <td>{{ targetText(i) }}</td>
               </tr>
             </tbody>
           </table>
         </div>
+        <template v-if="conditionRows.length">
+          <h3 style="margin-top: 14px">目标条件要求与核对</h3>
+          <div class="scroll">
+            <table data-testid="report-conditions-table">
+              <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>是否满足</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in conditionRows" :key="r.id || i">
+                  <td>{{ conditionName(r, metricDefs) }}</td>
+                  <td>{{ conditionRequirement(r, metricDefs) }}</td>
+                  <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
+                  <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+        <template v-if="testMetricRows.length">
+          <h3 style="margin-top: 14px">按测试集指标（最佳实验）</h3>
+          <div class="scroll">
+            <table data-testid="report-test-metrics-table">
+              <thead>
+                <tr>
+                  <th>测试集</th>
+                  <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in testMetricRows" :key="row.test">
+                  <td>{{ row.test }}</td>
+                  <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
         <p class="muted">同一方案满足全部指标才算达成。{{ goalRealMode ? '此处为远端真实训练结果。' : '此处为后端模拟结果。' }}</p>
         <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
     </section>
 
-    <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" @open-review="openReview" />
+    <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
     <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
     <DatasetEditorDialog
@@ -330,8 +460,8 @@
         <tbody>
           <tr v-for="(n, i) in goal.metric_names" :key="i">
             <td>{{ n }}</td>
-            <td>{{ shortVal(goal.domain, i, baseMetric(i)) }}</td>
-            <td>{{ goal.target[i] === null ? '—' : (i === 2 ? '≤ ' : '≥ ') + shortVal(goal.domain, i, goal.target[i]) }}</td>
+            <td>{{ metricValue(i, baseMetric(i)) }}</td>
+            <td>{{ targetText(i) }}</td>
           </tr>
         </tbody>
       </table>
@@ -357,7 +487,22 @@ import TargetDialog from '../components/TargetDialog.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
-import { errText, remoteStatusLabel, shortVal, stateClass } from '../utils/format'
+import { errText, remoteStatusLabel, stateClass } from '../utils/format'
+import {
+  conditionActualFromMetrics,
+  conditionChipClass,
+  conditionIcon,
+  conditionName,
+  conditionRequirement,
+  conditionStateClass,
+  conditionStateText,
+  conditionSummary,
+  evaluateCondition,
+  formatConditionActualValue,
+  formatMetricValue,
+  metricDefByKey,
+  metricOp,
+} from '../utils/metricFormat'
 
 const route = useRoute()
 const router = useRouter()
@@ -458,6 +603,7 @@ const planning = ref(false)
 const planError = ref('')
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
+const selectedNode = ref<GraphNode | null>(null)
 const reportOpen = ref(false)
 const reportExp = ref<number | null>(null)
 const reviewOpen = ref(false)
@@ -518,6 +664,125 @@ const revisePrevious = computed(() => {
 
 function baseMetric(i: number) {
   return baseline.value[i]
+}
+
+/* ---------- 新任务类型指标定义 / 目标条件（legacy 项目缺省时回退旧逻辑） ---------- */
+
+const metricDefs = computed<any[]>(() => {
+  const g: any = goal.value
+  return Array.isArray(g?.metric_defs) ? g.metric_defs : []
+})
+
+const goalConditions = computed<any[]>(() => {
+  const g: any = goal.value
+  return Array.isArray(g?.conditions) ? g.conditions : []
+})
+
+const bestTestMetrics = computed<Record<string, Record<string, number>>>(() => {
+  const g: any = goal.value
+  const tm = g?.best_test_metrics
+  return tm && typeof tm === 'object' && !Array.isArray(tm) ? tm : {}
+})
+
+function defAt(i: number): any | undefined {
+  return metricDefs.value[i]
+}
+
+function metricValue(i: number, v: any): string {
+  return formatMetricValue(defAt(i), v, { domain: goal.value?.domain, index: i })
+}
+
+function targetText(i: number): string {
+  const t = goal.value?.target?.[i]
+  if (t === null || t === undefined) return '—'
+  return `${metricOp(defAt(i), { domain: goal.value?.domain, index: i })} ${formatMetricValue(defAt(i), t, { domain: goal.value?.domain, index: i })}`
+}
+
+/** 最佳实验逐条条件核对：优先使用后端 condition_results；缺省时按 conditions + best_test_metrics 本地推导 */
+const conditionRows = computed<any[]>(() => {
+  const g: any = goal.value
+  if (!g) return []
+  const results: any[] = Array.isArray(g.condition_results) ? g.condition_results : []
+  if (results.length) return results
+  const conds: any[] = Array.isArray(g.conditions) ? g.conditions : []
+  if (!conds.length) return []
+  const tm = bestTestMetrics.value
+  return conds.map((c: any) => {
+    const actual = conditionActualFromMetrics(c, tm)
+    const missing = actual === null || actual === undefined
+    return {
+      ...c,
+      text: conditionSummary(c),
+      actual,
+      missing,
+      satisfied: !missing && evaluateCondition(c, actual),
+    }
+  })
+})
+
+function condText(c: any): string {
+  if (!c) return ''
+  if (c.text) return String(c.text)
+  const def = metricDefByKey(metricDefs.value, c.metric)
+  return conditionSummary({ ...c, metric_label: c.metric_label || def?.label || def?.name || c.metric })
+}
+
+/** 图谱 tab 的目标条件概览：优先使用图谱接口的 condition_overview，缺省时回退目标条件核对结果 */
+const graphConditionRows = computed<any[]>(() => {
+  const g: any = graph.value
+  const overview: any[] = Array.isArray(g?.condition_overview) ? g.condition_overview : []
+  if (overview.length) {
+    return overview.map((c: any) => {
+      const raw = c.best_actual
+      const actual = raw === null || raw === undefined || Number.isNaN(Number(raw)) ? null : Number(raw)
+      const missing = actual === null
+      return {
+        ...c,
+        text: c.text || '',
+        actual,
+        missing,
+        satisfied: !missing && !!c.satisfied,
+        best_serial: c.best_serial ?? null,
+      }
+    })
+  }
+  return conditionRows.value
+})
+
+const testMetricRows = computed(() =>
+  Object.entries(bestTestMetrics.value).map(([test, values]) => ({ test, values: values || {} })),
+)
+
+const testMetricColumns = computed<any[]>(() => {
+  const defs = metricDefs.value
+  const withTm = defs.filter((d: any) => d && d.test_metric)
+  const cols: any[] = withTm.length ? withTm.slice() : defs.slice()
+  const covered = new Set(cols.map((d: any) => d.key))
+  const keys = new Set<string>()
+  for (const row of testMetricRows.value) Object.keys(row.values || {}).forEach((k) => keys.add(k))
+  for (const k of keys) {
+    if (covered.has(k)) continue
+    const existing = defs.find((d: any) => d && d.key === k)
+    cols.push(existing || { key: k, label: k, name: k, format: 'number', decimals: 2 })
+    covered.add(k)
+  }
+  return cols
+})
+
+const selectedNodeConditions = computed<any[]>(() => {
+  const x: any = selectedNode.value
+  return Array.isArray(x?.conditions) ? x.conditions : []
+})
+
+const showConditionDetail = computed(
+  () => conditionRows.value.length > 0 || testMetricRows.value.length > 0 || graphConditionRows.value.length > 0,
+)
+
+function liveCond(x: any): { passed: number; total: number; all: boolean } | null {
+  const total = Number(x?.conditions_total || 0)
+  if (!(total > 0)) return null
+  const passed = Number(x?.conditions_passed || 0)
+  return { passed, total, all: passed >= total }
 }
 
 function renderMd(text: string) {
@@ -853,6 +1118,7 @@ async function init() {
   if (goal.value && goal.value.id !== rid) goal.value = null
   loading.value = true
   graph.value = null
+  selectedNode.value = null
   experience.value = null
   planError.value = ''
   projectRealMode.value = false
@@ -1004,6 +1270,7 @@ function onRevised(newGoal: GoalDetail) {
 }
 
 function onSelect(n: GraphNode) {
+  selectedNode.value = n
   if (n.type === 'base') {
     baselineOpen.value = true
     return
@@ -1072,3 +1339,87 @@ onBeforeUnmount(() => {
   window.removeEventListener('orbit:event', onEvent)
 })
 </script>
+
+<style scoped>
+.cond-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid #d9e5f4;
+  background: #f7fbff;
+  border-radius: 10px;
+}
+.cond-strip-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #1c4fb8;
+  margin-right: 2px;
+}
+.cond-overview {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid #d9e5f4;
+  background: #fafcff;
+  border-radius: 10px;
+}
+.cond-overview-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.cond-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  border: 1px solid #d9e5f4;
+  background: #fff;
+  max-width: 100%;
+}
+.cond-chip b {
+  font-weight: 600;
+  color: #1c2b44;
+}
+.cond-chip .cond-actual {
+  color: #42546c;
+}
+.cond-chip-ok {
+  border-color: #bfe8d8;
+  background: #f0fbf6;
+}
+.cond-chip-fail {
+  border-color: #f3c9c4;
+  background: #fff4f3;
+}
+.cond-chip-missing {
+  border-color: #dde5ef;
+  background: #f6f8fb;
+  color: #7a8aa0;
+}
+.cond-state {
+  font-weight: 700;
+}
+.cond-ok {
+  color: #0b7a58;
+}
+.cond-fail {
+  color: #b0322c;
+}
+.cond-missing {
+  color: #7a8aa0;
+}
+.cond-detail-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e0e7f1;
+  border-radius: 12px;
+  background: #fff;
+}
+</style>

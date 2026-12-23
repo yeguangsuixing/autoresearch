@@ -54,9 +54,9 @@
             <template v-else-if="report.header.metrics">
               <div v-for="(m, i) in report.metric_names" :key="i">
                 <small>{{ m.split(' ')[0] }}</small>
-                <b>{{ shortVal(report.domain ?? 0, i, report.header.metrics[i]) }}</b>
-                <span :class="deltaClass(report.domain ?? 0, i, report.header.metrics[i] - report.header.prev[i])">
-                  {{ fmtDelta(report.domain ?? 0, i, report.header.metrics[i] - report.header.prev[i]) }}
+                <b>{{ headerMetricValue(i, report.header.metrics[i]) }}</b>
+                <span :class="headerDeltaClass(i, report.header.metrics[i] - report.header.prev[i])">
+                  {{ headerMetricDelta(i, report.header.metrics[i] - report.header.prev[i]) }}
                 </span>
                 <small>相对来源</small>
               </div>
@@ -69,6 +69,43 @@
               </div>
             </template>
           </div>
+
+          <section v-if="reportConditions.length" data-testid="report-condition-section">
+            <h3>目标条件核对</h3>
+            <div class="scroll">
+              <table data-testid="report-condition-table">
+                <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
+                <tbody>
+                  <tr v-for="(r, i) in reportConditions" :key="r.id || i">
+                    <td>{{ conditionName(r, metricDefs) }}</td>
+                    <td>{{ conditionRequirement(r, metricDefs) }}</td>
+                    <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
+                    <td><span :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section v-if="reportTestRows.length" data-testid="report-test-metrics-section">
+            <h3>按测试集指标</h3>
+            <div class="scroll">
+              <table data-testid="report-test-metrics-table">
+                <thead>
+                  <tr>
+                    <th>测试集</th>
+                    <th v-for="c in reportTestColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in reportTestRows" :key="row.test">
+                    <td>{{ row.test }}</td>
+                    <td v-for="c in reportTestColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           <section v-for="sec in report.sections" :key="sec.key" :data-section="sec.key">
             <h3>
@@ -248,13 +285,83 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { ReportBlock, ReportData } from '../api/types'
-import { deltaClass, errText, fmtDelta, remoteStatusLabel, shortVal, statusClass } from '../utils/format'
+import { errText, remoteStatusLabel, statusClass } from '../utils/format'
+import {
+  conditionIcon,
+  conditionName,
+  conditionRequirement,
+  conditionStateClass,
+  conditionStateText,
+  formatConditionActualValue,
+  formatMetricDelta,
+  formatMetricValue,
+  metricDeltaClass,
+} from '../utils/metricFormat'
 
-const props = defineProps<{ modelValue: boolean; experimentId: number | null }>()
+const props = defineProps<{ modelValue: boolean; experimentId: number | null; metricDefs?: any[] }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'open-review', expId: number): void }>()
 
 const report = ref<ReportData | null>(null)
 const loading = ref(false)
+
+// 指标定义：优先使用外部传入（目标/项目），其次报告 DTO 自带；都没有时按 legacy 格式显示
+const metricDefs = computed<any[]>(() => {
+  if (Array.isArray(props.metricDefs) && props.metricDefs.length) return props.metricDefs
+  const r: any = report.value
+  if (Array.isArray(r?.metric_defs) && r.metric_defs.length) return r.metric_defs
+  return []
+})
+
+function defAt(i: number): any | undefined {
+  return metricDefs.value[i]
+}
+
+function headerMetricValue(i: number, v: any): string {
+  return formatMetricValue(defAt(i), v, { domain: report.value?.domain ?? 0, index: i })
+}
+
+function headerMetricDelta(i: number, delta: number): string {
+  return formatMetricDelta(defAt(i), delta, { domain: report.value?.domain ?? 0, index: i })
+}
+
+function headerDeltaClass(i: number, delta: number): string {
+  return metricDeltaClass(defAt(i), delta, { domain: report.value?.domain ?? 0, index: i })
+}
+
+const reportAny = computed<any>(() => (report.value as any) || {})
+
+// 报告 DTO 中若带目标条件核对结果 / 按测试集指标则展示；legacy 报告无这些字段时不渲染
+const reportConditions = computed<any[]>(() => {
+  const r = reportAny.value
+  const cr = r.condition_results ?? r.experiment?.condition_results ?? r.header?.condition_results
+  return Array.isArray(cr) ? cr : []
+})
+
+const reportTestMetrics = computed<Record<string, Record<string, number>>>(() => {
+  const r = reportAny.value
+  const tm = r.test_metrics ?? r.best_test_metrics ?? r.experiment?.test_metrics ?? r.header?.test_metrics
+  return tm && typeof tm === 'object' && !Array.isArray(tm) ? tm : {}
+})
+
+const reportTestRows = computed(() =>
+  Object.entries(reportTestMetrics.value).map(([test, values]) => ({ test, values: values || {} })),
+)
+
+const reportTestColumns = computed<any[]>(() => {
+  const defs = metricDefs.value
+  const withTm = defs.filter((d: any) => d && d.test_metric)
+  const cols: any[] = withTm.length ? withTm.slice() : defs.slice()
+  const covered = new Set(cols.map((d: any) => d.key))
+  const keys = new Set<string>()
+  for (const row of reportTestRows.value) Object.keys(row.values || {}).forEach((k) => keys.add(k))
+  for (const k of keys) {
+    if (covered.has(k)) continue
+    const existing = defs.find((d: any) => d && d.key === k)
+    cols.push(existing || { key: k, label: k, name: k, format: 'number', decimals: 2 })
+    covered.add(k)
+  }
+  return cols
+})
 
 // 真实模式：顶层 mode 优先，缺省时兼容 experiment.mode；都缺失按模拟模式处理
 const isReal = computed(() => report.value?.mode === 'real' || report.value?.experiment?.mode === 'real')
