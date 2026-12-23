@@ -1,0 +1,419 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
+import type { MetricDef, Project, ResourceOptions, TestItem } from '../src/api/types'
+import { conditionText, fmtMetric, testKind, testKindLabel } from '../src/utils/format'
+
+vi.mock('../src/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+}))
+
+vi.mock('element-plus/es/components/message/index', () => ({
+  ElMessage: { success: vi.fn(), error: vi.fn() },
+}))
+
+import { api } from '../src/api/client'
+import TargetDialog from '../src/components/TargetDialog.vue'
+
+const ElDialogStub = defineComponent({
+  name: 'ElDialog',
+  props: { modelValue: Boolean, title: String },
+  emits: ['update:modelValue'],
+  setup(props, { slots }) {
+    return () =>
+      props.modelValue
+        ? h('div', { class: 'el-dialog' }, [h('h3', props.title || ''), slots.default ? slots.default() : null])
+        : null
+  },
+})
+
+const WAKE_DEFS: MetricDef[] = [
+  {
+    key: 'wake_rate',
+    name: '唤醒率',
+    label: '唤醒率 %',
+    unit: '%',
+    direction: 'ge',
+    decimals: 2,
+    format: 'percent',
+    test_metric: 'wake_rate',
+    test_kind: 'wake',
+    aggregate: 'avg',
+    summable: false,
+  },
+  {
+    key: 'false_wake_count',
+    name: '误唤醒次数',
+    label: '误唤醒次数',
+    unit: '次',
+    direction: 'le',
+    decimals: 0,
+    format: 'integer',
+    test_metric: 'false_wake_count',
+    test_kind: 'false_wake',
+    aggregate: 'sum',
+    summable: true,
+  },
+]
+
+const WAKE_TESTS: TestItem[] = [
+  ['基准测试集', '/data/test', '默认测试集', ''],
+  ['唤醒测试集A', '/data/test_wake_a', '唤醒A', 'wake'],
+  ['唤醒测试集B', '/data/test_wake_b', '唤醒B', 'wake'],
+  ['误唤醒测试集X', '/data/test_fw_x', '误唤醒X', 'false_wake'],
+]
+
+function wakeProject(overrides: Partial<Project> = {}): any {
+  return {
+    id: 11,
+    name: '语音唤醒项目',
+    domain: 0,
+    task_type: 'wake_word',
+    task_type_label: '语音唤醒',
+    metric_names: ['唤醒率 %', '误唤醒次数'],
+    metric_keys: [0, 1],
+    metric_defs: WAKE_DEFS,
+    test_kind_options: [
+      { value: 'wake', label: '唤醒测试集' },
+      { value: 'false_wake', label: '误唤醒测试集' },
+      { value: '', label: '普通测试集' },
+    ],
+    tests: WAKE_TESTS,
+    resource_options: {
+      mode: 'sim',
+      env_id: null,
+      env_name: '',
+      max_parallel: null,
+      probed: false,
+      cpu_count: null,
+      gpus: [],
+      has_gpu: false,
+      cpu_max: 50,
+      slot_max: 50,
+    } as ResourceOptions,
+    ...overrides,
+  }
+}
+
+function mountDialog(props: { project: any; previousGoal?: any; modelValue?: boolean }) {
+  return mount(TargetDialog, {
+    props: { modelValue: props.modelValue ?? true, project: props.project, previousGoal: props.previousGoal ?? null },
+    global: { stubs: { 'el-dialog': ElDialogStub } },
+  })
+}
+
+async function submitForm(wrapper: any) {
+  await wrapper.find('form').trigger('submit')
+  await flushPromises()
+}
+
+describe('目标条件格式化工具', () => {
+  it('fmtMetric 按指标定义格式化，缺失定义时回退 shortVal', () => {
+    expect(fmtMetric(WAKE_DEFS, 0, 95.123)).toBe('95.12%')
+    expect(fmtMetric(WAKE_DEFS, 1, 7.6)).toBe('8 次')
+    expect(fmtMetric(WAKE_DEFS, 1, 7.6, 0, false)).toBe('8')
+    expect(fmtMetric(undefined, 0, 97.123, 0)).toBe('97.12%')
+    expect(fmtMetric(undefined, 2, 11.5, 0)).toBe('11.50 ms')
+    const msDef: MetricDef = { key: 'lat', name: '延迟', label: '延迟', unit: 'ms', direction: 'le', decimals: 2, format: 'ms' }
+    expect(fmtMetric([msDef], 0, 12.345)).toBe('12.35 ms')
+  })
+
+  it('conditionText 生成 single/avg/sum 摘要', () => {
+    expect(conditionText({ metric: 'wake_rate', metric_label: '唤醒率', scope: 'single', tests: ['唤醒测试集A'], op: 'ge', value: 95, unit: '%' }, WAKE_DEFS)).toBe(
+      '唤醒测试集A 唤醒率 ≥ 95%',
+    )
+    expect(conditionText({ metric: 'wake_rate', metric_label: '唤醒率', scope: 'avg', tests: ['A', 'B'], op: 'ge', value: 93, unit: '%' }, WAKE_DEFS)).toBe(
+      'A、B 平均唤醒率 ≥ 93%',
+    )
+    expect(
+      conditionText({ metric: 'false_wake_count', metric_label: '误唤醒次数', scope: 'sum', tests: ['A', 'B'], op: 'le', value: 8, unit: '次' }, WAKE_DEFS),
+    ).toBe('A、B 总误唤醒次数 ≤ 8')
+  })
+
+  it('testKind / testKindLabel 兼容 3/4 元组', () => {
+    expect(testKind(['a', '/a', 'd'])).toBe('')
+    expect(testKind(['a', '/a', 'd', 'wake'])).toBe('wake')
+    expect(testKind(['a', '/a', 'd', 'false_wake'])).toBe('false_wake')
+    expect(testKindLabel('wake')).toBe('唤醒测试集')
+    expect(testKindLabel('', [{ value: '', label: '普通测试集' }])).toBe('普通测试集')
+  })
+})
+
+describe('TargetDialog 唤醒项目目标弹窗', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(api.post).mockResolvedValue({ id: 101 })
+  })
+
+  it('按 metric_defs 渲染 2 个目标指标与 4 种条件类型，并按类型过滤测试集', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    expect(wrapper.find('[data-testid="target-value-0"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="target-value-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="target-value-2"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="target-value-0"]').element as HTMLInputElement).value).toBe('95')
+    expect((wrapper.find('[data-testid="target-value-1"]').element as HTMLInputElement).value).toBe('5')
+    // 默认勾选第一个指标
+    expect((wrapper.find('[data-testid="target-enable-0"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="target-enable-1"]').element as HTMLInputElement).checked).toBe(false)
+
+    // 测试集类型标签
+    expect(wrapper.find('[data-testid="target-test-kind-1"]').text()).toBe('唤醒测试集')
+    expect(wrapper.find('[data-testid="target-test-kind-3"]').text()).toBe('误唤醒测试集')
+
+    // 添加条件：默认 wake_rate|single，仅列出唤醒测试集
+    await wrapper.find('[data-testid="target-add-condition"]').trigger('click')
+    const typeSelect = wrapper.find('[data-testid="cond-type-0"]')
+    const opts = typeSelect.findAll('option').map((o) => ({ value: o.attributes('value'), text: o.text() }))
+    expect(opts.map((o) => o.value)).toEqual(['wake_rate|single', 'wake_rate|avg', 'false_wake_count|single', 'false_wake_count|sum'])
+    expect(opts[0].text).toBe('单个唤醒测试集的唤醒率')
+    expect(opts[1].text).toBe('多个唤醒测试集的平均唤醒率')
+    expect(opts[2].text).toBe('单个误唤醒测试集的误唤醒次数')
+    expect(opts[3].text).toBe('多个误唤醒测试集的误唤醒总次数')
+
+    expect(wrapper.find('[data-testid="cond-tests-0-唤醒测试集A"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cond-tests-0-唤醒测试集B"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cond-tests-0-基准测试集"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="cond-tests-0-误唤醒测试集X"]').exists()).toBe(false)
+
+    // 选择测试集与数值 → 摘要预览 + 自动勾选独立测试集
+    await wrapper.find('[data-testid="cond-tests-0-唤醒测试集A"]').setValue(true)
+    await wrapper.find('[data-testid="cond-value-0"]').setValue('95')
+    expect(wrapper.find('[data-testid="cond-preview-0"]').text()).toBe('唤醒测试集A 唤醒率 ≥ 95%')
+    expect((wrapper.find('[data-testid="target-test-1"]').element as HTMLInputElement).checked).toBe(true)
+
+    // 切换为 false_wake_count|sum，仅列出误唤醒测试集
+    await wrapper.find('[data-testid="cond-type-0"]').setValue('false_wake_count|sum')
+    expect(wrapper.find('[data-testid="cond-tests-0-误唤醒测试集X"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cond-tests-0-唤醒测试集A"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="cond-tests-0-误唤醒测试集X"]').setValue(true)
+    await wrapper.find('[data-testid="cond-value-0"]').setValue('8')
+    expect(wrapper.find('[data-testid="cond-preview-0"]').text()).toBe('误唤醒测试集X 总误唤醒次数 ≤ 8')
+    expect((wrapper.find('[data-testid="target-test-3"]').element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('添加多条条件、删除条件并提交包含 conditions 与长度 2 的 target', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    await wrapper.find('[data-testid="target-name"]').setValue('唤醒率目标')
+    await wrapper.find('[data-testid="target-enable-1"]').setValue(true)
+    await wrapper.find('[data-testid="target-add-condition"]').trigger('click')
+    await wrapper.find('[data-testid="cond-tests-0-唤醒测试集A"]').setValue(true)
+    await wrapper.find('[data-testid="cond-value-0"]').setValue('95')
+    await wrapper.find('[data-testid="target-add-condition"]').trigger('click')
+    await wrapper.find('[data-testid="cond-type-1"]').setValue('false_wake_count|sum')
+    await wrapper.find('[data-testid="cond-tests-1-误唤醒测试集X"]').setValue(true)
+    await wrapper.find('[data-testid="cond-value-1"]').setValue('8')
+    // 第三条后删除
+    await wrapper.find('[data-testid="target-add-condition"]').trigger('click')
+    expect(wrapper.find('[data-testid="target-condition-2"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="cond-remove-2"]').trigger('click')
+    expect(wrapper.find('[data-testid="target-condition-2"]').exists()).toBe(false)
+
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const [path, payload] = vi.mocked(api.post).mock.calls[0]
+    expect(path).toBe('/goals')
+    expect(payload.project_id).toBe(11)
+    expect(payload.target).toEqual([95, 5])
+    expect(payload.conditions).toEqual([
+      { metric: 'wake_rate', scope: 'single', tests: ['唤醒测试集A'], op: 'ge', value: 95 },
+      { metric: 'false_wake_count', scope: 'sum', tests: ['误唤醒测试集X'], op: 'le', value: 8 },
+    ])
+    // 条件引用测试集自动并入 tests
+    expect(payload.tests.map((t: TestItem) => t[0])).toContain('唤醒测试集A')
+    expect(payload.tests.map((t: TestItem) => t[0])).toContain('误唤醒测试集X')
+    expect(payload.concurrency).toBe(4)
+  })
+
+  it('允许目标指标全部取消，只要存在有效条件；校验失败给出中文错误', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    await wrapper.find('[data-testid="target-name"]').setValue('仅条件目标')
+    await wrapper.find('[data-testid="target-enable-0"]').setValue(false)
+    // 无指标且无条件 → 报错
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toContain('请至少选择一个目标指标或添加一条目标条件')
+    expect(api.post).not.toHaveBeenCalled()
+
+    // 添加条件但未选测试集/未填值 → 报错
+    await wrapper.find('[data-testid="target-add-condition"]').trigger('click')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toContain('第 1 条条件：请选择 1 个测试集')
+
+    await wrapper.find('[data-testid="cond-tests-0-唤醒测试集A"]').setValue(true)
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toContain('请填写目标值')
+
+    // 误唤醒次数必须为整数
+    await wrapper.find('[data-testid="cond-type-0"]').setValue('false_wake_count|sum')
+    await wrapper.find('[data-testid="cond-tests-0-误唤醒测试集X"]').setValue(true)
+    await wrapper.find('[data-testid="cond-value-0"]').setValue('1.5')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toContain('目标值必须为整数')
+
+    await wrapper.find('[data-testid="cond-value-0"]').setValue('3')
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.target).toEqual([null, null])
+    expect(payload.conditions).toEqual([{ metric: 'false_wake_count', scope: 'sum', tests: ['误唤醒测试集X'], op: 'le', value: 3 }])
+  })
+
+  it('sim 模式保持旧 4 张 GPU 与槽位摘要', async () => {
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: null }) })
+    expect(wrapper.find('[data-testid="target-env-info"]').text()).toContain('模拟模式')
+    expect(wrapper.find('[data-testid="target-resource-note"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="target-name"]').setValue('GPU 目标')
+    await wrapper.find('[data-testid="resource-mode"]').setValue('GPU')
+    for (let i = 0; i < 4; i++) expect(wrapper.find(`[data-testid="gpu-use-${i}"]`).exists()).toBe(true)
+    expect(wrapper.find('[data-testid="gpu-use-4"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="gpu-use-0"]').setValue(true)
+    await wrapper.find('[data-testid="gpu-limit-0"]').setValue('2')
+    await wrapper.find('[data-testid="gpu-use-2"]').setValue(true)
+    await wrapper.find('[data-testid="gpu-limit-2"]').setValue('3')
+    const total = wrapper.find('[data-testid="target-total"]').text()
+    expect(total).toContain('5 个槽位')
+    expect(total).toContain('GPU 0×2')
+    expect(total).toContain('GPU 2×3')
+    await submitForm(wrapper)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.slots).toEqual(['GPU 0', 'GPU 0', 'GPU 2', 'GPU 2', 'GPU 2'])
+  })
+
+  it('ssh 模式动态渲染探测到的 GPU 列表并校验槽位上限', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [
+        { index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' },
+        { index: 1, name: 'RTX 4090', label: 'GPU 1 · RTX 4090' },
+      ],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 2,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    expect(wrapper.find('[data-testid="target-env-info"]').text()).toContain('A100 训练机')
+    expect(wrapper.find('[data-testid="target-resource-note"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="target-name"]').setValue('SSH 目标')
+    await wrapper.find('[data-testid="resource-mode"]').setValue('GPU')
+    expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="gpu-use-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="gpu-use-2"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('GPU 1 · RTX 4090')
+
+    await wrapper.find('[data-testid="gpu-use-0"]').setValue(true)
+    await wrapper.find('[data-testid="gpu-limit-0"]').setValue('2')
+    await wrapper.find('[data-testid="gpu-use-1"]').setValue(true)
+    await wrapper.find('[data-testid="gpu-limit-1"]').setValue('1')
+    expect(wrapper.find('[data-testid="target-total"]').text()).toContain('超过运行环境上限 2')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toBe('GPU 并发槽位不能超过运行环境上限 2')
+    expect(api.post).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="gpu-limit-0"]').setValue('1')
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.slots).toEqual(['GPU 0', 'GPU 1'])
+    expect(payload.concurrency).toBeUndefined()
+  })
+
+  it('ssh CPU 并发超过 cpu_max 时报错；未探测到 GPU 时仅显示 CPU 并发', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 4,
+      env_name: '无 GPU 机器',
+      max_parallel: 1,
+      probed: true,
+      cpu_count: 8,
+      gpus: [],
+      has_gpu: false,
+      cpu_max: 6,
+      slot_max: 6,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    expect(wrapper.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="target-resource-note"]').text()).toContain('未探测到 GPU')
+    expect(wrapper.find('[data-testid="target-concurrency"]').attributes('max')).toBe('6')
+    await wrapper.find('[data-testid="target-name"]').setValue('CPU 目标')
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('8')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toBe('并发数不能超过运行环境上限 6')
+    expect(api.post).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('3')
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.post).mock.calls[0][1].concurrency).toBe(3)
+  })
+
+  it('ssh 未探测时隐藏 GPU 选项并提示先测试连接', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 5,
+      env_name: '未探测机器',
+      max_parallel: null,
+      probed: false,
+      cpu_count: null,
+      gpus: [],
+      has_gpu: false,
+      cpu_max: 2,
+      slot_max: 2,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    expect(wrapper.find('[data-testid="target-env-info"]').text()).toContain('尚未探测')
+    expect(wrapper.find('[data-testid="target-resource-note"]').text()).toContain('请在运行环境页测试连接')
+    expect(wrapper.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="target-concurrency"]').attributes('max')).toBe('2')
+  })
+
+  it('修订目标回填已有条件与 GPU 槽位', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [
+        { index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' },
+        { index: 1, name: 'RTX 4090', label: 'GPU 1 · RTX 4090' },
+      ],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 4,
+    }
+    const prev = {
+      id: 7,
+      name: '原目标',
+      target: [95, null],
+      tests: [WAKE_TESTS[1]],
+      slots: ['GPU 0', 'GPU 0'],
+      n: 2,
+      conditions: [
+        { id: 'c1', metric: 'wake_rate', metric_label: '唤醒率', scope: 'single', tests: ['唤醒测试集A'], op: 'ge', value: 95, unit: '%' },
+      ],
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }), previousGoal: prev })
+    expect((wrapper.find('[data-testid="target-name"]').element as HTMLInputElement).value).toBe('原目标 · 修订')
+    expect(wrapper.find('[data-testid="target-condition-0"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cond-preview-0"]').text()).toBe('唤醒测试集A 唤醒率 ≥ 95%')
+    expect((wrapper.find('[data-testid="target-test-1"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="resource-mode"]').element as HTMLSelectElement).value).toBe('GPU')
+    expect((wrapper.find('[data-testid="gpu-use-0"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="gpu-limit-0"]').element as HTMLInputElement).value).toBe('2')
+    expect((wrapper.find('[data-testid="target-enable-1"]').element as HTMLInputElement).checked).toBe(false)
+
+    await submitForm(wrapper)
+    const [path, payload] = vi.mocked(api.post).mock.calls[0]
+    expect(path).toBe('/goals/7/revise')
+    expect(payload.target).toEqual([95, null])
+    expect(payload.conditions).toEqual([{ metric: 'wake_rate', scope: 'single', tests: ['唤醒测试集A'], op: 'ge', value: 95 }])
+    expect(payload.slots).toEqual(['GPU 0', 'GPU 0'])
+  })
+})

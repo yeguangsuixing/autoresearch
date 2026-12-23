@@ -20,8 +20,73 @@ export interface DemoAccount {
   demo_password: string
 }
 
-/** 独立测试集条目：存储格式 [name, path, description]，兼容旧数据 [name, path] */
-export type TestItem = [string, string, string?]
+/** 独立测试集类型：唤醒测试集 / 误唤醒测试集 / 普通测试集 */
+export type TestKind = '' | 'wake' | 'false_wake'
+
+/** 独立测试集条目：存储格式 [name, path, description, kind]，兼容旧数据 [name, path] / [name, path, description] */
+export type TestItem = [string, string, string?, string?]
+
+export interface TestKindOption {
+  value: TestKind
+  label: string
+}
+
+/** 项目指标定义（后端按项目类型返回；legacy 项目也会返回 3 项） */
+export interface MetricDef {
+  key: string
+  name: string
+  label: string
+  unit: string
+  direction: 'ge' | 'le'
+  decimals: number
+  format: 'percent' | 'integer' | 'ms' | 'number' | string
+  test_metric?: string
+  test_kind?: TestKind | string
+  aggregate?: 'avg' | 'sum' | string
+  summable?: boolean
+}
+
+export interface ResourceGpu {
+  index: number
+  name: string
+  label: string
+}
+
+/** 目标弹窗可用的计算资源信息（仅项目属主返回） */
+export interface ResourceOptions {
+  mode: 'ssh' | 'sim'
+  env_id?: number | null
+  env_name?: string
+  max_parallel?: number | null
+  probed: boolean
+  cpu_count?: number | null
+  gpus: ResourceGpu[]
+  has_gpu: boolean
+  cpu_max: number
+  slot_max: number
+  /** 模拟模式可保留的模拟 GPU 数量（缺省 4） */
+  legacy_gpu_count?: number
+}
+
+/** 目标条件（全部满足） */
+export interface GoalCondition {
+  id?: string
+  metric: string
+  metric_label?: string
+  scope: 'single' | 'avg' | 'sum'
+  tests: string[]
+  op: 'ge' | 'le'
+  value: number
+  unit?: string
+}
+
+/** 目标条件评估结果（按最佳实验评估） */
+export interface ConditionResult extends GoalCondition {
+  actual: number | null
+  satisfied: boolean
+  missing: boolean
+  text: string
+}
 
 export interface GoalSummary {
   id: number
@@ -41,6 +106,11 @@ export interface GoalSummary {
   held: number[]
   from_goal_id: number | null
   guide: string
+  /** 项目类型与指标定义（后端新字段，旧响应可缺省） */
+  task_type?: string
+  task_type_label?: string
+  metric_defs?: MetricDef[]
+  conditions?: GoalCondition[]
 }
 
 export interface Project {
@@ -70,6 +140,18 @@ export interface Project {
   test_env_id?: number | null
   /** 独立测试环境摘要（仅属主返回；null 表示与训练环境相同或未配置） */
   test_env?: TrainingEnvRef | null
+  /** 项目类型：vision / acoustic / generic / wake_word / asr */
+  task_type?: string
+  /** 项目类型中文标签（视觉/声学/通用/语音唤醒/语音识别） */
+  task_type_label?: string
+  /** 指标定义（含格式、方向、条件指标映射等） */
+  metric_defs?: MetricDef[]
+  /** 测试集类型下拉选项 */
+  test_kind_options?: TestKindOption[]
+  /** 目标弹窗可用的计算资源信息（仅属主返回；缺省或 mode=sim 表示模拟模式） */
+  resource_options?: ResourceOptions | null
+  /** 目标条件列表（部分响应附带） */
+  conditions?: GoalCondition[]
 }
 
 export interface ExperimentDTO {
@@ -164,6 +246,15 @@ export interface GoalDetail {
   project_metric_keys?: number[]
   agent_runs?: AgentRun[]
   latest_plan?: AgentRun | null
+  /** 项目类型与指标定义 */
+  task_type?: string
+  task_type_label?: string
+  metric_defs?: MetricDef[]
+  test_kind_options?: TestKindOption[]
+  /** 目标条件与按最佳实验评估的结果 */
+  conditions?: GoalCondition[]
+  condition_results?: ConditionResult[]
+  best_test_metrics?: Record<string, Record<string, number>>
 }
 
 export interface AgentPlanIdea {
