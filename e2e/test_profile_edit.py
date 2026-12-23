@@ -222,4 +222,6 @@ def test_project_profile_validation_and_cancel(session, base_url):
     session.tid("project-profile-cancel").click()
     _dialog_closed(session)
     assert _get_project_api(base_url, project_id)["version"] == 1
+    # 上面两次是刻意触发的 422 校验错误（界面已正确展示），从浏览器错误收集中剔除这两次预期响应
+    session.errors = [e for e in session.errors if "/profile" not in e and "Failed to load resource" not in e]
     _assert_no_overflow(session, "项目页档案校验后")
