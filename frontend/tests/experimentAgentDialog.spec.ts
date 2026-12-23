@@ -548,6 +548,37 @@ describe('ExperimentAgentDialog 运行信息', () => {
     expect(tools[1].find('[data-testid="exp-agent-tool-params"]').exists()).toBe(false)
   })
 
+  it('运行信息按工具聚合调用次数，可展开查看具体工具', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'tool_call', call_id: 'c1', name: 'read_file', args: { path: 'a.py' } },
+      { seq: 2, type: 'tool_result', call_id: 'c1', name: 'read_file', ok: true, output: 'ok' },
+      { seq: 3, type: 'tool_call', call_id: 'c2', name: 'read_file', args: { path: 'b.py' } },
+      { seq: 4, type: 'tool_result', call_id: 'c2', name: 'read_file', ok: false, output: 'missing' },
+      { seq: 5, type: 'tool_call', call_id: 'c3', name: 'run_bash', args: { command: 'ls' } },
+      { seq: 6, type: 'tool_result', call_id: 'c3', name: 'run_bash', ok: true, output: 'a.py' },
+    ]
+    const trace = makeTrace({ events, runtime: { tool_calls: 3, rounds: 2 } as any })
+    const wrapper = await mountDialogReady(trace)
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+
+    const section = panel.find('[data-testid="exp-agent-info-tool-usage"]')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('工具调用（3）')
+    expect(panel.find('[data-testid="exp-agent-tool-usage-item"]').exists()).toBe(false)
+    const preview = panel.find('[data-testid="exp-agent-tool-usage-preview"]').text()
+    expect(preview).toContain('read_file × 2')
+    expect(preview).toContain('run_bash × 1')
+
+    await panel.find('[data-testid="exp-agent-tool-usage-toggle"]').trigger('click')
+    const items = panel.findAll('[data-testid="exp-agent-tool-usage-item"]')
+    expect(items).toHaveLength(2)
+    expect(items[0].text()).toContain('read_file')
+    expect(items[0].text()).toContain('× 2')
+    expect(items[0].text()).toContain('1 次失败')
+    expect(items[1].text()).toContain('run_bash')
+  })
+
   it('system prompt 复制按钮写入剪贴板并给出反馈', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })

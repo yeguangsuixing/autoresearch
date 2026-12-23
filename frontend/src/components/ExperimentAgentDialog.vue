@@ -68,6 +68,38 @@
             </dl>
           </section>
 
+          <section v-if="toolUsage.length" class="exp-agent-info-sec" data-testid="exp-agent-info-tool-usage">
+            <h4 class="exp-agent-info-title">
+              工具调用（{{ toolCallTotal }}）
+              <button
+                type="button"
+                class="exp-agent-tools-toggle"
+                data-testid="exp-agent-tool-usage-toggle"
+                :aria-expanded="toolUsageOpen"
+                @click="toolUsageOpen = !toolUsageOpen"
+              >
+                {{ toolUsageOpen ? '收起调用明细 ▴' : '查看调用明细 ▾' }}
+              </button>
+            </h4>
+            <small class="exp-agent-tools-preview" data-testid="exp-agent-tool-usage-preview">
+              {{ toolUsagePreview }}<span v-if="toolCallTotal > toolCallCount"> · 事件仅保留最近 {{ toolCallCount }} 次调用</span>
+            </small>
+            <ul v-if="toolUsageOpen" class="exp-agent-tools" data-testid="exp-agent-tool-usage-list">
+              <li
+                v-for="u in toolUsage"
+                :key="u.name"
+                class="exp-agent-tool-item"
+                data-testid="exp-agent-tool-usage-item"
+              >
+                <div class="exp-agent-tool-item-head">
+                  <code class="exp-agent-tool-name">{{ u.name }}</code>
+                  <span class="exp-agent-tool-count">× {{ u.count }}</span>
+                  <span v-if="u.failed" class="tag fail">{{ u.failed }} 次失败</span>
+                </div>
+              </li>
+            </ul>
+          </section>
+
           <section v-if="systemPrompt" class="exp-agent-info-sec" data-testid="exp-agent-info-system-prompt">
             <h4 class="exp-agent-info-title">
               System Prompt
@@ -537,11 +569,44 @@ const roundRows = computed<{ label: string; value: string }[]>(() => {
   return rows
 })
 
+const toolUsageOpen = ref(false)
+
+const toolCallTotal = computed(() => {
+  const n = Number(trace.value?.runtime?.tool_calls)
+  return Number.isFinite(n) && n > 0 ? n : toolCallCount.value
+})
+
+const toolUsage = computed(() => {
+  const events = trace.value?.events || []
+  const okByCall = new Map<string, boolean>()
+  for (const ev of events) {
+    if (ev.type === 'tool_result' && ev.call_id) okByCall.set(ev.call_id, ev.ok !== false)
+  }
+  const map = new Map<string, { name: string; count: number; failed: number }>()
+  for (const ev of events) {
+    if (ev.type !== 'tool_call') continue
+    const name = String(ev.name || '').trim() || '未命名工具'
+    const row = map.get(name) || { name, count: 0, failed: 0 }
+    row.count += 1
+    if (ev.call_id && okByCall.get(ev.call_id) === false) row.failed += 1
+    map.set(name, row)
+  }
+  return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+})
+
+const toolUsagePreview = computed(() => {
+  const list = toolUsage.value
+  if (!list.length) return ''
+  const head = list.slice(0, 5).map((u) => `${u.name} × ${u.count}`)
+  return head.join(' · ') + (list.length > 5 ? ` · 等 ${list.length} 种` : '')
+})
+
 const hasInfoBlocks = computed(
   () =>
     runtimeRows.value.length > 0 ||
     paramRows.value.length > 0 ||
     roundRows.value.length > 0 ||
+    toolUsage.value.length > 0 ||
     !!systemPrompt.value ||
     !!userPrompt.value ||
     tools.value.length > 0,
@@ -1255,6 +1320,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
 }
+.exp-agent-tool-count { margin-left: 6px; color: #5b6b80; font-size: 12px; white-space: nowrap; }
 .exp-agent-tool-name {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
