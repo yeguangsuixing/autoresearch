@@ -381,8 +381,10 @@ function formatDateTime(ts?: string | null): string {
 }
 
 function eventClock(ev?: { ts?: string } | null): string {
-  // 消息时间带日期（跨天运行也能分辨），形如 12-23 21:03:15
-  return fmtDateTime(ev?.ts, { short: true })
+  if (!ev?.ts) return ''
+  // 非法时间不展示，避免把 "not-a-time" 这类脏数据当时间渲染出来
+  if (!parseTs(ev.ts)) return ''
+  return fmtDateTime(ev.ts, { short: true })
 }
 
 /** 毫秒 → 易读耗时；无效或负数返回空串 */
