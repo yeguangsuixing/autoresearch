@@ -241,6 +241,8 @@ export interface GoalDetail {
   can_intervene: boolean
   can_revise: boolean
   prompt_snapshot: string
+  /** 新建目标响应中可能携带：后台正在生成目标简报（缺省按 false 处理） */
+  brief_generating?: boolean
   project_tests?: TestItem[]
   project_dataset_version?: number
   project_metric_keys?: number[]
@@ -255,6 +257,17 @@ export interface GoalDetail {
   conditions?: GoalCondition[]
   condition_results?: ConditionResult[]
   best_test_metrics?: Record<string, Record<string, number>>
+}
+
+/** 目标简报后台生成状态（GET /goals/{id}/brief/status、POST /goals/{id}/brief/generate） */
+export interface GoalBriefStatus {
+  /** true 表示后台正在生成；false 且 error 为空表示已完成，brief 为生成的简报文本 */
+  running: boolean
+  started_at: number
+  elapsed_seconds: number
+  /** 非空表示生成失败 */
+  error: string
+  brief: string
 }
 
 export interface AgentPlanIdea {

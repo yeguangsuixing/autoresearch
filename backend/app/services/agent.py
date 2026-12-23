@@ -80,6 +80,7 @@ DRAFT_TOOL_RULE = """可用工具：
   · 测试集：[{"名称": "...", "路径": "/data/test_noise", "描述": "可选说明", "类型": "可选：wake / false_wake / 空"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）；「描述」可选，例如 噪声场景，仅用于最终验收；「类型」仅语音唤醒项目可用（wake=唤醒测试集，false_wake=误唤醒测试集，也接受中文 唤醒 / 误唤醒），其他项目留空。
   · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
 - read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
+- delete_test_set：用户明确要求删除某个独立测试集时调用，按名称（可选路径）从当前草稿移除；只能删除用户点名的测试集，不要擅自删除用户没提到的测试集。若该测试集已被任一目标（含已归档目标）引用则不能删除，需先修订相关目标；删除是草稿级操作，用户确认修改后才生效。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
 - list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。若当前草稿已绑定运行环境（见上下文「运行环境」），这三个工具在远端训练机上只读执行，相对路径基于远端参考训练工程目录（reference_dir）。若配置了独立测试环境（见上下文「测试环境」），可传 env="test" 在测试环境上只读查看测试集目录；不传 env 时按路径是否属于测试集自动选择环境。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。若当前草稿已绑定运行环境，run_bash 在远端训练机上执行（已自动加载环境激活命令），只能用于只读查看与排查，不要修改或删除远端文件，也不要执行有破坏性或长时间常驻的命令；独立测试环境可通过 env="test" 只读查看测试集。
@@ -179,6 +180,28 @@ READ_PROFILE_TOOL = {
         "name": "read_profile",
         "description": "读取当前项目草稿的档案、训练数据源与独立测试集（只读）。修改、补充或核对档案/训练集/测试集之前，或用户询问当前已登记内容时调用。",
         "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
+    },
+}
+
+DELETE_TEST_SET_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "delete_test_set",
+        "description": (
+            "从当前项目草稿中删除一个独立测试集（草稿级操作，用户确认修改后才落库）。"
+            "按名称匹配，给出 path 时按名称与路径精确匹配；该测试集被任一目标（含已归档目标）引用时不能删除，"
+            "需先修订相关目标。只删除用户明确要求删除的测试集。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "name": {"type": "string", "description": "要删除的测试集名称"},
+                "path": {"type": "string", "description": "测试集路径（可选；给出时按名称与路径精确匹配）"},
+            },
+            "required": ["purpose", "name"],
+            "additionalProperties": False,
+        },
     },
 }
 
@@ -410,6 +433,7 @@ RUN_BASH_TOOL = {
 DRAFT_TOOLS = [
     UPDATE_PROFILE_TOOL,
     READ_PROFILE_TOOL,
+    DELETE_TEST_SET_TOOL,
     READ_TRAINING_ENV_TOOL,
     CONFIGURE_TRAINING_ENV_TOOL,
     ASK_USER_TOOL,
@@ -1238,6 +1262,58 @@ def _draft_display_test_env(db: Session, draft, project):
         if env is not None and env.owner_id != draft.user_id:
             env = None
     return env
+
+
+def _goal_references_test(db: Session, project_id: int, name: str, path: str) -> bool:
+    """目标（含已归档）是否引用该测试集。
+
+    与 app/services/projects.delete_test 的引用判定保持一致：给了名称时按名称判定，
+    未给名称时才按路径判定，保证 Agent 删除与页面手动删除的规则相同。
+    """
+    name = (name or "").strip()
+    path = (path or "").strip().rstrip("/")
+    if project_id is None or not (name or path):
+        return False
+
+    def referenced(item) -> bool:
+        t_name, t_path, _ = test_parts(item)
+        if name and t_name == name:
+            return True
+        return bool(path) and t_path.rstrip("/") == path
+
+    goals = db.scalars(select(Goal).where(Goal.project_id == project_id).order_by(Goal.id)).all()
+    return any(referenced(t) for g in goals for t in (g.tests or []))
+
+
+def _draft_delete_test_set(db: Session, draft, args: dict) -> tuple[bool, str, dict]:
+    """从草稿中删除测试集；被目标引用或名称不存在时返回结构化失败，且不改动草稿。"""
+    name = str((args or {}).get("name") or "").strip()
+    path = str((args or {}).get("path") or "").strip().rstrip("/")
+    if not name:
+        message = "请提供要删除的测试集名称"
+        return False, message, {"ok": False, "error": message}
+
+    project_id = getattr(draft, "project_id", None) if getattr(draft, "kind", None) == "modify" else None
+    if project_id is not None and _goal_references_test(db, project_id, name, path):
+        message = "该测试集已被目标引用，不能删除；如需删除请先修订相关目标"
+        return False, message, {"ok": False, "error": message}
+
+    def matched(item) -> bool:
+        t_name, t_path, _ = test_parts(item)
+        if t_name != name:
+            return False
+        return not path or t_path.rstrip("/") == path
+
+    tests = list(getattr(draft, "tests", None) or [])
+    kept = [item for item in tests if not matched(item)]
+    if len(kept) == len(tests):
+        message = f"草稿中不存在名为「{name}」的测试集"
+        return False, message, {"ok": False, "error": message}
+
+    draft.tests = kept
+    draft.test_changed = True
+    message = f"已从草稿删除测试集「{name}」（确认修改后生效）"
+    return True, message, {"ok": True, "deleted": name, "message": message}
 
 
 def _draft_test_paths(draft) -> list[str]:
@@ -2686,6 +2762,22 @@ def draft_agent_turn(
                     "ui": {"name": name, "label": "读取项目档案", "ok": True, "summary": summary, "purpose": purpose},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=True, summary=summary, purpose=purpose)
+            elif name == "delete_test_set":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                try:
+                    ok, summary, payload = _draft_delete_test_set(db, draft, args)
+                except Exception as exc:  # noqa: BLE001
+                    message = f"删除测试集失败：{_error_text(exc)}"
+                    ok, summary, payload = False, message, {"ok": False, "error": message}
+                content = json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "删除测试集", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
             elif name == "read_training_env":
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 try:

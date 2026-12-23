@@ -132,6 +132,24 @@
           </div>
           <small v-if="plan.result.next_steps?.length" class="muted">后续动作：{{ plan.result.next_steps.join('；') }}</small>
         </details>
+        <div
+          v-if="goal.mine && briefState !== 'idle'"
+          class="brief-status"
+          :class="{ error: briefState === 'error' }"
+          data-testid="goal-brief-status"
+          aria-live="polite"
+        >
+          <template v-if="briefState === 'running'">
+            <span class="dot-pulse" />
+            <span>目标简报生成中… {{ briefElapsed }}s</span>
+          </template>
+          <template v-else>
+            <span role="alert">目标简报生成失败：{{ briefError || '未知错误' }}</span>
+            <button class="small" data-testid="goal-brief-retry" :disabled="briefRetrying" @click="retryBrief">
+              {{ briefRetrying ? '提交中…' : '重试生成简报' }}
+            </button>
+          </template>
+        </div>
         <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
           <summary>目标 Prompt 快照</summary>
           <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
@@ -477,7 +495,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, AgentRun, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
+import type { AgentPlan, AgentRun, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import InterventionDialog from '../components/InterventionDialog.vue'
@@ -603,6 +621,14 @@ const planning = ref(false)
 const planElapsed = ref(0)
 let planTimer: number | undefined
 const planError = ref('')
+/* 目标简报后台生成状态：idle 不显示 / running 生成中 / error 失败可重试 */
+const BRIEF_POLL_MS = 3000
+const briefState = ref<'idle' | 'running' | 'error'>('idle')
+const briefElapsed = ref(0)
+const briefError = ref('')
+const briefRetrying = ref(false)
+let briefTimer: number | undefined
+let briefPollFailures = 0
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
 const selectedNode = ref<GraphNode | null>(null)
@@ -1123,6 +1149,11 @@ async function init() {
   selectedNode.value = null
   experience.value = null
   planError.value = ''
+  briefState.value = 'idle'
+  briefError.value = ''
+  briefElapsed.value = 0
+  briefPollFailures = 0
+  stopBriefPolling()
   projectRealMode.value = false
   chatReconnectAbort?.abort()
   chatReconnectAbort = null
@@ -1138,6 +1169,7 @@ async function init() {
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
+  void checkBriefStatus(true)
   await loadGraph()
   void loadProjectMode()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
@@ -1252,6 +1284,94 @@ async function resumePlanStatus() {
     }
   } catch {
     /* 状态查询失败不影响页面 */
+  }
+}
+
+/* ---------- 目标简报后台生成：初始查询 + 3 秒轮询 + 失败重试 ---------- */
+
+function stopBriefPolling() {
+  if (briefTimer) {
+    window.clearTimeout(briefTimer)
+    briefTimer = undefined
+  }
+}
+
+function applyBriefStatus(st: GoalBriefStatus) {
+  briefPollFailures = 0
+  if (st && st.running) {
+    briefState.value = 'running'
+    briefError.value = ''
+    briefElapsed.value = Math.max(0, Math.round(Number(st.elapsed_seconds) || 0))
+    return
+  }
+  if (st && st.error) {
+    briefState.value = 'error'
+    briefError.value = String(st.error)
+    return
+  }
+  briefState.value = 'idle'
+  briefError.value = ''
+}
+
+/** running 时每 3 秒轮询；完成后刷新目标，让 prompt_snapshot 中的简报内容出现 */
+async function checkBriefStatus(initial = false) {
+  const g = goal.value
+  if (!g || !g.mine) return
+  const gid = g.id
+  stopBriefPolling()
+  try {
+    const st = await api.get<GoalBriefStatus>(`/goals/${gid}/brief/status`)
+    if (goal.value?.id !== gid) return
+    const wasRunning = briefState.value === 'running'
+    applyBriefStatus(st)
+    if (st && st.running) {
+      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
+      return
+    }
+    if (st && !st.error && !initial && wasRunning) {
+      await loadGoal()
+      ElMessage.success('目标简报已生成')
+    }
+  } catch (e) {
+    if (goal.value?.id !== gid) return
+    // 首次查询失败视为没有简报任务，不打扰用户；轮询偶发失败先重试，连续 3 次再提示
+    if (initial || briefState.value !== 'running') return
+    briefPollFailures += 1
+    if (briefPollFailures < 3) {
+      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
+      return
+    }
+    briefState.value = 'error'
+    briefError.value = errText(e)
+  }
+}
+
+async function retryBrief() {
+  const g = goal.value
+  if (!g || briefRetrying.value) return
+  const gid = g.id
+  briefRetrying.value = true
+  briefError.value = ''
+  briefPollFailures = 0
+  stopBriefPolling()
+  briefState.value = 'running'
+  briefElapsed.value = 0
+  try {
+    const st = await api.post<GoalBriefStatus>(`/goals/${gid}/brief/generate`, {})
+    if (goal.value?.id !== gid) return
+    applyBriefStatus(st)
+    if (st && st.running) {
+      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
+      return
+    }
+    await loadGoal()
+    if (!st || !st.error) ElMessage.success('目标简报已生成')
+  } catch (e) {
+    if (goal.value?.id !== gid) return
+    briefState.value = 'error'
+    briefError.value = errText(e)
+  } finally {
+    briefRetrying.value = false
   }
 }
 
@@ -1383,6 +1503,7 @@ watch(
 
 onBeforeUnmount(() => {
   stopPlanPolling()
+  stopBriefPolling()
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
   chatRunSeq += 1
@@ -1474,5 +1595,23 @@ onBeforeUnmount(() => {
   border: 1px solid #e0e7f1;
   border-radius: 12px;
   background: #fff;
+}
+.brief-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 6px 10px;
+  border: 1px solid #d9e5f4;
+  border-radius: 9px;
+  background: #f7fbff;
+  font-size: 12px;
+  color: #1c4fb8;
+}
+.brief-status.error {
+  border-color: #f3c9c4;
+  background: #fff4f3;
+  color: #b0322c;
 }
 </style>

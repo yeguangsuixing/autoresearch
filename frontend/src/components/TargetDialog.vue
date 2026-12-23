@@ -559,7 +559,9 @@ async function submit() {
     const goal = props.previousGoal
       ? await api.post(`/goals/${props.previousGoal.id}/revise`, payload)
       : await api.post('/goals', { ...payload, project_id: p.id })
-    ElMessage.success('目标已创建')
+    // 简报在后台生成时不阻塞：立即按原逻辑进入目标详情页，状态由详情页轮询展示
+    const generating = !!(goal && goal.brief_generating)
+    ElMessage.success(generating ? '目标已创建，目标简报生成中…' : '目标已创建')
     emit('created', goal)
     emit('update:modelValue', false)
   } catch (e) {

@@ -674,13 +674,26 @@ def project_message(project_id: int, body: MessageBody, user: User = Depends(get
 
 
 # ---------- goals & research ----------
+def _goal_create_response(request: Request, db: Session, user: User, goal) -> dict:
+    """建目标 / 修订的响应：异步模式下启动后台简报生成，并标记 brief_generating。"""
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    generating = False
+    if goal_svc.goal_brief_async_enabled(settings, transport, goal):
+        status = goal_svc.generate_goal_brief_async(request.app.state, user, goal.id, settings, transport=transport)
+        generating = bool(status.get("running"))
+    detail = goal_svc.goal_detail(db, user, goal.id)
+    detail["brief_generating"] = generating
+    return detail
+
+
 @router.post("/goals")
 def create_goal(body: GoalBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal = goal_svc.create_goal(
         db, user, body.model_dump(),
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
-    return goal_svc.goal_detail(db, user, goal.id)
+    return _goal_create_response(request, db, user, goal)
 
 
 @router.post("/goals/{goal_id}/revise")
@@ -689,7 +702,7 @@ def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Dep
         db, user, body.model_dump(), from_goal_id=goal_id,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
-    return goal_svc.goal_detail(db, user, goal.id)
+    return _goal_create_response(request, db, user, goal)
 
 
 @router.get("/goals/{goal_id}")
@@ -857,6 +870,23 @@ def experiments(goal_id: int, status: str | None = None, q: str | None = None, p
 def goal_logs(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     g = goal_svc.get_goal_or_404(db, user, goal_id)
     return {"logs": (g.log or [])[:200]}
+
+
+@router.get("/goals/{goal_id}/brief/status")
+def goal_brief_status(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """目标简报后台生成状态（前端轮询）：running / elapsed_seconds / error / brief。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return goal_svc.goal_brief_status(goal.id, db)
+
+
+@router.post("/goals/{goal_id}/brief/generate")
+def goal_brief_generate(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重新启动目标简报后台生成（失败重试）；目标不在「待开始」或未启用模型时 409。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return goal_svc.generate_goal_brief_async(
+        request.app.state, user, goal.id, request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
 
 
 @router.post("/goals/{goal_id}/agent-plan")

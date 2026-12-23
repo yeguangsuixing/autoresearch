@@ -2,6 +2,8 @@ import contextlib
 import copy
 import logging
 import math
+import threading
+import time
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -167,6 +169,44 @@ def _normalize_conditions(raw_conditions, project: Project, ver: ProjectConfigVe
     return out
 
 
+def _goal_ctx(project: Project, ver: ProjectConfigVersion, *, name: str, target: list, tests: list,
+              n: int, slots, conditions: list, task_type: str, base_metrics: list) -> dict:
+    """构造目标简报上下文：建档与后台重新生成共用同一套字段，保证两次提示词一致。"""
+    return {
+        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names_for_version(ver, project), "阈值": target,
+        "当前基线": base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
+        "项目类型": task_type_label(task_type),
+        "目标条件": [condition_text(c) for c in conditions],
+        "测试集类型": [{"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in tests],
+    }
+
+
+def _goal_brief_ctx(db: Session, goal: Goal) -> dict:
+    """用目标落库时所属的项目版本重建简报上下文（后台线程里调用）。"""
+    project = goal.project
+    ver = db.get(ProjectConfigVersion, goal.config_version_id) if goal.config_version_id else None
+    if ver is None:
+        ver = proj.current_version(db, project)
+    return _goal_ctx(
+        project, ver, name=goal.name, target=list(goal.target or []), tests=list(goal.tests or []),
+        n=goal.n, slots=goal.slots, conditions=list(goal.conditions or []),
+        task_type=goal_task_type(goal), base_metrics=list(goal.best or project.base_metrics or []),
+    )
+
+
+def goal_brief_async_enabled(settings, transport=None, goal: Goal | None = None) -> bool:
+    """是否走「后台生成目标简报」。
+
+    模型关闭（离线 / E2E）一律同步用模板；测试显式注入 MockTransport 时保留原来的
+    同步模型调用（便于断言 502 等既有行为）；真实部署 transport 为 None，走异步。
+    """
+    if settings is None or transport is not None:
+        return False
+    if goal is not None and goal.state != "待开始":
+        return False
+    return agent_svc_roles_enabled(settings)
+
+
 @with_goal_lock
 def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None, *, settings=None, transport=None) -> Goal:
     if user.firm_id is None:
@@ -268,27 +308,27 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
                 raise HTTPException(status_code=422, detail=f"并发数不能超过运行环境上限 {opts['cpu_max']}")
         elif n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
-    ctx = {
-        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names_for_version(ver, project), "阈值": target,
-        "当前基线": project.base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
-        "项目类型": task_type_label(task_type),
-        "目标条件": [condition_text(c) for c in conditions],
-        "测试集类型": [{"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in tests],
-    }
+    ctx = _goal_ctx(
+        project, ver, name=name, target=target, tests=tests, n=n, slots=slots,
+        conditions=conditions, task_type=task_type, base_metrics=project.base_metrics,
+    )
     fallback_brief = prompts.build_prompt(db, user.id, 2, ctx)
     brief, brief_run = "", None
     use_model = settings is not None and agent_svc_roles_enabled(settings)
-    if use_model:
+    async_brief = goal_brief_async_enabled(settings, transport)
+    if use_model and not async_brief:
         from app.providers.llm import LLMError
         from app.services import agent as agent_svc
 
         # 目标定义助手（真实模型）在写库前生成简报，避免模型调用期间占用数据库写事务；
-        # 调用失败直接报错（502 + 具体原因），不再降级为模板文本
+        # 调用失败直接报错（502 + 具体原因），不再降级为模板文本。
+        # 只有测试注入 transport（MockTransport）或离线模式才走这条同步路径；
+        # 真实部署由 generate_goal_brief_async 在后台生成，建目标立即返回。
         try:
             brief, brief_run = agent_svc.generate_goal_brief(db, user, ctx, settings=settings, transport=transport)
         except LLMError as exc:
             raise HTTPException(status_code=502, detail=f"Agent 调用失败（目标简报）：{exc.message}")
-    final_brief = brief if use_model else fallback_brief
+    final_brief = brief if (use_model and not async_brief) else fallback_brief
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
@@ -306,12 +346,125 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         _log(previous, "已创建修订目标")
         goal.version = previous.version + 1
     _log(goal, "创建目标（待开始）")
+    if async_brief:
+        _log(goal, "目标简报后台生成中")
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
                     detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions, "slots": slots, "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
     return goal
+
+
+_goal_brief_jobs: dict[int, dict] = {}
+_goal_brief_jobs_lock = threading.Lock()
+GOAL_BRIEF_JOB_KEEP_SECONDS = 900.0
+
+
+def goal_brief_status(goal_id: int, db: Session | None = None) -> dict:
+    """目标简报后台任务状态；传入 db 时 brief 取目标当前落库内容（服务重启后也能读到）。"""
+    with _goal_brief_jobs_lock:
+        job = dict(_goal_brief_jobs.get(goal_id) or {})
+    brief = ""
+    if db is not None:
+        goal = db.get(Goal, goal_id)
+        if goal is not None:
+            brief = goal.brief or ""
+    if not job:
+        return {"running": False, "started_at": None, "elapsed_seconds": 0, "error": "", "brief": brief, "finished": False}
+    running = not job.get("done")
+    started = float(job.get("started_at") or 0.0)
+    seconds = (time.time() - started) if running else float(job.get("duration") or 0.0)
+    return {
+        "running": running,
+        "started_at": started or None,
+        "elapsed_seconds": int(max(0.0, seconds)),
+        "error": job.get("error") or "",
+        # 任务刚完成时请求会话可能读到提交前快照，优先用任务记录的简报避免一次轮询返回旧值
+        "brief": (job.get("brief") or "") or brief,
+        "finished": bool(job.get("done")),
+    }
+
+
+def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, transport=None) -> dict:
+    """后台线程生成目标简报：先同步校验并立即返回状态，前端轮询 goal_brief_status。
+
+    仅「待开始」的目标可生成；同一目标已有任务在跑时复用，不并发调用模型。
+    失败不抛给请求线程：错误写进 goal.log 并反映在状态里，可用 /brief/generate 重试。
+    """
+    from app.services import agent as agent_svc
+
+    if not agent_svc.agent_roles_enabled(settings):
+        raise HTTPException(status_code=409, detail="未启用模型 Agent，目标简报由内置模板生成")
+    with app_state.session_factory() as db:
+        goal = get_owned_goal(db, user, goal_id)
+        if goal.state != "待开始":
+            state = controls.effective_state(goal.id, goal.state)
+            raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能生成目标简报")
+        firm_id = goal.firm_id
+        user_id = user.id
+        current_brief = goal.brief or ""
+
+    with _goal_brief_jobs_lock:
+        job = _goal_brief_jobs.get(goal_id)
+        if job and not job.get("done"):
+            started = float(job.get("started_at") or 0.0)
+            return {
+                "running": True, "already": True, "started_at": started,
+                "elapsed_seconds": int(max(0.0, time.time() - started)),
+                "error": job.get("error") or "", "brief": current_brief or (job.get("brief") or ""),
+                "finished": False,
+            }
+        job = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0, "brief": current_brief}
+        _goal_brief_jobs[goal_id] = job
+
+    def worker() -> None:
+        from app.providers.llm import LLMError
+
+        started = time.time()
+        error = ""
+        brief = current_brief
+        try:
+            with app_state.session_factory() as db2:
+                goal = db2.get(Goal, goal_id)
+                if goal is None:
+                    raise HTTPException(status_code=404, detail="目标不存在")
+                author = db2.get(User, user_id)
+                ctx = _goal_brief_ctx(db2, goal)
+                try:
+                    brief, run_fields = agent_svc.generate_goal_brief(db2, author, ctx, settings=settings, transport=transport)
+                except LLMError as exc:
+                    error = str(exc.message or exc)
+                    _log(goal, f"目标简报生成失败：{error}")
+                except Exception as exc:  # noqa: BLE001 后台任务不把异常抛回请求线程
+                    error = f"内部错误：{exc}"
+                    _log(goal, f"目标简报生成失败：{error}")
+                else:
+                    if not brief:
+                        error = "模型返回了空的目标简报"
+                        _log(goal, f"目标简报生成失败：{error}")
+                    else:
+                        goal.brief = brief
+                        _log(goal, "目标简报已生成")
+                        if run_fields:
+                            db2.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user_id, **run_fields))
+                db2.commit()
+        except Exception as exc:  # noqa: BLE001
+            error = error or f"内部错误：{exc}"
+        finally:
+            with _goal_brief_jobs_lock:
+                job["done"] = True
+                job["error"] = error[:400]
+                job["brief"] = brief
+                job["duration"] = time.time() - started
+                cutoff = time.time() - GOAL_BRIEF_JOB_KEEP_SECONDS
+                for gid, item in list(_goal_brief_jobs.items()):
+                    if item.get("done") and float(item.get("started_at") or 0.0) < cutoff:
+                        _goal_brief_jobs.pop(gid, None)
+            bus.publish(firm_id, {"type": "goal.updated", "goal_id": goal_id})
+
+    threading.Thread(target=worker, name=f"orbit-goal-brief-{goal_id}", daemon=True).start()
+    return {"running": True, "already": False, **goal_brief_status(goal_id)}
 
 
 def agent_svc_roles_enabled(settings) -> bool:
