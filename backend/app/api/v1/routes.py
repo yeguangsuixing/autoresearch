@@ -1009,7 +1009,7 @@ def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session 
     from app.services import agent as agent_svc
 
     goal, exp = _get_exp(db, user, exp_id)
-    report = build_report(goal, exp, goal_svc._exps(db, goal))
+    report = build_report(goal, exp, goal_svc._exps(db, goal), db=db)
     agent_report = agent_svc.latest_experiment_report(db, goal.id, exp.serial)
     report["agent_report"] = agent_report
     if agent_report:
@@ -1039,7 +1039,7 @@ def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session 
 def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, page: int = 1, page_size: int = 20,
                user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal, exp = _get_exp(db, user, exp_id)
-    return build_review(goal, exp, scope, q, file, page, page_size)
+    return build_review(goal, exp, scope, q, file, page, page_size, db=db)
 
 
 @router.get("/meta/build", include_in_schema=False)

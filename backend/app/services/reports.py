@@ -1,5 +1,6 @@
 from app.models import Experiment, Goal
 from app.services.dirs_data import DIRS
+from app.services.experiment_trace import actual_changes
 from app.services.metric_schema import condition_text, evaluate_conditions, goal_metric_defs, goal_task_type
 from app.services.sim import IDEAS, fmt_value, warm
 
@@ -163,8 +164,7 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     }
 
 
-def _parse_actual(goal: Goal, exp: Experiment) -> list[dict]:
-    lines = DIRS[goal.project.domain][exp.kind]["diff"]
+def _parse_diff_lines(lines: list[str]) -> list[dict]:
     files = []
     cur = None
     for line in lines:
@@ -177,6 +177,15 @@ def _parse_actual(goal: Goal, exp: Experiment) -> list[dict]:
                 files.append(cur)
             cur["lines"].append(line)
     return files
+
+
+def _parse_actual(goal: Goal, exp: Experiment, db=None) -> list[dict]:
+    changes = actual_changes(db, exp)
+    if changes.get("available"):
+        return [{"path": f["path"], "lines": list(f["lines"])} for f in changes.get("files") or []]
+    if exp.env_id:
+        return []
+    return _parse_diff_lines(DIRS[goal.project.domain][exp.kind]["diff"])
 
 
 def _demo_files() -> list[dict]:
@@ -210,10 +219,10 @@ def _hunks(lines: list[str]) -> list[dict]:
     return out
 
 
-def build_review(goal: Goal, exp: Experiment, scope: str = "actual", q: str = "", file: int = 0, page: int = 1, page_size: int = 20) -> dict:
+def build_review(goal: Goal, exp: Experiment, scope: str = "actual", q: str = "", file: int = 0, page: int = 1, page_size: int = 20, db=None) -> dict:
     if scope not in ("actual", "demo"):
         scope = "actual"
-    raw_files = _demo_files() if scope == "demo" else _parse_actual(goal, exp)
+    raw_files = _demo_files() if scope == "demo" else _parse_actual(goal, exp, db=db)
     parsed = []
     total_add = total_del = 0
     for f in raw_files:
