@@ -88,11 +88,15 @@ def reset_poll_state() -> None:
         _metrics_rhythm.clear()
 
 
+def project_remote_dir(env: TrainingEnv, project_id: int) -> str:
+    """同项目在远端的工作根目录：``<remote_root>/p<project>``（其下是本项目各目标与实验目录）。"""
+    root = str(getattr(env, "remote_root", "") or "").strip() or "/tmp/orbit"
+    return f"{root.rstrip('/')}/p{int(project_id)}"
+
+
 def experiment_remote_dir(env: TrainingEnv, project_id: int, goal_id: int, serial: int) -> str:
     """实验远端工作目录：``<remote_root>/p<project>/g<goal>/exp-<序号>``。"""
-    root = str(getattr(env, "remote_root", "") or "").strip() or "/tmp/orbit"
-    root = root.rstrip("/")
-    return f"{root}/p{int(project_id)}/g{int(goal_id)}/exp-{int(serial):06d}"
+    return f"{project_remote_dir(env, project_id)}/g{int(goal_id)}/exp-{int(serial):06d}"
 
 
 def _goal_log(goal: Goal, line: str, *, dedupe: bool = False) -> bool:
