@@ -43,6 +43,12 @@ class MessageBody(BaseModel):
     text: str
 
 
+class StopBody(BaseModel):
+    reason_code: str = "other"
+    reason_label: str = "用户主动停止"
+    note: str = ""
+
+
 class ExperimentAgentMessageBody(BaseModel):
     text: str = ""
 
@@ -851,6 +857,25 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, user: User = Depe
         raise HTTPException(status_code=422, detail="消息不能为空")
     active, queued = chat_runtime.hub.enqueue(("coordinator", goal.id), text)
     return {"ok": True, "active": active, "queued": queued}
+
+
+@router.post("/goals/{goal_id}/coordinator/stop")
+def coordinator_stop(goal_id: int, body: StopBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """停止进行中的协调者回合，并记录原因（供下一轮判断是否需要重新派活）。"""
+    from app.services import chat_runtime
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    info = {
+        "reason_code": (body.reason_code or "other").strip()[:40] or "other",
+        "reason_label": (body.reason_label or "").strip()[:80] or "用户主动停止",
+        "note": (body.note or "").strip()[:500],
+    }
+    active = chat_runtime.hub.request_stop(("coordinator", goal.id), info)
+    if active:
+        db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.stop",
+                        detail={"goal_id": goal.id, **info}))
+        db.commit()
+    return {"ok": True, "active": active, **info}
 
 
 @router.get("/goals/{goal_id}/coordinator/stream")

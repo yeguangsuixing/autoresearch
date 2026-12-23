@@ -21,7 +21,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
-from app.db.base import local_str
+from app.db.base import local_str, utcnow
 from app.models import AgentRun, Goal, GoalChatMessage, KnowledgeEntry, User
 from app.providers.llm import LLMError
 from app.services import controls, prompts
@@ -306,6 +306,16 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
             "实验工作目录": {f"#{e.serial}": str(p) for e, p in ws_items[:12]},
         },
     }
+    if goal.last_stop_at is not None:
+        ctx["最近一次用户停止"] = {
+            "原因": goal.last_stop_label or goal.last_stop_code or "未说明",
+            "补充说明": goal.last_stop_note or "",
+            "时间": local_str(goal.last_stop_at) or "",
+            "处理要求": (
+                "先判断是否需要重新派活：方向调整、思路跑偏、人工介入类原因不要立刻重新派发实验，"
+                "先说明影响并征求确认；资源冲突或配置调整类原因说明何时可以继续；只是提问时不要派发实验。"
+            ),
+        }
     hint = optimization_hint(goal)
     if hint:
         ctx["目标"]["优化策略"] = hint
@@ -362,8 +372,44 @@ def _offline_summary(ctx: dict) -> str:
 
 
 # ---------- 流式对话 ----------
+class TurnStopped(Exception):
+    """用户主动停止本轮对话时，从模型/工具循环中抛出。"""
+
+    def __init__(self, info: dict | None = None):
+        self.info = dict(info or {})
+        super().__init__("turn stopped")
+
+
+def describe_stop(info: dict | None) -> tuple[str, str, str]:
+    data = info or {}
+    code = str(data.get("reason_code") or "other").strip() or "other"
+    label = str(data.get("reason_label") or "").strip() or "用户主动停止"
+    note = str(data.get("note") or "").strip()
+    return code[:40], label[:80], note[:500]
+
+
+def stop_notice(info: dict | None) -> str:
+    _code, label, note = describe_stop(info)
+    return f"本轮已停止：{label}" + (f"（{note}）" if note else "")
+
+
+def consume_stop_reason(db: Session, goal: Goal) -> None:
+    """把「最近一次停止原因」交给协调者看过一次后清除，避免后续每轮都被旧原因左右。"""
+    if goal.last_stop_at is None:
+        return
+    goal.last_stop_code = None
+    goal.last_stop_label = None
+    goal.last_stop_note = None
+    goal.last_stop_at = None
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("clear stop reason for goal %s failed", goal.id)
+
+
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
-                drain=None, claim_done=None, pending_tokens=None):
+                drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
     claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。"""
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
@@ -377,6 +423,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     firm_id, gid = goal.firm_id, goal.id
     user_texts: list[str] = [text]
     ctx, scope = _build_context(db, goal, owner_id)
+    # 上下文已捕获停止原因，本轮之后不再重复提示
+    consume_stop_reason(db, goal)
     history_rows = db.scalars(
         select(GoalChatMessage)
         .where(GoalChatMessage.goal_id == goal.id)
@@ -414,6 +462,16 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             return []
         return [str(x).strip() for x in (claim_done() or []) if str(x).strip()]
 
+    def _current_stop_info() -> dict:
+        try:
+            return dict((stop_info() if stop_info is not None else {}) or {})
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _raise_if_stopped() -> None:
+        if stop_requested is not None and stop_requested():
+            raise TurnStopped(_current_stop_info())
+
     if not agent_roles_enabled(settings) or found is None:
         queued = _drain_queued()
         for qt in queued:
@@ -442,6 +500,12 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         + COORDINATOR_TOOL_RULE
         + f"\n\n【{prompts.ROLES[COORDINATOR_ROLE]}】角色说明（模板）：\n{templates[COORDINATOR_ROLE]}"
     )
+    if ctx.get("最近一次用户停止"):
+        system_text += (
+            "\n\n【停止说明】用户在上一次执行中主动停止了本轮协调，原因见上下文『最近一次用户停止』。"
+            "回答前先判断是否需要重新派活：方向调整、思路跑偏、人工介入类原因不要自动重新派发实验，"
+            "先说明影响并征求确认；资源冲突或配置调整类原因说明何时可以继续；只是提问时不要派发实验。"
+        )
     system_text = clip_text(system_text, max(256, limit // 3))
     ctx_text = fit_context(ctx, max(200, int(limit * 0.35)))
     messages: list[dict] = [
@@ -462,9 +526,11 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     prompt_text = ""
     tools_used: list[dict] = []
     started = time.perf_counter()
+    content = ""
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
+            _raise_if_stopped()
             # 每次请求模型前取走排队中的用户消息，作为用户消息追加到对话里
             queued_in = _drain_queued()
             if queued_in:
@@ -482,6 +548,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 if kind == "text":
                     content += payload
                     yield {"type": "text", "text": payload}
+                    _raise_if_stopped()
                 elif kind == "done":
                     final = payload
             if final is None:
@@ -519,6 +586,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
                 purpose = _tool_purpose(args)
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args, "purpose": purpose}
+                _raise_if_stopped()
                 if name == "list_files":
                     ok, summary, body = _list_files_tool(scope, args)
                 elif name == "read_file":
@@ -540,6 +608,49 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
             )
+    except TurnStopped as exc:
+        info = exc.info or {}
+        if not info and stop_info is not None:
+            info = stop_info() or {}
+        code, label, note = describe_stop(info)
+        notice = stop_notice(info)
+        partial = (content or "").strip()
+        answer = (partial + "\n\n---\n" + notice) if partial else notice
+        queued_stop = _drain_queued()
+        for qt in queued_stop:
+            user_texts.append(qt)
+            yield {"type": "user_message", "content": qt}
+        try:
+            g = db.get(Goal, gid)
+            if g is not None:
+                g.last_stop_code = code
+                g.last_stop_label = label
+                g.last_stop_note = note or None
+                g.last_stop_at = utcnow()
+                db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            log.exception("record stop reason for goal %s failed", gid)
+        _schedule_save(
+            session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
+            items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used)],
+            run_fields={
+                "provider": provider, "base_url": base_url, "model": model, "status": "stopped",
+                "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
+                "result": {"stopped": True, "reason_code": code, "reason_label": label, "note": note,
+                           "tools": tools_used, "rounds": rounds},
+                "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
+            },
+            pending_tokens=pending_tokens,
+        )
+        stopped_msg = {"id": None, "role": "assistant", "content": answer, "tools": tools_used, "created_at": ""}
+        yield {"type": "stopped", "reason_code": code, "reason_label": label, "note": note, "message": stopped_msg}
+        yield {
+            "type": "done",
+            "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": ""},
+            "message": stopped_msg,
+        }
+        return
     except LLMError as exc:
         # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入（不编造失败时的回复）
         queued_err = _drain_queued()

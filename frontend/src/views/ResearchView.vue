@@ -220,6 +220,9 @@
           />
           <div class="between" style="margin-top: 6px">
             <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
+            <button v-if="chatSending" class="danger" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
+              {{ chatStopping ? '停止中…' : '停止' }}
+            </button>
             <button class="primary" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
               {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
             </button>
@@ -485,7 +488,27 @@
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
     <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
 
-    <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
+    <el-dialog v-model="stopOpen" title="停止协调者本轮执行" width="min(520px, 96vw)">
+    <p class="muted">
+      停止后本轮不再继续调用模型或工具；原因会记录下来，协调者下一轮回复时会据此判断是否需要重新派活。
+    </p>
+    <label>
+      停止原因
+      <select v-model="stopCode" data-testid="stop-reason-select">
+        <option v-for="r in STOP_REASONS" :key="r.code" :value="r.code">{{ r.label }}</option>
+      </select>
+    </label>
+    <label style="margin-top: 8px">
+      {{ stopCode === 'other' ? '请填写停止原因（必填）' : '补充说明（选填）' }}
+      <textarea v-model="stopNote" rows="3" data-testid="stop-reason-note" placeholder="例如：先停一下，我要核对训练数据" />
+    </label>
+    <p v-if="stopError" class="failure-box" role="alert" data-testid="stop-error">{{ stopError }}</p>
+    <div class="row" style="justify-content: flex-end">
+      <button type="button" data-testid="stop-cancel" @click="stopOpen = false">取消</button>
+      <button type="button" class="danger" data-testid="stop-confirm" :disabled="stopBusy" @click="confirmStop">确认停止</button>
+    </div>
+  </el-dialog>
+  <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
       <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
       <p v-if="!hasBaseline" class="muted" data-testid="goal-no-baseline">尚无基线实验</p>
       <table v-else>
@@ -628,6 +651,21 @@ const md = MarkdownIt({ html: false, breaks: true })
 const chatMessages = ref<ChatMessage[]>([])
 const chatInput = ref('')
 const chatSending = ref(false)
+const chatStopping = ref(false)
+const stopOpen = ref(false)
+const stopCode = ref('direction')
+const stopNote = ref('')
+const stopError = ref('')
+const stopBusy = ref(false)
+const STOP_REASONS = [
+  { code: 'direction', label: '方向需要调整，先停下来' },
+  { code: 'offtrack', label: '当前思路跑偏了' },
+  { code: 'manual', label: '我要先自己检查代码 / 数据' },
+  { code: 'resource', label: '训练机或 GPU 资源冲突' },
+  { code: 'config', label: '正在改配置或数据，先别继续' },
+  { code: 'just_ask', label: '只是提问，不需要派发实验' },
+  { code: 'other', label: '其他原因（自定义）' },
+]
 const chatStreamText = ref('')
 const chatStreamTools = ref<ChatTool[]>([])
 const chatError = ref('')
@@ -949,15 +987,60 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
   } else if (ev.type === 'user_message') {
     markChatUserDelivered(String(ev.content || ''))
     scrollChat()
+  } else if (ev.type === 'stopped') {
+    chatStopping.value = false
+    scrollChat()
   } else if (ev.type === 'done') {
+    chatStopping.value = false
     clearChatQueuedFlags()
     return { done: true, doneMsg: ev.message }
   } else if (ev.type === 'error') {
+    chatStopping.value = false
     return { error: ev.error || '对话失败' }
   } else if (ev.type === 'idle') {
     return { idle: true }
   }
   return {}
+}
+
+function openStopDialog() {
+  stopCode.value = 'direction'
+  stopNote.value = ''
+  stopError.value = ''
+  stopBusy.value = false
+  stopOpen.value = true
+}
+
+async function confirmStop() {
+  if (!goal.value) return
+  const gid = goal.value.id
+  const note = stopNote.value.trim()
+  if (stopCode.value === 'other' && !note) {
+    stopError.value = '请填写停止原因'
+    return
+  }
+  const label = STOP_REASONS.find((r) => r.code === stopCode.value)?.label || '用户主动停止'
+  stopBusy.value = true
+  stopError.value = ''
+  try {
+    const res = await api.post<{ ok: boolean; active: boolean }>(`/goals/${gid}/coordinator/stop`, {
+      reason_code: stopCode.value,
+      reason_label: label,
+      note,
+    })
+    if (goal.value?.id !== gid) return
+    stopOpen.value = false
+    if (res?.active) {
+      chatStopping.value = true
+      ElMessage.success('已请求停止，本轮会在当前步骤结束后停止')
+    } else {
+      ElMessage.info('本轮已经结束，无需停止')
+    }
+  } catch (e) {
+    stopError.value = errText(e)
+  } finally {
+    stopBusy.value = false
+  }
 }
 
 async function sendChat() {
@@ -1010,6 +1093,7 @@ async function submitChat(text: string) {
   chatReconnectAbort = null
   chatStreamActive = false
   chatSending.value = true
+  chatStopping.value = false
   chatError.value = ''
   chatStreamText.value = ''
   chatStreamTools.value = []
@@ -1065,6 +1149,7 @@ async function attachChatStream(gid: number) {
   chatActiveRun = run
   chatStreamActive = true
   chatSending.value = true
+  chatStopping.value = false
   chatStreamText.value = ''
   chatStreamTools.value = []
   const ctrl = new AbortController()

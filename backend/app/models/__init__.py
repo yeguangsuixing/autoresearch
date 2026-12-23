@@ -203,6 +203,11 @@ class Goal(Base):
     from_goal_id = Column(Integer, nullable=True)
     brief = Column(Text, default="")
     archived_at = Column(DateTime, nullable=True)
+    # 最近一次「用户主动停止协调者」的原因：供下一轮协调者判断是否需要重新派活
+    last_stop_code = Column(String(40), nullable=True)
+    last_stop_label = Column(String(80), nullable=True)
+    last_stop_note = Column(Text, nullable=True)
+    last_stop_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project")

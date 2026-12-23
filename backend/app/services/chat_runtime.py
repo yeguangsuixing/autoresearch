@@ -32,6 +32,8 @@ class TurnRuntime:
         self.closed = False
         self.finished = False
         self.worker_done = threading.Event()
+        self.stop = threading.Event()
+        self._stop_info: dict = {}
 
     # ----- 事件 -----
     def publish(self, ev: dict) -> None:
@@ -60,6 +62,10 @@ class TurnRuntime:
     def claim_done(self) -> list[str]:
         """回合将要结束：有排队消息则取出（回合继续），否则关闭以拒绝新的排队消息。"""
         with self.cond:
+            if self.stop.is_set():
+                self.pending.clear()
+                self.closed = True
+                return []
             if self.pending:
                 items = list(self.pending)
                 self.pending.clear()
@@ -74,6 +80,22 @@ class TurnRuntime:
     def pending_snapshot(self) -> list[str]:
         with self.cond:
             return list(self.pending)
+
+    def request_stop(self, info: dict | None = None) -> bool:
+        """登记停止请求与原因；回合已结束时返回 False。"""
+        with self.cond:
+            if self.closed:
+                return False
+            self._stop_info = dict(info or {})
+            self.stop.set()
+            return True
+
+    def stop_requested(self) -> bool:
+        return self.stop.is_set()
+
+    def stop_info(self) -> dict:
+        with self.cond:
+            return dict(self._stop_info)
 
     def finish(self) -> None:
         with self.cond:
@@ -100,6 +122,13 @@ class ChatRuntimeHub:
     def is_active(self, key: tuple[str, int]) -> bool:
         rt = self.get(key)
         return rt is not None and not rt.is_closed()
+
+    def request_stop(self, key: tuple[str, int], info: dict | None = None) -> bool:
+        """请求停止进行中的回合；没有进行中的回合时返回 False。"""
+        rt = self.get(key)
+        if rt is None:
+            return False
+        return rt.request_stop(info)
 
     def enqueue(self, key: tuple[str, int], text: str) -> tuple[bool, int]:
         """排队一条用户消息；没有进行中的回合时返回 (False, 0) 且不排队。"""
@@ -260,6 +289,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             for ev in coord_svc.stream_chat(
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
+                stop_requested=rt.stop_requested, stop_info=rt.stop_info,
                 pending_tokens=tokens,
             ):
                 yield ev
