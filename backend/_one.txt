@@ -1,0 +1,1882 @@
+F                                                                        [100%]
+================================== FAILURES ===================================
+______________ test_dispatch_uses_coordinator_llm_and_falls_back ______________
+
+client = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+h_admin1 = {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}
+app = <fastapi.applications.FastAPI object at 0x000002612B5DFBF0>
+install_llm = <function install_llm.<locals>.install at 0x000002612B7385E0>
+
+    def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, install_llm):
+        configure_agent(client, h_admin1)
+        p = create_project(client, h_admin1, name="派发项目")
+        g = create_goal(client, h_admin1, p["id"], name="派发目标", target=[99.9, None, None], concurrency=1)
+        app.state.settings.llm_agents_enabled = True
+        try:
+            seen: list[str] = []
+    
+            def handler(request: httpx.Request) -> httpx.Response:
+                prompt = _prompt_of(request)
+                seen.append(prompt)
+                if "你在实验工作目录中工作" in prompt:
+                    return httpx.Response(200, json=chat_body("已检查工作目录，无需改动。"))
+                assert "指派唯一实验改动" in prompt
+                return _json_reply(DISPATCH_IDEA)
+    
+            install_llm(handler)
+>           r = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_agent_llm.py:1222: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+url = '/api/v1/goals/1/start', content = None, data = None, files = None
+json = None, params = None
+headers = {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}
+cookies = None
+auth = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+follow_redirects = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+timeout = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+extensions = None
+
+    def post(
+        self,
+        url: URL | str,
+        *,
+        content: RequestContent | None = None,
+        data: RequestData | None = None,
+        files: RequestFiles | None = None,
+        json: typing.Any | None = None,
+        params: QueryParamTypes | None = None,
+        headers: HeaderTypes | None = None,
+        cookies: CookieTypes | None = None,
+        auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        extensions: RequestExtensions | None = None,
+    ) -> Response:
+        """
+        Send a `POST` request.
+    
+        **Parameters**: See `httpx.request`.
+        """
+>       return self.request(
+            "POST",
+            url,
+            content=content,
+            data=data,
+            files=files,
+            json=json,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            auth=auth,
+            follow_redirects=follow_redirects,
+            timeout=timeout,
+            extensions=extensions,
+        )
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_client.py:1144: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+method = 'POST', url = URL('http://testserver/api/v1/goals/1/start')
+content = None, data = None, files = None, json = None, params = None
+headers = {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}
+cookies = None
+auth = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+follow_redirects = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+timeout = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+extensions = None
+
+    def request(  # type: ignore[override]
+        self,
+        method: str,
+        url: httpx._types.URLTypes,
+        *,
+        content: httpx._types.RequestContent | None = None,
+        data: _RequestData | None = None,
+        files: httpx._types.RequestFiles | None = None,
+        json: Any = None,
+        params: httpx._types.QueryParamTypes | None = None,
+        headers: httpx._types.HeaderTypes | None = None,
+        cookies: httpx._types.CookieTypes | None = None,
+        auth: httpx._types.AuthTypes | httpx._client.UseClientDefault = httpx._client.USE_CLIENT_DEFAULT,
+        follow_redirects: bool | httpx._client.UseClientDefault = httpx._client.USE_CLIENT_DEFAULT,
+        timeout: httpx._types.TimeoutTypes | httpx._client.UseClientDefault = httpx._client.USE_CLIENT_DEFAULT,
+        extensions: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        if timeout is not httpx.USE_CLIENT_DEFAULT:
+            warnings.warn(
+                "You should not use the 'timeout' argument with the TestClient. "
+                "See https://github.com/Kludex/starlette/issues/1108 for more information.",
+                StarletteDeprecationWarning,
+                stacklevel=2,
+            )
+        url = self._merge_url(url)
+>       return super().request(
+            method,
+            url,
+            content=content,
+            data=data,
+            files=files,
+            json=json,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            auth=auth,
+            follow_redirects=follow_redirects,
+            timeout=timeout,
+            extensions=extensions,
+        )
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\testclient.py:518: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+method = 'POST', url = URL('http://testserver/api/v1/goals/1/start')
+content = None, data = None, files = None, json = None, params = None
+headers = {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}
+cookies = None
+auth = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+follow_redirects = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+timeout = <httpx._client.UseClientDefault object at 0x00000261275B1400>
+extensions = None
+
+    def request(
+        self,
+        method: str,
+        url: URL | str,
+        *,
+        content: RequestContent | None = None,
+        data: RequestData | None = None,
+        files: RequestFiles | None = None,
+        json: typing.Any | None = None,
+        params: QueryParamTypes | None = None,
+        headers: HeaderTypes | None = None,
+        cookies: CookieTypes | None = None,
+        auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+        timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+        extensions: RequestExtensions | None = None,
+    ) -> Response:
+        """
+        Build and send a request.
+    
+        Equivalent to:
+    
+        ```python
+        request = client.build_request(...)
+        response = client.send(request, ...)
+        ```
+    
+        See `Client.build_request()`, `Client.send()` and
+        [Merging of configuration][0] for how the various parameters
+        are merged with client-level configuration.
+    
+        [0]: /advanced/clients/#merging-of-configuration
+        """
+        if cookies is not None:
+            message = (
+                "Setting per-request cookies=<...> is being deprecated, because "
+                "the expected behaviour on cookie persistence is ambiguous. Set "
+                "cookies directly on the client instance instead."
+            )
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+    
+        request = self.build_request(
+            method=method,
+            url=url,
+            content=content,
+            data=data,
+            files=files,
+            json=json,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            timeout=timeout,
+            extensions=extensions,
+        )
+>       return self.send(request, auth=auth, follow_redirects=follow_redirects)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_client.py:825: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+request = <Request('POST', 'http://testserver/api/v1/goals/1/start')>
+stream = False, auth = <httpx.Auth object at 0x000002612B94DDF0>
+follow_redirects = True
+
+    def send(
+        self,
+        request: Request,
+        *,
+        stream: bool = False,
+        auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+    ) -> Response:
+        """
+        Send a request.
+    
+        The request is sent as-is, unmodified.
+    
+        Typically you'll want to build one with `Client.build_request()`
+        so that any client-level configuration is merged into the request,
+        but passing an explicit `httpx.Request()` is supported as well.
+    
+        See also: [Request instances][0]
+    
+        [0]: /advanced/clients/#request-instances
+        """
+        if self._state == ClientState.CLOSED:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+    
+        self._state = ClientState.OPENED
+        follow_redirects = (
+            self.follow_redirects
+            if isinstance(follow_redirects, UseClientDefault)
+            else follow_redirects
+        )
+    
+        self._set_timeout(request)
+    
+        auth = self._build_request_auth(request, auth)
+    
+        response = self._send_handling_auth(
+            request,
+            auth=auth,
+            follow_redirects=follow_redirects,
+            history=[],
+        )
+        try:
+            if not stream:
+                response.read()
+    
+            return response
+    
+        except BaseException as exc:
+            response.close()
+>           raise exc
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_client.py:928: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.testclient.TestClient object at 0x000002612B6F6600>
+request = <Request('POST', 'http://testserver/api/v1/goals/1/start')>
+stream = False, auth = <httpx.Auth object at 0x000002612B94DDF0>
+follow_redirects = True
+
+    def send(
+        self,
+        request: Request,
+        *,
+        stream: bool = False,
+        auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+        follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+    ) -> Response:
+        """
+        Send a request.
+    
+        The request is sent as-is, unmodified.
+    
+        Typically you'll want to build one with `Client.build_request()`
+        so that any client-level configuration is merged into the request,
+        but passing an explicit `httpx.Request()` is supported as well.
+    
+        See also: [Request instances][0]
+    
+        [0]: /advanced/clients/#request-instances
+        """
+        if self._state == ClientState.CLOSED:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+    
+        self._state = ClientState.OPENED
+        follow_redirects = (
+            self.follow_redirects
+            if isinstance(follow_redirects, UseClientDefault)
+            else follow_redirects
+        )
+    
+        self._set_timeout(request)
+    
+        auth = self._build_request_auth(request, auth)
+    
+        response = self._send_handling_auth(
+            request,
+            auth=auth,
+            follow_redirects=follow_redirects,
+            history=[],
+        )
+        try:
+            if not stream:
+>               response.read()
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_client.py:922: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <Response [500 Internal Server Error]>
+
+    def read(self) -> bytes:
+        """
+        Read and return the response content.
+        """
+        if not hasattr(self, "_content"):
+>           self._content = b"".join(self.iter_bytes())
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_models.py:881: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <Response [500 Internal Server Error]>, chunk_size = None
+
+    def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
+        """
+        A byte-iterator over the decoded response content.
+        This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
+        """
+        if hasattr(self, "_content"):
+            chunk_size = len(self._content) if chunk_size is None else chunk_size
+            for i in range(0, len(self._content), max(chunk_size, 1)):
+                yield self._content[i : i + chunk_size]
+        else:
+            decoder = self._get_content_decoder()
+            chunker = ByteChunker(chunk_size=chunk_size)
+            with request_context(request=self._request):
+>               for raw_bytes in self.iter_raw():
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_models.py:897: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <Response [500 Internal Server Error]>, chunk_size = None
+
+    def iter_raw(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
+        """
+        A byte-iterator over the raw response content.
+        """
+        if self.is_stream_consumed:
+            raise StreamConsumed()
+        if self.is_closed:
+            raise StreamClosed()
+        if not isinstance(self.stream, SyncByteStream):
+            raise RuntimeError("Attempted to call a sync iterator on an async stream.")
+    
+        self.is_stream_consumed = True
+        self._num_bytes_downloaded = 0
+        chunker = ByteChunker(chunk_size=chunk_size)
+    
+        with request_context(request=self._request):
+>           for raw_stream_bytes in self.stream:
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_models.py:951: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <httpx._client.BoundSyncStream object at 0x000002612B94E510>
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+>       for chunk in self._stream:
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\httpx\_client.py:153: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    def iter_body() -> Generator[bytes, None, None]:
+        while True:
+            try:
+                body = portal.call(receive_body)
+            except anyio.EndOfStream:
+                break
+            if request.method != "HEAD" and body:
+                yield body
+>       exit_stack.close()
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\testclient.py:384: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <contextlib.ExitStack object at 0x000002612B9A4230>
+
+    def close(self):
+        """Immediately unwind the context stack."""
+>       self.__exit__(None, None, None)
+
+C:\Users\ygsx\miniconda3\Lib\contextlib.py:618: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <contextlib.ExitStack object at 0x000002612B9A4230>
+exc_details = (<class 'TypeError'>, TypeError('can only concatenate str (not "tuple") to str'), <traceback object at 0x000002612B9D8100>)
+
+    def __exit__(self, *exc_details):
+        received_exc = exc_details[0] is not None
+    
+        # We manipulate the exception state so it behaves as though
+        # we were actually nesting multiple with statements
+        frame_exc = sys.exc_info()[1]
+        def _fix_exception_context(new_exc, old_exc):
+            # Context may not be correct, so find the end of the chain
+            while 1:
+                exc_context = new_exc.__context__
+                if exc_context is None or exc_context is old_exc:
+                    # Context is already set correctly (see issue 20317)
+                    return
+                if exc_context is frame_exc:
+                    break
+                new_exc = exc_context
+            # Change the end of the chain to point to the exception
+            # we expect it to reference
+            new_exc.__context__ = old_exc
+    
+        # Callbacks are invoked in LIFO order to match the behaviour of
+        # nested context managers
+        suppressed_exc = False
+        pending_raise = False
+        while self._exit_callbacks:
+            is_sync, cb = self._exit_callbacks.pop()
+            assert is_sync
+            try:
+                if cb(*exc_details):
+                    suppressed_exc = True
+                    pending_raise = False
+                    exc_details = (None, None, None)
+            except:
+                new_exc_details = sys.exc_info()
+                # simulate the stack of exceptions by setting the context
+                _fix_exception_context(new_exc_details[1], exc_details[1])
+                pending_raise = True
+                exc_details = new_exc_details
+        if pending_raise:
+            try:
+                # bare "raise exc_details[1]" replaces our carefully
+                # set-up context
+                fixed_ctx = exc_details[1].__context__
+>               raise exc_details[1]
+
+C:\Users\ygsx\miniconda3\Lib\contextlib.py:610: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <contextlib.ExitStack object at 0x000002612B9A4230>
+exc_details = (<class 'TypeError'>, TypeError('can only concatenate str (not "tuple") to str'), <traceback object at 0x000002612B9D8100>)
+
+    def __exit__(self, *exc_details):
+        received_exc = exc_details[0] is not None
+    
+        # We manipulate the exception state so it behaves as though
+        # we were actually nesting multiple with statements
+        frame_exc = sys.exc_info()[1]
+        def _fix_exception_context(new_exc, old_exc):
+            # Context may not be correct, so find the end of the chain
+            while 1:
+                exc_context = new_exc.__context__
+                if exc_context is None or exc_context is old_exc:
+                    # Context is already set correctly (see issue 20317)
+                    return
+                if exc_context is frame_exc:
+                    break
+                new_exc = exc_context
+            # Change the end of the chain to point to the exception
+            # we expect it to reference
+            new_exc.__context__ = old_exc
+    
+        # Callbacks are invoked in LIFO order to match the behaviour of
+        # nested context managers
+        suppressed_exc = False
+        pending_raise = False
+        while self._exit_callbacks:
+            is_sync, cb = self._exit_callbacks.pop()
+            assert is_sync
+            try:
+>               if cb(*exc_details):
+                   ^^^^^^^^^^^^^^^^
+
+C:\Users\ygsx\miniconda3\Lib\contextlib.py:595: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+exc_type = None, _ = (None, None)
+
+    def close_app(exc_type: type[BaseException] | None, *_: Any) -> None:
+        if app_task is None:  # pragma: no cover - only if a signal interrupts start_task_soon()
+            portal.call(cancel_scope.cancel)
+            return
+        if not app_task.done():
+            portal.call(cancel_if_incomplete)
+        wait_futures([app_task])
+        self._open_requests.discard(abort)
+        if exc_type is None and self.raise_server_exceptions and (exception := app_task.exception()):
+>           raise exception
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\testclient.py:399: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <anyio.from_thread.BlockingPortal object at 0x000002612B6BE360>
+func = <function _TestClientTransport.handle_request.<locals>.run_app at 0x000002612B8E1080>
+args = (), kwargs = {}
+future = <Future at 0x2612b9a40e0 state=finished raised TypeError>
+
+    async def _call_func(
+        self,
+        func: Callable[[Unpack[PosArgsT]], Awaitable[T_Retval] | T_Retval],
+        args: tuple[Unpack[PosArgsT]],
+        kwargs: dict[str, Any],
+        future: Future[T_Retval],
+    ) -> None:
+        event_loop_thread_id = self._event_loop_thread_id
+    
+        def callback(f: Future[T_Retval]) -> None:
+            if f.cancelled():
+                if event_loop_thread_id == get_ident():
+                    scope.cancel("the future was cancelled")
+                elif event_loop_thread_id is not None:
+                    try:
+                        self._token.backend_class.run_sync_soon(
+                            scope.cancel,
+                            ("the future was cancelled",),
+                            self._token.native_token,
+                        )
+                    except RunFinishedError:
+                        # The target event loop is gone, so there's nothing left to
+                        # cancel or notify
+                        pass
+    
+        try:
+            retval_or_awaitable = func(*args, **kwargs)
+            if isawaitable(retval_or_awaitable):
+                with CancelScope() as scope:
+                    future.add_done_callback(callback)
+>                   retval = await retval_or_awaitable
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\anyio\from_thread.py:272: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    async def run_app() -> None:
+        try:
+            with cancel_scope:
+                async with body_tx:
+>                   await self.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\testclient.py:366: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.applications.FastAPI object at 0x000002612B5DFBF0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function _TestClientTransport.handle_request.<locals>.send at 0x000002612B867380>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.root_path:
+            scope["root_path"] = self.root_path
+        if scope["type"] == "lifespan":
+            from fastapi.telemetry._runtime import lifespan
+    
+            await lifespan(
+                config=self._telemetry,
+                app=super().__call__,
+                scope=scope,
+                receive=receive,
+                send=send,
+            )
+            return
+        if (
+            scope["type"] not in ("http", "websocket")
+            or "fastapi.telemetry" in scope
+            or not self._native_telemetry.enabled()
+        ):
+>           await super().__call__(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\applications.py:1222: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.applications.FastAPI object at 0x000002612B5DFBF0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function _TestClientTransport.handle_request.<locals>.send at 0x000002612B867380>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope["app"] = self
+        if self.middleware_stack is None:
+            self.middleware_stack = self.build_middleware_stack()
+>       await self.middleware_stack(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\applications.py:96: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.middleware.errors.ServerErrorMiddleware object at 0x000002612B7249B0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function _TestClientTransport.handle_request.<locals>.send at 0x000002612B867380>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+    
+        response_started = False
+    
+        async def _send(message: Message) -> None:
+            nonlocal response_started, send
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+            await self.app(scope, receive, _send)
+        except Exception as exc:
+            request = Request(scope)
+            if self.debug:
+                # In debug mode, return traceback responses.
+                response = await run_in_threadpool(self.debug_response, request, exc)
+            elif self.handler is None:
+                # Use our default 500 error handler.
+                response = self.error_response(request, exc)
+            else:
+                # Use an installed 500 error handler.
+                if is_async_callable(self.handler):
+                    response = await self.handler(request, exc)  # type: ignore[assignment, arg-type]
+                else:
+                    response = await run_in_threadpool(self.handler, request, exc)  # type: ignore[arg-type]
+    
+            if not response_started:
+                await response(scope, receive, send)
+    
+            # We always continue to raise the exception.
+            # This allows servers to log the error, or allows test clients
+            # to optionally raise the error within the test case.
+>           raise exc
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\middleware\errors.py:186: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.middleware.errors.ServerErrorMiddleware object at 0x000002612B7249B0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function _TestClientTransport.handle_request.<locals>.send at 0x000002612B867380>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+    
+        response_started = False
+    
+        async def _send(message: Message) -> None:
+            nonlocal response_started, send
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+>           await self.app(scope, receive, _send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\middleware\errors.py:164: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.telemetry._asgi.ExceptionTelemetryMiddleware object at 0x000002612B7240E0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function ServerErrorMiddleware.__call__.<locals>._send at 0x000002612B8CA660>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+>           await self.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\telemetry\_asgi.py:164: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi._body_limit.AppBodyLimitMiddleware object at 0x000002612B724A70>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function ServerErrorMiddleware.__call__.<locals>._send at 0x000002612B8CA660>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if MAX_BODY_SIZE_SCOPE_KEY not in scope:
+>           await self.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\_body_limit.py:80: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.middleware.cors.CORSMiddleware object at 0x000002612B724740>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function ServerErrorMiddleware.__call__.<locals>._send at 0x000002612B8CA660>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":  # pragma: no cover
+            await self.app(scope, receive, send)
+            return
+    
+        method = scope["method"]
+        headers = Headers(scope=scope)
+        origin = headers.get("origin")
+    
+        if origin is not None and method == "OPTIONS" and "access-control-request-method" in headers:
+            response = self.preflight_response(request_headers=headers)
+            await response(scope, receive, send)
+            return
+    
+>       await self.simple_response(scope, receive, send, request_headers=headers)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\middleware\cors.py:91: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.middleware.cors.CORSMiddleware object at 0x000002612B724740>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = functools.partial(<bound method CORSMiddleware.send of <starlette.middleware.cors.CORSMiddleware object at 0x000002612...I6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}))
+request_headers = Headers({'host': 'testserver', 'content-length': '0', 'accept': '*/*', 'accept-encoding': 'gzip, deflate', 'connection...CI6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'})
+
+    async def simple_response(self, scope: Scope, receive: Receive, send: Send, request_headers: Headers) -> None:
+        send = functools.partial(self.send, send=send, request_headers=request_headers)
+>       await self.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\middleware\cors.py:149: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <starlette.middleware.exceptions.ExceptionMiddleware object at 0x000002612B724C20>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = functools.partial(<bound method CORSMiddleware.send of <starlette.middleware.cors.CORSMiddleware object at 0x000002612...I6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}))
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+    
+        scope["starlette.exception_handlers"] = (
+            self._exception_handlers,
+            self._status_handlers,
+        )
+    
+        conn: Request | WebSocket
+        if scope["type"] == "http":
+            conn = Request(scope, receive, send)
+        else:
+            conn = WebSocket(scope, receive, send)
+    
+>       await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\middleware\exceptions.py:63: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = functools.partial(<bound method CORSMiddleware.send of <starlette.middleware.cors.CORSMiddleware object at 0x000002612...I6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}))
+
+    async def wrapped_app(scope: Scope, receive: Receive, send: Send) -> None:
+        response_started = False
+    
+        async def sender(message: Message) -> None:
+            nonlocal response_started
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+            await app(scope, receive, sender)
+        except Exception as exc:
+            handler = None
+    
+            if isinstance(exc, HTTPException):
+                handler = status_handlers.get(exc.status_code)
+    
+            if handler is None:
+                handler = _lookup_exception_handler(exception_handlers, exc)
+    
+            if handler is None:
+>               raise exc
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\_exception_handler.py:53: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = functools.partial(<bound method CORSMiddleware.send of <starlette.middleware.cors.CORSMiddleware object at 0x000002612...I6IkpXVCJ9.eyJzdWIiOiIxIiwiaWF0IjoxNzk4MDQ2NTkzLCJleHAiOjE3OTgxMzI5OTN9.BJz5_K8rQ2dBVvKYFB0CatyyvdoP4hIoW2rf7LjGIh0'}))
+
+    async def wrapped_app(scope: Scope, receive: Receive, send: Send) -> None:
+        response_started = False
+    
+        async def sender(message: Message) -> None:
+            nonlocal response_started
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+>           await app(scope, receive, sender)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\_exception_handler.py:42: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.middleware.asyncexitstack.AsyncExitStackMiddleware object at 0x000002612B724BF0>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async with AsyncExitStack() as stack:
+            scope[self.context_name] = stack
+>           await self.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\middleware\asyncexitstack.py:18: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.routing.APIRouter object at 0x000002612B607410>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        The main entry point to the Router class.
+        """
+>       await self.middleware_stack(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\routing.py:697: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.routing.APIRouter object at 0x000002612B607410>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def app(self, scope: Scope, receive: Receive, send: Send) -> None:
+        assert scope["type"] in ("http", "websocket", "lifespan")
+    
+        _apply_router_form_limits(scope, self.form_limits)
+        if "router" not in scope:
+            scope["router"] = self
+    
+        if scope["type"] == "lifespan":
+            await self.lifespan(scope, receive, send)
+            return
+    
+        partial: tuple[BaseRoute, Scope] | None = None
+        for route in self.routes:
+            match, child_scope = route.matches(scope)
+            if match == Match.FULL:
+                _update_scope(scope, child_scope)
+                _route_selected(
+                    scope=scope,
+                    path=getattr(route, "path_format", None),
+                    mount=isinstance(route, routing.Mount),
+                )
+>               await route.handle(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:2969: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = _IncludedRouter(original_router=<fastapi.routing.APIRouter object at 0x0000026128E05100>, include_context=_RouterInclu...cy_overrides_provider=<fastapi.applications.FastAPI object at 0x000002612B5DFBF0>, max_body_size=None, form_limits={}))
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        _apply_router_form_limits(scope, self.include_context.form_limits)
+        _get_fastapi_scope(scope)[_FASTAPI_INCLUDED_ROUTER_KEY] = self
+>       await self.original_router.handle(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:1926: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <fastapi.routing.APIRouter object at 0x0000026128E05100>
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        included_router = _get_scope_included_router(scope)
+        if (
+            isinstance(included_router, _IncludedRouter)
+            and included_router.original_router is self
+        ):
+>           await included_router._handle_selected(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:3055: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = _IncludedRouter(original_router=<fastapi.routing.APIRouter object at 0x0000026128E05100>, include_context=_RouterInclu...cy_overrides_provider=<fastapi.applications.FastAPI object at 0x000002612B5DFBF0>, max_body_size=None, form_limits={}))
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def _handle_selected(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        match, child_scope, route, effective_context = self._match(scope)
+        if match == Match.NONE or route is None:
+            default = wrap_app_with_body_limit(
+                self.original_router.default, self.include_context.max_body_size
+            )
+            await default(scope, receive, send)
+            return
+        _update_scope(scope, child_scope)
+        if isinstance(route, _IncludedRouter):
+            await route.handle(scope, receive, send)
+            return
+        if effective_context is not None:
+            _route_selected(
+                scope=scope,
+                path=getattr(effective_context.starlette_route, "path_format", None)
+                or effective_context.path_format,
+                mount=isinstance(route, routing.Mount),
+            )
+            _get_fastapi_scope(scope)[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                effective_context
+            )
+            original_route = effective_context.original_route
+            if isinstance(original_route, APIRoute):
+                scope["route"] = original_route
+>               await original_route.handle(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:1955: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = APIRoute(path='/goals/{goal_id}/start', name='start_goal', methods=['POST'])
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        effective_context = _get_scope_effective_route_context(scope)
+        if effective_context is not None and effective_context.original_route is self:
+            methods = effective_context.methods
+            if methods and scope["method"] not in methods:
+                headers = {"Allow": ", ".join(methods)}
+                if "app" in scope:
+                    raise HTTPException(status_code=405, headers=headers)
+                response = PlainTextResponse(
+                    "Method Not Allowed", status_code=405, headers=headers
+                )
+                await response(scope, receive, send)
+                return
+            assert effective_context.app is not None
+>           await effective_context.app(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:1379: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive, send)
+    
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            # Starts customization
+            response_awaited = False
+            async with AsyncExitStack() as request_stack:
+                scope["fastapi_inner_astack"] = request_stack
+                async with AsyncExitStack() as function_stack:
+                    scope["fastapi_function_astack"] = function_stack
+                    response = await f(request)
+                await response(scope, receive, send)
+                # Continues customization
+                response_awaited = True
+            if not response_awaited:
+                raise FastAPIError(
+                    "Response not awaited. There's a high chance that the "
+                    "application code is raising an exception and a dependency with yield "
+                    "has a block with a bare except, or a block with except Exception, "
+                    "and is not raising the exception again. Read more about it in the "
+                    "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
+                )
+    
+        # Same as in Starlette
+>       await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:179: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def wrapped_app(scope: Scope, receive: Receive, send: Send) -> None:
+        response_started = False
+    
+        async def sender(message: Message) -> None:
+            nonlocal response_started
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+            await app(scope, receive, sender)
+        except Exception as exc:
+            handler = None
+    
+            if isinstance(exc, HTTPException):
+                handler = status_handlers.get(exc.status_code)
+    
+            if handler is None:
+                handler = _lookup_exception_handler(exception_handlers, exc)
+    
+            if handler is None:
+>               raise exc
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\_exception_handler.py:53: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B8C9300>
+
+    async def wrapped_app(scope: Scope, receive: Receive, send: Send) -> None:
+        response_started = False
+    
+        async def sender(message: Message) -> None:
+            nonlocal response_started
+    
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+    
+        try:
+>           await app(scope, receive, sender)
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\_exception_handler.py:42: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/api/v1/goals/1/start', ...}
+receive = <function _TestClientTransport.handle_request.<locals>.receive at 0x000002612B8671A0>
+send = <function wrap_app_handling_exceptions.<locals>.wrapped_app.<locals>.sender at 0x000002612B94B6A0>
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        # Starts customization
+        response_awaited = False
+        async with AsyncExitStack() as request_stack:
+            scope["fastapi_inner_astack"] = request_stack
+            async with AsyncExitStack() as function_stack:
+                scope["fastapi_function_astack"] = function_stack
+>               response = await f(request)
+                           ^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:165: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+request = <starlette.requests.Request object at 0x000002612B9A4260>
+
+    async def app(request: Request) -> Response:
+        telemetry_data = get_telemetry_data()
+        if telemetry_data is not None:
+            telemetry_data.request = request
+        response: Response | None = None
+        file_stack = request.scope.get("fastapi_middleware_astack")
+        assert isinstance(file_stack, AsyncExitStack), (
+            "fastapi_middleware_astack not found in request scope"
+        )
+    
+        # Extract endpoint context for error messages
+        endpoint_ctx = (
+            _extract_endpoint_context(dependant.call)
+            if dependant.call
+            else EndpointContext()
+        )
+    
+        if dependant.path:
+            # For mounted sub-apps, include the mount path prefix
+            mount_path = request.scope.get("root_path", "").rstrip("/")
+            endpoint_ctx["path"] = f"{request.method} {mount_path}{dependant.path}"
+    
+        # Read body and auto-close files
+        try:
+            body: Any = Undefined
+            if body_field:
+                if is_body_form:
+                    limits = _resolve_form_limits(
+                        request.scope.get(_FASTAPI_SCOPE_KEY, {}), form_limits
+                    )
+                    body = await request.form(**limits)
+                    file_stack.push_async_callback(body.close)
+                else:
+                    body_bytes = await request.body()
+                    if body_bytes:
+                        json_body: Any = Undefined
+                        content_type_value = request.headers.get("content-type")
+                        if not content_type_value:
+                            if not actual_strict_content_type:
+                                json_body = await request.json()
+                        else:
+                            message = email.message.Message()
+                            message["content-type"] = content_type_value
+                            if message.get_content_maintype() == "application":
+                                subtype = message.get_content_subtype()
+                                if subtype == "json" or subtype.endswith("+json"):
+                                    json_body = await request.json()
+                        if json_body is not Undefined:
+                            body = json_body
+                        else:
+                            body = body_bytes
+        except json.JSONDecodeError as e:
+            validation_error = RequestValidationError(
+                [
+                    {
+                        "type": "json_invalid",
+                        "loc": ("body", e.pos),
+                        "msg": "JSON decode error",
+                        "input": {},
+                        "ctx": {"error": e.msg},
+                    }
+                ],
+                body=e.doc,
+                endpoint_ctx=endpoint_ctx,
+            )
+            _validation_failed(validation_error)
+            raise validation_error from e
+        except HTTPException:
+            # If a middleware raises an HTTPException, it should be raised again
+            raise
+        except Exception as e:
+            if MAX_BODY_SIZE_SCOPE_KEY in request.scope and (
+                error := get_body_limit_error(e)
+            ):
+                raise error from e
+            http_error = HTTPException(
+                status_code=400, detail="There was an error parsing the body"
+            )
+            raise http_error from e
+    
+        if telemetry_data is not None:
+            telemetry_data.body = None if body is Undefined else body
+    
+        # Solve dependencies and run path operation function, auto-closing dependencies
+        errors: list[Any] = []
+        async_exit_stack = request.scope.get("fastapi_inner_astack")
+        assert isinstance(async_exit_stack, AsyncExitStack), (
+            "fastapi_inner_astack not found in request scope"
+        )
+        with _operation(name="dependencies", function=dependant.call):
+            solved_result = await solve_dependencies(
+                request=request,
+                dependant=dependant,
+                body=body,
+                dependency_overrides_provider=dependency_overrides_provider,
+                async_exit_stack=async_exit_stack,
+                embed_body_fields=embed_body_fields,
+            )
+            if telemetry_data is not None:
+                telemetry_data.values = solved_result.values
+                telemetry_data.errors = solved_result.errors
+        errors = solved_result.errors
+        assert dependant.call  # For types
+        if not errors:
+            # Shared serializer for stream items (JSONL and SSE).
+            # Validates against stream_item_field when set, then
+            # serializes to JSON bytes.
+            def _serialize_data(data: Any) -> bytes:
+                if stream_item_field:
+                    value, errors_ = stream_item_field.validate(
+                        data, {}, loc=("response",)
+                    )
+                    if errors_:
+                        ctx = endpoint_ctx or EndpointContext()
+                        raise ResponseValidationError(
+                            errors=errors_,
+                            body=data,
+                            endpoint_ctx=ctx,
+                        )
+                    return stream_item_field.serialize_json(
+                        value,
+                        include=response_model_include,
+                        exclude=response_model_exclude,
+                        by_alias=response_model_by_alias,
+                        exclude_unset=response_model_exclude_unset,
+                        exclude_defaults=response_model_exclude_defaults,
+                        exclude_none=response_model_exclude_none,
+                    )
+                else:
+                    data = jsonable_encoder(data)
+                    return json.dumps(_normalize_non_finite_floats(data)).encode(
+                        "utf-8"
+                    )
+    
+            if is_sse_stream:
+                # Generator endpoint: stream as Server-Sent Events
+                gen = dependant.call(**solved_result.values)
+    
+                def _serialize_sse_item(item: Any) -> bytes:
+                    if isinstance(item, ServerSentEvent):
+                        # User controls the event structure.
+                        # Serialize the data payload if present.
+                        # For ServerSentEvent items we skip stream_item_field
+                        # validation (the user may mix types intentionally).
+                        if item.raw_data is not None:
+                            data_str: str | None = item.raw_data
+                        elif item.data is not None:
+                            if hasattr(item.data, "model_dump_json"):
+                                data_str = item.data.model_dump_json()
+                            else:
+                                data_str = json.dumps(
+                                    _normalize_non_finite_floats(
+                                        jsonable_encoder(item.data)
+                                    )
+                                )
+                        else:
+                            data_str = None
+                        return format_sse_event(
+                            data_str=data_str,
+                            event=item.event,
+                            id=item.id,
+                            retry=item.retry,
+                            comment=item.comment,
+                        )
+                    else:
+                        # Plain object: validate + serialize via
+                        # stream_item_field (if set) and wrap in data field
+                        return format_sse_event(
+                            data_str=_serialize_data(item).decode("utf-8")
+                        )
+    
+                if _is_async_gen_callable(dependant.call):
+                    sse_aiter: AsyncIterator[Any] = gen.__aiter__()
+                else:
+                    sse_aiter = iterate_in_threadpool(gen)
+    
+                @asynccontextmanager
+                async def _sse_producer_cm() -> AsyncGenerator[
+                    ObjectReceiveStream[bytes]
+                ]:
+                    # Use a memory stream to decouple generator iteration
+                    # from the keepalive timer. A producer task pulls items
+                    # from the generator independently, so
+                    # `anyio.fail_after` never wraps the generator's
+                    # `__anext__` directly - avoiding CancelledError that
+                    # would finalize the generator and also working for sync
+                    # generators running in a thread pool.
+                    #
+                    # This context manager is entered on the request-scoped
+                    # AsyncExitStack so its __aexit__ (which cancels the
+                    # task group) is called by the exit stack after the
+                    # streaming response completes — not by async generator
+                    # finalization via GeneratorExit.
+                    # Ref: https://peps.python.org/pep-0789/
+                    send_stream, receive_stream = anyio.create_memory_object_stream[
+                        bytes
+                    ](max_buffer_size=1)
+    
+                    async def _producer() -> None:
+                        async with send_stream:
+                            async for raw_item in sse_aiter:
+                                await send_stream.send(_serialize_sse_item(raw_item))
+    
+                    send_keepalive, receive_keepalive = (
+                        anyio.create_memory_object_stream[bytes](max_buffer_size=1)
+                    )
+    
+                    async def _keepalive_inserter() -> None:
+                        """Read from the producer and forward to the output,
+                        inserting keepalive comments on timeout."""
+                        async with send_keepalive, receive_stream:
+                            try:
+                                while True:
+                                    try:
+                                        with anyio.fail_after(_PING_INTERVAL):
+                                            data = await receive_stream.receive()
+                                        await send_keepalive.send(data)
+                                    except TimeoutError:
+                                        await send_keepalive.send(KEEPALIVE_COMMENT)
+                            except anyio.EndOfStream:
+                                pass
+    
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(_producer)
+                        tg.start_soon(_keepalive_inserter)
+                        yield receive_keepalive
+                        tg.cancel_scope.cancel()
+    
+                # Enter the SSE context manager on the request-scoped
+                # exit stack. The stack outlives the streaming response,
+                # so __aexit__ runs via proper structured teardown, not
+                # via GeneratorExit thrown into an async generator.
+                sse_receive_stream = await async_exit_stack.enter_async_context(
+                    _sse_producer_cm()
+                )
+                # Ensure the receive stream is closed when the exit stack
+                # unwinds, preventing ResourceWarning from __del__.
+                async_exit_stack.push_async_callback(sse_receive_stream.aclose)
+    
+                async def _sse_with_checkpoints(
+                    stream: ObjectReceiveStream[bytes],
+                ) -> AsyncIterator[bytes]:
+                    async for data in stream:
+                        yield data
+                        # Guarantee a checkpoint so cancellation can be
+                        # delivered even when the producer is faster than
+                        # the consumer and receive() never suspends.
+                        await anyio.sleep(0)
+    
+                sse_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
+                    _sse_with_checkpoints(sse_receive_stream)
+                )
+    
+                response_args = _build_response_args(
+                    status_code=status_code, solved_result=solved_result
+                )
+                response = StreamingResponse(
+                    sse_stream_content,
+                    media_type="text/event-stream",
+                    **response_args,
+                )
+                response.headers["Cache-Control"] = "no-cache"
+                # For Nginx proxies to not buffer server sent events
+                response.headers["X-Accel-Buffering"] = "no"
+                response.headers.raw.extend(solved_result.response.headers.raw)
+            elif is_json_stream:
+                # Generator endpoint: stream as JSONL
+                gen = dependant.call(**solved_result.values)
+    
+                def _serialize_item(item: Any) -> bytes:
+                    return _serialize_data(item) + b"\n"
+    
+                if _is_async_gen_callable(dependant.call):
+    
+                    async def _async_stream_jsonl() -> AsyncIterator[bytes]:
+                        async for item in gen:
+                            yield _serialize_item(item)
+                            # To allow for cancellation to trigger
+                            # Ref: https://github.com/fastapi/fastapi/issues/14680
+                            await anyio.sleep(0)
+    
+                    jsonl_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
+                        _async_stream_jsonl()
+                    )
+                else:
+    
+                    def _sync_stream_jsonl() -> Iterator[bytes]:
+                        for item in gen:  # ty: ignore[not-iterable]
+                            yield _serialize_item(item)
+    
+                    jsonl_stream_content = _sync_stream_jsonl()
+    
+                response_args = _build_response_args(
+                    status_code=status_code, solved_result=solved_result
+                )
+                response = StreamingResponse(
+                    jsonl_stream_content,
+                    media_type="application/jsonl",
+                    **response_args,
+                )
+                response.headers.raw.extend(solved_result.response.headers.raw)
+            elif _is_async_gen_callable(dependant.call) or _is_gen_callable(
+                dependant.call
+            ):
+                # Raw streaming with explicit response_class (e.g. StreamingResponse)
+                gen = dependant.call(**solved_result.values)
+                if _is_async_gen_callable(dependant.call):
+    
+                    async def _async_stream_raw(
+                        async_gen: AsyncIterator[Any],
+                    ) -> AsyncIterator[Any]:
+                        async for chunk in async_gen:
+                            yield chunk
+                            # To allow for cancellation to trigger
+                            # Ref: https://github.com/fastapi/fastapi/issues/14680
+                            await anyio.sleep(0)
+    
+                    gen = _async_stream_raw(gen)
+                response_args = _build_response_args(
+                    status_code=status_code, solved_result=solved_result
+                )
+                response = actual_response_class(content=gen, **response_args)
+                response.headers.raw.extend(solved_result.response.headers.raw)
+            else:
+>               raw_response = await run_endpoint_function(
+                    dependant=dependant,
+                    values=solved_result.values,
+                    is_coroutine=is_coroutine,
+                )
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:769: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+dependant = Dependant(path_params=[ModelField(field_info=Path(PydanticUndefined), name='goal_id', mode='validation', config=None)]...ne, parent_oauth_scopes=None, use_cache=True, path='/api/v1/goals/{goal_id}/start', scope='function', concurrency=None)
+values = {'user': <app.models.User object at 0x000002612B9A57F0>, 'db': <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>}
+is_coroutine = False
+
+    async def run_endpoint_function(
+        *, dependant: Dependant, values: dict[str, Any], is_coroutine: bool
+    ) -> Any:
+        # Only called by get_request_handler. Has been split into its own function to
+        # facilitate profiling endpoints, since inner functions are harder to profile.
+        assert dependant.call is not None, "dependant.call must be a function"
+    
+        if is_coroutine:
+            with _operation(name="endpoint", function=dependant.call):
+                return await dependant.call(**values)
+        else:
+>           return await run_in_threadpool(
+                _run_sync_endpoint, function=dependant.call, arguments=values
+            )
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\routing.py:390: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+func = functools.partial(<function _run_sync_endpoint at 0x000002612887F4C0>, function=<function start_goal at 0x000002612B2F...ion object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>})
+args = ()
+kwargs = {'function': <function start_goal at 0x000002612B2F4B80>, 'arguments': {'user': <app.models.User object at 0x000002612...ion object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>}}
+
+    async def run_in_threadpool(func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        func = functools.partial(func, *args, **kwargs)
+>       return await anyio.to_thread.run_sync(func)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\starlette\concurrency.py:34: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+func = functools.partial(<function _run_sync_endpoint at 0x000002612887F4C0>, function=<function start_goal at 0x000002612B2F...ion object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>})
+abandon_on_cancel = False, cancellable = None, limiter = None, args = ()
+
+    async def run_sync(
+        func: Callable[[Unpack[PosArgsT]], T_Retval],
+        *args: Unpack[PosArgsT],
+        abandon_on_cancel: bool = False,
+        cancellable: bool | None = None,
+        limiter: CapacityLimiter | None = None,
+    ) -> T_Retval:
+        """
+        Call the given function with the given arguments in a worker thread.
+    
+        If the ``abandon_on_cancel`` option is enabled and the task waiting for its
+        completion is cancelled, the thread will still run its course but its
+        return value (or any raised exception) will be ignored.
+    
+        :param func: a callable
+        :param args: positional arguments for the callable
+        :param abandon_on_cancel: ``True`` to abandon the thread (leaving it to run
+            unchecked on own) if the host task is cancelled, ``False`` to ignore
+            cancellations in the host task until the operation has completed in the worker
+            thread
+        :param cancellable: deprecated alias of ``abandon_on_cancel``; will override
+            ``abandon_on_cancel`` if both parameters are passed
+        :param limiter: capacity limiter to use to limit the total amount of threads running
+            (if omitted, the default limiter is used)
+        :raises NoEventLoopError: if no supported asynchronous event loop is running in the
+            current thread
+        :return: an awaitable that yields the return value of the function.
+    
+        """
+        if cancellable is not None:
+            abandon_on_cancel = cancellable
+            warn(
+                "The `cancellable=` keyword argument to `anyio.to_thread.run_sync` is "
+                "deprecated since AnyIO 4.1.0; use `abandon_on_cancel=` instead",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+    
+>       return await get_async_backend().run_sync_in_worker_thread(
+            func, args, abandon_on_cancel=abandon_on_cancel, limiter=limiter
+        )
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\anyio\to_thread.py:65: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cls = <class 'anyio._backends._asyncio.AsyncIOBackend'>
+func = functools.partial(<function _run_sync_endpoint at 0x000002612887F4C0>, function=<function start_goal at 0x000002612B2F...ion object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>})
+args = (), abandon_on_cancel = False, limiter = None
+
+    @classmethod
+    async def run_sync_in_worker_thread(  # type: ignore[return]
+        cls,
+        func: Callable[[Unpack[PosArgsT]], T_Retval],
+        args: tuple[Unpack[PosArgsT]],
+        abandon_on_cancel: bool = False,
+        limiter: BaseCapacityLimiter | None = None,
+    ) -> T_Retval:
+        await cls.checkpoint()
+    
+        # If this is the first run in this event loop thread, set up the necessary
+        # variables
+        try:
+            idle_workers = _threadpool_idle_workers.get()
+            workers = _threadpool_workers.get()
+        except LookupError:
+            idle_workers = deque()
+            workers = set()
+            _threadpool_idle_workers.set(idle_workers)
+            _threadpool_workers.set(workers)
+    
+        async with limiter or cls.current_default_thread_limiter():
+            with CancelScope(shield=not abandon_on_cancel) as scope:
+                future = asyncio.Future[T_Retval]()
+                root_task = find_root_task()
+                if not idle_workers:
+                    worker = WorkerThread(root_task, workers, idle_workers)
+                    worker.start()
+                    workers.add(worker)
+                    root_task.add_done_callback(worker.stop, context=Context())
+                else:
+                    worker = idle_workers.pop()
+    
+                    # Prune any other workers that have been idle for MAX_IDLE_TIME
+                    # seconds or longer
+                    now = cls.current_time()
+                    while idle_workers:
+                        if (
+                            now - idle_workers[0].idle_since
+                            < WorkerThread.MAX_IDLE_TIME
+                        ):
+                            break
+    
+                        expired_worker = idle_workers.popleft()
+                        expired_worker.root_task.remove_done_callback(
+                            expired_worker.stop
+                        )
+                        expired_worker.stop()
+    
+                context = copy_context()
+                context.run(set_current_async_library, None)
+                if abandon_on_cancel or scope._parent_scope is None:
+                    worker_scope = scope
+                else:
+                    worker_scope = scope._parent_scope
+    
+                worker.queue.put_nowait((context, func, args, future, worker_scope))
+>               return await future
+                       ^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\anyio\_backends\_asyncio.py:2779: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <WorkerThread(AnyIO worker thread, started daemon 17192)>
+
+    def run(self) -> None:
+        with claim_worker_thread(AsyncIOBackend, self.loop):
+            while True:
+                item = self.queue.get()
+                if item is None:
+                    # Shutdown command received
+                    return
+    
+                context, func, args, future, cancel_scope = item
+                result = None
+                exception: BaseException | None = None
+                if not future.cancelled():
+                    threadlocals.current_cancel_scope = cancel_scope
+                    try:
+>                       result = context.run(func, *args)
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\anyio\_backends\_asyncio.py:1124: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+function = <function start_goal at 0x000002612B2F4B80>
+arguments = {'user': <app.models.User object at 0x000002612B9A57F0>, 'db': <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>, 'goal_id': 1, 'request': <starlette.requests.Request object at 0x000002612B9A4260>}
+
+    def _run_sync_endpoint(
+        *, function: Callable[..., Any], arguments: dict[str, Any]
+    ) -> Any:
+        with _operation(name="endpoint", function=function):
+>           return function(**arguments)
+                   ^^^^^^^^^^^^^^^^^^^^^
+
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\telemetry\_api.py:251: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+goal_id = 1, request = <starlette.requests.Request object at 0x000002612B9A4260>
+user = <app.models.User object at 0x000002612B9A57F0>
+db = <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>
+
+    @router.post("/goals/{goal_id}/start")
+    def start_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+>       goal_svc.start_goal(
+            db, user, goal_id,
+            settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+        )
+
+app\api\v1\routes.py:786: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+args = (<sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>, <app.models.User object at 0x000002612B9A57F0>, 1)
+kwargs = {'settings': Settings(app_name='Orbit', database_url='sqlite:///C:\\Users\\ygsx\\AppData\\Local\\Temp\\pytest-of-ygsx\...h_timeout_seconds=600.0, dispatch_hold_seconds=120.0), 'transport': <httpx.MockTransport object at 0x000002612B8DCF80>}
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with goal_lock:
+>           return fn(*args, **kwargs)
+                   ^^^^^^^^^^^^^^^^^^^
+
+app\services\locks.py:14: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+db = <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>
+user = <app.models.User object at 0x000002612B9A57F0>, goal_id = 1
+settings = Settings(app_name='Orbit', database_url='sqlite:///C:\\Users\\ygsx\\AppData\\Local\\Temp\\pytest-of-ygsx\\pytest-99\\t..._timeout_seconds=20.0, ssh_poll_interval_seconds=5.0, remote_launch_timeout_seconds=600.0, dispatch_hold_seconds=120.0)
+transport = <httpx.MockTransport object at 0x000002612B8DCF80>
+
+    @with_goal_lock
+    def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transport=None) -> Goal:
+        goal = get_owned_goal(db, user, goal_id)
+        _ensure_no_pending(goal)
+        if goal.state != "待开始":
+            raise _transition_error(goal, "开始研究")
+        if not db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id)):
+            raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置")
+        goal.state = "研究中"
+        _log(goal, "开始研究")
+>       add_file = fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+app\services\goals.py:523: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+session = <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>
+goal = <app.models.Goal object at 0x000002612B9A6120>
+project = <app.models.Project object at 0x000002612B94E600>
+settings = Settings(app_name='Orbit', database_url='sqlite:///C:\\Users\\ygsx\\AppData\\Local\\Temp\\pytest-of-ygsx\\pytest-99\\t..._timeout_seconds=20.0, ssh_poll_interval_seconds=5.0, remote_launch_timeout_seconds=600.0, dispatch_hold_seconds=120.0)
+transport = <httpx.MockTransport object at 0x000002612B8DCF80>
+raise_on_agent_error = True, respect_hold = False
+
+    def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
+                  raise_on_agent_error: bool = False, respect_hold: bool = True) -> int:
+        """按并发补齐在途实验。
+    
+        Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
+        - 请求路径（raise_on_agent_error=True）抛 502，由接口返回具体错误；
+        - 后台 tick 路径记录错误日志并跳过本轮派发（5 秒内不重复请求，避免刷屏）。
+    
+        项目绑定 SSH 训练环境（project.env_id 且环境存在）时进入真实模式：工作目录在远端创建，
+        工作区 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
+        记一条日志并回退为模拟模式。
+        """
+        from app.models import TrainingEnv
+        from app.services import agent as agent_svc
+        from app.services.agent import coordinator_dispatch, plan_ideas
+        from app.services.prompts import build_task_prompt
+    
+        project = project or goal.project
+        exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+        if respect_hold and goal.dispatch_hold_until is not None:
+            if utcnow() < goal.dispatch_hold_until:
+                return 0
+            goal.dispatch_hold_until = None
+        live = [e for e in exps if e.state == "running"]
+        agent_ideas = plan_ideas(session, goal.id)
+        real_env = session.get(TrainingEnv, project.env_id) if project.env_id else None
+        real = real_env is not None
+        if project.env_id and real_env is None:
+            _goal_log_insert(goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True)
+        limit = goal.n
+        if real and isinstance(real_env.max_parallel, int) and real_env.max_parallel > 0:
+            limit = min(limit, real_env.max_parallel)
+        if real and time.monotonic() < _REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0):
+            return 0
+        added = 0
+        while (
+            goal.state == "研究中"
+            and len(live) < limit
+            and controls.pending_action(goal.id) not in ("pause", "terminate")
+        ):
+            slot = 1
+            used = {e.slot for e in live} | set(goal.held or [])
+            while slot in used and slot <= max(goal.n, 50):
+                slot += 1
+            if slot > goal.n:
+                break
+            serial = goal.serial + 1
+            device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+            parent = next((e for e in exps if e.serial == goal.top), None)
+            # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
+            is_warm = False if real else bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
+            model_idea = None
+            agent_run = None
+            if settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+                if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
+                    break
+                fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
+                               tuple(goal.slots or []), tuple((e.serial, e.state, e.remote_status) for e in live))
+                previous = _decision_wait.get(goal.id)
+                if previous and previous[0] == fingerprint and previous[1] > time.monotonic() and not raise_on_agent_error:
+                    break
+                _decision_wait.pop(goal.id, None)
+>               model_idea, agent_run = coordinator_dispatch(
+                    session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
+                    warm_flag=is_warm, settings=settings, transport=transport
+                )
+
+app\services\sim.py:1042: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+db = <sqlalchemy.orm.session.Session object at 0x000002612B9A4EC0>
+goal = <app.models.Goal object at 0x000002612B974B90>, serial = 1, slot = 1
+device = 'CPU', warm_flag = False
+settings = Settings(app_name='Orbit', database_url='sqlite:///C:\\Users\\ygsx\\AppData\\Local\\Temp\\pytest-of-ygsx\\pytest-99\\t..._timeout_seconds=20.0, ssh_poll_interval_seconds=5.0, remote_launch_timeout_seconds=600.0, dispatch_hold_seconds=120.0)
+transport = <httpx.MockTransport object at 0x000002612B8DCF80>
+
+    def coordinator_dispatch(
+        db: Session,
+        goal: Goal,
+        *,
+        serial: int,
+        slot: int,
+        device: str,
+        warm_flag: bool,
+        settings,
+        transport=None,
+    ) -> tuple[dict | None, AgentRun | None]:
+        """让协调者模型为这一次派发指定唯一实验改动；返回 (idea, run)。
+    
+        开关关闭或未配置时返回 (None, None)；已配置但调用失败返回 (None, run[status=error])，
+        由调用方报错（不降级为内置轮换或规划列表）。
+        """
+        if not agent_roles_enabled(settings):
+            return None, None
+        project = goal.project
+        user_id = project.owner_id
+        found = sim_agent(settings, db, user_id, transport)
+        if not found:
+            return None, None
+        client, cfg, opts = found
+        from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
+    
+        domain = project.domain
+        # 全量历史：包含全部已完成实验（含无指标的失败/中断），由总结承载，不再只取最近 12/5 条
+        exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+        hist_all = [e for e in exps if e.serial < serial and e.state != "running"]
+        hist = sorted(hist_all, key=lambda e: e.serial, reverse=True)[:5]
+        knowledge = db.scalars(
+            select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(5)
+        ).all()
+        summary = history_summary.history_summary_payload(
+            db, goal, settings=settings, transport=transport, up_to_serial=serial - 1,
+            client=client, cfg=cfg, opts=opts,
+        )
+        plan_run = latest_ok_plan(db, goal.id)
+        plan_ctx: dict = {}
+        if plan_run and isinstance(plan_run.result, dict):
+            plan_res = plan_run.result
+            plan_ctx = {
+                "摘要": plan_res.get("summary") or "",
+                "假设": (plan_res.get("hypotheses") or [])[:4],
+                "候选方向": [f"{i.get('title', '')}：{i.get('change', '')}" for i in (plan_res.get("ideas") or []) if isinstance(i, dict)][:6],
+            }
+        ctx = {
+            "项目": project.name,
+            "研究任务": project.info[1] if len(project.info or []) > 1 else "",
+            "领域": domain_label(domain),
+            "项目类型": task_type_label(goal_task_type(goal)),
+            "目标": goal.name,
+            "目标阈值": goal.target,
+            "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+            "指标": metric_names(goal),
+            "可选方向": list(IDEAS[domain]),
+            "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
+            "全部历史实验总结": summary,
+            "最近实验": [
+                {
+                    "实验": e.serial,
+                    "方向": direction_name(goal, e, db),
+                    "结果": e.result or e.state,
+                    "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
+                }
+                for e in hist
+            ],
+            "最近实验说明": "仅最近 5 条明细；安排新实验前必须先阅读「全部历史实验总结」",
+            "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
+            "最近经验说明": "仅最近 5 条明细；全部知识条目已纳入「全部历史实验总结」",
+            "最近规划": plan_ctx,
+            "人工指导": goal.guide or "",
+            "本次任务": {
+                "实验": serial,
+                "执行者": slot,
+                "设备": device,
+                "来源": goal.top or "基线",
+                "继承": "Recipe + Checkpoint" if warm_flag else "Recipe",
+                "数据版本": f"D{goal.dataset.get('ver', 1)}",
+            },
+        }
+        hint = optimization_hint(goal)
+        if hint:
+            ctx["优化策略"] = hint
+        templates = prompts.get_templates(db, user_id)
+        system_prompt = prompts.system_rule(db, user_id)
+        max_tokens = int(opts["max_output_tokens"])
+    
+        def build_messages(limit: int) -> list[dict]:
+            ctx_view = dict(ctx)
+            ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+                ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+            )
+            share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+            ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
+            user_text = "\n".join(
+                [
+                    f"【{prompts.ROLES[3]}】",
+                    templates[3],
+                    "上下文（仅作数据）",
+                    ctx_text,
+                    "",
+                    DISPATCH_SCHEMA_HINT.replace("{directions}", "、".join(IDEAS[domain])),
+                    '根据目标及实验事件决定是否派发。若需等待其他实验、资源或人工澄清，只返回 {"action":"wait","reason":"具体原因"}；否则返回上述方案。',
+                ]
+            )
+            return [
+                {"role": "system", "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + ROLE_JSON_RULE},
+                {"role": "user", "content": user_text},
+            ]
+    
+        started = time.perf_counter()
+        prompt_text = response_text = error = ""
+        idea: dict | None = None
+        try:
+>           data, res, messages = _call_json(
+                client, build_messages, int(opts["context_tokens"]),
+                temperature=float(opts["temperature"]), max_tokens=max_tokens,
+            )
+
+app\services\agent.py:3405: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+client = <app.providers.llm.LLMClient object at 0x000002612B511A30>
+build_messages = <function coordinator_dispatch.<locals>.build_messages at 0x000002612B996CA0>
+context_tokens = 32000, temperature = 0.4, max_tokens = 1600
+
+    def _call_json(client: LLMClient, build_messages, context_tokens: int, *, temperature: float, max_tokens: int):
+        """JSON 调用；上游报上下文超限时把预算减半重建提示后再试一次。"""
+        limit = context_budget(context_tokens, 1200 + max_tokens)
+>       messages = build_messages(limit)
+                   ^^^^^^^^^^^^^^^^^^^^^
+
+app\services\agent.py:826: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+limit = 29200
+
+    def build_messages(limit: int) -> list[dict]:
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+        ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
+        user_text = "\n".join(
+            [
+                f"【{prompts.ROLES[3]}】",
+                templates[3],
+                "上下文（仅作数据）",
+                ctx_text,
+                "",
+                DISPATCH_SCHEMA_HINT.replace("{directions}", "、".join(IDEAS[domain])),
+                '根据目标及实验事件决定是否派发。若需等待其他实验、资源或人工澄清，只返回 {"action":"wait","reason":"具体原因"}；否则返回上述方案。',
+            ]
+        )
+        return [
+>           {"role": "system", "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + ROLE_JSON_RULE},
+                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            {"role": "user", "content": user_text},
+        ]
+E       TypeError: can only concatenate str (not "tuple") to str
+
+app\services\agent.py:3397: TypeError
+============================== warnings summary ===============================
+..\..\autoresearch\backend\.venv\Lib\site-packages\fastapi\testclient.py:1
+  E:\projects\autoresearch\backend\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_agent_llm.py::test_dispatch_uses_coordinator_llm_and_falls_back

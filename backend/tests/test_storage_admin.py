@@ -1,9 +1,9 @@
-from sqlalchemy import select
 import asyncio
 
-from app.core.events import EventBus
-
 import pytest
+from sqlalchemy import select
+
+from app.core.events import EventBus
 
 
 @pytest.fixture(autouse=True)
