@@ -283,3 +283,229 @@ def test_real_report_key_params_have_no_fabricated_seed(client, h_admin1, app):
     rows2 = {r[0]: r[1] for r in kv2["rows"]}
     assert rows2["执行命令"] == "—（未记录）"
     assert "随机种子" not in rows2
+
+
+# ---------------------------------------------------------------- 6) 真实模式：报告只用实际数据，不套模板 / 不编造
+
+
+def _wake_report_goal(client, headers, app, *, name="真实报告唤醒项目"):
+    p = create_project(client, headers, name=name, task="语音唤醒", tests=[])
+    pid = p["id"]
+    for tname, tpath, kind in (
+        ("唤醒测试集A", "/data/test_wake", "wake"),
+        ("误唤醒测试集B", "/data/test_fw", "false_wake"),
+    ):
+        r = client.post(f"/api/v1/projects/{pid}/tests", headers=headers, json={"name": tname, "path": tpath, "kind": kind})
+        assert r.status_code == 200, r.text
+    payload = {
+        "project_id": pid, "name": "唤醒真实报告目标", "target": [97, 4],
+        "tests": [["唤醒测试集A", "/data/test_wake"], ["误唤醒测试集B", "/data/test_fw"]],
+        "concurrency": 1,
+    }
+    r = client.post("/api/v1/goals", headers=headers, json=payload)
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "唤醒真实报告目标", r.json().get("name")
+    gid = r.json()["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        goal.guide = "优先保证误唤醒不超标"
+        goal.brief = "目标 brief：在保持误唤醒受控的前提下提高唤醒率"
+        # 直接写入规范化后的目标条件（与 _normalize_conditions 结构一致）
+        goal.conditions = [
+            {"id": "c1", "metric": "false_wake_count", "metric_label": "误唤醒次数", "scope": "single",
+             "tests": ["误唤醒测试集B"], "op": "le", "value": 5.0, "unit": "次"},
+            {"id": "c2", "metric": "wake_rate", "metric_label": "唤醒率", "scope": "single",
+             "tests": ["唤醒测试集A"], "op": "ge", "value": 96.0, "unit": "%"},
+        ]
+        db.commit()
+    return gid
+
+
+def _seed_real_wake_experiments(
+    app, gid, *, with_idea=True, prompt_snapshot="", remote_command=None, knowledge=True,
+    warm=False, with_tests=True, dataset=None,
+):
+    from app.models import AgentRun, KnowledgeEntry
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        owner_id = goal.project.owner_id
+        if not with_tests:
+            goal.tests = []
+        exp1 = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, parent=0, refs_list=[],
+            slot=1, device="CPU", dataset={"ver": 1, "rows": []}, tests=goal.tests,
+            prompt_snapshot="", warm=False, state="completed", t=10, length=10,
+            metrics=[90.0, 6.0],
+            test_metrics={"唤醒测试集A": {"wake_rate": 90.0}, "误唤醒测试集B": {"false_wake_count": 6.0}},
+            prev=[None, None], result="刷新最佳", note="首个实验",
+            env_id=999999, remote_dir="/data/work/exp-000001",
+            remote_command="cd /data/work/exp-000001 && python train.py --seed 111", remote_exit=0, remote_status="exited",
+        )
+        db.add(exp1)
+        db.flush()
+        exp2 = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=2, kind=0, parent=1, refs_list=[],
+            slot=1, device="CPU",
+            dataset=dataset if dataset is not None else {"ver": 1, "rows": [["自定义训练集", "语音", "/data/custom_train", 4, 0, ""]]},
+            tests=goal.tests if with_tests else [], prompt_snapshot=prompt_snapshot,
+            warm=warm, state="completed", t=10, length=10,
+            metrics=[98.0, 3.0],
+            test_metrics={"唤醒测试集A": {"wake_rate": 98.0}, "误唤醒测试集B": {"false_wake_count": 3.0}},
+            prev=[90.0, 6.0], result="刷新最佳", note="刷新最佳 · 唤醒率 90.00% → 98.00%",
+            env_id=999999, remote_dir="/data/work/exp-000002", remote_command=remote_command,
+            remote_exit=0, remote_status="exited", remote_log="epoch 1 loss=0.3\ntraining done\n",
+        )
+        db.add(exp2)
+        db.flush()
+        goal.top = 2
+        goal.best = [98.0, 3.0]
+        if with_idea:
+            db.add(AgentRun(
+                firm_id=goal.firm_id, goal_id=goal.id, user_id=owner_id, kind="dispatch", status="ok",
+                result={"serial": 2, "idea": {
+                    "title": "误唤醒约束下的阈值微调",
+                    "direction": "阈值调整",
+                    "change": "把唤醒判定阈值从 0.55 调到 0.60",
+                    "hypothesis": "提高阈值可减少误唤醒且唤醒率不下降",
+                    "rationale": "上一轮误唤醒 6 次仍偏高",
+                    "risk": "阈值过高可能导致唤醒率下降，回退到 0.55",
+                }},
+            ))
+        if knowledge:
+            db.add(KnowledgeEntry(
+                firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp2.id,
+                code=f"K-{goal.id:02d}-2", kind="正向经验",
+                content="真实知识库经验：阈值 0.60 使误唤醒从 6 降到 3，唤醒率升至 98",
+                credibility="中（单次实验，待复验）",
+            ))
+        db.commit()
+        return exp1.id, exp2.id
+
+
+def _report(client, headers, exp_id):
+    r = client.get(f"/api/v1/experiments/{exp_id}/report", headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _sections_text(report, key=None):
+    secs = report["sections"] if key is None else [s for s in report["sections"] if s["key"] == key]
+    return json.dumps(secs, ensure_ascii=False)
+
+
+def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app)
+    cmd = "cd /data/work/exp-000002 && python train.py --config config.yaml --seed 777 --device cpu"
+    _exp1, exp2 = _seed_real_wake_experiments(app, gid, remote_command=cmd, warm=False)
+    report = _report(client, h_admin1, exp2)
+    text = _sections_text(report)
+    # 不含 DIRS 模板 / 静态 data_table 数字 / 编造命令与种子 / 无依据断言
+    for kind in range(6):
+        tpl = DIRS[1][kind]
+        assert tpl["hyp"] not in text and tpl["risk"] not in text
+        for k in ("win", "fail", "lose"):
+            assert tpl["lesson"][k] not in text
+    for bad in (
+        "研究边界", "ds-geo-v3", "ds-speech-v2", "9,600", "12,000", "1,500",
+        "归一化缺口之和", "支撑 +1", "已归档", "立即派发替代实验", "降低同类配置的优先级",
+        "Agent 探索生成", "旁证经验", "未再刷新最佳", "仅改动与该方向直接相关的配置",
+    ):
+        assert bad not in text, bad
+    # 真实目标阈值 / 条件 / 测试集 / 人工指导 / brief
+    sec3 = _sections_text(report, "hypothesis")
+    assert "唤醒真实报告目标" in sec3
+    assert "唤醒率 % ≥ 97.00%" in sec3 and "误唤醒次数 ≤ 4" in sec3
+    assert "误唤醒测试集B 误唤醒次数 ≤ 5" in sec3
+    assert "唤醒测试集A（唤醒测试集）" in sec3 and "误唤醒测试集B（误唤醒测试集）" in sec3
+    assert "优先保证误唤醒不超标" in sec3
+    assert "目标 brief：在保持误唤醒受控的前提下提高唤醒率" in sec3
+    # 协调者 dispatch 真实想法
+    assert "提高阈值可减少误唤醒且唤醒率不下降" in sec3
+    assert "阈值过高可能导致唤醒率下降，回退到 0.55" in sec3
+    assert "把唤醒判定阈值从 0.55 调到 0.60" in sec3
+    # 第一节方向来自 dispatch idea，且 stag=0 不说“未再刷新最佳”
+    sec1 = _sections_text(report, "background")
+    assert "误唤醒约束下的阈值微调" in sec1
+    assert "最近一次已完成实验已刷新最佳" in sec1
+    # 第二节来源为父本真实数据
+    sec2 = _sections_text(report, "references")
+    assert "EXP-1" in sec2 and "90.00%" in sec2
+    assert "任务书列出" not in sec2
+    # 第五节：真实命令 / seed / 测试集 / 数据快照
+    sec5 = _sections_text(report, "run")
+    assert cmd in sec5
+    assert "777" in sec5
+    assert "唤醒测试集A" in sec5 and "唤醒测试集" in sec5
+    assert "自定义训练集 / 语音" in sec5
+    assert "train.log" not in sec5
+    # 第七节：真实 KnowledgeEntry 与唤醒排序规则
+    sec7 = _sections_text(report, "summary")
+    assert f"K-{gid:02d}-2" in sec7
+    assert "真实知识库经验：阈值 0.60 使误唤醒从 6 降到 3，唤醒率升至 98" in sec7
+    assert "中（单次实验，待复验）" in sec7
+    assert "唤醒任务排序规则" in sec7
+    assert "已更新 goal.top 为 EXP-2" in sec7
+    assert "优先保证误唤醒不超标" in sec7
+    # warm 使用真实列（父本有指标且 serial=2 时公式会为 True，但真实列为 False）
+    assert report["experiment"]["warm"] is False
+
+
+def test_real_report_without_dispatch_uses_prompt_context_or_says_unrecorded(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="无 dispatch 项目")
+    ctx = {
+        "目标": "唤醒真实报告目标", "指标名称": ["唤醒率 %", "误唤醒次数"],
+        "Agent 规划": "学习率衰减：把 lr 从 1e-3 调到 5e-4（假设：收敛更稳）",
+        "优化策略": "先保证误唤醒达标",
+        "方向": "学习率衰减",
+    }
+    snapshot = "【协调者 → 实验 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, with_idea=False, prompt_snapshot=snapshot, remote_command=None, knowledge=False,
+    )
+    report = _report(client, h_admin1, exp2)
+    sec3 = _sections_text(report, "hypothesis")
+    assert "学习率衰减：把 lr 从 1e-3 调到 5e-4（假设：收敛更稳）" in sec3
+    assert "先保证误唤醒达标" in sec3
+    assert "未记录到协调者风险" in sec3
+    # 无 remote_command：不拼假命令，seed 显示未记录
+    sec5 = _sections_text(report, "run")
+    assert "—（未记录）" in sec5
+    assert "train.py" not in sec5 and "train_enhance.py" not in sec5
+    assert "config.yaml" not in sec5
+    # 无真实 KnowledgeEntry：不编造经验，明确未记录
+    sec7 = _sections_text(report, "summary")
+    assert "未记录到 KnowledgeEntry" in sec7
+    assert "未记录知识库条目" in sec7
+    assert "可信度" in sec7 and "未记录" in sec7
+
+
+def test_real_report_missing_optional_data_is_marked_unrecorded(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="缺数据项目")
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, with_idea=False, prompt_snapshot="", remote_command=None, knowledge=False,
+        with_tests=False, dataset={},
+    )
+    report = _report(client, h_admin1, exp2)
+    sec3 = _sections_text(report, "hypothesis")
+    assert "未记录到协调者假设" in sec3
+    assert "未记录到协调者风险" in sec3
+    sec5 = _sections_text(report, "run")
+    assert "测试集：未登记" in sec5
+    assert "训练数据快照：未记录" in sec5
+    assert "随机种子" in sec5 and "—（未记录）" in sec5
+    # 无 seed 时不出现编造的 42 + serial 种子
+    assert "种子 42" not in sec5 and "seed 42" not in sec5
+
+
+def test_sim_report_marks_template_paragraphs(client, h_admin1, app):
+    _goal_id, exp_id = _make_exp(app, client, h_admin1, env_id=None)
+    report = _report(client, h_admin1, exp_id)
+    sec3 = _sections_text(report, "hypothesis")
+    assert "核心假设（模拟模板）" in sec3
+    assert "风险预判（模拟模板）" in sec3
+    assert "研究边界（模拟模板）" in sec3
+    sec7 = _sections_text(report, "summary")
+    assert "复核判定（模拟模板）" in sec7
+    assert "（模拟模板）" in sec7
+    assert "协调者后续动作（模拟模板）" in sec7
