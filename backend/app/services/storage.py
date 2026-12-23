@@ -10,7 +10,7 @@ from app.models import AuditLog, Checkpoint, Experiment, Firm, Goal, Project, St
 # 不再使用 872 / 1000 / 690 等模拟数字。受保护量仅从数据库中的真实 Checkpoint 统计
 # （对应实验 env_id 非空，排除模拟实验产生的假 Checkpoint）。
 NO_DISK_COLLECTION_NOTE = (
-    "未接入真实磁盘采集：used_gb / capacity_gb / reclaimable_gb 暂无真实数据（返回 null）；"
+    "未接入真实磁盘采集：used_gb / capacity_gb / reclaimable_gb 暂无真实数据（接口返回空值）；"
     "protected_gb 与 protected_checkpoints 来自数据库真实 Checkpoint"
     "（仅统计 env_id 非空的真实实验，已排除模拟实验）。"
 )

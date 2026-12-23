@@ -129,7 +129,7 @@ def test_project_change_task_type_to_wake_word(session, base_url):
     )
     assert session.tid("project-type-save").is_disabled()
 
-    # 测试集类型控件出现（草稿默认带 1 个「基准测试集」）
+    # 测试集类型控件出现（创建 helper 显式登记了 1 个「基准测试集」）
     session.wait_for(session.tid("test-kind-0"))
     assert "普通测试集" in session.tid("project-test-kind-0").inner_text()
     # 追加弹窗内才有 add-test-kind：打开弹窗确认后取消
