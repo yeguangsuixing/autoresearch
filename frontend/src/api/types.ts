@@ -688,3 +688,40 @@ export interface ExperimentAgentMessageResult {
   queued?: boolean
   seq?: number
 }
+
+/* ---------- 目标协调者对话（GET /goals/{id}/coordinator/messages） ---------- */
+
+/** 协调者对话中的单条平台事件（该目标最近的平台事件记录） */
+export interface CoordinatorNotice {
+  id: number
+  text: string
+  /** 排队中 / 处理中 / 已回复 / 已合并 / 仅记录 / 未完成 */
+  state: string
+  created_at: string
+}
+
+export interface ChatMessage {
+  created_at?: string | null
+  id: number | null
+  role: string
+  content: string
+  tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string }[]
+  pending?: boolean
+  queued?: boolean
+}
+
+/** GET /goals/{id}/coordinator/messages 响应 */
+export interface CoordinatorHistory {
+  messages?: ChatMessage[] | null
+  generating?: boolean
+  system_prompt?: string | null
+  available_tools?: { name: string; description?: string | null }[] | null
+  /** 该目标最近平台事件（旧响应可能缺省） */
+  notices?: CoordinatorNotice[] | null
+  /** 排队中的平台事件数 */
+  notice_pending?: number
+  /** 处理中的平台事件数 */
+  notice_processing?: number
+  /** 目标所有者是否配置了可用 Agent 模型（缺省视为未知，不显示缺配置提示） */
+  agent_ready?: boolean
+}
