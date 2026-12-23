@@ -51,6 +51,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     init_schema(engine)
     session_factory = make_session_factory(engine)
     if settings.seed_demo:
+        # 仅在显式开启 ORBIT_SEED_DEMO=true 时写入演示数据；默认不写入
+        log.info("seed_demo enabled: writing demo data")
         with session_factory() as db:
             seed_demo(db)
 

@@ -294,7 +294,7 @@ class Checkpoint(Base):
     firm_id = Column(Integer, nullable=False)
     experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
     path = Column(String(500), nullable=False)
-    size_mb = Column(Float, nullable=False, default=3.0)
+    size_mb = Column(Float, nullable=False, default=0.0)
     protected = Column(Boolean, default=True)
     created_at = Column(DateTime, default=utcnow)
 
@@ -302,7 +302,7 @@ class Checkpoint(Base):
 class StorageAccount(Base):
     __tablename__ = "storage_accounts"
     firm_id = Column(Integer, primary_key=True)
-    used_gb = Column(Float, nullable=False, default=872.0)
+    used_gb = Column(Float, nullable=False, default=0.0)
     auto = Column(Boolean, default=False)
     locked = Column(Boolean, default=False)
     events = Column(JSON, nullable=False, default=list)

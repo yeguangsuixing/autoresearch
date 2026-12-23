@@ -2,7 +2,7 @@ from app.models import Experiment, Goal
 from app.services.dirs_data import DIRS
 from app.services.experiment_trace import actual_changes
 from app.services.metric_schema import condition_text, evaluate_conditions, goal_metric_defs, goal_task_type
-from app.services.sim import IDEAS, fmt_value, warm
+from app.services.sim import IDEAS, fmt_value
 
 
 def _condition_node_payload(results: list[dict]) -> list[dict]:
@@ -133,7 +133,7 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
             "key": f"exp-{e.serial}", "type": "exp", "serial": e.serial, "label": str(e.serial),
             "exp_id": e.id, "status": cls, "status_text": st, "kind_name": IDEAS[a][e.kind],
             "primary_value": primary, "progress": pct if is_live else 100, "parent_serial": e.parent,
-            "warm": warm(goal, e, by_serial), "title": title,
+            "warm": bool(e.warm), "title": title,
             "condition_passed": passed, "condition_total": len(results),
             "conditions": _condition_node_payload(results),
         })
@@ -167,7 +167,7 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     }
 
 
-def _parse_diff_lines(lines: list[str]) -> list[dict]:
+def _parse_diff_lines(lines: list[str], default_path: str = "（未标注路径）") -> list[dict]:
     files = []
     cur = None
     for line in lines:
@@ -176,19 +176,27 @@ def _parse_diff_lines(lines: list[str]) -> list[dict]:
             files.append(cur)
         else:
             if cur is None:
-                cur = {"path": "configs/experiment.yaml", "lines": []}
+                cur = {"path": default_path, "lines": []}
                 files.append(cur)
             cur["lines"].append(line)
     return files
 
 
-def _parse_actual(goal: Goal, exp: Experiment, db=None) -> list[dict]:
+def _parse_actual(goal: Goal, exp: Experiment, db=None) -> tuple[list[dict], str, bool, str]:
+    """返回 (files, mode, simulated, note)。
+
+    - 真实实验且有 Agent trace → real / 非模拟；
+    - 真实实验（env_id 非空）但无 trace → 空列表，仍为 real（不回退 DIRS 模板）；
+    - 模拟实验无 trace → DIRS 模板 diff，标注 sim / 模拟模板（非真实改动）。
+    """
     changes = actual_changes(db, exp)
     if changes.get("available"):
-        return [{"path": f["path"], "lines": list(f["lines"])} for f in changes.get("files") or []]
+        files = [{"path": f["path"], "lines": list(f["lines"])} for f in changes.get("files") or []]
+        return files, "real", False, "来自实验 Agent 实际工具调用记录；按片段编号，不代表源码行号"
     if exp.env_id:
-        return []
-    return _parse_diff_lines(DIRS[goal.project.domain][exp.kind]["diff"])
+        return [], "real", False, "真实实验未记录到工作区 Agent 的改动明细；按片段编号，不代表源码行号"
+    files = _parse_diff_lines(DIRS[goal.project.domain][exp.kind]["diff"])
+    return files, "sim", True, "模拟模板 diff（非真实改动）；按片段编号，不代表源码行号"
 
 
 def _demo_files() -> list[dict]:
@@ -225,7 +233,14 @@ def _hunks(lines: list[str]) -> list[dict]:
 def build_review(goal: Goal, exp: Experiment, scope: str = "actual", q: str = "", file: int = 0, page: int = 1, page_size: int = 20, db=None) -> dict:
     if scope not in ("actual", "demo"):
         scope = "actual"
-    raw_files = _demo_files() if scope == "demo" else _parse_actual(goal, exp, db=db)
+    if scope == "demo":
+        raw_files = _demo_files()
+        mode, simulated = "demo", True
+        note = "演示样例数据（40 个虚构文件，非真实改动）；按片段编号，不代表源码行号"
+        mode_label = "演示样例（非真实改动）"
+    else:
+        raw_files, mode, simulated, note = _parse_actual(goal, exp, db=db)
+        mode_label = "模拟模板（非真实改动）" if simulated else "真实改动"
     parsed = []
     total_add = total_del = 0
     for f in raw_files:
@@ -272,5 +287,6 @@ def build_review(goal: Goal, exp: Experiment, scope: str = "actual", q: str = ""
             "hunks_total": len(f["hunks"]),
         } for i, (_, f) in enumerate(matched)],
         "selected": selected,
-        "note": "按片段编号，不代表源码行号",
+        "mode": mode, "mode_label": mode_label, "simulated": bool(simulated),
+        "note": note,
     }

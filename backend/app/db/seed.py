@@ -1,3 +1,10 @@
+"""显式演示数据种子工具。
+
+默认不会随服务启动写入演示数据（Settings.seed_demo 默认 False）。启用方式：
+- 环境变量：ORBIT_SEED_DEMO=true（或 backend/.env 中写入 ORBIT_SEED_DEMO=true）后启动服务；
+- 手动写入当前配置的数据库：在 backend 目录执行 ``python -m app.db.seed``。
+"""
+
 import copy
 
 from sqlalchemy import func, select
@@ -10,6 +17,17 @@ from app.services.metric_schema import project_task_type
 from app.services.sim import BASE, NAMES, default_dataset, default_tests, fill_goal, finish_experiment
 
 DEMO_PASSWORD = "orbit123"
+
+# 演示企业 / 演示账号严格白名单：/auth/demo-accounts 只返回这里定义且数据库特征一致的账号。
+DEMO_FIRM_NAMES = ("星河智能", "云川声学")
+DEMO_USERS = (
+    {"name": "林澈", "email": "lin@xinghe.example", "firm": "星河智能", "role": "firm_admin"},
+    {"name": "宋宁", "email": "song@xinghe.example", "firm": "星河智能", "role": "member"},
+    {"name": "沈言", "email": "shen@yunchuan.example", "firm": "云川声学", "role": "firm_admin"},
+    {"name": "平台管理员", "email": "admin@orbit.example", "firm": None, "role": "platform_admin"},
+)
+DEMO_EMAILS = frozenset(u["email"] for u in DEMO_USERS)
+DEMO_USER_BY_EMAIL = {u["email"]: u for u in DEMO_USERS}
 
 
 def _seed_project(db: Session, owner: User, name: str, domain: int, share: bool, goal_name: str, target: list, n: int, hist_n: int, version: int = 1) -> Goal:
@@ -65,24 +83,42 @@ def _seed_project(db: Session, owner: User, name: str, domain: int, share: bool,
 def seed_demo(db: Session) -> None:
     if (db.scalar(select(func.count(Firm.id))) or 0) > 0:
         return
-    firms = [Firm(name="星河智能"), Firm(name="云川声学")]
+    firms = [Firm(name=name) for name in DEMO_FIRM_NAMES]
     db.add_all(firms)
     db.flush()
+    firm_by_name = {f.name: f for f in firms}
     pwd = hash_password(DEMO_PASSWORD)
-    users = [
-        User(firm_id=firms[0].id, name="林澈", email="lin@xinghe.example", password_hash=pwd, role="firm_admin"),
-        User(firm_id=firms[0].id, name="宋宁", email="song@xinghe.example", password_hash=pwd, role="member"),
-        User(firm_id=firms[1].id, name="沈言", email="shen@yunchuan.example", password_hash=pwd, role="firm_admin"),
-        User(firm_id=None, name="平台管理员", email="admin@orbit.example", password_hash=pwd, role="platform_admin"),
-    ]
+    users = []
+    for item in DEMO_USERS:
+        firm = firm_by_name[item["firm"]] if item["firm"] else None
+        users.append(User(
+            firm_id=firm.id if firm else None, name=item["name"], email=item["email"],
+            password_hash=pwd, role=item["role"],
+        ))
     db.add_all(users)
     db.flush()
     db.add_all([
-        StorageAccount(firm_id=firms[0].id, used_gb=872.0, auto=False, locked=False, events=[]),
-        StorageAccount(firm_id=firms[1].id, used_gb=540.0, auto=False, locked=False, events=[]),
+        StorageAccount(firm_id=firms[0].id, used_gb=0.0, auto=False, locked=False, events=[]),
+        StorageAccount(firm_id=firms[1].id, used_gb=0.0, auto=False, locked=False, events=[]),
     ])
     _seed_project(db, users[0], "CNN · 几何图形分类", 0, False, "提升分类准确率", [99, 98, None], 10, 358)
     _seed_project(db, users[0], "实时语音降噪", 1, True, "低延迟降噪", [3.6, 0.96, 0.28], 10, 526)
     _seed_project(db, users[1], "远场语音增强", 1, True, "远场可懂度", [None, 0.98, None], 4, 160)
     _seed_project(db, users[2], "车内降噪", 1, False, "提升语音质量", [3.7, None, None], 6, 202)
     db.commit()
+
+
+def main() -> None:
+    from app.core.config import get_settings
+    from app.db.session import init_schema, make_engine, make_session_factory
+
+    settings = get_settings()
+    engine = make_engine(settings.database_url)
+    init_schema(engine)
+    with make_session_factory(engine)() as db:
+        seed_demo(db)
+    print("演示数据已写入（仅在空库时生效）。")
+
+
+if __name__ == "__main__":
+    main()

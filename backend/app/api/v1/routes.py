@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db, require_platform_admin, user_from_token
+from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.core.events import bus
 from app.core.security import (
     create_access_token,
@@ -243,15 +244,34 @@ def healthz():
 
 
 @router.get("/auth/demo-accounts")
-def demo_accounts(db: Session = Depends(get_db)):
+def demo_accounts(request: Request, db: Session = Depends(get_db)):
+    """仅返回显式演示账号（严格白名单）；未开启 seed_demo 或非演示账号一律不返回。"""
+    settings = getattr(request.app.state, "settings", None)
+    if settings is None or not getattr(settings, "seed_demo", False):
+        return []
     users = db.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
     firms = {f.id: f.name for f in db.scalars(select(Firm)).all()}
-    return [{
-        "id": u.id, "name": u.name, "email": u.email, "role": u.role,
-        "firm_id": u.firm_id, "firm_name": firms.get(u.firm_id, "平台"),
-        "role_name": "平台管理员" if u.role == "platform_admin" else ("企业管理员" if u.role == "firm_admin" else "成员"),
-        "demo_password": "orbit123",
-    } for u in users]
+    out = []
+    for u in users:
+        meta = DEMO_USER_BY_EMAIL.get(u.email)
+        if meta is None:
+            continue
+        if meta["firm"] is None:
+            if u.firm_id is not None or u.role != "platform_admin":
+                continue
+            firm_name = "平台"
+        else:
+            if u.role != meta["role"] or firms.get(u.firm_id) != meta["firm"]:
+                continue
+            firm_name = firms.get(u.firm_id, "")
+        out.append({
+            "id": u.id, "name": u.name, "email": u.email, "role": u.role,
+            "firm_id": u.firm_id, "firm_name": firm_name,
+            "role_name": "平台管理员" if u.role == "platform_admin" else ("企业管理员" if u.role == "firm_admin" else "成员"),
+            "demo_password": DEMO_PASSWORD,
+            "is_demo": True,
+        })
+    return out
 
 
 @router.post("/auth/login")
@@ -1112,7 +1132,10 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
                 "share": p.share, "firm_id": p.firm_id, "hist_count": len(hist), "live_count": len(live),
                 "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
                 "live": [experiment_to_dto(g, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
-                "trend": [{"serial": e.serial, "metrics": e.metrics, "test_metrics": e.test_metrics} for e in hist if e.metrics][-60:],
+                "trend": [{
+                    "serial": e.serial, "metrics": e.metrics, "test_metrics": e.test_metrics,
+                    "mode": "real" if e.env_id else "sim", "env_id": e.env_id,
+                } for e in hist if e.metrics][-60:],
             })
     return {"stats": totals, "goals": out}
 
