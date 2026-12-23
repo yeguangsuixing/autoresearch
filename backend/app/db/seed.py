@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.security import hash_password
 from app.models import Experiment, Firm, Goal, Project, ProjectConfigVersion, StorageAccount, User
 from app.services import prompts
+from app.services.metric_schema import project_task_type
 from app.services.sim import BASE, NAMES, default_dataset, default_tests, fill_goal, finish_experiment
 
 DEMO_PASSWORD = "orbit123"
@@ -25,6 +26,7 @@ def _seed_project(db: Session, owner: User, name: str, domain: int, share: bool,
     db.flush()
     ver = ProjectConfigVersion(
         project_id=project.id, version=1, info=info, metric_keys=[0, 1, 2], base_metrics=list(BASE[domain]),
+        metric_names=list(NAMES[domain]), task_type=project_task_type(project),
         dataset=default_dataset(domain), tests=default_tests(), brief="",
     )
     db.add(ver)

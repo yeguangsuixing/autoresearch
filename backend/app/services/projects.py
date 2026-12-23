@@ -25,6 +25,7 @@ from app.services.metric_schema import (
     project_task_type,
     task_type_label,
     test_kind_options,
+    version_task_type,
 )
 from app.services.metric_schema import detect_task_type as detect_task_type_for
 from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
@@ -184,6 +185,7 @@ def goal_summary(db: Session, goal) -> dict:
     return {
         "id": goal.id, "project_id": goal.project_id, "name": goal.name,
         "state": controls.apply_pending(goal.state, pending),
+        "archived": goal.archived_at is not None,
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
         "slots": goal.slots, "tests": goal.tests, "live_count": len(live), "hist_count": len(hist),
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
@@ -840,6 +842,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         db.flush()
         ver = ProjectConfigVersion(
             project_id=project.id, version=1, info=list(d.values), metric_keys=keys,
+            metric_names=custom_names, task_type=task_type,
             base_metrics=base, dataset={"ver": 1, "rows": clean_rows},
             tests=copy.deepcopy(d.tests), brief=brief,
         )
@@ -858,6 +861,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         dataset = {"ver": (prev.dataset["ver"] + 1 if d.ds_changed else prev.dataset["ver"]), "rows": clean_rows}
         ver = ProjectConfigVersion(
             project_id=project.id, version=prev.version + 1, info=list(d.values), metric_keys=keys,
+            metric_names=custom_names, task_type=task_type,
             base_metrics=base, dataset=dataset, tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
@@ -890,6 +894,8 @@ def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: 
     new_ds = {"ver": prev.dataset["ver"] + 1, "rows": clean}
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
+        metric_names=list(prev.metric_names) if prev.metric_names else None,
+        task_type=version_task_type(prev, project),
         base_metrics=list(prev.base_metrics), dataset=new_ds, tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
     db.add(ver)
@@ -924,6 +930,7 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
     base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) and len(prev.base_metrics or []) != 2 else list(prev.base_metrics)
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(clean), metric_keys=keys,
+        metric_names=custom_names, task_type=task_type,
         base_metrics=base, dataset=copy.deepcopy(prev.dataset),
         tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
@@ -960,6 +967,8 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str, 
     tests.append(make_test(name, path, description, kind))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
+        metric_names=list(prev.metric_names) if prev.metric_names else None,
+        task_type=version_task_type(prev, project),
         base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
     )
     db.add(ver)
@@ -991,6 +1000,8 @@ def update_test_kind(db: Session, user: User, project_id: int, index: int, kind:
     tests[index] = make_test(name, path, desc, norm)
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
+        metric_names=list(prev.metric_names) if prev.metric_names else None,
+        task_type=version_task_type(prev, project),
         base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
     )
     db.add(ver)

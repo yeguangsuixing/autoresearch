@@ -18,12 +18,16 @@ from app.services.metric_schema import (
     fmt_metric_delta,
     fmt_metric_value,
     fmt_number,
+    goal_metric_defs,
+    goal_task_type,
     is_custom_metric_task,
     overall_from_test_metrics,
     project_metric_defs,
     project_task_type,
     task_type_label,
+    task_type_metric_count,
     test_kind_label,
+    version_task_type,
 )
 from app.services.test_sets import test_kind, test_parts
 
@@ -54,11 +58,13 @@ def domain_label(domain: int) -> str:
     return DOMAIN_NAMES[domain] if isinstance(domain, int) and 0 <= domain < len(DOMAIN_NAMES) else DOMAIN_NAMES[2]
 
 
-def metric_names(project_or_goal) -> list[str]:
-    """项目使用的指标名：优先项目自定义指标名，否则使用领域 / 任务类型默认模板。"""
-    project = getattr(project_or_goal, "project", None) or project_or_goal
-    tt = project_task_type(project)
-    expected = 2 if is_custom_metric_task(tt) else 3
+def metric_names_for_version(ver, project) -> list[str]:
+    """配置版本对应的指标名：优先版本快照（长度须等于该版本任务类型的指标数），其次项目自定义名，最后默认模板。"""
+    tt = version_task_type(ver, project)
+    expected = task_type_metric_count(tt)
+    snap = getattr(ver, "metric_names", None) if ver is not None else None
+    if isinstance(snap, list) and len(snap) == expected and all(str(n).strip() for n in snap):
+        return [str(n) for n in snap]
     names = getattr(project, "metric_names", None)
     if isinstance(names, list) and len(names) == expected and all(str(n).strip() for n in names):
         return [str(n) for n in names]
@@ -66,6 +72,15 @@ def metric_names(project_or_goal) -> list[str]:
         return list(DEFAULT_METRIC_NAMES[tt])
     domain = getattr(project, "domain", 0) or 0
     return list(NAMES[domain] if 0 <= domain < len(NAMES) else NAMES[2])
+
+
+def metric_names(project_or_goal) -> list[str]:
+    """指标名：目标是 Goal 时优先读自己的配置版本快照（按目标版本任务类型的指标数校验），项目读项目当前指标名。"""
+    if hasattr(project_or_goal, "config_version_id"):
+        goal = project_or_goal
+        project = getattr(goal, "project", None) or goal
+        return metric_names_for_version(getattr(goal, "config_version", None), project)
+    return metric_names_for_version(None, project_or_goal)
 
 
 def default_dataset(domain: int) -> dict:
@@ -117,12 +132,29 @@ def _project_of(goal_or_project):
     return getattr(goal_or_project, "project", None) or goal_or_project
 
 
+def _is_goal(goal_or_project) -> bool:
+    return hasattr(goal_or_project, "config_version_id")
+
+
+def _task_type_of(goal_or_project) -> str:
+    """目标按自己的配置版本任务类型；项目用项目当前任务类型。"""
+    if _is_goal(goal_or_project):
+        return goal_task_type(goal_or_project)
+    return project_task_type(_project_of(goal_or_project))
+
+
+def _metric_defs_of(goal_or_project) -> list[dict]:
+    """目标按自己的配置版本指标定义；项目用项目当前定义。"""
+    if _is_goal(goal_or_project):
+        return goal_metric_defs(goal_or_project)
+    return project_metric_defs(_project_of(goal_or_project))
+
+
 def metric_direction(goal_or_project, i: int) -> str:
     """指标方向：旧 3 指标沿用第 3 个越低越好；唤醒 / 识别项目按指标定义。"""
-    project = _project_of(goal_or_project)
-    tt = project_task_type(project)
+    tt = _task_type_of(goal_or_project)
     if is_custom_metric_task(tt):
-        defs = project_metric_defs(project)
+        defs = _metric_defs_of(goal_or_project)
         if 0 <= i < len(defs):
             return defs[i].get("direction") or "ge"
         return "ge"
@@ -130,11 +162,11 @@ def metric_direction(goal_or_project, i: int) -> str:
 
 
 def fmt_value(goal_or_project, i: int, v) -> str:
-    """按项目指标定义格式化指标值（旧类型与 fmt_val 逐字符一致）。"""
+    """按指标定义格式化指标值（旧类型与 fmt_val 逐字符一致）。"""
     project = _project_of(goal_or_project)
-    tt = project_task_type(project)
+    tt = _task_type_of(goal_or_project)
     if is_custom_metric_task(tt):
-        defs = project_metric_defs(project)
+        defs = _metric_defs_of(goal_or_project)
         if 0 <= i < len(defs):
             return fmt_metric_value(defs[i], v)
     return fmt_val(getattr(project, "domain", 0) or 0, i, v)
@@ -142,16 +174,16 @@ def fmt_value(goal_or_project, i: int, v) -> str:
 
 def fmt_delta_value(goal_or_project, i: int, d) -> str:
     project = _project_of(goal_or_project)
-    tt = project_task_type(project)
+    tt = _task_type_of(goal_or_project)
     if is_custom_metric_task(tt):
-        defs = project_metric_defs(project)
+        defs = _metric_defs_of(goal_or_project)
         if 0 <= i < len(defs):
             return fmt_metric_delta(defs[i], d)
     return fmt_delta(getattr(project, "domain", 0) or 0, i, d)
 
 
 def _metric_index(goal_or_project, metric_key) -> int:
-    defs = project_metric_defs(_project_of(goal_or_project))
+    defs = _metric_defs_of(goal_or_project)
     for i, d in enumerate(defs):
         if d.get("key") == metric_key or d.get("test_metric") == metric_key:
             return i
@@ -161,23 +193,22 @@ def _metric_index(goal_or_project, metric_key) -> int:
 def fmt_metrics(goal: Goal, values) -> str:
     if not values:
         return "—"
-    return " / ".join(f"{n} {fmt_value(goal, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal.project), values)))
+    return " / ".join(f"{n} {fmt_value(goal, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal), values)))
 
 
 def desc(goal: Goal) -> str:
-    project = goal.project
-    tt = project_task_type(project)
+    tt = goal_task_type(goal)
     conditions = goal.conditions or []
+    names = metric_names(goal)
     if not is_custom_metric_task(tt):
-        names = metric_names(project)
         parts = []
-        for i, t in enumerate(goal.target):
-            if t is not None:
+        for i, t in enumerate(goal.target or []):
+            if t is not None and i < len(names):
                 parts.append(f"{names[i]}{' ≤ ' if i == 2 else ' ≥ '}{t}")
         for c in conditions:
             parts.append(condition_text(c))
         return " · ".join(parts)
-    defs = project_metric_defs(project)
+    defs = goal_metric_defs(goal)
     parts = []
     for i, t in enumerate(goal.target or []):
         if t is None or i >= len(defs):
@@ -193,9 +224,9 @@ def desc(goal: Goal) -> str:
 def gap_text(goal: Goal, v: list) -> str:
     project = goal.project
     domain = project.domain
-    tt = project_task_type(project)
-    names = metric_names(project)
-    defs = project_metric_defs(project) if is_custom_metric_task(tt) else None
+    tt = goal_task_type(goal)
+    names = metric_names(goal)
+    defs = goal_metric_defs(goal) if is_custom_metric_task(tt) else None
     out = []
     for i, t in enumerate(goal.target):
         if t is None:
@@ -249,7 +280,7 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
     if v is None:
         return 1e9
     project = goal.project
-    tt = project_task_type(project)
+    tt = goal_task_type(goal)
     conditions = goal.conditions or []
     if not is_custom_metric_task(tt):
         base = project.base_metrics
@@ -262,7 +293,7 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
         if conditions:
             total += _condition_score(conditions, test_metrics)
         return total
-    defs = project_metric_defs(project)
+    defs = goal_metric_defs(goal)
     total = 0.0
     has_target = False
     for i, t in enumerate(goal.target or []):
@@ -288,9 +319,8 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
 def fits(goal: Goal, v: list | None, test_metrics=None) -> bool:
     if v is None:
         return False
-    project = goal.project
-    tt = project_task_type(project)
-    defs = project_metric_defs(project) if is_custom_metric_task(tt) else None
+    tt = goal_task_type(goal)
+    defs = goal_metric_defs(goal) if is_custom_metric_task(tt) else None
     for i, t in enumerate(goal.target):
         if t is None:
             continue
@@ -500,8 +530,7 @@ def _note(goal: Goal, exp: Experiment, prev, v, status: str) -> str:
 
 def _sim_test_metrics(goal: Goal, v: list, k: int) -> dict | None:
     """模拟模式：为 goal.tests 的每个测试集生成确定性指标，并与项目整体指标自洽。"""
-    project = goal.project
-    tt = project_task_type(project)
+    tt = goal_task_type(goal)
     tests = goal.tests or []
     if not is_custom_metric_task(tt) or not tests or not v:
         return None
@@ -595,12 +624,12 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     project = goal.project
     a = project.domain
     k = exp.serial
-    tt = project_task_type(project)
+    tt = goal_task_type(goal)
     if hist_count is None:
         hist_count = len([e for e in (exps or []) if e.serial != exp.serial and e.state != "running"])
     tm = test_metrics if isinstance(test_metrics, dict) and test_metrics else None
     if real:
-        expected = len(metric_names(project))
+        expected = len(metric_names(goal))
         v = None
         if isinstance(metrics, (list, tuple)) and len(metrics) == expected and all(
             isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in metrics
@@ -654,7 +683,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     exp.result = status
     exp.state = "completed"
     if real:
-        names = metric_names(project)
+        names = metric_names(goal)
         if note:
             exp.note = note
         elif v is None:
@@ -724,9 +753,9 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
                         agent_idea: dict | None = None) -> dict:
     project = goal.project
     last = goal.log[0] if goal.log else ""
-    tt = project_task_type(project)
+    tt = goal_task_type(goal)
     ctx = {
-        "项目": project.name, "目标": goal.name, "指标": goal.target, "指标名称": metric_names(project),
+        "项目": project.name, "目标": goal.name, "指标": goal.target, "指标名称": metric_names(goal),
         "项目类型": task_type_label(tt),
         "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "测试集类型": [
@@ -1029,7 +1058,7 @@ def _remote_log_lines(exp: Experiment, limit: int = 80) -> list[str]:
 
 def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
     """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val, train}]）。"""
-    names = metric_names(goal.project)
+    names = metric_names(goal)
     main = names[0]
     data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
     raw_points = data.get("points") if isinstance(data.get("points"), list) else []
@@ -1057,7 +1086,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
     """真实模式实验报告：内容全部来自远端真实执行信息，不生成模拟曲线 / 合成 domain 区块。"""
     project = goal.project
     a = project.domain
-    names = metric_names(project)
+    names = metric_names(goal)
     d = DIRS[a][exp.kind]
     live = exp.state == "running"
     by_serial = {e.serial: e for e in exps}
@@ -1306,7 +1335,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
-        "task_type": project_task_type(project), "metric_defs": project_metric_defs(project),
+        "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
@@ -1315,7 +1344,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
             "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
             "time": _fmt_remote_time(exp.remote_started_at), "duration": duration, "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
-            "task_type": project_task_type(project), "metric_defs": project_metric_defs(project),
+            "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
             "conditions": goal.conditions or [], "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
             "test_metrics": exp.test_metrics,
         },
@@ -1328,7 +1357,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         return _build_real_report(goal, exp, exps)
     project = goal.project
     a = project.domain
-    names = metric_names(project)
+    names = metric_names(goal)
     d = DIRS[a][exp.kind]
     live = exp.state == "running"
     by_serial = {e.serial: e for e in exps}
@@ -1557,7 +1586,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
-        "task_type": project_task_type(project), "metric_defs": project_metric_defs(project),
+        "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
@@ -1566,7 +1595,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
             "status": exp.result or exp.state, "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
             "time": clock_t(exp.serial), "duration": dur_text(exp.serial), "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
-            "task_type": project_task_type(project), "metric_defs": project_metric_defs(project),
+            "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
             "conditions": goal.conditions or [], "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
             "test_metrics": exp.test_metrics,
         },

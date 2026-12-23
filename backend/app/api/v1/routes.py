@@ -20,7 +20,7 @@ from app.services import chat_runtime, prompts, storage
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import training_env as training_env_svc
-from app.services.metric_schema import project_task_type, task_type_label
+from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
 from app.services.sim import build_report, desc, experiment_to_dto, metric_names
 
@@ -729,6 +729,16 @@ def terminate_goal(goal_id: int, request: Request, user: User = Depends(get_curr
     return _fresh_goal_detail(db, user, goal_id)
 
 
+@router.delete("/goals/{goal_id}")
+def delete_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.delete_goal(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/archive")
+def archive_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return goal_svc.archive_goal(db, user, goal_id)
+
+
 @router.patch("/goals/{goal_id}/concurrency")
 def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload = {}
@@ -960,9 +970,9 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
             totals["achieved"] += 1 if g.state == "已达成" else 0
             out.append({
                 "id": g.id, "name": g.name, "state": controls.effective_state(g.id, g.state), "project_id": p.id, "project_name": p.name,
-                "domain": p.domain, "metric_names": metric_names(p), "target": g.target, "desc": desc(g),
+                "domain": p.domain, "metric_names": metric_names(g), "target": g.target, "desc": desc(g),
                 "conditions": g.conditions or [],
-                "task_type": project_task_type(p), "task_type_label": task_type_label(project_task_type(p)),
+                "task_type": goal_task_type(g), "task_type_label": task_type_label(goal_task_type(g)),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
                 "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,

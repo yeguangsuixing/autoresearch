@@ -1,6 +1,6 @@
 from app.models import Experiment, Goal
 from app.services.dirs_data import DIRS
-from app.services.metric_schema import condition_text, evaluate_conditions, project_metric_defs, project_task_type
+from app.services.metric_schema import condition_text, evaluate_conditions, goal_metric_defs, goal_task_type
 from app.services.sim import IDEAS, fmt_value, warm
 
 
@@ -158,7 +158,7 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
         "goal_id": goal.id, "mode": mode, "nodes": nodes, "edges": edges,
         "hist_count": len(asc), "live_count": len(live), "ghost_count": len(ghosts),
         "node_count": len(nodes), "hidden_count": max(0, len(asc) - len(selected)),
-        "task_type": project_task_type(goal.project), "metric_defs": project_metric_defs(goal.project),
+        "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
         "conditions": conds, "condition_overview": _condition_overview(goal, exps),
     }
 

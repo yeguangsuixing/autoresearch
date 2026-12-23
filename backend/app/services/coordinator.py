@@ -44,7 +44,12 @@ from app.services.agent import (
     require_agent_client,
 )
 from app.services.context import clip_text, fit_context
-from app.services.metric_schema import condition_text, project_task_type, task_type_label, test_kind_label
+from app.services.metric_schema import (
+    condition_text,
+    goal_task_type,
+    task_type_label,
+    test_kind_label,
+)
 from app.services.sim import IDEAS, metric_direction, metric_names
 from app.services.test_sets import test_kind, test_parts
 
@@ -201,7 +206,7 @@ def _direction(domain: int, kind: int) -> str:
 def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileScope]:
     project = goal.project
     domain = project.domain
-    names = metric_names(project)
+    names = metric_names(goal)
     exps = goal_svc._exps(db, goal)
     live = sorted([e for e in exps if e.state == "running"], key=lambda e: e.slot)
     hist = sorted([e for e in exps if e.state != "running"], key=lambda e: e.serial, reverse=True)
@@ -277,7 +282,7 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
         "目标": {
             "名称": goal.name, "当前状态": state, "指标": names, "目标阈值": goal.target, "当前最佳": goal.best,
             "指标方向": [metric_direction(goal, i) for i in range(len(names))],
-            "项目类型": task_type_label(project_task_type(project)),
+            "项目类型": task_type_label(goal_task_type(goal)),
             "目标条件": [condition_text(c) for c in (goal.conditions or [])],
             "测试集类型": [
                 {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t

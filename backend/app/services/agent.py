@@ -44,9 +44,9 @@ from app.services import controls, prompts, remote_ssh, remote_tools, training_e
 from app.services.context import clip_text, estimate_tokens, fit_context
 from app.services.metric_schema import (
     condition_text,
+    goal_metric_defs,
+    goal_task_type,
     is_custom_metric_task,
-    project_metric_defs,
-    project_task_type,
     task_type_label,
     test_kind_label,
 )
@@ -806,9 +806,9 @@ def _plan_context(db: Session, goal: Goal) -> dict:
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
         "领域": domain_label(domain),
-        "项目类型": task_type_label(project_task_type(project)),
+        "项目类型": task_type_label(goal_task_type(goal)),
         "可选方向": list(IDEAS[domain]),
-        "指标": metric_names(project),
+        "指标": metric_names(goal),
         "目标阈值": goal.target,
         "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
@@ -2880,11 +2880,11 @@ def coordinator_dispatch(
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
         "领域": domain_label(domain),
-        "项目类型": task_type_label(project_task_type(project)),
+        "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
         "目标阈值": goal.target,
         "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-        "指标": metric_names(project),
+        "指标": metric_names(goal),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "最近实验": [
@@ -3152,11 +3152,11 @@ def experiment_workspace_agent(
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
-        "项目类型": task_type_label(project_task_type(project)),
+        "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
         "目标阈值": goal.target,
         "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-        "指标": metric_names(project),
+        "指标": metric_names(goal),
         "实验": exp.serial,
         "方向": direction,
         "唯一改动": idea.get("change") or "",
@@ -3182,10 +3182,10 @@ def experiment_workspace_agent(
         source=source_label if source_label != "未配置" else "未配置（只可访问实验工作目录）",
     )
     if remote_mode:
-        if is_custom_metric_task(project_task_type(project)):
-            metric_keys_text = "、".join(d.get("test_metric") or d["name"] for d in project_metric_defs(project))
+        if is_custom_metric_task(goal_task_type(goal)):
+            metric_keys_text = "、".join(d.get("test_metric") or d["name"] for d in goal_metric_defs(goal))
         else:
-            metric_keys_text = "、".join(metric_names(project)) or "（见项目指标）"
+            metric_keys_text = "、".join(metric_names(goal)) or "（见项目指标）"
         test_contract = "\n".join(workspace_svc._test_contract_lines(project, goal))
         rule += "\n\n" + REMOTE_WORKSPACE_RULE.format(
             env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
@@ -3407,14 +3407,14 @@ def experiment_agent_report(
     from app.services.sim import IDEAS, fmt_delta_value, fmt_value, metric_names
 
     domain = project.domain
-    names = metric_names(project)
+    names = metric_names(goal)
     changes: list[str] = []
     if metrics is not None:
         for i, name in enumerate(names):
             changes.append(f"{name}：{fmt_value(goal, i, prev[i])} → {fmt_value(goal, i, metrics[i])}（{fmt_delta_value(goal, i, metrics[i] - prev[i])}）")
     ctx = {
         "项目": project.name,
-        "项目类型": task_type_label(project_task_type(project)),
+        "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
         "目标阈值": goal.target,
         "目标条件": [condition_text(c) for c in (goal.conditions or [])],

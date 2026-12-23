@@ -122,28 +122,62 @@ def is_custom_metric_task(task_type: str) -> bool:
     return task_type in ("wake_word", "asr")
 
 
+def task_type_metric_count(task_type: str) -> int:
+    """该任务类型的指标个数：语音唤醒 / 语音识别 2 个，其余（legacy）3 个。"""
+    return 2 if is_custom_metric_task(task_type) else 3
+
+
+def _apply_metric_names(defs: list[dict], names) -> list[dict]:
+    """把自定义指标名写入 legacy 指标定义（长度不符或含空白时保持 schema 默认名）。"""
+    if isinstance(names, list) and len(names) == len(defs) and all(str(n).strip() for n in names):
+        for i, item in enumerate(defs):
+            text = str(names[i]).strip()
+            item["name"] = text
+            item["label"] = text
+    return defs
+
+
 def project_metric_defs(project) -> list[dict]:
-    """项目实际指标定义：唤醒 / 识别项目用固定模板；旧 3 指标项目把 name/label 换成项目实际指标名。"""
+    """项目当前指标定义：唤醒 / 识别项目用固定模板；旧 3 指标项目把 name/label 换成项目实际指标名。"""
     tt = project_task_type(project)
     defs = metric_defs(tt)
-    if tt not in ("wake_word", "asr"):
-        names = getattr(project, "metric_names", None)
-        if isinstance(names, list) and len(names) == len(defs) and all(str(n).strip() for n in names):
-            for i, item in enumerate(defs):
-                item["name"] = str(names[i]).strip()
-                item["label"] = str(names[i]).strip()
+    if not is_custom_metric_task(tt):
+        _apply_metric_names(defs, getattr(project, "metric_names", None))
     return defs
+
+
+def version_task_type(ver, project) -> str:
+    """配置版本快照的任务类型：版本上的 task_type 优先（若在 TASK_TYPES 内），否则回退项目当前任务类型。"""
+    stored = getattr(ver, "task_type", None) if ver is not None else None
+    if stored in TASK_TYPES:
+        return stored
+    return project_task_type(project)
+
+
+def version_metric_defs(ver, project) -> list[dict]:
+    """配置版本的指标定义：唤醒 / 识别保持 schema 固定名；legacy 版本用版本快照的指标名替换显示名。"""
+    tt = version_task_type(ver, project)
+    defs = metric_defs(tt)
+    if not is_custom_metric_task(tt):
+        _apply_metric_names(defs, getattr(ver, "metric_names", None) if ver is not None else None)
+    return defs
+
+
+def goal_task_type(goal) -> str:
+    """目标自己的任务类型：按目标配置版本快照，版本缺失时回退项目当前任务类型。"""
+    return version_task_type(getattr(goal, "config_version", None), getattr(goal, "project", None))
+
+
+def goal_metric_defs(goal) -> list[dict]:
+    """目标自己的指标定义：按目标配置版本冻结，不读项目当前定义。"""
+    return version_metric_defs(getattr(goal, "config_version", None), getattr(goal, "project", None))
 
 
 def defs_for_task(project, task_type: str) -> list[dict]:
     """草稿 / 未建项目场景：按推导的任务类型返回指标定义（旧类型不替换自定义名）。"""
     defs = metric_defs(task_type)
-    if task_type not in ("wake_word", "asr") and project is not None:
-        names = getattr(project, "metric_names", None)
-        if isinstance(names, list) and len(names) == len(defs) and all(str(n).strip() for n in names):
-            for i, item in enumerate(defs):
-                item["name"] = str(names[i]).strip()
-                item["label"] = str(names[i]).strip()
+    if not is_custom_metric_task(task_type) and project is not None:
+        _apply_metric_names(defs, getattr(project, "metric_names", None))
     return defs
 
 

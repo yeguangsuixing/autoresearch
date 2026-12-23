@@ -132,6 +132,10 @@ class ProjectConfigVersion(Base):
     dataset = Column(JSON, nullable=False)  # {ver, rows}
     tests = Column(JSON, nullable=False)  # [[name, path, description]]（兼容旧数据 [name, path]）
     brief = Column(Text, default="")
+    # 版本快照的指标名：目标按 config_version_id 读取，项目后续修改不影响旧目标
+    metric_names = Column(JSON, nullable=True)
+    # 版本快照的任务类型：与 metric_names 一起冻结目标指标定义；为空时运行时回退项目当前任务类型
+    task_type = Column(String(40), nullable=True)
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="versions")
 
@@ -198,9 +202,15 @@ class Goal(Base):
     held = Column(JSON, nullable=False, default=list)
     from_goal_id = Column(Integer, nullable=True)
     brief = Column(Text, default="")
+    archived_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project")
+    config_version = relationship(
+        "ProjectConfigVersion",
+        primaryjoin="foreign(Goal.config_version_id) == ProjectConfigVersion.id",
+        uselist=False,
+    )
     experiments = relationship("Experiment", back_populates="goal", order_by="Experiment.serial")
 
 

@@ -30,6 +30,7 @@ def init_schema(engine):
 
     Base.metadata.create_all(bind=engine)
     _add_missing_columns(engine)
+    _backfill_version_metric_names(engine)
 
 
 def _add_missing_columns(engine):
@@ -50,3 +51,28 @@ def _add_missing_columns(engine):
                     continue
                 col_type = col.type.compile(engine.dialect)
                 conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}'))
+
+
+def _backfill_version_metric_names(engine) -> None:
+    """旧库补列后，用项目当前指标名与任务类型回填历史版本，避免目标指标继续跟着项目漂移。
+
+    项目上为 NULL 的历史数据保持 NULL，运行时再按任务文本 / 领域推导。
+    """
+    from sqlalchemy import text
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE project_config_versions SET metric_names = ("
+                "SELECT projects.metric_names FROM projects "
+                "WHERE projects.id = project_config_versions.project_id) "
+                "WHERE metric_names IS NULL"
+            ))
+            conn.execute(text(
+                "UPDATE project_config_versions SET task_type = ("
+                "SELECT projects.task_type FROM projects "
+                "WHERE projects.id = project_config_versions.project_id) "
+                "WHERE task_type IS NULL"
+            ))
+    except Exception:  # noqa: BLE001  旧库/无表时忽略，启动不应失败
+        pass

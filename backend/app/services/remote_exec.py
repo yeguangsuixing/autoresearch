@@ -117,19 +117,31 @@ def _finite_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
-def _metric_names(project: Project) -> list[str]:
+def _metric_names(project_or_goal) -> list[str]:
     from app.services.sim import metric_names
 
-    return metric_names(project)
+    return metric_names(project_or_goal)
 
 
-def _metric_keys(project: Project) -> list[str]:
-    """orbit_metrics.py 输出的指标键：唤醒 / 识别项目使用 schema 键名，其余沿用项目指标名。"""
-    from app.services.metric_schema import is_custom_metric_task, project_metric_defs, project_task_type
+def _metric_keys(project_or_goal) -> list[str]:
+    """orbit_metrics.py 输出的指标键：唤醒 / 识别项目使用 schema 键名，其余沿用指标名（目标按其版本快照）。"""
+    from app.services.metric_schema import (
+        goal_metric_defs,
+        goal_task_type,
+        is_custom_metric_task,
+        project_metric_defs,
+        project_task_type,
+    )
 
-    if is_custom_metric_task(project_task_type(project)):
-        return [d.get("test_metric") or d["name"] for d in project_metric_defs(project)]
-    return _metric_names(project)
+    if hasattr(project_or_goal, "config_version_id"):
+        tt = goal_task_type(project_or_goal)
+        defs = goal_metric_defs(project_or_goal)
+    else:
+        tt = project_task_type(project_or_goal)
+        defs = project_metric_defs(project_or_goal)
+    if is_custom_metric_task(tt):
+        return [d.get("test_metric") or d["name"] for d in defs]
+    return _metric_names(project_or_goal)
 
 
 # ---------------------------------------------------------------- 提交远端任务
@@ -385,23 +397,24 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
 def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[float], list[str], dict | None]:
     """退出码 0 时构造项目指标与按测试集指标：唤醒 / 识别项目优先用 test_latest 聚合，缺失项回退 latest。"""
     from app.services.metric_schema import (
+        goal_metric_defs,
+        goal_task_type,
         is_custom_metric_task,
         overall_from_test_metrics,
-        project_metric_defs,
-        project_task_type,
     )
     from app.services.test_sets import test_kind, test_parts
 
-    names = _metric_names(project)
-    tt = project_task_type(project)
+    names = _metric_names(goal)
+    project_names = _metric_names(project)
+    tt = goal_task_type(goal)
     metrics_data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
     latest = metrics_data.get("latest") if isinstance(metrics_data.get("latest"), dict) else {}
     raw_test_latest = metrics_data.get("test_latest") if isinstance(metrics_data.get("test_latest"), dict) else {}
-    keys = _metric_keys(project)
+    keys = _metric_keys(goal)
     tm: dict | None = None
     overall = None
     if is_custom_metric_task(tt) and raw_test_latest:
-        defs = project_metric_defs(project)
+        defs = goal_metric_defs(goal)
         kind_by_name = {test_parts(t)[0]: test_kind(t) for t in (goal.tests or [])}
         built: dict = {}
         for tname, bucket in raw_test_latest.items():
@@ -435,6 +448,9 @@ def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[f
                     break
         else:
             value = latest.get(name)
+            if not _finite_number(value) and i < len(project_names):
+                # 兼容工作区清单按项目当前指标名输出的历史情况
+                value = latest.get(project_names[i])
         if not _finite_number(value):
             missing.append(name)
         else:

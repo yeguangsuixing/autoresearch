@@ -148,14 +148,19 @@
     <section class="panel">
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
+        <div class="row" style="gap: 6px; margin-left: auto">
+          <button class="small" :class="{ primary: goalFilter === 'active' }" @click="goalFilter = 'active'">进行中</button>
+          <button class="small" :class="{ primary: goalFilter === 'archived' }" @click="goalFilter = 'archived'">已归档</button>
+          <button class="small" :class="{ primary: goalFilter === 'all' }" @click="goalFilter = 'all'">全部</button>
+        </div>
         <button v-if="project.mine" class="primary" @click="targetOpen = true">新建目标</button>
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
           <thead><tr><th>目标</th><th>要求</th><th>配置</th><th>状态</th><th>运行</th><th>历史</th><th>实验图谱</th></tr></thead>
           <tbody>
-            <tr v-for="g in project.goals || []" :key="g.id" class="clickable" :data-testid="'project-goal-row-' + g.id">
-              <td>{{ g.name }}</td>
+            <tr v-for="g in visibleGoals" :key="g.id" class="clickable" :data-testid="'project-goal-row-' + g.id">
+              <td>{{ g.name }} <span v-if="g.archived" class="tag gray">已归档</span></td>
               <td>{{ g.desc }}</td>
               <td>v{{ g.version }} · D{{ g.tests.length }} 测试集</td>
               <td><span class="em" :class="stateClass(g.state)">{{ g.state }}</span></td>
@@ -163,7 +168,7 @@
               <td>{{ g.hist_count }}</td>
               <td><button class="small" :data-testid="'project-goal-graph-' + g.id" @click="router.push(`/goals/${g.id}`)">查看实验图谱 →</button></td>
             </tr>
-            <tr v-if="!(project.goals || []).length"><td colspan="7" class="empty">尚无研究目标，点击「新建目标」开始。</td></tr>
+            <tr v-if="!visibleGoals.length"><td colspan="7" class="empty">尚无研究目标，点击「新建目标」开始。</td></tr>
           </tbody>
         </table>
       </div>
@@ -227,6 +232,13 @@ const project = ref<Project | null>(null)
 const loading = ref(true)
 const datasetOpen = ref(false)
 const targetOpen = ref(false)
+type GoalFilter = 'active' | 'archived' | 'all'
+const goalFilter = ref<GoalFilter>('active')
+const visibleGoals = computed(() => {
+  const goals = (project.value?.goals || []) as any[]
+  if (goalFilter.value === 'all') return goals
+  return goals.filter((g) => (goalFilter.value === 'archived' ? !!g.archived : !g.archived))
+})
 const newTestName = ref('')
 const newTestPath = ref('')
 const newTestDesc = ref('')
