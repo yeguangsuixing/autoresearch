@@ -1,0 +1,168 @@
+<template>
+  <el-dialog
+    v-model="visible"
+    :title="title"
+    width="min(880px, 96vw)"
+    class="exp-ops-dialog-wrap"
+    destroy-on-close
+  >
+    <div class="ops" data-testid="exp-ops-dialog">
+      <div v-if="loading" class="empty">加载运维信息中…</div>
+      <div v-else-if="error" class="failure-box" role="alert">
+        {{ error }}
+        <button class="small" data-testid="exp-ops-retry" @click="load">重试</button>
+      </div>
+      <template v-else-if="data">
+        <div class="ops-head">
+          <span class="tag gray">EXP-{{ data.experiment.serial }}</span>
+          <span class="tag" :class="stateClass(data.experiment.state)">{{ data.experiment.state }}</span>
+          <span class="tag gray">{{ sourceLabel }}</span>
+          <span class="muted">进度 {{ data.experiment.progress }}% · {{ data.experiment.device }} · 槽 {{ data.experiment.slot }}</span>
+        </div>
+
+        <h4>阶段时间轴</h4>
+        <div class="timeline" data-testid="exp-ops-timeline">
+          <div
+            v-for="s in data.stages"
+            :key="s.key"
+            class="stage"
+            :class="{ unknown: s.status === 'unknown', current: data.current_stage === s.label, done: s.status === 'done' }"
+            :data-testid="'exp-ops-stage-' + s.key"
+          >
+            <i class="dot" />
+            <div class="stage-line">
+              <b>{{ s.label }}</b>
+              <span class="tag" :class="s.status === 'done' ? 'best' : (s.status === 'running' ? 'run' : 'gray')">{{ statusText(s.status) }}</span>
+              <small class="muted">{{ s.at || '无时间戳' }}<template v-if="s.end_at"> → {{ s.end_at }}</template><template v-if="s.duration_ms !== null"> · {{ fmtDuration(s.duration_ms) }}</template></small>
+            </div>
+            <small v-if="s.note" class="muted">{{ s.note }}</small>
+          </div>
+        </div>
+
+        <h4>资源占用</h4>
+        <div class="cards" data-testid="exp-ops-resources">
+          <div class="card"><span>工作目录</span><b>{{ fmtBytes(data.resources.workspace_bytes) }}</b><small>{{ data.resources.workspace_files }} 个文件{{ data.resources.workspace_truncated ? '（已截断统计）' : '' }}</small></div>
+          <div class="card"><span>Checkpoint</span><b>{{ fmtBytes(data.resources.checkpoints_bytes) }}</b><small>{{ data.resources.checkpoint_count }} 个</small></div>
+          <div class="card"><span>训练日志</span><b>{{ fmtBytes(logBytes) }}</b><small>远端日志 {{ data.resources.remote_log_bytes ? fmtBytes(data.resources.remote_log_bytes) : '无' }}</small></div>
+          <div class="card"><span>磁盘剩余</span><b>{{ data.resources.disk_free_bytes ? fmtBytes(data.resources.disk_free_bytes) : '未知' }}</b><small>工作目录所在盘</small></div>
+        </div>
+
+        <h4>工具调用</h4>
+        <div class="tools" data-testid="exp-ops-tools">
+          <table v-if="data.tools.length">
+            <thead><tr><th>工具</th><th>目的</th><th>开始</th><th>耗时</th><th>结果</th></tr></thead>
+            <tbody>
+              <tr v-for="(t, i) in data.tools" :key="i">
+                <td><code>{{ t.name }}</code></td>
+                <td class="wrap">{{ t.purpose || '—' }}</td>
+                <td>{{ t.started_at || '—' }}</td>
+                <td>{{ t.duration_ms !== null ? fmtDuration(t.duration_ms) : '—' }}</td>
+                <td><span v-if="t.ok === null" class="tag gray">执行中</span><span v-else class="tag" :class="t.ok ? 'best' : 'fail'">{{ t.ok ? '成功' : '失败' }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="empty">暂无工具调用</div>
+        </div>
+
+        <h4>Agent 会话</h4>
+        <div class="agent" data-testid="exp-ops-agent">
+          <p>模型 {{ data.agent.model || '—' }} · 状态 {{ data.agent.status || '—' }} · 事件 {{ data.agent.events }} 条</p>
+          <p class="muted">开始 {{ data.agent.started_at || '—' }} · 结束 {{ data.agent.finished_at || '—' }}</p>
+          <p v-if="contextText" class="muted">{{ contextText }}</p>
+          <details v-if="data.agent.summary"><summary>执行摘要</summary><p style="white-space: pre-wrap">{{ data.agent.summary }}</p></details>
+        </div>
+      </template>
+    </div>
+  </el-dialog>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { api } from '../api/client'
+import { errText, stateClass } from '../utils/format'
+
+const props = defineProps<{ modelValue: boolean; experimentId: number | null; serial?: number | null }>()
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+
+const visible = computed({ get: () => props.modelValue, set: (v) => emit('update:modelValue', v) })
+const data = ref<any | null>(null)
+const loading = ref(false)
+const error = ref('')
+
+const title = computed(() => (props.serial ? `实验运维 · EXP-${props.serial}` : '实验运维'))
+const sourceLabel = computed(() => (data.value?.derived_from === 'real' ? '真实训练' : data.value?.derived_from === 'sim' ? '模拟执行' : '来源未知'))
+const logBytes = computed(() => data.value?.resources?.log_bytes ?? 0)
+const contextText = computed(() => {
+  const ctx = data.value?.agent?.context || {}
+  const used = ctx.used ?? ctx.tokens_used ?? null
+  const total = ctx.total ?? ctx.context_tokens ?? null
+  return used !== null && total ? `上下文 ${used}/${total} tokens` : ''
+})
+
+function fmtBytes(n: number | null | undefined): string {
+  if (n === null || n === undefined) return '—'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(2)} KB`
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(2)} MB`
+  return `${(n / 1024 ** 3).toFixed(2)} GB`
+}
+
+function fmtDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`
+  const m = Math.floor(ms / 60000)
+  const s = Math.round((ms % 60000) / 1000)
+  return `${m}m ${String(s).padStart(2, '0')}s`
+}
+
+function statusText(s: string): string {
+  return s === 'done' ? '已完成' : s === 'running' ? '进行中' : '未知'
+}
+
+async function load() {
+  if (!props.experimentId) return
+  loading.value = true
+  error.value = ''
+  try {
+    data.value = await api.get(`/experiments/${props.experimentId}/ops`)
+  } catch (e) {
+    error.value = errText(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) void load()
+  },
+)
+</script>
+
+<style scoped>
+.ops { max-height: calc(90vh - 120px); overflow-y: auto; padding-right: 4px; }
+.ops-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+h4 { margin: 16px 0 8px; font-size: 13px; color: #2c4670; }
+.timeline { position: relative; margin: 4px 0 0 6px; padding-left: 18px; }
+.timeline::before { content: ''; position: absolute; left: 5px; top: 4px; bottom: 6px; width: 2px; background: #dfe7f1; }
+.stage { position: relative; padding: 0 0 14px; }
+.stage .dot { position: absolute; left: -18px; top: 4px; width: 10px; height: 10px; border-radius: 50%; background: #3d6bea; box-shadow: 0 0 0 3px #e8efff; }
+.stage.unknown .dot { background: #c6d0de; box-shadow: 0 0 0 3px #f2f5fa; }
+.stage.current .dot { background: #0b7a58; box-shadow: 0 0 0 3px #e2f4ee; animation: ops-pulse 1.6s ease-in-out infinite; }
+.stage-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stage-line b { font-size: 13px; }
+@keyframes ops-pulse { 0%, 100% { transform: scale(1); opacity: 1 } 50% { transform: scale(1.35); opacity: .7 } }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+.card { border: 1px solid #e6edf7; border-radius: 10px; padding: 8px 10px; background: #f8fbff; display: flex; flex-direction: column; gap: 2px; }
+.card span { font-size: 12px; color: #6b7d99; }
+.card b { font-size: 15px; color: #16243a; }
+.card small { color: #8a99b0; }
+.tools { max-height: 30vh; overflow: auto; border: 1px solid #e6edf7; border-radius: 10px; }
+.tools table { width: 100%; margin: 0; }
+.tools td.wrap { white-space: normal; word-break: break-word; }
+.agent p { margin: 4px 0; }
+@media (max-width: 480px) {
+  .stage-line { align-items: flex-start; flex-direction: column; gap: 2px; }
+}
+</style>

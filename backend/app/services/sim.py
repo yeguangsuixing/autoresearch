@@ -252,7 +252,7 @@ def gap_text(goal: Goal, v: list) -> str:
     for i, t in enumerate(goal.target):
         if t is None:
             continue
-        name = names[i]
+        name = names[i] if i < len(names) else f"指标 {i + 1}"
         if i >= len(vals) or not _is_num(vals[i]):
             out.append(f"{name} 尚无基线（待首个实验测量）")
             continue
@@ -263,7 +263,7 @@ def gap_text(goal: Goal, v: list) -> str:
             out.append(f"{name} 已达标")
             continue
         d = abs(float(t) - cur)
-        if defs is not None:
+        if defs is not None and i < len(defs):
             defn = defs[i]
             if direction == "le":
                 out.append(f"{name} 超出上限 {fmt_number(d, int(defn.get('decimals') or 0))}")

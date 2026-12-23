@@ -491,8 +491,48 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/*
+ * 弹窗整体固定为窗口高度的 90%，并用 flex 纵向分配内部空间，
+ * 保证只有消息区滚动，页面与 el-dialog__body 都不产生滚动条。
+ * el-dialog 会把 class 落在 .el-dialog 根节点上，内部结构需用 :global 穿透。
+ */
+:global(.exp-agent-dialog-wrap) {
+  height: 90vh;
+  max-height: 90vh;
+  margin-top: 5vh !important;
+  margin-bottom: 0 !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+:global(.exp-agent-dialog-wrap .el-dialog__header) {
+  flex: 0 0 auto;
+}
+:global(.exp-agent-dialog-wrap .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.exp-agent {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+}
 .exp-agent-head {
+  flex: 0 0 auto;
   margin-bottom: 8px;
+}
+.exp-agent-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 .exp-agent-meta {
   gap: 6px 10px;
@@ -546,9 +586,12 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 .exp-agent-thread {
-  height: 70vh;
-  max-height: 70vh;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: none;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 12px 4px;
   border: 1px solid #e2e9f4;
   border-radius: 12px;
@@ -661,6 +704,7 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .exp-agent-composer {
+  flex: 0 0 auto;
   margin-top: 10px;
   padding: 10px 12px;
   border: 1px solid #e2e9f4;
