@@ -25,6 +25,7 @@
               <span class="tag gray">{{ report.experiment.kind_name }}</span>
               <span v-if="report.header.benchmark" class="tag best">{{ report.header.benchmark }}</span>
               <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
+              <button class="small" data-testid="open-exp-agent" @click="agentOpen = true">Agent 过程</button>
             </div>
             <h2>{{ report.project_name }} / {{ report.goal_name }}</h2>
             <small v-if="isReal">
@@ -278,6 +279,11 @@
         </div>
       </aside>
     </div>
+    <ExperimentAgentDialog
+      v-model="agentOpen"
+      :experiment-id="currentId"
+      :serial="report?.header?.serial ?? null"
+    />
   </teleport>
 </template>
 
@@ -285,6 +291,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { ReportBlock, ReportData } from '../api/types'
+import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import { errText, remoteStatusLabel, statusClass } from '../utils/format'
 import {
   conditionIcon,
@@ -372,6 +379,7 @@ const remoteStatusSuffix = computed(() => {
 })
 const error = ref('')
 const currentId = ref<number | null>(props.experimentId)
+const agentOpen = ref(false)
 const panelRef = ref<HTMLElement | null>(null)
 const waveCanvas = ref<HTMLCanvasElement | null>(null)
 const CURVE_W = 560
@@ -391,6 +399,14 @@ watch(
     }
   },
   { immediate: true },
+)
+
+// 报告抽屉关闭时一并关闭实验 Agent 过程对话框，避免残留弹窗
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (!open) agentOpen.value = false
+  },
 )
 
 async function load() {

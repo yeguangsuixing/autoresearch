@@ -564,3 +564,70 @@ export interface ProjectTestsCheck {
   message: string
   items: ProjectTestsCheckItem[]
 }
+
+/* ---------- 实验 Agent 执行过程（GET /experiments/{id}/agent-trace） ---------- */
+
+/** 实验 Agent 执行事件类型 */
+export type ExperimentAgentEventType =
+  | 'user'
+  | 'assistant'
+  | 'tool_call'
+  | 'tool_result'
+  | 'compaction'
+  | 'error'
+  | 'status'
+  | string
+
+/** 实验 Agent 执行过程单条事件 */
+export interface ExperimentAgentEvent {
+  seq: number
+  type: ExperimentAgentEventType
+  ts?: string
+  /** user / assistant / compaction / error / status 事件的文本内容 */
+  content?: string
+  /** tool_call / tool_result 的调用 id，用于成对合并 */
+  call_id?: string
+  /** 工具名：run_bash / list_files / read_file / search_files / write_file / edit_file 等 */
+  name?: string
+  args?: Record<string, any>
+  /** tool_result 是否成功 */
+  ok?: boolean
+  /** tool_result 输出（可能较长） */
+  output?: string
+  /** user 事件："queued"（排队中，尚未注入）或 "sent" */
+  status?: string
+  meta?: Record<string, any>
+}
+
+/** 实验 Agent 上下文占用信息 */
+export interface ExperimentAgentContext {
+  total: number
+  used: number
+  percent: number
+  compact_ratio?: number
+  compact_trigger?: number
+  compactions?: number
+}
+
+/** 实验 Agent 执行过程 trace */
+export interface ExperimentAgentTrace {
+  experiment_id: number
+  serial: number
+  status: 'none' | 'running' | 'done' | 'error' | string
+  /** true 表示 Agent 正在运行、可接收消息 */
+  active: boolean
+  model?: string
+  started_at?: string | null
+  finished_at?: string | null
+  summary?: string
+  error?: string
+  context?: ExperimentAgentContext | null
+  events: ExperimentAgentEvent[]
+}
+
+/** POST /experiments/{id}/agent-messages 响应 */
+export interface ExperimentAgentMessageResult {
+  ok: boolean
+  queued?: boolean
+  seq?: number
+}
