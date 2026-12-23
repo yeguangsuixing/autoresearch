@@ -521,7 +521,7 @@ async function deleteGoal() {
   const id = goal.value.id
   const pid = goal.value.project_id
   try {
-    await ElMessageBox.confirm('删除后无法恢复；只有尚未开始研究的目标可以删除。', '删除目标', { type: 'warning' })
+    await ElMessageBox.confirm('删除后无法恢复；只有尚未开始研究的目标可以删除。', '删除目标', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
   } catch {
     return
   }
@@ -540,7 +540,7 @@ async function deleteGoal() {
 async function archiveGoal() {
   if (!goal.value) return
   try {
-    await ElMessageBox.confirm('归档后实验、报告与知识库只读保留，可在项目目标列表的「已归档」中查看。', '归档目标', { type: 'info' })
+    await ElMessageBox.confirm('归档后实验、报告与知识库只读保留，可在项目目标列表的「已归档」中查看。', '归档目标', { type: 'info', confirmButtonText: '归档', cancelButtonText: '取消' })
   } catch {
     return
   }
