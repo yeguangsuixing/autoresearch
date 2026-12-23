@@ -83,8 +83,10 @@ DRAFT_TOOL_RULE = """可用工具：
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
 - list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。若当前草稿已绑定运行环境（见上下文「运行环境」），这三个工具在远端训练机上只读执行，相对路径基于远端参考训练工程目录（reference_dir）。若配置了独立测试环境（见上下文「测试环境」），可传 env="test" 在测试环境上只读查看测试集目录；不传 env 时按路径是否属于测试集自动选择环境。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。若当前草稿已绑定运行环境，run_bash 在远端训练机上执行（已自动加载环境激活命令），只能用于只读查看与排查，不要修改或删除远端文件，也不要执行有破坏性或长时间常驻的命令；独立测试环境可通过 env="test" 只读查看测试集。
-- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的运行环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），同时返回测试环境信息（test_env / test_env_id，未单独配置时 test_env 为空），并在可连通时列出参考训练工程目录顶层。当用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器等，或要查看/修改运行环境或测试环境时，先调用 read_training_env 了解现状。
-- configure_training_env：新建或更新 SSH 远端运行环境并立即测试连接；可用 role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。
+- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的运行环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），同时返回测试环境信息（test_env / test_env_id，未单独配置时 test_env 为空），并在可连通时列出参考训练工程目录顶层。查看当前绑定详情用 read_training_env。
+- list_training_envs：列出当前用户已配置的全部运行环境（公开字段与最近探测摘要，不含密码/私钥/口令），标注每个环境在当前草稿中已绑定的用途（bound：training 运行环境 / test 测试环境），并返回当前草稿的 env_id / test_env_id。用户提到已配置的环境（如“17服务器”“那台机器”）或要求使用/绑定已有环境时，先调用 list_training_envs 查看可用环境与 id，再用 bind_training_env 绑定。
+- bind_training_env：把已有运行环境绑定到当前草稿（确认后生效到项目）：env_id 必填（来自 list_training_envs），role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。只绑定已有环境，不修改主机/凭据/目录等配置；只有需要新建或修改主机/凭据/目录等配置时才用 configure_training_env。
+- configure_training_env：新建或更新 SSH 远端运行环境并立即测试连接；可用 role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。仅当需要新建或修改主机/凭据/目录等配置时使用本工具；仅绑定已有环境请用 bind_training_env。
 要求：
 - 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
 - 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
@@ -235,6 +237,48 @@ CONFIGURE_TRAINING_ENV_TOOL = {
                 "note": {"type": "string", "description": "备注（可选）"},
                 "test": {"type": "boolean", "description": "写入后是否立即测试连接并探测环境，默认 true"},
             },
+            "additionalProperties": False,
+        },
+    },
+}
+
+LIST_TRAINING_ENVS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_training_envs",
+        "description": (
+            "列出当前用户已配置的全部 SSH 运行环境（仅公开字段与最近探测摘要，绝不返回密码/私钥/口令），"
+            "并标注每个环境在当前草稿中已绑定的用途（bound 含 training=运行环境 / test=测试环境），"
+            "同时返回当前草稿的 env_id 与 test_env_id。"
+            "用户提到已配置的环境（如“17服务器”“那台机器”）或要求使用/绑定已有环境时，"
+            "先调用本工具查看可用环境与 id，再用 bind_training_env 绑定。"
+        ),
+        "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
+    },
+}
+
+BIND_TRAINING_ENV_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "bind_training_env",
+        "description": (
+            "把当前用户已配置的某个 SSH 运行环境绑定到当前草稿（确认后生效到项目），不修改任何环境配置。"
+            "env_id 必填（来自 list_training_envs）；role=training（默认）绑定为运行环境，"
+            "role=test 绑定为测试环境（测试集所在机器，可与运行环境不同）。"
+            "只有需要新建或修改主机/凭据/目录等配置时才用 configure_training_env；查看当前绑定详情用 read_training_env。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "env_id": {"type": "integer", "description": "要绑定的运行环境 id（先用 list_training_envs 查看）"},
+                "role": {
+                    "type": "string",
+                    "enum": ["training", "test"],
+                    "description": "绑定用途：training 运行环境（默认）或 test 测试环境（测试集所在机器，可与运行环境不同）",
+                },
+            },
+            "required": ["env_id"],
             "additionalProperties": False,
         },
     },
@@ -411,6 +455,8 @@ DRAFT_TOOLS = [
     UPDATE_PROFILE_TOOL,
     READ_PROFILE_TOOL,
     READ_TRAINING_ENV_TOOL,
+    LIST_TRAINING_ENVS_TOOL,
+    BIND_TRAINING_ENV_TOOL,
     CONFIGURE_TRAINING_ENV_TOOL,
     ASK_USER_TOOL,
     *FILE_READ_TOOLS,
@@ -1686,6 +1732,94 @@ def _configure_training_env_result(db: Session, user: User, draft, settings, arg
     return conn_ok, summary, result
 
 
+def _env_public_list_item(env, draft) -> dict:
+    """list_training_envs 单项：仅公开字段与最近探测摘要，绝不含密码/私钥/口令或密文。"""
+    bound: list[str] = []
+    if getattr(draft, "env_id", None) == env.id:
+        bound.append("training")
+    if getattr(draft, "test_env_id", None) == env.id:
+        bound.append("test")
+    return {
+        "id": env.id,
+        "name": env.name,
+        "host": env.host,
+        "port": env.port,
+        "username": env.username,
+        "auth_type": env.auth_type,
+        "remote_root": env.remote_root,
+        "reference_dir": env.reference_dir or "",
+        "activate_cmd": env.activate_cmd or "",
+        "max_parallel": env.max_parallel,
+        "note": env.note or "",
+        "last_status": env.last_status,
+        "last_check_at": str(env.last_check_at) if env.last_check_at else None,
+        "last_probe": _probe_summary(env.last_probe),
+        "bound": bound,
+    }
+
+
+def _list_training_envs_result(db: Session, user: User, draft) -> tuple[bool, str, dict]:
+    envs = training_env.list_envs(db, user.id)
+    items = [_env_public_list_item(env, draft) for env in envs]
+    payload = {
+        "ok": True,
+        "count": len(items),
+        "envs": items,
+        "env_id": getattr(draft, "env_id", None),
+        "test_env_id": getattr(draft, "test_env_id", None),
+    }
+    return True, f"共 {len(items)} 个运行环境", payload
+
+
+def _bind_training_env_result(db: Session, user: User, draft, args: dict) -> tuple[bool, str, dict]:
+    role = str(args.get("role") or "training").strip().lower()
+    if role not in ("training", "test"):
+        message = "role 只能是 training 或 test"
+        return False, f"绑定运行环境失败：{message}", {"ok": False, "message": message}
+    label = "绑定测试环境" if role == "test" else "绑定运行环境"
+    raw_env_id = args.get("env_id")
+    if raw_env_id in (None, ""):
+        message = "缺少 env_id"
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    if isinstance(raw_env_id, bool):
+        message = "env_id 必须是整数"
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    try:
+        env_id = int(raw_env_id)
+    except Exception:  # noqa: BLE001
+        message = "env_id 必须是整数"
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    if isinstance(raw_env_id, float) and raw_env_id != env_id:
+        message = "env_id 必须是整数"
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    try:
+        env = training_env.get_env(db, user.id, env_id)
+    except HTTPException as exc:
+        message = str(exc.detail or exc)
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    except Exception as exc:  # noqa: BLE001
+        message = _error_text(exc)
+        return False, f"{label}失败：{message}", {"ok": False, "message": message}
+    if role == "test":
+        draft.test_env_id = env.id
+    else:
+        draft.env_id = env.id
+    env_data = _env_public_summary(env)
+    env_data["note"] = env.note or ""
+    env_data["last_check_at"] = str(env.last_check_at) if env.last_check_at else None
+    env_data["last_probe"] = _probe_summary(env.last_probe)
+    result = {
+        "ok": True,
+        "role": role,
+        "env_id": env.id,
+        "draft_env_id": getattr(draft, "env_id", None),
+        "draft_test_env_id": getattr(draft, "test_env_id", None),
+        "env": env_data,
+    }
+    summary = f"已绑定{'测试' if role == 'test' else '运行'}环境 · {env.name}（{env.username}@{env.host}）"
+    return True, summary, result
+
+
 def _error_text(exc: Exception) -> str:
     return str(exc).strip() or exc.__class__.__name__
 
@@ -2387,7 +2521,11 @@ def draft_agent_turn(
             "tool_call_id": (pending or {}).get("tool_call_id") or "",
             "name": "ask_user",
             "content": "（用户未回答该问题，直接发送了新消息）",
-            "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": purpose or (pending or {}).get("purpose") or ""},
+            "ui": {
+                "name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过",
+                "purpose": purpose or (pending or {}).get("purpose") or "",
+                "questions": (pending or {}).get("questions") or [],
+            },
         }
         msgs.append(msg)
         return msg
@@ -2418,7 +2556,12 @@ def draft_agent_turn(
             "tool_call_id": pending.get("tool_call_id") or "",
             "name": "ask_user",
             "content": answer_text,
-            "ui": {"name": "ask_user", "label": "提问回答", "ok": True, "summary": answer_text[:160], "purpose": pending.get("purpose") or ""},
+            "ui": {
+                "name": "ask_user", "label": "提问回答", "ok": True, "summary": answer_text[:160],
+                "purpose": pending.get("purpose") or "",
+                "question_id": pending.get("id"),
+                "questions": pending.get("questions") or [],
+            },
         })
         draft.pending_question = None
     else:
@@ -2723,6 +2866,43 @@ def draft_agent_turn(
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
                 # 运行环境记录与草稿绑定立即落库（test=true 时 test_connection 已提交；此处保证 test=false 也持久化）
                 _save()
+            elif name == "list_training_envs":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                try:
+                    ok, summary, payload = _list_training_envs_result(db, user, draft)
+                except Exception as exc:  # noqa: BLE001
+                    ok, summary, payload = False, f"列出运行环境失败：{_error_text(exc)}", {"ok": False, "message": _error_text(exc)}
+                content = json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "列出运行环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+            elif name == "bind_training_env":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                try:
+                    ok, summary, payload = _bind_training_env_result(db, user, draft, args)
+                except Exception as exc:  # noqa: BLE001
+                    ok, summary, payload = False, f"绑定运行环境失败：{_error_text(exc)}", {"ok": False, "message": _error_text(exc)}
+                env_label = (
+                    "绑定测试环境"
+                    if str(args.get("role") or "training").strip().lower() == "test"
+                    else "绑定运行环境"
+                )
+                content = json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": env_label, "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                # 草稿绑定立即落库（仅绑定已有环境，不修改环境记录）
+                _save()
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({
@@ -2764,7 +2944,10 @@ def draft_agent_turn(
                         "tool_call_id": tc["id"],
                         "name": name,
                         "content": "（用户未回答该问题，直接发送了新消息）",
-                        "ui": {"name": name, "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": purpose},
+                        "ui": {
+                            "name": name, "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过",
+                            "purpose": purpose, "questions": questions,
+                        },
                     })
                     yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary="用户未回答，已跳过", purpose=purpose)
                     for qt in queued_now:
