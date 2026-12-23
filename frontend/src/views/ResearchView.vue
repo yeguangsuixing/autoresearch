@@ -528,33 +528,69 @@
           设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
         </p>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
-          <button class="small" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
-            {{ planning ? `Agent 规划中… ${planElapsed}s` : 'Agent 规划' }}
+          <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
+            {{ strategyGenerating ? `研究总监生成中… ${strategyElapsed}s` : '研究总监生成战略' }}
           </button>
-          <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
+          <small class="muted">汇总项目各目标的摘要与方向台账，生成下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
         </div>
-        <p v-if="planError" class="error-text" role="alert" data-testid="plan-error" style="margin: 4px 0; color: #b0322c">{{ planError }}</p>
-        <details v-if="plan" open style="margin-top: 6px" data-testid="agent-plan">
-          <summary>
-            <b>规划看板</b>
-            <span class="tag run">{{ plan.model }}</span>
-            <small class="muted">{{ plan.latency_ms }} ms · {{ plan.created_at }}</small>
-          </summary>
-          <p style="margin: 6px 0" data-testid="plan-summary">{{ plan.result.summary }}</p>
-          <ul v-if="plan.result.hypotheses?.length" style="margin: 4px 0 6px 18px; padding: 0">
-            <li v-for="(h, i) in plan.result.hypotheses" :key="i">{{ h }}</li>
-          </ul>
-          <div class="plan-board">
-          <div v-for="(idea, i) in plan.result.ideas || []" :key="i" data-testid="plan-idea" style="margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fafcff">
-            <b>{{ i + 1 }}. {{ idea.title }}</b>
-            <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
-            <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
-            <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
-            <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
+        <p v-if="strategyError" class="error-text" role="alert" data-testid="strategy-error" style="margin: 4px 0; color: #b0322c">{{ strategyError }}</p>
+        <div v-if="strategyStagnation?.stagnant" class="strategy-stagnant" data-testid="strategy-stagnant" role="status">
+          已连续 {{ strategyStagnation.streak }} 次实验未刷新最佳（阈值 {{ strategyStagnation.threshold }}），建议让研究总监复盘。
+        </div>
+        <div v-if="strategy" class="strategy-board" data-testid="research-strategy">
+          <div class="strategy-head">
+            <b>研究总监战略</b>
+            <span class="tag run">v{{ strategy.version }}</span>
+            <span v-if="strategy.model" class="tag run">{{ strategy.model }}</span>
+            <small class="muted">{{ strategy.latency_ms }} ms · {{ strategy.created_at }}</small>
           </div>
+          <p style="margin: 6px 0" data-testid="strategy-summary">{{ strategy.summary }}</p>
+          <div v-if="strategy.diagnosis" class="strategy-diagnosis" data-testid="strategy-diagnosis">
+            <small class="muted">项目诊断</small>
+            <p style="margin: 2px 0">{{ strategy.diagnosis }}</p>
           </div>
-          <small v-if="plan.result.next_steps?.length" class="muted">后续动作：{{ plan.result.next_steps.join('；') }}</small>
-        </details>
+          <div v-if="strategy.hypotheses?.length" data-testid="strategy-hypotheses">
+            <small class="muted">研究假设</small>
+            <ul style="margin: 2px 0 6px 18px; padding: 0">
+              <li v-for="(h, i) in strategy.hypotheses" :key="i">{{ h }}</li>
+            </ul>
+          </div>
+          <template v-if="strategyGoal">
+            <div class="strategy-goal-head">
+              <b>本目标战略 · {{ goal.name }}</b>
+            </div>
+            <p v-if="strategyGoal.assessment" style="margin: 4px 0" data-testid="strategy-assessment">
+              <small class="muted">评估：</small>{{ strategyGoal.assessment }}
+            </p>
+            <p v-if="strategyGoal.focus" style="margin: 4px 0" data-testid="strategy-focus">
+              <small class="muted">重点：</small>{{ strategyGoal.focus }}
+            </p>
+            <div v-if="strategyGoal.ideas?.length" class="strategy-board-grid" data-testid="strategy-ideas">
+              <div v-for="(idea, i) in strategyGoal.ideas" :key="i" class="strategy-idea" data-testid="strategy-idea">
+                <b>{{ i + 1 }}. {{ idea.title }}</b>
+                <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
+                <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
+                <small v-if="idea.hypothesis" class="muted">假设：{{ idea.hypothesis }}</small>
+                <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
+                <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
+              </div>
+            </div>
+            <div v-if="strategyGoal.avoid?.length" class="strategy-avoid" data-testid="strategy-avoid">
+              <small class="muted">应避免</small>
+              <ul style="margin: 2px 0 4px 18px; padding: 0">
+                <li v-for="(a, i) in strategyGoal.avoid" :key="i">{{ a }}</li>
+              </ul>
+            </div>
+            <small v-if="strategyGoal.next_steps?.length" class="muted" data-testid="strategy-goal-next-steps">本目标后续动作：{{ strategyGoal.next_steps.join('；') }}</small>
+          </template>
+          <small v-if="strategy.next_steps?.length" class="muted" data-testid="strategy-next-steps" style="display: block; margin-top: 4px">项目后续动作：{{ strategy.next_steps.join('；') }}</small>
+        </div>
+        <div v-else-if="strategyLastError" class="strategy-last-error" data-testid="strategy-last-error" role="alert">
+          上次生成失败：{{ strategyLastError }}
+        </div>
+        <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
+          尚未生成研究战略。研究总监会汇总项目各目标的摘要与方向台账，生成下一阶段研究战略，后续派发会参考其中的方向与避免事项
+        </p>
         <div
           v-if="goal.mine && briefState !== 'idle'"
           class="brief-status"
@@ -654,7 +690,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, AgentRun, ChatMessage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
+import type { ChatMessage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
@@ -872,10 +908,16 @@ const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
 const error = ref('')
-const planning = ref(false)
-const planElapsed = ref(0)
-let planTimer: number | undefined
-const planError = ref('')
+const strategyOverview = ref<ProjectStrategyOverview | null>(null)
+const strategyGenerating = ref(false)
+const strategyElapsed = ref(0)
+let strategyTimer: number | undefined
+const strategyError = ref('')
+/** 战略 overview 请求序号与在飞项目：切换目标后丢弃过期响应，避免并发堆叠 */
+let strategyReqSeq = 0
+let strategyReqInFlightPid = 0
+/** 战略任务状态轮询在飞保护：慢响应时跳过下一次定时查询 */
+let strategyPollInFlight = false
 /* 目标简报后台生成状态：idle 不显示 / running 生成中 / error 失败可重试 */
 const BRIEF_POLL_MS = 3000
 const briefState = ref<'idle' | 'running' | 'error'>('idle')
@@ -962,8 +1004,25 @@ async function loadProjectMode() {
   }
 }
 
-const plan = computed<AgentRun | null>(() => goal.value?.latest_plan || null)
-const canPlan = computed(() => !!goal.value && ['待开始', '研究中', '已暂停', '干预中'].includes(goal.value.state))
+const strategy = computed<ProjectStrategy | null>(() => strategyOverview.value?.latest || null)
+const strategyGoal = computed<StrategyGoal | null>(() => {
+  const g = goal.value
+  const s = strategy.value
+  if (!g || !s) return null
+  const list = Array.isArray(s.goals) ? s.goals : []
+  return list.find((x) => Number(x.goal_id) === Number(g.id)) || null
+})
+const strategyStagnation = computed<StrategyStagnation | null>(() => {
+  const g = goal.value
+  const map = strategyOverview.value?.stagnation
+  if (!g || !map) return null
+  return map[String(g.id)] || null
+})
+const strategyLastError = computed(() => {
+  if (strategy.value) return ''
+  const run = strategyOverview.value?.last_run
+  return run && run.status === 'error' ? run.error || '生成失败' : ''
+})
 
 /** 目标修订传给 TargetDialog 的项目对象：合并项目详情（resource_options/metric_defs/...）与目标详情兜底字段，不使用写死下标 */
 const reviseProject = computed(() => buildReviseProject(goal.value, projectDetail.value))
@@ -1116,10 +1175,10 @@ function chatToolName(name: string) {
   if (name === 'stop_experiment') return '停止实验'
   if (name === 'release_slot') return '解冻槽位'
   if (name === 'write_guidance') return '更新方向指导'
-  if (name === 'write_plan') return '更新规划'
   if (name === 'get_experiments') return '查询实验'
   if (name === 'get_agent_messages') return '查看 Agent 消息'
-  if (name === 'read_plan') return '读取规划'
+  if (name === 'read_strategy') return '读取研究战略'
+  if (name === 'read_plan') return '读取研究战略'
   return name
 }
 
@@ -1557,7 +1616,14 @@ async function init() {
   graph.value = null
   selectedNode.value = null
   experience.value = null
-  planError.value = ''
+  strategyOverview.value = null
+  strategyError.value = ''
+  strategyGenerating.value = false
+  strategyElapsed.value = 0
+  strategyPollInFlight = false
+  strategyReqSeq += 1
+  strategyReqInFlightPid = 0
+  stopStrategyPolling()
   briefState.value = 'idle'
   briefError.value = ''
   briefElapsed.value = 0
@@ -1590,6 +1656,7 @@ async function init() {
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
+  void loadStrategy()
   void loadChat({ force: true })
   void checkBriefStatus(true)
   await loadGraph()
@@ -1658,53 +1725,75 @@ async function changeConcurrency(delta: number) {
   }
 }
 
-function stopPlanPolling() {
-  if (planTimer) {
-    window.clearTimeout(planTimer)
-    planTimer = undefined
+function stopStrategyPolling() {
+  if (strategyTimer) {
+    window.clearTimeout(strategyTimer)
+    strategyTimer = undefined
   }
 }
 
-async function pollPlanStatus() {
-  if (!goal.value) return
-  stopPlanPolling()
-  try {
-    const st = await api.get<{ running: boolean; elapsed_seconds: number; error: string }>(
-      `/goals/${goal.value.id}/agent-plan/status`,
-    )
-    planElapsed.value = st.elapsed_seconds
-    if (st.running) {
-      planTimer = window.setTimeout(pollPlanStatus, 4000)
-      return
-    }
-    planning.value = false
-    if (st.error) {
-      planError.value = st.error
-      ElMessage.error(st.error)
-      return
-    }
-    await loadGoal()
-    const ideas = goal.value?.latest_plan?.result?.ideas?.length ?? 0
-    ElMessage.success(ideas ? `Agent 规划已生成（${ideas} 个候选方向），后续派发将采用规划方向` : 'Agent 规划已完成')
-  } catch (e) {
-    planning.value = false
-    planError.value = errText(e)
-  }
+function scheduleStrategyPoll(delay = 1000) {
+  stopStrategyPolling()
+  strategyTimer = window.setTimeout(() => void pollStrategyStatus(), delay)
 }
 
-async function resumePlanStatus() {
-  if (!goal.value) return
+async function loadStrategy(force = false): Promise<ProjectStrategyOverview | null> {
+  const pid = goal.value?.project_id
+  if (!pid) return null
+  // 同一项目已有在飞请求且非强制刷新时跳过，避免事件/切换造成并发堆叠
+  if (!force && strategyReqInFlightPid === pid) return null
+  const seq = ++strategyReqSeq
+  strategyReqInFlightPid = pid
   try {
-    const st = await api.get<{ running: boolean; elapsed_seconds: number }>(
-      `/goals/${goal.value.id}/agent-plan/status`,
-    )
-    if (st.running) {
-      planning.value = true
-      planElapsed.value = st.elapsed_seconds
-      planTimer = window.setTimeout(pollPlanStatus, 2000)
+    const res = await api.get<ProjectStrategyOverview>(`/projects/${pid}/strategy`)
+    if (seq !== strategyReqSeq) return null
+    if (goal.value?.project_id !== pid) return null
+    strategyOverview.value = res || null
+    const job = res?.job
+    if (job?.running && !strategyGenerating.value) {
+      strategyGenerating.value = true
+      strategyElapsed.value = job.elapsed_seconds || 0
+      scheduleStrategyPoll(1000)
     }
+    return res || null
   } catch {
-    /* 状态查询失败不影响页面 */
+    /* 加载战略失败不打断研究页主流程；生成相关错误由 strategyError 在区块内展示 */
+    return null
+  } finally {
+    if (seq === strategyReqSeq) strategyReqInFlightPid = 0
+  }
+}
+
+async function pollStrategyStatus() {
+  if (!goal.value || strategyPollInFlight) return
+  const pid = goal.value.project_id
+  if (!pid) return
+  stopStrategyPolling()
+  strategyPollInFlight = true
+  try {
+    const st = await api.get<StrategyJobStatus>(`/projects/${pid}/strategy/status`)
+    if (goal.value?.project_id !== pid) return
+    strategyElapsed.value = st.elapsed_seconds ?? strategyElapsed.value
+    if (st.running) {
+      scheduleStrategyPoll(1000)
+      return
+    }
+    strategyGenerating.value = false
+    if (st.error) {
+      strategyError.value = st.error
+      ElMessage.error(st.error)
+      await loadStrategy(true)
+      return
+    }
+    await loadStrategy(true)
+    const count = strategyGoal.value?.ideas?.length ?? 0
+    ElMessage.success(count ? `研究战略已生成（本目标 ${count} 个候选方向）` : '研究战略已生成')
+  } catch (e) {
+    if (goal.value?.project_id !== pid) return
+    strategyGenerating.value = false
+    strategyError.value = errText(e)
+  } finally {
+    strategyPollInFlight = false
   }
 }
 
@@ -1796,22 +1885,52 @@ async function retryBrief() {
   }
 }
 
-async function runAgentPlan() {
-  if (!goal.value || planning.value) return
-  planning.value = true
-  planError.value = ''
-  planElapsed.value = 0
+function isStrategyConfigError(e: any): boolean {
+  if (!e) return false
+  if (Number(e.status) === 409) return true
+  return errText(e).includes('AGENT_NOT_CONFIGURED')
+}
+
+async function runStrategy() {
+  if (!goal.value || strategyGenerating.value) return
+  const pid = goal.value.project_id
+  if (!pid) return
+  strategyGenerating.value = true
+  strategyError.value = ''
+  strategyElapsed.value = 0
+  stopStrategyPolling()
   try {
-    await api.post(`/goals/${goal.value.id}/agent-plan/async`, {})
-    planTimer = window.setTimeout(pollPlanStatus, 1500)
+    const st = await api.post<StrategyJobStatus>(`/projects/${pid}/strategy/generate`, {})
+    if (goal.value?.project_id !== pid) return
+    if (st) {
+      strategyElapsed.value = st.elapsed_seconds ?? 0
+      if (st.error) {
+        strategyGenerating.value = false
+        strategyError.value = st.error
+        ElMessage.error(st.error)
+        return
+      }
+      if (st.running || st.already) {
+        scheduleStrategyPoll(1000)
+        return
+      }
+    }
+    // 后端直接完成（finished）时立即刷新 overview 并提示
+    strategyGenerating.value = false
+    await loadStrategy(true)
+    const count = strategyGoal.value?.ideas?.length ?? 0
+    ElMessage.success(count ? `研究战略已生成（本目标 ${count} 个候选方向）` : '研究战略已生成')
   } catch (e) {
-    planning.value = false
+    if (goal.value?.project_id !== pid) return
+    strategyGenerating.value = false
     const msg = errText(e)
-    if (msg.includes('AGENT_NOT_CONFIGURED')) {
-      ElMessage.warning('请先完成个人 Agent 配置，再生成 Agent 规划')
-      ui.openSettings('config')
+    if (isStrategyConfigError(e)) {
+      strategyError.value = msg
+      const hint = msg.includes('AGENT_NOT_CONFIGURED') ? '请先完成个人 Agent 配置，再生成研究战略' : msg || '请先完成模型配置，再生成研究战略'
+      ElMessage.warning(hint)
+      if (msg.includes('AGENT_NOT_CONFIGURED')) ui.openSettings('config')
     } else {
-      planError.value = msg
+      strategyError.value = msg
       ElMessage.error(msg)
     }
   }
@@ -1948,7 +2067,6 @@ function onEvent(ev: Event) {
 
 onMounted(() => {
   init()
-  window.setTimeout(() => void resumePlanStatus(), 1200)
   timer = window.setInterval(() => {
     if (!document.hidden && !reportOpen.value && !agentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
       loadGoal()
@@ -1976,7 +2094,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  stopPlanPolling()
+  stopStrategyPolling()
   stopBriefPolling()
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
@@ -2059,7 +2177,16 @@ async function confirmTerminate() {
 .events summary { cursor: pointer; font-weight: 600; }
 .events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; }
 .events li { padding: 4px 0; white-space: pre-wrap; }
-.plan-board { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.strategy-board { margin-top: 8px; padding: 10px 12px; border: 1px solid #dbe6f6; border-radius: 10px; background: #fafcff; }
+.strategy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+.strategy-goal-head { margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d8e4fb; color: #1c2b44; }
+.strategy-board-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.strategy-idea { margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fff; }
+.strategy-idea small { display: block; }
+.strategy-diagnosis { margin: 6px 0; padding: 6px 8px; border-left: 3px solid #9db7e6; background: #f4f8ff; border-radius: 6px; }
+.strategy-avoid { margin: 6px 0; padding: 6px 8px; border-left: 3px solid #e0b36a; background: #fffaf0; border-radius: 6px; }
+.strategy-stagnant { margin: 6px 0; padding: 6px 10px; border: 1px solid #f0c27a; border-radius: 9px; background: #fff5e0; color: #8a4b00; font-size: 12.5px; }
+.strategy-last-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f3c9c4; border-radius: 9px; background: #fff4f3; color: #b0322c; font-size: 12.5px; }
 @media (max-width: 1080px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
 }

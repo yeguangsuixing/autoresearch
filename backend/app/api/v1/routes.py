@@ -696,6 +696,36 @@ def get_project(project_id: int, user: User = Depends(get_current_user), db: Ses
     return proj_svc.project_dto(db, p, user)
 
 
+@router.get("/projects/{project_id}/strategy")
+def get_project_strategy(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """项目研究战略总览（研究总监生成的最新战略、历史与各目标停滞统计）；共享项目成员可读。"""
+    from app.services import research_director
+
+    return research_director.project_strategy_overview(db, user, project_id)
+
+
+@router.post("/projects/{project_id}/strategy/generate")
+def generate_project_strategy(project_id: int, request: Request, user: User = Depends(get_current_user)):
+    """异步生成项目研究战略：立即返回任务状态，前端轮询 /strategy/status。"""
+    from app.services import research_director
+
+    return research_director.start_strategy_async(
+        request.app.state,
+        user,
+        project_id,
+        request.app.state.settings,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
+
+
+@router.get("/projects/{project_id}/strategy/status")
+def project_strategy_status(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import research_director
+
+    proj_svc.get_project_or_404(db, user, project_id)
+    return research_director.strategy_job_status(project_id)
+
+
 @router.patch("/projects/{project_id}/share")
 def share_project(project_id: int, body: ShareBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.set_share(db, user, project_id, body.share)

@@ -501,7 +501,7 @@ def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_a
     # serial 2 -> 第 2 条 idea（学习率衰减，kind=2）
     assert second["kind"] == 2 and second["kind_name"] == "学习率衰减"
     assert "Agent 规划" in second["prompt_snapshot"] and "余弦退火" in second["prompt_snapshot"]
-    assert "Agent 规划「学习率衰减」" in detail["log"][0]
+    assert "研究战略「学习率衰减」" in detail["log"][0]
 
     # 其他企业不可见，同企业非所有者（未共享）也不可见
     assert client.post(f"/api/v1/goals/{g['id']}/agent-plan", headers=h_admin2).status_code == 404
