@@ -10,10 +10,7 @@
       </div>
 
       <div class="row" style="margin-top: 10px">
-        <select v-model="scope" data-testid="review-scope" @change="reloadAll">
-          <option value="actual">当前实验</option>
-          <option value="demo">大型变更样例（40 文件 / 9,600 行）</option>
-        </select>
+        <span class="tag gray" data-testid="review-scope-label">当前实验改动</span>
         <input
           v-model.trim="q"
           data-testid="review-search"
@@ -26,6 +23,10 @@
         <button data-testid="review-fold-all" @click="foldAll">全部折叠</button>
         <button data-testid="review-expand-all" @click="expandPage">展开本页</button>
         <button data-testid="review-wrap-toggle" @click="wrap = !wrap">{{ wrap ? '关闭换行' : '自动换行' }}</button>
+      </div>
+
+      <div v-if="isSimulated" class="draft-banner" data-testid="review-simulated-note" style="margin-top: 8px">
+        模拟模板/模拟实验改动，非真实工具改动
       </div>
 
       <div v-if="data" class="review-stats" data-testid="review-stats">
@@ -105,7 +106,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { ReviewData } from '../api/types'
 import { errText } from '../utils/format'
@@ -113,7 +114,7 @@ import { errText } from '../utils/format'
 const props = defineProps<{ modelValue: boolean; experimentId: number }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 
-const scope = ref<'actual' | 'demo'>('actual')
+const scope = 'actual'
 const q = ref('')
 const fileIndex = ref(0)
 const page = ref(1)
@@ -123,12 +124,16 @@ const data = ref<ReviewData | null>(null)
 const loading = ref(false)
 const error = ref('')
 const openSet = ref<Set<number>>(new Set())
+/** 接口返回 simulated / mode 标记时提示这是模拟模板/模拟实验改动，而非真实工具改动 */
+const isSimulated = computed(() => {
+  const d: any = data.value
+  return !!d && (d.simulated === true || d.mode === 'sim')
+})
 
 watch(
   () => [props.modelValue, props.experimentId],
   ([open]) => {
     if (open && props.experimentId) {
-      scope.value = 'actual'
       q.value = ''
       fileIndex.value = 0
       page.value = 1
@@ -146,7 +151,7 @@ async function load() {
   error.value = ''
   try {
     const params = new URLSearchParams({
-      scope: scope.value,
+      scope,
       q: q.value,
       file: String(fileIndex.value),
       page: String(page.value),

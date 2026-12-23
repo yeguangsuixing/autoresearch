@@ -51,7 +51,7 @@
               </div>
             </div>
             <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length)" class="msg">
-              <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · 模拟助手' }}</div>
+              <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}</div>
               <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
               <div v-for="(tc, ti) in askCalls(m)" :key="tc.id || ti" class="tool-row">
                 <div class="ask-block">
@@ -118,7 +118,6 @@
           <div class="row" style="justify-content: space-between">
             <div class="row">
               <button class="small" type="button" @click="insertCode">代码块</button>
-              <button class="small" type="button" data-testid="chat-sample" @click="fillSample">示例回答</button>
               <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
             </div>
             <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
@@ -153,7 +152,7 @@
           <div class="profile-sec" data-testid="chat-env-line">
             <div class="profile-sec-head">
               <b>运行环境</b>
-              <span class="profile-tag">{{ draft.env ? '真实训练' : '模拟模式' }}</span>
+              <span class="profile-tag" data-testid="chat-env-mode-tag">{{ draftHasEnv ? '真实训练' : '模拟模式' }}</span>
             </div>
             <div class="env-picker">
               <label for="chat-env-select">切换</label>
@@ -170,13 +169,18 @@
               <small v-if="envSaving" class="env-picker-hint" data-testid="chat-env-saving">保存中…</small>
             </div>
             <small v-if="envsError" class="env-picker-error" data-testid="chat-env-load-error">{{ envsError }}</small>
-            <template v-if="draft.env">
-              <div class="profile-item-title">
-                <b>{{ draft.env.name }}</b>
-                <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
-              </div>
-              <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
-              <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
+            <template v-if="draftHasEnv">
+              <template v-if="draft.env">
+                <div class="profile-item-title">
+                  <b>{{ draft.env.name }}</b>
+                  <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
+                </div>
+                <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
+                <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
+              </template>
+              <template v-else>
+                <div class="profile-note" data-testid="chat-env-id-only">已绑定运行环境 #{{ draft.env_id }}（环境详情未返回）</div>
+              </template>
             </template>
             <template v-else>
               <div class="profile-note" data-testid="chat-env-unbound">未绑定运行环境（模拟模式）</div>
@@ -211,7 +215,7 @@
               <div v-if="draft.test_env.reference_dir" class="profile-note">参考工程：{{ draft.test_env.reference_dir }}</div>
             </template>
             <div v-else class="profile-note">
-              {{ draft.env ? '测试环境：与运行环境相同' : '测试环境：未单独配置（与运行环境相同）' }}
+              {{ draftHasEnv ? '测试环境：与运行环境相同' : '测试环境：未单独配置（与运行环境相同）' }}
             </div>
           </div>
           <div class="profile-sec" data-testid="chat-tests-section">
@@ -386,8 +390,12 @@ const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
 const ROW_SOURCES = ['本地目录', 'Agent 生成', '公网下载']
 
+/** 数据行来源：缺失/越界显示「未登记」，不再默认成「本地目录」 */
 function sourceLabel(v: any) {
-  return ROW_SOURCES[Number(v)] || ROW_SOURCES[0]
+  if (v === null || v === undefined || v === '') return '未登记'
+  const n = Number(v)
+  if (!Number.isInteger(n) || n < 0 || n >= ROW_SOURCES.length) return '未登记'
+  return ROW_SOURCES[n]
 }
 
 interface QuestionItem {
@@ -421,6 +429,13 @@ interface AskCallEntry extends AskDetailData {
 }
 
 const draft = ref<any>(null)
+/** 草稿是否已绑定运行环境：同时看 env 摘要与 env_id，避免 env 摘要缺失时把真实草稿误标成模拟 */
+const draftHasEnv = computed(() => {
+  const d = draft.value
+  if (!d) return false
+  if (d.env) return true
+  return d.env_id !== null && d.env_id !== undefined && d.env_id !== ''
+})
 const loading = ref(true)
 const error = ref('')
 const input = ref('')
@@ -1137,24 +1152,6 @@ async function removeDraft() {
 
 function pickField(i: number) {
   input.value = `${fields[i]}：`
-  inputRef.value?.focus()
-}
-
-function fillSample() {
-  const i = draft.value?.index ?? 0
-  const task = draft.value?.values?.[1] || ''
-  const isAudio = /声|音|降噪/.test(task)
-  const isVision = /图|视觉|cnn|image|vision/i.test(task)
-  const samples: Record<number, string> = {
-    0: '声学实验项目 A',
-    1: isAudio ? '语音降噪' : isVision ? 'CNN 图像分类' : '文本分类模型微调',
-    2: 'CPU · Python 3.11',
-    3: '自动生成，训练/验证/测试 8:1:1',
-    4: isAudio ? 'PESQ、STOI、RTF' : isVision ? '准确率、F1、延迟' : '准确率、困惑度、延迟',
-    5: '仅调整训练代码，不修改测试集',
-  }
-  const idx = i >= 0 ? i : 0
-  input.value = samples[idx] || 'CPU 8 核'
   inputRef.value?.focus()
 }
 

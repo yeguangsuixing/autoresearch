@@ -102,7 +102,7 @@
             <input v-model="gpuUse[g.index]" type="checkbox" :data-testid="'gpu-use-' + g.index" /> {{ g.label }}
           </label>
           <span>每卡</span>
-          <input v-model.number="gpuLimit[g.index]" type="number" min="1" :max="isSsh ? slotMax : 12" :disabled="!gpuUse[g.index]" :data-testid="'gpu-limit-' + g.index" style="width: 76px" />
+          <input v-model.number="gpuLimit[g.index]" type="number" min="1" :max="slotMax" :disabled="!gpuUse[g.index]" :data-testid="'gpu-limit-' + g.index" style="width: 76px" />
           <span>个实验</span>
         </div>
       </div>
@@ -126,7 +126,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { GoalCondition, MetricDef, ResourceOptions, TestItem, TestKindOption } from '../api/types'
-import { conditionText, conditionValueText, errText, opSymbol, testKind, testKindLabel } from '../utils/format'
+import { conditionText, conditionValueText, errText, testKind, testKindLabel } from '../utils/format'
 
 interface ProjectLite {
   id: number
@@ -175,13 +175,14 @@ const gpuLimit = reactive<Record<number, number>>({})
 const saving = ref(false)
 const error = ref('')
 
+const defs = computed<MetricDef[]>(() => (Array.isArray(props.project?.metric_defs) ? props.project!.metric_defs! : []))
+/** 指标数量按真实 metric_names 长度；缺失时用 metric_defs 长度，绝不缺省为 3 */
 const metricCount = computed(() => {
   const p = props.project
   if (!p) return 0
   const n = Array.isArray(p.metric_names) ? p.metric_names.length : 0
-  return n || 3
+  return n || defs.value.length
 })
-const defs = computed<MetricDef[]>(() => (Array.isArray(props.project?.metric_defs) ? props.project!.metric_defs! : []))
 /** 当前项目可用的指标下标（metric_keys 为空时回退到全部指标） */
 const metricIndices = computed<number[]>(() => {
   const p = props.project
@@ -196,27 +197,24 @@ const hasWakeTests = computed(() => (props.project?.tests || []).some((t) => tes
 const ro = computed<ResourceOptions | null>(() => props.project?.resource_options || null)
 const isSsh = computed(() => ro.value?.mode === 'ssh')
 const sshGpus = computed(() => (isSsh.value && Array.isArray(ro.value?.gpus) ? ro.value!.gpus! : []))
-const canUseGpu = computed(() => (isSsh.value ? !!(ro.value?.probed && sshGpus.value.length > 0) : true))
+/** 仅明确绑定 SSH 运行环境时才提供 GPU；模拟/未知状态不生成虚构 GPU */
+const canUseGpu = computed(() => isSsh.value && !!(ro.value?.probed && sshGpus.value.length > 0))
 const cpuMax = computed(() => (isSsh.value ? Math.max(1, Number(ro.value?.cpu_max) || 50) : 50))
 const slotMax = computed(() => (isSsh.value ? Math.max(1, Number(ro.value?.slot_max) || 50) : 0))
-const simGpuCount = computed(() => {
-  if (isSsh.value) return 0
-  const n = Number(ro.value?.legacy_gpu_count)
-  return Number.isFinite(n) && n > 0 ? Math.min(8, Math.floor(n)) : 4
-})
 const gpuList = computed<GpuRow[]>(() => {
-  if (isSsh.value) {
-    return sshGpus.value.map((g) => ({
-      index: Number(g.index),
-      label: String(g.label || (g.name ? `${g.name}` : `GPU ${g.index}`)),
-    }))
-  }
-  return Array.from({ length: simGpuCount.value }, (_, i) => ({ index: i, label: `GPU ${i}` }))
+  if (!isSsh.value) return []
+  return sshGpus.value.map((g) => ({
+    index: Number(g.index),
+    label: String(g.label || (g.name ? `${g.name}` : `GPU ${g.index}`)),
+  }))
 })
 
 const envInfo = computed(() => {
   const r = ro.value
-  if (!isSsh.value || !r) return '模拟模式（未绑定运行环境）'
+  if (!r) return '计算资源：未获取到运行环境信息'
+  if (!isSsh.value) {
+    return r.mode === 'sim' ? '未绑定运行环境（模拟模式）' : '计算资源：运行环境信息未知'
+  }
   const envName = r.env_name || (r.env_id ? `环境 #${r.env_id}` : '运行环境')
   if (!r.probed) return `运行环境：${envName}（尚未探测，请先在运行环境页测试连接）`
   const parts = [`运行环境：${envName}`]
@@ -226,7 +224,7 @@ const envInfo = computed(() => {
 })
 const resourceNote = computed(() => {
   const r = ro.value
-  if (!isSsh.value || !r) return ''
+  if (!r || !isSsh.value) return ''
   if (!r.probed) return '运行环境尚未探测，请在运行环境页测试连接获取 GPU 信息；当前仅可使用 CPU 并发'
   if (!sshGpus.value.length) return '该运行环境未探测到 GPU，仅可使用 CPU 并发'
   return ''
@@ -272,12 +270,18 @@ function condTypeLabel(d: MetricDef, scope: 'single' | 'avg' | 'sum'): string {
   return `多个${noun}的${totalName}`
 }
 function metricLabel(i: number): string {
-  return String(defs.value[i]?.name || props.project?.metric_names?.[i] || `目标指标 ${i + 1}`)
+  return String(defs.value[i]?.name || defs.value[i]?.label || props.project?.metric_names?.[i] || `目标指标 ${i + 1}`)
 }
-function metricDir(i: number): 'ge' | 'le' {
+/** 指标方向优先取后端 metric_defs；缺失时返回中性（不再按 legacy 下标硬猜 le/ge） */
+function metricDir(i: number): 'ge' | 'le' | '' {
   const d = defs.value[i]
-  if (d) return d.direction === 'le' ? 'le' : 'ge'
-  return i === 2 ? 'le' : 'ge'
+  if (!d) return ''
+  if (d.direction === 'le') return 'le'
+  if (d.direction === 'ge') return 'ge'
+  return ''
+}
+function dirSymbol(dir: 'ge' | 'le' | ''): string {
+  return dir === 'le' ? '≤' : dir === 'ge' ? '≥' : '—'
 }
 /** 统一要求类型选项：先所有整体指标，再按指标追加 single/avg/sum */
 const reqTypeOptions = computed(() => {
@@ -336,8 +340,11 @@ function emptyTestsHint(d?: MetricDef): string {
   return '暂无可选的测试集'
 }
 function reqOpSymbol(r: ReqDraft): string {
-  if (isCondReq(r)) return opSymbol(reqDef(r)?.direction)
-  return opSymbol(metricDir(overallIndex(r)))
+  if (isCondReq(r)) {
+    const d = reqDef(r)
+    return dirSymbol(d?.direction === 'le' ? 'le' : d?.direction === 'ge' ? 'ge' : '')
+  }
+  return dirSymbol(metricDir(overallIndex(r)))
 }
 function reqUnit(r: ReqDraft): string {
   if (isCondReq(r)) return String(reqDef(r)?.unit ?? '')
@@ -358,7 +365,7 @@ function overallPreview(r: ReqDraft): string {
   const unit = String(def?.unit ?? '')
   if (valText !== '—' && unit && unit !== '%' && unit !== '次' && !valText.endsWith(unit)) valText = `${valText} ${unit}`
   else if (valText !== '—' && unit === '%' && !valText.endsWith('%')) valText = `${valText}%`
-  return `整体 ${label} ${opSymbol(metricDir(idx))} ${valText}`
+  return `整体 ${label} ${dirSymbol(metricDir(idx))} ${valText}`
 }
 function condPreview(r: ReqDraft): string {
   const d = reqDef(r)
@@ -419,22 +426,14 @@ function toggleReqTest(r: ReqDraft, testName: string, checked: boolean) {
 
 /* ---------- 表单初始化 ---------- */
 
-function defaultValues(task: string, domain: number): number[] {
-  if (task === 'wake_word') return [95, 5]
-  if (task === 'asr') return [12, 5]
-  if (domain === 1) return [3, 0.9, 0.32]
-  return [96, 95, 12]
-}
-
 function initRequirements(prev: PreviousGoal | null | undefined) {
   requirements.value = []
   const opts = reqTypeOptions.value
   if (!prev) {
-    const p = props.project!
-    const defaults = defaultValues(p.task_type || '', p.domain)
+    // 新建目标：只添加一条空值的整体要求，不再预填任何写死的“典型目标值”
     const first = metricIndices.value[0]
     if (first !== undefined && opts.some((o) => o.key === `overall:${first}`)) {
-      requirements.value.push({ key: `overall:${first}`, tests: [], value: Number(defaults[first] ?? 0) })
+      requirements.value.push({ key: `overall:${first}`, tests: [], value: '' })
     }
     return
   }

@@ -345,6 +345,7 @@
           <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
             <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
             <span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="live-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span>
+            <span v-else-if="x.mode === 'sim'" class="tag gray report-mode-badge" data-testid="live-sim-badge">模拟</span>
             <span v-if="liveCond(x)" class="tag" :class="liveCond(x)!.all ? 'best' : 'gray'" data-testid="live-cond-badge">条件 {{ liveCond(x)!.passed }}/{{ liveCond(x)!.total }}</span>
             <div>
               {{ x.stage }} · {{ x.progress }}%
@@ -456,7 +457,7 @@
             </table>
           </div>
         </template>
-        <p class="muted">同一方案满足全部指标才算达成。{{ goalRealMode ? '此处为远端真实训练结果。' : '此处为后端模拟结果。' }}</p>
+        <p class="muted" data-testid="goal-mode-note">同一方案满足全部指标才算达成。{{ goalModeNote }}</p>
         <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
     </section>
@@ -522,6 +523,8 @@ import TargetDialog from '../components/TargetDialog.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
+import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
+import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, remoteStatusLabel, stateClass } from '../utils/format'
 import {
   conditionActualFromMetrics,
@@ -668,15 +671,20 @@ const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
 const baselineOpen = ref(false)
-const projectRealMode = ref(false)
+/** 项目详情（用于目标修订回填真实字段：resource_options / metric_defs / task_type 等） */
+const projectDetail = ref<Project | null>(null)
 let timer: number | undefined
 
-// 当前目标是否按真实训练展示：有运行中的真实实验，或项目已绑定训练环境（且无运行中实验可判断）
-const goalRealMode = computed(() => {
-  const live = goal.value?.live || []
-  if (live.some((x) => x.mode === 'real')) return true
-  return projectRealMode.value && live.length === 0
+/**
+ * 当前目标结果的实际运行模式，只依据实验/趋势项自带的 mode 判定：
+ * real / sim / mixed；缺失或加载失败时返回 unknown（界面用中性文案，不武断写成“模拟结果”）。
+ */
+const goalMode = computed(() => {
+  const g: any = goal.value
+  if (!g) return 'unknown' as const
+  return resolveRunMode([...(Array.isArray(g.live) ? g.live : []), ...(Array.isArray(g.trend) ? g.trend : [])])
 })
+const goalModeNote = computed(() => goalModeText(goalMode.value))
 
 /** 项目基线指标：优先使用目标/项目响应里的 base_metrics；都没有时按「未测量」处理 */
 const projectBaseMetrics = ref<(number | null)[] | null>(null)
@@ -710,29 +718,19 @@ async function loadProjectMode() {
   try {
     const p = await api.get<Project>(`/projects/${pid}`)
     if (goal.value?.project_id !== pid) return
-    projectRealMode.value = !!(p && ((p.env_id !== undefined && p.env_id !== null) || p.env))
+    projectDetail.value = p || null
     if (p && Array.isArray(p.base_metrics)) projectBaseMetrics.value = p.base_metrics
   } catch {
-    /* 项目档案读取失败时保持模拟模式默认文案，不影响研究页主流程 */
+    /* 项目档案读取失败不影响研究页主流程；修订弹窗仍会用目标详情中的字段兜底 */
   }
 }
 
 const plan = computed<AgentRun | null>(() => goal.value?.latest_plan || null)
 const canPlan = computed(() => !!goal.value && ['待开始', '研究中', '已暂停', '干预中'].includes(goal.value.state))
 
-const reviseProject = computed(() => {
-  const g = goal.value
-  if (!g) return null
-  return {
-    id: g.project_id, name: g.project_name, domain: g.domain, metric_names: g.metric_names,
-    metric_keys: g.project_metric_keys || [0, 1, 2], tests: g.project_tests || g.tests,
-  }
-})
-const revisePrevious = computed(() => {
-  const g = goal.value
-  if (!g) return null
-  return { id: g.id, name: g.name, target: g.target, tests: g.tests, slots: g.slots, n: g.n }
-})
+/** 目标修订传给 TargetDialog 的项目对象：合并项目详情（resource_options/metric_defs/...）与目标详情兜底字段，不使用写死下标 */
+const reviseProject = computed(() => buildReviseProject(goal.value, projectDetail.value))
+const revisePrevious = computed(() => buildRevisePrevious(goal.value))
 
 function baseMetric(i: number): number | null {
   const v = baseline.value[i]
@@ -1199,7 +1197,7 @@ async function init() {
   briefElapsed.value = 0
   briefPollFailures = 0
   stopBriefPolling()
-  projectRealMode.value = false
+  projectDetail.value = null
   projectBaseMetrics.value = null
   chatReconnectAbort?.abort()
   chatReconnectAbort = null

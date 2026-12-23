@@ -251,8 +251,8 @@ export interface GoalDetail {
   max_concurrency: number
   device_usage: { device: string; slots: number; running: number }[]
   live: ExperimentDTO[]
-  /** 趋势点指标；未测量项为 null（趋势图跳过这些点） */
-  trend: { serial: number; metrics: (number | null)[]; result: string | null }[]
+  /** 趋势点指标；未测量项为 null（趋势图跳过这些点）；mode 由后端补充（缺省未知） */
+  trend: { serial: number; metrics: (number | null)[]; result: string | null; mode?: 'sim' | 'real' }[]
   log: string[]
   can_intervene: boolean
   can_revise: boolean
@@ -346,7 +346,7 @@ export interface OverviewGoal extends GoalSummary {
   mine: boolean
   share: boolean
   live: ExperimentDTO[]
-  trend: { serial: number; metrics: (number | null)[] }[]
+  trend: { serial: number; metrics: (number | null)[]; mode?: 'sim' | 'real' }[]
 }
 
 export interface GraphNode {
@@ -362,6 +362,8 @@ export interface GraphNode {
   progress?: number
   parent_serial?: number
   warm?: boolean
+  /** 实验运行模式（后端补充，缺省未知） */
+  mode?: 'sim' | 'real'
   title: string
 }
 
@@ -435,6 +437,9 @@ export interface ReportData {
 
 export interface ReviewData {
   scope: string
+  /** 后端新增：是否为模拟模板/模拟实验改动 */
+  simulated?: boolean
+  mode?: 'sim' | 'real' | string
   query: string
   experiment: { id: number; serial: number; kind_name: string }
   stats: { files: number; additions: number; deletions: number; total_files: number; total_additions: number; total_deletions: number }

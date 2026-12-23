@@ -45,6 +45,15 @@
             {{ n.type === 'base' ? '基线' : n.label }}
           </text>
           <text class="nval" :y="n.type === 'ghost' ? 31 : 36">{{ n.primary_value }}</text>
+          <text
+            v-if="isSimNode(n)"
+            class="nmode"
+            :data-testid="`graph-node-sim-${n.key}`"
+            y="47"
+            text-anchor="middle"
+            font-size="8.5"
+            fill="#8a9ab0"
+          >模拟</text>
           <g
             v-if="condSummary(n)"
             class="ncond"
@@ -101,6 +110,11 @@ let resizeObserver: ResizeObserver | null = null
 
 function radius(n: GraphNode): number {
   return n.type === 'ghost' ? 16 : n.type === 'base' ? 20 : 19
+}
+
+/** 模拟实验节点标注（仅在节点明确带 mode=sim 时显示） */
+function isSimNode(n: GraphNode): boolean {
+  return (n as any).mode === 'sim'
 }
 
 interface CondSummary {
