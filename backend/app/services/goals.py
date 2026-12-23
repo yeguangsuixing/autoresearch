@@ -40,6 +40,7 @@ from app.services.metric_schema import (
 )
 from app.services.sim import (
     IDEAS,
+    coordinator_events,
     desc,
     direction_name,
     experiment_to_dto,
@@ -890,6 +891,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "live_count": len(live), "hist_count": len(hist), "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
         "max_concurrency": max_concurrency, "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
+        "coordinator_events": coordinator_events(exps),
         "trend": trend, "log": (goal.log or [])[:100],
         "can_intervene": owner and state in ("研究中", "已暂停", "干预中"),
         "can_revise": owner and state == "干预中",

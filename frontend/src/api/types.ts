@@ -213,6 +213,7 @@ export interface ExperimentDTO {
 }
 
 export interface GoalDetail {
+  coordinator_events?: { id: number | string; text: string; created_at: string; serial: number | null }[]
   id: number
   archived?: boolean
   archived_at?: string | null

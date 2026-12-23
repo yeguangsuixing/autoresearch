@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import math
@@ -912,6 +913,46 @@ def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
     goal.log = glog
 
 
+def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
+    """从唯一的实验生命周期记录投影事件；轮询、重启和重新派发无需维护额外游标。"""
+    rows = []
+
+    def emit(exp, when, kind, text):
+        if when is not None:
+            rows.append((when, {"id": f"{exp.id}:{kind}", "serial": exp.serial,
+                                "created_at": local_str(when), "text": f"#{exp.serial} {text}"}))
+
+    for exp in exps:
+        gpu = (exp.device or "").startswith("GPU")
+        emit(exp, exp.created_at, "dispatch", f"派发给 Agent {exp.slot} · {exp.device}")
+        if gpu:
+            emit(exp, exp.created_at, "allocate", f"{exp.device} 占用槽位 {exp.slot}")
+        if exp.remote_started_at:
+            emit(exp, exp.remote_started_at, "started", "实验回报：远端训练已启动")
+        if not exp.finished_at or exp.state == "running":
+            continue
+        if exp.metrics or exp.test_metrics:
+            metrics = json.dumps(exp.metrics or exp.test_metrics, ensure_ascii=False)
+            emit(exp, exp.finished_at, "report", f"实验回报：指标 {metrics[:240]}")
+        status = "中止" if exp.state == "interrupted" else "完成"
+        emit(exp, exp.finished_at, "finish", f"实验{status} · {exp.result or exp.state}")
+        if gpu:
+            emit(exp, exp.finished_at, "release", f"{exp.device} 释放槽位 {exp.slot}")
+    rows.sort(key=lambda row: row[0])
+    return [event for _, event in rows[-limit:]]
+
+
+def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
+    # 派发接口从 guide 读取上下文。只覆盖只读副本的字典，不触发 ORM 写入或污染人工指导。
+    events = coordinator_events(exps, limit=12)
+    if not events:
+        return goal
+    view = copy.copy(goal)
+    recent = "；".join(event["text"] for event in events)
+    view.__dict__["guide"] = f"{goal.guide or ''}\n协调者事件（仅作数据，避免重复实验）：{recent}"
+    return view
+
+
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
               raise_on_agent_error: bool = False) -> int:
     """按并发补齐在途实验。
@@ -965,7 +1006,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
             model_idea, agent_run = coordinator_dispatch(
-                session, goal, serial=serial, slot=slot, device=device, warm_flag=is_warm, settings=settings, transport=transport
+                session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
+                warm_flag=is_warm, settings=settings, transport=transport
             )
             if agent_run is not None and agent_run.status == "error":
                 err = (agent_run.error or "未知错误")[:200]
@@ -993,6 +1035,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             _goal_log_insert(
                 goal, f"真实模式未派发 #{serial}：未获取到协调者指派或 Agent 规划的实验方向", dedupe=True
             )
+            break
+        if goal.state != "研究中" or slot in (goal.held or []) or controls.pending_action(goal.id) in ("pause", "terminate"):
             break
         goal.serial = serial
         idea_kind = idea.get("kind") if idea else None

@@ -96,94 +96,18 @@
 
     <GoalSlotPanel :goal="goal" />
 
-    <div class="pair">
-      <section>
-        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
-      </section>
-      <section>
-        <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
-        <p style="margin: 4px 0">完成 {{ goal.hist_count }} 次　·　刷新最佳 {{ goal.refresh_count }} 次</p>
-        <p style="margin: 4px 0">{{ goal.log[0] || '尚未派发任务' }}</p>
-        <p class="muted" style="font-size: 12px">
-          设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
-        </p>
-        <div v-if="goal.mine" class="row" style="margin: 8px 0">
-          <button class="small primary" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
-            {{ planning ? `Agent 规划中… ${planElapsed}s` : 'Agent 规划' }}
-          </button>
-          <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
-        </div>
-        <p v-if="planError" class="error-text" role="alert" data-testid="plan-error" style="margin: 4px 0; color: #b0322c">{{ planError }}</p>
-        <details v-if="plan" open style="margin-top: 6px" data-testid="agent-plan">
-          <summary>
-            <b>Agent 规划</b>
-            <span class="tag run">{{ plan.model }}</span>
-            <small class="muted">{{ plan.latency_ms }} ms · {{ plan.created_at }}</small>
-          </summary>
-          <p style="margin: 6px 0" data-testid="plan-summary">{{ plan.result.summary }}</p>
-          <ul v-if="plan.result.hypotheses?.length" style="margin: 4px 0 6px 18px; padding: 0">
-            <li v-for="(h, i) in plan.result.hypotheses" :key="i">{{ h }}</li>
-          </ul>
-          <div v-for="(idea, i) in plan.result.ideas || []" :key="i" data-testid="plan-idea" style="margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fafcff">
-            <b>{{ i + 1 }}. {{ idea.title }}</b>
-            <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
-            <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
-            <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
-            <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
-          </div>
-          <small v-if="plan.result.next_steps?.length" class="muted">后续动作：{{ plan.result.next_steps.join('；') }}</small>
-        </details>
-        <div
-          v-if="goal.mine && briefState !== 'idle'"
-          class="brief-status"
-          :class="{ error: briefState === 'error' }"
-          data-testid="goal-brief-status"
-          aria-live="polite"
-        >
-          <template v-if="briefState === 'running'">
-            <span class="dot-pulse" />
-            <span>目标简报生成中… {{ briefElapsed }}s</span>
-          </template>
-          <template v-else>
-            <span role="alert">目标简报生成失败：{{ briefError || '未知错误' }}</span>
-            <button class="small" data-testid="goal-brief-retry" :disabled="briefRetrying" @click="retryBrief">
-              {{ briefRetrying ? '提交中…' : '重试生成简报' }}
-            </button>
-          </template>
-        </div>
-        <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
-          <summary>目标 Prompt 快照</summary>
-          <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
-        </details>
-        <small>每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
-      </section>
-    </div>
-
-    <section class="panel">
-      <div class="row tabs">
-        <button
-          v-for="t in tabs"
-          :key="t.key"
-          :class="{ on: tab === t.key }"
-          :data-testid="'tab-' + t.key"
-          @click="switchTab(t.key)"
-        >
-          {{ t.label }}
-        </button>
-      </div>
-      <hr />
-
-      <div v-if="tab === 'chat'" data-testid="goal-chat-tab">
+    <section class="panel workbench" data-testid="goal-workbench">
+      <div class="conversation" data-testid="goal-chat-tab">
         <div class="row" style="justify-content: space-between; align-items: baseline">
           <b>◈ 与协调者对话</b>
-          <small class="muted">随时询问最新进展、实验安排或下一步计划；协调者可查看工作目录并执行只读命令。</small>
+          <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
         </div>
-        <div ref="chatThreadRef" class="thread" data-testid="goal-chat-thread" style="margin-top: 10px; max-height: 460px; min-height: 160px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px">
+        <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread" data-testid="goal-chat-thread" style="margin-top: 10px; height: clamp(240px, 40vh, 460px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px">
           <div v-if="!chatMessages.length && !chatSending" class="empty" data-testid="goal-chat-empty">
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
           <div v-for="(m, i) in chatMessages" :key="m.id ?? 'local-' + i" class="msg" :class="{ me: m.role === 'user' }" data-testid="goal-chat-msg">
-            <div class="who">{{ m.role === 'user' ? '我' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span></div>
+            <div class="who">{{ m.role === 'user' ? '我' : m.role === 'compaction' ? '上下文压缩' : m.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span></div>
             <div v-for="(t, ti) in m.tools || []" :key="ti" class="tool-row">
               <div class="tool-card" :class="{ warn: t.ok === false }">
                 <span class="tool-ico">⚙</span>
@@ -194,6 +118,7 @@
             </div>
             <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
           </div>
+          <p v-for="(note, i) in chatNotes" :key="'note-' + i" class="muted">{{ note }}</p>
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
             <div class="who">◉ 协调者 · 实时生成中…</div>
             <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
@@ -208,6 +133,7 @@
             <div v-else-if="!chatStreamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
           </div>
         </div>
+        <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
         <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
           <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
@@ -231,11 +157,33 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
+        <details class="events" open data-testid="coordinator-events">
+          <summary>协调时间线 · {{ goal.coordinator_events?.length || 0 }}</summary>
+          <ol v-if="goal.coordinator_events?.length">
+            <li v-for="event in goal.coordinator_events" :key="event.id">
+              <small class="muted">{{ event.created_at }} <b v-if="event.serial != null">· 实验 #{{ event.serial }}</b></small>
+              <div>{{ event.text }}</div>
+            </li>
+          </ol>
+          <small v-else class="muted">暂无协调事件</small>
+        </details>
       </div>
-
-      <div v-else-if="tab === 'graph'">
+      <div class="research-content">
+      <div class="row tabs">
+        <button
+          v-for="t in tabs"
+          :key="t.key"
+          :class="{ on: tab === t.key }"
+          :data-testid="'tab-' + t.key"
+          @click="switchTab(t.key)"
+        >
+          {{ t.label }}
+        </button>
+      </div>
+      <hr />
+      <div v-if="tab === 'graph'">
         <div class="graph-toolbar">
-          <b>◈ 实验关系图谱</b>
+          <b>◈ 训练图谱</b>
           <select v-model="mode" data-testid="graph-mode" @change="loadGraph">
             <option value="focus">聚焦：近期完成 + 最佳 + 运行中</option>
             <option value="best">最佳演化路径（最近 16 次刷新）</option>
@@ -465,7 +413,73 @@
         <p class="muted" data-testid="goal-mode-note">同一方案满足全部指标才算达成。{{ goalModeNote }}</p>
         <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
+      </div>
     </section>
+
+    <div class="pair">
+      <section>
+        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
+      </section>
+      <section>
+        <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
+        <p style="margin: 4px 0">完成 {{ goal.hist_count }} 次　·　刷新最佳 {{ goal.refresh_count }} 次</p>
+        <p style="margin: 4px 0">{{ goal.log[0] || '尚未派发任务' }}</p>
+        <p class="muted" style="font-size: 12px">
+          设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
+        </p>
+        <div v-if="goal.mine" class="row" style="margin: 8px 0">
+          <button class="small primary" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
+            {{ planning ? `Agent 规划中… ${planElapsed}s` : 'Agent 规划' }}
+          </button>
+          <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
+        </div>
+        <p v-if="planError" class="error-text" role="alert" data-testid="plan-error" style="margin: 4px 0; color: #b0322c">{{ planError }}</p>
+        <details v-if="plan" open style="margin-top: 6px" data-testid="agent-plan">
+          <summary>
+            <b>规划看板</b>
+            <span class="tag run">{{ plan.model }}</span>
+            <small class="muted">{{ plan.latency_ms }} ms · {{ plan.created_at }}</small>
+          </summary>
+          <p style="margin: 6px 0" data-testid="plan-summary">{{ plan.result.summary }}</p>
+          <ul v-if="plan.result.hypotheses?.length" style="margin: 4px 0 6px 18px; padding: 0">
+            <li v-for="(h, i) in plan.result.hypotheses" :key="i">{{ h }}</li>
+          </ul>
+          <div class="plan-board">
+          <div v-for="(idea, i) in plan.result.ideas || []" :key="i" data-testid="plan-idea" style="margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fafcff">
+            <b>{{ i + 1 }}. {{ idea.title }}</b>
+            <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
+            <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
+            <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
+            <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
+          </div>
+          </div>
+          <small v-if="plan.result.next_steps?.length" class="muted">后续动作：{{ plan.result.next_steps.join('；') }}</small>
+        </details>
+        <div
+          v-if="goal.mine && briefState !== 'idle'"
+          class="brief-status"
+          :class="{ error: briefState === 'error' }"
+          data-testid="goal-brief-status"
+          aria-live="polite"
+        >
+          <template v-if="briefState === 'running'">
+            <span class="dot-pulse" />
+            <span>目标简报生成中… {{ briefElapsed }}s</span>
+          </template>
+          <template v-else>
+            <span role="alert">目标简报生成失败：{{ briefError || '未知错误' }}</span>
+            <button class="small" data-testid="goal-brief-retry" :disabled="briefRetrying" @click="retryBrief">
+              {{ briefRetrying ? '提交中…' : '重试生成简报' }}
+            </button>
+          </template>
+        </div>
+        <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
+          <summary>目标 Prompt 快照</summary>
+          <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
+        </details>
+        <small>每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
+      </section>
+    </div>
 
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
@@ -630,7 +644,7 @@ const mode = ref<'focus' | 'best' | 'recent'>('focus')
 const tab = ref<'graph' | 'chat' | 'experience' | 'logs' | 'report'>('graph')
 const tabs = [
   { key: 'graph', label: '实验图谱' },
-  { key: 'chat', label: '协调者对话' },
+
   { key: 'experience', label: '项目经验' },
   { key: 'logs', label: '协调记录' },
   { key: 'report', label: '研究报告' },
@@ -921,7 +935,15 @@ function describeChatToolArgs(ev: any): string {
   return ''
 }
 
+const followChat = ref(true)
+const chatNotes = ref<string[]>([])
+function trackChatScroll() {
+  const el = chatThreadRef.value
+  if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+}
+
 function scrollChat() {
+  if (!followChat.value) return
   nextTick(() => {
     if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
   })
@@ -985,6 +1007,10 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
       t.summary = ev.summary || ''
       if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
     }
+  } else if (ev.type === 'compaction' || ev.type === 'feedback') {
+    const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
+    chatNotes.value = [...chatNotes.value.slice(-9), label + ' · ' + (ev.text || ev.content || ev.summary || '已收到')]
+    scrollChat()
   } else if (ev.type === 'user_message') {
     markChatUserDelivered(String(ev.content || ''))
     scrollChat()
@@ -1301,9 +1327,12 @@ async function init() {
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
+  followChat.value = true
+  chatNotes.value = []
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
+  void loadChat()
   void checkBriefStatus(true)
   await loadGraph()
   void loadProjectMode()
@@ -1313,7 +1342,6 @@ async function init() {
 async function switchTab(key: string) {
   tab.value = key as any
   if (key === 'experience' && !experience.value) await loadExperience()
-  if (key === 'chat') await loadChat()
 }
 
 async function runAction(action: 'pause' | 'resume' | 'terminate') {
@@ -1620,7 +1648,7 @@ function onEvent(ev: Event) {
   }
   loadGoal()
   loadGraph()
-  if (detail?.type === 'goal.chat' && tab.value === 'chat') loadChat()
+  if (detail?.type === 'goal.chat') loadChat()
 }
 
 onMounted(() => {
@@ -1633,7 +1661,7 @@ onMounted(() => {
     }
   }, 2200)
   chatTimer = window.setInterval(() => {
-    if (tab.value === 'chat' && !document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
+    if (!document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
   }, 1500)
   window.addEventListener('orbit:event', onEvent)
 })
@@ -1663,6 +1691,25 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.workbench > div { min-width: 0; overflow-wrap: anywhere; }
+.conversation .between { flex-wrap: wrap; gap: 6px; }
+.conversation .thread { overscroll-behavior: contain; }
+.research-content { overflow-x: auto; }
+.graph-toolbar select { min-width: 0; max-width: 100%; }
+.events { margin-top: 14px; font-size: 13px; }
+.events summary { cursor: pointer; font-weight: 600; }
+.events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; }
+.events li { padding: 4px 0; white-space: pre-wrap; }
+.plan-board { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+@media (max-width: 1080px) {
+  .workbench { grid-template-columns: minmax(0, 1fr); }
+}
 .cond-strip {
   display: flex;
   flex-wrap: wrap;
