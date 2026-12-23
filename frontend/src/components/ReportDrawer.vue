@@ -8,7 +8,7 @@
             <small class="muted">实验研究报告 · 协调者 + 实验 Agent 联合生成</small>
             <span v-if="report" class="tag gray">EXP-{{ report.header.serial }}</span>
           </div>
-          <button data-testid="report-close" @click="close">关闭报告 ×</button>
+          <button class="small" data-testid="report-close" @click="close">关闭报告 ×</button>
         </div>
 
         <div v-if="loading" class="empty">加载实验报告中…</div>
@@ -26,11 +26,24 @@
               <span class="tag gray">{{ report.experiment.kind_name }}</span>
               <span v-if="report.header.benchmark" class="tag best">{{ report.header.benchmark }}</span>
               <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
+            </div>
+            <div class="report-actions">
               <button class="small" data-testid="open-exp-agent" @click="agentOpen = true">Agent 过程</button>
-              <button class="small" data-testid="open-exp-ops" @click="opsOpen = true">运维</button>
-              <button v-if="report.header.unstarted" class="small" data-testid="redispatch-exp" :disabled="redispatching" @click="redispatch">
-                {{ redispatching ? '重派中…' : '重派实验' }}
-              </button>
+              <details class="more-menu" data-testid="report-more-actions">
+                <summary class="more-trigger" title="更多报告操作" aria-label="更多报告操作">更多 ⋯</summary>
+                <div class="more-list" @click="closeMore">
+                  <button class="small" data-testid="open-exp-ops" @click="opsOpen = true">运维</button>
+                  <button
+                    v-if="report.header.unstarted"
+                    class="danger small"
+                    data-testid="redispatch-exp"
+                    :disabled="redispatching"
+                    @click="confirmRedispatch"
+                  >
+                    {{ redispatching ? '重派中…' : '重派实验' }}
+                  </button>
+                </div>
+              </details>
             </div>
             <h2>{{ report.project_name }} / {{ report.goal_name }}</h2>
             <small v-if="isReal">
@@ -266,8 +279,8 @@
                       <canvas ref="waveCanvas" width="480" height="110" />
                     </div>
                     <div class="row">
-                      <button data-testid="audio-play-noisy" @click="sound(true, true)">播放含噪样本（模拟合成）</button>
-                      <button data-testid="audio-play-output" @click="sound(false, true)">播放本次输出（模拟合成）</button>
+                      <button class="small" data-testid="audio-play-noisy" @click="sound(true, true)">播放含噪样本（模拟合成）</button>
+                      <button class="small" data-testid="audio-play-output" @click="sound(false, true)">播放本次输出（模拟合成）</button>
                       <small>波形为合成信号，仅用于演示声学实验的试听交互，非真实模型输出。</small>
                     </div>
                   </template>
@@ -298,7 +311,7 @@
 
           <div class="between" style="margin-top: 14px">
             <small>报告快照 · EXP-{{ report.header.serial }} · 可点击文中的来源 / 后续实验链接继续追溯关系图谱</small>
-            <button data-testid="report-close-bottom" @click="close">关闭报告</button>
+            <button class="small" data-testid="report-close-bottom" @click="close">关闭报告</button>
           </div>
         </div>
       </aside>
@@ -315,6 +328,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api } from '../api/client'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
@@ -492,6 +506,26 @@ async function redispatch() {
   }
 }
 
+/** 重派是破坏性操作：先确认，再调用接口 */
+async function confirmRedispatch() {
+  try {
+    await ElMessageBox.confirm('将重新派发本次实验（原实验未启动，不会丢失训练结果）。确定重派？', '重派实验', {
+      type: 'warning',
+      confirmButtonText: '重派',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  await redispatch()
+}
+
+/** 收进「更多 ⋯」的低频操作点击后自动收起菜单 */
+function closeMore(e: MouseEvent) {
+  const d = (e.currentTarget as HTMLElement | null)?.closest('details') as HTMLDetailsElement | null
+  if (d) d.open = false
+}
+
 function close() {
   emit('update:modelValue', false)
 }
@@ -562,3 +596,42 @@ function sound(noise: boolean, play = true) {
   }
 }
 </script>
+
+<style scoped>
+.report-actions { display: flex; align-items: center; gap: 8px; margin: 4px 0 2px; }
+.more-menu { position: relative; }
+.more-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  cursor: pointer;
+  padding: 3px 8px;
+  border: 1px solid #d7e0ec;
+  border-radius: 9px;
+  font-size: 12px;
+  color: #667890;
+  background: #fff;
+  user-select: none;
+}
+.more-trigger::-webkit-details-marker { display: none; }
+.more-trigger:hover { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-menu[open] .more-trigger { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+.more-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 140px;
+  padding: 6px;
+  background: #fff;
+  border: 1px solid #dde6f2;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35);
+}
+.more-list button { text-align: left; white-space: nowrap; }
+</style>
