@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
-from app.services import controls
+from app.services import controls, experiment_trace
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
@@ -1238,8 +1238,45 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
     return fmt_value(goal, i, vals[i]) if i < len(vals) and _is_num(vals[i]) else "无基线"
 
 
-def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
+def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
+    """有 trace 时报告第四部分的真实改动区块（文件摘要 / diff / 命令）。"""
+    blocks: list[dict] = [{
+        "type": "p",
+        "text": (
+            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成以下改动"
+            "（来自实际工具调用记录）。"
+        ),
+    }]
+    items = [experiment_trace.summarize_file(f) for f in changes.get("files") or []]
+    for fail in changes.get("failed") or []:
+        label = "修改" if fail.get("tool") == "edit_file" else "写入"
+        reason = f"（{fail.get('reason')}）" if fail.get("reason") else ""
+        items.append(f"失败：{label} {fail.get('path') or '（未指定路径）'}{reason}")
+    if not items:
+        items = ["未修改文件，仅执行了命令/检查"]
+    blocks.append({"type": "list", "items": items})
+    diff_lines: list[str] = []
+    for f in changes.get("files") or []:
+        diff_lines.append(f"# {f.get('path') or ''}")
+        diff_lines.extend(f.get("lines") or [])
+    if diff_lines:
+        blocks.append({"type": "diff", "lines": diff_lines})
+    commands = changes.get("commands") or []
+    if commands:
+        cmd_lines = [
+            f"$ {c.get('command') or ''}" + ("" if c.get("ok") else "（失败）")
+            for c in commands
+        ]
+        blocks.append({"type": "log", "title": "执行过的命令（run_bash）", "lines": cmd_lines})
+    return blocks
+
+
+def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Session | None = None) -> dict:
     """真实模式实验报告：内容全部来自远端真实执行信息，不生成模拟曲线 / 合成 domain 区块。"""
+    if db is None:
+        from sqlalchemy.orm import object_session
+
+        db = object_session(exp) or object_session(goal)
     project = goal.project
     a = project.domain
     names = metric_names(goal)
@@ -1326,10 +1363,10 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
         f"--device {'gpu' if str(exp.device or '').startswith('GPU') else 'cpu'} --threads 8"
     )
     param_rows = [
-        ["随机种子", str(42 + exp.serial % 500)],
-        ["训练设备", str(exp.device)],
-        ["执行脚本", script_name],
+        ["训练设备", str(exp.device or "—")],
+        ["训练环境", env_label],
         ["远端工作目录", remote_dir],
+        ["执行命令", exp.remote_command or "—（未记录）"],
         ["环境激活命令", activate_cmd or "—"],
     ]
     sections = []
@@ -1348,16 +1385,28 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
         {"type": "p", "text": "风险预判：" + d["risk"]},
         {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到远端独立工作目录，可追溯、可复现。"},
     ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if goal.conditions else [])})
-    plan_blocks = [
-        {"type": "p", "text": f"实验 Agent-{sl} 收到任务书后，在远端独立工作目录中完成以下改动（通过 SSH 工作区工具写入）："},
-        {"type": "list", "items": d["changes"]},
-        {"type": "diff", "lines": d["diff"]},
-        {"type": "kv", "title": "关键执行参数", "rows": param_rows},
-    ]
-    if exp.workspace:
-        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
-    if exp.workspace_note:
-        plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note})
+    changes = experiment_trace.actual_changes(db, exp)
+    if changes.get("available"):
+        plan_blocks = _actual_plan_blocks(changes, where="远端独立", sl=sl)
+        plan_blocks.append({"type": "kv", "title": "关键执行参数", "rows": param_rows})
+        if exp.workspace:
+            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
+        if changes.get("summary"):
+            plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": changes["summary"]})
+    else:
+        if exp.workspace_note:
+            plan_blocks = [
+                {"type": "p", "text": "该实验未保存工具级改动明细，以下为实验 Agent 的改动记录。"},
+                {"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
+                {"type": "kv", "title": "关键执行参数", "rows": param_rows},
+            ]
+        else:
+            plan_blocks = [
+                {"type": "p", "text": "该实验未记录到工作区 Agent 的工具调用与改动明细（可能未启用 Agent 或早于记录功能）。"},
+                {"type": "kv", "title": "关键执行参数", "rows": param_rows},
+            ]
+        if exp.workspace:
+            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
     plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
     exit_text = str(exp.remote_exit) if exp.remote_exit is not None else ("—（运行中）" if live else "—")
@@ -1494,9 +1543,13 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
     }
 
 
-def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
+def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Session | None = None) -> dict:
+    if db is None:
+        from sqlalchemy.orm import object_session
+
+        db = object_session(exp) or object_session(goal)
     if exp.env_id:
-        return _build_real_report(goal, exp, exps)
+        return _build_real_report(goal, exp, exps, db=db)
     project = goal.project
     a = project.domain
     names = metric_names(goal)
@@ -1612,16 +1665,38 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         {"type": "p", "text": "风险预判：" + d["risk"]},
         {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到独立分支与独立工作目录，可追溯、可复现。"},
     ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if goal.conditions else [])})
-    plan_blocks = [
-        {"type": "p", "text": f"实验 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："},
-        {"type": "list", "items": d["changes"]},
-        {"type": "diff", "lines": d["diff"]},
-        {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]},
-    ]
-    if exp.workspace:
-        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
-    if exp.workspace_note:
-        plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note})
+    sim_param_kv = {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]}
+    changes = experiment_trace.actual_changes(db, exp)
+    if changes.get("available"):
+        plan_blocks = _actual_plan_blocks(changes, where="本地", sl=sl)
+        plan_blocks.append(sim_param_kv)
+        if exp.workspace:
+            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
+        if changes.get("summary"):
+            plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": changes["summary"]})
+    elif exp.workspace_note:
+        plan_blocks = [
+            {"type": "p", "text": "该实验未保存工具级改动明细，以下为实验 Agent 的改动记录。"},
+            {"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
+            sim_param_kv,
+        ]
+        if exp.workspace:
+            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
+    else:
+        plan_blocks = [
+            {
+                "type": "p",
+                "text": (
+                    "（模拟实验：未启用工作区 Agent，以下为按研究方向生成的模拟方案模板，并非真实工具改动）"
+                    f"实验 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："
+                ),
+            },
+            {"type": "list", "items": d["changes"]},
+            {"type": "diff", "lines": d["diff"]},
+            sim_param_kv,
+        ]
+        if exp.workspace:
+            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
     plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
     sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [

@@ -277,6 +277,144 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     }
 
 
+# ---------- 真实改动提取（实验报告第四部分 / 变更审阅共用） ----------
+
+MAX_EDIT_BLOCK_LINES = 60
+MAX_WRITE_BLOCK_LINES = 120
+MAX_COMMAND_CHARS = 300
+MAX_COMMANDS = 30
+
+
+def _prefixed_lines(text: str, prefix: str, limit: int) -> list[str]:
+    """把文本按行加前缀；超过上限时保留前 limit 行并追加一行截断说明。"""
+    lines = str(text or "").splitlines()
+    if not lines:
+        return []
+    if len(lines) <= limit:
+        return [prefix + line for line in lines]
+    out = [prefix + line for line in lines[:limit]]
+    out.append(f"…（该次修改共 {len(lines)} 行，已截断）")
+    return out
+
+
+def _failure_reason(output: str) -> str:
+    for line in str(output or "").splitlines():
+        text = line.strip()
+        if text:
+            return text[:200]
+    return "执行失败"
+
+
+def summarize_file(f: dict) -> str:
+    """单个文件改动的中文摘要行（报告第四部分文件列表）。"""
+    path = str(f.get("path") or "（未命名文件）")
+    edits = int(f.get("edits") or 0)
+    writes = int(f.get("writes") or 0)
+    if f.get("created") and writes == 1 and edits == 0:
+        return f"新建 {path}（{int(f.get('written_lines') or 0)} 行）"
+    return (
+        f"修改 {path}（{edits + writes} 次修改，"
+        f"+{int(f.get('additions') or 0)} / −{int(f.get('deletions') or 0)} 行）"
+    )
+
+
+def actual_changes(db: Session | None, exp) -> dict:
+    """从该实验的 trace 事件提取真实改动（按 seq 排序、按 call_id 配对调用与结果）。"""
+    summary_fallback = str(getattr(exp, "workspace_note", "") or "").strip()
+    empty = {"files": [], "failed": [], "commands": [], "summary": summary_fallback, "available": False}
+    if db is None or exp is None or getattr(exp, "id", None) is None:
+        return empty
+    session = db.scalar(
+        select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id)
+    )
+    events = db.scalars(
+        select(ExperimentAgentEvent)
+        .where(ExperimentAgentEvent.experiment_id == exp.id)
+        .order_by(ExperimentAgentEvent.seq)
+    ).all()
+    if session is None and not events:
+        return empty
+
+    files: list[dict] = []
+    by_path: dict[str, dict] = {}
+    failed: list[dict] = []
+    commands: list[dict] = []
+    pending: dict[str, dict] = {}
+
+    def file_entry(path: str) -> dict:
+        entry = by_path.get(path)
+        if entry is None:
+            entry = {
+                "path": path, "lines": [], "additions": 0, "deletions": 0,
+                "edits": 0, "writes": 0, "created": False, "written_lines": 0,
+            }
+            by_path[path] = entry
+            files.append(entry)
+        return entry
+
+    for ev in events:
+        data = ev.data if isinstance(ev.data, dict) else {}
+        if ev.type == "tool_call":
+            cid = str(data.get("call_id") or "")
+            if cid:
+                pending[cid] = {
+                    "name": str(data.get("name") or ""),
+                    "args": data.get("args") if isinstance(data.get("args"), dict) else {},
+                }
+            continue
+        if ev.type != "tool_result":
+            continue
+        cid = str(data.get("call_id") or "")
+        call = pending.pop(cid, None)
+        if call is None:
+            continue
+        name = str(data.get("name") or call.get("name") or "")
+        args = call.get("args") or {}
+        ok = bool(data.get("ok", False))
+        output = str(data.get("output") or "")
+        path = str(args.get("path") or "").strip()
+        if name == "run_bash":
+            cmd = str(args.get("command") or "").strip()
+            if len(cmd) > MAX_COMMAND_CHARS:
+                cmd = cmd[:MAX_COMMAND_CHARS] + "…"
+            commands.append({"command": cmd, "ok": ok})
+            continue
+        if name not in ("edit_file", "write_file"):
+            continue
+        if not ok:
+            failed.append({"path": path or "（未指定路径）", "tool": name, "reason": _failure_reason(output)})
+            continue
+        if not path:
+            continue
+        entry = file_entry(path)
+        if name == "edit_file":
+            old = str(args.get("old_string") or "")
+            new = str(args.get("new_string") or "")
+            entry["lines"].extend(_prefixed_lines(old, "-", MAX_EDIT_BLOCK_LINES))
+            entry["lines"].extend(_prefixed_lines(new, "+", MAX_EDIT_BLOCK_LINES))
+            entry["deletions"] += len(old.splitlines())
+            entry["additions"] += len(new.splitlines())
+            entry["edits"] += 1
+        else:
+            content = str(args.get("content") or "")
+            content_lines = content.splitlines()
+            entry["lines"].extend(_prefixed_lines(content, "+", MAX_WRITE_BLOCK_LINES))
+            entry["additions"] += len(content_lines)
+            entry["writes"] += 1
+            entry["written_lines"] = len(content_lines)
+            if output.lstrip().startswith("新建"):
+                entry["created"] = True
+
+    session_summary = str(session.summary or "").strip() if session is not None else ""
+    return {
+        "files": files,
+        "failed": failed,
+        "commands": commands[-MAX_COMMANDS:],
+        "summary": session_summary or summary_fallback,
+        "available": True,
+    }
+
+
 def post_message(db: Session, experiment_id: int, text: str) -> dict:
     seq = queue_user_message(db, experiment_id, text)
     if seq is None:
