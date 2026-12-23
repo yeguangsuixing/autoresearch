@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import notices
+from app.services import data_breeding, notices
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 
@@ -31,6 +32,20 @@ def _tick_once(app: FastAPI) -> None:
             log.debug("tick changed goals: %s", changed)
 
 
+BREEDING_POLL_INTERVAL_SECONDS = 2.5  # 数据繁衍任务轮询节流：若干次 tick 才访问一次远端
+
+
+def _breeding_poll_once(app: FastAPI) -> None:
+    """节流轮询数据繁衍任务（避免每个 1 秒 tick 都 SSH 一次）。"""
+    now = time.monotonic()
+    last = getattr(app.state, "breeding_last_poll", 0.0)
+    if last and (now - last) < BREEDING_POLL_INTERVAL_SECONDS:
+        return
+    app.state.breeding_last_poll = now
+    with app.state.session_factory() as db:
+        data_breeding.poll_tasks(db, app.state.settings)
+
+
 async def _scheduler(app: FastAPI) -> None:
     interval = max(0.05, float(app.state.settings.sim_tick_seconds))
     while True:
@@ -40,6 +55,10 @@ async def _scheduler(app: FastAPI) -> None:
             await asyncio.to_thread(_tick_once, app)
         except Exception:
             log.exception("simulation tick failed")
+        try:
+            await asyncio.to_thread(_breeding_poll_once, app)
+        except Exception:
+            log.exception("data breeding poll failed")
 
 
 def _sample_storage_once(app: FastAPI) -> None:

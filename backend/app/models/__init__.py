@@ -115,11 +115,20 @@ class Project(Base):
     metric_names = Column(JSON, nullable=True)
     base_metrics = Column(JSON, nullable=False, default=list)
     current_version_id = Column(Integer, nullable=True)
+    # 数据繁衍配置（项目级）：{command, command_cwd, blacklist:{entries,paths}, quarantine_retention_days, timeout_seconds}
+    # 仅定义 nullable 无默认值的列，旧库启动时由 db/session.py 的 _add_missing_columns 自动补列；读取时 None 按 {} 处理
+    breeding_config = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     firm = relationship("Firm", back_populates="projects")
     owner = relationship("User")
     versions = relationship("ProjectConfigVersion", back_populates="project", cascade="all, delete-orphan")
+    breeding_tasks = relationship(
+        "DataBreedingTask",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="DataBreedingTask.id",
+    )
 
 
 class ProjectConfigVersion(Base):
@@ -271,6 +280,42 @@ class Experiment(Base):
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     goal = relationship("Goal", back_populates="experiments")
+
+
+class DataBreedingTask(Base):
+    """数据繁衍任务：在项目绑定的远端训练环境上执行项目配置的繁衍命令，成功后自动登记为新训练数据源。"""
+
+    __tablename__ = "data_breeding_tasks"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    config_version_id = Column(Integer, nullable=True)  # 启动时的项目配置版本
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # 发起人（启动任务的项目 owner / 协调者所属用户）
+    env_id = Column(Integer, nullable=True)  # 执行任务的 TrainingEnv id（环境删除后解绑项目，历史任务保留）
+    name = Column(String(200), nullable=False, default="")
+    status = Column(String(20), nullable=False, default="pending")  # pending | running | succeeded | failed | cancelled
+    source_path = Column(String(600), nullable=False, default="")
+    source_row = Column(JSON, nullable=True)  # 若源目录匹配当前数据版本的训练数据源，记录该行快照
+    category = Column(String(100), nullable=False, default="音频")
+    weight = Column(Float, nullable=False, default=1.0)
+    params = Column(JSON, nullable=False, default=dict)  # 传给繁衍工具的额外参数（写入 config.json）
+    work_dir = Column(String(600), nullable=True)
+    output_dir = Column(String(600), nullable=True)
+    quarantine_dir = Column(String(600), nullable=True)
+    remote_pid = Column(Integer, nullable=True)
+    exit_code = Column(Integer, nullable=True)
+    summary = Column(JSON, nullable=True)
+    error = Column(Text, nullable=False, default="")
+    log_tail = Column(Text, nullable=False, default="")
+    is_registered = Column(Boolean, nullable=False, default=False)
+    dataset_version = Column(Integer, nullable=True)  # 登记后生成/对应的项目数据版本号 D{n}
+    registered_at = Column(DateTime, nullable=True)
+    quarantine_pruned_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    project = relationship("Project", back_populates="breeding_tasks")
 
 
 class CoordinatorNotice(Base):
