@@ -924,6 +924,12 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "max_concurrency": max_concurrency, "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "coordinator_events": coordinator_events(exps),
+        "slot_history": [
+            {"id": e.id, "serial": e.serial, "slot": e.slot, "device": e.device,
+             "start": local_str(e.created_at), "end": local_str(e.finished_at),
+             "state": e.state, "result": e.result}
+            for e in exps
+        ],
         "trend": trend, "log": (goal.log or [])[:100],
         "can_intervene": owner and state in ("研究中", "已暂停", "干预中"),
         "can_revise": owner and state == "干预中",
