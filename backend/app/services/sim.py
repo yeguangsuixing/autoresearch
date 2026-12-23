@@ -40,7 +40,13 @@ def domain_label(domain: int) -> str:
 
 
 def metric_names(project_or_goal) -> list[str]:
-    """项目使用的 3 个指标名：优先项目自定义指标名，否则使用领域默认模板。"""
+    """3 个指标名：目标优先用自己的配置版本快照，其次项目自定义名，最后领域默认模板。"""
+    goal = project_or_goal if hasattr(project_or_goal, "config_version_id") else None
+    if goal is not None:
+        ver = getattr(goal, "config_version", None)
+        snap = getattr(ver, "metric_names", None) if ver is not None else None
+        if isinstance(snap, list) and len(snap) == 3 and all(str(n).strip() for n in snap):
+            return [str(n) for n in snap]
     project = getattr(project_or_goal, "project", None) or project_or_goal
     names = getattr(project, "metric_names", None)
     if isinstance(names, list) and len(names) == 3 and all(str(n).strip() for n in names):
@@ -98,11 +104,11 @@ def fmt_metrics(goal: Goal, values) -> str:
     if not values:
         return "—"
     domain = goal.project.domain
-    return " / ".join(f"{n} {fmt_val(domain, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal.project), values)))
+    return " / ".join(f"{n} {fmt_val(domain, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal), values)))
 
 
 def desc(goal: Goal) -> str:
-    names = metric_names(goal.project)
+    names = metric_names(goal)
     parts = []
     for i, t in enumerate(goal.target):
         if t is not None:
@@ -112,7 +118,7 @@ def desc(goal: Goal) -> str:
 
 def gap_text(goal: Goal, v: list) -> str:
     domain = goal.project.domain
-    names = metric_names(goal.project)
+    names = metric_names(goal)
     out = []
     for i, t in enumerate(goal.target):
         if t is None:
@@ -785,7 +791,7 @@ def _remote_log_lines(exp: Experiment, limit: int = 80) -> list[str]:
 
 def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
     """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val, train}]）。"""
-    names = metric_names(goal.project)
+    names = metric_names(goal)
     main = names[0]
     data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
     raw_points = data.get("points") if isinstance(data.get("points"), list) else []

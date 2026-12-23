@@ -200,6 +200,8 @@ export interface ExperimentDTO {
 
 export interface GoalDetail {
   id: number
+  archived?: boolean
+  archived_at?: string | null
   name: string
   project_id: number
   project_name: string
