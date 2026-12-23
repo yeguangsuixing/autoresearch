@@ -418,6 +418,29 @@ export interface ProjectTestsCheckItem {
   error: string
 }
 
+/** 对话上下文占用：某一组成部分的 token 估算（key 顺序：system/tools/context/summary/messages） */
+export interface ContextPart {
+  key: string
+  label: string
+  tokens: number
+  /** 相对上下文窗口的百分比（1 位小数；未配置窗口时为 0） */
+  percent: number
+}
+
+/** 草稿对话上下文占用信息（GET 草稿 / SSE done 快照 / 手动压缩响应中的 context 字段） */
+export interface ContextUsage {
+  configured: boolean
+  total: number
+  used: number
+  percent: number
+  free: number
+  over: boolean
+  budget: number
+  compact_ratio: number
+  compact_trigger: number
+  parts: ContextPart[]
+}
+
 export interface ProjectTestsCheck {
   env_id: number | null
   effective_env_id: number | null

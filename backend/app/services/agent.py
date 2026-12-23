@@ -2093,7 +2093,68 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
     dto["test_env"] = training_env.env_summary(_draft_display_test_env(db, draft, project))
     dto["test_env_id"] = getattr(draft, "test_env_id", None)
     dto["pending_question"] = draft.pending_question
+    dto["context"] = draft_context_usage(db, user.id, draft)
     return dto
+
+
+def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict:
+    """估算当前草稿对话的上下文占用（拆分口径与 _draft_rough_tokens / build_messages 一致）。
+
+    返回纯 dict，供前端输入框附近的上下文占用条展示；未配置模型或上下文窗口时 configured=False，
+    仍返回各部分 token 估算（total 为 0 时 percent 记 0）。
+    """
+    cfg = _cfg(db, user_id)
+    opts = resolve_options(cfg, settings)
+    total = int(opts.get("context_tokens") or 0)
+    if total < 0:
+        total = 0
+    configured = bool(cfg is not None and total > 0)
+
+    history = _api_history(draft)
+    upto = max(0, min(int(draft.summary_upto or 0), len(history)))
+    summary_tokens = (
+        estimate_tokens(draft.context_summary or "")
+        if (draft.context_summary and int(draft.summary_upto or 0) > 0)
+        else 0
+    )
+    message_tokens = sum(
+        estimate_tokens(str(m.get("content") or ""))
+        + estimate_tokens(json.dumps(m.get("tool_calls") or [], ensure_ascii=False))
+        + 8
+        for m in history[upto:]
+    )
+    raw_parts = [
+        ("system", "System Prompt", estimate_tokens(_draft_system_text(db, user_id, draft)) + 64),
+        ("tools", "工具定义", estimate_tokens(json.dumps(DRAFT_TOOLS, ensure_ascii=False))),
+        ("context", "项目档案上下文", estimate_tokens(json.dumps(_draft_context(db, draft), ensure_ascii=False, default=str))),
+        ("summary", "压缩摘要", summary_tokens),
+        ("messages", "对话消息", message_tokens),
+    ]
+    parts = [
+        {
+            "key": key,
+            "label": label,
+            "tokens": int(tokens),
+            "percent": round(int(tokens) / total * 100, 1) if total > 0 else 0.0,
+        }
+        for key, label, tokens in raw_parts
+    ]
+    used = sum(p["tokens"] for p in parts)
+    max_out = int(opts.get("max_output_tokens") or 0)
+    budget = context_budget(total, 900 + max_out) if total > 0 else 0
+    ratio = float(opts.get("compact_ratio") or 0)
+    return {
+        "configured": configured,
+        "total": total,
+        "used": used,
+        "percent": round(used / total * 100, 1) if total > 0 else 0.0,
+        "free": max(0, total - used),
+        "over": bool(total > 0 and used > total),
+        "budget": budget,
+        "compact_ratio": ratio,
+        "compact_trigger": int(budget * ratio) if total > 0 else 0,
+        "parts": parts,
+    }
 
 
 def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:

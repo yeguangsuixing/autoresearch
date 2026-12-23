@@ -91,6 +91,8 @@
             </div>
             <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
           </div>
+          <ContextMeter :usage="draft.context" :compacting="compacting" :disabled="sending" @compact="compactContext" />
+          <p v-if="compactError" class="failure-box" role="alert" data-testid="chat-compact-error">{{ compactError }}</p>
           <small v-if="sending" class="queue-hint" data-testid="chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <textarea
             ref="inputRef"
@@ -306,6 +308,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
+import ContextMeter from '../components/ContextMeter.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import { errText, ratioOf } from '../utils/format'
 
@@ -348,6 +351,8 @@ const error = ref('')
 const input = ref('')
 const sending = ref(false)
 const confirming = ref(false)
+const compacting = ref(false)
+const compactError = ref('')
 const lastPrompt = ref('')
 const rowsOpen = ref(false)
 const testOpen = ref(false)
@@ -611,7 +616,12 @@ function handleStreamEvent(ev: any) {
     setQuestion(ev)
   } else if (ev.type === 'done') {
     lastPrompt.value = ev.last_prompt || ''
-    if (ev.draft) draft.value = ev.draft
+    if (ev.draft) {
+      const prevContext = draft.value?.context
+      draft.value = ev.draft
+      // 兼容旧响应：done 快照未带 context 时保留原有占用信息
+      if (!draft.value.context && prevContext) draft.value.context = prevContext
+    }
     // done 草稿已包含全部排队消息（按顺序），清空本地排队/已送达气泡避免重复
     pendingUser.value = ''
     queuedUsers.value = []
@@ -838,6 +848,24 @@ async function answerQuestion(choice?: string) {
   answers.value = []
   await submitTurn({ answer: text, question_id: q.question_id }, text)
   inputRef.value?.focus()
+}
+
+async function compactContext() {
+  if (sending.value || compacting.value || !draft.value) return
+  const draftId = draft.value.id
+  compacting.value = true
+  compactError.value = ''
+  try {
+    const res = await api.post(`/projects/chat-drafts/${draftId}/compact`, {})
+    if (!draft.value || draft.value.id !== draftId) return
+    // 返回对象与 GET 草稿同构（附带 compacted: true），直接替换即可看到摘要与占比变化
+    draft.value = res
+    ElMessage.success('已压缩较早的上下文')
+  } catch (e) {
+    compactError.value = errText(e)
+  } finally {
+    compacting.value = false
+  }
 }
 
 async function removeDraft() {

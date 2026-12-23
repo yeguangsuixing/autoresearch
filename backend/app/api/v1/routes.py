@@ -190,13 +190,16 @@ def _draft_test_env(db: Session, draft, project: Project | None) -> TrainingEnv 
     return env
 
 
-def _draft_response(db: Session, user: User, draft) -> dict:
+def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
+    from app.services import agent as agent_svc
+
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
     dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
     dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
+    dto["context"] = agent_svc.draft_context_usage(db, draft.user_id, draft, settings)
     return dto
 
 
@@ -428,16 +431,55 @@ def list_projects(scope: str = "all", user: User = Depends(get_current_user), db
 
 
 @router.post("/projects/chat-drafts")
-def create_draft(body: DraftCreateBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_draft(body: DraftCreateBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     d = proj_svc.create_draft(db, user, body.kind, body.project_id)
     db.commit()
-    return _draft_response(db, user, d)
+    return _draft_response(db, user, d, request.app.state.settings)
 
 
 @router.get("/projects/chat-drafts/{draft_id}")
-def get_draft(draft_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_draft(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     d = _get_draft(db, user, draft_id)
-    return _draft_response(db, user, d)
+    return _draft_response(db, user, d, request.app.state.settings)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/compact")
+def compact_draft(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动压缩较早的对话消息：把 summary_upto 之前的消息折叠进 context_summary，原文仍保留在 draft.messages。"""
+    from app.providers.llm import LLMError
+    from app.services import agent as agent_svc
+
+    d = _get_draft(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    if chat_runtime.hub.is_active(("draft", d.id)):
+        raise HTTPException(status_code=409, detail="正在生成中，请稍后压缩")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    client = agent_svc.get_agent_client(db, user.id, settings, transport, timeout=20.0, max_retries=0)
+    if not client:
+        raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
+    _llm, _cfg, opts = client
+    keep = max(2, int(opts["compact_keep_messages"]))
+    try:
+        summary = agent_svc._compact_draft_history(
+            db, user, d, settings, transport,
+            keep_recent=keep,
+            client=client,
+            max_summary_tokens=min(700, max(200, int(opts["max_output_tokens"]) // 2)),
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=f"对话压缩失败：{exc.message}") from exc
+    if summary is None:
+        raise HTTPException(status_code=409, detail=f"没有可压缩的较早消息（至少保留最近 {keep} 条）")
+    db.add(AuditLog(
+        firm_id=user.firm_id, user_id=user.id, action="draft.compact",
+        detail={"draft_id": d.id, "summary_upto": int(d.summary_upto or 0)},
+    ))
+    db.commit()
+    res = _draft_response(db, user, d, settings)
+    res["compacted"] = True
+    return res
 
 
 @router.post("/projects/chat-drafts/{draft_id}/messages")
@@ -553,7 +595,7 @@ def draft_confirm(draft_id: int, body: ConfirmBody, user: User = Depends(get_cur
 
 
 @router.post("/projects/{project_id}/modify-drafts")
-def create_modify_draft(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_modify_draft(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     proj_svc.get_owned_project(db, user, project_id)
     # 同一项目已有未完成的修改草稿时直接复用，避免重复点击产生多条草稿
     existing = db.scalar(
@@ -567,10 +609,10 @@ def create_modify_draft(project_id: int, user: User = Depends(get_current_user),
         .order_by(ConversationDraft.id.desc())
     )
     if existing is not None:
-        return _draft_response(db, user, existing)
+        return _draft_response(db, user, existing, request.app.state.settings)
     d = proj_svc.create_draft(db, user, "modify", project_id)
     db.commit()
-    return _draft_response(db, user, d)
+    return _draft_response(db, user, d, request.app.state.settings)
 
 
 @router.get("/projects/{project_id}")
