@@ -66,6 +66,7 @@ class PromptTemplate(Base):
 
 
 class TrainingEnv(Base):
+    env_lock = Column(Text, nullable=True)  # 远端依赖快照（pip freeze / conda list）
     """SSH 远端训练环境：平台直连远端裸机的连接信息、远端工作根目录与参考训练工程目录。"""
 
     __tablename__ = "training_envs"
@@ -125,6 +126,7 @@ class Project(Base):
 
 
 class ProjectConfigVersion(Base):
+    dataset_manifest = Column(JSON, nullable=True)  # 数据目录指纹：相对路径/大小/内容哈希，用于复现
     __tablename__ = "project_config_versions"
     __table_args__ = (UniqueConstraint("project_id", "version", name="uq_project_version"),)
     id = Column(Integer, primary_key=True)
@@ -183,6 +185,7 @@ class ProjectMessage(Base):
 
 
 class Goal(Base):
+    repeats = Column(Integer, nullable=True)  # 同一改动的重复次数（1..5），用于中位数/波动判定
     __tablename__ = "goals"
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, nullable=False)
@@ -226,6 +229,8 @@ class Goal(Base):
 
 
 class Experiment(Base):
+    repeat_index = Column(Integer, nullable=True)  # 组内第几次重复（0 起）
+    group_serial = Column(Integer, nullable=True)  # 同组首个实验的序号，用于聚合判定
     __tablename__ = "experiments"
     __table_args__ = (UniqueConstraint("goal_id", "serial", name="uq_goal_serial"),)
     id = Column(Integer, primary_key=True)

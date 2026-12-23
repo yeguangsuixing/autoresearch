@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+import os
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("ORBIT_TEST_SSH") != "1",
+    reason="需要真实 SSH 训练机：设置 ORBIT_TEST_SSH=1 后再运行",
+)
+
 import json
 import os
 import subprocess
