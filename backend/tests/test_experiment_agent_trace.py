@@ -568,3 +568,37 @@ def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):
 
         # 幂等：已收尾的会话不会被重复处理
         assert experiment_trace.reconcile_interrupted_sessions(db) == 0
+
+
+def test_reconcile_keeps_remote_running_session_as_done(client, h_admin1, app):
+    """远端训练仍在进行时，重启对账只说明 Agent 执行结束，不把会话记成失败。"""
+    from app.models import ExperimentAgentEvent, ExperimentAgentSession
+    from app.services import experiment_trace
+
+    project = create_project(client, h_admin1, name="远端对账项目")
+    goal_dto = create_goal(client, h_admin1, project["id"], name="远端对账目标")
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="", state="running",
+            env_id=1, remote_status="running", remote_pid=4321,
+        )
+        db.add(exp)
+        db.commit()
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
+            status="running", model="mock", context={}, summary="", error="",
+        ))
+        db.commit()
+
+        assert experiment_trace.reconcile_interrupted_sessions(db) == 1
+
+        row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id))
+        assert row.status == "done" and row.error == ""
+        assert "远端训练仍在进行" in row.summary
+        events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp.id)).all()
+        assert events and events[-1].type == "status" and "远端训练仍在进行" in str(events[-1].data.get("content"))
+        db.refresh(goal)
+        assert any("远端训练继续" in line for line in (goal.log or []))

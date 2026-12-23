@@ -164,22 +164,41 @@ def reconcile_interrupted_sessions(db: Session) -> int:
     if not rows:
         return 0
     for row in rows:
-        row.status = "error"
-        row.error = "服务重启，本次 Agent 执行已中断"
+        exp = db.get(Experiment, row.experiment_id)
+        # 远端训练若仍在进行（已提交且未退出），实验本身会被平台继续跟踪：
+        # 这时只说明「Agent 执行结束」，不要把会话记成失败，避免误判实验失败。
+        remote_live = bool(
+            exp is not None
+            and getattr(exp, "env_id", None)
+            and str(getattr(exp, "remote_status", "") or "") in ("submitted", "running")
+            and getattr(exp, "remote_exit", None) is None
+        )
+        if remote_live:
+            row.status = "done"
+            row.summary = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪"
+            row.error = ""
+            event_type = "status"
+            event_text = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪"
+            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（远端训练继续）"
+        else:
+            row.status = "error"
+            row.error = "服务重启，本次 Agent 执行已中断（实验本身状态不受影响）"
+            event_type = "error"
+            event_text = "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留；实验本身状态不受影响）"
+            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已中断"
         row.finished_at = utcnow()
         seq = _next_seq(db, row.experiment_id)
         db.add(ExperimentAgentEvent(
             experiment_id=row.experiment_id,
             seq=seq,
-            type="error",
-            data={"content": "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留）"},
+            type=event_type,
+            data={"content": event_text},
             created_at=utcnow(),
         ))
         goal = db.get(Goal, row.goal_id)
         if goal is not None:
-            exp = db.get(Experiment, row.experiment_id)
             serial = exp.serial if exp is not None else row.experiment_id
-            goal.log = [f"服务重启 · 实验 #{serial} 的 Agent 执行已中断"] + list(goal.log or [])
+            goal.log = [log_line.format(serial=serial)] + list(goal.log or [])
     db.commit()
     return len(rows)
 
