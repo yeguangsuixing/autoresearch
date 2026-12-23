@@ -109,6 +109,9 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         # 表单校验：空表单直接保存被前端拦截，错误提示出现且对话框保持打开、不新增卡片
         session.tid("env-new-btn").click()
         session.wait_for(session.tid("env-name-input"))
+        # 新建未保存时测试连接按钮禁用并提示保存后可测试
+        assert session.tid("env-test-btn").is_disabled()
+        assert "保存后可测试连接" in session.tid("env-test-hint").inner_text()
         session.tid("env-save-btn").click()
         session.wait_for(session.tid("env-form-error"))
         assert "请填写环境名称" in session.tid("env-form-error").inner_text()
@@ -166,6 +169,9 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
             assert token in card_text, f"环境卡片缺少 {token!r}：{card_text}"
         assert card.locator('[data-testid="env-status"]').inner_text().strip() == "未测试"
         assert card.locator('[data-testid="env-fingerprint"]').inner_text().strip() == "未记录"
+        # 卡片上不再提供测试连接按钮
+        assert card.locator('[data-testid="env-test-btn"]').count() == 0
+        assert card.locator("button", has_text="测试连接").count() == 0
         assert PASSWORD not in session.page.locator(".page").inner_text()
         assert_no_overflow(session, "/environments 新建后")
         session.shot("env-03-created.png")
@@ -220,6 +226,39 @@ def test_environments_crud_project_binding_and_layout(session, base_url):
         assert PASSWORD not in session.page.locator(".page").inner_text()
         assert_no_overflow(session, "/environments 编辑后")
         session.shot("env-04-edited.png")
+
+        # 测试连接在编辑弹窗内：卡片无测试按钮；打开编辑弹窗点击测试连接并断言结果
+        assert card.locator('[data-testid="env-test-btn"]').count() == 0
+        card.locator('[data-testid="env-edit-btn"]').click()
+        session.wait_for(session.tid("env-name-input"))
+        dialog = session.page.locator('.el-dialog:has([data-testid="env-name-input"])')
+        test_btn = dialog.locator('[data-testid="env-test-btn"]')
+        assert test_btn.count() == 1 and not test_btn.is_disabled()
+        test_btn.click()
+        session.page.wait_for_function(
+            """() => {
+                const e = document.querySelector('[data-testid="env-test-result-status"]')
+                return !!e && e.textContent.trim().length > 0
+            }""",
+            timeout=60000,
+        )
+        status_text = _flat(session.tid("env-test-result-status").inner_text())
+        assert ("连接成功" in status_text or "连接失败" in status_text), status_text
+        assert env_name2 in status_text
+        result_msg = _flat(session.tid("env-test-result-message").inner_text())
+        assert result_msg and "500" not in result_msg, result_msg
+        assert session.tid("env-test-result").is_visible()
+        session.shot("env-04b-dialog-test-result.png")
+        session.tid("env-test-result-close").click()
+        session.tid("env-test-result-status").wait_for(state="hidden", timeout=15000)
+        # 关闭结果后仍停留在编辑弹窗；取消关闭
+        assert session.tid("env-name-input").is_visible()
+        session.tid("env-cancel-btn").click()
+        session.tid("env-name-input").wait_for(state="hidden", timeout=15000)
+        # 测试结果已写回卡片状态（不再是「未测试」）
+        card = env_card(session, env_id)
+        session.wait_for(card)
+        assert card.locator('[data-testid="env-status"]').inner_text().strip() in ("成功", "失败")
 
         # 项目绑定：新建项目 → 项目页选择刚建的环境 → 保存绑定 → 解绑
         _, project = create_project_api(base_url, f"E2E 环境绑定项目 {suffix}")

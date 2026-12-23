@@ -50,9 +50,6 @@
           </small>
         </div>
         <div class="env-actions">
-          <button data-testid="env-test-btn" :disabled="testingId === e.id" @click="runTest(e)">
-            {{ testingId === e.id ? '测试中…' : '测试连接' }}
-          </button>
           <button data-testid="env-edit-btn" @click="openEdit(e)">编辑</button>
           <button class="danger" data-testid="env-delete-btn" @click="deleteTarget = e">删除</button>
         </div>
@@ -175,8 +172,18 @@
         <div class="between" style="margin-top: 12px">
           <small class="muted">平台直连远端主机（无跳板机）；凭据加密保存、不会回显。</small>
           <div class="row">
+            <small v-if="!editing" class="muted" data-testid="env-test-hint">保存后可测试连接</small>
+            <button
+              type="button"
+              data-testid="env-test-btn"
+              :disabled="!editing || saving || testing"
+              :title="!editing ? '保存后可测试连接' : '保存当前表单配置并测试连接'"
+              @click="testFromDialog"
+            >
+              {{ testing ? '测试中…' : '测试连接' }}
+            </button>
             <button type="button" data-testid="env-cancel-btn" @click="closeDialog">取消</button>
-            <button type="submit" class="primary" data-testid="env-save-btn" :disabled="saving">
+            <button type="submit" class="primary" data-testid="env-save-btn" :disabled="saving || testing">
               {{ saving ? '保存中…' : editing ? '保存修改' : '创建' }}
             </button>
           </div>
@@ -315,7 +322,7 @@ const editing = ref<TrainingEnv | null>(null)
 const saving = ref(false)
 const formError = ref('')
 const form = ref<EnvForm>(emptyForm())
-const testingId = ref<number | null>(null)
+const testing = ref(false)
 const deleteTarget = ref<TrainingEnv | null>(null)
 const deleting = ref(false)
 const testResult = ref<TestResultView | null>(null)
@@ -408,56 +415,56 @@ function openEdit(e: TrainingEnv) {
 }
 
 function closeDialog() {
-  if (saving.value) return
+  if (saving.value || testing.value) return
   dialogOpen.value = false
   editing.value = null
   formError.value = ''
 }
 
-async function save() {
+function buildPayload(): TrainingEnvInput | null {
   formError.value = ''
   const f = form.value
   const edit = editing.value
   if (!f.name.trim()) {
     formError.value = '请填写环境名称'
-    return
+    return null
   }
   if (!f.host.trim()) {
     formError.value = '请填写 SSH 主机地址'
-    return
+    return null
   }
   const port = Number(f.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     formError.value = '端口需为 1–65535 之间的整数'
-    return
+    return null
   }
   if (!f.username.trim()) {
     formError.value = '请填写 SSH 用户名'
-    return
+    return null
   }
   if (f.auth_type === 'password') {
     if (!f.password && !(edit && edit.has_password)) {
       formError.value = '请填写 SSH 密码'
-      return
+      return null
     }
   } else if (!f.private_key && !(edit && edit.has_private_key)) {
     formError.value = '请粘贴 SSH 私钥'
-    return
+    return null
   }
   if (!f.remote_root.trim()) {
     formError.value = '请填写远端工作根目录'
-    return
+    return null
   }
   if (!f.reference_dir.trim()) {
     formError.value = '请填写参考训练工程目录'
-    return
+    return null
   }
   let maxParallel: number | null = null
   if (f.max_parallel !== '' && f.max_parallel !== null && f.max_parallel !== undefined) {
     const n = Number(f.max_parallel)
     if (!Number.isInteger(n) || n < 1) {
       formError.value = '并发上限需为正整数，或留空表示不限制'
-      return
+      return null
     }
     maxParallel = n
   }
@@ -480,7 +487,14 @@ async function save() {
     if (f.private_key) payload.private_key = f.private_key
     if (f.passphrase) payload.passphrase = f.passphrase
   }
+  return payload
+}
 
+async function save() {
+  if (saving.value || testing.value) return
+  const payload = buildPayload()
+  if (!payload) return
+  const edit = editing.value
   saving.value = true
   try {
     if (edit) await updateTrainingEnv(edit.id, payload)
@@ -496,33 +510,51 @@ async function save() {
   }
 }
 
-async function runTest(e: TrainingEnv) {
-  if (testingId.value !== null) return
-  testingId.value = e.id
+async function testFromDialog() {
+  const edit = editing.value
+  if (!edit || testing.value || saving.value) return
+  const payload = buildPayload()
+  if (!payload) return
+  testing.value = true
   try {
-    const res = await testTrainingEnv(e.id)
-    const idx = envs.value.findIndex((x) => x.id === e.id)
-    if (res?.env) {
-      if (idx >= 0) envs.value[idx] = res.env
-    } else if (idx >= 0) {
-      envs.value[idx] = {
-        ...envs.value[idx],
-        last_status: res?.ok ? 'ok' : 'error',
-        last_error: res?.ok ? null : res?.message || '连接测试失败',
-        last_check_at: new Date().toISOString(),
+    // 先保存当前表单配置，确保测试的是用户在表单中看到的配置
+    try {
+      const saved = await updateTrainingEnv(edit.id, payload)
+      if (saved) {
+        editing.value = saved
+        const idx = envs.value.findIndex((x) => x.id === edit.id)
+        if (idx >= 0) envs.value[idx] = saved
       }
+    } catch (e) {
+      formError.value = errText(e)
+      return
     }
-    testResult.value = {
-      envName: res?.env?.name || e.name,
-      ok: !!res?.ok,
-      message: res?.message || (res?.ok ? '连接成功' : '连接失败'),
-      fingerprint: res?.fingerprint,
-      probe: res?.probe,
+    try {
+      const res = await testTrainingEnv(edit.id)
+      const idx = envs.value.findIndex((x) => x.id === edit.id)
+      if (res?.env) {
+        if (idx >= 0) envs.value[idx] = res.env
+        editing.value = res.env
+      } else if (idx >= 0) {
+        envs.value[idx] = {
+          ...envs.value[idx],
+          last_status: res?.ok ? 'ok' : 'error',
+          last_error: res?.ok ? null : res?.message || '连接测试失败',
+          last_check_at: new Date().toISOString(),
+        }
+      }
+      testResult.value = {
+        envName: res?.env?.name || editing.value?.name || edit.name,
+        ok: !!res?.ok,
+        message: res?.message || (res?.ok ? '连接成功' : '连接失败'),
+        fingerprint: res?.fingerprint,
+        probe: res?.probe,
+      }
+    } catch (err) {
+      testResult.value = { envName: edit.name, ok: false, message: errText(err) }
     }
-  } catch (err) {
-    testResult.value = { envName: e.name, ok: false, message: errText(err) }
   } finally {
-    testingId.value = null
+    testing.value = false
   }
 }
 
