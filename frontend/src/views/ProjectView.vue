@@ -233,7 +233,7 @@ const loading = ref(true)
 const datasetOpen = ref(false)
 const targetOpen = ref(false)
 type GoalFilter = 'active' | 'archived' | 'all'
-const goalFilter = ref<GoalFilter>('active')
+const goalFilter = ref<GoalFilter>('all')
 const visibleGoals = computed(() => {
   const goals = (project.value?.goals || []) as any[]
   if (goalFilter.value === 'all') return goals
