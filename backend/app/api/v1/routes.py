@@ -1184,13 +1184,13 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
 
 # ---------- storage & admin ----------
 @router.get("/storage")
-def get_storage(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return storage.storage_view(db, user)
+def get_storage(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return storage.storage_view(db, user, getattr(request.app.state, "settings", None))
 
 
 @router.post("/storage/actions")
-def storage_action(body: StorageActionBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return storage.perform_action(db, user, body.action)
+def storage_action(body: StorageActionBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return storage.perform_action(db, user, body.action, getattr(request.app.state, "settings", None))
 
 
 @router.get("/admin/firms")

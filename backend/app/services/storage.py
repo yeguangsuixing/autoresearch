@@ -1,4 +1,7 @@
+import os
+import shutil
 import time
+from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -6,14 +9,139 @@ from sqlalchemy.orm import Session
 
 from app.models import AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, User
 
-# 说明：当前未接入真实磁盘容量/占用采集，因此 used_gb / capacity_gb / reclaimable_gb 返回 null，
-# 不再使用 872 / 1000 / 690 等模拟数字。受保护量仅从数据库中的真实 Checkpoint 统计
-# （对应实验 env_id 非空，排除模拟实验产生的假 Checkpoint）。
-NO_DISK_COLLECTION_NOTE = (
-    "未接入真实磁盘采集：used_gb / capacity_gb / reclaimable_gb 暂无真实数据（接口返回空值）；"
-    "protected_gb 与 protected_checkpoints 来自数据库真实 Checkpoint"
-    "（仅统计 env_id 非空的真实实验，已排除模拟实验）。"
+# 真实磁盘采集口径：
+# - capacity_gb / used_gb / free_gb：WORKSPACE_DIR 所在分区的真实容量与占用（本机磁盘）；
+# - firm_used_gb：该企业所有项目工作目录（workspaces/p<项目>）的实际占用；
+# - protected_gb：数据库中真实 Checkpoint（env_id 非空）中标记 protected 的体积；
+# - reclaimable_gb：企业工作目录里未被保护的过期中间文件（checkpoints/models/runs 或权重后缀，
+#   修改时间早于 RETENTION_DAYS 天），手动清理会真实删除这些文件。
+RETENTION_DAYS = 7
+SCAN_MAX_FILES = 20000
+SCAN_BUDGET_SECONDS = 2.0
+RECLAIM_DIR_NAMES = {"checkpoints", "models", "runs"}
+RECLAIM_SUFFIXES = (".pt", ".pth", ".ckpt", ".bin", ".safetensors", ".h5", ".onnx")
+
+DISK_SOURCE_NOTE = (
+    "容量与占用来自 WORKSPACE_DIR 所在磁盘的实时统计；受保护量与可回收量按企业工作目录与 "
+    "Checkpoint 记录实算（含 env_id 非空的真实实验）。"
 )
+
+
+def _workspace_root(settings) -> Path | None:
+    raw = str(getattr(settings, "workspace_dir", "") or "./workspaces").strip() or "./workspaces"
+    try:
+        return Path(os.path.expanduser(raw)).resolve()
+    except Exception:  # noqa: BLE001 路径非法时不阻断页面
+        return None
+
+
+def _disk_info(settings) -> dict:
+    """WORKSPACE_DIR 所在分区的真实容量（GB）。"""
+    root = _workspace_root(settings)
+    if root is None:
+        return {}
+    probe = root if root.exists() else root.parent
+    try:
+        usage = shutil.disk_usage(str(probe))
+    except OSError:
+        return {}
+    gb = 1024 ** 3
+    return {
+        "capacity_gb": round(usage.total / gb, 1),
+        "used_gb": round(usage.used / gb, 1),
+        "free_gb": round(usage.free / gb, 1),
+        "disk_path": str(probe),
+    }
+
+
+def _dir_usage(path: Path) -> tuple[int, int]:
+    """递归统计目录字节数与文件数（带文件数上限与时间预算，避免大目录拖慢请求）。"""
+    total = 0
+    files = 0
+    started = time.monotonic()
+    for current, _dirs, names in os.walk(path):
+        if time.monotonic() - started > SCAN_BUDGET_SECONDS or files >= SCAN_MAX_FILES:
+            break
+        for name in names:
+            try:
+                stat = os.stat(os.path.join(current, name))
+            except OSError:
+                continue
+            total += stat.st_size
+            files += 1
+            if files >= SCAN_MAX_FILES:
+                break
+    return total, files
+
+
+def _firm_roots(db: Session, firm_id: int, root: Path | None) -> list[Path]:
+    if root is None:
+        return []
+    projects = db.scalars(select(Project).where(Project.firm_id == firm_id)).all()
+    return [root / f"p{proj.id}" for proj in projects if (root / f"p{proj.id}").is_dir()]
+
+
+def _protected_paths(db: Session, firm_id: int) -> list[str]:
+    rows = db.execute(
+        select(Checkpoint.path)
+        .join(Experiment, Checkpoint.experiment_id == Experiment.id)
+        .where(Checkpoint.firm_id == firm_id, Checkpoint.protected.is_(True), Experiment.env_id.isnot(None))
+    ).all()
+    out = []
+    for (raw,) in rows:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            out.append(os.path.normcase(os.path.realpath(text)))
+        except OSError:
+            out.append(os.path.normcase(text))
+    return out
+
+
+def _reclaimable_files(db: Session, firm_id: int, root: Path | None) -> tuple[int, list[Path]]:
+    """列出可回收的过期中间文件：未被保护的权重/checkpoint，且修改时间早于保留期。"""
+    if root is None:
+        return 0, []
+    protected = _protected_paths(db, firm_id)
+    cutoff = time.time() - RETENTION_DAYS * 86400
+    total = 0
+    targets: list[Path] = []
+    checked = 0
+    started = time.monotonic()
+    for base in _firm_roots(db, firm_id, root):
+        for current, dirs, names in os.walk(base):
+            if time.monotonic() - started > SCAN_BUDGET_SECONDS or checked >= SCAN_MAX_FILES:
+                break
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv")]
+            in_reclaim_dir = bool(RECLAIM_DIR_NAMES & set(Path(current).parts))
+            for name in names:
+                checked += 1
+                path = Path(current) / name
+                if not (in_reclaim_dir or name.lower().endswith(RECLAIM_SUFFIXES)):
+                    continue
+                try:
+                    real = os.path.normcase(os.path.realpath(path))
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if any(real == prot or real.startswith(prot + os.sep) for prot in protected):
+                    continue
+                if stat.st_mtime > cutoff:
+                    continue
+                targets.append(path)
+                total += stat.st_size
+    return total, targets
+
+
+def _firm_footprint(db: Session, firm_id: int, root: Path | None) -> tuple[int, int]:
+    total = 0
+    files = 0
+    for base in _firm_roots(db, firm_id, root):
+        size, count = _dir_usage(base)
+        total += size
+        files += count
+    return total, files
 
 
 def _account(db: Session, firm_id: int) -> StorageAccount:
@@ -84,16 +212,31 @@ def _real_protection(db: Session, firm_id: int) -> dict:
     }
 
 
-def storage_view(db: Session, user: User) -> dict:
+def storage_view(db: Session, user: User, settings=None) -> dict:
     if user.firm_id is None:
         raise HTTPException(status_code=403, detail="平台管理员无企业存储")
     acc = _account(db, user.firm_id)
     stats = _real_protection(db, user.firm_id)
+    root = _workspace_root(settings)
+    disk = _disk_info(settings)
+    firm_bytes, firm_files = _firm_footprint(db, user.firm_id, root)
+    reclaim_bytes, targets = _reclaimable_files(db, user.firm_id, root)
+    actions = ["toggle_lock", "toggle_auto"]
+    if reclaim_bytes > 0:
+        actions.append("cleanup")
     return {
         "firm_id": user.firm_id,
-        "capacity_gb": None,
-        "used_gb": None,
-        "reclaimable_gb": None,
+        "capacity_gb": disk.get("capacity_gb"),
+        "used_gb": disk.get("used_gb"),
+        "free_gb": disk.get("free_gb"),
+        "disk_path": disk.get("disk_path", ""),
+        "firm_used_gb": round(firm_bytes / 1024 ** 3, 3),
+        "firm_used_bytes": firm_bytes,
+        "firm_used_files": firm_files,
+        "reclaimable_gb": round(reclaim_bytes / 1024 ** 3, 3),
+        "reclaimable_bytes": reclaim_bytes,
+        "reclaimable_files": len(targets),
+        "retention_days": RETENTION_DAYS,
         "protected_gb": stats["protected_gb"],
         "auto": bool(acc.auto), "locked": bool(acc.locked), "events": list(acc.events or []),
         "can_manage": user.role == "firm_admin",
@@ -101,13 +244,41 @@ def storage_view(db: Session, user: User) -> dict:
         "protected_sources": stats["protected_sources"],
         "reuse_count": stats["reuse_count"],
         "protection": stats["protection"],
-        "policy": {"trigger_percent": 85, "target_percent": 70, "capacity_gb": None},
+        "policy": {
+            "trigger_percent": 85, "target_percent": 70,
+            "capacity_gb": disk.get("capacity_gb"),
+        },
+        "available_actions": actions,
         "simulated": False,
-        "note": NO_DISK_COLLECTION_NOTE,
+        "note": DISK_SOURCE_NOTE,
     }
 
 
-def perform_action(db: Session, user: User, action: str) -> dict:
+def _delete_file(path: Path, root: Path) -> bool:
+    """删除单个可回收文件，严格限制在工作目录内。"""
+    try:
+        real = Path(os.path.realpath(path))
+        if root not in real.parents and real != root:
+            return False
+        real.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _prune_empty_dirs(base: Path, root: Path) -> None:
+    for current, _dirs, _names in os.walk(base, topdown=False):
+        path = Path(current)
+        if path == base or root not in path.parents:
+            continue
+        try:
+            if not any(path.iterdir()):
+                path.rmdir()
+        except OSError:
+            continue
+
+
+def perform_action(db: Session, user: User, action: str, settings=None) -> dict:
     if user.firm_id is None or user.role != "firm_admin":
         raise HTTPException(status_code=403, detail="需要企业管理员权限")
     acc = _account(db, user.firm_id)
@@ -117,17 +288,39 @@ def perform_action(db: Session, user: User, action: str) -> dict:
     elif action == "toggle_auto":
         acc.auto = not acc.auto
         _append(acc, "启用自动清理" if acc.auto else "关闭自动清理")
-    elif action in ("grow", "cleanup"):
-        raise HTTPException(status_code=501, detail="未接入真实存储管理，无法执行扩容/清理操作")
+    elif action == "cleanup":
+        if acc.locked:
+            raise HTTPException(status_code=409, detail="中间文件已锁定，请先解除锁定")
+        root = _workspace_root(settings)
+        size, targets = _reclaimable_files(db, user.firm_id, root)
+        if not targets:
+            raise HTTPException(status_code=409, detail="没有可回收的过期中间文件")
+        removed = 0
+        for path in targets:
+            if _delete_file(path, root):
+                removed += 1
+        for base in _firm_roots(db, user.firm_id, root):
+            _prune_empty_dirs(base, root)
+        gb = round(size / 1024 ** 3, 3)
+        _append(acc, f"手动清理完成：删除 {removed} 个过期中间文件，释放约 {gb} GB")
+        db.add(AuditLog(
+            firm_id=user.firm_id, user_id=user.id, action="storage.cleanup",
+            detail={"files": removed, "gb": gb},
+        ))
+    elif action == "grow":
+        raise HTTPException(
+            status_code=409,
+            detail="本机磁盘不支持在线扩容：请扩容宿主机磁盘，或迁移 WORKSPACE_DIR 到更大的分区",
+        )
     else:
         raise HTTPException(status_code=422, detail="未知存储操作")
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action=f"storage.{action}", detail={"auto": acc.auto, "locked": acc.locked}))
     db.commit()
     db.refresh(acc)
-    return storage_view(db, user)
+    return storage_view(db, user, settings)
 
 
-def list_firms(db: Session, user: User) -> list[dict]:
+def list_firms(db: Session, user: User, settings=None) -> list[dict]:
     if user.role != "platform_admin":
         raise HTTPException(status_code=403, detail="需要平台管理员权限")
     firms = db.scalars(select(Firm).order_by(Firm.id)).all()
@@ -137,14 +330,18 @@ def list_firms(db: Session, user: User) -> list[dict]:
         projects = db.scalars(select(Project).where(Project.firm_id == f.id)).all()
         acc = _account(db, f.id)
         stats = _real_protection(db, f.id)
+        root = _workspace_root(settings)
+        disk = _disk_info(settings)
+        firm_bytes, _files = _firm_footprint(db, f.id, root)
         admin = next((u for u in users if u.role == "firm_admin"), None)
         out.append({
             "id": f.id, "name": f.name, "member_count": len(users), "project_count": len(projects),
             "admin_name": admin.name if admin else "", "admin_email": admin.email if admin else "",
-            "used_gb": None, "capacity_gb": None,
+            "used_gb": round(firm_bytes / 1024 ** 3, 3),
+            "capacity_gb": disk.get("capacity_gb"),
             "protected_gb": stats["protected_gb"], "protected_checkpoints": stats["protected_checkpoints"],
             "auto": acc.auto, "locked": acc.locked,
-            "simulated": False, "note": NO_DISK_COLLECTION_NOTE,
+            "simulated": False, "note": DISK_SOURCE_NOTE,
         })
     return out
 

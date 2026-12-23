@@ -175,8 +175,9 @@ def test_experience_checkpoint_protection_and_logs(demo_app):
     storage = client.get("/api/v1/storage", headers=lin).json()
     # 演示种子实验全部为模拟实验（env_id 为空），其假 Checkpoint 不计入真实保护量
     assert storage["protected_checkpoints"] == 0 and storage["protected_gb"] == 0.0
-    assert storage["used_gb"] is None and storage["capacity_gb"] is None
-    assert storage["simulated"] is False and "未接入真实磁盘采集" in storage["note"]
+    assert isinstance(storage["capacity_gb"], (int, float)) and storage["capacity_gb"] > 0
+    assert isinstance(storage["used_gb"], (int, float))
+    assert storage["simulated"] is False and "WORKSPACE_DIR" in storage["note"]
 
 
 def test_review_actual_and_large_demo(demo_app):

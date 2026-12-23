@@ -166,12 +166,12 @@ const growLabel = computed(() => {
 const growNote = computed(() => {
   const d: any = data.value
   if (!d || growSupported.value) return ''
-  return '未接入真实存储管理，无法新增容量'
+  return '本机磁盘不支持在线扩容：请扩容宿主机磁盘，或迁移 WORKSPACE_DIR 到更大分区'
 })
 const cleanupNote = computed(() => {
   const d: any = data.value
   if (!d || cleanupSupported.value) return ''
-  return '未接入真实存储管理，无法执行手动清理'
+  return '当前没有可回收的过期中间文件'
 })
 
 async function load() {
