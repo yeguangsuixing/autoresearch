@@ -62,6 +62,9 @@
           <small class="muted req-preview" :data-testid="'req-preview-' + ri">{{ reqPreview(r) }}</small>
         </div>
       </div>
+      <p v-if="project.task_type === 'wake_word'" class="muted" data-testid="wake-priority-hint" style="margin: 4px 0 0">
+        误唤醒优先：先保证误唤醒达标，再尽量提高唤醒率
+      </p>
 
       <hr />
       <p><b>参与评测的独立测试集（至少一项）</b></p>

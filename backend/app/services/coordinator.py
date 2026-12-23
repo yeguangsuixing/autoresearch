@@ -47,6 +47,7 @@ from app.services.context import clip_text, fit_context
 from app.services.metric_schema import (
     condition_text,
     goal_task_type,
+    optimization_hint,
     task_type_label,
     test_kind_label,
 )
@@ -303,6 +304,9 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
             "实验工作目录": {f"#{e.serial}": str(p) for e, p in ws_items[:12]},
         },
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["目标"]["优化策略"] = hint
     return ctx, scope
 
 
@@ -324,6 +328,8 @@ def _offline_summary(ctx: dict) -> str:
         lines.append("指标：" + "；".join(parts))
     if g.get("目标条件"):
         lines.append("目标条件：" + "；".join(g["目标条件"]))
+    if g.get("优化策略"):
+        lines.append("优化策略：" + g["优化策略"])
     lines.append(
         f"已派发 {g['已派发实验总数']} 个实验，最佳方案：{g['最佳方案']}，并发 {g['并发']}，设备槽位：{g['设备槽位']}。"
     )

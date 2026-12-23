@@ -208,6 +208,15 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(wrapper.find('[data-testid="target-test-kind-1"]').text()).toBe('唤醒测试集')
     expect(wrapper.find('[data-testid="target-test-kind-3"]').text()).toBe('误唤醒测试集')
     expect(wrapper.find('[data-testid="target-tests-note"]').text()).toContain('整体指标按这里勾选的独立测试集计算')
+    // 唤醒项目显示误唤醒优先提示
+    const hint = wrapper.find('[data-testid="wake-priority-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toBe('误唤醒优先：先保证误唤醒达标，再尽量提高唤醒率')
+  })
+
+  it('非唤醒项目不显示误唤醒优先提示', async () => {
+    const wrapper = mountDialog({ project: legacyProject() })
+    expect(wrapper.find('[data-testid="wake-priority-hint"]').exists()).toBe(false)
   })
 
   it('添加按测试集要求后测试集选择区清晰可见，single 下拉 / avg、sum 复选框按类型过滤并实时预览', async () => {
