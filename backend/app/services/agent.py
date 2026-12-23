@@ -48,6 +48,7 @@ from app.services.metric_schema import (
     goal_metric_defs,
     goal_task_type,
     is_custom_metric_task,
+    optimization_hint,
     task_type_label,
     test_kind_label,
 )
@@ -873,7 +874,7 @@ def _plan_context(db: Session, goal: Goal) -> dict:
     knowledge = db.scalars(
         select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(6)
     ).all()
-    return {
+    ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
         "领域": domain_label(domain),
@@ -898,6 +899,10 @@ def _plan_context(db: Session, goal: Goal) -> dict:
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["优化策略"] = hint
+    return ctx
 
 
 def build_plan_messages(db: Session, user: User, goal: Goal, limit: int | None = None) -> tuple[list[dict], dict]:
@@ -3262,6 +3267,9 @@ def coordinator_dispatch(
             "数据版本": f"D{goal.dataset.get('ver', 1)}",
         },
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["优化策略"] = hint
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
@@ -3530,6 +3538,9 @@ def experiment_workspace_agent(
             f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else "与运行环境相同"
         ),
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["优化策略"] = hint
     if remote_mode:
         ctx["运行环境"] = f"{env.name} · {env.username}@{env.host}"
     templates = prompts.get_templates(db, user_id)
@@ -3794,6 +3805,9 @@ def experiment_agent_report(
         },
         "人工指导": goal.guide or "",
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["优化策略"] = hint
     if getattr(exp, "env_id", None):
         remote_log = str(exp.remote_log or "")
         log_lines = remote_log.splitlines()

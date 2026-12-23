@@ -21,6 +21,7 @@ from app.services.metric_schema import (
     goal_metric_defs,
     goal_task_type,
     is_custom_metric_task,
+    optimization_hint,
     overall_from_test_metrics,
     project_metric_defs,
     project_task_type,
@@ -263,9 +264,12 @@ def _metric_base(goal: Goal, i: int) -> float:
     return 0.0
 
 
-def _condition_score(conditions, test_metrics) -> float:
+def _condition_gap(conditions, test_metrics, metric: str | None = None) -> float:
+    """目标条件差距：满足 0；缺数据 2.0；否则按相对差距。metric 非空时只统计该指标的条件。"""
     total = 0.0
     for r in evaluate_conditions(conditions, test_metrics):
+        if metric is not None and r.get("metric") != metric:
+            continue
         if r["satisfied"]:
             continue
         if r["missing"] or r["actual"] is None:
@@ -274,6 +278,10 @@ def _condition_score(conditions, test_metrics) -> float:
             value = float(r.get("value") or 0)
             total += abs(float(r["actual"]) - value) / max(0.01, abs(value))
     return total
+
+
+def _condition_score(conditions, test_metrics) -> float:
+    return _condition_gap(conditions, test_metrics)
 
 
 def score(goal: Goal, v: list | None, test_metrics=None) -> float:
@@ -314,6 +322,46 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
         improvement = (base0 - float(v[0])) if direction == "le" else (float(v[0]) - base0)
         total = -improvement / max(0.01, abs(base0))
     return total
+
+
+def rank_key(goal: Goal, v: list | None, test_metrics=None, *, baseline: bool = False) -> tuple[float, ...]:
+    """实验优劣排序键（元组字典序，越小越好）。
+
+    - 非语音唤醒任务：沿用 score() 的单值排序，行为不变；
+    - 语音唤醒任务：(误唤醒约束差距, 唤醒率目标差距)。先保证误唤醒达标（整体误唤醒次数目标、
+      误唤醒测试集条件，以及唤醒率不低于基线的地板），再比较唤醒率目标与唤醒测试集条件；
+    - baseline=True 表示初始基线（尚无测试集实测数据）：对应指标已有整体目标时忽略该指标的测试集条件差距；
+      该指标没有整体目标时条件本身就是目标，仍按缺数据计入（否则纯条件目标的基线不可被超越）。
+    """
+    if v is None or not v:
+        return (1e9, 1e9)
+    if goal_task_type(goal) != "wake_word":
+        return (score(goal, v, test_metrics),)
+    targets = list(goal.target or [])
+    conditions = goal.conditions or []
+    base_wake = _metric_base(goal, 0)
+    base_fw = _metric_base(goal, 1)
+    constraint_gap = 0.0
+    if len(targets) > 1 and targets[1] is not None:
+        t = float(targets[1])
+        if len(v) > 1:
+            constraint_gap += max(0.0, float(v[1]) - t) / max(0.01, abs(t - base_fw))
+        else:
+            constraint_gap += 2.0
+    has_fw_target = len(targets) > 1 and targets[1] is not None
+    if not baseline or not has_fw_target:
+        constraint_gap += _condition_gap(conditions, test_metrics, "false_wake_count")
+    wake_rate = float(v[0])
+    if wake_rate < base_wake:
+        constraint_gap += 1.0 + (base_wake - wake_rate) / max(0.01, abs(base_wake))
+    objective_gap = 0.0
+    if targets and targets[0] is not None:
+        t = float(targets[0])
+        objective_gap += max(0.0, t - wake_rate) / max(0.01, abs(t - base_wake))
+    has_wake_target = bool(targets) and targets[0] is not None
+    if not baseline or not has_wake_target:
+        objective_gap += _condition_gap(conditions, test_metrics, "wake_rate")
+    return (constraint_gap, objective_gap)
 
 
 def fits(goal: Goal, v: list | None, test_metrics=None) -> bool:
@@ -664,13 +712,13 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if goal.top:
         best_exp = next((e for e in exps if e.serial == goal.top), None)
         best_tm = best_exp.test_metrics if best_exp is not None else None
-    cur_score = score(goal, v, tm)
-    best_score = score(goal, goal.best, best_tm)
+    cur_key = rank_key(goal, v, tm)
+    best_key = rank_key(goal, goal.best, best_tm, baseline=not goal.top)
     if v is None:
         status = "失败"
-    elif cur_score < best_score:
+    elif cur_key < best_key:
         status = "刷新最佳"
-    elif cur_score == best_score:
+    elif cur_key == best_key:
         status = "持平"
     else:
         status = "未超越"
@@ -766,6 +814,9 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
     }
+    hint = optimization_hint(goal)
+    if hint:
+        ctx["优化策略"] = hint
     if agent_idea:
         title = str(agent_idea.get("title") or "").strip()
         change = str(agent_idea.get("change") or "").strip()
