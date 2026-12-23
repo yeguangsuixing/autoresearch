@@ -27,22 +27,54 @@
               <div class="bubble" v-html="renderMd(m.content)" />
             </div>
             <div v-else-if="m.role === 'tool'" class="tool-row">
-              <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
-                <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
-                <b>{{ m.ui?.label || toolName(m.name) }}</b>
-                <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
-                <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
+              <div class="ask-block">
+                <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
+                  <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
+                  <b>{{ m.ui?.label || toolName(m.name) }}</b>
+                  <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
+                  <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
+                  <button
+                    v-if="toolAskDetail(i)?.questions.length"
+                    type="button"
+                    class="small ask-toggle"
+                    :data-testid="toolAskToggleTestId(i)"
+                    :aria-expanded="isAskExpanded(toolAskKey(m, i))"
+                    @click="toggleAsk(toolAskKey(m, i))"
+                  >{{ isAskExpanded(toolAskKey(m, i)) ? '收起' : '展开问题' }}</button>
+                </div>
+                <AskDetail
+                  v-if="toolAskDetail(i)?.questions.length && isAskExpanded(toolAskKey(m, i))"
+                  :purpose="toolAskDetail(i)?.purpose || ''"
+                  :questions="toolAskDetail(i)?.questions || []"
+                  data-testid="chat-tool-ask-detail"
+                />
               </div>
             </div>
             <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length)" class="msg">
               <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · 模拟助手' }}</div>
               <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
-              <div v-for="tc in askCalls(m)" :key="tc.id" class="tool-row">
-                <div class="tool-card" data-testid="chat-tool-card">
-                  <span class="tool-ico">❝</span>
-                  <b>提问用户（Question Tool）</b>
-                  <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
-                  <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
+              <div v-for="(tc, ti) in askCalls(m)" :key="tc.id || ti" class="tool-row">
+                <div class="ask-block">
+                  <div class="tool-card" data-testid="chat-tool-card">
+                    <span class="tool-ico">❝</span>
+                    <b>提问用户（Question Tool）</b>
+                    <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
+                    <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
+                    <button
+                      v-if="askEntry(i, tc, ti).questions.length"
+                      type="button"
+                      class="small ask-toggle"
+                      :data-testid="askEntry(i, tc, ti).toggleTestId"
+                      :aria-expanded="isAskExpanded(askCallKey(i, tc, ti))"
+                      @click="toggleAsk(askCallKey(i, tc, ti))"
+                    >{{ isAskExpanded(askCallKey(i, tc, ti)) ? '收起' : '展开详情' }}</button>
+                  </div>
+                  <AskDetail
+                    v-if="askEntry(i, tc, ti).questions.length && isAskExpanded(askCallKey(i, tc, ti))"
+                    :purpose="askEntry(i, tc, ti).purpose"
+                    :questions="askEntry(i, tc, ti).questions"
+                    data-testid="chat-ask-detail"
+                  />
                 </div>
               </div>
             </div>
@@ -119,11 +151,26 @@
         </div>
         <div class="profile-stack">
           <div class="profile-sec" data-testid="chat-env-line">
+            <div class="profile-sec-head">
+              <b>运行环境</b>
+              <span class="profile-tag">{{ draft.env ? '真实训练' : '模拟模式' }}</span>
+            </div>
+            <div class="env-picker">
+              <label for="chat-env-select">切换</label>
+              <select
+                id="chat-env-select"
+                data-testid="chat-env-select"
+                :value="envSelectValue(draft.env_id)"
+                :disabled="envSaving"
+                @change="onEnvSelectChange('training', $event)"
+              >
+                <option value="">模拟模式（不绑定运行环境）</option>
+                <option v-for="e in envs" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
+              </select>
+              <small v-if="envSaving" class="env-picker-hint" data-testid="chat-env-saving">保存中…</small>
+            </div>
+            <small v-if="envsError" class="env-picker-error" data-testid="chat-env-load-error">{{ envsError }}</small>
             <template v-if="draft.env">
-              <div class="profile-sec-head">
-                <b>运行环境</b>
-                <span class="profile-tag">真实训练</span>
-              </div>
               <div class="profile-item-title">
                 <b>{{ draft.env.name }}</b>
                 <span class="profile-source">{{ draft.env.username }}@{{ draft.env.host }}{{ draft.env.port ? ':' + draft.env.port : '' }}</span>
@@ -132,20 +179,30 @@
               <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
             </template>
             <template v-else>
-              <div class="profile-sec-head">
-                <b>运行环境</b>
-                <span class="profile-tag">模拟模式</span>
-              </div>
               <div class="profile-note" data-testid="chat-env-unbound">未绑定运行环境（模拟模式）</div>
               <div class="profile-note">可在对话中让 Agent 配置 SSH 运行环境</div>
             </template>
           </div>
           <div class="profile-sec" data-testid="chat-test-env-line">
+            <div class="profile-sec-head">
+              <b>测试环境</b>
+              <span v-if="draft.test_env" class="profile-tag">独立测试环境</span>
+            </div>
+            <div class="env-picker">
+              <label for="chat-test-env-select">切换</label>
+              <select
+                id="chat-test-env-select"
+                data-testid="chat-test-env-select"
+                :value="envSelectValue(draft.test_env_id)"
+                :disabled="testEnvSaving"
+                @change="onEnvSelectChange('test', $event)"
+              >
+                <option value="">与运行环境相同</option>
+                <option v-for="e in envs" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
+              </select>
+              <small v-if="testEnvSaving" class="env-picker-hint" data-testid="chat-test-env-saving">保存中…</small>
+            </div>
             <template v-if="draft.test_env">
-              <div class="profile-sec-head">
-                <b>测试环境</b>
-                <span class="profile-tag">独立测试环境</span>
-              </div>
               <div class="profile-item-title">
                 <b>{{ draft.test_env.name }}</b>
                 <span class="profile-source">{{ draft.test_env.username }}@{{ draft.test_env.host }}{{ draft.test_env.port ? ':' + draft.test_env.port : '' }}</span>
@@ -229,7 +286,8 @@
     <el-dialog
       :model-value="questionOpen"
       title="Agent 提问（Question Tool）"
-      width="min(560px, 96vw)"
+      class="q-dialog"
+      width="min(480px, 94vw)"
       :close-on-click-modal="false"
       :show-close="false"
       data-testid="chat-question-dialog"
@@ -255,11 +313,11 @@
               <small v-if="o.description">{{ o.description }}</small>
             </button>
           </div>
-          <label v-if="!item.options.length || question.questions.length === 1" style="margin-top: 10px">
+          <label v-if="!item.options.length || question.questions.length === 1" style="margin-top: 6px">
             {{ item.options.length ? '或者直接输入回答' : '你的回答' }}
             <textarea
               v-model="answers[qi]"
-              rows="3"
+              rows="2"
               :data-testid="qi === 0 ? 'chat-question-input' : `chat-question-input-${qi}`"
               placeholder="输入你的回答…（Ctrl+Enter 提交）"
               @keydown.ctrl.enter.prevent="answerQuestion()"
@@ -313,10 +371,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, streamGet, streamRequest } from '../api/client'
+import { api, listTrainingEnvs, streamGet, streamRequest } from '../api/client'
+import type { TrainingEnv } from '../api/types'
+import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
+import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, ratioOf, testKind, testKindLabel } from '../utils/format'
+import { parseAskPayload, type AskQuestion } from '../utils/question'
 
 const route = useRoute()
 const router = useRouter()
@@ -350,6 +412,13 @@ interface QueuedUser {
   id: number
   content: string
 }
+interface AskDetailData {
+  purpose: string
+  questions: AskQuestion[]
+}
+interface AskCallEntry extends AskDetailData {
+  toggleTestId: string
+}
 
 const draft = ref<any>(null)
 const loading = ref(true)
@@ -381,6 +450,15 @@ const deleting = ref(false)
 const deleteOpen = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+
+// 运行环境列表与草稿环境绑定保存状态
+const envs = ref<TrainingEnv[]>([])
+const envsError = ref('')
+const envSaving = ref(false)
+const testEnvSaving = ref(false)
+
+// 历史提问卡片展开状态（key：assistant tool_call id / tool 消息 tool_call_id 或消息索引）
+const expandedAsks = ref<Record<string, boolean>>({})
 
 // 流式状态
 const pendingUser = ref('')
@@ -433,6 +511,97 @@ function testDesc(t: any): string {
 
 function askCalls(m: any) {
   return (m.tool_calls || []).filter((tc: any) => tc.name === 'ask_user')
+}
+
+function askCallKey(i: number, tc: any, ti: number): string {
+  const id = tc?.id ? String(tc.id) : ''
+  return id ? `call:${id}` : `call:${i}:${ti}`
+}
+
+function toolAskKey(m: any, i: number): string {
+  return m?.tool_call_id ? `tool:${m.tool_call_id}` : `tool:msg:${i}`
+}
+
+// role=tool 的 ask_user 消息（跳过/回答后）：仅当 ui.questions 非空时支持展开
+const toolAskDetails = computed<Record<number, AskDetailData>>(() => {
+  const out: Record<number, AskDetailData> = {}
+  const msgs = Array.isArray(draft.value?.messages) ? draft.value.messages : []
+  msgs.forEach((m: any, i: number) => {
+    if (m?.role !== 'tool' || m?.name !== 'ask_user') return
+    if (!Array.isArray(m?.ui?.questions) || !m.ui.questions.length) return
+    out[i] = parseAskPayload(m.ui)
+  })
+  return out
+})
+
+const toolAskToggleTestIds = computed<Record<number, string>>(() => {
+  const out: Record<number, string> = {}
+  let n = 0
+  for (const key of Object.keys(toolAskDetails.value)) {
+    const i = Number(key)
+    if (!toolAskDetails.value[i]?.questions.length) continue
+    out[i] = n === 0 ? 'chat-tool-ask-toggle' : `chat-tool-ask-toggle-${n}`
+    n += 1
+  }
+  return out
+})
+
+const toolAskById = computed<Record<string, AskDetailData>>(() => {
+  const out: Record<string, AskDetailData> = {}
+  const msgs = Array.isArray(draft.value?.messages) ? draft.value.messages : []
+  for (const m of msgs) {
+    if (m?.role !== 'tool' || m?.name !== 'ask_user' || !m?.tool_call_id) continue
+    if (!Array.isArray(m?.ui?.questions) || !m.ui.questions.length) continue
+    out[String(m.tool_call_id)] = parseAskPayload(m.ui)
+  }
+  return out
+})
+
+// assistant 历史 ask_user 工具卡片：优先解析 arguments，解析不到时回退到同 tool_call_id 的 tool 消息 ui.questions
+const askCallEntries = computed<Record<string, AskCallEntry>>(() => {
+  const out: Record<string, AskCallEntry> = {}
+  const msgs = Array.isArray(draft.value?.messages) ? draft.value.messages : []
+  let n = 0
+  msgs.forEach((m: any, i: number) => {
+    if (m?.role !== 'assistant') return
+    askCalls(m).forEach((tc: any, ti: number) => {
+      const key = askCallKey(i, tc, ti)
+      const parsed = parseAskPayload(tc?.arguments)
+      let questions = parsed.questions
+      let purpose = parsed.purpose || callPurpose(tc)
+      if (!questions.length && tc?.id) {
+        const fb = toolAskById.value[String(tc.id)]
+        if (fb) {
+          questions = fb.questions
+          if (!purpose) purpose = fb.purpose
+        }
+      }
+      const toggleTestId = questions.length ? (n === 0 ? 'chat-ask-toggle' : `chat-ask-toggle-${n}`) : ''
+      if (questions.length) n += 1
+      out[key] = { purpose, questions, toggleTestId }
+    })
+  })
+  return out
+})
+
+function askEntry(i: number, tc: any, ti: number): AskCallEntry {
+  return askCallEntries.value[askCallKey(i, tc, ti)] || { purpose: '', questions: [], toggleTestId: '' }
+}
+
+function toolAskDetail(i: number): AskDetailData | undefined {
+  return toolAskDetails.value[i]
+}
+
+function toolAskToggleTestId(i: number): string {
+  return toolAskToggleTestIds.value[i] || 'chat-tool-ask-toggle'
+}
+
+function isAskExpanded(key: string): boolean {
+  return !!expandedAsks.value[key]
+}
+
+function toggleAsk(key: string) {
+  expandedAsks.value = { ...expandedAsks.value, [key]: !expandedAsks.value[key] }
 }
 
 function questionsSummary(args: any): string {
@@ -533,6 +702,66 @@ function reopenQuestion() {
 async function scrollBottom() {
   await nextTick()
   if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
+}
+
+async function loadEnvs() {
+  envsError.value = ''
+  try {
+    const res = await listTrainingEnvs()
+    envs.value = Array.isArray(res?.items) ? res.items : []
+  } catch (e) {
+    envsError.value = `加载运行环境列表失败：${errText(e)}`
+  }
+}
+
+function onEnvSelectChange(kind: 'training' | 'test', event: Event) {
+  const el = event.target as HTMLSelectElement | null
+  void changeDraftEnv(kind, el?.value ?? '', el)
+}
+
+async function changeDraftEnv(kind: 'training' | 'test', rawValue: string, el?: HTMLSelectElement | null) {
+  const current = draft.value
+  if (!current) return
+  const savingRef = kind === 'training' ? envSaving : testEnvSaving
+  const prevId = (kind === 'training' ? current.env_id : current.test_env_id) ?? null
+  if (savingRef.value) {
+    if (el) el.value = envSelectValue(prevId)
+    return
+  }
+  const nextId = parseEnvSelectValue(rawValue)
+  if (nextId === prevId) return
+  const draftId = current.id
+  savingRef.value = true
+  try {
+    const path = kind === 'training' ? 'training-env' : 'test-env'
+    const res = await api.put(`/projects/chat-drafts/${draftId}/${path}`, { env_id: nextId })
+    if (!draft.value || draft.value.id !== draftId) return
+    if (
+      res &&
+      typeof res === 'object' &&
+      res.id === draftId &&
+      Array.isArray(res.messages) &&
+      Array.isArray(res.values) &&
+      'env_id' in res
+    ) {
+      // 返回完整草稿 DTO（含 env / test_env / env_id / test_env_id）
+      const prevContext = draft.value.context
+      draft.value = res
+      if (!draft.value.context && prevContext) draft.value.context = prevContext
+    } else {
+      await load()
+    }
+    if (kind === 'training') {
+      ElMessage.success(nextId === null ? '已解绑运行环境，回到模拟模式' : '运行环境已更新')
+    } else {
+      ElMessage.success(nextId === null ? '测试环境已改为与运行环境相同' : '测试环境已更新')
+    }
+  } catch (e) {
+    if (el) el.value = envSelectValue(prevId)
+    ElMessage.error(errText(e))
+  } finally {
+    savingRef.value = false
+  }
 }
 
 async function load() {
@@ -983,7 +1212,10 @@ async function confirm() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  void loadEnvs()
+})
 onBeforeUnmount(() => {
   stopThinkingTimer()
   streamRunSeq += 1
