@@ -269,7 +269,7 @@ function storagePayload(extra: Record<string, any> = {}) {
 }
 
 describe('StorageView 真实磁盘展示', () => {
-  it('标题为“企业磁盘”，未标记 simulated 时不显示模拟容量；未声明 available_actions 时 grow/cleanup 禁用并说明未接入真实存储管理', async () => {
+  it('标题为“企业磁盘”，未标记 simulated 时不显示模拟容量；未声明 available_actions 时 grow/cleanup 禁用并给出原因', async () => {
     vi.mocked(api.get).mockResolvedValue(storagePayload({ simulated: false }))
     const wrapper = mount(StorageView)
     await flushPromises()
@@ -278,9 +278,9 @@ describe('StorageView 真实磁盘展示', () => {
     expect(wrapper.text()).not.toContain('模拟新增 80 GB')
     const grow = wrapper.find('[data-testid="storage-grow"]')
     expect(grow.attributes('disabled')).toBeDefined()
-    expect(wrapper.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实存储管理')
+    expect(wrapper.find('[data-testid="storage-grow-note"]').text()).toContain('扩容')
     expect(wrapper.find('[data-testid="storage-cleanup"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('[data-testid="storage-cleanup-note"]').text()).toContain('未接入真实存储管理')
+    expect(wrapper.find('[data-testid="storage-cleanup-note"]').text()).toContain('可回收')
     expect(wrapper.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="storage-auto"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
@@ -337,7 +337,7 @@ describe('StorageView 真实磁盘展示', () => {
     const disabled = mount(StorageView)
     await flushPromises()
     expect(disabled.find('[data-testid="storage-grow"]').attributes('disabled')).toBeDefined()
-    expect(disabled.find('[data-testid="storage-grow-note"]').text()).toContain('未接入真实存储管理')
+    expect(disabled.find('[data-testid="storage-grow-note"]').text()).toContain('扩容')
     expect(disabled.find('[data-testid="storage-cleanup"]').attributes('disabled')).toBeDefined()
     expect(disabled.find('[data-testid="storage-lock"]').attributes('disabled')).toBeUndefined()
     disabled.unmount()

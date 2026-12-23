@@ -7,13 +7,16 @@ def test_storage_permissions_and_no_fake_capacity(client, h_admin1, h_member1, h
     r = client.get("/api/v1/storage", headers=h_admin1)
     assert r.status_code == 200
     d = r.json()
-    # 未接入真实磁盘采集：容量/占用返回 null，不再返回 872 / 1000 / 690 等模拟值
-    assert d["used_gb"] is None and d["capacity_gb"] is None and d["reclaimable_gb"] is None
+    # 真实磁盘采集：容量/占用来自 WORKSPACE_DIR 所在分区，不再返回写死的模拟值
+    assert isinstance(d["capacity_gb"], (int, float)) and d["capacity_gb"] > 0
+    assert isinstance(d["used_gb"], (int, float)) and d["used_gb"] >= 0
+    assert d["reclaimable_gb"] == 0.0 and d["reclaimable_files"] == 0
     assert d["protected_gb"] == 0.0 and d["protected_checkpoints"] == 0
-    assert d["simulated"] is False and "未接入真实磁盘采集" in d["note"]
+    assert d["simulated"] is False and "WORKSPACE_DIR" in d["note"]
     assert d["auto"] is False and d["can_manage"] is True
+    assert "cleanup" not in d["available_actions"]
     d2 = client.get("/api/v1/storage", headers=h_admin2).json()
-    assert d2["used_gb"] is None and d2["firm_id"] != d["firm_id"]
+    assert isinstance(d2["capacity_gb"], (int, float)) and d2["firm_id"] != d["firm_id"]
     m = client.get("/api/v1/storage", headers=h_member1).json()
     assert m["can_manage"] is False
     assert client.post("/api/v1/storage/actions", headers=h_member1, json={"action": "grow"}).status_code == 403
@@ -21,13 +24,16 @@ def test_storage_permissions_and_no_fake_capacity(client, h_admin1, h_member1, h
     d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"}).json()
     assert d["locked"] is True
     d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_auto"}).json()
-    assert d["auto"] is True and d["used_gb"] is None
+    assert d["auto"] is True and isinstance(d["used_gb"], (int, float))
+    # 本机磁盘不支持在线扩容
     grow = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "grow"})
-    assert grow.status_code == 501 and "未接入真实存储管理" in grow.json()["detail"]
+    assert grow.status_code == 409 and "扩容" in grow.json()["detail"]
+    # 解锁后没有可回收文件也应给出明确提示
+    client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"})
     cleanup = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"})
-    assert cleanup.status_code == 501 and "未接入真实存储管理" in cleanup.json()["detail"]
+    assert cleanup.status_code == 409 and "没有可回收" in cleanup.json()["detail"]
     d = client.get("/api/v1/storage", headers=h_admin1).json()
-    assert d["used_gb"] is None and d["capacity_gb"] is None and d["locked"] is True and d["auto"] is True
+    assert isinstance(d["used_gb"], (int, float)) and d["locked"] is False and d["auto"] is True
 
 
 def test_storage_protection_only_counts_real_checkpoints(client, h_admin1, h_member1, h_admin2, app):
@@ -90,7 +96,7 @@ def test_admin_firm_and_user_management(client, h_admin1, h_member1, h_admin2, h
     new_admin = client.post("/api/v1/auth/login", json={"email": "wang@future.test", "password": "orbit123"}).json()["token"]
     nh = {"Authorization": "Bearer " + new_admin}
     assert client.get("/api/v1/auth/me", headers=nh).json()["firm_name"] == "未来声学"
-    assert client.get("/api/v1/storage", headers=nh).json()["used_gb"] is None
+    assert isinstance(client.get("/api/v1/storage", headers=nh).json()["used_gb"], (int, float))
     users = client.get("/api/v1/admin/users", headers=h_admin1).json()["users"]
     assert len(users) == 2 and all(u["firm_id"] == 1 for u in users)
     r = client.post("/api/v1/admin/users", headers=h_admin1, json={"name": "新成员", "email": "new@xinghe.test"})
@@ -139,3 +145,34 @@ def test_models_health_and_persistence(client, h_admin1):
     assert p["kind"] == "new"
     assert client.get(f"/api/v1/projects/chat-drafts/{p['id']}", headers=h_admin1).status_code == 200
     assert client.get("/api/v1/goals/99999", headers=h_admin1).status_code == 404
+
+
+def test_storage_reclaim_and_cleanup_deletes_old_checkpoints(client, h_admin1, app):
+    """真实接入：过期且未被保护的权重文件计入可回收量，手动清理会真正删除。"""
+    import os
+    import time
+    from pathlib import Path
+
+    from tests.conftest import create_project
+
+    project = create_project(client, h_admin1, name="可回收项目")
+    ws = Path(app.state.settings.workspace_dir) / f"p{project['id']}" / "g1" / "exp-000001" / "models"
+    ws.mkdir(parents=True, exist_ok=True)
+    target = ws / "old.pt"
+    target.write_bytes(b"x" * 2048)
+    old = time.time() - 30 * 86400
+    os.utime(target, (old, old))
+
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert d["reclaimable_files"] == 1 and d["reclaimable_bytes"] >= 2048
+    assert "cleanup" in d["available_actions"]
+
+    if d["locked"]:
+        client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"})
+
+    res = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"})
+    assert res.status_code == 200
+    assert not target.exists()
+    out = res.json()
+    assert out["reclaimable_files"] == 0
+    assert any("手动清理" in str(e) for e in out["events"])
