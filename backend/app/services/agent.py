@@ -42,7 +42,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import controls, experiment_trace, prompts, remote_exec, remote_ssh, remote_tools, training_env
+from app.services import controls, experiment_trace, history_summary, prompts, remote_exec, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
 from app.services.metric_schema import (
     condition_text,
@@ -867,17 +867,38 @@ def test_connection(
     return out
 
 
-def _plan_context(db: Session, goal: Goal) -> dict:
-    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
+HISTORY_SUMMARY_SYSTEM_RULE = (
+    "在安排任何新实验或给出规划前，必须先阅读上下文中的「全部历史实验总结」："
+    "它覆盖该目标下全部已完成实验（包括有指标的完成实验，以及无指标的失败/中断实验）和全部知识条目。"
+    "必须参考其中所有成功/失败/中断实验的经验教训，避免重复已经验证无效的改动；"
+    "「最近实验/最近经验」只是少量明细，不能代替全量历史总结。"
+)
+
+
+def _plan_context(
+    db: Session,
+    goal: Goal,
+    *,
+    settings=None,
+    transport=None,
+    client=None,
+    cfg=None,
+    opts=None,
+) -> dict:
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
     project = goal.project
     domain = project.domain
     exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
-    hist = [e for e in exps if e.state != "running" and e.metrics]
+    # 全量已完成实验：包含成功、失败、中断以及无指标记录（不再过滤 metrics）
+    hist = [e for e in exps if e.state != "running"]
     recent = sorted(hist, key=lambda e: e.serial, reverse=True)[:5]
     knowledge = db.scalars(
-        select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(6)
+        select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(10)
     ).all()
+    summary = history_summary.history_summary_payload(
+        db, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
@@ -892,13 +913,21 @@ def _plan_context(db: Session, goal: Goal) -> dict:
             "累计派发": goal.serial,
             "已完成": len(hist),
             "刷新最佳": len([e for e in hist if e.result == "刷新最佳"]),
-            "失败或中断": len([e for e in hist if e.result in ("失败", "中断")]),
+            "失败或中断": len([e for e in hist if e.result in ("失败", "中断") or e.state == "interrupted"]),
         },
+        "全部历史实验总结": summary,
         "最近实验": [
-            {"实验": e.serial, "方向": IDEAS[domain][e.kind], "结果": e.result or e.state, "指标": fmt_metrics(goal, e.metrics)}
+            {
+                "实验": e.serial,
+                "方向": direction_name(goal, e, db),
+                "结果": e.result or e.state,
+                "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
+            }
             for e in recent
         ],
+        "最近实验说明": "仅最近 5 条明细；全部实验的经验教训见「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
+        "最近经验说明": "仅最近 10 条明细；全部知识条目已纳入「全部历史实验总结」",
         "人工指导": goal.guide or "",
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
@@ -909,14 +938,35 @@ def _plan_context(db: Session, goal: Goal) -> dict:
     return ctx
 
 
-def build_plan_messages(db: Session, user: User, goal: Goal, limit: int | None = None) -> tuple[list[dict], dict]:
+def build_plan_messages(
+    db: Session,
+    user: User,
+    goal: Goal,
+    limit: int | None = None,
+    *,
+    settings=None,
+    transport=None,
+    client=None,
+    cfg=None,
+    opts=None,
+) -> tuple[list[dict], dict]:
     from app.services.sim import IDEAS
 
     domain = goal.project.domain
-    ctx = _plan_context(db, goal)
+    ctx = _plan_context(
+        db, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
     templates = prompts.get_templates(db, user.id)
     system_prompt = prompts.system_rule(db, user.id)
-    ctx_text = fit_context(ctx, int(limit * 0.6)) if limit else json.dumps(ctx, ensure_ascii=False, indent=2)
+    if limit:
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+        ctx_text = fit_context(ctx_view, int(limit * share))
+    else:
+        ctx_text = json.dumps(ctx, ensure_ascii=False, indent=2)
     user_text = "\n".join(
         [
             f"【{prompts.ROLES[3]}】",
@@ -928,7 +978,10 @@ def build_plan_messages(db: Session, user: User, goal: Goal, limit: int | None =
         ]
     )
     messages = [
-        {"role": "system", "content": system_prompt + "\n\n" + PLAN_JSON_RULE},
+        {
+            "role": "system",
+            "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + PLAN_JSON_RULE,
+        },
         {"role": "user", "content": user_text},
     ]
     return messages, ctx
@@ -1079,16 +1132,22 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
     missing = missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    messages, _ctx = build_plan_messages(db, user, goal)
-    prompt_text = "\n\n".join(m["content"] for m in messages)
     client = _build_client(settings, cfg, opts, transport)
+    messages, _ctx = build_plan_messages(
+        db, user, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
+    prompt_text = "\n\n".join(m["content"] for m in messages)
     started = time.perf_counter()
     response_text = ""
     plan: dict = {}
     error = ""
     try:
         data, res, messages = _call_json(
-            client, lambda limit: build_plan_messages(db, user, goal, limit)[0], opts["context_tokens"],
+            client,
+            lambda limit: build_plan_messages(
+                db, user, goal, limit, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+            )[0],
+            opts["context_tokens"],
             temperature=opts["temperature"], max_tokens=opts["max_output_tokens"],
         )
         prompt_text = _prompt_text(messages)
@@ -3227,14 +3286,20 @@ def coordinator_dispatch(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
     domain = project.domain
-    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial.desc()).limit(12)).all()
-    hist = [e for e in exps if e.state != "running" and e.metrics][:5]
+    # 全量历史：包含全部已完成实验（含无指标的失败/中断），由总结承载，不再只取最近 12/5 条
+    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    hist_all = [e for e in exps if e.serial < serial and e.state != "running"]
+    hist = sorted(hist_all, key=lambda e: e.serial, reverse=True)[:5]
     knowledge = db.scalars(
         select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(5)
     ).all()
+    summary = history_summary.history_summary_payload(
+        db, goal, settings=settings, transport=transport, up_to_serial=serial - 1,
+        client=client, cfg=cfg, opts=opts,
+    )
     plan_run = latest_ok_plan(db, goal.id)
     plan_ctx: dict = {}
     if plan_run and isinstance(plan_run.result, dict):
@@ -3255,11 +3320,19 @@ def coordinator_dispatch(
         "指标": metric_names(goal),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
+        "全部历史实验总结": summary,
         "最近实验": [
-            {"实验": e.serial, "方向": IDEAS[domain][e.kind], "结果": e.result or e.state, "指标": fmt_metrics(goal, e.metrics)}
+            {
+                "实验": e.serial,
+                "方向": direction_name(goal, e, db),
+                "结果": e.result or e.state,
+                "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
+            }
             for e in hist
         ],
+        "最近实验说明": "仅最近 5 条明细；安排新实验前必须先阅读「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
+        "最近经验说明": "仅最近 5 条明细；全部知识条目已纳入「全部历史实验总结」",
         "最近规划": plan_ctx,
         "人工指导": goal.guide or "",
         "本次任务": {
@@ -3279,7 +3352,12 @@ def coordinator_dispatch(
     max_tokens = int(opts["max_output_tokens"])
 
     def build_messages(limit: int) -> list[dict]:
-        ctx_text = fit_context(ctx, max(200, int(limit * 0.55)))
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+        ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
         user_text = "\n".join(
             [
                 f"【{prompts.ROLES[3]}】",
@@ -3291,7 +3369,7 @@ def coordinator_dispatch(
             ]
         )
         return [
-            {"role": "system", "content": system_prompt + "\n\n" + ROLE_JSON_RULE},
+            {"role": "system", "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + ROLE_JSON_RULE},
             {"role": "user", "content": user_text},
         ]
 
