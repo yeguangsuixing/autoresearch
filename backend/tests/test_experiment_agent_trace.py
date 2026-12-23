@@ -160,8 +160,13 @@ def _run_workspace_agent(app, goal_id: int, exp_id: int, idea: dict, out: dict) 
 def _assert_contract(data: dict) -> None:
     assert data["status"] in ("none", "running", "done", "error")
     assert isinstance(data["active"], bool)
-    for key in ("experiment_id", "serial", "model", "started_at", "finished_at", "summary", "error", "context", "events"):
+    for key in (
+        "experiment_id", "serial", "model", "started_at", "finished_at", "summary", "error", "context", "events",
+        "system_prompt", "user_prompt", "tools", "params", "runtime",
+    ):
         assert key in data
+    assert isinstance(data["system_prompt"], str) and isinstance(data["user_prompt"], str)
+    assert isinstance(data["tools"], list) and isinstance(data["params"], dict) and isinstance(data["runtime"], dict)
     ctx = data["context"]
     for key in ("total", "used", "percent", "compact_ratio", "compact_trigger", "compactions"):
         assert key in ctx
@@ -203,6 +208,7 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         with app.state.session_factory() as db:
             exp = db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).first()
             exp_id = exp.id
+            exp_workspace = exp.workspace
             assert exp.workspace_note == "已完成 hello.txt 的修改。"
 
         r = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1)
@@ -218,6 +224,24 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         assert ctx["total"] == 32000 and ctx["compact_ratio"] == 0.75 and ctx["compactions"] == 0
         assert ctx["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)
         assert ctx["used"] > 0 and ctx["percent"] > 0
+
+        # 可观测性：system prompt / 首轮用户消息 / 工具清单 / 参数 / 运行环境
+        assert "实验工作目录（唯一可写）" in data["system_prompt"]
+        assert "同项目其他实验工作目录" in data["system_prompt"]
+        assert "上下文" in data["user_prompt"] and "唯一改动" in data["user_prompt"]
+        tool_names = {tool["name"] for tool in data["tools"]}
+        assert {
+            "list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash",
+        } <= tool_names
+        assert all(tool["description"] for tool in data["tools"])
+        assert isinstance(data["tools"][0]["parameters"], dict)
+        assert data["params"]["max_output_tokens"] == 1600
+        assert data["params"]["context_tokens"] == 32000
+        assert float(data["params"]["compact_ratio"]) == 0.75
+        assert data["runtime"]["mode"] == "local"
+        assert data["runtime"]["rounds"] >= 1 and data["runtime"]["tool_calls"] == 2
+        assert data["runtime"]["duration_ms"] >= 0
+        assert str(exp_id) and data["runtime"]["workspace"] == str(exp_workspace)
 
         events = data["events"]
         assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
@@ -249,6 +273,8 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
     _assert_contract(data)
     assert data["status"] == "none" and data["active"] is False and data["events"] == []
     assert data["model"] == "" and data["started_at"] is None and data["finished_at"] is None
+    assert data["system_prompt"] == "" and data["user_prompt"] == ""
+    assert data["tools"] == [] and data["params"] == {} and data["runtime"] == {}
     assert data["context"]["total"] == 32000 and data["context"]["used"] == 0
     assert data["context"]["percent"] == 0.0 and data["context"]["compact_ratio"] == 0.75
     assert data["context"]["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)

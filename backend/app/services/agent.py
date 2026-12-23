@@ -42,7 +42,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import controls, experiment_trace, prompts, remote_ssh, remote_tools, training_env
+from app.services import controls, experiment_trace, prompts, remote_exec, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
 from app.services.metric_schema import (
     condition_text,
@@ -493,7 +493,9 @@ WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 实验工作目录（唯一可写）：{workspace}
 - 训练工程目录（只读参考）：{source}
-- 用 list_files / read_file / search_files 查看工作目录与参考目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- 同项目其他实验工作目录（只读参考）：{siblings}
+- 用 list_files / read_file / search_files 查看工作目录、参考目录与同项目其他实验目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
@@ -501,7 +503,8 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
-- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}；同项目其他实验工作目录（只读参考）：{siblings}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
 - 在工作目录内修改代码/配置后，可以用 run_bash 运行命令检查（如语法检查、查看文件、短时间试运行）；不要执行长时间训练或常驻命令。
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
@@ -2065,7 +2068,7 @@ def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
     if write:
         for root in scope.read_roots:
             if resolved == root or root in resolved.parents:
-                raise ValueError("训练工程目录是只读参考，不能修改；请写入实验工作目录")
+                raise ValueError("该目录是只读参考（训练工程目录或其他实验工作目录），不能修改；请写入本实验工作目录")
         raise ValueError("只能修改实验工作目录内的文件")
     raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在对话中配置运行环境（configure_training_env）")
 
@@ -3556,6 +3559,7 @@ def experiment_workspace_agent(
     target = None
     remote_scope = None
     test_scope = None
+    siblings_root: object = ""
     test_error = ""
     remote_error = ""
     scope: FileScope | None = None
@@ -3571,6 +3575,10 @@ def experiment_workspace_agent(
             remote_error = f"读取运行环境凭据失败：{_error_text(exc)}"
         if target is not None:
             read_roots = [r for r in (source_text, remote_dir) if r]
+            # 同项目其他实验工作目录：只读可看（借鉴经验与教训），写入仍被拒绝
+            siblings_root = remote_exec.project_remote_dir(env, project.id)
+            if siblings_root and siblings_root not in read_roots:
+                read_roots.append(siblings_root)
             if test_env is None:
                 # 未配置独立测试环境时，训练机上的测试集目录也允许只读访问
                 read_roots += [p for p in test_paths if p not in read_roots]
@@ -3620,7 +3628,11 @@ def experiment_workspace_agent(
         source = workspace_svc.training_dir_for(db, user_id)
         if source is not None and source == workspace:
             source = None
-        scope = FileScope([workspace] + ([source] if source is not None else []), [workspace], workspace)
+        siblings_root = workspace_svc.workspace_base(settings) / f"p{project.id}"
+        local_roots = [workspace] + ([source] if source is not None else [])
+        if siblings_root.is_dir():
+            local_roots.append(siblings_root)
+        scope = FileScope(local_roots, [workspace], workspace)
         try:
             entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
         except OSError:
@@ -3629,6 +3641,10 @@ def experiment_workspace_agent(
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
 
+    if remote_mode:
+        siblings_text = str(siblings_root or "未配置")
+    else:
+        siblings_text = str(siblings_root) if isinstance(siblings_root, Path) and siblings_root.is_dir() else "未配置"
     workspace_text = remote_dir if remote_mode else str(workspace)
     source_label = (source_text or "未配置") if remote_mode else (str(source) if source else "未配置")
     ctx = {
@@ -3665,6 +3681,7 @@ def experiment_workspace_agent(
     rule = WORKSPACE_TOOL_RULE.format(
         workspace=workspace_text,
         source=source_label if source_label != "未配置" else "未配置（只可访问实验工作目录）",
+        siblings=siblings_text,
     )
     if remote_mode:
         if is_custom_metric_task(goal_task_type(goal)):
@@ -3676,6 +3693,7 @@ def experiment_workspace_agent(
             env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
             workspace=remote_dir,
             source=source_text or "未配置",
+            siblings=siblings_text,
             metrics=metric_keys_text,
             test_contract=test_contract,
         )
@@ -3738,6 +3756,28 @@ def experiment_workspace_agent(
         experiment_id=exp.id,
         model=cfg.model,
         context=_ctx_payload(_workspace_rough_tokens(messages)),
+        system_prompt=system_text,
+        user_prompt=str(messages[1]["content"]) if len(messages) > 1 else "",
+        tools=experiment_trace.tool_manifest(WORKSPACE_TOOLS),
+        params={
+            "temperature": opts.get("temperature"),
+            "max_output_tokens": max_tokens,
+            "max_tool_rounds": max_rounds,
+            "context_tokens": int(opts.get("context_tokens") or 0),
+            "compact_ratio": float(opts.get("compact_ratio") or 0),
+        },
+        runtime={
+            "mode": "remote" if remote_mode else "local",
+            "env": (
+                f"{env.name} · {env.username}@{env.host}:{env.port}"
+                if remote_mode and env is not None else ""
+            ),
+            "workspace": workspace_text,
+            "source": source_label,
+            "test_env": (
+                f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else ""
+            ),
+        },
     )
     experiment_trace.append_event(
         db,

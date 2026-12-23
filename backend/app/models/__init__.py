@@ -353,6 +353,12 @@ class ExperimentAgentSession(Base):
     error = Column(Text, nullable=False, default="")
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+    # 可观测性：本次运行实际使用的 system prompt、首轮用户消息、工具清单、模型参数与运行环境
+    system_prompt = Column(Text, nullable=True)
+    user_prompt = Column(Text, nullable=True)
+    tools = Column(JSON, nullable=True)
+    params = Column(JSON, nullable=True)
+    runtime = Column(JSON, nullable=True)
 
 
 class ExperimentAgentEvent(Base):

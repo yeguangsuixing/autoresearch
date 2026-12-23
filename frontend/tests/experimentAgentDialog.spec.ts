@@ -43,6 +43,19 @@ function makeTrace(overrides: Partial<ExperimentAgentTrace> = {}): ExperimentAge
   }
 }
 
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n)
+}
+
+/** 按前端规则解析：无时区后缀按 UTC，输出本地时区时间 */
+function localClock(iso: string, withDate = false): string {
+  // 后端 DTO 已统一输出东八区时间（无时区后缀），这里按字面量展示，不做时区换算
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso)
+  if (!m) return ''
+  const clock = `${m[4]}:${m[5]}:${m[6] ?? '00'}`
+  return withDate ? `${m[1]}-${m[2]}-${m[3]} ${clock}` : clock
+}
+
 let wrappers: any[] = []
 
 function mountDialog(trace: ExperimentAgentTrace, props: Record<string, any> = {}) {
@@ -396,6 +409,194 @@ describe('ExperimentAgentDialog 轮询', () => {
     expect(api.get).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(5000)
     expect(api.get).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ExperimentAgentDialog 事件时间与工具耗时', () => {
+  it('各类事件显示本地时区 HH:mm:ss，缺失或非法 ts 时不显示时间也不报错', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'user', content: '你好', status: 'sent', ts: '2026-12-23T07:00:01' },
+      { seq: 2, type: 'assistant', content: '收到', ts: '2026-12-23T07:00:02' },
+      { seq: 3, type: 'tool_call', call_id: 'c1', name: 'run_bash', args: { command: 'ls' }, ts: '2026-12-23T07:00:03' },
+      { seq: 4, type: 'tool_result', call_id: 'c1', name: 'run_bash', ok: true, output: 'ok', ts: '2026-12-23T07:00:05' },
+      { seq: 5, type: 'compaction', content: '较早过程已压缩', ts: '2026-12-23 07:00:06' },
+      { seq: 6, type: 'status', content: 'Agent 已结束', ts: '2026-12-23T07:00:07' },
+      { seq: 7, type: 'error', content: '执行失败', ts: 'not-a-time' },
+    ]
+    const wrapper = await mountDialogReady(makeTrace({ events }))
+
+    const timeOf = (type: string) =>
+      wrapper.find(`[data-testid="exp-agent-event"][data-type="${type}"] [data-testid="exp-agent-event-time"]`)
+
+    expect(timeOf('user').text()).toBe(localClock('2026-12-23T07:00:01'))
+    expect(timeOf('assistant').text()).toBe(localClock('2026-12-23T07:00:02'))
+    expect(timeOf('tool').text()).toBe(localClock('2026-12-23T07:00:03'))
+    expect(timeOf('compaction').text()).toBe(localClock('2026-12-23 07:00:06'))
+    expect(timeOf('status').text()).toBe(localClock('2026-12-23T07:00:07'))
+
+    // 非法时间不渲染时间元素，事件本身仍正常显示
+    const errorEvent = wrapper.find('[data-testid="exp-agent-event"][data-type="error"]')
+    expect(errorEvent.find('[data-testid="exp-agent-event-time"]').exists()).toBe(false)
+    expect(errorEvent.find('[data-testid="exp-agent-error"]').text()).toBe('执行失败')
+    expect(wrapper.text()).not.toContain('Invalid Date')
+  })
+
+  it('工具耗时优先 meta.duration_ms，否则用 tool_call/tool_result 时间差，取不到不显示', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'tool_call', call_id: 'c1', name: 'run_bash', args: { command: 'sleep 1' }, ts: '2026-12-23T07:00:00.000' },
+      { seq: 2, type: 'tool_result', call_id: 'c1', name: 'run_bash', ok: true, output: 'done', ts: '2026-12-23T07:00:01.500' },
+      { seq: 3, type: 'tool_call', call_id: 'c2', name: 'read_file', args: { path: 'a.py' }, ts: '2026-12-23T07:01:00' },
+      {
+        seq: 4,
+        type: 'tool_result',
+        call_id: 'c2',
+        name: 'read_file',
+        ok: true,
+        output: 'x',
+        ts: '2026-12-23T07:01:03',
+        meta: { duration_ms: 420 },
+      },
+      { seq: 5, type: 'tool_call', call_id: 'c3', name: 'list_files', args: { path: '.' } },
+      { seq: 6, type: 'tool_result', call_id: 'c3', name: 'list_files', ok: true, output: 'a' },
+    ]
+    const wrapper = await mountDialogReady(makeTrace({ events }))
+    const tools = wrapper.findAll('[data-testid="exp-agent-tool"]')
+    expect(tools.length).toBe(3)
+
+    expect(tools[0].find('[data-testid="exp-agent-tool-duration"]').text()).toBe('耗时 1.5 秒')
+    expect(tools[1].find('[data-testid="exp-agent-tool-duration"]').text()).toBe('耗时 420 ms')
+    expect(tools[2].find('[data-testid="exp-agent-tool-duration"]').exists()).toBe(false)
+  })
+})
+
+describe('ExperimentAgentDialog 运行信息', () => {
+  function richTrace(overrides: Partial<ExperimentAgentTrace> = {}): ExperimentAgentTrace {
+    return makeTrace({
+      system_prompt: '你是实验 Agent。\n请谨慎执行命令。',
+      user_prompt: '请帮我训练模型',
+      tools: [
+        { name: 'run_bash', description: '执行 shell 命令', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+        { name: 'read_file', description: '读取文件' },
+      ],
+      params: { temperature: 0.2, max_output_tokens: 4096, max_tool_rounds: 8, context_tokens: 128000, compact_ratio: 0.75 },
+      runtime: { mode: 'remote', env: 'gpu-01', workspace: '/workspace/proj', rounds: 3, tool_calls: 7, duration_ms: 65000 },
+      events: [],
+      ...overrides,
+    })
+  }
+
+  it('默认收起，展开后渲染运行环境、参数、轮次、system prompt 与工具清单', async () => {
+    const trace = richTrace()
+    const wrapper = await mountDialogReady(trace)
+    expect(wrapper.find('[data-testid="exp-agent-info"]').exists()).toBe(false)
+    const toggle = wrapper.find('[data-testid="exp-agent-info-toggle"]')
+    expect(toggle.text()).toContain('运行信息')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+
+    await toggle.trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+    expect(panel.exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+
+    const runtime = panel.find('[data-testid="exp-agent-info-runtime"]')
+    expect(runtime.text()).toContain('远端')
+    expect(runtime.text()).toContain('gpu-01')
+    expect(runtime.text()).toContain('/workspace/proj')
+    expect(runtime.text()).toContain('总耗时')
+    expect(runtime.text()).toContain('1 分 5 秒')
+    expect(runtime.text()).toContain(localClock('2026-12-23T07:00:00', true))
+
+    const params = panel.find('[data-testid="exp-agent-info-params"]').text()
+    expect(params).toContain('temperature')
+    expect(params).toContain('0.2')
+    expect(params).toContain('max_output_tokens')
+    expect(params).toContain('4096')
+    expect(params).toContain('max_tool_rounds')
+    expect(params).toContain('context_tokens')
+    expect(params).toContain('128000')
+    expect(params).toContain('compact_ratio')
+
+    const rounds = panel.find('[data-testid="exp-agent-info-rounds"]').text()
+    expect(rounds).toContain('rounds')
+    expect(rounds).toContain('3')
+    expect(rounds).toContain('tool_calls')
+    expect(rounds).toContain('7')
+
+    const prompt = panel.find('[data-testid="exp-agent-system-prompt"]')
+    expect(prompt.text()).toContain('你是实验 Agent')
+    expect(panel.find('[data-testid="exp-agent-user-prompt"]').text()).toBe('请帮我训练模型')
+
+    const tools = panel.findAll('[data-testid="exp-agent-tool-item"]')
+    expect(tools.length).toBe(2)
+    expect(panel.find('[data-testid="exp-agent-info-tools"]').text()).toContain('可用工具（2）')
+    expect(tools[0].text()).toContain('run_bash')
+    expect(tools[0].text()).toContain('执行 shell 命令')
+    const paramsDetails = tools[0].find('[data-testid="exp-agent-tool-params"]')
+    expect(paramsDetails.exists()).toBe(true)
+    expect(paramsDetails.attributes('open')).toBeUndefined()
+    expect(paramsDetails.find('pre').text()).toContain('"command"')
+    expect(tools[1].find('[data-testid="exp-agent-tool-params"]').exists()).toBe(false)
+  })
+
+  it('system prompt 复制按钮写入剪贴板并给出反馈', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    try {
+      const trace = richTrace()
+      const wrapper = await mountDialogReady(trace)
+      await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+      const copyBtn = wrapper.find('[data-testid="exp-agent-copy-prompt"]')
+      expect(copyBtn.text()).toBe('复制')
+      await copyBtn.trigger('click')
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledWith(trace.system_prompt)
+      expect(copyBtn.text()).toBe('已复制')
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    }
+  })
+
+  it('新增字段全部缺失时展开不报错，不渲染 undefined/null，隐藏空块', async () => {
+    const wrapper = await mountDialogReady(makeTrace({ events: [{ seq: 1, type: 'status', content: 'Agent 已结束' }] }))
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+    expect(panel.exists()).toBe(true)
+
+    // 仅有模型/开始/结束/总耗时（由时间差推导），其余块隐藏
+    expect(panel.find('[data-testid="exp-agent-info-system-prompt"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="exp-agent-info-user-prompt"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="exp-agent-info-tools"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="exp-agent-info-params"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="exp-agent-info-rounds"]').exists()).toBe(false)
+    expect(panel.text()).not.toContain('undefined')
+    expect(panel.text()).not.toContain('null')
+    expect(wrapper.find('[data-testid="exp-agent-status-event"]').text()).toBe('Agent 已结束')
+  })
+
+  it('完全无运行信息时显示兜底文案；runtime/params 为 null 不报错', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        model: '',
+        started_at: null,
+        finished_at: null,
+        runtime: null,
+        params: null,
+        tools: [],
+        events: [],
+      }),
+    )
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+    expect(panel.find('[data-testid="exp-agent-info-empty"]').text()).toBe('该实验暂无可展示的运行信息')
+    expect(panel.text()).not.toContain('undefined')
+    expect(panel.text()).not.toContain('null')
+  })
+
+  it('头部开始/结束时间显示为本地时区 yyyy-MM-dd HH:mm:ss', async () => {
+    const wrapper = await mountDialogReady(makeTrace())
+    const meta = wrapper.find('.exp-agent-meta').text()
+    expect(meta).toContain(`开始 ${localClock('2026-12-23T07:00:00', true)}`)
+    expect(meta).toContain(`结束 ${localClock('2026-12-23T07:05:00', true)}`)
   })
 })
 

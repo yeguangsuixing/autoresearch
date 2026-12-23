@@ -74,8 +74,13 @@ def start_session(
     experiment_id: int,
     model: str,
     context: dict,
+    system_prompt: str = "",
+    user_prompt: str = "",
+    tools: list | None = None,
+    params: dict | None = None,
+    runtime: dict | None = None,
 ) -> None:
-    """创建 / 重置该实验的 Agent 会话（status=running）。"""
+    """创建 / 重置该实验的 Agent 会话（status=running），并记录本次运行的可观测信息。"""
 
     def work() -> None:
         with _independent(db) as s:
@@ -94,6 +99,11 @@ def start_session(
             row.error = ""
             row.started_at = utcnow()
             row.finished_at = None
+            row.system_prompt = str(system_prompt or "")
+            row.user_prompt = str(user_prompt or "")
+            row.tools = list(tools or [])
+            row.params = dict(params or {})
+            row.runtime = dict(runtime or {})
             s.commit()
 
     _with_retry(work)
@@ -101,7 +111,10 @@ def start_session(
 
 def update_session(db: Session, experiment_id: int, **fields) -> None:
     """更新会话字段（独立短事务）；只更新给定字段，未给出的保持原值。"""
-    allowed = {"status", "model", "context", "summary", "error", "finished_at"}
+    allowed = {
+        "status", "model", "context", "summary", "error", "finished_at",
+        "system_prompt", "user_prompt", "tools", "params", "runtime",
+    }
 
     def work() -> None:
         with _independent(db) as s:
@@ -189,6 +202,24 @@ def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple[int, st
     return list(_with_retry(work) or [])
 
 
+def tool_manifest(tools) -> list[dict]:
+    """把 OpenAI 工具 schema 归一化成前端可展示的清单（名称 / 描述 / 参数 schema）。"""
+    out: list[dict] = []
+    for item in tools or []:
+        fn = item.get("function") if isinstance(item, dict) else None
+        fn = fn if isinstance(fn, dict) else (item if isinstance(item, dict) else {})
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        out.append({
+            "name": name,
+            "description": str(fn.get("description") or ""),
+            "parameters": params if isinstance(params, dict) else {},
+        })
+    return out
+
+
 def _event_dto(ev: ExperimentAgentEvent) -> dict:
     data = ev.data if isinstance(ev.data, dict) else {}
     args = data.get("args")
@@ -256,12 +287,25 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
             "summary": "",
             "error": "",
             "context": defaults,
+            "system_prompt": "",
+            "user_prompt": "",
+            "tools": [],
+            "params": {},
+            "runtime": {},
             "events": [],
         }
     ctx = dict(defaults)
     if isinstance(row.context, dict):
         ctx.update({k: v for k, v in row.context.items() if k in defaults})
     status = str(row.status or "none")
+    rounds = sum(1 for ev in events if str(ev.type or "") == "assistant")
+    tool_calls = sum(1 for ev in events if str(ev.type or "") == "tool_call")
+    runtime = dict(row.runtime or {}) if isinstance(row.runtime, dict) else {}
+    runtime.setdefault("rounds", rounds)
+    runtime.setdefault("tool_calls", tool_calls)
+    if runtime.get("duration_ms") in (None, "") and row.started_at is not None:
+        end = row.finished_at or utcnow()
+        runtime["duration_ms"] = int(max(0.0, (end - row.started_at).total_seconds() * 1000))
     return {
         "experiment_id": exp.id,
         "serial": exp.serial,
@@ -273,6 +317,11 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
         "summary": str(row.summary or ""),
         "error": str(row.error or ""),
         "context": ctx,
+        "system_prompt": str(row.system_prompt or ""),
+        "user_prompt": str(row.user_prompt or ""),
+        "tools": [t for t in (row.tools or []) if isinstance(t, dict)],
+        "params": dict(row.params or {}) if isinstance(row.params, dict) else {},
+        "runtime": runtime,
         "events": [_event_dto(ev) for ev in events],
     }
 
