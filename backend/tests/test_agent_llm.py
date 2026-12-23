@@ -138,6 +138,57 @@ def test_llm_client_timeout_and_bad_body():
         client.chat([{"role": "user", "content": "x"}])
 
 
+def test_llm_client_retries_empty_content_then_succeeds():
+    """上游偶发空回复（finish_reason=stop 且 content 为空）应重试一次后成功。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json=chat_body("ok"))
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=1, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    assert client.chat([{"role": "user", "content": "x"}])["content"] == "ok"
+    assert calls["n"] == 2
+
+
+def test_llm_stream_retries_empty_content_then_succeeds():
+    """流式：一个文本都没产出时（空回复）同样重试。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n',
+            )
+        return httpx.Response(200, json=chat_body("恢复"))
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=1, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    done = [data for kind, data in client.chat_stream([{"role": "user", "content": "x"}]) if kind == "done"]
+    assert done and done[0]["content"] == "恢复"
+    assert calls["n"] == 2
+
+
+def test_llm_empty_content_truncated_is_not_retried():
+    """finish_reason=length（被 max_tokens 截断）导致的空回复重试也没用，直接报可操作的错误。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": "   "}, "finish_reason": "length"}]})
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=2, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError) as ei:
+        client.chat([{"role": "user", "content": "x"}])
+    assert ei.value.retryable is False
+    assert "max_output_tokens" in ei.value.message
+    assert calls["n"] == 1
+
+
 def test_chat_json_falls_back_when_response_format_unsupported():
     seen: list[dict] = []
 
@@ -1585,7 +1636,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
             ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
             assert ws_run is not None and ws_run.status == "ok"
             assert ws_run.result["files"] == ["config.yaml", "notes/plan.md"] and ws_run.result["rounds"] == 5
-            assert "训练工程目录是只读参考，不能修改" in (ws_run.prompt or "") and "只能修改实验工作目录内的文件" in (ws_run.prompt or "")
+            assert "该目录是只读参考（训练工程目录或其他实验工作目录）" in (ws_run.prompt or "") and "请写入本实验工作目录" in (ws_run.prompt or "")
 
         report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
         assert report["experiment"]["workspace"] == str(ws)
