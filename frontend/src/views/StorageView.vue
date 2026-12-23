@@ -3,7 +3,10 @@
     <h1>存储管理 <span v-if="!data.can_manage" class="tag gray">只读</span></h1>
     <section class="panel">
       <div class="between">
-        <h2 style="margin: 0">企业磁盘 · 模拟容量</h2>
+        <h2 style="margin: 0">
+          企业磁盘
+          <span v-if="data.simulated === true" class="tag gray" data-testid="storage-simulated">模拟容量</span>
+        </h2>
         <span class="tag gray">{{ data.can_manage ? '企业管理员可操作' : '仅企业管理员可操作' }}</span>
       </div>
       <div class="row" style="margin: 10px 0">
@@ -19,11 +22,12 @@
         <span v-if="data.used_gb >= data.capacity_gb * 0.85" class="em warn">存储水位达到 85% 预警阈值</span>
       </div>
       <div v-if="data.can_manage" class="row" style="margin-top: 10px">
-        <button data-testid="storage-lock" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
-        <button data-testid="storage-auto" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
-        <button data-testid="storage-grow" class="primary" @click="act('grow')">模拟新增 80 GB</button>
-        <button data-testid="storage-cleanup" @click="act('cleanup')">执行手动清理</button>
+        <button data-testid="storage-lock" :disabled="!actionSupported('toggle_lock')" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
+        <button data-testid="storage-auto" :disabled="!actionSupported('toggle_auto')" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
+        <button data-testid="storage-grow" class="primary" :disabled="!growSupported" @click="act('grow')">{{ growLabel }}</button>
+        <button data-testid="storage-cleanup" :disabled="!actionSupported('cleanup')" @click="act('cleanup')">执行手动清理</button>
       </div>
+      <p v-if="data.can_manage && growNote" class="muted" data-testid="storage-grow-note" style="margin: 4px 0 0">{{ growNote }}</p>
       <p style="font-size: 12px" class="muted">达到 85% 自动回收到 70%；中间文件锁定时停止回收，受保护的 Checkpoint 不会被删除。</p>
       <div class="scroll">
         <table>
@@ -67,12 +71,44 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import { errText } from '../utils/format'
 
 const data = ref<any | null>(null)
+
+/** 后端可选返回的可用操作列表；缺省时按操作语义保守判断 */
+const actionList = computed<string[] | null>(() => {
+  const d: any = data.value
+  if (!d) return null
+  if (Array.isArray(d.available_actions)) return d.available_actions.map(String)
+  if (Array.isArray(d.actions)) return d.actions.map(String)
+  return null
+})
+
+function actionSupported(action: string): boolean {
+  const d: any = data.value
+  if (!d) return false
+  const list = actionList.value
+  if (list) return list.includes(action)
+  if (action === 'grow') return d.simulated === true || d.grow_supported === true
+  return true
+}
+
+const growSupported = computed(() => actionSupported('grow'))
+const growLabel = computed(() => {
+  const d: any = data.value
+  if (!d) return '新增容量'
+  const gb = Number(d.grow_gb)
+  if (Number.isFinite(gb) && gb > 0) return `扩容 ${gb} GB`
+  return d.simulated === true ? '模拟新增容量（示意）' : '新增容量'
+})
+const growNote = computed(() => {
+  const d: any = data.value
+  if (!d || growSupported.value) return ''
+  return '未接入真实磁盘采集，无法新增容量'
+})
 
 async function load() {
   try {
@@ -83,9 +119,25 @@ async function load() {
 }
 
 async function act(action: string) {
+  if (!actionSupported(action)) return
   try {
-    data.value = await api.post('/storage/actions', { action })
-    ElMessage.success('存储操作已生效')
+    const res: any = await api.post('/storage/actions', { action })
+    if (res && typeof res === 'object') {
+      if (res.storage && typeof res.storage === 'object') data.value = { ...(data.value || {}), ...res.storage }
+      else if (res.capacity_gb !== undefined || res.used_gb !== undefined) data.value = { ...(data.value || {}), ...res }
+    }
+    if (res && res.ok === false) {
+      ElMessage.error(String(res.error || res.message || '存储操作失败'))
+      return
+    }
+    // 仅按接口返回的文案提示；没有返回消息时不虚构“已生效”成功文案
+    if (res && typeof res.message === 'string' && res.message) {
+      ElMessage.success(res.message)
+      return
+    }
+    if (res && res.simulated === true) {
+      ElMessage.success('模拟操作已执行（未变更真实磁盘）')
+    }
   } catch (e) {
     ElMessage.error(errText(e))
   }
