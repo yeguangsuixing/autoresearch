@@ -26,12 +26,18 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.find('progress').attributes('value')).toBe('42')
   })
 
-  it('冻结槽位有克制的提示，且卡片不带操作按钮', () => {
+  it('冻结槽位提供单个「解冻」按钮，点击后抛出 unfreeze', async () => {
     const wrapper = render({ held: [2] })
     const frozen = wrapper.findAll('.slot-card')[1]!
     expect(frozen.classes()).toContain('frozen')
     expect(frozen.find('.frozen-badge').text()).toBe('人工冻结')
-    expect(wrapper.findAll('button')).toHaveLength(0)
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    const btn = frozen.find('button')
+    expect(btn.text()).toBe('解冻')
+    await btn.trigger('click')
+    expect(wrapper.emitted('unfreeze')?.[0]).toEqual([2])
+    await wrapper.setProps({ unfreezingSlot: 2 })
+    expect(btn.attributes('disabled')).toBeDefined()
   })
 
   it('空闲槽位不渲染进度条', () => {

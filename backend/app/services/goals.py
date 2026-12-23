@@ -632,6 +632,32 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
     return {"ok": True, "added": added, "goal_id": goal.id}
 
 
+@with_goal_lock
+def unfreeze_slot(db: Session, user: User, goal_id: int, slot: int, *, settings=None, transport=None) -> Goal:
+    """手动解冻单个槽位：只释放冻结，不停止正在运行的实验。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.state in ("已终止", "已修订", "已达成"):
+        raise _transition_error(goal, "解冻槽位")
+    if not isinstance(slot, int) or slot < 1 or slot > max(goal.n, 0):
+        raise HTTPException(status_code=422, detail="槽位序号不合法")
+    held = list(goal.held or [])
+    if slot not in held:
+        raise HTTPException(status_code=409, detail="该槽位当前未被冻结")
+    held.remove(slot)
+    goal.held = sorted(held)
+    if not goal.held and goal.state == "干预中":
+        goal.state = "研究中"
+    _log(goal, f"人工干预 · 解冻槽位 {slot}" + (" · 冻结已全部解除" if not goal.held else ""))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.slot.unfreeze",
+        detail={"goal_id": goal.id, "slot": slot, "held": goal.held},
+    ))
+    db.commit()
+    db.refresh(goal)
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal
+
+
 def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Goal:
     """终止研究：登记「终止中」后立即返回；后台在目标锁内中断在途实验并保存记录。"""
     from app.db.base import utcnow

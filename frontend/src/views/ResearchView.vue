@@ -125,7 +125,7 @@
       </span>
     </div>
 
-    <GoalSlotPanel :goal="goal" />
+    <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" @unfreeze="onUnfreezeSlot" />
     <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
 
     <section class="panel workbench" data-testid="goal-workbench">
@@ -796,6 +796,7 @@ const agentSerial = ref<number | null>(null)
 const reviewOpen = ref(false)
 const reviewExp = ref(0)
 const interventionOpen = ref(false)
+const unfreezingSlot = ref<number | null>(null)
 const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
@@ -1675,6 +1676,22 @@ async function editProject() {
     await router.push(`/chat/${d.id}`)
   } catch (e) {
     ElMessage.error(errText(e))
+  }
+}
+
+async function onUnfreezeSlot(slot: number) {
+  if (!goal.value) return
+  const gid = goal.value.id
+  unfreezingSlot.value = slot
+  try {
+    const res = await api.post<GoalDetail>(`/goals/${gid}/slots/${slot}/unfreeze`, {})
+    if (goal.value?.id !== gid) return
+    goal.value = res
+    ElMessage.success(`已解冻槽位 ${slot}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    unfreezingSlot.value = null
   }
 }
 
