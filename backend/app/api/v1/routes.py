@@ -1287,6 +1287,7 @@ class TrainingEnvBody(BaseModel):
     reference_dir: str | None = None
     activate_cmd: str | None = None
     workspace_mode: str | None = None
+    seed_allowlist: list[str] | None = None
     max_parallel: int | None = None
     note: str | None = None
 

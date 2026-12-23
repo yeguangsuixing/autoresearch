@@ -79,6 +79,7 @@ def env_dto(env: TrainingEnv) -> dict:
         "activate_cmd": env.activate_cmd,
         "max_parallel": env.max_parallel,
         "workspace_mode": env.workspace_mode or "auto",
+        "seed_allowlist": env.seed_allowlist or [],
         "note": env.note,
         "last_status": env.last_status,
         "last_error": env.last_error,
@@ -239,6 +240,32 @@ def _validate_workspace_mode(value, default: str = "auto") -> str:
     return raw
 
 
+def _validate_seed_allowlist(value) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="白名单必须是字符串数组")
+    out: list[str] = []
+    for raw in value:
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=422, detail="白名单必须是字符串数组")
+        item = raw.strip().replace("\\", "/")
+        while item.startswith("./"):
+            item = item[2:]
+        item = item.lstrip("/")
+        if not item:
+            continue
+        if ".." in item.split("/"):
+            raise HTTPException(status_code=422, detail="白名单不能包含 .. 路径")
+        if len(item) > 200:
+            raise HTTPException(status_code=422, detail="白名单单条不能超过 200 字符")
+        if item not in out:
+            out.append(item)
+    if len(out) > 20:
+        raise HTTPException(status_code=422, detail="白名单最多 20 条")
+    return out
+
+
 def _validate_max_parallel(value) -> int | None:
     if value is None or value == "":
         return None
@@ -286,6 +313,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
     activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     max_parallel = _validate_max_parallel(payload.get("max_parallel"))
     workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"))
+    seed_allowlist = _validate_seed_allowlist(payload.get("seed_allowlist"))
     note = _clean_optional(payload.get("note"))
     env = TrainingEnv(
         owner_id=user.id,
@@ -299,6 +327,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
         passphrase_enc=encrypt_secret(passphrase, key) if (auth_type == "key" and passphrase) else None,
         remote_root=remote_root,
         workspace_mode=workspace_mode,
+        seed_allowlist=seed_allowlist,
         reference_dir=reference_dir,
         activate_cmd=activate_cmd,
         max_parallel=max_parallel,
@@ -336,6 +365,8 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         env.max_parallel = _validate_max_parallel(payload.get("max_parallel"))
     if "workspace_mode" in payload:
         env.workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"), env.workspace_mode or "auto")
+    if "seed_allowlist" in payload:
+        env.seed_allowlist = _validate_seed_allowlist(payload.get("seed_allowlist"))
     if "note" in payload:
         env.note = _clean_optional(payload.get("note"))
 

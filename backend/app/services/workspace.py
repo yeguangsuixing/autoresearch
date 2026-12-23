@@ -197,12 +197,14 @@ def _remote_seed_timeout(settings: Settings | None) -> float:
     return max(value, REMOTE_SEED_MIN_TIMEOUT)
 
 
-def remote_seed_script(remote_dir: str, source_dir: str) -> str:
+def remote_seed_script(remote_dir: str, source_dir: str, allowlist: list[str] | None = None) -> str:
     """一条 bash 命令：在远端创建目录，按本地相同的跳过/大小/数量上限规则复制文本/代码文件。
 
     输出 ORBIT_SEED_COPIED / ORBIT_SEED_BYTES / ORBIT_SEED_SKIPPED_BIG / ORBIT_SEED_TRUNCATED；
     参考目录不存在时输出 ORBIT_SEED_ERROR=reference dir missing 并以退出码 4 结束。
     """
+    allow = [str(x).strip() for x in (allowlist or []) if str(x).strip()]
+    patterns_line = ("patterns=(" + " ".join(shlex.quote(x) for x in allow) + ")\n") if allow else "patterns=()\n"
     dir_patterns = " -o ".join(f"-name {shlex.quote(name)}" for name in sorted(SEED_SKIP_DIRS))
     suffix_patterns = "|".join(f"*.{s.lstrip('.')}" for s in sorted(SEED_SKIP_SUFFIXES) if s.startswith("."))
     name_patterns = "|".join(sorted(SEED_SKIP_NAMES))
@@ -217,7 +219,8 @@ def remote_seed_script(remote_dir: str, source_dir: str) -> str:
         "mkdir -p \"$dst\" || exit 3\n"
         "if [ ! -d \"$src\" ]; then echo 'ORBIT_SEED_ERROR=reference dir missing'; exit 4; fi\n"
         "count=0\nbytes=0\nskipped_big=0\ntruncated=0\n"
-        "cd \"$src\" || exit 4\n"
+        + patterns_line
+        + "cd \"$src\" || exit 4\n"
         "while IFS= read -r -d '' f; do\n"
         "  base=${f##*/}\n"
         f"  case \"$base\" in .*|{name_patterns}) continue ;; esac\n"
@@ -238,6 +241,21 @@ def remote_seed_script(remote_dir: str, source_dir: str) -> str:
         "  count=$((count + 1))\n"
         "  bytes=$((bytes + size))\n"
         f"done < <({find_expr})\n"
+        "whitelist=0\n"
+        "if [ ${#patterns[@]} -gt 0 ]; then\n"
+        "  shopt -s nullglob globstar\n"
+        "  for pat in \"${patterns[@]}\"; do\n"
+        "    for f in \"$src\"/$pat; do\n"
+        "      [ -f \"$f\" ] || continue\n"
+        "      rel=${f#$src/}\n"
+        "      mkdir -p \"$dst/$(dirname \"$rel\")\" || continue\n"
+        "      cp -- \"$f\" \"$dst/$rel\" || continue\n"
+        "      whitelist=$((whitelist + 1))\n"
+        "    done\n"
+        "  done\n"
+        "  shopt -u nullglob globstar\n"
+        "fi\n"
+        "echo \"ORBIT_SEED_WHITELIST=$whitelist\"\n"
         "echo \"ORBIT_SEED_COPIED=$count\"\n"
         "echo \"ORBIT_SEED_BYTES=$bytes\"\n"
         "echo \"ORBIT_SEED_SKIPPED_BIG=$skipped_big\"\n"
@@ -271,6 +289,11 @@ def _parse_seed_output(stdout: str) -> dict:
                 pass
         elif key == "ORBIT_SEED_TRUNCATED":
             stats["truncated"] = value == "1"
+        elif key == "ORBIT_SEED_WHITELIST":
+            try:
+                stats["whitelist"] = max(0, int(value))
+            except ValueError:
+                pass
     return stats
 
 
@@ -309,6 +332,11 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         "copy": "复制轻量文本/代码（有文件数与体积上限）",
     }.get(mode, mode)
     lines.append(f"- 工作目录模式：{mode_label}")
+    allowlist = list(seed.get("allowlist") or [])
+    if allowlist:
+        lines.append(f"- 复制白名单（强制复制，可能包含大文件）：{'、'.join(allowlist)}")
+    if seed.get("whitelist"):
+        lines.append(f"- 已按白名单强制复制 {seed['whitelist']} 个文件。")
     if mode == "overlay":
         lines.append("- 参考工程以只读 lowerdir 挂载；本实验的修改只写入本目录的 upper/，不会改动参考工程。")
     if seed.get("truncated"):
@@ -404,7 +432,7 @@ def _create_remote_workspace(db: Session, settings: Settings | None, *, project:
     secret = getattr(settings, "fernet_secret", None) if settings is not None else None
     target = training_env_svc.target_for(env, secret=secret)
     timeout = _remote_seed_timeout(settings)
-    source = (getattr(env, "reference_dir", "") or "").strip()
+    source = (getattr(env, "reference_dir", "") or "").strip().rstrip("/")
     requested = str(getattr(env, "workspace_mode", "") or "auto").strip().lower()
     candidates = workspace_mode_candidates(requested)
     parent = os.path.dirname(remote_dir.rstrip("/")) or "/tmp"
@@ -443,13 +471,15 @@ def _create_remote_workspace(db: Session, settings: Settings | None, *, project:
             continue
         # copy（现有方案，作为兜底）
         if source:
-            res = remote_ssh.run(target, remote_seed_script(remote_dir, source), timeout=timeout)
+            allowlist = list(getattr(env, "seed_allowlist", None) or [])
+            res = remote_ssh.run(target, remote_seed_script(remote_dir, source, allowlist), timeout=timeout)
             if res.exit_code != 0 or "ORBIT_SEED_ERROR=reference dir missing" in (res.stdout or ""):
                 detail = (res.stderr or res.stdout or "").strip()[:300] or f"退出码 {res.exit_code}"
                 last_error = f"参考目录复制失败：{detail}"
                 continue
             stats.update(_parse_seed_output(res.stdout))
             stats["mode"] = "copy"
+            stats["allowlist"] = allowlist
             workspace = remote_dir
             chosen = True
             break

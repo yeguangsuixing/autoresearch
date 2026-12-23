@@ -60,6 +60,7 @@
           <div><span>远端工作目录</span><span>{{ e.remote_root || '—' }}</span></div>
           <div><span>参考工程目录</span><span>{{ e.reference_dir || '—' }}</span></div>
           <div><span>工作目录模式</span><span>{{ workspaceModeLabel(e.workspace_mode) }}</span></div>
+          <div><span>复制白名单</span><span>{{ (e.seed_allowlist?.length || 0) ? e.seed_allowlist!.join('、') : '未配置' }}</span></div>
           <div><span>激活命令</span><span>{{ e.activate_cmd || '未配置' }}</span></div>
           <div><span>并发上限</span><span>{{ e.max_parallel ?? '不限制' }}</span></div>
           <div>

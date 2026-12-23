@@ -97,6 +97,20 @@
           auto 会按 overlay → worktree → copy 顺序自动选择；显式选择时失败会直接报错，不会静默降级。
         </small>
       </label>
+      <label>
+        复制白名单（可选，每行一个）
+        <textarea
+          v-model="form.seed_allowlist"
+          rows="3"
+          data-testid="env-seed-allowlist-input"
+          placeholder="例如：data/dict.bin&#10;assets/*.json"
+        />
+        <small class="env-hint">
+          copy 模式专用：匹配的文件即使超过单文件大小/总量限制、或属于被跳过的类型，也会强制复制；
+          白名单只影响 copy，overlay / worktree 本身包含完整工程。请只列出脚本运行必需的大文件。
+        </small>
+      </label>
+
 
 
       <label>
@@ -216,6 +230,7 @@ interface EnvForm {
   activate_cmd: string
   max_parallel: number | string
   workspace_mode: TrainingEnvWorkspaceMode
+  seed_allowlist: string
   note: string
 }
 
@@ -256,6 +271,7 @@ function emptyForm(): EnvForm {
     activate_cmd: '',
     max_parallel: '',
     workspace_mode: 'auto',
+    seed_allowlist: '',
     note: '',
   }
 }
@@ -275,6 +291,7 @@ function formFromEnv(e: TrainingEnv): EnvForm {
     activate_cmd: e.activate_cmd || '',
     max_parallel: e.max_parallel ?? '',
     workspace_mode: (e.workspace_mode || 'auto') as TrainingEnvWorkspaceMode,
+    seed_allowlist: (e.seed_allowlist || []).join('\n'),
     note: e.note || '',
   }
 }
@@ -389,6 +406,10 @@ function buildPayload(): TrainingEnvInput | null {
     activate_cmd: f.activate_cmd.trim() || null,
     max_parallel: maxParallel,
     workspace_mode: f.workspace_mode || 'auto',
+    seed_allowlist: f.seed_allowlist
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean),
     note: f.note.trim() || null,
   }
   if (f.auth_type === 'password') {

@@ -495,6 +495,7 @@ export interface TrainingEnv {
   activate_cmd: string | null
   max_parallel: number | null
   workspace_mode?: TrainingEnvWorkspaceMode
+  seed_allowlist?: string[]
   note: string | null
   last_status: 'ok' | 'error' | null
   last_error: string | null
@@ -521,6 +522,7 @@ export interface TrainingEnvInput {
   activate_cmd?: string | null
   max_parallel?: number | null
   workspace_mode?: TrainingEnvWorkspaceMode
+  seed_allowlist?: string[]
   note?: string | null
 }
 
