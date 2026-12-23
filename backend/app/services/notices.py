@@ -1,5 +1,6 @@
 """目标事件收件箱：与业务变更同一事务；由目标对话运行时串行消费。"""
 import logging
+import re
 
 from sqlalchemy import event, inspect, select, update
 from sqlalchemy.orm import Session
@@ -9,6 +10,10 @@ from app.models import CoordinatorNotice as Notice
 from app.models import Experiment, Goal, Project
 
 log = logging.getLogger(__name__)
+
+# 单批投递上限；积压超过上限时只逐条投递最新若干条，其余较早事件合并为摘要
+NOTICE_BATCH_LIMIT = 16
+NOTICE_BATCH_KEEP = 12
 
 
 @event.listens_for(Session, "before_flush")
@@ -56,6 +61,12 @@ def timeline(db, goal):
         select(Notice).filter_by(goal_id=goal.id, firm_id=goal.firm_id).order_by(Notice.id.desc()).limit(30))]
 
 
+def _merged_summary(rows):
+    serials = [int(s) for r in rows for s in re.findall(r"实验\s*#(\d+)", r.text or "")]
+    span = f"（实验 #{min(serials)}–#{max(serials)} 等）" if serials else ""
+    return f"此前有 {len(rows)} 条较早实验事件已合并{span}，不再逐条重放"
+
+
 def deliver(state):
     from app.services import agent
     from app.services import chat_runtime as chat
@@ -74,14 +85,22 @@ def deliver(state):
             owner = g.project.owner_id
             if not agent.sim_agent_ready(state.settings, db, owner):
                 continue
-            rows = db.scalars(select(Notice).filter_by(goal_id=gid, firm_id=g.firm_id, state="排队中")
-                              .order_by(Notice.id).limit(16)).all()
-            if not rows:
+            pending = db.scalars(select(Notice).filter_by(goal_id=gid, firm_id=g.firm_id, state="排队中")
+                                 .order_by(Notice.id)).all()
+            if not pending:
                 continue
+            merged = pending[:-NOTICE_BATCH_KEEP] if len(pending) > NOTICE_BATCH_LIMIT else []
+            rows = pending[len(merged):]
             batch = [r.id for r in rows]
+            merged_ids = [r.id for r in merged]
             text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
+            if merged:
+                text = _merged_summary(merged) + "\n" + text
             ctx = dict(app_state=state, user_id=owner, goal_id=gid, settings=state.settings,
                        transport=getattr(state, "llm_transport", None), notice_ids=batch)
+            if merged_ids:
+                db.execute(update(Notice).where(Notice.id.in_(merged_ids), Notice.state == "排队中")
+                           .values(state="已合并"))
             result = db.execute(update(Notice).where(Notice.id.in_(batch), Notice.state=="排队中").values(state="处理中"))
             if result.rowcount != len(batch):
                 db.rollback()
