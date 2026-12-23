@@ -9,11 +9,12 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db.base import local_str
 from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession
 
 
 def _iso(value) -> str | None:
-    return value.isoformat(sep=" ", timespec="seconds") if isinstance(value, datetime) else None
+    return local_str(value)
 
 
 def _ms(start, end) -> int | None:
@@ -91,14 +92,12 @@ def _tool_calls(events: list[ExperimentAgentEvent]) -> list[dict]:
                 "ok": None,
             }
             if call_id:
-                pending[call_id] = item
+                pending[call_id] = (item, ev.created_at)
             tools.append(item)
         elif ev.type == "tool_result" and call_id in pending:
-            item = pending.pop(call_id)
+            item, started_at = pending.pop(call_id)
             item["finished_at"] = _iso(ev.created_at)
-            item["duration_ms"] = _ms(
-                datetime.fromisoformat(item["started_at"]) if item["started_at"] else None, ev.created_at
-            )
+            item["duration_ms"] = _ms(started_at, ev.created_at)
             item["ok"] = bool(data.get("ok", False))
     return tools
 

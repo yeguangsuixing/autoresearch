@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.security import decrypt_secret, encrypt_secret
-from app.db.base import utcnow
+from app.db.base import local_str, utcnow
 from app.models import ConversationDraft, Project, TrainingEnv, User
 from app.services import remote_ssh
 
@@ -58,7 +58,7 @@ def target_for(env: TrainingEnv, *, secret: str | None = None) -> remote_ssh.Rem
 
 # ---------------------------------------------------------------- DTO
 def _dt(value):
-    return str(value) if value else None
+    return local_str(value)
 
 
 def env_dto(env: TrainingEnv) -> dict:

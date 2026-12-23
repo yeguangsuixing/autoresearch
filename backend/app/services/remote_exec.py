@@ -31,7 +31,7 @@ import time
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.db.base import utcnow
+from app.db.base import local_str, utcnow
 from app.models import Experiment, Goal, Project, TrainingEnv
 from app.services import remote_ssh
 from app.services import training_env as training_env_svc
@@ -389,7 +389,7 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
         "latest": latest,
         "test_latest": test_latest,
         "series": series,
-        "updated_at": now.isoformat() if hasattr(now, "isoformat") else str(now),
+        "updated_at": local_str(now) or str(now),
     }
     _update_progress(exp, new_points, points)
 
