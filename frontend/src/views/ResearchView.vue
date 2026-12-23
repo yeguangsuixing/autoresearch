@@ -835,6 +835,13 @@ const baselineOpen = ref(false)
 /** 项目详情（用于目标修订回填真实字段：resource_options / metric_defs / task_type 等） */
 const projectDetail = ref<Project | null>(null)
 let timer: number | undefined
+/** 目标详情/图谱请求的在飞保护：同一目标同一时刻只允许一个请求在飞，避免慢响应时定时器持续堆叠；序号用于丢弃被强制刷新取代的过期响应 */
+let goalReqSeq = 0
+let goalReqInFlightSeq = 0
+let goalReqInFlightGid = 0
+let graphReqSeq = 0
+let graphReqInFlightSeq = 0
+let graphReqInFlightGid = 0
 
 /**
  * 当前目标结果的实际运行模式，只依据实验/趋势项自带的 mode 判定：
@@ -1393,8 +1400,15 @@ function notifyStateChange(prev: string, next: string) {
 
 async function loadGoal(initial = false) {
   const gid = Number(route.params.id)
+  // 普通刷新/轮询：同一目标已有请求在飞时直接跳过（不排队），避免慢响应导致请求堆积；
+  // initial（初始化/切换目标）允许强制刷新，由序号保证旧请求响应被丢弃。
+  if (!initial && goalReqInFlightSeq && goalReqInFlightGid === gid) return
+  const seq = ++goalReqSeq
+  goalReqInFlightSeq = seq
+  goalReqInFlightGid = gid
   try {
     const res = await api.get<GoalDetail>(`/goals/${gid}`)
+    if (seq !== goalReqSeq) return
     if (Number(route.params.id) !== gid) return
     const prevState = goal.value?.id === res.id ? goal.value.state : ''
     goal.value = res
@@ -1403,23 +1417,40 @@ async function loadGoal(initial = false) {
     if (!initial) notifyStateChange(prevState, res.state)
     if (initial) loading.value = false
   } catch (e) {
+    if (seq !== goalReqSeq) return
     if (Number(route.params.id) !== gid) return
     error.value = errText(e)
     if (initial) loading.value = false
+  } finally {
+    if (goalReqInFlightSeq === seq) {
+      goalReqInFlightSeq = 0
+      goalReqInFlightGid = 0
+    }
   }
 }
 
 async function loadGraph() {
   if (!goal.value) return
   const gid = goal.value.id
+  // 同一目标的图谱请求已有在飞时直接跳过；切换目标后（gid 不同）允许立即发出新请求并丢弃旧响应
+  if (graphReqInFlightSeq && graphReqInFlightGid === gid) return
+  const seq = ++graphReqSeq
+  graphReqInFlightSeq = seq
+  graphReqInFlightGid = gid
   graphLoading.value = true
   try {
     const res = await api.get<GraphData>(`/goals/${gid}/graph?mode=${mode.value}`)
+    if (seq !== graphReqSeq) return
     if (Number(route.params.id) === gid && goal.value?.id === gid) graph.value = res
   } catch (e) {
+    if (seq !== graphReqSeq) return
     if (Number(route.params.id) === gid) ElMessage.error(errText(e))
   } finally {
-    graphLoading.value = false
+    if (graphReqInFlightSeq === seq) {
+      graphReqInFlightSeq = 0
+      graphReqInFlightGid = 0
+      graphLoading.value = false
+    }
   }
 }
 
