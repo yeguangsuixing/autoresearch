@@ -210,6 +210,64 @@ def build_launch_command(env, remote_dir: str) -> str:
     )
 
 
+CHECKPOINT_GLOBS = ("*.pt", "*.pth", "*.ckpt", "*.safetensors", "*.bin")
+CHECKPOINT_MAX_FILES = 50
+CHECKPOINT_MAX_BYTES = 2 * 1024 ** 3
+CHECKPOINT_TIMEOUT = 8.0
+
+
+def parse_checkpoint_listing(stdout: str) -> list[tuple[str, int]]:
+    """解析远端 ``字节数\t路径`` 输出；非法行忽略。"""
+    out: list[tuple[str, int]] = []
+    for raw in (stdout or "").splitlines():
+        size_text, sep, path = raw.strip().partition("\t")
+        if not sep:
+            continue
+        size_text, path = size_text.strip(), path.strip()
+        if not size_text.isdigit() or not path:
+            continue
+        out.append((path, int(size_text)))
+    return out
+
+
+def _checkpoint_scan_command(remote_dir: str, limit: int = CHECKPOINT_MAX_FILES) -> str:
+    q = shlex.quote(remote_dir)
+    names = " -o ".join(f"-name '{g}'" for g in CHECKPOINT_GLOBS)
+    return (
+        f"find {q} -type f \\( {names} \\) -size -{CHECKPOINT_MAX_BYTES}c "
+        "-exec sh -c 'for f do printf \"%s\\t%s\\n\" \"$(wc -c < \"$f\")\" \"$f\"; done' sh {} + "
+        f"2>/dev/null | head -n {int(limit)}"
+    )
+
+
+def register_checkpoints(session: Session, goal: Goal, exp: Experiment, target, remote_dir: str) -> int:
+    """扫描远端实验目录并登记权重文件（幂等）。返回新增条数。"""
+    try:
+        res = remote_ssh.run(target, _checkpoint_scan_command(remote_dir), timeout=CHECKPOINT_TIMEOUT, max_output=20000)
+    except Exception as exc:  # noqa: BLE001 采集失败不影响实验判定
+        log.warning("登记 checkpoint 失败 #%s：%s", exp.serial, exc)
+        return 0
+    entries = parse_checkpoint_listing(getattr(res, "stdout", "") or "")[:CHECKPOINT_MAX_FILES]
+    if not entries:
+        return 0
+    existing = {
+        str(c.path) for c in session.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all()
+    }
+    added = 0
+    for path, size in entries:
+        if path in existing:
+            continue
+        session.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp.id, path=path,
+            size_mb=round(size / 1024 ** 2, 3), protected=True,
+        ))
+        existing.add(path)
+        added += 1
+    if added:
+        _goal_log(goal, "#%s 已登记 %s 个权重文件" % (exp.serial, added), dedupe=True)
+    return added
+
+
 def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: Experiment, env: TrainingEnv) -> bool:
     """在远端目录写入 run.sh 并以 setsid/nohup 后台启动训练；失败时置 remote_status='error' 并返回 False。"""
     if env is None:
@@ -933,6 +991,7 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                     merged["test_env"] = test_eval
                     exp.remote_metrics = merged
                 if not missing:
+                    register_checkpoints(session, goal, exp, target, remote_dir)
                     finish_experiment(
                         session, goal, exp, exps, settings=settings, transport=transport,
                         metrics=values, test_metrics=tm, real=True,

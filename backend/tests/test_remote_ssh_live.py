@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import socket
 import stat as stat_mod
@@ -18,6 +19,12 @@ import pytest
 
 from app.services import remote_ssh
 from tests.fake_ssh import FakeSSHServer, find_bash
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("ORBIT_TEST_SSH") != "1",
+    reason="需要真实 SSH 训练机：设置 ORBIT_TEST_SSH=1 后再运行",
+)
+
 
 
 @pytest.fixture(autouse=True)

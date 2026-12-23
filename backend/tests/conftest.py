@@ -153,12 +153,14 @@ def create_project(client, headers, *, name="测试项目", task="CNN 图像分�
     return r.json()
 
 
-def create_goal(client, headers, project_id, *, name="提升指标", target=None, tests=None, concurrency=2, slots=None):
+def create_goal(client, headers, project_id, *, name="提升指标", target=None, tests=None, concurrency=2, slots=None, repeats=None):
     target = target if target is not None else [96, None, None]
     tests = tests if tests is not None else [["基准测试集", "/data/test"]]
     payload = {"project_id": project_id, "name": name, "target": target, "tests": tests, "concurrency": concurrency}
     if slots is not None:
         payload["slots"] = slots
+    if repeats is not None:
+        payload["repeats"] = repeats
     r = client.post("/api/v1/goals", headers=headers, json=payload)
     assert r.status_code == 200, r.text
     return r.json()

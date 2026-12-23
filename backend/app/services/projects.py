@@ -1,5 +1,9 @@
 import copy
+import hashlib
+import os
 import re
+import time
+from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -217,6 +221,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "metric_defs": project_metric_defs(project), "test_kind_options": test_kind_options(tt),
         "resource_options": resource_options,
         "labels": ver.metric_keys, "dataset": ds, "dataset_version": ds["ver"],
+        "dataset_manifest": list(getattr(ver, "dataset_manifest", None) or []),
         "tests": ver.tests, "brief": ver.brief if owner else "",
         "env_id": env.id if env is not None else None,
         "env": training_env.env_summary(env) if owner else None,
@@ -865,6 +870,72 @@ def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str,
     return draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), editing)
 
 
+MANIFEST_MAX_FILES = 2000
+MANIFEST_BUDGET_SECONDS = 3.0
+
+
+def dataset_manifest(rows, *, max_files: int = MANIFEST_MAX_FILES, budget_seconds: float = MANIFEST_BUDGET_SECONDS) -> list[dict]:
+    """为训练数据源生成可复现指纹：相对路径 + 大小 + 内容/元数据哈希。
+
+    - ≤1MB 的文件按内容哈希；更大的文件按（相对路径、大小、修改时间）哈希，避免读大文件；
+    - 文件数 / 耗时受上限保护，触顶时标记 truncated；
+    - 目录不在本机（远端训练机）时 exists=False，并给出 remote_hint。
+    """
+    out: list[dict] = []
+    for row in rows or []:
+        try:
+            name, path = str(row[0]), str(row[2])
+        except Exception:  # noqa: BLE001 脏数据跳过
+            continue
+        entry = {
+            "name": name, "path": path, "exists": False, "file_count": 0,
+            "total_bytes": 0, "hash": None, "truncated": False, "remote_hint": "",
+        }
+        root = Path(os.path.expanduser(path))
+        if not root.is_dir():
+            entry["remote_hint"] = "路径不在本机（可能位于远端训练机）"
+            out.append(entry)
+            continue
+        entry["exists"] = True
+        hasher = hashlib.sha256()
+        files = 0
+        total = 0
+        started = time.monotonic()
+        stop = False
+        for current, dirs, names in os.walk(root):
+            if stop or time.monotonic() - started > budget_seconds or files >= max_files:
+                entry["truncated"] = True
+                break
+            dirs.sort()
+            names.sort()
+            for fn in names:
+                fp = Path(current) / fn
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                rel = str(fp.relative_to(root))
+                if st.st_size <= 1024 * 1024:
+                    try:
+                        digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    except OSError:
+                        digest = f"{st.st_size}:{int(st.st_mtime)}"
+                else:
+                    digest = f"{rel}:{st.st_size}:{int(st.st_mtime)}"
+                hasher.update(f"{rel}\0{st.st_size}\0{digest}\n".encode())
+                files += 1
+                total += st.st_size
+                if files >= max_files:
+                    entry["truncated"] = True
+                    stop = True
+                    break
+        entry["file_count"] = files
+        entry["total_bytes"] = total
+        entry["hash"] = hasher.hexdigest()[:32] if files else None
+        out.append(entry)
+    return out
+
+
 def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
@@ -901,6 +972,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
             project_id=project.id, version=1, info=list(d.values), metric_keys=keys,
             metric_names=custom_names, task_type=task_type,
             base_metrics=base, dataset={"ver": 1, "rows": clean_rows},
+            dataset_manifest=dataset_manifest(clean_rows),
             tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
@@ -919,7 +991,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         ver = ProjectConfigVersion(
             project_id=project.id, version=prev.version + 1, info=list(d.values), metric_keys=keys,
             metric_names=custom_names, task_type=task_type,
-            base_metrics=base, dataset=dataset, tests=copy.deepcopy(d.tests), brief=brief,
+            base_metrics=base, dataset=dataset, dataset_manifest=dataset_manifest(clean_rows),
+            tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
         db.flush()
@@ -953,7 +1026,9 @@ def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: 
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics or []), dataset=new_ds, tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
+        base_metrics=list(prev.base_metrics or []), dataset=new_ds,
+        dataset_manifest=dataset_manifest(clean),
+        tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
     db.add(ver)
     db.flush()
