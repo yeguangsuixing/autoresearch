@@ -281,6 +281,11 @@ def test_draft_confirm_inherits_env_and_test_env(client, h_admin1, app):
     assert r.status_code == 200, r.text
     r = client.put(f"/api/v1/projects/chat-drafts/{did}/test-env", headers=h_admin1, json={"env_id": test_env["id"]})
     assert r.status_code == 200, r.text
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{did}/tests", headers=h_admin1,
+        json={"name": "验收集", "path": "/data/test_accept"},
+    )
+    assert r.status_code == 200, r.text
 
     r = client.post(f"/api/v1/projects/chat-drafts/{did}/confirm", headers=h_admin1, json={})
     assert r.status_code == 200, r.text

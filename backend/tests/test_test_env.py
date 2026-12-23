@@ -211,6 +211,11 @@ def test_draft_test_env_falls_back_to_project_and_modify_copies(client, h_admin1
     # 新建草稿绑定 test_env_id 后确认 -> 新项目复制 test_env_id
     d = _draft_new(client, h_admin1)
     _fill_draft(client, h_admin1, d["id"], name="新建带测试环境")
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{d['id']}/tests", headers=h_admin1,
+        json={"name": "验收集", "path": "/data/test_accept"},
+    )
+    assert r.status_code == 200, r.text
     with app.state.session_factory() as db:
         db.get(ConversationDraft, d["id"]).test_env_id = e2["id"]
         db.commit()

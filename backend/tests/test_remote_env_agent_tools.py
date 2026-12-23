@@ -671,6 +671,11 @@ def test_draft_confirm_binds_env_to_new_project(client, h_admin1, app, install_l
     configure_agent(client, h_admin1)
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     _fill_draft(client, h_admin1, draft["id"])
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{draft['id']}/tests", headers=h_admin1,
+        json={"name": "验收集", "path": "/data/test_accept"},
+    )
+    assert r.status_code == 200, r.text
     args = {
         "name": "绑定环境", "host": "10.1.1.1", "username": "trainer", "password": "bind-pw",
         "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置运行环境",

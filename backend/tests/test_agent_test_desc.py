@@ -232,7 +232,6 @@ def test_update_profile_writes_description_and_preserves_when_omitted(
             state["step"] = 3
             return _sse_response(*_sse_tool("read_profile", steps[2], call_id="rp_end"))
         assert payload["测试集"] == [
-            {"名称": "基准测试集", "路径": "/data/test", "描述": "", "类型": "普通测试集", "kind": ""},
             {"名称": "噪声场景", "路径": "/data/test_noise_v2", "描述": DESC, "类型": "普通测试集", "kind": ""},
         ]
         return _sse_response(*_sse_text("已核对。"))
@@ -250,13 +249,11 @@ def test_update_profile_writes_description_and_preserves_when_omitted(
     done = events[-1]
     assert done["type"] == "done", done.get("error") or done.get("message") or done
     assert done["draft"]["tests"] == [
-        ["基准测试集", "/data/test", ""],
         ["噪声场景", "/data/test_noise_v2", DESC],
     ]
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, draft["id"])
         assert d.tests == [
-            ["基准测试集", "/data/test", ""],
             ["噪声场景", "/data/test_noise_v2", DESC],
         ]
 
