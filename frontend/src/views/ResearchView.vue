@@ -353,6 +353,9 @@
             <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
             <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
             <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
+            <div class="chip-actions">
+              <button class="small" :data-testid="'live-agent-' + x.id" @click.stop="openAgentTrace(x.id, x.serial)">Agent 过程</button>
+            </div>
           </div>
         </div>
       </div>
@@ -468,6 +471,7 @@
     </template>
 
     <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" />
+    <ExperimentAgentDialog v-model="agentOpen" :experiment-id="agentExp" :serial="agentSerial" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
     <InterventionDialog v-model="interventionOpen" :goal="goal" @done="onInterventionDone" />
     <DatasetEditorDialog
@@ -508,6 +512,7 @@ import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
 import type { AgentPlan, AgentRun, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
+import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import InterventionDialog from '../components/InterventionDialog.vue'
@@ -653,6 +658,9 @@ const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
 const selectedNode = ref<GraphNode | null>(null)
 const reportOpen = ref(false)
 const reportExp = ref<number | null>(null)
+const agentOpen = ref(false)
+const agentExp = ref<number | null>(null)
+const agentSerial = ref<number | null>(null)
 const reviewOpen = ref(false)
 const reviewExp = ref(0)
 const interventionOpen = ref(false)
@@ -1204,6 +1212,9 @@ async function init() {
   chatInput.value = ''
   chatStreamText.value = ''
   chatStreamTools.value = []
+  agentOpen.value = false
+  agentExp.value = null
+  agentSerial.value = null
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
@@ -1499,6 +1510,13 @@ function openReport(expId: number | null | undefined) {
   reportOpen.value = true
 }
 
+function openAgentTrace(expId: number | null | undefined, serial?: number | null) {
+  if (!expId) return
+  agentExp.value = expId
+  agentSerial.value = serial ?? null
+  agentOpen.value = true
+}
+
 function openReview(expId: number) {
   reviewExp.value = expId
   reviewOpen.value = true
@@ -1523,7 +1541,7 @@ onMounted(() => {
   init()
   window.setTimeout(() => void resumePlanStatus(), 1200)
   timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
+    if (!document.hidden && !reportOpen.value && !agentOpen.value && !reviewOpen.value && !interventionOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
       loadGoal()
       loadGraph()
     }
@@ -1686,5 +1704,8 @@ onBeforeUnmount(() => {
   border-color: #f3c9c4;
   background: #fff4f3;
   color: #b0322c;
+}
+.chip-actions {
+  margin-top: 4px;
 }
 </style>

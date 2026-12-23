@@ -996,6 +996,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             break
         # 实验 Agent 在实验工作目录中按指派实现改动（真实模型；失败记录原因，不降级为模板）
         if settings is not None and exp.workspace and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+            # 提前提交实验行与当前状态：工作区 Agent 运行期间前端即可按 exp_id 实时读取 trace 事件
+            # （Agent 的事件写入使用独立短事务，不依赖外层事务提交）。
+            session.commit()
             ws_result, ws_run = None, None
             try:
                 ws_result, ws_run = agent_svc.experiment_workspace_agent(

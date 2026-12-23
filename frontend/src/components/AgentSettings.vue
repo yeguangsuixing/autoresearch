@@ -78,12 +78,12 @@
             <label>
               自动压缩触发比例
               <input id="opt-compact-ratio" v-model.number="form.compact_ratio" data-testid="opt-compact-ratio" type="number" min="0.3" max="0.95" step="0.05" />
-              <small class="muted">上下文估算用量超过「窗口 × 该比例」时压缩较早对话</small>
+              <small class="muted">上下文估算用量超过「窗口 × 该比例」时压缩较早对话/实验过程</small>
             </label>
             <label>
               压缩后保留最近消息条数
               <input id="opt-compact-keep" v-model.number="form.compact_keep_messages" data-testid="opt-compact-keep" type="number" min="2" max="100" step="1" />
-              <small class="muted">更早的消息由模型滚动压缩为摘要，原文仍保留在对话记录中</small>
+              <small class="muted">更早的消息/实验过程由模型滚动压缩为摘要，原文仍保留在对话/执行记录中</small>
             </label>
             <label>
               工具调用轮次上限

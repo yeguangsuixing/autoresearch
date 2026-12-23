@@ -42,6 +42,10 @@ class MessageBody(BaseModel):
     text: str
 
 
+class ExperimentAgentMessageBody(BaseModel):
+    text: str = ""
+
+
 class StreamMessageBody(BaseModel):
     text: str | None = None
     answer: str | None = None
@@ -973,6 +977,31 @@ def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Sess
     dto["project_name"] = goal.project.name
     dto["goal_name"] = goal.name
     return dto
+
+
+@router.get("/experiments/{exp_id}/agent-trace")
+def get_experiment_agent_trace(
+    exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """实验工作区 Agent 执行过程 trace（权限口径与 GET /experiments/{exp_id} 一致）。"""
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    return experiment_trace.trace_dto(db, goal, exp, getattr(request.app.state, "settings", None))
+
+
+@router.post("/experiments/{exp_id}/agent-messages")
+def post_experiment_agent_message(
+    exp_id: int, body: ExperimentAgentMessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """运行中的实验 Agent 发送补充消息（入队，由 Agent 循环在下一轮注入）。"""
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    return experiment_trace.post_message(db, exp.id, text)
 
 
 @router.get("/experiments/{exp_id}/report")
