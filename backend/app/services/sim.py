@@ -96,7 +96,8 @@ def default_dataset(domain: int) -> dict:
 
 
 def default_tests() -> list:
-    return [["基准测试集", "/data/test", ""]]
+    """新建项目草稿的默认独立测试集：不预设假测试集，由用户 / Agent 按项目实际登记。"""
+    return []
 
 
 def labels(project_or_goal) -> list:
@@ -416,6 +417,10 @@ def fits(goal: Goal, v: list | None, test_metrics=None) -> bool:
 
 
 def warm(goal: Goal, exp: Experiment, by_serial: dict | None = None) -> bool:
+    """继承判定：真实模式只认实验记录的真实 warm 列（远端当前不继承 checkpoint，恒为 False）；
+    模拟模式沿用确定性公式。"""
+    if exp.env_id:
+        return bool(exp.warm)
     if not exp.parent or exp.serial % 3 == 0:
         return False
     parent = (by_serial or {}).get(exp.parent)
@@ -806,8 +811,12 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     glog.insert(0, f"#{exp.serial} 已总结 · {exp.note}")
     goal.log = glog
     lesson_type = "正向经验" if status == "刷新最佳" else ("工程 / 资源经验" if status == "失败" else "负向 / 边界经验")
-    lesson = DIRS[a][exp.kind]["lesson"]
-    lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
+    if real:
+        # 真实模式不使用 DIRS 模板经验；默认如实记录远端执行结果摘要，有模型回报时再覆盖
+        lesson_txt = exp.note or "本次实验未产生有效指标，未记录更多结论。"
+    else:
+        lesson = DIRS[a][exp.kind]["lesson"]
+        lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
     if report and report.get("lesson"):
         lesson_txt = report["lesson"]
     elif report_error and report_run is not None:
@@ -836,10 +845,16 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
-                        agent_idea: dict | None = None) -> dict:
+                        agent_idea: dict | None = None, *, real: bool = False, settings=None, transport=None) -> dict:
     project = goal.project
     last = goal.log[0] if goal.log else ""
     tt = goal_task_type(goal)
+    if agent_idea:
+        direction = str(agent_idea.get("title") or agent_idea.get("direction") or "").strip()
+    else:
+        direction = ""
+    if not direction:
+        direction = "未指定方向" if real else IDEAS[project.domain][kind]
     ctx = {
         "项目": project.name, "目标": goal.name, "指标": goal.target, "指标名称": metric_names(goal),
         "项目类型": task_type_label(tt),
@@ -848,10 +863,26 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
             {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or [])
         ],
         "人工指导": goal.guide,
-        "实验": serial, "执行者": slot, "方向": IDEAS[project.domain][kind], "设备": device,
+        "实验": serial, "执行者": slot, "方向": direction, "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
+        "最近动态": last,
     }
+    # 全量历史实验总结（真实与模拟模式都生效）：优先复用协调者派发/规划生成的缓存
+    try:
+        from sqlalchemy.orm import object_session
+
+        from app.services import history_summary
+
+        db = object_session(goal)
+        if db is not None:
+            payload = history_summary.history_summary_payload(
+                db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(serial) - 1),
+                allow_model=False,
+            )
+            ctx["全部历史实验总结"] = history_summary.clip_summary_payload(payload, 1500)
+    except Exception as exc:  # noqa: BLE001 总结生成失败不影响任务书生成
+        log.warning("任务书注入全量历史总结失败 goal=%s serial=%s：%s", getattr(goal, "id", None), serial, exc)
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
@@ -926,7 +957,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         serial = goal.serial + 1
         device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
         parent = next((e for e in exps if e.serial == goal.top), None)
-        is_warm = bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
+        # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
+        is_warm = False if real else bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
         model_idea = None
         agent_run = None
         if settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
@@ -956,10 +988,19 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             idea, idea_source = agent_ideas[(serial - 1) % len(agent_ideas)], "plan"
         else:
             idea, idea_source = None, ""
+        if real and idea is None:
+            # 真实模式禁止用公式轮转伪造方向：既无协调者指派也无 Agent 规划时记录日志并跳过本轮派发
+            _goal_log_insert(
+                goal, f"真实模式未派发 #{serial}：未获取到协调者指派或 Agent 规划的实验方向", dedupe=True
+            )
+            break
         goal.serial = serial
         idea_kind = idea.get("kind") if idea else None
-        if isinstance(idea_kind, int) and 0 <= idea_kind < len(IDEAS[project.domain]):
+        if isinstance(idea_kind, int) and not isinstance(idea_kind, bool) and 0 <= idea_kind < len(IDEAS[project.domain]):
             kind = idea_kind
+        elif real:
+            # 真实方向来自 dispatch idea / 任务书，kind 仅作整型内部占位（用户可见方向名不取模板）
+            kind = 0
         else:
             kind = (serial + goal.top) % 6
         length = 23 + (serial * 17) % 41
@@ -1016,7 +1057,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                     _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
                 elif ws_result is not None:
                     exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
-        ctx = task_prompt_context(goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea)
+        ctx = task_prompt_context(
+            goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea, real=real,
+            settings=settings, transport=transport,
+        )
         if exp.workspace:
             ctx["实验工作目录"] = exp.workspace
         exp.prompt_snapshot = build_task_prompt(session, project.owner_id, project, goal, ctx)
@@ -1064,11 +1108,23 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
     changed = False
     project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    # 项目已绑定训练环境（真实模式）：不再推进历史模拟实验，也不为其生成模拟指标
+    project_bound = bool(project is not None and project.env_id)
     for exp in list(exps):
         if exp.state != "running":
             continue
         if exp.env_id:
             # 真实模式实验：进度与完成由远端轮询推进，不按模拟计数
+            continue
+        if project_bound:
+            exp.state = "interrupted"
+            exp.result = "中断"
+            exp.note = "项目已绑定训练环境，模拟实验已停止，不计入真实结果"
+            exp.metrics = None
+            exp.test_metrics = None
+            exp.finished_at = utcnow()
+            _goal_log_insert(goal, f"#{exp.serial} 已中断 · {exp.note}")
+            changed = True
             continue
         exp.t += 1
         changed = True
@@ -1149,7 +1205,7 @@ def _remote_log_lines(exp: Experiment, limit: int = 80) -> list[str]:
 
 
 def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
-    """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val, train}]）。"""
+    """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val}]）。"""
     names = metric_names(goal)
     main = names[0]
     data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
@@ -1167,8 +1223,8 @@ def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
         if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
             epoch = len(points) + 1
         val = round(float(value), 4)
-        # 真实指标只有验证值，train 与 val 相同，避免前端 curve 计算出现 NaN
-        points.append({"epoch": int(epoch), "val": val, "train": val})
+        # 真实远端只产出验证指标，没有训练集曲线：只输出真实 val，不伪造 train（前端用 p.train ?? p.val 兜底）
+        points.append({"epoch": int(epoch), "val": val})
     if len(points) > 200:
         points = points[-200:]
     return main, points
@@ -1317,7 +1373,8 @@ def _prompt_context(exp: Experiment) -> dict:
 
 
 def _direction_label(goal: Goal, exp: Experiment, db: Session | None) -> str:
-    """实验方向名：优先 dispatch idea 的 title/direction，其次任务书上下文的方向，最后领域方向表。"""
+    """真实实验方向名：优先 dispatch idea 的 title/direction，其次任务书上下文的方向；
+    都没有时显示「未指定方向」，不用 IDEAS 模板名。模拟实验仍返回领域方向表。"""
     idea = _dispatch_idea(db, exp)
     if idea:
         title = str(idea.get("title") or "").strip()
@@ -1328,9 +1385,24 @@ def _direction_label(goal: Goal, exp: Experiment, db: Session | None) -> str:
     ctx_dir = str(ctx.get("方向") or "").strip()
     if ctx_dir:
         return ctx_dir
+    if exp.env_id:
+        return "未指定方向"
     a = goal.project.domain
     ideas = IDEAS[a] if isinstance(a, int) and 0 <= a < len(IDEAS) else IDEAS[2]
     return ideas[exp.kind % len(ideas)]
+
+
+def direction_name(goal: Goal, exp: Experiment, db: Session | None = None) -> str:
+    """实验方向名（用户可见）：真实模式走真实 idea / 任务书方向，模拟模式走领域方向表。"""
+    if exp.env_id:
+        if db is None:
+            from sqlalchemy.orm import object_session
+
+            db = object_session(exp) or object_session(goal)
+        return _direction_label(goal, exp, db)
+    a = goal.project.domain
+    ideas = IDEAS[a] if isinstance(a, int) and 0 <= a < len(IDEAS) else IDEAS[2]
+    return ideas[exp.kind % len(ideas)] if ideas else ""
 
 
 def _seed_from_command(command: str | None) -> str | None:
@@ -1796,7 +1868,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
                 ["后续指导", goal.guide or "无"],
             ]},
             {"type": "p", "text": "协调者后续动作：" + action},
-            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": IDEAS[a][e.kind], "live": e.state == "running"} for e in down[:8]], "total": len(down)},
+            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]
     sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
     duration = _fmt_remote_duration(exp.remote_started_at, utcnow() if live else (exp.remote_finished_at or exp.finished_at))
@@ -2041,7 +2113,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         verdict = "实验尚在执行中。协调者将在收到实验 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
         summary_blocks = [
             {"type": "p", "text": "复核判定（模拟模板）：" + verdict},
-            {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
+            {"type": "p", "text": f"（模拟模板）实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
         ]
     else:
         if exp.result == "刷新最佳" and not has_baseline(exp.prev):
@@ -2069,14 +2141,15 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             action = "不更新最佳；将本次配置标记为低优先级，保留指标差值作为负向证据，后续实验避免重复该组合。"
         summary_blocks = [
             {"type": "p", "text": "复核判定（模拟模板）：" + verdict},
-            {"type": "p", "text": f"知识库条目：K-{goal.id:02d}-{exp.serial} · {lesson_type} · 来源 EXP-{exp.serial}"},
+            {"type": "p", "text": f"（模拟模板）知识库条目：K-{goal.id:02d}-{exp.serial} · {lesson_type} · 来源 EXP-{exp.serial}"},
             {"type": "p", "text": "（模拟模板）" + (lesson_txt or "")},
             {"type": "kv", "rows": [["证据类型", lesson_type], ["可信度", "中（单次实验，待复验）"], ["反例 / 支撑", "支撑 +1，暂无明确反例" if exp.result == "刷新最佳" else "反例 +1，提示避免直接复用相同配置"], ["写入时间", clock_t(exp.serial, 7) + "（模拟时间）"], ["后续指导", goal.guide or "无"]]},
             {"type": "p", "text": "协调者后续动作（模拟模板）：" + action},
-            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": IDEAS[a][e.kind], "live": e.state == "running"} for e in down[:8]], "total": len(down)},
+            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]
     sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
     return {
+        "mode": "sim",
         "experiment": {
             "id": exp.id, "serial": exp.serial, "state": exp.state, "result": exp.result,
             "kind": exp.kind, "kind_name": IDEAS[a][exp.kind], "slot": exp.slot, "device": exp.device,
@@ -2119,7 +2192,8 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
     cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
     return {
-        "id": exp.id, "goal_id": goal.id, "serial": exp.serial, "kind": exp.kind, "kind_name": IDEAS[a][exp.kind],
+        "id": exp.id, "goal_id": goal.id, "serial": exp.serial, "kind": exp.kind,
+        "kind_name": direction_name(goal, exp) if real else IDEAS[a][exp.kind],
         "parent": exp.parent, "parent_id": by_serial.get(exp.parent).id if exp.parent in by_serial else None,
         "refs": exp.refs_list or [], "slot": exp.slot, "device": exp.device,
         "state": exp.state, "result": exp.result, "live": live,

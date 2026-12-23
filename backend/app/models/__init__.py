@@ -293,13 +293,32 @@ class KnowledgeEntry(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class GoalHistorySummary(Base):
+    """目标全部已完成实验的全量经验总结缓存（按历史与知识库指纹失效重算）。"""
+
+    __tablename__ = "goal_history_summaries"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), unique=True, nullable=False)
+    fingerprint = Column(String(64), nullable=False, default="")
+    up_to_serial = Column(Integer, nullable=False, default=0)
+    experiment_count = Column(Integer, nullable=False, default=0)
+    knowledge_count = Column(Integer, nullable=False, default=0)
+    content = Column(Text, nullable=False, default="")
+    method = Column(String(20), nullable=False, default="rule")  # model | rule
+    model = Column(String(160), nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Checkpoint(Base):
     __tablename__ = "checkpoints"
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, nullable=False)
     experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
     path = Column(String(500), nullable=False)
-    size_mb = Column(Float, nullable=False, default=3.0)
+    size_mb = Column(Float, nullable=False, default=0.0)
     protected = Column(Boolean, default=True)
     created_at = Column(DateTime, default=utcnow)
 
@@ -307,7 +326,7 @@ class Checkpoint(Base):
 class StorageAccount(Base):
     __tablename__ = "storage_accounts"
     firm_id = Column(Integer, primary_key=True)
-    used_gb = Column(Float, nullable=False, default=872.0)
+    used_gb = Column(Float, nullable=False, default=0.0)
     auto = Column(Boolean, default=False)
     locked = Column(Boolean, default=False)
     events = Column(JSON, nullable=False, default=list)
@@ -358,6 +377,12 @@ class ExperimentAgentSession(Base):
     error = Column(Text, nullable=False, default="")
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+    # 可观测性：本次运行实际使用的 system prompt、首轮用户消息、工具清单、模型参数与运行环境
+    system_prompt = Column(Text, nullable=True)
+    user_prompt = Column(Text, nullable=True)
+    tools = Column(JSON, nullable=True)
+    params = Column(JSON, nullable=True)
+    runtime = Column(JSON, nullable=True)
 
 
 class ExperimentAgentEvent(Base):

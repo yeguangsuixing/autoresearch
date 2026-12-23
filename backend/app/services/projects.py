@@ -1265,12 +1265,17 @@ def set_share(db: Session, user: User, project_id: int, share: bool) -> dict:
 
 
 def project_message(db: Session, user: User, project_id: int, text: str) -> dict:
+    """项目留言：仅记录用户消息，不冒充模型回复，也不声称已修改项目档案。"""
     project = get_owned_project(db, user, project_id)
     inject = prompts.build_prompt(db, user.id, 1, {"项目": project.name, "消息": text})
+    reply = (
+        "消息已记录。当前项目留言未接入模型，不会自动修改项目档案、数据源或测试集；"
+        "如需修改，请在对话工作区完成修改并确认生成新配置版本。"
+    )
     db.add(ProjectMessage(project_id=project.id, user_id=user.id, role="user", content=text, prompt_snapshot=inject))
-    db.add(ProjectMessage(project_id=project.id, role="assistant", content="已收到。请在对话工作区修改档案、数据源或测试集，确认后生成新配置版本。"))
+    db.add(ProjectMessage(project_id=project.id, role="assistant", content=reply))
     db.commit()
-    return {"messages": [{"role": "user", "content": text}, {"role": "assistant", "content": "已收到。请在对话工作区修改档案、数据源或测试集，确认后生成新配置版本。"}], "prompt": inject}
+    return {"messages": [{"role": "user", "content": text}, {"role": "assistant", "content": reply}], "prompt": inject}
 
 
 def list_drafts(db: Session, user: User) -> list[ConversationDraft]:

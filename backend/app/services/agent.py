@@ -13,6 +13,7 @@ import base64
 import fnmatch
 import ipaddress
 import json
+import logging
 import os
 import re
 import subprocess
@@ -42,7 +43,16 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import controls, experiment_trace, prompts, remote_ssh, remote_tools, training_env
+from app.services import (
+    controls,
+    experiment_trace,
+    history_summary,
+    prompts,
+    remote_exec,
+    remote_ssh,
+    remote_tools,
+    training_env,
+)
 from app.services.context import clip_text, estimate_tokens, fit_context
 from app.services.metric_schema import (
     condition_text,
@@ -54,6 +64,8 @@ from app.services.metric_schema import (
     test_kind_label,
 )
 from app.services.test_sets import test_kind, test_parts
+
+log = logging.getLogger("orbit")
 
 PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 PLAN_SCHEMA_HINT = """请以协调者身份，基于以上上下文给出下一阶段研究规划。输出 JSON 对象，字段如下：
@@ -493,7 +505,9 @@ WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 实验工作目录（唯一可写）：{workspace}
 - 训练工程目录（只读参考）：{source}
-- 用 list_files / read_file / search_files 查看工作目录与参考目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- 同项目其他实验工作目录（只读参考）：{siblings}
+- 用 list_files / read_file / search_files 查看工作目录、参考目录与同项目其他实验目录；用 write_file / edit_file 在工作目录内新建或修改文件。
+- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
@@ -501,7 +515,8 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
-- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}；同项目其他实验工作目录（只读参考）：{siblings}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
 - 在工作目录内修改代码/配置后，可以用 run_bash 运行命令检查（如语法检查、查看文件、短时间试运行）；不要执行长时间训练或常驻命令。
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
@@ -864,17 +879,48 @@ def test_connection(
     return out
 
 
-def _plan_context(db: Session, goal: Goal) -> dict:
-    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
+HISTORY_SUMMARY_SYSTEM_RULE = (
+    "在安排任何新实验或给出规划前，必须先阅读上下文中的「全部历史实验总结」："
+    "它覆盖该目标下全部已完成实验（包括有指标的完成实验，以及无指标的失败/中断实验）和全部知识条目。"
+    "必须参考其中所有成功/失败/中断实验的经验教训，避免重复已经验证无效的改动；"
+    "「最近实验/最近经验」只是少量明细，不能代替全量历史总结。"
+)
+
+
+HISTORY_SUMMARY_EXECUTION_RULE = (
+    "修改实验工作目录前，先阅读上下文中的「全部历史实验总结」（覆盖该目标全部既往成功、失败、中断实验与知识条目），"
+    "参考全部经验教训，避免重复已经验证无效的改动。"
+)
+HISTORY_SUMMARY_REPORT_RULE = (
+    "写回报、lesson 与 next_step 前，先阅读上下文中的「全部历史实验总结」（覆盖该实验之前的全部成功、失败、中断实验与知识条目），"
+    "与本实验结果对照全部历史去重纠偏，避免给出重复且已验证无效的建议。"
+)
+
+
+def _plan_context(
+    db: Session,
+    goal: Goal,
+    *,
+    settings=None,
+    transport=None,
+    client=None,
+    cfg=None,
+    opts=None,
+) -> dict:
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
     project = goal.project
     domain = project.domain
     exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
-    hist = [e for e in exps if e.state != "running" and e.metrics]
+    # 全量已完成实验：包含成功、失败、中断以及无指标记录（不再过滤 metrics）
+    hist = [e for e in exps if e.state != "running"]
     recent = sorted(hist, key=lambda e: e.serial, reverse=True)[:5]
     knowledge = db.scalars(
-        select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(6)
+        select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(10)
     ).all()
+    summary = history_summary.history_summary_payload(
+        db, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
@@ -889,13 +935,21 @@ def _plan_context(db: Session, goal: Goal) -> dict:
             "累计派发": goal.serial,
             "已完成": len(hist),
             "刷新最佳": len([e for e in hist if e.result == "刷新最佳"]),
-            "失败或中断": len([e for e in hist if e.result in ("失败", "中断")]),
+            "失败或中断": len([e for e in hist if e.result in ("失败", "中断") or e.state == "interrupted"]),
         },
+        "全部历史实验总结": summary,
         "最近实验": [
-            {"实验": e.serial, "方向": IDEAS[domain][e.kind], "结果": e.result or e.state, "指标": fmt_metrics(goal, e.metrics)}
+            {
+                "实验": e.serial,
+                "方向": direction_name(goal, e, db),
+                "结果": e.result or e.state,
+                "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
+            }
             for e in recent
         ],
+        "最近实验说明": "仅最近 5 条明细；全部实验的经验教训见「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
+        "最近经验说明": "仅最近 10 条明细；全部知识条目已纳入「全部历史实验总结」",
         "人工指导": goal.guide or "",
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
@@ -906,14 +960,35 @@ def _plan_context(db: Session, goal: Goal) -> dict:
     return ctx
 
 
-def build_plan_messages(db: Session, user: User, goal: Goal, limit: int | None = None) -> tuple[list[dict], dict]:
+def build_plan_messages(
+    db: Session,
+    user: User,
+    goal: Goal,
+    limit: int | None = None,
+    *,
+    settings=None,
+    transport=None,
+    client=None,
+    cfg=None,
+    opts=None,
+) -> tuple[list[dict], dict]:
     from app.services.sim import IDEAS
 
     domain = goal.project.domain
-    ctx = _plan_context(db, goal)
+    ctx = _plan_context(
+        db, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
     templates = prompts.get_templates(db, user.id)
     system_prompt = prompts.system_rule(db, user.id)
-    ctx_text = fit_context(ctx, int(limit * 0.6)) if limit else json.dumps(ctx, ensure_ascii=False, indent=2)
+    if limit:
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+        ctx_text = fit_context(ctx_view, int(limit * share))
+    else:
+        ctx_text = json.dumps(ctx, ensure_ascii=False, indent=2)
     user_text = "\n".join(
         [
             f"【{prompts.ROLES[3]}】",
@@ -925,7 +1000,10 @@ def build_plan_messages(db: Session, user: User, goal: Goal, limit: int | None =
         ]
     )
     messages = [
-        {"role": "system", "content": system_prompt + "\n\n" + PLAN_JSON_RULE},
+        {
+            "role": "system",
+            "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + PLAN_JSON_RULE,
+        },
         {"role": "user", "content": user_text},
     ]
     return messages, ctx
@@ -1076,16 +1154,22 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
     missing = missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    messages, _ctx = build_plan_messages(db, user, goal)
-    prompt_text = "\n\n".join(m["content"] for m in messages)
     client = _build_client(settings, cfg, opts, transport)
+    messages, _ctx = build_plan_messages(
+        db, user, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+    )
+    prompt_text = "\n\n".join(m["content"] for m in messages)
     started = time.perf_counter()
     response_text = ""
     plan: dict = {}
     error = ""
     try:
         data, res, messages = _call_json(
-            client, lambda limit: build_plan_messages(db, user, goal, limit)[0], opts["context_tokens"],
+            client,
+            lambda limit: build_plan_messages(
+                db, user, goal, limit, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
+            )[0],
+            opts["context_tokens"],
             temperature=opts["temperature"], max_tokens=opts["max_output_tokens"],
         )
         prompt_text = _prompt_text(messages)
@@ -2065,7 +2149,7 @@ def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
     if write:
         for root in scope.read_roots:
             if resolved == root or root in resolved.parents:
-                raise ValueError("训练工程目录是只读参考，不能修改；请写入实验工作目录")
+                raise ValueError("该目录是只读参考（训练工程目录或其他实验工作目录），不能修改；请写入本实验工作目录")
         raise ValueError("只能修改实验工作目录内的文件")
     raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在对话中配置运行环境（configure_training_env）")
 
@@ -3224,14 +3308,20 @@ def coordinator_dispatch(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, domain_label, fmt_metrics, metric_names
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
     domain = project.domain
-    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial.desc()).limit(12)).all()
-    hist = [e for e in exps if e.state != "running" and e.metrics][:5]
+    # 全量历史：包含全部已完成实验（含无指标的失败/中断），由总结承载，不再只取最近 12/5 条
+    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    hist_all = [e for e in exps if e.serial < serial and e.state != "running"]
+    hist = sorted(hist_all, key=lambda e: e.serial, reverse=True)[:5]
     knowledge = db.scalars(
         select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(5)
     ).all()
+    summary = history_summary.history_summary_payload(
+        db, goal, settings=settings, transport=transport, up_to_serial=serial - 1,
+        client=client, cfg=cfg, opts=opts,
+    )
     plan_run = latest_ok_plan(db, goal.id)
     plan_ctx: dict = {}
     if plan_run and isinstance(plan_run.result, dict):
@@ -3252,11 +3342,19 @@ def coordinator_dispatch(
         "指标": metric_names(goal),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
+        "全部历史实验总结": summary,
         "最近实验": [
-            {"实验": e.serial, "方向": IDEAS[domain][e.kind], "结果": e.result or e.state, "指标": fmt_metrics(goal, e.metrics)}
+            {
+                "实验": e.serial,
+                "方向": direction_name(goal, e, db),
+                "结果": e.result or e.state,
+                "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
+            }
             for e in hist
         ],
+        "最近实验说明": "仅最近 5 条明细；安排新实验前必须先阅读「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
+        "最近经验说明": "仅最近 5 条明细；全部知识条目已纳入「全部历史实验总结」",
         "最近规划": plan_ctx,
         "人工指导": goal.guide or "",
         "本次任务": {
@@ -3276,7 +3374,12 @@ def coordinator_dispatch(
     max_tokens = int(opts["max_output_tokens"])
 
     def build_messages(limit: int) -> list[dict]:
-        ctx_text = fit_context(ctx, max(200, int(limit * 0.55)))
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.55
+        ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
         user_text = "\n".join(
             [
                 f"【{prompts.ROLES[3]}】",
@@ -3288,7 +3391,7 @@ def coordinator_dispatch(
             ]
         )
         return [
-            {"role": "system", "content": system_prompt + "\n\n" + ROLE_JSON_RULE},
+            {"role": "system", "content": system_prompt + "\n\n" + HISTORY_SUMMARY_SYSTEM_RULE + "\n\n" + ROLE_JSON_RULE},
             {"role": "user", "content": user_text},
         ]
 
@@ -3556,6 +3659,7 @@ def experiment_workspace_agent(
     target = None
     remote_scope = None
     test_scope = None
+    siblings_root: object = ""
     test_error = ""
     remote_error = ""
     scope: FileScope | None = None
@@ -3571,6 +3675,10 @@ def experiment_workspace_agent(
             remote_error = f"读取运行环境凭据失败：{_error_text(exc)}"
         if target is not None:
             read_roots = [r for r in (source_text, remote_dir) if r]
+            # 同项目其他实验工作目录：只读可看（借鉴经验与教训），写入仍被拒绝
+            siblings_root = remote_exec.project_remote_dir(env, project.id)
+            if siblings_root and siblings_root not in read_roots:
+                read_roots.append(siblings_root)
             if test_env is None:
                 # 未配置独立测试环境时，训练机上的测试集目录也允许只读访问
                 read_roots += [p for p in test_paths if p not in read_roots]
@@ -3620,7 +3728,11 @@ def experiment_workspace_agent(
         source = workspace_svc.training_dir_for(db, user_id)
         if source is not None and source == workspace:
             source = None
-        scope = FileScope([workspace] + ([source] if source is not None else []), [workspace], workspace)
+        siblings_root = workspace_svc.workspace_base(settings) / f"p{project.id}"
+        local_roots = [workspace] + ([source] if source is not None else [])
+        if siblings_root.is_dir():
+            local_roots.append(siblings_root)
+        scope = FileScope(local_roots, [workspace], workspace)
         try:
             entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
         except OSError:
@@ -3629,6 +3741,10 @@ def experiment_workspace_agent(
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
 
+    if remote_mode:
+        siblings_text = str(siblings_root or "未配置")
+    else:
+        siblings_text = str(siblings_root) if isinstance(siblings_root, Path) and siblings_root.is_dir() else "未配置"
     workspace_text = remote_dir if remote_mode else str(workspace)
     source_label = (source_text or "未配置") if remote_mode else (str(source) if source else "未配置")
     ctx = {
@@ -3658,6 +3774,15 @@ def experiment_workspace_agent(
         ctx["优化策略"] = hint
     if remote_mode:
         ctx["运行环境"] = f"{env.name} · {env.username}@{env.host}"
+    try:
+        ws_summary = history_summary.history_summary_payload(
+            db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
+            allow_model=False,
+        )
+        # 工作区提示总预算固定 4000 tokens：限制总结长度，避免被 fit_context/clip 截断掉其他关键字段
+        ctx["全部历史实验总结"] = history_summary.clip_summary_payload(ws_summary, 1200)
+    except Exception as exc:  # noqa: BLE001 总结失败不阻断执行 Agent
+        log.warning("实验工作区 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
@@ -3665,6 +3790,7 @@ def experiment_workspace_agent(
     rule = WORKSPACE_TOOL_RULE.format(
         workspace=workspace_text,
         source=source_label if source_label != "未配置" else "未配置（只可访问实验工作目录）",
+        siblings=siblings_text,
     )
     if remote_mode:
         if is_custom_metric_task(goal_task_type(goal)):
@@ -3676,6 +3802,7 @@ def experiment_workspace_agent(
             env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
             workspace=remote_dir,
             source=source_text or "未配置",
+            siblings=siblings_text,
             metrics=metric_keys_text,
             test_contract=test_contract,
         )
@@ -3689,6 +3816,8 @@ def experiment_workspace_agent(
         )
     system_text = (
         system_prompt
+        + "\n\n"
+        + HISTORY_SUMMARY_EXECUTION_RULE
         + "\n\n"
         + rule
         + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
@@ -3738,6 +3867,28 @@ def experiment_workspace_agent(
         experiment_id=exp.id,
         model=cfg.model,
         context=_ctx_payload(_workspace_rough_tokens(messages)),
+        system_prompt=system_text,
+        user_prompt=str(messages[1]["content"]) if len(messages) > 1 else "",
+        tools=experiment_trace.tool_manifest(WORKSPACE_TOOLS),
+        params={
+            "temperature": opts.get("temperature"),
+            "max_output_tokens": max_tokens,
+            "max_tool_rounds": max_rounds,
+            "context_tokens": int(opts.get("context_tokens") or 0),
+            "compact_ratio": float(opts.get("compact_ratio") or 0),
+        },
+        runtime={
+            "mode": "remote" if remote_mode else "local",
+            "env": (
+                f"{env.name} · {env.username}@{env.host}:{env.port}"
+                if remote_mode and env is not None else ""
+            ),
+            "workspace": workspace_text,
+            "source": source_label,
+            "test_env": (
+                f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else ""
+            ),
+        },
     )
     experiment_trace.append_event(
         db,
@@ -4080,6 +4231,15 @@ def experiment_agent_report(
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
+    try:
+        # 该实验之前的全部已完成实验（与派发/工作区总结同一指纹，复用缓存）
+        prior_summary = history_summary.history_summary_payload(
+            db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
+            allow_model=False,
+        )
+        ctx["全部历史实验总结"] = prior_summary
+    except Exception as exc:  # noqa: BLE001 总结失败不阻断实验回报
+        log.warning("实验回报 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
     if getattr(exp, "env_id", None):
         remote_log = str(exp.remote_log or "")
         log_lines = remote_log.splitlines()
@@ -4095,7 +4255,12 @@ def experiment_agent_report(
     max_tokens = int(opts["max_output_tokens"])
 
     def build_messages(limit: int) -> list[dict]:
-        ctx_text = fit_context(ctx, max(200, int(limit * 0.6)))
+        ctx_view = dict(ctx)
+        ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
+            ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
+        )
+        share = 0.7 if ctx_view.get("全部历史实验总结") else 0.6
+        ctx_text = fit_context(ctx_view, max(200, int(limit * share)))
         user_text = "\n".join(
             [
                 f"【{prompts.ROLES[3]}】",
@@ -4107,7 +4272,10 @@ def experiment_agent_report(
             ]
         )
         return [
-            {"role": "system", "content": system_prompt + "\n\n" + ROLE_JSON_RULE},
+            {
+                "role": "system",
+                "content": system_prompt + "\n\n" + HISTORY_SUMMARY_REPORT_RULE + "\n\n" + ROLE_JSON_RULE,
+            },
             {"role": "user", "content": user_text},
         ]
 

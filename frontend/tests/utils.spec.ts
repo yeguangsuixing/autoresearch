@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { allMetricsBlank, deltaClass, fmtDelta, metricText, ratioOf, shortVal, stateClass, statusClass } from '../src/utils/format'
+import { allMetricsBlank, deltaClass, fmtDateTime, fmtDelta, metricText, ratioOf, shortVal, stateClass, statusClass } from '../src/utils/format'
 import { layoutGraph } from '../src/utils/graphLayout'
 import type { GraphData } from '../src/api/types'
 
@@ -120,5 +120,25 @@ describe('format utils', () => {
     expect(allMetricsBlank([null, undefined])).toBe(true)
     expect(allMetricsBlank([null, Number.NaN])).toBe(true)
     expect(allMetricsBlank([null, 0])).toBe(false)
+  })
+})
+
+describe('fmtDateTime', () => {
+  it('统一输出带日期的时间，兼容 T 分隔与毫秒', () => {
+    expect(fmtDateTime('2026-12-23 17:20:26')).toBe('2026-12-23 17:20:26')
+    expect(fmtDateTime('2026-12-23T17:20:26')).toBe('2026-12-23 17:20:26')
+    expect(fmtDateTime('2026-12-23T17:20:26.789')).toBe('2026-12-23 17:20:26')
+    expect(fmtDateTime('2026-12-23 17:20')).toBe('2026-12-23 17:20:00')
+  })
+
+  it('short 模式给消息列表用：月-日 时:分:秒', () => {
+    expect(fmtDateTime('2026-12-23 17:20:26', { short: true })).toBe('12-23 17:20:26')
+  })
+
+  it('空值与无法识别的内容原样返回，不抛错', () => {
+    expect(fmtDateTime('')).toBe('')
+    expect(fmtDateTime(null)).toBe('')
+    expect(fmtDateTime(undefined)).toBe('')
+    expect(fmtDateTime('17:20:26')).toBe('17:20:26')
   })
 })

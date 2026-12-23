@@ -46,6 +46,23 @@ def is_context_length_error(err: Exception) -> bool:
     return any(h in text for h in CONTEXT_LENGTH_HINTS)
 
 
+def empty_content_error(finish_reason=None) -> LLMError:
+    """构造「空回复」错误：被 max_tokens 截断的不重试，其余按上游偶发处理、允许重试。
+
+    个别 OpenAI 兼容网关会在模型停止但未产出文本、或中转丢包时返回空 content；
+    这类失败重发同一请求通常即可恢复，因此标记 retryable，交给 chat() /
+    chat_stream() 的重试循环处理（次数来自 Agent 配置的 max_retries，默认 1）。
+    """
+    reason = str(finish_reason or "").strip().lower()
+    if reason == "length":
+        return LLMError(
+            "模型返回了空内容：输出被截断（finish_reason=length，已达 max_tokens 上限），"
+            "请调大 max_output_tokens 后重试",
+            retryable=False,
+        )
+    return LLMError("模型返回了空内容（上游偶发空回复，已按可重试处理）", retryable=True)
+
+
 def chat_url(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):
@@ -174,12 +191,16 @@ class LLMClient:
                 last_error = LLMError(f"网络错误：{exc}", retryable=True)
             else:
                 if resp.status_code < 400:
-                    return self._parse(resp)
-                last_error = LLMError(
-                    f"HTTP {resp.status_code}：{_error_text(resp)}",
-                    status=resp.status_code,
-                    retryable=resp.status_code in RETRYABLE_STATUS,
-                )
+                    try:
+                        return self._parse(resp)
+                    except LLMError as exc:
+                        last_error = exc
+                else:
+                    last_error = LLMError(
+                        f"HTTP {resp.status_code}：{_error_text(resp)}",
+                        status=resp.status_code,
+                        retryable=resp.status_code in RETRYABLE_STATUS,
+                    )
             if attempt < self.max_retries and last_error.retryable:
                 if self.backoff_seconds:
                     time.sleep(self.backoff_seconds * (attempt + 1))
@@ -209,7 +230,7 @@ class LLMClient:
                 "arguments": str(fn.get("arguments") or "{}"),
             })
         if not text.strip() and not tool_calls:
-            raise LLMError("模型返回了空内容")
+            raise empty_content_error(choices[0].get("finish_reason"))
         if text:
             yield "text", text
         yield "done", {
@@ -320,7 +341,7 @@ class LLMClient:
             if calls[i]["name"]
         ]
         if not content.strip() and not tool_calls:
-            raise LLMError("模型返回了空内容")
+            raise empty_content_error(finish_reason)
         yield "done", {
             "content": content,
             "tool_calls": tool_calls,
@@ -409,7 +430,7 @@ class LLMClient:
             raise LLMError("响应格式异常：缺少 choices[0].message")
         text = content_text(message.get("content"))
         if not text.strip():
-            raise LLMError("模型返回了空内容")
+            raise empty_content_error(choices[0].get("finish_reason"))
         return {
             "content": text,
             "model": str(data.get("model") or self.model),

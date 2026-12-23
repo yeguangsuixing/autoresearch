@@ -11,9 +11,19 @@
         <div class="row exp-agent-meta">
           <span :class="statusTagClass" data-testid="exp-agent-status">{{ statusLabel }}</span>
           <span v-if="trace?.model" class="exp-agent-model" data-testid="exp-agent-model">模型 {{ trace.model }}</span>
-          <small v-if="trace?.started_at" class="muted">开始 {{ trace.started_at }}</small>
-          <small v-if="trace?.finished_at" class="muted">结束 {{ trace.finished_at }}</small>
+          <small v-if="startedText" class="muted">开始 {{ startedText }}</small>
+          <small v-if="finishedText" class="muted">结束 {{ finishedText }}</small>
           <small v-if="trace?.summary" class="muted exp-agent-summary">{{ trace.summary }}</small>
+          <button
+            v-if="trace"
+            type="button"
+            class="exp-agent-info-toggle"
+            data-testid="exp-agent-info-toggle"
+            :aria-expanded="infoOpen"
+            @click="infoOpen = !infoOpen"
+          >
+            运行信息 <span class="exp-agent-caret" aria-hidden="true">{{ infoOpen ? '▴' : '▾' }}</span>
+          </button>
         </div>
         <div class="exp-agent-context" data-testid="exp-agent-context">
           <template v-if="contextTotal > 0">
@@ -25,6 +35,92 @@
             </div>
           </template>
           <template v-else>未配置上下文窗口</template>
+        </div>
+
+        <div v-if="infoOpen && trace" class="exp-agent-info" data-testid="exp-agent-info">
+          <section v-if="runtimeRows.length" class="exp-agent-info-sec" data-testid="exp-agent-info-runtime">
+            <h4 class="exp-agent-info-title">运行环境</h4>
+            <dl class="exp-agent-kv">
+              <template v-for="row in runtimeRows" :key="row.label">
+                <dt>{{ row.label }}</dt>
+                <dd>{{ row.value }}</dd>
+              </template>
+            </dl>
+          </section>
+
+          <section v-if="paramRows.length" class="exp-agent-info-sec" data-testid="exp-agent-info-params">
+            <h4 class="exp-agent-info-title">运行参数</h4>
+            <dl class="exp-agent-kv">
+              <template v-for="row in paramRows" :key="row.label">
+                <dt>{{ row.label }}</dt>
+                <dd>{{ row.value }}</dd>
+              </template>
+            </dl>
+          </section>
+
+          <section v-if="roundRows.length" class="exp-agent-info-sec" data-testid="exp-agent-info-rounds">
+            <h4 class="exp-agent-info-title">轮次统计</h4>
+            <dl class="exp-agent-kv">
+              <template v-for="row in roundRows" :key="row.label">
+                <dt>{{ row.label }}</dt>
+                <dd>{{ row.value }}</dd>
+              </template>
+            </dl>
+          </section>
+
+          <section v-if="systemPrompt" class="exp-agent-info-sec" data-testid="exp-agent-info-system-prompt">
+            <h4 class="exp-agent-info-title">
+              System Prompt
+              <button type="button" class="exp-agent-copy" data-testid="exp-agent-copy-prompt" @click="copySystemPrompt">
+                {{ promptCopied ? '已复制' : '复制' }}
+              </button>
+            </h4>
+            <pre class="exp-agent-prompt" data-testid="exp-agent-system-prompt">{{ systemPrompt }}</pre>
+          </section>
+
+          <section v-if="userPrompt" class="exp-agent-info-sec" data-testid="exp-agent-info-user-prompt">
+            <h4 class="exp-agent-info-title">首轮 User Prompt</h4>
+            <pre class="exp-agent-prompt" data-testid="exp-agent-user-prompt">{{ userPrompt }}</pre>
+          </section>
+
+          <section v-if="tools.length" class="exp-agent-info-sec" data-testid="exp-agent-info-tools">
+            <h4 class="exp-agent-info-title">
+              可用工具（{{ tools.length }}）
+              <button
+                type="button"
+                class="exp-agent-tools-toggle"
+                data-testid="exp-agent-tools-toggle"
+                :aria-expanded="toolsOpen"
+                @click="toolsOpen = !toolsOpen"
+              >
+                {{ toolsOpen ? '收起工具清单 ▴' : '查看工具清单 ▾' }}
+              </button>
+            </h4>
+            <small v-if="!toolsOpen" class="exp-agent-tools-preview" data-testid="exp-agent-tools-preview">
+              {{ toolNames }}
+            </small>
+            <ul v-if="toolsOpen" class="exp-agent-tools" data-testid="exp-agent-tools-list">
+              <li
+                v-for="(tool, idx) in tools"
+                :key="tool.name + '-' + idx"
+                class="exp-agent-tool-item"
+                data-testid="exp-agent-tool-item"
+              >
+                <div class="exp-agent-tool-item-head">
+                  <code class="exp-agent-tool-name" data-testid="exp-agent-tool-name">{{ tool.name }}</code>
+                  <span v-if="tool.description" class="exp-agent-tool-desc">{{ tool.description }}</span>
+                </div>
+                <details v-if="hasParams(tool)" class="exp-agent-tool-params" data-testid="exp-agent-tool-params">
+                  <summary>参数</summary>
+                  <pre>{{ prettyJson(tool.parameters) }}</pre>
+                </details>
+              </li>
+            </ul>
+          </section>
+
+          <div v-if="!hasInfoBlocks" class="exp-agent-info-empty" data-testid="exp-agent-info-empty">
+            该实验暂无可展示的运行信息
+          </div>
         </div>
       </div>
 
@@ -47,6 +143,7 @@
                 <div class="who">
                   我
                   <span v-if="item.ev.status === 'queued'" class="queued-chip" data-testid="exp-agent-queued">排队中 · 下一次模型请求前发送</span>
+                  <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <div class="bubble" v-html="renderMd(item.ev.content || '')" />
               </div>
@@ -54,7 +151,10 @@
 
             <template v-else-if="item.kind === 'assistant'">
               <div class="msg">
-                <div class="who">◉ 实验 Agent</div>
+                <div class="who">
+                  ◉ 实验 Agent
+                  <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
+                </div>
                 <div class="bubble" v-html="renderMd(item.ev.content || '')" />
               </div>
             </template>
@@ -68,6 +168,10 @@
                   <span v-if="!item.result" class="tag run">执行中…</span>
                   <span v-else-if="toolFailed(item)" class="tag fail">失败</span>
                   <span v-else class="tag best">成功</span>
+                  <small v-if="eventClock(item)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item) }}</small>
+                  <small v-if="toolDurationText(item)" class="exp-agent-time" data-testid="exp-agent-tool-duration">
+                    耗时 {{ toolDurationText(item) }}
+                  </small>
                 </div>
                 <details
                   v-if="item.result"
@@ -83,17 +187,24 @@
 
             <template v-else-if="item.kind === 'compaction'">
               <div class="exp-agent-compaction" data-testid="exp-agent-compaction">
+                <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 <span>✂ 上下文已自动压缩：{{ item.ev.content || '较早过程已压缩为摘要' }}</span>
                 <small v-if="compactionDetail(item.ev)">{{ compactionDetail(item.ev) }}</small>
               </div>
             </template>
 
             <template v-else-if="item.kind === 'error'">
-              <div class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-error">{{ item.ev.content || '执行失败' }}</div>
+              <div class="exp-agent-line">
+                <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
+                <div class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-error">{{ item.ev.content || '执行失败' }}</div>
+              </div>
             </template>
 
             <template v-else-if="item.kind === 'status'">
-              <div class="exp-agent-status-line" data-testid="exp-agent-status-event">{{ item.ev.content }}</div>
+              <div class="exp-agent-line">
+                <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
+                <div class="exp-agent-status-line" data-testid="exp-agent-status-event">{{ item.ev.content }}</div>
+              </div>
             </template>
           </div>
         </div>
@@ -134,9 +245,10 @@ import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
   ExperimentAgentMessageResult,
+  ExperimentAgentTool,
   ExperimentAgentTrace,
 } from '../api/types'
-import { errText } from '../utils/format'
+import { errText, fmtDateTime } from '../utils/format'
 
 const props = defineProps<{
   modelValue: boolean
@@ -161,8 +273,13 @@ const sendError = ref('')
 const inputText = ref('')
 const sending = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
+const infoOpen = ref(false)
+// 工具清单默认收起：标题只显示数量，按钮展开后才列出全部工具
+const toolsOpen = ref(false)
+const promptCopied = ref(false)
 
 let pollTimer: number | undefined
+let copyTimer: number | undefined
 let loadSeq = 0
 let sendSeq = 0
 
@@ -221,11 +338,265 @@ const contextBarWidth = computed(() => Math.min(100, Math.max(0, contextPercent.
 const contextOver = computed(() => compactTrigger.value > 0 && contextUsed.value >= compactTrigger.value)
 const contextAria = computed(() => `上下文已用 ${contextUsed.value}/${contextTotal.value} tokens（${contextPercentText.value}%）`)
 
+/* ---------- 时间 / 格式化（无时区后缀按 UTC 解析，展示为本地时区） ---------- */
+
+const ISO_NO_TZ_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/
+const ISO_TZ_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i
+
+function parseTs(ts?: string | null): Date | null {
+  if (typeof ts !== 'string') return null
+  const text = ts.trim()
+  if (!text) return null
+  if (ISO_NO_TZ_RE.test(text)) {
+    // 后端 DTO 已统一输出东八区时间（无时区后缀）：按字面量解析，展示时不再二次换算
+    const m = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/)
+    if (!m) return null
+    const ms = m[7] ? Number(`0.${m[7]}`) * 1000 : 0
+    const d = new Date(
+      Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+      Number(m[4]), Number(m[5]), Number(m[6]), ms,
+    )
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  const d = new Date(ISO_TZ_RE.test(text) ? text.replace(' ', 'T') : text)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n)
+}
+
+/** 本地时区 HH:mm:ss */
+function formatClock(ts?: string | null): string {
+  const d = parseTs(ts)
+  if (!d) return ''
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+/** 本地时区 yyyy-MM-dd HH:mm:ss */
+function formatDateTime(ts?: string | null): string {
+  const d = parseTs(ts)
+  if (!d) return ''
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+function eventClock(ev?: { ts?: string } | null): string {
+  if (!ev?.ts) return ''
+  // 非法时间不展示，避免把 "not-a-time" 这类脏数据当时间渲染出来
+  if (!parseTs(ev.ts)) return ''
+  return fmtDateTime(ev.ts, { short: true })
+}
+
+/** 毫秒 → 易读耗时；无效或负数返回空串 */
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60000) {
+    const sec = Math.round(ms / 100) / 10
+    return `${Number.isInteger(sec) ? sec : sec.toFixed(1)} 秒`
+  }
+  const totalSec = Math.round(ms / 1000)
+  const m = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  if (m < 60) return sec ? `${m} 分 ${sec} 秒` : `${m} 分`
+  const h = Math.floor(m / 60)
+  const rm = m % 60
+  return rm ? `${h} 小时 ${rm} 分` : `${h} 小时`
+}
+
+function toolDurationMs(item: { ts?: string; result?: ExperimentAgentEvent }): number | null {
+  const metaMs = item.result?.meta?.duration_ms
+  if (metaMs !== null && metaMs !== undefined && metaMs !== '') {
+    const n = Number(metaMs)
+    if (Number.isFinite(n) && n >= 0) return n
+  }
+  const callAt = parseTs(item.ts)
+  const resultAt = parseTs(item.result?.ts)
+  if (callAt && resultAt) {
+    const diff = resultAt.getTime() - callAt.getTime()
+    if (diff >= 0) return diff
+  }
+  return null
+}
+
+function toolDurationText(item: { ts?: string; result?: ExperimentAgentEvent }): string {
+  const ms = toolDurationMs(item)
+  return ms === null ? '' : formatDuration(ms)
+}
+
+function prettyJson(value: any): string {
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return ''
+  }
+}
+
+function hasParams(tool: ExperimentAgentTool): boolean {
+  const p = tool.parameters
+  return !!p && typeof p === 'object' && Object.keys(p).length > 0
+}
+
+/* ---------- 运行信息面板 ---------- */
+
+const startedText = computed(() => formatDateTime(trace.value?.started_at))
+const finishedText = computed(() => formatDateTime(trace.value?.finished_at))
+
+const systemPrompt = computed(() => {
+  const v = trace.value?.system_prompt
+  return typeof v === 'string' && v.trim() ? v : ''
+})
+
+const userPrompt = computed(() => {
+  const v = trace.value?.user_prompt
+  return typeof v === 'string' && v.trim() ? v : ''
+})
+
+const tools = computed<ExperimentAgentTool[]>(() => {
+  const list = trace.value?.tools
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((t: any) => t && typeof t === 'object' && typeof t.name === 'string' && t.name.trim())
+    .map((t: any) => ({
+      name: String(t.name),
+      description: typeof t.description === 'string' ? t.description : '',
+      parameters: t.parameters && typeof t.parameters === 'object' ? (t.parameters as Record<string, any>) : undefined,
+    }))
+})
+
+const toolNames = computed(() => tools.value.map((tool) => tool.name).filter(Boolean).join(' · '))
+
+function numText(value: any): string {
+  if (value === null || value === undefined || value === '') return ''
+  const n = Number(value)
+  return Number.isFinite(n) ? String(n) : ''
+}
+
+/** 总耗时：优先 runtime.duration_ms，其次开始/结束时间差 */
+const traceDurationMs = computed<number | null>(() => {
+  const runtime = trace.value?.runtime
+  const raw = runtime?.duration_ms
+  if (raw !== null && raw !== undefined) {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n >= 0) return n
+  }
+  const start = parseTs(trace.value?.started_at)
+  const end = parseTs(trace.value?.finished_at)
+  if (start && end) {
+    const diff = end.getTime() - start.getTime()
+    if (diff >= 0) return diff
+  }
+  return null
+})
+
+const runtimeRows = computed<{ label: string; value: string }[]>(() => {
+  const rows: { label: string; value: string }[] = []
+  const t = trace.value
+  const runtime = t?.runtime || {}
+  const mode = typeof runtime.mode === 'string' ? runtime.mode.trim() : ''
+  if (mode) {
+    rows.push({ label: '运行环境', value: mode === 'remote' ? '远端' : mode === 'local' ? '本地' : mode })
+  }
+  if (runtime.env) rows.push({ label: '环境', value: String(runtime.env) })
+  if (runtime.workspace) rows.push({ label: '工作区', value: String(runtime.workspace) })
+  if (runtime.source) rows.push({ label: '来源', value: String(runtime.source) })
+  if (runtime.test_env) rows.push({ label: '测试环境', value: String(runtime.test_env) })
+  if (t?.model) rows.push({ label: '模型', value: String(t.model) })
+  if (startedText.value) rows.push({ label: '开始时间', value: startedText.value })
+  if (finishedText.value) rows.push({ label: '结束时间', value: finishedText.value })
+  const duration = traceDurationMs.value
+  if (duration !== null) rows.push({ label: '总耗时', value: formatDuration(duration) })
+  return rows
+})
+
+const paramRows = computed<{ label: string; value: string }[]>(() => {
+  const rows: { label: string; value: string }[] = []
+  const p = trace.value?.params || {}
+  const add = (label: string, value: any) => {
+    const text = numText(value)
+    if (text) rows.push({ label, value: text })
+  }
+  add('temperature', p.temperature)
+  add('max_output_tokens', p.max_output_tokens)
+  add('max_tool_rounds', p.max_tool_rounds)
+  add('context_tokens', p.context_tokens)
+  add('compact_ratio', p.compact_ratio)
+  return rows
+})
+
+const toolCallCount = computed(() => (trace.value?.events || []).filter((ev) => ev.type === 'tool_call').length)
+
+const roundRows = computed<{ label: string; value: string }[]>(() => {
+  const rows: { label: string; value: string }[] = []
+  const runtime = trace.value?.runtime
+  const rounds = numText(runtime?.rounds)
+  if (rounds) rows.push({ label: 'rounds', value: rounds })
+  const toolCalls = numText(runtime?.tool_calls)
+  if (toolCalls) rows.push({ label: 'tool_calls', value: toolCalls })
+  else if (toolCallCount.value > 0) rows.push({ label: 'tool_calls', value: String(toolCallCount.value) })
+  return rows
+})
+
+const hasInfoBlocks = computed(
+  () =>
+    runtimeRows.value.length > 0 ||
+    paramRows.value.length > 0 ||
+    roundRows.value.length > 0 ||
+    !!systemPrompt.value ||
+    !!userPrompt.value ||
+    tools.value.length > 0,
+)
+
+function legacyCopy(text: string): boolean {
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function copySystemPrompt() {
+  const text = systemPrompt.value
+  if (!text) return
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+    } else if (!legacyCopy(text)) {
+      return
+    }
+    promptCopied.value = true
+    if (copyTimer !== undefined) window.clearTimeout(copyTimer)
+    copyTimer = window.setTimeout(() => {
+      promptCopied.value = false
+      copyTimer = undefined
+    }, 1600)
+  } catch {
+    /* 复制失败时保留 prompt 原文，用户可手动选择复制 */
+  }
+}
+
 /* ---------- 时间线（tool_call + tool_result 按 call_id 合并） ---------- */
 
 type TimelineItem =
   | { kind: 'user' | 'assistant' | 'compaction' | 'error' | 'status'; key: string; ev: ExperimentAgentEvent }
-  | { kind: 'tool'; key: string; name: string; args: Record<string, any>; result?: ExperimentAgentEvent }
+  | {
+      kind: 'tool'
+      key: string
+      name: string
+      args: Record<string, any>
+      /** tool_call 的时间戳，用于与 tool_result 求耗时 */
+      ts?: string
+      result?: ExperimentAgentEvent
+    }
 
 const timeline = computed<TimelineItem[]>(() => {
   const events = trace.value?.events || []
@@ -244,6 +615,7 @@ const timeline = computed<TimelineItem[]>(() => {
         key: `tool-${ev.call_id || baseKey}-${i}`,
         name: ev.name || '',
         args: ev.args && typeof ev.args === 'object' ? ev.args : {},
+        ts: ev.ts,
         result: ev.call_id ? resultByCall.get(ev.call_id) : undefined,
       })
     } else if (ev.type === 'tool_result') {
@@ -254,6 +626,7 @@ const timeline = computed<TimelineItem[]>(() => {
         key: `tool-result-${ev.call_id || baseKey}-${i}`,
         name: ev.name || '',
         args: {},
+        ts: ev.ts,
         result: ev,
       })
     } else if (
@@ -404,6 +777,11 @@ function normalizeTrace(raw: any, id: number): ExperimentAgentTrace {
     finished_at: r.finished_at ?? null,
     summary: r.summary || '',
     error: r.error || '',
+    system_prompt: typeof r.system_prompt === 'string' ? r.system_prompt : '',
+    user_prompt: typeof r.user_prompt === 'string' ? r.user_prompt : '',
+    tools: Array.isArray(r.tools) ? r.tools.filter((t: any) => t && typeof t === 'object') : [],
+    params: r.params && typeof r.params === 'object' ? r.params : null,
+    runtime: r.runtime && typeof r.runtime === 'object' ? r.runtime : null,
     context: r.context && typeof r.context === 'object' ? r.context : null,
     events,
   }
@@ -438,6 +816,13 @@ function resetState() {
   sendError.value = ''
   inputText.value = ''
   sending.value = false
+  infoOpen.value = false
+  toolsOpen.value = false
+  promptCopied.value = false
+  if (copyTimer !== undefined) {
+    window.clearTimeout(copyTimer)
+    copyTimer = undefined
+  }
 }
 
 async function load() {
@@ -485,6 +870,7 @@ watch(
 
 onBeforeUnmount(() => {
   stopPolling()
+  if (copyTimer !== undefined) window.clearTimeout(copyTimer)
   loadSeq += 1
   sendSeq += 1
 })
@@ -742,5 +1128,186 @@ onBeforeUnmount(() => {
   color: #b0322c;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+/* ---------- 运行信息面板 ---------- */
+
+.exp-agent-info-toggle {
+  margin-left: auto;
+  border: 1px solid #d5e0f0;
+  background: #f5f8fd;
+  color: #33475f;
+  border-radius: 8px;
+  padding: 2px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.exp-agent-info-toggle:hover {
+  background: #eaf1fc;
+}
+.exp-agent-caret {
+  color: #7e8ea3;
+}
+.exp-agent-info {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid #e2e9f4;
+  border-radius: 10px;
+  background: #fbfdff;
+}
+.exp-agent-info-sec + .exp-agent-info-sec {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #e2e9f4;
+}
+.exp-agent-info-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #33475f;
+}
+.exp-agent-kv {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+  font-size: 12px;
+}
+.exp-agent-kv dt {
+  color: #7e8ea3;
+}
+.exp-agent-kv dd {
+  margin: 0;
+  color: #33475f;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.exp-agent-prompt {
+  margin: 6px 0 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px 10px;
+  background: #fff;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #2c3e55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.exp-agent-copy {
+  margin-left: auto;
+  border: 1px solid #d5e0f0;
+  background: #f5f8fd;
+  color: #2f5adb;
+  border-radius: 7px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.exp-agent-copy:hover {
+  background: #eaf1fc;
+}
+.exp-agent-tools-toggle {
+  margin-left: auto;
+  border: 1px solid #e2e9f4;
+  background: #f7faff;
+  color: #2455cc;
+  border-radius: 6px;
+  padding: 1px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.exp-agent-tools-toggle:hover {
+  background: #eef4ff;
+}
+.exp-agent-tools-preview {
+  display: block;
+  margin-top: 4px;
+  color: #5a6b86;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+.exp-agent-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.exp-agent-tool-item {
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  background: #fff;
+  padding: 7px 9px;
+}
+.exp-agent-tool-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.exp-agent-tool-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: #2455cc;
+  background: #eef4ff;
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+.exp-agent-tool-desc {
+  font-size: 12px;
+  color: #52657d;
+  overflow-wrap: anywhere;
+}
+.exp-agent-tool-params {
+  margin-top: 5px;
+}
+.exp-agent-tool-params summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #4b6384;
+  user-select: none;
+}
+.exp-agent-tool-params pre {
+  margin: 5px 0 0;
+  max-height: 200px;
+  overflow: auto;
+  padding: 7px 9px;
+  background: #f8faff;
+  border: 1px solid #e2e9f4;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.exp-agent-info-empty {
+  font-size: 12px;
+  color: #8a99ad;
+}
+.exp-agent-time {
+  font-size: 11px;
+  font-weight: 400;
+  color: #93a3b8;
+  white-space: nowrap;
+}
+.exp-agent-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.exp-agent-line > .exp-agent-time {
+  padding-top: 8px;
+  flex: 0 0 auto;
 }
 </style>

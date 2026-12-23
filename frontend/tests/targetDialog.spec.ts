@@ -198,8 +198,9 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(opts[4].text).toBe('单个误唤醒测试集的误唤醒次数')
     expect(opts[5].text).toBe('多个误唤醒测试集的误唤醒总次数')
 
-    expect((wrapper.find('[data-testid="req-value-0"]').element as HTMLInputElement).value).toBe('95')
-    expect(wrapper.find('[data-testid="req-preview-0"]').text()).toBe('整体 唤醒率 ≥ 95%')
+    // 新建目标：默认整体行不再预填写死的典型目标值，预览为待填写
+    expect((wrapper.find('[data-testid="req-value-0"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-testid="req-preview-0"]').text()).toBe('整体 唤醒率 ≥ —')
     // 整体行不显示测试集选择区
     expect(wrapper.find('[data-testid="req-test-0"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="req-tests-0-唤醒测试集A"]').exists()).toBe(false)
@@ -276,6 +277,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
   it('添加多条要求、删除并提交包含 target 与 conditions 的 payload', async () => {
     const wrapper = mountDialog({ project: wakeProject() })
     await wrapper.find('[data-testid="target-name"]').setValue('唤醒率目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
     // 第 2 条：整体 · 误唤醒次数 ≤ 5
     await wrapper.find('[data-testid="target-add-req"]').trigger('click')
     await wrapper.find('[data-testid="req-type-1"]').setValue('overall:1')
@@ -356,6 +358,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
   it('同一整体指标重复添加时报错，整体数值校验带「第 N 条要求」', async () => {
     const wrapper = mountDialog({ project: wakeProject() })
     await wrapper.find('[data-testid="target-name"]').setValue('重复整体目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
     await wrapper.find('[data-testid="target-add-req"]').trigger('click')
     await wrapper.find('[data-testid="req-type-1"]').setValue('overall:0')
     await submitForm(wrapper)
@@ -408,8 +411,9 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     const wrapper = mountDialog({ project: legacyProject() })
     expect((wrapper.find('[data-testid="req-type-0"]').element as HTMLSelectElement).value).toBe('overall:0')
     expect(optionValues(wrapper, 'req-type-0')).toEqual(['overall:0', 'overall:1', 'overall:2'])
-    expect(wrapper.find('[data-testid="req-preview-0"]').text()).toBe('整体 准确率 ≥ 96%')
+    expect(wrapper.find('[data-testid="req-preview-0"]').text()).toBe('整体 准确率 ≥ —')
     await wrapper.find('[data-testid="target-name"]').setValue('legacy 目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('96')
     await wrapper.find('[data-testid="target-add-req"]').trigger('click')
     expect((wrapper.find('[data-testid="req-type-1"]').element as HTMLSelectElement).value).toBe('overall:1')
     await wrapper.find('[data-testid="req-value-1"]').setValue('95')
@@ -424,25 +428,72 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(payload.conditions).toBeUndefined()
   })
 
-  it('sim 模式保持旧 4 张 GPU 与槽位摘要', async () => {
-    const wrapper = mountDialog({ project: wakeProject({ resource_options: null }) })
-    expect(wrapper.find('[data-testid="target-env-info"]').text()).toContain('模拟模式')
-    expect(wrapper.find('[data-testid="target-resource-note"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="target-name"]').setValue('GPU 目标')
-    await wrapper.find('[data-testid="resource-mode"]').setValue('GPU')
-    for (let i = 0; i < 4; i++) expect(wrapper.find(`[data-testid="gpu-use-${i}"]`).exists()).toBe(true)
-    expect(wrapper.find('[data-testid="gpu-use-4"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="gpu-use-0"]').setValue(true)
-    await wrapper.find('[data-testid="gpu-limit-0"]').setValue('2')
-    await wrapper.find('[data-testid="gpu-use-2"]').setValue(true)
-    await wrapper.find('[data-testid="gpu-limit-2"]').setValue('3')
-    const total = wrapper.find('[data-testid="target-total"]').text()
-    expect(total).toContain('5 个槽位')
-    expect(total).toContain('GPU 0×2')
-    expect(total).toContain('GPU 2×3')
+  it('resource_options 缺失或未探测时不显示“模拟模式”误标，也不生成虚构 GPU', async () => {
+    const missing = mountDialog({ project: wakeProject({ resource_options: null }) })
+    const info = missing.find('[data-testid="target-env-info"]').text()
+    expect(info).not.toContain('模拟模式')
+    expect(info).toContain('未获取到运行环境信息')
+    expect(missing.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    expect(missing.find('[data-testid="gpu-use-0"]').exists()).toBe(false)
+    await missing.find('[data-testid="target-name"]').setValue('CPU 目标')
+    await missing.find('[data-testid="req-value-0"]').setValue('95')
+    await submitForm(missing)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.slots).toBeUndefined()
+    expect(payload.concurrency).toBe(4)
+
+    const undefinedRo = mountDialog({ project: wakeProject({ resource_options: undefined }) })
+    expect(undefinedRo.find('[data-testid="target-env-info"]').text()).not.toContain('模拟模式')
+    expect(undefinedRo.find('[data-testid="gpu-use-0"]').exists()).toBe(false)
+  })
+
+  it('明确 mode=sim 时标明模拟模式，但不生成虚构 GPU 槽位', async () => {
+    const resource: ResourceOptions = {
+      mode: 'sim',
+      env_id: null,
+      env_name: '',
+      max_parallel: null,
+      probed: false,
+      cpu_count: null,
+      gpus: [],
+      has_gpu: false,
+      cpu_max: 50,
+      slot_max: 50,
+      legacy_gpu_count: 4,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    expect(wrapper.find('[data-testid="target-env-info"]').text()).toBe('未绑定运行环境（模拟模式）')
+    expect(wrapper.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    for (let i = 0; i < 4; i++) expect(wrapper.find(`[data-testid="gpu-use-${i}"]`).exists()).toBe(false)
+    await wrapper.find('[data-testid="target-name"]').setValue('模拟 CPU 目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('6')
     await submitForm(wrapper)
     const payload = vi.mocked(api.post).mock.calls[0][1]
-    expect(payload.slots).toEqual(['GPU 0', 'GPU 0', 'GPU 2', 'GPU 2', 'GPU 2'])
+    expect(payload.slots).toBeUndefined()
+    expect(payload.concurrency).toBe(6)
+  })
+
+  it('新建目标不预填假目标值；metric_defs 缺失时按真实 metric_names 计数且方向显示中性', async () => {
+    const p = wakeProject({
+      metric_names: ['唤醒率 %', '误唤醒次数'],
+      metric_defs: undefined,
+      metric_keys: [],
+      resource_options: null,
+    })
+    const wrapper = mountDialog({ project: p })
+    expect((wrapper.find('[data-testid="target-name"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.find('[data-testid="req-value-0"]').element as HTMLInputElement).value).toBe('')
+    const opts = optionValues(wrapper, 'req-type-0')
+    expect(opts).toEqual(['overall:0', 'overall:1'])
+    // 无 metric_defs：不按 legacy 下标猜方向，操作符中性，指标名取真实 metric_names
+    expect(wrapper.find('[data-testid="req-preview-0"]').text()).toBe('整体 唤醒率 % — —')
+    expect(wrapper.find('[data-testid="req-0"]').find('.row span').text()).toBe('—')
+    await wrapper.find('[data-testid="target-name"]').setValue('无定义目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('90')
+    await submitForm(wrapper)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.target).toEqual([90, null])
   })
 
   it('ssh 模式动态渲染探测到的 GPU 列表并校验槽位上限', async () => {
@@ -465,6 +516,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(wrapper.find('[data-testid="target-env-info"]').text()).toContain('A100 训练机')
     expect(wrapper.find('[data-testid="target-resource-note"]').exists()).toBe(false)
     await wrapper.find('[data-testid="target-name"]').setValue('SSH 目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
     await wrapper.find('[data-testid="resource-mode"]').setValue('GPU')
     expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="gpu-use-1"]').exists()).toBe(true)
@@ -507,6 +559,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(wrapper.find('[data-testid="target-resource-note"]').text()).toContain('未探测到 GPU')
     expect(wrapper.find('[data-testid="target-concurrency"]').attributes('max')).toBe('6')
     await wrapper.find('[data-testid="target-name"]').setValue('CPU 目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
     await wrapper.find('[data-testid="target-concurrency"]').setValue('8')
     await submitForm(wrapper)
     expect(wrapper.find('[data-testid="target-error"]').text()).toBe('并发数不能超过运行环境上限 6')

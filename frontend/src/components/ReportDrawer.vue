@@ -22,6 +22,7 @@
               <span class="tag gray">EXP-{{ report.header.serial }}</span>
               <span :class="report.header.live ? 'tag run' : statusClass(report.header.status)">{{ report.header.live ? '运行中' : report.header.status }}</span>
               <span v-if="isReal" class="tag real report-mode-badge" data-testid="report-mode-badge">真实训练{{ remoteStatusSuffix }}</span>
+              <span v-else-if="isSim" class="tag gray report-mode-badge" data-testid="report-sim-badge">模拟模式</span>
               <span class="tag gray">{{ report.experiment.kind_name }}</span>
               <span v-if="report.header.benchmark" class="tag best">{{ report.header.benchmark }}</span>
               <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
@@ -32,8 +33,11 @@
             <small v-if="isReal">
               实验报告 · 开始时间 {{ report.header.time }} · {{ report.header.live ? '已运行 ' : '训练耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
             </small>
-            <small v-else>
+            <small v-else-if="isSim">
               实验报告 · {{ report.header.time }}（模拟时间） · {{ report.header.live ? '预计耗时 ' : '模拟耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
+            </small>
+            <small v-else>
+              实验报告 · {{ report.header.time }} · {{ report.header.live ? '已运行 ' : '耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
             </small>
           </div>
 
@@ -42,7 +46,7 @@
             <span class="author ex">⚙ 实验 Agent-{{ report.header.agent_slot }}</span> 执行与回报
           </p>
           <div class="report-lead">
-            本报告由研究协调者与执行本次实验的实验 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；实验 Agent 负责改动、运行信息、训练过程和实际效果。{{ isReal ? '所有数值与日志均来自远端真实训练。' : '所有数值与路径均为后端确定性模拟数据。' }}
+            本报告由研究协调者与执行本次实验的实验 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；实验 Agent 负责改动、运行信息、训练过程和实际效果。{{ isReal ? '所有数值与日志均来自远端真实训练。' : isSim ? '所有数值与路径均为后端确定性模拟数据。' : '报告内容以后端返回为准。' }}
           </div>
 
           <div class="metricrow">
@@ -192,7 +196,7 @@
               </div>
 
               <div v-else-if="b.type === 'curve'">
-                <small>{{ b.metric }} · {{ isReal ? '训练曲线（真实指标）' : '训练曲线（模拟）' }}</small>
+                <small>{{ b.metric }} · {{ isReal ? '训练曲线（真实指标）' : isSim ? '训练曲线（模拟）' : '训练曲线' }}</small>
                 <svg :viewBox="`0 0 ${CURVE_W} ${CURVE_H}`" style="width: 100%; max-height: 180px; display: block; margin-top: 4px">
                   <line :x1="PAD_L" :y1="PAD_T" :x2="PAD_L" :y2="CURVE_H - PAD_B" stroke="#d8e2ee" />
                   <line :x1="PAD_L" :y1="CURVE_H - PAD_B" :x2="CURVE_W - PAD_R" :y2="CURVE_H - PAD_B" stroke="#d8e2ee" />
@@ -202,11 +206,12 @@
                   <text :x="CURVE_W - PAD_R" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0" text-anchor="end">epoch {{ b.points.length }}</text>
                   <line v-if="curveInfo(b).targetY !== null" :x1="PAD_L" :x2="CURVE_W - PAD_R" :y1="curveInfo(b).targetY ?? 0" :y2="curveInfo(b).targetY ?? 0" stroke="#00a57d" stroke-dasharray="5 4" />
                   <text v-if="curveInfo(b).targetY !== null" :x="CURVE_W - PAD_R" :y="(curveInfo(b).targetY ?? 0) - 4" text-anchor="end" font-size="10" fill="#008568">目标 {{ b.target }}</text>
-                  <polyline v-if="!isReal" fill="none" stroke="#a9c0ea" stroke-width="1.6" stroke-dasharray="4 3" :points="curveInfo(b).trainPts" />
+                  <polyline v-if="isSim" fill="none" stroke="#a9c0ea" stroke-width="1.6" stroke-dasharray="4 3" :points="curveInfo(b).trainPts" />
                   <polyline fill="none" stroke="#315ee7" stroke-width="2.2" :points="curveInfo(b).valPts" />
                 </svg>
                 <small v-if="isReal"><span style="color: #315ee7">━ 真实指标</span>　由 orbit_metrics.py 从训练输出中采集</small>
-                <small v-else><span style="color: #315ee7">━ 验证集</span>　<span style="color: #a9c0ea">┄ 训练集</span>　（确定性模拟曲线，仅示意收敛趋势）</small>
+                <small v-else-if="isSim"><span style="color: #315ee7">━ 验证集</span>　<span style="color: #a9c0ea">┄ 训练集</span>　（确定性模拟曲线，仅示意收敛趋势）</small>
+                <small v-else><span style="color: #315ee7">━ 指标曲线</span>　（报告未标注运行模式）</small>
               </div>
 
               <div v-else-if="b.type === 'progress'" class="progress-line">
@@ -235,7 +240,7 @@
               </div>
 
               <div v-else-if="b.type === 'agent_report'" class="agent-report" data-testid="agent-report-block">
-                <small class="muted">模型 {{ b.model }} · {{ b.latency_ms }} ms · {{ b.created_at }}（真实模型生成{{ isReal ? '' : '，与上方确定性模拟内容分开标注' }}）</small>
+                <small class="muted">模型 {{ b.model }} · {{ b.latency_ms }} ms · {{ b.created_at }}（真实模型生成{{ isSim ? '，与上方确定性模拟内容分开标注' : '' }}）</small>
                 <p style="white-space: pre-wrap">{{ b.text }}</p>
                 <p v-if="b.lesson"><b>写入知识库的经验：</b>{{ b.lesson }}</p>
                 <p v-if="b.next_step" class="muted"><b>下一步建议：</b>{{ b.next_step }}</p>
@@ -247,27 +252,39 @@
               </details>
 
               <div v-else-if="b.type === 'domain'" class="domain-block">
-                <template v-if="b.domain === 1">
-                  <h4>音频试听与对比（合成示意，非真实模型输出）</h4>
-                  <div class="domain-wave">
-                    <canvas ref="waveCanvas" width="480" height="110" />
-                  </div>
-                  <div class="row">
-                    <button data-testid="audio-play-noisy" @click="sound(true, true)">播放含噪样本</button>
-                    <button data-testid="audio-play-output" @click="sound(false, true)">播放本次输出（示意）</button>
-                    <small>波形为合成信号，仅用于演示声学实验的试听交互。</small>
-                  </div>
-                </template>
-                <template v-else-if="b.domain === 0">
-                  <h4>几何样本预览（合成示意）</h4>
-                  <svg viewBox="0 0 400 90" style="background: #102038; fill: white; max-width: 420px; width: 100%">
-                    <circle cx="50" cy="45" r="28" />
-                    <path d="M120 73L150 15L180 73Z M220 15h60v60h-60Z M322 35h19v-19h18v19h19v19h-19v19h-18v-19h-19Z" />
-                  </svg>
+                <!-- 合成音频/几何样本仅在明确的模拟模式下展示；真实或模式未知时不展示合成示意 -->
+                <template v-if="isSim">
+                  <template v-if="b.domain === 1">
+                    <h4>音频试听与对比（模拟合成示意，非真实模型输出）</h4>
+                    <div class="domain-wave">
+                      <canvas ref="waveCanvas" width="480" height="110" />
+                    </div>
+                    <div class="row">
+                      <button data-testid="audio-play-noisy" @click="sound(true, true)">播放含噪样本（模拟合成）</button>
+                      <button data-testid="audio-play-output" @click="sound(false, true)">播放本次输出（模拟合成）</button>
+                      <small>波形为合成信号，仅用于演示声学实验的试听交互，非真实模型输出。</small>
+                    </div>
+                  </template>
+                  <template v-else-if="b.domain === 0">
+                    <h4>几何样本预览（模拟合成示意，非真实模型输出）</h4>
+                    <svg viewBox="0 0 400 90" style="background: #102038; fill: white; max-width: 420px; width: 100%">
+                      <circle cx="50" cy="45" r="28" />
+                      <path d="M120 73L150 15L180 73Z M220 15h60v60h-60Z M322 35h19v-19h18v19h19v19h-19v19h-18v-19h-19Z" />
+                    </svg>
+                  </template>
+                  <template v-else>
+                    <h4>通用领域</h4>
+                    <small class="muted">当前任务不属于内置的视觉 / 声学模板，数据、指标与日志按项目自定义信息展示，无专用样本预览。</small>
+                  </template>
                 </template>
                 <template v-else>
-                  <h4>通用领域</h4>
-                  <small class="muted">当前任务不属于内置的视觉 / 声学模板，数据、指标与日志按项目自定义信息展示，无专用样本预览。</small>
+                  <template v-if="b.domain === 1 || b.domain === 0">
+                    <small class="muted" data-testid="domain-synthetic-hidden">报告未处于模拟模式，不展示合成音频 / 几何样本示意。</small>
+                  </template>
+                  <template v-else>
+                    <h4>通用领域</h4>
+                    <small class="muted">当前任务不属于内置的视觉 / 声学模板，数据、指标与日志按项目自定义信息展示，无专用样本预览。</small>
+                  </template>
                 </template>
               </div>
             </template>
@@ -389,8 +406,9 @@ const reportTestColumns = computed<any[]>(() => {
   return cols
 })
 
-// 真实模式：顶层 mode 优先，缺省时兼容 experiment.mode；都缺失按模拟模式处理
+// 运行模式：顶层 mode 优先，缺省时兼容 experiment.mode；只有明确 mode=sim 才按模拟展示，缺失按未知处理
 const isReal = computed(() => report.value?.mode === 'real' || report.value?.experiment?.mode === 'real')
+const isSim = computed(() => !isReal.value && (report.value?.mode === 'sim' || report.value?.experiment?.mode === 'sim'))
 const remoteStatusSuffix = computed(() => {
   if (!isReal.value) return ''
   const label = remoteStatusLabel(report.value?.experiment?.remote_status, report.value?.experiment?.remote_exit)
@@ -438,7 +456,8 @@ async function load() {
     if (panelRef.value) panelRef.value.scrollTop = 0
     await nextTick()
     const hasAudio = (report.value?.sections || []).some((s) => (s.blocks || []).some((b) => b.type === 'domain' && b.domain === 1))
-    if (hasAudio) sound(true, false)
+    // 仅模拟模式绘制合成波形（不播放音频）；真实/未知模式不触碰合成音频
+    if (hasAudio && isSim.value) sound(true, false)
   } catch (e) {
     error.value = errText(e)
   } finally {
@@ -465,15 +484,19 @@ function authorLabel(author: string) {
 }
 
 function curveInfo(b: ReportBlock) {
-  const pts: { val: number; train: number }[] = b.points || []
-  const values = pts.flatMap((p) => [p.val, p.train ?? p.val])
+  const pts: { val: number; train?: number | null }[] = b.points || []
+  // 真实模式只使用真实指标值，不用 p.train ?? p.val 补出训练集曲线；模拟模式才按旧逻辑绘制双曲线
+  const useTrain = isSim.value
+  const values = pts.flatMap((p) => (useTrain && p.train !== null && p.train !== undefined ? [p.val, Number(p.train)] : [p.val]))
   if (b.target !== null && b.target !== undefined) values.push(Number(b.target))
   const hi = Math.max(...values) * 1.012
   const lo = Math.min(...values) * 0.985
   const x = (i: number) => PAD_L + ((CURVE_W - PAD_L - PAD_R) * i) / Math.max(1, pts.length - 1)
   const y = (v: number) => CURVE_H - PAD_B - ((CURVE_H - PAD_T - PAD_B) * (v - lo)) / (hi - lo || 1)
   const valPts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.val).toFixed(1)}`).join(' ')
-  const trainPts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.train ?? p.val).toFixed(1)}`).join(' ')
+  const trainPts = useTrain
+    ? pts.map((p, i) => `${x(i).toFixed(1)},${y(p.train ?? p.val).toFixed(1)}`).join(' ')
+    : ''
   const targetVal = b.target
   const targetY = targetVal !== null && targetVal !== undefined && Number(targetVal) <= hi && Number(targetVal) >= lo ? y(Number(targetVal)) : null
   return { hi: hi.toFixed(1), lo: lo.toFixed(1), valPts, trainPts, targetY }

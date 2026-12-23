@@ -3,14 +3,17 @@ import asyncio
 from app.core.events import EventBus
 
 
-def test_storage_permissions_and_cleanup(client, h_admin1, h_member1, h_admin2):
+def test_storage_permissions_and_no_fake_capacity(client, h_admin1, h_member1, h_admin2):
     r = client.get("/api/v1/storage", headers=h_admin1)
     assert r.status_code == 200
     d = r.json()
-    assert d["used_gb"] == 872.0 and d["protected_gb"] == 690.0 and d["reclaimable_gb"] == 182.0
+    # 未接入真实磁盘采集：容量/占用返回 null，不再返回 872 / 1000 / 690 等模拟值
+    assert d["used_gb"] is None and d["capacity_gb"] is None and d["reclaimable_gb"] is None
+    assert d["protected_gb"] == 0.0 and d["protected_checkpoints"] == 0
+    assert d["simulated"] is False and "未接入真实磁盘采集" in d["note"]
     assert d["auto"] is False and d["can_manage"] is True
     d2 = client.get("/api/v1/storage", headers=h_admin2).json()
-    assert d2["used_gb"] == 500.0 and d2["firm_id"] != d["firm_id"]
+    assert d2["used_gb"] is None and d2["firm_id"] != d["firm_id"]
     m = client.get("/api/v1/storage", headers=h_member1).json()
     assert m["can_manage"] is False
     assert client.post("/api/v1/storage/actions", headers=h_member1, json={"action": "grow"}).status_code == 403
@@ -18,22 +21,59 @@ def test_storage_permissions_and_cleanup(client, h_admin1, h_member1, h_admin2):
     d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"}).json()
     assert d["locked"] is True
     d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_auto"}).json()
-    assert d["auto"] is True and d["used_gb"] == 872.0
-    d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "grow"}).json()
-    assert d["used_gb"] == 952.0
-    assert any("已锁定" in e for e in d["events"])
-    client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_lock"})
-    d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "grow"}).json()
-    assert d["used_gb"] == 700.0
-    assert any("自动回收" in e for e in d["events"])
-    d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"}).json()
-    assert d["used_gb"] == 700.0 and any("无需回收" in e for e in d["events"])
-    client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "toggle_auto"})
-    d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "grow"}).json()
-    assert d["used_gb"] == 780.0
-    d = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"}).json()
-    assert d["used_gb"] == 700.0
-    assert client.get("/api/v1/storage", headers=h_admin1).json()["used_gb"] == 700.0
+    assert d["auto"] is True and d["used_gb"] is None
+    grow = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "grow"})
+    assert grow.status_code == 501 and "未接入真实存储管理" in grow.json()["detail"]
+    cleanup = client.post("/api/v1/storage/actions", headers=h_admin1, json={"action": "cleanup"})
+    assert cleanup.status_code == 501 and "未接入真实存储管理" in cleanup.json()["detail"]
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert d["used_gb"] is None and d["capacity_gb"] is None and d["locked"] is True and d["auto"] is True
+
+
+def test_storage_protection_only_counts_real_checkpoints(client, h_admin1, h_member1, h_admin2, app):
+    from app.models import Checkpoint, Experiment, Goal
+    from tests.conftest import create_goal, create_project
+
+    project = create_project(client, h_admin1, name="存储真实统计项目")
+    goal_dto = create_goal(client, h_admin1, project["id"], name="存储真实统计目标", concurrency=1)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        sim_exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, parent=0, refs_list=[], slot=1,
+            device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=False, state="completed",
+            t=10, length=10, env_id=None,
+        )
+        real_exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=2, kind=0, parent=1, refs_list=[], slot=1,
+            device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=False, state="completed",
+            t=10, length=10, env_id=999999,
+        )
+        real_warm = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=3, kind=0, parent=2, refs_list=[], slot=1,
+            device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=True, state="completed",
+            t=10, length=10, env_id=999999,
+        )
+        db.add_all([sim_exp, real_exp, real_warm])
+        db.flush()
+        # 模拟实验的假 Checkpoint 不计入；真实实验的受保护 Checkpoint 计入；未受保护不计入
+        db.add_all([
+            Checkpoint(firm_id=goal.firm_id, experiment_id=sim_exp.id, path="/runs/sim/best.pt", size_mb=512.0, protected=True),
+            Checkpoint(firm_id=goal.firm_id, experiment_id=real_exp.id, path="/remote/exp-2/best.pt", size_mb=256.0, protected=True),
+            Checkpoint(firm_id=goal.firm_id, experiment_id=real_exp.id, path="/remote/exp-2/last.pt", size_mb=1024.0, protected=False),
+        ])
+        db.commit()
+    d = client.get("/api/v1/storage", headers=h_admin1).json()
+    assert d["protected_checkpoints"] == 1
+    assert d["protected_gb"] == 0.25
+    assert d["protected_sources"] == 1 and d["reuse_count"] == 1
+    row = next(p for p in d["protection"] if p["goal_id"] == goal_dto["id"])
+    assert row["protected_sources"] == 1 and row["reuse_count"] == 1
+    assert row["protected_checkpoints"] == 1 and row["protected_gb"] == 0.25
+    # 其他企业看不到该企业的受保护 Checkpoint
+    d2 = client.get("/api/v1/storage", headers=h_admin2).json()
+    assert d2["protected_checkpoints"] == 0 and d2["protected_gb"] == 0.0
+    m = client.get("/api/v1/storage", headers=h_member1).json()
+    assert m["protected_checkpoints"] == 1 and m["can_manage"] is False
 
 
 def test_admin_firm_and_user_management(client, h_admin1, h_member1, h_admin2, h_platform, app):
@@ -50,7 +90,7 @@ def test_admin_firm_and_user_management(client, h_admin1, h_member1, h_admin2, h
     new_admin = client.post("/api/v1/auth/login", json={"email": "wang@future.test", "password": "orbit123"}).json()["token"]
     nh = {"Authorization": "Bearer " + new_admin}
     assert client.get("/api/v1/auth/me", headers=nh).json()["firm_name"] == "未来声学"
-    assert client.get("/api/v1/storage", headers=nh).json()["used_gb"] == 0.0
+    assert client.get("/api/v1/storage", headers=nh).json()["used_gb"] is None
     users = client.get("/api/v1/admin/users", headers=h_admin1).json()["users"]
     assert len(users) == 2 and all(u["firm_id"] == 1 for u in users)
     r = client.post("/api/v1/admin/users", headers=h_admin1, json={"name": "新成员", "email": "new@xinghe.test"})

@@ -144,7 +144,8 @@ def create_project(client, headers, *, name="测试项目", task="CNN 图像分�
     for msg in messages:
         r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/messages", headers=headers, json={"text": msg})
         assert r.status_code == 200, r.text
-    for t in tests or []:
+    # 草稿默认不预置测试集；测试辅助函数在未显式传 tests 时登记一个基准测试集，保持既有用例流程
+    for t in (tests if tests else [("基准测试集", "/data/test")]):
         r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/tests", headers=headers, json={"name": t[0], "path": t[1]})
         assert r.status_code == 200, r.text
     r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/confirm", headers=headers, json={})

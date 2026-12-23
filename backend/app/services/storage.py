@@ -1,20 +1,25 @@
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, User
-from app.services.sim import warm
 
-BASE_PROTECTED_GB = 690.0
-CAPACITY_GB = 1000.0
+# 说明：当前未接入真实磁盘容量/占用采集，因此 used_gb / capacity_gb / reclaimable_gb 返回 null，
+# 不再使用 872 / 1000 / 690 等模拟数字。受保护量仅从数据库中的真实 Checkpoint 统计
+# （对应实验 env_id 非空，排除模拟实验产生的假 Checkpoint）。
+NO_DISK_COLLECTION_NOTE = (
+    "未接入真实磁盘采集：used_gb / capacity_gb / reclaimable_gb 暂无真实数据（接口返回空值）；"
+    "protected_gb 与 protected_checkpoints 来自数据库真实 Checkpoint"
+    "（仅统计 env_id 非空的真实实验，已排除模拟实验）。"
+)
 
 
 def _account(db: Session, firm_id: int) -> StorageAccount:
     acc = db.get(StorageAccount, firm_id)
     if acc is None:
-        acc = StorageAccount(firm_id=firm_id, used_gb=872.0, auto=False, locked=False, events=[])
+        acc = StorageAccount(firm_id=firm_id, used_gb=0.0, auto=False, locked=False, events=[])
         db.add(acc)
         db.flush()
     return acc
@@ -30,46 +35,75 @@ def _append(acc: StorageAccount, text: str) -> None:
     acc.events = events[:100]
 
 
-def _maybe_cleanup(acc: StorageAccount) -> None:
-    if acc.auto and acc.used_gb >= 850:
-        if acc.locked:
-            _append(acc, "已锁定，跳过自动回收")
-        else:
-            freed = acc.used_gb - 700
-            acc.used_gb = 700.0
-            _append(acc, f"已自动回收 {freed:g} GB（水位 85% → 目标 70%）")
+def _real_protection(db: Session, firm_id: int) -> dict:
+    """统计企业真实 Checkpoint 保护量：仅统计 env_id 非空的实验，排除模拟实验。"""
+    goals = db.scalars(select(Goal).where(Goal.firm_id == firm_id)).all()
+    protection = []
+    total_ck = 0
+    total_gb = 0.0
+    total_sources = 0
+    total_reuse = 0
+    for g in goals:
+        ck_rows = db.execute(
+            select(Checkpoint, Experiment)
+            .join(Experiment, Checkpoint.experiment_id == Experiment.id)
+            .where(
+                Experiment.goal_id == g.id,
+                Experiment.env_id.isnot(None),
+                Checkpoint.protected.is_(True),
+            )
+        ).all()
+        real_warm = db.scalars(
+            select(Experiment).where(
+                Experiment.goal_id == g.id,
+                Experiment.env_id.isnot(None),
+                Experiment.warm.is_(True),
+            )
+        ).all()
+        if not ck_rows and not real_warm:
+            continue
+        ck_count = len(ck_rows)
+        ck_gb = sum(float(cp.size_mb or 0) for cp, _exp in ck_rows) / 1024.0
+        sources = len({exp.id for _cp, exp in ck_rows})
+        total_ck += ck_count
+        total_gb += ck_gb
+        total_sources += sources
+        total_reuse += len(real_warm)
+        protection.append({
+            "goal_id": g.id, "goal_name": g.name,
+            "project_name": g.project.name if g.project else "",
+            "protected_sources": sources, "reuse_count": len(real_warm),
+            "protected_checkpoints": ck_count, "protected_gb": round(ck_gb, 3),
+        })
+    return {
+        "protected_checkpoints": total_ck,
+        "protected_gb": round(total_gb, 3),
+        "protected_sources": total_sources,
+        "reuse_count": total_reuse,
+        "protection": protection,
+    }
 
 
 def storage_view(db: Session, user: User) -> dict:
     if user.firm_id is None:
         raise HTTPException(status_code=403, detail="平台管理员无企业存储")
     acc = _account(db, user.firm_id)
-    goals = db.scalars(select(Goal).where(Goal.firm_id == user.firm_id)).all()
-    protected_sources = 0
-    reuse_used = 0
-    protection = []
-    for g in goals:
-        exps = db.scalars(select(Experiment).where(Experiment.goal_id == g.id)).all()
-        by_serial = {e.serial: e for e in exps}
-        used = [e for e in exps if warm(g, e, by_serial)]
-        reuse_used += len(used)
-        sources = sorted({e.parent for e in used})
-        protected_sources += len(sources)
-        if used:
-            protection.append({
-                "goal_id": g.id, "goal_name": g.name, "project_name": g.project.name,
-                "protected_sources": len(sources), "reuse_count": len(used),
-            })
-    protected_ck = db.scalar(select(func.count(Checkpoint.id)).join(Experiment, Checkpoint.experiment_id == Experiment.id).join(Goal, Experiment.goal_id == Goal.id).where(Goal.firm_id == user.firm_id, Checkpoint.protected.is_(True))) or 0
-    reclaimable = max(0.0, acc.used_gb - BASE_PROTECTED_GB)
+    stats = _real_protection(db, user.firm_id)
     return {
-        "firm_id": user.firm_id, "capacity_gb": CAPACITY_GB, "used_gb": round(acc.used_gb, 1),
-        "reclaimable_gb": round(reclaimable, 1), "protected_gb": min(BASE_PROTECTED_GB, acc.used_gb),
+        "firm_id": user.firm_id,
+        "capacity_gb": None,
+        "used_gb": None,
+        "reclaimable_gb": None,
+        "protected_gb": stats["protected_gb"],
         "auto": bool(acc.auto), "locked": bool(acc.locked), "events": list(acc.events or []),
         "can_manage": user.role == "firm_admin",
-        "protected_checkpoints": protected_ck, "protected_sources": protected_sources, "reuse_count": reuse_used,
-        "protection": protection,
-        "policy": {"trigger_percent": 85, "target_percent": 70, "capacity_gb": CAPACITY_GB},
+        "protected_checkpoints": stats["protected_checkpoints"],
+        "protected_sources": stats["protected_sources"],
+        "reuse_count": stats["reuse_count"],
+        "protection": stats["protection"],
+        "policy": {"trigger_percent": 85, "target_percent": 70, "capacity_gb": None},
+        "simulated": False,
+        "note": NO_DISK_COLLECTION_NOTE,
     }
 
 
@@ -83,23 +117,11 @@ def perform_action(db: Session, user: User, action: str) -> dict:
     elif action == "toggle_auto":
         acc.auto = not acc.auto
         _append(acc, "启用自动清理" if acc.auto else "关闭自动清理")
-        _maybe_cleanup(acc)
-    elif action == "grow":
-        acc.used_gb = min(CAPACITY_GB, acc.used_gb + 80)
-        _append(acc, "模拟新增 80 GB 数据")
-        _maybe_cleanup(acc)
-    elif action == "cleanup":
-        if acc.locked:
-            _append(acc, "手动清理跳过：中间文件已锁定")
-        elif acc.used_gb > 700:
-            freed = acc.used_gb - 700
-            acc.used_gb = 700.0
-            _append(acc, f"手动回收 {freed:g} GB（保留受保护成果）")
-        else:
-            _append(acc, "当前无需回收")
+    elif action in ("grow", "cleanup"):
+        raise HTTPException(status_code=501, detail="未接入真实存储管理，无法执行扩容/清理操作")
     else:
         raise HTTPException(status_code=422, detail="未知存储操作")
-    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action=f"storage.{action}", detail={"used_gb": acc.used_gb, "auto": acc.auto, "locked": acc.locked}))
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action=f"storage.{action}", detail={"auto": acc.auto, "locked": acc.locked}))
     db.commit()
     db.refresh(acc)
     return storage_view(db, user)
@@ -114,11 +136,15 @@ def list_firms(db: Session, user: User) -> list[dict]:
         users = db.scalars(select(User).where(User.firm_id == f.id)).all()
         projects = db.scalars(select(Project).where(Project.firm_id == f.id)).all()
         acc = _account(db, f.id)
+        stats = _real_protection(db, f.id)
         admin = next((u for u in users if u.role == "firm_admin"), None)
         out.append({
             "id": f.id, "name": f.name, "member_count": len(users), "project_count": len(projects),
             "admin_name": admin.name if admin else "", "admin_email": admin.email if admin else "",
-            "used_gb": acc.used_gb, "auto": acc.auto, "locked": acc.locked,
+            "used_gb": None, "capacity_gb": None,
+            "protected_gb": stats["protected_gb"], "protected_checkpoints": stats["protected_checkpoints"],
+            "auto": acc.auto, "locked": acc.locked,
+            "simulated": False, "note": NO_DISK_COLLECTION_NOTE,
         })
     return out
 
@@ -141,7 +167,7 @@ def create_firm(db: Session, user: User, payload: dict) -> dict:
     db.flush()
     admin = User(firm_id=firm.id, name=admin_name, email=admin_email, password_hash=hash_password(password), role="firm_admin")
     db.add(admin)
-    db.add(StorageAccount(firm_id=firm.id, used_gb=0, auto=False, locked=False, events=[]))
+    db.add(StorageAccount(firm_id=firm.id, used_gb=0.0, auto=False, locked=False, events=[]))
     db.add(AuditLog(firm_id=None, user_id=user.id, action="firm.create", detail={"firm_id": firm.id, "name": name}))
     db.commit()
     return {"id": firm.id, "name": firm.name, "admin_name": admin.name, "admin_email": admin.email}

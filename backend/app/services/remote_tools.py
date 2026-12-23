@@ -111,7 +111,7 @@ def _resolve_path(scope: RemoteScope, rel: str, *, write: bool = False) -> str:
     if write:
         for root in scope.read_roots:
             if _within(target, root):
-                raise ValueError("训练工程目录是只读参考，不能修改；请写入实验工作目录")
+                raise ValueError("该目录是只读参考（训练工程目录或其他实验工作目录），不能修改；请写入本实验工作目录")
         raise ValueError("只能修改实验工作目录内的文件")
     raise ValueError("路径超出允许范围：只能访问参考训练工程目录或实验工作目录内的路径")
 

@@ -15,8 +15,9 @@ def _draft(tests, rows=None):
 
 
 # ---------------------------------------------------------------- 共享小模块
-def test_default_tests_has_empty_description():
-    assert default_tests() == [["基准测试集", "/data/test", ""]]
+def test_default_tests_is_empty():
+    # 新建草稿默认不预置假测试集，避免真实项目落库 /data/test
+    assert default_tests() == []
 
 
 def test_test_parts_and_make_test_compat():
@@ -117,7 +118,7 @@ def test_draft_and_project_tests_description_api(client, h_admin1, app):
     r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
     assert r.status_code == 200, r.text
     draft_id = r.json()["id"]
-    assert r.json()["tests"] == [["基准测试集", "/data/test", ""]]
+    assert r.json()["tests"] == []
 
     r = client.post(
         f"/api/v1/projects/chat-drafts/{draft_id}/tests", headers=h_admin1,
@@ -151,7 +152,7 @@ def test_draft_and_project_tests_description_api(client, h_admin1, app):
 
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, draft_id)
-        assert d.tests[1] == ["噪声场景", "/data/test_noise", "噪声场景，仅用于最终验收"]
+        assert d.tests[0] == ["噪声场景", "/data/test_noise", "噪声场景，仅用于最终验收"]
         d.status = "closed"  # 防止被其他流程使用；直接构造项目版本验证持久化格式
         db.commit()
 
@@ -216,8 +217,8 @@ def test_confirm_new_project_keeps_descriptions_and_goals_copy_full_item(client,
     r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
     assert r.status_code == 200, r.text
     created = r.json()
-    assert ["基准测试集", "/data/test", ""] in created["tests"]
     assert ["验收集", "/data/test_accept", "仅最终验收"] in created["tests"]
+    assert len(created["tests"]) == 1
 
     # 目标选择测试集（2 元 / 3 元请求均可）复制整条条目，自动带描述
     g = create_goal(

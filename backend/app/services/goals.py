@@ -15,6 +15,7 @@ from app.models import (
     AgentConfig,
     AgentRun,
     AuditLog,
+    Checkpoint,
     Experiment,
     Goal,
     Project,
@@ -40,6 +41,7 @@ from app.services.metric_schema import (
 from app.services.sim import (
     IDEAS,
     desc,
+    direction_name,
     experiment_to_dto,
     fill_goal,
     metric_names,
@@ -272,10 +274,10 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     if cond_names:
         selected_names = {test_parts(t)[0] for t in tests}
         for t in ver.tests:
-            name = test_parts(t)[0]
-            if name in cond_names and name not in selected_names:
+            tname = test_parts(t)[0]
+            if tname in cond_names and tname not in selected_names:
                 tests.append(copy.deepcopy(t))
-                selected_names.add(name)
+                selected_names.add(tname)
     env = db.get(TrainingEnv, project.env_id) if project.env_id else None
     if env is not None and env.owner_id != project.owner_id:
         env = None
@@ -845,7 +847,11 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     for e in live:
         devices.setdefault(e.device, {"device": e.device, "slots": 0, "running": 0})
         devices[e.device]["running"] += 1
-    trend = [{"serial": e.serial, "metrics": e.metrics, "result": e.result, "test_metrics": e.test_metrics} for e in hist if e.metrics]
+    trend = [
+        {"serial": e.serial, "metrics": e.metrics, "result": e.result, "test_metrics": e.test_metrics,
+         "mode": "real" if e.env_id else "sim", "env_id": e.env_id}
+        for e in hist if e.metrics
+    ]
     cur_ver = proj.current_version(db, project)
     tt = goal_task_type(goal)
     defs = goal_metric_defs(goal)
@@ -912,30 +918,65 @@ def experience_data(db: Session, user: User, goal_id: int) -> dict:
     rows = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.goal_id == goal.id).order_by(KnowledgeEntry.id.desc()).limit(300)).all()
     exps = _exps(db, goal)
     by_id = {e.id: e for e in exps}
-    directions = []
-    for k, name in enumerate(IDEAS[a]):
-        items = [r for r in rows if r.experiment_id in by_id and by_id[r.experiment_id].kind == k]
-        directions.append({
-            "kind": k, "name": name, "total": len(items),
+
+    def _dir_of(exp) -> str:
+        return direction_name(goal, exp, db)
+
+    def _item(r) -> dict:
+        e = by_id[r.experiment_id]
+        return {"id": r.id, "code": r.code, "kind": r.kind, "content": r.content, "credibility": r.credibility,
+                "exp_id": r.experiment_id, "serial": e.serial, "result": e.result,
+                "exp_kind_name": _dir_of(e)}
+
+    def _summary(items: list) -> dict:
+        return {
+            "total": len(items),
             "refresh": len([r for r in items if r.kind == "正向经验"]),
             "failed": len([r for r in items if r.kind == "工程 / 资源经验"]),
-            "items": [{"id": r.id, "code": r.code, "kind": r.kind, "content": r.content, "credibility": r.credibility,
-                       "exp_id": r.experiment_id, "serial": by_id[r.experiment_id].serial, "result": by_id[r.experiment_id].result,
-                       "exp_kind_name": IDEAS[a][by_id[r.experiment_id].kind]} for r in items[:30]],
-        })
+            "items": [_item(r) for r in items[:30]],
+        }
+
+    # 模拟实验按领域方向表汇总（保留原公式分组）；真实实验按真实 dispatch idea / 任务书方向汇总
+    directions = []
+    for k, name in enumerate(IDEAS[a]):
+        items = [r for r in rows if r.experiment_id in by_id and not by_id[r.experiment_id].env_id
+                 and by_id[r.experiment_id].kind == k]
+        directions.append({"kind": k, "name": name, **_summary(items)})
+    real_groups: dict[str, list] = {}
+    for r in rows:
+        e = by_id.get(r.experiment_id)
+        if e is None or not e.env_id:
+            continue
+        real_groups.setdefault(_dir_of(e), []).append(r)
+    for label, items in real_groups.items():
+        sample = by_id[items[0].experiment_id]
+        directions.append({"kind": sample.kind, "name": label, "mode": "real", **_summary(items)})
+
+    # checkpoint_reuse：真实模式只认真实 Checkpoint 记录 + 真实 exp.warm；模拟分支保留原统计
+    real_cp_ids = set()
+    if exps:
+        real_cp_ids = set(db.scalars(
+            select(Checkpoint.experiment_id).where(Checkpoint.experiment_id.in_([e.id for e in exps]))
+        ).all())
     protection = []
     for e in exps:
-        if e.metrics and e.state != "running":
+        if not (e.metrics and e.state != "running"):
+            continue
+        if e.env_id:
+            if e.id not in real_cp_ids:
+                continue
+            children = [c for c in exps if c.parent == e.serial and c.warm and c.env_id]
+        else:
             children = [c for c in exps if c.parent == e.serial and c.warm]
-            if children:
-                protection.append({"parent_serial": e.serial, "parent_id": e.id, "used_count": len(children), "protected": True,
-                                   "users": [{"id": c.id, "serial": c.serial, "kind_name": IDEAS[a][c.kind]} for c in children[:12]]})
+        if children:
+            protection.append({"parent_serial": e.serial, "parent_id": e.id, "used_count": len(children), "protected": True,
+                               "users": [{"id": c.id, "serial": c.serial, "kind_name": _dir_of(c)} for c in children[:12]]})
     protection.sort(key=lambda x: -x["used_count"])
     return {
         "directions": directions,
         "entries": [{"id": r.id, "code": r.code, "kind": r.kind, "content": r.content, "credibility": r.credibility,
                      "exp_id": r.experiment_id, "serial": by_id[r.experiment_id].serial,
-                     "direction": IDEAS[a][by_id[r.experiment_id].kind]} for r in rows if r.experiment_id in by_id],
+                     "direction": _dir_of(by_id[r.experiment_id])} for r in rows if r.experiment_id in by_id],
         "checkpoint_reuse": protection,
     }
 
@@ -949,7 +990,8 @@ def experiments_list(db: Session, user: User, goal_id: int, status: str | None =
         items = [e for e in items if (e.result or "") == status]
     if q:
         ql = q.lower()
-        items = [e for e in items if ql in str(e.serial) or ql in (e.note or "").lower() or ql in IDEAS[goal.project.domain][e.kind].lower()]
+        items = [e for e in items if ql in str(e.serial) or ql in (e.note or "").lower()
+                 or ql in direction_name(goal, e, db).lower()]
     items.sort(key=lambda e: e.serial, reverse=True)
     total = len(items)
     page = max(1, page)

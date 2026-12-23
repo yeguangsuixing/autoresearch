@@ -1,5 +1,19 @@
 import type { GoalCondition, MetricDef, TestItem, TestKind, TestKindOption } from '../api/types'
 
+/**
+ * 统一时间展示：后端 DTO 输出东八区时间（形如 2026-12-23 17:20:26，可能用 T 分隔或带毫秒）。
+ * 保证输出带日期，避免只看到时分秒；无法识别时原样返回。
+ * short=true 输出「12-23 17:20:26」（消息列表场景），否则「2026-12-23 17:20:26」。
+ */
+export function fmtDateTime(value?: string | null, opts: { short?: boolean } = {}): string {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(text)
+  if (!m) return text
+  const clock = `${m[4]}:${m[5]}:${m[6] ?? '00'}`
+  return opts.short ? `${m[2]}-${m[3]} ${clock}` : `${m[1]}-${m[2]}-${m[3]} ${clock}`
+}
+
 export function ratioOf(rows: any[], row: any): string {
   const weight = (r: any) => Number(Array.isArray(r) ? r[3] || 0 : r.weight || 0)
   const total = rows.reduce((s, r) => s + weight(r), 0)

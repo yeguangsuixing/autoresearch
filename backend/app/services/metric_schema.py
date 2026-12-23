@@ -35,10 +35,6 @@ DEFAULT_METRIC_NAMES = {
     "wake_word": ["唤醒率 %", "误唤醒次数"],
     "asr": ["WER %", "CER %"],
 }
-DEFAULT_BASE_METRICS = {
-    "wake_word": [86.0, 16.0],
-    "asr": [22.0, 11.0],
-}
 
 
 def _def(key, name, label, unit, direction, decimals, fmt, test_metric="", test_kind="", aggregate="avg", summable=False) -> dict:

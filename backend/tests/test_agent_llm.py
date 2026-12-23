@@ -138,6 +138,57 @@ def test_llm_client_timeout_and_bad_body():
         client.chat([{"role": "user", "content": "x"}])
 
 
+def test_llm_client_retries_empty_content_then_succeeds():
+    """上游偶发空回复（finish_reason=stop 且 content 为空）应重试一次后成功。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json=chat_body("ok"))
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=1, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    assert client.chat([{"role": "user", "content": "x"}])["content"] == "ok"
+    assert calls["n"] == 2
+
+
+def test_llm_stream_retries_empty_content_then_succeeds():
+    """流式：一个文本都没产出时（空回复）同样重试。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n',
+            )
+        return httpx.Response(200, json=chat_body("恢复"))
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=1, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    done = [data for kind, data in client.chat_stream([{"role": "user", "content": "x"}]) if kind == "done"]
+    assert done and done[0]["content"] == "恢复"
+    assert calls["n"] == 2
+
+
+def test_llm_empty_content_truncated_is_not_retried():
+    """finish_reason=length（被 max_tokens 截断）导致的空回复重试也没用，直接报可操作的错误。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": "   "}, "finish_reason": "length"}]})
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=2, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError) as ei:
+        client.chat([{"role": "user", "content": "x"}])
+    assert ei.value.retryable is False
+    assert "max_output_tokens" in ei.value.message
+    assert calls["n"] == 1
+
+
 def test_chat_json_falls_back_when_response_format_unsupported():
     seen: list[dict] = []
 
@@ -805,7 +856,7 @@ def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, 
         ["主训练集", "语音", "/data/train", 3.0, 0, ""],
         ["增强集", "合成", "/data/aug", 1.0, 1, "固定种子扩增"],
     ]
-    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise", ""]]
+    assert draft["tests"] == [["噪声场景", "/data/test_noise", ""]]
     assert draft["values"][3] == "已登记训练目录，验证与测试集独立固定"
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "主训练集权重改成 5，噪声测试集目录换成 /data/test_noise_v2"})
@@ -818,13 +869,13 @@ def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, 
     draft = events[-1]["draft"]
     assert draft["rows"][0] == ["主训练集", "语音", "/data/train", 5.0, 0, ""]
     assert draft["rows"][1][3] == 1.0
-    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise_v2", ""]]
+    assert draft["tests"] == [["噪声场景", "/data/test_noise_v2", ""]]
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "测试集用 /data/train"})
     result = next(e for e in events if e["type"] == "tool_result")
     assert result["ok"] is False and "未采纳：测试集" in result["summary"] and "与训练数据目录相同" in result["summary"]
     draft = events[-1]["draft"]
-    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise_v2", ""]]
+    assert draft["tests"] == [["噪声场景", "/data/test_noise_v2", ""]]
     assert draft["rows"][0][3] == 5.0
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "训练集只保留零权重数据"})
@@ -891,7 +942,7 @@ def test_read_profile_tool_returns_draft_state(client, h_admin1, app, install_ll
     result_ev = next(e for e in events if e["type"] == "tool_result")
     assert result_ev["ok"] is True and result_ev["purpose"] == "核对当前训练集与测试集"
     assert "训练目录" in result_ev["summary"] and "测试集" in result_ev["summary"]
-    assert result_ev["summary"] == "已填 1/6 项 · 2 个训练目录 · 2 个测试集"
+    assert result_ev["summary"] == "已填 1/6 项 · 2 个训练目录 · 1 个测试集"
     done = events[-1]
     assert done["type"] == "done"
     tool_ui = next(
@@ -1585,7 +1636,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
             ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
             assert ws_run is not None and ws_run.status == "ok"
             assert ws_run.result["files"] == ["config.yaml", "notes/plan.md"] and ws_run.result["rounds"] == 5
-            assert "训练工程目录是只读参考，不能修改" in (ws_run.prompt or "") and "只能修改实验工作目录内的文件" in (ws_run.prompt or "")
+            assert "该目录是只读参考（训练工程目录或其他实验工作目录）" in (ws_run.prompt or "") and "请写入本实验工作目录" in (ws_run.prompt or "")
 
         report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
         assert report["experiment"]["workspace"] == str(ws)

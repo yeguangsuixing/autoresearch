@@ -59,8 +59,8 @@
       <template v-if="baselineGoal">
         <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
         <p v-if="!hasBaseline(baselineGoal)" class="muted" data-testid="overview-no-baseline">尚无基线实验</p>
-        <table v-else>
-          <thead><tr><th>项目指标</th><th>基线值</th><th>目标要求</th></tr></thead>
+        <table v-if="baselineGoal.metric_names.length">
+          <thead><tr><th>项目指标</th><th>项目基线值</th><th>目标要求</th></tr></thead>
           <tbody>
             <tr v-for="(n, i) in baselineGoal.metric_names" :key="i">
               <td>{{ n }}</td>
@@ -102,10 +102,9 @@ function bestItem(g: any, n: string, i: number): string {
   return `${n} ${bestValue(g, i)}`
 }
 
-/** 基线对话框取项目基线；旧响应缺少 base_metrics 时回退到当前最佳 */
+/** 基线对话框只取项目基线 base_metrics；字段缺失时不回退到当前最佳（best），缺失值显示「未测量」 */
 function baselineValues(g: any): Array<number | null | undefined> {
-  if (Array.isArray(g?.base_metrics) && g.base_metrics.length) return g.base_metrics
-  return Array.isArray(g?.best) ? g.best : []
+  return Array.isArray(g?.base_metrics) ? g.base_metrics : []
 }
 
 function hasBaseline(g: any): boolean {

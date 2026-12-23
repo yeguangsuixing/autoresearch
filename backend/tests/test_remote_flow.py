@@ -383,11 +383,28 @@ def _get_report(client, headers, exp_id: int) -> dict:
     return r.json()
 
 
-def _start_paused_goal(client, headers, project_id: int, *, target, name="远端训练目标") -> int:
+def _seed_plan_idea(app, goal_id: int, *, title="远端真实方向", change="按协调者方向调整训练配置"):
+    """真实模式必须来自真实方向（协调者指派或 Agent 规划）；测试用 Agent 规划记录提供方向。"""
+    from app.models import AgentRun
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        db.add(AgentRun(
+            firm_id=goal.firm_id, goal_id=goal.id, user_id=goal.project.owner_id, kind="plan", status="ok",
+            result={"ideas": [{
+                "title": title, "direction": "", "kind": None, "change": change,
+                "hypothesis": "", "rationale": "", "risk": "",
+            }]},
+        ))
+        db.commit()
+
+
+def _start_paused_goal(app, client, headers, project_id: int, *, target, name="远端训练目标") -> int:
     """创建目标并启动（派发 exp-000001），随即暂停：tick 仍会轮询真实实验，但不会在失败后补派新实验。"""
     goal = create_goal(client, headers, project_id, name=name, target=target, concurrency=1)
     assert goal["n"] == 1
     gid = goal["id"]
+    _seed_plan_idea(app, gid)
     r = client.post(f"/api/v1/goals/{gid}/start", headers=headers)
     assert r.status_code == 200, r.text
     body = r.json()
@@ -429,11 +446,14 @@ def test_real_training_success_full_flow(client, h_member1, app, ssh_server, fas
     goal = create_goal(client, h_member1, project["id"], name="真实训练成功目标", target=[96, None, None], concurrency=1)
     gid = goal["id"]
     assert goal["n"] == 1
+    _seed_plan_idea(app, gid)
     r = client.post(f"/api/v1/goals/{gid}/start", headers=h_member1)
     assert r.status_code == 200, r.text
     started = r.json()
     assert started["state"] == "研究中" and len(started["live"]) == 1
     assert started["live"][0]["serial"] == 1 and started["live"][0]["mode"] == "real"
+    # 真实实验方向名来自真实规划 / dispatch，不使用 IDEAS 模板名
+    assert started["live"][0]["kind_name"] == "远端真实方向"
 
     exp = _run_until_experiment_done(app, client, h_member1, gid, serial=1)
     assert exp["state"] == "completed"
@@ -504,6 +524,8 @@ def test_real_training_success_full_flow(client, h_member1, app, ssh_server, fas
     assert curve["metric"] == names[0]
     assert [point["epoch"] for point in curve["points"]] == [1, 2, 3]
     assert [point["val"] for point in curve["points"]] == series[names[0]]
+    # 真实远端没有训练集曲线：只输出真实 val，不伪造 train
+    assert all("train" not in point for point in curve["points"])
     log_block = next(block for block in result_blocks if block["type"] == "log")
     log_text = "\n".join(log_block["lines"])
     assert "epoch 1/3 loss=0.500" in log_text
@@ -516,7 +538,7 @@ def test_real_training_nonzero_exit_code_fails(client, h_member1, app, ssh_serve
     env, project, names = _bootstrap_remote_flow(
         client, h_member1, ssh_server, train_template=_TRAIN_FAIL, final=None, project_name="远端失败项目"
     )
-    gid = _start_paused_goal(client, h_member1, project["id"], target=[99.9, None, None], name="非零退出码目标")
+    gid = _start_paused_goal(app, client, h_member1, project["id"], target=[99.9, None, None], name="非零退出码目标")
     exp = _run_until_experiment_done(app, client, h_member1, gid, serial=1)
 
     assert exp["state"] == "completed" and exp["mode"] == "real"
@@ -566,7 +588,7 @@ def test_real_training_missing_metrics_fails(client, h_member1, app, ssh_server,
         client, h_member1, ssh_server, train_template=_TRAIN_MISSING_METRICS, final=None,
         project_name="远端缺指标项目",
     )
-    gid = _start_paused_goal(client, h_member1, project["id"], target=[99.9, None, None], name="缺失指标目标")
+    gid = _start_paused_goal(app, client, h_member1, project["id"], target=[99.9, None, None], name="缺失指标目标")
     exp = _run_until_experiment_done(app, client, h_member1, gid, serial=1)
 
     assert exp["state"] == "completed" and exp["mode"] == "real"
@@ -659,6 +681,7 @@ def test_terminate_goal_interrupts_remote_experiment(client, h_member1, app, ssh
         client, h_member1, ssh_server, train_template=_TRAIN_LONG, final=None, project_name="远端终止项目"
     )
     gid = create_goal(client, h_member1, project["id"], name="终止目标", target=[99.9, None, None], concurrency=1)["id"]
+    _seed_plan_idea(app, gid)
     r = client.post(f"/api/v1/goals/{gid}/start", headers=h_member1)
     assert r.status_code == 200, r.text
     started = r.json()

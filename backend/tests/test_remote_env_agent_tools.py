@@ -671,6 +671,11 @@ def test_draft_confirm_binds_env_to_new_project(client, h_admin1, app, install_l
     configure_agent(client, h_admin1)
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     _fill_draft(client, h_admin1, draft["id"])
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{draft['id']}/tests", headers=h_admin1,
+        json={"name": "验收集", "path": "/data/test_accept"},
+    )
+    assert r.status_code == 200, r.text
     args = {
         "name": "绑定环境", "host": "10.1.1.1", "username": "trainer", "password": "bind-pw",
         "remote_root": "/data/orbit", "reference_dir": "/data/ref", "test": False, "purpose": "配置运行环境",
@@ -797,12 +802,20 @@ def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_l
         {"name": "config.yaml", "is_dir": False, "size": 8},
     ]
     fake_remote.listdir_map["/data/ref-project"] = [{"name": "train.py", "is_dir": False, "size": 10}]
+    sibling_dir = f"/data/orbit/p{project['id']}/g{goal_dto['id'] + 1}/exp-000007"
+    fake_remote.listdir_map[sibling_dir] = [
+        {"name": "train.py", "is_dir": False, "size": 10},
+        {"name": "notes.md", "is_dir": False, "size": 5},
+    ]
     fake_remote.run_result = remote_ssh.RemoteResult(0, '{"name": "准确率", "value": 0.91}\n', "", "SHA256:FP-ENV-1")
 
     steps = [
         ("list_files", {"path": "/data/ref-project", "purpose": "查看参考训练工程"}, "ws1"),
+        ("list_files", {"path": sibling_dir, "purpose": "借鉴同项目其他实验"}, "ws1b"),
+        ("write_file", {"path": f"{sibling_dir}/train.py", "content": "x = 1\n", "purpose": "尝试修改其他实验"}, "ws1c"),
         ("write_file", {"path": "/data/ref-project/hack.py", "content": "x = 1\n", "purpose": "尝试修改参考工程"}, "ws2"),
-        ("write_file", {"path": "../escape.txt", "content": "x = 1\n", "purpose": "尝试越界写入"}, "ws3"),
+        ("write_file", {"path": "../escape.txt", "content": "x = 1\n", "purpose": "尝试写到同项目其他目录"}, "ws3"),
+        ("write_file", {"path": "/etc/evil.txt", "content": "x = 1\n", "purpose": "尝试越界写入"}, "ws3b"),
         ("write_file", {"path": "orbit_metrics.py", "content": METRICS_SCRIPT, "purpose": "写入指标采集脚本"}, "ws4"),
         ("run_bash", {"command": "python orbit_metrics.py", "purpose": "验证指标脚本"}, "ws5"),
     ]
@@ -859,8 +872,16 @@ def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_l
     assert "orbit_metrics.py" in prompts[0]
     assert "远端训练机" in run_prompt and remote_dir in run_prompt
     assert "train.py" in tool_outputs["ws1"]
+    # 同项目其他实验工作目录可只读查看（借鉴经验），但不可写
+    assert "train.py" in tool_outputs["ws1b"] and "notes.md" in tool_outputs["ws1b"]
+    assert "只读参考" in tool_outputs["ws1c"]
     assert "只读参考" in tool_outputs["ws2"]
-    assert "只能修改实验工作目录内的文件" in tool_outputs["ws3"]
+    sibling_root = f"/data/orbit/p{project['id']}"
+    assert sibling_root in prompts[0] and "同项目其他实验工作目录" in prompts[0]
+    assert sibling_root in run_prompt
+    # ../escape.txt 归一化后落在同项目目录内，同样只读；真正越界（项目外）才是「只能修改实验工作目录」
+    assert "只读参考" in tool_outputs["ws3"]
+    assert "只能修改实验工作目录内的文件" in tool_outputs["ws3b"]
     assert "退出码 0" in tool_outputs["ws5"] and "准确率" in tool_outputs["ws5"]
 
     # 写入只落在远端实验工作目录；参考目录与越界路径未被写入
@@ -868,6 +889,7 @@ def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_l
     assert fake_remote.files[f"{remote_dir}/orbit_metrics.py"] == METRICS_SCRIPT.encode("utf-8")
     assert "/data/ref-project/hack.py" not in fake_remote.files
     assert remote_dir in fake_remote.listdir_calls and "/data/ref-project" in fake_remote.listdir_calls
+    assert sibling_dir in fake_remote.listdir_calls
 
     # run_bash 走远端 remote_tools：加载激活命令、进入远端工作目录
     assert len(fake_remote.run_calls) == 1

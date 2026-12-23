@@ -251,8 +251,8 @@ export interface GoalDetail {
   max_concurrency: number
   device_usage: { device: string; slots: number; running: number }[]
   live: ExperimentDTO[]
-  /** 趋势点指标；未测量项为 null（趋势图跳过这些点） */
-  trend: { serial: number; metrics: (number | null)[]; result: string | null }[]
+  /** 趋势点指标；未测量项为 null（趋势图跳过这些点）；mode 由后端补充（缺省未知） */
+  trend: { serial: number; metrics: (number | null)[]; result: string | null; mode?: 'sim' | 'real' }[]
   log: string[]
   can_intervene: boolean
   can_revise: boolean
@@ -346,7 +346,7 @@ export interface OverviewGoal extends GoalSummary {
   mine: boolean
   share: boolean
   live: ExperimentDTO[]
-  trend: { serial: number; metrics: (number | null)[] }[]
+  trend: { serial: number; metrics: (number | null)[]; mode?: 'sim' | 'real' }[]
 }
 
 export interface GraphNode {
@@ -362,6 +362,8 @@ export interface GraphNode {
   progress?: number
   parent_serial?: number
   warm?: boolean
+  /** 实验运行模式（后端补充，缺省未知） */
+  mode?: 'sim' | 'real'
   title: string
 }
 
@@ -435,6 +437,9 @@ export interface ReportData {
 
 export interface ReviewData {
   scope: string
+  /** 后端新增：是否为模拟模板/模拟实验改动 */
+  simulated?: boolean
+  mode?: 'sim' | 'real' | string
   query: string
   experiment: { id: number; serial: number; kind_name: string }
   stats: { files: number; additions: number; deletions: number; total_files: number; total_additions: number; total_deletions: number }
@@ -619,6 +624,35 @@ export interface ExperimentAgentContext {
   compactions?: number
 }
 
+/** 实验 Agent 可用工具（GET /experiments/{id}/agent-trace 的 tools 项） */
+export interface ExperimentAgentTool {
+  name: string
+  description?: string
+  /** 工具参数 JSON Schema；后端可能缺省 */
+  parameters?: Record<string, any>
+}
+
+/** 实验 Agent 运行参数（字段都可能缺省） */
+export interface ExperimentAgentParams {
+  temperature?: number
+  max_output_tokens?: number
+  max_tool_rounds?: number
+  context_tokens?: number
+  compact_ratio?: number
+}
+
+/** 实验 Agent 运行环境与轮次统计（字段都可能缺省） */
+export interface ExperimentAgentRuntime {
+  mode?: 'remote' | 'local' | string
+  env?: string
+  workspace?: string
+  source?: string
+  test_env?: string
+  rounds?: number
+  tool_calls?: number
+  duration_ms?: number
+}
+
 /** 实验 Agent 执行过程 trace */
 export interface ExperimentAgentTrace {
   experiment_id: number
@@ -631,6 +665,16 @@ export interface ExperimentAgentTrace {
   finished_at?: string | null
   summary?: string
   error?: string
+  /** 完整 system prompt 原文（后端新增，可能缺省） */
+  system_prompt?: string
+  /** 首轮 user 消息原文（后端新增，可能缺省） */
+  user_prompt?: string
+  /** 可用工具清单（后端新增，可能缺省） */
+  tools?: ExperimentAgentTool[]
+  /** 运行参数（后端新增，可能为 null） */
+  params?: ExperimentAgentParams | null
+  /** 运行环境与轮次统计（后端新增，可能为 null） */
+  runtime?: ExperimentAgentRuntime | null
   context?: ExperimentAgentContext | null
   events: ExperimentAgentEvent[]
 }

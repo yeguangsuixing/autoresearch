@@ -69,7 +69,7 @@ def test_update_profile_owner_success(client, h_admin1, app):
     assert project["version"] == 2 and project["dataset_version"] == 2
     prev_dataset = copy.deepcopy(project["dataset"])
     prev_tests = copy.deepcopy(project["tests"])
-    assert len(prev_tests) == 2
+    assert len(prev_tests) == 1
     with app.state.session_factory() as db:
         prev_ver = db.get(ProjectConfigVersion, db.get(Project, pid).current_version_id)
         prev_brief = prev_ver.brief

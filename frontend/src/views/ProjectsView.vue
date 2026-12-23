@@ -28,7 +28,11 @@
           <h2 style="margin: 0">{{ p.name }}</h2>
           <span class="tag" :class="p.share ? 'best' : 'gray'">{{ p.share ? '企业共享' : '私有' }}</span>
         </div>
-        <small>{{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ projTypeLabel(p) }} · CPU 基线</small>
+        <small>
+          {{ p.owner_name }} · v{{ p.version }} · 数据 D{{ p.dataset_version }} · {{ projTypeLabel(p) }}
+          <template v-if="projEnvLabel(p)"> · {{ projEnvLabel(p) }}</template>
+          <span v-if="projIsSim(p)" class="tag gray" data-testid="project-sim-tag" style="margin-left: 4px">模拟模式</span>
+        </small>
         <p style="margin: 4px 0">
           {{ (p.metric_keys || []).map((k, i) => metricSummaryItem(p, k, i)).join('　') }}
         </p>
@@ -82,6 +86,22 @@ function domainLabel(domain: number) {
 /** 项目类型标签：新 DTO 提供 task_type_label（如「语音唤醒」），缺省回退领域名 */
 function projTypeLabel(p: any): string {
   return p?.task_type_label || domainLabel(p?.domain ?? 0)
+}
+
+/** 项目运行环境与计算资源：仅展示真实绑定/探测结果，不再写死「CPU 基线」 */
+function projEnvLabel(p: any): string {
+  const ro: any = p?.resource_options || null
+  const name = p?.env?.name || ro?.env_name || (p?.env_id !== undefined && p?.env_id !== null ? `环境 #${p.env_id}` : '')
+  if (!name) return ''
+  if (ro?.mode === 'ssh' && ro.probed) {
+    return `运行环境 ${name} · ${ro.has_gpu ? 'GPU' : 'CPU'}`
+  }
+  return `运行环境 ${name}`
+}
+
+/** 仅在资源信息明确返回 mode=sim 时标注模拟模式；缺失时不断言 */
+function projIsSim(p: any): boolean {
+  return p?.resource_options?.mode === 'sim'
 }
 
 /** 项目卡片上的指标摘要：有 metric_defs 时按新格式（含方向/单位/小数位），否则保持 legacy 显示；基线为 null 显示「未测量」 */
@@ -142,8 +162,14 @@ async function editProject(id: number) {
   }
 }
 
-function openTarget(p: Project) {
-  targetProject.value = p
+async function openTarget(p: Project) {
+  // 列表项可能不含 resource_options，打开前取完整项目详情，避免目标弹窗误判环境/资源
+  try {
+    const detail = await api.get<Project>(`/projects/${p.id}`)
+    targetProject.value = detail ? { ...p, ...detail } : p
+  } catch {
+    targetProject.value = p
+  }
   targetOpen.value = true
 }
 
