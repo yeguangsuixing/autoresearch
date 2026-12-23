@@ -21,11 +21,44 @@ const spans = computed(() => (props.goal.slot_history ?? []).map(x => {
   const b = live ? now.value : Date.parse(x.end || '')
   return { ...x, a, b, live }
 }).filter(x => Number.isFinite(x.a) && Number.isFinite(x.b) && x.b >= x.a && x.slot > 0))
-const axis = computed(() => {
+const bounds = computed(() => {
   const end = spans.value.reduce((m,x) => Math.max(m,x.b), 0) || now.value
   const start = hours.value ? end - hours.value * 3600000 : Math.min(end-1000, spans.value.reduce((m,x)=>Math.min(m,x.a),end))
   return {start,end}
 })
+const cursor = ref<number | null>(null)
+const axis = computed(() => {
+  const range = bounds.value
+  if (!hours.value || cursor.value === null) return range
+  const end = Math.min(range.end, cursor.value)
+  return { start: end - hours.value * 3600000, end }
+})
+let drag: { id:number; x:number; end:number; width:number; moved:boolean } | null = null
+let suppress = false
+function startPan(e: PointerEvent) {
+  if (e.button !== 0 || drag) return
+  suppress = false
+  const width = (e.currentTarget as HTMLElement).querySelector('.track')?.clientWidth
+  if (width && hours.value) drag = {id:e.pointerId,x:e.clientX,end:axis.value.end,width,moved:false}
+}
+function movePan(e: PointerEvent) {
+  if (!drag || drag.id !== e.pointerId) return
+  const dx = e.clientX - drag.x
+  if (!drag.moved && Math.abs(dx) < 5) return
+  if (!drag.moved) (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  drag.moved = suppress = true
+  const span = hours.value * 3600000
+  const earliest = spans.value.reduce((m,x)=>Math.min(m,x.a),bounds.value.end)
+  const next = Math.max(earliest + span, drag.end - dx * span / drag.width)
+  cursor.value = next >= bounds.value.end ? null : next
+}
+function stopPan(e: PointerEvent) {
+  if (drag?.id === e.pointerId) drag = null
+}
+function guard(e:MouseEvent) {
+  if (suppress && e.detail) { e.stopPropagation(); e.preventDefault() }
+  suppress = false
+}
 const rows = computed(() => {
   const {start,end} = axis.value
   const items = spans.value.filter(x=>x.b>=start && x.a<=end)
@@ -47,13 +80,15 @@ const rows = computed(() => {
   <details open class="panel timeline">
     <summary>槽位占用时间图</summary>
     <div class="legend">
-      <select v-model="hours" aria-label="槽位时间范围">
+      <select v-model="hours" @change="cursor=null" aria-label="槽位时间范围">
         <option v-for="h in [1,6,24,168,0]" :key="h" :value="h">{{ h ? h+' 小时' : '全部历史' }}</option>
       </select>
+      <button v-if="cursor!==null" type="button" @click="cursor=null">回到最新</button>
+      <small>{{hours ? '左右拖动查看历史' : '全部历史 · 选择时间范围可拖动'}}</small>
       <span>🟢 运行中　🔵 已结束　🟠 失败或中断</span>
       <small>按派发至结束计时 · 截至最近活动 · 东八区</small>
     </div>
-    <div v-if="spans.length" class="chart">
+    <div v-if="spans.length" class="chart" :class="{pannable:hours}" @pointerdown="startPan" @pointermove="movePan" @pointerup="stopPan" @pointercancel="stopPan" @lostpointercapture.self="stopPan" @click.capture="guard">
       <div class="line axis"><span>槽号</span><div class="ticks"><span v-for="n in [0,1,2]" :key="n">{{ time(axis.start+(axis.end-axis.start)*n/2) }}</span></div></div>
       <div v-for="r in rows" :key="r.slot" class="line">
         <b :class="{held:goal.held.includes(r.slot)}">#{{ r.slot }} {{ goal.held.includes(r.slot)?'冻结':'' }}</b>
@@ -80,4 +115,6 @@ summary{cursor:pointer;font-weight:600}
 .track .active{background:#087b62}.track .stop{background:#b94e16}
 .track button:hover,.track button:focus-visible{z-index:1;outline:2px solid #172641;outline-offset:-2px}
 .held{color:#ae520b}
+.pannable{touch-action:pan-y;user-select:none;cursor:grab}
+.pannable:active,.pannable:active button{cursor:grabbing}
 </style>
