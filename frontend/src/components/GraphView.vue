@@ -26,7 +26,7 @@
           :data-node-status="n.status"
           @click.stop="onNodeClick(n)"
         >
-          <title>{{ n.title }}</title>
+          <title>{{ nodeTitle(n) }}</title>
           <circle v-if="n.status === 'top'" class="ring" r="24" />
           <circle class="node" :r="radius(n)" />
           <circle
@@ -45,6 +45,29 @@
             {{ n.type === 'base' ? '基线' : n.label }}
           </text>
           <text class="nval" :y="n.type === 'ghost' ? 31 : 36">{{ n.primary_value }}</text>
+          <g
+            v-if="condSummary(n)"
+            class="ncond"
+            :class="'ncond-' + condSummary(n)!.cls"
+            :data-testid="`graph-node-cond-${n.key}`"
+            transform="translate(15,-15)"
+          >
+            <rect class="ncond-bg" x="-10" y="-7" width="20" height="13" rx="6.5" />
+            <text class="ncond-text" y="2.4" text-anchor="middle">{{ condSummary(n)!.passed }}/{{ condSummary(n)!.total }}</text>
+          </g>
+          <g v-if="condDots(n).length" class="ncond-dots" :data-testid="`graph-node-cond-dots-${n.key}`">
+            <circle
+              v-for="(c, ci) in condDots(n)"
+              :key="ci"
+              class="cond-dot"
+              :class="c.cls"
+              :cx="(ci - (condDots(n).length - 1) / 2) * 7"
+              :cy="n.type === 'ghost' ? 30 : 45"
+              r="2.4"
+            >
+              <title>{{ c.title }}</title>
+            </circle>
+          </g>
         </g>
       </g>
     </svg>
@@ -78,6 +101,61 @@ let resizeObserver: ResizeObserver | null = null
 
 function radius(n: GraphNode): number {
   return n.type === 'ghost' ? 16 : n.type === 'base' ? 20 : 19
+}
+
+interface CondSummary {
+  passed: number
+  total: number
+  cls: 'ok' | 'warn' | 'fail'
+}
+
+/** 实验节点的目标条件满足徽标（k/n）；base/ghost 或未设置条件时返回 null */
+function condSummary(n: GraphNode): CondSummary | null {
+  const x = n as any
+  const total = Number(x.condition_total || 0)
+  if (!(total > 0)) return null
+  const passed = Math.max(0, Math.min(total, Number(x.condition_passed || 0)))
+  const cls = passed >= total ? 'ok' : passed <= 0 ? 'fail' : 'warn'
+  return { passed, total, cls }
+}
+
+function condDots(n: GraphNode): { cls: string; title: string }[] {
+  const conds = (n as any).conditions
+  if (!Array.isArray(conds) || !conds.length) return []
+  return conds.map((c: any) => {
+    const missing = !!c.missing || c.actual === null || c.actual === undefined
+    const cls = missing ? 'missing' : c.satisfied ? 'satisfied' : 'unsatisfied'
+    const actual = missing ? '无数据' : `${c.actual}${c.unit || ''}`
+    const req = `${c.op || ''} ${c.value}${c.unit || ''}`.trim()
+    const mark = missing ? '—' : c.satisfied ? '✓' : '✗'
+    return { cls, title: `${c.text || ''}：${actual} / 要求 ${req} ${mark}` }
+  })
+}
+
+/** 节点悬停提示：原 title + 各条件实测/要求 + 测试集指标明细（若后端提供） */
+function nodeTitle(n: GraphNode): string {
+  const x = n as any
+  const lines: string[] = []
+  if (n.title) lines.push(String(n.title))
+  const conds = Array.isArray(x.conditions) ? x.conditions : []
+  for (const c of conds) {
+    const missing = !!c.missing || c.actual === null || c.actual === undefined
+    const actual = missing ? '无数据' : `${c.actual}${c.unit || ''}`
+    const req = `${c.op || ''} ${c.value}${c.unit || ''}`.trim()
+    const mark = missing ? '—' : c.satisfied ? '✓' : '✗'
+    lines.push(`${c.text || ''}：${actual} / 要求 ${req} ${mark}`)
+  }
+  const tm = x.test_metrics
+  if (tm && typeof tm === 'object' && !Array.isArray(tm)) {
+    const parts = Object.entries(tm).map(([test, vals]: [string, any]) => {
+      const inner = vals && typeof vals === 'object'
+        ? Object.entries(vals).map(([k, v]) => `${k}=${v}`).join(' ')
+        : String(vals)
+      return `${test}: ${inner}`
+    })
+    if (parts.length) lines.push('测试集指标 ' + parts.join('；'))
+  }
+  return lines.join('\n')
 }
 
 function onNodeClick(n: GraphNode) {
@@ -190,5 +268,42 @@ onBeforeUnmount(() => {
   padding: 24px;
   text-align: center;
   pointer-events: none;
+}
+.ncond-bg {
+  fill: #0b7a58;
+  stroke: #fff;
+  stroke-width: 1.2;
+}
+.ncond-ok .ncond-bg {
+  fill: #0b7a58;
+}
+.ncond-warn .ncond-bg {
+  fill: #c67c10;
+}
+.ncond-fail .ncond-bg {
+  fill: #c74a3a;
+}
+.ncond-text {
+  font-size: 8.5px;
+  fill: #fff;
+  font-weight: 700;
+  text-anchor: middle;
+  pointer-events: none;
+  font-family: system-ui, sans-serif;
+}
+.cond-dot.satisfied {
+  fill: #19a974;
+  stroke: #fff;
+  stroke-width: 0.8;
+}
+.cond-dot.unsatisfied {
+  fill: #d9534f;
+  stroke: #fff;
+  stroke-width: 0.8;
+}
+.cond-dot.missing {
+  fill: #b8c4d4;
+  stroke: #fff;
+  stroke-width: 0.8;
 }
 </style>

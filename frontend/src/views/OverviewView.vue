@@ -31,7 +31,7 @@
       </div>
       <small>{{ g.name }}　/　{{ g.desc }}　·　历史 {{ g.hist_count }} 个实验　·　{{ g.mine ? '我的项目' : '企业共享' }}</small>
       <div class="row" style="margin-top: 5px">
-        <small>当前最佳：{{ g.metric_names.map((n, i) => `${n} ${shortVal(g.domain, i, g.best[i])}`).join(' · ') }}</small>
+        <small>当前最佳：{{ g.metric_names.map((n, i) => bestItem(g, n, i)).join(' · ') }}</small>
         <small v-if="g.held.length" class="side-warn">冻结 {{ g.held.length }} 槽</small>
       </div>
       <div v-if="g.guide" class="draft-banner" style="margin-top: 8px">后续指导：{{ g.guide }}</div>
@@ -62,8 +62,8 @@
           <tbody>
             <tr v-for="(n, i) in baselineGoal.metric_names" :key="i">
               <td>{{ n }}</td>
-              <td>{{ shortVal(baselineGoal.domain, i, baselineGoal.best[i]) }}</td>
-              <td>{{ baselineGoal.target[i] === null ? '—' : (i === 2 ? '≤ ' : '≥ ') + shortVal(baselineGoal.domain, i, baselineGoal.target[i]) }}</td>
+              <td>{{ bestValue(baselineGoal, i) }}</td>
+              <td>{{ goalTargetText(baselineGoal, i) }}</td>
             </tr>
           </tbody>
         </table>
@@ -82,7 +82,25 @@ import GraphView from '../components/GraphView.vue'
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import { useAuthStore } from '../stores/auth'
-import { errText, shortVal, stateClass } from '../utils/format'
+import { errText, stateClass } from '../utils/format'
+import { formatMetricValue, metricOp } from '../utils/metricFormat'
+
+/** 单个指标的展示文本：有 metric_defs 按新格式，否则回退 legacy shortVal */
+function bestValue(g: any, i: number): string {
+  const def = Array.isArray(g?.metric_defs) ? g.metric_defs[i] : undefined
+  return formatMetricValue(def, g?.best?.[i], { domain: g?.domain, index: i })
+}
+
+function bestItem(g: any, n: string, i: number): string {
+  return `${n} ${bestValue(g, i)}`
+}
+
+function goalTargetText(g: any, i: number): string {
+  const t = g?.target?.[i]
+  if (t === null || t === undefined) return '—'
+  const def = Array.isArray(g?.metric_defs) ? g.metric_defs[i] : undefined
+  return `${metricOp(def, { domain: g?.domain, index: i })} ${formatMetricValue(def, t, { domain: g?.domain, index: i })}`
+}
 
 const router = useRouter()
 const auth = useAuthStore()
