@@ -34,7 +34,10 @@ def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests
         r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/messages", json={"text": text})
         assert r.status_code == 200, r.text
     for t in tests or []:
-        r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/tests", json={"name": t[0], "path": t[1]})
+        body = {"name": t[0], "path": t[1]}
+        if len(t) > 2:
+            body["description"] = t[2]
+        r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/tests", json=body)
         assert r.status_code == 200, r.text
     r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/confirm", json={})
     assert r.status_code == 200, r.text
@@ -176,7 +179,10 @@ def test_agent_settings_and_prompts(session, base_url):
     assert session.page.locator("#opt-compact-ratio").input_value() == "0.75"
     assert session.page.locator("#opt-thinking").input_value() == "default"
     assert session.page.locator("#opt-tool-rounds").input_value() == "0"
-    assert "训练工程目录（只读参考）" in session.page.locator('label:has(#workspace-root)').inner_text()
+    # 个人设置不再提供「训练工程目录（workspace_root）」输入
+    assert session.page.locator("#workspace-root").count() == 0
+    settings_dialog = session.page.locator('[data-testid="save-agent"]').locator("xpath=ancestor::div[contains(@class,'el-dialog')]").first
+    assert "训练工程目录" not in settings_dialog.inner_text()
     session.tid("save-agent").click()
     session.tid("save-agent").wait_for(state="hidden")
     session.wait_tid_text("open-settings", "orbit-demo")

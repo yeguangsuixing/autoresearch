@@ -15,8 +15,9 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.services import prompts, training_env
+from app.services import prompts, remote_ssh, training_env
 from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
+from app.services.test_sets import make_test, test_parts
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
 VISION_WORDS = re.compile(r"图|视觉|cnn|vision|image|检测|分割", re.I)
@@ -115,6 +116,9 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
     env = db.get(TrainingEnv, project.env_id) if project.env_id else None
     if env is not None and env.owner_id != project.owner_id:
         env = None
+    test_env = db.get(TrainingEnv, project.test_env_id) if project.test_env_id else None
+    if test_env is not None and test_env.owner_id != project.owner_id:
+        test_env = None
     dto = {
         "id": project.id, "firm_id": project.firm_id, "owner_id": project.owner_id,
         "owner_name": project.owner.name if project.owner else "",
@@ -125,6 +129,8 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "tests": ver.tests, "brief": ver.brief if owner else "",
         "env_id": env.id if env is not None else None,
         "env": training_env.env_summary(env) if owner else None,
+        "test_env_id": project.test_env_id,
+        "test_env": training_env.env_summary(test_env) if owner else None,
         "created_at": str(project.created_at), "updated_at": str(project.updated_at),
     }
     if with_goals:
@@ -157,13 +163,15 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
     changed = True
     if d.kind == "modify" and project is not None and current_info is not None:
         env_changed = getattr(d, "env_id", None) is not None and getattr(d, "env_id", None) != getattr(project, "env_id", None)
+        test_env_changed = getattr(d, "test_env_id", None) is not None and getattr(d, "test_env_id", None) != getattr(project, "test_env_id", None)
         changed = bool(
             d.test_changed or d.ds_changed
             or any(d.values[i] != current_info[i] for i in range(6))
-            or env_changed
+            or env_changed or test_env_changed
         )
     return {
         "id": d.id, "kind": d.kind, "project_id": d.project_id, "env_id": getattr(d, "env_id", None),
+        "test_env_id": getattr(d, "test_env_id", None),
         "values": d.values, "rows": d.rows,
         "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
@@ -198,6 +206,7 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
     }]
     index = 0
     env_id = None
+    test_env_id = None
     if kind == "modify":
         if project_id is None:
             raise HTTPException(status_code=422, detail="修改项目需要 project_id")
@@ -209,9 +218,10 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         messages = [{"role": "assistant", "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。"}]
         index = -1
         env_id = project.env_id  # 保留项目已有的训练环境绑定
+        test_env_id = project.test_env_id  # 保留项目已有的测试环境绑定
     d = ConversationDraft(
-        firm_id=user.firm_id, user_id=user.id, project_id=project_id, env_id=env_id, kind=kind, values=values,
-        rows=rows, tests=tests, messages=messages, index=index, status="draft",
+        firm_id=user.firm_id, user_id=user.id, project_id=project_id, env_id=env_id, test_env_id=test_env_id,
+        kind=kind, values=values, rows=rows, tests=tests, messages=messages, index=index, status="draft",
     )
     db.add(d)
     db.flush()
@@ -372,45 +382,58 @@ def _apply_agent_row_updates(draft: ConversationDraft, updates: dict) -> tuple[l
 
 
 def _apply_agent_test_updates(draft: ConversationDraft, updates: dict) -> tuple[list[str], list[str]]:
-    """处理 update_profile 的 测试集：按名称或路径追加/更新独立测试集（不删除已有测试集）。"""
+    """处理 update_profile 的 测试集：按名称或路径追加/更新独立测试集（不删除已有测试集）。
+
+    每项支持 dict（名称/路径 + 可选 描述/description）或 list/tuple（[名称, 路径, 描述?]）。
+    未提供描述时：新增项描述为空；更新已有项保留原描述。存储格式统一为 [name, path, description]。
+    """
     applied: list[str] = []
     rejected: list[str] = []
     items = next((updates[k] for k in _TEST_UPDATE_KEYS if isinstance(updates.get(k), list)), None)
     if items is None:
         return applied, rejected
-    parsed: list[tuple[str, str]] = []
+    parsed: list[tuple[str, str, str, bool]] = []
     for item in items:
         if isinstance(item, dict):
             name = str(item.get("名称") or item.get("name") or "").strip()
             path = str(item.get("路径") or item.get("path") or "").strip()
+            has_desc = ("描述" in item) or ("description" in item)
+            desc = str(item.get("描述") if item.get("描述") is not None else (item.get("description") or "")).strip()[:300]
         elif isinstance(item, (list, tuple)) and len(item) >= 2:
             name, path = str(item[0]).strip(), str(item[1]).strip()
+            has_desc = len(item) >= 3
+            desc = str(item[2] or "").strip()[:300] if has_desc else ""
         else:
             rejected.append("测试集（每项需包含 名称 与 路径）")
             return applied, rejected
         if not name or not path:
             rejected.append("测试集（名称与路径不能为空）")
             return applied, rejected
-        parsed.append((name[:80], path[:400]))
-    tests = [list(t) for t in (draft.tests or [])]
+        parsed.append((name[:80], path[:400], desc, has_desc))
+    old_tests = [list(t) for t in (draft.tests or [])]
+    tests = [list(t) for t in old_tests]
     row_paths = {_cmp_dir(r[2]) for r in (draft.rows or []) if len(r) >= 3}
-    for name, path in parsed:
+    for name, path, desc, has_desc in parsed:
         if _cmp_dir(path) in row_paths:
             rejected.append(f"测试集（目录 {path} 与训练数据目录相同，独立测试集需使用独立目录）")
             return applied, rejected
-        by_name = next((i for i, t in enumerate(tests) if t[0] == name), None)
-        by_path = next((i for i, t in enumerate(tests) if _cmp_dir(t[1]) == _cmp_dir(path)), None)
+        by_name = next((i for i, t in enumerate(tests) if test_parts(t)[0] == name), None)
+        by_path = next((i for i, t in enumerate(tests) if _cmp_dir(test_parts(t)[1]) == _cmp_dir(path)), None)
         if by_name is not None and by_path is not None and by_name != by_path:
             rejected.append(f"测试集（「{name}」与目录 {path} 分别已被不同测试集占用）")
             return applied, rejected
         idx = by_name if by_name is not None else by_path
         if idx is None:
-            tests.append([name, path])
+            tests.append(make_test(name, path, desc if has_desc else ""))
         else:
-            tests[idx] = [name, path]
-    if tests != [list(t) for t in (draft.tests or [])]:
-        draft.tests = tests
+            old_desc = test_parts(tests[idx])[2]
+            tests[idx] = make_test(name, path, desc if has_desc else old_desc)
+    old_norm = [make_test(*test_parts(t)) for t in old_tests]
+    new_norm = [make_test(*test_parts(t)) for t in tests]
+    if new_norm != old_norm:
         draft.test_changed = True
+    if tests != old_tests:
+        draft.tests = tests
     applied.append("测试集")
     return applied, rejected
 
@@ -692,7 +715,7 @@ def update_draft_rows(db: Session, user: User, draft_id: int, rows: list) -> dic
     return draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), editing)
 
 
-def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str) -> dict:
+def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str, description: str = "") -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
@@ -700,9 +723,9 @@ def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str)
     path = (path or "").strip().rstrip("/")
     if not name or not path:
         raise HTTPException(status_code=422, detail="测试集名称与目录不能为空")
-    if any(t[0] == name or t[1].rstrip("/") == path for t in d.tests) or any(str(r[2]).rstrip("/") == path for r in d.rows):
+    if any(test_parts(t)[0] == name or test_parts(t)[1].rstrip("/") == path for t in d.tests) or any(str(r[2]).rstrip("/") == path for r in d.rows):
         raise HTTPException(status_code=422, detail="测试集名称和路径需独立")
-    d.tests = list(d.tests) + [[name, path]]
+    d.tests = list(d.tests) + [make_test(name, path, description)]
     d.test_changed = True
     msgs = list(d.messages or [])
     msgs.append(_user("追加测试集：" + name))
@@ -735,7 +758,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     if d.kind == "new":
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
-            env_id=d.env_id,
+            env_id=d.env_id, test_env_id=d.test_env_id,
             info=list(d.values), metric_keys=keys, base_metrics=list(BASE[domain]), metric_names=custom_names,
         )
         db.add(project)
@@ -752,7 +775,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         project = get_owned_project(db, user, d.project_id)
         prev = current_version(db, project)
         env_changed = d.env_id is not None and d.env_id != project.env_id
-        changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6)) or env_changed
+        test_env_changed = d.test_env_id is not None and d.test_env_id != project.test_env_id
+        changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6)) or env_changed or test_env_changed
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
         dataset = {"ver": (prev.dataset["ver"] + 1 if d.ds_changed else prev.dataset["ver"]), "rows": clean_rows}
@@ -769,6 +793,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         project.metric_names = custom_names
         if d.env_id is not None:
             project.env_id = d.env_id
+        if d.test_env_id is not None:
+            project.test_env_id = d.test_env_id
     for m in d.messages:
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
                               role=m.get("role", "assistant"), content=m.get("content", "")))
@@ -798,7 +824,7 @@ def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: 
     return project_dto(db, project, user)
 
 
-def append_test(db: Session, user: User, project_id: int, name: str, path: str) -> dict:
+def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "") -> dict:
     project = get_owned_project(db, user, project_id)
     name = (name or "").strip()
     path = (path or "").strip().rstrip("/")
@@ -806,9 +832,9 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str) 
         raise HTTPException(status_code=422, detail="测试集名称与目录不能为空")
     prev = current_version(db, project)
     tests = copy.deepcopy(prev.tests)
-    if any(t[0] == name or t[1].rstrip("/") == path for t in tests) or any(r[2].rstrip("/") == path for r in prev.dataset["rows"]):
+    if any(test_parts(t)[0] == name or test_parts(t)[1].rstrip("/") == path for t in tests) or any(r[2].rstrip("/") == path for r in prev.dataset["rows"]):
         raise HTTPException(status_code=422, detail="测试集名称和路径需独立")
-    tests.append([name, path])
+    tests.append(make_test(name, path, description))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
@@ -820,6 +846,79 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str) 
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)
+
+
+def _is_conn_error(exc: Exception) -> bool:
+    """判断远端异常是否为连接级（认证 / 指纹 / 超时 / 无法建立连接），而非单个路径的检查失败。"""
+    if isinstance(exc, (remote_ssh.RemoteAuthError, remote_ssh.RemoteHostKeyError, remote_ssh.RemoteTimeoutError)):
+        return True
+    text = str(exc) or ""
+    prefixes = (
+        "SSH 连接失败", "SSH 连接建立失败", "SSH 认证失败", "SSH 操作失败：连接", "SSH 连接已失效",
+        "无法解析远端主机地址", "远端拒绝连接", "无法读取远端主机密钥",
+        "未配置远端主机地址", "未配置 SSH 用户名", "未提供 SSH", "等待远端 SSH 握手超时",
+    )
+    return text.startswith(prefixes)
+
+
+def check_project_tests(db: Session, user: User, project_id: int, settings) -> dict:
+    """在项目的有效测试环境上校验当前版本各独立测试集目录是否存在（仅项目属主）。"""
+    project = get_owned_project(db, user, project_id)
+    ver = current_version(db, project)
+    train = db.get(TrainingEnv, project.env_id) if project.env_id else None
+    if train is not None and train.owner_id != project.owner_id:
+        train = None
+    test = db.get(TrainingEnv, project.test_env_id) if project.test_env_id else None
+    if test is not None and test.owner_id != project.owner_id:
+        test = None
+    effective = test or train
+    items: list[dict] = []
+    for t in (ver.tests or []):
+        name, path, desc = test_parts(t)
+        items.append({"name": name, "path": path, "description": desc, "exists": None, "is_dir": False, "error": ""})
+    result = {
+        "env_id": test.id if test else None,
+        "effective_env_id": effective.id if effective else None,
+        "env_name": effective.name if effective else "",
+        "is_separate": bool(test and train and test.id != train.id),
+        "available": False,
+        "message": "",
+        "items": items,
+    }
+    if effective is None:
+        result["message"] = "未绑定训练环境或测试环境"
+        return result
+    try:
+        target = training_env.target_for(effective, secret=getattr(settings, "fernet_secret", None))
+    except Exception as exc:  # noqa: BLE001 凭据解密等失败按环境不可用处理
+        result["message"] = str(exc).strip() or "读取训练环境凭据失败"
+        return result
+    for item in items:
+        path = item["path"]
+        if not path:
+            item["error"] = "测试集路径为空"
+            continue
+        try:
+            info = remote_ssh.stat(target, path)
+        except Exception as exc:  # noqa: BLE001 单条检查异常记录到 item，不中断其余条目
+            if _is_conn_error(exc):
+                result["message"] = str(exc).strip() or "SSH 连接失败"
+                for it in items:
+                    it["exists"] = None
+                    it["is_dir"] = False
+                    it["error"] = ""
+                return result
+            item["error"] = str(exc).strip() or "检查失败"
+            continue
+        if info is None:
+            item["exists"] = False
+            item["is_dir"] = False
+        else:
+            item["exists"] = True
+            item["is_dir"] = bool(info.get("is_dir"))
+    result["available"] = True
+    result["message"] = f"已检查 {len(items)} 个测试集"
+    return result
 
 
 def set_share(db: Session, user: User, project_id: int, share: bool) -> dict:

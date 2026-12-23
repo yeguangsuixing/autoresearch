@@ -35,12 +35,14 @@ from app.models import (
     Goal,
     KnowledgeEntry,
     Project,
+    ProjectConfigVersion,
     TrainingEnv,
     User,
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
 from app.services import controls, prompts, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
+from app.services.test_sets import test_parts
 
 PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 PLAN_SCHEMA_HINT = """请以协调者身份，基于以上上下文给出下一阶段研究规划。输出 JSON 对象，字段如下：
@@ -66,14 +68,14 @@ TOOL_PURPOSE_PROP = {
 
 DRAFT_TOOL_RULE = """可用工具：
 - update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），以及测试集与训练数据源，后端校验后写回草稿。
-  · 测试集：[{"名称": "...", "路径": "/data/test_noise"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）。
+  · 测试集：[{"名称": "...", "路径": "/data/test_noise", "描述": "可选说明"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）；「描述」可选，例如 噪声场景，仅用于最终验收。
   · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
 - read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
-- list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。若当前草稿已绑定训练环境（见上下文「训练环境」），这三个工具在远端训练机上只读执行，相对路径基于远端参考训练工程目录（reference_dir）。
-- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。若当前草稿已绑定训练环境，run_bash 在远端训练机上执行（已自动加载环境激活命令），只能用于只读查看与排查，不要修改或删除远端文件，也不要执行有破坏性或长时间常驻的命令。
-- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的训练环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），并在可连通时列出参考训练工程目录顶层。当用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器等，或要查看/修改训练环境时，先调用 read_training_env 了解现状。
-- configure_training_env：新建或更新 SSH 远端训练环境并立即测试连接。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。
+- list_files / read_file / search_files：只读查看用户的训练工程目录（用户消息中给出的本地路径也可只读访问）；相对路径基于训练工程目录。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论。若当前草稿已绑定训练环境（见上下文「训练环境」），这三个工具在远端训练机上只读执行，相对路径基于远端参考训练工程目录（reference_dir）。若配置了独立测试环境（见上下文「测试环境」），可传 env="test" 在测试环境上只读查看测试集目录；不传 env 时按路径是否属于测试集自动选择环境。
+- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为训练工程目录。可用来查看目录与环境、运行只读命令或临时计算脚本；不要用它修改或删除用户训练工程目录中的文件，也不要执行有破坏性或长时间常驻的命令。若当前草稿已绑定训练环境，run_bash 在远端训练机上执行（已自动加载环境激活命令），只能用于只读查看与排查，不要修改或删除远端文件，也不要执行有破坏性或长时间常驻的命令；独立测试环境可通过 env="test" 只读查看测试集。
+- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的训练环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），同时返回测试环境信息（test_env / test_env_id，未单独配置时 test_env 为空），并在可连通时列出参考训练工程目录顶层。当用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器等，或要查看/修改训练环境或测试环境时，先调用 read_training_env 了解现状。
+- configure_training_env：新建或更新 SSH 远端训练环境并立即测试连接；可用 role="training"（默认）绑定训练环境，或 role="test" 绑定测试环境（测试集所在机器，可与训练环境不同）。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。
 要求：
 - 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
 - 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
@@ -89,6 +91,7 @@ TEST_ITEM_SCHEMA = {
     "properties": {
         "名称": {"type": "string", "description": "测试集名称，例如 噪声场景"},
         "路径": {"type": "string", "description": "测试集独立目录，例如 /data/test_noise 或 D:\\data\\test_noise"},
+        "描述": {"type": "string", "description": "测试集说明（可选），例如 噪声场景，仅用于最终验收"},
     },
     "required": ["名称", "路径"],
     "additionalProperties": False,
@@ -115,7 +118,7 @@ UPDATE_PROFILE_TOOL = {
         "description": (
             "记录/更新用户本轮明确给出的项目档案字段、独立测试集与训练数据源（只填用户给出的内容）。"
             "档案字段：名称、任务、环境、数据、指标、约束；"
-            "测试集：独立测试集数组（按名称/路径追加或更新）；"
+            "测试集：独立测试集数组（按名称/路径追加或更新；每项可含 描述，用于说明测试集用途，可选）；"
             "训练集：训练数据源完整列表（整体替换）；追加训练集：只追加/更新指定训练数据源。"
             "其中「数据」只是数据与划分的文字说明，结构化训练目录请用「训练集」；同一批数据不要同时填 训练集 与 追加训练集；"
             "用户同时给出训练数据与测试集时，在同一次调用里把 测试集 一并写入，不要遗漏。"
@@ -132,12 +135,12 @@ UPDATE_PROFILE_TOOL = {
                 "约束": {"type": "string", "description": "执行与约束"},
                 "测试集": {
                     "type": "array",
-                    "description": "独立测试集列表：按名称或路径追加/更新（已有测试集不会被删除；名称与路径必须唯一，目录不能与训练数据目录相同）",
+                    "description": "独立测试集列表：按名称或路径追加/更新（已有测试集不会被删除；名称与路径必须唯一，目录不能与训练数据目录相同；每项可含 描述，可选）",
                     "items": TEST_ITEM_SCHEMA,
                 },
                 "追加测试集": {
                     "type": "array",
-                    "description": "同「测试集」：追加或更新指定的独立测试集，已有测试集保持不变",
+                    "description": "同「测试集」：追加或更新指定的独立测试集，已有测试集保持不变（每项可含 描述，可选）",
                     "items": TEST_ITEM_SCHEMA,
                 },
                 "训练集": {
@@ -172,7 +175,8 @@ READ_TRAINING_ENV_TOOL = {
         "description": (
             "只读读取当前草稿绑定（或修改项目绑定）的 SSH 远端训练环境信息：主机、端口、用户名、认证方式、"
             "是否已设置密码/私钥、主机指纹、远端工作根目录 remote_root、参考训练工程目录 reference_dir、"
-            "环境激活命令 activate_cmd、并发上限 max_parallel 与最近连接状态（绝不返回密码/私钥/口令）；"
+            "环境激活命令 activate_cmd、并发上限 max_parallel 与最近连接状态（绝不返回密码/私钥/口令），"
+            "同时返回测试环境信息（test_env / test_env_id，未单独配置时 test_env 为空）；"
             "若环境可连通会列出参考训练工程目录顶层。查看或修改训练环境前先调用。"
         ),
         "parameters": {"type": "object", "properties": {"purpose": TOOL_PURPOSE_PROP}, "additionalProperties": False},
@@ -185,6 +189,7 @@ CONFIGURE_TRAINING_ENV_TOOL = {
         "name": "configure_training_env",
         "description": (
             "新建或更新 SSH 远端训练环境（绑定到当前草稿，确认后生效到项目）并立即测试连接。"
+            "可用 role=training（默认）绑定训练环境，或 role=test 绑定测试环境（测试集所在机器，可与训练环境不同）。"
             "新建需要 name、host、username、auth_type（password 或 key）及对应密码或私钥；"
             "修改已有环境时传 env_id，未传或留空的字段/凭据保持原值。"
             "remote_root 为远端工作根目录，reference_dir 为该机器上训练工程的固定路径（只读参考），"
@@ -195,6 +200,11 @@ CONFIGURE_TRAINING_ENV_TOOL = {
             "type": "object",
             "properties": {
                 "purpose": TOOL_PURPOSE_PROP,
+                "role": {
+                    "type": "string",
+                    "enum": ["training", "test"],
+                    "description": "绑定用途：training 训练环境（默认）或 test 测试环境（测试集所在机器，可与训练环境不同）",
+                },
                 "env_id": {"type": "integer", "description": "更新已有训练环境时填写其 id；新建时省略"},
                 "name": {"type": "string", "description": "训练环境名称，例如 GPU 训练机"},
                 "host": {"type": "string", "description": "SSH 主机地址（IP 或域名）"},
@@ -258,6 +268,12 @@ ASK_USER_TOOL = {
     },
 }
 
+REMOTE_ENV_PROP = {
+    "type": "string",
+    "enum": ["training", "test"],
+    "description": "操作所在环境：默认 training（训练环境）；test 表示测试环境（测试集所在机器，只读）",
+}
+
 FILE_READ_TOOLS = [
     {
         "type": "function",
@@ -268,6 +284,7 @@ FILE_READ_TOOLS = [
                 "type": "object",
                 "properties": {
                     "purpose": TOOL_PURPOSE_PROP,
+                    "env": REMOTE_ENV_PROP,
                     "path": {"type": "string", "description": "相对基准目录的路径，默认当前目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
                 },
@@ -284,6 +301,7 @@ FILE_READ_TOOLS = [
                 "type": "object",
                 "properties": {
                     "purpose": TOOL_PURPOSE_PROP,
+                    "env": REMOTE_ENV_PROP,
                     "path": {"type": "string", "description": "相对基准目录的文件路径"},
                     "start_line": {"type": "integer", "description": "起始行号（从 1 开始，可选）"},
                     "end_line": {"type": "integer", "description": "结束行号（含，可选）"},
@@ -302,6 +320,7 @@ FILE_READ_TOOLS = [
                 "type": "object",
                 "properties": {
                     "purpose": TOOL_PURPOSE_PROP,
+                    "env": REMOTE_ENV_PROP,
                     "query": {"type": "string", "description": "要搜索的关键词"},
                     "path": {"type": "string", "description": "相对基准目录的子目录或文件，默认整个基准目录"},
                     "pattern": {"type": "string", "description": "可选的文件名通配符，例如 *.py"},
@@ -323,6 +342,7 @@ FILE_WRITE_TOOLS = [
                 "type": "object",
                 "properties": {
                     "purpose": TOOL_PURPOSE_PROP,
+                    "env": REMOTE_ENV_PROP,
                     "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
                     "content": {"type": "string", "description": "完整的文件内容"},
                 },
@@ -340,6 +360,7 @@ FILE_WRITE_TOOLS = [
                 "type": "object",
                 "properties": {
                     "purpose": TOOL_PURPOSE_PROP,
+                    "env": REMOTE_ENV_PROP,
                     "path": {"type": "string", "description": "相对实验工作目录的文件路径"},
                     "old_string": {"type": "string", "description": "要被替换的原文本（需与文件内容完全一致）"},
                     "new_string": {"type": "string", "description": "替换后的新文本"},
@@ -361,6 +382,7 @@ RUN_BASH_TOOL = {
             "type": "object",
             "properties": {
                 "purpose": TOOL_PURPOSE_PROP,
+                "env": REMOTE_ENV_PROP,
                 "command": {"type": "string", "description": "要执行的命令"},
                 "cwd": {"type": "string", "description": "工作目录（可选；相对路径基于默认工作目录）"},
                 "timeout_seconds": {"type": "integer", "description": "超时秒数（可选，默认 30，最大 120）"},
@@ -389,6 +411,7 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
 - run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
+- 测试集只读：不要修改测试集；若配置了独立测试环境，可用 env="test" 只读查看测试集目录（write_file / edit_file / run_bash 不支持 env="test"）。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
@@ -1097,6 +1120,36 @@ def _draft_env_for(db: Session, draft):
     return env
 
 
+def _draft_test_env_for(db: Session, draft):
+    """草稿单独绑定的测试环境（draft.test_env_id）；只返回草稿属主自己的环境，未单独配置返回 None。"""
+    env_id = getattr(draft, "test_env_id", None)
+    env = db.get(TrainingEnv, env_id) if env_id else None
+    owner_id = getattr(draft, "user_id", None)
+    if env is not None and owner_id is not None and env.owner_id != owner_id:
+        return None
+    return env
+
+
+def _draft_display_test_env(db: Session, draft, project):
+    """草稿展示用的测试环境（与 routes._draft_test_env 同口径）：优先草稿自身 test_env_id，其次项目 test_env_id。"""
+    env = _draft_test_env_for(db, draft)
+    if env is None and project is not None and getattr(project, "test_env_id", None):
+        env = db.get(TrainingEnv, project.test_env_id)
+        if env is not None and env.owner_id != draft.user_id:
+            env = None
+    return env
+
+
+def _draft_test_paths(draft) -> list[str]:
+    """草稿中登记的独立测试集路径（去重、去空，兼容旧 2 元格式）。"""
+    paths: list[str] = []
+    for item in getattr(draft, "tests", None) or []:
+        _, path, _ = test_parts(item)
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def _probe_summary(probe) -> dict | None:
     """探测结果摘要（不含任何凭据），供工具结果与上下文使用。"""
     if not isinstance(probe, dict) or not probe:
@@ -1140,12 +1193,16 @@ def _env_public_summary(env) -> dict:
 
 def _draft_env_status_line(db: Session, draft) -> str:
     env = _draft_env_for(db, draft)
+    test_env = _draft_test_env_for(db, draft)
     if env is None:
-        return (
+        base = (
             "当前训练环境：未配置（模拟模式）。用户提到远程训练机、SSH、远端环境/目录/主机、GPU 机器，"
             "或要查看/修改训练环境时，先调用 read_training_env 了解现状，再用 ask_user 补齐信息并调用 configure_training_env 配置。"
         )
-    return (
+        if test_env is not None:
+            base += f"当前测试环境：{test_env.name}（{test_env.username}@{test_env.host}:{test_env.port}），测试集位于该机器；"
+        return base
+    line = (
         f"当前训练环境：{env.name}（{env.username}@{env.host}:{env.port}，认证方式 {env.auth_type}）；"
         f"remote_root={env.remote_root}；reference_dir={env.reference_dir or '未配置'}；"
         f"activate_cmd={env.activate_cmd or '无'}；max_parallel={env.max_parallel if env.max_parallel else '不限制'}；"
@@ -1154,11 +1211,18 @@ def _draft_env_status_line(db: Session, draft) -> str:
         "查看或修改训练环境用 read_training_env / configure_training_env（修改已有环境带 env_id，未传的凭据保持不变）；"
         "凭据只写入环境记录，回复中不要复述密码、私钥或口令。"
     )
+    if test_env is not None and test_env.id != env.id:
+        line += f"当前测试环境：{test_env.name}（{test_env.username}@{test_env.host}:{test_env.port}），测试集位于该机器；"
+    elif test_env is None:
+        line += "测试环境未单独配置（与训练环境相同）；配置/修改测试环境用 configure_training_env(role='test')。"
+    return line
 
 
 def _draft_context(db: Session, draft) -> dict:
     from app.services.sim import FIELDS
 
+    env = _draft_env_for(db, draft)
+    test_env = _draft_test_env_for(db, draft)
     ctx: dict = {
         "档案": list(draft.values or []),
         "字段顺序": FIELDS,
@@ -1172,8 +1236,12 @@ def _draft_context(db: Session, draft) -> dict:
             }
             for r in (draft.rows or [])[:12]
         ],
-        "测试集": [{"名称": t[0], "路径": t[1]} for t in (draft.tests or [])[:12]],
-        "训练环境": training_env.env_summary(_draft_env_for(db, draft)) or "未配置",
+        "测试集": [
+            {"名称": name, "路径": path, "描述": desc}
+            for name, path, desc in (test_parts(t) for t in (draft.tests or [])[:12])
+        ],
+        "训练环境": training_env.env_summary(env) or "未配置",
+        "测试环境": training_env.env_summary(test_env) or ("与训练环境相同" if env is not None else "未配置"),
     }
     if draft.kind == "modify" and draft.project_id:
         proj = db.get(Project, draft.project_id)
@@ -1210,7 +1278,7 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
     else:
         text += (
             "\n\n当前未配置训练工程目录（只读参考）；用户在本对话消息中明确给出的本地路径可以直接用 list_files / read_file / search_files 只读访问，"
-            "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示他提供路径或在「Agent 设置」填写训练工程目录。"
+            "路径请使用完整路径；若用户要求查看未给出路径的本地文件，请提示用户给出完整路径，或在对话中配置训练环境（configure_training_env）。"
             "每个实验由平台在派发时创建独立的实验工作目录，实验 Agent 只在该工作目录里修改代码或配置。"
         )
     text += "\n\n" + _draft_env_status_line(db, draft)
@@ -1375,9 +1443,14 @@ def _redact_tool_arguments(name: str, raw: str) -> str:
 
 def _read_training_env_result(db: Session, draft, settings) -> tuple[bool, str, dict]:
     env = _draft_env_for(db, draft)
+    test_env = _draft_test_env_for(db, draft)
+    test_fields = {
+        "test_env_id": test_env.id if test_env else None,
+        "test_env": training_env.env_summary(test_env),
+    }
     if env is None:
-        return True, "未配置训练环境", {"configured": False, "message": "当前草稿未绑定训练环境"}
-    payload: dict = {"configured": True, **_env_public_summary(env)}
+        return True, "未配置训练环境", {"configured": False, "message": "当前草稿未绑定训练环境", **test_fields}
+    payload: dict = {"configured": True, **_env_public_summary(env), **test_fields}
     payload["has_passphrase"] = bool(env.passphrase_enc)
     payload["note"] = env.note or ""
     payload["last_probe"] = _probe_summary(env.last_probe)
@@ -1404,6 +1477,10 @@ def _read_training_env_result(db: Session, draft, settings) -> tuple[bool, str, 
 
 
 def _configure_training_env_result(db: Session, user: User, draft, settings, args: dict) -> tuple[bool, str, dict]:
+    role = str(args.get("role") or "training").strip().lower()
+    if role not in ("training", "test"):
+        message = "role 只能是 training 或 test"
+        return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
     payload: dict = {}
     for key in ("name", "host", "username", "auth_type", "remote_root", "reference_dir", "activate_cmd", "note"):
         if key in args and args[key] is not None:
@@ -1458,13 +1535,22 @@ def _configure_training_env_result(db: Session, user: User, draft, settings, arg
                 setattr(existing_env, key, value)
         message = _error_text(exc)
         return False, f"配置训练环境失败：{message}", {"ok": False, "message": message}
-    draft.env_id = env.id
+    if role == "test":
+        draft.test_env_id = env.id
+    else:
+        draft.env_id = env.id
     test_flag = args.get("test")
     if isinstance(test_flag, str):
         test_flag = test_flag.strip().lower() not in ("false", "0", "no", "off", "")
     test_enabled = True if test_flag is None else bool(test_flag)
     summary = f"{env.name} · {env.username}@{env.host}:{env.port}"
-    result: dict = {"ok": True, "tested": False, "env": _env_public_summary(env)}
+    if role == "test":
+        summary = f"测试环境 · {summary}"
+    result: dict = {"ok": True, "tested": False, "role": role, "env": _env_public_summary(env)}
+    if role == "test":
+        result["test_env_id"] = env.id
+    else:
+        result["env_id"] = env.id
     if not test_enabled:
         return True, summary, result
     try:
@@ -1514,12 +1600,58 @@ def _draft_remote_scope(env, settings) -> remote_tools.RemoteScope:
     )
 
 
-def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str, str]:
-    """草稿对话在远端训练机上的只读工具调用（list_files/read_file/search_files/run_bash）。"""
-    try:
-        scope = _draft_remote_scope(env, settings)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"训练环境不可用：{_error_text(exc)}", ""
+def _draft_remote_scope_for(env, settings, read_roots: list[str], base: str | None = None) -> remote_tools.RemoteScope:
+    """按给定读根与基准目录构造只读远端 scope（用于独立测试环境）。"""
+    target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+    roots = [r for r in read_roots if r]
+    base_path = (base or "").strip() or (roots[0] if roots else "")
+    return remote_tools.RemoteScope(
+        target, read_roots=roots, write_roots=[], base=base_path, activate_cmd=env.activate_cmd,
+    )
+
+
+def _draft_test_scope(test_env, test_paths: list[str], settings) -> remote_tools.RemoteScope:
+    """独立测试环境的只读 scope：读根为测试集路径 + 参考目录 + 工作根目录，基准目录优先取第一个测试集路径。"""
+    ref = (test_env.reference_dir or "").strip()
+    root = (test_env.remote_root or "").strip()
+    read_roots: list[str] = []
+    for raw in [*(test_paths or []), ref, root]:
+        path = str(raw or "").strip()
+        if path and path not in read_roots:
+            read_roots.append(path)
+    base = (test_paths[0] if test_paths else "") or ref or root
+    return _draft_remote_scope_for(test_env, settings, read_roots, base)
+
+
+def _text_hits_path(text: str, path: str) -> bool:
+    """判断 text（路径或命令）是否包含 path（按路径前缀边界匹配，避免 /data/test 命中 /data/test_noise）。"""
+    t = str(text or "").strip().replace("\\", "/")
+    p = str(path or "").strip().replace("\\", "/").rstrip("/")
+    if not t or not p:
+        return False
+    start = 0
+    while True:
+        idx = t.find(p, start)
+        if idx < 0:
+            return False
+        end = idx + len(p)
+        nxt = t[end:end + 1]
+        if nxt in ("", "/", " ", "\t", "\n", "'", '"', ";", "&", "|", ")", ",", ":"):
+            return True
+        start = idx + 1
+
+
+def _args_hit_test_paths(args: dict, test_paths: list[str]) -> bool:
+    if not isinstance(args, dict) or not test_paths:
+        return False
+    for key in ("path", "command"):
+        value = str(args.get(key) or "")
+        if value and any(_text_hits_path(value, path) for path in test_paths):
+            return True
+    return False
+
+
+def _draft_remote_tool_in_scope(scope, name: str, args: dict) -> tuple[bool, str, str]:
     try:
         if name == "list_files":
             return remote_tools.list_files(scope, args)
@@ -1532,6 +1664,55 @@ def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str,
     except Exception as exc:  # noqa: BLE001
         return False, f"远端操作失败：{_error_text(exc)}", ""
     return False, f"未知工具：{name}", ""
+
+
+def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str, str]:
+    """草稿对话在远端训练机上的只读工具调用（list_files/read_file/search_files/run_bash）。"""
+    try:
+        scope = _draft_remote_scope(env, settings)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"训练环境不可用：{_error_text(exc)}", ""
+    return _draft_remote_tool_in_scope(scope, name, args)
+
+
+def _draft_remote_tool_for(db: Session, draft, settings, name: str, args: dict) -> tuple[bool, str, str]:
+    """草稿远端只读工具按 env / 路径路由到训练环境或独立测试环境。
+
+    - env="test"：使用独立测试环境 scope；未单独配置测试环境时报错；
+    - env="training"：训练环境；
+    - 未传 env：若配置了测试环境且 path/command 命中任一测试集路径（前缀匹配）则走测试环境，否则训练环境。
+    """
+    args = args if isinstance(args, dict) else {}
+    env = _draft_env_for(db, draft)
+    test_env = _draft_test_env_for(db, draft)
+    wanted = str(args.get("env") or "").strip().lower()
+    if wanted not in ("", "training", "test"):
+        return False, "env 只能是 training 或 test", ""
+    test_paths = _draft_test_paths(draft)
+    if wanted == "test":
+        if test_env is None:
+            return False, "未配置独立测试环境（与训练环境相同或未配置）", ""
+        try:
+            scope = _draft_test_scope(test_env, test_paths, settings)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"测试环境不可用：{_error_text(exc)}", ""
+        return _draft_remote_tool_in_scope(scope, name, args)
+    if wanted == "training":
+        if env is None:
+            return False, "未配置训练环境", ""
+        return _draft_remote_tool(env, settings, name, args)
+    use_test = test_env is not None and _args_hit_test_paths(args, test_paths)
+    if not use_test and env is None and test_env is not None:
+        use_test = True
+    if use_test:
+        try:
+            scope = _draft_test_scope(test_env, test_paths, settings)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"测试环境不可用：{_error_text(exc)}", ""
+        return _draft_remote_tool_in_scope(scope, name, args)
+    if env is None:
+        return False, "未配置训练环境", ""
+    return _draft_remote_tool(env, settings, name, args)
 
 
 def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
@@ -1547,7 +1728,7 @@ def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
     if not candidate.is_absolute():
         if scope.base is None:
             raise ValueError(
-                "未创建实验工作目录" if write else "未配置训练工程目录，请使用完整路径或在「Agent 设置」中填写训练工程目录"
+                "未创建实验工作目录" if write else "未配置训练工程目录，请使用完整路径或在对话中配置训练环境（configure_training_env）"
             )
         candidate = scope.base / candidate
     try:
@@ -1562,7 +1743,7 @@ def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
             if resolved == root or root in resolved.parents:
                 raise ValueError("训练工程目录是只读参考，不能修改；请写入实验工作目录")
         raise ValueError("只能修改实验工作目录内的文件")
-    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在「Agent 设置」中填写训练工程目录")
+    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在对话中配置训练环境（configure_training_env）")
 
 
 def _list_files_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
@@ -1909,6 +2090,8 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
         domain = proj_svc.detect_domain(draft.values[1] or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
     dto["env"] = training_env.env_summary(_draft_display_env(db, draft, project))
+    dto["test_env"] = training_env.env_summary(_draft_display_test_env(db, draft, project))
+    dto["test_env_id"] = getattr(draft, "test_env_id", None)
     dto["pending_question"] = draft.pending_question
     return dto
 
@@ -2303,7 +2486,10 @@ def draft_agent_turn(
                     }
                     for r in (draft.rows or [])
                 ]
-                tests = [{"名称": t[0], "路径": t[1]} for t in (draft.tests or [])]
+                tests = [
+                    {"名称": name, "路径": path, "描述": desc}
+                    for name, path, desc in (test_parts(t) for t in (draft.tests or []))
+                ]
                 pending = (
                     FIELDS[draft.index]
                     if isinstance(draft.index, int) and 0 <= draft.index < len(FIELDS)
@@ -2351,13 +2537,18 @@ def draft_agent_turn(
                     ok, summary, payload = _configure_training_env_result(db, user, draft, settings, args)
                 except Exception as exc:  # noqa: BLE001
                     ok, summary, payload = False, f"配置训练环境失败：{_error_text(exc)}", {"ok": False, "message": _error_text(exc)}
+                env_label = (
+                    "配置测试环境"
+                    if str(args.get("role") or "training").strip().lower() == "test"
+                    else "配置训练环境"
+                )
                 content = json.dumps(payload, ensure_ascii=False)
                 msgs.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
                     "name": name,
                     "content": content[:MAX_TOOL_OUTPUT],
-                    "ui": {"name": name, "label": "配置训练环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                    "ui": {"name": name, "label": env_label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
                 # 训练环境记录与草稿绑定立即落库（test=true 时 test_connection 已提交；此处保证 test=false 也持久化）
@@ -2430,12 +2621,18 @@ def draft_agent_turn(
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
                 env = _draft_env_for(db, draft)
-                if env is not None:
-                    ok, summary, body = _draft_remote_tool(env, settings, name, args)
+                test_env = _draft_test_env_for(db, draft)
+                wanted_env = str(args.get("env") or "").strip().lower()
+                if env is not None or test_env is not None or wanted_env:
+                    ok, summary, body = _draft_remote_tool_for(db, draft, settings, name, args)
                 else:
                     scope = _draft_file_scope(db, user.id, msgs)
                     if not scope.read_roots:
-                        ok, summary, body = False, "未配置训练工程目录，且用户消息中没有可访问的本地路径；请在「Agent 设置」填写训练工程目录", ""
+                        ok, summary, body = (
+                            False,
+                            "未配置训练工程目录，且用户消息中没有可访问的本地路径；请提示用户给出完整路径，或在对话中配置训练环境",
+                            "",
+                        )
                     elif name == "list_files":
                         ok, summary, body = _list_files_tool(scope, args)
                     elif name == "read_file":
@@ -2455,8 +2652,10 @@ def draft_agent_turn(
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 label = "执行命令"
                 env = _draft_env_for(db, draft)
-                if env is not None:
-                    ok, summary, body = _draft_remote_tool(env, settings, name, args)
+                test_env = _draft_test_env_for(db, draft)
+                wanted_env = str(args.get("env") or "").strip().lower()
+                if env is not None or test_env is not None or wanted_env:
+                    ok, summary, body = _draft_remote_tool_for(db, draft, settings, name, args)
                 else:
                     scope = _draft_file_scope(db, user.id, msgs)
                     ok, summary, body = _run_bash_tool(scope, args)
@@ -2668,6 +2867,72 @@ def coordinator_dispatch(
 
 
 # ---------- 3.5) 实验 Agent：在实验工作目录中实现协调者指派的改动 ----------
+_REMOTE_READ_TOOLS = ("list_files", "read_file", "search_files")
+_REMOTE_WRITE_TOOLS = ("write_file", "edit_file", "run_bash")
+
+
+def _project_test_sets(db: Session, project) -> list[dict]:
+    """项目当前版本的独立测试集（[name, path, description] 或旧 [name, path] 统一成 dict）。"""
+    version_id = getattr(project, "current_version_id", None)
+    ver = db.get(ProjectConfigVersion, version_id) if version_id else None
+    raw = getattr(ver, "tests", None) if ver is not None else None
+    out: list[dict] = []
+    for item in raw or []:
+        name, path, desc = test_parts(item)
+        out.append({"名称": name, "路径": path, "描述": desc})
+    return out
+
+
+def _dispatch_remote_workspace_tool(
+    remote_scope,
+    test_scope,
+    name: str,
+    args: dict,
+    *,
+    test_error: str = "",
+) -> tuple[bool, str, str]:
+    """实验 Agent 远端工具分发：env="test" 只读访问独立测试环境；默认在训练环境工作目录执行。"""
+    args = args if isinstance(args, dict) else {}
+    env_name = str(args.get("env") or "training").strip().lower()
+    if env_name == "test":
+        if test_scope is None:
+            if test_error:
+                return False, f"测试环境不可用：{test_error}", ""
+            return False, "未配置独立测试环境（测试环境与训练环境相同或未配置）", ""
+        if name in _REMOTE_READ_TOOLS:
+            try:
+                if name == "list_files":
+                    return remote_tools.list_files(test_scope, args)
+                if name == "read_file":
+                    return remote_tools.read_file(test_scope, args)
+                return remote_tools.search_files(test_scope, args)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"远端操作失败：{_error_text(exc)}", ""
+        if name in _REMOTE_WRITE_TOOLS:
+            return False, "测试环境只读，仅支持读取测试集", ""
+        return False, f"未知工具：{name}", ""
+    if env_name != "training":
+        return False, "env 只能是 training 或 test", ""
+    if remote_scope is None:
+        return False, "训练环境不可用，无法访问远端工作目录", ""
+    try:
+        if name == "list_files":
+            return remote_tools.list_files(remote_scope, args)
+        if name == "read_file":
+            return remote_tools.read_file(remote_scope, args)
+        if name == "search_files":
+            return remote_tools.search_files(remote_scope, args)
+        if name == "write_file":
+            return remote_tools.write_file(remote_scope, args)
+        if name == "edit_file":
+            return remote_tools.edit_file(remote_scope, args)
+        if name == "run_bash":
+            return remote_tools.run_bash(remote_scope, args)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"远端操作失败：{_error_text(exc)}", ""
+    return False, f"未知工具：{name}", ""
+
+
 def experiment_workspace_agent(
     db: Session,
     goal: Goal,
@@ -2699,12 +2964,28 @@ def experiment_workspace_agent(
     if env is not None and env.owner_id != user_id:
         env = None
     remote_mode = env is not None
+    test_sets = _project_test_sets(db, project)
+    test_paths: list[str] = []
+    for item in test_sets:
+        path = item["路径"]
+        if path and path not in test_paths:
+            test_paths.append(path)
+    # 独立测试环境：项目绑定的 test_env_id 指向的环境存在、属主匹配且与训练环境不同
+    test_env = db.get(TrainingEnv, project.test_env_id) if getattr(project, "test_env_id", None) else None
+    if test_env is not None and (
+        test_env.owner_id != user_id or (env is not None and test_env.id == env.id)
+    ):
+        test_env = None
+    if not remote_mode:
+        test_env = None
     workspace: Path | None = None
     source: Path | None = None
     source_text = ""
     remote_dir = ""
     target = None
     remote_scope = None
+    test_scope = None
+    test_error = ""
     remote_error = ""
     scope: FileScope | None = None
     entries: list[str] = []
@@ -2719,6 +3000,9 @@ def experiment_workspace_agent(
             remote_error = f"读取训练环境凭据失败：{_error_text(exc)}"
         if target is not None:
             read_roots = [r for r in (source_text, remote_dir) if r]
+            if test_env is None:
+                # 未配置独立测试环境时，训练机上的测试集目录也允许只读访问
+                read_roots += [p for p in test_paths if p not in read_roots]
             remote_scope = remote_tools.RemoteScope(
                 target,
                 read_roots=read_roots,
@@ -2735,6 +3019,29 @@ def experiment_workspace_agent(
                 ][:60]
             except Exception:  # noqa: BLE001
                 entries = []
+        if test_env is not None:
+            # 独立测试环境的 SSH target 构造失败时容错：忽略 test_scope，不影响训练环境上的实验
+            try:
+                test_target = training_env.target_for(test_env, secret=settings.fernet_secret)
+            except Exception as exc:  # noqa: BLE001
+                test_error = f"读取测试环境凭据失败：{_error_text(exc)}"
+                test_target = None
+            if test_target is not None:
+                test_ref = (test_env.reference_dir or "").strip()
+                test_root = (test_env.remote_root or "").strip()
+                test_read_roots: list[str] = []
+                for raw in [*test_paths, test_ref, test_root]:
+                    path = str(raw or "").strip()
+                    if path and path not in test_read_roots:
+                        test_read_roots.append(path)
+                test_base = (test_paths[0] if test_paths else "") or test_ref or test_root
+                test_scope = remote_tools.RemoteScope(
+                    test_target,
+                    read_roots=test_read_roots,
+                    write_roots=[],
+                    base=test_base,
+                    activate_cmd=test_env.activate_cmd,
+                )
     else:
         workspace = Path(exp.workspace).resolve() if exp.workspace else None
         if workspace is None or not workspace.is_dir():
@@ -2768,6 +3075,10 @@ def experiment_workspace_agent(
         "训练工程目录（只读参考）": source_label,
         "工作目录初始内容": entries[:60],
         "任务书摘要": clip_text(exp.prompt_snapshot or "", 800),
+        "测试集": test_sets,
+        "测试环境": (
+            f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else "与训练环境相同"
+        ),
     }
     if remote_mode:
         ctx["训练环境"] = f"{env.name} · {env.username}@{env.host}"
@@ -2785,6 +3096,14 @@ def experiment_workspace_agent(
             workspace=remote_dir,
             source=source_text or "未配置",
             metrics="、".join(metric_names(project)) or "（见项目指标）",
+        )
+    if remote_mode and test_env is not None:
+        shown_paths = "、".join(test_paths) or (test_env.reference_dir or test_env.remote_root or "")
+        rule += (
+            f"\n\n独立测试环境说明：测试集位于另一台机器 {test_env.name}（{test_env.username}@{test_env.host}:{test_env.port}）。"
+            "测试集只读：调用 list_files / read_file / search_files 时传 env=\"test\" 可在该机器读取测试集目录"
+            f"（{shown_paths}）；禁止修改测试集，write_file / edit_file / run_bash 不支持在测试环境执行；"
+            "训练代码与实验改动仍通过 env=\"training\"（默认）在训练环境完成。"
         )
     system_text = (
         system_prompt
@@ -2849,23 +3168,9 @@ def experiment_workspace_agent(
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
                 if remote_mode:
-                    try:
-                        if name == "list_files":
-                            ok, note, body = remote_tools.list_files(remote_scope, args)
-                        elif name == "read_file":
-                            ok, note, body = remote_tools.read_file(remote_scope, args)
-                        elif name == "search_files":
-                            ok, note, body = remote_tools.search_files(remote_scope, args)
-                        elif name == "write_file":
-                            ok, note, body = remote_tools.write_file(remote_scope, args)
-                        elif name == "edit_file":
-                            ok, note, body = remote_tools.edit_file(remote_scope, args)
-                        elif name == "run_bash":
-                            ok, note, body = remote_tools.run_bash(remote_scope, args)
-                        else:
-                            ok, note, body = False, f"未知工具：{name}", ""
-                    except Exception as exc:  # noqa: BLE001
-                        ok, note, body = False, f"远端操作失败：{_error_text(exc)}", ""
+                    ok, note, body = _dispatch_remote_workspace_tool(
+                        remote_scope, test_scope, name, args, test_error=test_error,
+                    )
                 elif name == "list_files":
                     ok, note, body = _list_files_tool(scope, args)
                 elif name == "read_file":

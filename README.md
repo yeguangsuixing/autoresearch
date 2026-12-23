@@ -127,6 +127,8 @@ cd ..\backend
 - 在新建 / 修改项目草稿对话中，可直接告诉 Agent 机器、凭证与路径。Agent 用 `read_training_env` 读取当前草稿（修改项目时为项目）绑定的训练环境摘要（主机、端口、用户名、认证方式、是否已设置凭据、主机指纹、`remote_root`、`reference_dir`、`activate_cmd`、`max_parallel`、最近连接状态，可连通时并列出参考工程顶层），用 `configure_training_env` 新建或更新环境（修改已有环境带 `env_id`，未传的字段与凭据保持原值）并立即测试连接；信息不全时先用 `ask_user` 补齐。
 - 凭据只写入环境记录，工具调用事件与持久化记录中的 `password` / `private_key` / `passphrase` 以 `***` 脱敏，工具结果与回复不回显密码、私钥或口令。
 - 草稿绑定的环境在**确认草稿**时生效（新建项目写入 `project.env_id`；修改项目仅当草稿选择了不同环境时更新绑定）。项目档案页「训练环境」面板也可手动绑定 / 解绑（选择「未绑定」即模拟模式）。
+- **独立测试环境**：项目可单独绑定测试环境（项目档案页「测试环境」面板，或 `PUT /api/v1/projects/{id}/test-env`，body `{"env_id": int | null}`，`null` 表示与训练环境相同）。未单独绑定时测试环境沿用训练环境；草稿对话页在绑定了测试环境（或修改草稿所属项目已绑定测试环境）时展示「测试环境」行。项目 DTO / 草稿 DTO 均包含 `test_env_id` 与 `test_env` 摘要。
+- **测试集描述与校验**：独立测试集条目为 `[name, path, description]`（兼容旧格式 `[name, path]`，描述可省略，最长 300 字符）；项目页与草稿对话页的追加表单均可填写描述并在列表展示。项目页「校验测试集」按钮调用 `POST /api/v1/projects/{id}/tests/check`，在有效测试环境（独立测试环境优先，否则训练环境）上检查各测试集目录是否存在，连接失败时返回具体错误信息而不抛 500。
 - 草稿已绑定训练环境时，对话中的只读文件工具 `list_files` / `read_file` / `search_files` 与 `run_bash` 改为在远端训练机上执行（只读，范围限定 `reference_dir` 与 `remote_root`）。
 
 ### REST API
@@ -138,6 +140,8 @@ cd ..\backend
 - `GET /api/v1/training-envs/{id}`、`PUT /api/v1/training-envs/{id}`、`DELETE /api/v1/training-envs/{id}`：读取 / 更新 / 删除（删除会解绑引用它的项目与草稿，并关闭缓存连接）。
 - `POST /api/v1/training-envs/{id}/test`：测试连接，返回 `{ok, message, fingerprint, probe, env}`。
 - `PUT /api/v1/projects/{id}/training-env`：body `{"env_id": int | null}`，绑定或解绑（`null` 解绑），返回 `{ok, env_id}`。
+- `PUT /api/v1/projects/{id}/test-env`：body `{"env_id": int | null}`，绑定或解除独立测试环境（`null` 表示与训练环境相同），返回 `{ok, test_env_id}`。
+- `POST /api/v1/projects/{id}/tests/check`：在有效测试环境上校验当前版本各独立测试集目录，返回 `{env_id, effective_env_id, env_name, is_separate, available, message, items: [{name, path, description, exists, is_dir, error}]}`；连接失败时 `available=false` 并在 `message` 中返回错误原因。
 
 环境 DTO 字段：`id`、`name`、`host`、`port`、`username`、`auth_type`、`has_password`、`has_private_key`、`host_key_fp`、`remote_root`、`reference_dir`、`activate_cmd`、`max_parallel`、`note`、`last_status`、`last_error`、`last_check_at`、`last_probe`、`created_at`、`updated_at`。
 

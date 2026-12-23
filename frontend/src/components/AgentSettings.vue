@@ -56,11 +56,6 @@
           公共 System Prompt
           <textarea id="instruction" v-model="form.system_prompt" rows="4" required></textarea>
         </label>
-        <label>
-          训练工程目录（只读参考）
-          <input id="workspace-root" v-model.trim="form.workspace_root" data-testid="workspace-root" type="text" placeholder="例如 G:\Astrwork\train 或 /home/user/projects" />
-          <small class="muted">Agent 可列出、读取、搜索该目录下的文本文件，但不会修改它；每次派发实验时，平台会在服务器工作区为该实验单独创建工作目录（并复制其中的轻量代码 / 配置），实验 Agent 只在自己的实验工作目录里改代码或配置。留空则仅能访问用户消息中给出的路径</small>
-        </label>
         <details class="adv-box" data-testid="advanced-options">
           <summary>高级调用参数（默认值已填好，可按需调整）</summary>
           <div class="form-grid">
@@ -180,7 +175,6 @@ const DEFAULTS = {
   compact_ratio: 0.75,
   compact_keep_messages: 8,
   thinking_mode: 'default',
-  workspace_root: '',
   max_tool_rounds: 0,
 }
 const form = reactive({
@@ -239,7 +233,6 @@ function apply(data: any) {
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
   form.context_tokens = data.context_tokens ?? null
-  form.workspace_root = data.workspace_root || ''
   form.temperature = data.temperature ?? DEFAULTS.temperature
   form.max_output_tokens = data.max_output_tokens ?? DEFAULTS.max_output_tokens
   form.timeout_seconds = data.timeout_seconds ?? DEFAULTS.timeout_seconds
@@ -338,7 +331,6 @@ async function saveConfig() {
       api_key: form.api_key || undefined,
       system_prompt: form.system_prompt,
       context_tokens: Math.round(ctx),
-      workspace_root: form.workspace_root,
       temperature: Number(form.temperature),
       max_output_tokens: Math.round(Number(form.max_output_tokens)),
       timeout_seconds: Number(form.timeout_seconds),

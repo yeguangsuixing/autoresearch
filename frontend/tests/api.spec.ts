@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindProjectTestEnv, checkProjectTests, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -71,6 +71,44 @@ describe('api client', () => {
     expect(init.method).toBe('POST')
     expect(init.headers.Authorization).toBe('Bearer tok')
     expect(JSON.parse(init.body)).toEqual({ text: 'hi' })
+  })
+
+  it('binds project test env and checks project tests', async () => {
+    setToken('tok')
+    const checkResult = {
+      env_id: 2,
+      effective_env_id: 2,
+      env_name: '测试机',
+      is_separate: true,
+      available: true,
+      message: '2/2 存在',
+      items: [
+        { name: '基准测试集', path: '/data/test', description: '', exists: true, is_dir: true, error: '' },
+        { name: '噪声场景', path: '/data/test_noise', description: '仅用于最终验收', exists: false, is_dir: false, error: '' },
+      ],
+    }
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => (url.endsWith('/tests/check') ? checkResult : { ok: true, test_env_id: 2 }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(bindProjectTestEnv(7, 2)).resolves.toEqual({ ok: true, test_env_id: 2 })
+    const [bindUrl, bindInit] = fetchMock.mock.calls[0]
+    expect(bindUrl).toBe('/api/v1/projects/7/test-env')
+    expect(bindInit.method).toBe('PUT')
+    expect(JSON.parse(bindInit.body)).toEqual({ env_id: 2 })
+
+    await bindProjectTestEnv(7, null)
+    const [unbindUrl, unbindInit] = fetchMock.mock.calls[1]
+    expect(unbindUrl).toBe('/api/v1/projects/7/test-env')
+    expect(JSON.parse(unbindInit.body)).toEqual({ env_id: null })
+
+    await expect(checkProjectTests(7)).resolves.toEqual(checkResult)
+    const [checkUrl, checkInit] = fetchMock.mock.calls[2]
+    expect(checkUrl).toBe('/api/v1/projects/7/tests/check')
+    expect(checkInit.method).toBe('POST')
   })
 
   it('streamRequest throws ApiError with backend detail', async () => {

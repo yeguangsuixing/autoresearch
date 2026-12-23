@@ -110,7 +110,7 @@ def test_create_project_via_chat_and_visibility(client, h_admin1, h_member1, h_a
     assert project["version"] == 1 and project["dataset_version"] == 1 and project["mine"] is True
     pid = project["id"]
     assert len(project["dataset"]["rows"]) == 2
-    assert project["tests"] == [["基准测试集", "/data/test"]]
+    assert project["tests"] == [["基准测试集", "/data/test", ""]]
     r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
     d2 = r.json()
     r = client.post(f"/api/v1/projects/chat-drafts/{d2['id']}/messages", headers=h_admin1, json={"text": "名称：我的项目"})
@@ -161,7 +161,7 @@ def test_test_suite_append_and_snapshots(client, h_admin1, h_member1, app):
     project = create_project(client, h_admin1, name="快照项目", task="CNN 图像分类")
     pid = project["id"]
     goal = create_goal(client, h_admin1, pid, name="旧目标", target=[96, None, None], tests=[["基准测试集", "/data/test"]])
-    assert goal["tests"] == [["基准测试集", "/data/test"]]
+    assert goal["tests"] == [["基准测试集", "/data/test", ""]]
     assert goal["dataset"]["ver"] == 1
     r = client.post(f"/api/v1/projects/{pid}/tests", headers=h_admin1, json={"name": "噪声测试", "path": "/data/test_noise"})
     assert r.status_code == 200

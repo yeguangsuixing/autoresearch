@@ -28,8 +28,6 @@ export interface AgentConfigState {
   thinking_mode?: string
   /** 工具调用轮次上限（0 表示不限制） */
   max_tool_rounds?: number
-  /** 训练工程目录（只读参考；实验改动写入平台为每个实验创建的工作目录） */
-  workspace_root?: string
 }
 
 export interface AgentConfigPayload {
@@ -46,7 +44,6 @@ export interface AgentConfigPayload {
   max_retries?: number
   thinking_mode?: string
   max_tool_rounds?: number
-  workspace_root?: string
 }
 
 export const useSettingsStore = defineStore('settings', () => {

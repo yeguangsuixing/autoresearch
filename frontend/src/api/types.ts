@@ -20,6 +20,9 @@ export interface DemoAccount {
   demo_password: string
 }
 
+/** 独立测试集条目：存储格式 [name, path, description]，兼容旧数据 [name, path] */
+export type TestItem = [string, string, string?]
+
 export interface GoalSummary {
   id: number
   project_id: number
@@ -30,7 +33,7 @@ export interface GoalSummary {
   version: number
   n: number
   slots: string[] | null
-  tests: [string, string][]
+  tests: TestItem[]
   live_count: number
   hist_count: number
   best: number[]
@@ -56,13 +59,17 @@ export interface Project {
   metric_names: string[]
   dataset: { ver: number; rows: (string | number)[][] }
   dataset_version: number
-  tests: [string, string][]
+  tests: TestItem[]
   brief: string
   goals?: GoalSummary[]
   /** 绑定的训练环境 id；null 表示未绑定（模拟模式）。后端后续补充，前端做兼容读取 */
   env_id?: number | null
   /** 绑定的训练环境摘要（兼容后端直接内嵌 env 的情况） */
   env?: TrainingEnvRef | null
+  /** 独立测试环境 id；null 表示未单独绑定（测试环境与训练环境相同） */
+  test_env_id?: number | null
+  /** 独立测试环境摘要（仅属主返回；null 表示与训练环境相同或未配置） */
+  test_env?: TrainingEnvRef | null
 }
 
 export interface ExperimentDTO {
@@ -88,7 +95,7 @@ export interface ExperimentDTO {
   note: string
   warm: boolean
   dataset: { ver: number; rows: (string | number)[][] }
-  tests: [string, string][]
+  tests: TestItem[]
   /** 平台为该实验创建的独立工作目录（实验 Agent 只在此目录内改代码/配置） */
   workspace?: string | null
   /** 实验 Agent 在工作目录中的改动记录 / 失败原因 */
@@ -122,7 +129,7 @@ export interface GoalDetail {
   state: string
   n: number
   slots: string[] | null
-  tests: [string, string][]
+  tests: TestItem[]
   dataset: { ver: number; rows: (string | number)[][] }
   dataset_version: number
   best: number[]
@@ -150,7 +157,7 @@ export interface GoalDetail {
   can_intervene: boolean
   can_revise: boolean
   prompt_snapshot: string
-  project_tests?: [string, string][]
+  project_tests?: TestItem[]
   project_dataset_version?: number
   project_metric_keys?: number[]
   agent_runs?: AgentRun[]
@@ -398,4 +405,25 @@ export interface TrainingEnvRef {
   username: string
   remote_root: string
   reference_dir: string
+}
+
+/** 项目独立测试集校验结果（POST /projects/{id}/tests/check） */
+export interface ProjectTestsCheckItem {
+  name: string
+  path: string
+  description: string
+  /** true 存在 / false 不存在 / null 未检查（无可用环境或单项异常） */
+  exists: boolean | null
+  is_dir: boolean
+  error: string
+}
+
+export interface ProjectTestsCheck {
+  env_id: number | null
+  effective_env_id: number | null
+  env_name: string
+  is_separate: boolean
+  available: boolean
+  message: string
+  items: ProjectTestsCheckItem[]
 }

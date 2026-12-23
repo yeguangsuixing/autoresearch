@@ -54,6 +54,7 @@ class RowsBody(BaseModel):
 class TestBody(BaseModel):
     name: str
     path: str
+    description: str = ""
 
 
 class ConfirmBody(BaseModel):
@@ -174,12 +175,23 @@ def _draft_env(db: Session, draft, project: Project | None) -> TrainingEnv | Non
     return env
 
 
+def _draft_test_env(db: Session, draft, project: Project | None) -> TrainingEnv | None:
+    """草稿展示用的测试环境：优先草稿自身绑定的 test_env_id，其次项目绑定的测试环境；只展示草稿属主自己的环境。"""
+    env = db.get(TrainingEnv, draft.test_env_id) if getattr(draft, "test_env_id", None) else None
+    if env is None and project is not None and project.test_env_id:
+        env = db.get(TrainingEnv, project.test_env_id)
+    if env is not None and env.owner_id != draft.user_id:
+        return None
+    return env
+
+
 def _draft_response(db: Session, user: User, draft) -> dict:
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
     dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
+    dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
     return dto
 
 
@@ -518,7 +530,7 @@ def draft_rows(draft_id: int, body: RowsBody, user: User = Depends(get_current_u
 
 @router.post("/projects/chat-drafts/{draft_id}/tests")
 def draft_tests(draft_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    res = proj_svc.add_draft_test(db, user, draft_id, body.name, body.path)
+    res = proj_svc.add_draft_test(db, user, draft_id, body.name, body.path, body.description)
     db.commit()
     return res
 
@@ -572,9 +584,14 @@ def update_dataset(project_id: int, body: RowsBody, user: User = Depends(get_cur
     return proj_svc.update_dataset(db, user, project_id, body.rows)
 
 
+@router.post("/projects/{project_id}/tests/check")
+def check_project_tests(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.check_project_tests(db, user, project_id, request.app.state.settings)
+
+
 @router.post("/projects/{project_id}/tests")
 def append_test(project_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return proj_svc.append_test(db, user, project_id, body.name, body.path)
+    return proj_svc.append_test(db, user, project_id, body.name, body.path, body.description)
 
 
 @router.post("/projects/{project_id}/messages")
@@ -1035,3 +1052,13 @@ def bind_project_training_env(project_id: int, body: ProjectTrainingEnvBody, use
     project.env_id = body.env_id
     db.commit()
     return {"ok": True, "env_id": project.env_id}
+
+
+@router.put("/projects/{project_id}/test-env")
+def bind_project_test_env(project_id: int, body: ProjectTrainingEnvBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    project = proj_svc.get_owned_project(db, user, project_id)
+    if body.env_id is not None:
+        training_env_svc.get_env(db, user.id, body.env_id)
+    project.test_env_id = body.env_id
+    db.commit()
+    return {"ok": True, "test_env_id": project.test_env_id}

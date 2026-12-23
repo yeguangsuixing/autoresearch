@@ -63,6 +63,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
+import type { TestItem } from '../api/types'
 import { errText } from '../utils/format'
 
 interface ProjectLite {
@@ -71,13 +72,13 @@ interface ProjectLite {
   domain: number
   metric_names: string[]
   metric_keys: number[]
-  tests: [string, string][]
+  tests: TestItem[]
 }
 interface PreviousGoal {
   id: number
   name: string
   target: (number | null)[]
-  tests: [string, string][]
+  tests: TestItem[]
   slots: string[] | null
   n: number
 }

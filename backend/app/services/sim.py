@@ -60,7 +60,7 @@ def default_dataset(domain: int) -> dict:
 
 
 def default_tests() -> list:
-    return [["基准测试集", "/data/test"]]
+    return [["基准测试集", "/data/test", ""]]
 
 
 def labels(project_or_goal) -> list:

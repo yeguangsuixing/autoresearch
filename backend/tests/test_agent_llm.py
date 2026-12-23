@@ -805,7 +805,7 @@ def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, 
         ["主训练集", "语音", "/data/train", 3.0, 0, ""],
         ["增强集", "合成", "/data/aug", 1.0, 1, "固定种子扩增"],
     ]
-    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise"]]
+    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise", ""]]
     assert draft["values"][3] == "已登记训练目录，验证与测试集独立固定"
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "主训练集权重改成 5，噪声测试集目录换成 /data/test_noise_v2"})
@@ -818,13 +818,13 @@ def test_update_profile_supports_tests_and_training_rows(client, h_admin1, app, 
     draft = events[-1]["draft"]
     assert draft["rows"][0] == ["主训练集", "语音", "/data/train", 5.0, 0, ""]
     assert draft["rows"][1][3] == 1.0
-    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise_v2"]]
+    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise_v2", ""]]
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "测试集用 /data/train"})
     result = next(e for e in events if e["type"] == "tool_result")
     assert result["ok"] is False and "未采纳：测试集" in result["summary"] and "与训练数据目录相同" in result["summary"]
     draft = events[-1]["draft"]
-    assert draft["tests"] == [["基准测试集", "/data/test"], ["噪声场景", "/data/test_noise_v2"]]
+    assert draft["tests"] == [["基准测试集", "/data/test", ""], ["噪声场景", "/data/test_noise_v2", ""]]
     assert draft["rows"][0][3] == 5.0
 
     events = _post_stream(client, h_admin1, d["id"], {"text": "训练集只保留零权重数据"})
@@ -881,7 +881,7 @@ def test_read_profile_tool_returns_draft_state(client, h_admin1, app, install_ll
         rows = {x["路径"]: x for x in data["训练数据"]}
         assert rows["/data/train"]["名称"] == "主训练集" and rows["/data/train"]["来源"] == "本地目录"
         assert rows["/data/aug"]["来源"] == "Agent 生成" and rows["/data/aug"]["说明"] == "固定种子扩增"
-        assert {"名称": "噪声场景", "路径": "/data/test_noise"} in data["测试集"]
+        assert {"名称": "噪声场景", "路径": "/data/test_noise", "描述": ""} in data["测试集"]
         return _sse_response(*_sse_text("已核对当前档案。"))
 
     install_llm(handler)

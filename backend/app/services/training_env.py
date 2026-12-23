@@ -314,8 +314,12 @@ def delete_env(db: Session, user: User, env_id: int) -> None:
     env_key = env.id
     for project in db.scalars(select(Project).where(Project.env_id == env.id)).all():
         project.env_id = None
+    for project in db.scalars(select(Project).where(Project.test_env_id == env.id)).all():
+        project.test_env_id = None
     for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.env_id == env.id)).all():
         draft.env_id = None
+    for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.test_env_id == env.id)).all():
+        draft.test_env_id = None
     db.flush()
     db.delete(env)
     db.flush()

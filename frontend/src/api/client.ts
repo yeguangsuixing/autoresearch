@@ -1,4 +1,4 @@
-import type { TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
+import type { ProjectTestsCheck, TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
 
 const TOKEN_KEY = 'orbit_token'
 
@@ -82,6 +82,16 @@ export function testTrainingEnv(id: number): Promise<TrainingEnvTestResult> {
 
 export function bindProjectEnv(projectId: number, envId: number | null): Promise<{ ok: boolean; env_id: number | null }> {
   return api.put<{ ok: boolean; env_id: number | null }>(`/projects/${projectId}/training-env`, { env_id: envId })
+}
+
+/** 绑定 / 解除项目独立测试环境；envId 为 null 表示与训练环境相同 */
+export function bindProjectTestEnv(projectId: number, envId: number | null): Promise<{ ok: boolean; test_env_id: number | null }> {
+  return api.put<{ ok: boolean; test_env_id: number | null }>(`/projects/${projectId}/test-env`, { env_id: envId })
+}
+
+/** 校验项目当前配置版本的独立测试集路径在测试环境（或回退的训练环境）中是否存在 */
+export function checkProjectTests(projectId: number): Promise<ProjectTestsCheck> {
+  return api.post<ProjectTestsCheck>(`/projects/${projectId}/tests/check`, {})
 }
 
 async function throwStreamError(res: Response): Promise<never> {

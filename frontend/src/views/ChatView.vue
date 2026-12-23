@@ -62,7 +62,7 @@
             <div v-for="t in streamTools" :key="t.id" class="tool-row">
               <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="chat-stream-tool">
                 <span class="tool-ico">{{ t.name === 'ask_user' ? '❝' : '⚙' }}</span>
-                <b>{{ toolName(t.name) }}</b>
+                <b>{{ t.label || toolName(t.name) }}</b>
                 <span v-if="t.purpose" class="tool-purpose" data-testid="chat-stream-tool-purpose">{{ t.purpose }}</span>
                 <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
               </div>
@@ -128,6 +128,21 @@
             <div v-if="draft.env.remote_root" class="profile-path">{{ draft.env.remote_root }}</div>
             <div v-if="draft.env.reference_dir" class="profile-note">参考工程：{{ draft.env.reference_dir }}</div>
           </div>
+          <div v-if="draft.test_env" class="profile-sec" data-testid="chat-test-env-line">
+            <div class="profile-sec-head">
+              <b>测试环境</b>
+              <span class="profile-tag">独立测试环境</span>
+            </div>
+            <div class="profile-item-title">
+              <b>{{ draft.test_env.name }}</b>
+              <span class="profile-source">{{ draft.test_env.username }}@{{ draft.test_env.host }}{{ draft.test_env.port ? ':' + draft.test_env.port : '' }}</span>
+            </div>
+            <div v-if="draft.test_env.remote_root" class="profile-path">{{ draft.test_env.remote_root }}</div>
+            <div v-if="draft.test_env.reference_dir" class="profile-note">参考工程：{{ draft.test_env.reference_dir }}</div>
+          </div>
+          <div v-else-if="draft.env" class="profile-sec" data-testid="chat-test-env-line">
+            <div class="profile-note">测试环境：与训练环境相同</div>
+          </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
@@ -140,6 +155,7 @@
                   <b>{{ t[0] }}</b>
                 </div>
                 <div class="profile-path">{{ t[1] }}</div>
+                <span v-if="testDesc(t)" class="profile-note" data-testid="chat-test-desc">描述：{{ testDesc(t) }}</span>
               </div>
             </div>
             <div v-else class="profile-empty">尚未登记独立测试集</div>
@@ -254,12 +270,13 @@
 
     <DatasetEditorDialog v-model="rowsOpen" :rows="draft.rows" mode="draft" :target-id="draft.id" @saved="onRowsSaved" />
 
-    <el-dialog v-model="testOpen" title="追加独立测试集" width="min(460px, 96vw)">
+    <el-dialog v-model="testOpen" title="追加独立测试集" width="min(460px, 96vw)" destroy-on-close>
       <div class="row">
-        <span v-for="(t, i) in draft.tests" :key="t[0]" class="tag gray">T{{ i + 1 }} · {{ t[0] }}</span>
+        <span v-for="(t, i) in draft.tests" :key="i" class="tag gray">T{{ i + 1 }} · {{ t[0] }}</span>
       </div>
       <label>测试集名称<input v-model.trim="testName" data-testid="chat-test-name" placeholder="例如 噪声场景" /></label>
       <label>独立目录<input v-model.trim="testPath" data-testid="chat-test-path" placeholder="例如 /data/test_noise" /></label>
+      <label>描述（可选）<input v-model.trim="testDescription" data-testid="chat-test-desc" maxlength="300" placeholder="例如 噪声场景，仅用于最终验收" /></label>
       <p style="font-size: 12px" class="muted">仅追加；不覆盖既有集合、指标或历史实验。</p>
       <p v-if="testError" class="failure-box" role="alert" data-testid="chat-test-error">{{ testError }}</p>
       <div class="between">
@@ -302,6 +319,7 @@ interface QuestionState {
 interface StreamTool {
   id: string
   name: string
+  label?: string
   argsText: string
   status: 'running' | 'ok' | 'warn'
   summary: string
@@ -323,6 +341,7 @@ const rowsOpen = ref(false)
 const testOpen = ref(false)
 const testName = ref('')
 const testPath = ref('')
+const testDescription = ref('')
 const testError = ref('')
 const testBusy = ref(false)
 const deleting = ref(false)
@@ -359,7 +378,7 @@ function renderMd(text: string) {
   return md.render(text || '')
 }
 
-function toolName(name: string) {
+function toolName(name: string, args?: any) {
   if (name === 'update_profile') return '更新项目档案'
   if (name === 'read_profile') return '读取项目档案'
   if (name === 'ask_user') return '提问用户（Question Tool）'
@@ -369,9 +388,14 @@ function toolName(name: string) {
   if (name === 'write_file') return '写入文件'
   if (name === 'edit_file') return '修改文件'
   if (name === 'run_bash') return '执行命令'
-  if (name === 'configure_training_env') return '配置训练环境'
+  if (name === 'configure_training_env') return String(args?.role || '').trim().toLowerCase() === 'test' ? '配置测试环境' : '配置训练环境'
   if (name === 'read_training_env') return '读取训练环境'
   return name
+}
+
+function testDesc(t: any): string {
+  if (!Array.isArray(t)) return ''
+  return String(t[2] ?? '').trim()
 }
 
 function askCalls(m: any) {
@@ -425,12 +449,15 @@ function describeToolArgs(ev: any): string {
   }
   if (ev.name === 'configure_training_env') {
     const a = ev.arguments || {}
+    const isTest = String(a.role || '').trim().toLowerCase() === 'test'
     const name = String(a.name || '').trim()
     const host = String(a.host || '').trim()
-    if (name && host) return `${name} · ${host}`
-    if (name) return name
-    if (host) return host
-    return '配置远端训练环境'
+    const id = a.env_id ?? a.id
+    if (isTest && id !== undefined && id !== null && id !== '') return `测试环境 #${id}`
+    if (name && host) return isTest ? `测试环境 · ${name} · ${host}` : `${name} · ${host}`
+    if (name) return isTest ? `测试环境 · ${name}` : name
+    if (host) return isTest ? `测试环境 · ${host}` : host
+    return isTest ? '配置测试环境' : '配置远端训练环境'
   }
   if (ev.name === 'read_training_env') {
     const a = ev.arguments || {}
@@ -547,6 +574,7 @@ function handleStreamEvent(ev: any) {
     streamTools.value.push({
       id: ev.id || `tool-${streamTools.value.length}`,
       name: ev.name,
+      label: toolName(ev.name, ev.arguments),
       argsText: describeToolArgs(ev),
       status: 'running',
       summary: '',
@@ -859,9 +887,14 @@ async function addTest() {
   }
   testBusy.value = true
   try {
-    draft.value = await api.post(`/projects/chat-drafts/${draft.value.id}/tests`, { name: testName.value, path: testPath.value })
+    draft.value = await api.post(`/projects/chat-drafts/${draft.value.id}/tests`, {
+      name: testName.value,
+      path: testPath.value,
+      description: testDescription.value,
+    })
     testName.value = ''
     testPath.value = ''
+    testDescription.value = ''
     testOpen.value = false
     await scrollBottom()
   } catch (e) {

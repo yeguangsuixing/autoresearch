@@ -100,6 +100,8 @@ class Project(Base):
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     # 绑定的 SSH 远端训练环境；非空表示项目进入「真实训练模式」（Wave 2 实现真实执行）
     env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
+    # 单独绑定的测试环境（测试集所在机器）；为空表示测试环境与训练环境相同
+    test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     name = Column(String(200), nullable=False)
     domain = Column(Integer, nullable=False, default=0)  # 0 视觉, 1 声学, 2 通用（按任务自动匹配的指标模板）
     share = Column(Boolean, default=False)
@@ -126,7 +128,7 @@ class ProjectConfigVersion(Base):
     metric_keys = Column(JSON, nullable=False)
     base_metrics = Column(JSON, nullable=False)
     dataset = Column(JSON, nullable=False)  # {ver, rows}
-    tests = Column(JSON, nullable=False)  # [[name, path]]
+    tests = Column(JSON, nullable=False)  # [[name, path, description]]（兼容旧数据 [name, path]）
     brief = Column(Text, default="")
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="versions")
@@ -139,6 +141,8 @@ class ConversationDraft(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     project_id = Column(Integer, nullable=True)
     env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
+    # 单独绑定的测试环境；为空表示测试环境与训练环境相同
+    test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)

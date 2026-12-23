@@ -41,13 +41,30 @@
         <small>只追加，不覆盖既有集合、指标或历史实验。</small>
       </div>
       <div class="row" style="margin-top: 8px">
-        <span v-for="(t, i) in project.tests" :key="t[0]" class="tag gray">T{{ i + 1 }} · {{ t[0] }}（{{ t[1] }}）</span>
+        <template v-for="(t, i) in project.tests" :key="i">
+          <span class="tag gray">T{{ i + 1 }} · {{ t[0] }}（{{ t[1] }}）</span>
+          <span v-if="testDesc(t)" class="muted" data-testid="project-test-desc" style="margin-right: 8px">描述：{{ testDesc(t) }}</span>
+        </template>
       </div>
       <div v-if="project.mine" class="row" style="margin-top: 10px">
         <input v-model.trim="newTestName" data-testid="add-test-name" placeholder="测试集名称，例如 噪声场景" style="width: 200px" />
         <input v-model.trim="newTestPath" data-testid="add-test-path" placeholder="独立目录，例如 /data/test_noise" style="width: 240px" />
+        <input v-model.trim="newTestDesc" data-testid="add-test-desc" placeholder="描述（可选）" maxlength="300" style="width: 200px" />
         <button data-testid="append-test-btn" :disabled="testBusy" @click="appendTest">追加测试集</button>
+        <button data-testid="check-tests-btn" :disabled="testChecking" @click="checkTests">{{ testChecking ? '校验中…' : '校验测试集' }}</button>
         <small v-if="testError" style="color: #b0322c" data-testid="test-error">{{ testError }}</small>
+      </div>
+      <div v-if="testCheck || testCheckError" style="margin-top: 10px" data-testid="test-check-panel">
+        <small data-testid="test-check-msg" :class="testCheckError ? '' : 'muted'" :style="testCheckError ? 'color: #b0322c' : ''">{{ testCheckError || testCheckMessage }}</small>
+        <div v-if="testCheck && testCheck.items.length" style="margin-top: 6px">
+          <div v-for="(it, i) in testCheck.items" :key="i" class="row" data-testid="test-check-item" style="gap: 6px; margin: 4px 0; flex-wrap: wrap">
+            <span class="tag" :class="checkTagClass(it)">{{ checkIcon(it) }}</span>
+            <b>{{ it.name }}</b>
+            <span class="code-inline">{{ it.path }}</span>
+            <small v-if="it.description" class="muted">{{ it.description }}</small>
+            <small v-if="it.error" style="color: #b0322c">{{ it.error }}</small>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -68,7 +85,7 @@
         <span class="tag" :class="boundEnvId === null ? 'gray' : 'run'" data-testid="project-env-current">{{ boundLabel }}</span>
       </div>
       <template v-if="project.mine">
-        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境在「训练环境」页面维护。</small>
+        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境在「训练环境」页面维护。测试环境可与训练环境不同；未单独绑定则测试集与测试环境使用训练环境。</small>
         <div class="row" style="margin-top: 8px">
           <select v-model="selectedEnvId" class="project-env-select" data-testid="project-env-select">
             <option value="">未绑定（模拟模式）</option>
@@ -90,6 +107,37 @@
       <template v-else>
         <p style="margin: 6px 0 0">
           {{ boundEnv ? `当前绑定：${boundEnv.name}（${boundEnv.username}@${boundEnv.host}）` : '当前未绑定训练环境（模拟模式）。' }}
+        </p>
+      </template>
+    </section>
+
+    <section class="panel" data-testid="project-test-env-section">
+      <div class="between">
+        <h2 style="margin: 0">测试环境</h2>
+        <span class="tag" :class="boundTestEnvId === null ? 'gray' : 'run'" data-testid="project-test-env-current">{{ testEnvLabel }}</span>
+      </div>
+      <template v-if="project.mine">
+        <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与训练环境相同。</small>
+        <div class="row" style="margin-top: 8px">
+          <select v-model="selectedTestEnvId" class="project-env-select" data-testid="project-test-env-select">
+            <option value="">与训练环境相同</option>
+            <option v-for="e in envs" :key="e.id" :value="String(e.id)">
+              {{ e.name }} · {{ e.username }}@{{ e.host }}:{{ e.port }}
+            </option>
+          </select>
+          <button class="primary" data-testid="project-test-env-save" :disabled="testEnvSaving" @click="saveTestEnv">{{ testEnvSaving ? '保存中…' : '保存绑定' }}</button>
+          <button data-testid="project-test-env-unbind" :disabled="testEnvSaving || boundTestEnvId === null" @click="unbindTestEnv">解除（与训练环境相同）</button>
+        </div>
+        <small v-if="testEnvError" style="color: #b0322c; display: block; margin-top: 6px" data-testid="project-test-env-error">{{ testEnvError }}</small>
+        <div v-if="boundTestEnv" class="kv" style="margin-top: 8px">
+          <div><span>SSH</span><span>{{ boundTestEnv.username }}@{{ boundTestEnv.host }}:{{ boundTestEnv.port }}</span></div>
+          <div><span>远端工作目录</span><span>{{ boundTestEnv.remote_root }}</span></div>
+          <div><span>参考工程目录</span><span>{{ boundTestEnv.reference_dir }}</span></div>
+        </div>
+      </template>
+      <template v-else>
+        <p style="margin: 6px 0 0">
+          {{ boundTestEnv ? `当前测试环境：${boundTestEnv.name}（${boundTestEnv.username}@${boundTestEnv.host}）` : boundTestEnvId !== null ? `当前测试环境：环境 #${boundTestEnvId}` : '当前测试环境：与训练环境相同' }}
         </p>
       </template>
     </section>
@@ -134,8 +182,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api, bindProjectEnv, listTrainingEnvs } from '../api/client'
-import type { Project, TrainingEnv, TrainingEnvRef } from '../api/types'
+import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, listTrainingEnvs } from '../api/client'
+import type { Project, ProjectTestsCheck, ProjectTestsCheckItem, TrainingEnv, TrainingEnvRef } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, ratioOf, stateClass } from '../utils/format'
@@ -148,13 +196,25 @@ const datasetOpen = ref(false)
 const targetOpen = ref(false)
 const newTestName = ref('')
 const newTestPath = ref('')
+const newTestDesc = ref('')
 const testBusy = ref(false)
 const testError = ref('')
+const testChecking = ref(false)
+const testCheck = ref<ProjectTestsCheck | null>(null)
+const testCheckError = ref('')
 const envs = ref<TrainingEnv[]>([])
 const selectedEnvId = ref('')
 const envSaving = ref(false)
 const envLoadError = ref('')
+const selectedTestEnvId = ref('')
+const testEnvSaving = ref(false)
+const testEnvError = ref('')
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
+
+function testDesc(t: any): string {
+  if (!Array.isArray(t)) return ''
+  return String(t[2] ?? '').trim()
+}
 
 const boundEnvId = computed<number | null>(() => {
   const p = project.value
@@ -186,6 +246,57 @@ function syncSelectedEnv() {
   selectedEnvId.value = boundEnvId.value !== null ? String(boundEnvId.value) : ''
 }
 
+const boundTestEnvId = computed<number | null>(() => {
+  const p = project.value
+  if (!p) return null
+  if (p.test_env_id !== undefined && p.test_env_id !== null) return p.test_env_id
+  if (p.test_env && p.test_env.id !== undefined && p.test_env.id !== null) return p.test_env.id
+  return null
+})
+
+const boundTestEnv = computed<TrainingEnvRef | null>(() => {
+  const p = project.value
+  if (!p) return null
+  const id = boundTestEnvId.value
+  if (id !== null) {
+    const found = envs.value.find((e) => e.id === id)
+    if (found) return found
+  }
+  if (p.test_env && (id === null || p.test_env.id === id)) return p.test_env
+  return null
+})
+
+const testEnvLabel = computed(() => {
+  if (boundTestEnv.value) return boundTestEnv.value.name
+  if (boundTestEnvId.value !== null) return `环境 #${boundTestEnvId.value}`
+  return '与训练环境相同'
+})
+
+const testCheckMessage = computed(() => {
+  const c = testCheck.value
+  if (!c) return ''
+  const parts: string[] = []
+  if (c.env_name) parts.push(`环境：${c.env_name}${c.is_separate ? '（独立测试环境）' : '（与训练环境相同）'}`)
+  if (c.message) parts.push(c.message)
+  return parts.join(' · ') || (c.available ? '校验完成' : '未绑定训练环境或测试环境')
+})
+
+function checkIcon(it: ProjectTestsCheckItem): string {
+  if (it.exists === true) return it.is_dir ? '✓ 存在' : '✓ 存在（非目录）'
+  if (it.exists === false) return '✗ 不存在'
+  return '? 未检查'
+}
+
+function checkTagClass(it: ProjectTestsCheckItem): string {
+  if (it.exists === true) return it.is_dir ? 'run' : 'warn'
+  if (it.exists === false) return 'fail'
+  return 'gray'
+}
+
+function syncSelectedTestEnv() {
+  selectedTestEnvId.value = boundTestEnvId.value !== null ? String(boundTestEnvId.value) : ''
+}
+
 function toEnvRef(e: TrainingEnv | undefined): TrainingEnvRef | null {
   if (!e) return null
   return { id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: e.reference_dir }
@@ -200,6 +311,7 @@ async function loadEnvs() {
     envLoadError.value = `加载训练环境列表失败：${errText(e)}`
   }
   syncSelectedEnv()
+  syncSelectedTestEnv()
 }
 
 const targetForDialog = computed(() => {
@@ -213,6 +325,7 @@ async function load() {
   try {
     project.value = await api.get<Project>(`/projects/${route.params.id}`)
     syncSelectedEnv()
+    syncSelectedTestEnv()
     if (project.value?.mine) await loadEnvs()
   } catch (e) {
     project.value = null
@@ -262,6 +375,60 @@ async function unbindEnv() {
   }
 }
 
+async function saveTestEnv() {
+  if (!project.value || testEnvSaving.value) return
+  const envId = selectedTestEnvId.value ? Number(selectedTestEnvId.value) : null
+  if (envId !== null && (!Number.isInteger(envId) || envId <= 0)) {
+    testEnvError.value = '请选择有效的测试环境'
+    return
+  }
+  testEnvSaving.value = true
+  testEnvError.value = ''
+  try {
+    const res = await bindProjectTestEnv(project.value.id, envId)
+    const newId = res && res.test_env_id !== undefined ? res.test_env_id : envId
+    project.value.test_env_id = newId
+    project.value.test_env = newId === null ? null : toEnvRef(envs.value.find((e) => e.id === newId))
+    syncSelectedTestEnv()
+    ElMessage.success(newId === null ? '测试环境已设为与训练环境相同' : '测试环境已绑定')
+  } catch (e) {
+    testEnvError.value = errText(e)
+  } finally {
+    testEnvSaving.value = false
+  }
+}
+
+async function unbindTestEnv() {
+  if (!project.value || testEnvSaving.value) return
+  testEnvSaving.value = true
+  testEnvError.value = ''
+  try {
+    const res = await bindProjectTestEnv(project.value.id, null)
+    project.value.test_env_id = res && res.test_env_id !== undefined ? res.test_env_id : null
+    project.value.test_env = null
+    syncSelectedTestEnv()
+    ElMessage.success('已解除独立测试环境，测试环境与训练环境相同')
+  } catch (e) {
+    testEnvError.value = errText(e)
+  } finally {
+    testEnvSaving.value = false
+  }
+}
+
+async function checkTests() {
+  if (!project.value || testChecking.value) return
+  testChecking.value = true
+  testCheckError.value = ''
+  try {
+    testCheck.value = await checkProjectTests(project.value.id)
+  } catch (e) {
+    testCheck.value = null
+    testCheckError.value = errText(e)
+  } finally {
+    testChecking.value = false
+  }
+}
+
 async function editProject() {
   if (!project.value) return
   try {
@@ -281,9 +448,14 @@ async function appendTest() {
   }
   testBusy.value = true
   try {
-    project.value = await api.post(`/projects/${project.value.id}/tests`, { name: newTestName.value, path: newTestPath.value })
+    project.value = await api.post(`/projects/${project.value.id}/tests`, {
+      name: newTestName.value,
+      path: newTestPath.value,
+      description: newTestDesc.value,
+    })
     newTestName.value = ''
     newTestPath.value = ''
+    newTestDesc.value = ''
     ElMessage.success('已追加独立测试集；旧目标与旧实验不受影响')
   } catch (e) {
     testError.value = errText(e)
