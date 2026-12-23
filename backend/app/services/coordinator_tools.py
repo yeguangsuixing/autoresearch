@@ -29,6 +29,8 @@ def _tool(name, description, fields, required=()):
 
 
 TOOLS = [
+    _tool("read_project_config", "读取本目标所属项目的最新档案、训练配方与测试集", {}),
+    _tool("update_project_config", "按当前版本修改项目。先读取再提交。operation 为 profile(六字段字符串数组)、dataset(完整训练行数组)、append_test(名称和路径对象)。payload 为 JSON 字符串。", {"version": NUMBER, "operation": TEXT, "payload": TEXT}, ["version", "operation", "payload"]),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
     _tool("release_slot", "按所有者明确指令解除指定实验所在槽位的冻结（不影响正在运行的实验）；需所有者明确指令，例如：解冻槽位 2",
@@ -192,6 +194,29 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
         for key in ("serial", "before"):
             if key in args and (type(args[key]) is not int or not 0 < args[key] < 2**63):
                 raise ValueError("序号必须为正整数")
+        if name in ("read_project_config", "update_project_config"):
+            from app.services import projects
+            p = projects.get_owned_project(db, user, goal.project_id)
+            v = projects.current_version(db, p)
+            if name == "read_project_config":
+                return True, "项目档案", json.dumps(dict(version=v.version, profile=v.info, dataset=v.dataset, tests=v.tests), ensure_ascii=False)
+            if args.get("version") != v.version or goal.state in ("已终止", "已达成", "已修订"):
+                raise ValueError("目标已结束或版本已变化，需重新读取项目")
+            data = json.loads(str(args.get("payload") or ""))
+            op = args.get("operation")
+            db.info["orbit_source_goal"] = goal_id
+            try:
+                if op == "profile" and isinstance(data, list) and all(isinstance(t,str) for t in data):
+                    projects.update_profile(db, user, p.id, data)
+                elif op == "dataset" and isinstance(data, list):
+                    projects.update_dataset(db, user, p.id, data)
+                elif op == "append_test" and isinstance(data, dict):
+                    projects.append_test(db, user, p.id, str(data.get("name") or ""), str(data.get("path") or ""))
+                else:
+                    raise ValueError("不支持的操作或数据格式")
+            finally:
+                db.info.pop("orbit_source_goal", None)
+            return True, "项目已更新，其他研究中目标将收到通知", ""
         if name == "stop_experiment":
             return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "release_slot":

@@ -924,6 +924,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     opts = training_env.resource_options(env)
     max_concurrency = opts["slot_max"] if goal.slots else opts["cpu_max"]
     from app.services.agent import recent_runs, run_dto
+    from app.services.notices import timeline
 
     runs = recent_runs(db, goal.id, 5)
     agent_runs = [run_dto(r, owner) for r in runs]
@@ -949,7 +950,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "live_count": len(live), "hist_count": len(hist), "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
         "max_concurrency": max_concurrency, "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
-        "coordinator_events": coordinator_events(exps),
+        "coordinator_events": (timeline(db, goal) if owner else []) + coordinator_events(exps),
         "slot_history": [
             {"id": e.id, "serial": e.serial, "slot": e.slot, "device": e.device,
              "start": local_str(e.created_at), "end": local_str(e.finished_at),

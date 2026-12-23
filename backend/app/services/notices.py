@@ -1,0 +1,106 @@
+"""目标事件收件箱：与业务变更同一事务；由目标对话运行时串行消费。"""
+import logging
+from sqlalchemy import event, inspect, select, update
+from sqlalchemy.orm import Session
+from app.models import CoordinatorNotice as Notice, Goal, Project, Experiment
+from app.db.base import local_str
+
+log = logging.getLogger(__name__)
+
+
+@event.listens_for(Session, "before_flush")
+def collect(db, *_):
+    for obj in list(db.dirty) + list(db.new):
+        if not isinstance(obj, (Goal, Project, Experiment)):
+            continue
+        attrs = inspect(obj).attrs
+        if isinstance(obj, Project):
+            if not obj.id or obj in db.new:
+                continue
+            keys = [k for k in ("name", "info", "dataset", "tests", "current_version_id",
+                                 "task_type", "env_id", "test_env_id", "metric_names")
+                    if k in attrs and attrs[k].history.has_changes()]
+            if not keys:
+                continue
+            recipients = db.scalars(select(Goal).where(
+                Goal.project_id == obj.id, Goal.firm_id == obj.firm_id, Goal.state == "研究中"
+            )).all()
+            source = db.info.get("orbit_source_goal")
+            msg = ("目标 #%s" % source if source else "项目界面或服务") + " 修改项目：" + "、".join(keys)
+            for g in recipients:
+                if g.id != source and g.state == "研究中":
+                    db.add(Notice(goal_id=g.id, firm_id=g.firm_id, text=msg))
+            continue
+        if isinstance(obj, Goal):
+            g = obj
+            if not g.id or obj in db.new or not any(attrs[k].history.has_changes() for k in ("state","slots","n","held")):
+                continue
+            msg = f"目标状态 {g.state}，并发 {g.n}，冻结 {g.held or []}"
+        else:
+            if not obj.goal_id or not (obj in db.new or attrs.state.history.has_changes() or attrs.remote_status.history.has_changes()):
+                continue
+            g = db.get(Goal, obj.goal_id)
+            if not g:
+                continue
+            msg = f"实验 #{obj.serial} · {obj.state} · 远端状态 {obj.remote_status or '未上报'}"
+        db.add(Notice(goal_id=g.id, firm_id=g.firm_id, text=msg,
+                      state="排队中" if g.state == "研究中" else "仅记录"))
+
+
+def timeline(db, goal):
+    return [{"id": f"notice-{r.id}", "created_at": local_str(r.created_at), "serial": None,
+             "text": f"通知协调者 · {r.state} · {r.text}"} for r in db.scalars(
+        select(Notice).filter_by(goal_id=goal.id, firm_id=goal.firm_id).order_by(Notice.id.desc()).limit(30))]
+
+
+def deliver(state):
+    from app.services import agent, chat_runtime as chat
+    with state.session_factory() as db:
+        ids = db.scalars(select(Notice.goal_id).where(Notice.state == "排队中").distinct()).all()
+    for gid in ids:
+        key = ("coordinator", gid)
+        if chat.hub.is_active(key):
+            continue
+        with state.session_factory() as db:
+            g = db.get(Goal, gid)
+            if not g or g.state != "研究中":
+                db.execute(update(Notice).where(Notice.goal_id == gid, Notice.state == "排队中").values(state="仅记录"))
+                db.commit()
+                continue
+            owner = g.project.owner_id
+            if not agent.sim_agent_ready(state.settings, db, owner):
+                continue
+            rows = db.scalars(select(Notice).filter_by(goal_id=gid, firm_id=g.firm_id, state="排队中")
+                              .order_by(Notice.id).limit(16)).all()
+            if not rows:
+                continue
+            batch = [r.id for r in rows]
+            text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
+            ctx = dict(app_state=state, user_id=owner, goal_id=gid, settings=state.settings,
+                       transport=getattr(state, "llm_transport", None), notice_ids=batch)
+            result = db.execute(update(Notice).where(Notice.id.in_(batch), Notice.state=="排队中").values(state="处理中"))
+            if result.rowcount != len(batch):
+                db.rollback()
+                continue
+            db.commit()
+        _, action = chat.hub.submit_or_enqueue(key, notice_turn, ctx, lambda: chat.coordinator_initial_params(gid, text))
+        if action == "busy":
+            mark(ctx, "排队中")
+
+
+def mark(ctx, status):
+    with ctx["app_state"].session_factory() as db:
+        db.execute(update(Notice).where(Notice.id.in_(ctx["notice_ids"])).values(state=status))
+        db.commit()
+
+
+def notice_turn(rt, ctx, params):
+    from app.services.chat_runtime import coordinator_turn
+    status = "未完成"
+    try:
+        for ev in coordinator_turn(rt, ctx, params):
+            if ev.get("type") == "done":
+                status = "已回复"
+            yield ev
+    finally:
+        mark(ctx, status)
