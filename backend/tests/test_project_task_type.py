@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.models import AuditLog, Project, ProjectConfigVersion
 from app.services import sim
-from app.services.metric_schema import DEFAULT_BASE_METRICS, DEFAULT_METRIC_NAMES
+from app.services.metric_schema import DEFAULT_METRIC_NAMES
 from app.services.test_sets import test_kind as kind_of
 from tests.conftest import create_project
 
@@ -57,7 +57,7 @@ def test_legacy_vision_and_acoustic_switch_to_wake_word(client, h_admin1, app):
         assert dto["task_type"] == "wake_word" and dto["task_type_label"] == "语音唤醒"
         assert dto["metric_names"] == DEFAULT_METRIC_NAMES["wake_word"]
         assert dto["metric_keys"] == [0, 1]
-        assert dto["base_metrics"] == DEFAULT_BASE_METRICS["wake_word"]
+        assert dto["base_metrics"] == [None, None]
         assert len(dto["metric_defs"]) == 2
         assert [d["key"] for d in dto["metric_defs"]] == ["wake_rate", "false_wake_count"]
         assert [o["value"] for o in dto["test_kind_options"]] == ["wake", "false_wake", ""]
@@ -76,7 +76,7 @@ def test_legacy_vision_and_acoustic_switch_to_wake_word(client, h_admin1, app):
         assert ver.task_type == "wake_word"
         assert ver.metric_names == DEFAULT_METRIC_NAMES["wake_word"]
         assert ver.metric_keys == [0, 1]
-        assert ver.base_metrics == DEFAULT_BASE_METRICS["wake_word"]
+        assert ver.base_metrics == [None, None]
         assert ver.dataset == p["dataset"]
         assert ver.info[4] == "，".join(DEFAULT_METRIC_NAMES["wake_word"])
         with app.state.session_factory() as db:
@@ -84,7 +84,7 @@ def test_legacy_vision_and_acoustic_switch_to_wake_word(client, h_admin1, app):
             assert proj.task_type == "wake_word"
             assert proj.metric_names == DEFAULT_METRIC_NAMES["wake_word"]
             assert proj.metric_keys == [0, 1]
-            assert proj.base_metrics == DEFAULT_BASE_METRICS["wake_word"]
+            assert proj.base_metrics == [None, None]
             assert proj.current_version_id == ver.id
             assert proj.info[4] == "，".join(DEFAULT_METRIC_NAMES["wake_word"])
 
@@ -107,7 +107,7 @@ def test_wake_word_switch_to_asr_clears_test_kinds_and_uses_wer_cer(client, h_ad
     assert dto["version"] == p["version"] + 1
     assert dto["metric_names"] == ["WER %", "CER %"]
     assert dto["metric_keys"] == [0, 1]
-    assert dto["base_metrics"] == [22.0, 11.0]
+    assert dto["base_metrics"] == [None, None]
     assert [d["key"] for d in dto["metric_defs"]] == ["wer", "cer"]
     assert [o["value"] for o in dto["test_kind_options"]] == [""]
     assert dto["task_type_options"][-1] == {"value": "acoustic", "label": "声学"}
@@ -137,7 +137,7 @@ def test_wake_word_switch_back_to_acoustic_restores_legacy_metrics(client, h_adm
     assert dto["task_type"] == "acoustic" and dto["task_type_label"] == "声学"
     assert dto["metric_names"] == sim.NAMES[1] and len(dto["metric_names"]) == 3
     assert dto["metric_keys"] == [0, 1, 2]
-    assert dto["base_metrics"] == sim.BASE[1]
+    assert dto["base_metrics"] == [None, None, None]
     assert len(dto["metric_defs"]) == 3
     assert [d["key"] for d in dto["metric_defs"]] == ["pesq", "stoi", "rtf"]
     assert [o["value"] for o in dto["test_kind_options"]] == [""]

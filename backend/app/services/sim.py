@@ -129,6 +129,22 @@ def fmt_delta(domain: int, i: int, d) -> str:
     return ("+" if d > 0 else "") + n
 
 
+def _is_num(value) -> bool:
+    """是否为可参与计算的有限数值（bool 不算数值）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def has_baseline(values) -> bool:
+    """基线 / 当前最佳是否已有实测值：空列表或全 None（新项目置空基线）视为无基线。"""
+    return any(_is_num(v) for v in (values or []))
+
+
+def pad_values(values, count: int) -> list:
+    """按指标数量补齐 / 截断列表，缺失项用 None 表示“未测量”。"""
+    vals = list(values or [])[:count]
+    return vals + [None] * max(0, count - len(vals))
+
+
 def _project_of(goal_or_project):
     return getattr(goal_or_project, "project", None) or goal_or_project
 
@@ -194,6 +210,8 @@ def _metric_index(goal_or_project, metric_key) -> int:
 def fmt_metrics(goal: Goal, values) -> str:
     if not values:
         return "—"
+    if not has_baseline(values):
+        return "未测量（待首个实验）"
     return " / ".join(f"{n} {fmt_value(goal, i, v)}" for i, (n, v) in enumerate(zip(metric_names(goal), values)))
 
 
@@ -228,12 +246,16 @@ def gap_text(goal: Goal, v: list) -> str:
     tt = goal_task_type(goal)
     names = metric_names(goal)
     defs = goal_metric_defs(goal) if is_custom_metric_task(tt) else None
+    vals = list(v or [])
     out = []
     for i, t in enumerate(goal.target):
         if t is None:
             continue
         name = names[i]
-        cur = float(v[i])
+        if i >= len(vals) or not _is_num(vals[i]):
+            out.append(f"{name} 尚无基线（待首个实验测量）")
+            continue
+        cur = float(vals[i])
         direction = metric_direction(goal, i)
         ok = cur <= t if direction == "le" else cur >= t
         if ok:
@@ -285,19 +307,22 @@ def _condition_score(conditions, test_metrics) -> float:
 
 
 def score(goal: Goal, v: list | None, test_metrics=None) -> float:
-    if v is None:
+    if v is None or not v or not all(_is_num(x) for x in v):
         return 1e9
     project = goal.project
     tt = goal_task_type(goal)
     conditions = goal.conditions or []
     if not is_custom_metric_task(tt):
-        base = project.base_metrics
+        base = project.base_metrics or []
         total = 0.0
         for i, t in enumerate(goal.target):
             if t is None:
                 continue
             gap = max(0.0, (v[i] - t) if i == 2 else (t - v[i]))
-            total += gap / max(0.01, abs(t - base[i]))
+            b = base[i] if 0 <= i < len(base) else None
+            # 基线为空（None）：分母退化为目标绝对值，保证可比较且不出现 nan / TypeError
+            denom = abs(float(t) - float(b)) if _is_num(b) else abs(float(t))
+            total += gap / max(0.01, denom)
         if conditions:
             total += _condition_score(conditions, test_metrics)
         return total
@@ -333,7 +358,7 @@ def rank_key(goal: Goal, v: list | None, test_metrics=None, *, baseline: bool = 
     - baseline=True 表示初始基线（尚无测试集实测数据）：对应指标已有整体目标时忽略该指标的测试集条件差距；
       该指标没有整体目标时条件本身就是目标，仍按缺数据计入（否则纯条件目标的基线不可被超越）。
     """
-    if v is None or not v:
+    if v is None or not v or not all(_is_num(x) for x in v):
         return (1e9, 1e9)
     if goal_task_type(goal) != "wake_word":
         return (score(goal, v, test_metrics),)
@@ -570,8 +595,13 @@ def _note(goal: Goal, exp: Experiment, prev, v, status: str) -> str:
     a = goal.project.domain
     if v is None:
         return "内存不足，未产生有效指标；后续降低批大小。"
+    if not has_baseline(prev):
+        return f"{IDEAS[a][exp.kind]} · 首个实验，建立当前最佳基线；指标：{fmt_metrics(goal, v)}"
     n = min(len(v), len(prev))
-    delta = " / ".join(str(round(v[i] - prev[i], 3)) for i in range(n))
+    delta = " / ".join(
+        str(round(v[i] - prev[i], 3)) if _is_num(v[i]) and _is_num(prev[i]) else "—"
+        for i in range(n)
+    )
     tail = "。作为后续探索起点，仍需复验。" if status == "刷新最佳" else "。保留结果，不替换当前最佳。"
     return f"{IDEAS[a][exp.kind]} · {status}；相对当时最佳的指标变化：{delta}{tail}"
 
@@ -705,23 +735,27 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
                 for i in range(min(len(v), len(overall))):
                     if overall[i] is not None:
                         v[i] = float(overall[i])
-    prev = list(goal.best)
+    prev = list(goal.best or [])
     best_tm = None
     if exps is None:
         exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     if goal.top:
         best_exp = next((e for e in exps if e.serial == goal.top), None)
         best_tm = best_exp.test_metrics if best_exp is not None else None
-    cur_key = rank_key(goal, v, tm)
-    best_key = rank_key(goal, goal.best, best_tm, baseline=not goal.top)
     if v is None:
         status = "失败"
-    elif cur_key < best_key:
+    elif not has_baseline(prev):
+        # 空基线（新项目 / 刚切换任务类型）：没有可比较的历史最佳，首个有效实验直接作为当前最佳
         status = "刷新最佳"
-    elif cur_key == best_key:
-        status = "持平"
     else:
-        status = "未超越"
+        cur_key = rank_key(goal, v, tm)
+        best_key = rank_key(goal, goal.best, best_tm, baseline=not goal.top)
+        if cur_key < best_key:
+            status = "刷新最佳"
+        elif cur_key == best_key:
+            status = "持平"
+        else:
+            status = "未超越"
     if status == "刷新最佳":
         goal.best = v
         goal.top = k
@@ -732,16 +766,19 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     exp.state = "completed"
     if real:
         names = metric_names(goal)
+        prev0 = prev[0] if prev else None
         if note:
             exp.note = note
         elif v is None:
             exp.note = "远端训练失败，未产生有效指标。"
+        elif status == "刷新最佳" and not _is_num(prev0):
+            exp.note = f"首个实验，建立当前最佳基线 · {names[0]} {fmt_value(goal, 0, v[0])}"
         elif status == "刷新最佳":
-            exp.note = f"刷新最佳 · {names[0]} {fmt_value(goal, 0, prev[0] if prev else None)} → {fmt_value(goal, 0, v[0])}"
+            exp.note = f"刷新最佳 · {names[0]} {fmt_value(goal, 0, prev0)} → {fmt_value(goal, 0, v[0])}"
         elif status == "持平":
             exp.note = f"持平 · {names[0]} {fmt_value(goal, 0, v[0])}（与当时最佳一致）"
         else:
-            exp.note = f"未超越 · {names[0]} {fmt_value(goal, 0, v[0])}（当时最佳 {fmt_value(goal, 0, prev[0] if prev else None)}）"
+            exp.note = f"未超越 · {names[0]} {fmt_value(goal, 0, v[0])}（当时最佳 {fmt_value(goal, 0, prev0)}）"
     else:
         exp.note = _note(goal, exp, prev, v, status)
     exp.t = exp.length
@@ -1133,6 +1170,71 @@ def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
     return main, points
 
 
+def _metric_comparison_rows(goal: Goal, exp: Experiment, parent_vals) -> list:
+    """报告“来源方案值 / 本次结果 / 变化”表：无基线时不做相减，来源与变化显示「无基线」。"""
+    names = metric_names(goal)
+    metrics = list(exp.metrics or [])
+    srcs = list(parent_vals or [])
+    rows = []
+    for i, n in enumerate(names):
+        cur = metrics[i] if i < len(metrics) else None
+        src = srcs[i] if i < len(srcs) else None
+        tgt = goal.target[i] if i < len(goal.target) else None
+        direction = metric_direction(goal, i)
+        if _is_num(cur) and _is_num(src):
+            delta = cur - src
+            good = delta <= 0 if direction == "le" else delta >= 0
+            delta_text = fmt_delta_value(goal, i, delta)
+        else:
+            good = True
+            delta_text = "—"
+        rows.append([
+            n, fmt_value(goal, i, src) if _is_num(src) else "无基线", fmt_value(goal, i, cur),
+            delta_text, "—" if tgt is None else (("≤ " if direction == "le" else "≥ ") + fmt_value(goal, i, tgt)),
+            "—" if tgt is None else ("—" if not _is_num(cur) else ("达标" if (cur <= tgt if direction == "le" else cur >= tgt) else "未达标")), good,
+        ])
+    return rows
+
+
+def _comparison_observation(goal: Goal, exp: Experiment, parent_vals) -> tuple[str, bool | None]:
+    """结果观察文本；返回（文本，主指标是否改善）。无基线时主指标改善为 None。"""
+    names = metric_names(goal)
+    metrics = list(exp.metrics or [])
+    srcs = list(parent_vals or [])
+    if not (_is_num(srcs[0]) if srcs else False) or not (_is_num(metrics[0]) if metrics else False):
+        cur = metrics[0] if metrics else None
+        return (
+            f"主指标 {names[0]} 首个实验实测为 {fmt_value(goal, 0, cur)}；项目此前无基线，本次结果直接作为当前最佳。",
+            None,
+        )
+    main_d = metrics[0] - srcs[0]
+    rest = []
+    for j in range(1, len(names)):
+        cur = metrics[j] if j < len(metrics) else None
+        src = srcs[j] if j < len(srcs) else None
+        if not _is_num(cur) or not _is_num(src):
+            rest.append(f"{names[j]} {fmt_value(goal, j, cur)}（无基线，未做差值对比）")
+            continue
+        dd = cur - src
+        direction = metric_direction(goal, j)
+        better = dd <= 0 if direction == "le" else dd >= 0
+        rest.append(f"{names[j]} {fmt_value(goal, j, src)} → {fmt_value(goal, j, cur)}（{fmt_delta_value(goal, j, dd)}，{'改善' if better else '变差'}）")
+    main_improved = main_d < 0 if metric_direction(goal, 0) == "le" else main_d > 0
+    text = (
+        f"主指标 {names[0]} 相对来源方案由 {fmt_value(goal, 0, srcs[0])} 变为 {fmt_value(goal, 0, metrics[0])}"
+        f"（{fmt_delta_value(goal, 0, main_d)}）"
+        + ("；" + "；".join(rest) if rest else "")
+        + "。"
+    )
+    return text, main_improved
+
+
+def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
+    """来源方案的主指标文本；缺基线时返回「无基线」。"""
+    vals = list(parent_vals or [])
+    return fmt_value(goal, i, vals[i]) if i < len(vals) and _is_num(vals[i]) else "无基线"
+
+
 def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     """真实模式实验报告：内容全部来自远端真实执行信息，不生成模拟曲线 / 合成 domain 区块。"""
     project = goal.project
@@ -1142,7 +1244,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
     live = exp.state == "running"
     by_serial = {e.serial: e for e in exps}
     parent = by_serial.get(exp.parent)
-    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics)
+    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics or [])
+    parent_vals = pad_values(parent_vals, len(names))
     total = max(1, int(exp.length or 0))
     prog = min(100, round(100 * int(exp.t or 0) / total)) if live else 100
     if live:
@@ -1189,7 +1292,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
         if not rid:
             refs.append({
                 "serial": 0, "is_parent": True, "name": "项目基线", "status": "基线", "kind": None,
-                "metrics_text": fmt_metrics(goal, project.base_metrics),
+                "metrics_text": fmt_metrics(goal, project.base_metrics or []),
                 "borrow": "本次实验以项目初始代码、数据划分与训练配置作为对照基线，指标变化均相对基线计算。",
                 "exp_id": None,
             })
@@ -1238,7 +1341,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
     ]})
     sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": [
         {"type": "p", "text": "核心假设：" + d["hyp"]},
-        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {fmt_value(goal, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
+        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {_ref_primary_text(goal, parent_vals)}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
         {"type": "p", "text": "风险预判：" + d["risk"]},
         {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到远端独立工作目录，可追溯、可复现。"},
     ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if goal.conditions else [])})
@@ -1302,32 +1405,15 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
     else:
         if len(curve_points) >= 2:
             result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": goal.target[0]})
-        rows = []
-        for i, n in enumerate(names):
-            cur = exp.metrics[i]
-            src = parent_vals[i]
-            tgt = goal.target[i] if i < len(goal.target) else None
-            direction = metric_direction(goal, i)
-            good = (cur - src) <= 0 if direction == "le" else (cur - src) >= 0
-            rows.append([n, fmt_value(goal, i, src), fmt_value(goal, i, cur), fmt_delta_value(goal, i, cur - src), "—" if tgt is None else (("≤ " if direction == "le" else "≥ ") + fmt_value(goal, i, tgt)), "—" if tgt is None else ("达标" if (cur <= tgt if direction == "le" else cur >= tgt) else "未达标"), good])
+        rows = _metric_comparison_rows(goal, exp, parent_vals)
         result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
         cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
         if cond_results:
             cond_rows = [[r["text"], "—" if r["actual"] is None else fmt_value(goal, _metric_index(goal, r.get("metric")), r["actual"]), "达标" if r["satisfied"] else ("缺数据" if r["missing"] else "未达标")] for r in cond_results]
             result_blocks.append({"type": "table", "title": "目标条件判定", "headers": ["条件", "实测值", "判定"], "rows": cond_rows})
         result_blocks.append({"type": "p", "text": f"与当时历史最佳对照：实验完成前的最佳为 {fmt_metrics(goal, exp.prev or parent_vals)}，本次为 {fmt_metrics(goal, exp.metrics)}，判定为「{exp.result}」。" + ("本次结果保留在历史记录与知识库中，但不替换当前最佳方案。" if exp.result != "刷新最佳" else "")})
-        main_d = exp.metrics[0] - parent_vals[0]
-        rest = []
-        for j in range(1, len(names)):
-            dd = exp.metrics[j] - parent_vals[j]
-            direction = metric_direction(goal, j)
-            better = dd <= 0 if direction == "le" else dd >= 0
-            rest.append(f"{names[j]} {fmt_value(goal, j, parent_vals[j])} → {fmt_value(goal, j, exp.metrics[j])}（{fmt_delta_value(goal, j, dd)}，{'改善' if better else '变差'}）")
-        obs = (
-            f"主指标 {names[0]} 相对来源方案由 {fmt_value(goal, 0, parent_vals[0])} 变为 {fmt_value(goal, 0, exp.metrics[0])}（{fmt_delta_value(goal, 0, main_d)}）；"
-            + "；".join(rest) + "。以上为远端真实训练结果。"
-        )
-        result_blocks.append({"type": "p", "text": "观察与讨论：" + obs})
+        obs_text, _ = _comparison_observation(goal, exp, parent_vals)
+        result_blocks.append({"type": "p", "text": "观察与讨论：" + obs_text + "以上为远端真实训练结果。"})
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
     if live:
@@ -1337,7 +1423,9 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> d
             {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
         ]
     else:
-        if exp.result == "刷新最佳":
+        if exp.result == "刷新最佳" and not has_baseline(exp.prev):
+            verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）是项目首个有效实验结果；此前无实测基线，已直接作为当前最佳（EXP-{exp.serial}），并以其作为后续实验的继承基线。"
+        elif exp.result == "刷新最佳":
             verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）优于来源方案，按目标归一化缺口之和判定为刷新历史最佳。协调者复核后更新当前最佳为 EXP-{exp.serial}，并以其作为后续实验的直接继承基线。"
         elif exp.result == "持平":
             verdict = "本次指标与来源方案持平，未产生新增收益；记录为等价方案，后续不再优先重复相同配置。"
@@ -1413,7 +1501,8 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     live = exp.state == "running"
     by_serial = {e.serial: e for e in exps}
     parent = by_serial.get(exp.parent)
-    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics)
+    parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics or [])
+    parent_vals = pad_values(parent_vals, len(names))
     prog = min(100, round(100 * exp.t / exp.length)) if live else 100
     stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
     prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
@@ -1441,7 +1530,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         if not rid:
             refs.append({
                 "serial": 0, "is_parent": True, "name": "项目基线", "status": "基线", "kind": None,
-                "metrics_text": fmt_metrics(goal, project.base_metrics),
+                "metrics_text": fmt_metrics(goal, project.base_metrics or []),
                 "borrow": "本次实验以项目初始代码、数据划分与训练配置作为对照基线，指标变化均相对基线计算。",
                 "exp_id": None,
             })
@@ -1474,8 +1563,11 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     events = []
     for i in range(exp.length):
         p = i / max(1, exp.length - 1)
-        start = parent_vals[0] * (0.86 if a == 1 else 0.82)
-        end = (exp.metrics[0] if exp.metrics else parent_vals[0] * (0.995 if a == 1 else 1.018))
+        base0 = parent_vals[0] if parent_vals and _is_num(parent_vals[0]) else None
+        if base0 is None:
+            base0 = exp.metrics[0] if exp.metrics and _is_num(exp.metrics[0]) else 0.0
+        start = base0 * (0.86 if a == 1 else 0.82)
+        end = (exp.metrics[0] if exp.metrics else base0 * (0.995 if a == 1 else 1.018))
         noise = math.sin((exp.serial * 13 + i * 7)) * 0.004 * (1 - p * 0.65)
         val = start + (end - start) * (1 - (1 - p) ** 2.2) + noise
         events.append({"epoch": i + 1, "val": round(val, 4), "train": round(val + 0.012 * (1 - p), 4)})
@@ -1513,7 +1605,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
     ]})
     sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": [
         {"type": "p", "text": "核心假设：" + d["hyp"]},
-        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {fmt_value(goal, 0, parent_vals[0])}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
+        {"type": "p", "text": f"成功标准：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {_ref_primary_text(goal, parent_vals)}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
         {"type": "p", "text": "风险预判：" + d["risk"]},
         {"type": "p", "text": "研究边界：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到独立分支与独立工作目录，可追溯、可复现。"},
     ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if goal.conditions else [])})
@@ -1549,32 +1641,20 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
         result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
     else:
         result_blocks.append({"type": "curve", "metric": names[0], "points": events, "target": goal.target[0]})
-        rows = []
-        for i, n in enumerate(names):
-            cur = exp.metrics[i]
-            src = parent_vals[i]
-            tgt = goal.target[i] if i < len(goal.target) else None
-            direction = metric_direction(goal, i)
-            good = (cur - src) <= 0 if direction == "le" else (cur - src) >= 0
-            rows.append([n, fmt_value(goal, i, src), fmt_value(goal, i, cur), fmt_delta_value(goal, i, cur - src), "—" if tgt is None else (("≤ " if direction == "le" else "≥ ") + fmt_value(goal, i, tgt)), "—" if tgt is None else ("达标" if (cur <= tgt if direction == "le" else cur >= tgt) else "未达标"), good])
+        rows = _metric_comparison_rows(goal, exp, parent_vals)
         result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
         cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
         if cond_results:
             cond_rows = [[r["text"], "—" if r["actual"] is None else fmt_value(goal, _metric_index(goal, r.get("metric")), r["actual"]), "达标" if r["satisfied"] else ("缺数据" if r["missing"] else "未达标")] for r in cond_results]
             result_blocks.append({"type": "table", "title": "目标条件判定", "headers": ["条件", "实测值", "判定"], "rows": cond_rows})
         result_blocks.append({"type": "p", "text": f"与当时历史最佳对照：实验完成前的最佳为 {fmt_metrics(goal, exp.prev or parent_vals)}，本次为 {fmt_metrics(goal, exp.metrics)}，判定为「{exp.result}」。" + ("本次结果保留在历史记录与知识库中，但不替换当前最佳方案。" if exp.result != "刷新最佳" else "")})
-        main_d = exp.metrics[0] - parent_vals[0]
-        rest = []
-        for j in range(1, len(names)):
-            dd = exp.metrics[j] - parent_vals[j]
-            direction = metric_direction(goal, j)
-            better = dd <= 0 if direction == "le" else dd >= 0
-            rest.append(f"{names[j]} {fmt_value(goal, j, parent_vals[j])} → {fmt_value(goal, j, exp.metrics[j])}（{fmt_delta_value(goal, j, dd)}，{'改善' if better else '变差'}）")
-        main_improved = main_d < 0 if metric_direction(goal, 0) == "le" else main_d > 0
+        obs_text, main_improved = _comparison_observation(goal, exp, parent_vals)
+        if main_improved is None:
+            direction_text = "项目此前无基线，本次为首个有效实验结果"
+        else:
+            direction_text = "与假设预期方向一致" if main_improved else "未达到假设预期方向"
         obs = (
-            f"主指标 {names[0]} 相对来源方案由 {fmt_value(goal, 0, parent_vals[0])} 变为 {fmt_value(goal, 0, exp.metrics[0])}（{fmt_delta_value(goal, 0, main_d)}），"
-            + ("与假设预期方向一致" if main_improved else "未达到假设预期方向")
-            + "；" + "；".join(rest) + "。"
+            obs_text.rstrip("。") + "，" + direction_text + "。"
             + ("训练曲线后段趋于平稳，验证指标未出现发散，说明该改动在当前数据版本上有效，但仍需在后续实验中独立复验。" if exp.result == "刷新最佳" else f"该结果提示当前配置下单独调整「{IDEAS[a][exp.kind]}」的收益有限，后续应控制改动强度或与其他已验证方向组合验证。")
         )
         result_blocks.append({"type": "p", "text": "观察与讨论：" + obs})
@@ -1594,7 +1674,9 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment]) -> dict:
             {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
         ]
     else:
-        if exp.result == "刷新最佳":
+        if exp.result == "刷新最佳" and not has_baseline(exp.prev):
+            verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）是项目首个有效实验结果；此前无实测基线，已直接作为当前最佳（EXP-{exp.serial}），并以其作为后续实验的继承基线。"
+        elif exp.result == "刷新最佳":
             verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）优于来源方案，按目标归一化缺口之和判定为刷新历史最佳。协调者复核后更新当前最佳为 EXP-{exp.serial}，并以其作为后续实验的直接继承基线。"
         elif exp.result == "持平":
             verdict = "本次指标与来源方案持平，未产生新增收益；记录为等价方案，后续不再优先重复相同配置。"

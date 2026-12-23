@@ -33,7 +33,16 @@ def _wake_goal(client, headers, pid, target, conditions, *, name="唤醒优先�
     }
     r = client.post("/api/v1/goals", headers=headers, json=payload)
     assert r.status_code == 200, r.text
-    return r.json()
+    g = r.json()
+    # 本文件验证“已有数值基线”的排序语义：把项目/目标基线设为旧版模板基线 86/16，
+    # 等价于方案 A 之前已存在的历史项目（新建项目基线已置空）。
+    with client.app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.best = [86.0, 16.0]
+        goal.project.base_metrics = [86.0, 16.0]
+        db.commit()
+        g["best"] = [86.0, 16.0]
+    return g
 
 
 def _exp(goal: Goal, serial: int) -> Experiment:

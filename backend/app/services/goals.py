@@ -172,9 +172,13 @@ def _normalize_conditions(raw_conditions, project: Project, ver: ProjectConfigVe
 def _goal_ctx(project: Project, ver: ProjectConfigVersion, *, name: str, target: list, tests: list,
               n: int, slots, conditions: list, task_type: str, base_metrics: list) -> dict:
     """构造目标简报上下文：建档与后台重新生成共用同一套字段，保证两次提示词一致。"""
+    baseline = [
+        v if isinstance(v, (int, float)) and not isinstance(v, bool) else "未测量（待首个实验）"
+        for v in (base_metrics or [])
+    ]
     return {
         "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names_for_version(ver, project), "阈值": target,
-        "当前基线": base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
+        "当前基线": baseline, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
         "项目类型": task_type_label(task_type),
         "目标条件": [condition_text(c) for c in conditions],
         "测试集类型": [{"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in tests],
@@ -329,12 +333,16 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         except LLMError as exc:
             raise HTTPException(status_code=502, detail=f"Agent 调用失败（目标简报）：{exc.message}")
     final_brief = brief if (use_model and not async_brief) else fallback_brief
+    # 新项目基线为与指标数量等长的 None 列表（未测量）；此处原样继承，保持 best 含 null。
+    initial_best = list(project.base_metrics or [])
+    if len(initial_best) != len(defs):
+        initial_best = (initial_best + [None] * len(defs))[: len(defs)]
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
-        best=list(project.base_metrics), top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
+        best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
         held=[], from_goal_id=(previous.id if previous else None), brief=final_brief,
     )
     db.add(goal)

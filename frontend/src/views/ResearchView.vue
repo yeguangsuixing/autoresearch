@@ -16,7 +16,7 @@
       <div>
         <h1 style="margin: 0 0 4px" data-testid="goal-title">{{ goal.project_name }} / {{ goal.name }} <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span></h1>
         <div v-if="goal.archived" class="side-warn" style="margin: 4px 0" data-testid="goal-archived">该目标已归档：实验、报告与知识库只读保留</div>
-        <small class="muted">{{ goal.desc }}　·　{{ goal.top ? '最佳方案 EXP-' + goal.top : '基线' }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
+        <small class="muted">{{ goal.desc }}　·　{{ bestSummary }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
@@ -287,7 +287,7 @@
           @select="onSelect"
         />
         <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
-          <h3 style="margin: 4px 0 8px">目标条件核对（当前最佳实验 EXP-{{ goal.top }}）</h3>
+          <h3 style="margin: 4px 0 8px">目标条件核对（{{ hasBest ? '当前最佳实验 EXP-' + goal.top : '尚无基线实验' }}）</h3>
           <div v-if="conditionRows.length" class="cond-table-wrap">
             <table class="cond-table" data-testid="condition-results-table">
               <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
@@ -404,6 +404,7 @@
 
       <div v-else-if="tab === 'report'" data-testid="goal-report-tab">
         <h3>{{ goal.state }} · {{ goal.hist_count }} 份实验总结</h3>
+        <p v-if="!hasBaseline" class="muted" data-testid="report-no-baseline">尚无基线实验</p>
         <div class="scroll">
           <table>
             <thead><tr><th>项目指标</th><th>基准</th><th>最佳方案</th><th>目标要求</th></tr></thead>
@@ -482,7 +483,8 @@
 
     <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
       <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
-      <table>
+      <p v-if="!hasBaseline" class="muted" data-testid="goal-no-baseline">尚无基线实验</p>
+      <table v-else>
         <thead><tr><th>指标</th><th>基线值</th><th>目标要求</th></tr></thead>
         <tbody>
           <tr v-for="(n, i) in goal.metric_names" :key="i">
@@ -515,7 +517,7 @@ import TargetDialog from '../components/TargetDialog.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
-import { errText, remoteStatusLabel, stateClass } from '../utils/format'
+import { allMetricsBlank, errText, remoteStatusLabel, stateClass } from '../utils/format'
 import {
   conditionActualFromMetrics,
   conditionChipClass,
@@ -527,6 +529,7 @@ import {
   conditionSummary,
   evaluateCondition,
   formatConditionActualValue,
+  formatMetricText,
   formatMetricValue,
   metricDefByKey,
   metricOp,
@@ -667,6 +670,27 @@ const goalRealMode = computed(() => {
   return projectRealMode.value && live.length === 0
 })
 
+/** 项目基线指标：优先使用目标/项目响应里的 base_metrics；都没有时按「未测量」处理 */
+const projectBaseMetrics = ref<(number | null)[] | null>(null)
+const baseline = computed<(number | null)[]>(() => {
+  const g: any = goal.value
+  if (Array.isArray(g?.base_metrics)) return g.base_metrics
+  if (projectBaseMetrics.value) return projectBaseMetrics.value
+  return []
+})
+
+/** 基线是否已有任何实测值（全 null 表示尚无基线实验） */
+const hasBaseline = computed(() => !allMetricsBlank(baseline.value))
+
+/** 当前最佳是否已有任何实测值（全 null 表示尚无基线实验） */
+const hasBest = computed(() => !allMetricsBlank(goal.value?.best))
+
+/** 顶部副标题：没有任何最佳值时不再显示「基线」模板文案 */
+const bestSummary = computed(() => {
+  if (!hasBest.value) return '尚无基线实验'
+  return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
+})
+
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
   const label = remoteStatusLabel(status, exitCode)
   return label ? ` · ${label}` : ''
@@ -679,16 +703,11 @@ async function loadProjectMode() {
     const p = await api.get<Project>(`/projects/${pid}`)
     if (goal.value?.project_id !== pid) return
     projectRealMode.value = !!(p && ((p.env_id !== undefined && p.env_id !== null) || p.env))
+    if (p && Array.isArray(p.base_metrics)) projectBaseMetrics.value = p.base_metrics
   } catch {
     /* 项目档案读取失败时保持模拟模式默认文案，不影响研究页主流程 */
   }
 }
-
-const baseline = computed(() => {
-  if (!goal.value) return [0, 0, 0]
-  const d = goal.value.domain
-  return d === 1 ? [2.1, 0.76, 0.58] : [91, 90, 14]
-})
 
 const plan = computed<AgentRun | null>(() => goal.value?.latest_plan || null)
 const canPlan = computed(() => !!goal.value && ['待开始', '研究中', '已暂停', '干预中'].includes(goal.value.state))
@@ -707,8 +726,9 @@ const revisePrevious = computed(() => {
   return { id: g.id, name: g.name, target: g.target, tests: g.tests, slots: g.slots, n: g.n }
 })
 
-function baseMetric(i: number) {
-  return baseline.value[i]
+function baseMetric(i: number): number | null {
+  const v = baseline.value[i]
+  return v === null || v === undefined ? null : v
 }
 
 /* ---------- 新任务类型指标定义 / 目标条件（legacy 项目缺省时回退旧逻辑） ---------- */
@@ -734,7 +754,7 @@ function defAt(i: number): any | undefined {
 }
 
 function metricValue(i: number, v: any): string {
-  return formatMetricValue(defAt(i), v, { domain: goal.value?.domain, index: i })
+  return formatMetricText(defAt(i), v, { domain: goal.value?.domain, index: i })
 }
 
 function targetText(i: number): string {
@@ -1172,6 +1192,7 @@ async function init() {
   briefPollFailures = 0
   stopBriefPolling()
   projectRealMode.value = false
+  projectBaseMetrics.value = null
   chatReconnectAbort?.abort()
   chatReconnectAbort = null
   chatRunSeq += 1

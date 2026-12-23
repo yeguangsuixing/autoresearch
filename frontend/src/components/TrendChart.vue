@@ -21,7 +21,7 @@ import { formatMetricValue } from '../utils/metricFormat'
 echarts.use([LineChart, ScatterChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
 const props = defineProps<{
-  trend: { serial: number; metrics: number[]; result?: string | null }[]
+  trend: { serial: number; metrics: (number | null)[]; result?: string | null }[]
   target: (number | null)[]
   domain: number
   metricNames: string[]
@@ -55,7 +55,11 @@ const targetLabel = computed(() => {
 
 const series = computed(() => {
   const idx = metricIndex.value
-  const pts = props.trend.filter((p) => p.metrics && p.metrics[idx] !== undefined)
+  // 未测量（null / undefined / NaN）的点直接跳过，不能把 null 当成 0 渲染
+  const pts = props.trend.filter((p) => {
+    const v = p.metrics?.[idx]
+    return v !== null && v !== undefined && Number.isFinite(Number(v))
+  })
   const scatter = pts.map((p) => [p.serial, Number(p.metrics[idx])])
   let best: number | null = null
   const bestLine: [number, number][] = []

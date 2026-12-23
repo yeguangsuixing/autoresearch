@@ -72,8 +72,8 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { Project } from '../api/types'
 import TargetDialog from '../components/TargetDialog.vue'
-import { errText, shortVal } from '../utils/format'
-import { formatMetricValue } from '../utils/metricFormat'
+import { errText } from '../utils/format'
+import { formatMetricText } from '../utils/metricFormat'
 
 function domainLabel(domain: number) {
   return domain === 1 ? '声学' : domain === 2 ? '通用' : '视觉'
@@ -84,16 +84,16 @@ function projTypeLabel(p: any): string {
   return p?.task_type_label || domainLabel(p?.domain ?? 0)
 }
 
-/** 项目卡片上的指标摘要：有 metric_defs 时按新格式（含方向/单位/小数位），否则保持 legacy 显示 */
+/** 项目卡片上的指标摘要：有 metric_defs 时按新格式（含方向/单位/小数位），否则保持 legacy 显示；基线为 null 显示「未测量」 */
 function metricSummaryItem(p: any, k: number, i: number): string {
   const defs: any[] = Array.isArray(p?.metric_defs) ? p.metric_defs : []
+  const raw = Array.isArray(p.base_metrics) ? p.base_metrics[i] : undefined
   if (defs.length) {
     const def = defs[i] || defs[k] || defs.find((d: any) => d && d.key === p.metric_names?.[i])
     const name = p.metric_names?.[i] ?? def?.label ?? def?.name ?? ''
-    const raw = Array.isArray(p.base_metrics) ? p.base_metrics[i] : undefined
-    return `${name} ${formatMetricValue(def, raw, { domain: p.domain, index: i })}`
+    return `${name} ${formatMetricText(def, raw, { domain: p.domain, index: i })}`
   }
-  return `${p.metric_names?.[k] ?? ''} ${shortVal(p.domain, k, p.base_metrics?.[k])}`
+  return `${p.metric_names?.[k] ?? ''} ${formatMetricText(undefined, raw, { domain: p.domain, index: k })}`
 }
 
 const router = useRouter()

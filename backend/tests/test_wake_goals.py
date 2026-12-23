@@ -99,7 +99,7 @@ def test_wake_project_task_type_metrics_and_test_kinds(client, h_admin1, app):
     pid = p["id"]
     assert p["task_type"] == "wake_word" and p["task_type_label"] == "语音唤醒"
     assert p["metric_names"] == ["唤醒率 %", "误唤醒次数"]
-    assert p["base_metrics"] == [86.0, 16.0]
+    assert p["base_metrics"] == [None, None]
     assert [d["key"] for d in p["metric_defs"]] == ["wake_rate", "false_wake_count"]
     assert p["test_kind_options"] == kind_options("wake_word")
     tests = {t[0]: t for t in p["tests"]}
@@ -132,7 +132,7 @@ def test_wake_project_task_type_metrics_and_test_kinds(client, h_admin1, app):
     a = create_project(client, h_admin1, name="识别项目", task="ASR 语音识别", tests=[])
     assert a["task_type"] == "asr" and a["task_type_label"] == "语音识别"
     assert a["metric_names"] == ["WER %", "CER %"]
-    assert a["base_metrics"] == [22.0, 11.0]
+    assert a["base_metrics"] == [None, None]
     assert [d["key"] for d in a["metric_defs"]] == ["wer", "cer"]
     assert a["test_kind_options"] == [{"value": "", "label": "普通测试集"}]
 

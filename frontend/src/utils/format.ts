@@ -14,6 +14,28 @@ export function shortVal(domain: number, index: number, value: number | null | u
   return index < 2 ? `${Number(value).toFixed(2)}%` : `${Number(value).toFixed(2)} ms`
 }
 
+/**
+ * 统一指标展示：null / undefined / NaN → 「未测量」，否则按 decimals / unit 格式化。
+ * 用于新建项目基线、新建目标最佳值等「尚未测量」场景；实验结果历史仍用 shortVal / fmtMetric 的「—」。
+ */
+export function metricText(value: number | null | undefined, decimals = 2, unit = ''): string {
+  if (value === null || value === undefined) return '未测量'
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '未测量'
+  const d = Number.isFinite(decimals) ? Math.max(0, Math.floor(decimals)) : 2
+  const text = d === 0 ? String(Math.round(n)) : n.toFixed(d)
+  const u = String(unit ?? '')
+  if (!u) return text
+  if (u === '%' || u === '次') return `${text}${u}`
+  return `${text} ${u}`
+}
+
+/** 一组指标是否全部未测量（null / undefined / NaN）；空数组也视为未测量 */
+export function allMetricsBlank(values: Array<number | null | undefined> | null | undefined): boolean {
+  if (!Array.isArray(values) || !values.length) return true
+  return values.every((v) => v === null || v === undefined || !Number.isFinite(Number(v)))
+}
+
 export function stateClass(state: string): string {
   if (state === '研究中' || state === '恢复中') return 'state-run'
   if (state === '已达成') return 'state-done'

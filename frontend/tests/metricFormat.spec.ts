@@ -11,6 +11,7 @@ import {
   evaluateCondition,
   formatConditionActualValue,
   formatMetricDelta,
+  formatMetricText,
   formatMetricValue,
   metricDefByKey,
   metricDeltaClass,
@@ -65,6 +66,18 @@ describe('formatMetricValue', () => {
     expect(formatMetricValue(undefined, 0.9123, { domain: 2, index: 0 })).toBe('0.912')
     expect(formatMetricValue(undefined, 18.5, { domain: 2, index: 2 })).toBe('18.50 ms')
     expect(formatMetricValue(undefined, null, { domain: 0, index: 0 })).toBe('—')
+  })
+})
+
+describe('formatMetricText', () => {
+  it('shows 未测量 for null/undefined/NaN and keeps normal formatting', () => {
+    expect(formatMetricText(wakeRateDef, null)).toBe('未测量')
+    expect(formatMetricText(wakeRateDef, undefined)).toBe('未测量')
+    expect(formatMetricText(wakeRateDef, Number.NaN)).toBe('未测量')
+    expect(formatMetricText(undefined, null, { domain: 0, index: 0 })).toBe('未测量')
+    expect(formatMetricText(wakeRateDef, 0)).toBe('0.00%')
+    expect(formatMetricText(falseWakeDef, 0)).toBe('0')
+    expect(formatMetricText(undefined, 97.123, { domain: 0, index: 0 })).toBe('97.12%')
   })
 })
 

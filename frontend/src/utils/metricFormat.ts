@@ -1,4 +1,4 @@
-import { fmtDelta, shortVal } from './format'
+import { fmtDelta, metricText, shortVal } from './format'
 
 /**
  * 新任务类型（唤醒 / ASR / 视觉 / 声学 / 通用）的指标定义与条件格式化工具。
@@ -56,6 +56,15 @@ export function formatMetricValue(def: any | undefined, value: number | null | u
     default:
       return v.toFixed(d)
   }
+}
+
+/**
+ * 目标最佳 / 项目基线等「当前值」展示：null / undefined / NaN → 「未测量」，
+ * 其余沿用 formatMetricValue 既有规则（含 legacy shortVal 回退），不改变实验结果历史的「—」。
+ */
+export function formatMetricText(def: any | undefined, value: number | null | undefined, fallback?: MetricFallback): string {
+  if (isBlank(value)) return metricText(value)
+  return formatMetricValue(def, value, fallback)
 }
 
 /** 带正负号与单位的差值；无 def 时回退 fmtDelta(domain, index, delta) */

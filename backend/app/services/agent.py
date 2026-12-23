@@ -3781,7 +3781,14 @@ def experiment_agent_report(
     changes: list[str] = []
     if metrics is not None:
         for i, name in enumerate(names):
-            changes.append(f"{name}：{fmt_value(goal, i, prev[i])} → {fmt_value(goal, i, metrics[i])}（{fmt_delta_value(goal, i, metrics[i] - prev[i])}）")
+            pv = prev[i] if i < len(prev) else None
+            mv = metrics[i] if i < len(metrics) else None
+            if pv is None:
+                # 空基线（新项目首个实验）：没有可相减的历史值，如实写“无基线”
+                changes.append(f"{name}：无基线 → {fmt_value(goal, i, mv)}（首个实验建立基线）")
+            else:
+                delta = mv - pv if isinstance(mv, (int, float)) and not isinstance(mv, bool) else None
+                changes.append(f"{name}：{fmt_value(goal, i, pv)} → {fmt_value(goal, i, mv)}（{fmt_delta_value(goal, i, delta)}）")
     ctx = {
         "项目": project.name,
         "项目类型": task_type_label(goal_task_type(goal)),

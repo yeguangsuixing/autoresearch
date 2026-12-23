@@ -31,7 +31,8 @@
       </div>
       <small>{{ g.name }}　/　{{ g.desc }}　·　历史 {{ g.hist_count }} 个实验　·　{{ g.mine ? '我的项目' : '企业共享' }}</small>
       <div class="row" style="margin-top: 5px">
-        <small>当前最佳：{{ g.metric_names.map((n, i) => bestItem(g, n, i)).join(' · ') }}</small>
+        <small v-if="hasBest(g)">当前最佳：{{ g.metric_names.map((n, i) => bestItem(g, n, i)).join(' · ') }}</small>
+        <small v-else class="muted" data-testid="overview-no-best">当前最佳：尚无基线实验</small>
         <small v-if="g.held.length" class="side-warn">冻结 {{ g.held.length }} 槽</small>
       </div>
       <div v-if="g.guide" class="draft-banner" style="margin-top: 8px">后续指导：{{ g.guide }}</div>
@@ -57,12 +58,13 @@
     <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + (baselineGoal?.project_name || '')" width="min(560px, 96vw)">
       <template v-if="baselineGoal">
         <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
-        <table>
+        <p v-if="!hasBaseline(baselineGoal)" class="muted" data-testid="overview-no-baseline">尚无基线实验</p>
+        <table v-else>
           <thead><tr><th>项目指标</th><th>基线值</th><th>目标要求</th></tr></thead>
           <tbody>
             <tr v-for="(n, i) in baselineGoal.metric_names" :key="i">
               <td>{{ n }}</td>
-              <td>{{ bestValue(baselineGoal, i) }}</td>
+              <td>{{ baselineValue(baselineGoal, i) }}</td>
               <td>{{ goalTargetText(baselineGoal, i) }}</td>
             </tr>
           </tbody>
@@ -82,17 +84,38 @@ import GraphView from '../components/GraphView.vue'
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import { useAuthStore } from '../stores/auth'
-import { errText, stateClass } from '../utils/format'
-import { formatMetricValue, metricOp } from '../utils/metricFormat'
+import { errText, allMetricsBlank, stateClass } from '../utils/format'
+import { formatMetricText, formatMetricValue, metricOp } from '../utils/metricFormat'
 
-/** 单个指标的展示文本：有 metric_defs 按新格式，否则回退 legacy shortVal */
+/** 当前最佳是否已有实测值（全 null 表示尚无基线实验） */
+function hasBest(g: any): boolean {
+  return !allMetricsBlank(g?.best)
+}
+
+/** 单个指标的展示文本：有 metric_defs 按新格式，否则回退 legacy shortVal；null 显示「未测量」 */
 function bestValue(g: any, i: number): string {
   const def = Array.isArray(g?.metric_defs) ? g.metric_defs[i] : undefined
-  return formatMetricValue(def, g?.best?.[i], { domain: g?.domain, index: i })
+  return formatMetricText(def, g?.best?.[i], { domain: g?.domain, index: i })
 }
 
 function bestItem(g: any, n: string, i: number): string {
   return `${n} ${bestValue(g, i)}`
+}
+
+/** 基线对话框取项目基线；旧响应缺少 base_metrics 时回退到当前最佳 */
+function baselineValues(g: any): Array<number | null | undefined> {
+  if (Array.isArray(g?.base_metrics) && g.base_metrics.length) return g.base_metrics
+  return Array.isArray(g?.best) ? g.best : []
+}
+
+function hasBaseline(g: any): boolean {
+  return !allMetricsBlank(baselineValues(g))
+}
+
+function baselineValue(g: any, i: number): string {
+  const def = Array.isArray(g?.metric_defs) ? g.metric_defs[i] : undefined
+  const raw = baselineValues(g)[i]
+  return formatMetricText(def, raw, { domain: g?.domain, index: i })
 }
 
 function goalTargetText(g: any, i: number): string {

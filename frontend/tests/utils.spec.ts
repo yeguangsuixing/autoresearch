@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { deltaClass, fmtDelta, ratioOf, shortVal, stateClass, statusClass } from '../src/utils/format'
+import { allMetricsBlank, deltaClass, fmtDelta, metricText, ratioOf, shortVal, stateClass, statusClass } from '../src/utils/format'
 import { layoutGraph } from '../src/utils/graphLayout'
 import type { GraphData } from '../src/api/types'
 
@@ -100,5 +100,25 @@ describe('format utils', () => {
     expect(statusClass('刷新最佳')).toBe('tag best')
     expect(statusClass('失败')).toBe('tag fail')
     expect(statusClass('未超越')).toBe('tag gray')
+  })
+
+  it('shows 未测量 for blank metrics without changing 0 formatting', () => {
+    expect(metricText(null)).toBe('未测量')
+    expect(metricText(undefined)).toBe('未测量')
+    expect(metricText(Number.NaN)).toBe('未测量')
+    expect(metricText(0)).toBe('0.00')
+    expect(metricText(0, 0, '%')).toBe('0%')
+    expect(metricText(96.2, 2, '%')).toBe('96.20%')
+    expect(metricText(3, 0, '次')).toBe('3次')
+    expect(metricText(14, 2, 'ms')).toBe('14.00 ms')
+    expect(metricText(0.9123, 3)).toBe('0.912')
+  })
+
+  it('detects all-blank metric arrays', () => {
+    expect(allMetricsBlank(null)).toBe(true)
+    expect(allMetricsBlank([])).toBe(true)
+    expect(allMetricsBlank([null, undefined])).toBe(true)
+    expect(allMetricsBlank([null, Number.NaN])).toBe(true)
+    expect(allMetricsBlank([null, 0])).toBe(false)
   })
 })

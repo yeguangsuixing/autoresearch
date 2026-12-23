@@ -54,9 +54,9 @@
             <template v-else-if="report.header.metrics">
               <div v-for="(m, i) in report.metric_names" :key="i">
                 <small>{{ m.split(' ')[0] }}</small>
-                <b>{{ headerMetricValue(i, report.header.metrics[i]) }}</b>
-                <span :class="headerDeltaClass(i, report.header.metrics[i] - report.header.prev[i])">
-                  {{ headerMetricDelta(i, report.header.metrics[i] - report.header.prev[i]) }}
+                <b>{{ headerMetricValue(i) }}</b>
+                <span :class="headerDeltaClass(i)">
+                  {{ headerMetricDelta(i) }}
                 </span>
                 <small>相对来源</small>
               </div>
@@ -294,6 +294,7 @@ import {
   conditionStateText,
   formatConditionActualValue,
   formatMetricDelta,
+  formatMetricText,
   formatMetricValue,
   metricDeltaClass,
 } from '../utils/metricFormat'
@@ -316,15 +317,30 @@ function defAt(i: number): any | undefined {
   return metricDefs.value[i]
 }
 
-function headerMetricValue(i: number, v: any): string {
-  return formatMetricValue(defAt(i), v, { domain: report.value?.domain ?? 0, index: i })
+function headerMetricValue(i: number): string {
+  return formatMetricText(defAt(i), report.value?.header.metrics?.[i], { domain: report.value?.domain ?? 0, index: i })
 }
 
-function headerMetricDelta(i: number, delta: number): string {
+/** 实验值与来源值任一未测量时返回 null，变化量显示「—」而不是按 0 计算 */
+function headerDeltaValue(i: number): number | null {
+  const cur = report.value?.header.metrics?.[i]
+  const prev = report.value?.header.prev?.[i]
+  if (cur === null || cur === undefined || prev === null || prev === undefined) return null
+  const c = Number(cur)
+  const p = Number(prev)
+  if (!Number.isFinite(c) || !Number.isFinite(p)) return null
+  return c - p
+}
+
+function headerMetricDelta(i: number): string {
+  const delta = headerDeltaValue(i)
+  if (delta === null) return '—'
   return formatMetricDelta(defAt(i), delta, { domain: report.value?.domain ?? 0, index: i })
 }
 
-function headerDeltaClass(i: number, delta: number): string {
+function headerDeltaClass(i: number): string {
+  const delta = headerDeltaValue(i)
+  if (delta === null) return 'delta'
   return metricDeltaClass(defAt(i), delta, { domain: report.value?.domain ?? 0, index: i })
 }
 

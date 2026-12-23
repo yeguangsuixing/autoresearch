@@ -17,7 +17,6 @@ from app.models import (
 )
 from app.services import prompts, remote_ssh, training_env
 from app.services.metric_schema import (
-    DEFAULT_BASE_METRICS,
     DEFAULT_METRIC_NAMES,
     DOMAIN_TASK_TYPES,
     TASK_TYPE_LABELS,
@@ -26,11 +25,12 @@ from app.services.metric_schema import (
     project_metric_defs,
     project_task_type,
     task_type_label,
+    task_type_metric_count,
     test_kind_options,
     version_task_type,
 )
 from app.services.metric_schema import detect_task_type as detect_task_type_for
-from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
+from app.services.sim import EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
 from app.services.test_sets import make_test, test_kind, test_parts
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
@@ -56,6 +56,28 @@ def normalize_task_type_input(value) -> str:
     if key in TASK_TYPE_ALIASES:
         return TASK_TYPE_ALIASES[key]
     raise ValueError(f"未知项目类型：{text}")
+
+
+def empty_base_metrics(count: int) -> list:
+    """新建项目 / 切换任务类型后的基线：与指标数量等长的 None 列表（尚未测量）。
+
+    方案 A：新项目不再把模板默认值写进基线，避免目标详情把没测过的模板值当成
+    “当前最佳”。历史项目与历史版本保持原样，不做数据迁移。
+    """
+    return [None] * max(0, int(count))
+
+
+def carry_base_metrics(prev: list | None, count: int) -> list:
+    """沿用已有版本的基线；指标数量变化无法对应时整列置空（视为未测量）。"""
+    vals = list(prev or [])
+    if len(vals) != count:
+        return empty_base_metrics(count)
+    return vals
+
+
+def metric_count_for(custom_names, task_type: str) -> int:
+    """配置版本实际展示的指标个数（legacy 固定 3 个；唤醒 / 识别 2 个）。"""
+    return len(custom_names) if custom_names else task_type_metric_count(task_type)
 
 
 def task_type_options(domain: int | None) -> list[dict]:
@@ -864,9 +886,9 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         raise HTTPException(status_code=422, detail="未识别到可用指标")
     if not d.tests:
         raise HTTPException(status_code=422, detail="至少保留一个独立测试集")
-    base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) else list(BASE[domain])
 
     if d.kind == "new":
+        base = empty_base_metrics(metric_count_for(custom_names, task_type))
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
             env_id=d.env_id, test_env_id=d.test_env_id, task_type=task_type,
@@ -891,7 +913,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6)) or env_changed or test_env_changed
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
-        base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) and len(prev.base_metrics or []) != 2 else list(prev.base_metrics)
+        base = carry_base_metrics(prev.base_metrics, metric_count_for(custom_names, task_type))
         dataset = {"ver": (prev.dataset["ver"] + 1 if d.ds_changed else prev.dataset["ver"]), "rows": clean_rows}
         ver = ProjectConfigVersion(
             project_id=project.id, version=prev.version + 1, info=list(d.values), metric_keys=keys,
@@ -930,7 +952,7 @@ def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: 
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics), dataset=new_ds, tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
+        base_metrics=list(prev.base_metrics or []), dataset=new_ds, tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
     db.add(ver)
     db.flush()
@@ -961,7 +983,7 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
     prev = current_version(db, project)
     if list(prev.info) == clean:
         raise HTTPException(status_code=409, detail="未检测到项目变更")
-    base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) and len(prev.base_metrics or []) != 2 else list(prev.base_metrics)
+    base = carry_base_metrics(prev.base_metrics, metric_count_for(custom_names, task_type))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(clean), metric_keys=keys,
         metric_names=custom_names, task_type=task_type,
@@ -976,6 +998,7 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
     project.metric_keys = keys
     project.metric_names = custom_names
     project.task_type = task_type
+    project.base_metrics = base
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.profile", detail={"project_id": project.id, "version": ver.version}))
     db.commit()
     db.refresh(project)
@@ -1003,7 +1026,7 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str, 
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
+        base_metrics=list(prev.base_metrics or []), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
     )
     db.add(ver)
     db.flush()
@@ -1036,7 +1059,7 @@ def update_test_kind(db: Session, user: User, project_id: int, index: int, kind:
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
+        base_metrics=list(prev.base_metrics or []), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
     )
     db.add(ver)
     db.flush()
@@ -1064,18 +1087,17 @@ def update_task_type(db: Session, user: User, project_id: int, task_type: str) -
     if tt == "wake_word":
         names = list(DEFAULT_METRIC_NAMES["wake_word"])
         keys = [0, 1]
-        base = list(DEFAULT_BASE_METRICS["wake_word"])
         tests = copy.deepcopy(prev.tests or [])
     elif tt == "asr":
         names = list(DEFAULT_METRIC_NAMES["asr"])
         keys = [0, 1]
-        base = list(DEFAULT_BASE_METRICS["asr"])
         tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
     else:
         names = list(NAMES[project.domain])
         keys = [0, 1, 2]
-        base = list(BASE[project.domain])
         tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
+    # 指标集合随任务类型变化：旧基线无法对应到新指标，统一置空（待首个实验重新建立）
+    base = empty_base_metrics(len(names))
     info = list(prev.info or [])
     while len(info) < 5:
         info.append("")
@@ -1147,7 +1169,7 @@ def delete_test(db: Session, user: User, project_id: int, name: str, path: str =
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=kept, brief=prev.brief,
+        base_metrics=list(prev.base_metrics or []), dataset=copy.deepcopy(prev.dataset), tests=kept, brief=prev.brief,
     )
     db.add(ver)
     db.flush()

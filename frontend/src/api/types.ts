@@ -107,11 +107,14 @@ export interface GoalSummary {
   tests: TestItem[]
   live_count: number
   hist_count: number
-  best: number[]
+  /** 当前最佳指标；新建目标在首个实验完成前为全 null（页面显示「未测量」） */
+  best: (number | null)[]
   top: number
   held: number[]
   from_goal_id: number | null
   guide: string
+  /** 项目基线指标（部分响应附带）；新建项目在首个实验完成前为全 null */
+  base_metrics?: (number | null)[] | null
   /** 项目类型与指标定义（后端新字段，旧响应可缺省） */
   task_type?: string
   task_type_label?: string
@@ -131,7 +134,8 @@ export interface Project {
   version: number
   info: string[]
   metric_keys: number[]
-  base_metrics: number[]
+  /** 项目基线指标；新建项目在首个实验完成前为全 null */
+  base_metrics: (number | null)[]
   metric_names: string[]
   dataset: { ver: number; rows: (string | number)[][] }
   dataset_version: number
@@ -180,8 +184,10 @@ export interface ExperimentDTO {
   length: number
   progress: number
   stage: string | null
-  metrics: number[] | null
-  prev: number[] | null
+  /** 实验指标；未测量项为 null */
+  metrics: (number | null)[] | null
+  /** 来源实验的同序指标；未测量项为 null */
+  prev: (number | null)[] | null
   note: string
   warm: boolean
   dataset: { ver: number; rows: (string | number)[][] }
@@ -224,7 +230,8 @@ export interface GoalDetail {
   tests: TestItem[]
   dataset: { ver: number; rows: (string | number)[][] }
   dataset_version: number
-  best: number[]
+  /** 当前最佳指标；首个实验完成前为全 null */
+  best: (number | null)[]
   top: number
   top_exp_id: number | null
   serial: number
@@ -244,7 +251,8 @@ export interface GoalDetail {
   max_concurrency: number
   device_usage: { device: string; slots: number; running: number }[]
   live: ExperimentDTO[]
-  trend: { serial: number; metrics: number[]; result: string | null }[]
+  /** 趋势点指标；未测量项为 null（趋势图跳过这些点） */
+  trend: { serial: number; metrics: (number | null)[]; result: string | null }[]
   log: string[]
   can_intervene: boolean
   can_revise: boolean
@@ -254,6 +262,8 @@ export interface GoalDetail {
   project_tests?: TestItem[]
   project_dataset_version?: number
   project_metric_keys?: number[]
+  /** 项目基线指标（部分响应附带）；首个实验完成前为全 null */
+  base_metrics?: (number | null)[] | null
   agent_runs?: AgentRun[]
   latest_plan?: AgentRun | null
   /** 项目类型与指标定义 */
@@ -336,7 +346,7 @@ export interface OverviewGoal extends GoalSummary {
   mine: boolean
   share: boolean
   live: ExperimentDTO[]
-  trend: { serial: number; metrics: number[] }[]
+  trend: { serial: number; metrics: (number | null)[] }[]
 }
 
 export interface GraphNode {
@@ -409,8 +419,8 @@ export interface ReportData {
     duration: string
     parent_label: string
     agent_slot: number
-    metrics: number[] | null
-    prev: number[]
+    metrics: (number | null)[] | null
+    prev: (number | null)[]
   }
   sections: ReportSection[]
   agent_report?: {

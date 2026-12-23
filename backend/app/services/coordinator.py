@@ -281,7 +281,8 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
     state = controls.effective_state(goal.id, goal.state)
     ctx = {
         "目标": {
-            "名称": goal.name, "当前状态": state, "指标": names, "目标阈值": goal.target, "当前最佳": goal.best,
+            "名称": goal.name, "当前状态": state, "指标": names, "目标阈值": goal.target,
+            "当前最佳": [v if isinstance(v, (int, float)) and not isinstance(v, bool) else "未测量（待首个实验）" for v in (goal.best or [])],
             "指标方向": [metric_direction(goal, i) for i in range(len(names))],
             "项目类型": task_type_label(goal_task_type(goal)),
             "目标条件": [condition_text(c) for c in (goal.conditions or [])],
@@ -319,6 +320,8 @@ def _offline_summary(ctx: dict) -> str:
     for i, n in enumerate(names):
         tv = g["目标阈值"][i] if i < len(g["目标阈值"]) else None
         bv = g["当前最佳"][i] if i < len(g["当前最佳"]) else None
+        if bv is None:
+            bv = "未测量"
         direction = directions[i] if i < len(directions) else ("le" if i == 2 else "ge")
         if tv is not None:
             parts.append(f"{n} {'≤' if direction == 'le' else '≥'} {tv}（当前最佳 {bv}）")

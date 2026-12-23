@@ -76,7 +76,10 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     nodes = []
     if has_base:
         base_results = evaluate_conditions(conds, None)
-        base_primary = fmt_value(goal, 0, goal.project.base_metrics[0])
+        base_vals = list(goal.project.base_metrics or [])
+        base_primary = fmt_value(goal, 0, base_vals[0] if base_vals else None)
+        if not base_vals or base_vals[0] is None:
+            base_primary = "未测量"
         nodes.append({
             "key": "base", "type": "base", "serial": 0, "label": "基线",
             "status": "base", "status_text": "基线", "kind_name": "项目基线",
