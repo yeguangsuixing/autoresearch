@@ -42,7 +42,15 @@ from app.models import (
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
 from app.services import controls, prompts, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
-from app.services.test_sets import test_parts
+from app.services.metric_schema import (
+    condition_text,
+    is_custom_metric_task,
+    project_metric_defs,
+    project_task_type,
+    task_type_label,
+    test_kind_label,
+)
+from app.services.test_sets import test_kind, test_parts
 
 PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 PLAN_SCHEMA_HINT = """请以协调者身份，基于以上上下文给出下一阶段研究规划。输出 JSON 对象，字段如下：
@@ -68,7 +76,7 @@ TOOL_PURPOSE_PROP = {
 
 DRAFT_TOOL_RULE = """可用工具：
 - update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），以及测试集与训练数据源，后端校验后写回草稿。
-  · 测试集：[{"名称": "...", "路径": "/data/test_noise", "描述": "可选说明"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）；「描述」可选，例如 噪声场景，仅用于最终验收。
+  · 测试集：[{"名称": "...", "路径": "/data/test_noise", "描述": "可选说明", "类型": "可选：wake / false_wake / 空"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）；「描述」可选，例如 噪声场景，仅用于最终验收；「类型」仅语音唤醒项目可用（wake=唤醒测试集，false_wake=误唤醒测试集，也接受中文 唤醒 / 误唤醒），其他项目留空。
   · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
 - read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
 - ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
@@ -82,7 +90,7 @@ DRAFT_TOOL_RULE = """可用工具：
 - 中文 Markdown 回复，简洁友好，不输出 JSON。
 - 不编造用户未提供的字段；相同值不重复记录。
 - 用户给出训练数据目录（训练集）或独立测试集（测试目录）时，直接用 update_profile 的 训练集 / 追加训练集 / 测试集 字段写入草稿，不要回答"update_profile 不支持测试集或训练集"；当前已登记的目录与测试集见上下文中的「训练数据」「测试集」。
-- 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（图像类默认 准确率/F1/延迟，语音类默认 PESQ/STOI/RTF，其他默认 主指标/次指标/耗时 ms，也可按用户写出的指标名自定义，最多 3 个，第 3 个按越低越好）。修改已有项目不能改变领域。
+- 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（图像类默认 准确率/F1/延迟，语音类默认 PESQ/STOI/RTF，其他默认 主指标/次指标/耗时 ms，也可按用户写出的指标名自定义，最多 3 个，第 3 个按越低越好；语音唤醒项目固定为 唤醒率 / 误唤醒次数 2 个指标，语音识别项目固定为 WER / CER 2 个指标）。修改已有项目不能改变领域。语音唤醒项目的测试集可设置类型：唤醒测试集（kind=wake）、误唤醒测试集（kind=false_wake）或普通测试集。
 - 信息齐全时提示用户核对并确认；需要追问时优先用 ask_user。
 - 训练工程目录只是只读参考；每个实验由平台创建独立工作目录，实验 Agent 只在该工作目录修改代码/配置。"""
 
@@ -92,6 +100,11 @@ TEST_ITEM_SCHEMA = {
         "名称": {"type": "string", "description": "测试集名称，例如 噪声场景"},
         "路径": {"type": "string", "description": "测试集独立目录，例如 /data/test_noise 或 D:\\data\\test_noise"},
         "描述": {"type": "string", "description": "测试集说明（可选），例如 噪声场景，仅用于最终验收"},
+        "类型": {
+            "type": "string",
+            "enum": ["", "wake", "false_wake", "唤醒", "误唤醒"],
+            "description": "测试集类型（可选）：仅语音唤醒项目可用；wake/唤醒=唤醒测试集，false_wake/误唤醒=误唤醒测试集，空=普通测试集",
+        },
     },
     "required": ["名称", "路径"],
     "additionalProperties": False,
@@ -118,7 +131,7 @@ UPDATE_PROFILE_TOOL = {
         "description": (
             "记录/更新用户本轮明确给出的项目档案字段、独立测试集与训练数据源（只填用户给出的内容）。"
             "档案字段：名称、任务、环境、数据、指标、约束；"
-            "测试集：独立测试集数组（按名称/路径追加或更新；每项可含 描述，用于说明测试集用途，可选）；"
+            "测试集：独立测试集数组（按名称/路径追加或更新；每项可含 描述，用于说明测试集用途，可选；可含 类型，仅语音唤醒项目可用：wake=唤醒测试集 / false_wake=误唤醒测试集，可选）；"
             "训练集：训练数据源完整列表（整体替换）；追加训练集：只追加/更新指定训练数据源。"
             "其中「数据」只是数据与划分的文字说明，结构化训练目录请用「训练集」；同一批数据不要同时填 训练集 与 追加训练集；"
             "用户同时给出训练数据与测试集时，在同一次调用里把 测试集 一并写入，不要遗漏。"
@@ -135,12 +148,12 @@ UPDATE_PROFILE_TOOL = {
                 "约束": {"type": "string", "description": "执行与约束"},
                 "测试集": {
                     "type": "array",
-                    "description": "独立测试集列表：按名称或路径追加/更新（已有测试集不会被删除；名称与路径必须唯一，目录不能与训练数据目录相同；每项可含 描述，可选）",
+                    "description": "独立测试集列表：按名称或路径追加/更新（已有测试集不会被删除；名称与路径必须唯一，目录不能与训练数据目录相同；每项可含 描述 与 类型，可选；类型仅语音唤醒项目可用）",
                     "items": TEST_ITEM_SCHEMA,
                 },
                 "追加测试集": {
                     "type": "array",
-                    "description": "同「测试集」：追加或更新指定的独立测试集，已有测试集保持不变（每项可含 描述，可选）",
+                    "description": "同「测试集」：追加或更新指定的独立测试集，已有测试集保持不变（每项可含 描述 与 类型，可选）",
                     "items": TEST_ITEM_SCHEMA,
                 },
                 "训练集": {
@@ -421,6 +434,7 @@ REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
   {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
 - name 必须与项目指标名完全一致：{metrics}。
+{test_contract}
 - orbit_metrics.py 必须轻量、只读现有日志/输出文件：不要训练、不要依赖 GPU 或重型库、不要联网；训练进行中与训练结束后都可以运行。
 - 日志/输出文件不存在或指标尚未产出时，脚本应输出空（或只输出已有的指标项）且退出码为 0，不要抛异常或报错退出。
 - 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。
@@ -792,9 +806,11 @@ def _plan_context(db: Session, goal: Goal) -> dict:
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info) > 1 else "",
         "领域": domain_label(domain),
+        "项目类型": task_type_label(project_task_type(project)),
         "可选方向": list(IDEAS[domain]),
         "指标": metric_names(project),
         "目标阈值": goal.target,
+        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "实验统计": {
             "累计派发": goal.serial,
@@ -1218,6 +1234,12 @@ def _draft_env_status_line(db: Session, draft) -> str:
     return line
 
 
+def _draft_task_type(draft) -> str:
+    from app.services.projects import _draft_task_type as impl
+
+    return impl(draft)
+
+
 def _draft_context(db: Session, draft) -> dict:
     from app.services.sim import FIELDS
 
@@ -1237,9 +1259,11 @@ def _draft_context(db: Session, draft) -> dict:
             for r in (draft.rows or [])[:12]
         ],
         "测试集": [
-            {"名称": name, "路径": path, "描述": desc}
-            for name, path, desc in (test_parts(t) for t in (draft.tests or [])[:12])
+            {"名称": name, "路径": path, "描述": desc, "类型": test_kind_label(test_kind(t)), "kind": test_kind(t)}
+            for t in (draft.tests or [])[:12]
+            for name, path, desc in [test_parts(t)]
         ],
+        "项目类型": task_type_label(_draft_task_type(draft)),
         "运行环境": training_env.env_summary(env) or "未配置",
         "测试环境": training_env.env_summary(test_env) or ("与运行环境相同" if env is not None else "未配置"),
     }
@@ -2548,8 +2572,9 @@ def draft_agent_turn(
                     for r in (draft.rows or [])
                 ]
                 tests = [
-                    {"名称": name, "路径": path, "描述": desc}
-                    for name, path, desc in (test_parts(t) for t in (draft.tests or []))
+                    {"名称": name, "路径": path, "描述": desc, "类型": test_kind_label(test_kind(t)), "kind": test_kind(t)}
+                    for t in (draft.tests or [])
+                    for name, path, desc in [test_parts(t)]
                 ]
                 pending = (
                     FIELDS[draft.index]
@@ -2855,8 +2880,10 @@ def coordinator_dispatch(
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
         "领域": domain_label(domain),
+        "项目类型": task_type_label(project_task_type(project)),
         "目标": goal.name,
         "目标阈值": goal.target,
+        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "指标": metric_names(project),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
@@ -2940,7 +2967,8 @@ def _project_test_sets(db: Session, project) -> list[dict]:
     out: list[dict] = []
     for item in raw or []:
         name, path, desc = test_parts(item)
-        out.append({"名称": name, "路径": path, "描述": desc})
+        kind = test_kind(item)
+        out.append({"名称": name, "路径": path, "描述": desc, "类型": test_kind_label(kind), "kind": kind})
     return out
 
 
@@ -3124,8 +3152,10 @@ def experiment_workspace_agent(
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
+        "项目类型": task_type_label(project_task_type(project)),
         "目标": goal.name,
         "目标阈值": goal.target,
+        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "指标": metric_names(project),
         "实验": exp.serial,
         "方向": direction,
@@ -3152,11 +3182,17 @@ def experiment_workspace_agent(
         source=source_label if source_label != "未配置" else "未配置（只可访问实验工作目录）",
     )
     if remote_mode:
+        if is_custom_metric_task(project_task_type(project)):
+            metric_keys_text = "、".join(d.get("test_metric") or d["name"] for d in project_metric_defs(project))
+        else:
+            metric_keys_text = "、".join(metric_names(project)) or "（见项目指标）"
+        test_contract = "\n".join(workspace_svc._test_contract_lines(project, goal))
         rule += "\n\n" + REMOTE_WORKSPACE_RULE.format(
             env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
             workspace=remote_dir,
             source=source_text or "未配置",
-            metrics="、".join(metric_names(project)) or "（见项目指标）",
+            metrics=metric_keys_text,
+            test_contract=test_contract,
         )
     if remote_mode and test_env is not None:
         shown_paths = "、".join(test_paths) or (test_env.reference_dir or test_env.remote_root or "")
@@ -3312,10 +3348,16 @@ def _remote_metrics_latest(raw) -> dict:
     return out
 
 
+def _shown_metric(value) -> str:
+    if isinstance(value, float):
+        return f"{value:g}"
+    if value is None:
+        return "—"
+    return str(value)
+
+
 def _remote_metrics_summary(raw, names: list[str] | None = None) -> str:
     latest = _remote_metrics_latest(raw)
-    if not latest:
-        return ""
     ordered: list[str] = []
     for name in names or []:
         key = str(name)
@@ -3324,16 +3366,17 @@ def _remote_metrics_summary(raw, names: list[str] | None = None) -> str:
     for key in latest:
         if key not in ordered:
             ordered.append(key)
-    parts: list[str] = []
-    for key in ordered:
-        value = latest.get(key)
-        if isinstance(value, float):
-            shown = f"{value:g}"
-        elif value is None:
-            shown = "—"
-        else:
-            shown = str(value)
-        parts.append(f"{key}：{shown}")
+    parts: list[str] = [f"{key}：{_shown_metric(latest.get(key))}" for key in ordered]
+    test_latest = raw.get("test_latest") if isinstance(raw, dict) else None
+    if isinstance(test_latest, dict):
+        chunks: list[str] = []
+        for tname, bucket in test_latest.items():
+            if not isinstance(bucket, dict) or not bucket:
+                continue
+            items = "，".join(f"{k}：{_shown_metric(v)}" for k, v in bucket.items())
+            chunks.append(f"{tname}（{items}）")
+        if chunks:
+            parts.append("按测试集：" + "；".join(chunks))
     return "；".join(parts)
 
 
@@ -3361,18 +3404,20 @@ def experiment_agent_report(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, fmt_delta, fmt_val, metric_names
+    from app.services.sim import IDEAS, fmt_delta_value, fmt_value, metric_names
 
     domain = project.domain
     names = metric_names(project)
     changes: list[str] = []
     if metrics is not None:
         for i, name in enumerate(names):
-            changes.append(f"{name}：{fmt_val(domain, i, prev[i])} → {fmt_val(domain, i, metrics[i])}（{fmt_delta(domain, i, metrics[i] - prev[i])}）")
+            changes.append(f"{name}：{fmt_value(goal, i, prev[i])} → {fmt_value(goal, i, metrics[i])}（{fmt_delta_value(goal, i, metrics[i] - prev[i])}）")
     ctx = {
         "项目": project.name,
+        "项目类型": task_type_label(project_task_type(project)),
         "目标": goal.name,
         "目标阈值": goal.target,
+        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
         "指标": names,
         "实验": exp.serial,
         "方向": IDEAS[domain][exp.kind],

@@ -104,6 +104,8 @@ class Project(Base):
     test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     name = Column(String(200), nullable=False)
     domain = Column(Integer, nullable=False, default=0)  # 0 视觉, 1 声学, 2 通用（按任务自动匹配的指标模板）
+    # 任务类型键：vision / acoustic / generic / wake_word / asr（为空时由 task/domain 推导）
+    task_type = Column(String(40), nullable=True)
     share = Column(Boolean, default=False)
     info = Column(JSON, nullable=False, default=list)
     metric_keys = Column(JSON, nullable=False, default=lambda: [0, 1, 2])
@@ -181,6 +183,8 @@ class Goal(Base):
     version = Column(Integer, default=1)
     name = Column(String(200), nullable=False)
     target = Column(JSON, nullable=False, default=lambda: [None, None, None])
+    # 按测试集设定的目标条件（规范化列表，见 metric_schema）；为空表示仅按 target 指标达标
+    conditions = Column(JSON, nullable=True)
     n = Column(Integer, nullable=False, default=4)
     slots = Column(JSON, nullable=True)  # ["GPU 0", ...]
     tests = Column(JSON, nullable=False, default=list)
@@ -220,6 +224,8 @@ class Experiment(Base):
     t = Column(Integer, nullable=False, default=0)
     length = Column(Integer, nullable=False, default=30)
     metrics = Column(JSON, nullable=True)
+    # 按测试集的实测指标：{测试集名: {指标键: 数值}}（唤醒 / 识别项目及带 test 字段的真实训练）
+    test_metrics = Column(JSON, nullable=True)
     prev = Column(JSON, nullable=True)
     result = Column(String(30), nullable=True)
     note = Column(Text, default="")

@@ -1,10 +1,57 @@
 from app.models import Experiment, Goal
 from app.services.dirs_data import DIRS
-from app.services.sim import IDEAS, fmt_val, warm
+from app.services.metric_schema import condition_text, evaluate_conditions, project_metric_defs, project_task_type
+from app.services.sim import IDEAS, fmt_value, warm
+
+
+def _condition_node_payload(results: list[dict]) -> list[dict]:
+    return [
+        {
+            "id": r.get("id"), "text": r.get("text"), "metric": r.get("metric"), "satisfied": bool(r.get("satisfied")),
+            "missing": bool(r.get("missing")), "actual": r.get("actual"), "value": r.get("value"),
+            "op": r.get("op"), "unit": r.get("unit") or "",
+        }
+        for r in results
+    ]
+
+
+def _condition_overview(goal: Goal, exps: list[Experiment]) -> list[dict]:
+    conds = goal.conditions or []
+    if not conds:
+        return []
+    completed = [e for e in exps if e.state != "running" and e.result not in ("失败", "中断")]
+    completed.sort(key=lambda e: e.serial)
+    out = []
+    for c in conds:
+        op = c.get("op") or "ge"
+        value = c.get("value")
+        best_actual = None
+        best_serial = None
+        for e in completed:
+            res = evaluate_conditions([c], e.test_metrics)
+            if not res:
+                continue
+            r = res[0]
+            if r["missing"] or r["actual"] is None:
+                continue
+            if best_actual is None or (r["actual"] > best_actual if op == "ge" else r["actual"] < best_actual):
+                best_actual = r["actual"]
+                best_serial = e.serial
+        satisfied = False
+        if best_actual is not None and isinstance(value, (int, float)):
+            satisfied = best_actual >= value if op == "ge" else best_actual <= value
+        out.append({
+            "id": c.get("id"), "text": condition_text(c), "metric": c.get("metric"), "metric_label": c.get("metric_label"),
+            "scope": c.get("scope"), "tests": c.get("tests") or [], "op": op, "value": value,
+            "unit": c.get("unit") or "", "best_actual": best_actual, "best_serial": best_serial,
+            "satisfied": bool(satisfied),
+        })
+    return out
 
 
 def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     a = goal.project.domain
+    conds = goal.conditions or []
     asc = sorted([e for e in exps if e.state != "running"], key=lambda e: e.serial)
     live = [e for e in exps if e.state == "running"]
     top_exp = next((e for e in exps if e.serial == goal.top), None)
@@ -28,22 +75,37 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     has_base = any(not e.parent for e in selected)
     nodes = []
     if has_base:
+        base_results = evaluate_conditions(conds, None)
+        base_primary = fmt_value(goal, 0, goal.project.base_metrics[0])
         nodes.append({
             "key": "base", "type": "base", "serial": 0, "label": "基线",
             "status": "base", "status_text": "基线", "kind_name": "项目基线",
-            "primary_value": fmt_val(a, 0, goal.project.base_metrics[0]),
-            "title": f"项目基线 · {fmt_val(a, 0, goal.project.base_metrics[0])}",
+            "primary_value": base_primary,
+            "title": f"项目基线 · {base_primary}",
+            "condition_passed": 0, "condition_total": len(base_results),
+            "conditions": _condition_node_payload(base_results),
         })
     for sid in sorted(ghosts):
         g = ghosts[sid]
+        g_results = evaluate_conditions(conds, g.test_metrics)
+        g_passed = len([r for r in g_results if r["satisfied"]])
+        g_primary = fmt_value(goal, 0, g.metrics[0]) if g.metrics else "无有效指标"
+        g_title = f"窗口外历史实验 EXP-{sid} · {IDEAS[a][g.kind]} · 点击查看报告"
+        if g_results:
+            g_title += f" · 条件 {g_passed}/{len(g_results)}"
         nodes.append({
             "key": f"ghost-{sid}", "type": "ghost", "serial": sid, "label": f"#{sid}",
             "exp_id": g.id, "status": "ghost", "status_text": "历史来源", "kind_name": IDEAS[a][g.kind],
-            "primary_value": fmt_val(a, 0, g.metrics[0]) if g.metrics else "无有效指标",
-            "title": f"窗口外历史实验 EXP-{sid} · {IDEAS[a][g.kind]} · 点击查看报告",
+            "primary_value": g_primary,
+            "title": g_title,
+            "condition_passed": g_passed, "condition_total": len(g_results),
+            "conditions": _condition_node_payload(g_results),
         })
     for e in sorted(selected, key=lambda x: x.serial):
         is_live = e.state == "running"
+        results = evaluate_conditions(conds, e.test_metrics)
+        passed = len([r for r in results if r["satisfied"]])
+        cond_note = f" · 条件 {passed}/{len(results)}" if results else ""
         if is_live:
             pct = min(100, round(100 * e.t / e.length))
             stage = "准备" if e.t < 3 else ("总结中" if e.t >= e.length - 2 else ("评估中" if e.t > e.length * 0.8 else "训练中"))
@@ -53,21 +115,23 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
         elif e.result == "刷新最佳":
             cls = "top" if e.serial == goal.top else "best"
             st = "刷新最佳"
-            primary = fmt_val(a, 0, e.metrics[0])
-            title = f"EXP-{e.serial} · 刷新最佳 · {IDEAS[a][e.kind]} · {primary}"
+            primary = fmt_value(goal, 0, e.metrics[0])
+            title = f"EXP-{e.serial} · 刷新最佳 · {IDEAS[a][e.kind]} · {primary}{cond_note}"
         elif e.result in ("失败", "中断"):
             cls, st = "fail", e.result
             primary = "无有效指标"
             title = f"EXP-{e.serial} · {e.result} · {IDEAS[a][e.kind]}"
         else:
             cls, st = "same", e.result or e.state
-            primary = fmt_val(a, 0, e.metrics[0]) if e.metrics else "无有效指标"
-            title = f"EXP-{e.serial} · {e.result or e.state} · {IDEAS[a][e.kind]} · {primary}"
+            primary = fmt_value(goal, 0, e.metrics[0]) if e.metrics else "无有效指标"
+            title = f"EXP-{e.serial} · {e.result or e.state} · {IDEAS[a][e.kind]} · {primary}{cond_note}"
         nodes.append({
             "key": f"exp-{e.serial}", "type": "exp", "serial": e.serial, "label": str(e.serial),
             "exp_id": e.id, "status": cls, "status_text": st, "kind_name": IDEAS[a][e.kind],
             "primary_value": primary, "progress": pct if is_live else 100, "parent_serial": e.parent,
             "warm": warm(goal, e, by_serial), "title": title,
+            "condition_passed": passed, "condition_total": len(results),
+            "conditions": _condition_node_payload(results),
         })
     node_keys = {n["key"] for n in nodes}
     edges = []
@@ -94,6 +158,8 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
         "goal_id": goal.id, "mode": mode, "nodes": nodes, "edges": edges,
         "hist_count": len(asc), "live_count": len(live), "ghost_count": len(ghosts),
         "node_count": len(nodes), "hidden_count": max(0, len(asc) - len(selected)),
+        "task_type": project_task_type(goal.project), "metric_defs": project_metric_defs(goal.project),
+        "conditions": conds, "condition_overview": _condition_overview(goal, exps),
     }
 
 

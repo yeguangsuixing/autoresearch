@@ -1,17 +1,39 @@
 import contextlib
 import copy
 import logging
+import math
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
-from app.models import AgentConfig, AgentRun, AuditLog, Experiment, Goal, Project, ProjectConfigVersion, User
-from app.services import controls, prompts
+from app.models import (
+    AgentConfig,
+    AgentRun,
+    AuditLog,
+    Experiment,
+    Goal,
+    Project,
+    ProjectConfigVersion,
+    TrainingEnv,
+    User,
+)
+from app.services import controls, prompts, training_env
 from app.services import projects as proj
 from app.services.locks import goal_lock, with_goal_lock
+from app.services.metric_schema import (
+    CONDITION_SCOPES,
+    MAX_CONDITIONS,
+    condition_text,
+    evaluate_conditions,
+    project_metric_defs,
+    project_task_type,
+    task_type_label,
+    test_kind_label,
+)
 from app.services.sim import IDEAS, desc, experiment_to_dto, fill_goal, metric_names, tick_goal
+from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
 
@@ -64,6 +86,77 @@ def _kill_remote_experiment(db: Session, goal: Goal, exp: Experiment, settings=N
         log.exception("kill remote experiment %s failed", getattr(exp, "id", None))
 
 
+def _normalize_conditions(raw_conditions, project: Project, ver: ProjectConfigVersion, defs: list[dict], task_type: str) -> list[dict]:
+    """规范化目标条件（按测试集设定阈值），返回 [{id,metric,metric_label,scope,tests,op,value,unit}]。"""
+    if raw_conditions is None:
+        raw_conditions = []
+    if not isinstance(raw_conditions, list):
+        raise HTTPException(status_code=422, detail="目标条件格式错误")
+    if not raw_conditions:
+        return []
+    if task_type not in ("wake_word", "asr"):
+        raise HTTPException(status_code=422, detail="当前项目类型不支持按测试集设定目标条件")
+    if len(raw_conditions) > MAX_CONDITIONS:
+        raise HTTPException(status_code=422, detail=f"目标条件不能超过 {MAX_CONDITIONS} 条")
+    by_key = {d["key"]: d for d in defs}
+    tests_by_name: dict[str, str] = {}
+    for t in (ver.tests or []):
+        tests_by_name[test_parts(t)[0]] = test_kind(t)
+    out: list[dict] = []
+    for idx, item in enumerate(raw_conditions, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=422, detail="目标条件格式错误")
+        metric = str(item.get("metric") or "").strip()
+        defn = by_key.get(metric)
+        if defn is None:
+            raise HTTPException(status_code=422, detail="目标条件指标不在项目已定义指标中")
+        scope = str(item.get("scope") or "single").strip()
+        if scope not in CONDITION_SCOPES:
+            raise HTTPException(status_code=422, detail="目标条件统计方式不合法")
+        op = str(item.get("op") or defn["direction"]).strip()
+        if op != defn["direction"]:
+            raise HTTPException(status_code=422, detail="目标条件比较方向与指标方向不一致")
+        if scope == "sum" and not defn.get("summable"):
+            raise HTTPException(status_code=422, detail="该指标不支持按测试集汇总条件")
+        raw_tests = item.get("tests")
+        if isinstance(raw_tests, str):
+            raw_tests = [raw_tests]
+        if not isinstance(raw_tests, list):
+            raise HTTPException(status_code=422, detail="目标条件需选择测试集")
+        names: list[str] = []
+        for name in raw_tests:
+            text = str(name or "").strip()
+            if text and text not in names:
+                names.append(text)
+        if scope == "single" and len(names) != 1:
+            raise HTTPException(status_code=422, detail="单测试集条件需且仅需选择一个测试集")
+        if not names:
+            raise HTTPException(status_code=422, detail="目标条件至少需要一个测试集")
+        for name in names:
+            if name not in tests_by_name:
+                raise HTTPException(status_code=422, detail="目标条件引用的测试集不在项目当前版本中")
+            if tests_by_name[name] != defn.get("test_kind", ""):
+                raise HTTPException(status_code=422, detail="目标条件引用的测试集类型与指标不匹配")
+        raw_value = item.get("value")
+        if isinstance(raw_value, bool) or raw_value is None or raw_value == "":
+            raise HTTPException(status_code=422, detail="目标条件值必须是数字")
+        try:
+            value = float(raw_value)
+        except Exception:
+            raise HTTPException(status_code=422, detail="目标条件值必须是数字")
+        if not math.isfinite(value):
+            raise HTTPException(status_code=422, detail="目标条件值必须是数字")
+        if value < 0:
+            raise HTTPException(status_code=422, detail="目标条件值不能为负")
+        if defn.get("format") == "integer" and not float(value).is_integer():
+            raise HTTPException(status_code=422, detail="整数指标的目标条件值必须为整数")
+        out.append({
+            "id": f"c{idx}", "metric": metric, "metric_label": defn["name"], "scope": scope,
+            "tests": names, "op": op, "value": value, "unit": defn.get("unit", ""),
+        })
+    return out
+
+
 @with_goal_lock
 def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None, *, settings=None, transport=None) -> Goal:
     if user.firm_id is None:
@@ -82,7 +175,9 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     if not name:
         raise HTTPException(status_code=422, detail="目标名称不能为空")
     raw_target = payload.get("target")
-    if not isinstance(raw_target, (list, tuple)) or len(raw_target) != 3:
+    task_type = project_task_type(project)
+    defs = project_metric_defs(project)
+    if not isinstance(raw_target, (list, tuple)) or len(raw_target) != len(defs):
         raise HTTPException(status_code=422, detail="目标指标格式错误")
     target: list = []
     for i, t in enumerate(raw_target):
@@ -93,11 +188,14 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
                 val = float(t)
             except Exception:
                 raise HTTPException(status_code=422, detail="目标值必须是数字")
+            if not math.isfinite(val):
+                raise HTTPException(status_code=422, detail="目标值必须是数字")
             if val < 0:
                 raise HTTPException(status_code=422, detail="目标值不能为负")
             target.append(val)
-    if all(t is None for t in target):
-        raise HTTPException(status_code=422, detail="请至少选择一个目标指标")
+    conditions = _normalize_conditions(payload.get("conditions"), project, ver, defs, task_type)
+    if all(t is None for t in target) and not conditions:
+        raise HTTPException(status_code=422, detail="请至少选择一个目标指标或添加目标条件")
     if any(t is not None and i not in project.metric_keys for i, t in enumerate(target)):
         raise HTTPException(status_code=422, detail="目标指标必须在项目已定义指标中")
     selected_tests = payload.get("tests")
@@ -114,13 +212,37 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         if not found:
             raise HTTPException(status_code=422, detail="所选测试集不在项目当前版本中")
         tests.append(copy.deepcopy(found))
+    # 条件引用的测试集自动并入目标测试集（追加去重，保持项目版本顺序）
+    cond_names = {n for c in conditions for n in c["tests"]}
+    if cond_names:
+        selected_names = {test_parts(t)[0] for t in tests}
+        for t in ver.tests:
+            name = test_parts(t)[0]
+            if name in cond_names and name not in selected_names:
+                tests.append(copy.deepcopy(t))
+                selected_names.add(name)
+    env = db.get(TrainingEnv, project.env_id) if project.env_id else None
+    if env is not None and env.owner_id != project.owner_id:
+        env = None
+    opts = training_env.resource_options(env)
     slots = payload.get("slots")
     if slots:
-        if not isinstance(slots, list) or len(slots) > 50:
+        if not isinstance(slots, list):
             raise HTTPException(status_code=422, detail="GPU 槽位配置错误")
         for d in slots:
             if not isinstance(d, str) or not d.startswith("GPU ") or not d[4:].isdigit():
                 raise HTTPException(status_code=422, detail="设备槽位格式应为 GPU 编号")
+        if env is not None:
+            if not opts["probed"] or not opts["has_gpu"]:
+                raise HTTPException(status_code=422, detail="运行环境尚未探测到可用 GPU，请先在运行环境页测试连接或改用 CPU 并发")
+            gpu_count = len(opts["gpus"])
+            for d in slots:
+                if int(d[4:]) >= gpu_count:
+                    raise HTTPException(status_code=422, detail="所选 GPU 不在运行环境可用 GPU 范围内")
+            if len(slots) > opts["slot_max"]:
+                raise HTTPException(status_code=422, detail=f"GPU 并发槽位不能超过运行环境上限 {opts['slot_max']}")
+        elif len(slots) > 50:
+            raise HTTPException(status_code=422, detail="GPU 槽位配置错误")
         n = len(slots)
         slots = list(slots)
     else:
@@ -129,11 +251,19 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
             n = int(payload.get("concurrency", 4))
         except Exception:
             raise HTTPException(status_code=422, detail="并发数必须是整数")
-        if n < 1 or n > 50:
+        if env is not None:
+            if n < 1:
+                raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
+            if n > opts["cpu_max"]:
+                raise HTTPException(status_code=422, detail=f"并发数不能超过运行环境上限 {opts['cpu_max']}")
+        elif n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
     ctx = {
         "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names(project), "阈值": target,
         "当前基线": project.base_metrics, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
+        "项目类型": task_type_label(task_type),
+        "目标条件": [condition_text(c) for c in conditions],
+        "测试集类型": [{"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in tests],
     }
     fallback_brief = prompts.build_prompt(db, user.id, 2, ctx)
     brief, brief_run = "", None
@@ -152,6 +282,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
+        conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=list(project.base_metrics), top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
         held=[], from_goal_id=(previous.id if previous else None), brief=final_brief,
@@ -166,7 +297,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         goal.version = previous.version + 1
     _log(goal, "创建目标（待开始）")
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
-                    detail={"goal_id": goal.id, "project_id": project.id, "target": target, "slots": slots, "from": from_goal_id}))
+                    detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions, "slots": slots, "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
@@ -542,8 +673,19 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     for e in live:
         devices.setdefault(e.device, {"device": e.device, "slots": 0, "running": 0})
         devices[e.device]["running"] += 1
-    trend = [{"serial": e.serial, "metrics": e.metrics, "result": e.result} for e in hist if e.metrics]
+    trend = [{"serial": e.serial, "metrics": e.metrics, "result": e.result, "test_metrics": e.test_metrics} for e in hist if e.metrics]
     cur_ver = proj.current_version(db, project)
+    tt = project_task_type(project)
+    defs = project_metric_defs(project)
+    top_exp = by_serial.get(goal.top) if goal.top else None
+    tm_top = top_exp.test_metrics if top_exp is not None else None
+    conditions = goal.conditions or []
+    condition_results = evaluate_conditions(conditions, tm_top) if conditions else []
+    env = db.get(TrainingEnv, project.env_id) if project.env_id else None
+    if env is not None and env.owner_id != project.owner_id:
+        env = None
+    opts = training_env.resource_options(env)
+    max_concurrency = opts["slot_max"] if goal.slots else opts["cpu_max"]
     from app.services.agent import recent_runs, run_dto
 
     runs = recent_runs(db, goal.id, 5)
@@ -553,6 +695,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
         "metric_names": metric_names(project), "labels": metric_names(project), "target": goal.target, "desc": desc(goal),
+        "task_type": tt, "task_type_label": task_type_label(tt), "metric_defs": defs,
+        "conditions": conditions, "condition_results": condition_results, "best_test_metrics": tm_top,
         "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),
@@ -564,7 +708,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "config_version_id": goal.config_version_id,
         "owner_name": project.owner.name if project.owner else "", "mine": owner, "share": project.share,
         "live_count": len(live), "hist_count": len(hist), "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
-        "max_concurrency": 50, "device_usage": list(devices.values()),
+        "max_concurrency": max_concurrency, "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "trend": trend, "log": (goal.log or [])[:100],
         "can_intervene": owner and state in ("研究中", "已暂停", "干预中"),

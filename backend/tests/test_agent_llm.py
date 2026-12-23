@@ -881,7 +881,7 @@ def test_read_profile_tool_returns_draft_state(client, h_admin1, app, install_ll
         rows = {x["路径"]: x for x in data["训练数据"]}
         assert rows["/data/train"]["名称"] == "主训练集" and rows["/data/train"]["来源"] == "本地目录"
         assert rows["/data/aug"]["来源"] == "Agent 生成" and rows["/data/aug"]["说明"] == "固定种子扩增"
-        assert {"名称": "噪声场景", "路径": "/data/test_noise", "描述": ""} in data["测试集"]
+        assert {"名称": "噪声场景", "路径": "/data/test_noise", "描述": "", "类型": "普通测试集", "kind": ""} in data["测试集"]
         return _sse_response(*_sse_text("已核对当前档案。"))
 
     install_llm(handler)

@@ -44,7 +44,9 @@ from app.services.agent import (
     require_agent_client,
 )
 from app.services.context import clip_text, fit_context
-from app.services.sim import IDEAS, metric_names
+from app.services.metric_schema import condition_text, project_task_type, task_type_label, test_kind_label
+from app.services.sim import IDEAS, metric_direction, metric_names
+from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
 
@@ -274,6 +276,12 @@ def _build_context(db: Session, goal: Goal, owner_id: int) -> tuple[dict, FileSc
     ctx = {
         "目标": {
             "名称": goal.name, "当前状态": state, "指标": names, "目标阈值": goal.target, "当前最佳": goal.best,
+            "指标方向": [metric_direction(goal, i) for i in range(len(names))],
+            "项目类型": task_type_label(project_task_type(project)),
+            "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+            "测试集类型": [
+                {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
+            ],
             "最佳方案": f"EXP-{goal.top}" if goal.top else "基线", "并发": goal.n,
             "设备槽位": goal.slots or "CPU", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
             "数据版本": f"D{goal.dataset.get('ver', 1)}", "测试集": [t[0] for t in (goal.tests or []) if t],
@@ -298,15 +306,19 @@ def _offline_summary(ctx: dict) -> str:
     names = g["指标"] or []
     lines = [f"**目标「{g['名称']}」当前状态：{g['当前状态']}**", ""]
     parts = []
+    directions = g.get("指标方向") or []
     for i, n in enumerate(names):
         tv = g["目标阈值"][i] if i < len(g["目标阈值"]) else None
         bv = g["当前最佳"][i] if i < len(g["当前最佳"]) else None
+        direction = directions[i] if i < len(directions) else ("le" if i == 2 else "ge")
         if tv is not None:
-            parts.append(f"{n} {'≤' if i == 2 else '≥'} {tv}（当前最佳 {bv}）")
+            parts.append(f"{n} {'≤' if direction == 'le' else '≥'} {tv}（当前最佳 {bv}）")
         else:
             parts.append(f"{n} 当前最佳 {bv}")
     if parts:
         lines.append("指标：" + "；".join(parts))
+    if g.get("目标条件"):
+        lines.append("目标条件：" + "；".join(g["目标条件"]))
     lines.append(
         f"已派发 {g['已派发实验总数']} 个实验，最佳方案：{g['最佳方案']}，并发 {g['并发']}，设备槽位：{g['设备槽位']}。"
     )

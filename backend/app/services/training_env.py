@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -97,6 +99,51 @@ def env_summary(env: TrainingEnv | None) -> dict | None:
         "username": env.username,
         "remote_root": env.remote_root,
         "reference_dir": env.reference_dir or "",
+    }
+
+
+def parse_probe_gpus(lines) -> list[dict]:
+    """把 last_probe.gpus（nvidia-smi -L 行）解析成 [{index, name, label}]。"""
+    out: list[dict] = []
+    for raw in lines if isinstance(lines, list) else []:
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        text = line
+        head = text.split(":", 1)
+        if len(head) == 2 and head[0].strip().upper().startswith("GPU"):
+            text = head[1].strip()
+        text = re.sub(r"\s*\(UUID:[^)]*\)\s*$", "", text, flags=re.I).strip()
+        idx = len(out)
+        out.append({"index": idx, "name": text, "label": f"GPU {idx} · {text}"})
+    return out
+
+
+def _clamp(value: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, int(value)))
+
+
+def resource_options(env: TrainingEnv | None) -> dict:
+    """目标创建弹窗使用的计算资源选项：未绑定环境为模拟模式；绑定环境时按探测结果给出 GPU / CPU 上限。"""
+    if env is None:
+        return {
+            "mode": "sim", "env_id": None, "env_name": "", "max_parallel": None, "probed": False,
+            "cpu_count": None, "gpus": [], "has_gpu": False, "cpu_max": 50, "slot_max": 50,
+        }
+    probe = env.last_probe if isinstance(env.last_probe, dict) else {}
+    probed = bool(env.last_probe)
+    raw_cpu = probe.get("cpu_count")
+    cpu_count = 0
+    if isinstance(raw_cpu, (int, float)) and not isinstance(raw_cpu, bool) and raw_cpu > 0:
+        cpu_count = int(raw_cpu)
+    gpus = parse_probe_gpus(probe.get("gpus") if isinstance(probe.get("gpus"), list) else [])
+    max_parallel = env.max_parallel if isinstance(env.max_parallel, int) and env.max_parallel > 0 else None
+    cpu_max = _clamp(max_parallel or (cpu_count or 50), 1, 50)
+    slot_max = _clamp(max_parallel or 50, 1, 50)
+    return {
+        "mode": "ssh", "env_id": env.id, "env_name": env.name, "max_parallel": env.max_parallel,
+        "probed": probed, "cpu_count": cpu_count or None, "gpus": gpus, "has_gpu": bool(gpus),
+        "cpu_max": cpu_max, "slot_max": slot_max,
     }
 
 

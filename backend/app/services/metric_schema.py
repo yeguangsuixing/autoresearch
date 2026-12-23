@@ -1,0 +1,364 @@
+"""任务类型指标模板与目标条件评估。
+
+- 不同项目任务类型使用不同指标：视觉 / 声学 / 通用沿用原 3 指标；语音唤醒 2 指标；语音识别 2 指标。
+- 提供指标定义、测试集类型选项、目标条件文本与条件评估（供 goals / sim / reports / agent 共用，
+  避免模块间循环 import）。
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+
+TASK_TYPES = ("vision", "acoustic", "generic", "wake_word", "asr")
+TASK_TYPE_LABELS = {
+    "vision": "视觉",
+    "acoustic": "声学",
+    "generic": "通用",
+    "wake_word": "语音唤醒",
+    "asr": "语音识别",
+}
+DOMAIN_TASK_TYPES = {0: "vision", 1: "acoustic", 2: "generic"}
+TEST_KINDS = ("", "wake", "false_wake")
+TEST_KIND_LABELS = {"": "普通测试集", "wake": "唤醒测试集", "false_wake": "误唤醒测试集"}
+TEST_KIND_ALIASES = {
+    "": "", "normal": "", "普通": "", "普通测试集": "", "none": "",
+    "wake": "wake", "唤醒": "wake", "唤醒测试集": "wake",
+    "false_wake": "false_wake", "falsewake": "false_wake", "false-wake": "false_wake",
+    "误唤醒": "false_wake", "误唤醒测试集": "false_wake",
+}
+CONDITION_SCOPES = ("single", "avg", "sum")
+MAX_CONDITIONS = 20
+
+DEFAULT_METRIC_NAMES = {
+    "wake_word": ["唤醒率 %", "误唤醒次数"],
+    "asr": ["WER %", "CER %"],
+}
+DEFAULT_BASE_METRICS = {
+    "wake_word": [86.0, 16.0],
+    "asr": [22.0, 11.0],
+}
+
+
+def _def(key, name, label, unit, direction, decimals, fmt, test_metric="", test_kind="", aggregate="avg", summable=False) -> dict:
+    return {
+        "key": key, "name": name, "label": label, "unit": unit, "direction": direction,
+        "decimals": decimals, "format": fmt, "test_metric": test_metric, "test_kind": test_kind,
+        "aggregate": aggregate, "summable": summable,
+    }
+
+
+_SCHEMAS: dict[str, list[dict]] = {
+    "vision": [
+        _def("accuracy", "准确率", "准确率 %", "%", "ge", 2, "percent"),
+        _def("f1", "F1", "F1 %", "%", "ge", 2, "percent"),
+        _def("latency", "延迟", "延迟 ms", "ms", "le", 2, "ms"),
+    ],
+    "acoustic": [
+        _def("pesq", "PESQ", "PESQ", "", "ge", 3, "number"),
+        _def("stoi", "STOI", "STOI", "", "ge", 3, "number"),
+        _def("rtf", "RTF", "RTF", "", "le", 3, "number"),
+    ],
+    "generic": [
+        _def("primary", "主指标", "主指标", "", "ge", 3, "number"),
+        _def("secondary", "次指标", "次指标", "", "ge", 3, "number"),
+        _def("latency", "耗时", "耗时 ms", "ms", "le", 2, "ms"),
+    ],
+    "wake_word": [
+        _def("wake_rate", "唤醒率", "唤醒率 %", "%", "ge", 2, "percent", "wake_rate", "wake", "avg", False),
+        _def("false_wake_count", "误唤醒次数", "误唤醒次数", "次", "le", 0, "integer", "false_wake_count", "false_wake", "sum", True),
+    ],
+    "asr": [
+        _def("wer", "WER", "WER %", "%", "le", 2, "percent", "wer", "", "avg", False),
+        _def("cer", "CER", "CER %", "%", "le", 2, "percent", "cer", "", "avg", False),
+    ],
+}
+
+_WAKE_WORD_RE = re.compile(r"唤醒|wake[\s_-]?word|keyword.spott", re.I)
+_ASR_RE = re.compile(r"\basr\b|语音识别|语音转写|(?<![A-Za-z])(?:wer|cer)(?![A-Za-z])|词错误率|字错误率", re.I)
+
+
+def detect_task_type(task: str, domain: int) -> str:
+    """按研究任务文本与领域推导任务类型键。"""
+    text = task or ""
+    if _WAKE_WORD_RE.search(text):
+        return "wake_word"
+    if _ASR_RE.search(text):
+        return "asr"
+    if domain == 0:
+        return "vision"
+    if domain == 1:
+        return "acoustic"
+    return "generic"
+
+
+def task_type_label(task_type: str) -> str:
+    return TASK_TYPE_LABELS.get(task_type or "", TASK_TYPE_LABELS["generic"])
+
+
+def metric_defs(task_type: str) -> list[dict]:
+    return copy.deepcopy(_SCHEMAS.get(task_type or "", _SCHEMAS["generic"]))
+
+
+def normalize_task_type(task_type: str | None) -> str:
+    return task_type if task_type in TASK_TYPES else "generic"
+
+
+def project_task_type(project) -> str:
+    """项目任务类型：优先 project.task_type；旧数据为空时按任务文本与领域推导。"""
+    if project is None:
+        return "generic"
+    stored = getattr(project, "task_type", None)
+    if stored in TASK_TYPES:
+        return stored
+    info = getattr(project, "info", None) or []
+    task = info[1] if len(info) > 1 else ""
+    domain = getattr(project, "domain", 2)
+    return detect_task_type(task, domain if isinstance(domain, int) else 2)
+
+
+def is_custom_metric_task(task_type: str) -> bool:
+    return task_type in ("wake_word", "asr")
+
+
+def project_metric_defs(project) -> list[dict]:
+    """项目实际指标定义：唤醒 / 识别项目用固定模板；旧 3 指标项目把 name/label 换成项目实际指标名。"""
+    tt = project_task_type(project)
+    defs = metric_defs(tt)
+    if tt not in ("wake_word", "asr"):
+        names = getattr(project, "metric_names", None)
+        if isinstance(names, list) and len(names) == len(defs) and all(str(n).strip() for n in names):
+            for i, item in enumerate(defs):
+                item["name"] = str(names[i]).strip()
+                item["label"] = str(names[i]).strip()
+    return defs
+
+
+def defs_for_task(project, task_type: str) -> list[dict]:
+    """草稿 / 未建项目场景：按推导的任务类型返回指标定义（旧类型不替换自定义名）。"""
+    defs = metric_defs(task_type)
+    if task_type not in ("wake_word", "asr") and project is not None:
+        names = getattr(project, "metric_names", None)
+        if isinstance(names, list) and len(names) == len(defs) and all(str(n).strip() for n in names):
+            for i, item in enumerate(defs):
+                item["name"] = str(names[i]).strip()
+                item["label"] = str(names[i]).strip()
+    return defs
+
+
+def test_kind_options(task_type: str) -> list[dict]:
+    if task_type == "wake_word":
+        return [
+            {"value": "wake", "label": "唤醒测试集"},
+            {"value": "false_wake", "label": "误唤醒测试集"},
+            {"value": "", "label": "普通测试集"},
+        ]
+    return [{"value": "", "label": "普通测试集"}]
+
+
+def test_kind_label(kind: str | None) -> str:
+    return TEST_KIND_LABELS.get(kind or "", TEST_KIND_LABELS[""])
+
+
+def normalize_test_kind(kind) -> str:
+    """归一化测试集类型；未知值抛 ValueError。"""
+    if kind is None:
+        return ""
+    text = str(kind).strip()
+    key = text.lower() if text.isascii() else text
+    if key in TEST_KIND_ALIASES:
+        return TEST_KIND_ALIASES[key]
+    raise ValueError(f"未知测试集类型：{text}")
+
+
+# ---------------------------------------------------------------- 格式化
+def _finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def fmt_number(value, decimals: int = 2) -> str:
+    """紧凑数字（去掉小数末尾 0），用于阈值与条件文本。"""
+    if not _finite(value):
+        return "—"
+    d = max(0, int(decimals))
+    text = f"{float(value):.{d}f}"
+    if d > 0:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def fmt_metric_value(defn: dict, value) -> str:
+    """指标值展示：唤醒率 / WER / CER 保留 2 位小数，误唤醒次数为整数。"""
+    if not _finite(value):
+        return "—"
+    fmt = defn.get("format") or "number"
+    decimals = int(defn.get("decimals") or 0)
+    if fmt == "integer":
+        return str(int(round(float(value))))
+    text = f"{float(value):.{max(0, decimals)}f}"
+    unit = defn.get("unit") or ""
+    if unit == "%":
+        return text + "%"
+    if unit == "ms":
+        return text + " ms"
+    if unit == "次":
+        return text + " 次"
+    return text + ((" " + unit) if unit else "")
+
+
+def fmt_metric_delta(defn: dict, delta) -> str:
+    if not _finite(delta):
+        return "—"
+    sign = "+" if delta > 0 else ""
+    fmt = defn.get("format") or "number"
+    decimals = int(defn.get("decimals") or 0)
+    if fmt == "integer":
+        return sign + f"{float(delta):.0f}"
+    if fmt == "percent":
+        return sign + f"{float(delta):.{max(0, decimals)}f} pp"
+    unit = defn.get("unit") or ""
+    if unit == "ms":
+        return sign + f"{float(delta):.{max(0, decimals)}f} ms"
+    return sign + f"{float(delta):.{max(0, decimals)}f}"
+
+
+def fmt_threshold(defn: dict, value) -> str:
+    """目标阈值 / 条件阈值的文本（不带单位以外的修饰，百分号保留）。"""
+    if not _finite(value):
+        return "—"
+    text = fmt_number(value, int(defn.get("decimals") or 0))
+    unit = defn.get("unit") or ""
+    if unit == "%":
+        return text + "%"
+    return text
+
+
+# ---------------------------------------------------------------- 条件文本与评估
+def condition_text(cond: dict) -> str:
+    tests = cond.get("tests") if isinstance(cond.get("tests"), list) else []
+    names = "、".join(str(t) for t in tests)
+    label = str(cond.get("metric_label") or cond.get("metric") or "")
+    scope = cond.get("scope") or "single"
+    op = "≤" if cond.get("op") == "le" else "≥"
+    value = cond.get("value")
+    decimals = 2
+    if cond.get("format") == "integer":
+        decimals = 0
+    vs = fmt_number(value, decimals)
+    if (cond.get("unit") or "") == "%":
+        vs += "%"
+    if scope == "avg":
+        return f"{names} 平均{label} {op} {vs}"
+    if scope == "sum":
+        return f"{names} 总{label} {op} {vs}"
+    return f"{names} {label} {op} {vs}"
+
+
+def evaluate_conditions(conditions, test_metrics) -> list[dict]:
+    """按测试集实测值评估目标条件；缺数据时 actual=None, missing=True, satisfied=False。"""
+    out: list[dict] = []
+    tm = test_metrics if isinstance(test_metrics, dict) else {}
+    for cond in conditions or []:
+        if not isinstance(cond, dict):
+            continue
+        metric = cond.get("metric")
+        tests = cond.get("tests") if isinstance(cond.get("tests"), list) else []
+        scope = cond.get("scope") or "single"
+        op = cond.get("op") or "ge"
+        target = cond.get("value")
+        values: list[float] = []
+        missing = False
+        for name in tests:
+            entry = tm.get(name) if isinstance(tm, dict) else None
+            raw = entry.get(metric) if isinstance(entry, dict) else None
+            if not _finite(raw):
+                missing = True
+                break
+            values.append(float(raw))
+        if missing or not values:
+            actual = None
+            satisfied = False
+            missing = True
+        else:
+            if scope == "avg":
+                actual = sum(values) / len(values)
+            elif scope == "sum":
+                actual = sum(values)
+            else:
+                actual = values[0]
+            satisfied = (actual >= float(target)) if op == "ge" else (actual <= float(target))
+            actual = round(float(actual), 4)
+            missing = False
+        item = dict(cond)
+        item.update({"actual": actual, "satisfied": bool(satisfied), "missing": bool(missing), "text": condition_text(cond)})
+        out.append(item)
+    return out
+
+
+def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | None:
+    """由各测试集指标聚合项目整体指标（唤醒率取平均、误唤醒次数取总和；ASR WER/CER 取平均）。
+
+    返回与项目指标等长的列表（某项缺数据为 None）；legacy 类型或完全无数据返回 None。
+    """
+    if task_type not in ("wake_word", "asr"):
+        return None
+    tm = test_metrics if isinstance(test_metrics, dict) else {}
+    if not tm or not isinstance(tests, list):
+        return None
+
+    def kind_of(item):
+        if isinstance(item, dict):
+            raw = item.get("kind")
+        elif isinstance(item, (list, tuple)) and len(item) >= 4:
+            raw = item[3]
+        else:
+            raw = ""
+        try:
+            return normalize_test_kind(raw)
+        except ValueError:
+            return ""
+
+    def name_of(item):
+        if isinstance(item, dict):
+            return str(item.get("name") or item.get("名称") or "").strip()
+        if isinstance(item, (list, tuple)) and item:
+            return str(item[0] or "").strip()
+        return ""
+
+    entries = [(name_of(t), kind_of(t)) for t in tests]
+    if task_type == "wake_word":
+        wake_vals = []
+        false_total = 0.0
+        false_seen = False
+        for name, kind in entries:
+            entry = tm.get(name) if isinstance(tm, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            if kind == "wake" and _finite(entry.get("wake_rate")):
+                wake_vals.append(float(entry["wake_rate"]))
+            if kind == "false_wake" and _finite(entry.get("false_wake_count")):
+                false_total += float(entry["false_wake_count"])
+                false_seen = True
+        if not wake_vals and not false_seen:
+            return None
+        return [
+            round(sum(wake_vals) / len(wake_vals), 4) if wake_vals else None,
+            round(false_total, 4) if false_seen else None,
+        ]
+    wer_vals = []
+    cer_vals = []
+    for name, _kind in entries:
+        entry = tm.get(name) if isinstance(tm, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        if _finite(entry.get("wer")):
+            wer_vals.append(float(entry["wer"]))
+        if _finite(entry.get("cer")):
+            cer_vals.append(float(entry["cer"]))
+    if not wer_vals and not cer_vals:
+        return None
+    return [
+        round(sum(wer_vals) / len(wer_vals), 4) if wer_vals else None,
+        round(sum(cer_vals) / len(cer_vals), 4) if cer_vals else None,
+    ]

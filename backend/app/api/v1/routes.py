@@ -20,6 +20,7 @@ from app.services import chat_runtime, prompts, storage
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import training_env as training_env_svc
+from app.services.metric_schema import project_task_type, task_type_label
 from app.services.reports import build_review
 from app.services.sim import build_report, desc, experiment_to_dto, metric_names
 
@@ -55,6 +56,11 @@ class TestBody(BaseModel):
     name: str
     path: str
     description: str = ""
+    kind: str = ""
+
+
+class TestKindBody(BaseModel):
+    kind: str = ""
 
 
 class ConfirmBody(BaseModel):
@@ -125,6 +131,7 @@ class GoalBody(BaseModel):
     project_id: int | None = None
     name: str
     target: list = []
+    conditions: list = []
     tests: list = []
     slots: list[str] | None = None
     concurrency: int | None = 4
@@ -577,7 +584,7 @@ def draft_rows(draft_id: int, body: RowsBody, user: User = Depends(get_current_u
 
 @router.post("/projects/chat-drafts/{draft_id}/tests")
 def draft_tests(draft_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    res = proj_svc.add_draft_test(db, user, draft_id, body.name, body.path, body.description)
+    res = proj_svc.add_draft_test(db, user, draft_id, body.name, body.path, body.description, body.kind)
     db.commit()
     return res
 
@@ -643,7 +650,12 @@ def check_project_tests(project_id: int, request: Request, user: User = Depends(
 
 @router.post("/projects/{project_id}/tests")
 def append_test(project_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return proj_svc.append_test(db, user, project_id, body.name, body.path, body.description)
+    return proj_svc.append_test(db, user, project_id, body.name, body.path, body.description, body.kind)
+
+
+@router.put("/projects/{project_id}/tests/{index}/kind")
+def update_test_kind(project_id: int, index: int, body: TestKindBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.update_test_kind(db, user, project_id, index, body.kind)
 
 
 @router.post("/projects/{project_id}/messages")
@@ -949,13 +961,15 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
             out.append({
                 "id": g.id, "name": g.name, "state": controls.effective_state(g.id, g.state), "project_id": p.id, "project_name": p.name,
                 "domain": p.domain, "metric_names": metric_names(p), "target": g.target, "desc": desc(g),
+                "conditions": g.conditions or [],
+                "task_type": project_task_type(p), "task_type_label": task_type_label(project_task_type(p)),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
                 "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,
                 "share": p.share, "firm_id": p.firm_id, "hist_count": len(hist), "live_count": len(live),
                 "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
                 "live": [experiment_to_dto(g, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
-                "trend": [{"serial": e.serial, "metrics": e.metrics} for e in hist if e.metrics][-60:],
+                "trend": [{"serial": e.serial, "metrics": e.metrics, "test_metrics": e.test_metrics} for e in hist if e.metrics][-60:],
             })
     return {"stats": totals, "goals": out}
 

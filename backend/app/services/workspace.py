@@ -127,6 +127,31 @@ def seed_from_source(workspace: Path, source: Path | None) -> dict:
     return stats
 
 
+def _test_contract_lines(project: Project, goal: Goal) -> list[str]:
+    """唤醒 / 识别项目的测试集类型与 orbit_metrics.py 按测试集输出指标契约。"""
+    from app.services.metric_schema import is_custom_metric_task, project_task_type, test_kind_label
+    from app.services.test_sets import test_kind, test_parts
+
+    tt = project_task_type(project)
+    if not is_custom_metric_task(tt):
+        return []
+    tests = goal.tests if isinstance(goal.tests, list) else []
+    listed = " / ".join(f"{test_parts(t)[0]}（{test_kind_label(test_kind(t))}）" for t in tests) or "（无）"
+    if tt == "wake_word":
+        return [
+            f"- 目标测试集：{listed}",
+            "- 按测试集输出指标：每行一个 JSON，`test` 为测试集名称；唤醒测试集输出唤醒率，误唤醒测试集输出误唤醒次数：",
+            '  - `{"name": "wake_rate", "test": "<唤醒测试集名>", "value": 95.2}`（唤醒测试集，百分比数值）',
+            '  - `{"name": "false_wake_count", "test": "<误唤醒测试集名>", "value": 3}`（误唤醒测试集，整数次数）',
+        ]
+    return [
+        f"- 目标测试集：{listed}",
+        "- 按测试集输出指标：每行一个 JSON，`test` 为测试集名称，输出 WER / CER（百分比数值）：",
+        '  - `{"name": "wer", "test": "<测试集名>", "value": 5.2}`',
+        '  - `{"name": "cer", "test": "<测试集名>", "value": 2.1}`',
+    ]
+
+
 def write_manifest(workspace: Path, *, project: Project, goal: Goal, exp: Experiment, idea: dict | None,
                    seed: dict, source: Path | None) -> None:
     from app.services.sim import IDEAS, metric_names
@@ -145,6 +170,7 @@ def write_manifest(workspace: Path, *, project: Project, goal: Goal, exp: Experi
         f"- 假设：{idea.get('hypothesis') or '—'}",
         f"- 风险与回退：{idea.get('risk') or '—'}",
         f"- 项目指标：{' / '.join(metric_names(project))}",
+        *_test_contract_lines(project, goal),
         f"- 训练工程目录（只读参考）：{source or '未配置'}",
         f"- 创建时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
@@ -266,6 +292,7 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         f"- 假设：{idea.get('hypothesis') or '—'}",
         f"- 风险与回退：{idea.get('risk') or '—'}",
         f"- 项目指标：{' / '.join(metric_names(project))}",
+        *_test_contract_lines(project, goal),
         f"- 远端训练环境：{env.name} · {env.username}@{env.host}:{int(env.port or 22)}",
         f"- 远端工作目录：{remote_dir}",
         f"- 参考训练工程目录（只读）：{source or '未配置'}",
@@ -281,13 +308,20 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         )
     if seed.get("skipped_big"):
         lines.append(f"- 跳过了 {seed['skipped_big']} 个超过 {MAX_SEED_FILE_BYTES // 1024} KB 的文件。")
+    from app.services.metric_schema import is_custom_metric_task, project_task_type
+
     lines.extend([
         "",
         "## 训练与指标采集",
         "- 平台提交后台训练时会在本目录生成 run.sh，并写入 orbit.pid / orbit.exit / train.log。",
-        "- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：每行输出一个 JSON 对象，例如 "
-        '`{"name": "准确率 %", "value": 92.1, "step": 1, "epoch": 1, "total_epochs": 10}`。',
     ])
+    if is_custom_metric_task(project_task_type(project)):
+        lines.append("- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：按测试集逐行输出 JSON 对象（见上文指标契约）。")
+    else:
+        lines.append(
+            "- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：每行输出一个 JSON 对象，例如 "
+            '`{"name": "准确率 %", "value": 92.1, "step": 1, "epoch": 1, "total_epochs": 10}`。'
+        )
     return "\n".join(lines) + "\n"
 
 

@@ -16,8 +16,19 @@ from app.models import (
     User,
 )
 from app.services import prompts, remote_ssh, training_env
+from app.services.metric_schema import (
+    DEFAULT_BASE_METRICS,
+    DEFAULT_METRIC_NAMES,
+    defs_for_task,
+    is_custom_metric_task,
+    project_metric_defs,
+    project_task_type,
+    task_type_label,
+    test_kind_options,
+)
+from app.services.metric_schema import detect_task_type as detect_task_type_for
 from app.services.sim import BASE, EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
-from app.services.test_sets import make_test, test_parts
+from app.services.test_sets import make_test, test_kind, test_parts
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
 VISION_WORDS = re.compile(r"图|视觉|cnn|vision|image|检测|分割", re.I)
@@ -65,6 +76,24 @@ def resolve_metrics(domain: int, text: str) -> tuple[list[str] | None, list[int]
     default = NAMES[domain] if 0 <= domain < len(NAMES) else NAMES[2]
     full = names + [default[i] for i in range(len(names), 3)]
     return full, list(range(len(names)))
+
+
+def resolve_task_metrics(domain: int, task_type: str, text: str) -> tuple[list[str] | None, list[int]]:
+    """按项目任务类型解析指标：唤醒 / 识别项目固定使用 schema 指标（忽略用户自定义指标文字）。"""
+    if is_custom_metric_task(task_type):
+        return list(DEFAULT_METRIC_NAMES[task_type]), list(range(2))
+    return resolve_metrics(domain, text)
+
+
+def _draft_task_type(draft) -> str:
+    values = getattr(draft, "values", None) or []
+    task = str(values[1]) if len(values) > 1 and values[1] else ""
+    return detect_task_type_for(task, detect_domain(task))
+
+
+def _require_wake_project(task_type: str, kind: str) -> None:
+    if kind and task_type != "wake_word":
+        raise HTTPException(status_code=422, detail="仅语音唤醒项目支持唤醒/误唤醒测试集类型")
 
 
 def can_view(user: User, project: Project) -> bool:
@@ -119,12 +148,17 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
     test_env = db.get(TrainingEnv, project.test_env_id) if project.test_env_id else None
     if test_env is not None and test_env.owner_id != project.owner_id:
         test_env = None
+    tt = project_task_type(project)
+    resource_options = training_env.resource_options(env) if (owner and env is not None) else training_env.resource_options(None)
     dto = {
         "id": project.id, "firm_id": project.firm_id, "owner_id": project.owner_id,
         "owner_name": project.owner.name if project.owner else "",
         "name": project.name, "domain": project.domain, "share": project.share, "mine": owner,
         "version": ver.version, "info": ver.info, "metric_keys": ver.metric_keys,
         "base_metrics": ver.base_metrics, "metric_names": metric_names(project),
+        "task_type": tt, "task_type_label": task_type_label(tt),
+        "metric_defs": project_metric_defs(project), "test_kind_options": test_kind_options(tt),
+        "resource_options": resource_options,
         "labels": ver.metric_keys, "dataset": ds, "dataset_version": ds["ver"],
         "tests": ver.tests, "brief": ver.brief if owner else "",
         "env_id": env.id if env is not None else None,
@@ -154,11 +188,13 @@ def goal_summary(db: Session, goal) -> dict:
         "slots": goal.slots, "tests": goal.tests, "live_count": len(live), "hist_count": len(hist),
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
         "guide": goal.guide or "",
+        "conditions": goal.conditions or [],
     }
 
 
 def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: int | None = None, project=None) -> dict:
-    _, keys = resolve_metrics(domain, d.values[4]) if domain is not None else (None, [])
+    tt = project_task_type(project) if project is not None else _draft_task_type(d)
+    _, keys = resolve_task_metrics(domain, tt, d.values[4]) if domain is not None else (None, [])
     complete = all(d.values) and len(d.rows) > 0 and len(keys) > 0
     changed = True
     if d.kind == "modify" and project is not None and current_info is not None:
@@ -175,6 +211,8 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "values": d.values, "rows": d.rows,
         "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
+        "task_type": tt, "task_type_label": task_type_label(tt),
+        "metric_defs": defs_for_task(project, tt), "test_kind_options": test_kind_options(tt),
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
         "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
         "pending_question": getattr(d, "pending_question", None),
@@ -384,36 +422,54 @@ def _apply_agent_row_updates(draft: ConversationDraft, updates: dict) -> tuple[l
 def _apply_agent_test_updates(draft: ConversationDraft, updates: dict) -> tuple[list[str], list[str]]:
     """处理 update_profile 的 测试集：按名称或路径追加/更新独立测试集（不删除已有测试集）。
 
-    每项支持 dict（名称/路径 + 可选 描述/description）或 list/tuple（[名称, 路径, 描述?]）。
-    未提供描述时：新增项描述为空；更新已有项保留原描述。存储格式统一为 [name, path, description]。
+    每项支持 dict（名称/路径 + 可选 描述/description、类型/kind）或 list/tuple（[名称, 路径, 描述?, 类型?]）。
+    未提供描述时：新增项描述为空；更新已有项保留原描述。类型仅语音唤醒项目支持 wake / false_wake（中文别名 唤醒 / 误唤醒），
+    未提供时新增项为空、更新已有项保留原类型。空类型仍存为 [name, path, description]，非空存为 [name, path, description, kind]。
     """
+    from app.services.metric_schema import normalize_test_kind
+
     applied: list[str] = []
     rejected: list[str] = []
     items = next((updates[k] for k in _TEST_UPDATE_KEYS if isinstance(updates.get(k), list)), None)
     if items is None:
         return applied, rejected
-    parsed: list[tuple[str, str, str, bool]] = []
+    task_type = _draft_task_type(draft)
+    parsed: list[tuple[str, str, str, bool, str, bool]] = []
     for item in items:
         if isinstance(item, dict):
             name = str(item.get("名称") or item.get("name") or "").strip()
             path = str(item.get("路径") or item.get("path") or "").strip()
             has_desc = ("描述" in item) or ("description" in item)
             desc = str(item.get("描述") if item.get("描述") is not None else (item.get("description") or "")).strip()[:300]
+            has_kind = ("类型" in item) or ("kind" in item)
+            raw_kind = item.get("类型") if item.get("类型") is not None else (item.get("kind") or "")
         elif isinstance(item, (list, tuple)) and len(item) >= 2:
             name, path = str(item[0]).strip(), str(item[1]).strip()
             has_desc = len(item) >= 3
             desc = str(item[2] or "").strip()[:300] if has_desc else ""
+            has_kind = len(item) >= 4
+            raw_kind = item[3] if has_kind else ""
         else:
             rejected.append("测试集（每项需包含 名称 与 路径）")
             return applied, rejected
         if not name or not path:
             rejected.append("测试集（名称与路径不能为空）")
             return applied, rejected
-        parsed.append((name[:80], path[:400], desc, has_desc))
+        kind = ""
+        if has_kind:
+            try:
+                kind = normalize_test_kind(raw_kind)
+            except ValueError:
+                rejected.append(f"测试集（未知测试集类型：{str(raw_kind).strip() or '空'}）")
+                return applied, rejected
+            if kind and task_type != "wake_word":
+                rejected.append("测试集（仅语音唤醒项目支持唤醒/误唤醒测试集类型）")
+                return applied, rejected
+        parsed.append((name[:80], path[:400], desc, has_desc, kind, has_kind))
     old_tests = [list(t) for t in (draft.tests or [])]
     tests = [list(t) for t in old_tests]
     row_paths = {_cmp_dir(r[2]) for r in (draft.rows or []) if len(r) >= 3}
-    for name, path, desc, has_desc in parsed:
+    for name, path, desc, has_desc, kind, has_kind in parsed:
         if _cmp_dir(path) in row_paths:
             rejected.append(f"测试集（目录 {path} 与训练数据目录相同，独立测试集需使用独立目录）")
             return applied, rejected
@@ -424,12 +480,13 @@ def _apply_agent_test_updates(draft: ConversationDraft, updates: dict) -> tuple[
             return applied, rejected
         idx = by_name if by_name is not None else by_path
         if idx is None:
-            tests.append(make_test(name, path, desc if has_desc else ""))
+            tests.append(make_test(name, path, desc if has_desc else "", kind if has_kind else ""))
         else:
             old_desc = test_parts(tests[idx])[2]
-            tests[idx] = make_test(name, path, desc if has_desc else old_desc)
-    old_norm = [make_test(*test_parts(t)) for t in old_tests]
-    new_norm = [make_test(*test_parts(t)) for t in tests]
+            old_kind = test_kind(tests[idx])
+            tests[idx] = make_test(name, path, desc if has_desc else old_desc, kind if has_kind else old_kind)
+    old_norm = [make_test(test_parts(t)[0], test_parts(t)[1], test_parts(t)[2], test_kind(t)) for t in old_tests]
+    new_norm = [make_test(test_parts(t)[0], test_parts(t)[1], test_parts(t)[2], test_kind(t)) for t in tests]
     if new_norm != old_norm:
         draft.test_changed = True
     if tests != old_tests:
@@ -477,8 +534,9 @@ def _apply_agent_updates(d: ConversationDraft, editing, updates: dict) -> tuple[
     if fields_applied or applied:
         d.values = vals
         domain = editing.domain if editing is not None else detect_domain(vals[1] or "")
+        task_type = project_task_type(editing) if editing is not None else detect_task_type_for(vals[1] or "", domain)
         nxt = next((i for i, x in enumerate(vals) if not x), -1)
-        if vals[1] and vals[4] and not resolve_metrics(domain, vals[4])[1]:
+        if vals[1] and vals[4] and not resolve_task_metrics(domain, task_type, vals[4])[1]:
             nxt = 4
         d.index = nxt
     return applied, rejected
@@ -624,15 +682,21 @@ def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=
         domain = detect_domain(vals[1] or "")
         if editing:
             domain = editing.domain
+        task_type = project_task_type(editing) if editing is not None else detect_task_type_for(vals[1] or "", domain)
         nxt = next((i for i, x in enumerate(vals) if not x), -1)
-        if vals[1] and vals[4] and not resolve_metrics(domain, vals[4])[1]:
+        if vals[1] and vals[4] and not resolve_task_metrics(domain, task_type, vals[4])[1]:
             nxt = 4
         d.index = nxt
         if nxt < 0:
             reply = f"已记录 **{FIELDS[idx]}**。 请核对档案，确认后才会生效。"
         else:
-            custom, _keys = resolve_metrics(domain, vals[4]) if vals[4] else (None, [])
-            names = custom or NAMES[domain]
+            if vals[4]:
+                custom, _keys = resolve_task_metrics(domain, task_type, vals[4])
+                names = custom or (metric_names(editing) if editing is not None else NAMES[domain])
+            elif is_custom_metric_task(task_type):
+                names = list(DEFAULT_METRIC_NAMES[task_type])
+            else:
+                names = NAMES[domain]
             extra = (" 可用指标：" + "、".join(names)) if nxt == 4 else ""
             reply = f"已记录 **{FIELDS[idx]}**。 " + QUESTIONS[nxt] + extra
         msgs.append(_assistant(reply))
@@ -715,7 +779,7 @@ def update_draft_rows(db: Session, user: User, draft_id: int, rows: list) -> dic
     return draft_dto(d, editing.info if editing else None, _draft_domain(db, user, d), editing)
 
 
-def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str, description: str = "") -> dict:
+def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str, description: str = "", kind: str = "") -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
@@ -723,9 +787,15 @@ def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str,
     path = (path or "").strip().rstrip("/")
     if not name or not path:
         raise HTTPException(status_code=422, detail="测试集名称与目录不能为空")
+    from app.services.metric_schema import normalize_test_kind
+    try:
+        kind = normalize_test_kind(kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _require_wake_project(_draft_task_type(d), kind)
     if any(test_parts(t)[0] == name or test_parts(t)[1].rstrip("/") == path for t in d.tests) or any(str(r[2]).rstrip("/") == path for r in d.rows):
         raise HTTPException(status_code=422, detail="测试集名称和路径需独立")
-    d.tests = list(d.tests) + [make_test(name, path, description)]
+    d.tests = list(d.tests) + [make_test(name, path, description, kind)]
     d.test_changed = True
     msgs = list(d.messages or [])
     msgs.append(_user("追加测试集：" + name))
@@ -749,23 +819,28 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         if domain != p.domain:
             raise HTTPException(status_code=422, detail="已有项目不能跨领域修改")
         domain = p.domain
-    custom_names, keys = resolve_metrics(domain, d.values[4])
+        task_type = p.task_type if p.task_type in ("vision", "acoustic", "generic", "wake_word", "asr") else detect_task_type_for(d.values[1], domain)
+    else:
+        p = None
+        task_type = detect_task_type_for(d.values[1], domain)
+    custom_names, keys = resolve_task_metrics(domain, task_type, d.values[4])
     if not keys:
         raise HTTPException(status_code=422, detail="未识别到可用指标")
     if not d.tests:
         raise HTTPException(status_code=422, detail="至少保留一个独立测试集")
+    base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) else list(BASE[domain])
 
     if d.kind == "new":
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
-            env_id=d.env_id, test_env_id=d.test_env_id,
-            info=list(d.values), metric_keys=keys, base_metrics=list(BASE[domain]), metric_names=custom_names,
+            env_id=d.env_id, test_env_id=d.test_env_id, task_type=task_type,
+            info=list(d.values), metric_keys=keys, base_metrics=base, metric_names=custom_names,
         )
         db.add(project)
         db.flush()
         ver = ProjectConfigVersion(
             project_id=project.id, version=1, info=list(d.values), metric_keys=keys,
-            base_metrics=list(BASE[domain]), dataset={"ver": 1, "rows": clean_rows},
+            base_metrics=base, dataset={"ver": 1, "rows": clean_rows},
             tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
@@ -779,10 +854,11 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         changed = d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6)) or env_changed or test_env_changed
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
+        base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) and len(prev.base_metrics or []) != 2 else list(prev.base_metrics)
         dataset = {"ver": (prev.dataset["ver"] + 1 if d.ds_changed else prev.dataset["ver"]), "rows": clean_rows}
         ver = ProjectConfigVersion(
             project_id=project.id, version=prev.version + 1, info=list(d.values), metric_keys=keys,
-            base_metrics=prev.base_metrics, dataset=dataset, tests=copy.deepcopy(d.tests), brief=brief,
+            base_metrics=base, dataset=dataset, tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
         db.flush()
@@ -791,6 +867,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         project.info = list(d.values)
         project.metric_keys = keys
         project.metric_names = custom_names
+        project.task_type = task_type
         if d.env_id is not None:
             project.env_id = d.env_id
         if d.test_env_id is not None:
@@ -837,15 +914,17 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
         clean.append(v[: 80 if i == 0 else 600])
     if detect_domain(clean[1]) != project.domain:
         raise HTTPException(status_code=422, detail="已有项目不能跨领域修改")
-    custom_names, keys = resolve_metrics(project.domain, clean[4])
+    task_type = project_task_type(project)
+    custom_names, keys = resolve_task_metrics(project.domain, task_type, clean[4])
     if not keys:
         raise HTTPException(status_code=422, detail="未识别到可用指标")
     prev = current_version(db, project)
     if list(prev.info) == clean:
         raise HTTPException(status_code=409, detail="未检测到项目变更")
+    base = list(DEFAULT_BASE_METRICS[task_type]) if is_custom_metric_task(task_type) and len(prev.base_metrics or []) != 2 else list(prev.base_metrics)
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(clean), metric_keys=keys,
-        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset),
+        base_metrics=base, dataset=copy.deepcopy(prev.dataset),
         tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
     db.add(ver)
@@ -855,23 +934,30 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
     project.info = list(clean)
     project.metric_keys = keys
     project.metric_names = custom_names
+    project.task_type = task_type
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.profile", detail={"project_id": project.id, "version": ver.version}))
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)
 
 
-def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "") -> dict:
+def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "", kind: str = "") -> dict:
     project = get_owned_project(db, user, project_id)
     name = (name or "").strip()
     path = (path or "").strip().rstrip("/")
     if not name or not path:
         raise HTTPException(status_code=422, detail="测试集名称与目录不能为空")
+    from app.services.metric_schema import normalize_test_kind
+    try:
+        kind = normalize_test_kind(kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _require_wake_project(project_task_type(project), kind)
     prev = current_version(db, project)
     tests = copy.deepcopy(prev.tests)
     if any(test_parts(t)[0] == name or test_parts(t)[1].rstrip("/") == path for t in tests) or any(r[2].rstrip("/") == path for r in prev.dataset["rows"]):
         raise HTTPException(status_code=422, detail="测试集名称和路径需独立")
-    tests.append(make_test(name, path, description))
+    tests.append(make_test(name, path, description, kind))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
@@ -880,6 +966,38 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str, 
     db.flush()
     project.current_version_id = ver.id
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.test_suite", detail={"project_id": project.id, "name": name}))
+    db.commit()
+    db.refresh(project)
+    return project_dto(db, project, user)
+
+
+def update_test_kind(db: Session, user: User, project_id: int, index: int, kind: str) -> dict:
+    """修改既有测试集的类型（唤醒 / 误唤醒 / 普通），生成新的配置版本（测试集只追加不删除）。"""
+    project = get_owned_project(db, user, project_id)
+    prev = current_version(db, project)
+    tests = copy.deepcopy(prev.tests or [])
+    if not isinstance(index, int) or index < 0 or index >= len(tests):
+        raise HTTPException(status_code=404, detail="测试集不存在")
+    from app.services.metric_schema import normalize_test_kind
+    try:
+        norm = normalize_test_kind(kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _require_wake_project(project_task_type(project), norm)
+    name, path, desc = test_parts(tests[index])
+    old_kind = test_kind(tests[index])
+    if old_kind == norm:
+        return project_dto(db, project, user)
+    tests[index] = make_test(name, path, desc, norm)
+    ver = ProjectConfigVersion(
+        project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
+        base_metrics=list(prev.base_metrics), dataset=copy.deepcopy(prev.dataset), tests=tests, brief=prev.brief,
+    )
+    db.add(ver)
+    db.flush()
+    project.current_version_id = ver.id
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.test_kind",
+                    detail={"project_id": project.id, "index": index, "name": name, "kind": norm}))
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)

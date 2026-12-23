@@ -577,15 +577,16 @@ def _tail(text: str, limit: int) -> str:
 def probe(target: RemoteTarget, *, remote_root: str, reference_dir: str, activate_cmd: str | None = None) -> dict:
     """探测远端训练环境，返回结构化结果（首次连接时 fingerprint 为实际主机指纹）。
 
-    返回字段：fingerprint, hostname, os, python, gpus, disk_free, remote_root_writable,
+    返回字段：fingerprint, hostname, os, python, cpu_count, gpus, disk_free, remote_root_writable,
     reference_dir_exists, activate_ok, activate_error。
-    连接/认证/指纹错误直接向上抛出 RemoteError 子类；单条探测命令失败则对应字段留空/False。
+    连接/认证/指纹错误直接向上抛出 RemoteError 子类；单条探测命令失败则对应字段留空/0/False。
     """
     info: dict = {
         "fingerprint": normalize_fingerprint(target.host_key_fp) if target.host_key_fp else "",
         "hostname": "",
         "os": "",
         "python": "",
+        "cpu_count": 0,
         "gpus": [],
         "disk_free": "",
         "remote_root_writable": False,
@@ -615,6 +616,13 @@ def probe(target: RemoteTarget, *, remote_root: str, reference_dir: str, activat
     )
     py_text = _first_line(res.stdout) or _first_line(res.stderr)
     info["python"] = "" if "not found" in py_text.lower() else py_text
+
+    res = _run("nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || true")
+    cpu_line = _first_line(res.stdout)
+    try:
+        info["cpu_count"] = max(0, int(cpu_line)) if cpu_line else 0
+    except ValueError:
+        info["cpu_count"] = 0
 
     res = _run("command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null || true")
     info["gpus"] = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]

@@ -222,6 +222,8 @@ def test_probe_parses_with_monkeypatched_run(monkeypatch):
             return remote_ssh.RemoteResult(0, "gpu-node-01\n", "")
         if "python3 --version" in command:
             return remote_ssh.RemoteResult(0, "Python 3.11.8\n", "")
+        if "nproc" in command:
+            return remote_ssh.RemoteResult(0, "16\n", "")
         if "nvidia-smi" in command:
             return remote_ssh.RemoteResult(
                 0,
@@ -272,6 +274,8 @@ def test_probe_failures_and_optional_activate(monkeypatch):
             return remote_ssh.RemoteResult(1, "", "hostname: not found")
         if "python3 --version" in command:
             return remote_ssh.RemoteResult(0, "python not found\n", "")
+        if "nproc" in command:
+            return remote_ssh.RemoteResult(1, "", "")
         if "nvidia-smi" in command:
             return remote_ssh.RemoteResult(0, "", "")
         if command.startswith("mkdir -p"):

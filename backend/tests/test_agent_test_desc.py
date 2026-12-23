@@ -143,8 +143,8 @@ def test_draft_context_and_read_profile_return_description_for_3_and_2_tuple(
     configure_agent(client, h_admin1)
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     expected = [
-        {"名称": "基准测试集", "路径": "/data/test", "描述": ""},
-        {"名称": "噪声场景", "路径": "/data/test_noise", "描述": DESC},
+        {"名称": "基准测试集", "路径": "/data/test", "描述": "", "类型": "普通测试集", "kind": ""},
+        {"名称": "噪声场景", "路径": "/data/test_noise", "描述": DESC, "类型": "普通测试集", "kind": ""},
     ]
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, draft["id"])
@@ -180,7 +180,7 @@ def test_draft_context_tolerates_legacy_two_tuple_only(client, h_admin1, app):
         d.tests = [["旧测试集", "/data/legacy_test"]]
         db.commit()
         ctx = _draft_context(db, d)
-    assert ctx["测试集"] == [{"名称": "旧测试集", "路径": "/data/legacy_test", "描述": ""}]
+    assert ctx["测试集"] == [{"名称": "旧测试集", "路径": "/data/legacy_test", "描述": "", "类型": "普通测试集", "kind": ""}]
 
 
 # ---------------------------------------------------------------- update_profile 描述读写
@@ -232,8 +232,8 @@ def test_update_profile_writes_description_and_preserves_when_omitted(
             state["step"] = 3
             return _sse_response(*_sse_tool("read_profile", steps[2], call_id="rp_end"))
         assert payload["测试集"] == [
-            {"名称": "基准测试集", "路径": "/data/test", "描述": ""},
-            {"名称": "噪声场景", "路径": "/data/test_noise_v2", "描述": DESC},
+            {"名称": "基准测试集", "路径": "/data/test", "描述": "", "类型": "普通测试集", "kind": ""},
+            {"名称": "噪声场景", "路径": "/data/test_noise_v2", "描述": DESC, "类型": "普通测试集", "kind": ""},
         ]
         return _sse_response(*_sse_text("已核对。"))
 
