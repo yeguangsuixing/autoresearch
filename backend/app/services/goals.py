@@ -800,6 +800,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.guide = guide
         held = list(goal.held or [])
         reason = str(payload.get("reason") or "").strip()[:500]
+        freeze = bool(payload.get("freeze", True))
         for e in targets:
             _kill_remote_experiment(db, goal, e, settings)
             pct = int(e.t / e.length * 100)
@@ -807,12 +808,13 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             e.result = "中断"
             e.note = f"人工干预 · 停于 {pct}% · 不计入最佳" + (f" · 原因：{reason}" if reason else "")
             e.finished_at = utcnow()
-            if e.slot not in held:
+            if freeze and e.slot not in held:
                 held.append(e.slot)
         goal.held = sorted(held)
-        if len(goal.held) >= goal.n:
+        if freeze and len(goal.held) >= goal.n:
             goal.state = "干预中"
-        _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · 冻结槽位 {goal.held}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
+        slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(sorted({e.slot for e in targets}))
+        _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
         fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()

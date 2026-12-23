@@ -962,6 +962,13 @@ function chatToolName(name: string) {
   if (name === 'read_file') return '读取文件'
   if (name === 'search_files') return '搜索文件'
   if (name === 'run_bash') return '执行命令'
+  if (name === 'stop_experiment') return '停止实验'
+  if (name === 'release_slot') return '解冻槽位'
+  if (name === 'write_guidance') return '更新方向指导'
+  if (name === 'write_plan') return '更新规划'
+  if (name === 'get_experiments') return '查询实验'
+  if (name === 'get_agent_messages') return '查看 Agent 消息'
+  if (name === 'read_plan') return '读取规划'
   return name
 }
 

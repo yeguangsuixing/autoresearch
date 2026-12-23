@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.models import AgentRun, Experiment, ExperimentAgentEvent
+from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import agent, goals
 from app.services.locks import with_goal_lock
@@ -29,8 +29,10 @@ def _tool(name, description, fields, required=()):
 
 
 TOOLS = [
-    _tool("stop_experiment", "仅按所有者最新明确指令停止当前目标指定序号实验并冻结槽位，说明原因",
+    _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
+    _tool("release_slot", "按所有者明确指令解除指定实验所在槽位的冻结（不影响正在运行的实验）；需所有者明确指令，例如：解冻槽位 2",
+          {"serial": NUMBER, "reason": TEXT}, ["serial"]),
     _tool("get_experiments", "查询当前目标实验状态、进度与结果；按序号倒序，before 为翻页上界（不含）",
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
@@ -71,17 +73,68 @@ def _query(db, goal, name, args):
             for e in db.scalars(query.order_by(Experiment.serial.desc()).limit(12))]
 
 
+STOP_VERBS = ("停止", "停掉", "停了", "中断", "终止", "停下")
+RELEASE_VERBS = ("解冻", "释放", "解除冻结", "不冻结", "取消冻结", "解除占用", "解封", "恢复派发")
+_STOP_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:停止|停掉|停了|中断|终止|停下)")
+_RELEASE_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:解冻|释放|解除)")
+_INQUIRY = ("为什么", "为何", "是否", "怎么会", "怎么回事")
+
+
+def _split_clauses(text: str) -> list[str]:
+    parts = re.split(r"[\n。；;！!]", text)
+    return [p.strip(" ,，、") for p in parts if p.strip(" ,，、")]
+
+
+def _serial_re(serial: int) -> re.Pattern:
+    return re.compile(rf"(?:实验|编号|第)?[#＃]?0*{serial}(?![0-9])(?:个|号)?(?:实验)?")
+
+
+def _slot_re(slot: int) -> re.Pattern:
+    return re.compile(rf"(?:槽位|设备|第)0*{slot}(?![0-9])(?:个)?(?:槽位|设备)?")
+
+
+def _clause_allows(clause: str, *, verbs: tuple[str, ...], negative: re.Pattern, targets: list[re.Pattern]) -> bool:
+    if not clause or "？" in clause or "?" in clause:
+        return False
+    if any(q in clause for q in _INQUIRY):
+        return False
+    if not any(v in clause for v in verbs):
+        return False
+    if not any(t.search(clause) for t in targets):
+        return False
+    return not negative.search(clause)
+
+
+def _owner_said_stop(instruction: str, serial: int) -> bool:
+    """所有者消息里出现明确的停止 #N 指令即可（支持多行、一条消息里多个实验）。"""
+    text = re.sub(r"[ \t\u3000]", "", instruction or "")
+    if not text:
+        return False
+    targets = [_serial_re(serial)]
+    return any(
+        _clause_allows(c, verbs=STOP_VERBS, negative=_STOP_NEGATION, targets=targets)
+        for c in _split_clauses(text)
+    )
+
+
+def _owner_said_release(instruction: str, serial: int, slot: int) -> bool:
+    text = re.sub(r"[ \t\u3000]", "", instruction or "")
+    if not text:
+        return False
+    targets = [_serial_re(serial), _slot_re(slot)]
+    return any(
+        _clause_allows(c, verbs=RELEASE_VERBS, negative=_RELEASE_NEGATION, targets=targets)
+        for c in _split_clauses(text)
+    )
+
+
 @with_goal_lock
 def _stop(db, user, goal_id, args, instruction, settings, transport):
     serial = args.get("serial")
     reason = args.get("reason")
     if not serial or not isinstance(reason, str) or not 0 < len(reason.strip()) <= 500:
         raise ValueError("须指定实验序号及 1 至 500 字停止原因")
-    target = rf"(?:当前目标的?)?(?:实验)?(?:编号)?第?[#＃]?0*{serial}(?:号)?(?:实验)?"
-    verb = r"(?:停止|停掉|中断|终止|停下)"
-    command = rf"(?:请)?(?:帮我)?(?:立即)?(?:{verb}{target}|把{target}{verb})"
-    if not re.fullmatch(command + r"(?:[，,](?:原因[:：]?|因为)[^，,。？！?!\n]+)?[。！!]?",
-                        re.sub(r"[ \t]", "", instruction.strip())):
+    if not _owner_said_stop(instruction, int(serial)):
         raise ValueError(f"需所有者明确指令，例如：停止实验 #{serial}")
     db.expire_all()
     goal = goals.get_owned_goal(db, user, goal_id)
@@ -91,13 +144,43 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
     if exp.state != "running":
         return exp.state == "interrupted", f"实验 #{serial} 状态为 {exp.state}，未再次停止", ""
     goals.intervene(db, user, goal_id, {
-        "action": "halt_selected", "experiment_ids": [exp.id], "reason": reason.strip(),
+        "action": "halt_selected", "experiment_ids": [exp.id], "reason": reason.strip(), "freeze": False,
     }, settings=settings, transport=transport)
     db.refresh(exp)
-    summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已冻结"
+    summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已释放（不冻结，可由后续实验复用）"
     if exp.env_id or exp.remote_dir:
         summary += "；远端取消命令已执行" if exp.remote_status == "cancelled" else "；远端取消未确认，请人工核查"
     return True, summary, ""
+
+
+@with_goal_lock
+def _release_slot(db, user, goal_id, args, instruction):
+    serial = args.get("serial")
+    if not serial:
+        raise ValueError("请指定实验序号")
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
+    if exp is None:
+        raise ValueError("当前目标中未找到实验")
+    if not _owner_said_release(instruction, int(serial), int(exp.slot or 0)):
+        raise ValueError(f"需所有者明确指令，例如：解冻槽位 {exp.slot}（实验 #{serial}）")
+    held = list(goal.held or [])
+    if exp.slot not in held:
+        return True, f"槽位 {exp.slot}（实验 #{serial}）当前未冻结", ""
+    held.remove(exp.slot)
+    goal.held = sorted(held)
+    if not goal.held and goal.state == "干预中":
+        goal.state = "研究中"
+    reason = str(args.get("reason") or "").strip()[:200]
+    goals._log(goal, f"协调者解除槽位冻结 · 实验 #{serial} · 槽位 {exp.slot}" + (f" · 原因：{reason}" if reason else ""))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.release_slot",
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot},
+    ))
+    db.commit()
+    goals._publish(goal.firm_id, "goal.updated", goal.id)
+    return True, f"已解除实验 #{serial} 对应槽位 {exp.slot} 的冻结；后续实验会按并发自动补位", ""
 
 
 def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None):
@@ -111,6 +194,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 raise ValueError("序号必须为正整数")
         if name == "stop_experiment":
             return _stop(db, user, goal_id, args, instruction, settings, transport)
+        if name == "release_slot":
+            return _release_slot(db, user, goal_id, args, instruction)
         if name == "write_guidance":
             guide = args.get("guide")
             if not isinstance(guide, str) or not 0 < len(guide.strip()) <= 2000:

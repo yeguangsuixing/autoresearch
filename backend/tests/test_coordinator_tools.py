@@ -48,6 +48,7 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
     data = client.get(url, headers=h_admin1).json()
     assert "stop_experiment" in data["system_prompt"]
     assert any(t["name"] == "stop_experiment" for t in data["available_tools"])
+    assert any(t["name"] == "release_slot" for t in data["available_tools"])
     assert "exampleSecret" not in coordinator._public_prompt("api_key=exampleSecret")
     calls = []
     monkeypatch.setattr(goals, "_kill_remote_experiment", lambda *a: calls.append(a[2].serial))
@@ -69,12 +70,42 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
         assert not stop(cmd, goal_id=gid + 1)[0]
         assert not stop(cmd, reason=" ")[0]
         assert not calls
-        ok, msg, _ = stop(cmd)
-        assert ok and "远端取消未确认" in msg
+        # 一条消息里包含多条指令（多行、夹在其他话里）也应放行
+        ok, msg, _ = stop("先按计划来：\n停止实验 #1\n停止实验 #2")
+        assert ok and "已释放" in msg
         assert exp.state == "interrupted" and "调整方向" in exp.note
-        assert exp.slot in db.get(Goal, gid).held
+        assert exp.slot not in db.get(Goal, gid).held
         assert stop(cmd)[0] and calls == [1]
         pid = db.get(Goal, gid).project.id
     client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
     shared = client.get(url, headers=h_member1).json()
     assert not shared["system_prompt"] and not shared["available_tools"]
+
+def test_release_slot_by_owner_instruction(app, client, h_admin1):
+    """解冻：所有者明确要求时解除槽位冻结；不停止运行中的实验。"""
+    from app.models import Experiment
+
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "解冻测试")
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        exp = db.query(Experiment).filter_by(goal_id=gid, serial=1).one()
+        goal = db.get(Goal, gid)
+        goal.held = [exp.slot]
+        goal.state = "干预中"
+        db.commit()
+        slot = exp.slot
+
+        def release(text):
+            return execute(db, user, gid, "release_slot", {"serial": 1, "reason": "确认空闲"}, instruction=text)
+
+        for text in ("", "不要解冻槽位 %d" % slot, "解冻槽位 %d" % (slot + 1), "为什么解冻槽位 %d？" % slot):
+            assert not release(text)[0]
+        ok, msg, _ = release("把槽位 %d 解冻，谢谢" % slot)
+        assert ok and "已解除" in msg
+        goal = db.get(Goal, gid)
+        db.refresh(goal)
+        assert slot not in goal.held and goal.state == "研究中"
+        ok, msg, _ = release("解冻槽位 %d" % slot)
+        assert ok and "未冻结" in msg
