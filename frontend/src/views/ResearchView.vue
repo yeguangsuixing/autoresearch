@@ -111,6 +111,7 @@
     </div>
 
     <GoalSlotPanel :goal="goal" />
+    <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
 
     <section class="panel workbench" data-testid="goal-workbench">
       <div class="conversation" data-testid="goal-chat-tab">
@@ -592,6 +593,7 @@ import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import GoalSlotPanel from '../components/GoalSlotPanel.vue'
+import SlotTimeline from '../components/SlotTimeline.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
