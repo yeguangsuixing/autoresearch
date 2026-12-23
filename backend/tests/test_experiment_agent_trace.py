@@ -536,7 +536,7 @@ def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, ins
 
 
 def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):
-    """服务重启对账：running 会话收尾为 error，追加一条 error 事件，并在目标日志里记一行。"""
+    """服务重启对账：模拟实验仍在推进时，会话收尾为 done 并注明 Agent 改动未生效。"""
     from app.models import ExperimentAgentEvent, ExperimentAgentSession
     from app.services import experiment_trace
 
@@ -560,11 +560,11 @@ def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):
         assert experiment_trace.reconcile_interrupted_sessions(db) == 1
 
         row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id))
-        assert row.status == "error" and "服务重启" in row.error and row.finished_at is not None
+        assert row.status == "done" and "模拟" in row.summary and row.finished_at is not None
         events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp.id)).all()
-        assert any(e.type == "error" and "服务重启" in str((e.data or {}).get("content") or "") for e in events)
+        assert any(e.type == "status" and "模拟" in str((e.data or {}).get("content") or "") for e in events)
         db.refresh(goal)
-        assert any("服务重启" in line and "#1" in line for line in (goal.log or []))
+        assert any("服务重启" in line and "#1" in line and "模拟继续" in line for line in (goal.log or []))
 
         # 幂等：已收尾的会话不会被重复处理
         assert experiment_trace.reconcile_interrupted_sessions(db) == 0

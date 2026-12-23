@@ -72,6 +72,11 @@ def _command_timeout(settings) -> float:
     return value if value > 0 else 20.0
 
 
+def _launch_timeout(settings) -> float:
+    """远端实验多久仍无 pid / 日志 / 退出码就判「未启动」。"""
+    return max(60.0, float(getattr(settings, "remote_launch_timeout_seconds", 600.0) or 600.0))
+
+
 def _poll_interval(settings) -> float:
     raw = getattr(settings, "ssh_poll_interval_seconds", 5.0) if settings is not None else 5.0
     try:
@@ -215,6 +220,7 @@ def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: 
     exp.env_id = env.id
     exp.remote_dir = remote_dir
     exp.remote_status = "submitted"
+    exp.launch_state = "submitted"
     exp.remote_started_at = utcnow()
     exp.remote_command = f"cd {remote_dir}\n{command}"
     exp.remote_pid = None
@@ -677,8 +683,19 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                 changed = True
             continue
 
-        started = exp.remote_started_at
+        started = exp.remote_started_at or exp.created_at
         elapsed = (now - started).total_seconds() if started is not None else 0.0
+        if not exp.remote_status or exp.remote_status == "preparing":
+            if elapsed > _launch_timeout(eff_settings):
+                from app.services.sim import mark_experiment_unstarted
+
+                mark_experiment_unstarted(
+                    session, goal, exp,
+                    "服务重启后未发现远端训练进程，本次实验未启动；可在实验报告里重派",
+                )
+                _drop_metrics_rhythm(goal, exp)
+                changed = True
+                continue
         if elapsed <= VANISH_GRACE_SECONDS:
             # 提交初期尚未生成 orbit.pid 属正常，继续等待
             continue

@@ -417,6 +417,7 @@ export interface ReportData {
     title: string
     status: string
     live: boolean
+    unstarted?: boolean
     benchmark: string | null
     time: string
     duration: string
