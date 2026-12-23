@@ -14,7 +14,8 @@ class Settings(BaseSettings):
     fernet_secret: str = "orbit-dev-fernet-secret-change-me-0123456789"
     sim_autostart: bool = True
     sim_tick_seconds: float = 1.0
-    seed_demo: bool = True
+    # 演示种子数据默认关闭；需要时通过 ORBIT_SEED_DEMO=true 或 .env 显式开启
+    seed_demo: bool = False
     cors_origins: str = "*"
     frontend_dist: str = ""
     llm_timeout_seconds: float = 45.0

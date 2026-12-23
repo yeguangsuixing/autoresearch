@@ -31,6 +31,40 @@ def test_seed_counts_and_tenant_visibility(demo_app):
     assert client.get("/api/v1/admin/firms", headers=admin).status_code == 200
     accounts = client.get("/api/v1/auth/demo-accounts").json()
     assert len(accounts) == 4
+    assert {a["email"] for a in accounts} == {
+        "lin@xinghe.example", "song@xinghe.example", "shen@yunchuan.example", "admin@orbit.example",
+    }
+    assert all(a["demo_password"] == "orbit123" and a["is_demo"] is True for a in accounts)
+    assert all(t["mode"] == "sim" and t["env_id"] is None for g in data["goals"] for t in g["trend"])
+
+
+def test_demo_accounts_whitelist_excludes_real_users(demo_app):
+    app, client, _tokens = demo_app
+    from app.core.security import hash_password
+    from app.models import Firm, User
+    from sqlalchemy import select
+
+    with app.state.session_factory() as db:
+        firm = db.scalar(select(Firm).where(Firm.name == "星河智能"))
+        extra = User(
+            firm_id=firm.id, name="真实用户", email="real@xinghe.example",
+            password_hash=hash_password("real-secret-pw"), role="member",
+        )
+        db.add(extra)
+        db.commit()
+        extra_id = extra.id
+    try:
+        accounts = client.get("/api/v1/auth/demo-accounts").json()
+        emails = {a["email"] for a in accounts}
+        assert emails == {"lin@xinghe.example", "song@xinghe.example", "shen@yunchuan.example", "admin@orbit.example"}
+        assert "real@xinghe.example" not in emails
+        assert all(a["email"].endswith(".example") for a in accounts)
+    finally:
+        with app.state.session_factory() as db:
+            row = db.get(User, extra_id)
+            if row is not None:
+                db.delete(row)
+                db.commit()
 
 
 def test_demo_tables_and_seed_model(demo_app):
@@ -138,7 +172,10 @@ def test_experience_checkpoint_protection_and_logs(demo_app):
     assert len(logs) > 10
     assert any("派发" in x or "已总结" in x for x in logs)
     storage = client.get("/api/v1/storage", headers=lin).json()
-    assert storage["protected_checkpoints"] > 0
+    # 演示种子实验全部为模拟实验（env_id 为空），其假 Checkpoint 不计入真实保护量
+    assert storage["protected_checkpoints"] == 0 and storage["protected_gb"] == 0.0
+    assert storage["used_gb"] is None and storage["capacity_gb"] is None
+    assert storage["simulated"] is False and "未接入真实磁盘采集" in storage["note"]
 
 
 def test_review_actual_and_large_demo(demo_app):
@@ -148,9 +185,13 @@ def test_review_actual_and_large_demo(demo_app):
     exp_id = g["top_exp_id"]
     actual = client.get(f"/api/v1/experiments/{exp_id}/review?scope=actual", headers=lin).json()
     assert actual["scope"] == "actual"
+    assert actual["mode"] == "sim" and actual["simulated"] is True
+    assert "模拟模板" in actual["note"] and "非真实改动" in actual["note"]
     assert actual["stats"]["files"] >= 1 and actual["stats"]["additions"] > 0
     assert actual["selected"] and len(actual["selected"]["hunks"]) >= 1
     demo = client.get(f"/api/v1/experiments/{exp_id}/review?scope=demo&page_size=20", headers=lin).json()
+    assert demo["mode"] == "demo" and demo["simulated"] is True
+    assert "演示样例" in demo["note"] and "非真实改动" in demo["note"]
     assert demo["stats"]["files"] == 40
     assert demo["stats"]["additions"] == 4800 and demo["stats"]["deletions"] == 4800
     assert len(demo["files"]) == 40

@@ -11,7 +11,6 @@ from app.services import agent as agent_svc
 from app.services import sim
 from app.services import workspace as workspace_svc
 from app.services.metric_schema import (
-    DEFAULT_BASE_METRICS,
     DEFAULT_METRIC_NAMES,
     condition_text,
     detect_task_type,
@@ -90,7 +89,8 @@ def test_metric_schema_detection_and_defs():
     assert task_type_label("wake_word") == "语音唤醒" and task_type_label("asr") == "语音识别"
     assert DEFAULT_METRIC_NAMES["wake_word"] == ["唤醒率 %", "误唤醒次数"]
     assert DEFAULT_METRIC_NAMES["asr"] == ["WER %", "CER %"]
-    assert DEFAULT_BASE_METRICS == {"wake_word": [86.0, 16.0], "asr": [22.0, 11.0]}
+    import app.services.metric_schema as metric_schema
+    assert not hasattr(metric_schema, "DEFAULT_BASE_METRICS")
 
 
 # ---------------------------------------------------------------- 项目与测试集类型

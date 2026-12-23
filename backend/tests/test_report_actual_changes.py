@@ -212,6 +212,7 @@ def test_review_uses_actual_changes_or_empty_for_real(client, h_admin1, app):
     goal_id, exp_id = _make_exp(app, client, h_admin1, env_id=999999)
     _add_trace(app, goal_id, exp_id, _standard_events())
     actual = client.get(f"/api/v1/experiments/{exp_id}/review?scope=actual", headers=h_admin1).json()
+    assert actual["mode"] == "real" and actual["simulated"] is False
     assert [f["path"] for f in actual["files"]] == ["config.yaml", "orbit_metrics.py"]
     assert actual["stats"]["total_files"] == 2
     assert actual["stats"]["total_additions"] == 3 and actual["stats"]["total_deletions"] == 1
@@ -228,11 +229,14 @@ def test_review_uses_actual_changes_or_empty_for_real(client, h_admin1, app):
     # 无 trace 的真实实验 → 空列表（不再展示模板）
     _goal2, real_id = _make_exp(app, client, h_admin1, env_id=999999)
     empty = client.get(f"/api/v1/experiments/{real_id}/review?scope=actual", headers=h_admin1).json()
+    assert empty["mode"] == "real" and empty["simulated"] is False
     assert empty["files"] == [] and empty["stats"]["files"] == 0 and empty["selected"] is None
 
-    # 无 trace 的纯模拟实验 → 保留模板
+    # 无 trace 的纯模拟实验 → 保留模板，但明确标注为模拟模板
     _goal3, sim_id = _make_exp(app, client, h_admin1, env_id=None)
     sim = client.get(f"/api/v1/experiments/{sim_id}/review?scope=actual", headers=h_admin1).json()
+    assert sim["mode"] == "sim" and sim["simulated"] is True
+    assert "模拟模板" in sim["note"] and "非真实改动" in sim["note"]
     assert sim["stats"]["files"] >= 1
     assert sim["files"][0]["path"] == "configs/train.yaml"
     assert sim["stats"]["additions"] > 0
@@ -249,6 +253,7 @@ def test_build_review_without_db_stays_compatible(client, h_admin1, app):
         exp = db.get(Experiment, exp_id)
         review = build_review(goal, exp, "actual")
         assert review["scope"] == "actual" and review["files"] == []
+        assert review["mode"] == "real" and review["simulated"] is False
 
     _goal2, sim_id = _make_exp(app, client, h_admin1, env_id=None)
     with app.state.session_factory() as db:
@@ -256,6 +261,21 @@ def test_build_review_without_db_stays_compatible(client, h_admin1, app):
         sim_exp = db.get(Experiment, sim_id)
         sim_review = build_review(goal2, sim_exp, "actual")
         assert sim_review["stats"]["files"] >= 1
+        assert sim_review["mode"] == "sim" and sim_review["simulated"] is True
+
+    # _parse_diff_lines 不再写死 configs/experiment.yaml 路径
+    from app.services.reports import _parse_diff_lines
+    fallback = _parse_diff_lines(["-a", "+b"])
+    assert fallback[0]["path"] != "configs/experiment.yaml"
+
+
+def test_overview_trend_marks_real_experiments(client, h_admin1, app):
+    _goal_id, _exp_id = _make_exp(app, client, h_admin1, env_id=999999)
+    ov = client.get("/api/v1/overview", headers=h_admin1).json()
+    goal = next(g for g in ov["goals"] if g["id"] == _goal_id)
+    assert goal["trend"]
+    item = next(t for t in goal["trend"] if t["serial"] == 1)
+    assert item["mode"] == "real" and item["env_id"] == 999999
 
 
 # ---------------------------------------------------------------- 5) 关键执行参数不编造

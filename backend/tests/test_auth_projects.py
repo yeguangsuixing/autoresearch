@@ -8,8 +8,14 @@ from tests.conftest import DEFAULT_ROWS, PW, configure_agent, create_goal, creat
 
 
 def test_health_and_login(client):
+    from app.core.config import Settings
+
     assert client.get("/api/v1/healthz").json()["ok"] is True
-    assert client.get("/api/v1/auth/demo-accounts").status_code == 200
+    assert Settings.model_fields["seed_demo"].default is False
+    # 默认未开启 seed_demo：演示账号入口返回空列表，不泄露真实用户邮箱与固定密码
+    demo = client.get("/api/v1/auth/demo-accounts")
+    assert demo.status_code == 200
+    assert demo.json() == []
     assert client.post("/api/v1/auth/login", json={"email": "admin1@test.local", "password": "wrong"}).status_code == 401
     r = client.post("/api/v1/auth/login", json={"email": "admin1@test.local", "password": PW})
     assert r.status_code == 200
