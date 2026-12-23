@@ -3955,6 +3955,20 @@ def experiment_workspace_agent(
         except Exception:  # noqa: BLE001
             db.rollback()
 
+    def _trace_empty_retry(outcome: str, count: int, limit: int, terminal: str) -> None:
+        # Never persist upstream error bodies, headers or request data here.
+        if count == 0:
+            text = "模型首次返回空内容"
+        else:
+            label = {"start": "开始", "success": "成功", "empty": "仍为空内容", "error": "发生错误"}
+            text = f"空内容重试第 {count}/{limit} 次：{label[outcome]}"
+        if terminal:
+            text += "，" + {"skipped": "未重试", "exhausted": "重试次数已耗尽", "stopped": "不再重试"}[terminal]
+        experiment_trace.append_event(
+            db, exp.id, "status", content=text,
+            meta={"kind": "empty_retry", "outcome": outcome, "attempt": count, "limit": limit, "terminal": terminal},
+        )
+
     started = time.perf_counter()
     rounds = 0
     summary = ""
@@ -3972,7 +3986,8 @@ def experiment_workspace_agent(
             final: dict | None = None
             content = ""
             for kind, payload in client.chat_stream(
-                messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens
+                messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
+                on_empty_retry=_trace_empty_retry,
             ):
                 if kind == "text":
                     content += payload

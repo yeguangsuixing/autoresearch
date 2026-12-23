@@ -9,6 +9,7 @@ honours HTTP_PROXY / HTTPS_PROXY from the environment by default.
 import json
 import re
 import time
+from collections.abc import Callable
 
 import httpx
 
@@ -46,6 +47,10 @@ def is_context_length_error(err: Exception) -> bool:
     return any(h in text for h in CONTEXT_LENGTH_HINTS)
 
 
+class EmptyContentError(LLMError):
+    """An otherwise valid completion without text or tool calls."""
+
+
 def empty_content_error(finish_reason=None) -> LLMError:
     """构造「空回复」错误：被 max_tokens 截断的不重试，其余按上游偶发处理、允许重试。
 
@@ -55,12 +60,12 @@ def empty_content_error(finish_reason=None) -> LLMError:
     """
     reason = str(finish_reason or "").strip().lower()
     if reason == "length":
-        return LLMError(
+        return EmptyContentError(
             "模型返回了空内容：输出被截断（finish_reason=length，已达 max_tokens 上限），"
             "请调大 max_output_tokens 后重试",
             retryable=False,
         )
-    return LLMError("模型返回了空内容（上游偶发空回复，已按可重试处理）", retryable=True)
+    return EmptyContentError("模型返回了空内容（上游偶发空回复，已按可重试处理）", retryable=True)
 
 
 def chat_url(base_url: str) -> str:
@@ -373,6 +378,7 @@ class LLMClient:
         tools: list[dict] | None = None,
         temperature: float = 0.4,
         max_tokens: int = 1200,
+        on_empty_retry: Callable[[str, int, int, str], None] | None = None,
     ):
         """流式调用（支持 function calling）。
 
@@ -393,7 +399,11 @@ class LLMClient:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
+        # Count only requests actually made after the first empty completion.
+        first_empty: int | None = None
         for attempt in range(self.max_retries + 1):
+            if first_empty is not None and on_empty_retry:
+                on_empty_retry("start", attempt - first_empty, self.max_retries - first_empty, "")
             started = False
             try:
                 for kind, data in self._stream_once(url, payload):
@@ -402,6 +412,8 @@ class LLMClient:
                             started = True
                             yield "text", data
                     elif kind == "done":
+                        if first_empty is not None and on_empty_retry:
+                            on_empty_retry("success", attempt - first_empty, self.max_retries - first_empty, "")
                         yield "done", data
                 return
             except LLMError as exc:
@@ -410,7 +422,23 @@ class LLMClient:
                 last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
             except httpx.HTTPError as exc:
                 last_error = LLMError(f"网络错误：{exc}", retryable=True)
-            if started or attempt >= self.max_retries or last_error is None or not last_error.retryable:
+            stop = started or attempt >= self.max_retries or not last_error.retryable
+            empty = isinstance(last_error, EmptyContentError)
+            if empty and first_empty is None:
+                first_empty = attempt
+            if first_empty is not None and on_empty_retry:
+                count = attempt - first_empty
+                outcome = "empty" if empty else "error"
+                terminal = ""
+                if stop:
+                    if count == 0:
+                        terminal = "skipped"
+                    elif attempt >= self.max_retries and last_error.retryable and not started:
+                        terminal = "exhausted"
+                    else:
+                        terminal = "stopped"
+                on_empty_retry(outcome, count, self.max_retries - first_empty, terminal)
+            if stop:
                 break
             if self.backoff_seconds:
                 time.sleep(self.backoff_seconds * (attempt + 1))

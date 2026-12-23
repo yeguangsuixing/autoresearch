@@ -1701,3 +1701,128 @@ def test_generic_domain_project_and_custom_metrics(client, h_admin1, app):
     detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
     assert detail["metric_names"] == ["准确率", "困惑度", "延迟"]
 
+
+
+@pytest.mark.parametrize("retries, replies, expected", [
+    (0, [""], [("empty", 0, "skipped")]),
+    (2, ["length"], [("empty", 0, "skipped")]),
+    (1, ["", ""], [("empty", 0, ""), ("start", 1, ""), ("empty", 1, "exhausted")]),
+    (2, ["", "error", "ok"], [
+        ("empty", 0, ""), ("start", 1, ""), ("error", 1, ""), ("start", 2, ""), ("success", 2, ""),
+    ]),
+])
+def test_empty_retry_observer(retries, replies, expected):
+    events = []
+    calls = []
+
+    def handler(request):
+        if calls:
+            assert events[-1] == ("start", len(calls), retries, "")
+        reply = replies[len(calls)]
+        calls.append(reply)
+        if reply == "error":
+            return httpx.Response(503, text="private upstream response")
+        body = chat_body("ok" if reply == "ok" else "")
+        if reply == "length":
+            body["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=body)
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=retries,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    stream = client.chat_stream([], on_empty_retry=lambda *args: events.append(args))
+    if replies[-1] == "ok":
+        assert list(stream)[-1][1]["content"] == "ok"
+    else:
+        with pytest.raises(LLMError):
+            list(stream)
+    assert calls == replies
+    assert events == [(phase, n, retries, terminal) for phase, n, terminal in expected]
+
+
+def test_empty_retry_observer_not_called_when_first_request_succeeds():
+    """首次请求直接成功时不触发 on_empty_retry 回调。"""
+    events = []
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=chat_body("直接成功"))
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=2,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    done = [
+        data
+        for kind, data in client.chat_stream([], on_empty_retry=lambda *args: events.append(args))
+        if kind == "done"
+    ]
+    assert done and done[0]["content"] == "直接成功"
+    assert len(calls) == 1
+    assert events == []
+
+
+def test_empty_retry_observer_ignores_earlier_retryable_error():
+    """首次空回复之前的普通错误不触发回调；计数与上限都相对真正的首次空回复。"""
+    events = []
+    calls = []
+
+    def handler(request):
+        reply = ["error", "", "ok"][len(calls)]
+        calls.append(reply)
+        if reply == "error":
+            return httpx.Response(503, text="private upstream response")
+        return httpx.Response(200, json=chat_body("ok" if reply == "ok" else ""))
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=2,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    stream = client.chat_stream([], on_empty_retry=lambda *args: events.append(args))
+    assert list(stream)[-1][1]["content"] == "ok"
+    assert calls == ["error", "", "ok"]
+    # 第 1 次 503 不产生事件；第 2 次（下标 1）首次空回复起才计数：
+    # limit = max_retries(2) - first_empty(1) = 1
+    assert events == [
+        ("empty", 0, 1, ""),
+        ("start", 1, 1, ""),
+        ("success", 1, 1, ""),
+    ]
+
+
+def test_empty_retry_observer_skipped_after_error_exhausts_budget():
+    """先发生一次普通错误再空回复：剩余重试次数为 0 时首次空回复直接 skipped。"""
+    events = []
+    calls = []
+
+    def handler(request):
+        reply = ["error", ""][len(calls)]
+        calls.append(reply)
+        if reply == "error":
+            return httpx.Response(503, text="private upstream response")
+        return httpx.Response(200, json=chat_body(""))
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=1,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError) as ei:
+        list(client.chat_stream([], on_empty_retry=lambda *args: events.append(args)))
+    assert "空内容" in ei.value.message
+    assert calls == ["error", ""]
+    assert events == [("empty", 0, 0, "skipped")]
+
+
+def test_llm_stream_empty_content_truncated_without_observer_is_not_retried():
+    """finish_reason=length 的流式空回复即使未提供回调也不重试。"""
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}\n\ndata: [DONE]\n\n',
+        )
+
+    client = LLMClient("https://x.example", "secret", "m", max_retries=2,
+                       backoff_seconds=0, transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMError) as ei:
+        list(client.chat_stream([]))
+    assert ei.value.retryable is False
+    assert "max_output_tokens" in ei.value.message
+    assert len(calls) == 1
