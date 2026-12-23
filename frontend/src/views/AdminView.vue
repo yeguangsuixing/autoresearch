@@ -30,7 +30,7 @@
         <label>管理员邮箱<input v-model.trim="firmForm.admin_email" data-testid="firm-admin-email" placeholder="admin@example.com" /></label>
         <label>初始密码<input v-model.trim="firmForm.password" placeholder="默认 orbit123" /></label>
       </div>
-      <button class="primary" data-testid="create-firm" @click="createFirm">创建企业和管理员</button>
+      <button class="small" data-testid="create-firm" @click="createFirm">创建企业和管理员</button>
     </section>
 
     <section class="panel">
@@ -73,7 +73,7 @@
         </label>
         <label>初始密码<input v-model.trim="userForm.password" placeholder="默认 orbit123" /></label>
       </div>
-      <button class="primary" data-testid="create-user" @click="createUser">{{ auth.user?.is_platform_admin ? '创建用户' : '新增成员' }}</button>
+      <button class="small" data-testid="create-user" @click="createUser">{{ auth.user?.is_platform_admin ? '创建用户' : '新增成员' }}</button>
     </section>
 
     <section v-if="audit.length" class="panel">
@@ -186,3 +186,12 @@ watch(
   },
 )
 </script>
+
+<style scoped>
+.panel > h3 {
+  margin: 10px 0 8px;
+}
+.panel > .small {
+  margin-top: 8px;
+}
+</style>

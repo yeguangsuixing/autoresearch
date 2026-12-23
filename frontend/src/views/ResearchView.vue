@@ -1,10 +1,10 @@
 <template>
   <div v-if="goal">
     <div class="between">
-      <button data-testid="goal-back" @click="router.push(`/projects/${goal.project_id}`)">← 项目目标列表</button>
+      <button class="link" data-testid="goal-back" @click="router.push(`/projects/${goal.project_id}`)">← 项目目标列表</button>
       <div class="row">
-        <button v-if="goal.from_goal_id" @click="router.push(`/goals/${goal.from_goal_id}`)">查看原目标</button>
-        <button v-if="goal.can_intervene" class="primary" data-testid="btn-intervene" @click="interventionOpen = true">人工干预</button>
+        <button v-if="goal.from_goal_id" class="link" @click="router.push(`/goals/${goal.from_goal_id}`)">查看原目标</button>
+        <button v-if="goal.can_intervene" class="small" data-testid="btn-intervene" @click="interventionOpen = true">人工干预</button>
       </div>
     </div>
 
@@ -37,10 +37,16 @@
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
           <template v-if="!goal.slots">
-            <span>并发</span>
-            <button class="small" data-testid="concurrency-minus" :disabled="busy" @click="changeConcurrency(-1)">−</button>
-            <b data-testid="concurrency-value">{{ goal.n }}</b>
-            <button class="small" data-testid="concurrency-plus" :disabled="busy" @click="changeConcurrency(1)">+</button>
+            <span class="muted">并发</span>
+            <span class="stepper" role="group" aria-label="并发控制">
+              <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy" title="减少并发" aria-label="减少并发" @click="changeConcurrency(-1)">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+              </button>
+              <b data-testid="concurrency-value">{{ goal.n }}</b>
+              <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" title="增加并发" aria-label="增加并发" @click="changeConcurrency(1)">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+              </button>
+            </span>
           </template>
           <button
             v-if="goal.state === '待开始'"
@@ -69,14 +75,23 @@
           >
             恢复
           </button>
-          <button class="danger" data-testid="btn-terminate" :disabled="busy" @click="runAction('terminate')">终止</button>
+          <button class="danger small" data-testid="btn-terminate" :disabled="busy" @click="confirmTerminate">终止</button>
         </template>
         <template v-else-if="goal.held.length && !['暂停中', '恢复中', '终止中'].includes(goal.state)">
           <span class="side-warn" data-testid="held-warning">冻结 {{ goal.held.length }} 槽 · 当前 D{{ goal.project_dataset_version ?? goal.dataset_version }}</span>
-          <button data-testid="btn-add-data" @click="datasetOpen = true">增补数据</button>
-          <button data-testid="btn-edit-project" @click="editProject">修改项目</button>
           <button class="primary" data-testid="btn-resume-held" :disabled="busy" @click="resumeHeld">恢复派发</button>
-          <button v-if="goal.can_revise" data-testid="btn-revise" @click="reviseOpen = true">修订目标</button>
+          <el-dropdown trigger="click">
+            <button class="icon-btn" data-testid="held-more-actions" title="更多冻结操作" aria-label="更多冻结操作">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="8" cy="8" r="1.2" fill="currentColor" /><circle cx="13" cy="8" r="1.2" fill="currentColor" /></svg>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item @click="datasetOpen = true"><span data-testid="btn-add-data">增补数据</span></el-dropdown-item>
+                <el-dropdown-item @click="editProject"><span data-testid="btn-edit-project">修改项目</span></el-dropdown-item>
+                <el-dropdown-item v-if="goal.can_revise" @click="reviseOpen = true"><span data-testid="btn-revise">修订目标</span></el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </template>
       </div>
     </div>
@@ -181,10 +196,10 @@
           />
           <div class="between" style="margin-top: 6px">
             <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
-            <button v-if="chatSending" class="danger" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
+            <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
               {{ chatStopping ? '停止中…' : '停止' }}
             </button>
-            <button class="primary" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
+            <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
               {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
             </button>
           </div>
@@ -222,10 +237,25 @@
             <option value="best">最佳演化路径（最近 16 次刷新）</option>
             <option value="recent">最近 70 个实验 + 运行中</option>
           </select>
-          <button class="small" data-testid="graph-zoom-out" @click="graphRef?.zoomOut()">−</button>
-          <button class="small" data-testid="graph-zoom-in" @click="graphRef?.zoomIn()">+</button>
-          <button class="small" data-testid="graph-reset" @click="graphRef?.reset100()">100%</button>
-          <button class="small" data-testid="graph-fit" @click="graphRef?.fit()">适配</button>
+          <span class="zoom-group" role="group" aria-label="图谱缩放">
+            <button class="icon-btn" data-testid="graph-zoom-out" title="缩小" aria-label="缩小" @click="graphRef?.zoomOut()">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+            </button>
+            <button class="icon-btn" data-testid="graph-zoom-in" title="放大" aria-label="放大" @click="graphRef?.zoomIn()">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+            </button>
+            <el-dropdown trigger="click">
+              <button class="icon-btn" data-testid="graph-more-actions" title="更多视图操作" aria-label="更多视图操作">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="8" cy="8" r="1.2" fill="currentColor" /><circle cx="13" cy="8" r="1.2" fill="currentColor" /></svg>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item @click="graphRef?.reset100()"><span data-testid="graph-reset">实际大小 100%</span></el-dropdown-item>
+                  <el-dropdown-item @click="graphRef?.fit()"><span data-testid="graph-fit">适配画布</span></el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </span>
           <span class="legend">
             <span><i class="best" />刷新最佳</span>
             <span><i class="top" />当前最佳</span>
@@ -341,7 +371,7 @@
             <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
             <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
             <div class="chip-actions">
-              <button class="small" :data-testid="'live-agent-' + x.id" @click.stop="openAgentTrace(x.id, x.serial)">Agent 过程</button>
+              <button class="link" :data-testid="'live-agent-' + x.id" @click.stop="openAgentTrace(x.id, x.serial)">Agent 过程</button>
             </div>
           </div>
         </div>
@@ -461,7 +491,7 @@
           设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
         </p>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
-          <button class="small primary" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
+          <button class="small" data-testid="btn-agent-plan" :disabled="planning || !canPlan" @click="runAgentPlan">
             {{ planning ? `Agent 规划中… ${planElapsed}s` : 'Agent 规划' }}
           </button>
           <small class="muted">调用已配置的真实模型生成下一阶段方向，后续派发的实验会采用规划中的方向。</small>
@@ -519,7 +549,7 @@
       <div class="row goal-danger-actions" data-testid="goal-danger-actions">
         <small class="muted">危险操作：删除或归档目标不可撤销</small>
         <button v-if="goal.state === '待开始'" class="danger" data-testid="btn-delete-goal" :disabled="busy" @click="deleteGoal">删除目标</button>
-        <button v-if="canArchive" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
+        <button v-if="canArchive" class="small" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
       </div>
     </template>
 
@@ -554,7 +584,7 @@
     </label>
     <p v-if="stopError" class="failure-box" role="alert" data-testid="stop-error">{{ stopError }}</p>
     <div class="row" style="justify-content: flex-end">
-      <button type="button" data-testid="stop-cancel" @click="stopOpen = false">取消</button>
+      <button type="button" class="small" data-testid="stop-cancel" @click="stopOpen = false">取消</button>
       <button type="button" class="danger" data-testid="stop-confirm" :disabled="stopBusy" @click="confirmStop">确认停止</button>
     </div>
   </el-dialog>
@@ -1753,6 +1783,19 @@ onBeforeUnmount(() => {
   chatReconnectAbort = null
   window.removeEventListener('orbit:event', onEvent)
 })
+async function confirmTerminate() {
+  try {
+    await ElMessageBox.confirm('终止后不再派发新实验，进行中的实验会停止。确定终止？', '终止研究', {
+      type: 'warning',
+      confirmButtonText: '终止',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  await runAction('terminate')
+}
 </script>
 
 <style scoped>
@@ -1928,4 +1971,30 @@ onBeforeUnmount(() => {
 .chip-actions {
   margin-top: 4px;
 }
+</style>
+
+<style scoped>
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #dce5ef;
+  border-radius: 6px;
+  background: #fff;
+  color: #9aa7b8;
+  line-height: 0;
+  cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) {
+  border-color: #b9cdf0;
+  background: #f7faff;
+  color: #2455cc;
+}
+.icon-btn:disabled { opacity: .5; cursor: default; }
+.stepper { display: inline-flex; align-items: center; gap: 4px; }
+.stepper b { min-width: 18px; text-align: center; font-size: 13px; }
+.zoom-group { display: inline-flex; align-items: center; gap: 4px; }
 </style>

@@ -5,8 +5,8 @@
         ◈ Orbit　/　{{ draft.kind === 'modify' ? `修改项目 · ${draft.values[0] || '项目'}` : '新建项目 · 筹备对话' }}
       </h2>
       <div class="row">
-        <button class="danger" data-testid="chat-delete" :disabled="deleting" @click="deleteOpen = true">删除草稿</button>
-        <button data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
+        <button class="small danger" data-testid="chat-delete" :disabled="deleting" @click="deleteOpen = true">删除草稿</button>
+        <button class="link" data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
       </div>
     </div>
 
@@ -110,7 +110,7 @@
           <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
             <span v-if="pendingNotice.questions && pendingNotice.questions.length > 1">❝ Agent 有 {{ pendingNotice.questions.length }} 个待回答的问题：{{ pendingNotice.questions[0].question }} 等</span>
             <span v-else>❝ Agent 有一个待回答的问题：{{ pendingNotice.question }}</span>
-            <button class="small primary" data-testid="chat-reopen-question" @click="reopenQuestion">回答</button>
+            <button class="small" data-testid="chat-reopen-question" @click="reopenQuestion">回答</button>
           </div>
         </div>
 
@@ -221,7 +221,7 @@
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
-              <button class="small" data-testid="chat-tests-btn" @click="testOpen = true">测试集 · {{ draft.tests.length }} / 追加</button>
+              <button class="small" data-testid="chat-tests-btn" @click="testOpen = true">追加</button>
             </div>
             <div v-if="draft.tests.length" class="profile-list">
               <div v-for="(t, i) in draft.tests" :key="i" class="profile-item" data-testid="chat-test-item">
@@ -239,7 +239,7 @@
           <div class="profile-sec" data-testid="chat-rows-section">
             <div class="profile-sec-head">
               <b>训练数据源（{{ draft.rows.length }} 个目录）</b>
-              <button class="small" data-testid="chat-rows-btn" @click="rowsOpen = true">编辑 · {{ draft.rows.length }} 个目录</button>
+              <button class="small" data-testid="chat-rows-btn" @click="rowsOpen = true">编辑</button>
             </div>
             <div v-if="draft.rows.length" class="profile-list">
               <div v-for="(r, i) in draft.rows" :key="i" class="profile-item" data-testid="chat-row-item">
@@ -271,8 +271,7 @@
         </details>
         <p>
           <button
-            class="primary"
-            style="width: 100%"
+            class="small chat-confirm-btn"
             data-testid="chat-confirm"
             :disabled="!draft.ready || (draft.kind === 'modify' && !draft.changed) || confirming"
             @click="confirm"
@@ -330,8 +329,8 @@
         </div>
         <small v-if="question.questions.length > 1" class="muted" data-testid="chat-question-hint">共 {{ question.questions.length }} 个问题，全部回答后一起提交给 Agent。</small>
         <div class="between">
-          <button type="button" data-testid="chat-question-later" @click="question = null">稍后回答</button>
-          <button type="button" class="primary" data-testid="chat-question-submit" :disabled="sending || !allAnswered" @click="answerQuestion()">提交回答</button>
+          <button type="button" class="small" data-testid="chat-question-later" @click="question = null">稍后回答</button>
+          <button type="button" class="small" data-testid="chat-question-submit" :disabled="sending || !allAnswered" @click="answerQuestion()">提交回答</button>
         </div>
       </template>
     </el-dialog>
@@ -340,8 +339,8 @@
     <el-dialog v-model="deleteOpen" title="删除草稿" width="min(420px, 96vw)">
       <p>确定删除这个未完成的项目筹备草稿吗？删除后无法恢复。</p>
       <div class="between">
-        <button type="button" @click="deleteOpen = false">取消</button>
-        <button type="button" class="danger" data-testid="chat-delete-confirm" :disabled="deleting" @click="removeDraft">{{ deleting ? '删除中…' : '确认删除' }}</button>
+        <button type="button" class="small" @click="deleteOpen = false">取消</button>
+        <button type="button" class="small danger" data-testid="chat-delete-confirm" :disabled="deleting" @click="removeDraft">{{ deleting ? '删除中…' : '确认删除' }}</button>
       </div>
     </el-dialog>
 
@@ -363,7 +362,7 @@
       <p v-if="testError" class="failure-box" role="alert" data-testid="chat-test-error">{{ testError }}</p>
       <div class="between">
         <small>追加后写入草稿，确认项目后生效。</small>
-        <button class="primary" data-testid="chat-test-save" :disabled="testBusy" @click="addTest">追加到草稿</button>
+        <button class="small" data-testid="chat-test-save" :disabled="testBusy" @click="addTest">追加到草稿</button>
       </div>
     </el-dialog>
   </div>
@@ -1221,3 +1220,17 @@ onBeforeUnmount(() => {
   reconnectAbort = null
 })
 </script>
+
+<style scoped>
+.chat-confirm-btn {
+  width: 100%;
+}
+.composer .between,
+.chat-side > .between {
+  gap: 8px;
+  align-items: center;
+}
+.profile-sec-head button {
+  margin-left: 8px;
+}
+</style>

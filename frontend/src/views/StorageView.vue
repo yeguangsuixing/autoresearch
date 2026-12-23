@@ -22,11 +22,18 @@
         <span v-if="data.auto" class="tag run">自动清理已开启</span>
         <span v-if="highWater" class="em warn">存储水位达到 85% 预警阈值</span>
       </div>
-      <div v-if="data.can_manage" class="row" style="margin-top: 10px">
-        <button data-testid="storage-lock" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
-        <button data-testid="storage-auto" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
-        <button data-testid="storage-grow" class="primary" :disabled="!growSupported" @click="act('grow')">{{ growLabel }}</button>
-        <button data-testid="storage-cleanup" :disabled="!cleanupSupported" @click="act('cleanup')">执行手动清理</button>
+      <div v-if="data.can_manage" class="storage-actions" style="margin-top: 10px">
+        <div class="row">
+          <button class="small" data-testid="storage-grow" :disabled="!growSupported" @click="act('grow')">{{ growLabel }}</button>
+          <button class="small danger" data-testid="storage-cleanup" :disabled="!cleanupSupported" @click="cleanupOpen = true">执行手动清理</button>
+        </div>
+        <details class="more-actions">
+          <summary title="更多存储操作">更多 ⋯</summary>
+          <div class="row">
+            <button class="small" data-testid="storage-lock" @click="act('toggle_lock')">{{ data.locked ? '解除锁定' : '锁定中间文件' }}</button>
+            <button class="small" data-testid="storage-auto" @click="act('toggle_auto')">{{ data.auto ? '关闭自动清理' : '启用自动清理' }}</button>
+          </div>
+        </details>
       </div>
       <p v-if="data.can_manage && growNote" class="muted" data-testid="storage-grow-note" style="margin: 4px 0 0">{{ growNote }}</p>
       <p v-if="data.can_manage && cleanupNote" class="muted" data-testid="storage-cleanup-note" style="margin: 4px 0 0">{{ cleanupNote }}</p>
@@ -68,6 +75,19 @@
       </div>
       <p v-else class="muted">暂无清理记录</p>
     </section>
+
+    <el-dialog
+      :model-value="cleanupOpen"
+      title="执行手动清理"
+      width="min(440px, 96vw)"
+      @update:model-value="(v: boolean) => { if (!v) cleanupOpen = false }"
+    >
+      <p>将回收未锁定的过期中间文件；受保护的 Checkpoint 不会被删除。确定继续吗？</p>
+      <div class="between">
+        <button type="button" class="small" @click="cleanupOpen = false">取消</button>
+        <button type="button" class="small danger" data-testid="storage-cleanup-confirm" @click="confirmCleanup">确认清理</button>
+      </div>
+    </el-dialog>
   </div>
   <div v-else class="empty">加载存储信息中…</div>
 </template>
@@ -79,6 +99,7 @@ import { api } from '../api/client'
 import { errText } from '../utils/format'
 
 const data = ref<any | null>(null)
+const cleanupOpen = ref(false)
 
 /** 容量数值：null/undefined/非数字显示「—」，不直接渲染 null */
 function gbText(v: any): string {
@@ -186,5 +207,47 @@ async function act(action: string) {
   }
 }
 
+async function confirmCleanup() {
+  cleanupOpen.value = false
+  await act('cleanup')
+}
+
 onMounted(load)
 </script>
+
+<style scoped>
+.storage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.storage-actions .row {
+  gap: 8px;
+}
+.more-actions {
+  position: relative;
+}
+.more-actions summary {
+  cursor: pointer;
+  color: #295ac9;
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  list-style: none;
+}
+.more-actions summary::-webkit-details-marker {
+  display: none;
+}
+.more-actions summary:hover {
+  background: #eef3ff;
+  color: #2455cc;
+}
+.more-actions[open] summary {
+  background: #eaf0ff;
+}
+.more-actions .row {
+  gap: 8px;
+  margin-top: 6px;
+}
+</style>

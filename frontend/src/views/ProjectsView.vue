@@ -2,11 +2,11 @@
   <div>
     <div class="between" style="margin-bottom: 10px">
       <div class="row">
-        <button v-for="s in scopes" :key="s.key" :class="{ on: scope === s.key }" :data-testid="'pv-scope-' + s.key" @click="scope = s.key; load()">
+        <button v-for="s in scopes" :key="s.key" class="small" :class="{ on: scope === s.key }" :data-testid="'pv-scope-' + s.key" @click="scope = s.key; load()">
           {{ s.label }}
         </button>
       </div>
-      <button class="primary" data-testid="projects-new" @click="newProject">＋ 新建项目（Agent 对话）</button>
+      <button class="small" data-testid="projects-new" @click="newProject">＋ 对话创建项目</button>
     </div>
 
     <div v-if="drafts.length" class="draft-banner">
@@ -37,20 +37,20 @@
           {{ (p.metric_keys || []).map((k, i) => metricSummaryItem(p, k, i)).join('　') }}
         </p>
         <div>
-          <button class="on" :data-testid="'project-open-' + p.id" @click="router.push(`/projects/${p.id}`)">项目档案与目标列表</button>
+          <button class="link card-open-link" :data-testid="'project-open-' + p.id" @click="router.push(`/projects/${p.id}`)">项目档案与目标列表 →</button>
         </div>
         <div v-if="p.goals?.length" style="margin-top: 4px">
           <div v-for="g in p.goals" :key="g.id" style="margin: 5px 0">
-            <button class="small" :data-testid="'goal-link-' + g.id" @click="router.push(`/goals/${g.id}`)">
+            <button class="link goal-link" :data-testid="'goal-link-' + g.id" @click="router.push(`/goals/${g.id}`)">
               {{ g.name }} · {{ g.state }} · 历史 {{ g.hist_count }} · 并发 {{ g.live_count }}
             </button>
           </div>
         </div>
         <div class="actions">
           <template v-if="p.mine">
-            <button :data-testid="'edit-project-' + p.id" @click="editProject(p.id)">修改项目</button>
-            <button class="primary" :data-testid="'new-goal-' + p.id" @click="openTarget(p)">新建目标</button>
-            <button :data-testid="'share-project-' + p.id" @click="toggleShare(p)">{{ p.share ? '取消共享' : '共享到企业' }}</button>
+            <button class="small" :data-testid="'edit-project-' + p.id" @click="editProject(p.id)">修改项目</button>
+            <button class="small" :data-testid="'new-goal-' + p.id" @click="openTarget(p)">新建目标</button>
+            <button class="small" :data-testid="'share-project-' + p.id" @click="toggleShare(p)">{{ p.share ? '取消共享' : '共享到企业' }}</button>
           </template>
           <span v-else class="tag gray">共享只读</span>
         </div>
@@ -62,8 +62,8 @@
     <el-dialog :model-value="!!deleteTarget" title="删除草稿" width="min(420px, 96vw)" @update:model-value="(v: boolean) => { if (!v) deleteTarget = null }">
       <p>确定删除草稿 #{{ deleteTarget?.id }}（{{ deleteTarget?.values?.[0] || '未命名' }}）吗？删除后无法恢复。</p>
       <div class="between">
-        <button type="button" @click="deleteTarget = null">取消</button>
-        <button type="button" class="danger" :data-testid="'delete-draft-confirm-' + deleteTarget?.id" :disabled="deletingDraft" @click="removeDraft">{{ deletingDraft ? '删除中…' : '确认删除' }}</button>
+        <button type="button" class="small" @click="deleteTarget = null">取消</button>
+        <button type="button" class="small danger" :data-testid="'delete-draft-confirm-' + deleteTarget?.id" :disabled="deletingDraft" @click="removeDraft">{{ deletingDraft ? '删除中…' : '确认删除' }}</button>
       </div>
     </el-dialog>
   </div>
@@ -200,3 +200,23 @@ async function toggleShare(p: Project) {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.project-card .actions {
+  gap: 8px;
+}
+.card-open-link {
+  padding: 0;
+  font-weight: 600;
+}
+.goal-link {
+  padding: 1px 0;
+  font-size: 12px;
+  text-align: left;
+}
+.draft-banner .draft-item {
+  display: inline-flex;
+  gap: 8px;
+  margin-right: 8px;
+}
+</style>
