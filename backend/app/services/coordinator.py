@@ -17,13 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.db.base import local_str, utcnow
-from app.models import AgentRun, Goal, GoalChatMessage, KnowledgeEntry, User
+from app.models import AgentRun, CoordinatorNotice, Goal, GoalChatMessage, KnowledgeEntry, User
 from app.providers.llm import LLMError
 from app.services import controls, coordinator_tools, history_summary, prompts
 from app.services import goals as goal_svc
@@ -167,10 +167,28 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
                 "id": None, "role": "user", "content": text, "tools": [],
                 "created_at": local_str(utcnow()), "pending": True,
             })
-    result = {"messages": msgs[-200:], "system_prompt": "", "available_tools": []}
-    if goal.project.owner_id == user.id and settings is not None:
-        from app.services import agent
+    notice_rows = db.scalars(
+        select(CoordinatorNotice).filter_by(goal_id=goal.id, firm_id=goal.firm_id)
+        .order_by(CoordinatorNotice.id.desc()).limit(100)
+    ).all()
+    notice_items = [
+        {"id": r.id, "text": r.text, "state": r.state, "created_at": local_str(r.created_at)}
+        for r in reversed(notice_rows)
+    ]
+    notice_scope = (CoordinatorNotice.goal_id == goal.id, CoordinatorNotice.firm_id == goal.firm_id)
+    notice_pending = db.scalar(
+        select(func.count()).select_from(CoordinatorNotice).where(*notice_scope, CoordinatorNotice.state == "排队中")
+    ) or 0
+    notice_processing = db.scalar(
+        select(func.count()).select_from(CoordinatorNotice).where(*notice_scope, CoordinatorNotice.state == "处理中")
+    ) or 0
+    from app.services import agent
 
+    agent_ready = bool(agent.sim_agent_ready(settings, db, goal.project.owner_id)) if settings is not None else False
+    result = {"messages": msgs[-200:], "system_prompt": "", "available_tools": [],
+              "notices": notice_items, "notice_pending": notice_pending,
+              "notice_processing": notice_processing, "agent_ready": agent_ready}
+    if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
         if agent_roles_enabled(settings) and not agent.missing_config_detail(cfg, opts):

@@ -1,0 +1,298 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
+
+vi.mock('../src/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  listTrainingEnvs: vi.fn(),
+  createTrainingEnv: vi.fn(),
+  updateTrainingEnv: vi.fn(),
+  deleteTrainingEnv: vi.fn(),
+  testTrainingEnv: vi.fn(),
+  streamGet: vi.fn(),
+  streamRequest: vi.fn(),
+  bindProjectEnv: vi.fn(),
+  bindProjectTestEnv: vi.fn(),
+}))
+
+vi.mock('element-plus/es/components/message/index', () => ({
+  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
+}))
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ params: { draftId: '1' } }),
+  useRouter: () => ({ push: vi.fn() }),
+}))
+
+import { api, createTrainingEnv, listTrainingEnvs } from '../src/api/client'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import type { TrainingEnv } from '../src/api/types'
+import ChatView from '../src/views/ChatView.vue'
+
+const ElDialogStub = defineComponent({
+  name: 'ElDialog',
+  props: { modelValue: Boolean, title: String },
+  emits: ['update:modelValue'],
+  setup(props, { slots }) {
+    return () =>
+      props.modelValue
+        ? h('div', { class: 'el-dialog dialog-stub' }, [h('h3', props.title || ''), slots.default ? slots.default() : []])
+        : null
+  },
+})
+
+function makeEnv(overrides: Partial<TrainingEnv> = {}): TrainingEnv {
+  return {
+    id: 9,
+    name: '新训练机 4090',
+    host: '10.0.0.9',
+    port: 22,
+    username: 'trainer',
+    auth_type: 'password',
+    has_password: true,
+    has_private_key: false,
+    host_key_fp: null,
+    remote_root: '/tmp/orbit',
+    reference_dir: '/data/ref',
+    activate_cmd: null,
+    max_parallel: null,
+    note: null,
+    last_status: null,
+    last_error: null,
+    last_check_at: null,
+    last_probe: null,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+const ENV = makeEnv()
+
+function envRef(e: TrainingEnv) {
+  return { id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: e.reference_dir }
+}
+
+function draftDto(overrides: Record<string, any> = {}): any {
+  return {
+    id: 1,
+    kind: 'new',
+    project_id: null,
+    env_id: null,
+    env: null,
+    test_env_id: null,
+    test_env: null,
+    values: ['声学项目', '语音降噪', '运行环境', '数据', '指标', '约束'],
+    rows: [],
+    tests: [],
+    messages: [{ role: 'assistant', content: '你好' }],
+    index: -1,
+    ready: false,
+    test_kind_options: [],
+    task_type: 'generic',
+    context: null,
+    ...overrides,
+  }
+}
+
+interface MountState {
+  draft: any
+  envs: TrainingEnv[]
+}
+
+async function mountChat(state: MountState) {
+  vi.mocked(api.get).mockImplementation((url: string) => {
+    if (url === '/projects/chat-drafts/1') return Promise.resolve(state.draft)
+    return Promise.reject(new Error('unexpected get ' + url))
+  })
+  vi.mocked(listTrainingEnvs).mockImplementation(async () => ({ items: state.envs.map((e) => ({ ...e })) }))
+  const wrapper = mount(ChatView, {
+    global: {
+      stubs: {
+        ContextMeter: true,
+        DatasetEditorDialog: true,
+        AskDetail: true,
+        'el-dialog': ElDialogStub,
+      },
+    },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+async function fillEnvForm(wrapper: any, name = '新训练机 4090') {
+  await wrapper.find('[data-testid="env-name-input"]').setValue(name)
+  await wrapper.find('[data-testid="env-host-input"]').setValue('10.0.0.9')
+  await wrapper.find('[data-testid="env-username-input"]').setValue('trainer')
+  await wrapper.find('[data-testid="env-password-input"]').setValue('super-secret-password')
+  await wrapper.find('[data-testid="env-reference-dir-input"]').setValue('/data/ref')
+}
+
+async function submitEnvForm(wrapper: any) {
+  await wrapper.find('form').trigger('submit')
+  await flushPromises()
+}
+
+describe('ChatView 新建并绑定运行环境', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('点击「新建运行环境」打开新建弹窗，且测试环境区域也提供新建入口', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    const wrapper = await mountChat(state)
+
+    expect(wrapper.find('[data-testid="chat-env-new-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-test-env-new-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="env-host-input"]').exists()).toBe(true)
+    // 新建态禁用测试连接
+    expect(wrapper.find('[data-testid="env-test-btn"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-testid="env-cancel-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
+    expect(createTrainingEnv).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('表单校验失败时展示错误且不调用创建接口、不绑定、不关闭弹窗', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    const wrapper = await mountChat(state)
+
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    await submitEnvForm(wrapper)
+
+    expect(wrapper.find('[data-testid="env-form-error"]').text()).toContain('请填写环境名称')
+    expect(createTrainingEnv).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('创建成功后自动绑定到草稿、刷新列表与草稿并显示新环境标签', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    vi.mocked(createTrainingEnv).mockResolvedValue(ENV)
+    vi.mocked(api.put).mockImplementation(async () => {
+      state.envs = [ENV]
+      return draftDto({ env_id: ENV.id, env: envRef(ENV) })
+    })
+    const wrapper = await mountChat(state)
+    expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('模拟模式')
+
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    await fillEnvForm(wrapper)
+    await submitEnvForm(wrapper)
+
+    expect(createTrainingEnv).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(createTrainingEnv).mock.calls[0][0]
+    expect(payload).toMatchObject({
+      name: '新训练机 4090',
+      host: '10.0.0.9',
+      port: 22,
+      username: 'trainer',
+      auth_type: 'password',
+      password: 'super-secret-password',
+      remote_root: '/tmp/orbit',
+      reference_dir: '/data/ref',
+      activate_cmd: null,
+      max_parallel: null,
+      note: null,
+    })
+    expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: ENV.id })
+    // 初始加载 + 创建成功后刷新
+    expect(listTrainingEnvs).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
+
+    // 侧栏立即显示新环境名称与真实训练标签
+    expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('真实训练')
+    expect(wrapper.find('[data-testid="chat-env-line"]').text()).toContain('新训练机 4090')
+    expect(wrapper.find('[data-testid="chat-env-line"]').text()).toContain('trainer@10.0.0.9')
+    const successCalls = vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0]))
+    expect(successCalls.some((m) => m.includes('新训练机 4090') && m.includes('已创建并绑定'))).toBe(true)
+    // 密码不得出现在任何提示文案中
+    expect(successCalls.join('')).not.toContain('super-secret-password')
+    expect(vi.mocked(ElMessage.error).mock.calls.map((c) => String(c[0])).join('')).not.toContain('super-secret-password')
+    wrapper.unmount()
+  })
+
+  it('创建接口失败时展示错误、不关闭弹窗且不绑定', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    vi.mocked(createTrainingEnv).mockRejectedValue(new Error('主机不可达'))
+    const wrapper = await mountChat(state)
+
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    await fillEnvForm(wrapper)
+    await submitEnvForm(wrapper)
+
+    expect(wrapper.find('[data-testid="env-form-error"]').text()).toContain('主机不可达')
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(true)
+    expect(api.put).not.toHaveBeenCalled()
+    expect(listTrainingEnvs).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('模拟模式')
+    wrapper.unmount()
+  })
+
+  it('创建成功但绑定失败时提示已创建但绑定失败并刷新环境列表供手动选择', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    vi.mocked(createTrainingEnv).mockResolvedValue(ENV)
+    vi.mocked(api.put).mockImplementation(async () => {
+      // 环境已创建，后续列表可查到
+      state.envs = [ENV]
+      throw new Error('草稿已失效')
+    })
+    const wrapper = await mountChat(state)
+
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    await fillEnvForm(wrapper)
+    await submitEnvForm(wrapper)
+
+    expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: ENV.id })
+    const errorCalls = vi.mocked(ElMessage.error).mock.calls.map((c) => String(c[0]))
+    expect(errorCalls.some((m) => m.includes('已创建成功，但自动绑定失败') && m.includes('草稿已失效'))).toBe(true)
+    // 列表已刷新：下拉中可选新环境，草稿仍为模拟模式可手动选择
+    const optionValues = wrapper.findAll('[data-testid="chat-env-select"] option').map((o) => o.attributes('value'))
+    expect(optionValues).toContain(String(ENV.id))
+    expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('模拟模式')
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('在测试环境区域新建后自动绑定到 test-env 并显示独立测试环境标签', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    vi.mocked(createTrainingEnv).mockResolvedValue(ENV)
+    vi.mocked(api.put).mockImplementation(async () => {
+      state.envs = [ENV]
+      return draftDto({ test_env_id: ENV.id, test_env: envRef(ENV) })
+    })
+    const wrapper = await mountChat(state)
+
+    await wrapper.find('[data-testid="chat-test-env-new-btn"]').trigger('click')
+    await fillEnvForm(wrapper)
+    await submitEnvForm(wrapper)
+
+    expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/test-env', { env_id: ENV.id })
+    expect(wrapper.find('[data-testid="chat-test-env-line"]').text()).toContain('新训练机 4090')
+    expect(wrapper.find('[data-testid="chat-test-env-line"]').text()).toContain('独立测试环境')
+    wrapper.unmount()
+  })
+
+  it('已有下拉选择行为不回归：切换运行环境仍调用绑定接口并更新标签', async () => {
+    const state: MountState = { draft: draftDto(), envs: [ENV] }
+    vi.mocked(api.put).mockResolvedValue(draftDto({ env_id: ENV.id, env: envRef(ENV) }))
+    const wrapper = await mountChat(state)
+
+    const select = wrapper.find('[data-testid="chat-env-select"]')
+    expect(select.findAll('option').map((o) => o.attributes('value'))).toContain(String(ENV.id))
+    await select.setValue(String(ENV.id))
+    await flushPromises()
+
+    expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: ENV.id })
+    expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('真实训练')
+    expect(wrapper.find('[data-testid="chat-env-line"]').text()).toContain('新训练机 4090')
+    expect(vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0])).some((m) => m.includes('运行环境已更新'))).toBe(true)
+    wrapper.unmount()
+  })
+})

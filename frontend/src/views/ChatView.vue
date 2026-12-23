@@ -152,7 +152,16 @@
           <div class="profile-sec" data-testid="chat-env-line">
             <div class="profile-sec-head">
               <b>运行环境</b>
-              <span class="profile-tag" data-testid="chat-env-mode-tag">{{ draftHasEnv ? '真实训练' : '模拟模式' }}</span>
+              <span class="row" style="gap: 6px; align-items: center">
+                <span class="profile-tag" data-testid="chat-env-mode-tag">{{ draftHasEnv ? '真实训练' : '模拟模式' }}</span>
+                <button
+                  type="button"
+                  class="small"
+                  data-testid="chat-env-new-btn"
+                  :disabled="envBindPending"
+                  @click="openEnvCreate('training')"
+                >＋ 新建运行环境</button>
+              </span>
             </div>
             <div class="env-picker">
               <label for="chat-env-select">切换</label>
@@ -190,7 +199,16 @@
           <div class="profile-sec" data-testid="chat-test-env-line">
             <div class="profile-sec-head">
               <b>测试环境</b>
-              <span v-if="draft.test_env" class="profile-tag">独立测试环境</span>
+              <span class="row" style="gap: 6px; align-items: center">
+                <span v-if="draft.test_env" class="profile-tag">独立测试环境</span>
+                <button
+                  type="button"
+                  class="small"
+                  data-testid="chat-test-env-new-btn"
+                  :disabled="envBindPending"
+                  @click="openEnvCreate('test')"
+                >＋ 新建</button>
+              </span>
             </div>
             <div class="env-picker">
               <label for="chat-test-env-select">切换</label>
@@ -346,6 +364,9 @@
 
     <DatasetEditorDialog v-model="rowsOpen" :rows="draft.rows" mode="draft" :target-id="draft.id" @saved="onRowsSaved" />
 
+    <!-- 新建运行环境（新建后自动绑定到当前草稿） -->
+    <EnvFormDialog :model-value="envDialogOpen" :env="null" @update:model-value="envDialogOpen = $event" @saved="onEnvCreated" />
+
     <el-dialog v-model="testOpen" title="追加独立测试集" width="min(460px, 96vw)" destroy-on-close>
       <div class="row">
         <span v-for="(t, i) in draft.tests" :key="i" class="tag gray">T{{ i + 1 }} · {{ t[0] }}</span>
@@ -379,6 +400,7 @@ import type { TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
+import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, ratioOf, testKind, testKindLabel } from '../utils/format'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
@@ -470,6 +492,10 @@ const envs = ref<TrainingEnv[]>([])
 const envsError = ref('')
 const envSaving = ref(false)
 const testEnvSaving = ref(false)
+// 新建运行环境弹窗：来源区域决定创建成功后绑定到 training-env 还是 test-env
+const envDialogOpen = ref(false)
+const envDialogRole = ref<'training' | 'test'>('training')
+const envBindPending = ref(false)
 
 // 历史提问卡片展开状态（key：assistant tool_call id / tool 消息 tool_call_id 或消息索引）
 const expandedAsks = ref<Record<string, boolean>>({})
@@ -725,6 +751,64 @@ async function loadEnvs() {
     envs.value = Array.isArray(res?.items) ? res.items : []
   } catch (e) {
     envsError.value = `加载运行环境列表失败：${errText(e)}`
+  }
+}
+
+function openEnvCreate(kind: 'training' | 'test') {
+  if (envBindPending.value) return
+  envDialogRole.value = kind
+  envDialogOpen.value = true
+}
+
+/** 创建成功后：刷新环境列表 → 按来源区域绑定到当前草稿 → 刷新草稿，失败时保留列表供手动选择 */
+async function onEnvCreated(env: TrainingEnv) {
+  const kind = envDialogRole.value
+  const label = kind === 'training' ? '运行环境' : '测试环境'
+  if (!env || env.id === undefined || env.id === null) return
+  if (envBindPending.value) return
+  if (!draft.value) {
+    ElMessage.error(`${label}「${env.name}」已创建，但当前草稿不可用，未能自动绑定`)
+    void loadEnvs()
+    return
+  }
+  const draftId = draft.value.id
+  envBindPending.value = true
+  try {
+    await loadEnvs()
+    try {
+      const path = kind === 'training' ? 'training-env' : 'test-env'
+      const res = await api.put(`/projects/chat-drafts/${draftId}/${path}`, { env_id: env.id })
+      if (draft.value && draft.value.id === draftId) {
+        if (
+          res &&
+          typeof res === 'object' &&
+          res.id === draftId &&
+          Array.isArray(res.messages) &&
+          Array.isArray(res.values) &&
+          'env_id' in res
+        ) {
+          const prevContext = draft.value.context
+          draft.value = res
+          if (!draft.value.context && prevContext) draft.value.context = prevContext
+        } else {
+          draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+        }
+      }
+      ElMessage.success(`${label}「${env.name}」已创建并绑定`)
+    } catch (e) {
+      ElMessage.error(`${label}「${env.name}」已创建成功，但自动绑定失败：${errText(e)}，请在列表中选择`)
+      // 刷新环境列表与草稿，确保用户可在下拉中手动选择
+      await loadEnvs()
+      if (draft.value && draft.value.id === draftId) {
+        try {
+          draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+        } catch {
+          /* keep current state */
+        }
+      }
+    }
+  } finally {
+    envBindPending.value = false
   }
 }
 

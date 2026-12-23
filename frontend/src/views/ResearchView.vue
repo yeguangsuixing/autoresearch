@@ -151,34 +151,47 @@
           </details>
         </div>
         <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
-          <div v-if="!chatMessages.length && !chatSending" class="empty" data-testid="goal-chat-empty">
+          <div v-if="!chatMessages.length && !chatNotices.length && !chatSending" class="empty" data-testid="goal-chat-empty">
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
-          <div v-for="(m, i) in chatMessages" :key="m.id ?? 'local-' + i" class="msg" :class="{ me: m.role === 'user' }" data-testid="goal-chat-msg">
-            <div class="who">{{ m.role === 'user' ? '我' : m.role === 'compaction' ? '上下文压缩' : m.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ m.queued ? ' · 排队中' : m.pending ? ' · 保存中' : '' }}<span v-if="m.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-              <time v-if="m.created_at" :datetime="m.created_at">{{ fmtDateTime(m.created_at) }}</time>
-            </div>
-            <div v-for="(t, ti) in m.tools || []" :key="ti" class="tool-row">
-              <div class="tool-card" :class="{ warn: t.ok === false }">
-                <span class="tool-ico">⚙</span>
-                <b>{{ chatToolName(t.name) }}</b>
-                <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
-                <span class="tool-summary">{{ t.summary }}</span>
-                <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                  <summary>参数与输出</summary>
-                  <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                    <small>参数</small>
-                    <pre>{{ toolArgsJson(t) }}</pre>
-                  </div>
-                  <div v-if="t.output" class="tool-detail-block">
-                    <small>输出</small>
-                    <pre>{{ t.output }}</pre>
-                  </div>
-                </details>
-              </div>
-            </div>
-            <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
+          <div v-if="chatAgentReady === false" class="agent-missing" data-testid="goal-chat-agent-missing">
+            {{ chatAgentMissingText }}
           </div>
+          <template v-for="item in chatTimeline" :key="item.key">
+            <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
+              <div class="who">{{ item.msg.role === 'user' ? '我' : item.msg.role === 'compaction' ? '上下文压缩' : item.msg.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                <time v-if="item.msg.created_at" :datetime="item.msg.created_at">{{ fmtDateTime(item.msg.created_at) }}</time>
+              </div>
+              <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
+                <div class="tool-card" :class="{ warn: t.ok === false }">
+                  <span class="tool-ico">⚙</span>
+                  <b>{{ chatToolName(t.name) }}</b>
+                  <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
+                  <span class="tool-summary">{{ t.summary }}</span>
+                  <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                    <summary>参数与输出</summary>
+                    <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                      <small>参数</small>
+                      <pre>{{ toolArgsJson(t) }}</pre>
+                    </div>
+                    <div v-if="t.output" class="tool-detail-block">
+                      <small>输出</small>
+                      <pre>{{ t.output }}</pre>
+                    </div>
+                  </details>
+                </div>
+              </div>
+              <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+            </div>
+            <div v-else-if="item.kind === 'event' && item.event" class="chat-event" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
+              <div class="chat-event-head">
+                <span class="chat-event-tag">平台事件</span>
+                <span class="chat-event-status" data-testid="goal-chat-event-status">{{ item.event.state || '未知' }}</span>
+                <time v-if="item.event.created_at" :datetime="item.event.created_at">{{ fmtDateTime(item.event.created_at) }}</time>
+              </div>
+              <div class="chat-event-text">{{ item.event.text }}</div>
+            </div>
+          </template>
           <p v-for="(note, i) in chatNotes" :key="'note-' + i" class="muted">{{ note }}</p>
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
             <div class="who">◉ 协调者 · 实时生成中…</div>
@@ -641,7 +654,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, AgentRun, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
+import type { AgentPlan, AgentRun, ChatMessage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
@@ -752,27 +765,77 @@ interface ChatTool {
   args?: any
   output?: string
 }
-interface CoordinatorHistory {
-  messages?: ChatMessage[] | null
-  generating?: boolean
-  system_prompt?: string | null
-  available_tools?: { name: string; description?: string | null }[] | null
-}
-
-interface ChatMessage {
-  created_at?: string | null
-  id: number | null
-  role: string
-  content: string
-  tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string }[]
-  pending?: boolean
-  queued?: boolean
-}
-
 const md = MarkdownIt({ html: false, breaks: true })
 const chatPrompt = ref('')
 const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
 const chatMessages = ref<ChatMessage[]>([])
+/** 协调者对话中展示的平台事件、排队/处理中计数与 Agent 可用状态（由 coordinator/messages 返回） */
+const chatNotices = ref<CoordinatorNotice[]>([])
+const chatNoticePending = ref(0)
+const chatNoticeProcessing = ref(0)
+const chatAgentReady = ref<boolean | null>(null)
+
+/** 将后端时间字符串解析为毫秒时间戳；无法解析时返回 Infinity（排序时放到末尾） */
+function chatTimeMs(value?: string | null): number {
+  const text = String(value ?? '').trim()
+  if (!text) return Number.POSITIVE_INFINITY
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(text)
+  let t = Number.NaN
+  if (m) {
+    const ms = Number(((m[7] || '').padEnd(3, '0').slice(0, 3)) || 0)
+    t = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms).getTime()
+  } else {
+    t = Date.parse(text)
+  }
+  return Number.isNaN(t) ? Number.POSITIVE_INFINITY : t
+}
+
+type ChatTimelineEntry =
+  | { kind: 'msg'; key: string; ts: number; msg: ChatMessage }
+  | { kind: 'event'; key: string; ts: number; event: CoordinatorNotice }
+
+/** 对话消息与平台事件按时间升序合并展示；无法解析时间的条目排在末尾，同时间保持原有相对顺序 */
+const chatTimeline = computed<ChatTimelineEntry[]>(() => {
+  const items: { entry: ChatTimelineEntry; idx: number }[] = []
+  chatMessages.value.forEach((m, i) => {
+    items.push({
+      entry: { kind: 'msg', key: 'msg-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m },
+      idx: items.length,
+    })
+  })
+  chatNotices.value.forEach((e, i) => {
+    items.push({
+      entry: { kind: 'event', key: 'event-' + (e.id ?? 'local-' + i), ts: chatTimeMs(e.created_at), event: e },
+      idx: items.length,
+    })
+  })
+  items.sort((a, b) => {
+    if (a.entry.ts === b.entry.ts) return a.idx - b.idx
+    if (a.entry.ts === Number.POSITIVE_INFINITY) return 1
+    if (b.entry.ts === Number.POSITIVE_INFINITY) return -1
+    return a.entry.ts - b.entry.ts
+  })
+  return items.map((x) => x.entry)
+})
+
+/** 平台事件状态对应的样式类（排队中/处理中/已回复/已合并/仅记录/未完成用颜色区分） */
+function noticeStateClass(state?: string | null): string {
+  const s = String(state || '')
+  if (s === '排队中') return 'event-queued'
+  if (s === '处理中') return 'event-processing'
+  if (s === '已回复') return 'event-replied'
+  if (s === '已合并') return 'event-merged'
+  if (s === '仅记录') return 'event-recorded'
+  if (s === '未完成') return 'event-unfinished'
+  return 'event-other'
+}
+
+const chatAgentMissingText = computed(() =>
+  chatNoticePending.value > 0
+    ? `当前账号未配置 Agent 模型，平台事件已排队（${chatNoticePending.value} 条），协调者暂无法处理。`
+    : '当前账号未配置 Agent 模型，协调者暂无法回复。',
+)
+
 const chatInput = ref('')
 const chatSending = ref(false)
 const chatStopping = ref(false)
@@ -796,6 +859,11 @@ const chatExpanded = ref(false)
 const chatError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
 let chatTimer: number | undefined
+/** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
+const CHAT_REFRESH_MS = 5000
+let chatRefreshTimer: number | undefined
+let chatReqSeq = 0
+let chatReqInFlight = false
 let chatRunSeq = 0
 let chatActiveRun = 0
 let chatStreamActive = false
@@ -1086,14 +1154,23 @@ function localChatTime() {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
 }
 
-async function loadChat(opts: { force?: boolean; skipReattach?: boolean } = {}) {
+async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean } = {}) {
   if (!goal.value || (chatSending.value && !opts.force)) return
+  // 周期刷新等非强制请求：已有请求在飞时直接跳过；强制刷新（发送结束/切换目标）允许立即发出并由序号丢弃旧响应
+  if (!opts.force && chatReqInFlight) return
   const gid = goal.value.id
+  const seq = ++chatReqSeq
+  chatReqInFlight = true
   try {
     const res = await api.get<CoordinatorHistory>(`/goals/${gid}/coordinator/messages`)
+    if (seq !== chatReqSeq) return
     if (goal.value?.id !== gid) return
     if (chatSending.value) return
     chatMessages.value = res.messages || []
+    chatNotices.value = Array.isArray(res.notices) ? res.notices : []
+    chatAgentReady.value = typeof res.agent_ready === 'boolean' ? res.agent_ready : null
+    chatNoticePending.value = Math.max(0, Number(res.notice_pending) || 0)
+    chatNoticeProcessing.value = Math.max(0, Number(res.notice_processing) || 0)
     chatPrompt.value = res.system_prompt ?? ''
     chatTools.value = res.available_tools ?? []
     scrollChat()
@@ -1102,8 +1179,17 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean } = {}) 
       void attachChatStream(gid)
     }
   } catch (e) {
-    if (goal.value?.id === gid) chatError.value = errText(e)
+    if (seq !== chatReqSeq) return
+    if (!opts.silent && goal.value?.id === gid) chatError.value = errText(e)
+  } finally {
+    if (seq === chatReqSeq) chatReqInFlight = false
   }
+}
+
+/** 周期刷新对话与平台事件：文档隐藏或正在发送/已有请求在飞时跳过，失败不打断当前对话 */
+function refreshChatSilently() {
+  if (!goal.value || document.hidden || chatSending.value) return
+  void loadChat({ silent: true })
 }
 
 function onChatKeydown(e: KeyboardEvent) {
@@ -1486,6 +1572,10 @@ async function init() {
   chatStreamActive = false
   chatSending.value = false
   chatMessages.value = []
+  chatNotices.value = []
+  chatNoticePending.value = 0
+  chatNoticeProcessing.value = 0
+  chatAgentReady.value = null
   chatPrompt.value = ''
   chatTools.value = []
   chatError.value = ''
@@ -1500,7 +1590,7 @@ async function init() {
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
-  void loadChat()
+  void loadChat({ force: true })
   void checkBriefStatus(true)
   await loadGraph()
   void loadProjectMode()
@@ -1868,6 +1958,9 @@ onMounted(() => {
   chatTimer = window.setInterval(() => {
     if (!document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
   }, 1500)
+  chatRefreshTimer = window.setInterval(() => {
+    refreshChatSilently()
+  }, CHAT_REFRESH_MS)
   window.addEventListener('orbit:event', onEvent)
 })
 
@@ -1887,6 +1980,7 @@ onBeforeUnmount(() => {
   stopBriefPolling()
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
+  if (chatRefreshTimer) window.clearInterval(chatRefreshTimer)
   chatRunSeq += 1
   chatActiveRun = 0
   chatReconnectAbort?.abort()
@@ -1926,6 +2020,25 @@ async function confirmTerminate() {
 .conversation.chat-expanded .composer { flex: none; }
 .conversation.chat-expanded .events { flex: none; max-height: 120px; overflow: auto; }
 .goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.agent-missing { margin: 8px 2px 12px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; }
+.chat-event { margin: 0 0 12px; padding: 7px 11px; border: 1px dashed #d5dff0; border-left: 3px solid #8a9bb5; border-radius: 10px; background: #f7f9fc; color: #33475f; font-size: 12.5px; }
+.chat-event-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.chat-event-tag { font-size: 11px; font-weight: 600; color: #52657d; letter-spacing: .3px; }
+.chat-event-status { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; }
+.chat-event-head time { margin-left: auto; font-size: 11px; color: #7e8ea3; white-space: nowrap; }
+.chat-event-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.chat-event.event-queued { border-left-color: #d99a1f; background: #fffaf0; }
+.chat-event.event-queued .chat-event-status { border-color: #f0d49a; background: #fff3d6; color: #8a5a00; }
+.chat-event.event-processing { border-left-color: #3d6bea; background: #f3f7ff; }
+.chat-event.event-processing .chat-event-status { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
+.chat-event.event-replied { border-left-color: #1f9d6b; background: #f1fbf6; }
+.chat-event.event-replied .chat-event-status { border-color: #bfe8d8; background: #e3f6ec; color: #0b7a58; }
+.chat-event.event-merged { border-left-color: #7a5bd6; background: #f7f4ff; }
+.chat-event.event-merged .chat-event-status { border-color: #d6c9fb; background: #eee8ff; color: #5738b8; }
+.chat-event.event-recorded { border-left-color: #93a3b8; background: #f7f9fc; }
+.chat-event.event-recorded .chat-event-status { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
+.chat-event.event-unfinished { border-left-color: #b0322c; background: #fff5f4; }
+.chat-event.event-unfinished .chat-event-status { border-color: #f3c9c4; background: #ffe9e7; color: #b0322c; }
 .tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
 .tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
 .tool-detail-block { margin-top: 6px; }

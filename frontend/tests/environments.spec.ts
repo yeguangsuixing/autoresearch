@@ -105,6 +105,53 @@ describe('EnvironmentsView 测试连接入口', () => {
     expect(testBtn.attributes('disabled')).toBeUndefined()
   })
 
+  it('新建保存成功后关闭弹窗、提示已创建并刷新列表', async () => {
+    vi.mocked(createTrainingEnv).mockResolvedValue({ ...ENV, id: 8, name: '新机器' })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="env-new-btn"]').trigger('click')
+    await wrapper.find('[data-testid="env-name-input"]').setValue('新机器')
+    await wrapper.find('[data-testid="env-host-input"]').setValue('10.0.0.8')
+    await wrapper.find('[data-testid="env-username-input"]').setValue('trainer')
+    await wrapper.find('[data-testid="env-password-input"]').setValue('secret')
+    await wrapper.find('[data-testid="env-reference-dir-input"]').setValue('/data/ref')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(createTrainingEnv).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(createTrainingEnv).mock.calls[0][0]).toMatchObject({
+      name: '新机器',
+      host: '10.0.0.8',
+      username: 'trainer',
+      password: 'secret',
+      remote_root: '/tmp/orbit',
+      reference_dir: '/data/ref',
+    })
+    expect(listTrainingEnvs).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('新建失败时展示错误并保持弹窗打开', async () => {
+    vi.mocked(createTrainingEnv).mockRejectedValue(new Error('创建失败'))
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="env-new-btn"]').trigger('click')
+    await wrapper.find('[data-testid="env-name-input"]').setValue('新机器')
+    await wrapper.find('[data-testid="env-host-input"]').setValue('10.0.0.8')
+    await wrapper.find('[data-testid="env-username-input"]').setValue('trainer')
+    await wrapper.find('[data-testid="env-password-input"]').setValue('secret')
+    await wrapper.find('[data-testid="env-reference-dir-input"]').setValue('/data/ref')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="env-form-error"]').text()).toContain('创建失败')
+    expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('新建未保存时禁用测试连接并提示保存后可测试连接', async () => {
     const wrapper = mountView()
     await flushPromises()
