@@ -125,7 +125,7 @@
       </span>
     </div>
 
-    <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" @unfreeze="onUnfreezeSlot" />
+    <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
     <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
 
     <section class="panel workbench" data-testid="goal-workbench">
@@ -896,6 +896,7 @@ const reviewOpen = ref(false)
 const reviewExp = ref(0)
 
 const unfreezingSlot = ref<number | null>(null)
+const freezingSlot = ref<number | null>(null)
 const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
@@ -1842,6 +1843,22 @@ async function editProject() {
     await router.push(`/chat/${d.id}`)
   } catch (e) {
     ElMessage.error(errText(e))
+  }
+}
+
+async function onFreezeSlot(slot: number) {
+  if (!goal.value) return
+  const gid = goal.value.id
+  freezingSlot.value = slot
+  try {
+    const res = await api.post<GoalDetail>(`/goals/${gid}/slots/${slot}/freeze`, { reason: '界面手动冻结' })
+    if (goal.value?.id !== gid) return
+    goal.value = res
+    ElMessage.success(`已冻结槽位 ${slot}，不再自动派发`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    freezingSlot.value = null
   }
 }
 

@@ -520,7 +520,7 @@ def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置")
     goal.state = "研究中"
     _log(goal, "开始研究")
-    add_file = fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
+    add_file = fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.start", detail={"goal_id": goal.id, "dispatched": add_file}))
     db.commit()
     db.refresh(goal)
@@ -581,7 +581,7 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                     if g is not None and g.state == "已暂停":
                         try:
                             g.state = "研究中"
-                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True)
+                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             _log(g, "恢复派发")
                             db2.commit()
                         except HTTPException as exc:
@@ -617,7 +617,7 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
     if controls.pending_action(goal.id):
         raise HTTPException(status_code=409, detail="目标有排队操作，请稍后再试")
     with goal_lock:
-        added = fill_goal(db, goal, settings=settings, transport=transport)
+        added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False)
     if added <= 0:
         raise HTTPException(
             status_code=409,
@@ -651,6 +651,33 @@ def unfreeze_slot(db: Session, user: User, goal_id: int, slot: int, *, settings=
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.unfreeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held},
+    ))
+    db.commit()
+    db.refresh(goal)
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal
+
+
+@with_goal_lock
+def freeze_slot(db: Session, user: User, goal_id: int, slot: int, *, reason: str = "", settings=None, transport=None) -> Goal:
+    """手动冻结单个槽位：只停止该槽位后续派发，不停止正在运行的实验。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.state in ("已终止", "已修订", "已达成"):
+        raise _transition_error(goal, "冻结槽位")
+    if not isinstance(slot, int) or slot < 1 or slot > max(goal.n, 0):
+        raise HTTPException(status_code=422, detail="槽位序号不合法")
+    held = list(goal.held or [])
+    if slot in held:
+        raise HTTPException(status_code=409, detail="该槽位已经冻结")
+    held.append(slot)
+    goal.held = sorted(held)
+    if len(goal.held) >= goal.n and goal.state == "研究中":
+        goal.state = "干预中"
+    reason = str(reason or "").strip()[:200]
+    _log(goal, f"人工干预 · 冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.slot.freeze",
+        detail={"goal_id": goal.id, "slot": slot, "held": goal.held, "reason": reason},
     ))
     db.commit()
     db.refresh(goal)
@@ -733,7 +760,7 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     goal.n = new
     _log(goal, f"调整并发 {cur} → {new}")
     if goal.state == "研究中":
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
+        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
@@ -773,7 +800,7 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
                             g.held = []
                             g.state = "研究中"
                             _log(g, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
-                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True)
+                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.intervene.resume",
                                              detail={"goal_id": gid, "held": g.held, "guide": g.guide}))
                             db2.commit()
@@ -841,7 +868,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.state = "干预中"
         slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(sorted({e.slot for e in targets}))
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True)
+        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
         if guide:

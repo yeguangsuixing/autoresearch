@@ -80,10 +80,13 @@ def deliver(state):
             g = db.get(Goal, gid)
             if not g or g.state != "研究中":
                 db.execute(update(Notice).where(Notice.goal_id == gid, Notice.state == "排队中").values(state="仅记录"))
+                clear_hold_db(db, gid)
                 db.commit()
                 continue
             owner = g.project.owner_id
             if not agent.sim_agent_ready(state.settings, db, owner):
+                clear_hold_db(db, gid)
+                db.commit()
                 continue
             pending = db.scalars(select(Notice).filter_by(goal_id=gid, firm_id=g.firm_id, state="排队中")
                                  .order_by(Notice.id)).all()
@@ -117,6 +120,19 @@ def mark(ctx, status):
         db.commit()
 
 
+def clear_hold_db(db, goal_id: int) -> None:
+    """解除该目标的「协调者总结窗口」，让调度器恢复自动补位。"""
+    goal = db.get(Goal, goal_id)
+    if goal is not None and goal.dispatch_hold_until is not None:
+        goal.dispatch_hold_until = None
+
+
+def clear_hold(state, goal_id: int) -> None:
+    with state.session_factory() as db:
+        clear_hold_db(db, goal_id)
+        db.commit()
+
+
 def notice_turn(rt, ctx, params):
     from app.services.chat_runtime import coordinator_turn
     status = "未完成"
@@ -127,3 +143,7 @@ def notice_turn(rt, ctx, params):
             yield ev
     finally:
         mark(ctx, status)
+        state = ctx.get("app_state")
+        goal_id = ctx.get("goal_id")
+        if state is not None and goal_id is not None:
+            clear_hold(state, goal_id)

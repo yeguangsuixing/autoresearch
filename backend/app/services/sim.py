@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import time
+from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -695,6 +696,25 @@ def _add_real_checkpoint(session: Session, goal: Goal, exp: Experiment, settings
         log.warning("检查远端 checkpoint 失败 #%s：%s", exp.serial, exc)
 
 
+def arm_dispatch_hold(session: Session, goal: Goal, settings) -> None:
+    """实验完成后给协调者留一个总结窗口：窗口内 tick 不自动补位。
+
+    只有「目标研究中 + 协调者 Agent 可用」时才挂起；窗口在协调者通知回合结束时提前解除，
+    超时则自动恢复，避免模型不可用时把研究卡死。
+    """
+    seconds = float(getattr(settings, "dispatch_hold_seconds", 120.0) or 0)
+    if seconds <= 0 or goal.state != "研究中":
+        return
+    try:
+        from app.services import agent as agent_svc
+
+        if not agent_svc.sim_agent_ready(settings, session, goal.project.owner_id):
+            return
+    except Exception:  # noqa: BLE001 判断失败不阻断实验收尾
+        return
+    goal.dispatch_hold_until = utcnow() + timedelta(seconds=seconds)
+
+
 def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None,
                       *, settings=None, transport=None, metrics=None, test_metrics=None, real: bool = False,
                       note: str | None = None) -> None:
@@ -843,6 +863,8 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
                 session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
     if v is not None and fits(goal, v, tm) and goal.state != "已终止":
         goal.state = "达标收尾"
+    if settings is not None:
+        arm_dispatch_hold(session, goal, settings)
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
@@ -956,7 +978,7 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
 
 
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
-              raise_on_agent_error: bool = False) -> int:
+              raise_on_agent_error: bool = False, respect_hold: bool = True) -> int:
     """按并发补齐在途实验。
 
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
@@ -974,6 +996,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
     project = project or goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    if respect_hold and goal.dispatch_hold_until is not None:
+        if utcnow() < goal.dispatch_hold_until:
+            return 0
+        goal.dispatch_hold_until = None
     live = [e for e in exps if e.state == "running"]
     agent_ideas = plan_ideas(session, goal.id)
     real_env = session.get(TrainingEnv, project.env_id) if project.env_id else None

@@ -8,9 +8,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
-from app.services import agent, goals
+from app.services import agent, controls, goals
 from app.services.locks import with_goal_lock
-from app.services.sim import metric_names
+from app.services.sim import fill_goal, metric_names
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
@@ -31,6 +31,10 @@ def _tool(name, description, fields, required=()):
 TOOLS = [
     _tool("read_project_config", "读取本目标所属项目的最新档案、训练配方与测试集", {}),
     _tool("update_project_config", "按当前版本修改项目。先读取再提交。operation 为 profile(六字段字符串数组)、dataset(完整训练行数组)、append_test(名称和路径对象)。payload 为 JSON 字符串。", {"version": NUMBER, "operation": TEXT, "payload": TEXT}, ["version", "operation", "payload"]),
+    _tool("freeze_slot", "按所有者明确指令冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发；需所有者明确指令，例如：冻结槽位 2",
+          {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
+    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个",
+          {"reason": TEXT}),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
     _tool("release_slot", "按所有者明确指令解除指定实验所在槽位的冻结（不影响正在运行的实验）；需所有者明确指令，例如：解冻槽位 2",
@@ -77,6 +81,8 @@ def _query(db, goal, name, args):
 
 STOP_VERBS = ("停止", "停掉", "停了", "中断", "终止", "停下")
 RELEASE_VERBS = ("解冻", "释放", "解除冻结", "不冻结", "取消冻结", "解除占用", "解封", "恢复派发")
+FREEZE_VERBS = ("冻结", "停用", "暂停派发", "别再派发", "先不派", "留着别派", "暂时不用")
+_FREEZE_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:冻结|停用|暂停派发)")
 _STOP_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:停止|停掉|停了|中断|终止|停下)")
 _RELEASE_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:解冻|释放|解除)")
 _INQUIRY = ("为什么", "为何", "是否", "怎么会", "怎么回事")
@@ -115,6 +121,19 @@ def _owner_said_stop(instruction: str, serial: int) -> bool:
     targets = [_serial_re(serial)]
     return any(
         _clause_allows(c, verbs=STOP_VERBS, negative=_STOP_NEGATION, targets=targets)
+        for c in _split_clauses(text)
+    )
+
+
+def _owner_said_freeze(instruction: str, serial: int, slot: int) -> bool:
+    text = re.sub(r"[ \t\u3000]", "", instruction or "")
+    if not text:
+        return False
+    targets = [_slot_re(slot)]
+    if serial:
+        targets.append(_serial_re(serial))
+    return any(
+        _clause_allows(c, verbs=FREEZE_VERBS, negative=_FREEZE_NEGATION, targets=targets)
         for c in _split_clauses(text)
     )
 
@@ -185,6 +204,45 @@ def _release_slot(db, user, goal_id, args, instruction):
     return True, f"已解除实验 #{serial} 对应槽位 {exp.slot} 的冻结；后续实验会按并发自动补位", ""
 
 
+@with_goal_lock
+def _freeze_slot(db, user, goal_id, args, instruction):
+    serial = args.get("serial")
+    slot = args.get("slot")
+    if not serial and not slot:
+        raise ValueError("须指定槽位或实验序号")
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    if serial and not slot:
+        exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
+        if exp is None:
+            raise ValueError("当前目标中未找到实验")
+        slot = exp.slot
+    if not isinstance(slot, int) or slot < 1:
+        raise ValueError("槽位必须为正整数")
+    if not _owner_said_freeze(instruction, int(serial or 0), int(slot)):
+        raise ValueError(f"需所有者明确指令，例如：冻结槽位 {slot}")
+    goals.freeze_slot(db, user, goal_id, int(slot), reason=str(args.get("reason") or ""))
+    return True, f"已冻结槽位 {slot}，该槽位不再自动派发；正在运行的实验不受影响", ""
+
+
+@with_goal_lock
+def _start_experiment(db, user, goal_id, args, settings, transport):
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    if goal.state != "研究中":
+        raise ValueError("目标当前不是研究中，无法派发")
+    if controls.pending_action(goal.id):
+        raise ValueError("目标有排队操作，请稍后再试")
+    before = goal.serial
+    added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False)
+    db.commit()
+    if added <= 0:
+        return True, "当前没有空闲槽位或派发条件未满足，未派发", json.dumps({"added": 0})
+    goals._publish(goal.firm_id, "goal.updated", goal.id)
+    serials = list(range(before + 1, goal.serial + 1))
+    return True, f"已派发 {added} 个实验：{'、'.join('#%d' % s for s in serials)}", json.dumps({"added": added, "serials": serials})
+
+
 def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None):
     try:
         db.expire_all()
@@ -217,6 +275,10 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             finally:
                 db.info.pop("orbit_source_goal", None)
             return True, "项目已更新，其他研究中目标将收到通知", ""
+        if name == "freeze_slot":
+            return _freeze_slot(db, user, goal_id, args, instruction)
+        if name == "start_experiment":
+            return _start_experiment(db, user, goal_id, args, settings, transport)
         if name == "stop_experiment":
             return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "release_slot":

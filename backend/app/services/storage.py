@@ -1,18 +1,25 @@
 import os
 import shutil
 import time
+from datetime import timedelta
 from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from datetime import timedelta
-
 from app.db.base import utcnow
 from app.models import (
-    AuditLog, Checkpoint, Experiment, Firm, Goal, Project, StorageAccount, StorageSample,
-    TrainingEnv, User,
+    AuditLog,
+    Checkpoint,
+    Experiment,
+    Firm,
+    Goal,
+    Project,
+    StorageAccount,
+    StorageSample,
+    TrainingEnv,
+    User,
 )
 
 # 真实磁盘采集口径：

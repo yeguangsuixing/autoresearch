@@ -14,8 +14,8 @@ from app.core.config import Settings, get_settings
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
 from app.services import notices
-from app.services.goals import run_tick
 from app.services import storage as storage_svc
+from app.services.goals import run_tick
 
 log = logging.getLogger("orbit")
 

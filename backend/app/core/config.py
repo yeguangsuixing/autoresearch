@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     ssh_poll_interval_seconds: float = 5.0
     # 远端实验派发后多久仍没有 pid / 日志 / 退出码，就判定为「未启动」（秒）
     remote_launch_timeout_seconds: float = 600.0
+    # 实验完成后为协调者保留的总结窗口（秒）：窗口内不自动补位，协调者回合结束后提前解除
+    dispatch_hold_seconds: float = 120.0
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 

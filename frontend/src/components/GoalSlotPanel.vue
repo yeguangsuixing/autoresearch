@@ -2,8 +2,12 @@
 import { computed } from 'vue'
 import type { GoalDetail } from '../api/types'
 
-const props = defineProps<{ goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live'>; unfreezingSlot?: number | null }>()
-const emit = defineEmits<{ (e: 'unfreeze', slot: number): void }>()
+const props = defineProps<{
+  goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live'>
+  unfreezingSlot?: number | null
+  freezingSlot?: number | null
+}>()
+const emit = defineEmits<{ (e: 'unfreeze', slot: number): void; (e: 'freeze', slot: number): void }>()
 
 const rows = computed(() => {
   const { n, slots, held, live } = props.goal
@@ -28,6 +32,16 @@ const rows = computed(() => {
         <div class="slot-head">
           <b>槽 {{ row.slot }} · {{ row.device }}</b>
           <span v-if="row.frozen" class="frozen-badge">人工冻结</span>
+          <button
+            v-else
+            class="small"
+            type="button"
+            :data-testid="'freeze-slot-' + row.slot"
+            :disabled="freezingSlot === row.slot"
+            @click="emit('freeze', row.slot)"
+          >
+            {{ freezingSlot === row.slot ? '冻结中…' : '冻结' }}
+          </button>
         </div>
         <template v-if="row.frozen">
           <div class="slot-foot">

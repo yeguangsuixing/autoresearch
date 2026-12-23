@@ -859,6 +859,17 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
     return _fresh_goal_detail(db, user, goal_id)
 
 
+class FreezeSlotBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/goals/{goal_id}/slots/{slot}/freeze")
+def freeze_slot(goal_id: int, slot: int, body: FreezeSlotBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动冻结单个槽位（只停止后续派发，不停止正在运行的实验）。"""
+    goal_svc.freeze_slot(db, user, goal_id, slot, reason=body.reason)
+    return _fresh_goal_detail(db, user, goal_id)
+
+
 @router.post("/goals/{goal_id}/slots/{slot}/unfreeze")
 def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动解冻单个槽位（只释放冻结，不停止实验）。"""
