@@ -269,6 +269,16 @@ class Experiment(Base):
     goal = relationship("Goal", back_populates="experiments")
 
 
+class CoordinatorNotice(Base):
+    __tablename__ = "coordinator_notices"
+    id = Column(Integer, primary_key=True)
+    goal_id = Column(Integer, nullable=False, index=True)
+    firm_id = Column(Integer, nullable=False)
+    text = Column(Text, nullable=False)
+    state = Column(String(30), default="排队中", index=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
 class GoalChatMessage(Base):
     """用户与目标协调者的对话记录（按目标保存，可随时询问最新进展）。"""
 

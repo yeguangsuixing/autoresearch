@@ -35,6 +35,26 @@ const axis = computed(() => {
 })
 let drag: { id:number; x:number; end:number; width:number; moved:boolean } | null = null
 let suppress = false
+const presets = [1, 6, 24, 168, 0]
+function zoomTime(e: WheelEvent) {
+  if (drag || !e.deltaY || e.ctrlKey || e.metaKey || !spans.value.length) return
+  const track = (e.currentTarget as HTMLElement).querySelector('.track')?.getBoundingClientRect()
+  if (!track?.width || e.clientX < track.left || e.clientX > track.right) return
+  const {start, end} = axis.value
+  const latest = bounds.value.end
+  const first = spans.value.reduce((min, item) => Math.min(min, item.a), latest)
+  const maxSpan = Math.max(168 * 3600000, latest - first, end - start)
+  const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 600 : 1)
+  const factor = Math.exp(Math.max(-0.7, Math.min(0.7, pixels * 0.002)))
+  const span = Math.min(maxSpan, Math.max(Math.min(10000, latest-first || 10000), Math.round((end-start)*factor)))
+  if (span === end-start) return
+  e.preventDefault()
+  const fraction = (e.clientX-track.left)/track.width
+  const anchoredEnd = end + (span - (end-start)) * (1-fraction)
+  const next = Math.min(latest, Math.max(first+span, anchoredEnd))
+  hours.value = span / 3600000
+  cursor.value = next >= latest ? null : next
+}
 function startPan(e: PointerEvent) {
   if (e.button !== 0 || drag) return
   suppress = false
@@ -81,14 +101,15 @@ const rows = computed(() => {
     <summary>槽位占用时间图</summary>
     <div class="legend">
       <select v-model="hours" @change="cursor=null" aria-label="槽位时间范围">
-        <option v-for="h in [1,6,24,168,0]" :key="h" :value="h">{{ h ? h+' 小时' : '全部历史' }}</option>
+        <option v-if="!presets.includes(hours)" :value="hours">自定义 · {{ duration(Math.round(hours * 3600000)) }}</option>
+        <option v-for="h in presets" :key="h" :value="h">{{ h ? h+' 小时' : '全部历史' }}</option>
       </select>
       <button v-if="cursor!==null" type="button" @click="cursor=null">回到最新</button>
-      <small>{{hours ? '左右拖动查看历史' : '全部历史 · 选择时间范围可拖动'}}</small>
+      <small>滚轮缩放 · 左右拖动查看历史</small>
       <span>🟢 运行中　🔵 已结束　🟠 失败或中断</span>
       <small>按派发至结束计时 · 截至最近活动 · 东八区</small>
     </div>
-    <div v-if="spans.length" class="chart" :class="{pannable:hours}" @pointerdown="startPan" @pointermove="movePan" @pointerup="stopPan" @pointercancel="stopPan" @lostpointercapture.self="stopPan" @click.capture="guard">
+    <div v-if="spans.length" class="chart" :class="{pannable:hours}" @wheel="zoomTime" @pointerdown="startPan" @pointermove="movePan" @pointerup="stopPan" @pointercancel="stopPan" @lostpointercapture.self="stopPan" @click.capture="guard">
       <div class="line axis"><span>槽号</span><div class="ticks"><span v-for="n in [0,1,2]" :key="n">{{ time(axis.start+(axis.end-axis.start)*n/2) }}</span></div></div>
       <div v-for="r in rows" :key="r.slot" class="line">
         <b :class="{held:goal.held.includes(r.slot)}">#{{ r.slot }} {{ goal.held.includes(r.slot)?'冻结':'' }}</b>

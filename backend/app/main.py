@@ -15,6 +15,8 @@ from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
 from app.services.goals import run_tick
 
+from app.services import notices
+
 log = logging.getLogger("orbit")
 
 
@@ -34,6 +36,7 @@ async def _scheduler(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
+            await asyncio.to_thread(notices.deliver, app.state)
             await asyncio.to_thread(_tick_once, app)
         except Exception:
             log.exception("simulation tick failed")
