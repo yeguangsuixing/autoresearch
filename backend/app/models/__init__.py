@@ -336,3 +336,33 @@ class AgentRun(Base):
     error = Column(Text, nullable=False, default="")
     latency_ms = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
+
+
+class ExperimentAgentSession(Base):
+    """实验工作区 Agent 的一次执行会话（每个实验一条），用于实时展示执行过程与上下文占用。"""
+
+    __tablename__ = "experiment_agent_sessions"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), unique=True, nullable=False)
+    status = Column(String(20), nullable=False, default="running")  # running | done | error
+    model = Column(String(160), nullable=False, default="")
+    context = Column(JSON, nullable=False, default=dict)
+    summary = Column(Text, nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class ExperimentAgentEvent(Base):
+    """实验工作区 Agent 执行过程中的事件流（seq 从 1 递增；独立短事务写入，前端轮询实时可见）。"""
+
+    __tablename__ = "experiment_agent_events"
+    __table_args__ = (UniqueConstraint("experiment_id", "seq", name="uq_exp_agent_event_seq"),)
+    id = Column(Integer, primary_key=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
+    seq = Column(Integer, nullable=False)
+    type = Column(String(20), nullable=False)  # user | assistant | tool_call | tool_result | compaction | error | status
+    data = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow)

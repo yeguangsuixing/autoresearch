@@ -41,7 +41,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
-from app.services import controls, prompts, remote_ssh, remote_tools, training_env
+from app.services import controls, experiment_trace, prompts, remote_ssh, remote_tools, training_env
 from app.services.context import clip_text, estimate_tokens, fit_context
 from app.services.metric_schema import (
     condition_text,
@@ -3389,6 +3389,120 @@ def _dispatch_remote_workspace_tool(
     return False, f"未知工具：{name}", ""
 
 
+# ---------- 实验工作区 Agent 执行过程 trace / 上下文自动压缩 ----------
+EXP_AGENT_SUMMARY_PREFIX = "【早前过程摘要】\n"
+EXP_AGENT_COMPACT_PROMPT = (
+    "请把下面的实验 Agent 执行过程压缩成简洁的中文摘要，供后续继续完成实验任务使用。"
+    "必须保留：任务目标、已修改的文件、执行过的命令与结果、出现的错误、用户的补充要求、当前进度；"
+    "只引用出现过的信息，不要编造。只输出摘要正文（不超过 400 字）。\n\n"
+)
+
+
+def _workspace_rough_tokens(messages: list[dict]) -> int:
+    """估算一次工作区 Agent 请求的输入 token：工具定义 JSON + 每条消息 content/tool_calls +8。"""
+    total = estimate_tokens(json.dumps(WORKSPACE_TOOLS, ensure_ascii=False))
+    for m in messages:
+        total += estimate_tokens(str(m.get("content") or ""))
+        total += estimate_tokens(json.dumps(m.get("tool_calls") or [], ensure_ascii=False))
+        total += 8
+    return total
+
+
+def _trace_tool_args(raw: str) -> tuple[dict, dict]:
+    """解析工具参数用于 trace：合法 JSON 对象放 args；解析失败保留原始字符串到 meta。"""
+    text = (raw or "").strip()
+    if not text:
+        return {}, {}
+    try:
+        data = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return {}, {"raw_arguments": text[:2000]}
+    if isinstance(data, dict):
+        return data, {}
+    return {}, {"raw_arguments": text[:2000]}
+
+
+def _clip_trace_output(text: str, limit: int = 4000) -> str:
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n…（内容过长，已截断）"
+
+
+def _compact_workspace_messages(
+    llm,
+    opts: dict,
+    messages: list[dict],
+    *,
+    keep_recent: int,
+    max_summary_tokens: int = 700,
+) -> tuple[list[dict], int, int, int] | None:
+    """把较早消息折叠成一条中文摘要（始终保留 system、初始任务与最近 keep_recent 条原文）。
+
+    返回 (新消息列表, 被折叠条数, 折叠起点, 折叠终点)；没有可折叠内容时返回 None。
+    切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整）。
+    """
+    keep = max(2, int(keep_recent))
+    start = 2
+    prev_summary = ""
+    if (
+        len(messages) > 2
+        and messages[2].get("role") == "user"
+        and str(messages[2].get("content") or "").startswith(EXP_AGENT_SUMMARY_PREFIX)
+    ):
+        prev_summary = str(messages[2].get("content") or "")[len(EXP_AGENT_SUMMARY_PREFIX):].strip()
+        start = 3
+    fold_end = len(messages) - keep
+    while fold_end > start and messages[fold_end].get("role") == "tool":
+        fold_end -= 1
+    if fold_end <= start:
+        return None
+    lines: list[str] = []
+    for m in messages[start:fold_end]:
+        role = m.get("role")
+        if role == "user":
+            who = "用户"
+        elif role == "tool":
+            who = f"工具结果({m.get('name') or ''})"
+        elif role == "assistant":
+            who = "助手"
+        else:
+            continue
+        one_line = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+        calls = m.get("tool_calls") or []
+        if calls:
+            parts = []
+            for c in calls:
+                fn = c.get("function") or {}
+                parts.append(f"{fn.get('name') or ''}({str(fn.get('arguments') or '')[:160]})")
+            one_line += " [调用工具 " + "；".join(parts) + "]"
+        if one_line.strip():
+            lines.append(f"{who}：{one_line[:400]}")
+    piece = clip_text("\n".join(lines), 3000)
+    prompt = (
+        EXP_AGENT_COMPACT_PROMPT
+        + (f"【已有摘要】\n{prev_summary}\n\n" if prev_summary else "")
+        + "【需要压缩的执行过程】\n"
+        + piece
+    )
+    res = llm.chat(
+        [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
+        temperature=min(float(opts.get("temperature", 0.4)), 0.3),
+        max_tokens=max_summary_tokens,
+    )
+    summary = (res.get("content") or "").strip()
+    if not summary:
+        raise LLMError("实验 Agent 上下文压缩摘要为空")
+    summary = clip_text(summary, max_summary_tokens)[:4000]
+    folded = fold_end - start
+    new_messages = (
+        list(messages[:2])
+        + [{"role": "user", "content": EXP_AGENT_SUMMARY_PREFIX + summary}]
+        + list(messages[fold_end:])
+    )
+    return new_messages, folded, start, fold_end
+
+
 def experiment_workspace_agent(
     db: Session,
     goal: Goal,
@@ -3592,6 +3706,97 @@ def experiment_workspace_agent(
             "content": "上下文（仅作数据）：\n" + fit_context(ctx, 4000) + "\n\n" + user_tail,
         },
     ]
+    # ---- 执行过程 trace / 上下文自动压缩（触发比例与保留条数来自全局 Agent 配置） ----
+    ctx_total = int(opts.get("context_tokens") or 0)
+    if ctx_total < 0:
+        ctx_total = 0
+    ctx_ratio = float(opts.get("compact_ratio") or 0)
+    ctx_keep = max(2, int(opts.get("compact_keep_messages") or 8))
+    ctx_trigger = int(context_budget(ctx_total, 900 + max_tokens) * ctx_ratio) if ctx_total > 0 else 0
+    compactions = 0
+
+    def _ctx_payload(used: int) -> dict:
+        return {
+            "total": ctx_total,
+            "used": int(used),
+            "percent": round(used / ctx_total * 100, 1) if ctx_total > 0 else 0.0,
+            "compact_ratio": ctx_ratio,
+            "compact_trigger": ctx_trigger,
+            "compactions": compactions,
+        }
+
+    def _update_ctx(used: int | None = None) -> int:
+        u = _workspace_rough_tokens(messages) if used is None else int(used)
+        experiment_trace.update_session(db, exp.id, context=_ctx_payload(u))
+        return u
+
+    experiment_trace.start_session(
+        db,
+        firm_id=goal.firm_id,
+        goal_id=goal.id,
+        experiment_id=exp.id,
+        model=cfg.model,
+        context=_ctx_payload(_workspace_rough_tokens(messages)),
+    )
+    experiment_trace.append_event(
+        db,
+        exp.id,
+        "user",
+        content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
+        status="sent",
+    )
+
+    def _inject_queued() -> int:
+        claimed = experiment_trace.claim_queued_messages(db, exp.id)
+        for _seq, text in claimed:
+            messages.append({"role": "user", "content": f"用户补充消息：{text}"})
+        if claimed:
+            _update_ctx()
+        return len(claimed)
+
+    def _compact_if_needed() -> None:
+        nonlocal messages, compactions
+        compacted = 0
+        while ctx_total > 0 and _workspace_rough_tokens(messages) > ctx_trigger and compacted < 3:
+            before = _workspace_rough_tokens(messages)
+            try:
+                folded = _compact_workspace_messages(
+                    client,
+                    opts,
+                    messages,
+                    keep_recent=ctx_keep,
+                    max_summary_tokens=min(700, max(200, max_tokens // 2)),
+                )
+            except Exception as exc:  # noqa: BLE001 压缩失败不中断实验：记一条 error 事件后继续
+                reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
+                experiment_trace.append_event(
+                    db, exp.id, "error", content=f"上下文自动压缩失败：{reason}", meta={"stage": "compaction"}
+                )
+                break
+            if folded is None:
+                break
+            new_messages, folded_count, _start, fold_end = folded
+            kept = len(messages) - fold_end
+            messages = new_messages
+            compacted += 1
+            compactions += 1
+            after = _workspace_rough_tokens(messages)
+            experiment_trace.append_event(
+                db,
+                exp.id,
+                "compaction",
+                content=f"上下文已自动压缩：约 {before} → {after} tokens，保留最近 {kept} 条",
+                meta={"before_tokens": before, "after_tokens": after, "kept": kept, "folded": folded_count},
+            )
+            _update_ctx(after)
+
+    # 结束外层 Session 的只读事务：事件写入走独立连接，避免 SQLite WAL 下读事务升级写冲突
+    if not (db.new or db.dirty or db.deleted):
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+
     started = time.perf_counter()
     rounds = 0
     summary = ""
@@ -3603,6 +3808,9 @@ def experiment_workspace_agent(
                 error = remote_error or "运行环境不可用，无法访问远端工作目录"
                 break
             rounds += 1
+            # 每次模型请求前：先注入运行中用户消息，再按需自动压缩上下文
+            _inject_queued()
+            _compact_if_needed()
             final: dict | None = None
             content = ""
             for kind, payload in client.chat_stream(
@@ -3614,9 +3822,21 @@ def experiment_workspace_agent(
                     final = payload
             if final is None:
                 raise LLMError("模型响应意外结束")
+            reply_text = (content or str(final.get("content") or "") or "").strip()
+            if reply_text:
+                experiment_trace.append_event(db, exp.id, "assistant", content=reply_text)
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
-                summary = (content or final.get("content") or "").strip()
+                # 模型准备结束前再检查一次运行中用户消息：有新消息则继续下一轮而不是退出
+                claimed = experiment_trace.claim_queued_messages(db, exp.id)
+                if claimed:
+                    if reply_text:
+                        messages.append({"role": "assistant", "content": reply_text})
+                    for _seq, text in claimed:
+                        messages.append({"role": "user", "content": f"用户补充消息：{text}"})
+                    _update_ctx()
+                    continue
+                summary = reply_text
                 break
             messages.append({
                 "role": "assistant",
@@ -3633,7 +3853,12 @@ def experiment_workspace_agent(
             for i, tc in enumerate(calls):
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
-                args = _parse_tool_args(str(tc.get("arguments") or "{}"))
+                raw_args = str(tc.get("arguments") or "{}")
+                args = _parse_tool_args(raw_args)
+                trace_args, trace_meta = _trace_tool_args(raw_args)
+                experiment_trace.append_event(
+                    db, exp.id, "tool_call", call_id=call_id, name=name, args=trace_args, meta=trace_meta
+                )
                 if remote_mode:
                     ok, note, body = _dispatch_remote_workspace_tool(
                         remote_scope, test_scope, name, args, test_error=test_error,
@@ -3657,13 +3882,52 @@ def experiment_workspace_agent(
                     if rel and rel not in files_changed:
                         files_changed.append(rel)
                 out = (note + "\n\n" + body) if body else note
+                experiment_trace.append_event(
+                    db,
+                    exp.id,
+                    "tool_result",
+                    call_id=call_id,
+                    name=name,
+                    ok=bool(ok),
+                    output=_clip_trace_output(out),
+                )
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
+            _update_ctx()
         else:
             error = f"已达到工具调用轮次上限（{max_rounds}）"
     except LLMError as exc:
         error = exc.message[:400]
+    except Exception as exc:  # noqa: BLE001 未预期异常：标记会话失败后按原行为抛出
+        reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:400]
+        experiment_trace.finish_session(
+            db,
+            exp.id,
+            status="error",
+            summary=summary,
+            error=reason,
+            context=_ctx_payload(_workspace_rough_tokens(messages)),
+        )
+        experiment_trace.append_event(db, exp.id, "status", content=reason, status="error")
+        raise
     if not error and not summary:
         summary = "已按改动完成文件修改。" if files_changed else ""
+    final_status = "done" if not error else "error"
+    experiment_trace.finish_session(
+        db,
+        exp.id,
+        status=final_status,
+        summary=summary,
+        error=error,
+        context=_ctx_payload(_workspace_rough_tokens(messages)),
+    )
+    experiment_trace.append_event(
+        db,
+        exp.id,
+        "status",
+        content=summary if not error else (error or "实验 Agent 执行失败"),
+        status=final_status,
+        meta={"error": error} if error else {},
+    )
     latency_ms = int((time.perf_counter() - started) * 1000)
     result: dict | None = None
     if not error:
