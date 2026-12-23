@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     llm_sim_timeout_seconds: float = 20.0
     # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录
     workspace_dir: str = "./workspaces"
+    # 存储采样间隔（秒）：默认 15 分钟记录一次容量与占用，供历史趋势使用
+    storage_sample_seconds: int = 900
+    # 存储采样保留天数
+    storage_sample_days: int = 30
     # SSH 远端训练环境（平台直连远端裸机）连接参数：默认值保持不启用远端时不产生任何影响
     ssh_connect_timeout_seconds: float = 8.0
     ssh_banner_timeout_seconds: float = 10.0

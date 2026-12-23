@@ -15,6 +15,7 @@ from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
 from app.services import notices
 from app.services.goals import run_tick
+from app.services import storage as storage_svc
 
 log = logging.getLogger("orbit")
 
@@ -39,6 +40,26 @@ async def _scheduler(app: FastAPI) -> None:
             await asyncio.to_thread(_tick_once, app)
         except Exception:
             log.exception("simulation tick failed")
+
+
+def _sample_storage_once(app: FastAPI) -> None:
+    with app.state.session_factory() as db:
+        created = storage_svc.collect_samples(db, app.state.settings)
+        pruned = storage_svc.prune_samples(db, app.state.settings)
+        if created or pruned:
+            log.debug("storage samples created=%s pruned=%s", created, pruned)
+
+
+async def _storage_sampler(app: FastAPI) -> None:
+    """每 storage_sample_seconds（默认 15 分钟）记录一次各运行环境的存储快照。"""
+    interval = max(60, int(getattr(app.state.settings, "storage_sample_seconds", 900) or 900))
+    await asyncio.sleep(5)  # 启动后先采一次，页面立刻有基线
+    while True:
+        try:
+            await asyncio.to_thread(_sample_storage_once, app)
+        except Exception:
+            log.exception("storage sampling failed")
+        await asyncio.sleep(interval)
 
 
 def _resolve_dist(settings: Settings) -> Path:
@@ -79,11 +100,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        task = None
+        tasks: list[asyncio.Task] = []
         if settings.sim_autostart:
-            task = asyncio.create_task(_scheduler(app))
+            tasks.append(asyncio.create_task(_scheduler(app)))
+        tasks.append(asyncio.create_task(_storage_sampler(app)))
         yield
-        if task:
+        for task in tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task

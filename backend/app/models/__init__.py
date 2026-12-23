@@ -346,6 +346,22 @@ class StorageAccount(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class StorageSample(Base):
+    """存储采样：每 15 分钟记录一次各运行环境的容量与占用，用于历史趋势。"""
+
+    __tablename__ = "storage_samples"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False, index=True)
+    env_id = Column(Integer, nullable=False, default=0)  # 0 = 本地（模拟）
+    capacity_gb = Column(Float, nullable=True)
+    used_gb = Column(Float, nullable=True)
+    free_gb = Column(Float, nullable=True)
+    orbit_used_gb = Column(Float, nullable=True)
+    protected_gb = Column(Float, nullable=False, default=0.0)
+    reclaimable_gb = Column(Float, nullable=True)
+    sampled_at = Column(DateTime, nullable=False, default=utcnow, index=True)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id = Column(Integer, primary_key=True)
