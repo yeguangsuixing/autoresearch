@@ -359,7 +359,7 @@ def test_goal_gpu_slots_dispatch_and_refill(session, base_url):
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
     session.tid("target-name").fill("GPU 目标")
-    session.tid("target-value-0").fill("99.9")
+    session.tid("req-value-0").fill("99.9")
     session.tid("resource-mode").select_option("GPU")
     session.tid("gpu-use-0").check()
     session.tid("gpu-limit-0").fill("2")
