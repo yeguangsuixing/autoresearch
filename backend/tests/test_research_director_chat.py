@@ -71,19 +71,23 @@ def _start_director_turn(app, client, headers, project_id, text):
     )
 
 
-def _add_strategy(app, project, goal_ids, *, summary="项目整体战略摘要", diagnosis="近期方向重复诊断",
+def _add_strategy(app, project, goal_ids, *, summary="目标战略摘要", diagnosis="近期方向重复诊断",
                   focus="聚焦学习率衰减", status="ok"):
+    """为每个目标分别写入一条目标级战略行（每个目标独立版本）。"""
     with app.state.session_factory() as db:
         p = db.get(Project, project["id"])
-        versions = [r.version for r in db.query(ProjectStrategy).filter_by(project_id=p.id).all()]
-        result = {}
-        if status == "ok":
-            result = {
-                "summary": summary,
-                "diagnosis": diagnosis,
-                "hypotheses": ["跨实验假设甲"],
-                "goals": [
-                    {
+        for gid in goal_ids:
+            versions = [
+                r.version for r in db.query(ProjectStrategy)
+                .filter_by(project_id=p.id, goal_id=gid).all()
+            ]
+            result = {}
+            if status == "ok":
+                result = {
+                    "summary": summary,
+                    "diagnosis": diagnosis,
+                    "hypotheses": ["跨实验假设甲"],
+                    "goals": [{
                         "goal_id": gid,
                         "assessment": "目标现状评估",
                         "focus": focus,
@@ -92,19 +96,17 @@ def _add_strategy(app, project, goal_ids, *, summary="项目整体战略摘要",
                                    "rationale": "波动", "risk": "变慢"}],
                         "avoid": ["批归一化"],
                         "next_steps": ["验证学习率衰减"],
-                    }
-                    for gid in goal_ids
-                ],
-                "next_steps": ["整理各目标优先方向"],
-            }
-        row = ProjectStrategy(
-            firm_id=p.firm_id, project_id=p.id, user_id=p.owner_id,
-            version=max(versions, default=0) + 1, status=status,
-            provider="api.example.invalid", base_url="https://api.example.invalid/v1",
-            model="director-model", error="", result=result,
-            prompt="prompt", response="response", latency_ms=10,
-        )
-        db.add(row)
+                    }],
+                    "next_steps": ["整理各目标优先方向"],
+                }
+            row = ProjectStrategy(
+                firm_id=p.firm_id, project_id=p.id, goal_id=gid, user_id=p.owner_id,
+                version=max(versions, default=0) + 1, status=status,
+                provider="api.example.invalid", base_url="https://api.example.invalid/v1",
+                model="director-model", error="", result=result,
+                prompt="prompt", response="response", latency_ms=10,
+            )
+            db.add(row)
         db.commit()
 
 
@@ -268,7 +270,9 @@ def test_director_tool_calls_roundtrip(client, h_admin1, app):
         return _sse_response(*_sse_text("综合目标与战略，建议优先验证学习率衰减。"))
 
     with _roles_on(app, handler):
-        events = _post_director_stream(client, h_admin1, p["id"], {"text": "帮我从项目高度分析"})
+        events = _post_director_stream(
+            client, h_admin1, p["id"], {"text": "帮我从项目高度分析", "goal_id": gid},
+        )
         types = [e["type"] for e in events]
         assert len(calls) == 4
         assert types.count("tool_call") == 3 and types.count("tool_result") == 3
@@ -364,17 +368,24 @@ def test_director_context_contains_goals_strategy_and_stagnation(client, h_admin
     p = create_project(client, h_admin1, name="研究总监上下文项目")
     g1 = create_goal(client, h_admin1, p["id"], name="目标甲-准确率", target=[99.0, None, None])
     g2 = create_goal(client, h_admin1, p["id"], name="目标乙-延迟", target=[None, None, 20.0])
-    _add_strategy(app, p, [g1["id"], g2["id"]], summary="项目战略摘要-甲", diagnosis="诊断-重复循环")
+    _add_strategy(app, p, [g1["id"]], summary="项目战略摘要-甲", diagnosis="诊断-重复循环")
     for serial in range(1, 4):
         _add_experiment(app, p, g1["id"], serial=serial, result="未刷新")
 
     with app.state.session_factory() as db:
         project = db.get(Project, p["id"])
-        ctx = director_chat.build_context(db, project, settings=app.state.settings, limit=16000)
+        ctx = director_chat.build_context(
+            db, project, settings=app.state.settings, limit=16000, current_goal_id=g1["id"],
+        )
+        no_goal_ctx = director_chat.build_context(db, project, settings=app.state.settings, limit=16000)
     assert {g["名称"] for g in ctx["目标摘要"]} == {"目标甲-准确率", "目标乙-延迟"}
     assert ctx["最新研究战略"]["摘要"] == "项目战略摘要-甲"
     assert ctx["最新研究战略"]["诊断"] == "诊断-重复循环"
     assert ctx["最新研究战略"]["各目标"]
+    assert [g["goal_id"] for g in ctx["最新研究战略"]["各目标"]] == [g1["id"]]
+    # 无当前查看目标时，上下文不展示任何目标的战略
+    assert no_goal_ctx["最新研究战略"] is None
+    assert "项目战略摘要-甲" not in json.dumps(no_goal_ctx, ensure_ascii=False)
     assert str(g1["id"]) in ctx["目标停滞统计"]
     assert ctx["目标停滞统计"][str(g1["id"])]["streak"] == 3
     assert ctx["目标停滞统计"][str(g2["id"])]["completed"] == 0
@@ -386,7 +397,9 @@ def test_director_context_contains_goals_strategy_and_stagnation(client, h_admin
         return _sse_response(*_sse_text("已收到项目上下文。"))
 
     with _roles_on(app, handler):
-        events = _post_director_stream(client, h_admin1, p["id"], {"text": "请分析项目"})
+        events = _post_director_stream(
+            client, h_admin1, p["id"], {"text": "请分析项目", "goal_id": g1["id"]},
+        )
         assert events[-1]["type"] == "done"
         msgs = captured[0]["messages"]
         assert msgs[0]["role"] == "system"
@@ -404,6 +417,7 @@ def test_director_context_contains_goals_strategy_and_stagnation(client, h_admin
 def test_director_background_survives_disconnect_and_reconnect(client, h_admin1, app):
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="研究总监后台项目")
+    g = create_goal(client, h_admin1, p["id"], name="后台目标")
     pid = p["id"]
     gate1, release1 = threading.Event(), threading.Event()
     gate2, release2 = threading.Event(), threading.Event()
@@ -415,7 +429,9 @@ def test_director_background_survives_disconnect_and_reconnect(client, h_admin1,
         if len(calls) == 1:
             gate1.set()
             assert release1.wait(5)
-            return _sse_response(*_sse_tool("read_strategy", {"purpose": "读取战略"}, call_id="c1"))
+            return _sse_response(*_sse_tool(
+                "read_strategy", {"purpose": "读取战略", "goal_id": g["id"]}, call_id="c1",
+            ))
         gate2.set()
         assert release2.wait(5)
         return _sse_response(*_sse_text("后台完成的研究总监回复"))
@@ -614,11 +630,13 @@ def _strategy_rows(app, project_id):
         )
 
 
-def _execute_write(app, client, headers, project_id, args):
+def _execute_write(app, client, headers, project_id, args, *, current_goal_id=None):
     with app.state.session_factory() as db:
         project = db.get(Project, project_id)
         user = db.get(User, _me(client, headers)["id"])
-        return director_chat.execute(db, user, project, "write_strategy", args)
+        return director_chat.execute(
+            db, user, project, "write_strategy", args, current_goal_id=current_goal_id,
+        )
 
 
 def test_director_write_strategy_tool_and_permissions(client, h_admin1, h_member1, h_admin2, app):
@@ -672,6 +690,7 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
     long_summary = "战" * 400
     args = {
         "purpose": "写入首版研究战略",
+        "goal_id": g1["id"],
         "summary": long_summary,
         "diagnosis": "诊断内容",
         "hypotheses": ["跨实验假设一", "跨实验假设二"],
@@ -694,12 +713,11 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
                 "avoid": ["避免项甲"],
                 "next_steps": ["目标后续甲"],
             },
-            {"goal_id": str(g2["id"]), "focus": "聚焦乙"},
         ],
     }
     ok, summary, body = _execute_write(app, client, h_admin1, pid, args)
     assert ok is True, summary
-    assert "v1" in summary
+    assert "已写入目标「首版目标甲」研究战略 v1" in summary
     data = json.loads(body)
     assert data["version"] == 1 and data["status"] == "ok"
     assert data["model"] == "orbit-demo" and data["provider"] == "api.example.invalid"
@@ -707,6 +725,7 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
     rows = _strategy_rows(app, pid)
     assert len(rows) == 1
     row = rows[0]
+    assert row.goal_id == g1["id"]
     assert row.version == 1 and row.status == "ok"
     assert row.model == "orbit-demo"
     assert row.provider == "api.example.invalid"
@@ -718,7 +737,7 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
     assert row.result["hypotheses"] == ["跨实验假设一", "跨实验假设二"]
     assert row.result["next_steps"] == ["项目后续动作一"]
     goals = row.result["goals"]
-    assert [x["goal_id"] for x in goals] == [g1["id"], g2["id"]]
+    assert [x["goal_id"] for x in goals] == [g1["id"]]
     g1_res = goals[0]
     assert g1_res["assessment"] == "评估甲" and g1_res["focus"] == "聚焦甲"
     assert g1_res["avoid"] == ["避免项甲"] and g1_res["next_steps"] == ["目标后续甲"]
@@ -727,14 +746,16 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
     assert idea["direction"] == "学习率衰减" and idea["kind"] == 2
     assert idea["change"] == "加入余弦退火" and idea["hypothesis"] == "假设"
     assert idea["rationale"] == "依据" and idea["risk"] == "风险"
-    assert goals[1]["focus"] == "聚焦乙" and goals[1]["ideas"] == []
     assert json.loads(row.response)["summary"] == long_summary
+    # 未指定目标的目标乙没有生成任何战略行
+    assert _goal_rows(app, pid, g2["id"]) == []
 
     with app.state.session_factory() as db:
         logs = db.query(AuditLog).filter_by(action="project.strategy").all()
     assert logs
     log = logs[-1]
     assert log.detail["project_id"] == pid
+    assert log.detail["goal_id"] == g1["id"]
     assert log.detail["version"] == 1
     assert log.detail["ok"] is True
     assert log.detail["model"] == "orbit-demo"
@@ -748,55 +769,61 @@ def test_director_write_strategy_merges_partial_update(client, h_admin1, app):
     g2 = create_goal(client, h_admin1, p["id"], name="更新目标乙", target=[None, None, 20.0])
     pid = p["id"]
     _add_strategy(app, p, [g1["id"], g2["id"]], summary="旧摘要", focus="旧聚焦")
-    assert len(_strategy_rows(app, pid)) == 1
+    assert [r.version for r in _goal_rows(app, pid, g1["id"])] == [1]
+    assert [r.version for r in _goal_rows(app, pid, g2["id"])] == [1]
+    assert _goal_rows(app, pid, None) == []
 
-    # 仅更新 summary 与目标甲的 focus
+    # 仅更新当前查看目标（目标甲）的 summary 与 focus
     ok, summary, body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "局部更新战略",
         "summary": "新摘要",
         "goals": [{"goal_id": g1["id"], "focus": "新聚焦"}],
-    })
+    }, current_goal_id=g1["id"])
     assert ok is True, summary
-    assert "v2" in summary
-    rows = _strategy_rows(app, pid)
-    assert [r.version for r in rows] == [1, 2]
-    res = rows[-1].result
+    assert "已写入目标「更新目标甲」研究战略 v2" in summary
+    rows_a = _goal_rows(app, pid, g1["id"])
+    assert [r.version for r in rows_a] == [1, 2]
+    res = rows_a[-1].result
     assert res["summary"] == "新摘要"
     assert res["diagnosis"] == "近期方向重复诊断"  # 未提供沿用旧值
     assert res["hypotheses"] == ["跨实验假设甲"]
     assert res["next_steps"] == ["整理各目标优先方向"]
     goals = res["goals"]
-    assert [x["goal_id"] for x in goals] == [g1["id"], g2["id"]]
-    assert goals[0]["goal_id"] == g1["id"]
+    # 目标级写入的 goals 只包含目标甲
+    assert [x["goal_id"] for x in goals] == [g1["id"]]
     assert goals[0]["focus"] == "新聚焦"
     assert goals[0]["assessment"] == "目标现状评估"
     assert goals[0]["avoid"] == ["批归一化"]
     assert goals[0]["next_steps"] == ["验证学习率衰减"]
     assert [i["title"] for i in goals[0]["ideas"]] == ["学习率衰减"]
-    # 未提及的目标原样保留
-    assert goals[1]["focus"] == "旧聚焦"
-    assert goals[1]["avoid"] == ["批归一化"]
-    assert [i["title"] for i in goals[1]["ideas"]] == ["学习率衰减"]
+    # 目标乙完全不受影响
+    rows_b = _goal_rows(app, pid, g2["id"])
+    assert [r.version for r in rows_b] == [1]
+    assert rows_b[0].result["summary"] == "旧摘要"
+    assert rows_b[0].result["goals"][0]["focus"] == "旧聚焦"
+    assert "新摘要" not in json.dumps(rows_b[0].result, ensure_ascii=False)
 
-    # ideas 传入时整体替换；goal_id 可传数字字符串
+    # ideas 传入时整体替换；显式 goal_id 覆盖当前查看目标
     ok, summary, body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "替换目标甲候选思路",
+        "goal_id": g1["id"],
         "goals": [{
-            "goal_id": str(g1["id"]),
+            "goal_id": g1["id"],
             "ideas": [{"title": "新思路", "direction": "学习率衰减", "change": "只用新改动"}],
         }],
-    })
+    }, current_goal_id=g2["id"])
     assert ok is True, summary
     assert "v3" in summary
-    rows = _strategy_rows(app, pid)
-    assert [r.version for r in rows] == [1, 2, 3]
-    res = rows[-1].result
+    rows_a = _goal_rows(app, pid, g1["id"])
+    assert [r.version for r in rows_a] == [1, 2, 3]
+    res = rows_a[-1].result
     assert res["summary"] == "新摘要"  # 上一版的值继续沿用
     goals = res["goals"]
     assert goals[0]["focus"] == "新聚焦"
     assert [i["title"] for i in goals[0]["ideas"]] == ["新思路"]
     assert goals[0]["ideas"][0]["change"] == "只用新改动"
-    assert [i["title"] for i in goals[1]["ideas"]] == ["学习率衰减"]
+    # 当前查看目标乙的版本仍为 1
+    assert [r.version for r in _goal_rows(app, pid, g2["id"])] == [1]
 
 
 def test_director_write_strategy_rejects_invalid_inputs(client, h_admin1, app):
@@ -807,17 +834,28 @@ def test_director_write_strategy_rejects_invalid_inputs(client, h_admin1, app):
     other_goal = create_goal(client, h_admin1, other["id"], name="别处目标")
     pid = p["id"]
 
-    # 无最新战略且 goals 为空 → 失败
-    ok, summary, _body = _execute_write(app, client, h_admin1, pid, {"purpose": "空目标", "goals": []})
-    assert ok is False and "目标" in summary
+    # 无最新战略且 goals 未提供当前目标条目 → 失败
+    ok, summary, _body = _execute_write(
+        app, client, h_admin1, pid, {"purpose": "空目标", "goals": []}, current_goal_id=g["id"],
+    )
+    assert ok is False and "目标" in summary and "goals" in summary
     assert _strategy_rows(app, pid) == []
 
-    # goal_id 不属于当前项目
+    # goals 只能包含目标级写入的目标
     ok, summary, _body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "越界目标",
         "goals": [{"goal_id": other_goal["id"], "focus": "不该写入"}],
+    }, current_goal_id=g["id"])
+    assert ok is False and "只能包含该目标" in summary
+    assert _strategy_rows(app, pid) == []
+
+    # 显式 goal_id 不属于当前项目 → 失败
+    ok, summary, _body = _execute_write(app, client, h_admin1, pid, {
+        "purpose": "越界目标",
+        "goal_id": other_goal["id"],
+        "goals": [{"goal_id": other_goal["id"], "focus": "不该写入"}],
     })
-    assert ok is False and "不属于当前项目" in summary
+    assert ok is False and "当前项目中未找到目标" in summary
     assert _strategy_rows(app, pid) == []
 
     # 未知字段（如 project_id）被拒绝
@@ -825,7 +863,7 @@ def test_director_write_strategy_rejects_invalid_inputs(client, h_admin1, app):
         "purpose": "尝试指定项目",
         "project_id": other["id"],
         "summary": "不该写入",
-    })
+    }, current_goal_id=g["id"])
     assert ok is False and "未知" in summary
     assert _strategy_rows(app, pid) == []
 
@@ -833,17 +871,17 @@ def test_director_write_strategy_rejects_invalid_inputs(client, h_admin1, app):
     ok, summary, _body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "重复目标",
         "goals": [{"goal_id": g["id"], "focus": "甲"}, {"goal_id": g["id"], "focus": "乙"}],
-    })
+    }, current_goal_id=g["id"])
     assert ok is False and "重复" in summary
     ok, summary, _body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "布尔目标",
         "goals": [{"goal_id": True, "focus": "甲"}],
-    })
+    }, current_goal_id=g["id"])
     assert ok is False
     ok, summary, _body = _execute_write(app, client, h_admin1, pid, {
         "purpose": "goals 非数组",
         "goals": {"goal_id": g["id"]},
-    })
+    }, current_goal_id=g["id"])
     assert ok is False and "数组" in summary
     assert _strategy_rows(app, pid) == []
     # 其它项目不受影响
@@ -872,11 +910,13 @@ def test_director_stream_write_strategy_tool(client, h_admin1, app):
             }, call_id="w1"))
         tool_msg = next(m for m in reversed(body["messages"]) if m["role"] == "tool")
         assert tool_msg["tool_call_id"] == "w1"
-        assert "已写入研究战略 v1" in tool_msg["content"]
-        return _sse_response(*_sse_text("已写入研究战略 v1，请查看。"))
+        assert "已写入目标「流式写入目标」研究战略 v1" in tool_msg["content"]
+        return _sse_response(*_sse_text("已写入目标研究战略 v1，请查看。"))
 
     with _roles_on(app, handler):
-        events = _post_director_stream(client, h_admin1, pid, {"text": "请更新研究战略"})
+        events = _post_director_stream(
+            client, h_admin1, pid, {"text": "请更新研究战略", "goal_id": g["id"]},
+        )
         assert len(calls) == 2
         call_events = [e for e in events if e["type"] == "tool_call"]
         result_events = [e for e in events if e["type"] == "tool_result"]
@@ -888,7 +928,7 @@ def test_director_stream_write_strategy_tool(client, h_admin1, app):
         assert [t["name"] for t in done["message"]["tools"]] == ["write_strategy"]
         assert done["message"]["tools"][0]["ok"] is True
         rows = _strategy_rows(app, pid)
-        assert len(rows) == 1 and rows[0].version == 1
+        assert len(rows) == 1 and rows[0].version == 1 and rows[0].goal_id == g["id"]
         assert rows[0].result["summary"] == "流式写入的战略"
         assert rows[0].result["goals"][0]["focus"] == "流式聚焦"
         _wait_director_messages(client, h_admin1, pid, 2)
@@ -998,3 +1038,202 @@ def test_director_messages_goal_id_query(client, h_admin1, app):
         assert ctx["used"] == sum(x["tokens"] for x in ctx["parts"])
         assert "compression" in data and data["messages"] == []
     assert with_goal.json()["context"]["used"] >= base.json()["context"]["used"]
+
+
+# ---------- 目标级研究战略读写与上下文 ----------
+def _execute_director(app, client, headers, project_id, name, args, *, current_goal_id=None):
+    with app.state.session_factory() as db:
+        project = db.get(Project, project_id)
+        user = db.get(User, _me(client, headers)["id"])
+        return director_chat.execute(db, user, project, name, args, current_goal_id=current_goal_id)
+
+
+def _goal_rows(app, project_id, goal_id):
+    with app.state.session_factory() as db:
+        return (
+            db.query(ProjectStrategy)
+            .filter_by(project_id=project_id, goal_id=goal_id)
+            .order_by(ProjectStrategy.version).all()
+        )
+
+
+def test_director_goal_scoped_strategy_read_write(client, h_admin1, app):
+    configure_agent(client, h_admin1, model="orbit-demo")
+    p = create_project(client, h_admin1, name="研究总监目标级读写项目")
+    ga = create_goal(client, h_admin1, p["id"], name="目标甲研究", target=[99.0, None, None])
+    gb = create_goal(client, h_admin1, p["id"], name="目标乙研究", target=[None, None, 20.0])
+    other = create_project(client, h_admin1, name="研究总监目标级另一项目")
+    other_goal = create_goal(client, h_admin1, other["id"], name="别处目标")
+    pid, aid, bid = p["id"], ga["id"], gb["id"]
+
+    # 目标甲尚无战略：读取返回未生成；无当前目标且未给 goal_id → 报错
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "read_strategy", {"purpose": "读"}, current_goal_id=aid)
+    assert ok is True and msg == "该目标尚未生成研究战略" and body == ""
+    ok, msg, _body = _execute_director(app, client, h_admin1, pid, "read_strategy", {"purpose": "读"})
+    assert ok is False and "请先指定目标 goal_id" in msg
+    ok, msg, _body = _execute_director(app, client, h_admin1, pid, "write_strategy", {
+        "purpose": "写", "summary": "无目标写入",
+    })
+    assert ok is False and "请先指定目标 goal_id" in msg
+    assert _strategy_rows(app, pid) == []
+
+    _add_strategy(app, p, [aid], summary="目标甲旧摘要", focus="旧聚焦")
+
+    # 有当前查看目标时读取/写入该目标
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "read_strategy", {"purpose": "读"}, current_goal_id=aid)
+    assert ok and "目标「目标甲研究」最新研究战略 v1" in msg, msg
+    data = json.loads(body)
+    assert data["goal_id"] == aid and data["version"] == 1 and "legacy" not in data
+    assert data["summary"] == "目标甲旧摘要"
+    assert data["diagnosis"] == "近期方向重复诊断"
+    assert [g["goal_id"] for g in data["goals"]] == [aid]
+    assert data["goals"][0]["focus"] == "旧聚焦"
+
+    # 以目标甲自己的上一版为基线写入 v2（未传字段沿用）
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "write_strategy", {
+        "purpose": "更新目标甲战略",
+        "summary": "目标甲新摘要",
+        "goals": [{"goal_id": aid, "focus": "目标甲新聚焦"}],
+    }, current_goal_id=aid)
+    assert ok is True, msg
+    assert "已写入目标「目标甲研究」研究战略 v2" in msg
+    rows_a = _goal_rows(app, pid, aid)
+    assert [r.version for r in rows_a] == [1, 2]
+    res = rows_a[-1].result
+    assert res["summary"] == "目标甲新摘要" and res["diagnosis"] == "近期方向重复诊断"
+    assert res["hypotheses"] == ["跨实验假设甲"]
+    assert [g["goal_id"] for g in res["goals"]] == [aid]
+    assert res["goals"][0]["assessment"] == "目标现状评估"
+    assert res["goals"][0]["focus"] == "目标甲新聚焦"
+    assert res["goals"][0]["avoid"] == ["批归一化"]
+    with app.state.session_factory() as db:
+        log = db.query(AuditLog).filter_by(action="project.strategy").order_by(AuditLog.id.desc()).first()
+        assert log.detail["goal_id"] == aid and log.detail["source"] == "director_chat"
+
+    # 写入后读取目标甲：目标级最新
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "read_strategy", {"purpose": "读"}, current_goal_id=aid)
+    data = json.loads(body)
+    assert ok and "v2" in msg and data["goal_id"] == aid
+    assert data["summary"] == "目标甲新摘要"
+    assert data["goals"][0]["focus"] == "目标甲新聚焦"
+
+    # 目标乙没有自己的目标级战略：不继承目标甲，也不读取旧项目级行
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "read_strategy", {"purpose": "读"}, current_goal_id=bid)
+    assert ok is True and msg == "该目标尚未生成研究战略" and body == ""
+    rows_b = _goal_rows(app, pid, bid)
+    assert rows_b == []
+
+    # 目标级写入时 goals 只能包含目标甲
+    ok, msg, _body = _execute_director(app, client, h_admin1, pid, "write_strategy", {
+        "purpose": "越界写入",
+        "goals": [{"goal_id": bid, "focus": "不应写入"}],
+    }, current_goal_id=aid)
+    assert ok is False and "只能包含该目标" in msg
+    assert [r.version for r in _goal_rows(app, pid, aid)] == [1, 2] and _goal_rows(app, pid, bid) == []
+
+    # 显式 goal_id 覆盖当前查看目标：写入目标乙 v1（首次写入需在 goals 中提供目标乙条目）
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "write_strategy", {
+        "purpose": "写入目标乙",
+        "goal_id": bid,
+        "summary": "目标乙新摘要",
+        "goals": [{"goal_id": bid, "focus": "乙聚焦"}],
+    }, current_goal_id=aid)
+    assert ok is True and "已写入目标「目标乙研究」研究战略 v1" in msg, msg
+    rows_b = _goal_rows(app, pid, bid)
+    assert len(rows_b) == 1 and rows_b[0].version == 1 and rows_b[0].goal_id == bid
+    assert rows_b[0].result["summary"] == "目标乙新摘要"
+    assert [g["goal_id"] for g in rows_b[0].result["goals"]] == [bid]
+    assert rows_b[0].result["goals"][0]["focus"] == "乙聚焦"
+    # 目标甲版本未受影响
+    assert [r.version for r in _goal_rows(app, pid, aid)] == [1, 2]
+
+    ok, msg, body = _execute_director(app, client, h_admin1, pid, "read_strategy", {
+        "purpose": "读目标乙", "goal_id": bid,
+    }, current_goal_id=aid)
+    data = json.loads(body)
+    assert ok and data["goal_id"] == bid and data["summary"] == "目标乙新摘要"
+
+    # 显式非法 goal_id 报错
+    ok, msg, _body = _execute_director(app, client, h_admin1, pid, "read_strategy", {
+        "purpose": "越界读", "goal_id": other_goal["id"],
+    })
+    assert ok is False and "当前项目中未找到目标" in msg
+
+    # 所有行都是目标级：不存在 goal_id 为空的项目级行
+    with app.state.session_factory() as db:
+        rows = db.query(ProjectStrategy).filter_by(project_id=pid).all()
+    assert sorted(r.goal_id for r in rows) == sorted([aid, aid, bid])
+
+
+def test_director_context_shows_goal_scoped_strategy_only(client, h_admin1, app):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="研究总监目标级上下文项目")
+    ga = create_goal(client, h_admin1, p["id"], name="上下文目标甲", target=[99.0, None, None])
+    gb = create_goal(client, h_admin1, p["id"], name="上下文目标乙", target=[None, None, 20.0])
+    gc = create_goal(client, h_admin1, p["id"], name="上下文目标丙", target=[99.0, None, None])
+    aid, bid, cid = ga["id"], gb["id"], gc["id"]
+    _add_strategy(app, p, [aid], summary="目标甲独立战略", focus="目标甲独立聚焦")
+    _add_strategy(app, p, [bid], summary="目标乙独立战略", focus="目标乙独立聚焦")
+
+    with app.state.session_factory() as db:
+        project = db.get(Project, p["id"])
+        ctx_a = director_chat.build_context(
+            db, project, settings=app.state.settings, limit=16000, current_goal_id=aid,
+        )
+        strat_a = ctx_a["最新研究战略"]
+        assert strat_a["摘要"] == "目标甲独立战略"
+        assert strat_a["范围"] == f"目标 {aid}" and strat_a["目标ID"] == aid
+        assert [g["goal_id"] for g in strat_a["各目标"]] == [aid]
+        assert "目标乙独立战略" not in json.dumps(ctx_a, ensure_ascii=False)
+
+        ctx_b = director_chat.build_context(
+            db, project, settings=app.state.settings, limit=16000, current_goal_id=bid,
+        )
+        assert ctx_b["最新研究战略"]["摘要"] == "目标乙独立战略"
+        assert "目标甲独立战略" not in json.dumps(ctx_b, ensure_ascii=False)
+
+        # 目标丙无独立战略：最新研究战略为空，不继承其他目标
+        ctx_c = director_chat.build_context(
+            db, project, settings=app.state.settings, limit=16000, current_goal_id=cid,
+        )
+        assert ctx_c["最新研究战略"] is None
+        assert "目标甲独立战略" not in json.dumps(ctx_c, ensure_ascii=False)
+        assert "目标乙独立战略" not in json.dumps(ctx_c, ensure_ascii=False)
+
+        # 无当前查看目标：最新研究战略为空
+        ctx_p = director_chat.build_context(db, project, settings=app.state.settings, limit=16000)
+        assert ctx_p["最新研究战略"] is None
+        assert "目标甲独立战略" not in json.dumps(ctx_p, ensure_ascii=False)
+        assert "目标乙独立战略" not in json.dumps(ctx_p, ensure_ascii=False)
+
+
+def test_director_stream_uses_current_goal_for_write(client, h_admin1, app):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="研究总监流式目标写入项目")
+    g = create_goal(client, h_admin1, p["id"], name="流式目标甲", target=[99.0, None, None])
+    pid, gid = p["id"], g["id"]
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            # 不传 goal_id：应默认写入当前查看目标
+            return _sse_response(*_sse_tool("write_strategy", {
+                "purpose": "写入当前目标战略", "summary": "流式目标战略",
+                "goals": [{"goal_id": gid, "focus": "流式目标聚焦"}],
+            }, call_id="w1"))
+        tool_msg = next(m for m in reversed(body["messages"]) if m["role"] == "tool")
+        assert "已写入目标「流式目标甲」研究战略 v1" in tool_msg["content"]
+        return _sse_response(*_sse_text("已写入目标研究战略 v1。"))
+
+    with _roles_on(app, handler):
+        events = _post_director_stream(
+            client, h_admin1, pid, {"text": "更新这个目标的研究战略", "goal_id": gid},
+        )
+        assert events[-1]["type"] == "done"
+        rows = _goal_rows(app, pid, gid)
+        assert len(rows) == 1 and rows[0].version == 1 and rows[0].result["summary"] == "流式目标战略"
+        assert _goal_rows(app, pid, None) == []
+        assert len(_strategy_rows(app, pid)) == 1
+        _wait_director_messages(client, h_admin1, pid, 2)

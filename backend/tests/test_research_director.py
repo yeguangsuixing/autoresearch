@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from app.models import AgentRun, Experiment, Goal, Project, ProjectStrategy, User
+from app.models import AgentRun, AuditLog, Experiment, Goal, Project, ProjectStrategy, User
 from app.providers.llm import LLMError
 from app.services import agent, coordinator
 from app.services import research_director as rd
@@ -71,58 +71,69 @@ def strategy_json(goal_id, **overrides) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-def _wait_status(client, headers, pid, timeout=5.0):
+def _wait_status(client, headers, pid, timeout=5.0, goal_id=None):
     deadline = time.time() + timeout
+    params = {"goal_id": goal_id} if goal_id is not None else None
     while time.time() < deadline:
-        st = client.get(f"/api/v1/projects/{pid}/strategy/status", headers=headers).json()
+        st = client.get(f"/api/v1/projects/{pid}/strategy/status", headers=headers, params=params).json()
         if st["finished"]:
             return st
         time.sleep(0.02)
     raise AssertionError("研究战略后台任务未在超时内结束")
 
 
-def _add_strategy(app, project, goal_ids, *, version=None, summary="项目级摘要", diagnosis="诊断",
+def _add_strategy(app, project, goal_ids, *, version=None, summary="目标级摘要", diagnosis="诊断",
                   focus="聚焦学习率衰减", ideas=None, avoid=None, next_steps=None, status="ok",
                   model="director-model", error=""):
+    """为每个目标写入一条目标级战略行（严格按 goal_id 存储，版本按目标独立递增）。"""
+    if isinstance(goal_ids, int):
+        goal_ids = [goal_ids]
+    ids = []
     with app.state.session_factory() as db:
         pid = project["id"] if isinstance(project, dict) else project.id
         project = db.get(Project, pid)
-        if version is None:
-            versions = [r.version for r in db.query(ProjectStrategy).filter_by(project_id=project.id).all()]
-            version = max(versions, default=0) + 1
-        result = {}
-        if status == "ok":
-            result = {
-                "summary": summary,
-                "diagnosis": diagnosis,
-                "hypotheses": ["跨实验假设甲"],
-                "goals": [
-                    {
-                        "goal_id": gid,
-                        "assessment": "目标现状",
-                        "focus": focus,
-                        "ideas": ideas if ideas is not None else [
-                            {"title": "学习率衰减", "direction": "学习率衰减", "kind": 2,
-                             "change": "加入余弦退火调度", "hypothesis": "收敛更稳", "rationale": "波动", "risk": "变慢"}
-                        ],
-                        "avoid": avoid if avoid is not None else ["批归一化"],
-                        "next_steps": next_steps if next_steps is not None else ["验证学习率衰减"],
-                    }
-                    for gid in goal_ids
-                ],
-                "next_steps": ["项目后续动作"],
-            }
-        row = ProjectStrategy(
-            firm_id=project.firm_id, project_id=project.id,
-            user_id=project.owner_id, version=version, status=status,
-            provider="api.example.invalid", base_url="https://api.example.invalid/v1",
-            model=model, error=error, result=result,
-            prompt="prompt", response="response", latency_ms=12,
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        return row.id
+        for gid in goal_ids:
+            if version is None:
+                versions = [
+                    r.version for r in db.query(ProjectStrategy)
+                    .filter_by(project_id=project.id, goal_id=gid).all()
+                ]
+                row_version = max(versions, default=0) + 1
+            else:
+                row_version = version
+            result = {}
+            if status == "ok":
+                result = {
+                    "summary": summary,
+                    "diagnosis": diagnosis,
+                    "hypotheses": ["跨实验假设甲"],
+                    "goals": [
+                        {
+                            "goal_id": gid,
+                            "assessment": "目标现状",
+                            "focus": focus,
+                            "ideas": ideas if ideas is not None else [
+                                {"title": "学习率衰减", "direction": "学习率衰减", "kind": 2,
+                                 "change": "加入余弦退火调度", "hypothesis": "收敛更稳", "rationale": "波动", "risk": "变慢"}
+                            ],
+                            "avoid": avoid if avoid is not None else ["批归一化"],
+                            "next_steps": next_steps if next_steps is not None else ["验证学习率衰减"],
+                        }
+                    ],
+                    "next_steps": ["项目后续动作"],
+                }
+            row = ProjectStrategy(
+                firm_id=project.firm_id, project_id=project.id, goal_id=gid,
+                user_id=project.owner_id, version=row_version, status=status,
+                provider="api.example.invalid", base_url="https://api.example.invalid/v1",
+                model=model, error=error, result=result,
+                prompt="prompt", response="response", latency_ms=12,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            ids.append(row.id)
+    return ids[0] if ids else None
 
 
 def _add_plan(app, goal_id, *, summary="本目标计划", ideas=None, status="ok", model="coord-model"):
@@ -309,11 +320,14 @@ def test_plan_ideas_prefers_plan_then_strategy_and_dedupes(app, client, h_admin1
         assert ideas[0]["change"] == "计划改动" and ideas[0]["kind"] == 0
         assert ideas[1]["change"] == "战略改动" and ideas[1]["kind"] == 2
 
-    # 战略未覆盖本目标：计划候选仍然可用
-    _add_strategy(app, p, [], ideas=[])
+    # 另一目标无自己的战略：该目标的计划候选仍然可用
+    g2 = create_goal(client, h_admin1, p["id"], name="无战略目标", target=[None, None, 20.0], concurrency=1)
+    _add_plan(app, g2["id"], ideas=[
+        {"title": "另一计划方向", "direction": "几何增强", "kind": 0, "change": "另一改动"},
+    ])
     with app.state.session_factory() as db:
-        assert rd.strategy_for_goal(db, gid)["goal"] is None
-        assert [i["title"] for i in agent.plan_ideas(db, gid)] == ["计划方向"]
+        assert rd.strategy_for_goal(db, g2["id"]) is None
+        assert [i["title"] for i in agent.plan_ideas(db, g2["id"])] == ["另一计划方向"]
 
 
 def test_plan_ideas_uses_strategy_only_without_plan(app, client, h_admin1):
@@ -332,29 +346,45 @@ def test_plan_ideas_uses_strategy_only_without_plan(app, client, h_admin1):
 def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admin2, h_member1, install_llm):
     p = create_project(client, h_admin1, name="研究战略项目")
     g = create_goal(client, h_admin1, p["id"], name="战略目标", target=[99.9, None, None], concurrency=1)
+    other = create_project(client, h_admin1, name="研究战略另一项目")
+    other_goal = create_goal(client, h_admin1, other["id"], name="他项目目标", target=[99.9, None, None], concurrency=1)
     pid, gid = p["id"], g["id"]
     base = f"/api/v1/projects/{pid}/strategy"
+    q = {"goal_id": gid}
+
+    # goal_id 必填：总览、状态、生成缺失 goal_id 均为 422
+    assert client.get(base, headers=h_admin1).status_code == 422
+    assert client.get(f"{base}/status", headers=h_admin1).status_code == 422
+    assert client.post(f"{base}/generate", headers=h_admin1).status_code == 422
+    assert client.post(f"{base}/generate", headers=h_admin1, json={}).status_code == 422
 
     # 初始总览
-    r = client.get(base, headers=h_admin1)
+    r = client.get(base, headers=h_admin1, params=q)
     assert r.status_code == 200, r.text
     ov = r.json()
+    assert ov["goal_id"] == gid and "legacy" not in json.dumps(ov)
     assert ov["latest"] is None and ov["last_run"] is None and ov["history"] == []
     assert ov["job"]["running"] is False and ov["job"]["finished"] is False
+    assert list(ov["stagnation"].keys()) == [str(gid)]
     assert ov["stagnation"][str(gid)]["threshold"] == 10
     assert ov["stagnation"][str(gid)]["streak"] == 0
-    assert client.get(f"{base}/status", headers=h_admin1).json()["running"] is False
+    assert client.get(f"{base}/status", headers=h_admin1, params=q).json()["running"] is False
 
     # 未配置 Agent → 409
-    r = client.post(f"{base}/generate", headers=h_admin1)
+    r = client.post(f"{base}/generate", headers=h_admin1, json=q)
     assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
 
+    # 目标不属于项目 → 404
+    assert client.get(base, headers=h_admin1, params={"goal_id": other_goal["id"]}).status_code == 404
+    assert client.get(f"{base}/status", headers=h_admin1, params={"goal_id": other_goal["id"]}).status_code == 404
+    assert client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": other_goal["id"]}).status_code == 404
+
     # 非属主/跨企业不可见
-    assert client.get(base, headers=h_admin2).status_code == 404
-    assert client.post(f"{base}/generate", headers=h_admin2).status_code == 404
-    assert client.get(base, headers=h_member1).status_code == 404
-    assert client.post(f"{base}/generate", headers=h_member1).status_code == 404
-    assert client.get(f"{base}/status", headers=h_member1).status_code == 404
+    assert client.get(base, headers=h_admin2, params=q).status_code == 404
+    assert client.post(f"{base}/generate", headers=h_admin2, json=q).status_code == 404
+    assert client.get(base, headers=h_member1, params=q).status_code == 404
+    assert client.post(f"{base}/generate", headers=h_member1, json=q).status_code == 404
+    assert client.get(f"{base}/status", headers=h_member1, params=q).status_code == 404
 
     configure_agent(client, h_admin1, model="director-model", context_tokens=32000)
     seen: list[dict] = []
@@ -364,78 +394,82 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
         return httpx.Response(200, json=chat_body(strategy_json(gid), model="director-model"))
 
     install_llm(handler)
-    r = client.post(f"{base}/generate", headers=h_admin1)
+    r = client.post(f"{base}/generate", headers=h_admin1, json=q)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["running"] is True and body["already"] is False
-    st = _wait_status(client, h_admin1, pid)
+    st = _wait_status(client, h_admin1, pid, goal_id=gid)
     assert st["running"] is False and st["error"] == "" and st["finished"] is True
 
-    ov = client.get(base, headers=h_admin1).json()
+    ov = client.get(base, headers=h_admin1, params=q).json()
     latest = ov["latest"]
     assert latest is not None and latest["version"] == 1 and latest["status"] == "ok"
-    assert latest["project_id"] == pid and latest["model"] == "director-model"
+    assert latest["project_id"] == pid and latest["goal_id"] == gid and latest["model"] == "director-model"
     assert latest["provider"] == "api.example.invalid"
     assert latest["summary"].startswith("项目整体稳步推进")
     assert latest["diagnosis"] and latest["hypotheses"] and latest["next_steps"]
     assert latest["goals"][0]["goal_id"] == gid
     assert latest["goals"][0]["ideas"][0]["kind"] == 2
-    assert "prompt" not in latest and "response" not in latest
+    assert "prompt" not in latest and "response" not in latest and "legacy" not in latest
     assert ov["last_run"]["id"] == latest["id"]
     assert len(ov["history"]) == 1 and "diagnosis" not in ov["history"][0]
 
-    # 请求内容：用户公共规则 + 研究总监规则 + JSON 约束 + 项目上下文与 schema
+    # 请求内容：用户公共规则 + 目标研究总监规则 + JSON 约束 + 该目标上下文与 schema
     req = seen[0]
     sys_text = req["messages"][0]["content"]
     user_text = req["messages"][1]["content"]
     assert "你是测试公共规则" in sys_text and "研究总监" in sys_text and "只输出一个合法的 JSON 对象" in sys_text
+    assert f"goal_id={gid}" in sys_text
     assert req["response_format"] == {"type": "json_object"}
     assert "【研究总监】" in user_text and "战略目标" in user_text
     assert "方向台账" in user_text and "停滞检测" in user_text and "历史实验总结" in user_text
-    assert "上一版战略摘要" in user_text
+    assert "上一版战略摘要" in user_text and "他项目目标" not in user_text
 
     # 第二版：版本递增，上下文带上一版摘要
     seen.clear()
-    r = client.post(f"{base}/generate", headers=h_admin1)
+    r = client.post(f"{base}/generate", headers=h_admin1, json=q)
     assert r.status_code == 200
-    _wait_status(client, h_admin1, pid)
-    ov = client.get(base, headers=h_admin1).json()
+    _wait_status(client, h_admin1, pid, goal_id=gid)
+    ov = client.get(base, headers=h_admin1, params=q).json()
     assert ov["latest"]["version"] == 2
     assert [h["version"] for h in ov["history"]] == [2, 1]
     assert "上一版战略摘要" in seen[0]["messages"][1]["content"]
 
-    # 同一项目已有任务在跑时复用（already=True）
+    # 同一 (项目, 目标) 已有任务在跑时复用（already=True）
     with app.state.session_factory() as db:
         user = db.get(User, _me(client, h_admin1)["id"])
-        rd._strategy_jobs[pid] = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
+        rd._strategy_jobs[(pid, gid)] = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
         try:
-            reused = rd.start_strategy_async(app.state, user, pid, app.state.settings, transport=app.state.llm_transport)
+            reused = rd.start_strategy_async(
+                app.state, user, pid, app.state.settings, goal_id=gid, transport=app.state.llm_transport,
+            )
             assert reused["running"] is True and reused["already"] is True
         finally:
-            rd._strategy_jobs.pop(pid, None)
+            rd._strategy_jobs.pop((pid, gid), None)
 
     # 模型调用失败：写 error 行（version 3）、仍返回 502 语义，latest 保持上一版 ok
     with app.state.session_factory() as db:
         user = db.get(User, _me(client, h_admin1)["id"])
         install_llm(lambda request: httpx.Response(500, json={"error": {"message": "director exploded"}}))
         with pytest.raises(HTTPException) as ei:
-            rd.generate_strategy(db, user, pid, app.state.settings, transport=app.state.llm_transport)
+            rd.generate_strategy(db, user, pid, app.state.settings, goal_id=gid, transport=app.state.llm_transport)
         assert ei.value.status_code == 502
         assert ei.value.detail.startswith("研究总监生成失败：") and "director exploded" in ei.value.detail
 
         # 模型返回非法 JSON 同样写 error 行并 502
         install_llm(lambda request: httpx.Response(200, json=chat_body("抱歉，我无法输出 JSON")))
         with pytest.raises(HTTPException) as ei2:
-            rd.generate_strategy(db, user, pid, app.state.settings, transport=app.state.llm_transport)
+            rd.generate_strategy(db, user, pid, app.state.settings, goal_id=gid, transport=app.state.llm_transport)
         assert ei2.value.status_code == 502 and "研究总监生成失败：" in ei2.value.detail
 
-    ov = client.get(base, headers=h_admin1).json()
+    ov = client.get(base, headers=h_admin1, params=q).json()
     assert ov["latest"]["version"] == 2  # 最新 ok 仍是第二版
     assert ov["last_run"]["status"] == "error" and ov["last_run"]["version"] == 4
     assert "director exploded" in ov["history"][1]["error"]  # history: v4 error, v3 error, v2, v1
     assert [h["version"] for h in ov["history"]] == [4, 3, 2, 1]
     with app.state.session_factory() as db:
-        rows = db.query(ProjectStrategy).filter_by(project_id=pid).order_by(ProjectStrategy.version).all()
+        rows = (db.query(ProjectStrategy).filter_by(project_id=pid, goal_id=gid)
+                .order_by(ProjectStrategy.version).all())
         assert [r.version for r in rows] == [1, 2, 3, 4]
         assert rows[0].model == "director-model" and rows[0].result["summary"]
         assert rows[0].prompt and rows[0].response
@@ -443,9 +477,9 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
 
     # 共享后成员可读总览与状态，但不能生成
     client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
-    assert client.get(base, headers=h_member1).status_code == 200
-    assert client.get(f"{base}/status", headers=h_member1).status_code == 200
-    assert client.post(f"{base}/generate", headers=h_member1).status_code == 403
+    assert client.get(base, headers=h_member1, params=q).status_code == 200
+    assert client.get(f"{base}/status", headers=h_member1, params=q).status_code == 200
+    assert client.post(f"{base}/generate", headers=h_member1, json=q).status_code == 403
 
 # ---------- 6. coordinator_tools：write_plan 移除，read_strategy 只读 ----------
 def test_coordinator_tools_plan_and_strategy_are_separate(app, client, h_admin1, h_admin2):
@@ -502,7 +536,7 @@ def test_coordinator_tools_plan_and_strategy_are_separate(app, client, h_admin1,
         assert ok
         strategy = json.loads(data)
         assert strategy["version"] == 1 and strategy["model"] == "director-model"
-        assert strategy["summary"] == "项目级摘要" and strategy["diagnosis"] == "诊断"
+        assert strategy["summary"] == "目标级摘要" and strategy["diagnosis"] == "诊断"
         assert strategy["goal"]["focus"] == "聚焦学习率衰减"
         assert strategy["goal"]["ideas"][0]["title"] == "学习率衰减"
         # read_plan 仍只返回本目标计划，不回退到研究战略
@@ -530,7 +564,7 @@ def test_read_plan_returns_no_strategy_when_plan_missing(app, client, h_admin1):
         payload = json.loads(data)
         assert ok and payload["exists"] is False
         assert payload["summary"] == "" and payload["ideas"] == []
-        assert "战略方向" not in data and "项目级摘要" not in data
+        assert "战略方向" not in data and "目标级摘要" not in data
         ok, _msg, data = execute(db, user, gid, "read_strategy", {})
         strategy = json.loads(data)
         assert ok and strategy is not None and strategy["version"] == 1
@@ -544,12 +578,11 @@ def test_plan_ideas_keeps_plan_candidates_when_strategy_misses_goal(app, client,
     _add_plan(app, gid, ideas=[
         {"title": "计划方向", "direction": "几何增强", "kind": 0, "change": "计划改动"},
     ])
-    _add_strategy(app, p, [], ideas=[])  # 战略未覆盖本目标
     with app.state.session_factory() as db:
-        assert rd.strategy_for_goal(db, gid)["goal"] is None
+        assert rd.strategy_for_goal(db, gid) is None
         ideas = agent.plan_ideas(db, gid)
         assert [i["title"] for i in ideas] == ["计划方向"]
-        # 派发候选仍非空：即使战略未覆盖本目标，也不会落到“没有本目标的条目”提示
+        # 派发候选仍非空：即使该目标没有研究战略，也不会落到“没有本目标的条目”提示
         assert len(agent.plan_ideas(db, gid)) == 1
 
 
@@ -636,3 +669,172 @@ def test_coordinator_dispatch_includes_strategy_focus_and_avoid(app, client, h_a
         assert "加入余弦退火调度" in prompt
     finally:
         app.state.settings.llm_agents_enabled = False
+
+
+# ---------- 8. 目标级研究战略（独立版本、严格隔离、任务隔离） ----------
+def test_goal_strategy_generation_independent_versions(client, app, h_admin1, install_llm):
+    configure_agent(client, h_admin1, model="director-model", context_tokens=32000)
+    p = create_project(client, h_admin1, name="目标战略项目")
+    ga = create_goal(client, h_admin1, p["id"], name="目标甲-准确率", target=[99.9, None, None], concurrency=1)
+    gb = create_goal(client, h_admin1, p["id"], name="目标乙-延迟", target=[None, None, 20.0], concurrency=1)
+    other = create_project(client, h_admin1, name="目标战略另一项目")
+    other_goal = create_goal(client, h_admin1, other["id"], name="他项目目标", target=[99.9, None, None], concurrency=1)
+    pid, aid, bid = p["id"], ga["id"], gb["id"]
+    base = f"/api/v1/projects/{pid}/strategy"
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        sys_text = payload["messages"][0]["content"]
+        if f"goal_id={aid}" in sys_text:
+            gid, summary = aid, "目标甲战略摘要"
+        else:
+            gid, summary = bid, "目标乙战略摘要"
+        return httpx.Response(200, json=chat_body(
+            strategy_json(gid, summary=summary), model="director-model",
+        ))
+
+    install_llm(handler)
+
+    # 目标级总览初始为空
+    ov = client.get(base, headers=h_admin1, params={"goal_id": aid}).json()
+    assert ov["goal_id"] == aid and ov["latest"] is None and ov["last_run"] is None and ov["history"] == []
+    assert list(ov["stagnation"].keys()) == [str(aid)]
+
+    # 生成目标甲 v1
+    r = client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": aid})
+    assert r.status_code == 200, r.text
+    st = _wait_status(client, h_admin1, pid, goal_id=aid)
+    assert st["finished"] is True and st["running"] is False and st["error"] == ""
+    ov_a = client.get(base, headers=h_admin1, params={"goal_id": aid}).json()
+    assert ov_a["latest"]["version"] == 1 and ov_a["latest"]["goal_id"] == aid
+    assert "legacy" not in ov_a["latest"]
+    assert ov_a["latest"]["summary"] == "目标甲战略摘要"
+    assert [g["goal_id"] for g in ov_a["latest"]["goals"]] == [aid]
+    assert ov_a["last_run"]["id"] == ov_a["latest"]["id"]
+
+    # 目标级提示包含目标完整上下文与兄弟目标简要列表，不包含兄弟目标完整战略
+    req_a = seen[-1]
+    user_a = req_a["messages"][1]["content"]
+    assert "目标甲-准确率" in user_a and "其他目标" in user_a and "目标乙-延迟" in user_a
+    assert "方向台账" in user_a and "停滞检测" in user_a and "历史实验总结" in user_a
+    assert "上一版战略摘要" in user_a
+    assert "目标乙-延迟" not in req_a["messages"][0]["content"]
+    assert "目标研究战略" in req_a["messages"][0]["content"]
+
+    # 生成目标乙 v1（独立从 1 开始），再生成目标甲 v2
+    client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": bid})
+    _wait_status(client, h_admin1, pid, goal_id=bid)
+    client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": aid})
+    _wait_status(client, h_admin1, pid, goal_id=aid)
+
+    ov_a = client.get(base, headers=h_admin1, params={"goal_id": aid}).json()
+    ov_b = client.get(base, headers=h_admin1, params={"goal_id": bid}).json()
+    assert ov_a["latest"]["version"] == 2 and ov_a["latest"]["summary"] == "目标甲战略摘要"
+    assert [h["version"] for h in ov_a["history"]] == [2, 1]
+    assert ov_b["latest"]["version"] == 1 and ov_b["latest"]["summary"] == "目标乙战略摘要"
+    assert [h["version"] for h in ov_b["history"]] == [1]
+    assert ov_a["latest"]["id"] != ov_b["latest"]["id"]
+    assert "目标乙战略摘要" not in json.dumps(ov_a, ensure_ascii=False)
+    assert "目标甲战略摘要" not in json.dumps(ov_b, ensure_ascii=False)
+
+    # 缺失 goal_id 一律 422，不存在“项目级总览”
+    assert client.get(base, headers=h_admin1).status_code == 422
+    assert client.get(f"{base}/status", headers=h_admin1).status_code == 422
+    assert client.post(f"{base}/generate", headers=h_admin1, json={}).status_code == 422
+
+    # 目标级任务状态按目标隔离
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        rd._strategy_jobs[(pid, aid)] = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
+        try:
+            assert rd.strategy_job_status(pid, aid)["running"] is True
+            assert rd.strategy_job_status(pid, bid)["running"] is False
+            with pytest.raises(TypeError):
+                rd.strategy_job_status(pid)
+            with pytest.raises(HTTPException) as ei:
+                rd.start_strategy_async(
+                    app.state, user, pid, app.state.settings, goal_id=other_goal["id"],
+                    transport=app.state.llm_transport,
+                )
+            assert ei.value.status_code == 404
+        finally:
+            rd._strategy_jobs.pop((pid, aid), None)
+
+    # 非法 goal_id：生成/总览/状态均 404
+    assert client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": other_goal["id"]}).status_code == 404
+    assert client.get(base, headers=h_admin1, params={"goal_id": other_goal["id"]}).status_code == 404
+    assert client.get(f"{base}/status", headers=h_admin1, params={"goal_id": other_goal["id"]}).status_code == 404
+    assert client.get(base, headers=h_admin1, params={"goal_id": 999999}).status_code == 404
+
+    # 审计记录包含 goal_id
+    with app.state.session_factory() as db:
+        logs = db.query(AuditLog).filter_by(action="project.strategy").order_by(AuditLog.id).all()
+        goal_logs = [row for row in logs if row.detail.get("goal_id") == aid]
+        assert goal_logs and all(row.detail["project_id"] == pid for row in goal_logs)
+        rows = db.query(ProjectStrategy).filter_by(project_id=pid, goal_id=aid).all()
+        assert sorted(r.version for r in rows) == [1, 2]
+        assert all(r.result["goals"][0]["goal_id"] == aid for r in rows)
+
+
+def test_goal_strategy_ignores_null_goal_rows_and_stays_isolated(client, app, h_admin1, install_llm):
+    """goal_id IS NULL 的历史项目级战略行不再被读取/提取/合并。"""
+    configure_agent(client, h_admin1, model="director-model", context_tokens=32000)
+    p = create_project(client, h_admin1, name="目标战略严格项目")
+    ga = create_goal(client, h_admin1, p["id"], name="严格目标甲", target=[99.9, None, None], concurrency=1)
+    gb = create_goal(client, h_admin1, p["id"], name="严格目标乙", target=[None, None, 20.0], concurrency=1)
+    pid, aid, bid = p["id"], ga["id"], gb["id"]
+    base = f"/api/v1/projects/{pid}/strategy"
+
+    # 写入一条旧的项目级（goal_id=None）战略行，严格按目标读取时应完全忽略
+    with app.state.session_factory() as db:
+        project = db.get(Project, pid)
+        db.add(ProjectStrategy(
+            firm_id=project.firm_id, project_id=pid, goal_id=None, user_id=project.owner_id,
+            version=1, status="ok", provider="old", base_url="", model="old-model", error="",
+            result={
+                "summary": "旧项目级摘要", "diagnosis": "旧诊断", "hypotheses": ["旧假设"],
+                "goals": [{
+                    "goal_id": aid, "assessment": "旧目标现状", "focus": "旧目标聚焦",
+                    "ideas": [{"title": "旧思路", "direction": "学习率衰减", "kind": 2, "change": "旧改动"}],
+                    "avoid": ["旧避免"], "next_steps": ["旧动作"],
+                }],
+                "next_steps": ["旧项目动作"],
+            },
+            prompt="", response="", latency_ms=0,
+        ))
+        db.commit()
+
+    ov_a = client.get(base, headers=h_admin1, params={"goal_id": aid}).json()
+    assert ov_a["latest"] is None and ov_a["last_run"] is None and ov_a["history"] == []
+    ov_b = client.get(base, headers=h_admin1, params={"goal_id": bid}).json()
+    assert ov_b["latest"] is None
+    with app.state.session_factory() as db:
+        assert rd.latest_ok_strategy(db, pid, aid) is None
+        assert rd.strategy_for_goal(db, aid) is None
+        assert rd.strategy_for_goal(db, bid) is None
+
+    # 生成目标甲独立战略：版本从 1 开始，内容不混入旧项目级行
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=chat_body(
+            strategy_json(aid, summary="新目标甲摘要"), model="director-model",
+        ))
+
+    install_llm(handler)
+    client.post(f"{base}/generate", headers=h_admin1, json={"goal_id": aid})
+    _wait_status(client, h_admin1, pid, goal_id=aid)
+    ov_a = client.get(base, headers=h_admin1, params={"goal_id": aid}).json()
+    assert ov_a["latest"]["version"] == 1 and ov_a["latest"]["goal_id"] == aid
+    assert ov_a["latest"]["summary"] == "新目标甲摘要"
+    assert "旧项目级摘要" not in json.dumps(ov_a, ensure_ascii=False)
+    with app.state.session_factory() as db:
+        sa = rd.strategy_for_goal(db, aid)
+        assert sa["scope"] == "goal" and "legacy" not in sa
+        assert sa["version"] == 1 and sa["summary"] == "新目标甲摘要"
+        assert sa["goal"]["goal_id"] == aid
+        # 目标乙没有自己的目标级战略：仍为 None，不提取旧项目级行
+        assert rd.strategy_for_goal(db, bid) is None
+        # 旧项目级行仍留在库中但被所有读取路径忽略
+        rows = db.query(ProjectStrategy).filter_by(project_id=pid).order_by(ProjectStrategy.id).all()
+        assert [(r.goal_id, r.version) for r in rows] == [(None, 1), (aid, 1)]

@@ -49,13 +49,17 @@ SUMMARY_SHARE = 0.30
 DIRECTOR_CHAT_ROLE_RULE = (
     "你是项目级研究总监，负责从更高维度与用户讨论研究方向、跨实验假设、"
     "是否陷入局部最优或重复循环、目标之间的取舍与资源分配。\n"
-    "回答必须基于上下文中的项目数据（全部目标概况、最新研究战略、方向台账与停滞统计等），"
+    "每个目标都有各自独立版本化的目标级研究战略。\n"
+    "回答必须基于上下文中的项目数据（全部目标概况、当前目标研究战略、方向台账与停滞统计等），"
     "明确区分事实与推测，不编造实验、指标或结论；需要核实细节时，可调用工具 "
     "read_strategy、list_goals、get_goal_experiments。\n"
-    "你还可以调用 write_strategy 写入一版新的项目研究战略（生成新版本）；仅在用户明确要求或同意更新研究战略时调用，"
+    "你还可以调用 write_strategy 写入一版新的目标研究战略（生成新版本）；仅在用户明确要求或同意更新研究战略时调用，"
     "调用前先 read_strategy 了解最新战略，只传需要修改的字段或目标（未传的沿用最新版本，"
     "某目标的 ideas 传入会整体替换该目标候选思路），写入后告知用户新版本号。\n"
-    "你不能直接启停实验或修改目标；如用户需要，也可提示用户在项目页面点击「研究总监生成战略」。\n"
+    "read_strategy / write_strategy 必须针对某个目标：默认针对当前查看目标（可用 goal_id 显式指定其他目标）；"
+    "目标级写入只修改该目标的研究战略，goals 数组只包含该目标；"
+    "若既没有当前查看目标也未提供 goal_id，工具会报错，应先向用户确认目标。"
+    "你不能直接启停实验或修改目标；如用户需要，也可提示用户在目标详情页点击「研究总监生成战略」。\n"
     "对话为项目级共享，覆盖项目全部目标；上下文会给出用户当前查看的目标（若有，见「当前查看目标」）；"
     "用户说「这个目标/当前目标」时默认指它。读写战略涉及目标时用 goal_id 明确指明；"
     "write_strategy 未明确指定其他目标时默认写入当前查看目标，只修改用户要求的目标/字段，不要误改其他目标；"
@@ -112,15 +116,19 @@ def _tool(name: str, description: str, fields: dict, required=()) -> dict:
 TOOLS = [
     _tool(
         "read_strategy",
-        "只读读取本项目最新一版研究战略（完整结果：摘要、诊断、跨实验假设、各目标评估/聚焦/候选思路/应避免事项/后续动作、项目后续动作）",
-        {},
+        "只读读取指定目标的研究战略（完整结果：摘要、诊断、跨实验假设、该目标评估/聚焦/候选思路/应避免事项/后续动作、后续动作）。"
+        "默认读取当前查看目标的研究战略，可用 goal_id 指定其他目标；若既没有当前查看目标也未传 goal_id 则报错",
+        {"goal_id": NUMBER},
     ),
     _tool(
         "write_strategy",
-        "写入一版新的项目研究战略（生成新版本 vN；后续派发会参考目标的聚焦、候选思路与应避免事项）。"
+        "写入指定目标的一版新的研究战略（生成新版本 vN；后续派发会参考目标的聚焦、候选思路与应避免事项）。"
+        "默认写入当前查看目标的研究战略，可用 goal_id 指定其他目标；只修改该目标的研究战略，"
+        "goals 数组只能包含该目标；若既没有当前查看目标也未传 goal_id 则报错。"
         "建议先调用 read_strategy 了解最新战略；只需传要修改的字段或目标，未传的字段/目标沿用最新版本；"
         "某目标的 ideas 传入时会整体替换该目标的候选思路。仅在用户明确要求更新研究战略时调用，不要擅自改写",
         {
+            "goal_id": NUMBER,
             "summary": TEXT,
             "diagnosis": TEXT,
             "hypotheses": {"type": "array", "items": TEXT},
@@ -215,14 +223,28 @@ def _resolve_current_goal(db: Session, project: Project, goal_id) -> Goal | None
     return db.scalar(select(Goal).where(Goal.id == goal_id, Goal.project_id == project.id))
 
 
-def _latest_strategy(db: Session, project_id: int) -> dict | None:
-    row = research_director.latest_ok_strategy(db, project_id)
-    if row is None:
-        return None
-    return research_director.strategy_dto(row)
+def _effective_goal(
+    db: Session, project: Project, args: dict, current_goal_id: int | None
+) -> Goal:
+    """解析工具调用的生效目标：显式 goal_id 优先（非法则报错），否则用当前查看目标（非法视为未指定）；都必须有目标。"""
+    raw = args.get("goal_id")
+    if raw is not None:
+        if type(raw) is not int or raw < 1:
+            raise ValueError("goal_id 必须为正整数")
+        goal = db.scalar(select(Goal).where(Goal.id == raw, Goal.project_id == project.id))
+        if goal is None:
+            raise ValueError("当前项目中未找到目标")
+        return goal
+    goal = _resolve_current_goal(db, project, current_goal_id)
+    if goal is None:
+        raise ValueError("请先指定目标 goal_id")
+    return goal
 
 
-def execute(db: Session, user: User, project: Project, name: str, args: dict) -> tuple[bool, str, str]:
+def execute(
+    db: Session, user: User, project: Project, name: str, args: dict, *,
+    current_goal_id: int | None = None,
+) -> tuple[bool, str, str]:
     """执行研究总监工具，返回 (ok, summary, body)。项目与 actor 来自服务端而非模型参数。"""
     try:
         db.expire_all()
@@ -230,18 +252,22 @@ def execute(db: Session, user: User, project: Project, name: str, args: dict) ->
         if name not in FIELDS or args.keys() - FIELDS[name].keys():
             raise ValueError("未知工具或参数")
         if name == "read_strategy":
-            data = _latest_strategy(db, project.id)
-            if data is None:
-                return True, "本项目尚未生成研究战略", ""
-            return True, f"最新研究战略 v{data.get('version')}", json_dumps(data)
+            goal = _effective_goal(db, project, args, current_goal_id)
+            row = research_director.latest_ok_strategy(db, project.id, goal.id)
+            if row is None:
+                return True, "该目标尚未生成研究战略", ""
+            data = research_director.strategy_dto(row)
+            return True, f"目标「{goal.name}」最新研究战略 v{data.get('version')}", json_dumps(data)
         if name == "write_strategy":
-            patch = {k: v for k, v in args.items() if k != "purpose"}
+            goal = _effective_goal(db, project, args, current_goal_id)
+            patch = {k: v for k, v in args.items() if k not in ("purpose", "goal_id")}
             cfg = agent._cfg(db, project.owner_id)
             row = research_director.write_strategy_version(
                 db,
                 user,
                 project,
                 patch,
+                goal_id=goal.id,
                 source="director_chat",
                 provider=agent.provider_name(cfg.base_url) if cfg else "",
                 base_url=cfg.base_url if cfg else "",
@@ -249,7 +275,7 @@ def execute(db: Session, user: User, project: Project, name: str, args: dict) ->
             )
             return (
                 True,
-                f"已写入研究战略 v{row.version}",
+                f"已写入目标「{goal.name}」研究战略 v{row.version}",
                 json_dumps(research_director.strategy_dto(row)),
             )
         if name == "list_goals":
@@ -322,21 +348,25 @@ def build_context(
     summary_tokens = None
     if limit:
         summary_tokens = max(120, int(limit * SUMMARY_SHARE) // max(1, len(goals)))
+    current_goal = _resolve_current_goal(db, project, current_goal_id)
     # 不把 settings/transport 传给历史总结：这里只读取缓存或规则总结，避免在对话回合中额外发起模型调用
     ctx = research_director._project_context(
-        db, project, None, None, summary_tokens=summary_tokens
+        db, project, None, None, summary_tokens=summary_tokens,
+        goal_id=current_goal.id if current_goal is not None else None,
     )
     ctx["目标摘要"] = [_goal_summary(db, g) for g in goals]
     ctx["目标停滞统计"] = {str(g.id): research_director.stagnation_stats(db, g) for g in goals}
-    current_goal = _resolve_current_goal(db, project, current_goal_id)
     if current_goal is None:
         ctx["当前查看目标"] = None
+        latest = None
     else:
         ctx["当前查看目标"] = {
             **_goal_summary(db, current_goal),
             "说明": "用户当前正在目标详情页查看此目标；用户说「这个目标/当前目标」时默认指它。",
         }
-    latest = _latest_strategy(db, project.id)
+        # 只展示当前查看目标自己的研究战略；无当前目标则不展示任何目标的战略
+        row = research_director.latest_ok_strategy(db, project.id, current_goal.id)
+        latest = research_director.strategy_dto(row) if row is not None else None
     if latest is None:
         ctx["最新研究战略"] = None
     else:
@@ -344,6 +374,8 @@ def build_context(
             "版本": latest.get("version"),
             "模型": latest.get("model") or "",
             "时间": latest.get("created_at") or "",
+            "范围": f"目标 {current_goal.id}",
+            "目标ID": current_goal.id,
             "摘要": clip_text(str(latest.get("summary") or ""), 300),
             "诊断": clip_text(str(latest.get("diagnosis") or ""), 500),
             "跨实验假设": [clip_text(str(h), 120) for h in (latest.get("hypotheses") or [])[:6]],
@@ -369,12 +401,16 @@ def build_context(
         }
     ctx["研究总监对话说明"] = (
         "以上为项目最新状态快照；本对话为项目级共享，覆盖项目全部目标。"
+        "每个目标都有各自独立版本化的目标级研究战略；上下文「最新研究战略」在查看目标时只展示该目标的战略"
+        "（标记范围与目标ID），未查看目标时为 null。"
         "若上下文包含「当前查看目标」，表示用户当前正在查看该目标，用户说「这个目标/当前目标」时默认指它；"
-        "调用 write_strategy 时用 goals[].goal_id 指明目标，用户未明确指定其他目标时默认写入当前查看目标，"
-        "且只修改用户要求的目标/字段，不要误改其他目标；若没有当前查看目标而用户指代不明，应先向用户确认目标。"
+        "read_strategy / write_strategy 必须针对某个目标：默认针对当前查看目标，也可用 goal_id 显式指定其他目标；"
+        "write_strategy 未明确指定其他目标时默认写入当前查看目标；"
+        "目标级写入时 goals 数组只包含该目标，只修改用户要求的目标/字段，不要误改其他目标；"
+        "若没有当前查看目标且未指定 goal_id，工具会报错，应先向用户确认目标。"
         "用户明确要求更新研究战略时，可调用 write_strategy 写入新版本"
         "（未传的字段或目标沿用最新版本，仅在用户明确要求或同意时调用）。"
-        "也可提示用户在项目页面点击「研究总监生成战略」。"
+        "也可提示用户在目标详情页点击「研究总监生成战略」。"
     )
     return ctx
 
@@ -800,7 +836,9 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 purpose = _tool_purpose(args)
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args, "purpose": purpose}
                 if name in FIELDS:
-                    ok, summary, body = execute(db, user, project, name, args)
+                    ok, summary, body = execute(
+                        db, user, project, name, args, current_goal_id=current_goal_id,
+                    )
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
                 out = (summary + "\n\n" + body) if body else summary

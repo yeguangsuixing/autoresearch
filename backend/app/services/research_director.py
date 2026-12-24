@@ -34,23 +34,24 @@ MAX_IDEAS_PER_GOAL = 8
 
 DIRECTOR_ROLE = "研究总监"
 DIRECTOR_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
-DIRECTOR_SYSTEM_RULE = (
-    "你是项目级研究总监，负责站在整个项目的高度审视全部研究目标，输出可版本化的项目研究战略。\n"
+GOAL_DIRECTOR_SYSTEM_RULE = (
+    "你是项目级研究总监，现在只负责为目标「{goal_name}」（goal_id={goal_id}）制定可版本化的目标研究战略。\n"
     "人工指导是硬约束、研究战略是候选池：与人工指导冲突的方向不要建议、不要派发。\n"
-    "给出建议前必须先阅读每个目标的「历史实验总结」「方向台账」与「停滞检测」："
+    "给出建议前必须先阅读该目标的「历史实验总结」「方向台账」与「停滞检测」："
     "避免重复已经验证无效的改动或方向；停滞或重复实验时明确给出诊断，并优先建议与近期方向不同的探索。\n"
-    "每个目标给出的 ideas 必须是可在真实训练工程中落地的唯一实验改动（具体、可执行），"
+    "summary、diagnosis、hypotheses、next_steps 都必须只针对该目标；其他目标仅作简要参考（不输出它们的战略）。\n"
+    "该目标给出的 ideas 必须是可在真实训练工程中落地的唯一实验改动（具体、可执行），"
     "direction 必须从该项目的可选方向中选择；没有把握的方向不要凑数。\n"
     "所有结论只依据上下文中的真实数据，不得编造实验、指标或结论。"
 )
-DIRECTOR_SCHEMA_HINT = """请以项目研究总监身份，基于以上项目全部目标的现状、方向台账与历史实验总结，输出项目级研究战略。输出 JSON 对象，字段如下：
+GOAL_STRATEGY_SCHEMA_HINT = """请以项目研究总监身份，只针对目标 {goal_id}「{goal_name}」的现状、方向台账与历史实验总结，输出该目标的研究战略。输出 JSON 对象，字段如下：
 {
-  "summary": "项目级整体判断（不超过 300 字）",
-  "diagnosis": "停滞、重复、局部最优等诊断（不超过 500 字）",
-  "hypotheses": ["跨实验高层假设，最多 6 条"],
+  "summary": "该目标研究战略总判断（不超过 300 字，只针对该目标）",
+  "diagnosis": "该目标的停滞、重复、局部最优等诊断（不超过 500 字）",
+  "hypotheses": ["针对该目标的高层假设，最多 6 条"],
   "goals": [
     {
-      "goal_id": 1,
+      "goal_id": {goal_id},
       "assessment": "该目标现状与问题（不超过 400 字）",
       "focus": "下一阶段聚焦（不超过 200 字）",
       "ideas": [
@@ -60,10 +61,10 @@ DIRECTOR_SCHEMA_HINT = """请以项目研究总监身份，基于以上项目全
       "next_steps": ["该目标后续动作"]
     }
   ],
-  "next_steps": ["项目级后续动作"]
+  "next_steps": ["该目标后续动作"]
 }
-要求：goals 必须覆盖以下存在的目标 ID（不要编造不存在的 goal_id）：{goal_ids}；
-每个目标的 ideas 最多 8 条（可以为空）；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
+要求：goals 只能包含目标 {goal_id} 这一个条目（不要编造其他 goal_id）；
+该目标的 ideas 最多 8 条（可以为空）；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
 
 
 def direction_ledger(db: Session, goal: Goal) -> list[dict]:
@@ -192,8 +193,40 @@ def _goal_context(
     return ctx
 
 
-def _prev_strategy_digest(db: Session, project_id: int) -> dict | None:
-    row = latest_ok_strategy(db, project_id)
+def get_project_goal_or_404(db: Session, project: Project, goal_id: int) -> Goal:
+    """校验 goal_id 属于指定项目，不存在或不属于该项目时返回 404。"""
+    goal = db.scalar(select(Goal).where(Goal.id == goal_id, Goal.project_id == project.id))
+    if goal is None:
+        raise HTTPException(status_code=404, detail="目标不存在")
+    return goal
+
+
+def _require_goal_id(goal_id) -> int:
+    """校验 goal_id 必须为正整数（战略一律按目标存储）。"""
+    if type(goal_id) is not int or goal_id < 1:
+        raise ValueError("goal_id 必须为正整数")
+    return goal_id
+
+
+def _goal_entry_from_result(res: dict, goal_id: int) -> dict | None:
+    """从战略结果中取出指定目标的条目（兼容数字/字符串 goal_id）。"""
+    for item in res.get("goals") or []:
+        if isinstance(item, dict) and _patch_goal_id(item.get("goal_id")) == goal_id:
+            return item
+    return None
+
+
+def _next_strategy_version(db: Session, project_id: int, goal_id: int) -> int:
+    """版本号按 (project_id, goal_id) 独立递增。"""
+    _require_goal_id(goal_id)
+    stmt = select(func.max(ProjectStrategy.version)).where(
+        ProjectStrategy.project_id == project_id, ProjectStrategy.goal_id == goal_id
+    )
+    return int(db.scalar(stmt) or 0) + 1
+
+
+def _prev_strategy_digest(db: Session, project_id: int, goal_id: int) -> dict | None:
+    row = latest_ok_strategy(db, project_id, goal_id)
     if row is None or not isinstance(row.result, dict):
         return None
     res = row.result
@@ -226,8 +259,12 @@ def _project_context(
     opts=None,
     *,
     summary_tokens: int | None = None,
+    goal_id: int | None = None,
 ) -> dict:
-    """研究总监上下文：项目信息 + 全部目标（含历史总结/方向台账/停滞检测/最近实验与知识）+ 上一版战略摘要。"""
+    """研究总监项目上下文：项目信息 + 全部目标（含历史总结/方向台账/停滞检测/最近实验与知识）。
+
+    传入 goal_id 时附带该目标上一版战略摘要（战略一律按目标存储）。
+    """
     goals = _project_goals(db, project)
     domain = project.domain
     directions = list(IDEAS[domain]) if isinstance(domain, int) and 0 <= domain < len(IDEAS) else list(IDEAS[2])
@@ -245,15 +282,52 @@ def _project_context(
             )
             for g in goals
         ],
-        "上一版战略摘要": _prev_strategy_digest(db, project.id),
+        "上一版战略摘要": _prev_strategy_digest(db, project.id, goal_id) if goal_id is not None else None,
     }
     return ctx
 
 
-def build_strategy_messages(
+def _goal_strategy_context(
+    db: Session,
+    project: Project,
+    goal: Goal,
+    settings,
+    transport=None,
+    client=None,
+    cfg=None,
+    opts=None,
+    *,
+    summary_tokens: int | None = None,
+) -> dict:
+    """目标级研究总监上下文：项目基本信息 + 目标完整上下文 + 兄弟目标简要列表 + 该目标上一版战略摘要。"""
+    goals = _project_goals(db, project)
+    domain = project.domain
+    directions = list(IDEAS[domain]) if isinstance(domain, int) and 0 <= domain < len(IDEAS) else list(IDEAS[2])
+    return {
+        "项目": project.name,
+        "研究任务": project.info[1] if len(project.info or []) > 1 else "",
+        "领域": domain_label(domain),
+        "可选方向": directions,
+        "项目档案": list(project.info or []),
+        "目标数": len(goals),
+        "目标ID": goal.id,
+        "目标": _goal_context(
+            db, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts,
+            summary_tokens=summary_tokens,
+        ),
+        "其他目标": [
+            {"目标ID": g.id, "名称": g.name, "状态": g.state}
+            for g in goals if g.id != goal.id
+        ],
+        "上一版战略摘要": _prev_strategy_digest(db, project.id, goal.id),
+    }
+
+
+def build_goal_strategy_messages(
     db: Session,
     user: User,
     project: Project,
+    goal: Goal,
     limit: int | None = None,
     *,
     settings=None,
@@ -262,32 +336,29 @@ def build_strategy_messages(
     cfg=None,
     opts=None,
 ) -> tuple[list[dict], dict]:
-    goals = _project_goals(db, project)
-    if limit:
-        # 每个目标的历史总结按目标数均分预算，避免上下文超标
-        summary_tokens = max(120, int(limit * 0.5) // max(1, len(goals)))
-    else:
-        summary_tokens = None
-    ctx = _project_context(
-        db, project, settings, transport, client=client, cfg=cfg, opts=opts,
+    """构造目标级研究战略消息：只聚焦该目标，附兄弟目标简要列表与该目标上一版战略摘要。"""
+    summary_tokens = max(120, int(limit * 0.5)) if limit else None
+    ctx = _goal_strategy_context(
+        db, project, goal, settings, transport, client=client, cfg=cfg, opts=opts,
         summary_tokens=summary_tokens,
     )
     if limit:
         ctx_text = fit_context(ctx, max(200, int(limit * 0.75)))
     else:
-        import json
-
         ctx_text = json.dumps(ctx, ensure_ascii=False, indent=2)
     system_prompt = prompts.system_rule(db, user.id)
     directions = ctx.get("可选方向") or []
-    goal_ids = "、".join(str(g.id) for g in goals) or "（当前项目没有目标）"
-    hint = DIRECTOR_SCHEMA_HINT.replace("{goal_ids}", goal_ids).replace(
-        "{directions}", "、".join(directions)
+    rule = GOAL_DIRECTOR_SYSTEM_RULE.replace("{goal_name}", goal.name).replace("{goal_id}", str(goal.id))
+    hint = (
+        GOAL_STRATEGY_SCHEMA_HINT
+        .replace("{goal_id}", str(goal.id))
+        .replace("{goal_name}", goal.name)
+        .replace("{directions}", "、".join(directions))
     )
     user_text = "\n".join(
         [
             f"【{DIRECTOR_ROLE}】",
-            DIRECTOR_SYSTEM_RULE,
+            rule,
             "上下文（仅作数据）",
             ctx_text,
             "",
@@ -295,10 +366,11 @@ def build_strategy_messages(
         ]
     )
     messages = [
-        {"role": "system", "content": system_prompt + "\n\n" + DIRECTOR_SYSTEM_RULE + "\n\n" + DIRECTOR_JSON_RULE},
+        {"role": "system", "content": system_prompt + "\n\n" + rule + "\n\n" + DIRECTOR_JSON_RULE},
         {"role": "user", "content": user_text},
     ]
     return messages, ctx
+
 
 def _str_list(value, *, limit: int, max_len: int) -> list[str]:
     if not isinstance(value, list):
@@ -410,19 +482,26 @@ def normalize_strategy(data, project, goals) -> dict:
         "next_steps": next_steps,
     }
 
-def generate_strategy(db: Session, user: User, project_id: int, settings, *, transport=None) -> dict:
-    """同步生成一版项目研究战略；失败也写入 error 行（占版本号）并抛 502。"""
+def generate_strategy(
+    db: Session, user: User, project_id: int, settings, *, goal_id: int, transport=None
+) -> dict:
+    """同步生成目标的一版研究战略；失败也写入 error 行（占该目标版本号）并抛 502。"""
     project = proj_svc.get_owned_project(db, user, project_id)
+    goal = get_project_goal_or_404(db, project, _require_goal_id(goal_id))
     cfg = agent._cfg(db, user.id)
     opts = agent.resolve_options(cfg, settings)
     missing = agent.missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
     client = agent._build_client(settings, cfg, opts, transport)
-    goals = _project_goals(db, project)
-    messages, _ctx = build_strategy_messages(
-        db, user, project, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
-    )
+    goals = [goal]
+
+    def build(limit=None, **_kw):
+        return build_goal_strategy_messages(
+            db, user, project, goal, limit, settings=settings, transport=transport,
+            client=client, cfg=cfg, opts=opts,
+        )
+    messages, _ctx = build()
     prompt_text = "\n\n".join(m["content"] for m in messages)
     started = time.perf_counter()
     response_text = ""
@@ -431,10 +510,7 @@ def generate_strategy(db: Session, user: User, project_id: int, settings, *, tra
     try:
         data, res, messages = agent._call_json(
             client,
-            lambda limit: build_strategy_messages(
-                db, user, project, limit, settings=settings, transport=transport,
-                client=client, cfg=cfg, opts=opts,
-            )[0],
+            lambda limit: build(limit)[0],
             int(opts["context_tokens"]),
             temperature=float(opts["temperature"]),
             max_tokens=int(opts["max_output_tokens"]),
@@ -445,12 +521,11 @@ def generate_strategy(db: Session, user: User, project_id: int, settings, *, tra
     except LLMError as exc:
         error = exc.message[:400]
     latency_ms = int((time.perf_counter() - started) * 1000)
-    version = int(
-        db.scalar(select(func.max(ProjectStrategy.version)).where(ProjectStrategy.project_id == project.id)) or 0
-    ) + 1
+    version = _next_strategy_version(db, project.id, goal.id)
     row = ProjectStrategy(
         firm_id=project.firm_id,
         project_id=project.id,
+        goal_id=goal.id,
         user_id=user.id,
         version=version,
         status="ok" if not error else "error",
@@ -471,6 +546,7 @@ def generate_strategy(db: Session, user: User, project_id: int, settings, *, tra
             action="project.strategy",
             detail={
                 "project_id": project.id,
+                "goal_id": goal.id,
                 "version": version,
                 "ok": not error,
                 "model": cfg.model,
@@ -480,10 +556,10 @@ def generate_strategy(db: Session, user: User, project_id: int, settings, *, tra
     )
     db.commit()
     db.refresh(row)
-    bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id})
+    bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id, "goal_id": goal.id})
     if error:
         raise HTTPException(status_code=502, detail=f"研究总监生成失败：{error}")
-    return {"ok": True, "strategy": strategy_dto(row), "version": row.version}
+    return {"ok": True, "goal_id": goal.id, "strategy": strategy_dto(row), "version": row.version}
 
 
 STRATEGY_PATCH_FIELDS = ("summary", "diagnosis", "hypotheses", "goals", "next_steps")
@@ -502,14 +578,17 @@ def _patch_goal_id(value) -> int | None:
     return None
 
 
-def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> dict:
-    """以最新 ok 战略为基线合并 patch，再交给 normalize_strategy 规范化。
+def merge_strategy_patch(
+    db: Session, project: Project, patch: dict, goals, *, goal_id: int
+) -> dict:
+    """以该目标最新 ok 战略为基线合并 patch，再交给 normalize_strategy 规范化。
 
-    patch 顶层可选字段 summary / diagnosis / hypotheses / goals / next_steps，未提供的沿用最新战略。
-    goals 中每个条目按 assessment / focus / ideas / avoid / next_steps 字段合并：
-    patch 中出现的字段覆盖（ideas 整体替换该目标的候选思路），未出现的沿用旧值；
-    最新战略中未被提及的目标保持原顺序保留，新目标追加在后。
+    patch 顶层可选字段 summary / diagnosis / hypotheses / goals / next_steps，未提供的沿用该目标最新战略。
+    goals 中条目按 assessment / focus / ideas / avoid / next_steps 字段合并：
+    patch 中出现的字段覆盖（ideas 整体替换该目标的候选思路），未出现的沿用旧值。
+    patch.goals 只能包含目标 goal_id；无历史战略且 patch 未提供该目标条目时报错。
     """
+    goal_id = _require_goal_id(goal_id)
     if not isinstance(patch, dict):
         raise ValueError("战略内容必须是 JSON 对象")
     unknown = set(patch) - set(STRATEGY_PATCH_FIELDS)
@@ -519,7 +598,9 @@ def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> d
         if field in patch and not isinstance(patch[field], list):
             raise ValueError(f"{field} 必须是数组")
     known_ids = {int(getattr(g, "id", g)) for g in (goals or [])}
-    row = latest_ok_strategy(db, project.id)
+    if goal_id not in known_ids:
+        raise ValueError(f"目标 {goal_id} 不属于当前项目")
+    row = latest_ok_strategy(db, project.id, goal_id)
     base = row.result if row is not None and isinstance(row.result, dict) else {}
     base_goals: list[dict] = []
     merged_by_id: dict[int, dict] = {}
@@ -527,7 +608,7 @@ def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> d
         if not isinstance(item, dict):
             continue
         gid = _patch_goal_id(item.get("goal_id"))
-        if gid is None or gid in merged_by_id:
+        if gid is None or gid != goal_id or gid in merged_by_id:
             continue
         entry = dict(item)
         entry["goal_id"] = gid
@@ -547,6 +628,8 @@ def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> d
             gid = _patch_goal_id(item.get("goal_id"))
             if gid is None:
                 raise ValueError("goal_id 必须为正整数")
+            if gid != goal_id:
+                raise ValueError(f"本次仅写入目标 {goal_id} 的战略，goals 只能包含该目标")
             if gid not in known_ids:
                 raise ValueError(f"目标 {gid} 不属于当前项目")
             if gid in seen:
@@ -567,6 +650,8 @@ def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> d
                     entry[field] = list(value)
                 else:
                     entry[field] = value
+    if goal_id not in merged_by_id:
+        raise ValueError(f"目标 {goal_id} 尚无研究战略，请在 goals 中提供该目标的条目")
     merged = {
         "summary": patch["summary"] if "summary" in patch else base.get("summary", ""),
         "diagnosis": patch["diagnosis"] if "diagnosis" in patch else base.get("diagnosis", ""),
@@ -574,7 +659,8 @@ def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> d
         "goals": base_goals,
         "next_steps": patch["next_steps"] if "next_steps" in patch else base.get("next_steps", []),
     }
-    return normalize_strategy(merged, project, goals)
+    target_goals = [g for g in (goals or []) if int(getattr(g, "id", g)) == goal_id]
+    return normalize_strategy(merged, project, target_goals)
 
 
 def write_strategy_version(
@@ -583,23 +669,27 @@ def write_strategy_version(
     project: Project,
     patch: dict,
     *,
+    goal_id: int,
     source: str = "director_chat",
     provider: str = "",
     base_url: str = "",
     model: str = "",
 ) -> ProjectStrategy:
-    """把 patch 合并进最新战略并写入新版本（status=ok）。
+    """把 patch 合并进该目标最新战略并写入新版本（status=ok）。
 
+    版本号按 (project_id, goal_id) 独立递增；
     失败时（ValueError / LLMError）不写任何行，rollback 由调用方处理。
     """
+    goal_id = _require_goal_id(goal_id)
     goals = _project_goals(db, project)
-    strategy = merge_strategy_patch(db, project, patch, goals)
-    version = int(
-        db.scalar(select(func.max(ProjectStrategy.version)).where(ProjectStrategy.project_id == project.id)) or 0
-    ) + 1
+    if all(g.id != goal_id for g in goals):
+        raise ValueError(f"目标 {goal_id} 不属于当前项目")
+    strategy = merge_strategy_patch(db, project, patch, goals, goal_id=goal_id)
+    version = _next_strategy_version(db, project.id, goal_id)
     row = ProjectStrategy(
         firm_id=project.firm_id,
         project_id=project.id,
+        goal_id=goal_id,
         user_id=user.id,
         version=version,
         status="ok",
@@ -620,6 +710,7 @@ def write_strategy_version(
             action="project.strategy",
             detail={
                 "project_id": project.id,
+                "goal_id": goal_id,
                 "version": version,
                 "ok": True,
                 "model": model,
@@ -629,19 +720,21 @@ def write_strategy_version(
     )
     db.commit()
     db.refresh(row)
-    bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id})
+    bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id, "goal_id": goal_id})
     return row
 
 
-_strategy_jobs: dict[int, dict] = {}
+# 后台任务按 (project_id, goal_id) 隔离
+_strategy_jobs: dict[tuple[int, int], dict] = {}
 _strategy_jobs_lock = threading.Lock()
 STRATEGY_JOB_KEEP_SECONDS = 900.0
 
 
-def strategy_job_status(project_id: int) -> dict:
-    """研究总监战略异步任务状态：running / elapsed / error。"""
+def strategy_job_status(project_id: int, goal_id: int) -> dict:
+    """目标研究战略异步任务状态：running / elapsed / error。"""
+    goal_id = _require_goal_id(goal_id)
     with _strategy_jobs_lock:
-        job = dict(_strategy_jobs.get(project_id) or {})
+        job = dict(_strategy_jobs.get((project_id, goal_id)) or {})
     if not job:
         return {"running": False, "started_at": None, "elapsed_seconds": 0, "error": "", "finished": False}
     running = not job.get("done")
@@ -656,13 +749,18 @@ def strategy_job_status(project_id: int) -> dict:
     }
 
 
-def start_strategy_async(app_state, user: User, project_id: int, settings, *, transport=None) -> dict:
-    """异步生成项目研究战略：同步校验属主与配置后立即返回，后台线程调用模型。
+def start_strategy_async(
+    app_state, user: User, project_id: int, settings, *, goal_id: int, transport=None
+) -> dict:
+    """异步生成目标研究战略：同步校验属主、目标归属与配置后立即返回，后台线程调用模型。
 
-    同一项目已有任务在跑时直接复用（already=True），避免重复点击造成并发调用。
+    同一 (项目, 目标) 已有任务在跑时直接复用（already=True），避免重复点击造成并发调用。
     """
+    goal_id = _require_goal_id(goal_id)
+    key = (project_id, goal_id)
     with app_state.session_factory() as db:
         project = proj_svc.get_owned_project(db, user, project_id)
+        get_project_goal_or_404(db, project, goal_id)
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
         missing = agent.missing_config_detail(cfg, opts)
@@ -672,7 +770,7 @@ def start_strategy_async(app_state, user: User, project_id: int, settings, *, tr
         user_id = user.id
 
     with _strategy_jobs_lock:
-        job = _strategy_jobs.get(project_id)
+        job = _strategy_jobs.get(key)
         if job and not job.get("done"):
             started = float(job.get("started_at") or 0.0)
             return {
@@ -684,7 +782,7 @@ def start_strategy_async(app_state, user: User, project_id: int, settings, *, tr
                 "finished": False,
             }
         job = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0}
-        _strategy_jobs[project_id] = job
+        _strategy_jobs[key] = job
 
     def worker() -> None:
         started = time.time()
@@ -692,7 +790,7 @@ def start_strategy_async(app_state, user: User, project_id: int, settings, *, tr
         try:
             with app_state.session_factory() as db2:
                 u = db2.get(User, user_id)
-                generate_strategy(db2, u, project_id, settings, transport=transport)
+                generate_strategy(db2, u, project_id, settings, goal_id=goal_id, transport=transport)
         except HTTPException as exc:
             error = str(exc.detail)
         except Exception as exc:  # noqa: BLE001
@@ -701,22 +799,46 @@ def start_strategy_async(app_state, user: User, project_id: int, settings, *, tr
             job["done"] = True
             job["error"] = error[:400]
             job["duration"] = time.time() - started
-            bus.publish(firm_id, {"type": "project.strategy", "project_id": project_id})
+            bus.publish(firm_id, {"type": "project.strategy", "project_id": project_id, "goal_id": goal_id})
             cutoff = time.time() - STRATEGY_JOB_KEEP_SECONDS
             with _strategy_jobs_lock:
-                for pid, item in list(_strategy_jobs.items()):
+                for job_key, item in list(_strategy_jobs.items()):
                     if item.get("done") and float(item.get("started_at") or 0.0) < cutoff:
-                        _strategy_jobs.pop(pid, None)
+                        _strategy_jobs.pop(job_key, None)
 
-    threading.Thread(target=worker, name=f"orbit-strategy-{project_id}", daemon=True).start()
-    return {"running": True, "already": False, **strategy_job_status(project_id)}
+    threading.Thread(target=worker, name=f"orbit-strategy-{project_id}-goal-{goal_id}", daemon=True).start()
+    return {"running": True, "already": False, **strategy_job_status(project_id, goal_id)}
 
-def latest_ok_strategy(db: Session, project_id: int) -> ProjectStrategy | None:
+
+def latest_ok_strategy(db: Session, project_id: int, goal_id: int) -> ProjectStrategy | None:
+    """取指定目标最新 ok 的目标级战略。"""
+    goal_id = _require_goal_id(goal_id)
     return db.scalar(
         select(ProjectStrategy)
-        .where(ProjectStrategy.project_id == project_id, ProjectStrategy.status == "ok")
+        .where(
+            ProjectStrategy.project_id == project_id,
+            ProjectStrategy.goal_id == goal_id,
+            ProjectStrategy.status == "ok",
+        )
         .order_by(ProjectStrategy.id.desc())
         .limit(1)
+    )
+
+
+def latest_ok_goal_strategy(db: Session, project_id: int, goal_id: int) -> ProjectStrategy | None:
+    """便捷封装：取某目标最新 ok 的目标级战略。"""
+    return latest_ok_strategy(db, project_id, goal_id)
+
+
+def _strategy_rows(db: Session, project_id: int, goal_id: int, limit: int = 5) -> list[ProjectStrategy]:
+    goal_id = _require_goal_id(goal_id)
+    return list(
+        db.scalars(
+            select(ProjectStrategy)
+            .where(ProjectStrategy.project_id == project_id, ProjectStrategy.goal_id == goal_id)
+            .order_by(ProjectStrategy.id.desc())
+            .limit(limit)
+        ).all()
     )
 
 
@@ -725,6 +847,7 @@ def strategy_dto(row: ProjectStrategy) -> dict:
     return {
         "id": row.id,
         "project_id": row.project_id,
+        "goal_id": row.goal_id,
         "version": row.version,
         "status": row.status,
         "provider": row.provider,
@@ -741,19 +864,15 @@ def strategy_dto(row: ProjectStrategy) -> dict:
 
 
 def strategy_for_goal(db: Session, goal_id: int) -> dict | None:
-    """取目标所属项目最新 ok 战略中与该目标相关的部分；无战略返回 None。"""
+    """取目标的目标级最新 ok 战略中与该目标相关的部分；无战略返回 None。"""
     goal = db.get(Goal, goal_id)
     if goal is None:
         return None
-    row = latest_ok_strategy(db, goal.project_id)
+    row = latest_ok_strategy(db, goal.project_id, goal_id)
     if row is None:
         return None
     res = row.result if isinstance(row.result, dict) else {}
-    goal_entry = None
-    for item in res.get("goals") or []:
-        if isinstance(item, dict) and item.get("goal_id") == goal_id:
-            goal_entry = item
-            break
+    goal_entry = _goal_entry_from_result(res, goal_id)
     return {
         "version": row.version,
         "model": row.model,
@@ -763,21 +882,12 @@ def strategy_for_goal(db: Session, goal_id: int) -> dict | None:
         "hypotheses": res.get("hypotheses") or [],
         "goal": goal_entry,
         "next_steps": res.get("next_steps") or [],
+        "goal_id": goal.id,
+        "scope": "goal",
     }
 
 
-def project_strategy_overview(db: Session, user: User, project_id: int) -> dict:
-    """项目研究战略总览：最新 ok、最近一次运行（含 error）、最近 5 次历史、各目标停滞统计与后台任务状态。"""
-    project = proj_svc.get_project_or_404(db, user, project_id)
-    goals = _project_goals(db, project)
-    latest = latest_ok_strategy(db, project.id)
-    rows = db.scalars(
-        select(ProjectStrategy)
-        .where(ProjectStrategy.project_id == project.id)
-        .order_by(ProjectStrategy.id.desc())
-        .limit(5)
-    ).all()
-    last = rows[0] if rows else None
+def _history_dtos(rows: list[ProjectStrategy]) -> list[dict]:
     history = []
     for row in rows:
         dto = strategy_dto(row)
@@ -785,10 +895,23 @@ def project_strategy_overview(db: Session, user: User, project_id: int) -> dict:
         for key in ("diagnosis", "hypotheses", "goals", "next_steps"):
             dto.pop(key, None)
         history.append(dto)
+    return history
+
+
+def project_strategy_overview(
+    db: Session, user: User, project_id: int, *, goal_id: int
+) -> dict:
+    """目标研究战略总览：最新 ok、最近一次运行（含 error）、最近 5 次历史、该目标停滞统计与任务状态。"""
+    goal_id = _require_goal_id(goal_id)
+    project = proj_svc.get_project_or_404(db, user, project_id)
+    goal = get_project_goal_or_404(db, project, goal_id)
+    rows = _strategy_rows(db, project.id, goal.id, 5)
+    latest_row = latest_ok_strategy(db, project.id, goal.id)
     return {
-        "latest": strategy_dto(latest) if latest is not None else None,
-        "last_run": strategy_dto(last) if last is not None else None,
-        "history": history,
-        "stagnation": {g.id: stagnation_stats(db, g) for g in goals},
-        "job": strategy_job_status(project.id),
+        "goal_id": goal.id,
+        "latest": strategy_dto(latest_row) if latest_row is not None else None,
+        "last_run": strategy_dto(rows[0]) if rows else None,
+        "history": _history_dtos(rows),
+        "stagnation": {goal.id: stagnation_stats(db, goal)},
+        "job": strategy_job_status(project.id, goal.id),
     }

@@ -210,7 +210,7 @@ def test_dispatch_blockers_hint_when_strategy_misses_goal(client, h_admin1, app)
         g = db.get(Goal, goal["id"])
         uid = _me(client, h_admin1)["id"]
         db.add(ProjectStrategy(
-            firm_id=g.firm_id, project_id=g.project_id, user_id=uid, version=1, status="ok",
+            firm_id=g.firm_id, project_id=g.project_id, goal_id=g.id, user_id=uid, version=1, status="ok",
             provider="test", base_url="https://api.example.invalid/v1", model="orbit-demo",
             result={"summary": "仅覆盖其他目标", "goals": [{"goal_id": g.id + 100, "ideas": [{"title": "别的目标", "change": "x"}]}]},
             prompt="{}", response="{}", latency_ms=1,
@@ -228,7 +228,7 @@ def test_dispatch_blockers_hint_when_goal_entry_has_no_ideas(client, h_admin1, a
         g = db.get(Goal, goal["id"])
         uid = _me(client, h_admin1)["id"]
         db.add(ProjectStrategy(
-            firm_id=g.firm_id, project_id=g.project_id, user_id=uid, version=1, status="ok",
+            firm_id=g.firm_id, project_id=g.project_id, goal_id=g.id, user_id=uid, version=1, status="ok",
             provider="test", base_url="https://api.example.invalid/v1", model="orbit-demo",
             result={"summary": "本目标无候选", "goals": [{"goal_id": g.id, "ideas": []}]},
             prompt="{}", response="{}", latency_ms=1,

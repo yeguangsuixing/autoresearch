@@ -167,12 +167,12 @@ function mockApi(ov: any, handlers: { status?: (n: number) => Promise<any>; over
     if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
     if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [] })
     if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
-    if (url === '/projects/7/strategy') {
+    if (url === '/projects/7/strategy?goal_id=4') {
       overviewCount += 1
       if (handlers.overviewCalls) return handlers.overviewCalls(overviewCount)
       return Promise.resolve(ov)
     }
-    if (url === '/projects/7/strategy/status') {
+    if (url === '/projects/7/strategy/status?goal_id=4') {
       statusCount += 1
       if (handlers.status) return handlers.status(statusCount)
       return Promise.resolve({ running: false, started_at: 1, elapsed_seconds: 1, error: '', finished: true })
@@ -218,12 +218,13 @@ describe('ResearchView 研究总监战略', () => {
 
     const board = wrapper.find('[data-testid="research-strategy"]')
     expect(board.exists()).toBe(true)
-    expect(board.text()).toContain('研究总监战略')
+    expect(board.text()).toContain('本目标研究战略')
     expect(board.text()).toContain('v3')
     expect(board.text()).toContain('gpt-test')
     expect(board.text()).toContain('1234 ms')
     expect(board.text()).toContain('2026-12-23 10:00:00')
     expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('项目整体战略摘要')
+    expect(wrapper.find('[data-testid="strategy-diagnosis"]').text()).toContain('诊断')
     expect(wrapper.find('[data-testid="strategy-diagnosis"]').text()).toContain('当前瓶颈在数据增强')
     expect(wrapper.find('[data-testid="strategy-hypotheses"]').text()).toContain('假设一：增强数据有效')
     expect(wrapper.find('[data-testid="strategy-hypotheses"]').text()).toContain('假设二：正则化有帮助')
@@ -307,7 +308,7 @@ describe('ResearchView 研究总监战略', () => {
 
     await wrapper.find('[data-testid="btn-research-strategy"]').trigger('click')
     await flushPromises()
-    expect(api.post).toHaveBeenCalledWith('/projects/7/strategy/generate', {})
+    expect(api.post).toHaveBeenCalledWith('/projects/7/strategy/generate', { goal_id: 4 })
     expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('研究总监生成中…')
 
     runNextTimer()
@@ -361,7 +362,7 @@ describe('ResearchView 研究总监战略', () => {
     const empty = mount(ResearchView, { global: { stubs } })
     await flushPromises()
     expect(empty.find('[data-testid="research-strategy"]').exists()).toBe(false)
-    expect(empty.find('[data-testid="strategy-empty"]').text()).toContain('尚未生成研究战略')
+    expect(empty.find('[data-testid="strategy-empty"]').text()).toContain('尚未生成本目标研究战略')
     empty.unmount()
 
     const failedRun = strategy({ id: 2, status: 'error', summary: '', error: '上次模型超时' })
@@ -403,6 +404,71 @@ describe('ResearchView 研究总监战略', () => {
     await flushPromises()
     expect(overviewCount).toBe(2)
 
+    wrapper.unmount()
+  })
+
+  it('初始加载与状态轮询均按当前目标 goal_id 请求', async () => {
+    mockApi(overview())
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const urls = vi.mocked(api.get).mock.calls.map((c) => String(c[0]))
+    expect(urls).toContain('/projects/7/strategy?goal_id=4')
+    expect(urls).not.toContain('/projects/7/strategy')
+    wrapper.unmount()
+  })
+
+  it('project.strategy 事件携带其他 goal_id 不触发刷新，匹配 goal_id 时刷新', async () => {
+    let overviewCount = 0
+    mockApi(overview(), {
+      overviewCalls: (n) => {
+        overviewCount = n
+        if (n === 1) return Promise.resolve(overview({ latest: null, last_run: null, history: [] }))
+        return Promise.resolve(overview({ latest: strategy({ version: 6, summary: '目标四专属新战略' }) }))
+      },
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(overviewCount).toBe(1)
+
+    // 其他目标的战略事件不刷新当前目标
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'project.strategy', project_id: 7, goal_id: 9 } }))
+    await flushPromises()
+    expect(overviewCount).toBe(1)
+    expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(false)
+
+    // 匹配当前目标的战略事件触发刷新
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'project.strategy', project_id: 7, goal_id: 4 } }))
+    await flushPromises()
+    expect(overviewCount).toBe(2)
+    expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('目标四专属新战略')
+    wrapper.unmount()
+  })
+
+  it('展示目标专属的摘要、诊断与更新后的标签文案', async () => {
+    mockApi(
+      overview({
+        latest: strategy({
+          summary: '本目标专属摘要',
+          diagnosis: '本目标专属诊断',
+          next_steps: ['本目标后续动作B'],
+        }),
+      }),
+    )
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const board = wrapper.find('[data-testid="research-strategy"]')
+    expect(board.text()).toContain('本目标研究战略')
+    expect(board.text()).toContain('目标评估与思路 · 测试目标')
+    expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('本目标专属摘要')
+    const diag = wrapper.find('[data-testid="strategy-diagnosis"]')
+    expect(diag.text()).toContain('诊断')
+    expect(diag.text()).toContain('本目标专属诊断')
+    expect(diag.text()).not.toContain('项目诊断')
+    const next = wrapper.find('[data-testid="strategy-next-steps"]')
+    expect(next.text()).toContain('后续动作：本目标后续动作B')
+    expect(next.text()).not.toContain('项目后续动作')
     wrapper.unmount()
   })
 

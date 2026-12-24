@@ -177,8 +177,10 @@ class ProjectStrategy(Base):
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    # 目标级研究战略所属目标；所有拆分/读取均严格按 goal_id，NULL 历史行不参与任何逻辑
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    # 每个项目从 1 递增的版本号（只有成功/失败读取记录，均占版本）
+    # 同一项目下按目标（project_id + goal_id）各自从 1 递增的版本号（成功/失败均占版本）
     version = Column(Integer, nullable=False)
     status = Column(String(20), nullable=False, default="ok")  # ok | error
     provider = Column(String(160), nullable=False, default="")

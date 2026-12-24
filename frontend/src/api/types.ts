@@ -766,7 +766,7 @@ export interface CoordinatorHistory {
   agent_ready?: boolean
 }
 
-/* ---------- 研究总监战略（项目级，GET /projects/{project_id}/strategy） ---------- */
+/* ---------- 研究总监战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */
 
 export interface StrategyIdea {
   title: string
@@ -790,6 +790,7 @@ export interface StrategyGoal {
 export interface ProjectStrategy {
   id: number
   project_id: number
+  goal_id?: number | null
   version: number
   status: string
   provider: string
@@ -820,6 +821,7 @@ export interface StrategyStagnation {
 }
 
 export interface ProjectStrategyOverview {
+  goal_id?: number | null
   latest: ProjectStrategy | null
   last_run: ProjectStrategy | null
   history: ProjectStrategy[]

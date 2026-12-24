@@ -534,7 +534,7 @@
           <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
             {{ strategyGenerating ? `研究总监生成中… ${strategyElapsed}s` : '研究总监生成战略' }}
           </button>
-          <small class="muted">汇总项目各目标的摘要与方向台账，生成下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
+          <small class="muted">结合本目标的历史实验总结、方向台账与停滞情况，生成本目标下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
         </div>
         <p v-if="strategyError" class="error-text" role="alert" data-testid="strategy-error" style="margin: 4px 0; color: #b0322c">{{ strategyError }}</p>
         <div v-if="strategyStagnation?.stagnant" class="strategy-stagnant" data-testid="strategy-stagnant" role="status">
@@ -542,14 +542,14 @@
         </div>
         <div v-if="strategy" class="strategy-board" data-testid="research-strategy">
           <div class="strategy-head">
-            <b>研究总监战略</b>
+            <b>本目标研究战略</b>
             <span class="tag run">v{{ strategy.version }}</span>
             <span v-if="strategy.model" class="tag run">{{ strategy.model }}</span>
             <small class="muted">{{ strategy.latency_ms }} ms · {{ strategy.created_at }}</small>
           </div>
           <p style="margin: 6px 0" data-testid="strategy-summary">{{ strategy.summary }}</p>
           <div v-if="strategy.diagnosis" class="strategy-diagnosis" data-testid="strategy-diagnosis">
-            <small class="muted">项目诊断</small>
+            <small class="muted">诊断</small>
             <p style="margin: 2px 0">{{ strategy.diagnosis }}</p>
           </div>
           <div v-if="strategy.hypotheses?.length" data-testid="strategy-hypotheses">
@@ -560,7 +560,7 @@
           </div>
           <template v-if="strategyGoal">
             <div class="strategy-goal-head">
-              <b>本目标战略 · {{ goal.name }}</b>
+              <b>目标评估与思路 · {{ goal.name }}</b>
             </div>
             <p v-if="strategyGoal.assessment" style="margin: 4px 0" data-testid="strategy-assessment">
               <small class="muted">评估：</small>{{ strategyGoal.assessment }}
@@ -586,13 +586,13 @@
             </div>
             <small v-if="strategyGoal.next_steps?.length" class="muted" data-testid="strategy-goal-next-steps">本目标后续动作：{{ strategyGoal.next_steps.join('；') }}</small>
           </template>
-          <small v-if="strategy.next_steps?.length" class="muted" data-testid="strategy-next-steps" style="display: block; margin-top: 4px">项目后续动作：{{ strategy.next_steps.join('；') }}</small>
+          <small v-if="strategy.next_steps?.length" class="muted" data-testid="strategy-next-steps" style="display: block; margin-top: 4px">后续动作：{{ strategy.next_steps.join('；') }}</small>
         </div>
         <div v-else-if="strategyLastError" class="strategy-last-error" data-testid="strategy-last-error" role="alert">
           上次生成失败：{{ strategyLastError }}
         </div>
         <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
-          尚未生成研究战略。研究总监会汇总项目各目标的摘要与方向台账，生成下一阶段研究战略，后续派发会参考其中的方向与避免事项
+          尚未生成本目标研究战略。研究总监会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
         </p>
         <div
           v-if="goal.mine && briefState !== 'idle'"
@@ -922,9 +922,9 @@ const strategyGenerating = ref(false)
 const strategyElapsed = ref(0)
 let strategyTimer: number | undefined
 const strategyError = ref('')
-/** 战略 overview 请求序号与在飞项目：切换目标后丢弃过期响应，避免并发堆叠 */
+/** 战略 overview 请求序号与在飞目标键（project:goal）：切换目标后丢弃过期响应，避免并发堆叠 */
 let strategyReqSeq = 0
-let strategyReqInFlightPid = 0
+let strategyReqInFlightKey = ''
 /** 战略任务状态轮询在飞保护：慢响应时跳过下一次定时查询 */
 let strategyPollInFlight = false
 /* 目标简报后台生成状态：idle 不显示 / running 生成中 / error 失败可重试 */
@@ -1633,7 +1633,7 @@ async function init() {
   strategyElapsed.value = 0
   strategyPollInFlight = false
   strategyReqSeq += 1
-  strategyReqInFlightPid = 0
+  strategyReqInFlightKey = ''
   stopStrategyPolling()
   briefState.value = 'idle'
   briefError.value = ''
@@ -1750,15 +1750,17 @@ function scheduleStrategyPoll(delay = 1000) {
 
 async function loadStrategy(force = false): Promise<ProjectStrategyOverview | null> {
   const pid = goal.value?.project_id
-  if (!pid) return null
-  // 同一项目已有在飞请求且非强制刷新时跳过，避免事件/切换造成并发堆叠
-  if (!force && strategyReqInFlightPid === pid) return null
+  const gid = goal.value ? Number(goal.value.id) : 0
+  if (!pid || !gid) return null
+  const key = `${pid}:${gid}`
+  // 同一目标的战略已有在飞请求且非强制刷新时跳过，避免事件/切换造成并发堆叠
+  if (!force && strategyReqInFlightKey === key) return null
   const seq = ++strategyReqSeq
-  strategyReqInFlightPid = pid
+  strategyReqInFlightKey = key
   try {
-    const res = await api.get<ProjectStrategyOverview>(`/projects/${pid}/strategy`)
+    const res = await api.get<ProjectStrategyOverview>(`/projects/${pid}/strategy?goal_id=${gid}`)
     if (seq !== strategyReqSeq) return null
-    if (goal.value?.project_id !== pid) return null
+    if (goal.value?.project_id !== pid || Number(goal.value?.id) !== gid) return null
     strategyOverview.value = res || null
     const job = res?.job
     if (job?.running && !strategyGenerating.value) {
@@ -1771,19 +1773,20 @@ async function loadStrategy(force = false): Promise<ProjectStrategyOverview | nu
     /* 加载战略失败不打断研究页主流程；生成相关错误由 strategyError 在区块内展示 */
     return null
   } finally {
-    if (seq === strategyReqSeq) strategyReqInFlightPid = 0
+    if (seq === strategyReqSeq) strategyReqInFlightKey = ''
   }
 }
 
 async function pollStrategyStatus() {
   if (!goal.value || strategyPollInFlight) return
   const pid = goal.value.project_id
-  if (!pid) return
+  const gid = Number(goal.value.id)
+  if (!pid || !gid) return
   stopStrategyPolling()
   strategyPollInFlight = true
   try {
-    const st = await api.get<StrategyJobStatus>(`/projects/${pid}/strategy/status`)
-    if (goal.value?.project_id !== pid) return
+    const st = await api.get<StrategyJobStatus>(`/projects/${pid}/strategy/status?goal_id=${gid}`)
+    if (goal.value?.project_id !== pid || Number(goal.value?.id) !== gid) return
     strategyElapsed.value = st.elapsed_seconds ?? strategyElapsed.value
     if (st.running) {
       scheduleStrategyPoll(1000)
@@ -1800,7 +1803,7 @@ async function pollStrategyStatus() {
     const count = strategyGoal.value?.ideas?.length ?? 0
     ElMessage.success(count ? `研究战略已生成（本目标 ${count} 个候选方向）` : '研究战略已生成')
   } catch (e) {
-    if (goal.value?.project_id !== pid) return
+    if (goal.value?.project_id !== pid || Number(goal.value?.id) !== gid) return
     strategyGenerating.value = false
     strategyError.value = errText(e)
   } finally {
@@ -1905,14 +1908,15 @@ function isStrategyConfigError(e: any): boolean {
 async function runStrategy() {
   if (!goal.value || strategyGenerating.value) return
   const pid = goal.value.project_id
-  if (!pid) return
+  const gid = Number(goal.value.id)
+  if (!pid || !gid) return
   strategyGenerating.value = true
   strategyError.value = ''
   strategyElapsed.value = 0
   stopStrategyPolling()
   try {
-    const st = await api.post<StrategyJobStatus>(`/projects/${pid}/strategy/generate`, {})
-    if (goal.value?.project_id !== pid) return
+    const st = await api.post<StrategyJobStatus>(`/projects/${pid}/strategy/generate`, { goal_id: gid })
+    if (goal.value?.project_id !== pid || Number(goal.value?.id) !== gid) return
     if (st) {
       strategyElapsed.value = st.elapsed_seconds ?? 0
       if (st.error) {
@@ -1932,7 +1936,7 @@ async function runStrategy() {
     const count = strategyGoal.value?.ideas?.length ?? 0
     ElMessage.success(count ? `研究战略已生成（本目标 ${count} 个候选方向）` : '研究战略已生成')
   } catch (e) {
-    if (goal.value?.project_id !== pid) return
+    if (goal.value?.project_id !== pid || Number(goal.value?.id) !== gid) return
     strategyGenerating.value = false
     const msg = errText(e)
     if (isStrategyConfigError(e)) {
@@ -2065,6 +2069,9 @@ function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
   if (!goal.value) return
   if (detail?.type === 'project.strategy' && detail?.project_id === goal.value.project_id) {
+    // 仅刷新当前目标的战略；未携带 goal_id 的事件也视为相关
+    const evGid = detail?.goal_id
+    if (evGid !== undefined && evGid !== null && Number(evGid) !== Number(goal.value.id)) return
     void loadStrategy(true)
     return
   }
