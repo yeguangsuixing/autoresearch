@@ -1184,6 +1184,7 @@ function chatToolName(name: string) {
   if (name === 'stop_experiment') return '停止实验'
   if (name === 'release_slot') return '解冻槽位'
   if (name === 'write_guidance') return '更新方向指导'
+  if (name === 'read_guidance') return '读取方向指导'
   if (name === 'get_experiments') return '查询实验'
   if (name === 'get_agent_messages') return '查看 Agent 消息'
   if (name === 'read_strategy') return '读取研究战略'
