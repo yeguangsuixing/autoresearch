@@ -88,6 +88,19 @@ def _latest_turn(app, kind, target_id):
         return turn, events
 
 
+def _wait_scalars(app, stmt_factory, predicate, timeout=8.0):
+    """等待后台异步落库线程把消息写入数据库。"""
+    deadline = time.time() + timeout
+    rows = []
+    while time.time() < deadline:
+        with app.state.session_factory() as db:
+            rows = list(db.scalars(stmt_factory()).all())
+        if predicate(rows):
+            return rows
+        time.sleep(0.03)
+    return rows
+
+
 def _wait_messages(client, headers, url, count, timeout=8.0):
     deadline = time.time() + timeout
     msgs = []
@@ -209,14 +222,16 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
         assert chat_runtime.resume_interrupted(app.state) == 1
         _wait_idle()
     assert len(calls) == 1
+    assistants = _wait_scalars(
+        app,
+        lambda: select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "assistant"),
+        lambda rows: len(rows) == 1,
+    )
     with app.state.session_factory() as db:
         saved = db.get(ChatTurn, turn.id)
         assert saved.status == "done"
         users = list(db.scalars(
             select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "user")
-        ).all())
-        assistants = list(db.scalars(
-            select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "assistant")
         ).all())
         assert [m.content for m in users] == ["继续完成分析"]
         assert [m.content for m in assistants] == ["续跑完成。"]
@@ -317,17 +332,19 @@ def test_director_resume_continues_without_duplicate_user_message(client, h_admi
         assert chat_runtime.resume_interrupted(app.state) == 1
         _wait_idle()
     assert len(calls) == 1
+    assistants = _wait_scalars(
+        app,
+        lambda: select(ProjectDirectorMessage).where(
+            ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "assistant"
+        ),
+        lambda rows: len(rows) == 1,
+    )
     with app.state.session_factory() as db:
         saved = db.get(ChatTurn, turn.id)
         assert saved.status == "done"
         users = list(db.scalars(
             select(ProjectDirectorMessage).where(
                 ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "user"
-            )
-        ).all())
-        assistants = list(db.scalars(
-            select(ProjectDirectorMessage).where(
-                ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "assistant"
             )
         ).all())
         assert [m.content for m in users] == ["继续专家分析"]
