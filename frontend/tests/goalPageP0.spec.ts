@@ -183,6 +183,23 @@ describe('目标详情页 P0 信息密度优化', () => {
     wrapper.unmount()
   })
 
+  it('实验槽位与时间线单独成卡片，并排在页面最底部', async () => {
+    mockApi(goalDetail({ coordinator_events: eventsFixture() }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const slots = wrapper.find('[data-testid="goal-slots-panel"]')
+    expect(slots.exists()).toBe(true)
+    // 不再出现在概览指标之后 / 对话面板内部
+    expect(wrapper.find('[data-testid="goal-chat-tab"]').find('[data-testid="goal-slots-panel"]').exists()).toBe(false)
+
+    const html = wrapper.html()
+    const slotsAt = html.indexOf('goal-slots-panel')
+    expect(html.indexOf('goal-events-panel')).toBeLessThan(slotsAt)
+    expect(html.indexOf('goal-director-chat')).toBeLessThan(slotsAt)
+    wrapper.unmount()
+  })
+
   it('页内导航可跳转到对应区块', async () => {
     mockApi(goalDetail())
     const wrapper = mount(ResearchView, { global: { stubs }, attachTo: document.body })
