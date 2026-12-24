@@ -39,7 +39,7 @@
                     class="danger small"
                     data-testid="redispatch-exp"
                     :disabled="redispatching"
-                    @click="confirmRedispatch"
+                    @click="openRedispatch"
                   >
                     {{ redispatching ? '重派中…' : '重派实验' }}
                   </button>
@@ -335,6 +335,27 @@
         </div>
       </aside>
     </div>
+    <el-dialog
+      v-model="redispatchOpen"
+      title="重派实验"
+      width="440px"
+      append-to-body
+      destroy-on-close
+    >
+      <div class="redispatch-body" data-testid="redispatch-dialog">
+        <p>将重新派发本次实验（原实验未启动，不会丢失训练结果）。</p>
+        <p class="muted">重派会占用一个空闲槽位，并立即开始新一轮实验。</p>
+      </div>
+      <template #footer>
+        <div class="dialog-actions">
+          <button class="small" data-testid="redispatch-cancel" :disabled="redispatching" @click="redispatchOpen = false">取消</button>
+          <button class="danger" data-testid="redispatch-confirm" :disabled="redispatching" @click="confirmRedispatch">
+            {{ redispatching ? '重派中…' : '重派实验' }}
+          </button>
+        </div>
+      </template>
+    </el-dialog>
+
     <ExperimentOpsDialog v-model="opsOpen" :experiment-id="currentId" :serial="report?.header?.serial ?? null" />
     <ExperimentAgentDialog
       v-model="agentOpen"
@@ -347,7 +368,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api } from '../api/client'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
@@ -465,6 +485,7 @@ const currentId = ref<number | null>(props.experimentId)
 const agentOpen = ref(false)
 const opsOpen = ref(false)
 const panelRef = ref<HTMLElement | null>(null)
+const redispatchOpen = ref(false)
 
 function renderMd(text: string): string {
   return renderMarkdown(text)
@@ -545,17 +566,14 @@ async function redispatch() {
   }
 }
 
-/** 重派是破坏性操作：先确认，再调用接口 */
+/** 重派：打开与系统风格一致的确认弹窗 */
+function openRedispatch() {
+  redispatchOpen.value = true
+}
+
+/** 弹窗确认后才调用接口 */
 async function confirmRedispatch() {
-  try {
-    await ElMessageBox.confirm('将重新派发本次实验（原实验未启动，不会丢失训练结果）。确定重派？', '重派实验', {
-      type: 'warning',
-      confirmButtonText: '重派',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
+  redispatchOpen.value = false
   await redispatch()
 }
 
@@ -637,6 +655,16 @@ function sound(noise: boolean, play = true) {
 </script>
 
 <style scoped>
+.redispatch-body p {
+  margin: 4px 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .report-body {
   display: flex;
   gap: 16px;

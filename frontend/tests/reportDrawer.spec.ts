@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../src/api/client', () => ({
@@ -58,6 +59,22 @@ function reportData(unstarted = false) {
   }
 }
 
+const ElDialogStub = defineComponent({
+  name: 'ElDialog',
+  props: { modelValue: Boolean, title: String },
+  emits: ['update:modelValue'],
+  setup(props, { slots }) {
+    return () =>
+      props.modelValue
+        ? h('div', { class: 'el-dialog-stub' }, [
+            h('h3', props.title || ''),
+            slots.default ? slots.default() : null,
+            slots.footer ? slots.footer() : null,
+          ])
+        : null
+  },
+})
+
 const OpsStub = {
   name: 'ExperimentOpsDialog',
   props: { modelValue: Boolean, experimentId: [Number, String], serial: Number },
@@ -77,6 +94,7 @@ function mountDrawer(unstarted = false) {
     global: {
       stubs: {
         teleport: true,
+        ElDialog: ElDialogStub,
         ExperimentOpsDialog: OpsStub,
         ExperimentAgentDialog: AgentStub,
       },
@@ -135,8 +153,7 @@ describe('ReportDrawer 顶部按钮层级', () => {
     expect(wrapper.find('.agent-stub').attributes('data-open')).toBe('true')
   })
 
-  it('重派为 danger 且必须先二次确认；取消则不调用接口', async () => {
-    vi.mocked(ElMessageBox.confirm).mockRejectedValueOnce('cancel')
+  it('重派为 danger 且先弹出系统风格确认弹窗；取消则不调用接口', async () => {
     const wrapper = mountDrawer(true)
     await flushPromises()
 
@@ -146,17 +163,23 @@ describe('ReportDrawer 顶部按钮层级', () => {
 
     await btn.trigger('click')
     await flushPromises()
-    expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="redispatch-dialog"]').exists()).toBe(true)
+    expect(api.post).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="redispatch-cancel"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="redispatch-dialog"]').exists()).toBe(false)
     expect(api.post).not.toHaveBeenCalled()
     expect(wrapper.emitted('redispatch')).toBeUndefined()
   })
 
-  it('确认重派后才调用接口并通知外层刷新', async () => {
-    vi.mocked(ElMessageBox.confirm).mockResolvedValueOnce('confirm' as any)
+  it('弹窗内确认重派后才调用接口并通知外层刷新', async () => {
     const wrapper = mountDrawer(true)
     await flushPromises()
 
     await wrapper.find('[data-testid="redispatch-exp"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="redispatch-confirm"]').trigger('click')
     await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/experiments/5/redispatch', {})
     expect(wrapper.emitted('redispatch')?.[0]).toEqual([5])
