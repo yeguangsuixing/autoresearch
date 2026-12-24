@@ -135,6 +135,27 @@ def _wait_coord_messages(client, headers, goal_id, count, timeout=6.0):
     raise AssertionError(f"coordinator messages not saved: {msgs}")
 
 
+# ---------- 草稿对话：不降级 ----------
+def test_draft_stream_without_real_model_reports_error(client, h_admin1):
+    did = _new_draft(client, h_admin1)
+    events = _post_draft_stream(client, h_admin1, did, {"text": "你好"})
+    assert events and events[-1]["type"] == "error"
+    err = events[-1]["error"]
+    assert "未启用真实模型" in err
+    assert "不会降级为规则模板" in err and "Agent 设置" in err
+    assert not any(e["type"] == "done" for e in events)
+    # 不能把规则模板的答复写进草稿
+    detail = client.get(f"/api/v1/projects/chat-drafts/{did}", headers=h_admin1).json()
+    assert not any(m.get("role") == "assistant" and "你好" in str(m.get("content") or "") for m in detail["messages"][1:])
+
+
+def test_draft_stream_enabled_but_unconfigured_returns_409(client, h_admin1, enable_roles):
+    did = _new_draft(client, h_admin1)
+    r = client.post(f"/api/v1/projects/chat-drafts/{did}/messages/stream", headers=h_admin1, json={"text": "你好"})
+    assert r.status_code == 409, r.text
+    assert "AGENT_NOT_CONFIGURED" in r.text and "Agent 设置" in r.text
+
+
 # ---------- 草稿对话：排队消息 ----------
 def test_draft_queued_message_during_tool_round(client, h_admin1, app, install_llm, enable_roles):
     configure_agent(client, h_admin1)

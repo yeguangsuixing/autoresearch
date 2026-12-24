@@ -767,6 +767,16 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
         if persist is not None:
             persist()
 
+    if settings is None or not agent_svc.agent_roles_enabled(settings):
+        # 对话 Agent 不做降级：没有真实模型时直接返回原因，避免用规则模板冒充 Agent 回复
+        yield {
+            "type": "error",
+            "error": (
+                "未启用真实模型：平台未开启 Agent 角色或当前账号尚未配置可用模型，"
+                "对话 Agent 不会降级为规则模板；请先在「Agent 设置」配置模型后重试。"
+            ),
+        }
+        return
     if settings is not None and agent_svc.agent_roles_enabled(settings):
         try:
             yield from agent_svc.draft_agent_turn(
