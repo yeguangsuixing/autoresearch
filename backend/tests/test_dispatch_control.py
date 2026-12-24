@@ -163,6 +163,7 @@ def test_start_tool_ignores_wait_decision(client, h_admin1, app, monkeypatch):
         db.commit()
         user = db.get(User, _me(client, h_admin1)["id"])
         monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+        # 显式派发会传 force_dispatch=True；替身仍返回 wait 时由计划候选兜底派发（断言保持）
         monkeypatch.setattr(
             agent_svc, "coordinator_dispatch",
             lambda db, goal, **kwargs: ({"action": "wait", "reason": "先观察"}, None),
@@ -234,3 +235,199 @@ def test_dispatch_blockers_hint_when_goal_entry_has_no_ideas(client, h_admin1, a
         db.commit()
         blockers = sim.dispatch_blockers(db, g, app.state.settings)
         assert any("没有可用候选思路" in b for b in blockers), blockers
+
+
+# ---------- 显式派发：协调者必须现场给出方向（不以战略/计划为前提） ----------
+def _fake_dispatch_calls(monkeypatch, replies):
+    """monkeypatch agent._call_json：按顺序返回 replies，并记录每次发出的提示词。"""
+    from app.services import agent as agent_svc
+
+    calls: list[str] = []
+
+    def fake(client, build_messages, context_tokens, *, temperature, max_tokens):
+        messages = build_messages(max(384, 1200))
+        calls.append("\n".join(str(m.get("content") or "") for m in messages))
+        data = replies[min(len(calls) - 1, len(replies) - 1)]
+        return data, {"content": json.dumps(data, ensure_ascii=False)}, messages
+
+    monkeypatch.setattr(agent_svc, "_call_json", fake)
+    return calls
+
+
+def test_coordinator_dispatch_force_prompt_and_retry_after_wait(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "强制派发项目")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        calls = _fake_dispatch_calls(monkeypatch, [
+            {"action": "wait", "reason": "还没有研究战略"},
+            {
+                "title": "学习率衰减", "direction": "学习率衰减", "change": "加入余弦退火",
+                "hypothesis": "收敛更稳", "risk": "变慢",
+            },
+        ])
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            idea, run = agent_svc.coordinator_dispatch(
+                db, g, serial=1, slot=1, device="CPU", warm_flag=False,
+                settings=app.state.settings, force_dispatch=True,
+            )
+        assert len(calls) == 2
+        assert "不允许返回" in calls[0] and "必须返回一个具体、可执行的下一步方案" in calls[0]
+        assert "即使研究战略或本目标计划为空" in calls[0]
+        assert "你上一轮返回了暂缓" in calls[1] and "还没有研究战略" in calls[1]
+        assert idea is not None and idea["title"] == "学习率衰减" and idea["change"] == "加入余弦退火"
+        assert run is not None and run.status == "ok" and run.error == ""
+        assert run.result["idea"]["title"] == "学习率衰减"
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_coordinator_dispatch_force_records_error_when_waits_twice(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "两次暂缓项目")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        calls = _fake_dispatch_calls(monkeypatch, [
+            {"action": "wait", "reason": "缺战略"},
+            {"action": "wait", "reason": "仍然缺战略"},
+        ])
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            idea, run = agent_svc.coordinator_dispatch(
+                db, g, serial=1, slot=1, device="CPU", warm_flag=False,
+                settings=app.state.settings, force_dispatch=True,
+            )
+        assert len(calls) == 2
+        assert idea is None
+        assert run is not None and run.status == "error"
+        assert "显式派发" in run.error and "仍然缺战略" in run.error
+        assert "idea" not in (run.result or {})
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_coordinator_dispatch_without_force_respects_wait(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "后台暂缓项目")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        calls = _fake_dispatch_calls(monkeypatch, [{"action": "wait", "reason": "先观察 #1"}])
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            idea, run = agent_svc.coordinator_dispatch(
+                db, g, serial=1, slot=1, device="CPU", warm_flag=False,
+                settings=app.state.settings,
+            )
+        assert len(calls) == 1
+        assert "研究战略为空不是暂缓理由" in calls[0]
+        assert "不允许返回" not in calls[0]
+        assert idea == {"action": "wait", "reason": "先观察 #1"}
+        assert run is not None and run.status == "ok"
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_fill_goal_forces_dispatch_only_for_explicit(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    # 目标先建好，再配置 Agent 并打开角色开关：创建项目会走模型，避免误发真实请求
+    explicit = _goal(client, h_admin1, "显式派发参数项目")
+    _researching(app, explicit["id"])
+    background = _goal(client, h_admin1, "后台派发参数项目")
+    _researching(app, background["id"])
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    seen: list[bool] = []
+
+    def fake_dispatch(db, g, **kwargs):
+        seen.append(kwargs.get("force_dispatch"))
+        return {"title": "在线方向", "change": "把批量大小翻倍"}, None
+
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", fake_dispatch)
+    try:
+        with app.state.session_factory() as db:
+            g = db.get(Goal, explicit["id"])
+            assert sim.fill_goal(db, g, settings=app.state.settings, respect_hold=False, ignore_wait=True) == 1
+            db.commit()
+        assert seen == [True]
+
+        with app.state.session_factory() as db:
+            g = db.get(Goal, background["id"])
+            assert sim.fill_goal(db, g, settings=app.state.settings) == 1
+            db.commit()
+        assert seen == [True, False]
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_start_tool_dispatches_without_plan_or_strategy(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+    from app.services import research_director
+
+    goal = _goal(client, h_admin1, "无计划派发项目")
+    _researching(app, goal["id"])
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        agent_svc, "coordinator_dispatch",
+        lambda db, g, **kwargs: (
+            {"title": "在线方向", "change": "把批量大小翻倍", "hypothesis": "更快收敛", "risk": "显存不足"},
+            None,
+        ),
+    )
+    try:
+        with app.state.session_factory() as db:
+            user = db.get(User, _me(client, h_admin1)["id"])
+            g = db.get(Goal, goal["id"])
+            assert agent_svc.latest_ok_plan(db, g.id) is None
+            assert research_director.strategy_for_goal(db, g.id) is None
+            ok, msg, body = execute(
+                db, user, goal["id"], "start_experiment", {"reason": "立即开始"}, settings=app.state.settings
+            )
+        assert ok and "已派发" in msg, msg
+        assert json.loads(body)["added"] == 1
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_start_tool_surfaces_dispatch_model_error(client, h_admin1, app, monkeypatch):
+    from app.models import AgentRun
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "派发真实错误项目")
+    _researching(app, goal["id"])
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+
+    def fake_dispatch(db, g, **kwargs):
+        run = AgentRun(
+            firm_id=g.firm_id, goal_id=g.id, user_id=1, kind="dispatch", status="error",
+            provider="test", model="orbit-demo",
+            error="显式派发时协调者仍未给出可执行方向（模型建议暂缓：先等 #1）",
+            result={"serial": 1},
+        )
+        return None, run
+
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", fake_dispatch)
+    try:
+        with app.state.session_factory() as db:
+            user = db.get(User, _me(client, h_admin1)["id"])
+            ok, msg, body = execute(
+                db, user, goal["id"], "start_experiment", {"reason": "派发"}, settings=app.state.settings
+            )
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        sim._DISPATCH_BACKOFF.pop(goal["id"], None)
+    assert not ok and body == ""
+    assert "Agent 调用失败" in msg and "显式派发时协调者仍未给出可执行方向" in msg
+    assert "没有战略" not in msg and "研究战略" not in msg

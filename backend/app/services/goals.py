@@ -625,14 +625,14 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
     with goal_lock:
         added = fill_goal(
             db, goal, settings=settings, transport=transport,
-            respect_hold=False, ignore_wait=True,
+            respect_hold=False, ignore_wait=True, raise_on_agent_error=True,
         )
     if added <= 0:
         from app.services.sim import dispatch_blockers
 
         blockers = dispatch_blockers(db, goal, settings)
         if not blockers:
-            blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
+            blockers = ["未获取到可用的实验方向（请重试重派，显式派发会强制协调者给出方向）"]
         raise HTTPException(status_code=409, detail="未派发：" + "；".join(blockers))
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="experiment.redispatch",

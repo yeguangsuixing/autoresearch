@@ -3454,11 +3454,16 @@ def coordinator_dispatch(
     warm_flag: bool,
     settings,
     transport=None,
+    force_dispatch: bool = False,
 ) -> tuple[dict | None, AgentRun | None]:
     """让协调者模型为这一次派发指定唯一实验改动；返回 (idea, run)。
 
     开关关闭或未配置时返回 (None, None)；已配置但调用失败返回 (None, run[status=error])，
     由调用方报错（不降级为内置轮换或规划列表）。
+
+    force_dispatch=True 用于所有者显式派发（协调者 start_experiment、界面重派）：提示词禁止 wait，
+    模型仍返回 wait 时用更严格的提示重试一次；两次都 wait 记为失败（run[status=error]），
+    不返回 wait idea。研究战略/本目标计划只是候选加速器，不是派发前提。
     """
     if not agent_roles_enabled(settings):
         return None, None
@@ -3562,7 +3567,25 @@ def coordinator_dispatch(
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
 
-    def build_messages(limit: int) -> list[dict]:
+    def dispatch_decision_lines(strict_note: str = "") -> list[str]:
+        if force_dispatch:
+            lines = [
+                '本次是所有者显式发起的派发，不允许返回 {"action":"wait"}；必须返回一个具体、可执行的下一步方案。'
+                '即使研究战略或本目标计划为空，也要基于全部历史与当前最佳选出最合理的方向，'
+                '不得以“缺少战略/计划”为由暂缓。',
+            ]
+        else:
+            lines = [
+                '根据目标及实验事件决定是否派发。只有在存在具体阻塞时才返回 {"action":"wait","reason":"具体原因"}：'
+                '资源或槽位被占用/冻结、需要人工澄清、或必须先等某个在途实验的结论才能决定方向；'
+                'reason 必须点名具体实验序号或资源。若当前有空闲槽位且存在可检验的下一步方向，必须返回上述方案，'
+                '不得仅因为“已有实验在跑”或“想先观察”而暂缓；研究战略为空不是暂缓理由。',
+            ]
+        if strict_note:
+            lines.append(strict_note)
+        return lines
+
+    def build_messages(limit: int, strict_note: str = "") -> list[dict]:
         ctx_view = dict(ctx)
         ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
             ctx.get("全部历史实验总结"), max(200, int(limit * 0.4))
@@ -3577,10 +3600,7 @@ def coordinator_dispatch(
                 ctx_text,
                 "",
                 DISPATCH_SCHEMA_HINT.replace("{directions}", "、".join(IDEAS[domain])),
-                '根据目标及实验事件决定是否派发。只有在存在具体阻塞时才返回 {"action":"wait","reason":"具体原因"}：'
-                '资源或槽位被占用/冻结、需要人工澄清、或必须先等某个在途实验的结论才能决定方向；'
-                'reason 必须点名具体实验序号或资源。若当前有空闲槽位且存在可检验的下一步方向，必须返回上述方案，'
-                '不得仅因为“已有实验在跑”或“想先观察”而暂缓。',
+                *dispatch_decision_lines(strict_note),
             ]
         )
         return [
@@ -3591,15 +3611,37 @@ def coordinator_dispatch(
     started = time.perf_counter()
     prompt_text = response_text = error = ""
     idea: dict | None = None
-    try:
-        data, res, messages = _call_json(
-            client, build_messages, int(opts["context_tokens"]),
+
+    def _wait_reason(payload) -> str:
+        if isinstance(payload, dict) and payload.get("action") == "wait":
+            return str(payload.get("reason") or "等待更多信息")[:300]
+        return ""
+
+    def _ask(strict_note: str = ""):
+        return _call_json(
+            client, lambda limit: build_messages(limit, strict_note), int(opts["context_tokens"]),
             temperature=float(opts["temperature"]), max_tokens=max_tokens,
         )
+
+    try:
+        data, res, messages = _ask()
         prompt_text = _prompt_text(messages)
         response_text = res["content"]
-        if isinstance(data, dict) and data.get("action") == "wait":
-            idea = {"action": "wait", "reason": str(data.get("reason") or "等待更多信息")[:300]}
+        reason = _wait_reason(data)
+        if reason and force_dispatch:
+            # 显式派发不接受“暂缓”：用更严格的提示再要一次方向（只重试一次）
+            note = f"你上一轮返回了暂缓（原因：{reason}），但本次是显式派发，必须给出方案，不得再次 wait。"
+            data, res, messages = _ask(note)
+            prompt_text = _prompt_text(messages)
+            response_text = res["content"]
+            again = _wait_reason(data)
+            if again:
+                error = f"显式派发时协调者仍未给出可执行方向（模型建议暂缓：{again}；首次暂缓：{reason}）"
+                idea = None
+            else:
+                idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
+        elif reason:
+            idea = {"action": "wait", "reason": reason}
         else:
             idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
     except LLMError as exc:

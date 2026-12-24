@@ -291,12 +291,17 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
     if controls.pending_action(goal.id):
         raise ValueError("目标有排队操作，请稍后再试")
     before = goal.serial
-    added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False, ignore_wait=True)
+    # 显式派发：强制协调者现场给出方向；模型报错/两次都 wait 时 fill_goal 抛 502，
+    # 由 execute 汇总真实原因，不再落到“没有战略”的提示。
+    added = fill_goal(
+        db, goal, settings=settings, transport=transport,
+        respect_hold=False, ignore_wait=True, raise_on_agent_error=True,
+    )
     db.commit()
     if added <= 0:
         blockers = dispatch_blockers(db, goal, settings)
         if not blockers:
-            blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
+            blockers = ["未获取到可用的实验方向（请重试 start_experiment，显式派发会强制协调者给出方向）"]
         detail = "；".join(blockers)
         return True, f"未派发：{detail}", json.dumps({"added": 0, "blockers": blockers}, ensure_ascii=False)
     goals._publish(goal.firm_id, "goal.updated", goal.id)

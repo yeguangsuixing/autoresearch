@@ -1237,16 +1237,18 @@ def _direction_hint(session: Session, goal: Goal) -> str:
         if plan_valid:
             return (
                 f"本目标计划有 {len(plan_valid)} 条候选，但本轮未取到方向；"
-                "请重试，或用 write_plan 更新本目标计划后再派发"
+                "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新本目标计划"
             )
         if has_plan:
             return (
-                "本目标计划没有可用候选思路：请用 write_plan 更新本目标计划，"
-                "或到项目页用研究总监生成研究战略后再派发（项目还没有研究战略）"
+                "本目标计划没有可用候选思路（这不影响派发，项目还没有研究战略）："
+                "请重试 start_experiment（显式派发会强制协调者现场给出方向），"
+                "或用 write_plan 更新本目标计划"
             )
         return (
-            "项目还没有研究战略，本目标也还没有计划：请到项目页用研究总监生成研究战略，"
-            "或让协调者用 write_plan 写入本目标计划后再派发"
+            "项目还没有研究战略，本目标也还没有计划；这不影响派发："
+            "请重试 start_experiment（显式派发会强制协调者现场给出方向），"
+            "或让协调者用 write_plan 写入本目标计划"
         )
     version = strategy.get("version")
     ver = f"v{version}" if version is not None else "v?"
@@ -1254,29 +1256,30 @@ def _direction_hint(session: Session, goal: Goal) -> str:
     if not isinstance(entry, dict):
         hint = (
             f"研究战略 {ver} 没有本目标的条目（可能生成于本目标创建之前，或模型漏掉了本目标）；"
+            "这不影响派发："
         )
         if plan_valid:
-            return hint + f"本目标计划有 {len(plan_valid)} 条候选，请重试或用 write_plan 更新计划后再派发"
-        return hint + "请用 write_plan 写入本目标计划，或到项目页重新生成研究战略后再派发"
+            return hint + f"本目标计划有 {len(plan_valid)} 条候选，请重试 start_experiment 或用 write_plan 更新计划"
+        return hint + "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 写入本目标计划"
     valid = _valid(entry.get("ideas"))
     if not valid:
         if plan_valid:
             return (
                 f"研究战略 {ver} 中本目标没有可用候选思路，但本目标计划有 {len(plan_valid)} 条候选；"
-                "请重试或用 write_plan 更新计划后再派发"
+                "这不影响派发：请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新计划"
             )
         return (
-            f"研究战略 {ver} 中本目标没有可用候选思路；"
-            "请用 write_plan 更新本目标计划，或到项目页重新生成研究战略后再派发"
+            f"研究战略 {ver} 中本目标没有可用候选思路；这不影响派发："
+            "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新本目标计划"
         )
     if plan_valid:
         return (
             f"研究战略 {ver} 中本目标有 {len(valid)} 条候选、本目标计划也有 {len(plan_valid)} 条，"
-            "但本轮未取到方向；请重试或重新生成研究战略"
+            "但本轮未取到方向；请重试 start_experiment（显式派发会强制协调者现场给出方向）"
         )
     return (
         f"研究战略 {ver} 中本目标有 {len(valid)} 条候选，但本轮未取到方向；"
-        "请重试或重新生成研究战略"
+        "请重试 start_experiment（显式派发会强制协调者现场给出方向）"
     )
 
 
@@ -1335,6 +1338,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
     - 请求路径（raise_on_agent_error=True）抛 502，由接口返回具体错误；
     - 后台 tick 路径记录错误日志并跳过本轮派发（5 秒内不重复请求，避免刷屏）。
+
+    计划/研究战略只是候选加速器，不是派发前提：显式派发（ignore_wait=True，如协调者
+    start_experiment、界面重派）会让协调者在没有战略/计划时也强制现场给出方向。
 
     项目绑定 SSH 训练环境（project.env_id 且环境存在）时进入真实模式：工作目录在远端创建，
     工作区 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
@@ -1399,9 +1405,11 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             if previous and previous[0] == fingerprint and previous[1] > time.monotonic() and not raise_on_agent_error:
                 break
             _decision_wait.pop(goal.id, None)
+            # 显式派发强制协调者现场给出方向；计划/战略候选只是加速器，不作为派发前提。
             model_idea, agent_run = coordinator_dispatch(
                 session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
-                warm_flag=is_warm, settings=settings, transport=transport
+                warm_flag=is_warm, settings=settings, transport=transport,
+                force_dispatch=ignore_wait,
             )
             if agent_run is not None and agent_run.status == "error":
                 err = (agent_run.error or "未知错误")[:200]
@@ -1414,8 +1422,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             if model_idea and model_idea.get("action") == "wait":
                 reason = str(model_idea.get("reason") or "")
                 if ignore_wait:
-                    # 显式派发（用户开始 / 协调者 start_experiment 等）不被“暂不派发”缓存挡住，
-                    # 继续尝试规划候选；仍然不伪造真实模式的方向。
+                    # 兜底：只有 force 调用本身没给出方向（如协调者未配置、替身返回 wait）时才走到这里。
+                    # 显式派发不被“暂不派发”缓存挡住，继续尝试计划/战略候选；仍然不伪造真实模式的方向。
                     _decision_wait.pop(goal.id, None)
                     _goal_log_insert(goal, f"协调者派发模型建议暂缓 · {reason} · 显式派发继续尝试规划候选", dedupe=True)
                     model_idea = None
