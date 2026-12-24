@@ -245,7 +245,7 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-        <details class="events" open data-testid="coordinator-events">
+        <details class="events" data-testid="coordinator-events">
           <summary>协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</summary>
           <ol v-if="goal.coordinator_events?.length">
             <li v-for="event in goal.coordinator_events" :key="event.id">
@@ -2146,7 +2146,7 @@ async function confirmTerminate() {
 .conversation.chat-expanded .goal-chat-thread { flex: 1; min-height: 0; height: auto; }
 .conversation.chat-expanded .composer { flex: none; }
 .conversation.chat-expanded .events { flex: none; max-height: 120px; overflow: auto; }
-.goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); flex: none; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
 .agent-missing { margin: 8px 2px 12px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; }
 .chat-event { margin: 0 0 12px; padding: 7px 11px; border: 1px dashed #d5dff0; border-left: 3px solid #8a9bb5; border-radius: 10px; background: #f7f9fc; color: #33475f; font-size: 12.5px; }
 .chat-event-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
@@ -2198,19 +2198,10 @@ async function confirmTerminate() {
 .events summary { cursor: pointer; font-weight: 600; }
 .events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
 .events li { padding: 4px 0; white-space: pre-wrap; }
-.conversation:not(.chat-expanded) .events:not([open]) { flex: none; }
-.conversation:not(.chat-expanded) .events[open] {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.conversation:not(.chat-expanded) .events[open] > summary { flex: none; }
+.conversation:not(.chat-expanded) .events { flex: none; }
 .conversation:not(.chat-expanded) .events[open] > ol,
 .conversation:not(.chat-expanded) .events[open] > small {
-  flex: 1 1 auto;
-  min-height: 0;
-  max-height: none;
+  max-height: 220px;
   overflow: auto;
 }
 .strategy-board { margin-top: 8px; padding: 10px 12px; border: 1px solid #dbe6f6; border-radius: 10px; background: #fafcff; }
