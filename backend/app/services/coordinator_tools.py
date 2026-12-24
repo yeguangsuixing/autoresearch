@@ -243,7 +243,7 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
     if controls.pending_action(goal.id):
         raise ValueError("目标有排队操作，请稍后再试")
     before = goal.serial
-    added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False)
+    added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False, ignore_wait=True)
     db.commit()
     if added <= 0:
         blockers = dispatch_blockers(db, goal)

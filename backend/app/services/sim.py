@@ -1253,7 +1253,8 @@ def dispatch_blockers(session: Session, goal: Goal) -> list[str]:
 
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
 
-              raise_on_agent_error: bool = False, respect_hold: bool = True) -> int:
+              raise_on_agent_error: bool = False, respect_hold: bool = True,
+              ignore_wait: bool = False) -> int:
     """按并发补齐在途实验。
 
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
@@ -1271,8 +1272,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
     project = project or goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
-    if not respect_hold:
-        _decision_wait.pop(goal.id, None)  # 显式派发（用户 / 协调者工具）覆盖“暂不派发”决策
+    if ignore_wait:
+        _decision_wait.pop(goal.id, None)  # 协调者显式 start_experiment 覆盖“暂不派发”决策
     if respect_hold and goal.dispatch_hold_until is not None:
         if utcnow() < goal.dispatch_hold_until:
             return 0
@@ -1336,9 +1337,17 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 break
             _DISPATCH_BACKOFF.pop(goal.id, None)
             if model_idea and model_idea.get("action") == "wait":
-                _decision_wait[goal.id] = (fingerprint, time.monotonic() + 60)
-                _goal_log_insert(goal, f"协调者决定暂不派发 · {model_idea.get('reason', '')} · 状态变化或 60 秒后复核")
-                break
+                reason = str(model_idea.get("reason") or "")
+                if ignore_wait:
+                    # 显式派发（用户开始 / 协调者 start_experiment 等）不被“暂不派发”缓存挡住，
+                    # 继续尝试规划候选；仍然不伪造真实模式的方向。
+                    _decision_wait.pop(goal.id, None)
+                    _goal_log_insert(goal, f"协调者派发模型建议暂缓 · {reason} · 显式派发继续尝试规划候选", dedupe=True)
+                    model_idea = None
+                else:
+                    _decision_wait[goal.id] = (fingerprint, time.monotonic() + 60)
+                    _goal_log_insert(goal, f"协调者决定暂不派发 · {reason} · 状态变化或 60 秒后复核")
+                    break
         elif settings is not None and agent_svc.agent_roles_enabled(settings) and raise_on_agent_error:
             # 交互式路径：角色开启但 Agent 未配置完整（如缺少上下文窗口）→ 直接报 409，不降级
             cfg = agent_svc._cfg(session, project.owner_id)

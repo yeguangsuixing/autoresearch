@@ -146,3 +146,31 @@ def test_start_tool_reports_specific_blockers(client, h_admin1, app):
         assert "没有可用槽位" in msg and "冻结" in msg
         blockers = json.loads(body)["blockers"]
         assert any("没有可用槽位" in b for b in blockers)
+
+
+def test_start_tool_ignores_wait_decision(client, h_admin1, app, monkeypatch):
+    from app.models import AgentRun
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "显式派发绕过等待项目")
+    _researching(app, goal["id"])
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        db.add(AgentRun(
+            firm_id=g.firm_id, goal_id=g.id, user_id=1, kind="plan", status="ok", provider="test",
+            result={"summary": "wait bypass", "ideas": [{"title": "继续", "change": "保持小步"}]}, response="{}",
+        ))
+        db.commit()
+        user = db.get(User, _me(client, h_admin1)["id"])
+        monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+        monkeypatch.setattr(
+            agent_svc, "coordinator_dispatch",
+            lambda db, goal, **kwargs: ({"action": "wait", "reason": "先观察"}, None),
+        )
+        ok, msg, body = execute(
+            db, user, goal["id"], "start_experiment", {"reason": "补派"}, settings=app.state.settings
+        )
+        assert ok and "已派发" in msg, msg
+        db.refresh(g)
+        assert g.serial == 1
+        assert json.loads(body)["added"] == 1
