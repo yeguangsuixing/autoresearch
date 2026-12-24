@@ -169,6 +169,7 @@ interface DirectorMessage {
   created_at?: string | null
   pending?: boolean
   queued?: boolean
+  optimistic?: boolean
 }
 
 interface DirectorCompression {
@@ -329,10 +330,18 @@ function clearQueuedFlags() {
 }
 
 function markUserDelivered(content: string, createdAt?: string) {
-  const idx = messages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
+  const idx = messages.value.findIndex(
+    (m) => m.role === 'user' && m.content === content && (m.queued || m.optimistic),
+  )
   if (idx >= 0) {
     const item = messages.value[idx]
-    messages.value.splice(idx, 1, { ...item, pending: false, queued: false, created_at: createdAt || item.created_at })
+    messages.value.splice(idx, 1, {
+      ...item,
+      pending: false,
+      queued: false,
+      optimistic: false,
+      created_at: createdAt || item.created_at,
+    })
     return
   }
   if (content) {
@@ -340,7 +349,7 @@ function markUserDelivered(content: string, createdAt?: string) {
   }
 }
 
-function handleStreamEvent(ev: any, pid: number): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean } {
+function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean } {
   if (props.projectId !== pid || !ev || typeof ev !== 'object') return {}
   if (ev.type === 'text') {
     streamText.value += String(ev.text || '')
@@ -385,7 +394,7 @@ function handleStreamEvent(ev: any, pid: number): { done?: boolean; doneMsg?: an
     markUserDelivered(String(ev.content || ''), typeof ev.created_at === 'string' ? ev.created_at : undefined)
     scrollToBottom()
   } else if (ev.type === 'done') {
-    if (ev.user_message) {
+    if (ev.user_message && !skipDoneUser) {
       markUserDelivered(String(ev.user_message.content || ''), typeof ev.user_message.created_at === 'string' ? ev.user_message.created_at : undefined)
     }
     const doneContext = ev.context && typeof ev.context === 'object' ? ev.context : null
@@ -514,7 +523,7 @@ async function queueMessage(text: string) {
       input.value = ''
       messages.value = [
         ...messages.value,
-        { id: null, created_at: localTime(), role: 'user', content: text, tools: [], pending: true, queued: true },
+        { id: null, created_at: localTime(), role: 'user', content: text, tools: [], pending: true, queued: true, optimistic: true },
       ]
       scrollToBottom()
       return
@@ -534,7 +543,29 @@ async function queueMessage(text: string) {
   }
 }
 
-async function finishTurn(pid: number, failed: string, doneMsg: any, doneContext: any = null, doneCompression: any = null) {
+function preserveAssistantReply(failed: string, doneMsg: any, fallbackText: string) {
+  if (failed) return
+  const fromDone = doneMsg && String(doneMsg.content || '').trim() ? String(doneMsg.content) : ''
+  const content = fromDone || String(fallbackText || '')
+  if (!content.trim()) return
+  const exists = messages.value.some((m) => m.role === 'assistant' && m.content === content)
+  if (exists) return
+  messages.value = [
+    ...messages.value,
+    {
+      id: doneMsg?.id ?? null,
+      created_at: doneMsg?.created_at || localTime(),
+      role: 'assistant',
+      content,
+      tools: Array.isArray(doneMsg?.tools) ? doneMsg.tools : [],
+      pending: doneMsg?.id == null,
+    },
+  ]
+}
+
+async function finishTurn(pid: number, failed: string, doneMsg: any, doneContext: any = null, doneCompression: any = null, fallbackText = '') {
+  // 拉取历史前先本地保留本轮助手回复，避免流结束到 GET 返回之间界面空白
+  preserveAssistantReply(failed, doneMsg, fallbackText)
   await loadMessages({ force: true, skipReattach: true, silent: !!failed, preserveError: !!failed })
   if (props.projectId !== pid) return
   if (!failed) {
@@ -542,23 +573,8 @@ async function finishTurn(pid: number, failed: string, doneMsg: any, doneContext
     if (doneContext) context.value = doneContext
     if (doneCompression) compression.value = doneCompression
   }
-  if (!failed && doneMsg && String(doneMsg.content || '').trim()) {
-    const content = String(doneMsg.content)
-    const exists = messages.value.some((m) => m.role === 'assistant' && m.content === content)
-    if (!exists) {
-      messages.value = [
-        ...messages.value,
-        {
-          id: doneMsg.id ?? null,
-          created_at: doneMsg.created_at || localTime(),
-          role: 'assistant',
-          content,
-          tools: Array.isArray(doneMsg.tools) ? doneMsg.tools : [],
-          pending: doneMsg.id == null,
-        },
-      ]
-    }
-  }
+  // GET 可能返回旧快照、缺少本轮助手消息或失败，再次本地补回
+  preserveAssistantReply(failed, doneMsg, fallbackText)
   scrollToBottom()
   if (failed) {
     pendingQueued = ''
@@ -587,7 +603,7 @@ async function submitStream(text: string) {
   input.value = ''
   messages.value = [
     ...messages.value,
-    { id: null, created_at: localTime(), role: 'user', content: text, tools: [] },
+    { id: null, created_at: localTime(), role: 'user', content: text, tools: [], optimistic: true },
   ]
   scrollToBottom()
   let failed = ''
@@ -623,6 +639,7 @@ async function submitStream(text: string) {
   streamMode.value = ''
   generating.value = false
   if (props.projectId !== pid) return
+  const fallbackText = streamText.value
   streamText.value = ''
   streamTools.value = []
   if (ctrl.signal.aborted) return
@@ -630,11 +647,11 @@ async function submitStream(text: string) {
     error.value = failed
     clearQueuedFlags()
   }
-  await finishTurn(pid, failed, doneMsg, doneContext, doneCompression)
+  await finishTurn(pid, failed, doneMsg, doneContext, doneCompression, fallbackText)
 }
 
-function existingTailUser(base: DirectorMessage[], claimed: Set<number>, content: string) {
-  if (!content) return false
+function tailUserIndex(base: DirectorMessage[], content: string, claimed?: Set<number>) {
+  if (!content) return -1
   let lastAssistant = -1
   for (let i = base.length - 1; i >= 0; i--) {
     if (base[i]?.role === 'assistant') {
@@ -644,12 +661,22 @@ function existingTailUser(base: DirectorMessage[], claimed: Set<number>, content
   }
   for (let i = base.length - 1; i > lastAssistant; i--) {
     const m = base[i]
-    if (!claimed.has(i) && m?.role === 'user' && String(m.content || '') === content) {
-      claimed.add(i)
-      return true
+    if ((!claimed || !claimed.has(i)) && m?.role === 'user' && String(m.content || '') === content) {
+      return i
     }
   }
-  return false
+  return -1
+}
+
+function existingTailUser(base: DirectorMessage[], claimed: Set<number>, content: string) {
+  const idx = tailUserIndex(base, content, claimed)
+  if (idx < 0) return false
+  claimed.add(idx)
+  return true
+}
+
+function tailHasUser(base: DirectorMessage[], content: string) {
+  return tailUserIndex(base, content) >= 0
 }
 
 async function attachStream(pid: number) {
@@ -679,7 +706,11 @@ async function attachStream(pid: number) {
           scrollToBottom()
           return
         }
-        const r = handleStreamEvent(ev, pid)
+        const skipDoneUser =
+          ev?.type === 'done' &&
+          !!ev.user_message &&
+          tailHasUser(base, String(ev.user_message.content || ''))
+        const r = handleStreamEvent(ev, pid, skipDoneUser)
         if (r.done) {
           doneMsg = r.doneMsg
           doneContext = r.doneContext
@@ -699,6 +730,7 @@ async function attachStream(pid: number) {
   streamMode.value = ''
   generating.value = false
   if (props.projectId !== pid) return
+  const fallbackText = streamText.value
   streamText.value = ''
   streamTools.value = []
   if (ctrl.signal.aborted) return
@@ -706,7 +738,7 @@ async function attachStream(pid: number) {
     error.value = failed
     clearQueuedFlags()
   }
-  await finishTurn(pid, failed, doneMsg, doneContext, doneCompression)
+  await finishTurn(pid, failed, doneMsg, doneContext, doneCompression, fallbackText)
 }
 
 onBeforeUnmount(() => {

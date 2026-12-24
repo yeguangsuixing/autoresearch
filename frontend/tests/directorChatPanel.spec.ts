@@ -64,6 +64,10 @@ function mountPanel(projectId = 7, extra: Record<string, any> = {}) {
   })
 }
 
+function userMsgs(wrapper: ReturnType<typeof mountPanel>) {
+  return wrapper.findAll('[data-testid="director-chat-msg"]').filter((m) => m.classes().includes('me'))
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   setActivePinia(createPinia())
@@ -183,6 +187,141 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('最终建议：先排查数据泄漏。')
     expect(wrapper.find('[data-testid="director-chat-msg"]').text()).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('流式结束后历史 GET 挂起时保留助手回复，旧快照不会产生重复用户气泡', async () => {
+    const stream = deferred<void>()
+    const finalGet = deferred<any>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      if (getCalls === 1) return Promise.resolve(history({ messages: [] }))
+      return finalGet.promise
+    })
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('你好')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({
+      type: 'done',
+      user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
+      message: { id: null, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+    })
+    stream.resolve()
+    await flushPromises()
+
+    // 最终 GET 尚未返回：只有 1 条用户气泡，助手回复已被本地保留
+    expect(userMsgs(wrapper)).toHaveLength(1)
+    let msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs).toHaveLength(2)
+    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+
+    // GET 返回只含用户消息的旧快照：仍为 1 条用户气泡 + 1 条助手回复
+    finalGet.resolve(
+      history({
+        messages: [{ id: 71, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' }],
+      }),
+    )
+    await flushPromises()
+    expect(userMsgs(wrapper)).toHaveLength(1)
+    msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs).toHaveLength(2)
+    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    wrapper.unmount()
+  })
+
+  it('流式结束后历史 GET 失败时仍保留助手回复且不重复用户气泡', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      if (getCalls === 1) return Promise.resolve(history({ messages: [] }))
+      return Promise.reject(new Error('网络异常'))
+    })
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('你好')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({
+      type: 'done',
+      user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
+      message: { id: null, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+    })
+    stream.resolve()
+    await flushPromises()
+
+    expect(userMsgs(wrapper)).toHaveLength(1)
+    const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs).toHaveLength(2)
+    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    wrapper.unmount()
+  })
+
+  it('重连场景 GET 已含尾部用户消息时，回放 done.user_message 不重复追加用户气泡', async () => {
+    const reconnect = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    const userMessage = { id: 81, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' }
+    const assistantMessage = {
+      id: 82,
+      role: 'assistant',
+      content: '你好，我是研究总监。',
+      tools: [],
+      created_at: '2026-12-24 10:00:01',
+    }
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      if (getCalls === 1) return Promise.resolve(history({ generating: true, messages: [userMessage] }))
+      return Promise.resolve(history({ generating: false, messages: [userMessage, assistantMessage] }))
+    })
+    vi.mocked(streamGet).mockImplementation(((path: string, cb: (ev: any) => void) => {
+      onEvent = cb
+      return reconnect.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    expect(streamGet).toHaveBeenCalledTimes(1)
+    expect(userMsgs(wrapper)).toHaveLength(1)
+
+    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({ type: 'user_message', content: '你好', created_at: '2026-12-24 10:00:00' })
+    onEvent!({
+      type: 'done',
+      user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
+      message: { id: 82, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+    })
+    await flushPromises()
+    expect(userMsgs(wrapper)).toHaveLength(1)
+
+    reconnect.resolve()
+    await flushPromises()
+    expect(userMsgs(wrapper)).toHaveLength(1)
+    const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs).toHaveLength(2)
+    expect(msgs[1].text()).toContain('你好，我是研究总监。')
     wrapper.unmount()
   })
 
