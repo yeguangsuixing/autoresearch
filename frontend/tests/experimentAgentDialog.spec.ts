@@ -837,4 +837,33 @@ describe('ReportDrawer 入口', () => {
     expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-5')
     expect(wrapper.text()).toContain('Agent 已结束')
   })
+
+  it('思考过程：reasoning 事件作为独立条目渲染，空内容跳过且其他事件不回归', async () => {
+    const trace = makeTrace({
+      events: [
+        { seq: 1, type: 'user', content: '分析实验', status: 'sent' },
+        { seq: 2, type: 'reasoning', content: '第一步：查看指标。\n第二步：对比基线。' },
+        { seq: 3, type: 'reasoning', content: '   ' },
+        { seq: 4, type: 'assistant', content: '分析完成' },
+        { seq: 5, type: 'tool_call', call_id: 'c1', name: 'run_bash', args: { command: 'ls' } },
+        { seq: 6, type: 'tool_result', call_id: 'c1', name: 'run_bash', ok: true, output: 'a.py' },
+      ],
+    })
+    const wrapper = await mountDialogReady(trace)
+    const events = wrapper.findAll('[data-testid="exp-agent-event"]')
+    const reasoningEvents = events.filter((e) => e.attributes('data-type') === 'reasoning')
+    expect(reasoningEvents).toHaveLength(1)
+    expect(reasoningEvents[0].find('[data-testid="reasoning-block"]').exists()).toBe(true)
+    expect(reasoningEvents[0].find('[data-testid="reasoning-text"]').text()).toBe('第一步：查看指标。\n第二步：对比基线。')
+    expect(events.filter((e) => e.attributes('data-type') === 'assistant')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="exp-agent-tool"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="exp-agent-tool"]').text()).toContain('a.py')
+  })
+
+  it('思考过程：无 reasoning 事件的旧 trace 不渲染空思考块', async () => {
+    const trace = makeTrace({ events: [{ seq: 1, type: 'assistant', content: '旧记录' }] })
+    const wrapper = await mountDialogReady(trace)
+    expect(wrapper.find('[data-testid="reasoning-block"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="exp-agent-event"]')).toHaveLength(1)
+  })
 })
