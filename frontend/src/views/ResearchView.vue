@@ -142,11 +142,6 @@
       </span>
     </div>
 
-    <div id="goal-slots">
-      <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
-      <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
-    </div>
-
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
       <div id="goal-conversation" class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
@@ -699,6 +694,11 @@
     <el-dialog v-model="directorOpen" title="与模型训练专家对话" width="min(960px, 96vw)" class="goal-director-dialog" append-to-body>
       <DirectorChatPanel v-if="directorOpen && goal.project_id" :project-id="goal.project_id" :goal-id="goal.id" />
     </el-dialog>
+
+    <section id="goal-slots" class="panel goal-slots-panel" data-testid="goal-slots-panel" style="margin-top: 14px">
+      <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
+      <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
+    </section>
 
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
@@ -1263,11 +1263,11 @@ function renderMd(text: string) {
 /* ---------- 页内导航 ---------- */
 const GOAL_NAV = [
   { id: 'goal-overview', label: '概览' },
-  { id: 'goal-slots', label: '槽位与时间线' },
   { id: 'goal-workbench', label: '图谱与趋势' },
   { id: 'goal-conversation', label: '协调对话' },
   { id: 'goal-director', label: '专家对话' },
   { id: 'goal-events', label: '事件' },
+  { id: 'goal-slots', label: '槽位与时间线' },
 ]
 
 function jumpTo(id: string) {
