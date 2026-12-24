@@ -2005,29 +2005,27 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
 
 
 def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
-    """有 trace 时报告第四部分的真实改动区块（文件摘要 / diff / 命令）。"""
+    """有 trace 时报告第四部分：只给改动概况与审阅入口，具体文件与 diff 在变更审阅里看。"""
     blocks: list[dict] = [{
         "type": "p",
         "text": (
-            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成以下改动"
+            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成改动"
             "（来自实际工具调用记录）。"
         ),
     }]
-    items = [experiment_trace.summarize_file(f) for f in changes.get("files") or []]
-    for fail in changes.get("failed") or []:
-        label = "修改" if fail.get("tool") == "edit_file" else "写入"
-        reason = f"（{fail.get('reason')}）" if fail.get("reason") else ""
-        items.append(f"失败：{label} {fail.get('path') or '（未指定路径）'}{reason}")
-    if not items:
-        items = ["未修改文件，仅执行了命令/检查"]
-    blocks.append({"type": "list", "items": items})
-    diff_lines: list[str] = []
-    for f in changes.get("files") or []:
-        diff_lines.append(f"# {f.get('path') or ''}")
-        diff_lines.extend(f.get("lines") or [])
-    if diff_lines:
-        blocks.append({"type": "diff", "lines": diff_lines})
+    files = changes.get("files") or []
+    failed = changes.get("failed") or []
     commands = changes.get("commands") or []
+    parts = [f"改动 {len(files)} 个文件"]
+    if failed:
+        parts.append(f"{len(failed)} 项失败")
+    if commands:
+        parts.append(f"执行 {len(commands)} 条命令")
+    blocks.append({
+        "type": "p",
+        "text": "；".join(parts) + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
+    })
+    blocks.append({"type": "review", "text": "逐文件改动、diff 与审阅入口"})
     if commands:
         cmd_lines = [
             f"$ {c.get('command') or ''}" + ("" if c.get("ok") else "（失败）")

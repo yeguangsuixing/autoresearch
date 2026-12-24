@@ -140,6 +140,32 @@ describe('ReportDrawer 顶部按钮层级', () => {
     expect(wrapper.emitted('open-review')?.[0]).toEqual([5])
   })
 
+  it('第四部分只给改动概况，明细通过「展开变更审阅」打开', async () => {
+    const data: any = reportData()
+    data.sections[0].blocks = [
+      { type: 'p', text: '改动 12 个文件；3 项失败；执行 4 条命令。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。' },
+      { type: 'review', text: '逐文件改动、diff 与审阅入口' },
+    ]
+    vi.mocked(api.get).mockResolvedValue(data)
+    const wrapper = mount(ReportDrawer, {
+      props: { modelValue: true, experimentId: 5 },
+      global: {
+        stubs: { teleport: true, ElDialog: ElDialogStub, ExperimentOpsDialog: OpsStub, ExperimentAgentDialog: AgentStub },
+      },
+    })
+    await flushPromises()
+
+    const hint = wrapper.find('[data-testid="report-review-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('逐文件改动')
+    expect(wrapper.text()).toContain('具体改动与 diff 不在此展开')
+    expect(wrapper.find('pre.diff').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="open-review"]')).toHaveLength(1)
+    await wrapper.find('[data-testid="open-review"]').trigger('click')
+    expect(wrapper.emitted('open-review')?.[0]).toEqual([5])
+    wrapper.unmount()
+  })
+
   it('「Agent 过程」「运维」仍能打开对应对话框，点击后菜单收起', async () => {
     const wrapper = mountDrawer()
     await flushPromises()

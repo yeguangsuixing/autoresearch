@@ -93,16 +93,16 @@ def test_report_plan_uses_actual_tool_changes(client, h_admin1, app):
     text = _plan_text(blocks)
     # 首段说明来自实际工具调用记录
     assert any(b["type"] == "p" and "实际工具调用记录" in b["text"] for b in blocks)
-    # 文件摘要列表
-    lst = next(b for b in blocks if b["type"] == "list")
-    assert "修改 config.yaml（1 次修改，+1 / −1 行）" in lst["items"]
-    assert "新建 orbit_metrics.py（2 行）" in lst["items"]
-    assert any(item.startswith("失败：修改 train.py（文件不存在：train.py）") for item in lst["items"])
-    # 真实 diff 行
-    diff = next(b for b in blocks if b["type"] == "diff")
-    assert diff["lines"][:3] == ["# config.yaml", "-lr: 0.001", "+lr: 0.0005"]
-    assert "# orbit_metrics.py" in diff["lines"]
-    assert "+import json" in diff["lines"] and "+print('metrics')" in diff["lines"]
+    # 只给改动概况 + 审阅入口，不再罗列文件与 diff
+    assert not any(b["type"] == "list" for b in blocks)
+    assert not any(b["type"] == "diff" for b in blocks)
+    summary_p = next(b for b in blocks if b["type"] == "p" and "改动 2 个文件" in b["text"])
+    assert "1 项失败" in summary_p["text"]
+    assert "展开变更审阅" in summary_p["text"]
+    review = next(b for b in blocks if b["type"] == "review")
+    assert "逐文件改动" in review["text"]
+    # 变更明细不再出现在报告区块里（Prompt 快照本身不含 diff 行）
+    assert not any("lr: 0.001" in str(b.get("lines") or []) for b in blocks)
     # 真实命令（失败标记）
     log = next(b for b in blocks if b["type"] == "log")
     assert log["title"] == "执行过的命令（run_bash）"
