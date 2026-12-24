@@ -10,6 +10,7 @@ from app.db.base import local_str
 from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director
+from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
 from app.services.sim import dispatch_backoff_state, dispatch_blockers, fill_goal, metric_names
 
@@ -42,7 +43,7 @@ TOOLS = [
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
     _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。用户表达「解冻槽位 2」「这个槽位可以继续派了」这类意图时直接执行，不必再要求确认；serial 用于定位实验，reason 记录原因",
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
-    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个",
+    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个；项目训练契约未校验或未通过时不会派发，并返回具体原因",
           {"reason": TEXT}),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
@@ -320,6 +321,10 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
         raise ValueError("目标当前不是研究中，无法派发")
     if controls.pending_action(goal.id):
         raise ValueError("目标有排队操作，请稍后再试")
+    blocker = project_contract_blocker(goal.project)
+    if blocker:
+        # 契约门禁先于模型调用：不再请求协调者，直接把可执行的修复方式返回给所有者
+        return True, f"未派发：{blocker}", json.dumps({"added": 0, "blockers": [blocker]}, ensure_ascii=False)
     before = goal.serial
     # 显式派发：强制协调者现场给出方向；模型报错/两次都 wait 时 fill_goal 抛 502，
     # 由 execute 汇总真实原因，不再落到“没有战略”的提示。

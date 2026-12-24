@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, load_only
 from app.db.base import local_str, to_local, utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
 from app.services import controls, experiment_trace
+from app.services.contract import project_contract_blocker
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
@@ -1327,6 +1328,9 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     if env is not None and isinstance(env.max_parallel, int) and env.max_parallel > 0:
         limit = min(limit, env.max_parallel)
     reasons: list[str] = []
+    contract_blocker = project_contract_blocker(project)
+    if contract_blocker:
+        reasons.append(contract_blocker)  # 契约门禁最优先，避免其它原因掩盖可执行的修复方式
     if goal.state != "研究中":
         reasons.append(f"目标状态为「{goal.state}」")
     pending = controls.pending_action(goal.id)
@@ -1411,6 +1415,14 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     real = real_env is not None
     if project.env_id and real_env is None:
         _goal_log_insert(goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True)
+    if real:
+        contract_blocker = project_contract_blocker(project)
+        if contract_blocker:
+            # 训练契约门禁：未校验/未通过时不派发；交互式路径直接报错，后台 tick 只记日志不空转
+            if raise_on_agent_error:
+                raise HTTPException(status_code=409, detail=contract_blocker)
+            _goal_log_insert(goal, contract_blocker, dedupe=True)
+            return 0
     limit = goal.n
     if real and isinstance(real_env.max_parallel, int) and real_env.max_parallel > 0:
         limit = min(limit, real_env.max_parallel)

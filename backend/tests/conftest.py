@@ -132,6 +132,25 @@ def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试
     return r.json()
 
 
+def mark_contract_ok(project, env=None, *, test_env=None):
+    """把项目标记为「训练契约已校验通过」（供真实派发相关测试使用，不放宽门禁本身）。
+
+    env / test_env 可传 TrainingEnv、环境 id 或省略（默认取项目当前绑定）。
+    """
+    env_id = getattr(env, "id", env) if env is not None else project.env_id
+    test_env_id = getattr(test_env, "id", test_env) if test_env is not None else None
+    project.contract = {
+        "ok": True,
+        "checked_at": "2026-01-01 00:00:00",
+        "env_id": env_id,
+        "env_name": "测试训练机",
+        "test_env_id": test_env_id,
+        "test_env_name": "",
+        "checks": [],
+        "error": "",
+    }
+
+
 def create_project(client, headers, *, name="测试项目", task="CNN 图像分类", rows=None, tests=None, constraints="仅调整训练代码，不修改测试集", metrics=None):
     r = client.post("/api/v1/projects/chat-drafts", headers=headers, json={"kind": "new"})
     assert r.status_code == 200, r.text

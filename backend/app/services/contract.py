@@ -235,3 +235,50 @@ def write_contract_file(env: TrainingEnv | None, settings, path: Any, content: A
         "remote_path": remote_path,
         "bytes": len(data),
     }
+
+
+CONTRACT_MISSING_HINT = "项目训练契约尚未校验：请到项目编辑页补齐项目信息并校验训练契约后再启动实验"
+
+
+def _failed_check_labels(contract: dict[str, Any]) -> list[str]:
+    labels: list[str] = []
+    for item in contract.get("checks") or []:
+        if not isinstance(item, dict) or item.get("ok"):
+            continue
+        label = str(item.get("label") or item.get("name") or "").strip()
+        if label:
+            labels.append(label)
+    return labels
+
+
+def project_contract_blocker(project) -> str:
+    """真实实验启动前的训练契约门禁；返回阻塞原因，空串表示通过或无需契约（模拟模式）。"""
+    if project is None:
+        return ""
+    env_id = getattr(project, "env_id", None)
+    if not env_id:
+        return ""  # 未绑定训练环境 = 模拟模式，不需要训练契约
+    contract = getattr(project, "contract", None)
+    if not isinstance(contract, dict) or not contract:
+        return CONTRACT_MISSING_HINT
+    # 旧契约可能没有 env_id：None 不视为不一致，避免历史数据被误判
+    contract_env_id = contract.get("env_id")
+    if contract_env_id is not None and contract_env_id != env_id:
+        env_name = str(contract.get("env_name") or "其他环境")
+        return (
+            f"项目训练契约是在环境「{env_name}」上校验的，与当前绑定的训练环境不一致："
+            "请到项目编辑页重新校验训练契约后再启动实验"
+        )
+    test_env_id = getattr(project, "test_env_id", None)
+    contract_test_env_id = contract.get("test_env_id")
+    if test_env_id and contract_test_env_id is not None and contract_test_env_id != test_env_id:
+        return "项目训练契约的测试环境与当前绑定不一致：请到项目编辑页重新校验训练契约后再启动实验"
+    if not contract.get("ok"):
+        detail = "、".join(_failed_check_labels(contract)[:5])
+        if not detail:
+            detail = str(contract.get("error") or "").strip()[:200] or "存在未通过项"
+        return (
+            f"项目训练契约未通过（{detail}）："
+            "请到项目编辑页修改项目信息或契约脚本，重新校验后再启动实验"
+        )
+    return ""
