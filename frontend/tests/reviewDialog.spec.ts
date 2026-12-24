@@ -124,6 +124,31 @@ describe('ReviewDialog 按钮层级', () => {
     expect(after[after.length - 1][0]).toContain('page=2')
   })
 
+  it('切换文件时左侧文件列表保持可见，只在内容区提示载入中', async () => {
+    const wrapper = mountDialog()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="review-files"]').exists()).toBe(true)
+
+    // 让第二个文件的请求悬挂，观察加载中的中间态
+    let resolveSecond!: (v: any) => void
+    vi.mocked(api.get).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve }) as any,
+    )
+    await wrapper.find('[data-testid="review-file-1"]').trigger('click')
+
+    // 列表仍在、点击的文件立即高亮，内容区给出载入提示
+    expect(wrapper.find('[data-testid="review-files"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="review-file-1"]').classes()).toContain('on')
+    expect(wrapper.find('[data-testid="review-content-loading"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('加载变更中…')
+
+    resolveSecond(reviewData(1))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="review-content-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="review-selected-path"]').text()).toBe('config/stage_39.yaml')
+    wrapper.unmount()
+  })
+
   it('返回报告关闭弹窗', async () => {
     const wrapper = mountDialog()
     await flushPromises()

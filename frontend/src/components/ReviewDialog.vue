@@ -42,14 +42,14 @@
       </div>
 
       <div v-if="error" class="failure-box" role="alert">{{ error }}</div>
-      <div v-if="loading" class="empty">加载变更中…</div>
+      <div v-if="loading && !data" class="empty">加载变更中…</div>
 
-      <div v-else-if="data" class="review-work">
+      <div v-else-if="data" class="review-work" :class="{ 'is-loading': loading }">
         <div class="review-files" data-testid="review-files">
           <button
             v-for="f in data.files"
             :key="f.index"
-            :class="{ on: data.selected && f.index === data.selected.index }"
+            :class="{ on: f.index === fileIndex }"
             :data-testid="'review-file-' + f.index"
             @click="selectFile(f.index)"
           >
@@ -60,6 +60,7 @@
         </div>
 
         <div v-if="data.selected" class="review-content">
+          <div v-if="loading" class="review-loading" data-testid="review-content-loading">载入中…</div>
           <div class="between">
             <b data-testid="review-selected-path">{{ data.selected.path }}</b>
             <div class="row">
@@ -129,6 +130,7 @@ const data = ref<ReviewData | null>(null)
 const loading = ref(false)
 const error = ref('')
 const openSet = ref<Set<number>>(new Set())
+let loadSeq = 0
 /** 接口返回 simulated / mode 标记时提示这是模拟模板/模拟实验改动，而非真实工具改动 */
 const isSimulated = computed(() => {
   const d: any = data.value
@@ -144,6 +146,8 @@ watch(
       page.value = 1
       split.value = true
       wrap.value = true
+      data.value = null
+      openSet.value = new Set()
       load()
     }
   },
@@ -152,6 +156,7 @@ watch(
 
 async function load() {
   if (!props.experimentId) return
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
@@ -163,12 +168,15 @@ async function load() {
       page_size: '20',
     })
     const res = await api.get<ReviewData>(`/experiments/${props.experimentId}/review?${params.toString()}`)
+    // 快速切换文件时丢弃过期响应，避免选中的文件被旧结果覆盖
+    if (seq !== loadSeq) return
     data.value = res
     openSet.value = new Set(res.selected ? res.selected.hunks.map((h) => h.index) : [])
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = errText(e)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -179,6 +187,7 @@ function reloadAll() {
 }
 
 function selectFile(idx: number) {
+  if (idx === fileIndex.value && data.value?.selected?.index === idx) return
   fileIndex.value = idx
   page.value = 1
   load()
