@@ -268,7 +268,7 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 /* report drawer */
 .report-overlay-wrap{position:fixed;inset:0;z-index:2000}
 .report-backdrop{position:absolute;inset:0;background:rgba(16,32,56,.32)}
-.report-panel{position:absolute;right:0;top:0;bottom:0;width:min(940px,97vw);background:#fff;overflow:auto;box-shadow:-8px 0 30px rgba(16,32,56,.22)}
+.report-panel{position:absolute;right:0;top:0;bottom:0;width:min(1200px,96vw);background:#fff;overflow:auto;box-shadow:-8px 0 30px rgba(16,32,56,.22)}
 .report-body{padding:20px 24px 28px;font-size:13.5px}
 .report-body h3{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .report-body section{background:#fcfdff;border:1px solid #e3eaf4;border-radius:12px;padding:14px 16px;margin:12px 0}

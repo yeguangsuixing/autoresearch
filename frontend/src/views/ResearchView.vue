@@ -2179,6 +2179,12 @@ async function confirmTerminate() {
   min-height: 0;
   contain: size;
 }
+/* 桌面两列布局：左列高度锁定为右侧内容决定的 grid 行高，超出时整体纵向滚动 */
+.workbench > .conversation:not(.chat-expanded) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  max-height: 100%;
+}
 .conversation .between { flex-wrap: wrap; gap: 6px; }
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
@@ -2215,6 +2221,7 @@ async function confirmTerminate() {
 @media (max-width: 1080px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
   .workbench > .conversation { contain: none; }
+  .workbench > .conversation:not(.chat-expanded) { overflow: visible; max-height: none; }
   .conversation:not(.chat-expanded) .events[open] > ol,
   .conversation:not(.chat-expanded) .events[open] > small { max-height: 50vh; }
 }

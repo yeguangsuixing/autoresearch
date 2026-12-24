@@ -651,13 +651,13 @@ function sound(noise: boolean, play = true) {
   top: 56px;
   align-self: flex-start;
   flex: none;
-  width: 152px;
+  width: 200px;
   max-height: calc(100vh - 90px);
   overflow: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 8px;
+  padding: 10px 10px;
   border: 1px solid #e3eaf4;
   border-radius: 10px;
   background: #fbfcff;
@@ -672,10 +672,19 @@ function sound(noise: boolean, play = true) {
   cursor: pointer;
   padding: 2px 0;
   border-radius: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .report-toc a:hover {
   color: #1d47a8;
   background: #eef4ff;
+}
+@media (max-width: 720px) {
+  .report-toc {
+    width: 132px;
+    padding: 8px 6px;
+  }
 }
 .md-block h4 {
   margin: 8px 0 4px;
