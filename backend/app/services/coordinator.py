@@ -27,6 +27,7 @@ from app.db.base import local_str, utcnow
 from app.models import AgentRun, CoordinatorNotice, Goal, GoalChatMessage, KnowledgeEntry, TrainingEnv, User
 from app.providers.llm import LLMError
 from app.services import (
+    chat_turns,
     controls,
     coordinator_tools,
     history_summary,
@@ -155,6 +156,7 @@ def _message_dto(r: GoalChatMessage) -> dict:
     return {
         "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
         "tools": r.tools or [], "segments": _copy_segments(r.segments),
+        "status": r.status or "", "pending": (r.status or "") in ("queued", "running"),
         "created_at": local_str(r.created_at) or "",
     }
 
@@ -291,7 +293,14 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
         select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id).order_by(GoalChatMessage.id)
     ).all()
     msgs = [_message_dto(r) for r in rows[-200:]]
+    db_pending: dict[str, int] = {}
+    for m in msgs:
+        if m.get("role") == "user" and m.get("status") in ("queued", "running"):
+            db_pending[m.get("content") or ""] = db_pending.get(m.get("content") or "", 0) + 1
     for p in _pending_list(goal.id):
+        if p["role"] == "user" and db_pending.get(p["content"] or "", 0) > 0:
+            db_pending[p["content"] or ""] -= 1
+            continue
         msgs.append({
             "id": None, "role": p["role"], "content": p["content"],
             "reasoning": p.get("reasoning") or "", "tools": p["tools"],
@@ -302,10 +311,19 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     rt = chat_runtime.hub.get(("coordinator", goal.id))
     if rt is not None:
         for text in rt.pending_snapshot():
+            if db_pending.get(text or "", 0) > 0:
+                db_pending[text or ""] -= 1
+                continue
             msgs.append({
                 "id": None, "role": "user", "content": text, "tools": [], "segments": [],
                 "created_at": local_str(utcnow()), "pending": True,
             })
+    # 进程重启导致中断、又没有写入最终助手消息时，用事件日志还原最后一个已落库片段
+    from app.services import chat_turns
+
+    partial = chat_turns.partial_assistant(db, "coordinator", goal.id)
+    if partial is not None:
+        msgs.append(partial)
     notice_rows = db.scalars(
         select(CoordinatorNotice).filter_by(goal_id=goal.id, firm_id=goal.firm_id)
         .order_by(CoordinatorNotice.id.desc()).limit(100)
@@ -388,9 +406,11 @@ def _item_segments(item: tuple) -> list[dict]:
 
 
 def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple],
-                run_fields: dict | None) -> None:
+                run_fields: dict | None, save_user_messages: bool = True) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
+        if not save_user_messages and role == "user":
+            continue
         wdb.add(GoalChatMessage(
             firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content,
             reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
@@ -402,7 +422,10 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id: int, user_id: int,
                    items: list[tuple], run_fields: dict | None = None,
-                   pending_tokens: list[int] | None = None) -> None:
+                   pending_tokens: list[int] | None = None, save_user_messages: bool = True) -> None:
+    if not save_user_messages:
+        # 用户消息在进入轮次/排队时已落库，这里只保存助手回复，避免重复插入
+        items = [item for item in items if _item_fields(item)[0] != "user"]
     if pending_tokens is None:
         tokens = [
             _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item)) for item in items
@@ -423,7 +446,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
 
     if session_factory is None:
         try:
-            _save_items(db, firm_id, goal_id, user_id, items, run_fields)
+            _save_items(db, firm_id, goal_id, user_id, items, run_fields, save_user_messages)
         finally:
             finish()
         return
@@ -433,7 +456,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
         for _ in range(120):
             try:
                 with session_factory() as wdb:
-                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields)
+                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields, save_user_messages)
                 break
             except OperationalError as exc:
                 msg = str(exc).lower()
@@ -1035,7 +1058,7 @@ def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> N
 
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
                 drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None,
-                user_message: bool = True):
+                user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
     claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。"""
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
@@ -1054,11 +1077,15 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     ctx, scopes = _build_context(db, goal, owner_id, settings=settings, transport=transport)
     # 上下文已捕获停止原因，本轮之后不再重复提示
     consume_stop_reason(db, goal)
+    hist_query = select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id)
+    excluded = [int(x) for x in (exclude_message_ids or []) if isinstance(x, int) or str(x).isdigit()]
+    if excluded:
+        hist_query = hist_query.where(GoalChatMessage.id.notin_(excluded))
+    if not save_user_messages:
+        # 本轮用户消息（running）与排队消息（queued）由参数 text / drain 显式带入
+        hist_query = hist_query.where(GoalChatMessage.status.notin_(("running", "queued")))
     history_rows = db.scalars(
-        select(GoalChatMessage)
-        .where(GoalChatMessage.goal_id == goal.id)
-        .order_by(GoalChatMessage.id.desc())
-        .limit(HISTORY_LIMIT * 5)
+        hist_query.order_by(GoalChatMessage.id.desc()).limit(HISTORY_LIMIT * 5)
     ).all()
     own_tokens = set(pending_tokens or [])
     history = [
@@ -1115,7 +1142,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
             items=[("user", t, []) for t in user_texts]
             + [("assistant", answer, [], "", offline_segments)],
-            pending_tokens=pending_tokens,
+            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
         )
         yield {
             "type": "done",
@@ -1148,19 +1175,26 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             + "\n\n以上是该目标的最新状态快照。请据此与用户沟通，回答进展、计划、指标与下一步等问题；不要编造上下文中没有的数据。",
         },
         *history,
+        *[dict(m) for m in ((resume or {}).get("messages") or [])],
         {"role": "user", "content": text},
     ]
+    if resume and resume.get("has_output"):
+        messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
     tools = CHAT_TOOLS
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
     prompt_text = ""
-    tools_used: list[dict] = []
     started = time.perf_counter()
     content = ""
     round_reasoning = ""
-    answer_reasoning = ""
-    segments: list[dict] = []
+    answer_reasoning = str((resume or {}).get("reasoning") or "")
+    segments: list[dict] = [
+        dict(s) for s in ((resume or {}).get("segments") or []) if isinstance(s, dict)
+    ]
+    tools_used: list[dict] = [
+        dict(t) for t in ((resume or {}).get("tools") or []) if isinstance(t, dict)
+    ]
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
@@ -1286,7 +1320,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                                 "result": {"tools": tools_used, "rounds": rounds, "pending_question": True},
                                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
                             },
-                            pending_tokens=pending_tokens,
+                            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
                         )
                         yield {"type": "question", **pending}
                         yield {
@@ -1340,7 +1374,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                            "tools": tools_used, "rounds": rounds},
                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
             },
-            pending_tokens=pending_tokens,
+            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
         )
         stopped_msg = {"id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
                        "tools": tools_used, "segments": _copy_segments(stopped_segments),
@@ -1360,7 +1394,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens,
+            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -1380,7 +1414,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
         items=[("user", t, []) for t in user_texts]
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
-        run_fields=run_fields, pending_tokens=pending_tokens,
+        run_fields=run_fields, pending_tokens=pending_tokens, save_user_messages=save_user_messages,
     )
     yield {
         "type": "done",

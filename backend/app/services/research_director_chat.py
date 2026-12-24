@@ -24,7 +24,7 @@ from app.core.events import bus
 from app.db.base import local_str, utcnow
 from app.models import Experiment, Goal, Project, ProjectDirectorMessage, User
 from app.providers.llm import LLMError
-from app.services import agent, prompts, research_director
+from app.services import agent, chat_turns, prompts, research_director
 from app.services import projects as proj_svc
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
@@ -222,6 +222,7 @@ def _message_dto(r: ProjectDirectorMessage) -> dict:
     return {
         "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
         "tools": r.tools or [], "segments": _copy_segments(r.segments),
+        "status": r.status or "", "pending": (r.status or "") in ("queued", "running"),
         "created_at": local_str(r.created_at) or "",
     }
 
@@ -648,9 +649,11 @@ def _item_segments(item: tuple) -> list[dict]:
 
 
 def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
-                items: list[tuple]) -> None:
+                items: list[tuple], save_user_messages: bool = True) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
+        if not save_user_messages and role == "user":
+            continue
         wdb.add(ProjectDirectorMessage(
             firm_id=firm_id, project_id=project_id, user_id=user_id, role=role,
             content=content, reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
@@ -659,7 +662,11 @@ def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
 
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project_id: int, user_id: int,
-                   items: list[tuple], pending_tokens: list[int] | None = None) -> None:
+                   items: list[tuple], pending_tokens: list[int] | None = None,
+                   save_user_messages: bool = True) -> None:
+    if not save_user_messages:
+        # 用户消息在进入轮次/排队时已落库，这里只保存助手回复，避免重复插入
+        items = [item for item in items if _item_fields(item)[0] != "user"]
     if pending_tokens is None:
         tokens = [
             _pending_add(project_id, *_item_fields(item), segments=_item_segments(item)) for item in items
@@ -680,7 +687,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
 
     if session_factory is None:
         try:
-            _save_items(db, firm_id, project_id, user_id, items)
+            _save_items(db, firm_id, project_id, user_id, items, save_user_messages)
         finally:
             finish()
         return
@@ -690,7 +697,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
         for _ in range(120):
             try:
                 with session_factory() as wdb:
-                    _save_items(wdb, firm_id, project_id, user_id, items)
+                    _save_items(wdb, firm_id, project_id, user_id, items, save_user_messages)
                 break
             except OperationalError as exc:
                 msg = str(exc).lower()
@@ -729,7 +736,14 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
         .order_by(ProjectDirectorMessage.id)
     ).all()
     msgs = [_message_dto(r) for r in rows[-200:]]
+    db_pending: dict[str, int] = {}
+    for m in msgs:
+        if m.get("role") == "user" and m.get("status") in ("queued", "running"):
+            db_pending[m.get("content") or ""] = db_pending.get(m.get("content") or "", 0) + 1
     for p in _pending_list(project.id):
+        if p["role"] == "user" and db_pending.get(p["content"] or "", 0) > 0:
+            db_pending[p["content"] or ""] -= 1
+            continue
         msgs.append({
             "id": None, "role": p["role"], "content": p["content"],
             "reasoning": p.get("reasoning") or "", "tools": p["tools"],
@@ -740,10 +754,18 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
     rt = chat_runtime.hub.get(("director", project.id))
     if rt is not None and not rt.is_closed():
         for text in rt.pending_snapshot():
+            if db_pending.get(text or "", 0) > 0:
+                db_pending[text or ""] -= 1
+                continue
             msgs.append({
                 "id": None, "role": "user", "content": text, "tools": [], "segments": [],
                 "created_at": local_str(utcnow()), "pending": True,
             })
+    from app.services import chat_turns
+
+    partial = chat_turns.partial_assistant(db, "director", project.id)
+    if partial is not None:
+        msgs.append(partial)
     agent_ready = bool(agent.sim_agent_ready(settings, db, project.owner_id)) if settings is not None else False
     result = {
         "messages": msgs[-200:],
@@ -785,7 +807,8 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
 # ---------- 流式对话 ----------
 def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings, transport=None,
                 session_factory=None, drain=None, claim_done=None, pending_tokens=None,
-                pending_snapshot=None, current_goal_id: int | None = None):
+                pending_snapshot=None, current_goal_id: int | None = None,
+                save_user_messages: bool = True, exclude_message_ids=None, resume=None):
     """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。"""
     project = proj_svc.get_project_or_404(db, user, project_id)
     if project.owner_id != user.id:
@@ -802,11 +825,14 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     firm_id, pid = project.firm_id, project.id
     owner_id = project.owner_id
     user_texts: list[str] = [text]
+    hist_query = select(ProjectDirectorMessage).where(ProjectDirectorMessage.project_id == project.id)
+    excluded = [int(x) for x in (exclude_message_ids or []) if isinstance(x, int) or str(x).isdigit()]
+    if excluded:
+        hist_query = hist_query.where(ProjectDirectorMessage.id.notin_(excluded))
+    if not save_user_messages:
+        hist_query = hist_query.where(ProjectDirectorMessage.status.notin_(("running", "queued")))
     history_rows = db.scalars(
-        select(ProjectDirectorMessage)
-        .where(ProjectDirectorMessage.project_id == project.id)
-        .order_by(ProjectDirectorMessage.id.desc())
-        .limit(HISTORY_LIMIT * 5)
+        hist_query.order_by(ProjectDirectorMessage.id.desc()).limit(HISTORY_LIMIT * 5)
     ).all()
     own_tokens = set(pending_tokens or [])
     history = [
@@ -848,8 +874,11 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             "明确区分事实与推测；不要编造上下文中没有的数据。",
         },
         *model_history,
+        *[dict(m) for m in ((resume or {}).get("messages") or [])],
         {"role": "user", "content": text},
     ]
+    if resume and resume.get("has_output"):
+        messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
     # 结束只读事务，模型调用期间不占用数据库快照
     db.commit()
 
@@ -867,11 +896,15 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
-    tools_used: list[dict] = []
     content = ""
     round_reasoning = ""
-    answer_reasoning = ""
-    segments: list[dict] = []
+    answer_reasoning = str((resume or {}).get("reasoning") or "")
+    segments: list[dict] = [
+        dict(s) for s in ((resume or {}).get("segments") or []) if isinstance(s, dict)
+    ]
+    tools_used: list[dict] = [
+        dict(t) for t in ((resume or {}).get("tools") or []) if isinstance(t, dict)
+    ]
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
@@ -981,7 +1014,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
         _schedule_save(
             session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens,
+            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -996,7 +1029,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
         items=[("user", t, []) for t in user_texts]
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
-        pending_tokens=pending_tokens,
+        pending_tokens=pending_tokens, save_user_messages=save_user_messages,
     )
     resulting = (
         list(raw_history)

@@ -14,7 +14,7 @@ from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import coordinator_selfcheck, data_breeding, notices
+from app.services import chat_turns, coordinator_selfcheck, data_breeding, notices
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 
@@ -138,10 +138,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.info("resumed interrupted agent session(s) on startup: %s", stats)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of agent sessions failed")
+    # 对话轮次对账：上一进程遗留的 running 轮次改为 interrupted，启动完成后自动续跑
+    try:
+        chat_turns.reconcile_on_startup(session_factory)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup reconcile of chat turns failed")
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def lifespan(_app: FastAPI):
         tasks: list[asyncio.Task] = []
+        # 服务重启后续跑中断的对话轮次（后台线程执行，不阻塞启动）
+        try:
+            from app.services import chat_runtime
+
+            chat_runtime.resume_interrupted(app.state)
+        except Exception:  # noqa: BLE001 续跑失败不能阻止服务启动
+            log.exception("resume interrupted chat turns failed")
         if settings.sim_autostart:
             tasks.append(asyncio.create_task(_scheduler(app)))
         tasks.append(asyncio.create_task(_storage_sampler(app)))

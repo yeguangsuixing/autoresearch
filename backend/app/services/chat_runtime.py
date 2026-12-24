@@ -1,8 +1,9 @@
 """对话回合的后台运行时：单飞（每个草稿 / 目标同时只跑一个回合）、排队用户消息与事件回放。
 
-生成在独立的后台守护线程里执行，与 HTTP 连接解耦：浏览器刷新或关闭页面后回合继续运行并在结束时落库；
-重新连接时从事件日志开头回放并继续推送实时事件。回合收尾时原子地关闭并取走排队消息
-（``claim_done``），若仍有剩余则由后台线程带着这些消息继续下一轮，保证不丢失用户消息。
+生成在独立的后台守护线程里执行，与 HTTP 连接解耦：浏览器刷新或关闭页面后回合继续运行。
+每个 SSE 事件同时写入 ``ChatTurnEvent`` 事件日志（``chat_turns`` 服务），进程重启后由
+``resume_interrupted`` 依据事件日志重建上下文并继续执行，已完成工具不会重复调用。
+重新连接时优先回放当前轮次的事件；进程刚重启、hub 尚未恢复时先回放数据库中的事件。
 """
 
 import json
@@ -13,13 +14,25 @@ from collections import deque
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 
-from app.models import ConversationDraft, User
+from app.db.base import local_str, utcnow
+from app.models import (
+    ConversationDraft,
+    Goal,
+    GoalChatMessage,
+    Project,
+    ProjectDirectorMessage,
+    User,
+)
 from app.providers.llm import LLMError
+from app.services import chat_turns
 
 log = logging.getLogger("orbit")
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+RESUMED_TEXT = "服务重启后已自动继续上一轮"
+INTERRUPTED_TEXT = "服务重启，本轮已中断"
 
 
 class TurnRuntime:
@@ -30,11 +43,13 @@ class TurnRuntime:
         self.cond = threading.Condition()
         self.events: list[dict] = []
         self.pending: deque[str] = deque()
+        self.pending_ids: deque[int | None] = deque()
         self.closed = False
         self.finished = False
         self.worker_done = threading.Event()
         self.stop = threading.Event()
         self._stop_info: dict = {}
+        self.persist_queued = None  # (pairs) -> None，由具体链路注册，用于排队消息落库
 
     # ----- 事件 -----
     def publish(self, ev: dict) -> None:
@@ -42,34 +57,48 @@ class TurnRuntime:
             self.events.append(ev)
             self.cond.notify_all()
 
+    def seed_events(self, events: list[dict]) -> None:
+        with self.cond:
+            self.events = list(events) + self.events
+
     # ----- 排队用户消息 -----
     def is_closed(self) -> bool:
         return self.closed
 
-    def enqueue(self, text: str) -> tuple[bool, int]:
+    def enqueue(self, text: str, msg_id: int | None = None) -> tuple[bool, int]:
         with self.cond:
             if self.closed:
                 return False, 0
             self.pending.append(text)
+            self.pending_ids.append(msg_id)
             return True, len(self.pending)
 
     def drain(self) -> list[str]:
         """取走当前排队的全部用户消息（回合继续，仍可继续排队）。"""
+        return [text for _msg_id, text in self.drain_with_ids()]
+
+    def drain_with_ids(self) -> list[tuple[int | None, str]]:
         with self.cond:
-            items = list(self.pending)
+            items = list(zip(self.pending_ids, self.pending))
             self.pending.clear()
+            self.pending_ids.clear()
             return items
 
     def claim_done(self) -> list[str]:
         """回合将要结束：有排队消息则取出（回合继续），否则关闭以拒绝新的排队消息。"""
+        return [text for _msg_id, text in self.claim_done_with_ids()]
+
+    def claim_done_with_ids(self) -> list[tuple[int | None, str]]:
         with self.cond:
             if self.stop.is_set():
                 self.pending.clear()
+                self.pending_ids.clear()
                 self.closed = True
                 return []
             if self.pending:
-                items = list(self.pending)
+                items = list(zip(self.pending_ids, self.pending))
                 self.pending.clear()
+                self.pending_ids.clear()
                 return items
             self.closed = True
             return []
@@ -77,6 +106,7 @@ class TurnRuntime:
     def prepend(self, items: list[str]) -> None:
         with self.cond:
             self.pending.extendleft(reversed(items))
+            self.pending_ids.extendleft([None] * len(items))
 
     def pending_snapshot(self) -> list[str]:
         with self.cond:
@@ -131,15 +161,16 @@ class ChatRuntimeHub:
             return False
         return rt.request_stop(info)
 
-    def enqueue(self, key: tuple[str, int], text: str) -> tuple[bool, int]:
+    def enqueue(self, key: tuple[str, int], text: str, msg_id: int | None = None) -> tuple[bool, int]:
         """排队一条用户消息；没有进行中的回合时返回 (False, 0) 且不排队。"""
         rt = self.get(key)
         if rt is None:
             return False, 0
-        return rt.enqueue(text)
+        return rt.enqueue(text, msg_id)
 
     def submit_or_enqueue(self, key: tuple[str, int], make_turn, ctx: dict, make_initial_params,
-                          *, enqueue_text: str | None = None) -> tuple[TurnRuntime, str]:
+                          *, enqueue_text: str | None = None, seed_events: list[dict] | None = None
+                          ) -> tuple[TurnRuntime, str]:
         """没有回合则创建并启动后台回合（"created"）；已有回合时：
         有 enqueue_text 则排入该回合并复用（"enqueued"），否则返回 ("busy")。
         若已有回合正处在收尾提交阶段，先等它彻底结束再创建新回合。
@@ -151,6 +182,8 @@ class ChatRuntimeHub:
                 if rt is None:
                     params = make_initial_params()
                     rt = TurnRuntime(key)
+                    if seed_events:
+                        rt.events = list(seed_events)
                     self._active[key] = rt
                     spawn = True
                 else:
@@ -193,12 +226,17 @@ class ChatRuntimeHub:
             except Exception as exc:  # noqa: BLE001
                 log.exception("chat turn %s failed", rt.key)
                 rt.publish({"type": "error", "error": f"内部错误：{exc}"})
-            leftovers = rt.claim_done()
+            leftovers = rt.claim_done_with_ids()
             if not leftovers:
                 return
-            params = {"text": leftovers[0], "answer": None, "question_id": None}
+            if rt.persist_queued is not None:
+                try:
+                    rt.persist_queued(leftovers)
+                except Exception:  # noqa: BLE001
+                    log.exception("persist leftover queued messages failed")
+            params = {"text": leftovers[0][1], "answer": None, "question_id": None}
             if leftovers[1:]:
-                rt.prepend(leftovers[1:])
+                rt.prepend([text for _msg_id, text in leftovers[1:]])
 
 
 hub = ChatRuntimeHub()
@@ -209,9 +247,9 @@ def sse_format(ev: dict) -> str:
     return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
 
 
-def sse_events(rt: TurnRuntime):
-    """从事件日志开头回放，然后等待实时事件直到回合结束。客户端断开只会停止读取，不影响后台回合。"""
-    idx = 0
+def sse_events(rt: TurnRuntime, start: int = 0):
+    """从事件日志指定位置回放，然后等待实时事件直到回合结束。"""
+    idx = start
     while True:
         with rt.cond:
             while idx >= len(rt.events) and not rt.finished:
@@ -235,30 +273,105 @@ def idle_response() -> StreamingResponse:
     return StreamingResponse(iter([sse_format({"type": "idle"})]), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
+def _resumed_event() -> dict:
+    return {"type": "resumed", "text": RESUMED_TEXT, "created_at": local_str(utcnow()) or ""}
+
+
+def _interrupted_event() -> dict:
+    return {"type": "interrupted", "text": INTERRUPTED_TEXT, "created_at": local_str(utcnow()) or ""}
+
+
+def _replay_events(app_state, turn_id: int) -> list[dict]:
+    return chat_turns.events_for_sse(chat_turns.load_events(app_state.session_factory, turn_id))
+
+
+def _resumed_stream(rt: TurnRuntime | None, replay: list[dict]):
+    yield sse_format(_resumed_event())
+    for ev in replay:
+        yield sse_format(ev)
+    if rt is None:
+        yield sse_format({"type": "idle"})
+        return
+    # 恢复时 hub 的事件日志已用同一批持久化事件播种，从这里继续接实时事件
+    yield from sse_events(rt, start=len(replay))
+
+
+def reconnect_response(app_state, kind: str, target_id: int) -> StreamingResponse:
+    """GET stream：hub 无存活回合时按数据库轮次状态回放或返回 idle。"""
+    key = (kind, target_id)
+    rt = hub.get(key)
+    if rt is not None and not rt.is_closed():
+        return sse_response(rt)
+    turn = chat_turns.latest_turn(app_state.session_factory, kind, target_id)
+    if turn is None or turn.status in ("done", "error", "stopped"):
+        return idle_response()
+    if turn.status == "interrupted":
+        rt = resume_turn(app_state, turn.id)
+        if rt is None:
+            return StreamingResponse(
+                iter([sse_format(_interrupted_event())]), media_type="text/event-stream", headers=SSE_HEADERS
+            )
+        replay = _replay_events(app_state, turn.id)
+        return StreamingResponse(_resumed_stream(rt, replay), media_type="text/event-stream", headers=SSE_HEADERS)
+    # running 但 hub 尚未注册：稍等启动流程投递
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        rt = hub.get(key)
+        if rt is not None and not rt.is_closed():
+            break
+        time.sleep(0.05)
+    replay = _replay_events(app_state, turn.id)
+    if rt is None:
+        return StreamingResponse(_resumed_stream(None, replay), media_type="text/event-stream", headers=SSE_HEADERS)
+    return StreamingResponse(_resumed_stream(rt, replay), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
 # ---------- 回合生成器（后台线程内执行，自建并关闭数据库会话） ----------
 def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
     from app.services import projects as proj_svc
 
     app_state = ctx["app_state"]
+    text = (params.get("text") or "") or (params.get("answer") or "")
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
         d2 = db2.get(ConversationDraft, ctx["draft_id"])
         try:
+            turn = chat_turns.start_turn(
+                app_state.session_factory, "draft", ctx["draft_id"], ctx["user_id"], text,
+                resume_turn_id=params.get("resume_turn_id"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            yield {"type": "error", "error": f"内部错误：{exc}"}
+            return
+        rec = chat_turns.TurnRecorder(app_state.session_factory, turn.id)
+        resume = (
+            chat_turns.resume_payload(app_state.session_factory, turn.id, style="draft")
+            if params.get("resume_turn_id") else None
+        )
+        for _msg_id, item in params.get("queued") or []:
+            rt.enqueue(str(item))
+        try:
             for ev in proj_svc.stream_draft_turn(
                 db2, u, d2, text=(params.get("text") or ""), answer=params.get("answer"),
                 question_id=params.get("question_id"), settings=ctx.get("settings"), transport=ctx.get("transport"),
-                drain=rt.drain, claim_done=rt.claim_done, persist=db2.commit,
+                drain=rt.drain, claim_done=rt.claim_done, persist=db2.commit, resume=resume,
             ):
+                rec.record(ev)
                 yield ev
         except HTTPException as exc:
             db2.rollback()
+            rec.record({"type": "error", "error": str(exc.detail)})
+            rec.finish("error")
             yield {"type": "error", "error": str(exc.detail)}
             return
         except Exception as exc:  # noqa: BLE001
             db2.rollback()
+            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.finish("error")
             yield {"type": "error", "error": f"内部错误：{exc}"}
             return
         db2.commit()
+        rec.finish()
 
 
 def coordinator_initial_params(goal_id: int, text: str) -> dict:
@@ -275,43 +388,84 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     goal_id = ctx["goal_id"]
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
-    if text and not tokens:
-        tokens.append(coord_svc._pending_add(goal_id, "user", text))
-
-    def drain() -> list[str]:
-        items = rt.drain()
-        for t in items:
-            tokens.append(coord_svc._pending_add(goal_id, "user", t))
-        return items
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
         try:
+            turn = chat_turns.start_turn(
+                app_state.session_factory, "coordinator", goal_id, u.id, text,
+                resume_turn_id=params.get("resume_turn_id"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            coord_svc._pending_remove(goal_id, tokens)
+            yield {"type": "error", "error": f"内部错误：{exc}"}
+            return
+        if tokens:
+            coord_svc._pending_remove(goal_id, tokens)
+            tokens.clear()
+        rec = chat_turns.TurnRecorder(app_state.session_factory, turn.id)
+        resume = (
+            chat_turns.resume_payload(app_state.session_factory, turn.id, style="openai")
+            if params.get("resume_turn_id") else None
+        )
+        for msg_id, item in params.get("queued") or []:
+            rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+
+        def persist_pairs(pairs) -> None:
+            for msg_id, item in pairs:
+                chat_turns.mark_queued_sent(
+                    app_state.session_factory, "coordinator", goal_id, u.id, item, msg_id,
+                )
+
+        rt.persist_queued = persist_pairs
+
+        def drain() -> list[str]:
+            pairs = rt.drain_with_ids()
+            persist_pairs(pairs)
+            return [item for _msg_id, item in pairs]
+
+        def claim() -> list[str]:
+            pairs = rt.claim_done_with_ids()
+            persist_pairs(pairs)
+            return [item for _msg_id, item in pairs]
+
+        try:
             for ev in coord_svc.stream_chat(
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
-                session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
+                session_factory=app_state.session_factory, drain=drain, claim_done=claim,
                 stop_requested=rt.stop_requested, stop_info=rt.stop_info,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
                 # 平台事件/自检触发的无人在场回合不清空用户待回答的问题
                 user_message=not ctx.get("notice_ids"),
+                save_user_messages=False,
+                exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
+                resume=resume,
             ):
+                rec.record(ev)
                 yield ev
         except HTTPException as exc:
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
+            rec.record({"type": "error", "error": str(exc.detail)})
+            rec.finish("error")
             yield {"type": "error", "error": str(exc.detail)}
             return
         except LLMError as exc:
             # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
+            rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
+            rec.finish("error")
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
             return
         except Exception as exc:  # noqa: BLE001
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
+            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.finish("error")
             yield {"type": "error", "error": f"内部错误：{exc}"}
             return
+        rec.finish()
 
 
 def director_initial_params(project_id: int, text: str, goal_id: int | None = None) -> dict:
@@ -333,38 +487,206 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
     goal_id = params.get("goal_id") if params.get("goal_id") is not None else ctx.get("goal_id")
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
-    if text and not tokens:
-        tokens.append(director_chat._pending_add(project_id, "user", text))
-
-    def drain() -> list[str]:
-        items = rt.drain()
-        for t in items:
-            tokens.append(director_chat._pending_add(project_id, "user", t))
-        return items
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
         try:
+            turn = chat_turns.start_turn(
+                app_state.session_factory, "director", project_id, u.id, text,
+                resume_turn_id=params.get("resume_turn_id"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            director_chat._pending_remove(project_id, tokens)
+            yield {"type": "error", "error": f"内部错误：{exc}"}
+            return
+        if tokens:
+            director_chat._pending_remove(project_id, tokens)
+            tokens.clear()
+        rec = chat_turns.TurnRecorder(app_state.session_factory, turn.id)
+        resume = (
+            chat_turns.resume_payload(app_state.session_factory, turn.id, style="openai")
+            if params.get("resume_turn_id") else None
+        )
+        for msg_id, item in params.get("queued") or []:
+            rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+
+        def persist_pairs(pairs) -> None:
+            for msg_id, item in pairs:
+                chat_turns.mark_queued_sent(
+                    app_state.session_factory, "director", project_id, u.id, item, msg_id,
+                )
+
+        rt.persist_queued = persist_pairs
+
+        def drain() -> list[str]:
+            pairs = rt.drain_with_ids()
+            persist_pairs(pairs)
+            return [item for _msg_id, item in pairs]
+
+        def claim() -> list[str]:
+            pairs = rt.claim_done_with_ids()
+            persist_pairs(pairs)
+            return [item for _msg_id, item in pairs]
+
+        try:
             for ev in director_chat.stream_chat(
                 db2, u, project_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
-                session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
+                session_factory=app_state.session_factory, drain=drain, claim_done=claim,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
                 current_goal_id=goal_id,
+                save_user_messages=False,
+                exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
+                resume=resume,
             ):
+                rec.record(ev)
                 yield ev
         except HTTPException as exc:
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            rec.record({"type": "error", "error": str(exc.detail)})
+            rec.finish("error")
             yield {"type": "error", "error": str(exc.detail)}
             return
         except LLMError as exc:
             # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
+            rec.finish("error")
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
             return
         except Exception as exc:  # noqa: BLE001
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.finish("error")
             yield {"type": "error", "error": f"内部错误：{exc}"}
             return
+        rec.finish()
+
+
+# ---------- 重启续跑 ----------
+_resume_lock = threading.Lock()
+
+
+def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
+    """按轮次类型重建投递参数；目标已删除/不再可续跑时返回 None。"""
+    with app_state.session_factory() as db:
+        if turn.kind == "coordinator":
+            goal = db.get(Goal, turn.target_id)
+            if goal is None or not (turn.user_text or "").strip():
+                return None
+            ctx = {
+                "app_state": app_state, "user_id": turn.user_id or goal.project.owner_id,
+                "goal_id": goal.id, "settings": app_state.settings,
+                "transport": getattr(app_state, "llm_transport", None),
+            }
+            params = {
+                "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id,
+                "queued": [
+                    (row.id, row.content or "") for row in db.scalars(
+                        select(GoalChatMessage).where(
+                            GoalChatMessage.goal_id == goal.id, GoalChatMessage.status == "queued"
+                        ).order_by(GoalChatMessage.id)
+                    ).all()
+                ],
+            }
+            return ("coordinator", goal.id), ctx, params
+        if turn.kind == "director":
+            project = db.get(Project, turn.target_id)
+            if project is None or not (turn.user_text or "").strip():
+                return None
+            ctx = {
+                "app_state": app_state, "user_id": turn.user_id or project.owner_id,
+                "project_id": project.id, "goal_id": None, "settings": app_state.settings,
+                "transport": getattr(app_state, "llm_transport", None),
+            }
+            params = {
+                "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id, "goal_id": None,
+                "queued": [
+                    (row.id, row.content or "") for row in db.scalars(
+                        select(ProjectDirectorMessage).where(
+                            ProjectDirectorMessage.project_id == project.id,
+                            ProjectDirectorMessage.status == "queued",
+                        ).order_by(ProjectDirectorMessage.id)
+                    ).all()
+                ],
+            }
+            return ("director", project.id), ctx, params
+        if turn.kind == "draft":
+            draft = db.get(ConversationDraft, turn.target_id)
+            if draft is None or draft.status != "draft" or not (turn.user_text or "").strip():
+                return None
+            ctx = {
+                "app_state": app_state, "user_id": turn.user_id or draft.user_id,
+                "draft_id": draft.id, "settings": app_state.settings,
+                "transport": getattr(app_state, "llm_transport", None),
+            }
+            params = {
+                "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id,
+                "queued": [(None, text) for text in chat_turns.queued_events(
+                    app_state.session_factory, turn.id
+                ) if text],
+            }
+            return ("draft", draft.id), ctx, params
+    return None
+
+
+def resume_turn(app_state, turn_id: int) -> TurnRuntime | None:
+    """把一个 interrupted 轮次重新投递到后台；已恢复/不可恢复时返回 None。"""
+    with _resume_lock:
+        key = None
+        try:
+            turn = chat_turns.get_turn(app_state.session_factory, turn_id)
+        except Exception:  # noqa: BLE001
+            log.exception("load interrupted chat turn %s failed", turn_id)
+            return None
+        if turn is None or turn.status != "interrupted":
+            return None
+        target = _resume_ctx(app_state, turn)
+        if target is None:
+            log.info("chat turn %s cannot be resumed (target unavailable)", turn_id)
+            return None
+        key, ctx, params = target
+        rt = hub.get(key)
+        if rt is not None and not rt.is_closed():
+            return rt
+        make_turn = {
+            "coordinator": coordinator_turn, "director": director_turn, "draft": draft_turn,
+        }[turn.kind]
+        try:
+            chat_turns.start_turn(
+                app_state.session_factory, turn.kind, turn.target_id, turn.user_id or 0, turn.user_text,
+                resume_turn_id=turn.id,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("mark chat turn %s running failed", turn_id)
+            return None
+        seed = _replay_events(app_state, turn.id)
+        try:
+            rt, action = hub.submit_or_enqueue(key, make_turn, ctx, lambda: params, seed_events=seed)
+        except Exception:  # noqa: BLE001
+            log.exception("resume chat turn %s failed", turn_id)
+            chat_turns.end_turn(app_state.session_factory, turn_id, "interrupted", "续跑投递失败")
+            return None
+        log.info("resumed chat turn %s (%s %s, %s)", turn_id, turn.kind, turn.target_id, action)
+        return rt
+
+
+def resume_interrupted(app_state) -> int:
+    """启动时把所有 interrupted 轮次重新投递到后台，返回成功投递数量。"""
+    count = 0
+    try:
+        turns = chat_turns.interrupted_turns(app_state.session_factory)
+    except Exception:  # noqa: BLE001
+        log.exception("list interrupted chat turns failed")
+        return 0
+    for turn in turns:
+        try:
+            if resume_turn(app_state, turn.id) is not None:
+                count += 1
+        except Exception:  # noqa: BLE001
+            log.exception("resume interrupted chat turn %s failed", turn.id)
+    if count:
+        log.info("resumed %s interrupted chat turn(s)", count)
+    return count
