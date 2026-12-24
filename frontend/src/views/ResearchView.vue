@@ -96,7 +96,10 @@
       </div>
     </div>
 
-    <div v-if="goal.guide" class="draft-banner" style="margin-top: 10px">后续指导：{{ goal.guide }}</div>
+    <div v-if="goal.guide" class="draft-banner guide-md" style="margin-top: 10px" data-testid="goal-guide">
+      <b>后续指导：</b>
+      <div class="guide-md-body" v-html="renderMarkdown(goal.guide)" />
+    </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
     <div class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
@@ -681,6 +684,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { renderMarkdown } from '../utils/markdown'
 import { useRoute, useRouter } from 'vue-router'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'
@@ -2166,17 +2170,44 @@ async function confirmTerminate() {
   display: grid;
   grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
 }
 .workbench > div { min-width: 0; overflow-wrap: anywhere; }
+.workbench > .conversation {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  contain: size;
+}
+/* 桌面两列布局：左列高度锁定为右侧内容决定的 grid 行高，超出时整体纵向滚动 */
+.workbench > .conversation:not(.chat-expanded) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  max-height: 100%;
+}
 .conversation .between { flex-wrap: wrap; gap: 6px; }
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
 .graph-toolbar select { min-width: 0; max-width: 100%; }
 .events { margin-top: 14px; font-size: 13px; }
 .events summary { cursor: pointer; font-weight: 600; }
-.events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; }
+.events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
 .events li { padding: 4px 0; white-space: pre-wrap; }
+.conversation:not(.chat-expanded) .events:not([open]) { flex: none; }
+.conversation:not(.chat-expanded) .events[open] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conversation:not(.chat-expanded) .events[open] > summary { flex: none; }
+.conversation:not(.chat-expanded) .events[open] > ol,
+.conversation:not(.chat-expanded) .events[open] > small {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
 .strategy-board { margin-top: 8px; padding: 10px 12px; border: 1px solid #dbe6f6; border-radius: 10px; background: #fafcff; }
 .strategy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
 .strategy-goal-head { margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d8e4fb; color: #1c2b44; }
@@ -2189,6 +2220,10 @@ async function confirmTerminate() {
 .strategy-last-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f3c9c4; border-radius: 9px; background: #fff4f3; color: #b0322c; font-size: 12.5px; }
 @media (max-width: 1080px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
+  .workbench > .conversation { contain: none; }
+  .workbench > .conversation:not(.chat-expanded) { overflow: visible; max-height: none; }
+  .conversation:not(.chat-expanded) .events[open] > ol,
+  .conversation:not(.chat-expanded) .events[open] > small { max-height: 50vh; }
 }
 .goal-edit-icon {
   margin-left: 6px;
@@ -2363,4 +2398,31 @@ async function confirmTerminate() {
 .stepper { display: inline-flex; align-items: center; gap: 4px; }
 .stepper b { min-width: 18px; text-align: center; font-size: 13px; }
 .zoom-group { display: inline-flex; align-items: center; gap: 4px; }
+</style>
+
+<style scoped>
+.guide-md-body {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.guide-md-body :deep(p) {
+  margin: 3px 0;
+}
+.guide-md-body :deep(ul),
+.guide-md-body :deep(ol) {
+  padding-left: 20px;
+  margin: 3px 0;
+}
+.guide-md-body :deep(code) {
+  background: #eef2f8;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.guide-md-body :deep(blockquote) {
+  margin: 4px 0;
+  padding: 2px 10px;
+  border-left: 3px solid #cdddf6;
+  color: #51627c;
+}
 </style>
