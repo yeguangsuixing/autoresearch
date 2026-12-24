@@ -2170,17 +2170,38 @@ async function confirmTerminate() {
   display: grid;
   grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
 }
 .workbench > div { min-width: 0; overflow-wrap: anywhere; }
+.workbench > .conversation {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  contain: size;
+}
 .conversation .between { flex-wrap: wrap; gap: 6px; }
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
 .graph-toolbar select { min-width: 0; max-width: 100%; }
 .events { margin-top: 14px; font-size: 13px; }
 .events summary { cursor: pointer; font-weight: 600; }
-.events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; }
+.events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
 .events li { padding: 4px 0; white-space: pre-wrap; }
+.conversation:not(.chat-expanded) .events:not([open]) { flex: none; }
+.conversation:not(.chat-expanded) .events[open] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conversation:not(.chat-expanded) .events[open] > summary { flex: none; }
+.conversation:not(.chat-expanded) .events[open] > ol,
+.conversation:not(.chat-expanded) .events[open] > small {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
 .strategy-board { margin-top: 8px; padding: 10px 12px; border: 1px solid #dbe6f6; border-radius: 10px; background: #fafcff; }
 .strategy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
 .strategy-goal-head { margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d8e4fb; color: #1c2b44; }
@@ -2193,6 +2214,9 @@ async function confirmTerminate() {
 .strategy-last-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f3c9c4; border-radius: 9px; background: #fff4f3; color: #b0322c; font-size: 12.5px; }
 @media (max-width: 1080px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
+  .workbench > .conversation { contain: none; }
+  .conversation:not(.chat-expanded) .events[open] > ol,
+  .conversation:not(.chat-expanded) .events[open] > small { max-height: 50vh; }
 }
 .goal-edit-icon {
   margin-left: 6px;
