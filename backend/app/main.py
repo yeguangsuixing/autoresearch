@@ -14,7 +14,7 @@ from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import data_breeding, notices
+from app.services import coordinator_selfcheck, data_breeding, notices
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 
@@ -46,6 +46,21 @@ def _breeding_poll_once(app: FastAPI) -> None:
         data_breeding.poll_tasks(db, app.state.settings)
 
 
+SELFCHECK_POLL_INTERVAL_SECONDS = 15.0  # 协调者定时自检扫描节流：无需每个 tick 都查库
+
+
+def _selfcheck_once(app: FastAPI) -> None:
+    """节流扫描协调者对话是否超时无消息，超时则登记自检通知。"""
+    now = time.monotonic()
+    last = getattr(app.state, "selfcheck_last_scan", 0.0)
+    if last and (now - last) < SELFCHECK_POLL_INTERVAL_SECONDS:
+        return
+    app.state.selfcheck_last_scan = now
+    created = coordinator_selfcheck.scan(app.state)
+    if created:
+        log.info("coordinator self-check queued %s notice(s)", created)
+
+
 async def _scheduler(app: FastAPI) -> None:
     interval = max(0.05, float(app.state.settings.sim_tick_seconds))
     while True:
@@ -55,6 +70,10 @@ async def _scheduler(app: FastAPI) -> None:
             await asyncio.to_thread(_tick_once, app)
         except Exception:
             log.exception("simulation tick failed")
+        try:
+            await asyncio.to_thread(_selfcheck_once, app)
+        except Exception:
+            log.exception("coordinator self-check scan failed")
         try:
             await asyncio.to_thread(_breeding_poll_once, app)
         except Exception:

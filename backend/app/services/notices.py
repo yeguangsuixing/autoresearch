@@ -96,9 +96,14 @@ def deliver(state):
             rows = pending[len(merged):]
             batch = [r.id for r in rows]
             merged_ids = [r.id for r in merged]
-            text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
-            if merged:
-                text = _merged_summary(merged) + "\n" + text
+            from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
+            if len(rows) == 1 and not merged and (rows[0].text or "").startswith(SELFCHECK_PREFIX):
+                # 单条平台自检：原样投递，不加通用平台事件前缀，保持消息以「【平台自检】」开头
+                text = rows[0].text
+            else:
+                text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
+                if merged:
+                    text = _merged_summary(merged) + "\n" + text
             ctx = dict(app_state=state, user_id=owner, goal_id=gid, settings=state.settings,
                        transport=getattr(state, "llm_transport", None), notice_ids=batch)
             if merged_ids:

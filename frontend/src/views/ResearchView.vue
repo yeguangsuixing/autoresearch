@@ -169,7 +169,7 @@
           </div>
           <template v-for="item in chatTimeline" :key="item.key">
             <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
-              <div class="who">{{ item.msg.role === 'user' ? '我' : item.msg.role === 'compaction' ? '上下文压缩' : item.msg.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+              <div class="who">{{ chatWho(item.msg) }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
                 <time v-if="item.msg.created_at" :datetime="item.msg.created_at">{{ fmtDateTime(item.msg.created_at) }}</time>
               </div>
               <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" />
@@ -961,6 +961,16 @@ const chatTimeline = computed<ChatTimelineEntry[]>(() => {
   })
   return items.map((x) => x.entry)
 })
+
+/** 协调者对话消息的角色标签；平台定时自检以 user 角色落库，单独显示为「平台自检」 */
+function chatWho(msg: ChatMessage): string {
+  if (msg.role === 'user') {
+    return String(msg.content || '').includes('【平台自检】') ? '平台自检' : '我'
+  }
+  if (msg.role === 'compaction') return '上下文压缩'
+  if (msg.role === 'feedback') return '实验反馈'
+  return '◉ 协调者'
+}
 
 /** 平台事件状态对应的样式类（排队中/处理中/已回复/已合并/仅记录/未完成用颜色区分） */
 function noticeStateClass(state?: string | null): string {
