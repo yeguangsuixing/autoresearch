@@ -764,6 +764,28 @@ def get_history_summary(
         _save_cache(
             db, goal, data, content=content, method=method, model=model_name, error=error
         )
+        try:
+            from app.services import ops as ops_svc
+
+            method_label = "模型总结" if method == "model" else "规则总结"
+            event_status = "error" if error else "ok"
+            summary = (
+                f"为目标「{goal.name}」生成历史总结（{method_label}，"
+                f"{int(data['experiment_count'])} 个实验）"
+            )
+            if error:
+                summary += f"：{error[:160]}"
+            ops_svc.record_event(
+                db, category="evaluation", action="history.summary", status=event_status,
+                actor="model_expert" if method == "model" else "system",
+                firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+                summary=summary,
+                detail={"goal_id": goal.id, "method": method, "model": model_name,
+                        "experiment_count": int(data["experiment_count"]),
+                        "knowledge_count": int(data["knowledge_count"]), "error": error[:300]},
+            )
+        except Exception:  # noqa: BLE001 评估事件失败不影响总结返回
+            pass
         return {
             "goal_id": goal.id,
             "fingerprint": fingerprint,

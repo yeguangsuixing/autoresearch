@@ -564,6 +564,28 @@ def generate_strategy(
             },
         )
     )
+    from app.services import ops
+
+    if error:
+        ops.record_event(
+            db, category="strategy", action="strategy.generate", status="error", actor="model_expert",
+            firm_id=project.firm_id, project_id=project.id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究战略失败：{error[:200]}",
+            detail={
+                "goal_id": goal.id, "project_id": project.id, "version": version,
+                "model": cfg.model, "latency_ms": latency_ms, "error": error[:300],
+            },
+        )
+    else:
+        ops.record_event(
+            db, category="strategy", action="strategy.generate", status="ok", actor="model_expert",
+            firm_id=project.firm_id, project_id=project.id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究战略 v{version}",
+            detail={
+                "goal_id": goal.id, "project_id": project.id, "version": version,
+                "model": cfg.model, "latency_ms": latency_ms,
+            },
+        )
     db.commit()
     db.refresh(row)
     bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id, "goal_id": goal.id})
@@ -727,6 +749,18 @@ def write_strategy_version(
                 "source": source,
             },
         )
+    )
+    from app.services import ops
+
+    goal_name = next((g.name for g in goals if g.id == goal_id), "")
+    ops.record_event(
+        db, category="strategy", action="strategy.write", status="ok", actor="model_expert",
+        firm_id=project.firm_id, project_id=project.id, goal_id=goal_id,
+        summary=f"写入目标「{goal_name or ('#' + str(goal_id))}」研究战略 v{version}（来源：{source or 'unknown'}）",
+        detail={
+            "goal_id": goal_id, "project_id": project.id, "version": version,
+            "source": source, "model": model,
+        },
     )
     db.commit()
     db.refresh(row)

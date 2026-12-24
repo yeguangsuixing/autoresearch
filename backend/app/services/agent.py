@@ -1284,6 +1284,23 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
             detail={"goal_id": goal.id, "ok": not error, "model": cfg.model, "latency_ms": latency_ms},
         )
     )
+    from app.services import ops
+
+    if error:
+        ops.record_event(
+            db, category="strategy", action="goal.plan", status="error", actor="model_expert",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究计划失败：{error[:200]}",
+            detail={"goal_id": goal.id, "model": cfg.model, "latency_ms": latency_ms, "error": error[:300]},
+        )
+    else:
+        ops.record_event(
+            db, category="strategy", action="goal.plan", status="ok", actor="model_expert",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究计划（{len(plan.get('ideas') or [])} 个候选方向）",
+            detail={"goal_id": goal.id, "model": cfg.model, "latency_ms": latency_ms,
+                    "idea_count": len(plan.get("ideas") or [])},
+        )
     db.commit()
     db.refresh(run)
     bus.publish(goal.firm_id, {"type": "goal.updated", "goal_id": goal.id})

@@ -19,7 +19,7 @@ from app.core.security import (
 from app.db.base import local_str
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
-from app.services import chat_runtime, prompts, storage
+from app.services import chat_runtime, ops, prompts, storage
 from app.services import contract as contract_svc
 from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
@@ -1427,6 +1427,34 @@ def storage_history(env_id: int = 0, hours: int = 24, user: User = Depends(get_c
 @router.post("/storage/actions")
 def storage_action(body: StorageActionBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return storage.perform_action(db, user, body.action, getattr(request.app.state, "settings", None))
+
+
+# ---------- ops platform（运维平台） ----------
+@router.get("/ops/overview")
+def ops_overview(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """运维平台总览：后台任务计数、24 小时事件统计、最近事件与错误、服务与后台任务状态。"""
+    ops.require_ops_admin(user)
+    return ops.ops_overview(db, user, getattr(request.app.state, "settings", None))
+
+
+@router.get("/ops/events")
+def ops_events(
+    category: str | None = None,
+    status: str | None = None,
+    project_id: int | None = None,
+    goal_id: int | None = None,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """运维事件审计列表：按租户隔离，支持类别 / 状态 / 项目 / 目标 / 关键字与分页。"""
+    ops.require_ops_admin(user)
+    return ops.list_events(
+        db, user, category=category, status=status, project_id=project_id, goal_id=goal_id,
+        q=q, limit=limit, offset=offset,
+    )
 
 
 @router.get("/admin/firms")

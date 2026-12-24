@@ -545,6 +545,23 @@ class AuditLog(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class OpsEvent(Base):
+    """运维平台审计事件：记录平台在后台执行的关键动作（战略、派发、实验、评估、繁衍、系统）。"""
+
+    __tablename__ = "ops_events"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True, index=True)
+    project_id = Column(Integer, nullable=True, index=True)
+    goal_id = Column(Integer, nullable=True, index=True)
+    category = Column(String(40), nullable=False, default="system", index=True)  # strategy | dispatch | experiment | evaluation | breeding | system
+    action = Column(String(80), nullable=False, default="")
+    actor = Column(String(40), nullable=False, default="system")  # system | scheduler | coordinator | model_expert | user
+    status = Column(String(20), nullable=False, default="ok")  # ok | error | info
+    summary = Column(Text, nullable=False, default="")
+    detail = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+
 class AgentRun(Base):
     __tablename__ = "agent_runs"
     # 报告按 (goal_id, kind) + result.serial 精确取数；旧库由 db/session.py 启动时补建同名索引

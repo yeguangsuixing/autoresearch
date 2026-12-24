@@ -1105,6 +1105,22 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         # 组内最后一个实验完成（或因失败 / 中断全部收口）时做一次中位数判定
         if settle_repeat_group(session, goal, exp.group_serial, exps, settings=settings, transport=transport):
             exp.refs_list = compute_refs(goal, exp, exps)
+    from app.services import ops as ops_svc
+
+    event_status = "error" if exp.result in ("失败", "中断") else "ok"
+    metrics_text = fmt_metrics(goal, v) if v is not None else ""
+    summary = f"实验 #{exp.serial} 结束 · {exp.result or exp.state}"
+    if metrics_text:
+        summary += f" · {metrics_text}"
+    elif note:
+        summary += f" · {str(note)[:120]}"
+    ops_svc.record_event(
+        session, category="experiment", action="experiment.finish", status=event_status, actor="system",
+        firm_id=goal.firm_id, project_id=project.id, goal_id=goal.id,
+        summary=summary,
+        detail={"experiment_id": exp.id, "serial": exp.serial, "result": exp.result, "state": exp.state,
+                "metrics": v, "test_metrics": tm, "real": bool(real), "note": (note or exp.note or "")[:300]},
+    )
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
@@ -1462,6 +1478,20 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 err = (agent_run.error or "未知错误")[:200]
                 _DISPATCH_BACKOFF[goal.id] = time.monotonic() + _DISPATCH_BACKOFF_SECONDS
                 _record_dispatch_failure(goal.id, serial=serial, model=agent_run.model, error=err)
+                from app.services import ops as ops_svc
+
+                event_kwargs = dict(
+                    category="dispatch", action="experiment.dispatch", status="error", actor="coordinator",
+                    firm_id=goal.firm_id, project_id=project.id, goal_id=goal.id,
+                    summary=f"派发实验 #{serial} 失败：{err[:200]}",
+                    detail={"goal_id": goal.id, "project_id": project.id, "serial": serial,
+                            "model": agent_run.model, "error": err[:300]},
+                )
+                if raise_on_agent_error:
+                    # 调用方会因 502 回滚当前事务，事件改用独立会话提交
+                    ops_svc.record_event_detached(session, **event_kwargs)
+                else:
+                    ops_svc.record_event(session, **event_kwargs)
                 if raise_on_agent_error:
                     raise HTTPException(status_code=502, detail=f"Agent 调用失败（协调者派发）：{err}")
                 _goal_log_insert(goal, f"协调者派发失败 #{serial}（{agent_run.model}）· {err}", dedupe=True)
@@ -1618,6 +1648,25 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 break
             _REMOTE_DISPATCH_BACKOFF.pop(goal.id, None)
             _goal_log_insert(goal, f"远端训练已提交 #{serial} → {exp.remote_dir or exp.workspace}")
+        from app.services import ops as ops_svc
+
+        try:
+            direction = direction_name(goal, exp, session) or ""
+        except Exception:  # noqa: BLE001 方向名仅用于事件摘要
+            direction = ""
+        idea_title = str(idea.get("title") or "").strip() if isinstance(idea, dict) else ""
+        summary = f"派发实验 #{serial}（{direction or idea_title or '未指定方向'}）"
+        if idea_title and idea_title != direction:
+            summary += f" · {idea_title}"
+        ops_svc.record_event(
+            session, category="dispatch", action="experiment.dispatch", status="ok",
+            actor="coordinator" if idea_source == "coordinator" else "scheduler",
+            firm_id=goal.firm_id, project_id=project.id, goal_id=goal.id,
+            summary=summary,
+            detail={"goal_id": goal.id, "project_id": project.id, "experiment_id": exp.id,
+                    "serial": serial, "slot": slot, "direction": direction, "idea_title": idea_title,
+                    "source": idea_source, "real": bool(real), "env_id": exp.env_id},
+        )
         exps.append(exp)
         live.append(exp)
         added += 1
@@ -1681,6 +1730,17 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
             prev = str(exp.workspace_note or "").strip()
             exp.workspace_note = f"{note}（原记录：{prev}）" if prev else note
             stats["sim_continue"] += 1
+    if any(stats.values()):
+        from app.services import ops as ops_svc
+
+        ops_svc.record_event(
+            session, category="system", action="experiment.reconcile", status="info", actor="system",
+            summary=(
+                f"启动对账完成：继续模拟 {stats['sim_continue']}，"
+                f"未启动 {stats['unstarted']}，停止跟踪 {stats['untracked']}"
+            ),
+            detail=dict(stats),
+        )
     session.commit()
     return stats
 

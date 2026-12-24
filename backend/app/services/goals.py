@@ -467,6 +467,22 @@ def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, tra
                         _log(goal, "目标简报已生成")
                         if run_fields:
                             db2.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user_id, **run_fields))
+                from app.services import ops
+
+                if error:
+                    ops.record_event(
+                        db2, category="strategy", action="goal.brief", status="error", actor="model_expert",
+                        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+                        summary=f"为目标「{goal.name}」生成目标简报失败：{error[:200]}",
+                        detail={"goal_id": goal.id, "error": error[:300]},
+                    )
+                else:
+                    ops.record_event(
+                        db2, category="strategy", action="goal.brief", status="ok", actor="model_expert",
+                        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+                        summary=f"为目标「{goal.name}」生成目标简报",
+                        detail={"goal_id": goal.id, "brief_chars": len(brief or "")},
+                    )
                 db2.commit()
         except Exception as exc:  # noqa: BLE001
             error = error or f"内部错误：{exc}"

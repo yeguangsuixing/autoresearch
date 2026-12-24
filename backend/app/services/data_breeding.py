@@ -994,7 +994,22 @@ def start_task(
             run.log_tail = ""
         run.updated_at = stamp
 
-    _aggregate_task(db, task, project, runs, utcnow(), register=True, settings=settings_obj)
+    _aggregate_task(db, task, project, runs, utcnow(), register=True, settings=settings_obj, emit_events=False)
+    from app.services import ops as ops_svc
+
+    start_status = "error" if task.status == "failed" else "ok"
+    start_summary = (
+        f"启动数据繁衍任务 #{task.id}「{task.name}」（{len(selected)} 个繁衍环境）"
+    )
+    if start_status == "error":
+        start_summary += f"：{(task.error or '启动失败')[:160]}"
+    ops_svc.record_event(
+        db, category="breeding", action="breeding.start", status=start_status, actor="user",
+        firm_id=project.firm_id, project_id=project.id,
+        summary=start_summary,
+        detail={"task_id": task.id, "name": task.name, "env_ids": env_ids,
+                "run_count": len(runs), "status": task.status, "source_path": task.source_path},
+    )
 
     db.add(AuditLog(
         firm_id=project.firm_id,
@@ -1311,6 +1326,20 @@ def _register_outputs(
         action="project.breeding.register",
         detail=detail,
     ))
+    try:
+        from app.services import ops as ops_svc
+
+        ops_svc.record_event(
+            db, category="breeding", action="breeding.register", status="ok", actor="scheduler",
+            firm_id=project.firm_id, project_id=project.id,
+            summary=(
+                f"数据繁衍任务 #{task.id}「{task.name}」登记 {len(handled)} 个训练数据源"
+                f"（D{target_ver}）"
+            ),
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 事件失败不影响登记
+        pass
     return "registered" if appended else "existing"
 
 
@@ -1356,6 +1385,7 @@ def _aggregate_task(
     *,
     register: bool = True,
     settings=None,
+    emit_events: bool = True,
 ) -> bool:
     """根据 runs 汇总任务 status / summary / error / log_tail / 旧列，并在终态时自动登记。"""
     runs = list(runs or [])
@@ -1500,6 +1530,44 @@ def _aggregate_task(
                     _write_manifest_safe(target, task, run, project, cfg, env.name or "")
                 except Exception as exc:  # noqa: BLE001 manifest 回写失败不影响登记结果
                     log.warning("登记后回写繁衍 run #%s manifest 失败：%s", run.id, exc)
+    if (
+        emit_events
+        and old_status != task.status
+        and not active
+        and task.status in ("succeeded", "partial", "failed", "cancelled")
+    ):
+        try:
+            from app.services import ops as ops_svc
+
+            summary = task.summary if isinstance(task.summary, dict) else {}
+            kept = int(summary.get("kept") or 0)
+            total = int(summary.get("total") or 0)
+            if task.status == "succeeded":
+                finish_status = "ok"
+                finish_summary = f"数据繁衍任务 #{task.id}「{task.name}」完成：保留 {kept} / 总数 {total}"
+            elif task.status == "partial":
+                finish_status = "ok"
+                finish_summary = (
+                    f"数据繁衍任务 #{task.id}「{task.name}」部分成功：保留 {kept} / 总数 {total}"
+                    + (f" · {(task.error or '')[:120]}" if task.error else "")
+                )
+            elif task.status == "cancelled":
+                finish_status = "error"
+                finish_summary = f"数据繁衍任务 #{task.id}「{task.name}」已取消"
+            else:
+                finish_status = "error"
+                finish_summary = (
+                    f"数据繁衍任务 #{task.id}「{task.name}」失败：{(task.error or '未知原因')[:160]}"
+                )
+            ops_svc.record_event(
+                db, category="breeding", action="breeding.finish", status=finish_status, actor="scheduler",
+                firm_id=task.firm_id, project_id=task.project_id,
+                summary=finish_summary,
+                detail={"task_id": task.id, "name": task.name, "status": task.status,
+                        "kept": kept, "total": total, "error": (task.error or "")[:300]},
+            )
+        except Exception:  # noqa: BLE001 事件失败不影响任务状态
+            pass
     return old_status != task.status
 
 
@@ -1833,7 +1901,15 @@ def cancel_task(db: Session, user: User, project_id: int, task_id: int, *, setti
         run.finished_at = now
         run.updated_at = now
         cancelled_ids.append(run.id)
-    _aggregate_task(db, task, project, runs, now, register=True, settings=settings_obj)
+    _aggregate_task(db, task, project, runs, now, register=True, settings=settings_obj, emit_events=False)
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="breeding", action="breeding.cancel", status="ok", actor="user",
+        firm_id=project.firm_id, project_id=project.id,
+        summary=f"取消数据繁衍任务 #{task.id}「{task.name}」（{len(cancelled_ids)} 个环境）",
+        detail={"task_id": task.id, "name": task.name, "run_ids": cancelled_ids, "status": task.status},
+    )
     db.add(AuditLog(
         firm_id=project.firm_id,
         user_id=user.id,
