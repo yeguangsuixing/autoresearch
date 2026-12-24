@@ -97,7 +97,7 @@
     </div>
 
     <div v-if="goal.guide" class="draft-banner guide-md" style="margin-top: 10px" data-testid="goal-guide">
-      <b>后续指导：</b>
+      <b>方向指导：</b>
       <div class="guide-md-body" v-html="renderMarkdown(goal.guide)" />
     </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
