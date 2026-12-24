@@ -680,7 +680,7 @@ def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):
         events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp.id)).all()
         assert any(e.type == "status" and "模拟" in str((e.data or {}).get("content") or "") for e in events)
         db.refresh(goal)
-        assert any("服务重启" in line and "#1" in line and "模拟继续" in line for line in (goal.log or []))
+        assert any("服务重启" in line and "#1" in line for line in (goal.log or []))
 
         # 幂等：已收尾的会话不会被重复处理
         assert experiment_trace.reconcile_interrupted_sessions(db) == 0
@@ -717,7 +717,7 @@ def test_reconcile_keeps_remote_running_session_as_done(client, h_admin1, app):
         events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp.id)).all()
         assert events and events[-1].type == "status" and "远端训练仍在进行" in str(events[-1].data.get("content"))
         db.refresh(goal)
-        assert any("远端训练继续" in line for line in (goal.log or []))
+        assert any("服务重启" in line and "#1" in line for line in (goal.log or []))
 
 
 def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote):

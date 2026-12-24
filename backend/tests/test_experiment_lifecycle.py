@@ -4,7 +4,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from app.db.base import utcnow
-from app.models import Experiment, ExperimentAgentSession, Goal
+from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal
 from app.services import experiment_trace, sim
 from tests.conftest import create_goal, create_project
 
@@ -83,7 +83,9 @@ def test_startup_marks_unsubmitted_real_experiment_unstarted(client, h_admin1, a
 
         assert experiment_trace.reconcile_interrupted_sessions(db) == 1
         row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp_id))
-        assert row.status == "error" and "未启动" in row.error
+        assert row.status == "interrupted" and "未启动" in row.summary and row.finished_at is not None
+        events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp_id)).all()
+        assert any(e.type == "status" and "不再续跑" in str((e.data or {}).get("content") or "") for e in events)
 
 
 def test_startup_keeps_remote_live_experiment(client, h_admin1, app):

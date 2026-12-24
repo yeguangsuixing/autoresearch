@@ -35,6 +35,8 @@ from app.models import (
     AgentRun,
     AuditLog,
     Experiment,
+    ExperimentAgentEvent,
+    ExperimentAgentSession,
     Goal,
     KnowledgeEntry,
     Project,
@@ -4019,6 +4021,14 @@ EXP_AGENT_COMPACT_PROMPT = (
     "必须保留：任务目标、已修改的文件、执行过的命令与结果、出现的错误、用户的补充要求、当前进度；"
     "只引用出现过的信息，不要编造。只输出摘要正文（不超过 400 字）。\n\n"
 )
+# 服务重启后续跑：注入给模型的衔接说明（不重复执行已完成的工具）
+RESUME_INSTRUCTION = (
+    "服务重启导致上一轮中断，请基于已完成的工具结果继续，不要重复已执行操作。"
+    "如果上一轮有工具调用未返回结果，其结果未知，请先确认现状再决定是否执行。"
+)
+# 流式增量落库节流：每 0.8s 或累计 200 字刷新一次，保证崩溃后能还原到最后一段内容
+STREAM_FLUSH_INTERVAL = 0.8
+STREAM_FLUSH_CHARS = 200
 
 
 def _workspace_rough_tokens(messages: list[dict]) -> int:
@@ -4135,6 +4145,185 @@ def _compact_workspace_messages(
     return new_messages, folded, start, fold_end
 
 
+class _WorkspaceStreamTrace:
+    """把流式 reasoning / 正文增量节流写入 trace，整轮结束时补全同一事件。
+
+    首段内容到达时立即落一条 ``partial=True`` 的事件，之后每 ~0.8s 或累计 200 字刷新一次；
+    整轮完成时用同一事件写成完整内容并置 ``partial=False``，因此前端只看到一条事件，
+    服务重启后也能从事件还原到最后一段内容。
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        experiment_id: int,
+        round_no: int,
+        *,
+        interval: float = STREAM_FLUSH_INTERVAL,
+        min_chars: int = STREAM_FLUSH_CHARS,
+    ) -> None:
+        self.db = db
+        self.experiment_id = experiment_id
+        self.round = int(round_no)
+        self.interval = float(interval)
+        self.min_chars = int(min_chars)
+        self.seqs: dict[str, int] = {"reasoning": 0, "text": 0}
+        self.last_at: dict[str, float] = {"reasoning": 0.0, "text": 0.0}
+        self.flushed: dict[str, int] = {"reasoning": 0, "text": 0}
+
+    @staticmethod
+    def _event_type(kind: str) -> str:
+        return "reasoning" if kind == "reasoning" else "assistant"
+
+    def push(self, kind: str, text: str) -> None:
+        if not text:
+            return
+        seq = self.seqs.get(kind, 0)
+        now = time.monotonic()
+        if not seq:
+            self.seqs[kind] = experiment_trace.append_event(
+                self.db,
+                self.experiment_id,
+                self._event_type(kind),
+                content=text,
+                partial=True,
+                meta={"round": self.round, "stream": True},
+            )
+            self.last_at[kind] = now
+            self.flushed[kind] = len(text)
+            return
+        if now - self.last_at.get(kind, 0.0) < self.interval and len(text) - self.flushed.get(kind, 0) < self.min_chars:
+            return
+        experiment_trace.update_event(self.db, self.experiment_id, seq, content=text, partial=True)
+        self.last_at[kind] = now
+        self.flushed[kind] = len(text)
+
+    def finish(self, kind: str, text: str) -> None:
+        seq = self.seqs.get(kind, 0)
+        text = text or ""
+        if not text.strip():
+            if seq:
+                experiment_trace.update_event(self.db, self.experiment_id, seq, partial=False)
+            return
+        if not seq:
+            experiment_trace.append_event(
+                self.db,
+                self.experiment_id,
+                self._event_type(kind),
+                content=text,
+                partial=False,
+                meta={"round": self.round},
+            )
+            return
+        experiment_trace.update_event(self.db, self.experiment_id, seq, content=text, partial=False)
+
+
+def _workspace_resume_history(
+    events: list[ExperimentAgentEvent],
+) -> tuple[list[dict], int, list[str], str]:
+    """从已落库的 trace 事件重建续跑消息历史。
+
+    已完成的 tool_call / tool_result 按原顺序还原成 assistant tool_calls + tool 结果，
+    续跑时模型直接看到这些结果、不会重复执行；调用未返回结果的（崩溃在工具执行中途）
+    注入「结果未知，未重复执行」的说明。返回 (消息列表, 恢复的工具调用数, 已改动文件, 中断前未完成的正文)。
+    """
+    messages: list[dict] = []
+    restored = 0
+    files: list[str] = []
+    partial_tail = ""
+    assistant_text = ""
+    batch: list[dict] = []
+    results: dict[str, dict] = {}
+    seen_first_user = False
+
+    def _flush_batch() -> None:
+        nonlocal assistant_text, batch, results, restored
+        if not batch:
+            return
+        tool_calls = []
+        for call in batch:
+            args = call["args"] if isinstance(call.get("args"), dict) else {}
+            tool_calls.append({
+                "id": call["id"],
+                "type": "function",
+                "function": {
+                    "name": call["name"],
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            })
+        messages.append({"role": "assistant", "content": assistant_text, "tool_calls": tool_calls})
+        assistant_text = ""
+        for call in batch:
+            data = results.get(call["id"])
+            if data is None:
+                out = "服务重启：该工具调用在执行中被中断，结果未知，未重复执行；请先确认现状再继续。"
+            else:
+                out = str(data.get("output") or "") or "（无输出）"
+                if bool(data.get("ok")) and call["name"] in ("write_file", "edit_file"):
+                    path = str((call["args"] or {}).get("path") or "").strip()
+                    if path and path not in files:
+                        files.append(path)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": call["name"],
+                "content": out[:MAX_TOOL_OUTPUT],
+            })
+            restored += 1
+        batch = []
+        results = {}
+
+    for ev in events:
+        data = ev.data if isinstance(ev.data, dict) else {}
+        kind = str(ev.type or "")
+        if kind == "user":
+            content = str(data.get("content") or "")
+            if not content:
+                continue
+            if not seen_first_user:
+                # 第一条是平台写入的任务摘要（含「唯一改动」），不是用户补充消息
+                seen_first_user = True
+                continue
+            if str(data.get("status") or "") != "sent":
+                continue
+            if assistant_text and not batch:
+                messages.append({"role": "assistant", "content": assistant_text})
+                assistant_text = ""
+            messages.append({"role": "user", "content": f"用户补充消息：{content}"})
+            continue
+        if kind == "assistant":
+            if batch:
+                _flush_batch()
+            text = str(data.get("content") or "")
+            if bool(data.get("partial")):
+                # 崩溃时正在生成、未完成的正文：只作为衔接提示，不作为模型的完整发言
+                partial_tail = text
+                continue
+            if assistant_text:
+                messages.append({"role": "assistant", "content": assistant_text})
+            assistant_text = text
+            continue
+        if kind == "tool_call":
+            call_id = str(data.get("call_id") or "")
+            if not call_id:
+                continue
+            args = data.get("args") if isinstance(data.get("args"), dict) else {}
+            batch.append({"id": call_id, "name": str(data.get("name") or ""), "args": args})
+            continue
+        if kind == "tool_result":
+            call_id = str(data.get("call_id") or "")
+            if not call_id or not any(call["id"] == call_id for call in batch):
+                continue
+            results[call_id] = data
+            if all(call["id"] in results for call in batch):
+                _flush_batch()
+    if batch:
+        _flush_batch()
+    if assistant_text:
+        messages.append({"role": "assistant", "content": assistant_text})
+    return messages, restored, files, partial_tail
+
+
 def experiment_workspace_agent(
     db: Session,
     goal: Goal,
@@ -4143,11 +4332,15 @@ def experiment_workspace_agent(
     idea: dict | None,
     settings,
     transport=None,
+    resume: bool = False,
 ) -> tuple[dict | None, AgentRun | None]:
     """实验 Agent 用文件工具在实验工作目录中修改代码/配置（训练工程目录只读参考）。
 
     未配置 / 开关关闭返回 (None, None)；调用失败记 error run 并返回 (None, run)，
     由调用方把错误写入实验记录（不降级为模板）。
+
+    ``resume=True`` 用于服务重启后的自动续跑：不重置会话，从已落库的 trace 事件重建消息
+    （已完成的工具调用直接注入结果、不重复执行），并追加衔接说明后继续执行。
     """
     if not agent_roles_enabled(settings):
         return None, None
@@ -4410,43 +4603,101 @@ def experiment_workspace_agent(
         experiment_trace.update_session(db, exp.id, context=_ctx_payload(u))
         return u
 
-    experiment_trace.start_session(
-        db,
-        firm_id=goal.firm_id,
-        goal_id=goal.id,
-        experiment_id=exp.id,
-        model=cfg.model,
-        context=_ctx_payload(_workspace_rough_tokens(messages)),
-        system_prompt=system_text,
-        user_prompt=str(messages[1]["content"]) if len(messages) > 1 else "",
-        tools=experiment_trace.tool_manifest(WORKSPACE_TOOLS),
-        params={
-            "temperature": opts.get("temperature"),
-            "max_output_tokens": max_tokens,
-            "max_tool_rounds": max_rounds,
-            "context_tokens": int(opts.get("context_tokens") or 0),
-            "compact_ratio": float(opts.get("compact_ratio") or 0),
-        },
-        runtime={
-            "mode": "remote" if remote_mode else "unbound",
-            "env": (
-                f"{env.name} · {env.username}@{env.host}:{env.port}"
-                if remote_mode and env is not None else ""
+    seed_files: list[str] = []
+    if resume:
+        # 服务重启续跑：不重置会话，从已落库的事件重建历史；已完成的工具直接注入结果，不重复执行
+        sess = db.scalar(
+            select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id)
+        )
+        trace_events = db.scalars(
+            select(ExperimentAgentEvent)
+            .where(ExperimentAgentEvent.experiment_id == exp.id)
+            .order_by(ExperimentAgentEvent.seq)
+        ).all()
+        history, restored_calls, seed_files, partial_tail = _workspace_resume_history(trace_events)
+        base_system = clip_text(str(getattr(sess, "system_prompt", "") or system_text), system_cap)
+        base_user = str(getattr(sess, "user_prompt", "") or (messages[1]["content"] if len(messages) > 1 else ""))
+        messages = [
+            {"role": "system", "content": base_system},
+            {"role": "user", "content": base_user},
+        ] + history
+        # 续跑开始即领取排队消息：保留用户重启前发的补充要求，避免永远停在 queued
+        claimed = experiment_trace.claim_queued_messages(db, exp.id)
+        for _seq, text in claimed:
+            messages.append({"role": "user", "content": f"用户补充消息：{text}"})
+        resume_note = RESUME_INSTRUCTION
+        if partial_tail.strip():
+            resume_note += (
+                "\n\n上一轮中断前已生成但未完成的内容（可能不完整，仅供衔接）：\n"
+                + clip_text(partial_tail, 1200)
+            )
+        messages.append({"role": "user", "content": resume_note})
+        if sess is not None:
+            runtime = dict(sess.runtime or {}) if isinstance(sess.runtime, dict) else {}
+            runtime.update({
+                "resumed": True,
+                "resumed_at": local_str(utcnow()) or "",
+                "resume_restored_calls": restored_calls,
+            })
+            experiment_trace.update_session(
+                db,
+                exp.id,
+                context=_ctx_payload(_workspace_rough_tokens(messages)),
+                runtime=runtime,
+            )
+        experiment_trace.append_event(
+            db,
+            exp.id,
+            "status",
+            content=(
+                f"服务重启后自动续跑：已恢复 {restored_calls} 个已完成的工具调用、{len(history)} 条历史消息，"
+                "基于已有结果继续，不会重复执行已执行操作"
             ),
-            "workspace": workspace_text,
-            "source": source_label,
-            "test_env": (
-                f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else ""
-            ),
-        },
-    )
-    experiment_trace.append_event(
-        db,
-        exp.id,
-        "user",
-        content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
-        status="sent",
-    )
+            meta={
+                "kind": "resume",
+                "restored_calls": restored_calls,
+                "restored_messages": len(history),
+                "queued_messages": len(claimed),
+            },
+        )
+    else:
+        experiment_trace.start_session(
+            db,
+            firm_id=goal.firm_id,
+            goal_id=goal.id,
+            experiment_id=exp.id,
+            model=cfg.model,
+            context=_ctx_payload(_workspace_rough_tokens(messages)),
+            system_prompt=system_text,
+            user_prompt=str(messages[1]["content"]) if len(messages) > 1 else "",
+            tools=experiment_trace.tool_manifest(WORKSPACE_TOOLS),
+            params={
+                "temperature": opts.get("temperature"),
+                "max_output_tokens": max_tokens,
+                "max_tool_rounds": max_rounds,
+                "context_tokens": int(opts.get("context_tokens") or 0),
+                "compact_ratio": float(opts.get("compact_ratio") or 0),
+            },
+            runtime={
+                "mode": "remote" if remote_mode else "unbound",
+                "env": (
+                    f"{env.name} · {env.username}@{env.host}:{env.port}"
+                    if remote_mode and env is not None else ""
+                ),
+                "workspace": workspace_text,
+                "source": source_label,
+                "test_env": (
+                    f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else ""
+                ),
+            },
+        )
+        experiment_trace.append_event(
+            db,
+            exp.id,
+            "user",
+            content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
+            status="sent",
+        )
 
     def _inject_queued() -> int:
         claimed = experiment_trace.claim_queued_messages(db, exp.id)
@@ -4518,6 +4769,9 @@ def experiment_workspace_agent(
     rounds = 0
     summary = ""
     files_changed: list[str] = []
+    for path in seed_files:
+        if path not in files_changed:
+            files_changed.append(path)
     error = ""
     try:
         while max_rounds <= 0 or rounds < max_rounds:
@@ -4538,21 +4792,25 @@ def experiment_workspace_agent(
             final: dict | None = None
             content = ""
             reasoning = ""
+            # 流式增量落库：思考 / 正文随生成节流写入同一事件，重启后能还原到最后一段内容
+            stream_trace = _WorkspaceStreamTrace(db, exp.id, rounds)
             for kind, payload in client.chat_stream(
                 messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry,
             ):
                 if kind == "reasoning":
                     reasoning += payload
+                    stream_trace.push("reasoning", reasoning)
                 elif kind == "text":
                     content += payload
+                    stream_trace.push("text", content)
                 elif kind == "done":
                     final = payload
             if final is None:
                 raise LLMError("模型响应意外结束")
             round_reasoning = reasoning or str(final.get("reasoning") or "")
-            if round_reasoning.strip():
-                experiment_trace.append_event(db, exp.id, "reasoning", content=round_reasoning)
+            # 整轮结束用同一事件补全（partial=False），不重复追加
+            stream_trace.finish("reasoning", round_reasoning)
             # 思考不进 messages / used，只刷新独立展示字段；预留变大后触发阈值随之降低
             round_thinking = estimate_tokens(round_reasoning)
             # 取“最近一条带 reasoning 的助手消息”：本轮无思考时保留上一轮的展示值
@@ -4560,8 +4818,7 @@ def experiment_workspace_agent(
                 thinking_tokens = round_thinking
                 _update_ctx()
             reply_text = (content or str(final.get("content") or "") or "").strip()
-            if reply_text:
-                experiment_trace.append_event(db, exp.id, "assistant", content=reply_text)
+            stream_trace.finish("text", reply_text)
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
                 # 模型准备结束前再检查一次运行中用户消息：有新消息则继续下一轮而不是退出
