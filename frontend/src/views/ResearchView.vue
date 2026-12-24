@@ -262,6 +262,11 @@
             </details>
           </div>
         </div>
+        <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
+          <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
+          <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
+          <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
+        </div>
         <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
           <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
@@ -801,6 +806,57 @@
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
     <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
 
+    <!-- Question Tool 弹窗：协调者调用 ask_user 时结束本轮并等待用户回答 -->
+    <el-dialog
+      v-model="chatQuestionOpen"
+      title="协调者提问（Question Tool）"
+      class="q-dialog"
+      width="min(480px, 94vw)"
+      :close-on-click-modal="false"
+      :show-close="false"
+      data-testid="goal-chat-question-dialog"
+    >
+      <template v-if="chatQuestion">
+        <p v-if="chatQuestion.purpose" class="q-purpose" data-testid="goal-chat-question-purpose">提问目的：{{ chatQuestion.purpose }}</p>
+        <div v-for="(item, qi) in chatQuestion.questions" :key="qi" class="q-item" :data-testid="'goal-chat-question-item-' + qi">
+          <p class="q-text" :data-testid="qi === 0 ? 'goal-chat-question-text' : 'goal-chat-question-text-' + qi">
+            <span v-if="chatQuestion.questions.length > 1" class="q-index">{{ qi + 1 }}.</span>{{ item.question }}
+          </p>
+          <div v-if="item.options.length" class="q-options">
+            <button
+              v-for="(o, oi) in item.options"
+              :key="oi"
+              type="button"
+              class="q-option"
+              :class="{ selected: chatQuestionAnswers[qi] === o.label }"
+              :data-testid="`goal-chat-question-option-${qi}-${oi}`"
+              :disabled="chatQuestionSubmitting"
+              @click="pickChatQuestionOption(qi, o.label)"
+            >
+              <b>{{ o.label }}</b>
+              <small v-if="o.description">{{ o.description }}</small>
+            </button>
+          </div>
+          <label style="margin-top: 6px">
+            {{ item.options.length ? '或者直接输入回答' : '你的回答' }}
+            <textarea
+              v-model="chatQuestionAnswers[qi]"
+              rows="2"
+              :data-testid="qi === 0 ? 'goal-chat-question-answer' : `goal-chat-question-answer-${qi}`"
+              placeholder="输入你的回答…（Ctrl+Enter 提交）"
+              :disabled="chatQuestionSubmitting"
+              @keydown.ctrl.enter.prevent="submitChatQuestion()"
+            />
+          </label>
+        </div>
+        <small v-if="chatQuestion.questions.length > 1" class="muted" data-testid="goal-chat-question-hint">共 {{ chatQuestion.questions.length }} 个问题，全部回答后一起提交给协调者。</small>
+        <div class="between">
+          <button type="button" class="small" data-testid="goal-chat-question-later" @click="chatQuestionOpen = false">稍后回答</button>
+          <button type="button" class="small" data-testid="goal-chat-question-submit" :disabled="chatQuestionSubmitting || !chatQuestionAllAnswered" @click="submitChatQuestion()">提交回答</button>
+        </div>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="stopOpen" title="停止协调者本轮执行" width="min(520px, 96vw)">
     <p class="muted">
       停止后本轮不再继续调用模型或工具；原因会记录下来，协调者下一轮回复时会据此判断是否需要重新派活。
@@ -870,6 +926,7 @@ import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
+import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import ContextMeter from '../components/ContextMeter.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
@@ -1158,6 +1215,97 @@ const chatStreamTools = ref<ChatTool[]>([])
 const chatExpanded = ref(false)
 const chatError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
+
+/** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
+interface ChatQuestionOption { label: string; description: string }
+interface ChatQuestionItem { question: string; options: ChatQuestionOption[] }
+interface ChatQuestionState { questions: ChatQuestionItem[]; purpose: string }
+
+const chatQuestion = ref<ChatQuestionState | null>(null)
+const chatQuestionAnswers = ref<string[]>([])
+const chatQuestionOpen = ref(false)
+const chatQuestionSubmitting = ref(false)
+const chatQuestionAllAnswered = computed(
+  () => !!chatQuestion.value && chatQuestion.value.questions.every((_, i) => !!(chatQuestionAnswers.value[i] || '').trim()),
+)
+
+/** 从 pending_question（或历史里最后一条 assistant 的 ask_user 工具调用）解析出待回答问题 */
+function normalizeChatQuestion(pending: any): ChatQuestionState | null {
+  if (!pending || typeof pending !== 'object') return null
+  const questions = parseAskQuestions(pending)
+  if (!questions.length) return null
+  return { questions, purpose: parseAskPayload(pending).purpose }
+}
+
+function clearChatQuestion() {
+  chatQuestion.value = null
+  chatQuestionAnswers.value = []
+  chatQuestionOpen.value = false
+}
+
+/** 设置待回答问题：问题内容变化时重置答案并自动弹窗；同一组问题刷新时保持用户当前选择与开合状态 */
+function setChatQuestion(pending: any, opts: { open?: boolean } = {}) {
+  const q = normalizeChatQuestion(pending)
+  if (!q) {
+    clearChatQuestion()
+    return
+  }
+  let sig = ''
+  try {
+    sig = JSON.stringify(q.questions)
+  } catch {
+    sig = ''
+  }
+  const changed = sig !== (chatQuestion.value ? JSON.stringify(chatQuestion.value.questions) : '')
+  const empty = !chatQuestion.value
+  chatQuestion.value = q
+  if (changed || empty) {
+    chatQuestionAnswers.value = q.questions.map(() => '')
+    if (opts.open !== false) chatQuestionOpen.value = true
+  }
+}
+
+/** 兼容旧数据/刷新恢复：历史最后一条 assistant 的 ask_user 工具调用视为待回答 */
+function pendingQuestionFromHistory(messages: ChatMessage[]): any | null {
+  const last = messages[messages.length - 1]
+  if (!last || last.role !== 'assistant') return null
+  for (const t of (last.tools || []) as any[]) {
+    if (!t || t.name !== 'ask_user') continue
+    const questions = askQuestions(t)
+    if (questions.length) return { questions, purpose: String(t.purpose || '').trim() }
+  }
+  return null
+}
+
+function pickChatQuestionOption(qi: number, label: string) {
+  if (chatQuestionSubmitting.value) return
+  chatQuestionAnswers.value = chatQuestionAnswers.value.map((v, i) => (i === qi ? label : v))
+}
+
+function chatQuestionAnswerText(): string {
+  const q = chatQuestion.value
+  if (!q) return ''
+  return q.questions
+    .map((item, i) => ({ question: item.question, answer: (chatQuestionAnswers.value[i] || '').trim() }))
+    .filter((x) => !!x.answer)
+    .map((x, i) => `问题${i + 1}：${x.question}\n回答：${x.answer}`)
+    .join('\n')
+}
+
+async function submitChatQuestion() {
+  if (!goal.value || chatQuestionSubmitting.value) return
+  const text = chatQuestionAnswerText()
+  if (!text) return
+  chatQuestionSubmitting.value = true
+  clearChatQuestion()
+  try {
+    if (chatSending.value) await queueChatMessage(text)
+    else await submitChat(text)
+  } finally {
+    chatQuestionSubmitting.value = false
+  }
+}
+
 let chatTimer: number | undefined
 /** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
 const CHAT_REFRESH_MS = 5000
@@ -1588,6 +1736,8 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     chatTools.value = res.available_tools ?? []
     chatContext.value = res.context ?? null
     chatCompression.value = res.compression ?? null
+    // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
+    setChatQuestion(res.pending_question ?? pendingQuestionFromHistory(chatMessages.value))
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -1663,9 +1813,14 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
   } else if (ev.type === 'stopped') {
     chatStopping.value = false
     scrollChat()
+  } else if (ev.type === 'question') {
+    // 协调者调用 ask_user：本轮已结束，等待用户回答
+    setChatQuestion(ev)
+    scrollChat()
   } else if (ev.type === 'done') {
     chatStopping.value = false
     clearChatQueuedFlags()
+    if (ev.pending_question) setChatQuestion(ev.pending_question)
     return { done: true, doneMsg: ev.message }
   } else if (ev.type === 'error') {
     chatStopping.value = false
@@ -1720,6 +1875,8 @@ async function sendChat() {
   if (!goal.value) return
   const text = chatInput.value.trim()
   if (!text) return
+  // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
+  if (chatQuestion.value) clearChatQuestion()
   if (chatSending.value) {
     await queueChatMessage(text)
     return
@@ -2022,6 +2179,8 @@ async function init() {
   chatStreamText.value = ''
   chatStreamReasoning.value = ''
   chatStreamTools.value = []
+  clearChatQuestion()
+  chatQuestionSubmitting.value = false
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
