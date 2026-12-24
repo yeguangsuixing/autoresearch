@@ -262,6 +262,9 @@ def goal_summary(db: Session, goal) -> dict:
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
         "guide": goal.guide or "",
         "conditions": goal.conditions or [],
+        "subagent_max_parallel": (
+            int(goal.subagent_max_parallel) if goal.subagent_max_parallel is not None else 3
+        ),
     }
 
 

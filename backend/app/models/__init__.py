@@ -292,6 +292,8 @@ class Goal(Base):
     pending_question = Column(JSON, nullable=True)
     # 协调者 30 分钟自动自检开关，NULL 视为开启
     selfcheck_enabled = Column(Boolean, nullable=True)
+    # 协调者子 Agent 并发上限（1–10），NULL 表示默认 3
+    subagent_max_parallel = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project")
@@ -678,5 +680,46 @@ class ChatTurnEvent(Base):
     turn_id = Column(Integer, ForeignKey("chat_turns.id"), nullable=False)
     seq = Column(Integer, nullable=False)
     type = Column(String(30), nullable=False)
+    data = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class SubagentSession(Base):
+    """协调者派出的只读研究子 Agent 会话。"""
+
+    __tablename__ = "subagent_sessions"
+    __table_args__ = (
+        Index("ix_subagent_sessions_goal_status", "goal_id", "status"),
+        Index("ix_subagent_sessions_goal_id", "goal_id", "id"),
+    )
+    id = Column(Integer, primary_key=True)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    project_id = Column(Integer, nullable=True)
+    user_id = Column(Integer, nullable=True)
+    title = Column(String(200), nullable=False, default="")
+    objective = Column(Text, nullable=False, default="")
+    mode = Column(String(20), nullable=False, default="wait")  # wait | background
+    # running | interrupted | done | failed | stopped
+    status = Column(String(20), nullable=False, default="running")
+    summary = Column(Text, nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class SubagentEvent(Base):
+    """子 Agent 执行事件流：seq 从 1 递增，独立短事务写入，前端按 after_seq 增量轮询。"""
+
+    __tablename__ = "subagent_events"
+    __table_args__ = (
+        UniqueConstraint("session_id", "seq", name="uq_subagent_event_seq"),
+        Index("ix_subagent_events_session", "session_id", "seq"),
+    )
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey("subagent_sessions.id"), nullable=False)
+    seq = Column(Integer, nullable=False)
+    type = Column(String(30), nullable=False)  # user | reasoning | text | tool_call | tool_result | status | error
     data = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, default=utcnow)

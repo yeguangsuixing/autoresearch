@@ -143,14 +143,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         chat_turns.reconcile_on_startup(session_factory)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of chat turns failed")
+    # 子 Agent 对账：只读子 Agent 可安全自动续跑，running 改为 interrupted 后由启动流程重新投递
+    try:
+        from app.services import subagents
+
+        subagents.reconcile_on_startup(session_factory)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup reconcile of subagent sessions failed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         tasks: list[asyncio.Task] = []
-        # 服务重启后续跑中断的对话轮次（后台线程执行，不阻塞启动）
+        # 服务重启后续跑中断的对话轮次与只读子 Agent（后台线程执行，不阻塞启动）
         try:
-            from app.services import chat_runtime
+            from app.services import chat_runtime, subagents
 
+            subagents.resume_interrupted(app.state)
             chat_runtime.resume_interrupted(app.state)
         except Exception:  # noqa: BLE001 续跑失败不能阻止服务启动
             log.exception("resume interrupted chat turns failed")

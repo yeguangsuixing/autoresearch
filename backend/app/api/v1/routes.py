@@ -35,6 +35,7 @@ from app.services import contract as contract_svc
 from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
+from app.services import subagents as subagent_svc
 from app.services import training_env as training_env_svc
 from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
@@ -222,6 +223,10 @@ class ConcurrencyBody(BaseModel):
 
 class SelfcheckBody(BaseModel):
     enabled: bool
+
+
+class SubagentSettingsBody(BaseModel):
+    max_parallel: int | None = None
 
 
 class InterventionBody(BaseModel):
@@ -1143,6 +1148,49 @@ def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(g
     return goal_svc.set_selfcheck(db, user, goal_id, body.enabled)
 
 
+@router.get("/goals/{goal_id}/subagent-settings")
+def get_subagent_settings(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """读取目标子 Agent 并发上限（生效值）与当前活跃子 Agent 数。"""
+    return subagent_svc.settings_for_goal(db, user, goal_id)
+
+
+@router.put("/goals/{goal_id}/subagent-settings")
+def put_subagent_settings(goal_id: int, body: SubagentSettingsBody, user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    """设置目标子 Agent 并发上限：1–10 或 null（使用默认 3）。"""
+    if "max_parallel" not in body.model_fields_set:
+        raise HTTPException(status_code=422, detail="请提供 max_parallel（1 至 10 的整数或 null）")
+    return subagent_svc.set_settings(db, user, goal_id, body.max_parallel)
+
+
+@router.get("/goals/{goal_id}/subagents")
+def list_goal_subagents(goal_id: int, limit: int = 50, user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    """列出目标的子 Agent（创建倒序）。"""
+    return subagent_svc.list_for_goal(db, user, goal_id, limit)
+
+
+@router.get("/goals/{goal_id}/subagents/{subagent_id}")
+def get_goal_subagent(goal_id: int, subagent_id: int, user: User = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    """子 Agent 详情（状态、摘要、错误、事件计数与最近事件时间）。"""
+    return subagent_svc.detail_for_goal(db, user, goal_id, subagent_id)
+
+
+@router.get("/goals/{goal_id}/subagents/{subagent_id}/events")
+def get_goal_subagent_events(goal_id: int, subagent_id: int, after_seq: int = 0,
+                             user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """增量查询子 Agent 事件（前端轮询用）。"""
+    return subagent_svc.events_for_goal(db, user, goal_id, subagent_id, after_seq=after_seq)
+
+
+@router.post("/goals/{goal_id}/subagents/{subagent_id}/stop")
+def stop_goal_subagent(goal_id: int, subagent_id: int, user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    """单独停止子 Agent；已结束的幂等返回。停止后不会再写完成通知。"""
+    return subagent_svc.stop_for_goal(db, user, goal_id, subagent_id)
+
+
 @router.patch("/goals/{goal_id}/concurrency")
 def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload = {}
@@ -1253,7 +1301,9 @@ def coordinator_stop(goal_id: int, body: StopBody, user: User = Depends(get_curr
         db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.stop",
                         detail={"goal_id": goal.id, **info}))
         db.commit()
-    return {"ok": True, "active": active, **info}
+    # 用户停止协调者/父对话：级联停止该目标下所有 running/interrupted 子 Agent（停止后不发完成通知）
+    stopped_subagents = subagent_svc.stop_goal_subagents(db, goal.id, reason="用户停止协调者")
+    return {"ok": True, "active": active, "stopped_subagents": stopped_subagents, **info}
 
 
 @router.get("/goals/{goal_id}/coordinator/stream")

@@ -1,0 +1,979 @@
+<template>
+  <el-dialog
+    v-model="visible"
+    :title="dialogTitle"
+    width="min(820px, 96vw)"
+    class="subagent-dialog-wrap"
+    destroy-on-close
+  >
+    <div class="subagent-dialog" data-testid="subagent-dialog">
+      <div class="subagent-head">
+        <div class="row subagent-meta">
+          <b class="subagent-title" data-testid="subagent-title">{{ headTitle }}</b>
+          <span v-if="modeText" class="subagent-tag subagent-mode" data-testid="subagent-mode">{{ modeText }}</span>
+          <span class="subagent-tag" :class="statusClass" data-testid="subagent-status">{{ statusLabel }}</span>
+          <small v-if="createdText" class="muted" data-testid="subagent-created">创建 {{ createdText }}</small>
+          <small v-if="finishedText" class="muted" data-testid="subagent-finished">结束 {{ finishedText }}</small>
+          <button
+            v-if="canStop"
+            type="button"
+            class="danger small subagent-stop-btn"
+            data-testid="subagent-stop"
+            :disabled="stopping"
+            @click="stop"
+          >{{ stopping ? '停止中…' : '停止' }}</button>
+        </div>
+      </div>
+
+      <div class="subagent-body">
+        <div v-if="loadError && !subagent" class="empty subagent-load-error" role="alert" data-testid="subagent-load-error">
+          <span>加载失败：{{ loadError }}</span>
+          <button type="button" class="small" data-testid="subagent-reload" :disabled="loading" @click="reload">
+            {{ loading ? '加载中…' : '重新加载' }}
+          </button>
+        </div>
+        <div v-else-if="loading && !subagent" class="empty" data-testid="subagent-loading">加载子 Agent 中…</div>
+
+        <template v-else-if="subagent">
+          <div v-if="loadError" class="failure-box subagent-alert" role="alert" data-testid="subagent-load-error">
+            <span>刷新失败：{{ loadError }}</span>
+            <button type="button" class="small" data-testid="subagent-reload" :disabled="loading" @click="reload">
+              {{ loading ? '加载中…' : '重新加载' }}
+            </button>
+          </div>
+          <div v-if="stopError" class="failure-box subagent-alert" role="alert" data-testid="subagent-stop-error">停止失败：{{ stopError }}</div>
+
+          <section v-if="objectiveText" class="subagent-info" data-testid="subagent-objective">
+            <small class="subagent-info-label">任务目标</small>
+            <div class="subagent-objective-text">{{ objectiveText }}</div>
+          </section>
+
+          <section v-if="isActive" class="subagent-info subagent-progress" data-testid="subagent-progress">
+            <small class="subagent-info-label">运行进度</small>
+            <div>{{ progressText }}</div>
+          </section>
+
+          <section
+            v-if="summaryText"
+            class="subagent-info subagent-summary"
+            :class="{ highlight: statusRaw === 'done' }"
+            data-testid="subagent-summary"
+          >
+            <small class="subagent-info-label">{{ statusRaw === 'done' ? '完成摘要' : '摘要' }}</small>
+            <div class="subagent-summary-text">{{ summaryText }}</div>
+          </section>
+
+          <div v-if="errorText" class="failure-box subagent-alert" role="alert" data-testid="subagent-error">错误：{{ errorText }}</div>
+
+          <div class="subagent-timeline-wrap">
+            <div v-if="!timeline.length" class="empty" data-testid="subagent-empty">该子 Agent 暂无事件记录</div>
+            <div v-else class="subagent-timeline" data-testid="subagent-timeline">
+              <div
+                v-for="item in timeline"
+                :key="item.key"
+                class="subagent-event"
+                data-testid="subagent-event"
+                :data-type="item.kind"
+              >
+                <template v-if="item.kind === 'user'">
+                  <div class="msg me">
+                    <div class="who">
+                      我
+                      <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                    </div>
+                    <div class="bubble" data-testid="subagent-user-text">{{ item.text }}</div>
+                  </div>
+                </template>
+
+                <template v-else-if="item.kind === 'text'">
+                  <div class="msg">
+                    <div class="who">
+                      ◉ 子 Agent
+                      <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                    </div>
+                    <div class="bubble" data-testid="subagent-text" v-html="renderMd(item.text)" />
+                  </div>
+                </template>
+
+                <template v-else-if="item.kind === 'reasoning'">
+                  <div class="subagent-reasoning" data-testid="subagent-reasoning">
+                    <ReasoningBlock :text="item.text" :time="item.ev.created_at" />
+                    <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                  </div>
+                </template>
+
+                <template v-else-if="item.kind === 'tool'">
+                  <div class="subagent-tool" :class="{ warn: item.failed }" data-testid="subagent-tool">
+                    <div class="subagent-tool-head">
+                      <span class="tool-ico">⚙</span>
+                      <b data-testid="subagent-tool-name">{{ toolLabel(item.name) }}</b>
+                      <code v-if="toolArgsSummary(item)" class="subagent-tool-arg" data-testid="subagent-tool-args">{{ toolArgsSummary(item) }}</code>
+                      <span v-if="!item.result" class="tag run">执行中…</span>
+                      <span v-else-if="item.failed" class="tag fail">失败</span>
+                      <span v-else class="tag best">成功</span>
+                      <small v-if="eventTime(item.call || item.result)" class="subagent-time" data-testid="subagent-event-time">
+                        {{ eventTime(item.call || item.result) }}
+                      </small>
+                    </div>
+                    <div v-if="item.result" class="subagent-tool-result">
+                      <div v-if="item.output" class="subagent-tool-output-wrap">
+                        <pre class="subagent-tool-pre" data-testid="subagent-tool-output">{{ outputShown(item) }}</pre>
+                        <button
+                          v-if="item.output.length > OUTPUT_CLIP"
+                          type="button"
+                          class="link small subagent-tool-toggle"
+                          data-testid="subagent-tool-expand"
+                          @click="toggleOutput(item)"
+                        >{{ outputOpen(item) ? '收起' : '展开全部' }}</button>
+                      </div>
+                      <small v-else class="muted" data-testid="subagent-tool-output">（无输出）</small>
+                    </div>
+                  </div>
+                </template>
+
+                <template v-else-if="item.kind === 'status'">
+                  <div class="subagent-line">
+                    <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                    <div class="subagent-status-line" data-testid="subagent-status-event">{{ item.text }}</div>
+                  </div>
+                </template>
+
+                <template v-else-if="item.kind === 'error'">
+                  <div class="subagent-line">
+                    <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                    <div class="failure-box subagent-alert" role="alert" data-testid="subagent-error-event">{{ item.text }}</div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </el-dialog>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import MarkdownIt from 'markdown-it'
+import { api } from '../api/client'
+import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
+import { errText, fmtDateTime } from '../utils/format'
+import { toolLabel } from '../utils/toolLabels'
+import ReasoningBlock from './ReasoningBlock.vue'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean
+    goalId: number | null
+    subagentId: number | null
+    /** 可选：列表/工具卡片已知的标题，详情加载前用于展示 */
+    title?: string | null
+  }>(),
+  { title: null },
+)
+
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+
+const visible = computed({
+  get: () => props.modelValue,
+  set: (v: boolean) => emit('update:modelValue', v),
+})
+
+const POLL_MS = 2000
+const OUTPUT_CLIP = 240
+const md = MarkdownIt({ html: false, breaks: true })
+
+const subagent = ref<Subagent | null>(null)
+const events = ref<SubagentEvent[]>([])
+const loading = ref(false)
+const loadError = ref('')
+const stopping = ref(false)
+const stopError = ref('')
+const outputOpenMap = ref<Record<string, boolean>>({})
+
+let pollTimer: number | undefined
+let loadSeq = 0
+let lastSeq = 0
+
+/* ---------- 状态 / 展示 ---------- */
+
+const statusRaw = computed(() => String(subagent.value?.status || '').trim())
+const isActive = computed(() => statusRaw.value === 'running' || statusRaw.value === 'interrupted')
+const canStop = computed(() => !!subagent.value && isActive.value)
+
+const STATUS_LABELS: Record<string, string> = {
+  running: '运行中',
+  interrupted: '已中断',
+  done: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+}
+
+const statusLabel = computed(() => STATUS_LABELS[statusRaw.value] || statusRaw.value || '未知')
+
+const statusClass = computed(() => {
+  const s = statusRaw.value
+  if (s === 'running') return 'subagent-status-running'
+  if (s === 'interrupted') return 'subagent-status-interrupted'
+  if (s === 'done') return 'subagent-status-done'
+  if (s === 'failed') return 'subagent-status-failed'
+  if (s === 'stopped') return 'subagent-status-stopped'
+  return 'subagent-status-unknown'
+})
+
+const modeText = computed(() => {
+  const m = String(subagent.value?.mode || '').trim()
+  if (m === 'wait') return '等待'
+  if (m === 'background') return '后台'
+  return m
+})
+
+const headTitle = computed(() => {
+  const t = String(subagent.value?.title || props.title || '').trim()
+  if (t) return t
+  const id = subagent.value?.id ?? props.subagentId
+  return id ? `#${id}` : ''
+})
+
+const dialogTitle = computed(() => (headTitle.value ? `子 Agent · ${headTitle.value}` : '子 Agent'))
+
+const objectiveText = computed(() => String(subagent.value?.objective || '').trim())
+const summaryText = computed(() => String(subagent.value?.summary || '').trim())
+
+const errorText = computed(() => {
+  const e = String(subagent.value?.error || '').trim()
+  if (e) return e
+  if (statusRaw.value !== 'failed') return ''
+  for (let i = events.value.length - 1; i >= 0; i--) {
+    const ev = events.value[i]
+    if (ev.type === 'error') {
+      const t = evBody(ev).trim()
+      if (t) return t
+    }
+  }
+  return ''
+})
+
+const createdText = computed(() => fmtDateTime(subagent.value?.created_at))
+const finishedText = computed(() => fmtDateTime(subagent.value?.finished_at))
+
+function eventTime(ev?: SubagentEvent | null): string {
+  if (!ev) return ''
+  return fmtDateTime(ev.created_at || null)
+}
+
+/* ---------- 事件数据解析（兼容常见键名） ---------- */
+
+function parseData(raw: any): Record<string, any> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, any>
+  if (Array.isArray(raw)) return { items: raw }
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (text) {
+      try {
+        const parsed = JSON.parse(text)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, any>
+      } catch {
+        /* 非 JSON 文本：原样放入 text */
+      }
+      return { text: raw }
+    }
+  }
+  return {}
+}
+
+function valueText(v: any): string {
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  try {
+    return JSON.stringify(v, null, 2)
+  } catch {
+    return String(v)
+  }
+}
+
+function pickString(...vals: any[]): string {
+  for (const v of vals) {
+    if (v === null || v === undefined) continue
+    if (typeof v === 'string') {
+      if (v.trim()) return v
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      return String(v)
+    } else {
+      const t = valueText(v)
+      if (t && t !== 'null') return t
+    }
+  }
+  return ''
+}
+
+function evBody(ev: SubagentEvent): string {
+  const d = ev.data && typeof ev.data === 'object' ? ev.data : {}
+  if (ev.type === 'reasoning') return pickString(d.text, d.content, d.reasoning, d.thinking, d.delta)
+  if (ev.type === 'error') return pickString(d.error, d.message, d.text, d.content, d.detail)
+  if (ev.type === 'status') return pickString(d.text, d.content, d.message, d.status, d.state)
+  if (ev.type === 'user') return pickString(d.text, d.content, d.message, d.prompt)
+  return pickString(d.text, d.content, d.message, d.delta, d.output)
+}
+
+interface ToolCallInfo {
+  id: string
+  name: string
+  args: Record<string, any>
+}
+
+interface ToolResultInfo {
+  id: string
+  name: string
+  output: string
+  failed: boolean
+}
+
+function toolCallInfo(ev: SubagentEvent): ToolCallInfo {
+  const d = ev.data || {}
+  const fn = d.function && typeof d.function === 'object' ? d.function : {}
+  const name = pickString(d.name, d.tool, d.tool_name, fn.name) || '工具调用'
+  const rawArgs = d.arguments ?? d.args ?? d.input ?? d.params ?? d.parameters ?? fn.arguments
+  let args: Record<string, any> = {}
+  if (typeof rawArgs === 'string') {
+    try {
+      const p = JSON.parse(rawArgs)
+      if (p && typeof p === 'object' && !Array.isArray(p)) args = p as Record<string, any>
+    } catch {
+      /* 非 JSON 参数忽略 */
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    args = rawArgs as Record<string, any>
+  }
+  const id = pickString(d.id, d.call_id, d.tool_call_id, d.callId)
+  return { id, name, args }
+}
+
+function toolResultInfo(ev: SubagentEvent): ToolResultInfo {
+  const d = ev.data || {}
+  const id = pickString(d.id, d.call_id, d.tool_call_id, d.callId)
+  const name = pickString(d.name, d.tool, d.tool_name) || ''
+  const output = valueText(d.output ?? d.result ?? d.content ?? d.text ?? d.message ?? d.error)
+  const hasError = d.error !== undefined && d.error !== null && d.error !== '' && d.ok !== true
+  const failed =
+    d.ok === false ||
+    d.success === false ||
+    hasError ||
+    String(d.status || '').toLowerCase() === 'error'
+  return { id, name, output, failed }
+}
+
+function normalizeEvents(raw: any): SubagentEvent[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((e: any, i: number) => {
+      const r = e || {}
+      const seqNum = Number(r.seq)
+      return {
+        seq: Number.isFinite(seqNum) ? seqNum : i + 1,
+        type: String(r.type || ''),
+        data: parseData(r.data),
+        created_at: r.created_at ?? null,
+      } as SubagentEvent
+    })
+    .sort((a, b) => a.seq - b.seq)
+}
+
+function normalizeSubagent(raw: any, gid: number, sid: number): Subagent {
+  const r = raw || {}
+  const countRaw = Number(r.events_count)
+  return {
+    id: Number.isFinite(Number(r.id)) ? Number(r.id) : sid,
+    goal_id: Number.isFinite(Number(r.goal_id)) ? Number(r.goal_id) : gid,
+    title: String(r.title ?? ''),
+    objective: String(r.objective ?? ''),
+    mode: String(r.mode ?? ''),
+    status: String(r.status ?? ''),
+    summary: String(r.summary ?? ''),
+    error: String(r.error ?? ''),
+    created_at: String(r.created_at ?? ''),
+    started_at: r.started_at ?? null,
+    finished_at: r.finished_at ?? null,
+    updated_at: r.updated_at ?? null,
+    events_count: Number.isFinite(countRaw) ? countRaw : undefined,
+    last_event_at: r.last_event_at ?? null,
+  }
+}
+
+/* ---------- 时间线（tool_call + tool_result 按 id 合并） ---------- */
+
+type TimelineItem =
+  | { kind: 'user' | 'text' | 'reasoning' | 'status' | 'error'; key: string; ev: SubagentEvent; text: string }
+  | {
+      kind: 'tool'
+      key: string
+      name: string
+      args: Record<string, any>
+      call?: SubagentEvent
+      result?: SubagentEvent
+      output: string
+      failed: boolean
+    }
+
+const timeline = computed<TimelineItem[]>(() => {
+  const list = events.value
+  const resultByCall = new Map<string, SubagentEvent>()
+  const callIds = new Set<string>()
+  for (const ev of list) {
+    if (ev.type === 'tool_call') {
+      const id = toolCallInfo(ev).id
+      if (id) callIds.add(id)
+    } else if (ev.type === 'tool_result') {
+      const id = toolResultInfo(ev).id
+      if (id && !resultByCall.has(id)) resultByCall.set(id, ev)
+    }
+  }
+  const out: TimelineItem[] = []
+  list.forEach((ev, i) => {
+    const baseKey = `${ev.seq}-${i}`
+    if (ev.type === 'tool_call') {
+      const info = toolCallInfo(ev)
+      const res = info.id ? resultByCall.get(info.id) : undefined
+      const rinfo = res ? toolResultInfo(res) : null
+      out.push({
+        kind: 'tool',
+        key: `tool-${info.id || baseKey}-${i}`,
+        name: info.name,
+        args: info.args,
+        call: ev,
+        result: res,
+        output: rinfo?.output || '',
+        failed: !!rinfo?.failed,
+      })
+    } else if (ev.type === 'tool_result') {
+      const rinfo = toolResultInfo(ev)
+      if (rinfo.id && callIds.has(rinfo.id)) return
+      out.push({
+        kind: 'tool',
+        key: `tool-result-${rinfo.id || baseKey}-${i}`,
+        name: rinfo.name || '工具调用',
+        args: {},
+        call: undefined,
+        result: ev,
+        output: rinfo.output,
+        failed: rinfo.failed,
+      })
+    } else if (ev.type === 'reasoning') {
+      const text = evBody(ev)
+      if (!text.trim()) return
+      out.push({ kind: 'reasoning', key: `ev-${baseKey}`, ev, text })
+    } else if (ev.type === 'user' || ev.type === 'text') {
+      const text = evBody(ev)
+      if (!text.trim()) return
+      out.push({ kind: ev.type, key: `ev-${baseKey}`, ev, text })
+    } else if (ev.type === 'status') {
+      out.push({ kind: 'status', key: `ev-${baseKey}`, ev, text: evBody(ev) })
+    } else if (ev.type === 'error') {
+      out.push({ kind: 'error', key: `ev-${baseKey}`, ev, text: evBody(ev) || '执行失败' })
+    }
+  })
+  return out
+})
+
+function clip(text: string, max = 160): string {
+  const s = String(text ?? '')
+  return s.length > max ? s.slice(0, max) + '…' : s
+}
+
+function toolArgsSummary(item: { name: string; args: Record<string, any> }): string {
+  const a = item.args || {}
+  const name = item.name
+  if (name === 'spawn_subagent') return clip(pickString(a.title, a.objective, a.prompt, a.task))
+  if (name === 'get_subagent' || name === 'stop_subagent') {
+    const id = pickString(a.subagent_id, a.id)
+    return id ? `#${id}` : ''
+  }
+  if (name === 'run_bash') return clip(pickString(a.command, a.cmd))
+  if (name === 'read_file' || name === 'write_file' || name === 'edit_file' || name === 'list_files') {
+    return clip(pickString(a.path, a.file))
+  }
+  const keys = Object.keys(a)
+  if (!keys.length) return ''
+  const preferred = pickString(a.subagent_id, a.goal_id, a.command, a.path, a.query, a.id)
+  if (preferred) return clip(preferred)
+  try {
+    return clip(JSON.stringify(a))
+  } catch {
+    return ''
+  }
+}
+
+function outputOpen(item: { key: string; result?: SubagentEvent; failed: boolean }): boolean {
+  const explicit = outputOpenMap.value[item.key]
+  if (typeof explicit === 'boolean') return explicit
+  return item.failed
+}
+
+function outputShown(item: { key: string; output: string; result?: SubagentEvent; failed: boolean }): string {
+  if (outputOpen(item) || item.output.length <= OUTPUT_CLIP) return item.output
+  return item.output.slice(0, OUTPUT_CLIP) + '…'
+}
+
+function toggleOutput(item: { key: string; failed: boolean; output: string }) {
+  const current = outputOpen({ key: item.key, failed: item.failed })
+  outputOpenMap.value = { ...outputOpenMap.value, [item.key]: !current }
+}
+
+function renderMd(text: string): string {
+  return md.render(text || '')
+}
+
+function lastEventLabel(type: string): string {
+  if (type === 'user') return '接收任务'
+  if (type === 'text') return '输出文本'
+  if (type === 'reasoning') return '思考中'
+  if (type === 'tool') return '调用工具'
+  if (type === 'status') return '状态更新'
+  if (type === 'error') return '出错'
+  return '处理中'
+}
+
+const currentStep = computed(() => {
+  const items = timeline.value
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'tool' && !it.result) return `调用工具「${toolLabel(it.name)}」`
+  }
+  const last = items[items.length - 1]
+  if (!last) return '等待开始'
+  if (last.kind === 'tool') return `调用工具「${toolLabel(last.name)}」`
+  return lastEventLabel(last.kind)
+})
+
+const progressText = computed(() => `已产生 ${events.value.length} 条事件 · 当前步骤：${currentStep.value}`)
+
+/* ---------- 加载 / 轮询 / 竞态保护 ---------- */
+
+function stopPolling() {
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+function isCurrent(gid: number, sid: number): boolean {
+  return props.modelValue && props.goalId === gid && props.subagentId === sid
+}
+
+function schedulePoll() {
+  stopPolling()
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!props.modelValue || !gid || !sid || !isActive.value) return
+  pollTimer = window.setTimeout(() => {
+    pollTimer = undefined
+    if (isCurrent(gid, sid)) void pollOnce(gid, sid)
+  }, POLL_MS)
+}
+
+function applyEventsResult(res: any) {
+  const cur = subagent.value
+  if (!cur) return
+  const next: Subagent = { ...cur }
+  const st = typeof res?.status === 'string' ? res.status.trim() : ''
+  if (st) next.status = st
+  if (typeof res?.summary === 'string') next.summary = res.summary
+  if (typeof res?.error === 'string' && res.error.trim()) next.error = res.error
+  next.events_count = Math.max(Number(next.events_count) || 0, events.value.length)
+  subagent.value = next
+}
+
+function resetState() {
+  stopPolling()
+  loadSeq += 1
+  subagent.value = null
+  events.value = []
+  loading.value = false
+  loadError.value = ''
+  stopping.value = false
+  stopError.value = ''
+  outputOpenMap.value = {}
+  lastSeq = 0
+}
+
+async function loadInitial() {
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!props.modelValue || !gid || !sid) return
+  const seq = ++loadSeq
+  loadError.value = ''
+  loading.value = true
+  stopPolling()
+  try {
+    const [detail, evRes] = await Promise.all([
+      api.get<Subagent>(`/goals/${gid}/subagents/${sid}`),
+      api.get<SubagentEventsResult>(`/goals/${gid}/subagents/${sid}/events?after_seq=0`),
+    ])
+    if (seq !== loadSeq) return
+    if (!isCurrent(gid, sid)) return
+    const list = normalizeEvents((evRes as any)?.items)
+    subagent.value = normalizeSubagent(detail, gid, sid)
+    events.value = list
+    lastSeq = list.length ? Math.max(...list.map((e) => e.seq)) : 0
+    applyEventsResult(evRes)
+    loadError.value = ''
+    schedulePoll()
+  } catch (e) {
+    if (seq !== loadSeq) return
+    if (!isCurrent(gid, sid)) return
+    loadError.value = errText(e)
+    stopPolling()
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+async function pollOnce(gid: number, sid: number) {
+  const seq = loadSeq
+  try {
+    const res = await api.get<SubagentEventsResult>(
+      `/goals/${gid}/subagents/${sid}/events?after_seq=${lastSeq}`,
+    )
+    if (seq !== loadSeq) return
+    if (!isCurrent(gid, sid)) return
+    const incoming = normalizeEvents((res as any)?.items).filter((e) => e.seq > lastSeq)
+    if (incoming.length) {
+      events.value = [...events.value, ...incoming].sort((a, b) => a.seq - b.seq)
+      lastSeq = Math.max(lastSeq, ...incoming.map((e) => e.seq))
+    }
+    loadError.value = ''
+    applyEventsResult(res)
+    if (isActive.value) schedulePoll()
+    else stopPolling()
+  } catch (e) {
+    if (seq !== loadSeq) return
+    if (!isCurrent(gid, sid)) return
+    loadError.value = errText(e)
+    stopPolling()
+  }
+}
+
+function reload() {
+  if (!props.modelValue || !props.goalId || !props.subagentId) return
+  void loadInitial()
+}
+
+async function stop() {
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!gid || !sid || stopping.value || !isActive.value) return
+  stopping.value = true
+  stopError.value = ''
+  try {
+    const res = await api.post<Subagent>(`/goals/${gid}/subagents/${sid}/stop`, {})
+    if (props.goalId !== gid || props.subagentId !== sid) return
+    if (res && typeof res === 'object') {
+      const cur = subagent.value
+      subagent.value = normalizeSubagent({ ...(cur || {}), ...res }, gid, sid)
+    } else if (subagent.value) {
+      subagent.value = { ...subagent.value, status: 'stopped' }
+    }
+    stopPolling()
+    if (isActive.value) schedulePoll()
+  } catch (e) {
+    if (props.goalId !== gid || props.subagentId !== sid) return
+    stopError.value = errText(e)
+  } finally {
+    stopping.value = false
+  }
+}
+
+watch(
+  () => [props.modelValue, props.goalId, props.subagentId] as const,
+  ([open, gid, sid]) => {
+    if (!open || !gid || !sid) {
+      resetState()
+      return
+    }
+    resetState()
+    void loadInitial()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  stopPolling()
+  loadSeq += 1
+})
+</script>
+
+<style scoped>
+:global(.subagent-dialog-wrap) {
+  height: 90vh;
+  max-height: 90vh;
+  margin-top: 5vh !important;
+  margin-bottom: 0 !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+:global(.subagent-dialog-wrap .el-dialog__header) {
+  flex: 0 0 auto;
+}
+:global(.subagent-dialog-wrap .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 16px 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.subagent-dialog {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+}
+.subagent-head {
+  flex: 0 0 auto;
+  margin-bottom: 8px;
+}
+.subagent-meta {
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.subagent-title {
+  font-size: 15px;
+  color: #1c2f4a;
+  overflow-wrap: anywhere;
+}
+.subagent-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid #d9e2ee;
+  background: #eef2f8;
+  color: #52657d;
+  font-size: 11.5px;
+  line-height: 1.75;
+  white-space: nowrap;
+}
+.subagent-mode {
+  border-color: #d6c9fb;
+  background: #f1ecff;
+  color: #5738b8;
+}
+.subagent-status-running {
+  border-color: #c9dcff;
+  background: #e3edff;
+  color: #2455cc;
+}
+.subagent-status-interrupted {
+  border-color: #f0d49a;
+  background: #fff3d6;
+  color: #8a5a00;
+}
+.subagent-status-done {
+  border-color: #bfe8d8;
+  background: #e3f6ec;
+  color: #0b7a58;
+}
+.subagent-status-failed {
+  border-color: #f3c9c4;
+  background: #ffe9e7;
+  color: #b0322c;
+}
+.subagent-status-stopped {
+  border-color: #d9e2ee;
+  background: #eef2f8;
+  color: #52657d;
+}
+.subagent-stop-btn {
+  margin-inline-start: auto;
+}
+.subagent-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.subagent-info {
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border: 1px solid #e2e9f4;
+  border-radius: 10px;
+  background: #fbfdff;
+  font-size: 12.5px;
+  color: #33475f;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.subagent-info-label {
+  display: block;
+  color: #6b7c93;
+  font-size: 11.5px;
+  margin-bottom: 2px;
+}
+.subagent-objective-text {
+  white-space: pre-wrap;
+}
+.subagent-summary {
+  border-color: #c9dcff;
+  background: #f4f8ff;
+}
+.subagent-summary.highlight {
+  border-color: #bfe8d8;
+  background: #f1fbf6;
+}
+.subagent-summary.highlight .subagent-info-label {
+  color: #0b7a58;
+  font-weight: 600;
+}
+.subagent-summary-text {
+  white-space: pre-wrap;
+}
+.subagent-alert {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.subagent-load-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.subagent-timeline-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.subagent-timeline {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 12px 4px;
+  border: 1px solid #e2e9f4;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f8faff, #f5f8fd);
+  box-sizing: border-box;
+}
+.subagent-event {
+  margin-bottom: 8px;
+}
+.subagent-time {
+  font-size: 11.5px;
+  color: #7e8ea3;
+  white-space: nowrap;
+}
+.subagent-reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.subagent-tool {
+  border: 1px solid #d8e4fb;
+  background: #f3f7ff;
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-size: 12px;
+  color: #2c4670;
+  box-sizing: border-box;
+}
+.subagent-tool.warn {
+  background: #fff7e8;
+  border-color: #f3dcb4;
+  color: #8a5a00;
+}
+.subagent-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.subagent-tool-head .tool-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: #dbe7ff;
+  color: #2455cc;
+  font-size: 11px;
+  flex: 0 0 20px;
+}
+.subagent-tool.warn .tool-ico {
+  background: #ffe9c2;
+  color: #a06400;
+}
+.subagent-tool-arg {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid #d8e4fb;
+  border-radius: 6px;
+  padding: 1px 6px;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.subagent-tool-result {
+  margin-top: 6px;
+}
+.subagent-tool-output-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.subagent-tool-pre {
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+  max-height: 260px;
+  overflow: auto;
+  background: #ffffff;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: #33475f;
+}
+.subagent-tool-toggle {
+  font-size: 11.5px;
+}
+.subagent-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.subagent-status-line {
+  font-size: 12px;
+  color: #52657d;
+  padding: 4px 9px;
+  border-left: 3px solid #b9c8dc;
+  background: #f4f7fb;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.subagent-event .msg .bubble {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+</style>

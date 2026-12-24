@@ -113,6 +113,34 @@ TOOLS = [
         ["source_path"],
     ),
     _tool("cancel_data_breeding", "取消排队中或运行中的数据繁衍任务", {"task_id": NUMBER}, ["task_id"]),
+    _tool(
+        "spawn_subagent",
+        "启动一个只读研究子 Agent（只能只读查询本目标与训练环境文件，不能修改任何东西，不能提问或再派子 Agent）。"
+        "objective 必填，写清调研目标与需要的结论；title 可选。mode=wait（默认）：需要结果才能继续决策时使用，"
+        "阻塞等待子 Agent 完成并直接返回结构化摘要（最多等待 600 秒，超时返回仍在运行的 subagent_id，之后可用 get_subagent 查询；"
+        "等待期间父对话停止会打断并停止该子 Agent）；mode=background：耗时或独立的调研/分析任务，立即返回 subagent_id，"
+        "完成后平台会发【子 Agent 完成】通知，再用 get_subagent 获取详情。每个目标有并发上限（默认 3，可在设置中调整），"
+        "达到上限会直接拒绝且不排队。",
+        {"objective": TEXT, "title": TEXT, "mode": {"type": "string", "enum": ["wait", "background"]}},
+        ["objective"],
+    ),
+    _tool(
+        "get_subagent",
+        "查询子 Agent 的状态、摘要、错误与最近工具事件要点；include_events=true 返回最近事件",
+        {"subagent_id": NUMBER, "include_events": {"type": "boolean"}},
+        ["subagent_id"],
+    ),
+    _tool(
+        "list_subagents",
+        "列出当前目标的子 Agent（按创建倒序），可用 status 过滤：running/interrupted/done/failed/stopped",
+        {"status": TEXT},
+    ),
+    _tool(
+        "stop_subagent",
+        "停止正在运行或等待中的子 Agent（reason 可选）；已结束的子 Agent 幂等返回",
+        {"subagent_id": NUMBER, "reason": TEXT},
+        ["subagent_id"],
+    ),
 ]
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
 
@@ -441,12 +469,47 @@ def _normalize_questions(raw) -> list[dict]:
     return out
 
 
-def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None):
+def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None,
+            stop_requested=None, session_factory=None):
     try:
         db.expire_all()
         goal = goals.get_owned_goal(db, user, goal_id)
         if name not in FIELDS or args.keys() - FIELDS[name].keys():
             raise ValueError("未知工具或参数")
+        if name in ("spawn_subagent", "get_subagent", "list_subagents", "stop_subagent"):
+            from app.services import subagents
+
+            if name == "spawn_subagent":
+                objective = args.get("objective")
+                if not isinstance(objective, str) or not 0 < len(objective.strip()) <= 4000:
+                    raise ValueError("spawn_subagent 需要 1 至 4000 字的 objective")
+                title = args.get("title")
+                if title is not None and not isinstance(title, str):
+                    raise ValueError("title 必须是字符串")
+                mode = str(args.get("mode") or "wait").strip()
+                if mode not in ("wait", "background"):
+                    raise ValueError("mode 只能是 wait 或 background")
+                return subagents.spawn_tool(
+                    db, user, goal_id, objective, title or "", mode,
+                    settings=settings, transport=transport, stop_requested=stop_requested,
+                    session_factory=session_factory,
+                )
+            if name == "list_subagents":
+                return subagents.list_tool(db, goal_id, str(args.get("status") or ""))
+            subagent_id = args.get("subagent_id")
+            if type(subagent_id) is not int or subagent_id < 1:
+                raise ValueError("subagent_id 必须为正整数")
+            if name == "get_subagent":
+                include_events = args.get("include_events", False)
+                if include_events is None:
+                    include_events = False
+                if not isinstance(include_events, bool):
+                    raise ValueError("include_events 必须是布尔值")
+                return subagents.get_tool(db, goal_id, subagent_id, include_events)
+            reason = args.get("reason")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("reason 必须是字符串")
+            return subagents.stop_tool(db, user, goal_id, subagent_id, reason or "")
         for key in ("serial", "before"):
             if key in args and (type(args[key]) is not int or not 0 < args[key] < 2**63):
                 raise ValueError("序号必须为正整数")

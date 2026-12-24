@@ -2,6 +2,10 @@ import type {
   Project,
   ProjectContract,
   ProjectTestsCheck,
+  Subagent,
+  SubagentEventsResult,
+  SubagentListResult,
+  SubagentSettingsResult,
   TrainingEnv,
   TrainingEnvInput,
   TrainingEnvOverlayInstallResult,
@@ -235,6 +239,35 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   const res = await fetch('/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
+}
+
+/* ---------- 协调者子 Agent API ---------- */
+
+/** 列出目标的子 Agent（按创建倒序） */
+export function listSubagents(goalId: number, limit = 50): Promise<SubagentListResult> {
+  return api.get<SubagentListResult>(`/goals/${goalId}/subagents?limit=${encodeURIComponent(String(limit))}`)
+}
+
+/** 子 Agent 详情 */
+export function getSubagent(goalId: number, subagentId: number): Promise<Subagent> {
+  return api.get<Subagent>(`/goals/${goalId}/subagents/${subagentId}`)
+}
+
+/** 增量拉取子 Agent 事件（after_seq 之后的事件），同时返回最新状态与摘要 */
+export function getSubagentEvents(goalId: number, subagentId: number, afterSeq = 0): Promise<SubagentEventsResult> {
+  return api.get<SubagentEventsResult>(
+    `/goals/${goalId}/subagents/${subagentId}/events?after_seq=${encodeURIComponent(String(afterSeq))}`,
+  )
+}
+
+/** 停止子 Agent */
+export function stopSubagent(goalId: number, subagentId: number): Promise<Subagent> {
+  return api.post<Subagent>(`/goals/${goalId}/subagents/${subagentId}/stop`, {})
+}
+
+/** 更新目标子 Agent 并发上限（max_parallel 为 null 表示恢复默认） */
+export function updateSubagentSettings(goalId: number, maxParallel: number | null): Promise<SubagentSettingsResult> {
+  return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })
 }
 
 export function connectEvents(token: string, onEvent: (ev: any) => void, onState?: (connected: boolean) => void): () => void {

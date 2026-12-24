@@ -14,6 +14,11 @@ const TOOL_LABELS: Record<string, string> = {
   write_plan: '更新研究计划',
   read_strategy: '读取研究战略',
   write_strategy: '写入研究战略',
+  // 子 Agent
+  spawn_subagent: '派发子 Agent',
+  get_subagent: '查看子 Agent',
+  list_subagents: '列出子 Agent',
+  stop_subagent: '停止子 Agent',
   // 项目与数据
   read_project_config: '读取项目档案',
   update_project_config: '修改项目档案',

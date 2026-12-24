@@ -277,6 +277,10 @@ export interface GoalDetail {
   share: boolean
   /** 协调者 30 分钟自动自检开关（缺省视为开启） */
   selfcheck_enabled?: boolean
+  /** 子 Agent 并发上限生效值（缺省按默认 3 处理） */
+  subagent_max_parallel?: number
+  /** 当前运行中的子 Agent 数量（可能缺省） */
+  subagent_running?: number
   live_count: number
   hist_count: number
   refresh_count: number
@@ -1169,4 +1173,60 @@ export interface AdminAuditLog {
   action: string
   detail: any
   created_at: string
+}
+
+/* ---------- 协调者子 Agent（GET /goals/{goal_id}/subagents） ---------- */
+
+/** 子 Agent 运行模式：wait=等待结果返回；background=后台运行 */
+export type SubagentMode = 'wait' | 'background'
+
+/** 子 Agent 状态：运行中 / 已中断 / 已完成 / 失败 / 已停止 */
+export type SubagentStatus = 'running' | 'interrupted' | 'done' | 'failed' | 'stopped'
+
+export interface Subagent {
+  id: number
+  goal_id: number
+  title: string
+  objective: string
+  mode: SubagentMode | string
+  status: SubagentStatus | string
+  summary: string
+  error: string
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  updated_at?: string | null
+  events_count?: number
+  last_event_at?: string | null
+}
+
+/** 子 Agent 事件类型（data 为对应 JSON，解析时兼容常见键名） */
+export type SubagentEventType = 'user' | 'reasoning' | 'text' | 'tool_call' | 'tool_result' | 'status' | 'error'
+
+export interface SubagentEvent {
+  seq: number
+  type: SubagentEventType | string
+  data: Record<string, any> | any
+  created_at?: string | null
+}
+
+/** GET /goals/{goal_id}/subagents 响应（按创建倒序） */
+export interface SubagentListResult {
+  items: Subagent[]
+}
+
+/** GET /goals/{goal_id}/subagents/{subagent_id}/events 响应 */
+export interface SubagentEventsResult {
+  items: SubagentEvent[]
+  status: SubagentStatus | string
+  summary: string
+}
+
+/** PUT /goals/{goal_id}/subagent-settings 请求 / 响应 */
+export interface SubagentSettings {
+  max_parallel: number | null
+}
+
+export interface SubagentSettingsResult {
+  max_parallel: number
 }

@@ -216,6 +216,19 @@
                           </span>
                         </li>
                       </ul>
+                      <button
+                        v-if="toolSubagentId(seg) !== null"
+                        type="button"
+                        class="small subagent-open-btn"
+                        data-testid="goal-chat-subagent-open"
+                        @click="openSubagent(toolSubagentId(seg))"
+                      >查看子 Agent #{{ toolSubagentId(seg) }}</button>
+                      <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                        <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
+                          <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
+                          <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
+                        </li>
+                      </ul>
                       <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
                         <summary>参数与输出</summary>
                         <div v-if="toolArgsJson(seg)" class="tool-detail-block">
@@ -246,6 +259,19 @@
                         <span v-if="q.options && q.options.length" class="muted">
                           （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
                         </span>
+                      </li>
+                    </ul>
+                    <button
+                      v-if="toolSubagentId(t) !== null"
+                      type="button"
+                      class="small subagent-open-btn"
+                      data-testid="goal-chat-subagent-open"
+                      @click="openSubagent(toolSubagentId(t))"
+                    >查看子 Agent #{{ toolSubagentId(t) }}</button>
+                    <ul v-if="subagentItemsOfTool(t).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                      <li v-for="s in subagentItemsOfTool(t)" :key="s.id">
+                        <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
+                        <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
                       </li>
                     </ul>
                     <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
@@ -296,6 +322,19 @@
                   <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
                   <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
                   <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
+                  <button
+                    v-if="toolSubagentId(seg) !== null"
+                    type="button"
+                    class="small subagent-open-btn"
+                    data-testid="goal-chat-subagent-open"
+                    @click="openSubagent(toolSubagentId(seg))"
+                  >查看子 Agent #{{ toolSubagentId(seg) }}</button>
+                  <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                    <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
+                      <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
+                      <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
+                    </li>
+                  </ul>
                   <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
                     <summary>参数与输出</summary>
                     <div v-if="toolArgsJson(seg)" class="tool-detail-block">
@@ -869,6 +908,39 @@
       <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
     </section>
 
+    <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div>
+          <strong>◈ 子 Agent 并发上限</strong>
+          <div class="muted" style="margin-top: 4px">
+            协调者可同时运行的子 Agent 数量上限（1–10，默认 {{ SUBAGENT_LIMIT_DEFAULT }}）。当前生效：<b data-testid="goal-subagent-limit-effective">{{ subagentLimitEffective }}</b><template v-if="subagentRunningText"> · {{ subagentRunningText }}</template>
+          </div>
+        </div>
+        <div class="row" style="gap: 8px; align-items: center">
+          <input
+            v-model="subagentLimitInput"
+            type="number"
+            min="1"
+            max="10"
+            step="1"
+            inputmode="numeric"
+            style="width: 84px"
+            data-testid="goal-subagent-limit-input"
+            :disabled="subagentLimitSaving"
+            @keyup.enter="saveSubagentLimit"
+          />
+          <button
+            type="button"
+            class="small primary"
+            data-testid="goal-subagent-limit-save"
+            :disabled="subagentLimitSaving"
+            @click="saveSubagentLimit"
+          >{{ subagentLimitSaving ? '保存中…' : '保存' }}</button>
+        </div>
+      </div>
+      <p v-if="subagentLimitError" class="failure-box" role="alert" data-testid="goal-subagent-limit-error" style="margin-top: 8px">{{ subagentLimitError }}</p>
+    </section>
+
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
       <div class="row goal-danger-actions" data-testid="goal-danger-actions">
@@ -880,6 +952,7 @@
 
     <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" @redispatch="onRedispatch" />
     <ExperimentAgentDialog v-model="agentOpen" :experiment-id="agentExp" :serial="agentSerial" />
+    <SubagentDialog v-model="subagentOpen" :goal-id="goal.id" :subagent-id="subagentId" />
     <ReviewDialog v-model="reviewOpen" :experiment-id="reviewExp" />
 
     <DatasetEditorDialog
@@ -997,6 +1070,7 @@ import { api, streamGet, streamRequest } from '../api/client'
 import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
+import SubagentDialog from '../components/SubagentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import DirectorChatPanel from '../components/DirectorChatPanel.vue'
@@ -1063,6 +1137,221 @@ async function toggleSelfcheck() {
   } finally {
     selfcheckSaving.value = false
   }
+}
+
+/* ---------- 子 Agent 并发上限配置 ---------- */
+
+const SUBAGENT_LIMIT_DEFAULT = 3
+const SUBAGENT_LIMIT_MIN = 1
+const SUBAGENT_LIMIT_MAX = 10
+const subagentLimitInput = ref(String(SUBAGENT_LIMIT_DEFAULT))
+const subagentLimitSaving = ref(false)
+const subagentLimitError = ref('')
+
+function normalizeSubagentLimit(value: any): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return SUBAGENT_LIMIT_DEFAULT
+  const i = Math.trunc(n)
+  return i >= SUBAGENT_LIMIT_MIN && i <= SUBAGENT_LIMIT_MAX ? i : SUBAGENT_LIMIT_DEFAULT
+}
+
+/** 当前生效的子 Agent 并发上限（后端未返回时按默认 3 展示） */
+const subagentLimitEffective = computed(() => normalizeSubagentLimit(goal.value?.subagent_max_parallel))
+
+const subagentRunningText = computed(() => {
+  const raw = goal.value?.subagent_running
+  if (raw === null || raw === undefined) return ''
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? `运行中 ${n} 个` : ''
+})
+
+// 目标刷新时同步后端返回的生效值；仅在值变化时回填输入框，避免周期刷新覆盖用户正在编辑的内容
+watch(
+  () => goal.value?.subagent_max_parallel,
+  (val) => {
+    subagentLimitInput.value = String(normalizeSubagentLimit(val))
+  },
+  { immediate: true },
+)
+watch(
+  () => goal.value?.id,
+  (id, prev) => {
+    if (id === prev) return
+    subagentLimitError.value = ''
+    subagentLimitInput.value = String(normalizeSubagentLimit(goal.value?.subagent_max_parallel))
+  },
+)
+
+async function saveSubagentLimit() {
+  const g = goal.value
+  if (!g || subagentLimitSaving.value) return
+  const raw = String(subagentLimitInput.value ?? '').trim()
+  const n = Number(raw)
+  if (!raw || !Number.isFinite(n) || !Number.isInteger(n) || n < SUBAGENT_LIMIT_MIN || n > SUBAGENT_LIMIT_MAX) {
+    subagentLimitError.value = `子 Agent 并发上限需为 ${SUBAGENT_LIMIT_MIN}–${SUBAGENT_LIMIT_MAX} 之间的整数`
+    return
+  }
+  subagentLimitError.value = ''
+  subagentLimitSaving.value = true
+  try {
+    const res = await api.put<{ max_parallel: number }>(`/goals/${g.id}/subagent-settings`, { max_parallel: n })
+    const savedRaw = Number(res?.max_parallel)
+    const saved = Number.isFinite(savedRaw) && savedRaw >= SUBAGENT_LIMIT_MIN && savedRaw <= SUBAGENT_LIMIT_MAX ? savedRaw : n
+    subagentLimitInput.value = String(saved)
+    if (goal.value?.id === g.id) goal.value.subagent_max_parallel = saved
+    ElMessage.success('子 Agent 并发上限已保存')
+  } catch (e) {
+    subagentLimitError.value = errText(e)
+  } finally {
+    subagentLimitSaving.value = false
+  }
+}
+
+/* ---------- 协调者工具卡片：子 Agent 入口 ---------- */
+
+const subagentOpen = ref(false)
+const subagentId = ref<number | null>(null)
+
+function openSubagent(id: number | null | undefined) {
+  const n = Number(id)
+  if (!Number.isInteger(n) || n <= 0) return
+  subagentId.value = n
+  subagentOpen.value = true
+}
+
+function subagentStatusText(status?: string | null): string {
+  const s = String(status || '').trim()
+  if (s === 'running') return '运行中'
+  if (s === 'interrupted') return '已中断'
+  if (s === 'done') return '已完成'
+  if (s === 'failed') return '失败'
+  if (s === 'stopped') return '已停止'
+  return s
+}
+
+function posIntId(value: any): number | null {
+  const n = Number(value)
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
+function tryParseJsonText(text: string): any {
+  const s = String(text || '').trim()
+  if (!s) return null
+  try {
+    return JSON.parse(s)
+  } catch {
+    /* 尝试截取其中一段 JSON 对象 */
+  }
+  const start = s.indexOf('{')
+  const end = s.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(s.slice(start, end + 1))
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function extractSubagentId(obj: any): number | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  const direct = [
+    obj.subagent_id,
+    obj.subagentId,
+    obj?.subagent?.id,
+    obj?.result?.subagent_id,
+    obj?.result?.id,
+    obj?.data?.subagent_id,
+    obj?.data?.id,
+  ]
+  for (const v of direct) {
+    const n = posIntId(v)
+    if (n !== null) return n
+  }
+  // 形如 { id, title, status } 的子 Agent 对象
+  if (obj.id !== undefined && ('title' in obj || 'objective' in obj || 'mode' in obj || 'status' in obj)) {
+    const n = posIntId(obj.id)
+    if (n !== null) return n
+  }
+  return null
+}
+
+/** 从工具结果文本 / JSON 中解析 subagent_id（兼容 "subagent_id": N 与 "id": N） */
+function parseSubagentIdFromText(text: any): number | null {
+  if (text === null || text === undefined) return null
+  const s = typeof text === 'string' ? text : (() => {
+    try {
+      return JSON.stringify(text)
+    } catch {
+      return String(text)
+    }
+  })()
+  if (!s || !s.trim()) return null
+  const parsed = tryParseJsonText(s)
+  const fromObj = extractSubagentId(parsed)
+  if (fromObj !== null) return fromObj
+  const m1 = s.match(/"subagent_id"\s*:\s*"?(\d+)"?/i)
+  if (m1) return posIntId(m1[1])
+  const m2 = s.match(/(?:^|[\s,{])"id"\s*:\s*"?(\d+)"?/)
+  if (m2) return posIntId(m2[1])
+  const m3 = s.match(/subagent[_\s-]*id\s*[:=#]\s*(\d+)/i)
+  if (m3) return posIntId(m3[1])
+  return null
+}
+
+function parseSubagentIdFromArgs(tool: any): number | null {
+  const args = tool?.args
+  if (args && typeof args === 'object') {
+    for (const v of [args.subagent_id, args.subagentId, args.id]) {
+      const n = posIntId(v)
+      if (n !== null) return n
+    }
+  }
+  if (typeof tool?.argsText === 'string' && tool.argsText.trim()) {
+    const parsed = tryParseJsonText(tool.argsText)
+    if (parsed && typeof parsed === 'object') {
+      for (const v of [parsed.subagent_id, parsed.subagentId, parsed.id]) {
+        const n = posIntId(v)
+        if (n !== null) return n
+      }
+    }
+    return parseSubagentIdFromText(tool.argsText)
+  }
+  return null
+}
+
+/** spawn_subagent / get_subagent 工具卡片对应的子 Agent id；解析不到返回 null（不显示入口） */
+function toolSubagentId(tool: any): number | null {
+  const name = String(tool?.name || '')
+  if (name !== 'spawn_subagent' && name !== 'get_subagent') return null
+  return (
+    parseSubagentIdFromText(tool?.output) ??
+    parseSubagentIdFromText(tool?.summary) ??
+    parseSubagentIdFromArgs(tool)
+  )
+}
+
+interface SubagentLinkItem {
+  id: number
+  title: string
+  status: string
+}
+
+/** list_subagents 工具结果中的子 Agent 列表（结果 JSON 含 items 时渲染可点击入口） */
+function subagentItemsOfTool(tool: any): SubagentLinkItem[] {
+  if (String(tool?.name || '') !== 'list_subagents') return []
+  const raw = tool?.output ?? tool?.summary ?? ''
+  const parsed = typeof raw === 'string' ? tryParseJsonText(raw) : raw
+  const list = Array.isArray(parsed?.items) ? parsed.items : Array.isArray(parsed) ? parsed : []
+  const out: SubagentLinkItem[] = []
+  for (const it of list) {
+    if (!it || typeof it !== 'object') continue
+    const id = posIntId(it.id ?? it.subagent_id)
+    if (id === null) continue
+    out.push({ id, title: String(it.title || ''), status: String(it.status || '') })
+  }
+  return out
 }
 
 const canArchive = computed(() => {
@@ -1789,6 +2078,14 @@ function describeChatToolArgs(ev: any): string {
   if (ev.name === 'run_bash') {
     const cmd = String(args.command || '')
     return cmd.length > 120 ? cmd.slice(0, 120) + '…' : cmd
+  }
+  if (ev.name === 'spawn_subagent') {
+    const t = String(args.title || args.objective || '')
+    return t.length > 120 ? t.slice(0, 120) + '…' : t
+  }
+  if (ev.name === 'get_subagent' || ev.name === 'stop_subagent') {
+    const id = args.subagent_id ?? args.id
+    return id !== undefined && id !== null && id !== '' ? `#${id}` : ''
   }
   return ''
 }
@@ -2813,7 +3110,7 @@ function onEvent(ev: Event) {
 onMounted(() => {
   init()
   timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !agentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
+    if (!document.hidden && !reportOpen.value && !agentOpen.value && !subagentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
       loadGoal()
       loadGraph()
     }
@@ -2919,6 +3216,9 @@ async function confirmTerminate() {
 .chat-event.event-recorded .chat-event-status { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
 .chat-event.event-unfinished { border-left-color: #b0322c; background: #fff5f4; }
 .chat-event.event-unfinished .chat-event-status { border-color: #f3c9c4; background: #ffe9e7; color: #b0322c; }
+.tool-card .subagent-open-btn { flex: none; }
+.subagent-tool-list { flex-basis: 100%; width: 100%; margin: 4px 0 0; padding: 0 0 0 4px; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+.subagent-tool-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; }
 .tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
 .tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
 .tool-detail-block { margin-top: 6px; }

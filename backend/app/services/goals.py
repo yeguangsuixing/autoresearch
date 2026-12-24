@@ -6,7 +6,7 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
@@ -21,6 +21,7 @@ from app.models import (
     Goal,
     Project,
     ProjectConfigVersion,
+    SubagentSession,
     TrainingEnv,
     User,
 )
@@ -765,6 +766,12 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                         db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
                                          detail={"goal_id": gid, "stopped": stopped}))
                         db2.commit()
+                        try:
+                            from app.services import subagents
+
+                            subagents.stop_goal_subagents(db2, gid, reason="目标已终止")
+                        except Exception:  # noqa: BLE001 级联停止失败不影响终止
+                            log.exception("cascade stop subagents for terminated goal %s failed", gid)
         except Exception as exc:  # noqa: BLE001
             log.exception("terminate goal %s failed", gid)
             error = f"终止失败：{exc}"
@@ -934,6 +941,13 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
         _log(goal, f"人工干预 · 全部停止并锁定 {len(running)} 个实验 · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action=f"goal.intervene.{action}", detail={"goal_id": goal.id, "held": goal.held, "guide": goal.guide}))
     db.commit()
+    if action == "halt_all":
+        try:
+            from app.services import subagents
+
+            subagents.stop_goal_subagents(db, goal.id, reason="用户全部停止")
+        except Exception:  # noqa: BLE001 级联停止失败不影响人工干预
+            log.exception("cascade stop subagents for halt_all goal %s failed", goal.id)
     db.refresh(goal)
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
@@ -1018,6 +1032,16 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
         "from_goal_id": goal.from_goal_id, "brief": goal.brief if owner else "",
         "selfcheck_enabled": goal.selfcheck_enabled is not False,
+        "subagent_max_parallel": (
+            int(goal.subagent_max_parallel)
+            if goal.subagent_max_parallel is not None else 3
+        ),
+        "running_subagents": int(db.scalar(
+            select(func.count()).select_from(SubagentSession).where(
+                SubagentSession.goal_id == goal.id,
+                SubagentSession.status.in_(("running", "interrupted")),
+            )
+        ) or 0),
         "version": goal.version,
         "config_version": (db.get(ProjectConfigVersion, goal.config_version_id).version if goal.config_version_id and db.get(ProjectConfigVersion, goal.config_version_id) else 1),
         "config_version_id": goal.config_version_id,
@@ -1341,3 +1365,13 @@ def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal_detail(db, user, goal.id)
+
+
+def set_subagent_settings(db: Session, user: User, goal_id: int, max_parallel) -> dict:
+    """设置目标子 Agent 并发上限（1–10 或 null 使用默认 3）。"""
+    from app.services import subagents
+
+    return subagents.set_settings(db, user, goal_id, max_parallel)
+
+
+set_subagent_max_parallel = set_subagent_settings
