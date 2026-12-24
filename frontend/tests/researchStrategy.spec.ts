@@ -373,6 +373,39 @@ describe('ResearchView 研究总监战略', () => {
     failed.unmount()
   })
 
+  it('收到 project.strategy 事件时（无 goal_id）按 project_id 重新加载战略，其他项目事件不触发', async () => {
+    let overviewCount = 0
+    mockApi(overview(), {
+      overviewCalls: (n) => {
+        overviewCount = n
+        if (n === 1) return Promise.resolve(overview({ latest: null, last_run: null, history: [] }))
+        return Promise.resolve(
+          overview({
+            latest: strategy({ version: 5, summary: '研究总监写入的新战略' }),
+          }),
+        )
+      },
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(overviewCount).toBe(1)
+    expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(false)
+
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'project.strategy', project_id: 7 } }))
+    await flushPromises()
+    expect(overviewCount).toBe(2)
+    expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="research-strategy"]').text()).toContain('v5')
+    expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('研究总监写入的新战略')
+
+    // 其他项目的战略事件不应触发当前目标页刷新
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'project.strategy', project_id: 999 } }))
+    await flushPromises()
+    expect(overviewCount).toBe(2)
+
+    wrapper.unmount()
+  })
+
   it('当前目标处于停滞状态时显示醒目提示', async () => {
     mockApi(overview({ stagnation: { '4': { streak: 5, threshold: 3, stagnant: true } } }))
     const wrapper = mount(ResearchView, { global: { stubs } })

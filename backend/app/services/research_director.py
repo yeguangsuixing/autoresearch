@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -483,6 +484,153 @@ def generate_strategy(db: Session, user: User, project_id: int, settings, *, tra
     if error:
         raise HTTPException(status_code=502, detail=f"研究总监生成失败：{error}")
     return {"ok": True, "strategy": strategy_dto(row), "version": row.version}
+
+
+STRATEGY_PATCH_FIELDS = ("summary", "diagnosis", "hypotheses", "goals", "next_steps")
+STRATEGY_GOAL_PATCH_FIELDS = ("assessment", "focus", "ideas", "avoid", "next_steps")
+
+
+def _patch_goal_id(value) -> int | None:
+    """解析 goal_id：仅接受正整数或纯数字字符串，拒绝 bool 与其它类型。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        gid = int(value.strip())
+        return gid if gid > 0 else None
+    return None
+
+
+def merge_strategy_patch(db: Session, project: Project, patch: dict, goals) -> dict:
+    """以最新 ok 战略为基线合并 patch，再交给 normalize_strategy 规范化。
+
+    patch 顶层可选字段 summary / diagnosis / hypotheses / goals / next_steps，未提供的沿用最新战略。
+    goals 中每个条目按 assessment / focus / ideas / avoid / next_steps 字段合并：
+    patch 中出现的字段覆盖（ideas 整体替换该目标的候选思路），未出现的沿用旧值；
+    最新战略中未被提及的目标保持原顺序保留，新目标追加在后。
+    """
+    if not isinstance(patch, dict):
+        raise ValueError("战略内容必须是 JSON 对象")
+    unknown = set(patch) - set(STRATEGY_PATCH_FIELDS)
+    if unknown:
+        raise ValueError("未知字段：" + "、".join(sorted(str(k) for k in unknown)))
+    for field in ("hypotheses", "next_steps"):
+        if field in patch and not isinstance(patch[field], list):
+            raise ValueError(f"{field} 必须是数组")
+    known_ids = {int(getattr(g, "id", g)) for g in (goals or [])}
+    row = latest_ok_strategy(db, project.id)
+    base = row.result if row is not None and isinstance(row.result, dict) else {}
+    base_goals: list[dict] = []
+    merged_by_id: dict[int, dict] = {}
+    for item in base.get("goals") or []:
+        if not isinstance(item, dict):
+            continue
+        gid = _patch_goal_id(item.get("goal_id"))
+        if gid is None or gid in merged_by_id:
+            continue
+        entry = dict(item)
+        entry["goal_id"] = gid
+        base_goals.append(entry)
+        merged_by_id[gid] = entry
+    if "goals" in patch:
+        raw_goals = patch["goals"]
+        if not isinstance(raw_goals, list):
+            raise ValueError("goals 必须是数组")
+        seen: set[int] = set()
+        for item in raw_goals:
+            if not isinstance(item, dict):
+                raise ValueError("goals 的每一项必须是对象")
+            extra = set(item) - {"goal_id", *STRATEGY_GOAL_PATCH_FIELDS}
+            if extra:
+                raise ValueError("目标条目含未知字段：" + "、".join(sorted(str(k) for k in extra)))
+            gid = _patch_goal_id(item.get("goal_id"))
+            if gid is None:
+                raise ValueError("goal_id 必须为正整数")
+            if gid not in known_ids:
+                raise ValueError(f"目标 {gid} 不属于当前项目")
+            if gid in seen:
+                raise ValueError(f"目标 {gid} 在 goals 中重复出现")
+            seen.add(gid)
+            entry = merged_by_id.get(gid)
+            if entry is None:
+                entry = {"goal_id": gid}
+                base_goals.append(entry)
+                merged_by_id[gid] = entry
+            for field in STRATEGY_GOAL_PATCH_FIELDS:
+                if field not in item:
+                    continue
+                value = item[field]
+                if field in ("ideas", "avoid", "next_steps"):
+                    if not isinstance(value, list):
+                        raise ValueError(f"{field} 必须是数组")
+                    entry[field] = list(value)
+                else:
+                    entry[field] = value
+    merged = {
+        "summary": patch["summary"] if "summary" in patch else base.get("summary", ""),
+        "diagnosis": patch["diagnosis"] if "diagnosis" in patch else base.get("diagnosis", ""),
+        "hypotheses": patch["hypotheses"] if "hypotheses" in patch else base.get("hypotheses", []),
+        "goals": base_goals,
+        "next_steps": patch["next_steps"] if "next_steps" in patch else base.get("next_steps", []),
+    }
+    return normalize_strategy(merged, project, goals)
+
+
+def write_strategy_version(
+    db: Session,
+    user: User,
+    project: Project,
+    patch: dict,
+    *,
+    source: str = "director_chat",
+    provider: str = "",
+    base_url: str = "",
+    model: str = "",
+) -> ProjectStrategy:
+    """把 patch 合并进最新战略并写入新版本（status=ok）。
+
+    失败时（ValueError / LLMError）不写任何行，rollback 由调用方处理。
+    """
+    goals = _project_goals(db, project)
+    strategy = merge_strategy_patch(db, project, patch, goals)
+    version = int(
+        db.scalar(select(func.max(ProjectStrategy.version)).where(ProjectStrategy.project_id == project.id)) or 0
+    ) + 1
+    row = ProjectStrategy(
+        firm_id=project.firm_id,
+        project_id=project.id,
+        user_id=user.id,
+        version=version,
+        status="ok",
+        provider=provider,
+        base_url=base_url,
+        model=model,
+        error="",
+        result=strategy,
+        prompt="",
+        response=json.dumps(patch, ensure_ascii=False, default=str)[:20000],
+        latency_ms=0,
+    )
+    db.add(row)
+    db.add(
+        AuditLog(
+            firm_id=project.firm_id,
+            user_id=user.id,
+            action="project.strategy",
+            detail={
+                "project_id": project.id,
+                "version": version,
+                "ok": True,
+                "model": model,
+                "source": source,
+            },
+        )
+    )
+    db.commit()
+    db.refresh(row)
+    bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id})
+    return row
 
 
 _strategy_jobs: dict[int, dict] = {}

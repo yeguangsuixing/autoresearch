@@ -275,6 +275,9 @@ function toolName(name: string) {
   if (name === 'run_bash') return '执行命令'
   if (name === 'get_agent_messages') return '查看 Agent 消息'
   if (name === 'write_guidance') return '更新方向指导'
+  if (name === 'write_strategy') return '写入研究战略'
+  if (name === 'list_goals') return '列出研究目标'
+  if (name === 'get_goal_experiments') return '查询目标实验'
   return name
 }
 
@@ -414,14 +417,21 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
   return {}
 }
 
+function currentGoalId(): number | null {
+  const id = props.goalId
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 ? id : null
+}
+
 async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; preserveError?: boolean } = {}) {
   const pid = props.projectId
   if (!pid) return
   if (streaming.value && !opts.force) return
   const seq = ++loadSeq
   if (!opts.silent) loading.value = true
+  const goalId = currentGoalId()
+  const url = `/projects/${pid}/director/messages${goalId != null ? `?goal_id=${goalId}` : ''}`
   try {
-    const res = await api.get<DirectorHistory>(`/projects/${pid}/director/messages`)
+    const res = await api.get<DirectorHistory>(url)
     if (seq !== loadSeq || props.projectId !== pid) return
     if (streaming.value && !opts.force) return
     messages.value = Array.isArray(res?.messages) ? res.messages : []
@@ -515,10 +525,11 @@ async function queueMessage(text: string) {
   if (!pid || queueBusy.value) return
   queueBusy.value = true
   error.value = ''
+  const goalId = currentGoalId()
   try {
     const res = await api.post<{ ok?: boolean; active?: boolean; queued?: number }>(
       `/projects/${pid}/director/messages/queue`,
-      { text },
+      goalId != null ? { text, goal_id: goalId } : { text },
     )
     if (props.projectId !== pid) return
     if (res?.active) {
@@ -612,10 +623,11 @@ async function submitStream(text: string) {
   let doneMsg: any = null
   let doneContext: any = null
   let doneCompression: any = null
+  const goalId = currentGoalId()
   try {
     await streamRequest(
       `/projects/${pid}/director/messages/stream`,
-      { text },
+      goalId != null ? { text, goal_id: goalId } : { text },
       (ev: any) => {
         if (activeRun !== run || props.projectId !== pid) return
         const r = handleStreamEvent(ev, pid)

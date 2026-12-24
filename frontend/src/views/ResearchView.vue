@@ -1184,6 +1184,7 @@ function chatToolName(name: string) {
   if (name === 'stop_experiment') return '停止实验'
   if (name === 'release_slot') return '解冻槽位'
   if (name === 'write_guidance') return '更新方向指导'
+  if (name === 'read_guidance') return '读取方向指导'
   if (name === 'get_experiments') return '查询实验'
   if (name === 'get_agent_messages') return '查看 Agent 消息'
   if (name === 'read_strategy') return '读取研究战略'
@@ -2062,7 +2063,12 @@ async function onRedispatch() {
 
 function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
-  if (!goal.value || detail?.goal_id !== goal.value.id) return
+  if (!goal.value) return
+  if (detail?.type === 'project.strategy' && detail?.project_id === goal.value.project_id) {
+    void loadStrategy(true)
+    return
+  }
+  if (detail?.goal_id !== goal.value.id) return
   if (detail?.type === 'goal.error') {
     const msg = detail.detail || '操作失败'
     error.value = msg
