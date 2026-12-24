@@ -234,6 +234,21 @@ class UserBody(BaseModel):
     role: str = "member"
 
 
+class ChangePasswordBody(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class ResetPasswordBody(BaseModel):
+    password: str | None = None
+
+
+class AdminUserPatchBody(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    is_active: bool | None = None
+
+
 # ---------- helpers ----------
 def _user_dto(db: Session, user: User) -> dict:
     firm = db.get(Firm, user.firm_id) if user.firm_id else None
@@ -337,6 +352,13 @@ def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
 @router.get("/auth/me")
 def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _user_dto(db, user)
+
+
+@router.put("/auth/password")
+def change_password(body: ChangePasswordBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """登录用户修改自己的密码（需验证原密码）。"""
+    storage.change_own_password(db, user, body.old_password, body.new_password)
+    return {"ok": True}
 
 
 # ---------- personal agent config & prompts ----------
@@ -1518,6 +1540,18 @@ def admin_users(user: User = Depends(get_current_user), db: Session = Depends(ge
 @router.post("/admin/users")
 def admin_create_user(body: UserBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return storage.create_user(db, user, body.model_dump())
+
+
+@router.patch("/admin/users/{user_id}")
+def admin_update_user(user_id: int, body: AdminUserPatchBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """调整成员姓名 / 角色 / 启用状态（平台管理员可调角色；企业管理员仅本企业成员）。"""
+    return storage.admin_update_user(db, user, user_id, body.model_dump(exclude_unset=True))
+
+
+@router.post("/admin/users/{user_id}/reset-password")
+def admin_reset_password(user_id: int, body: ResetPasswordBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """管理员重置成员密码；不传密码时生成临时密码并在响应中返回一次。"""
+    return storage.reset_user_password(db, user, user_id, body.password)
 
 
 @router.get("/admin/audit")
