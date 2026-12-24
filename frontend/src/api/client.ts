@@ -4,6 +4,8 @@ import type {
   ProjectTestsCheck,
   TrainingEnv,
   TrainingEnvInput,
+  TrainingEnvOverlayInstallResult,
+  TrainingEnvOverlayResult,
   TrainingEnvTestResult,
 } from './types'
 
@@ -85,6 +87,17 @@ export function deleteTrainingEnv(id: number): Promise<{ ok: boolean }> {
 
 export function testTrainingEnv(id: number): Promise<TrainingEnvTestResult> {
   return api.post<TrainingEnvTestResult>(`/training-envs/${id}/test`, {})
+}
+
+export function checkEnvOverlay(id: number): Promise<TrainingEnvOverlayResult> {
+  return api.post<TrainingEnvOverlayResult>(`/training-envs/${id}/overlay/check`, {})
+}
+
+/** sudo 密码只在本次请求内使用，后端不保存；root / 免密 sudo 时可省略 */
+export function installEnvOverlay(id: number, password?: string): Promise<TrainingEnvOverlayInstallResult> {
+  return api.post<TrainingEnvOverlayInstallResult>(`/training-envs/${id}/overlay/install`, {
+    sudo_password: password || null,
+  })
 }
 
 export function bindProjectEnv(projectId: number, envId: number | null): Promise<{ ok: boolean; env_id: number | null }> {

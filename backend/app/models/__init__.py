@@ -110,6 +110,10 @@ class TrainingEnv(Base):
     last_error = Column(Text, nullable=True)
     last_check_at = Column(DateTime, nullable=True)
     last_probe = Column(JSON, nullable=True)
+    # 最近一次 overlay 依赖探测结果（workspace_mode=overlay/auto 时参考）
+    # {status, detail, fuse_installed, fuse_path, fusermount3, is_root, sudo, sudo_nopass,
+    #  package_manager, mount_ok, fallback_mount, checked_at}；仅可空列，旧库启动时自动补列
+    overlay = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 

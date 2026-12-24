@@ -70,6 +70,30 @@
           </div>
           <div v-if="e.note"><span>备注</span><span>{{ e.note }}</span></div>
         </div>
+        <div class="env-overlay" data-testid="env-overlay">
+          <div class="env-overlay-head">
+            <span class="env-overlay-title">overlay 依赖</span>
+            <span class="tag" :class="overlayTagClass(e)" data-testid="env-overlay-status">{{ overlayStatusText(e) }}</span>
+            <span class="env-head-sep" aria-hidden="true" />
+            <button
+              class="small"
+              data-testid="env-overlay-install"
+              :disabled="overlayBusyFor(e)"
+              @click="onOverlayButton(e)"
+            >
+              {{ overlayStatus(e) === 'ready' ? (overlayCheckingId === e.id ? '检测中…' : '重新检测') : '检测 / 安装依赖' }}
+            </button>
+          </div>
+          <small class="muted env-overlay-desc">
+            overlay 零复制，推荐使用；依赖 fuse-overlayfs，安装需要 sudo。
+            <template v-if="isNonOverlayMode(e)">
+              当前为 {{ e.workspace_mode === 'copy' ? 'copy' : 'worktree' }}，可安装后切换 overlay。
+            </template>
+          </small>
+          <small v-if="e.overlay?.detail" class="muted env-overlay-detail" data-testid="env-overlay-detail">
+            {{ e.overlay.detail }}
+          </small>
+        </div>
         <div class="env-last">
           <small>
             最近测试：{{ e.last_check_at ? fmtTime(e.last_check_at) : '未测试' }}
@@ -105,14 +129,59 @@
         </button>
       </div>
     </el-dialog>
+    <!-- overlay 依赖检测 / 安装 -->
+    <el-dialog
+      :model-value="!!overlayTarget"
+      title="安装 overlay 依赖"
+      width="min(520px, 96vw)"
+      :close-on-click-modal="!overlayBusy"
+      @update:model-value="(v: boolean) => { if (!v) closeOverlayDialog() }"
+    >
+      <p>
+        overlay 以零复制方式为实验提供参考工程视图，推荐使用。需要安装
+        <code>fuse-overlayfs</code>（以及 <code>fuse3</code>），安装命令通过 sudo 执行。
+      </p>
+      <p class="muted" style="font-size: 12px">
+        root 或免密 sudo 可留空；密码仅用于本次安装，不会保存。
+      </p>
+      <label class="block">
+        <span>sudo 密码（可留空）</span>
+        <input
+          v-model="overlayPassword"
+          data-testid="env-overlay-sudo-password"
+          type="password"
+          autocomplete="new-password"
+          placeholder="root 或免密 sudo 可留空"
+          :disabled="overlayBusy"
+        />
+      </label>
+      <div v-if="overlayNeedSudo" class="env-overlay-error" data-testid="env-overlay-sudo-required">
+        需要 sudo 密码
+      </div>
+      <div v-if="overlayError" class="env-overlay-error" data-testid="env-overlay-error">{{ overlayError }}</div>
+      <pre v-if="overlayOutput" class="env-overlay-output" data-testid="env-overlay-output">{{ overlayOutput }}</pre>
+      <small v-if="overlayBusy" class="muted env-overlay-busy">安装可能需要几分钟…</small>
+      <div class="between" style="margin-top: 12px">
+        <button type="button" class="small" :disabled="overlayBusy" @click="closeOverlayDialog">取消</button>
+        <button
+          type="button"
+          class="small primary"
+          data-testid="env-overlay-install-confirm"
+          :disabled="overlayBusy"
+          @click="runOverlayInstall"
+        >
+          {{ overlayBusy ? '安装中…' : '开始安装' }}
+        </button>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { deleteTrainingEnv, listTrainingEnvs } from '../api/client'
-import type { TrainingEnv } from '../api/types'
+import { checkEnvOverlay, deleteTrainingEnv, installEnvOverlay, listTrainingEnvs } from '../api/client'
+import type { TrainingEnv, TrainingEnvOverlay, TrainingEnvOverlayStatus } from '../api/types'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { errText } from '../utils/format'
 
@@ -130,6 +199,13 @@ const dialogOpen = ref(false)
 const editing = ref<TrainingEnv | null>(null)
 const deleteTarget = ref<TrainingEnv | null>(null)
 const deleting = ref(false)
+const overlayTarget = ref<TrainingEnv | null>(null)
+const overlayPassword = ref('')
+const overlayBusy = ref(false)
+const overlayCheckingId = ref<number | null>(null)
+const overlayNeedSudo = ref(false)
+const overlayError = ref('')
+const overlayOutput = ref('')
 
 watch(dialogOpen, (open) => {
   if (!open) editing.value = null
@@ -145,6 +221,45 @@ function statusText(s: TrainingEnv['last_status']): string {
   if (s === 'ok') return '成功'
   if (s === 'error') return '失败'
   return '未测试'
+}
+
+const OVERLAY_STATUS_LABELS: Record<TrainingEnvOverlayStatus, string> = {
+  unknown: '未检测',
+  ready: '已就绪',
+  missing: '未安装',
+  need_sudo: '需要 sudo',
+  unsupported: '不支持',
+  error: '异常',
+}
+
+function overlayStatus(e: TrainingEnv): TrainingEnvOverlayStatus {
+  return e.overlay?.status || 'unknown'
+}
+
+function overlayStatusText(e: TrainingEnv): string {
+  return OVERLAY_STATUS_LABELS[overlayStatus(e)]
+}
+
+function overlayTagClass(e: TrainingEnv): string {
+  const s = overlayStatus(e)
+  if (s === 'ready') return 'run'
+  if (s === 'missing' || s === 'need_sudo') return 'best'
+  if (s === 'error') return 'fail'
+  return 'gray'
+}
+
+function isNonOverlayMode(e: TrainingEnv): boolean {
+  return e.workspace_mode === 'copy' || e.workspace_mode === 'worktree'
+}
+
+function overlayBusyFor(e: TrainingEnv): boolean {
+  return overlayCheckingId.value === e.id || (overlayBusy.value && overlayTarget.value?.id === e.id)
+}
+
+function applyOverlay(env: TrainingEnv, overlay: TrainingEnvOverlay): void {
+  const idx = envs.value.findIndex((x) => x.id === env.id)
+  if (idx >= 0) envs.value[idx] = { ...envs.value[idx], overlay }
+  if (overlayTarget.value?.id === env.id) overlayTarget.value = { ...overlayTarget.value, overlay }
 }
 
 function fmtTime(s: string | null): string {
@@ -210,6 +325,68 @@ async function removeEnv() {
   }
 }
 
+
+async function onOverlayButton(e: TrainingEnv) {
+  if (overlayStatus(e) === 'ready') {
+    overlayCheckingId.value = e.id
+    try {
+      const res = await checkEnvOverlay(e.id)
+      applyOverlay(e, res.overlay)
+      ElMessage.success(res.overlay.status === 'ready' ? 'overlay 依赖已就绪' : '已重新检测 overlay 依赖')
+    } catch (err) {
+      ElMessage.error(errText(err))
+    } finally {
+      overlayCheckingId.value = null
+    }
+    return
+  }
+  overlayTarget.value = e
+  overlayPassword.value = ''
+  overlayNeedSudo.value = overlayStatus(e) === 'need_sudo'
+  overlayError.value = ''
+  overlayOutput.value = ''
+}
+
+function closeOverlayDialog(): void {
+  if (overlayBusy.value) return
+  overlayTarget.value = null
+  overlayPassword.value = ''
+  overlayNeedSudo.value = false
+  overlayError.value = ''
+  overlayOutput.value = ''
+}
+
+async function runOverlayInstall() {
+  const target = overlayTarget.value
+  if (!target || overlayBusy.value) return
+  overlayBusy.value = true
+  overlayError.value = ''
+  overlayOutput.value = ''
+  try {
+    const res = await installEnvOverlay(target.id, overlayPassword.value.trim() || undefined)
+    applyOverlay(target, res.overlay)
+    if (res.need_sudo_password) {
+      overlayNeedSudo.value = true
+      overlayError.value = res.message || '需要 sudo 密码'
+      return
+    }
+    overlayNeedSudo.value = false
+    if (res.ok) {
+      ElMessage.success(res.message || 'overlay 依赖已就绪')
+      overlayPassword.value = ''
+      overlayTarget.value = null
+      await load()
+    } else {
+      overlayError.value = res.message || '安装失败'
+      overlayOutput.value = res.output_tail || ''
+    }
+  } catch (err) {
+    overlayError.value = errText(err)
+  } finally {
+    overlayBusy.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -255,5 +432,48 @@ onMounted(load)
 .icon-btn.danger:hover {
   color: #c0392b;
   background: #fdeeee;
+}
+.env-overlay {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e4ebf5;
+}
+.env-overlay-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.env-overlay-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #36465d;
+  margin-right: 2px;
+}
+.env-overlay-desc,
+.env-overlay-detail {
+  display: block;
+  margin-top: 4px;
+  line-height: 1.5;
+}
+.env-overlay-error {
+  margin-top: 8px;
+  color: #b0322c;
+  font-size: 12px;
+}
+.env-overlay-output {
+  margin: 8px 0 0;
+  max-height: 140px;
+  overflow: auto;
+  padding: 8px;
+  background: #f6f8fc;
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.env-overlay-busy {
+  display: block;
+  margin-top: 8px;
 }
 </style>
