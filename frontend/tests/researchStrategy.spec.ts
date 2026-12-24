@@ -210,7 +210,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
 })
-describe('ResearchView 研究总监战略', () => {
+describe('ResearchView 模型训练专家战略', () => {
   it('加载并渲染 latest 战略：摘要、诊断、假设、当前目标方向与避免事项、后续动作', async () => {
     mockApi(overview())
     const wrapper = mount(ResearchView, { global: { stubs } })
@@ -309,7 +309,7 @@ describe('ResearchView 研究总监战略', () => {
     await wrapper.find('[data-testid="btn-research-strategy"]').trigger('click')
     await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/projects/7/strategy/generate', { goal_id: 4 })
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('研究总监生成中…')
+    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成中…')
 
     runNextTimer()
     await flushPromises()
@@ -321,7 +321,7 @@ describe('ResearchView 研究总监战略', () => {
     expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="research-strategy"]').text()).toContain('v4')
     expect(wrapper.findAll('[data-testid="strategy-idea"]')).toHaveLength(2)
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('研究总监生成战略')
+    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成战略')
     const successCalls = vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0]))
     expect(successCalls.some((m) => m.includes('本目标 2 个候选方向'))).toBe(true)
     wrapper.unmount()
@@ -337,7 +337,7 @@ describe('ResearchView 研究总监战略', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="strategy-error"]').text()).toContain('模型调用失败')
     expect(vi.mocked(ElMessage.error).mock.calls.map((c) => String(c[0])).some((m) => m.includes('模型调用失败'))).toBe(true)
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('研究总监生成战略')
+    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成战略')
     wrapper.unmount()
   })
 
@@ -382,7 +382,7 @@ describe('ResearchView 研究总监战略', () => {
         if (n === 1) return Promise.resolve(overview({ latest: null, last_run: null, history: [] }))
         return Promise.resolve(
           overview({
-            latest: strategy({ version: 5, summary: '研究总监写入的新战略' }),
+            latest: strategy({ version: 5, summary: '模型训练专家写入的新战略' }),
           }),
         )
       },
@@ -397,7 +397,7 @@ describe('ResearchView 研究总监战略', () => {
     expect(overviewCount).toBe(2)
     expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="research-strategy"]').text()).toContain('v5')
-    expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('研究总监写入的新战略')
+    expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('模型训练专家写入的新战略')
 
     // 其他项目的战略事件不应触发当前目标页刷新
     window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'project.strategy', project_id: 999 } }))

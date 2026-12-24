@@ -444,7 +444,7 @@ class GoalChatMessage(Base):
 
 
 class ProjectDirectorMessage(Base):
-    """用户与项目级研究总监的对话记录（按项目保存，上下文为项目全部目标与最新战略）。"""
+    """用户与项目级模型训练专家的对话记录（按项目保存，上下文为项目全部目标与最新战略）。"""
 
     __tablename__ = "project_director_messages"
     id = Column(Integer, primary_key=True)

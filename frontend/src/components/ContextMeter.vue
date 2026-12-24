@@ -55,7 +55,7 @@ const props = withDefaults(defineProps<{
   usage?: any
   compacting?: boolean
   disabled?: boolean
-  /** 是否显示「手动压缩」按钮；研究总监等只读展示场景可关闭（默认显示，保持 ChatView 行为不变） */
+  /** 是否显示「手动压缩」按钮；模型训练专家等只读展示场景可关闭（默认显示，保持 ChatView 行为不变） */
   showCompact?: boolean
 }>(), { showCompact: true })
 

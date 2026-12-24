@@ -1,7 +1,7 @@
 <template>
   <div class="director-chat" data-testid="director-chat" :data-project-id="projectId">
     <div class="director-head">
-      <b data-testid="director-chat-title">◈ 与研究总监对话</b>
+      <b data-testid="director-chat-title">◈ 与模型训练专家对话</b>
       <small class="muted">项目级战略对话 · 可讨论研究方向、假设、停滞与下一步思路</small>
     </div>
 
@@ -21,7 +21,7 @@
     </div>
 
     <div v-if="agentReady === false" class="agent-missing director-agent-missing" data-testid="director-chat-agent-missing">
-      <span>当前账号未配置 Agent 模型，研究总监暂无法回复。请前往 Agent 设置配置模型。</span>
+      <span>当前账号未配置 Agent 模型，模型训练专家暂无法回复。请前往 Agent 设置配置模型。</span>
       <button class="small" type="button" data-testid="director-chat-open-settings" @click="openAgentSettings">去 Agent 设置</button>
     </div>
 
@@ -34,7 +34,7 @@
       <template v-for="(msg, i) in messages" :key="'msg-' + (msg.id ?? 'local-' + i)">
         <div class="msg" :class="{ me: msg.role === 'user' }" data-testid="director-chat-msg">
           <div class="who">
-            {{ msg.role === 'user' ? '我' : '◈ 研究总监' }}
+            {{ msg.role === 'user' ? '我' : '◈ 模型训练专家' }}
             <span v-if="msg.queued" class="queued-chip" data-testid="director-chat-queued">排队中</span>
             <span v-else-if="msg.pending" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
             <time v-if="msg.created_at" :datetime="msg.created_at">{{ fmtDateTime(msg.created_at) }}</time>
@@ -63,7 +63,7 @@
       </template>
 
       <div v-if="streaming" class="turn-stream" data-testid="director-chat-streaming">
-        <div class="who">◈ 研究总监 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…</div>
+        <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…</div>
         <div v-for="t in streamTools" :key="t.id" class="tool-row">
           <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="director-chat-stream-tool">
             <span class="tool-ico">⚙</span>
@@ -121,7 +121,7 @@
         data-testid="director-chat-input"
         rows="2"
         :disabled="!canSend"
-        placeholder="向研究总监提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？"
+        placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？"
         style="margin-top: 6px"
         @keydown="onKeydown"
       />
@@ -138,7 +138,7 @@
       </div>
     </div>
     <p v-if="!canSend" class="muted director-readonly" data-testid="director-chat-readonly">
-      仅项目创建者可以与研究总监对话，当前为只读共享视图。
+      仅项目创建者可以与模型训练专家对话，当前为只读共享视图。
     </p>
   </div>
 </template>

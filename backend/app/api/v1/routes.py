@@ -761,7 +761,7 @@ def director_messages(
     project_id: int, request: Request, goal_id: int | None = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """项目级研究总监对话记录与状态；共享项目成员可读，仅所有者可发送。"""
+    """项目级模型训练专家对话记录与状态；共享项目成员可读，仅所有者可发送。"""
     from app.services import research_director_chat as director_chat
 
     res = director_chat.list_messages(
@@ -784,7 +784,7 @@ def director_message_queue(project_id: int, body: MessageBody, user: User = Depe
 
 @router.get("/projects/{project_id}/director/stream")
 def director_stream_reconnect(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """重新连接进行中的研究总监回合：从头回放已有事件并继续推送；空闲时返回单个 idle 事件。"""
+    """重新连接进行中的模型训练专家回合：从头回放已有事件并继续推送；空闲时返回单个 idle 事件。"""
     project = proj_svc.get_owned_project(db, user, project_id)
     rt = chat_runtime.hub.get(("director", project.id))
     if rt is None:
@@ -794,7 +794,7 @@ def director_stream_reconnect(project_id: int, user: User = Depends(get_current_
 
 @router.post("/projects/{project_id}/director/messages/stream")
 def director_message_stream(project_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """与项目级研究总监对话：SSE 逐段推送 text / tool_call / tool_result / user_message / done / error。
+    """与项目级模型训练专家对话：SSE 逐段推送 text / tool_call / tool_result / user_message / done / error。
     生成在后台线程中执行（刷新/断开后继续），回合进行中再发送的消息会排队并在下一次模型请求前带上。"""
     from app.services import agent as agent_svc
 

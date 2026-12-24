@@ -766,7 +766,7 @@ export interface CoordinatorHistory {
   agent_ready?: boolean
 }
 
-/* ---------- 研究总监战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */
+/* ---------- 模型训练专家战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */
 
 export interface StrategyIdea {
   title: string

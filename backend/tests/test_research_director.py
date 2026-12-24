@@ -1,4 +1,4 @@
-"""研究总监（项目级研究战略）后端单测：规范化、生成与版本、API、工具、协调者上下文与派发整合。"""
+"""模型训练专家（项目级研究战略）后端单测：规范化、生成与版本、API、工具、协调者上下文与派发整合。"""
 
 import json
 import time
@@ -414,14 +414,14 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
     assert ov["last_run"]["id"] == latest["id"]
     assert len(ov["history"]) == 1 and "diagnosis" not in ov["history"][0]
 
-    # 请求内容：用户公共规则 + 目标研究总监规则 + JSON 约束 + 该目标上下文与 schema
+    # 请求内容：用户公共规则 + 目标模型训练专家规则 + JSON 约束 + 该目标上下文与 schema
     req = seen[0]
     sys_text = req["messages"][0]["content"]
     user_text = req["messages"][1]["content"]
-    assert "你是测试公共规则" in sys_text and "研究总监" in sys_text and "只输出一个合法的 JSON 对象" in sys_text
+    assert "你是测试公共规则" in sys_text and "模型训练专家" in sys_text and "只输出一个合法的 JSON 对象" in sys_text
     assert f"goal_id={gid}" in sys_text
     assert req["response_format"] == {"type": "json_object"}
-    assert "【研究总监】" in user_text and "战略目标" in user_text
+    assert "【模型训练专家】" in user_text and "战略目标" in user_text
     assert "方向台账" in user_text and "停滞检测" in user_text and "历史实验总结" in user_text
     assert "上一版战略摘要" in user_text and "他项目目标" not in user_text
 
@@ -454,13 +454,13 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
         with pytest.raises(HTTPException) as ei:
             rd.generate_strategy(db, user, pid, app.state.settings, goal_id=gid, transport=app.state.llm_transport)
         assert ei.value.status_code == 502
-        assert ei.value.detail.startswith("研究总监生成失败：") and "director exploded" in ei.value.detail
+        assert ei.value.detail.startswith("模型训练专家生成失败：") and "director exploded" in ei.value.detail
 
         # 模型返回非法 JSON 同样写 error 行并 502
         install_llm(lambda request: httpx.Response(200, json=chat_body("抱歉，我无法输出 JSON")))
         with pytest.raises(HTTPException) as ei2:
             rd.generate_strategy(db, user, pid, app.state.settings, goal_id=gid, transport=app.state.llm_transport)
-        assert ei2.value.status_code == 502 and "研究总监生成失败：" in ei2.value.detail
+        assert ei2.value.status_code == 502 and "模型训练专家生成失败：" in ei2.value.detail
 
     ov = client.get(base, headers=h_admin1, params=q).json()
     assert ov["latest"]["version"] == 2  # 最新 ok 仍是第二版
@@ -605,7 +605,7 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
         ctx, _scope = coordinator._build_context(db, goal, goal.project.owner_id)
-        assert ctx["研究总监战略"] is None and "研究总监战略说明" in ctx
+        assert ctx["模型训练专家战略"] is None and "模型训练专家战略说明" in ctx
         assert ctx["本目标计划"] is None and "本目标计划说明" in ctx
         assert "write_plan" in ctx["本目标计划说明"]
         assert "最新规划" not in ctx
@@ -617,8 +617,8 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
         ctx, _scope = coordinator._build_context(db, goal, goal.project.owner_id)
-        strat = ctx["研究总监战略"]
-        assert strat["来源"].startswith("研究总监战略") and strat["版本"] == 1
+        strat = ctx["模型训练专家战略"]
+        assert strat["来源"].startswith("模型训练专家战略") and strat["版本"] == 1
         assert strat["模型"] == "director-model" and strat["时间"]
         assert strat["项目摘要"] == "战略摘要甲" and strat["项目诊断"] == "战略诊断乙"
         assert strat["跨实验假设"] == ["跨实验假设甲"]
@@ -664,7 +664,7 @@ def test_coordinator_dispatch_includes_strategy_focus_and_avoid(app, client, h_a
         assert run is not None and run.status == "ok"
         assert idea is not None and idea["title"] == "学习率衰减"
         prompt = seen[0]
-        assert "研究战略" in prompt and "研究总监战略" in prompt
+        assert "研究战略" in prompt and "模型训练专家战略" in prompt
         assert "下一阶段聚焦丙" in prompt and "应避免丁" in prompt
         assert "加入余弦退火调度" in prompt
     finally:

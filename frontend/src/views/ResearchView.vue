@@ -539,13 +539,13 @@
         </p>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
           <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
-            {{ strategyGenerating ? `研究总监生成中… ${strategyElapsed}s` : '研究总监生成战略' }}
+            {{ strategyGenerating ? `模型训练专家生成中… ${strategyElapsed}s` : '模型训练专家生成战略' }}
           </button>
           <small class="muted">结合本目标的历史实验总结、方向台账与停滞情况，生成本目标下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
         </div>
         <p v-if="strategyError" class="error-text" role="alert" data-testid="strategy-error" style="margin: 4px 0; color: #b0322c">{{ strategyError }}</p>
         <div v-if="strategyStagnation?.stagnant" class="strategy-stagnant" data-testid="strategy-stagnant" role="status">
-          已连续 {{ strategyStagnation.streak }} 次实验未刷新最佳（阈值 {{ strategyStagnation.threshold }}），建议让研究总监复盘。
+          已连续 {{ strategyStagnation.streak }} 次实验未刷新最佳（阈值 {{ strategyStagnation.threshold }}），建议让模型训练专家复盘。
         </div>
         <div v-if="strategy" class="strategy-board" data-testid="research-strategy">
           <div class="strategy-head">
@@ -599,7 +599,7 @@
           上次生成失败：{{ strategyLastError }}
         </div>
         <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
-          尚未生成本目标研究战略。研究总监会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
+          尚未生成本目标研究战略。模型训练专家会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
         </p>
         <div
           v-if="goal.mine && briefState !== 'idle'"

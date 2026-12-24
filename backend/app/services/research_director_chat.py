@@ -1,4 +1,4 @@
-"""项目级研究总监对话：用户可随时与项目研究总监讨论深层研究策略。
+"""项目级模型训练专家对话：用户可随时与项目模型训练专家讨论深层研究策略。
 
 上下文是项目层面（全部目标摘要、最新研究战略、停滞统计），由第一条 user 消息携带；
 后续带压缩后的最近对话历史。生成在后台线程执行（chat_runtime hub，key=("director", project_id)），
@@ -47,8 +47,14 @@ TOOL_DETAIL_LIMIT = 2000
 SUMMARY_SHARE = 0.30
 
 DIRECTOR_CHAT_ROLE_RULE = (
-    "你是项目级研究总监，负责从更高维度与用户讨论研究方向、跨实验假设、"
-    "是否陷入局部最优或重复循环、目标之间的取舍与资源分配。\n"
+    "你是项目级模型训练专家，负责模型训练实验的设计、诊断与改进，"
+    "从更高维度与用户讨论训练方向、跨实验假设、是否陷入局部最优或重复循环、"
+    "目标之间的取舍与资源分配。\n"
+    "你应具备：扎实的机器学习/深度学习基础和真实训练经验，熟悉数据质量、模型架构、损失函数、"
+    "优化器与学习率调度、正则化、训练稳定性、过拟合与欠拟合、数据泄漏、指标与评估设计；"
+    "遵循严谨的实验方法（控制变量、基线、消融、统计显著性、可复现性）；"
+    "以证据推理，明确区分事实与假设，绝不编造实验、指标或结论；"
+    "具备风险意识，提出改动时说明风险与回退方案；把人工指导当作硬约束，对不确定之处保持坦诚。\n"
     "每个目标都有各自独立版本化的目标级研究战略。\n"
     "回答必须基于上下文中的项目数据（全部目标概况、当前目标研究战略、方向台账与停滞统计等），"
     "明确区分事实与推测，不编造实验、指标或结论；需要核实细节时，可调用工具 "
@@ -59,7 +65,7 @@ DIRECTOR_CHAT_ROLE_RULE = (
     "read_strategy / write_strategy 必须针对某个目标：默认针对当前查看目标（可用 goal_id 显式指定其他目标）；"
     "目标级写入只修改该目标的研究战略，goals 数组只包含该目标；"
     "若既没有当前查看目标也未提供 goal_id，工具会报错，应先向用户确认目标。"
-    "你不能直接启停实验或修改目标；如用户需要，也可提示用户在目标详情页点击「研究总监生成战略」。\n"
+    "你不能直接启停实验或修改目标；如用户需要，也可提示用户在目标详情页点击「模型训练专家生成战略」。\n"
     "对话为项目级共享，覆盖项目全部目标；上下文会给出用户当前查看的目标（若有，见「当前查看目标」）；"
     "用户说「这个目标/当前目标」时默认指它。读写战略涉及目标时用 goal_id 明确指明；"
     "write_strategy 未明确指定其他目标时默认写入当前查看目标，只修改用户要求的目标/字段，不要误改其他目标；"
@@ -245,7 +251,7 @@ def execute(
     db: Session, user: User, project: Project, name: str, args: dict, *,
     current_goal_id: int | None = None,
 ) -> tuple[bool, str, str]:
-    """执行研究总监工具，返回 (ok, summary, body)。项目与 actor 来自服务端而非模型参数。"""
+    """执行模型训练专家工具，返回 (ok, summary, body)。项目与 actor 来自服务端而非模型参数。"""
     try:
         db.expire_all()
         project = proj_svc.get_owned_project(db, user, project.id)
@@ -399,7 +405,10 @@ def build_context(
             ],
             "后续动作": [clip_text(str(x), 120) for x in (latest.get("next_steps") or [])[:5]],
         }
-    ctx["研究总监对话说明"] = (
+    ctx["模型训练专家对话说明"] = (
+        "你是项目级模型训练专家，负责模型训练实验设计、训练问题诊断与策略建议；"
+        "请基于真实实验数据以证据推理，区分事实与假设，不编造实验、指标或结论，"
+        "提出改动时给出风险与回退方案，并把人工指导当作硬约束。"
         "以上为项目最新状态快照；本对话为项目级共享，覆盖项目全部目标。"
         "每个目标都有各自独立版本化的目标级研究战略；上下文「最新研究战略」在查看目标时只展示该目标的战略"
         "（标记范围与目标ID），未查看目标时为 null。"
@@ -410,7 +419,7 @@ def build_context(
         "若没有当前查看目标且未指定 goal_id，工具会报错，应先向用户确认目标。"
         "用户明确要求更新研究战略时，可调用 write_strategy 写入新版本"
         "（未传的字段或目标沿用最新版本，仅在用户明确要求或同意时调用）。"
-        "也可提示用户在目标详情页点击「研究总监生成战略」。"
+        "也可提示用户在目标详情页点击「模型训练专家生成战略」。"
     )
     return ctx
 
@@ -702,10 +711,10 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
 def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings, transport=None,
                 session_factory=None, drain=None, claim_done=None, pending_tokens=None,
                 pending_snapshot=None, current_goal_id: int | None = None):
-    """与研究总监对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。"""
+    """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。"""
     project = proj_svc.get_project_or_404(db, user, project_id)
     if project.owner_id != user.id:
-        raise HTTPException(status_code=403, detail="仅项目创建者可以与研究总监对话")
+        raise HTTPException(status_code=403, detail="仅项目创建者可以与模型训练专家对话")
     text = (text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")

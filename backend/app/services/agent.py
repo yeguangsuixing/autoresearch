@@ -1011,7 +1011,7 @@ def _plan_context(
     if strategy is not None:
         goal_strategy = strategy.get("goal") or {}
         ctx["研究战略"] = {
-            "来源": f"研究总监战略·第 {strategy.get('version')} 版（只读参考）",
+            "来源": f"模型训练专家战略·第 {strategy.get('version')} 版（只读参考）",
             "摘要": strategy.get("summary") or "",
             "本目标候选方向": [
                 f"{i.get('title', '')}：{i.get('change', '')}"
@@ -3503,7 +3503,7 @@ def coordinator_dispatch(
         goal_strategy = strategy.get("goal") or {}
         strategy_ctx = {
             "来源": (
-                f"研究总监战略·第 {strategy.get('version')} 版"
+                f"模型训练专家战略·第 {strategy.get('version')} 版"
                 f"（只读；{strategy.get('model') or '未知模型'}，{strategy.get('created_at') or ''}）"
             ),
             "项目摘要": strategy.get("summary") or "",
