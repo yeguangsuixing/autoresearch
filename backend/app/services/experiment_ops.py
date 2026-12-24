@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import time
 from datetime import datetime
@@ -10,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.base import local_str
-from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession
+from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession, TrainingEnv
 
 
 def _iso(value) -> str | None:
@@ -102,7 +103,47 @@ def _tool_calls(events: list[ExperimentAgentEvent]) -> list[dict]:
     return tools
 
 
-def ops_dto(db: Session, goal, exp: Experiment) -> dict:
+def _measure_remote_workspace(env, workspace: str | None, mode: str | None, settings) -> tuple[int | None, str]:
+    """远端工作目录的真实占用。
+
+    overlay 模式下 workspace 指向 merged 合并视图；`du merged` 会把只读下层（参考工程）算进来，
+    因此只统计可写层 upper + work。其它模式统计整个工作目录。
+    返回 (字节数 | None, scope)，scope 为 "upper" 或 "full"。
+    """
+    if env is None or not workspace or settings is None:
+        return None, "full"
+    from app.services import remote_ssh
+    from app.services import training_env as env_svc
+
+    try:
+        target = env_svc.target_for(env, secret=getattr(settings, "fernet_secret", None))
+    except Exception:  # noqa: BLE001 凭据解密失败时不阻塞运维信息
+        return None, "full"
+    path = workspace.rstrip("/")
+    scope = "full"
+    if path.endswith("/merged") and (mode in ("overlay", "", None) or mode == "auto"):
+        root = path[: -len("/merged")]
+        cmd = (
+            f"du -sk {shlex.quote(root + '/upper')} {shlex.quote(root + '/work')} "
+            "2>/dev/null | awk '{s+=$1} END {print s+0}'"
+        )
+        scope = "upper"
+    else:
+        cmd = f"du -sk {shlex.quote(path)} 2>/dev/null | awk '{{print $1+0}}'"
+    try:
+        res = remote_ssh.run(target, cmd, timeout=6)
+    except Exception:  # noqa: BLE001 远端不可达时回退本地统计
+        return None, scope
+    if getattr(res, "exit_code", 1) != 0:
+        return None, scope
+    try:
+        kb = int(str(getattr(res, "stdout", "") or "0").strip().splitlines()[-1] or 0)
+    except (TypeError, ValueError, IndexError):
+        return None, scope
+    return max(0, kb) * 1024, scope
+
+
+def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
     session = db.scalar(
         select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id)
     )
@@ -157,6 +198,10 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
 
     stats = exp.workspace_stats if isinstance(exp.workspace_stats, dict) else {}
     dir_stats = _dir_stats(exp.workspace)
+    env = db.get(TrainingEnv, exp.env_id) if exp.env_id else None
+    workspace_mode = str(stats.get("mode") or "")
+    remote_bytes, workspace_scope = _measure_remote_workspace(env, exp.workspace, workspace_mode, settings)
+    workspace_bytes = remote_bytes if remote_bytes is not None else dir_stats["bytes"]
     raw_cps = list(db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)))
     has_evaluated = any(isinstance(cp.metrics, dict) and cp.metrics for cp in raw_cps)
     cps = [
@@ -220,7 +265,10 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
             for cp in cps
         ],
         "resources": {
-            "workspace_bytes": dir_stats["bytes"],
+            "workspace_bytes": workspace_bytes,
+            "workspace_measured_remote": remote_bytes is not None,
+            "workspace_scope": workspace_scope,
+            "workspace_mode": workspace_mode,
             "workspace_files": dir_stats["files"],
             "workspace_truncated": dir_stats["truncated"],
             "checkpoints_bytes": int(sum(float(cp.size_mb or 0) for cp in cps) * 1024 * 1024),

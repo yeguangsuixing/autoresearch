@@ -41,11 +41,24 @@
 
         <h4>资源占用</h4>
         <div class="cards" data-testid="exp-ops-resources">
-          <div class="card"><span>工作目录</span><b>{{ fmtBytes(data.resources.workspace_bytes) }}</b><small>{{ data.resources.workspace_files }} 个文件{{ data.resources.workspace_truncated ? '（已截断统计）' : '' }}</small></div>
+          <div class="card">
+            <span>工作目录</span>
+            <b>{{ fmtBytes(data.resources.workspace_bytes) }}</b>
+            <small v-if="data.resources.workspace_scope === 'upper'">仅可写层 upper/work</small>
+            <small v-else>{{ data.resources.workspace_files }} 个文件{{ data.resources.workspace_truncated ? '（已截断统计）' : '' }}</small>
+          </div>
           <div class="card"><span>Checkpoint</span><b>{{ fmtBytes(data.resources.checkpoints_bytes) }}</b><small>{{ data.resources.checkpoint_count }} 个</small></div>
           <div class="card"><span>训练日志</span><b>{{ fmtBytes(logBytes) }}</b><small>远端日志 {{ data.resources.remote_log_bytes ? fmtBytes(data.resources.remote_log_bytes) : '无' }}</small></div>
           <div class="card"><span>磁盘剩余</span><b>{{ data.resources.disk_free_bytes ? fmtBytes(data.resources.disk_free_bytes) : '未知' }}</b><small>工作目录所在盘</small></div>
         </div>
+
+        <p v-if="data.resources?.workspace_scope === 'upper'" class="muted" data-testid="exp-ops-workspace-usage-note">
+          overlay 模式：merged 是「只读参考工程 + 可写层」的合并视图，`du merged` 会把参考工程大小也统计进来；
+          这里只统计可写层 upper/work 的真实新增占用，查剩余空间请以 `df` 为准。
+        </p>
+        <p v-else-if="data.workspace?.mode === 'overlay'" class="muted" data-testid="exp-ops-workspace-usage-note">
+          overlay 模式：远端占用统计暂不可用；merged 视图会包含只读参考工程，直接 `du merged` 不能反映真实新增占用。
+        </p>
 
         <h4>工作目录</h4>
         <div class="tools" data-testid="exp-ops-workspace">
@@ -56,6 +69,7 @@
             <tr v-if="data.workspace?.source"><td>参考工程</td><td class="mono">{{ data.workspace.source }}</td></tr>
             <tr v-if="data.workspace?.mode === 'worktree' && data.workspace.base_commit"><td>基准 commit</td><td>{{ data.workspace.base_commit }}</td></tr>
             <tr v-if="data.workspace?.mode === 'copy'"><td>复制统计</td><td>{{ data.workspace.copied ?? 0 }} 个文件 · {{ fmtBytes(data.workspace.bytes || 0) }}</td></tr>
+            <tr v-if="data.workspace?.mode === 'overlay'"><td>占用口径</td><td>仅 upper/work（不含只读下层参考工程）</td></tr>
           </table>
           <small v-if="!data.workspace?.recorded" class="muted">该实验创建较早，未记录工作目录模式。</small>
         </div>

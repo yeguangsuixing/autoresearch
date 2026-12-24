@@ -86,6 +86,45 @@ describe('ExperimentOpsDialog 时间展示', () => {
   })
 })
 
+describe('ExperimentOpsDialog overlay 占用口径', () => {
+  it('overlay 模式只展示可写层占用，并说明 du merged 会包含只读参考工程', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      ...OPS,
+      workspace: {
+        mode: 'overlay',
+        requested: 'overlay',
+        source: '/data/ref-project',
+        copied: 0,
+        bytes: 0,
+        base_commit: '',
+        path: '/data/orbit/p1/g2/exp-000811/merged',
+        recorded: true,
+      },
+      resources: {
+        ...OPS.resources,
+        workspace_bytes: 3 * 1024 * 1024,
+        workspace_scope: 'upper',
+        workspace_mode: 'overlay',
+      },
+    } as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+
+    const note = wrapper.find('[data-testid="exp-ops-workspace-usage-note"]')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toContain('只读参考工程')
+    expect(note.text()).toContain('upper/work')
+    const resources = wrapper.find('[data-testid="exp-ops-resources"]')
+    expect(resources.text()).toContain('仅可写层 upper/work')
+    expect(wrapper.text()).toContain('仅 upper/work（不含只读下层参考工程）')
+  })
+})
+
 describe('ExperimentOpsDialog 停止原因', () => {
   it('Agent 会话有错误时显示停止原因', async () => {
     vi.mocked(api.get).mockResolvedValue({

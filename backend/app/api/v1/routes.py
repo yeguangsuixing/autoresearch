@@ -1404,12 +1404,12 @@ def get_experiment_agent_trace(
 
 
 @router.get("/experiments/{exp_id}/ops")
-def get_experiment_ops(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_experiment_ops(exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """实验运维信息：阶段时间轴、工具调用耗时、资源占用。"""
     from app.services import experiment_ops
 
     goal, exp = _get_exp(db, user, exp_id)
-    return experiment_ops.ops_dto(db, goal, exp)
+    return experiment_ops.ops_dto(db, goal, exp, getattr(request.app.state, "settings", None))
 
 
 @router.post("/experiments/{exp_id}/agent-messages")
