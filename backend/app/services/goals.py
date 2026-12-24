@@ -49,6 +49,7 @@ from app.services.sim import (
     is_unstarted,
     metric_names,
     metric_names_for_version,
+    pause_for_contract,
     tick_goal,
 )
 from app.services.test_sets import test_kind, test_parts
@@ -649,7 +650,12 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
         raise HTTPException(status_code=409, detail="目标有排队操作，请稍后再试")
     blocker = project_contract_blocker(goal.project)
     if blocker:
-        raise HTTPException(status_code=409, detail="未派发：" + blocker)
+        pause_for_contract(db, goal, blocker)
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="未派发：" + blocker + "；目标已自动暂停，修复并重新校验训练契约后点击「恢复派发」",
+        )
     with goal_lock:
         added = fill_goal(
             db, goal, settings=settings, transport=transport,

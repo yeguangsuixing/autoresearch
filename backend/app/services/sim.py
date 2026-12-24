@@ -1257,6 +1257,26 @@ def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
     goal.log = glog
 
 
+def pause_for_contract(session: Session, goal: Goal, blocker: str) -> bool:
+    """训练契约门禁命中且目标正在研究中时，自动暂停派发；返回是否发生了状态变化。"""
+    if goal.state != "研究中":
+        return False
+    goal.state = "已暂停"
+    goal.dispatch_hold_until = None
+    _goal_log_insert(
+        goal,
+        f"训练契约未通过，目标已自动暂停：{blocker}；在途实验继续完成，修复并重新校验训练契约后点击「恢复派发」",
+        dedupe=True,
+    )
+    try:
+        from app.core.events import bus
+
+        bus.publish(goal.firm_id, {"type": "goal.updated", "goal_id": goal.id})
+    except Exception:  # noqa: BLE001 事件推送失败不影响暂停写库
+        log.exception("goal %s 自动暂停事件推送失败", goal.id)
+    return True
+
+
 def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
     """从唯一的实验生命周期记录投影事件；轮询、重启和重新派发无需维护额外游标。"""
     rows = []
@@ -1465,10 +1485,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     if real:
         contract_blocker = project_contract_blocker(project)
         if contract_blocker:
-            # 训练契约门禁：未校验/未通过时不派发；交互式路径直接报错，后台 tick 只记日志不空转
-            if raise_on_agent_error:
-                raise HTTPException(status_code=409, detail=contract_blocker)
-            _goal_log_insert(goal, contract_blocker, dedupe=True)
+            # 训练契约门禁：未校验/未通过时自动暂停目标，避免后台每轮继续尝试派发。
+            # 交互式入口已各自前置检查；这里不抛异常，避免事务回滚丢掉暂停状态。
+            pause_for_contract(session, goal, contract_blocker)
             return 0
     limit = goal.n
     if real and isinstance(real_env.max_parallel, int) and real_env.max_parallel > 0:
