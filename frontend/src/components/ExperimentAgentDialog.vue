@@ -186,6 +186,13 @@
               </div>
             </template>
 
+            <template v-else-if="item.kind === 'reasoning'">
+              <div class="exp-agent-reasoning" data-testid="exp-agent-reasoning">
+                <ReasoningBlock :text="item.ev.content || ''" />
+                <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
+              </div>
+            </template>
+
             <template v-else-if="item.kind === 'tool'">
               <div class="exp-agent-tool" :class="{ warn: toolFailed(item) }" data-testid="exp-agent-tool">
                 <div class="exp-agent-tool-head">
@@ -278,6 +285,7 @@ import type {
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
 import ToolList from './ToolList.vue'
+import ReasoningBlock from './ReasoningBlock.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -647,7 +655,7 @@ async function copySystemPrompt() {
 /* ---------- 时间线（tool_call + tool_result 按 call_id 合并） ---------- */
 
 type TimelineItem =
-  | { kind: 'user' | 'assistant' | 'compaction' | 'error' | 'status'; key: string; ev: ExperimentAgentEvent }
+  | { kind: 'user' | 'assistant' | 'compaction' | 'error' | 'status' | 'reasoning'; key: string; ev: ExperimentAgentEvent }
   | {
       kind: 'tool'
       key: string
@@ -700,6 +708,9 @@ const timeline = computed<TimelineItem[]>(() => {
         ts: ev.ts,
         result: ev,
       })
+    } else if (ev.type === 'reasoning') {
+      if (!String(ev.content || '').trim()) return
+      out.push({ kind: 'reasoning', key: `ev-${baseKey}`, ev })
     } else if (
       ev.type === 'user' ||
       ev.type === 'assistant' ||

@@ -50,8 +50,9 @@
                 />
               </div>
             </div>
-            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length)" class="msg">
+            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning)" class="msg">
               <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}</div>
+              <ReasoningBlock v-if="m.reasoning" :text="m.reasoning" />
               <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
               <div v-for="(tc, ti) in askCalls(m)" :key="tc.id || ti" class="tool-row">
                 <div class="ask-block">
@@ -87,6 +88,7 @@
           </div>
           <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
             <div class="who">◉ Orbit · Agent · 实时生成中…</div>
+            <ReasoningBlock v-if="streamReasoning" :text="streamReasoning" streaming />
             <div v-for="u in streamUsers" :key="'su-' + u.id" class="turn-user" data-testid="chat-stream-user">
               <div class="who">我 <span class="queued-chip delivered">排队消息 · 已送入本轮</span></div>
               <div class="bubble" v-html="renderMd(u.content)" />
@@ -100,7 +102,7 @@
               </div>
             </div>
             <div v-if="streamText" class="bubble streaming" v-html="renderMd(streamText)" />
-            <div v-else-if="!streamTools.length && !streamUsers.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
+            <div v-else-if="!streamTools.length && !streamUsers.length && !streamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
           </div>
           <div v-for="q in queuedUsers" :key="'q-' + q.id" class="turn-queued" data-testid="chat-queued-user">
             <div class="who">我 <span class="queued-chip">排队中 · 下一次模型请求前发送</span></div>
@@ -505,6 +507,7 @@ import type { ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import ToolList from '../components/ToolList.vue'
+import ReasoningBlock from '../components/ReasoningBlock.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
@@ -744,6 +747,7 @@ const expandedAsks = ref<Record<string, boolean>>({})
 // 流式状态
 const pendingUser = ref('')
 const streamText = ref('')
+const streamReasoning = ref('')
 const streamTools = ref<StreamTool[]>([])
 // 生成中排队发送的用户消息 / 已送入当前轮次的排队消息
 const queuedUsers = ref<QueuedUser[]>([])
@@ -1147,6 +1151,7 @@ function resetStreamState() {
   stopThinkingTimer()
   pendingUser.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   queuedUsers.value = []
   streamUsers.value = []
@@ -1165,7 +1170,10 @@ function markUserDelivered(content: string) {
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
 function handleStreamEvent(ev: any) {
   if (!draft.value) return
-  if (ev.type === 'text') {
+  if (ev.type === 'reasoning') {
+    streamReasoning.value += ev.delta || ''
+    scrollBottom()
+  } else if (ev.type === 'text') {
     streamText.value += ev.delta || ''
     scrollBottom()
   } else if (ev.type === 'user_message') {
@@ -1229,6 +1237,7 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   sending.value = true
   error.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   streamUsers.value = []
   pendingUser.value = echo
@@ -1277,6 +1286,7 @@ async function attachStream(draftId: number) {
   error.value = ''
   pendingUser.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   streamUsers.value = []
   queuedUsers.value = []

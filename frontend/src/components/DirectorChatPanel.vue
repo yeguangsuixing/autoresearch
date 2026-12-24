@@ -35,6 +35,7 @@
             <span v-else-if="msg.pending" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
             <time v-if="msg.created_at" :datetime="msg.created_at">{{ fmtDateTime(msg.created_at) }}</time>
           </div>
+          <ReasoningBlock v-if="msg.role === 'assistant' && msg.reasoning" :text="msg.reasoning" />
           <div v-for="(t, ti) in msg.tools || []" :key="ti" class="tool-row">
             <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="director-chat-tool">
               <span class="tool-ico">⚙</span>
@@ -60,6 +61,7 @@
 
       <div v-if="streaming" class="turn-stream" data-testid="director-chat-streaming">
         <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…</div>
+        <ReasoningBlock v-if="streamReasoning" :text="streamReasoning" streaming />
         <div v-for="t in streamTools" :key="t.id" class="tool-row">
           <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="director-chat-stream-tool">
             <span class="tool-ico">⚙</span>
@@ -80,7 +82,7 @@
           </div>
         </div>
         <div v-if="streamText" class="bubble streaming" data-testid="director-chat-stream-text" v-html="renderMd(streamText)" />
-        <div v-else-if="!streamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+        <div v-else-if="!streamTools.length && !streamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
       </div>
     </div>
 
@@ -149,6 +151,7 @@ import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
 import ToolList from './ToolList.vue'
+import ReasoningBlock from './ReasoningBlock.vue'
 
 interface DirectorTool {
   name: string
@@ -163,6 +166,7 @@ interface DirectorMessage {
   id: number | null
   role: string
   content: string
+  reasoning?: string
   tools?: DirectorTool[]
   created_at?: string | null
   pending?: boolean
@@ -220,6 +224,7 @@ const loading = ref(false)
 const streaming = ref(false)
 const streamMode = ref<'post' | 'reconnect' | ''>('')
 const streamText = ref('')
+const streamReasoning = ref('')
 const streamTools = ref<StreamTool[]>([])
 const input = ref('')
 const error = ref('')
@@ -341,7 +346,10 @@ function markUserDelivered(content: string, createdAt?: string) {
 
 function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean } {
   if (props.projectId !== pid || !ev || typeof ev !== 'object') return {}
-  if (ev.type === 'text') {
+  if (ev.type === 'reasoning') {
+    streamReasoning.value += String(ev.delta ?? ev.text ?? '')
+    scrollToBottom()
+  } else if (ev.type === 'text') {
     streamText.value += String(ev.text || '')
     scrollToBottom()
   } else if (ev.type === 'tool_call') {
@@ -460,6 +468,7 @@ function resetState() {
   streaming.value = false
   streamMode.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   input.value = ''
   error.value = ''
@@ -555,6 +564,7 @@ function preserveAssistantReply(failed: string, doneMsg: any, fallbackText: stri
       created_at: doneMsg?.created_at || localTime(),
       role: 'assistant',
       content,
+      reasoning: typeof doneMsg?.reasoning === 'string' ? doneMsg.reasoning : '',
       tools: Array.isArray(doneMsg?.tools) ? doneMsg.tools : [],
       pending: doneMsg?.id == null,
     },
@@ -597,6 +607,7 @@ async function submitStream(text: string) {
   generating.value = true
   error.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   input.value = ''
   messages.value = [
@@ -640,6 +651,7 @@ async function submitStream(text: string) {
   if (props.projectId !== pid) return
   const fallbackText = streamText.value
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   if (ctrl.signal.aborted) return
   if (failed) {
@@ -687,6 +699,7 @@ async function attachStream(pid: number) {
   generating.value = true
   error.value = ''
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   const ctrl = new AbortController()
   reconnectAbort = ctrl
@@ -731,6 +744,7 @@ async function attachStream(pid: number) {
   if (props.projectId !== pid) return
   const fallbackText = streamText.value
   streamText.value = ''
+  streamReasoning.value = ''
   streamTools.value = []
   if (ctrl.signal.aborted) return
   if (failed) {

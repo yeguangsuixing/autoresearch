@@ -26,7 +26,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
-import { api } from '../src/api/client'
+import { api, streamRequest } from '../src/api/client'
 import ResearchView from '../src/views/ResearchView.vue'
 
 function goalDetail(id = 4, overrides: Record<string, any> = {}): any {
@@ -386,6 +386,77 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     expect(wrapper.find('[data-testid="goal-chat-compression-status"]').text()).toContain('保留 8 条')
     await wrapper.find('[data-testid="goal-chat-compression-summary"] summary').trigger('click')
     expect(wrapper.find('[data-testid="goal-chat-compression-summary-text"]').text()).toContain('历史对话压缩摘录')
+    wrapper.unmount()
+  })
+
+  it('思考过程：历史 assistant 消息 reasoning 展示，旧消息不显示空块', async () => {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages') {
+        return Promise.resolve({
+          messages: [
+            { id: 1, role: 'user', content: '进展如何', tools: [], created_at: '2026-12-23 10:00:00' },
+            { id: 2, role: 'assistant', content: '当前进展良好', reasoning: '先读取目标状态。\n再汇总实验。', tools: [], created_at: '2026-12-23 10:01:00' },
+            { id: 3, role: 'assistant', content: '旧回答', tools: [], created_at: '2026-12-23 10:02:00' },
+          ],
+          agent_ready: true,
+        })
+      }
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    const blocks = wrapper.findAll('[data-testid="goal-chat-msg"] [data-testid="reasoning-block"]')
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0].find('[data-testid="reasoning-text"]').text()).toBe('先读取目标状态。\n再汇总实验。')
+    expect(blocks[0].attributes('open')).toBeUndefined()
+    const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
+    expect(msgs[1].find('[data-testid="reasoning-block"]').exists()).toBe(true)
+    expect(msgs[2].find('[data-testid="reasoning-block"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('思考过程：协调者流式 reasoning 实时展示，只有思考时不显示“正在思考…”，结束后清空', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('现在进展如何？')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').text()).toContain('正在思考')
+
+    onEvent!({ type: 'reasoning', delta: '先查询目标。' })
+    onEvent!({ type: 'reasoning', delta: '再整理结果。' })
+    await flushPromises()
+    const block = wrapper.find('[data-testid="goal-chat-streaming"] [data-testid="reasoning-block"]')
+    expect(block.exists()).toBe(true)
+    expect(block.classes()).toContain('streaming')
+    expect(block.find('[data-testid="reasoning-text"]').text()).toBe('先查询目标。再整理结果。')
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').text()).not.toContain('正在思考')
+
+    onEvent!({ type: 'text', text: '进展顺利' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').text()).toContain('进展顺利')
+    onEvent!({ type: 'done', message: { id: 88, role: 'assistant', content: '进展顺利', reasoning: '先查询目标。\n再整理结果。', tools: [], created_at: '2026-12-24 10:10:00' } })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="reasoning-block"]')).toHaveLength(1)
     wrapper.unmount()
   })
 })

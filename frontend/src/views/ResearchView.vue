@@ -172,6 +172,7 @@
               <div class="who">{{ item.msg.role === 'user' ? '我' : item.msg.role === 'compaction' ? '上下文压缩' : item.msg.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
                 <time v-if="item.msg.created_at" :datetime="item.msg.created_at">{{ fmtDateTime(item.msg.created_at) }}</time>
               </div>
+              <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" />
               <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
                 <div class="tool-card" :class="{ warn: t.ok === false }">
                   <span class="tool-ico">⚙</span>
@@ -213,6 +214,7 @@
           <p v-for="(note, i) in chatNotes" :key="'note-' + i" class="muted">{{ note }}</p>
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
             <div class="who">◉ 协调者 · 实时生成中…</div>
+            <ReasoningBlock v-if="chatStreamReasoning" :text="chatStreamReasoning" streaming />
             <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
               <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="goal-chat-stream-tool">
                 <span class="tool-ico">⚙</span>
@@ -233,7 +235,7 @@
               </div>
             </div>
             <div v-if="chatStreamText" class="bubble streaming" v-html="renderMd(chatStreamText)" />
-            <div v-else-if="!chatStreamTools.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+            <div v-else-if="!chatStreamTools.length && !chatStreamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
           </div>
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
@@ -796,6 +798,7 @@ import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
 import ContextMeter from '../components/ContextMeter.vue'
+import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
 import {
   conditionActualFromMetrics,
@@ -995,6 +998,7 @@ const STOP_REASONS = [
   { code: 'other', label: '其他原因（自定义）' },
 ]
 const chatStreamText = ref('')
+const chatStreamReasoning = ref('')
 const chatStreamTools = ref<ChatTool[]>([])
 const chatExpanded = ref(false)
 const chatError = ref('')
@@ -1471,7 +1475,10 @@ function markChatUserDelivered(content: string) {
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
 function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean } {
   if (goal.value?.id !== gid) return {}
-  if (ev.type === 'text') {
+  if (ev.type === 'reasoning') {
+    chatStreamReasoning.value += String(ev.delta ?? ev.text ?? '')
+    scrollChat()
+  } else if (ev.type === 'text') {
     chatStreamText.value += ev.text || ''
     scrollChat()
   } else if (ev.type === 'tool_call') {
@@ -1606,6 +1613,7 @@ async function submitChat(text: string) {
   chatStopping.value = false
   chatError.value = ''
   chatStreamText.value = ''
+  chatStreamReasoning.value = ''
   chatStreamTools.value = []
   chatInput.value = ''
   chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [] }]
@@ -1633,6 +1641,7 @@ async function submitChat(text: string) {
   if (goal.value?.id === gid) {
     chatSending.value = false
     chatStreamText.value = ''
+    chatStreamReasoning.value = ''
     chatStreamTools.value = []
     if (failed) {
       chatError.value = failed
@@ -1643,7 +1652,7 @@ async function submitChat(text: string) {
       // 后台保存尚未反映到列表时，先保留本地助手回复
       const content = doneMsg?.content || ''
       if (content) {
-        chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+        chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, reasoning: doneMsg?.reasoning || '', tools: doneMsg?.tools || [], pending: true }]
       }
     }
   } else {
@@ -1661,6 +1670,7 @@ async function attachChatStream(gid: number) {
   chatSending.value = true
   chatStopping.value = false
   chatStreamText.value = ''
+  chatStreamReasoning.value = ''
   chatStreamTools.value = []
   const ctrl = new AbortController()
   chatReconnectAbort = ctrl
@@ -1714,11 +1724,13 @@ async function attachChatStream(gid: number) {
   if (goal.value?.id !== gid) {
     chatSending.value = false
     chatStreamText.value = ''
+    chatStreamReasoning.value = ''
     chatStreamTools.value = []
     return
   }
   chatSending.value = false
   chatStreamText.value = ''
+  chatStreamReasoning.value = ''
   chatStreamTools.value = []
   if (failed) {
     chatError.value = failed
@@ -1728,7 +1740,7 @@ async function attachChatStream(gid: number) {
   if (!failed) {
     const content = doneMsg?.content || ''
     if (content && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === content)) {
-      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, tools: doneMsg?.tools || [], pending: true }]
+      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, reasoning: doneMsg?.reasoning || '', tools: doneMsg?.tools || [], pending: true }]
     }
   }
 }
@@ -1845,6 +1857,7 @@ async function init() {
   chatError.value = ''
   chatInput.value = ''
   chatStreamText.value = ''
+  chatStreamReasoning.value = ''
   chatStreamTools.value = []
   agentOpen.value = false
   agentExp.value = null
