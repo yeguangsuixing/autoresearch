@@ -143,6 +143,7 @@ class AgentConfigBody(BaseModel):
     temperature: float | None = None
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
+    sim_timeout_seconds: float | None = None
     max_retries: int | None = None
     max_tool_rounds: int | None = None
 
@@ -153,6 +154,7 @@ AGENT_OPTION_RANGES = {
     "temperature": ("温度 temperature", 0.0, 2.0),
     "max_output_tokens": ("最大输出 tokens", 128, 65536),
     "timeout_seconds": ("单次请求超时（秒）", 5.0, 600.0),
+    "sim_timeout_seconds": ("后台调度调用超时（秒）", 5.0, 600.0),
     "max_retries": ("失败重试次数", 0, 5),
     "max_tool_rounds": ("工具调用轮次上限（0 表示不限制）", 0, 200),
 }
@@ -342,6 +344,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
         "temperature": opts["temperature"],
         "max_output_tokens": opts["max_output_tokens"],
         "timeout_seconds": opts["timeout_seconds"],
+        "sim_timeout_seconds": opts["sim_timeout_seconds"],
         "max_retries": opts["max_retries"],
         "max_tool_rounds": opts["max_tool_rounds"],
     }

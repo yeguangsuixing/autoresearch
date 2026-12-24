@@ -690,6 +690,7 @@ DEFAULT_OPTIONS = {
     "temperature": 0.4,
     "max_output_tokens": 1600,
     "timeout_seconds": 45.0,
+    "sim_timeout_seconds": 20.0,
     "max_retries": 1,
     # 工具调用轮次上限：0 表示不限制
     "max_tool_rounds": 0,
@@ -709,6 +710,7 @@ def option_defaults(settings) -> dict:
         "temperature": DEFAULT_OPTIONS["temperature"],
         "max_output_tokens": DEFAULT_OPTIONS["max_output_tokens"],
         "timeout_seconds": float(getattr(settings, "llm_timeout_seconds", 45.0) or 45.0),
+        "sim_timeout_seconds": float(getattr(settings, "llm_sim_timeout_seconds", 20.0) or 20.0),
         "max_retries": int(getattr(settings, "llm_max_retries", 1) or 0),
         "max_tool_rounds": DEFAULT_OPTIONS["max_tool_rounds"],
     }
@@ -731,6 +733,8 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
         opts["max_output_tokens"] = int(cfg.max_output_tokens)
     if cfg.timeout_seconds:
         opts["timeout_seconds"] = float(cfg.timeout_seconds)
+    if getattr(cfg, "sim_timeout_seconds", None):
+        opts["sim_timeout_seconds"] = float(cfg.sim_timeout_seconds)
     if cfg.max_retries is not None:
         opts["max_retries"] = int(cfg.max_retries)
     if getattr(cfg, "max_tool_rounds", None) is not None:
@@ -813,7 +817,8 @@ def sim_agent(settings, db: Session, user_id: int, transport=None):
     opts = resolve_options(cfg, settings)
     if missing_config_detail(cfg, opts):
         return None
-    cap = float(getattr(settings, "llm_sim_timeout_seconds", 20.0) or 20.0)
+    cap = float(opts.get("sim_timeout_seconds") or getattr(settings, "llm_sim_timeout_seconds", 20.0) or 20.0)
+    cap = max(1.0, min(600.0, cap))
     timeout = max(1.0, min(opts["timeout_seconds"], cap))
     client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=0)
     return client, cfg, opts

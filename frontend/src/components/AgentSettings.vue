@@ -81,6 +81,11 @@
               <input id="opt-timeout" v-model.number="form.timeout_seconds" data-testid="opt-timeout" type="number" min="5" max="600" step="5" />
             </label>
             <label>
+              后台调度超时（秒）
+              <input id="opt-sim-timeout" v-model.number="form.sim_timeout_seconds" data-testid="opt-sim-timeout" type="number" min="5" max="600" step="5" />
+              <small class="muted">派发任务书、实验回报等后台模型调用取 min(单次请求超时, 本值)；本地慢模型可调大</small>
+            </label>
+            <label>
               失败重试次数
               <input id="opt-retries" v-model.number="form.max_retries" data-testid="opt-retries" type="number" min="0" max="5" step="1" />
             </label>
@@ -189,6 +194,7 @@ const DEFAULTS = {
   temperature: 0.4,
   max_output_tokens: 1600,
   timeout_seconds: 45,
+  sim_timeout_seconds: 20,
   max_retries: 1,
   compact_ratio: 0.75,
   compact_keep_messages: 8,
@@ -254,6 +260,7 @@ function apply(data: any) {
   form.temperature = data.temperature ?? DEFAULTS.temperature
   form.max_output_tokens = data.max_output_tokens ?? DEFAULTS.max_output_tokens
   form.timeout_seconds = data.timeout_seconds ?? DEFAULTS.timeout_seconds
+  form.sim_timeout_seconds = data.sim_timeout_seconds ?? DEFAULTS.sim_timeout_seconds
   form.max_retries = data.max_retries ?? DEFAULTS.max_retries
   form.compact_ratio = data.compact_ratio ?? DEFAULTS.compact_ratio
   form.compact_keep_messages = data.compact_keep_messages ?? DEFAULTS.compact_keep_messages
@@ -329,6 +336,10 @@ async function saveConfig() {
     error.value = '单次请求超时需在 5–600 秒之间。'
     return
   }
+  if (!(Number(form.sim_timeout_seconds) >= 5 && Number(form.sim_timeout_seconds) <= 600)) {
+    error.value = '后台调度超时需在 5–600 秒之间。'
+    return
+  }
   if (!(Number(form.max_retries) >= 0 && Number(form.max_retries) <= 5)) {
     error.value = '失败重试次数需在 0–5 之间。'
     return
@@ -352,6 +363,7 @@ async function saveConfig() {
       temperature: Number(form.temperature),
       max_output_tokens: Math.round(Number(form.max_output_tokens)),
       timeout_seconds: Number(form.timeout_seconds),
+      sim_timeout_seconds: Number(form.sim_timeout_seconds),
       max_retries: Math.round(Number(form.max_retries)),
       compact_ratio: Number(form.compact_ratio),
       compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
