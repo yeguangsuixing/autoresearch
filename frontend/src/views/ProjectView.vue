@@ -619,10 +619,10 @@
         选择要绑定的 SSH 训练环境：保存后本项目进入真实训练模式，解绑后退回模拟模式。训练环境在环境管理页维护。
       </p>
       <label>
-        训练环境
+        训练环境（仅列出「训练环境」类型的机器）
         <select v-model="selectedEnvId" class="project-env-select" data-testid="project-env-select">
           <option value="">未绑定（模拟模式）</option>
-          <option v-for="e in envs" :key="e.id" :value="String(e.id)">
+          <option v-for="e in trainingEnvChoices" :key="e.id" :value="String(e.id)">
             {{ e.name }} · {{ e.username }}@{{ e.host }}:{{ e.port }}
           </option>
         </select>
@@ -645,10 +645,10 @@
         独立测试环境用于运行独立测试集；选择「与训练环境相同」表示不单独绑定。
       </p>
       <label>
-        测试环境
+        测试环境（仅列出「测试环境」类型的机器）
         <select v-model="selectedTestEnvId" class="project-env-select" data-testid="project-test-env-select">
           <option value="">与训练环境相同</option>
-          <option v-for="e in envs" :key="e.id" :value="String(e.id)">
+          <option v-for="e in testEnvChoices" :key="e.id" :value="String(e.id)">
             {{ e.name }} · {{ e.username }}@{{ e.host }}:{{ e.port }}
           </option>
         </select>
@@ -672,11 +672,11 @@
         可同时勾选多台繁衍环境；数据繁衍任务会分配到这些环境并行执行，未指定环境时自动选择当前进行中任务最少的繁衍环境。繁衍环境在环境管理页维护。
       </p>
       <small v-if="envLoadError" style="color: #b0322c; display: block; margin-bottom: 6px" data-testid="breed-env-load-error">{{ envLoadError }}</small>
-      <p v-if="!envs.length" class="muted" style="margin: 6px 0" data-testid="breed-env-empty-hint">
-        暂无可用运行环境，请先前往环境管理页新建运行环境。
+      <p v-if="!breedingEnvOptions.length" class="muted" style="margin: 6px 0" data-testid="breed-env-empty-hint">
+        暂无「繁衍环境」类型的运行环境，请先前往环境管理页新建繁衍环境。
       </p>
       <div v-else class="breed-env-options" data-testid="breed-env-options">
-        <label v-for="e in envs" :key="e.id" class="breed-env-option" :data-testid="'breed-env-option-' + e.id">
+        <label v-for="e in breedingEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'breed-env-option-' + e.id">
           <input v-model="selectedBreedEnvIds" type="checkbox" :value="e.id" :disabled="breedEnvSaving" />
           <span>
             <b>{{ e.name }}</b>
@@ -689,7 +689,7 @@
       </p>
       <div class="row" style="justify-content: flex-end; margin-top: 14px; gap: 8px">
         <button data-testid="breed-env-cancel" :disabled="breedEnvSaving" @click="breedEnvOpen = false">取消</button>
-        <button class="primary" data-testid="project-breed-env-save" :disabled="breedEnvSaving || !envs.length" @click="saveBreedEnvs">
+        <button class="primary" data-testid="project-breed-env-save" :disabled="breedEnvSaving || !breedingEnvOptions.length" @click="saveBreedEnvs">
           {{ breedEnvSaving ? '保存中…' : '保存绑定' }}
         </button>
       </div>
@@ -1432,6 +1432,15 @@ function applyBreedingResponse(res: any, opts: { syncForm?: boolean } = {}) {
   }
   if (wasEmpty || opts.syncForm) syncBreedingForm(cfg)
 }
+
+/** 环境类型（历史数据缺省 training），项目各槽位只能绑定对应类型的环境 */
+function envKindOf(e: TrainingEnv): string {
+  return String(e.kind || 'training')
+}
+
+const trainingEnvChoices = computed(() => envs.value.filter((e) => envKindOf(e) === 'training'))
+const testEnvChoices = computed(() => envs.value.filter((e) => envKindOf(e) === 'test'))
+const breedingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'breeding'))
 
 /** 项目已绑定的繁衍环境列表（缺省按 [] 处理；非 owner 后端返回 []） */
 const breedingEnvs = computed(() => breeding.value?.envs || [])

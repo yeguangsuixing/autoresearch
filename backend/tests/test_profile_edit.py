@@ -217,7 +217,7 @@ def test_update_profile_domain_and_metrics(client, h_admin1, app):
 
 def test_update_profile_keeps_env_bindings(client, h_admin1, app):
     env_train = _create_env(client, h_admin1, name="训练机")
-    env_test = _create_env(client, h_admin1, name="测试机", host="10.0.0.6")
+    env_test = _create_env(client, h_admin1, name="测试机", host="10.0.0.6", kind="test")
     project = create_project(client, h_admin1, name="环境绑定项目")
     pid = project["id"]
     r = client.put(f"/api/v1/projects/{pid}/training-env", headers=h_admin1, json={"env_id": env_train["id"]})

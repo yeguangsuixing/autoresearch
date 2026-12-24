@@ -18,6 +18,7 @@ from app.services import coordinator_tools, data_breeding, remote_ssh
 from tests.conftest import DEFAULT_ROWS, create_goal, create_project
 
 ENV_PAYLOAD = {
+    "kind": "breeding",
     "name": "繁衍训练机",
     "host": "10.0.0.5",
     "port": 2222,
@@ -325,7 +326,7 @@ def test_start_requires_env_and_command(client, h_admin1):
     assert r.status_code == 409 and "繁衍环境" in r.json()["detail"] and "绑定" in r.json()["detail"]
 
     # 只绑定训练环境（未绑定繁衍环境）：仍不能启动数据繁衍，提示绑定繁衍环境而不是训练环境
-    train_env = _create_env(client, h_admin1, name="仅训练机")
+    train_env = _create_env(client, h_admin1, name="仅训练机", kind="training")
     r = client.put(f"/api/v1/projects/{pid}/training-env", headers=h_admin1, json={"env_id": train_env["id"]})
     assert r.status_code == 200, r.text
     r = _start(client, h_admin1, pid)
@@ -1154,7 +1155,7 @@ def test_coordinator_breeding_tools_breeding_envs(client, app, fake, h_admin1):
     gid = goal["id"]
 
     # 仅绑定训练环境 + 已配置繁衍命令：list 显示未绑定繁衍环境，start 提示绑定繁衍环境
-    train = _create_env(client, h_admin1, name="仅训练机")
+    train = _create_env(client, h_admin1, name="仅训练机", kind="training")
     assert client.put(
         f"/api/v1/projects/{pid}/training-env", headers=h_admin1, json={"env_id": train["id"]},
     ).status_code == 200

@@ -350,6 +350,7 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .chip .report-mode-badge{margin-left:4px}
 
 /* training environments */
+.env-grid{grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr))}
 .env-card{display:flex;flex-direction:column;gap:6px}
 .env-card .env-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .env-card .env-head h2{margin:0;font-size:16px;overflow-wrap:anywhere}

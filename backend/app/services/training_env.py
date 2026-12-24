@@ -62,6 +62,35 @@ def _dt(value):
     return local_str(value)
 
 
+ENV_KINDS = {"training": "训练环境", "test": "测试环境", "breeding": "繁衍环境"}
+ENV_KIND_DEFAULT = "training"
+
+
+def env_kind(env: TrainingEnv | None) -> str:
+    """环境类型；历史数据为空时视为 training。"""
+    kind = str(getattr(env, "kind", "") or "").strip()
+    return kind if kind in ENV_KINDS else ENV_KIND_DEFAULT
+
+
+def _validate_kind(value, default: str = ENV_KIND_DEFAULT) -> str:
+    kind = str(value or "").strip()
+    if not kind:
+        return default
+    if kind not in ENV_KINDS:
+        raise HTTPException(status_code=422, detail="环境类型只能是 training / test / breeding")
+    return kind
+
+
+def ensure_kind(env: TrainingEnv, expected: str) -> None:
+    """绑定校验：项目训练/测试/繁衍槽位只能选对应类型的环境。"""
+    actual = env_kind(env)
+    if actual != expected:
+        raise HTTPException(
+            status_code=422,
+            detail=f"该操作需要{ENV_KINDS[expected]}，而「{env.name}」是{ENV_KINDS.get(actual, actual)}",
+        )
+
+
 def env_dto(env: TrainingEnv) -> dict:
     """前端用 DTO：只暴露是否已设置凭据，不含任何密文/明文。"""
     return {
@@ -80,6 +109,8 @@ def env_dto(env: TrainingEnv) -> dict:
         "max_parallel": env.max_parallel,
         "workspace_mode": env.workspace_mode or "auto",
         "seed_allowlist": env.seed_allowlist or [],
+        "kind": env_kind(env),
+        "kind_label": ENV_KINDS[env_kind(env)],
         "note": env.note,
         "last_status": env.last_status,
         "last_error": env.last_error,
@@ -322,8 +353,11 @@ def valid_envs_for_owner(db: Session, owner_id: int, raw_ids) -> list[TrainingEn
     return [by_id[i] for i in ids if i in by_id]
 
 
-def clean_submitted_env_ids(db: Session, user_id: int, raw_ids) -> list[int]:
-    """校验并规范用户提交的 env id 列表：类型错误 422，不存在或他人的环境 404；去重并保持提交顺序。"""
+def clean_submitted_env_ids(db: Session, user_id: int, raw_ids, expected_kind: str | None = None) -> list[int]:
+    """校验并规范用户提交的 env id 列表：类型错误 422，不存在或他人的环境 404；去重并保持提交顺序。
+
+    expected_kind 非空时要求每个环境都是该类型（训练 / 测试 / 繁衍）。
+    """
     if not isinstance(raw_ids, (list, tuple)):
         raise HTTPException(status_code=422, detail="env_ids 必须是环境 id 数组")
     out: list[int] = []
@@ -334,7 +368,9 @@ def clean_submitted_env_ids(db: Session, user_id: int, raw_ids) -> list[int]:
         if item in seen:
             continue
         seen.add(item)
-        get_env(db, user_id, item)  # 不存在或属于他人 -> 404
+        env = get_env(db, user_id, item)  # 不存在或属于他人 -> 404
+        if expected_kind:
+            ensure_kind(env, expected_kind)
         out.append(item)
     return out
 
@@ -357,11 +393,13 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
     remote_root = _validate_remote_root(payload.get("remote_root"), DEFAULT_REMOTE_ROOT)
     reference_dir = _validate_reference_dir(payload.get("reference_dir"))
     activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
+    kind = _validate_kind(payload.get("kind"))
     max_parallel = _validate_max_parallel(payload.get("max_parallel"))
     workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"))
     seed_allowlist = _validate_seed_allowlist(payload.get("seed_allowlist"))
     note = _clean_optional(payload.get("note"))
     env = TrainingEnv(
+        kind=kind,
         owner_id=user.id,
         name=name,
         host=host,
@@ -409,6 +447,8 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         env.activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     if "max_parallel" in payload:
         env.max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    if "kind" in payload and payload.get("kind") is not None:
+        env.kind = _validate_kind(payload.get("kind"), default=env_kind(env))
     if "workspace_mode" in payload:
         env.workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"), env.workspace_mode or "auto")
     if "seed_allowlist" in payload:

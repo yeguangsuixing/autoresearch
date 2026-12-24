@@ -13,6 +13,14 @@
           <input v-model.trim="form.name" data-testid="env-name-input" placeholder="例如 训练机 A（4090×2）" />
         </label>
         <label>
+          <span>环境类型</span>
+          <select v-model="form.kind" data-testid="env-kind-select">
+            <option value="training">训练环境（跑训练）</option>
+            <option value="test">测试环境（跑评估 / 测试集）</option>
+            <option value="breeding">繁衍环境（跑数据繁衍）</option>
+          </select>
+        </label>
+        <label>
           主机 host <em class="env-req">必填</em>
           <input v-model.trim="form.host" data-testid="env-host-input" placeholder="例如 192.168.1.20 或 train.example.com" />
         </label>
@@ -213,11 +221,12 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { createTrainingEnv, testTrainingEnv, updateTrainingEnv } from '../api/client'
-import type { TrainingEnv, TrainingEnvInput, TrainingEnvProbe, TrainingEnvWorkspaceMode } from '../api/types'
+import type { EnvKind, TrainingEnv, TrainingEnvInput, TrainingEnvProbe, TrainingEnvWorkspaceMode } from '../api/types'
 import { errText } from '../utils/format'
 
 interface EnvForm {
   name: string
+  kind: 'training' | 'test' | 'breeding'
   host: string
   port: number | string
   username: string
@@ -246,6 +255,8 @@ const props = defineProps<{
   modelValue: boolean
   /** 传入运行的运行环境表示编辑；为空表示新建 */
   env?: TrainingEnv | null
+  /** 新建时预选的环境类型，由父组件按入口（训练 / 测试 / 繁衍）传入 */
+  defaultKind?: EnvKind
 }>()
 
 const emit = defineEmits<{
@@ -256,9 +267,10 @@ const emit = defineEmits<{
   (e: 'updated', env: TrainingEnv): void
 }>()
 
-function emptyForm(): EnvForm {
+function emptyForm(kind: EnvKind = 'training'): EnvForm {
   return {
     name: '',
+    kind,
     host: '',
     port: 22,
     username: '',
@@ -279,6 +291,7 @@ function emptyForm(): EnvForm {
 function formFromEnv(e: TrainingEnv): EnvForm {
   return {
     name: e.name || '',
+    kind: (e.kind || 'training') as 'training' | 'test' | 'breeding',
     host: e.host || '',
     port: e.port ?? 22,
     username: e.username || '',
@@ -310,7 +323,7 @@ watch(
     formError.value = ''
     testResult.value = null
     editEnv.value = props.env || null
-    form.value = props.env ? formFromEnv(props.env) : emptyForm()
+    form.value = props.env ? formFromEnv(props.env) : emptyForm(props.defaultKind || 'training')
   },
   { immediate: true },
 )
@@ -397,6 +410,7 @@ function buildPayload(): TrainingEnvInput | null {
 
   const payload: TrainingEnvInput = {
     name: f.name.trim(),
+    kind: f.kind,
     host: f.host.trim(),
     port,
     username: f.username.trim(),

@@ -53,6 +53,7 @@ const stubs = {
 function makeEnv(id: number, name: string, host: string, username = 'worker'): TrainingEnv {
   return {
     id,
+    kind: 'breeding',
     name,
     host,
     port: 22,
@@ -88,7 +89,7 @@ function envRef(e: TrainingEnv) {
 }
 
 function breedEnv(id: number, name: string, host: string, running = 0) {
-  return { id, name, host, username: 'worker', port: 22, remote_root: `/tmp/orbit/${id}`, running }
+  return { id, name, host, username: 'worker', port: 22, remote_root: `/tmp/orbit/${id}`, running, kind: 'breeding' }
 }
 
 function project(overrides: Record<string, any> = {}): any {
@@ -429,7 +430,7 @@ describe('ProjectView 项目繁衍环境', () => {
     expect(wrapper.find('[data-testid="breed-env-dialog"]').exists()).toBe(true)
     const hint = wrapper.find('[data-testid="breed-env-empty-hint"]')
     expect(hint.exists()).toBe(true)
-    expect(hint.text()).toContain('暂无可用运行环境')
+    expect(hint.text()).toContain('暂无「繁衍环境」类型的运行环境')
     expect(hint.text()).toContain('环境管理页')
     expect(wrapper.find('[data-testid="breed-env-options"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="project-breed-env-save"]').attributes('disabled')).toBeDefined()

@@ -73,6 +73,8 @@ class TrainingEnv(Base):
     id = Column(Integer, primary_key=True)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     name = Column(String(120), nullable=False)
+    # 环境类型：training（训练）/ test（测试）/ breeding（繁衍）；历史数据为空按 training 处理
+    kind = Column(String(20), nullable=True)
     host = Column(String(255), nullable=False)
     port = Column(Integer, nullable=False, default=22)
     username = Column(String(120), nullable=False)

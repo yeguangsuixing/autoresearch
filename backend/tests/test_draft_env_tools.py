@@ -42,6 +42,7 @@ ENV_PAYLOAD = {
 
 TEST_ENV_PAYLOAD = {
     "name": "测试机",
+    "kind": "test",
     "host": "10.0.0.6",
     "port": 2200,
     "username": "tester",
@@ -202,7 +203,7 @@ def test_draft_env_bind_switch_unbind_and_dto(client, h_admin1, app):
     did = draft["id"]
     assert draft["env_id"] is None and draft["test_env_id"] is None
     env_a = _create_env(client, h_admin1)
-    env_b = _create_env(client, h_admin1, TEST_ENV_PAYLOAD, name="第二台", host="10.0.0.9")
+    env_b = _create_env(client, h_admin1, TEST_ENV_PAYLOAD, name="第二台", host="10.0.0.9", kind="training")
 
     def expected_summary(env):
         return {
@@ -228,18 +229,22 @@ def test_draft_env_bind_switch_unbind_and_dto(client, h_admin1, app):
     assert body["env_id"] == env_b["id"] and body["env"]["name"] == "第二台"
     assert "secret-key-body" not in r.text and "key-passphrase!" not in r.text
 
-    # 绑定测试环境（与运行环境独立）
-    r = client.put(f"/api/v1/projects/chat-drafts/{did}/test-env", headers=h_admin1, json={"env_id": env_a["id"]})
+    # 绑定测试环境（与运行环境独立；只能用「测试环境」类型的机器）
+    env_test = _create_env(client, h_admin1, TEST_ENV_PAYLOAD, name="独立测试机", host="10.0.0.10")
+    r = client.put(f"/api/v1/projects/chat-drafts/{did}/test-env", headers=h_admin1, json={"env_id": env_test["id"]})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["env_id"] == env_b["id"] and body["test_env_id"] == env_a["id"]
-    assert body["env"]["id"] == env_b["id"] and body["test_env"] == expected_summary(env_a)
+    assert body["env_id"] == env_b["id"] and body["test_env_id"] == env_test["id"]
+    assert body["env"]["id"] == env_b["id"] and body["test_env"] == expected_summary(env_test)
+    # 训练环境不能当测试环境：应被拒绝
+    bad = client.put(f"/api/v1/projects/chat-drafts/{did}/test-env", headers=h_admin1, json={"env_id": env_a["id"]})
+    assert bad.status_code == 422
 
     # 解绑训练环境与测试环境（env_id=null）
     r = client.put(f"/api/v1/projects/chat-drafts/{did}/training-env", headers=h_admin1, json={"env_id": None})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["env_id"] is None and body["env"] is None and body["test_env_id"] == env_a["id"]
+    assert body["env_id"] is None and body["env"] is None and body["test_env_id"] == env_test["id"]
     r = client.put(f"/api/v1/projects/chat-drafts/{did}/test-env", headers=h_admin1, json={"env_id": None})
     assert r.status_code == 200, r.text
     body = r.json()

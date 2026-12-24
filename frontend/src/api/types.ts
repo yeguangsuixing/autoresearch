@@ -508,9 +508,14 @@ export interface TrainingEnvProbe {
 }
 
 /** 训练环境 DTO（不含任何明文凭据） */
+export type EnvKind = 'training' | 'test' | 'breeding'
+
 export interface TrainingEnv {
   id: number
   name: string
+  /** 环境类型：训练 / 测试 / 繁衍；历史数据缺省视为 training */
+  kind?: EnvKind
+  kind_label?: string
   host: string
   port: number
   username: string
@@ -538,6 +543,7 @@ export type TrainingEnvWorkspaceMode = "auto" | "overlay" | "worktree" | "copy"
 
 export interface TrainingEnvInput {
   name: string
+  kind?: EnvKind
   host: string
   port?: number
   username: string

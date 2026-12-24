@@ -29,6 +29,7 @@ ENV_PAYLOAD = {
 
 TEST_ENV_PAYLOAD = {
     "name": "契约测试机",
+    "kind": "test",
     "host": "10.0.0.6",
     "port": 2200,
     "username": "tester",

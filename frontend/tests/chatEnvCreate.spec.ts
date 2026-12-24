@@ -297,4 +297,44 @@ describe('ChatView 新建并绑定运行环境', () => {
     expect(vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0])).some((m) => m.includes('运行环境已更新'))).toBe(true)
     wrapper.unmount()
   })
+
+  it('运行环境 / 测试环境下拉只列出同类型环境，繁衍环境不混入', async () => {
+    const state: MountState = {
+      draft: draftDto(),
+      envs: [
+        makeEnv({ id: 1, name: '训练机 A', kind: 'training' }),
+        makeEnv({ id: 2, name: '测试机 B', kind: 'test' }),
+        makeEnv({ id: 3, name: '繁衍机 C', kind: 'breeding' }),
+      ],
+    }
+    const wrapper = await mountChat(state)
+
+    const trainText = wrapper.findAll('[data-testid="chat-env-select"] option').map((o) => o.text()).join('|')
+    expect(trainText).toContain('训练机 A')
+    expect(trainText).not.toContain('测试机 B')
+    expect(trainText).not.toContain('繁衍机 C')
+
+    const testText = wrapper.findAll('[data-testid="chat-test-env-select"] option').map((o) => o.text()).join('|')
+    expect(testText).toContain('测试机 B')
+    expect(testText).not.toContain('训练机 A')
+    expect(testText).not.toContain('繁衍机 C')
+
+    expect(wrapper.find('[data-testid="chat-breed-env-option-3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-breed-env-option-2"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('从测试环境区域新建时表单预选「测试环境」类型', async () => {
+    const state: MountState = { draft: draftDto(), envs: [] }
+    const wrapper = await mountChat(state)
+
+    await wrapper.find('[data-testid="chat-test-env-new-btn"]').trigger('click')
+    expect((wrapper.find('[data-testid="env-kind-select"]').element as HTMLSelectElement).value).toBe('test')
+
+    await wrapper.find('[data-testid="env-cancel-btn"]').trigger('click')
+    await wrapper.find('[data-testid="chat-env-new-btn"]').trigger('click')
+    expect((wrapper.find('[data-testid="env-kind-select"]').element as HTMLSelectElement).value).toBe('training')
+    wrapper.unmount()
+  })
 })

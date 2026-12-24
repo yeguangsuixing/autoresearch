@@ -11,6 +11,7 @@ from tests.fake_ssh import FakeSSHServer, find_bash
 
 ENV_PAYLOAD = {
     "name": "A100 训练机",
+    "kind": "test",
     "host": "10.0.0.5",
     "port": 22,
     "username": "trainer",
@@ -250,7 +251,7 @@ def test_check_project_tests_without_env_and_permissions(client, h_admin1, h_adm
 
 
 def test_check_project_tests_with_monkeypatched_stat(client, h_admin1, h_admin2, app, monkeypatch):
-    train = _create_env(client, h_admin1, name="训练机")
+    train = _create_env(client, h_admin1, name="训练机", kind="training")
     test = _create_env(client, h_admin1, name="测试机", host="10.0.0.7")
     foreign = _create_env(client, h_admin2, name="他人机", host="10.0.0.9")
     project = create_project(client, h_admin1, name="校验项目")
@@ -358,7 +359,7 @@ def test_check_project_tests_with_fake_ssh(client, h_admin1, app, tmp_path, bash
         r = client.post("/api/v1/training-envs", headers=h_admin1, json=payload)
         assert r.status_code == 200, r.text
         env = r.json()
-        r = client.post("/api/v1/training-envs", headers=h_admin1, json={**payload, "name": "FakeSSH 独立测试机"})
+        r = client.post("/api/v1/training-envs", headers=h_admin1, json={**payload, "name": "FakeSSH 独立测试机", "kind": "test"})
         assert r.status_code == 200, r.text
         test_env = r.json()
 

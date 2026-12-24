@@ -43,10 +43,11 @@ const ElDialogStub = defineComponent({
   },
 })
 
-function makeEnv(id: number, name: string, host: string): TrainingEnv {
+function makeEnv(id: number, name: string, host: string, kind: 'training' | 'test' | 'breeding' = 'breeding'): TrainingEnv {
   return {
     id,
     name,
+    kind,
     host,
     port: 22,
     username: 'trainer',
@@ -284,28 +285,32 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
 
     const empty = wrapper.find('[data-testid="chat-breed-env-empty"]')
     expect(empty.exists()).toBe(true)
-    expect(empty.text()).toContain('暂无可用运行环境')
+    expect(empty.text()).toContain('暂无「繁衍环境」类型的运行环境')
     expect(wrapper.find('[data-testid="chat-breed-env-options"]').exists()).toBe(false)
   })
 
   it('刷新草稿（如切换运行环境返回新草稿）后 breed_env_ids 勾选状态同步', async () => {
     const state: MountState = {
       draft: draftDto({ breed_env_ids: [1] }),
-      envs: [makeEnv(1, '繁衍机A', '10.0.0.1'), makeEnv(2, '繁衍机B', '10.0.0.2')],
+      envs: [
+        makeEnv(1, '繁衍机A', '10.0.0.1'),
+        makeEnv(2, '训练机B', '10.0.0.2', 'training'),
+        makeEnv(3, '繁衍机C', '10.0.0.3'),
+      ],
     }
     const wrapper = await mountChat(state)
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 1 台')
 
     vi.mocked(api.put).mockResolvedValue(
-      draftDto({ env_id: 2, env: { id: 2, name: '繁衍机B', host: '10.0.0.2', port: 22, username: 'trainer', remote_root: '/tmp/orbit/2', reference_dir: '/data/ref' }, breed_env_ids: [2] }),
+      draftDto({ env_id: 2, env: { id: 2, name: '训练机B', host: '10.0.0.2', port: 22, username: 'trainer', remote_root: '/tmp/orbit/2', reference_dir: '/data/ref' }, breed_env_ids: [3] }),
     )
     await wrapper.find('[data-testid="chat-env-select"]').setValue('2')
     await flushPromises()
 
     expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: 2 })
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 1 台')
-    expect((wrapper.find('[data-testid="chat-breed-env-option-2"] input').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="chat-breed-env-option-3"] input').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.find('[data-testid="chat-breed-env-option-1"] input').element as HTMLInputElement).checked).toBe(false)
-    expect(wrapper.find('[data-testid="chat-breed-env-names"]').text()).toContain('繁衍机B')
+    expect(wrapper.find('[data-testid="chat-breed-env-names"]').text()).toContain('繁衍机C')
   })
 })

@@ -173,7 +173,7 @@
                 @change="onEnvSelectChange('training', $event)"
               >
                 <option value="">模拟模式（不绑定运行环境）</option>
-                <option v-for="e in envs" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
+                <option v-for="e in trainingEnvOptions" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
               </select>
               <small v-if="envSaving" class="env-picker-hint" data-testid="chat-env-saving">保存中…</small>
             </div>
@@ -220,7 +220,7 @@
                 @change="onEnvSelectChange('test', $event)"
               >
                 <option value="">与运行环境相同</option>
-                <option v-for="e in envs" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
+                <option v-for="e in testEnvOptions" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
               </select>
               <small v-if="testEnvSaving" class="env-picker-hint" data-testid="chat-test-env-saving">保存中…</small>
             </div>
@@ -245,9 +245,9 @@
               </span>
             </div>
             <small class="profile-note" style="display: block">可绑定多台繁衍环境并行执行数据繁衍任务，不绑定不影响训练与测试环境。</small>
-            <div v-if="!envs.length && !envsError" class="profile-note" data-testid="chat-breed-env-empty">暂无可用运行环境，请先在环境管理页新建运行环境。</div>
-            <div v-else-if="envs.length" class="breed-env-options" data-testid="chat-breed-env-options">
-              <label v-for="e in envs" :key="e.id" class="breed-env-option" :data-testid="'chat-breed-env-option-' + e.id">
+            <div v-if="!breedingEnvOptions.length && !envsError" class="profile-note" data-testid="chat-breed-env-empty">暂无「繁衍环境」类型的运行环境，请先在环境管理页新建繁衍环境。</div>
+            <div v-else-if="breedingEnvOptions.length" class="breed-env-options" data-testid="chat-breed-env-options">
+              <label v-for="e in breedingEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'chat-breed-env-option-' + e.id">
                 <input
                   type="checkbox"
                   :checked="draftBreedEnvIds.includes(e.id)"
@@ -393,7 +393,13 @@
     <DatasetEditorDialog v-model="rowsOpen" :rows="draft.rows" mode="draft" :target-id="draft.id" @saved="onRowsSaved" />
 
     <!-- 新建运行环境（新建后自动绑定到当前草稿） -->
-    <EnvFormDialog :model-value="envDialogOpen" :env="null" @update:model-value="envDialogOpen = $event" @saved="onEnvCreated" />
+    <EnvFormDialog
+      :model-value="envDialogOpen"
+      :env="null"
+      :default-kind="envDialogRole === 'test' ? 'test' : 'training'"
+      @update:model-value="envDialogOpen = $event"
+      @saved="onEnvCreated"
+    />
 
     <el-dialog v-model="testOpen" title="追加独立测试集" width="min(460px, 96vw)" destroy-on-close>
       <div class="row">
@@ -517,6 +523,13 @@ const inputRef = ref<HTMLTextAreaElement | null>(null)
 
 // 运行环境列表与草稿环境绑定保存状态
 const envs = ref<TrainingEnv[]>([])
+function envKindOf(e: TrainingEnv): string {
+  return String(e.kind || 'training')
+}
+// 项目槽位只能绑定同类型环境：训练环境 / 测试环境 / 繁衍环境
+const trainingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'training'))
+const testEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'test'))
+const breedingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'breeding'))
 const envsError = ref('')
 const envSaving = ref(false)
 const testEnvSaving = ref(false)

@@ -1459,6 +1459,7 @@ async def events_stream(request: Request, token: str):
 # ---------- training environments (SSH remote) ----------
 class TrainingEnvBody(BaseModel):
     name: str | None = None
+    kind: str | None = None  # training | test | breeding
     host: str | None = None
     port: int | None = None
     username: str | None = None
@@ -1524,7 +1525,7 @@ def test_training_env(env_id: int, request: Request, user: User = Depends(get_cu
 def bind_project_training_env(project_id: int, body: ProjectTrainingEnvBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     project = proj_svc.get_owned_project(db, user, project_id)
     if body.env_id is not None:
-        training_env_svc.get_env(db, user.id, body.env_id)
+        training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "training")
     project.env_id = body.env_id
     db.commit()
     return {"ok": True, "env_id": project.env_id}
@@ -1534,7 +1535,7 @@ def bind_project_training_env(project_id: int, body: ProjectTrainingEnvBody, use
 def bind_project_test_env(project_id: int, body: ProjectTrainingEnvBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     project = proj_svc.get_owned_project(db, user, project_id)
     if body.env_id is not None:
-        training_env_svc.get_env(db, user.id, body.env_id)
+        training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "test")
     project.test_env_id = body.env_id
     db.commit()
     return {"ok": True, "test_env_id": project.test_env_id}
@@ -1552,7 +1553,7 @@ def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request
     """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
     draft = proj_svc.get_draft_for_user(db, user, draft_id)
     if body.env_id is not None:
-        training_env_svc.get_env(db, user.id, body.env_id)
+        training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "training")
     draft.env_id = body.env_id
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)
@@ -1563,7 +1564,7 @@ def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Re
     """在草稿阶段绑定/切换/解绑测试环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
     draft = proj_svc.get_draft_for_user(db, user, draft_id)
     if body.env_id is not None:
-        training_env_svc.get_env(db, user.id, body.env_id)
+        training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "test")
     draft.test_env_id = body.env_id
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)

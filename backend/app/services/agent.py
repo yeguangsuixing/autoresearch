@@ -1927,9 +1927,12 @@ def _configure_training_env_result(db: Session, user: User, draft, settings, arg
             for key in (
                 "name", "host", "port", "username", "auth_type", "password_enc", "private_key_enc",
                 "passphrase_enc", "host_key_fp", "remote_root", "reference_dir", "activate_cmd",
-                "max_parallel", "note", "last_status", "last_error", "last_check_at", "last_probe",
+                "max_parallel", "note", "kind", "last_status", "last_error", "last_check_at", "last_probe",
             )
         }
+    if env_id is None:
+        # 新建环境时按角色落类型：test -> 测试环境，否则训练环境
+        payload["kind"] = "test" if role == "test" else "training"
     try:
         if env_id is not None:
             env = training_env.update_env(db, user, env_id, payload, secret=secret)

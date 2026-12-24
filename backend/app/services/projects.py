@@ -369,7 +369,7 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
 def set_project_breeding_envs(db: Session, user: User, project_id: int, raw_ids) -> list[int]:
     """绑定/解绑项目繁衍环境（多选列表）：owner 校验、校验环境归属、去重保持顺序并写审计日志。"""
     project = get_owned_project(db, user, project_id)
-    ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids)
+    ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids, expected_kind="breeding")
     project.breed_env_ids = ids
     db.add(AuditLog(
         firm_id=project.firm_id,
@@ -385,7 +385,7 @@ def set_project_breeding_envs(db: Session, user: User, project_id: int, raw_ids)
 def set_draft_breeding_envs(db: Session, user: User, draft_id: int, raw_ids) -> ConversationDraft:
     """草稿阶段绑定/解绑繁衍环境（多选列表）；返回更新后的草稿。"""
     draft = get_draft_for_user(db, user, draft_id)
-    draft.breed_env_ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids)
+    draft.breed_env_ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids, expected_kind="breeding")
     db.commit()
     db.refresh(draft)
     return draft
