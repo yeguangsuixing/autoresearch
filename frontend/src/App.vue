@@ -51,6 +51,7 @@
           <button v-if="!auth.user?.is_platform_admin" class="primary" data-testid="new-project" @click="startNewProject">
             ＋ 新建项目
           </button>
+          <button class="soft" data-testid="change-password" @click="pwdOpen = true">修改密码</button>
           <button class="soft" data-testid="logout" @click="logout">退出</button>
         </div>
       </header>
@@ -60,6 +61,7 @@
     </main>
   </div>
   <AgentSettings v-model="ui.settingsOpen" />
+  <ChangePasswordDialog v-model="pwdOpen" />
 </template>
 
 <script setup lang="ts">
@@ -68,12 +70,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, connectEvents } from './api/client'
 import AgentSettings from './components/AgentSettings.vue'
+import ChangePasswordDialog from './components/ChangePasswordDialog.vue'
 import { useAuthStore } from './stores/auth'
 import { useSettingsStore } from './stores/settings'
 import { useUiStore } from './stores/ui'
 import { identityAccounts as identityAccountsOf } from './utils/identity'
 import { errText } from './utils/format'
 
+const pwdOpen = ref(false)
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()

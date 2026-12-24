@@ -14,6 +14,8 @@ import re
 _CJK = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
 TRUNC_MARK_TAIL = "\n…（内容过长，已截断）…"
 TRUNC_MARK_HEAD = "…（内容过长，已截断）…\n"
+# 每次请求的协议 / 传输额外开销估算（角色包装、工具调用格式、服务端模板等），与消息条数无关
+PROTOCOL_OVERHEAD = 900
 
 
 def estimate_tokens(text: str) -> int:
@@ -27,6 +29,73 @@ def estimate_tokens(text: str) -> int:
 
 def messages_tokens(messages: list[dict]) -> int:
     return sum(estimate_tokens(str(m.get("content", ""))) + 6 for m in messages)
+
+
+def thinking_tokens_of(messages: list[dict]) -> int:
+    """最近一条带思考过程的助手消息的思考 token 估算。
+
+    四个对话框（草稿 / 协调者 / 专家 / 实验 Agent）都不会把 reasoning 发回上游，
+    因此思考不计入上下文占用的 used / parts，只作独立展示与输出预留使用。
+    """
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or (msg.get("role") or "") != "assistant":
+            continue
+        text = msg.get("reasoning")
+        if isinstance(text, str) and text.strip():
+            return estimate_tokens(text)
+    return 0
+
+
+def output_reserve(max_output_tokens: int, thinking_tokens: int = 0) -> int:
+    """输出预留：回答与思考共享同一份输出预算，取两者较大值（思考为 0 时即原值）。"""
+    return max(int(max_output_tokens or 0), int(thinking_tokens or 0))
+
+
+def input_tokens_estimate(messages: list[dict], tools: list[dict] | None = None) -> int:
+    """估算一次请求的输入 token：工具定义 JSON + 每条消息 content / tool_calls（+8）。"""
+    total = estimate_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        total += estimate_tokens(str(msg.get("content") or ""))
+        total += estimate_tokens(json.dumps(msg.get("tool_calls") or [], ensure_ascii=False))
+        total += 8
+    return total
+
+
+def context_overflow_message(window: int, input_tokens: int, output_reserve: int) -> str:
+    """输入 + 协议开销 + 输出预留超过窗口时返回可读错误，否则返回空串。"""
+    window = int(window or 0)
+    if window <= 0:
+        return ""
+    if int(input_tokens) + PROTOCOL_OVERHEAD + int(output_reserve) <= window:
+        return ""
+    return (
+        f"上下文仍超出窗口：估算输入 {int(input_tokens)} + 协议开销 {PROTOCOL_OVERHEAD} + "
+        f"输出预留 {int(output_reserve)} > 窗口 {window}。"
+        "请调大上下文窗口、调小最大输出，或清理历史。"
+    )
+
+
+def context_calc(
+    window: int, thinking: int, max_output: int, budget: int, ratio: float,
+) -> dict | None:
+    """界面「计算方式」说明：窗口 − 协议开销 − 输出预留 = 输入预算；无有效预算时返回 None。"""
+    window = int(window or 0)
+    budget = int(budget or 0)
+    if window <= 0 or budget <= 0:
+        return None
+    max_output = int(max_output or 0)
+    thinking = int(thinking or 0)
+    return {
+        "window": window,
+        "protocol": PROTOCOL_OVERHEAD,
+        "max_output": max_output,
+        "thinking": thinking,
+        "output_reserve": output_reserve(max_output, thinking),
+        "input_budget": budget,
+        "compact_ratio": float(ratio or 0),
+    }
 
 
 def clip_text(text: str, max_tokens: int, *, keep_tail: bool = False) -> str:

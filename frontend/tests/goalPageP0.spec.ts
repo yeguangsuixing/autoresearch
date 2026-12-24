@@ -185,6 +185,48 @@ describe('目标详情页 P0 信息密度优化', () => {
     wrapper.unmount()
   })
 
+  it('目标详情页展示本目标的后台活动审计，支持状态筛选与详情', async () => {
+    const auditCalls: string[] = []
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail({ mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url.startsWith('/goals/4/audit')) {
+        auditCalls.push(url)
+        return Promise.resolve({
+          items: [
+            { id: 1, created_at: '2026-12-24 17:00:00', category: 'dispatch', category_label: '派发', action: 'experiment.dispatch', status: 'ok', status_label: '成功', summary: '派发实验 #3', detail: { serial: 3 } },
+            { id: 2, created_at: '2026-12-24 17:01:00', category: 'dispatch', category_label: '派发', action: 'experiment.dispatch', status: 'error', status_label: '失败', summary: '派发失败：契约未通过', detail: {} },
+          ],
+          total: 2,
+          limit: 20,
+          offset: 0,
+        })
+      }
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    expect(auditCalls[0]).toContain('/goals/4/audit?limit=20&offset=0')
+    const panel = wrapper.find('[data-testid="goal-audit-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('派发实验 #3')
+    expect(panel.text()).toContain('派发失败：契约未通过')
+
+    // 详情可展开
+    await panel.find('[data-testid="goal-audit-row-1"] .audit-detail summary').trigger('click')
+    expect(panel.find('[data-testid="goal-audit-row-1"] .audit-detail pre').text()).toContain('"serial": 3')
+
+    // 状态筛选
+    await panel.find('[data-testid="goal-audit-status-error"]').trigger('click')
+    await flushPromises()
+    expect(auditCalls[auditCalls.length - 1]).toContain('status=error')
+    wrapper.unmount()
+  })
+
   it('实验槽位与时间线单独成卡片，并排在页面最底部', async () => {
     mockApi(goalDetail({ coordinator_events: eventsFixture() }))
     const wrapper = mount(ResearchView, { global: { stubs } })

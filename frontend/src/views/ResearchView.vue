@@ -695,6 +695,60 @@
           <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
     </section>
 
+    <section v-if="goal.mine" id="goal-audit" class="panel goal-audit-panel" data-testid="goal-audit-panel" style="margin-top: 14px">
+      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
+        <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台活动审计 · {{ auditTotal }} 条</h3>
+        <small class="muted">仅本目标的后台动作：派发、训练契约、数据繁衍、对话回合与失败退避等</small>
+      </div>
+      <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
+        <input
+          v-model="auditQuery"
+          type="text"
+          placeholder="搜索动作或摘要"
+          data-testid="goal-audit-search"
+          style="flex: 1; min-width: 200px"
+          @keyup.enter="loadAudit(true)"
+        />
+        <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
+        <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
+        <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
+        <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
+        <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
+          {{ auditLoading ? '加载中…' : '刷新' }}
+        </button>
+      </div>
+      <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
+      <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
+      <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
+        {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
+      </p>
+      <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
+        <table data-testid="goal-audit-table">
+          <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
+          <tbody>
+            <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
+              <td class="audit-nowrap">{{ a.created_at }}</td>
+              <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
+              <td class="audit-nowrap">{{ a.action }}</td>
+              <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
+              <td class="audit-summary">
+                <div>{{ a.summary }}</div>
+                <details v-if="auditDetailText(a)" class="audit-detail">
+                  <summary>详情</summary>
+                  <pre>{{ auditDetailText(a) }}</pre>
+                </details>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
+        <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
+        <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
+        <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
+      </div>
+    </section>
+
     <el-dialog v-model="directorOpen" title="与模型训练专家对话" width="min(960px, 96vw)" class="goal-director-dialog" append-to-body>
       <DirectorChatPanel v-if="directorOpen && goal.project_id" :project-id="goal.project_id" :goal-id="goal.id" />
     </el-dialog>
@@ -897,6 +951,54 @@ interface ChatTool {
 const md = MarkdownIt({ html: false, breaks: true })
 const chatPrompt = ref('')
 const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
+const AUDIT_PAGE = 20
+const auditEvents = ref<any[]>([])
+const auditTotal = ref(0)
+const auditOffset = ref(0)
+const auditStatus = ref('')
+const auditQuery = ref('')
+const auditLoading = ref(false)
+const auditError = ref('')
+let auditSeq = 0
+
+function setAuditStatus(status: string) {
+  auditStatus.value = status
+  void loadAudit(true)
+}
+
+function auditDetailText(a: any): string {
+  const detail = a?.detail
+  if (!detail || (typeof detail === 'object' && !Object.keys(detail).length)) return ''
+  try {
+    return JSON.stringify(detail, null, 2).slice(0, 2000)
+  } catch {
+    return String(detail)
+  }
+}
+
+async function loadAudit(reset = false, delta = 0) {
+  if (!goal.value?.mine) return
+  const seq = ++auditSeq
+  if (reset) auditOffset.value = 0
+  else auditOffset.value = Math.max(0, auditOffset.value + delta)
+  auditLoading.value = true
+  auditError.value = ''
+  try {
+    const params = new URLSearchParams({ limit: String(AUDIT_PAGE), offset: String(auditOffset.value) })
+    if (auditStatus.value) params.set('status', auditStatus.value)
+    if (auditQuery.value.trim()) params.set('q', auditQuery.value.trim())
+    const res = await api.get(`/goals/${goal.value.id}/audit?${params.toString()}`)
+    if (seq !== auditSeq) return
+    auditEvents.value = Array.isArray(res?.items) ? res.items : []
+    auditTotal.value = Number(res?.total) || 0
+    auditOffset.value = Number(res?.offset) || 0
+  } catch (e) {
+    if (seq !== auditSeq) return
+    auditError.value = errText(e)
+  } finally {
+    if (seq === auditSeq) auditLoading.value = false
+  }
+}
 const chatContext = ref<ContextUsage | null>(null)
 const chatCompression = ref<ChatCompression | null>(null)
 const chatCompressionSummary = computed(() => String(chatCompression.value?.summary || '').trim())
@@ -1283,6 +1385,7 @@ const GOAL_NAV = [
   { id: 'goal-conversation', label: '协调对话' },
   { id: 'goal-director', label: '专家对话' },
   { id: 'goal-events', label: '事件' },
+  { id: 'goal-audit', label: '审计' },
   { id: 'goal-slots', label: '槽位与时间线' },
 ]
 
@@ -1864,6 +1967,13 @@ async function init() {
   chatTools.value = []
   chatContext.value = null
   chatCompression.value = null
+  auditEvents.value = []
+  auditTotal.value = 0
+  auditOffset.value = 0
+  auditStatus.value = ''
+  auditQuery.value = ''
+  auditError.value = ''
+  auditSeq += 1
   chatError.value = ''
   chatInput.value = ''
   chatStreamText.value = ''
@@ -1877,6 +1987,7 @@ async function init() {
   tab.value = 'graph'
   mode.value = 'focus'
   await loadGoal(true)
+  if (goal.value?.mine) void loadAudit(true)
   void loadStrategy()
   void loadChat({ force: true })
   void checkBriefStatus(true)
@@ -2454,6 +2565,12 @@ async function confirmTerminate() {
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
 .goal-strategy-panel .strategy-board { margin-top: 10px; }
 .goal-events-panel ol { max-height: 320px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
+.goal-audit-panel .audit-nowrap { white-space: nowrap; }
+.goal-audit-panel .audit-summary { min-width: 220px; }
+.goal-audit-panel .audit-detail { margin-top: 4px; }
+.goal-audit-panel .audit-detail summary { cursor: pointer; color: #32588c; font-size: 12px; }
+.goal-audit-panel .audit-detail pre { margin: 4px 0 0; max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; }
+.goal-audit-panel button.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
 .goal-events-panel .event-group ul { max-height: none; overflow: visible; }
 .director-entry b { font-size: 14px; }
 [id^="goal-"] { scroll-margin-top: 70px; }

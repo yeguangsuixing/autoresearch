@@ -1174,7 +1174,7 @@ def test_modify_draft_uses_llm_and_rejects_cross_domain(client, h_admin1, app, i
 
 def test_draft_context_auto_compaction(client, h_admin1, app, install_llm, enable_roles):
     # 上下文窗口、压缩触发比例与保留条数都由用户 Agent 配置决定
-    configure_agent(client, h_admin1, context_tokens=5000, compact_keep_messages=2, compact_ratio=0.75)
+    configure_agent(client, h_admin1, context_tokens=12000, compact_keep_messages=2, compact_ratio=0.75)
     d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     # 直接写入一段很长的历史对话，触发自动压缩
     history = [{"role": "assistant", "content": "### 你好，我是 Orbit\n" + "请告诉我项目名称。" }]

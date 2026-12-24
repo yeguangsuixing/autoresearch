@@ -309,7 +309,8 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
 
 
 def _default_context(db: Session, goal, settings) -> dict:
-    from app.services.agent import _cfg, context_budget, resolve_options
+    from app.services.agent import _cfg, display_budget, resolve_options
+    from app.services.context import context_calc
 
     owner_id = None
     try:
@@ -324,11 +325,16 @@ def _default_context(db: Session, goal, settings) -> dict:
         total = 0
     ratio = float(opts.get("compact_ratio") or 0)
     max_out = int(opts.get("max_output_tokens") or 0)
-    budget = context_budget(total, 900 + max_out) if total > 0 else 0
+    budget, budget_error = display_budget(total, 900 + max_out) if total > 0 else (0, "")
     return {
         "total": total,
         "used": 0,
         "percent": 0.0,
+        # 最近一轮思考（输出侧展示，不计入 used / percent）；同时是回传字段白名单
+        "thinking_tokens": 0,
+        "budget": budget,
+        "error": budget_error,
+        "calc": context_calc(total, 0, max_out, budget, ratio),
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "compactions": 0,

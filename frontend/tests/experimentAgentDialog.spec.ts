@@ -342,6 +342,62 @@ describe('ExperimentAgentDialog 头部与状态', () => {
     expect(ctx.text()).toContain('已压缩 1 次')
   })
 
+  it('上下文行追加「上次思考 N tokens（输出）」，不改变占用百分比', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        events: [],
+        context: {
+          total: 32000,
+          used: 12000,
+          percent: 37.5,
+          compact_ratio: 0.75,
+          compact_trigger: 22000,
+          compactions: 1,
+          thinking_tokens: 900,
+        },
+      }),
+    )
+    const ctx = wrapper.find('[data-testid="exp-agent-context"]')
+    expect(ctx.text()).toContain('已用 12000/32000 tokens（37.5%）')
+    expect(ctx.text()).toContain('上次思考 900 tokens（输出）')
+
+    const plain = await mountDialogReady(makeTrace({ events: [] }))
+    expect(plain.find('[data-testid="exp-agent-context"]').text()).not.toContain('上次思考')
+  })
+
+  it('上下文行展示预算计算方式，缺少 calc 时隐藏', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        events: [],
+        context: {
+          total: 32000,
+          used: 12000,
+          percent: 37.5,
+          compact_ratio: 0.75,
+          compact_trigger: 22000,
+          compactions: 1,
+          budget: 29500,
+          calc: {
+            window: 32000,
+            protocol: 900,
+            max_output: 1600,
+            thinking: 900,
+            output_reserve: 1600,
+            input_budget: 29500,
+            compact_ratio: 0.75,
+          },
+        },
+      }),
+    )
+    const calc = wrapper.find('[data-testid="exp-agent-context-calc"]')
+    expect(calc.exists()).toBe(true)
+    expect(calc.text()).toContain('输出预留 max(1600, 900)')
+    expect(calc.text()).toContain('输入预算 29500')
+
+    const plain = await mountDialogReady(makeTrace({ events: [] }))
+    expect(plain.find('[data-testid="exp-agent-context-calc"]').exists()).toBe(false)
+  })
+
   it('无 serial 时标题为「实验 Agent」，done / error 状态标签正确', async () => {
     const w1 = await mountDialogReady(makeTrace({ status: 'done', events: [] }), { serial: null })
     expect(w1.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent')

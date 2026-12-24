@@ -142,19 +142,70 @@ const reviewOpen = ref(false)
 const reviewExp = ref(0)
 const baselineOpen = ref(false)
 const baselineGoal = ref<OverviewGoal | null>(null)
+const POLL_INTERVAL_MS = 2500
 let timer: number | undefined
 let firstLoaded = false
 let loadSeq = 0
+let activeController: AbortController | null = null
+let inFlight = false
+let pendingReload = false
+let disposed = false
+
+function clearTimer() {
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    timer = undefined
+  }
+}
+
+function pollingAllowed(): boolean {
+  return !document.hidden && !reportOpen.value && !reviewOpen.value
+}
+
+function scheduleNext() {
+  clearTimer()
+  if (disposed) return
+  timer = window.setTimeout(poll, POLL_INTERVAL_MS)
+}
+
+function poll() {
+  timer = undefined
+  if (disposed) return
+  if (!pollingAllowed()) {
+    scheduleNext()
+    return
+  }
+  if (inFlight) {
+    pendingReload = true
+    return
+  }
+  void load(false)
+}
 
 const emptyGraph = (id: number): GraphData => ({
   goal_id: id, mode: 'focus', nodes: [], edges: [], hist_count: 0, live_count: 0, ghost_count: 0, node_count: 0, hidden_count: 0,
 })
 
-async function load(initial = false) {
+async function load(initial = false, force = false) {
+  if (disposed) return
+  if (force) {
+    // New round (scope/user change): cancel the in-flight round and invalidate its seq.
+    pendingReload = false
+    activeController?.abort()
+    activeController = null
+    inFlight = false
+  } else if (inFlight) {
+    pendingReload = true
+    return
+  }
   const seq = ++loadSeq
+  const ctrl = new AbortController()
+  activeController = ctrl
+  inFlight = true
+  clearTimer()
   try {
-    const res = await api.get(`/overview?scope=${scope.value}`)
-    if (seq !== loadSeq) return
+    const res = await api.get(`/overview?scope=${scope.value}`, { signal: ctrl.signal })
+    if (seq !== loadSeq || disposed) return
     data.value = res
     if (!firstLoaded && res.goals?.length) {
       firstLoaded = true
@@ -168,20 +219,31 @@ async function load(initial = false) {
       if (!visibleIds.has(id)) continue
       if (!graphMap[id]) graphMap[id] = emptyGraph(id)
       try {
-        const g = await api.get(`/goals/${id}/graph?mode=focus`)
-        if (seq !== loadSeq) return
+        const g = await api.get(`/goals/${id}/graph?mode=focus`, { signal: ctrl.signal })
+        if (seq !== loadSeq || disposed) return
         graphMap[id] = g
       } catch {
-        if (seq !== loadSeq) return
+        if (seq !== loadSeq || disposed) return
         delete graphMap[id]
       }
     }
-    if (initial) loading.value = false
   } catch (e) {
-    if (seq !== loadSeq) return
+    if (seq !== loadSeq || disposed) return
     if (initial) {
-      loading.value = false
       ElMessage.error(errText(e))
+    }
+  } finally {
+    if (seq === loadSeq && !disposed) {
+      inFlight = false
+      activeController = null
+      if (initial) loading.value = false
+      if (pendingReload) {
+        pendingReload = false
+        if (pollingAllowed()) void load(false)
+        else scheduleNext()
+      } else {
+        scheduleNext()
+      }
     }
   }
 }
@@ -192,7 +254,7 @@ function setScope(s: string) {
   Object.keys(graphMap).forEach((k) => delete graphMap[Number(k)])
   firstLoaded = false
   loading.value = true
-  load(true)
+  load(true, true)
 }
 
 async function toggle(id: number) {
@@ -228,7 +290,10 @@ function openReview(expId: number) {
 
 function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
-  if (detail?.type === 'goal.updated' || detail?.type === 'project.updated') load()
+  if (detail?.type === 'goal.updated' || detail?.type === 'project.updated') {
+    if (inFlight) pendingReload = true
+    else void load(false)
+  }
 }
 
 watch(
@@ -241,21 +306,24 @@ watch(
     firstLoaded = false
     data.value = null
     loading.value = true
-    load(true)
+    load(true, true)
   },
 )
 
 onMounted(() => {
+  disposed = false
   loading.value = true
   load(true)
-  timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !reviewOpen.value) load()
-  }, 2500)
   window.addEventListener('orbit:event', onEvent)
 })
 
 onBeforeUnmount(() => {
-  if (timer) window.clearInterval(timer)
+  disposed = true
+  clearTimer()
+  activeController?.abort()
+  activeController = null
+  inFlight = false
+  pendingReload = false
   window.removeEventListener('orbit:event', onEvent)
 })
 </script>
