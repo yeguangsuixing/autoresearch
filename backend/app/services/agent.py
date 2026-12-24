@@ -2707,6 +2707,33 @@ def _draft_snapshot(draft, db: Session, user: User) -> dict:
     return dto
 
 
+def draft_system_prompt(db: Session, user_id: int, draft) -> str:
+    """草稿对话本轮使用的 system prompt（脱敏后用于展示）。"""
+    text = _draft_system_text(db, user_id, draft)
+    text = re.sub(
+        r"(?i)(?:api[ _-]?key|password|secret|token|authorization|密钥|密码)[\"']?\s*[:=：][^\n]*",
+        "[已脱敏]", text,
+    )
+    return re.sub(r"(?i)(?:bearer\s+|sk-|https?://[^/\s]*:)[^\s]+", "[已脱敏]", text)
+
+
+def draft_compression(draft) -> dict:
+    """草稿对话的压缩情况（与 summary_upto / context_summary 一致）。"""
+    history = _api_history(draft)
+    total = len(history)
+    upto = max(0, min(int(getattr(draft, "summary_upto", 0) or 0), total))
+    summary = str(getattr(draft, "context_summary", "") or "")
+    compacted = bool(summary and upto > 0)
+    return {
+        "compacted": compacted,
+        "dropped_messages": upto if compacted else 0,
+        "kept_messages": max(0, total - upto),
+        "summary_tokens": estimate_tokens(summary) if summary else 0,
+        "total_messages": total,
+        "summary": summary,
+    }
+
+
 def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict:
     """估算当前草稿对话的上下文占用（拆分口径与 _draft_rough_tokens / build_messages 一致）。
 

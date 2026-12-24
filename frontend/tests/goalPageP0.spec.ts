@@ -173,9 +173,11 @@ describe('目标详情页 P0 信息密度优化', () => {
     expect(events.find('[data-testid="event-filters"]').exists()).toBe(true)
     expect(chat.find('[data-testid="goal-events-panel"]').exists()).toBe(false)
 
-    // 专家对话默认只显示入口卡片，不加载面板
+    // 专家对话入口与战略同卡：按钮在战略卡片内，默认不加载面板
+    expect(strategy.find('[data-testid="goal-director-open"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="goal-director-chat"]').exists()).toBe(false)
     expect(wrapper.find('.dialog-stub').exists()).toBe(false)
-    await wrapper.find('[data-testid="goal-director-open"]').trigger('click')
+    await strategy.find('[data-testid="goal-director-open"]').trigger('click')
     const dialog = wrapper.find('.dialog-stub')
     expect(dialog.exists()).toBe(true)
     expect(dialog.text()).toContain('与模型训练专家对话')
@@ -196,7 +198,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     const html = wrapper.html()
     const slotsAt = html.indexOf('goal-slots-panel')
     expect(html.indexOf('goal-events-panel')).toBeLessThan(slotsAt)
-    expect(html.indexOf('goal-director-chat')).toBeLessThan(slotsAt)
+    expect(html.indexOf('goal-strategy-panel')).toBeLessThan(slotsAt)
     wrapper.unmount()
   })
 

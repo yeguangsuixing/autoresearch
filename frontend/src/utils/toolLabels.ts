@@ -32,6 +32,14 @@ const TOOL_LABELS: Record<string, string> = {
   // 训练契约
   validate_training_contract: '校验训练契约',
   write_training_contract_file: '写入契约文件',
+  // 项目筹备对话
+  ask_user: '询问用户',
+  read_profile: '读取项目档案',
+  delete_test_set: '删除测试集',
+  read_training_env: '读取运行环境',
+  list_training_envs: '列出运行环境',
+  bind_training_env: '绑定运行环境',
+  configure_training_env: '配置运行环境',
 }
 
 export function toolLabel(name?: string | null): string {
@@ -47,6 +55,8 @@ export function toolIcon(name?: string | null): string {
   if (key === 'start_experiment' || key === 'start_data_breeding') return '▶'
   if (key === 'list_data_breeding') return '🌱'
   if (key === 'validate_training_contract') return '✓'
+  if (key === 'ask_user') return '❝'
+  if (key === 'bind_training_env' || key === 'configure_training_env') return '⚙'
   if (key.startsWith('write_') || key.startsWith('update_') || key === 'edit_file') return '✎'
   if (key.startsWith('read_') || key === 'list_goals') return '☰'
   if (key.startsWith('get_') || key === 'search_files') return '⌕'

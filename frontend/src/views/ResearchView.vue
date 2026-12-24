@@ -553,7 +553,10 @@
     <section id="goal-strategy" class="panel goal-strategy-panel" data-testid="goal-strategy-panel" style="margin-top: 14px">
       <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
         <h3 style="margin: 0">◈ 研究战略</h3>
-        <small class="muted">模型训练专家结合本目标历史实验与方向台账生成；后续派发会参考其中的方向与避免事项。</small>
+        <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
+          <small class="muted">模型训练专家结合本目标历史实验与方向台账生成；后续派发会参考其中的方向与避免事项。</small>
+          <button class="small" data-testid="goal-director-open" @click="directorOpen = true">与模型训练专家对话</button>
+        </div>
       </div>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
           <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
@@ -682,15 +685,6 @@
           <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
     </section>
 
-    <section v-if="goal.project_id" id="goal-director" class="panel director-entry" data-testid="goal-director-chat" style="margin-top: 14px">
-      <div class="between" style="align-items: center; gap: 10px; flex-wrap: wrap">
-        <div>
-          <b>◈ 与模型训练专家对话</b>
-          <div><small class="muted">项目级战略对话 · 可讨论研究方向、假设、停滞与下一步思路</small></div>
-        </div>
-        <button class="small" data-testid="goal-director-open" @click="directorOpen = true">打开专家对话</button>
-      </div>
-    </section>
     <el-dialog v-model="directorOpen" title="与模型训练专家对话" width="min(960px, 96vw)" class="goal-director-dialog" append-to-body>
       <DirectorChatPanel v-if="directorOpen && goal.project_id" :project-id="goal.project_id" :goal-id="goal.id" />
     </el-dialog>

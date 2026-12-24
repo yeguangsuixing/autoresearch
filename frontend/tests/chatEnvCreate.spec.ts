@@ -325,6 +325,43 @@ describe('ChatView 新建并绑定运行环境', () => {
     wrapper.unmount()
   })
 
+  it('展示可调用工具、系统提示词与压缩情况', async () => {
+    const state: MountState = {
+      draft: draftDto({
+        system_prompt: '你是项目筹备助手，负责把用户需求整理成项目档案。',
+        available_tools: [
+          { name: 'ask_user', description: '向用户提出一个待回答的问题', parameters: { type: 'object', properties: { question: { type: 'string' } } } },
+          { name: 'update_profile', description: '更新项目档案字段', parameters: {} },
+        ],
+        compression: {
+          compacted: true,
+          dropped_messages: 12,
+          kept_messages: 6,
+          summary_tokens: 240,
+          total_messages: 18,
+          summary: '较早对话压缩摘录：已确认项目名称与任务',
+        },
+      }),
+      envs: [],
+    }
+    const wrapper = await mountChat(state)
+
+    expect(wrapper.find('[data-testid="chat-agent-info"]').exists()).toBe(true)
+    const tools = wrapper.find('[data-testid="chat-agent-tools"]')
+    expect(tools.text()).toContain('可用工具（2）')
+    expect(tools.find('.tool-title').text()).toBe('询问用户')
+    expect(tools.text()).toContain('ask_user')
+
+    expect(wrapper.find('[data-testid="chat-agent-system-prompt-text"]').text()).toContain('你是项目筹备助手')
+
+    const comp = wrapper.find('[data-testid="chat-compression"]')
+    expect(comp.exists()).toBe(true)
+    expect(comp.find('[data-testid="chat-compression-status"]').text()).toContain('精简 12 条')
+    await comp.find('[data-testid="chat-compression-summary"] summary').trigger('click')
+    expect(comp.find('[data-testid="chat-compression-summary-text"]').text()).toContain('已确认项目名称')
+    wrapper.unmount()
+  })
+
   it('从测试环境区域新建时表单预选「测试环境」类型', async () => {
     const state: MountState = { draft: draftDto(), envs: [] }
     const wrapper = await mountChat(state)
