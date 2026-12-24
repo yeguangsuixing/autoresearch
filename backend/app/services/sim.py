@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.base import local_str, to_local, utcnow
-from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project
+from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
 from app.services import controls, experiment_trace
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
@@ -1217,7 +1217,42 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     return view
 
 
+def dispatch_blockers(session: Session, goal: Goal) -> list[str]:
+    """返回“为什么现在派发不出去”的具体原因；空列表表示没有已知阻塞。"""
+    project = goal.project
+    exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
+    live = [e for e in exps if e.state == "running"]
+    limit = goal.n
+    env = session.get(TrainingEnv, project.env_id) if project and project.env_id else None
+    if env is not None and isinstance(env.max_parallel, int) and env.max_parallel > 0:
+        limit = min(limit, env.max_parallel)
+    reasons: list[str] = []
+    if goal.state != "研究中":
+        reasons.append(f"目标状态为「{goal.state}」")
+    pending = controls.pending_action(goal.id)
+    if pending:
+        reasons.append(f"目标有排队操作「{pending}」")
+    if len(live) >= limit:
+        reasons.append(f"并发已满（运行中 {len(live)} / 上限 {limit}）")
+    used = {e.slot for e in live} | set(goal.held or [])
+    free = [s for s in range(1, int(goal.n or 0) + 1) if s not in used]
+    if not free:
+        held = sorted(goal.held or [])
+        reasons.append(f"没有可用槽位（冻结槽位 {held or '无'}）")
+    wait = _decision_wait.get(goal.id)
+    if wait and wait[1] > time.monotonic():
+        reasons.append(f"协调者刚决定暂不派发（约 {max(1, int(wait[1] - time.monotonic()))} 秒后复核）")
+    remote_until = _REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0)
+    if remote_until > time.monotonic():
+        reasons.append(f"远端派发失败退避中（约 {max(1, int(remote_until - time.monotonic()))} 秒后重试）")
+    dispatch_until = _DISPATCH_BACKOFF.get(goal.id, 0.0)
+    if dispatch_until > time.monotonic():
+        reasons.append(f"协调者派发失败退避中（约 {max(1, int(dispatch_until - time.monotonic()))} 秒后重试）")
+    return reasons
+
+
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
+
               raise_on_agent_error: bool = False, respect_hold: bool = True) -> int:
     """按并发补齐在途实验。
 
@@ -1236,6 +1271,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
     project = project or goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    if not respect_hold:
+        _decision_wait.pop(goal.id, None)  # 显式派发（用户 / 协调者工具）覆盖“暂不派发”决策
     if respect_hold and goal.dispatch_hold_until is not None:
         if utcnow() < goal.dispatch_hold_until:
             return 0
@@ -2035,8 +2072,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         {"type": "p", "text": "指标目标：" + ("；".join(target_parts) if target_parts else "未设置指标目标阈值")},
         {"type": "p", "text": "目标条件：" + ("；".join(cond_texts) if cond_texts else "未设置")},
         {"type": "p", "text": f"测试集：{test_desc}"},
-        {"type": "p", "text": f"人工指导：{guide_txt}"},
-        {"type": "p", "text": f"目标说明（brief）：{brief_txt}"},
+        {"type": "md", "title": "人工指导", "text": guide_txt},
+        {"type": "md", "title": "目标说明（brief）", "text": brief_txt},
     ]
     if idea:
         title = str(idea.get("title") or "").strip() or direction_label

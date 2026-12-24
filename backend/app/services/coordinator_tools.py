@@ -10,7 +10,7 @@ from app.models import AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director
 from app.services.locks import with_goal_lock
-from app.services.sim import fill_goal, metric_names
+from app.services.sim import dispatch_blockers, fill_goal, metric_names
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
@@ -246,7 +246,11 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
     added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False)
     db.commit()
     if added <= 0:
-        return True, "当前没有空闲槽位或派发条件未满足，未派发", json.dumps({"added": 0})
+        blockers = dispatch_blockers(db, goal)
+        if not blockers:
+            blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
+        detail = "；".join(blockers)
+        return True, f"未派发：{detail}", json.dumps({"added": 0, "blockers": blockers}, ensure_ascii=False)
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     serials = list(range(before + 1, goal.serial + 1))
     return True, f"已派发 {added} 个实验：{'、'.join('#%d' % s for s in serials)}", json.dumps({"added": added, "serials": serials})
