@@ -2063,7 +2063,12 @@ async function onRedispatch() {
 
 function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
-  if (!goal.value || detail?.goal_id !== goal.value.id) return
+  if (!goal.value) return
+  if (detail?.type === 'project.strategy' && detail?.project_id === goal.value.project_id) {
+    void loadStrategy(true)
+    return
+  }
+  if (detail?.goal_id !== goal.value.id) return
   if (detail?.type === 'goal.error') {
     const msg = detail.detail || '操作失败'
     error.value = msg

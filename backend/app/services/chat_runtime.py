@@ -305,11 +305,15 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             return
 
 
-def director_initial_params(project_id: int, text: str) -> dict:
+def director_initial_params(project_id: int, text: str, goal_id: int | None = None) -> dict:
     """项目级研究总监新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
     from app.services import research_director_chat as director_chat
 
-    return {"text": text, "tokens": [director_chat._pending_add(project_id, "user", text)]}
+    return {
+        "text": text,
+        "tokens": [director_chat._pending_add(project_id, "user", text)],
+        "goal_id": goal_id,
+    }
 
 
 def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
@@ -317,6 +321,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
     app_state = ctx["app_state"]
     project_id = ctx["project_id"]
+    goal_id = params.get("goal_id") if params.get("goal_id") is not None else ctx.get("goal_id")
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
     if text and not tokens:
@@ -335,6 +340,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 db2, u, project_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
+                current_goal_id=goal_id,
             ):
                 yield ev
         except HTTPException as exc:
