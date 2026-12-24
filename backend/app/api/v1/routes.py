@@ -266,6 +266,7 @@ def _draft_test_env(db: Session, draft, project: Project | None) -> TrainingEnv 
 
 def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
     from app.services import agent as agent_svc
+    from app.services import experiment_trace
 
     project = db.get(Project, draft.project_id) if draft.project_id else None
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
@@ -274,6 +275,9 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
     dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
     dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
     dto["context"] = agent_svc.draft_context_usage(db, draft.user_id, draft, settings)
+    dto["system_prompt"] = agent_svc.draft_system_prompt(db, draft.user_id, draft)
+    dto["available_tools"] = experiment_trace.tool_manifest(agent_svc.DRAFT_TOOLS)
+    dto["compression"] = agent_svc.draft_compression(draft)
     return dto
 
 

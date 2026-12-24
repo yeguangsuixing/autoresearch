@@ -122,7 +122,36 @@
             </div>
             <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
           </div>
+          <div v-if="draftTools.length || draftSystemPrompt" class="chat-agent-info" data-testid="chat-agent-info">
+            <details v-if="draftTools.length" data-testid="chat-agent-tools">
+              <summary>可用工具（{{ draftTools.length }}） · 工具清单</summary>
+              <ToolList :tools="draftTools" />
+            </details>
+            <details v-if="draftSystemPrompt" data-testid="chat-agent-system-prompt">
+              <summary>系统提示词</summary>
+              <pre data-testid="chat-agent-system-prompt-text">{{ draftSystemPrompt }}</pre>
+            </details>
+          </div>
           <ContextMeter :usage="draft.context" :compacting="compacting" :disabled="sending" @compact="compactContext" />
+          <div v-if="draftCompression" class="chat-compression" data-testid="chat-compression">
+            <div class="chat-compression-head">
+              <b>压缩情况</b>
+              <span
+                class="chat-compression-status"
+                :class="{ compacted: draftCompression.compacted }"
+                data-testid="chat-compression-status"
+              >{{ draftCompressionText }}</span>
+            </div>
+            <details
+              v-if="draftCompression.compacted || draftCompressionSummary"
+              class="chat-compression-details"
+              data-testid="chat-compression-summary"
+            >
+              <summary>查看压缩摘要</summary>
+              <pre v-if="draftCompressionSummary" data-testid="chat-compression-summary-text">{{ draftCompressionSummary }}</pre>
+              <small v-else class="muted" data-testid="chat-compression-summary-empty">暂无压缩摘要正文</small>
+            </details>
+          </div>
           <p v-if="compactError" class="failure-box" role="alert" data-testid="chat-compact-error">{{ compactError }}</p>
           <small v-if="sending" class="queue-hint" data-testid="chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <textarea
@@ -475,6 +504,7 @@ import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest, va
 import type { ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
+import ToolList from '../components/ToolList.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
@@ -561,6 +591,22 @@ const sending = ref(false)
 const confirming = ref(false)
 const compacting = ref(false)
 const compactError = ref('')
+const draftTools = computed<any[]>(() => (Array.isArray(draft.value?.available_tools) ? draft.value.available_tools : []))
+const draftSystemPrompt = computed(() => String(draft.value?.system_prompt || ''))
+const draftCompression = computed<any>(() => draft.value?.compression || null)
+const draftCompressionSummary = computed(() => String(draftCompression.value?.summary || '').trim())
+const draftCompressionText = computed(() => {
+  const c = draftCompression.value
+  if (!c) return ''
+  const kept = Number(c.kept_messages || 0)
+  const total = Number(c.total_messages || 0)
+  if (c.compacted) {
+    const dropped = Number(c.dropped_messages || 0)
+    const summaryTokens = Number(c.summary_tokens || 0)
+    return `已压缩：精简 ${dropped} 条，保留 ${kept} 条，摘要 ${summaryTokens} tokens（共 ${total} 条）`
+  }
+  return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
+})
 const lastPrompt = ref('')
 const rowsOpen = ref(false)
 const testOpen = ref(false)
@@ -1523,6 +1569,18 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 .composer .between,
+.chat-agent-info { margin: 6px 0; padding: 5px 10px; background: #f5f8fd; border-radius: 10px; font-size: 12.5px; }
+.chat-agent-info summary { cursor: pointer; color: #32588c; padding: 4px 0; }
+.chat-agent-info pre { max-height: 26vh; overflow: auto; white-space: pre-wrap; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 6px 0; }
+.chat-compression { margin: 6px 0; padding: 7px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; font-size: 12px; color: #42546c; }
+.chat-compression-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.chat-compression-head b { font-size: 12px; color: #1c2f4a; }
+.chat-compression-status { color: #52657d; overflow-wrap: anywhere; }
+.chat-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
+.chat-compression-details { margin-top: 5px; }
+.chat-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
+.chat-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+
 .chat-side > .between {
   gap: 8px;
   align-items: center;

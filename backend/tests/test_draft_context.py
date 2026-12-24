@@ -93,6 +93,16 @@ def test_draft_context_usage_unconfigured_and_configured(client, h_admin1):
     r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
     assert r.status_code == 200, r.text
     d = r.json()
+    # 运行信息：系统提示词、可调用工具与压缩情况
+    assert d["system_prompt"] and "项目" in d["system_prompt"]
+    tool_names = {t["name"] for t in d["available_tools"]}
+    assert {"update_profile", "read_profile", "ask_user", "run_bash"} <= tool_names
+    assert all(t["description"] for t in d["available_tools"])
+    comp = d["compression"]
+    assert comp["compacted"] is False and comp["dropped_messages"] == 0
+    assert comp["kept_messages"] == comp["total_messages"]
+    assert comp["summary"] == "" and comp["summary_tokens"] == 0
+
     ctx = d["context"]
     assert ctx["configured"] is False and ctx["total"] == 0
     assert ctx["percent"] == 0.0 and ctx["used"] == sum(p["tokens"] for p in ctx["parts"])
