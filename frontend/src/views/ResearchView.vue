@@ -142,18 +142,7 @@
         <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
           <details v-if="chatTools.length" data-testid="goal-chat-tools">
             <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
-            <ul class="tool-list">
-              <li v-for="tool in chatTools" :key="tool.name" class="tool-item">
-                <span class="tool-ico" aria-hidden="true">{{ toolIcon(tool.name) }}</span>
-                <div class="tool-body">
-                  <div class="tool-head">
-                    <b class="tool-title">{{ chatToolName(tool.name) }}</b>
-                    <code class="tool-id">{{ tool.name }}</code>
-                  </div>
-                  <p class="tool-desc">{{ tool.description }}</p>
-                </div>
-              </li>
-            </ul>
+            <ToolList :tools="chatTools" />
           </details>
           <details v-if="chatPrompt.trim()" data-testid="goal-chat-system-prompt">
             <summary>系统提示词</summary>
@@ -723,6 +712,8 @@ import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
+import { toolLabel } from '../utils/toolLabels'
+import ToolList from '../components/ToolList.vue'
 import {
   conditionActualFromMetrics,
   conditionChipClass,
@@ -1183,42 +1174,8 @@ function toolArgsJson(t: { args?: any; argsText?: string }): string {
   return String(t.argsText || '').slice(0, 4000)
 }
 
-const CHAT_TOOL_LABELS: Record<string, string> = {
-  list_files: '列出文件',
-  read_file: '读取文件',
-  search_files: '搜索文件',
-  run_bash: '执行命令',
-  get_experiments: '查询实验',
-  get_agent_messages: '查看 Agent 消息',
-  start_experiment: '立即派发实验',
-  stop_experiment: '停止实验',
-  freeze_slot: '冻结槽位',
-  release_slot: '解冻槽位',
-  read_guidance: '读取方向指导',
-  write_guidance: '更新方向指导',
-  read_strategy: '读取研究战略',
-  read_plan: '读取本目标计划',
-  write_plan: '更新研究计划',
-  read_project_config: '读取项目档案',
-  update_project_config: '修改项目档案',
-  list_data_breeding: '查看数据繁衍',
-  start_data_breeding: '启动数据繁衍',
-}
-
 function chatToolName(name: string) {
-  return CHAT_TOOL_LABELS[name] || name
-}
-
-function toolIcon(name: string) {
-  if (name === 'freeze_slot') return '❄'
-  if (name === 'release_slot') return '☀'
-  if (name === 'stop_experiment') return '⏹'
-  if (name === 'start_experiment' || name === 'start_data_breeding') return '▶'
-  if (name === 'write_guidance' || name === 'write_plan' || name === 'update_project_config') return '✎'
-  if (name === 'read_guidance' || name === 'read_plan' || name === 'read_strategy' || name === 'read_project_config') return '☰'
-  if (name === 'run_bash' || name === 'list_files' || name === 'read_file' || name === 'search_files') return '⌘'
-  if (name === 'list_data_breeding') return '🌱'
-  return '⚙'
+  return toolLabel(name)
 }
 
 function describeChatToolArgs(ev: any): string {
@@ -2174,50 +2131,7 @@ async function confirmTerminate() {
 <style scoped>
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
-.chat-info ul, .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
-.chat-info ul { padding-left: 18px; }
-.chat-info ul.tool-list {
-  list-style: none;
-  padding: 2px 2px 4px;
-  display: grid;
-  gap: 8px;
-}
-.tool-list .tool-item {
-  display: flex;
-  gap: 10px;
-  padding: 9px 11px;
-  border: 1px solid #e2ebf6;
-  border-radius: 10px;
-  background: #fff;
-  transition: border-color .15s, box-shadow .15s;
-}
-.tool-list .tool-item:hover { border-color: #c4d9f6; box-shadow: 0 2px 10px -8px rgba(20, 60, 120, .5); }
-.tool-list .tool-ico {
-  flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 7px;
-  background: #eaf2ff;
-  color: #1d6ff2;
-  font-size: 13px;
-  line-height: 1;
-}
-.tool-list .tool-body { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.tool-list .tool-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.tool-list .tool-title { font-size: 13px; color: #1c2f4a; }
-.tool-list .tool-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: #7b8ca6;
-  background: #f4f7fc;
-  border: 1px solid #e6edf7;
-  border-radius: 5px;
-  padding: 0 5px;
-}
-.tool-list .tool-desc { margin: 0; color: #5c6f8a; font-size: 12px; line-height: 1.6; }
+.chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
 .chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }

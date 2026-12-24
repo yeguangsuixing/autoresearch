@@ -659,6 +659,7 @@ describe('ExperimentAgentDialog 运行信息', () => {
     const tools = panel.findAll('[data-testid="exp-agent-tool-item"]')
     expect(tools.length).toBe(2)
     expect(tools[0].text()).toContain('run_bash')
+    expect(tools[0].find('.tool-title').text()).toBe('执行命令')
     expect(tools[0].text()).toContain('执行 shell 命令')
     const paramsDetails = tools[0].find('[data-testid="exp-agent-tool-params"]')
     expect(paramsDetails.exists()).toBe(true)

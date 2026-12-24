@@ -1,0 +1,56 @@
+/** 工具名称与图标：协调者、模型训练专家、实验 Agent 共用同一套中文名。 */
+const TOOL_LABELS: Record<string, string> = {
+  // 实验与槽位
+  start_experiment: '立即派发实验',
+  stop_experiment: '停止实验',
+  freeze_slot: '冻结槽位',
+  release_slot: '解冻槽位',
+  get_experiments: '查询实验',
+  get_agent_messages: '查看 Agent 消息',
+  // 计划、指导与战略
+  read_guidance: '读取方向指导',
+  write_guidance: '更新方向指导',
+  read_plan: '读取本目标计划',
+  write_plan: '更新研究计划',
+  read_strategy: '读取研究战略',
+  write_strategy: '写入研究战略',
+  // 项目与数据
+  read_project_config: '读取项目档案',
+  update_project_config: '修改项目档案',
+  list_data_breeding: '查看数据繁衍',
+  start_data_breeding: '启动数据繁衍',
+  // 模型训练专家
+  list_goals: '列出研究目标',
+  get_goal_experiments: '查询目标实验',
+  // 文件与命令
+  list_files: '列出文件',
+  read_file: '读取文件',
+  search_files: '搜索文件',
+  write_file: '写入文件',
+  edit_file: '编辑文件',
+  run_bash: '执行命令',
+  // 训练契约
+  validate_training_contract: '校验训练契约',
+  write_training_contract_file: '写入契约文件',
+}
+
+export function toolLabel(name?: string | null): string {
+  const key = String(name || '')
+  return TOOL_LABELS[key] || key || '工具调用'
+}
+
+export function toolIcon(name?: string | null): string {
+  const key = String(name || '')
+  if (key === 'freeze_slot') return '❄'
+  if (key === 'release_slot') return '☀'
+  if (key === 'stop_experiment') return '⏹'
+  if (key === 'start_experiment' || key === 'start_data_breeding') return '▶'
+  if (key === 'list_data_breeding') return '🌱'
+  if (key === 'validate_training_contract') return '✓'
+  if (key.startsWith('write_') || key.startsWith('update_') || key === 'edit_file') return '✎'
+  if (key.startsWith('read_') || key === 'list_goals') return '☰'
+  if (key.startsWith('get_') || key === 'search_files') return '⌕'
+  if (key === 'list_files') return '▤'
+  if (key === 'run_bash') return '⌘'
+  return '⚙'
+}
