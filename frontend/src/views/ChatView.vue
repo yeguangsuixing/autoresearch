@@ -236,6 +236,34 @@
               {{ draftHasEnv ? '测试环境：与运行环境相同' : '测试环境：未单独配置（与运行环境相同）' }}
             </div>
           </div>
+          <div class="profile-sec" data-testid="chat-breed-env-line">
+            <div class="profile-sec-head">
+              <b>繁衍环境</b>
+              <span class="row" style="gap: 6px; align-items: center">
+                <span class="profile-tag" data-testid="chat-breed-env-count">{{ draftBreedEnvIds.length ? `已选 ${draftBreedEnvIds.length} 台` : '未绑定' }}</span>
+                <small v-if="breedEnvSaving" class="env-picker-hint" data-testid="chat-breed-env-saving">保存中…</small>
+              </span>
+            </div>
+            <small class="profile-note" style="display: block">可绑定多台繁衍环境并行执行数据繁衍任务，不绑定不影响训练与测试环境。</small>
+            <div v-if="!envs.length && !envsError" class="profile-note" data-testid="chat-breed-env-empty">暂无可用运行环境，请先在环境管理页新建运行环境。</div>
+            <div v-else-if="envs.length" class="breed-env-options" data-testid="chat-breed-env-options">
+              <label v-for="e in envs" :key="e.id" class="breed-env-option" :data-testid="'chat-breed-env-option-' + e.id">
+                <input
+                  type="checkbox"
+                  :checked="draftBreedEnvIds.includes(e.id)"
+                  :disabled="breedEnvSaving"
+                  @change="onBreedEnvToggle(e.id, $event)"
+                />
+                <span>
+                  <b>{{ e.name }}</b>
+                  <small class="muted">{{ e.username }}@{{ e.host }}</small>
+                </span>
+              </label>
+            </div>
+            <div v-if="draftBreedEnvIds.length" class="profile-note" data-testid="chat-breed-env-names">
+              已绑定：{{ draftBreedEnvNames.join('、') }}
+            </div>
+          </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
@@ -395,7 +423,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, listTrainingEnvs, streamGet, streamRequest } from '../api/client'
+import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest } from '../api/client'
 import type { TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
@@ -496,6 +524,97 @@ const testEnvSaving = ref(false)
 const envDialogOpen = ref(false)
 const envDialogRole = ref<'training' | 'test'>('training')
 const envBindPending = ref(false)
+// 繁衍环境（草稿阶段多选）：以 draft.breed_env_ids 为准
+const breedEnvSaving = ref(false)
+const draftBreedEnvIds = computed<number[]>(() => {
+  const raw = draft.value?.breed_env_ids
+  if (!Array.isArray(raw)) return []
+  const out: number[] = []
+  for (const v of raw) {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n)
+  }
+  return out
+})
+const draftBreedEnvNames = computed<string[]>(() => {
+  const d = draft.value
+  if (!d) return []
+  const names = new Map<number, string>()
+  if (Array.isArray(d.breed_envs)) {
+    for (const e of d.breed_envs) {
+      const id = Number(e?.id)
+      if (Number.isInteger(id) && id > 0 && e?.name) names.set(id, String(e.name))
+    }
+  }
+  for (const e of envs.value) {
+    if (e && e.id && e.name) names.set(e.id, e.name)
+  }
+  return draftBreedEnvIds.value.map((id) => names.get(id) || `环境 #${id}`)
+})
+
+function orderBreedEnvIds(ids: number[]): number[] {
+  const set = new Set(ids)
+  const out: number[] = []
+  for (const e of envs.value) {
+    if (set.has(e.id)) {
+      out.push(e.id)
+      set.delete(e.id)
+    }
+  }
+  for (const id of ids) {
+    if (set.has(id)) {
+      out.push(id)
+      set.delete(id)
+    }
+  }
+  return out
+}
+
+async function onBreedEnvToggle(id: number, event: Event) {
+  const el = event.target as HTMLInputElement | null
+  const current = draft.value
+  if (!current) return
+  const prev = draftBreedEnvIds.value
+  if (breedEnvSaving.value) {
+    if (el) el.checked = prev.includes(id)
+    return
+  }
+  const has = prev.includes(id)
+  const checked = el ? !!el.checked : !has
+  if (checked === has) return
+  const next = orderBreedEnvIds(checked ? [...prev, id] : prev.filter((x) => x !== id))
+  const draftId = current.id
+  breedEnvSaving.value = true
+  // 乐观更新勾选状态；失败时回滚
+  current.breed_env_ids = next
+  try {
+    const res = await bindDraftBreedEnvs(draftId, next)
+    if (!draft.value || draft.value.id !== draftId) return
+    if (
+      res &&
+      typeof res === 'object' &&
+      res.id === draftId &&
+      Array.isArray(res.messages) &&
+      Array.isArray(res.values) &&
+      'breed_env_ids' in res
+    ) {
+      const prevContext = draft.value.context
+      draft.value = res
+      if (!draft.value.context && prevContext) draft.value.context = prevContext
+    } else if (res && typeof res === 'object' && Array.isArray((res as any).breed_env_ids)) {
+      draft.value = { ...draft.value, breed_env_ids: (res as any).breed_env_ids }
+    }
+    ElMessage.success(next.length ? '繁衍环境已更新' : '已解绑全部繁衍环境')
+  } catch (e) {
+    if (draft.value && draft.value.id === draftId) {
+      draft.value = { ...draft.value, breed_env_ids: prev }
+    }
+    if (el) el.checked = prev.includes(id)
+    ElMessage.error(errText(e))
+  } finally {
+    breedEnvSaving.value = false
+  }
+}
 
 // 历史提问卡片展开状态（key：assistant tool_call id / tool 消息 tool_call_id 或消息索引）
 const expandedAsks = ref<Record<string, boolean>>({})
@@ -1316,5 +1435,28 @@ onBeforeUnmount(() => {
 }
 .profile-sec-head button {
   margin-left: 8px;
+}
+.breed-env-options {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+}
+.breed-env-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid #e8eef6;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  min-width: 0;
+}
+.breed-env-option span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: baseline;
+  min-width: 0;
 }
 </style>

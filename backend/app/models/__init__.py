@@ -107,6 +107,9 @@ class Project(Base):
     env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     # 单独绑定的测试环境（测试集所在机器）；为空表示测试环境与训练环境相同
     test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
+    # 绑定的繁衍环境（TrainingEnv id 列表，按项目绑定顺序保存；独立于训练环境与测试环境）
+    # 仅 nullable 无默认值，旧库启动时由 db/session.py 的 _add_missing_columns 自动补列
+    breed_env_ids = Column(JSON, nullable=True)
     name = Column(String(200), nullable=False)
     domain = Column(Integer, nullable=False, default=0)  # 0 视觉, 1 声学, 2 通用（按任务自动匹配的指标模板）
     # 任务类型键：vision / acoustic / generic / wake_word / asr（为空时由 task/domain 推导）
@@ -186,6 +189,8 @@ class ConversationDraft(Base):
     env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     # 单独绑定的测试环境；为空表示测试环境与训练环境相同
     test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
+    # 草稿阶段绑定的繁衍环境（TrainingEnv id 列表，按绑定顺序）；modify 草稿创建时复制项目当前值
+    breed_env_ids = Column(JSON, nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)

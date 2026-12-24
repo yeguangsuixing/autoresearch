@@ -294,6 +294,51 @@ def get_env(db: Session, user_id: int, env_id: int) -> TrainingEnv:
     return env
 
 
+# ---------------------------------------------------------------- 繁衍环境 id 列表工具
+def normalize_env_ids(raw) -> list[int]:
+    """规范环境 id 列表：只保留正整数，去重并保持原顺序（读取旧数据 / JSON 时容错，不抛异常）。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def valid_envs_for_owner(db: Session, owner_id: int, raw_ids) -> list[TrainingEnv]:
+    """按 raw_ids 顺序返回有效环境（存在且 owner_id 匹配），自动忽略无效 / 他人 / 重复 id。"""
+    ids = normalize_env_ids(raw_ids)
+    if not ids:
+        return []
+    rows = db.scalars(
+        select(TrainingEnv).where(TrainingEnv.id.in_(ids), TrainingEnv.owner_id == owner_id)
+    ).all()
+    by_id = {e.id: e for e in rows}
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def clean_submitted_env_ids(db: Session, user_id: int, raw_ids) -> list[int]:
+    """校验并规范用户提交的 env id 列表：类型错误 422，不存在或他人的环境 404；去重并保持提交顺序。"""
+    if not isinstance(raw_ids, (list, tuple)):
+        raise HTTPException(status_code=422, detail="env_ids 必须是环境 id 数组")
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise HTTPException(status_code=422, detail="env_ids 必须是环境 id 数组")
+        if item in seen:
+            continue
+        seen.add(item)
+        get_env(db, user_id, item)  # 不存在或属于他人 -> 404
+        out.append(item)
+    return out
+
+
 def create_env(db: Session, user: User, payload: dict, *, secret: str | None = None) -> TrainingEnv:
     key = _secret(secret)
     payload = payload or {}
@@ -414,6 +459,15 @@ def delete_env(db: Session, user: User, env_id: int) -> None:
         draft.env_id = None
     for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.test_env_id == env.id)).all():
         draft.test_env_id = None
+    # 繁衍环境是多选 JSON 列表：移除该环境 id 并保留其余绑定顺序（赋新 list 以触发 JSON 列变更检测）
+    for project in db.scalars(select(Project).where(Project.breed_env_ids.is_not(None))).all():
+        ids = normalize_env_ids(project.breed_env_ids)
+        if env.id in ids:
+            project.breed_env_ids = [i for i in ids if i != env.id]
+    for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.breed_env_ids.is_not(None))).all():
+        ids = normalize_env_ids(draft.breed_env_ids)
+        if env.id in ids:
+            draft.breed_env_ids = [i for i in ids if i != env.id]
     db.flush()
     db.delete(env)
     db.flush()

@@ -89,6 +89,16 @@ export function bindProjectTestEnv(projectId: number, envId: number | null): Pro
   return api.put<{ ok: boolean; test_env_id: number | null }>(`/projects/${projectId}/test-env`, { env_id: envId })
 }
 
+/** 绑定 / 解绑项目繁衍环境（可多选；envIds 为空表示解绑全部） */
+export function bindProjectBreedEnvs(projectId: number, envIds: number[]): Promise<{ ok: boolean; breed_env_ids: number[] }> {
+  return api.put<{ ok: boolean; breed_env_ids: number[] }>(`/projects/${projectId}/breeding-envs`, { env_ids: envIds })
+}
+
+/** 草稿阶段绑定 / 解绑繁衍环境（可多选）；返回与 GET 草稿一致的完整 DTO */
+export function bindDraftBreedEnvs(draftId: number, envIds: number[]): Promise<Record<string, any>> {
+  return api.put<Record<string, any>>(`/projects/chat-drafts/${draftId}/breeding-envs`, { env_ids: envIds })
+}
+
 /** 校验项目当前配置版本的独立测试集路径在测试环境（或回退的训练环境）中是否存在 */
 export function checkProjectTests(projectId: number): Promise<ProjectTestsCheck> {
   return api.post<ProjectTestsCheck>(`/projects/${projectId}/tests/check`, {})

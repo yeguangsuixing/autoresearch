@@ -3,6 +3,7 @@
 所有远端访问都通过 FakeRemote 模拟 remote_ssh，不发起真实 SSH 连接。
 """
 
+import copy
 import json
 import re
 import shlex
@@ -12,9 +13,9 @@ import pytest
 from sqlalchemy import inspect, select, text
 
 from app.db.base import utcnow
-from app.models import AuditLog, DataBreedingTask, Project, ProjectConfigVersion, User
+from app.models import AuditLog, ConversationDraft, DataBreedingTask, Project, ProjectConfigVersion, User
 from app.services import coordinator_tools, data_breeding, remote_ssh
-from tests.conftest import create_goal, create_project
+from tests.conftest import DEFAULT_ROWS, create_goal, create_project
 
 ENV_PAYLOAD = {
     "name": "繁衍训练机",
@@ -44,8 +45,11 @@ def _create_env(client, headers, **overrides):
 
 
 def _bind_env(client, headers, pid, env_id):
-    r = client.put(f"/api/v1/projects/{pid}/training-env", headers=headers, json={"env_id": env_id})
+    """绑定项目繁衍环境（支持单个 env id 或 id 列表，走 PUT /projects/{id}/breeding-envs）。"""
+    env_ids = [env_id] if isinstance(env_id, int) else list(env_id)
+    r = client.put(f"/api/v1/projects/{pid}/breeding-envs", headers=headers, json={"env_ids": env_ids})
     assert r.status_code == 200, r.text
+    return r.json()
 
 
 def _put_config(client, headers, pid, **overrides):
@@ -236,7 +240,7 @@ def test_config_defaults_and_read_write(client, app, h_admin1):
         "timeout_seconds": 86400,
     }
     assert body["tasks"] == [] and body["can_manage"] is True
-    assert body["env_bound"] is False and body["env"] is None
+    assert body["env_bound"] is False and body["env"] is None and body["envs"] == []
 
     cfg = _put_config(client, h_admin1, pid)
     assert cfg["command"] == COMMAND
@@ -294,15 +298,20 @@ def test_config_non_owner_and_env_privacy(client, h_admin1, h_member1):
     assert body["can_manage"] is False
     assert body["config"]["command"] == "" and body["config"]["blacklist"] == {"entries": [], "paths": []}
     assert body["env_bound"] is True
-    assert body["env"] is None
+    assert body["env"] is None and body["envs"] == []
     assert "10.0.0.5" not in r.text and "trainer" not in r.text
 
     owner_view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
-    assert owner_view["env"] == {
-        "id": env["id"], "name": "繁衍训练机", "host": "10.0.0.5", "remote_root": "/data/orbit",
-    }
+    assert len(owner_view["envs"]) == 1
+    owner_env = owner_view["envs"][0]
+    assert owner_env["id"] == env["id"] and owner_env["name"] == "繁衍训练机"
+    assert owner_env["host"] == "10.0.0.5" and owner_env["username"] == "trainer"
+    assert owner_env["port"] == 2222 and owner_env["remote_root"] == "/data/orbit"
+    assert owner_env["running"] == 0
+    assert owner_view["env"] == owner_env
     assert owner_view["config"]["command"] == COMMAND
-    assert "s3cret-pw" not in json.dumps(owner_view) and "activate" not in json.dumps(owner_view["env"])
+    owner_text = json.dumps(owner_view, ensure_ascii=False)
+    assert "s3cret-pw" not in owner_text and "activate" not in json.dumps(owner_env)
 
 
 # ---------------------------------------------------------------- 启动
@@ -310,7 +319,16 @@ def test_start_requires_env_and_command(client, h_admin1):
     project = create_project(client, h_admin1, name="未绑定项目")
     pid = project["id"]
     r = _start(client, h_admin1, pid)
-    assert r.status_code == 409 and "绑定" in r.json()["detail"]
+    assert r.status_code == 409 and "繁衍环境" in r.json()["detail"] and "绑定" in r.json()["detail"]
+
+    # 只绑定训练环境（未绑定繁衍环境）：仍不能启动数据繁衍，提示绑定繁衍环境而不是训练环境
+    train_env = _create_env(client, h_admin1, name="仅训练机")
+    r = client.put(f"/api/v1/projects/{pid}/training-env", headers=h_admin1, json={"env_id": train_env["id"]})
+    assert r.status_code == 200, r.text
+    r = _start(client, h_admin1, pid)
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert "繁衍环境" in detail and "绑定" in detail and "训练环境" not in detail
 
     env = _create_env(client, h_admin1)
     _bind_env(client, h_admin1, pid, env["id"])
@@ -345,9 +363,10 @@ def test_start_task_writes_remote_files(client, app, fake, h_admin1):
     assert task["work_dir"] == work
     assert task["output_dir"] == f"{work}/output"
     assert task["env_id"] == env["id"]
+    assert task["env_name"] == "繁衍训练机"
     assert task["is_registered"] is False and task["dataset_version"] is None
     assert task["started_at"] and task["finished_at"] is None
-    for key in ("output_dir", "work_dir", "env_id", "category", "weight", "params", "summary",
+    for key in ("output_dir", "work_dir", "env_id", "env_name", "category", "weight", "params", "summary",
                 "error", "log_tail", "exit_code", "created_at"):
         assert key in task
 
@@ -739,8 +758,11 @@ def test_old_db_gets_breeding_config_column(tmp_path):
     init_schema(engine)
     cols = {c["name"] for c in inspect(engine).get_columns("projects")}
     assert "breeding_config" in cols
+    assert "breed_env_ids" in cols
     tables = set(inspect(engine).get_table_names())
     assert "data_breeding_tasks" in tables
+    assert "breed_env_ids" in {c.name for c in Project.__table__.columns}
+    assert "breed_env_ids" in {c.name for c in ConversationDraft.__table__.columns}
 
 
 # ---------------------------------------------------------------- 协调者工具
@@ -795,8 +817,14 @@ def test_coordinator_breeding_tools(client, app, fake, h_admin1, h_admin2):
         assert ok
         data = json.loads(body)
         assert data["configured"] is True and data["env_bound"] is True
+        assert data["envs"] == [{"id": env["id"], "name": env["name"]}]
         assert data["blacklist_entries"] == 2 and data["blacklist_paths"] == 1
         assert data["tasks"][0]["id"] == tid
+        assert data["tasks"][0]["env_id"] == env["id"]
+
+        start_fn = next(t["function"] for t in coordinator_tools.TOOLS if t["function"]["name"] == "start_data_breeding")
+        assert "繁衍环境" in start_fn["description"]
+        assert start_fn["parameters"]["properties"]["env_id"]["type"] == "integer"
 
         # 非 owner 不能使用
         ok, _summary, _ = coordinator_tools.execute(db, other, gid, "list_data_breeding", {})
@@ -807,3 +835,417 @@ def test_coordinator_breeding_tools(client, app, fake, h_admin1, h_admin2):
         )
         assert ok and "已取消" in summary
         assert json.loads(body)["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------- 多繁衍环境
+MULTI_ROOTS = ["/data/orbit-a", "/data/orbit-b", "/data/orbit-c"]
+
+
+def _create_multi_envs(client, headers, count=3):
+    envs = []
+    for i in range(count):
+        envs.append(_create_env(
+            client, headers,
+            name=f"繁衍机 {i + 1}", host=f"10.0.1.{i + 1}", username=f"breeder{i + 1}",
+            remote_root=MULTI_ROOTS[i],
+        ))
+    return envs
+
+
+def _draft_new(client, headers):
+    r = client.post("/api/v1/projects/chat-drafts", headers=headers, json={"kind": "new"})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _fill_draft(client, headers, draft_id, name="繁衍草稿项目"):
+    rows = copy.deepcopy(DEFAULT_ROWS)
+    assert client.put(
+        f"/api/v1/projects/chat-drafts/{draft_id}/rows", headers=headers, json={"rows": rows},
+    ).status_code == 200
+    for msg in (f"名称：{name}", "任务：CNN 图像分类", "环境：CPU", "数据：自动", "指标：准确率、F1、延迟", "约束：仅训练"):
+        assert client.post(
+            f"/api/v1/projects/chat-drafts/{draft_id}/messages", headers=headers, json={"text": msg},
+        ).status_code == 200
+    r = client.post(
+        f"/api/v1/projects/chat-drafts/{draft_id}/tests", headers=headers,
+        json={"name": "验收集", "path": "/data/test_accept"},
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_multiple_breeding_envs_auto_balance(client, app, fake, h_admin1):
+    project = create_project(client, h_admin1, name="多环境繁衍项目")
+    pid = project["id"]
+    envs = _create_multi_envs(client, h_admin1)
+    ids = [e["id"] for e in envs]
+    r = client.put(f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin1, json={"env_ids": ids})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "breed_env_ids": ids}
+    _put_config(client, h_admin1, pid)
+
+    # 连续 4 个任务：前 3 个分别落到 3 台繁衍环境，第 4 个回到第一台（并列按绑定顺序；同环境允许多任务）
+    tasks = []
+    for i in range(4):
+        r = _start(client, h_admin1, pid, name=f"均衡-{i + 1}")
+        assert r.status_code == 201, r.text
+        tasks.append(r.json())
+    assert [t["env_id"] for t in tasks] == [ids[0], ids[1], ids[2], ids[0]]
+    assert [t["env_name"] for t in tasks] == ["繁衍机 1", "繁衍机 2", "繁衍机 3", "繁衍机 1"]
+    for t, env in zip(tasks, [envs[0], envs[1], envs[2], envs[0]]):
+        work = f"{env['remote_root']}/p{pid}/breed/{t['id']}"
+        assert t["work_dir"] == work and t["output_dir"] == f"{work}/output"
+        assert f"{work}/config.json" in fake.files and f"{work}/run.sh" in fake.files
+
+    view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
+    assert view["env_bound"] is True
+    assert [e["id"] for e in view["envs"]] == ids
+    assert [e["remote_root"] for e in view["envs"]] == MULTI_ROOTS
+    assert [e["running"] for e in view["envs"]] == [2, 1, 1]
+    assert view["env"]["id"] == ids[0]  # 兼容旧字段 = 第一台繁衍环境
+    with app.state.session_factory() as db:
+        rows = db.scalars(select(DataBreedingTask).order_by(DataBreedingTask.id)).all()
+        assert [t.env_id for t in rows] == [ids[0], ids[1], ids[2], ids[0]]
+
+
+def test_start_with_explicit_env_id_and_invalid(client, app, fake, h_admin1, h_admin2):
+    project = create_project(client, h_admin1, name="指定繁衍环境项目")
+    pid = project["id"]
+    envs = _create_multi_envs(client, h_admin1)
+    extra = _create_env(client, h_admin1, name="未绑定繁衍机", host="10.0.9.1", remote_root="/data/orbit-x")
+    foreign = _create_env(client, h_admin2, name="他人繁衍机", host="10.0.9.2", remote_root="/data/orbit-y")
+    _bind_env(client, h_admin1, pid, [e["id"] for e in envs])
+    _put_config(client, h_admin1, pid)
+
+    r = _start(client, h_admin1, pid, env_id=envs[2]["id"])
+    assert r.status_code == 201, r.text
+    task = r.json()
+    assert task["env_id"] == envs[2]["id"] and task["env_name"] == "繁衍机 3"
+    assert task["work_dir"] == f"/data/orbit-c/p{pid}/breed/{task['id']}"
+    assert f"{task['work_dir']}/config.json" in fake.files
+
+    baseline = len(fake.files)
+    for bad in (extra["id"], foreign["id"], 999999):
+        r = _start(client, h_admin1, pid, env_id=bad)
+        assert r.status_code == 422, r.text
+        assert "繁衍环境" in r.json()["detail"]
+    for bad in (True, "1", 1.5, [envs[0]["id"]]):
+        r = _start(client, h_admin1, pid, env_id=bad)
+        assert r.status_code == 422, (bad, r.text)
+    assert len(fake.files) == baseline  # 失败请求不写任何远端文件
+    with app.state.session_factory() as db:
+        assert db.scalars(select(DataBreedingTask)).all().__len__() == 1
+
+
+def test_project_breeding_envs_bind_api(client, app, h_admin1, h_admin2, h_member1):
+    envs = _create_multi_envs(client, h_admin1)
+    foreign = _create_env(client, h_admin2, name="他人繁衍机", host="10.0.9.9", remote_root="/data/foreign")
+    project = create_project(client, h_admin1, name="绑定繁衍环境项目")
+    pid = project["id"]
+
+    body = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert body["breed_env_ids"] == [] and body["breed_envs"] == []
+
+    # 去重并保持提交顺序
+    r = client.put(
+        f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin1,
+        json={"env_ids": [envs[1]["id"], envs[0]["id"], envs[1]["id"]]},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "breed_env_ids": [envs[1]["id"], envs[0]["id"]]}
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid).breed_env_ids == [envs[1]["id"], envs[0]["id"]]
+        log = db.scalars(
+            select(AuditLog).where(AuditLog.action == "project.breeding_envs").order_by(AuditLog.id.desc())
+        ).first()
+        assert log is not None
+        assert log.detail["project_id"] == pid and log.detail["env_ids"] == [envs[1]["id"], envs[0]["id"]]
+
+    # 属主 DTO：id 列表与摘要按绑定顺序返回
+    r = client.get(f"/api/v1/projects/{pid}", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["breed_env_ids"] == [envs[1]["id"], envs[0]["id"]]
+    assert [e["id"] for e in body["breed_envs"]] == [envs[1]["id"], envs[0]["id"]]
+    assert body["breed_envs"][0]["name"] == "繁衍机 2"
+    assert body["breed_envs"][0]["host"] == "10.0.1.2"
+    assert body["breed_envs"][0]["remote_root"] == MULTI_ROOTS[1]
+    assert "s3cret-pw" not in r.text and "activate" not in json.dumps(body["breed_envs"])
+    # 繁衍环境独立于训练 / 测试环境
+    assert body["env_id"] is None and body["test_env_id"] is None
+    listed = next(p for p in client.get("/api/v1/projects", headers=h_admin1).json()["projects"] if p["id"] == pid)
+    assert listed["breed_env_ids"] == [envs[1]["id"], envs[0]["id"]]
+    assert [e["id"] for e in listed["breed_envs"]] == [envs[1]["id"], envs[0]["id"]]
+
+    # 他人 / 不存在环境 -> 404，原绑定不变；类型非法 / 缺字段 -> 422
+    for bad in (foreign["id"], 999999):
+        r = client.put(
+            f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin1,
+            json={"env_ids": [envs[0]["id"], bad]},
+        )
+        assert r.status_code == 404, r.text
+    for payload in ({"env_ids": ["x"]}, {"env_ids": [True]}, {"env_ids": "1"}, {}):
+        r = client.put(f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin1, json=payload)
+        assert r.status_code == 422, (payload, r.text)
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid).breed_env_ids == [envs[1]["id"], envs[0]["id"]]
+
+    # 权限：跨企业 404；共享成员 403；共享成员能看到 id 列表但看不到摘要
+    assert client.put(
+        f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin2, json={"env_ids": []},
+    ).status_code == 404
+    assert client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True}).status_code == 200
+    assert client.put(
+        f"/api/v1/projects/{pid}/breeding-envs", headers=h_member1, json={"env_ids": [envs[0]["id"]]},
+    ).status_code == 403
+    r = client.get(f"/api/v1/projects/{pid}", headers=h_member1)
+    assert r.status_code == 200, r.text
+    member = r.json()
+    assert member["breed_env_ids"] == [envs[1]["id"], envs[0]["id"]]
+    assert member["breed_envs"] == []
+    assert "10.0.1.2" not in r.text and "breeder2" not in r.text
+
+    # 空列表解绑全部
+    r = client.put(f"/api/v1/projects/{pid}/breeding-envs", headers=h_admin1, json={"env_ids": []})
+    assert r.status_code == 200 and r.json() == {"ok": True, "breed_env_ids": []}
+    body = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert body["breed_env_ids"] == [] and body["breed_envs"] == []
+
+
+def test_draft_breeding_envs_bind_inherit_confirm_and_delete(client, app, h_admin1, h_admin2):
+    e1 = _create_env(client, h_admin1, name="繁衍一", host="10.0.3.1", remote_root="/data/orbit-1")
+    e2 = _create_env(client, h_admin1, name="繁衍二", host="10.0.3.2", remote_root="/data/orbit-2")
+    e3 = _create_env(client, h_admin1, name="繁衍三", host="10.0.3.3", remote_root="/data/orbit-3")
+    foreign = _create_env(client, h_admin2, name="他人繁衍", host="10.0.3.9", remote_root="/data/orbit-9")
+
+    # new 草稿默认 []
+    d = _draft_new(client, h_admin1)
+    assert d["breed_env_ids"] == [] and d["breed_envs"] == []
+
+    # 草稿绑定多个繁衍环境：去重保持顺序，返回完整 DTO
+    r = client.put(
+        f"/api/v1/projects/chat-drafts/{d['id']}/breeding-envs", headers=h_admin1,
+        json={"env_ids": [e2["id"], e1["id"], e2["id"]]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["id"] == d["id"] and body["breed_env_ids"] == [e2["id"], e1["id"]]
+    assert [x["id"] for x in body["breed_envs"]] == [e2["id"], e1["id"]]
+    assert body["breed_envs"][0]["name"] == "繁衍二"
+    assert body["env_id"] is None and body["env"] is None and body["test_env_id"] is None
+    detail = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
+    assert detail["breed_env_ids"] == [e2["id"], e1["id"]]
+
+    # 草稿绑定校验与权限
+    for payload in ({"env_ids": [foreign["id"]]}, {"env_ids": [999999]}):
+        assert client.put(
+            f"/api/v1/projects/chat-drafts/{d['id']}/breeding-envs", headers=h_admin1, json=payload,
+        ).status_code == 404
+    assert client.put(
+        f"/api/v1/projects/chat-drafts/{d['id']}/breeding-envs", headers=h_admin1, json={"env_ids": ["x"]},
+    ).status_code == 422
+    assert client.put(
+        f"/api/v1/projects/chat-drafts/{d['id']}/breeding-envs", headers=h_admin2,
+        json={"env_ids": [e1["id"]]},
+    ).status_code == 404
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, d["id"]).breed_env_ids == [e2["id"], e1["id"]]
+
+    # new 草稿确认：写入新项目
+    _fill_draft(client, h_admin1, d["id"], name="带繁衍环境的新项目")
+    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    created = r.json()
+    assert created["breed_env_ids"] == [e2["id"], e1["id"]]
+    assert [x["id"] for x in created["breed_envs"]] == [e2["id"], e1["id"]]
+    new_pid = created["id"]
+
+    # modify 草稿创建时复制项目当前 breed_env_ids，未改动时 changed=False
+    r = client.post(f"/api/v1/projects/{new_pid}/modify-drafts", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    md = r.json()
+    assert md["breed_env_ids"] == [e2["id"], e1["id"]] and md["changed"] is False
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, md["id"]).breed_env_ids == [e2["id"], e1["id"]]
+
+    # 修改草稿繁衍环境 -> changed=True，确认后写回项目
+    r = client.put(
+        f"/api/v1/projects/chat-drafts/{md['id']}/breeding-envs", headers=h_admin1,
+        json={"env_ids": [e3["id"], e1["id"]]},
+    )
+    assert r.status_code == 200 and r.json()["changed"] is True
+    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["breed_env_ids"] == [e3["id"], e1["id"]]
+    with app.state.session_factory() as db:
+        assert db.get(Project, new_pid).breed_env_ids == [e3["id"], e1["id"]]
+
+    # modify 草稿 breed_env_ids 为 None：DTO 回退项目当前绑定，确认时不覆盖项目原值
+    r = client.post(f"/api/v1/projects/{new_pid}/modify-drafts", headers=h_admin1)
+    md2 = r.json()
+    with app.state.session_factory() as db:
+        row = db.get(ConversationDraft, md2["id"])
+        row.breed_env_ids = None
+        row.test_changed = True  # 提供其它可确认变更
+        db.commit()
+    detail = client.get(f"/api/v1/projects/chat-drafts/{md2['id']}", headers=h_admin1).json()
+    assert detail["breed_env_ids"] == [e3["id"], e1["id"]] and detail["changed"] is True
+    r = client.post(f"/api/v1/projects/chat-drafts/{md2['id']}/confirm", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["breed_env_ids"] == [e3["id"], e1["id"]]
+
+    # 删除环境：清理项目与草稿 breed_env_ids 中的引用并保留其余顺序
+    r = client.put(
+        f"/api/v1/projects/{new_pid}/breeding-envs", headers=h_admin1,
+        json={"env_ids": [e1["id"], e2["id"], e3["id"]]},
+    )
+    assert r.status_code == 200
+    d2 = _draft_new(client, h_admin1)
+    r = client.put(
+        f"/api/v1/projects/chat-drafts/{d2['id']}/breeding-envs", headers=h_admin1,
+        json={"env_ids": [e3["id"], e2["id"], e1["id"]]},
+    )
+    assert r.status_code == 200
+    assert client.delete(f"/api/v1/training-envs/{e2['id']}", headers=h_admin1).status_code == 200
+    with app.state.session_factory() as db:
+        assert db.get(Project, new_pid).breed_env_ids == [e1["id"], e3["id"]]
+        assert db.get(ConversationDraft, d2["id"]).breed_env_ids == [e3["id"], e1["id"]]
+    body = client.get(f"/api/v1/projects/{new_pid}", headers=h_admin1).json()
+    assert body["breed_env_ids"] == [e1["id"], e3["id"]]
+    assert [x["id"] for x in body["breed_envs"]] == [e1["id"], e3["id"]]
+    detail = client.get(f"/api/v1/projects/chat-drafts/{d2['id']}", headers=h_admin1).json()
+    assert detail["breed_env_ids"] == [e3["id"], e1["id"]]
+
+    # 项目 JSON 中混入他人 / 不存在 id：DTO 过滤，仅保留属主有效环境
+    with app.state.session_factory() as db:
+        db.get(Project, new_pid).breed_env_ids = [foreign["id"], e1["id"], 999999, e3["id"]]
+        db.commit()
+    r = client.get(f"/api/v1/projects/{new_pid}", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["breed_env_ids"] == [e1["id"], e3["id"]]
+    assert [x["id"] for x in body["breed_envs"]] == [e1["id"], e3["id"]]
+    assert "10.0.3.9" not in r.text and "他人繁衍" not in r.text
+
+
+def test_coordinator_breeding_tools_breeding_envs(client, app, fake, h_admin1):
+    project = create_project(client, h_admin1, name="工具多繁衍环境")
+    pid = project["id"]
+    goal = create_goal(client, h_admin1, pid)
+    gid = goal["id"]
+
+    # 仅绑定训练环境 + 已配置繁衍命令：list 显示未绑定繁衍环境，start 提示绑定繁衍环境
+    train = _create_env(client, h_admin1, name="仅训练机")
+    assert client.put(
+        f"/api/v1/projects/{pid}/training-env", headers=h_admin1, json={"env_id": train["id"]},
+    ).status_code == 200
+    _put_config(client, h_admin1, pid)
+    with app.state.session_factory() as db:
+        user = db.get(User, _me_id(client, h_admin1))
+        ok, _summary, body = coordinator_tools.execute(db, user, gid, "list_data_breeding", {})
+        assert ok
+        data = json.loads(body)
+        assert data["configured"] is True
+        assert data["env_bound"] is False and data["envs"] == []
+        ok, summary, _ = coordinator_tools.execute(
+            db, user, gid, "start_data_breeding", {"source_path": "/data/train"},
+            settings=app.state.settings,
+        )
+        assert not ok and "繁衍环境" in summary and "绑定" in summary
+
+    envs = _create_multi_envs(client, h_admin1)
+    _bind_env(client, h_admin1, pid, [e["id"] for e in envs])
+    with app.state.session_factory() as db:
+        user = db.get(User, _me_id(client, h_admin1))
+        ok, _summary, body = coordinator_tools.execute(db, user, gid, "list_data_breeding", {})
+        assert ok
+        data = json.loads(body)
+        assert data["env_bound"] is True
+        assert data["envs"] == [{"id": e["id"], "name": e["name"]} for e in envs]
+
+        # 指定 env_id：落到指定繁衍环境，汇总中体现繁衍环境
+        ok, summary, body = coordinator_tools.execute(
+            db, user, gid, "start_data_breeding",
+            {"source_path": "/data/train", "name": "指定环境", "env_id": envs[2]["id"]},
+            settings=app.state.settings,
+        )
+        assert ok, summary
+        task = json.loads(body)
+        assert task["env_id"] == envs[2]["id"] and task["env_name"] == "繁衍机 3"
+        assert "繁衍环境" in summary and "繁衍机 3" in summary
+
+        # 未指定 env_id：自动选择当前 running/pending 任务最少的一台（envs[2] 已有 1 个 -> 选 envs[0]）
+        ok, summary, body = coordinator_tools.execute(
+            db, user, gid, "start_data_breeding", {"source_path": "/data/train"},
+            settings=app.state.settings,
+        )
+        assert ok, summary
+        assert json.loads(body)["env_id"] == envs[0]["id"]
+
+        # 指定未绑定的 env_id：失败并提示繁衍环境
+        ok, summary, _ = coordinator_tools.execute(
+            db, user, gid, "start_data_breeding",
+            {"source_path": "/data/train", "env_id": 999999},
+            settings=app.state.settings,
+        )
+        assert not ok and "繁衍环境" in summary
+
+
+def test_shared_breeding_env_across_projects(client, app, fake, h_admin1):
+    """同一繁衍环境被多个项目共用：全局活跃任务计数参与自动选择与运行数展示，解绑/删除清理范围正确。"""
+    env_a = _create_env(client, h_admin1, name="共用繁衍机 A", host="10.0.5.1", remote_root="/data/orbit-a")
+    env_b = _create_env(client, h_admin1, name="共用繁衍机 B", host="10.0.5.2", remote_root="/data/orbit-b")
+    p1 = create_project(client, h_admin1, name="共用项目 P1")
+    p2 = create_project(client, h_admin1, name="共用项目 P2")
+    pid1, pid2 = p1["id"], p2["id"]
+    _bind_env(client, h_admin1, pid1, [env_a["id"], env_b["id"]])
+    _bind_env(client, h_admin1, pid2, [env_a["id"], env_b["id"]])
+    _put_config(client, h_admin1, pid1)
+    _put_config(client, h_admin1, pid2)
+
+    # P1 启动任务：并列按绑定顺序 -> envA，并保持 running
+    r = _start(client, h_admin1, pid1, name="P1 独占占用的任务")
+    assert r.status_code == 201, r.text
+    t1 = r.json()
+    assert t1["env_id"] == env_a["id"] and t1["status"] == "running"
+    assert t1["work_dir"] == f"/data/orbit-a/p{pid1}/breed/{t1['id']}"
+
+    # P2 视角：envA.running 计入 P1 的全局活跃任务，envB.running=0；不返回/泄露 P1 任务
+    r2 = client.get(f"/api/v1/projects/{pid2}/breeding", headers=h_admin1)
+    assert r2.status_code == 200, r2.text
+    view2 = r2.json()
+    assert [e["id"] for e in view2["envs"]] == [env_a["id"], env_b["id"]]
+    assert view2["envs"][0]["running"] == 1 and view2["envs"][1]["running"] == 0
+    assert view2["tasks"] == []
+    assert "P1 独占占用的任务" not in r2.text
+
+    # P2 启动任务（不指定 env_id）：envA 全局活跃=1、envB=0 -> 自动选择 envB
+    r = _start(client, h_admin1, pid2, name="P2 自动选 B 的任务")
+    assert r.status_code == 201, r.text
+    t2 = r.json()
+    assert t2["env_id"] == env_b["id"] and t2["env_name"] == "共用繁衍机 B"
+    assert t2["work_dir"] == f"/data/orbit-b/p{pid2}/breed/{t2['id']}"
+    view2 = client.get(f"/api/v1/projects/{pid2}/breeding", headers=h_admin1).json()
+    assert [e["running"] for e in view2["envs"]] == [1, 1]
+    assert [t["id"] for t in view2["tasks"]] == [t2["id"]]
+    assert "P1 独占占用的任务" not in json.dumps(view2, ensure_ascii=False)
+
+    # P1 解绑 envA：不影响 P2 仍绑定 envA
+    r = client.put(f"/api/v1/projects/{pid1}/breeding-envs", headers=h_admin1, json={"env_ids": [env_b["id"]]})
+    assert r.status_code == 200 and r.json()["breed_env_ids"] == [env_b["id"]]
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid1).breed_env_ids == [env_b["id"]]
+        assert db.get(Project, pid2).breed_env_ids == [env_a["id"], env_b["id"]]
+    p2_body = client.get(f"/api/v1/projects/{pid2}", headers=h_admin1).json()
+    assert p2_body["breed_env_ids"] == [env_a["id"], env_b["id"]]
+
+    # P1 重新引用 envA 后删除 envA：同时清理 P1、P2 的 breed_env_ids 引用并保留其它绑定顺序
+    _bind_env(client, h_admin1, pid1, [env_b["id"], env_a["id"]])
+    assert client.delete(f"/api/v1/training-envs/{env_a['id']}", headers=h_admin1).status_code == 200
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid1).breed_env_ids == [env_b["id"]]
+        assert db.get(Project, pid2).breed_env_ids == [env_b["id"]]
+    for pid in (pid1, pid2):
+        body = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+        assert body["breed_env_ids"] == [env_b["id"]]
+        assert [e["id"] for e in body["breed_envs"]] == [env_b["id"]]

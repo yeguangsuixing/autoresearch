@@ -6,6 +6,8 @@ vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   bindProjectEnv: vi.fn(),
   bindProjectTestEnv: vi.fn(),
+  bindProjectBreedEnvs: vi.fn(),
+  bindDraftBreedEnvs: vi.fn(),
   checkProjectTests: vi.fn(),
   deleteProjectTest: vi.fn(),
   listTrainingEnvs: vi.fn(),
@@ -77,6 +79,10 @@ function project(overrides: Record<string, any> = {}): any {
     goals: [],
     env_id: 1,
     test_env_id: null,
+    breed_env_ids: [1],
+    breed_envs: [
+      { id: 1, name: '训练机', host: '10.0.0.5', port: 22, username: 'trainer', remote_root: '/tmp/orbit', reference_dir: '/data/ref' },
+    ],
     task_type: 'acoustic',
     task_type_label: '声学',
     ...overrides,
@@ -104,6 +110,7 @@ function task(overrides: Record<string, any> = {}): any {
     output_dir: '/tmp/orbit/p1/breed/1/output',
     work_dir: '/tmp/orbit/p1/breed/1',
     env_id: 1,
+    env_name: '训练机',
     category: '音频',
     weight: 1,
     params: {},
@@ -120,13 +127,27 @@ function task(overrides: Record<string, any> = {}): any {
   }
 }
 
+function breedingEnv(overrides: Record<string, any> = {}): any {
+  return {
+    id: 1,
+    name: '训练机',
+    host: '10.0.0.5',
+    username: 'trainer',
+    port: 22,
+    remote_root: '/tmp/orbit',
+    running: 0,
+    ...overrides,
+  }
+}
+
 function breedingPayload(overrides: Record<string, any> = {}): any {
   return {
     config: breedingConfig(),
     tasks: [task()],
     can_manage: true,
     env_bound: true,
-    env: { id: 1, name: '训练机', host: '10.0.0.5', remote_root: '/tmp/orbit' },
+    envs: [breedingEnv()],
+    env: breedingEnv(),
     ...overrides,
   }
 }
@@ -183,11 +204,14 @@ describe('ProjectView 数据繁衍', () => {
     )
     expect((wrapper.find('[data-testid="breeding-retention-days"]').element as HTMLInputElement).value).toBe('7')
     expect((wrapper.find('[data-testid="breeding-timeout"]').element as HTMLInputElement).value).toBe('86400')
-    expect(wrapper.find('[data-testid="breeding-env-badge"]').text()).toContain('训练机')
+    expect(wrapper.find('[data-testid="breeding-env-badge"]').text()).toBe('已绑定 1 台繁衍环境')
+    expect(wrapper.find('[data-testid="breeding-env-item-1"]').text()).toContain('训练机（进行中 0）')
+    expect(wrapper.find('[data-testid="project-breed-env-section"]').exists()).toBe(true)
 
     const tasksText = wrapper.find('[data-testid="breeding-tasks"]').text()
     expect(tasksText).toContain('繁衍-train')
     expect(tasksText).toContain('已完成')
+    expect(wrapper.find('[data-testid="breeding-task-env-1"]').text()).toContain('训练机')
     expect(tasksText).toContain('/data/train')
     expect(tasksText).toContain('/tmp/orbit/p1/breed/1/output')
     expect(wrapper.find('[data-testid="breeding-task-summary-1"]').text()).toBe('保留 100 · 过滤 10 · 总计 110')
@@ -256,14 +280,62 @@ describe('ProjectView 数据繁衍', () => {
     expect(wrapper.find('[data-testid="breeding-save-config-btn"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('未绑定环境时显示提示且新建任务按钮禁用', async () => {
-    const wrapper = mountProject(project({ env_id: null }), breedingPayload({ env_bound: false, env: null }))
+  it('未绑定繁衍环境时显示提示且新建任务按钮禁用；已绑定训练环境不等于已绑定繁衍环境', async () => {
+    const wrapper = mountProject(
+      project({ env_id: 1, breed_env_ids: [], breed_envs: [] }),
+      breedingPayload({ env_bound: false, envs: [], env: null }),
+    )
     await flushPromises()
 
     const missing = wrapper.find('[data-testid="breeding-env-missing"]')
     expect(missing.exists()).toBe(true)
-    expect(missing.text()).toContain('需先在项目绑定训练环境（真实训练模式）后才能运行数据繁衍')
+    expect(missing.text()).toContain('需先在项目绑定繁衍环境后才能运行数据繁衍。')
+    expect(wrapper.find('[data-testid="breeding-env-badge"]').text()).toBe('未绑定繁衍环境')
     expect(wrapper.find('[data-testid="breeding-new-task-btn"]').attributes('disabled')).toBeDefined()
+    // 数据繁衍面板不再出现“训练环境”字样
+    expect(wrapper.find('[data-testid="project-breeding-section"]').text()).not.toContain('训练环境')
+  })
+
+  it('多台繁衍环境时新建任务可选择指定 env_id 并正确传 body', async () => {
+    vi.mocked(api.post).mockResolvedValue(task({ id: 11, name: '繁衍-指定环境', status: 'running', env_id: 2, env_name: '繁衍机B' }))
+    const envs = [
+      breedingEnv({ id: 1, name: '繁衍机A', host: '10.0.0.5', running: 2 }),
+      breedingEnv({ id: 2, name: '繁衍机B', host: '10.0.0.6', running: 0 }),
+    ]
+    const wrapper = mountProject(
+      project({ breed_env_ids: [1, 2], breed_envs: envs.map((e) => ({ id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: '/data/ref' })) }),
+      breedingPayload({ envs, env: envs[0] }),
+    )
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="breeding-env-badge"]').text()).toBe('已绑定 2 台繁衍环境')
+    expect(wrapper.find('[data-testid="breeding-env-item-1"]').text()).toContain('繁衍机A（进行中 2）')
+    expect(wrapper.find('[data-testid="breeding-env-item-2"]').text()).toContain('繁衍机B（进行中 0）')
+
+    await wrapper.find('[data-testid="breeding-new-task-btn"]').trigger('click')
+    const select = wrapper.find('[data-testid="breeding-env-select"]')
+    expect(select.exists()).toBe(true)
+    expect((select.element as HTMLSelectElement).value).toBe('')
+    const options = select.findAll('option').map((o) => o.text())
+    expect(options[0]).toContain('自动分配')
+    expect(options.some((t) => t.includes('繁衍机A') && t.includes('10.0.0.5') && t.includes('2'))).toBe(true)
+    expect(options.some((t) => t.includes('繁衍机B') && t.includes('10.0.0.6') && t.includes('0'))).toBe(true)
+
+    await select.setValue('2')
+    await wrapper.find('[data-testid="breeding-source-select"]').setValue('/data/train')
+    await wrapper.find('[data-testid="breeding-task-name"]').setValue('繁衍-指定环境')
+    await wrapper.find('[data-testid="breeding-create-task-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith('/projects/1/breeding/tasks', {
+      source_path: '/data/train',
+      name: '繁衍-指定环境',
+      weight: 1,
+      params: {},
+      env_id: 2,
+    })
+    const body = vi.mocked(api.post).mock.calls[0][1] as any
+    expect(typeof body.env_id).toBe('number')
   })
 
   it('打开新建任务弹窗，选择源/填写名称/权重/params 后 POST body 正确', async () => {
@@ -310,6 +382,8 @@ describe('ProjectView 数据繁衍', () => {
       weight: 2.5,
       params: { seed: 7, lang: 'zh' },
     })
+    // 未选择繁衍环境（默认自动分配）时不传 env_id
+    expect(vi.mocked(api.post).mock.calls[0][1] as any).not.toHaveProperty('env_id')
     expect(ElMessage.success).toHaveBeenCalledWith('已创建数据繁衍任务')
     expect(wrapper.find('[data-testid="breeding-create-task-btn"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="breeding-tasks"]').text()).toContain('繁衍-音频')
@@ -521,6 +595,26 @@ describe('ProjectView 数据繁衍', () => {
     expect(ElMessage.success).toHaveBeenCalledWith('已取消数据繁衍任务')
     expect(wrapper.find('[data-testid="breeding-tasks"]').text()).toContain('已取消')
     expect(wrapper.find('[data-testid="breeding-cancel-btn"]').exists()).toBe(false)
+  })
+
+  it('任务列表显示执行环境：优先 env_name，其次按 env_id 匹配繁衍环境，最后回退环境 #id', async () => {
+    const envs = [breedingEnv({ id: 2, name: '繁衍机B' })]
+    const wrapper = mountProject(
+      project({ breed_env_ids: [2] }),
+      breedingPayload({
+        envs,
+        tasks: [
+          task({ id: 21, name: '有 env_name', env_id: 2, env_name: '后端返回名' }),
+          task({ id: 22, name: '无 env_name', env_id: 2, env_name: '' }),
+          task({ id: 23, name: '未知环境', env_id: 99, env_name: '' }),
+        ],
+      }),
+    )
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="breeding-task-env-21"]').text()).toContain('后端返回名')
+    expect(wrapper.find('[data-testid="breeding-task-env-22"]').text()).toContain('繁衍机B')
+    expect(wrapper.find('[data-testid="breeding-task-env-23"]').text()).toContain('环境 #99')
   })
 
   it('can_manage=false 时不显示可编辑配置、新建按钮与取消按钮，仅保留任务列表', async () => {

@@ -5,6 +5,8 @@ vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   bindProjectEnv: vi.fn(),
   bindProjectTestEnv: vi.fn(),
+  bindProjectBreedEnvs: vi.fn(),
+  bindDraftBreedEnvs: vi.fn(),
   checkProjectTests: vi.fn(),
   listTrainingEnvs: vi.fn(),
 }))

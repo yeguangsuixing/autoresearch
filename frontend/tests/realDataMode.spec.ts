@@ -10,6 +10,8 @@ vi.mock('../src/api/client', () => ({
   streamRequest: vi.fn(),
   bindProjectEnv: vi.fn(),
   bindProjectTestEnv: vi.fn(),
+  bindProjectBreedEnvs: vi.fn(),
+  bindDraftBreedEnvs: vi.fn(),
   checkProjectTests: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
