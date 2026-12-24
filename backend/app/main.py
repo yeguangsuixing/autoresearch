@@ -133,6 +133,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stale = experiment_trace.reconcile_interrupted_sessions(db)
         if stale:
             log.info("reconciled %s interrupted agent session(s) on startup", stale)
+        stats = experiment_trace.resume_interrupted_sessions(session_factory, settings=settings)
+        if any(stats.values()):
+            log.info("resumed interrupted agent session(s) on startup: %s", stats)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of agent sessions failed")
 
