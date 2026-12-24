@@ -671,6 +671,7 @@ def _sim_test_metrics(goal: Goal, v: list, k: int) -> dict | None:
 def _add_real_checkpoint(session: Session, goal: Goal, exp: Experiment, settings) -> None:
     """真实模式：仅当远端 best.pt 真实存在时才创建 Checkpoint（记录远端路径与真实大小）。"""
     remote_dir = exp.remote_dir or exp.workspace
+    session.flush()  # 先落库本轮 checkpoint 评估结果，避免重复创建 best.pt 记录
     if not remote_dir or not exp.env_id:
         return
     try:

@@ -156,7 +156,16 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
     stages.append(_stage("finish", "总结与归档", exp.finished_at, exp.finished_at, status="done" if exp.finished_at else "unknown"))
 
     workspace_stats = _dir_stats(exp.workspace)
-    cps = list(db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)))
+    raw_cps = list(db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)))
+    has_evaluated = any(isinstance(cp.metrics, dict) and cp.metrics for cp in raw_cps)
+    cps = [
+        cp for cp in raw_cps
+        if not (
+            has_evaluated
+            and os.path.basename(cp.path or "") in ("best.pt", "loss-best.pt")
+            and not cp.metrics
+        )
+    ]
     try:
         anchor = os.path.splitdrive(exp.workspace or "")[0] + os.sep if exp.workspace else (os.getcwd()[:3])
         disk_free = shutil.disk_usage(anchor).free

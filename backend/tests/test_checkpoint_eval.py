@@ -42,6 +42,10 @@ def test_sync_checkpoints_creates_rows(client, h_admin1, app, monkeypatch):
     goal = _goal(client, h_admin1, "checkpoint 扫描项目")
     exp_id = _add_exp(app, goal["id"])
     monkeypatch.setattr(remote_exec, "_list_checkpoints", lambda target, d: [("epoch-0001.pt", 1024), ("epoch-0002.pt", 2048)])
+    monkeypatch.setattr(remote_exec, "_test_env_of", lambda session, project: SimpleNamespace(id=2, name="test", remote_root="/t", reference_dir="/tref", activate_cmd=""))
+    monkeypatch.setattr(remote_exec, "_ensure_test_workspace", lambda target, tenv, project, goal, exp: ("/t/p5/g8/exp-000001", ""))
+    monkeypatch.setattr(remote_exec.training_env_svc, "target_for", lambda env, secret=None: object())
+    monkeypatch.setattr(remote_exec.remote_ssh, "stat", lambda target, path: {"size": 1024, "is_dir": False})
 
     calls = []
 
@@ -93,9 +97,10 @@ def test_select_best_checkpoint_by_metric_and_keep_loss(client, h_admin1, app, m
         commands = []
         monkeypatch.setattr(remote_exec.remote_ssh, "run", lambda target, cmd, timeout=None: commands.append(cmd) or SimpleNamespace(exit_code=0, stdout="", stderr=""))
         exp = db.get(Experiment, exp_id)
-        values, missing = remote_exec._select_best_checkpoint(db, goal_obj, exp, object(), "/r/exp-1")
+        values, missing, best = remote_exec._select_best_checkpoint(db, goal_obj, exp, object(), "/r/exp-1")
         db.commit()
         assert values and values[0] == 95.0 and missing == []
+        assert best.path.endswith("epoch-0002.pt")
         rows = {r.path: r for r in db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp_id)).all()}
         assert rows["/r/exp-1/epoch-0002.pt"].role == "metric_best"
         assert rows["/r/exp-1/epoch-0003.pt"].role == "loss_best"
@@ -114,4 +119,4 @@ def test_test_env_eval_skips_when_not_bound(client, h_admin1, app):
         project = goal_obj.project
         project.test_env_id = None
         db.commit()
-        assert remote_exec._evaluate_on_test_env(db, goal_obj, exp, project, object(), "/r/exp-1", None) is None
+        assert remote_exec._evaluate_on_test_env(db, goal_obj, exp, project, None, None) is None

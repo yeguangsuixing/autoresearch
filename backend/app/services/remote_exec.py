@@ -53,6 +53,7 @@ TEST_EVAL_MAX_BYTES = 200 * 1024 * 1024  # 传给测试环境的 checkpoint 上�
 TEST_EVAL_TIMEOUT_SECONDS = 600.0
 _ckpt_scan_at: dict[tuple[int, int], float] = {}
 _ckpt_tried: dict[tuple[int, int], set[str]] = {}
+_ckpt_attempts: dict[tuple[int, int], dict[str, int]] = {}
 METRICS_FORCE_INTERVAL_SECONDS = 20.0  # 距上次指标采集超过该秒数时强制再采集
 VANISH_GRACE_SECONDS = 30.0  # 提交后多少秒内未发现进程仍视为启动中
 POLL_BACKOFF_SECONDS = 5.0  # SSH 轮询失败后的最短退避时间
@@ -250,13 +251,16 @@ def register_checkpoints(session: Session, goal: Goal, exp: Experiment, target, 
     entries = parse_checkpoint_listing(getattr(res, "stdout", "") or "")[:CHECKPOINT_MAX_FILES]
     if not entries:
         return 0
-    existing = {
-        str(c.path) for c in session.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all()
-    }
+    rows = list(session.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all())
+    existing = {str(c.path) for c in rows}
+    has_evaluated = any(isinstance(c.metrics, dict) and c.metrics for c in rows)
     added = 0
     for path, size in entries:
+        base = path.rsplit("/", 1)[-1]
         if path in existing:
             continue
+        if has_evaluated and base in ("best.pt", "loss-best.pt"):
+            continue  # 评估后的别名副本，不单独登记
         session.add(Checkpoint(
             firm_id=goal.firm_id, experiment_id=exp.id, path=path,
             size_mb=round(size / 1024 ** 2, 3), protected=True,
@@ -561,23 +565,117 @@ def _eval_checkpoint(target, env: TrainingEnv, remote_dir: str, name: str) -> tu
     return metrics, epoch, loss, True
 
 
+def _test_env_of(session: Session, project: Project) -> TrainingEnv | None:
+    test_id = getattr(project, "test_env_id", None)
+    if not test_id:
+        return None
+    return session.get(TrainingEnv, test_id)
+
+
+def _test_workspace_dir(test_env: TrainingEnv, project: Project, goal: Goal, exp: Experiment) -> str:
+    root = str(getattr(test_env, "remote_root", "") or "/tmp/orbit").rstrip("/")
+    return f"{root}/p{int(project.id)}/g{int(goal.id)}/exp-{int(exp.serial):06d}"
+
+
+def _ensure_test_workspace(target, test_env: TrainingEnv, project: Project, goal: Goal,
+                           exp: Experiment) -> tuple[str, str]:
+    """测试环境上的镜像实验目录：checkpoint 由用户保证存在；缺评估脚本时从测试环境参考工程补代码（不复制权重）。"""
+    mirror = _test_workspace_dir(test_env, project, goal, exp)
+    try:
+        info = remote_ssh.stat(target, mirror.rstrip("/") + "/" + CHECKPOINT_EVAL_SCRIPT)
+    except Exception:  # noqa: BLE001
+        info = None
+    if info and not info.get("is_dir"):
+        return mirror, ""
+    base = (getattr(test_env, "reference_dir", "") or "").strip().rstrip("/")
+    if not base:
+        return mirror, ""
+    from app.services import workspace as workspace_svc
+
+    seed = remote_ssh.run(target, workspace_svc.remote_seed_script(mirror, base, []), timeout=60.0)
+    if seed.exit_code != 0:
+        detail = (seed.stderr or seed.stdout or "").strip()[:200]
+        return mirror, f"测试环境评估脚本初始化失败：{detail}"
+    return mirror, ""
+
+
+def _training_checkpoint_meta(target, remote_dir: str) -> dict[str, tuple[int | None, float | None]]:
+    """读取训练机 checkpoints.jsonl，作为测试环境评估结果里 epoch/loss 的兜底。"""
+    try:
+        raw = remote_ssh.read_file(target, remote_dir.rstrip("/") + "/checkpoints.jsonl", max_bytes=512 * 1024)
+    except Exception:  # noqa: BLE001
+        return {}
+    meta: dict[str, tuple[int | None, float | None]] = {}
+    for line in (raw or b"").decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = str(obj.get("file") or "").rsplit("/", 1)[-1]
+        if not name:
+            continue
+        epoch = obj.get("epoch")
+        loss = obj.get("loss")
+        meta[name] = (
+            int(epoch) if isinstance(epoch, int) else None,
+            float(loss) if isinstance(loss, (int, float)) and not isinstance(loss, bool) else None,
+        )
+    return meta
+
+
 def _sync_checkpoints(session: Session, goal: Goal, exp: Experiment, target, env: TrainingEnv,
                       remote_dir: str, *, limit: int = 1) -> bool:
-    """扫描新 checkpoint 并逐个评估（每次最多 limit 个，结果写库）。"""
+    """扫描训练机上的新 checkpoint，在项目测试环境的镜像目录里评估（checkpoint 由用户保证已同步）。"""
+    project = goal.project
+    test_env = _test_env_of(session, project)
+    if test_env is None or int(test_env.id) == int(env.id):
+        return False
+    secret = getattr(get_settings(), "fernet_secret", None)
+    try:
+        test_target = training_env_svc.target_for(test_env, secret=secret)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("测试环境连接配置失败 %s：%s", test_env.id, exc)
+        return False
+    mirror, ws_error = _ensure_test_workspace(test_target, test_env, project, goal, exp)
+    if ws_error:
+        log.warning("测试环境评估目录准备失败 %s：%s", mirror, ws_error)
+        return False
+
     files = _list_checkpoints(target, remote_dir)
     if not files:
         return False
     key = _metrics_key(goal, exp)
     tried = _ckpt_tried.setdefault(key, set())
+    attempts = _ckpt_attempts.setdefault(key, {})
     existing = set(session.scalars(
         select(Checkpoint.path).where(Checkpoint.experiment_id == exp.id)
     ).all())
+    meta = _training_checkpoint_meta(target, remote_dir)
     created = 0
     for name, size in files:
         path = remote_dir.rstrip("/") + "/" + name
         if path in existing or name in tried:
             continue
-        metrics, epoch, loss, ok = _eval_checkpoint(target, env, remote_dir, name)
+        try:
+            info = remote_ssh.stat(test_target, mirror.rstrip("/") + "/" + name)
+        except Exception:  # noqa: BLE001
+            info = None
+        if not info or info.get("is_dir"):
+            attempts[name] = attempts.get(name, 0) + 1
+            if attempts[name] >= 3:
+                tried.add(name)
+                log.warning("checkpoint 未同步到测试环境 %s/%s，跳过评估", mirror, name)
+            continue
+        metrics, epoch, loss, ok = _eval_checkpoint(test_target, test_env, mirror, name)
+        if epoch is None or loss is None:
+            meta_epoch, meta_loss = meta.get(name, (None, None))
+            epoch = epoch if epoch is not None else meta_epoch
+            loss = loss if loss is not None else meta_loss
         tried.add(name)
         if not ok:
             continue
@@ -593,76 +691,53 @@ def _sync_checkpoints(session: Session, goal: Goal, exp: Experiment, target, env
 
 
 def _evaluate_on_test_env(session: Session, goal: Goal, exp: Experiment, project: Project,
-                           source_target, source_dir: str, settings) -> dict | None:
-    """把选出的 best.pt 送到项目绑定的测试环境，跑 orbit_eval --split test，返回结果。"""
-    test_id = getattr(project, "test_env_id", None)
-    if not test_id or int(test_id) == int(exp.env_id or 0):
-        return None
-    test_env = session.get(TrainingEnv, test_id)
+                          checkpoint_name: str | None, settings) -> dict | None:
+    """在项目绑定的测试环境镜像目录里，对 metric-best checkpoint 跑 orbit_eval --split test。"""
+    test_env = _test_env_of(session, project)
     if test_env is None:
-        return {"status": "error", "error": "测试环境不存在"}
+        return None
     secret = getattr(settings, "fernet_secret", None) if settings is not None else None
     try:
         target = training_env_svc.target_for(test_env, secret=secret)
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": f"测试环境连接配置失败：{exc}"}
-
-    best_path = source_dir.rstrip("/") + "/best.pt"
+    mirror, ws_error = _ensure_test_workspace(target, test_env, project, goal, exp)
+    if ws_error:
+        return {"status": "error", "error": ws_error}
+    name = checkpoint_name or "best.pt"
     try:
-        info = remote_ssh.stat(source_target, best_path)
+        info = remote_ssh.stat(target, mirror.rstrip("/") + "/" + name)
     except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error": f"读取 best.pt 失败：{exc}"}
+        return {"status": "error", "error": f"读取测试环境 checkpoint 失败：{exc}"}
     if not info or info.get("is_dir"):
-        return {"status": "missing", "error": "best.pt 不存在"}
-    size = int(info.get("size") or 0)
-    if size <= 0:
-        return {"status": "missing", "error": "best.pt 为空"}
-    if size > TEST_EVAL_MAX_BYTES:
-        return {"status": "skipped", "error": f"checkpoint {size // (1024 * 1024)} MB 超过传输上限"}
+        return {"status": "missing", "error": f"测试环境未找到 {name}（需用户保证 checkpoint 已同步）"}
+    activate = (getattr(test_env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} && " if activate else ""
+    command = (
+        f"cd {shlex.quote(mirror)} && {prefix}"
+        f"python {CHECKPOINT_EVAL_SCRIPT} --checkpoint {shlex.quote(name)} --split test"
+    )
     try:
-        data = remote_ssh.read_file(source_target, best_path, max_bytes=size + 1)
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error": f"传输 best.pt 失败：{exc}"}
-
-    root = str(getattr(test_env, "remote_root", "") or "/tmp/orbit").rstrip("/")
-    eval_dir = f"{root}/p{int(project.id)}/g{int(goal.id)}/exp-{int(exp.serial):06d}-testeval"
-    base = (getattr(test_env, "reference_dir", "") or "").strip().rstrip("/")
-    try:
-        if base:
-            from app.services import workspace as workspace_svc
-
-            seed = remote_ssh.run(target, workspace_svc.remote_seed_script(eval_dir, base, []), timeout=60.0)
-            if seed.exit_code != 0:
-                detail = (seed.stderr or seed.stdout or "").strip()[:200]
-                return {"status": "error", "error": f"测试环境工作目录初始化失败：{detail}"}
-        else:
-            remote_ssh.run(target, f"mkdir -p {shlex.quote(eval_dir)}", timeout=30.0)
-        remote_ssh.write_file(target, f"{eval_dir}/best.pt", data)
-        activate = (getattr(test_env, "activate_cmd", None) or "").strip()
-        prefix = f"{activate} && " if activate else ""
-        command = (
-            f"cd {shlex.quote(eval_dir)} && {prefix}"
-            f"python {CHECKPOINT_EVAL_SCRIPT} --checkpoint best.pt --split test"
-        )
         res = remote_ssh.run(target, command, timeout=TEST_EVAL_TIMEOUT_SECONDS)
-        metrics, _epoch, _loss = _parse_eval_output(res.stdout)
-        if res.exit_code != 0 or not metrics:
-            detail = (res.stderr or res.stdout or "").strip()[:200]
-            return {"status": "error", "error": f"测试环境评估失败：{detail}"}
-        return {
-            "status": "ok",
-            "metrics": metrics,
-            "env": test_env.name,
-            "eval_dir": eval_dir,
-            "checkpoint_bytes": size,
-            "at": local_str(utcnow()),
-        }
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": f"测试环境评估异常：{exc}"}
+    metrics, _epoch, _loss = _parse_eval_output(res.stdout)
+    if res.exit_code != 0 or not metrics:
+        detail = (res.stderr or res.stdout or "").strip()[:200]
+        return {"status": "error", "error": f"测试环境评估失败：{detail}"}
+    return {
+        "status": "ok",
+        "metrics": metrics,
+        "env": test_env.name,
+        "eval_dir": mirror,
+        "checkpoint": name,
+        "checkpoint_bytes": int(info.get("size") or 0),
+        "at": local_str(utcnow()),
+    }
 
 
 def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, target, remote_dir: str):
-    """按目标主指标选 best（方向感知），并把指标最优/loss 最低复制成 best.pt / loss-best.pt。"""
+    """按目标主指标选 best（方向感知），并把指标最优/loss 最低复制成训练机上的 best.pt / loss-best.pt。"""
     from app.services import sim as sim_svc
 
     session.flush()  # 确保本轮刚评估出的 checkpoint 参与选优（会话 autoflush 关闭）
@@ -719,8 +794,7 @@ def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, targe
         else:
             values.append(None)
             missing.append(name)
-    return values, missing
-
+    return values, missing, best
 
 def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[float], list[str], dict | None]:
     """退出码 0 时构造项目指标与按测试集指标：唤醒 / 识别项目优先用 test_latest 聚合，缺失项回退 latest。"""
@@ -854,6 +928,7 @@ def _drop_metrics_rhythm(goal: Goal, exp: Experiment) -> None:
     key = _metrics_key(goal, exp)
     _ckpt_scan_at.pop(key, None)
     _ckpt_tried.pop(key, None)
+    _ckpt_attempts.pop(key, None)
     with _poll_lock:
         _metrics_rhythm.pop(key, None)
 
@@ -981,11 +1056,13 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                             break
                 values, missing, tm = _exit_metrics(project, goal, exp)
                 best = _select_best_checkpoint(session, goal, exp, target, remote_dir)
+                best_name = None
                 if best is not None:
-                    best_values, best_missing = best
+                    best_values, best_missing, best_row = best
+                    best_name = str(best_row.path or "").rsplit("/", 1)[-1] or None
                     if all(v is not None for v in best_values):
                         values, missing = [float(v) for v in best_values], []
-                test_eval = _evaluate_on_test_env(session, goal, exp, project, target, remote_dir, settings)
+                test_eval = _evaluate_on_test_env(session, goal, exp, project, best_name, settings)
                 if test_eval is not None:
                     merged = dict(exp.remote_metrics or {})
                     merged["test_env"] = test_eval
