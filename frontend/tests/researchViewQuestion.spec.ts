@@ -247,6 +247,21 @@ describe('目标页协调者 Question Tool', () => {
     wrapper.unmount()
   })
 
+  it('共享查看者（非所有者）不自动弹窗，也不能提交答案', async () => {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: false, share: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true, pending_question: PENDING })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.resolve({})
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(dialog(wrapper).exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-chat-pending-question"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('流式 question 事件弹出问题弹窗，done 后仍保持待回答', async () => {
     let chatCalls = 0
     mockApi(() => {

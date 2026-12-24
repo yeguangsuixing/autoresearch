@@ -1319,7 +1319,8 @@ function setChatQuestion(pending: any, opts: { open?: boolean } = {}) {
   chatQuestion.value = q
   if (changed || empty) {
     chatQuestionAnswers.value = q.questions.map(() => '')
-    if (opts.open !== false) chatQuestionOpen.value = true
+    // 只有目标所有者能回答：共享查看者不自动弹窗，工具卡片里仍能看到问题
+    if (opts.open !== false && goal.value?.mine) chatQuestionOpen.value = true
   }
 }
 
@@ -1351,7 +1352,7 @@ function chatQuestionAnswerText(): string {
 }
 
 async function submitChatQuestion() {
-  if (!goal.value || chatQuestionSubmitting.value) return
+  if (!goal.value?.mine || chatQuestionSubmitting.value) return
   const text = chatQuestionAnswerText()
   if (!text) return
   chatQuestionSubmitting.value = true
