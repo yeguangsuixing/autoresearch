@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.services import controls, prompts, training_env
 from app.services import projects as proj
+from app.services.contract import project_contract_blocker
 from app.services.locks import goal_lock, with_goal_lock
 from app.services.metric_schema import (
     CONDITION_SCOPES,
@@ -540,6 +541,10 @@ def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
         raise _transition_error(goal, "开始研究")
     if not db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id)):
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置")
+    blocker = project_contract_blocker(goal.project)
+    if blocker:
+        # 契约未就绪直接 409：不把目标切成研究中再派发失败
+        raise HTTPException(status_code=409, detail=blocker)
     goal.state = "研究中"
     _log(goal, "开始研究")
     add_file = fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
@@ -591,6 +596,10 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
         raise _transition_error(goal, "恢复研究")
     if goal.held:
         raise HTTPException(status_code=409, detail="存在冻结槽位，请使用人工干预的恢复派发")
+    blocker = project_contract_blocker(goal.project)
+    if blocker:
+        # 契约未就绪直接 409：不登记恢复动作，目标保持已暂停
+        raise HTTPException(status_code=409, detail=blocker)
     controls.set_pending(goal.id, "resume")
     gid, firm_id = goal.id, goal.firm_id
 
@@ -638,6 +647,9 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
         raise HTTPException(status_code=409, detail="目标当前不是研究中，请先恢复研究再重派")
     if controls.pending_action(goal.id):
         raise HTTPException(status_code=409, detail="目标有排队操作，请稍后再试")
+    blocker = project_contract_blocker(goal.project)
+    if blocker:
+        raise HTTPException(status_code=409, detail="未派发：" + blocker)
     with goal_lock:
         added = fill_goal(
             db, goal, settings=settings, transport=transport,

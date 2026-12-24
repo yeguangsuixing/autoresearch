@@ -30,7 +30,7 @@ from app.models import Experiment, Goal, Project
 from app.services import remote_exec, remote_ssh
 from app.services.goals import run_tick
 from app.services.sim import experiment_to_dto
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 from tests.fake_ssh import FakeSSHServer, find_bash
 
 pytestmark = pytest.mark.skipif(
@@ -338,6 +338,11 @@ def _create_remote_project(client, headers, env_id: int, *, name: str) -> dict:
     r = client.put(f"/api/v1/projects/{pid}/training-env", headers=headers, json={"env_id": env_id})
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True, "env_id": env_id}
+    # 真实派发要求训练契约已校验通过；本用例的参考工程只满足训练/指标约定，
+    # 直接标记契约通过，门禁本身由 test_contract_gate.py 覆盖。
+    with client.app.state.session_factory() as db:
+        mark_contract_ok(db.get(Project, pid), env_id)
+        db.commit()
     r = client.get(f"/api/v1/projects/{pid}", headers=headers)
     assert r.status_code == 200, r.text
     return r.json()
