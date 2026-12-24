@@ -2341,8 +2341,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         from sqlalchemy.orm import object_session
 
         db = object_session(exp) or object_session(goal)
+    current_project_name = goal.project.name if goal.project is not None else ""
+    current_goal_name = goal.name
     goal = _snapshot_goal(goal, exp)
     project = goal.project
+    project_name = project.name or current_project_name
+    goal_name = goal.name or current_goal_name
     a = project.domain
     names = metric_names(goal)
     live = exp.state == "running"
@@ -2790,7 +2794,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             "remote_started_at": local_str(exp.remote_started_at),
             "remote_finished_at": local_str(exp.remote_finished_at),
         },
-        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "goal_id": goal.id, "project_id": project.id, "project_name": project_name, "goal_name": goal_name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
         "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],
@@ -2837,8 +2841,12 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         db = object_session(exp) or object_session(goal)
     if exp.env_id:
         return _build_real_report(goal, exp, exps, db=db)
+    current_project_name = goal.project.name if goal.project is not None else ""
+    current_goal_name = goal.name
     goal = _snapshot_goal(goal, exp)
     project = goal.project
+    project_name = project.name or current_project_name
+    goal_name = goal.name or current_goal_name
     a = project.domain
     names = metric_names(goal)
     d = DIRS[a][exp.kind]
@@ -3084,7 +3092,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             "note": exp.note, "prompt_snapshot": exp.prompt_snapshot,
             "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         },
-        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "goal_id": goal.id, "project_id": project.id, "project_name": project_name, "goal_name": goal_name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
         "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],
