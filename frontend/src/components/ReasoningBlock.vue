@@ -3,6 +3,7 @@
     <summary class="reasoning-summary" data-testid="reasoning-summary">
       <span class="reasoning-title" data-testid="reasoning-title">{{ streaming ? '思考中…' : '思考过程' }}</span>
       <span class="reasoning-meta" data-testid="reasoning-meta">{{ metaText }}</span>
+      <time v-if="time" class="reasoning-time" :datetime="time" data-testid="reasoning-time">{{ fmtDateTime(time) }}</time>
     </summary>
     <pre class="reasoning-text" data-testid="reasoning-text">{{ text }}</pre>
   </details>
@@ -10,9 +11,11 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { fmtDateTime } from '../utils/format'
 
-const props = withDefaults(defineProps<{ text: string; streaming?: boolean }>(), {
+const props = withDefaults(defineProps<{ text: string; streaming?: boolean; time?: string | null }>(), {
   streaming: false,
+  time: null,
 })
 
 const hasText = computed(() => String(props.text || '').trim().length > 0)
@@ -68,6 +71,12 @@ const metaText = computed(() => {
 .reasoning-meta {
   color: #7d8ea6;
   font-size: 11px;
+}
+.reasoning-time {
+  margin-inline-start: auto;
+  color: #7d8ea6;
+  font-size: 11px;
+  white-space: nowrap;
 }
 .reasoning-text {
   margin: 0;

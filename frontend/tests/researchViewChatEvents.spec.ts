@@ -459,4 +459,249 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     expect(wrapper.findAll('[data-testid="reasoning-block"]')).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('每条对话消息（用户/助手/压缩/反馈）展示完整日期时间，缺失时间有非空兜底', async () => {
+    mockBaseApi(() =>
+      Promise.resolve({
+        messages: [
+          { id: 1, role: 'user', content: '用户问题', tools: [], created_at: '2026-12-23 10:00:00' },
+          { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:01:05' },
+          { id: 3, role: 'compaction', content: '已压缩历史', tools: [], created_at: '2026-12-23 10:02:10' },
+          { id: 4, role: 'feedback', content: '实验反馈内容', tools: [], created_at: '2026-12-23 10:03:15' },
+          { id: 5, role: 'assistant', content: '旧消息无时间', tools: [] },
+        ],
+        notices: [],
+        agent_ready: true,
+      }),
+    )
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
+    expect(msgs).toHaveLength(5)
+    expect(msgs[0].text()).toContain('我')
+    expect(msgs[1].text()).toContain('◉ 协调者')
+    expect(msgs[2].text()).toContain('上下文压缩')
+    expect(msgs[3].text()).toContain('实验反馈')
+    const expected = ['2026-12-23 10:00:00', '2026-12-23 10:01:05', '2026-12-23 10:02:10', '2026-12-23 10:03:15']
+    expected.forEach((t, i) => {
+      const el = msgs[i].find('[data-testid="goal-chat-msg-time"]')
+      expect(el.exists()).toBe(true)
+      expect(el.text()).toBe(t)
+      expect(el.attributes('datetime')).toBe(t)
+    })
+    const fallback = msgs[4].find('[data-testid="goal-chat-msg-time"]')
+    expect(fallback.exists()).toBe(true)
+    expect(fallback.text()).toBe('时间未知')
+    wrapper.unmount()
+  })
+
+  it('流式生成块显示开始日期时间，流式压缩/反馈 note 带时间，排队与保存中消息也显示完整日期时间', async () => {
+    vi.useRealTimers()
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    vi.setSystemTime(new Date(2026, 11, 23, 10, 0, 0))
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.post).mockImplementation(((url: string) => {
+      if (url === '/goals/4/coordinator/messages/queue') return Promise.resolve({ ok: true, active: true, queued: 1 })
+      return Promise.resolve({})
+    }) as any)
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('第一问')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+
+    // 流式生成块展示本轮开始时间（本地时间）
+    const streaming = wrapper.find('[data-testid="goal-chat-streaming"]')
+    expect(streaming.exists()).toBe(true)
+    const streamTime = streaming.find('[data-testid="goal-chat-streaming-time"]')
+    expect(streamTime.exists()).toBe(true)
+    expect(streamTime.text()).toBe('2026-12-23 10:00:00')
+    expect(streamTime.attributes('datetime')).toBe('2026-12-23 10:00:00')
+
+    // 本轮用户消息展示完整日期时间
+    const firstMsg = wrapper.find('[data-testid="goal-chat-msg"]')
+    expect(firstMsg.find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:00:00')
+
+    // 生成中发送第二条进入排队，排队消息也展示完整日期时间
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('第二问')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    const queuedMsg = wrapper.findAll('[data-testid="goal-chat-msg"]').find((m) => m.text().includes('排队中'))
+    expect(queuedMsg).toBeTruthy()
+    expect(queuedMsg!.find('[data-testid="goal-chat-queued"]').exists()).toBe(true)
+    expect(queuedMsg!.find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:00:00')
+
+    // 流式压缩 / 反馈 note 带时间且保留原文本
+    vi.setSystemTime(new Date(2026, 11, 23, 10, 0, 30))
+    onEvent!({ type: 'compaction', text: '已压缩历史对话' })
+    await flushPromises()
+    vi.setSystemTime(new Date(2026, 11, 23, 10, 0, 45))
+    onEvent!({ type: 'feedback', text: '实验反馈内容' })
+    await flushPromises()
+    const notes = wrapper.findAll('[data-testid="goal-chat-note"]')
+    expect(notes).toHaveLength(2)
+    expect(notes[0].find('[data-testid="goal-chat-note-time"]').text()).toBe('2026-12-23 10:00:30')
+    expect(notes[0].text()).toContain('上下文压缩 · 已压缩历史对话')
+    expect(notes[1].find('[data-testid="goal-chat-note-time"]').text()).toBe('2026-12-23 10:00:45')
+    expect(notes[1].text()).toContain('实验反馈 · 实验反馈内容')
+
+    // 流式结束后本地保留的保存中助手消息也展示完整日期时间
+    vi.setSystemTime(new Date(2026, 11, 23, 10, 2, 0))
+    onEvent!({ type: 'done', message: { id: 88, role: 'assistant', content: '最终回答', tools: [], created_at: '2026-12-23 10:02:00' } })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(false)
+    const pendingMsg = wrapper.findAll('[data-testid="goal-chat-msg"]').find((m) => m.text().includes('保存中'))
+    expect(pendingMsg).toBeTruthy()
+    expect(pendingMsg!.text()).toContain('最终回答')
+    expect(pendingMsg!.find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:02:00')
+    wrapper.unmount()
+  })
+})
+
+describe('ResearchView 协调者片段顺序与每段时间', () => {
+  it('历史助手消息含 segments 时严格按 reasoning→text→tool→reasoning→text 顺序渲染，各段显示各自时间', async () => {
+    mockBaseApi(() =>
+      Promise.resolve({
+        messages: [
+          { id: 1, role: 'user', content: '问题', tools: [], created_at: '2026-12-23 09:00:00' },
+          {
+            id: 2,
+            role: 'assistant',
+            content: '旧正文不应替代片段',
+            reasoning: '旧思考不应显示',
+            tools: [],
+            created_at: '2026-12-23 09:00:01',
+            segments: [
+              { type: 'reasoning', text: '先看数据。', created_at: '2026-12-23 09:01:00' },
+              { type: 'text', text: '第一段正文', created_at: '2026-12-23 09:02:00' },
+              { type: 'tool', id: 't1', name: 'read_file', ok: true, summary: '读取完成', purpose: '读文件', args: { path: 'a.py' }, output: '内容', created_at: '2026-12-23 09:03:00' },
+              { type: 'reasoning', text: '再核对结果。', created_at: '2026-12-23 09:04:00' },
+              { type: 'text', text: '第二段正文', created_at: '2026-12-23 09:05:00' },
+            ],
+          },
+        ],
+        notices: [],
+        agent_ready: true,
+      }),
+    )
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    const msg = wrapper.findAll('[data-testid="goal-chat-msg"]')[1]
+    const nodes = msg.findAll('[data-testid="reasoning-block"], [data-testid="goal-chat-content-time"], [data-testid="goal-chat-tool"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'goal-chat-content-time',
+      'goal-chat-tool',
+      'reasoning-block',
+      'goal-chat-content-time',
+    ])
+    expect(msg.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:01:00',
+      '2026-12-23 09:04:00',
+    ])
+    expect(msg.findAll('[data-testid="goal-chat-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:02:00',
+      '2026-12-23 09:05:00',
+    ])
+    expect(msg.find('[data-testid="goal-chat-tool-time"]').text()).toBe('2026-12-23 09:03:00')
+    expect(msg.find('[data-testid="goal-chat-tool"]').text()).toContain('读取完成')
+    expect(msg.text()).not.toContain('旧思考不应显示')
+    wrapper.unmount()
+  })
+
+  it('流式 SSE 交错事件按真实顺序渲染 reasoning→text→tool→reasoning→text，每段保留事件 created_at', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('交错事件')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'reasoning', delta: '先思考。', created_at: '2026-12-23 11:00:01' })
+    onEvent!({ type: 'text', text: '第一段正文', created_at: '2026-12-23 11:00:02' })
+    onEvent!({ type: 'tool_call', id: 'c1', name: 'read_file', arguments: { path: 'a.py' }, purpose: '读文件', created_at: '2026-12-23 11:00:03' })
+    onEvent!({ type: 'tool_result', id: 'c1', ok: true, summary: '完成读取', created_at: '2026-12-23 11:00:04' })
+    onEvent!({ type: 'reasoning', delta: '再思考。', created_at: '2026-12-23 11:00:05' })
+    onEvent!({ type: 'text', text: '第二段正文', created_at: '2026-12-23 11:00:06' })
+    await flushPromises()
+
+    const streaming = wrapper.find('[data-testid="goal-chat-streaming"]')
+    const nodes = streaming.findAll('[data-testid="reasoning-block"], [data-testid="goal-chat-stream-content-time"], [data-testid="goal-chat-stream-tool"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'goal-chat-stream-content-time',
+      'goal-chat-stream-tool',
+      'reasoning-block',
+      'goal-chat-stream-content-time',
+    ])
+    expect(streaming.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:01',
+      '2026-12-23 11:00:05',
+    ])
+    expect(streaming.findAll('[data-testid="goal-chat-stream-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:02',
+      '2026-12-23 11:00:06',
+    ])
+    const tool = streaming.find('[data-testid="goal-chat-stream-tool"]')
+    expect(tool.find('[data-testid="goal-chat-stream-tool-time"]').text()).toBe('2026-12-23 11:00:03')
+    expect(tool.text()).toContain('完成读取')
+
+    onEvent!({ type: 'done', message: { id: 9, role: 'assistant', content: '结束', tools: [], created_at: '2026-12-23 11:00:07' } })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('旧消息无 segments 时 reasoning、工具、正文均显示消息 created_at 的完整日期时间', async () => {
+    mockBaseApi(() =>
+      Promise.resolve({
+        messages: [
+          {
+            id: 2,
+            role: 'assistant',
+            content: '旧布局正文',
+            reasoning: '旧布局思考',
+            tools: [{ name: 'read_file', ok: true, summary: '读取成功', purpose: '读文件' }],
+            created_at: '2026-12-23 12:34:56',
+          },
+        ],
+        notices: [],
+        agent_ready: true,
+      }),
+    )
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    const msg = wrapper.find('[data-testid="goal-chat-msg"]')
+    expect(msg.find('[data-testid="reasoning-time"]').text()).toBe('2026-12-23 12:34:56')
+    expect(msg.find('[data-testid="goal-chat-tool-time"]').text()).toBe('2026-12-23 12:34:56')
+    expect(msg.find('[data-testid="goal-chat-content-time"]').text()).toBe('2026-12-23 12:34:56')
+    wrapper.unmount()
+  })
 })

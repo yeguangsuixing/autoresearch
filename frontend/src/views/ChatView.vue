@@ -23,7 +23,7 @@
 
           <template v-for="(m, i) in draft.messages" :key="i">
             <div v-if="m.role === 'user'" class="msg me">
-              <div class="who">我</div>
+              <div class="who">我<time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <div class="bubble" v-html="renderMd(m.content)" />
             </div>
             <div v-else-if="m.role === 'tool'" class="tool-row">
@@ -31,6 +31,7 @@
                 <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
                   <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
                   <b>{{ m.ui?.label || toolName(m.name) }}</b>
+                  <time class="seg-time" :datetime="m.created_at || undefined" data-testid="chat-tool-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
                   <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
                   <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
                   <button
@@ -50,34 +51,71 @@
                 />
               </div>
             </div>
-            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning)" class="msg">
-              <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}</div>
-              <ReasoningBlock v-if="m.reasoning" :text="m.reasoning" />
-              <div v-if="m.content" class="bubble" v-html="renderMd(m.content)" />
-              <div v-for="(tc, ti) in askCalls(m)" :key="tc.id || ti" class="tool-row">
-                <div class="ask-block">
-                  <div class="tool-card" data-testid="chat-tool-card">
-                    <span class="tool-ico">❝</span>
-                    <b>提问用户（Question Tool）</b>
-                    <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
-                    <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
-                    <button
-                      v-if="askEntry(i, tc, ti).questions.length"
-                      type="button"
-                      class="small ask-toggle"
-                      :data-testid="askEntry(i, tc, ti).toggleTestId"
-                      :aria-expanded="isAskExpanded(askCallKey(i, tc, ti))"
-                      @click="toggleAsk(askCallKey(i, tc, ti))"
-                    >{{ isAskExpanded(askCallKey(i, tc, ti)) ? '收起' : '展开详情' }}</button>
+            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning || m.segments?.length)" class="msg">
+              <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}<time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
+              <template v-if="m.segments && m.segments.length">
+                <template v-for="(seg, si) in m.segments" :key="'seg-' + si">
+                  <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || m.created_at" />
+                  <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
+                    <time class="seg-time" :datetime="seg.created_at || m.created_at || undefined" data-testid="chat-content-time">{{ fmtDateTime(seg.created_at || m.created_at) || '时间未知' }}</time>
+                    <div class="bubble" v-html="renderMd(seg.text)" />
                   </div>
-                  <AskDetail
-                    v-if="askEntry(i, tc, ti).questions.length && isAskExpanded(askCallKey(i, tc, ti))"
-                    :purpose="askEntry(i, tc, ti).purpose"
-                    :questions="askEntry(i, tc, ti).questions"
-                    data-testid="chat-ask-detail"
-                  />
+                  <div v-else-if="seg.type === 'tool'" class="tool-row">
+                    <div class="ask-block">
+                      <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="chat-tool-card">
+                        <span class="tool-ico">{{ seg.name === 'ask_user' ? '❝' : '⚙' }}</span>
+                        <b>{{ toolName(seg.name || '', seg.args) }}</b>
+                        <time class="seg-time" :datetime="seg.created_at || m.created_at || undefined" data-testid="chat-tool-time">{{ fmtDateTime(seg.created_at || m.created_at) || '时间未知' }}</time>
+                        <span v-if="seg.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ seg.purpose }}</span>
+                        <span class="tool-summary">{{ seg.summary || seg.argsText || '' }}</span>
+                        <details v-if="segArgsJson(seg) || seg.output" class="tool-details">
+                          <summary>参数与输出</summary>
+                          <div v-if="segArgsJson(seg)" class="tool-detail-block">
+                            <small>参数</small>
+                            <pre>{{ segArgsJson(seg) }}</pre>
+                          </div>
+                          <div v-if="seg.output" class="tool-detail-block">
+                            <small>输出</small>
+                            <pre>{{ seg.output }}</pre>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </template>
+              <template v-else>
+                <ReasoningBlock v-if="m.reasoning" :text="m.reasoning" :time="m.created_at" />
+                <div v-for="(tc, ti) in askCalls(m)" :key="tc.id || ti" class="tool-row">
+                  <div class="ask-block">
+                    <div class="tool-card" data-testid="chat-tool-card">
+                      <span class="tool-ico">❝</span>
+                      <b>提问用户（Question Tool）</b>
+                      <time class="seg-time" :datetime="m.created_at || undefined" data-testid="chat-tool-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
+                      <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
+                      <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
+                      <button
+                        v-if="askEntry(i, tc, ti).questions.length"
+                        type="button"
+                        class="small ask-toggle"
+                        :data-testid="askEntry(i, tc, ti).toggleTestId"
+                        :aria-expanded="isAskExpanded(askCallKey(i, tc, ti))"
+                        @click="toggleAsk(askCallKey(i, tc, ti))"
+                      >{{ isAskExpanded(askCallKey(i, tc, ti)) ? '收起' : '展开详情' }}</button>
+                    </div>
+                    <AskDetail
+                      v-if="askEntry(i, tc, ti).questions.length && isAskExpanded(askCallKey(i, tc, ti))"
+                      :purpose="askEntry(i, tc, ti).purpose"
+                      :questions="askEntry(i, tc, ti).questions"
+                      data-testid="chat-ask-detail"
+                    />
+                  </div>
                 </div>
-              </div>
+                <div v-if="m.content" class="bubble-wrap">
+                  <time class="seg-time" :datetime="m.created_at || undefined" data-testid="chat-content-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
+                  <div class="bubble" v-html="renderMd(m.content)" />
+                </div>
+              </template>
             </div>
           </template>
 
@@ -87,22 +125,28 @@
             <div class="bubble" v-html="renderMd(pendingUser)" />
           </div>
           <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
-            <div class="who">◉ Orbit · Agent · 实时生成中…</div>
-            <ReasoningBlock v-if="streamReasoning" :text="streamReasoning" streaming />
+            <div class="who">◉ Orbit · Agent · 实时生成中…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time></div>
+            <template v-for="(seg, si) in streamSegments" :key="streamSegKey(seg, si)">
+              <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
+              <div v-else-if="seg.type === 'text'" class="bubble-wrap">
+                <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                <div class="bubble streaming" v-html="renderMd(seg.text || '')" />
+              </div>
+              <div v-else-if="seg.type === 'tool'" class="tool-row">
+                <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="chat-stream-tool">
+                  <span class="tool-ico">{{ seg.name === 'ask_user' ? '❝' : '⚙' }}</span>
+                  <b>{{ seg.label || toolName(seg.name || '', seg.args) }}</b>
+                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                  <span v-if="seg.purpose" class="tool-purpose" data-testid="chat-stream-tool-purpose">{{ seg.purpose }}</span>
+                  <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
+                </div>
+              </div>
+            </template>
             <div v-for="u in streamUsers" :key="'su-' + u.id" class="turn-user" data-testid="chat-stream-user">
               <div class="who">我 <span class="queued-chip delivered">排队消息 · 已送入本轮</span></div>
               <div class="bubble" v-html="renderMd(u.content)" />
             </div>
-            <div v-for="t in streamTools" :key="t.id" class="tool-row">
-              <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="chat-stream-tool">
-                <span class="tool-ico">{{ t.name === 'ask_user' ? '❝' : '⚙' }}</span>
-                <b>{{ t.label || toolName(t.name) }}</b>
-                <span v-if="t.purpose" class="tool-purpose" data-testid="chat-stream-tool-purpose">{{ t.purpose }}</span>
-                <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
-              </div>
-            </div>
-            <div v-if="streamText" class="bubble streaming" v-html="renderMd(streamText)" />
-            <div v-else-if="!streamTools.length && !streamUsers.length && !streamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
+            <div v-if="!streamSegments.length && !streamUsers.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
           </div>
           <div v-for="q in queuedUsers" :key="'q-' + q.id" class="turn-queued" data-testid="chat-queued-user">
             <div class="who">我 <span class="queued-chip">排队中 · 下一次模型请求前发送</span></div>
@@ -508,7 +552,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
 import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
-import type { ProjectContract, TrainingEnv } from '../api/types'
+import type { ChatSegment, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import ToolList from '../components/ToolList.vue'
@@ -542,14 +586,10 @@ interface QuestionState {
   questions: QuestionItem[]
   purpose: string
 }
-interface StreamTool {
-  id: string
-  name: string
+interface StreamSegment extends ChatSegment {
   label?: string
-  argsText: string
-  status: 'running' | 'ok' | 'warn'
-  summary: string
-  purpose: string
+  argsText?: string
+  status?: 'running' | 'ok' | 'warn'
 }
 interface QueuedUser {
   id: number
@@ -771,9 +811,8 @@ const expandedAsks = ref<Record<string, boolean>>({})
 
 // 流式状态
 const pendingUser = ref('')
-const streamText = ref('')
-const streamReasoning = ref('')
-const streamTools = ref<StreamTool[]>([])
+const streamSegments = ref<StreamSegment[]>([])
+const streamStartedAt = ref('')
 // 生成中排队发送的用户消息 / 已送入当前轮次的排队消息
 const queuedUsers = ref<QueuedUser[]>([])
 const streamUsers = ref<QueuedUser[]>([])
@@ -797,6 +836,39 @@ const pendingNotice = computed(() => (sending.value || question.value ? null : d
 
 function renderMd(text: string) {
   return md.render(text || '')
+}
+
+function localChatTime() {
+  const now = new Date()
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function streamSegKey(seg: StreamSegment, i: number) {
+  return `${seg.type}-${seg.id || i}-${i}`
+}
+
+function segArgsJson(seg: { args?: any; argsText?: string }): string {
+  if (seg.args && typeof seg.args === 'object' && Object.keys(seg.args).length) {
+    try {
+      return JSON.stringify(seg.args, null, 2).slice(0, 4000)
+    } catch {
+      return ''
+    }
+  }
+  return String(seg.argsText || '').slice(0, 4000)
+}
+
+/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
+function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
+  if (!delta) return
+  const list = streamSegments.value
+  const last = list[list.length - 1]
+  if (last && last.type === type) {
+    last.text = String(last.text || '') + delta
+    if (!last.created_at) last.created_at = createdAt || localChatTime()
+  } else {
+    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
+  }
 }
 
 function toolName(name: string, args?: any) {
@@ -1195,9 +1267,8 @@ function startThinkingTimer() {
 function resetStreamState() {
   stopThinkingTimer()
   pendingUser.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = ''
   queuedUsers.value = []
   streamUsers.value = []
 }
@@ -1215,32 +1286,41 @@ function markUserDelivered(content: string) {
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
 function handleStreamEvent(ev: any) {
   if (!draft.value) return
+  const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    streamReasoning.value += ev.delta || ''
+    appendStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollBottom()
   } else if (ev.type === 'text') {
-    streamText.value += ev.delta || ''
+    appendStreamDelta('text', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollBottom()
   } else if (ev.type === 'user_message') {
     markUserDelivered(String(ev.content || ''))
     scrollBottom()
   } else if (ev.type === 'tool_call') {
-    streamTools.value.push({
-      id: ev.id || `tool-${streamTools.value.length}`,
-      name: ev.name,
+    const id = String(ev.id || `tool-${streamSegments.value.length}`)
+    streamSegments.value.push({
+      type: 'tool',
+      id,
+      name: String(ev.name || 'tool'),
       label: toolName(ev.name, ev.arguments),
       argsText: describeToolArgs(ev),
       status: 'running',
       summary: '',
       purpose: evPurpose(ev),
+      args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
+      created_at: evTime || localChatTime(),
     })
     scrollBottom()
   } else if (ev.type === 'tool_result') {
-    const t = streamTools.value.find((x) => x.id === ev.id)
+    const id = String(ev.id ?? '')
+    const t = [...streamSegments.value].reverse().find((x) => x.type === 'tool' && String(x.id || '') === id)
     if (t) {
       t.status = ev.ok ? 'ok' : 'warn'
+      t.ok = !!ev.ok
       t.summary = ev.summary || ''
       if (!t.purpose) t.purpose = evPurpose(ev)
+      if (ev.args && typeof ev.args === 'object') t.args = ev.args
+      if (typeof ev.output === 'string') t.output = ev.output
     }
     scrollBottom()
   } else if (ev.type === 'compaction') {
@@ -1281,9 +1361,8 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   reconnectAbort = null
   sending.value = true
   error.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = localChatTime()
   streamUsers.value = []
   pendingUser.value = echo
   startThinkingTimer()
@@ -1330,9 +1409,8 @@ async function attachStream(draftId: number) {
   sending.value = true
   error.value = ''
   pendingUser.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = localChatTime()
   streamUsers.value = []
   queuedUsers.value = []
   startThinkingTimer()
