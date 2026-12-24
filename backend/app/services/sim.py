@@ -1218,31 +1218,62 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
 
 
 def _direction_hint(session: Session, goal: Goal) -> str:
-    """按研究战略的实际状态，给出“没有可用实验方向”的可执行提示。"""
+    """按本目标计划与研究战略的实际状态，给出“没有可用实验方向”的可执行提示。"""
+    from app.services import agent as agent_svc
     from app.services import research_director
 
+    def _valid(raw) -> list[dict]:
+        if not isinstance(raw, list):
+            return []
+        return [i for i in raw if isinstance(i, dict) and (i.get("title") or i.get("change"))]
+
+    plan_run = agent_svc.latest_ok_plan(session, goal.id)
+    plan_valid: list[dict] = []
+    if plan_run is not None and isinstance(plan_run.result, dict):
+        plan_valid = _valid(plan_run.result.get("ideas"))
+    has_plan = plan_run is not None
     strategy = research_director.strategy_for_goal(session, goal.id)
     if not isinstance(strategy, dict):
+        if plan_valid:
+            return (
+                f"本目标计划有 {len(plan_valid)} 条候选，但本轮未取到方向；"
+                "请重试，或用 write_plan 更新本目标计划后再派发"
+            )
+        if has_plan:
+            return (
+                "本目标计划没有可用候选思路：请用 write_plan 更新本目标计划，"
+                "或到项目页用研究总监生成研究战略后再派发（项目还没有研究战略）"
+            )
         return (
-            "项目还没有研究战略：请到项目页用研究总监生成研究战略，"
-            "或在目标详情页点「Agent 规划」生成回退候选"
+            "项目还没有研究战略，本目标也还没有计划：请到项目页用研究总监生成研究战略，"
+            "或让协调者用 write_plan 写入本目标计划后再派发"
         )
     version = strategy.get("version")
     ver = f"v{version}" if version is not None else "v?"
     entry = strategy.get("goal")
     if not isinstance(entry, dict):
-        return (
+        hint = (
             f"研究战略 {ver} 没有本目标的条目（可能生成于本目标创建之前，或模型漏掉了本目标）；"
-            "请到项目页重新生成研究战略后再派发"
         )
-    ideas = entry.get("ideas")
-    valid = (
-        [i for i in ideas if isinstance(i, dict) and (i.get("title") or i.get("change"))]
-        if isinstance(ideas, list)
-        else []
-    )
+        if plan_valid:
+            return hint + f"本目标计划有 {len(plan_valid)} 条候选，请重试或用 write_plan 更新计划后再派发"
+        return hint + "请用 write_plan 写入本目标计划，或到项目页重新生成研究战略后再派发"
+    valid = _valid(entry.get("ideas"))
     if not valid:
-        return f"研究战略 {ver} 中本目标没有可用候选思路；请到项目页重新生成研究战略后再派发"
+        if plan_valid:
+            return (
+                f"研究战略 {ver} 中本目标没有可用候选思路，但本目标计划有 {len(plan_valid)} 条候选；"
+                "请重试或用 write_plan 更新计划后再派发"
+            )
+        return (
+            f"研究战略 {ver} 中本目标没有可用候选思路；"
+            "请用 write_plan 更新本目标计划，或到项目页重新生成研究战略后再派发"
+        )
+    if plan_valid:
+        return (
+            f"研究战略 {ver} 中本目标有 {len(valid)} 条候选、本目标计划也有 {len(plan_valid)} 条，"
+            "但本轮未取到方向；请重试或重新生成研究战略"
+        )
     return (
         f"研究战略 {ver} 中本目标有 {len(valid)} 条候选，但本轮未取到方向；"
         "请重试或重新生成研究战略"

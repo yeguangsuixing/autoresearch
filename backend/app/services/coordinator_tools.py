@@ -6,7 +6,8 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.models import AuditLog, Experiment, ExperimentAgentEvent
+from app.db.base import local_str
+from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director
 from app.services.locks import with_goal_lock
@@ -15,6 +16,15 @@ from app.services.sim import dispatch_blockers, fill_goal, metric_names
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
 NUMBER_FLOAT = {"type": "number", "minimum": 0}
+PLAN_IDEA = {
+    "type": "object",
+    "properties": {
+        "title": TEXT, "change": TEXT, "direction": TEXT,
+        "hypothesis": TEXT, "rationale": TEXT, "risk": TEXT,
+    },
+    "required": ["title", "change"],
+    "additionalProperties": False,
+}
 
 
 def _tool(name, description, fields, required=()):
@@ -41,8 +51,21 @@ TOOLS = [
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
     _tool("write_guidance", "更新当前目标的方向指导，不停止实验", {"guide": TEXT}, ["guide"]),
-    _tool("read_strategy", "只读读取项目研究总监最新研究战略：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
-    _tool("read_plan", "读取当前目标的研究战略（旧称呼，等价于 read_strategy）", {}),
+    _tool("read_strategy", "只读读取项目研究总监最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
+    _tool("read_plan", "读取当前目标的研究计划（协调者自己维护；与只读的研究战略分开）", {}),
+    _tool(
+        "write_plan",
+        "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目研究总监、协调者只读，不能用本工具修改；"
+        "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，其余可选），"
+        "hypotheses 为可检验假设，next_steps 为后续动作",
+        {
+            "summary": TEXT,
+            "ideas": {"type": "array", "items": PLAN_IDEA, "minItems": 1, "maxItems": 8},
+            "hypotheses": {"type": "array", "items": TEXT, "maxItems": 6},
+            "next_steps": {"type": "array", "items": TEXT, "maxItems": 5},
+        },
+        ["summary", "ideas"],
+    ),
     _tool(
         "list_data_breeding",
         "查看本项目数据繁衍配置（是否已配置繁衍命令、黑名单条目/路径数量）、绑定的繁衍环境（env_bound / envs），以及最近 10 个繁衍任务的状态与汇总",
@@ -63,9 +86,34 @@ TOOLS = [
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
 
 
+def _plan_payload(db, goal):
+    """本目标最新一条 ok 计划；无计划时明确返回 exists=False，绝不回退研究战略。"""
+    from app.services.agent import latest_ok_plan
+
+    run = latest_ok_plan(db, goal.id)
+    if run is None or not isinstance(run.result, dict):
+        return {
+            "exists": False, "summary": "", "hypotheses": [], "ideas": [], "next_steps": [],
+            "hint": "尚未写入计划：用 write_plan 写入本目标计划；研究战略请用 read_strategy 读取",
+        }
+    res = run.result
+    return {
+        "exists": True,
+        "run_id": run.id,
+        "updated_at": local_str(run.created_at) or "",
+        "model": run.model or "",
+        "summary": res.get("summary") or "",
+        "hypotheses": res.get("hypotheses") or [],
+        "ideas": res.get("ideas") or [],
+        "next_steps": res.get("next_steps") or [],
+    }
+
+
 def _query(db, goal, name, args):
-    if name in ("read_strategy", "read_plan"):
+    if name == "read_strategy":
         return research_director.strategy_for_goal(db, goal.id)
+    if name == "read_plan":
+        return _plan_payload(db, goal)
     query = select(Experiment).where(Experiment.goal_id == goal.id)
     if "serial" in args:
         query = query.where(Experiment.serial == args["serial"])
@@ -341,6 +389,57 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 raise ValueError("指导须为 1 至 2000 字")
             goals.intervene(db, user, goal_id, {"action": "guidance", "guide": guide})
             return True, "已更新方向指导", ""
+        if name == "write_plan":
+            from app.services import agent as agent_svc
+
+            summary = args.get("summary")
+            if not isinstance(summary, str) or not 0 < len(summary.strip()) <= 300:
+                raise ValueError("计划摘要须为 1 至 300 字")
+            raw_ideas = args.get("ideas")
+            if (
+                not isinstance(raw_ideas, list)
+                or not 1 <= len(raw_ideas) <= 8
+                or not all(isinstance(i, dict) for i in raw_ideas)
+            ):
+                raise ValueError("计划候选方向须为 1 至 8 个对象")
+            cfg = agent_svc._cfg(db, goal.project.owner_id)
+            if cfg is None:
+                raise ValueError("协调者模型未配置，请先在「Agent 设置」中配置模型")
+            plan = agent_svc.normalize_plan(
+                {
+                    "summary": summary,
+                    "hypotheses": args.get("hypotheses"),
+                    "ideas": raw_ideas,
+                    "next_steps": args.get("next_steps"),
+                },
+                goal.project.domain,
+            )
+            purpose = str(args.get("purpose") or "")
+            run = AgentRun(
+                firm_id=goal.firm_id,
+                goal_id=goal.id,
+                user_id=user.id,
+                kind="plan",
+                status="ok",
+                provider=agent_svc.provider_name(cfg.base_url),
+                base_url=cfg.base_url,
+                model=cfg.model,
+                prompt=("[协调者 write_plan] " + purpose)[:20000],
+                response=json.dumps(plan, ensure_ascii=False),
+                result=plan,
+                error="",
+                latency_ms=0,
+            )
+            db.add(run)
+            db.commit()
+            return (
+                True,
+                f"计划已更新（{len(plan['ideas'])} 条候选方向）",
+                json.dumps(
+                    {"run_id": run.id, "updated_at": local_str(run.created_at) or "", "ideas": len(plan["ideas"])},
+                    ensure_ascii=False,
+                ),
+            )
         data = _query(db, goal, name, args)
         db.commit()
         return True, "当前目标查询完成", json.dumps(data, ensure_ascii=False)

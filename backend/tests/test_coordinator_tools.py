@@ -19,11 +19,18 @@ def test_goal_tools(app, client, h_admin1, h_admin2):
         assert not execute(db, user, gid, "get_experiments", {"goal_id": gid + 1})[0]
         assert execute(db, user, gid, "write_guidance", {"guide": "check"})[0]
         assert db.get(Goal, gid).guide == "check"
-        # 规划改由项目研究总监独占：协调者不再有 write_plan，只能只读读取研究战略
-        assert "write_plan" not in FIELDS and "read_strategy" in FIELDS and "read_plan" in FIELDS
-        assert not execute(db, user, gid, "write_plan", {"ideas": [{"title": "A", "change": "B"}]})[0]
+        # 计划归协调者维护：write_plan 可写、read_plan 读计划；read_strategy 只读研究战略
+        assert "write_plan" in FIELDS and "read_strategy" in FIELDS and "read_plan" in FIELDS
+        ok, msg, data = execute(db, user, gid, "write_plan", {
+            "purpose": "记录本目标计划", "summary": "工具验证计划",
+            "ideas": [{"title": "几何增强", "change": "加入随机裁剪"}],
+        })
+        assert ok and "计划已更新" in msg, msg
+        plan = json.loads(execute(db, user, gid, "read_plan", {})[2])
+        assert plan["exists"] is True and plan["summary"] == "工具验证计划"
+        assert plan["ideas"][0]["title"] == "几何增强"
         ok, _msg, data = execute(db, user, gid, "read_strategy", {})
-        assert ok and json.loads(data) is None  # 尚未生成项目研究战略
+        assert ok and json.loads(data) is None  # 尚未生成项目研究战略，计划不会冒充战略
         assert json.loads(execute(db, user, gid, "get_experiments", {})[2])[0]["serial"] == 1
         assert not execute(db, user, gid, "get_agent_messages", {"serial": 999})[0]
         coordinator.developer_feedback(db, user, gid, "review")
