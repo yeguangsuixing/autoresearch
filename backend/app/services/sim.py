@@ -2035,8 +2035,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         {"type": "p", "text": "指标目标：" + ("；".join(target_parts) if target_parts else "未设置指标目标阈值")},
         {"type": "p", "text": "目标条件：" + ("；".join(cond_texts) if cond_texts else "未设置")},
         {"type": "p", "text": f"测试集：{test_desc}"},
-        {"type": "p", "text": f"人工指导：{guide_txt}"},
-        {"type": "p", "text": f"目标说明（brief）：{brief_txt}"},
+        {"type": "md", "title": "人工指导", "text": guide_txt},
+        {"type": "md", "title": "目标说明（brief）", "text": brief_txt},
     ]
     if idea:
         title = str(idea.get("title") or "").strip() or direction_label

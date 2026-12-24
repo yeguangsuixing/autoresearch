@@ -440,6 +440,10 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
     assert "唤醒测试集A（唤醒测试集）" in sec3 and "误唤醒测试集B（误唤醒测试集）" in sec3
     assert "优先保证误唤醒不超标" in sec3
     assert "目标 brief：在保持误唤醒受控的前提下提高唤醒率" in sec3
+    md_blocks = [
+        b for s in report["sections"] if s["key"] == "hypothesis" for b in s["blocks"] if b["type"] == "md"
+    ]
+    assert {b.get("title") for b in md_blocks} == {"人工指导", "目标说明（brief）"}, md_blocks
     # 协调者 dispatch 真实想法
     assert "提高阈值可减少误唤醒且唤醒率不下降" in sec3
     assert "阈值过高可能导致唤醒率下降，回退到 0.55" in sec3

@@ -171,3 +171,69 @@ describe('ReportDrawer 顶部按钮层级', () => {
     expect(wrapper.emitted('update:modelValue')).toEqual([[false], [false]])
   })
 })
+
+describe('ReportDrawer 章节 Markdown 与右侧目录', () => {
+  function richReport() {
+    const base: any = reportData()
+    base.sections = [
+      { key: 'background', title: '一、研究背景', author: 'coordinator', blocks: [{ type: 'p', text: '背景说明' }] },
+      {
+        key: 'hypothesis',
+        title: '三、实验目标与假设',
+        author: 'coordinator',
+        blocks: [
+          { type: 'md', title: '人工指导', text: '**优先**保证误唤醒不超标，参考 `config.yaml`' },
+          { type: 'md', title: '目标说明（brief）', text: '- 目标一\n- 目标二' },
+        ],
+      },
+      { key: 'plan', title: '四、实验方案与具体改动', author: 'executor', blocks: [{ type: 'p', text: '方案' }] },
+    ]
+    return base
+  }
+
+  function mountRich() {
+    vi.mocked(api.get).mockResolvedValue(richReport() as any)
+    return mount(ReportDrawer, {
+      props: { modelValue: true, experimentId: 5 },
+      global: {
+        stubs: { teleport: true, ExperimentOpsDialog: OpsStub, ExperimentAgentDialog: AgentStub },
+      },
+    })
+  }
+
+  beforeEach(() => {
+    vi.mocked(api.get).mockReset()
+    vi.mocked(api.post).mockReset()
+    vi.mocked(api.put).mockReset()
+    vi.mocked(api.patch).mockReset()
+    vi.mocked(api.del).mockReset()
+  })
+
+  it('人工指导与 brief 按 Markdown 渲染', async () => {
+    const wrapper = mountRich()
+    await flushPromises()
+    const html = wrapper.html()
+    expect(html).toContain('<strong>优先</strong>')
+    expect(html).toContain('<code>config.yaml</code>')
+    expect(html).toContain('<li>目标一</li>')
+    expect(wrapper.text()).not.toContain('**优先**')
+  })
+
+  it('右侧目录列出章节，点击后滚动到对应章节', async () => {
+    const scrollSpy = vi.fn()
+    const original = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollSpy as any
+    try {
+      const wrapper = mountRich()
+      await flushPromises()
+      const toc = wrapper.find('[data-testid="report-toc"]')
+      expect(toc.exists()).toBe(true)
+      expect(toc.findAll('a')).toHaveLength(3)
+      expect(toc.text()).toContain('三、实验目标与假设')
+      await wrapper.find('[data-testid="toc-hypothesis"]').trigger('click')
+      expect(scrollSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      Element.prototype.scrollIntoView = original
+    }
+  })
+})

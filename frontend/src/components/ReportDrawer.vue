@@ -17,6 +17,7 @@
         </div>
 
         <div v-else-if="report" class="report-body">
+          <div class="report-content">
           <div class="report-head">
             <div class="row">
               <span class="tag gray">EXP-{{ report.header.serial }}</span>
@@ -168,6 +169,11 @@
                 </div>
               </template>
 
+              <div v-else-if="b.type === 'md'" class="md-block" :data-testid="'report-md-' + bi">
+                <h4 v-if="b.title">{{ b.title }}</h4>
+                <div class="md-body" v-html="renderMd(b.text || '')"></div>
+              </div>
+
               <div v-else-if="b.type === 'kv'">
                 <h4 v-if="b.title">{{ b.title }}</h4>
                 <div class="kv">
@@ -313,6 +319,19 @@
             <small>报告快照 · EXP-{{ report.header.serial }} · 可点击文中的来源 / 后续实验链接继续追溯关系图谱</small>
             <button class="small" data-testid="report-close-bottom" @click="close">关闭报告</button>
           </div>
+          </div>
+          <nav v-if="tocItems.length" class="report-toc" data-testid="report-toc" aria-label="报告目录">
+            <small class="muted">目录</small>
+            <a
+              v-for="it in tocItems"
+              :key="it.key"
+              :data-testid="'toc-' + it.key"
+              role="button"
+              tabindex="0"
+              @click="jumpSection(it.key)"
+              @keydown.enter.prevent="jumpSection(it.key)"
+            >{{ it.title }}</a>
+          </nav>
         </div>
       </aside>
     </div>
@@ -334,6 +353,7 @@ import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'
 import { errText, remoteStatusLabel, statusClass } from '../utils/format'
+import { renderMarkdown } from '../utils/markdown'
 import {
   conditionIcon,
   conditionName,
@@ -445,6 +465,25 @@ const currentId = ref<number | null>(props.experimentId)
 const agentOpen = ref(false)
 const opsOpen = ref(false)
 const panelRef = ref<HTMLElement | null>(null)
+
+function renderMd(text: string): string {
+  return renderMarkdown(text)
+}
+
+const tocItems = computed(() => {
+  const data: any = report.value
+  const sections = Array.isArray(data?.sections) ? data.sections : []
+  return sections
+    .filter((s: any) => s && s.key && s.title)
+    .map((s: any) => ({ key: String(s.key), title: String(s.title) }))
+})
+
+function jumpSection(key: string) {
+  const host = panelRef.value
+  if (!host) return
+  const el = host.querySelector(`[data-section="${key}"]`) as HTMLElement | null
+  el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 const waveCanvas = ref<HTMLCanvasElement | null>(null)
 const CURVE_W = 560
 const CURVE_H = 140
@@ -598,7 +637,82 @@ function sound(noise: boolean, play = true) {
 </script>
 
 <style scoped>
-.report-actions { display: flex; align-items: center; gap: 8px; margin: 4px 0 2px; }
+.report-body {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+.report-content {
+  flex: 1;
+  min-width: 0;
+}
+.report-toc {
+  position: sticky;
+  top: 56px;
+  align-self: flex-start;
+  flex: none;
+  width: 152px;
+  max-height: calc(100vh - 90px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px;
+  border: 1px solid #e3eaf4;
+  border-radius: 10px;
+  background: #fbfcff;
+}
+.report-toc small {
+  margin-bottom: 2px;
+}
+.report-toc a {
+  color: #295ac9;
+  font-size: 12.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  padding: 2px 0;
+  border-radius: 4px;
+}
+.report-toc a:hover {
+  color: #1d47a8;
+  background: #eef4ff;
+}
+.md-block h4 {
+  margin: 8px 0 4px;
+  font-size: 13.5px;
+}
+.md-body {
+  font-size: 13.5px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.md-body :deep(p) {
+  margin: 4px 0;
+}
+.md-body :deep(ul),
+.md-body :deep(ol) {
+  padding-left: 20px;
+  margin: 4px 0;
+}
+.md-body :deep(code) {
+  background: #f2f6fc;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 12.5px;
+}
+.md-body :deep(pre) {
+  background: #f6f9fd;
+  border: 1px solid #e3eaf4;
+  border-radius: 8px;
+  padding: 8px 10px;
+  overflow: auto;
+}
+.md-body :deep(blockquote) {
+  margin: 6px 0;
+  padding: 2px 10px;
+  border-left: 3px solid #cdddf6;
+  color: #51627c;
+}
 .more-menu { position: relative; }
 .more-trigger {
   display: inline-flex;

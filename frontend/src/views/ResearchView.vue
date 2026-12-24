@@ -96,7 +96,10 @@
       </div>
     </div>
 
-    <div v-if="goal.guide" class="draft-banner" style="margin-top: 10px">后续指导：{{ goal.guide }}</div>
+    <div v-if="goal.guide" class="draft-banner guide-md" style="margin-top: 10px" data-testid="goal-guide">
+      <b>后续指导：</b>
+      <div class="guide-md-body" v-html="renderMarkdown(goal.guide)" />
+    </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
     <div class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
@@ -681,6 +684,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { renderMarkdown } from '../utils/markdown'
 import { useRoute, useRouter } from 'vue-router'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'
@@ -2363,4 +2367,31 @@ async function confirmTerminate() {
 .stepper { display: inline-flex; align-items: center; gap: 4px; }
 .stepper b { min-width: 18px; text-align: center; font-size: 13px; }
 .zoom-group { display: inline-flex; align-items: center; gap: 4px; }
+</style>
+
+<style scoped>
+.guide-md-body {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.guide-md-body :deep(p) {
+  margin: 3px 0;
+}
+.guide-md-body :deep(ul),
+.guide-md-body :deep(ol) {
+  padding-left: 20px;
+  margin: 3px 0;
+}
+.guide-md-body :deep(code) {
+  background: #eef2f8;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.guide-md-body :deep(blockquote) {
+  margin: 4px 0;
+  padding: 2px 10px;
+  border-left: 3px solid #cdddf6;
+  color: #51627c;
+}
 </style>
