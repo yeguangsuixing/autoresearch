@@ -109,6 +109,49 @@ describe('ContextMeter', () => {
     expect(w2.find('[data-testid="chat-compact-btn"]').attributes('disabled')).toBeDefined()
   })
 
+  it('thinking tokens 单列展示，不进入占用条分段', () => {
+    const w = mount(ContextMeter, { props: { usage: usage({ thinking_tokens: 321 }) } })
+    const line = w.find('[data-testid="chat-context-thinking"]')
+    expect(line.exists()).toBe(true)
+    expect(line.text()).toBe('上次思考 321 tokens（输出，不计入输入）')
+    // 只有独立一行，占用条不新增 thinking 分段
+    expect(w.find('[data-testid="chat-context-seg-thinking"]').exists()).toBe(false)
+    const segIds = w.findAll('[data-testid^="chat-context-seg-"]').map((seg) => seg.attributes('data-testid'))
+    expect(segIds).not.toContain('chat-context-seg-thinking')
+    // 占用与百分比仍是各分段之和，与无思考时一致
+    expect(w.find('[data-testid="chat-context-summary"]').text()).toBe('已用 500 / 1000 tokens（50%）')
+
+    const plain = mount(ContextMeter, { props: { usage: usage() } })
+    expect(plain.find('[data-testid="chat-context-thinking"]').exists()).toBe(false)
+  })
+
+  it('展示上下文预算的计算方式，缺少 calc 时隐藏', () => {
+    const w = mount(ContextMeter, {
+      props: {
+        usage: usage({
+          calc: {
+            window: 32000,
+            protocol: 900,
+            max_output: 1600,
+            thinking: 900,
+            output_reserve: 1600,
+            input_budget: 29500,
+            compact_ratio: 0.75,
+          },
+        }),
+      },
+    })
+    const calc = w.find('[data-testid="chat-context-calc"]')
+    expect(calc.exists()).toBe(true)
+    expect(calc.text()).toContain('窗口 32000')
+    expect(calc.text()).toContain('输出预留 max(1600, 900)')
+    expect(calc.text()).toContain('输入预算 29500')
+    expect(calc.text()).toContain('压缩触发 = 输入预算 × 0.75')
+
+    const plain = mount(ContextMeter, { props: { usage: usage() } })
+    expect(plain.find('[data-testid="chat-context-calc"]').exists()).toBe(false)
+  })
+
   it('does not crash without usage', () => {
     const w = mount(ContextMeter, { props: {} })
     expect(w.find('[data-testid="chat-context-summary"]').text()).toBe('未配置上下文窗口')

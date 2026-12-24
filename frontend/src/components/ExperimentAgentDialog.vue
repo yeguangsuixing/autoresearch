@@ -27,11 +27,17 @@
         <div class="exp-agent-context" data-testid="exp-agent-context">
           <template v-if="contextTotal > 0">
             <span class="exp-agent-context-text">
-              已用 {{ contextUsed }}/{{ contextTotal }} tokens（{{ contextPercentText }}%）· 触发阈值 {{ compactTrigger }} · 已压缩 {{ compactions }} 次
+              已用 {{ contextUsed }}/{{ contextTotal }} tokens（{{ contextPercentText }}%）<template v-if="thinkingTokens > 0"> · 上次思考 {{ thinkingTokens }} tokens（输出）</template> · 触发阈值 {{ compactTrigger }} · 已压缩 {{ compactions }} 次
             </span>
             <div class="exp-agent-context-bar" role="img" :aria-label="contextAria">
               <span :class="{ over: contextOver }" :style="{ width: contextBarWidth + '%' }" />
             </div>
+            <span
+              v-if="contextCalcText"
+              class="exp-agent-context-calc"
+              data-testid="exp-agent-context-calc"
+              :title="contextCalcText"
+            >{{ contextCalcText }}</span>
           </template>
           <template v-else>未配置上下文窗口</template>
         </div>
@@ -346,6 +352,22 @@ const statusTagClass = computed(() => {
 const context = computed<ExperimentAgentContext | null>(() => trace.value?.context || null)
 const contextTotal = computed(() => Math.max(0, Number(context.value?.total) || 0))
 const contextUsed = computed(() => Math.max(0, Number(context.value?.used) || 0))
+// 最近一轮思考的 token（输出侧，不计入 used / 百分比）
+const thinkingTokens = computed(() => {
+  const n = Number(context.value?.thinking_tokens)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+})
+
+// 计算方式说明：窗口 − 协议开销 − 输出预留 = 输入预算；后端未给出 calc 时隐藏
+const contextCalcText = computed(() => {
+  const raw = context.value?.calc
+  if (!raw || typeof raw !== 'object') return ''
+  const window = Number(raw.window)
+  const budget = Number(raw.input_budget)
+  if (!Number.isFinite(window) || window <= 0) return ''
+  if (!Number.isFinite(budget) || budget <= 0) return ''
+  return `窗口 ${window} − 协议 ${Number(raw.protocol) || 0} − 输出预留 max(${Number(raw.max_output) || 0}, ${Number(raw.thinking) || 0}) = 输入预算 ${budget}；压缩触发 = 输入预算 × ${Number(raw.compact_ratio) || 0}`
+})
 
 const contextPercent = computed(() => {
   const c = context.value
@@ -1021,6 +1043,13 @@ onBeforeUnmount(() => {
 }
 .exp-agent-context-text {
   display: block;
+  overflow-wrap: anywhere;
+}
+.exp-agent-context-calc {
+  display: block;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #7a8aa0;
   overflow-wrap: anywhere;
 }
 .exp-agent-context-bar {
