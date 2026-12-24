@@ -210,6 +210,18 @@ def _map_op_error(exc: Exception) -> RemoteError:
     return RemoteError(f"SSH 操作失败：{text}")
 
 
+def _stdin_error(exc: Exception, stdin_text: str) -> RemoteError:
+    """把写 stdin 的异常转为 RemoteError，并确保错误信息不包含 stdin 内容（可能含密码）。"""
+    mapped = _map_op_error(exc)
+    text = str(mapped)
+    pieces = [stdin_text] if stdin_text else []
+    pieces += stdin_text.splitlines() if stdin_text else []
+    for piece in pieces:
+        if piece:
+            text = text.replace(piece, "***")
+    return type(mapped)(text)
+
+
 def _is_missing_error(exc: Exception) -> bool:
     if isinstance(exc, FileNotFoundError):
         return True
@@ -354,13 +366,22 @@ def fetch_host_fingerprint(target: RemoteTarget) -> str:
 
 
 # ---------------------------------------------------------------- 命令执行
-def run(target: RemoteTarget, command: str, *, timeout: float = 20.0, max_output: int = 200_000) -> RemoteResult:
+def run(
+    target: RemoteTarget,
+    command: str,
+    *,
+    timeout: float = 20.0,
+    max_output: int = 200_000,
+    stdin_text: str | None = None,
+) -> RemoteResult:
     """在远端以 ``bash -c <command>`` 执行命令。
 
     - 命令需自带 ``cd`` 等工作目录处理（由调用方负责）。
     - stdout / stderr 分别收集，两者合计最多保留头部 ``max_output`` 字节，超出部分丢弃并置
       ``truncated=True``（仍会继续读完通道，避免远端进程因输出阻塞）。
     - 超过 ``timeout`` 秒未结束则关闭通道并抛 ``RemoteTimeoutError``。
+    - ``stdin_text`` 非 None 时，在 exec 后写入远端命令的 stdin 并关闭写通道（供
+      ``sudo -S`` 等场景使用）；内容不会进入命令行、错误信息或日志。
     """
     timeout = float(timeout) if timeout and timeout > 0 else _timeouts()["command"]
     max_output = max(0, int(max_output))
@@ -373,6 +394,12 @@ def run(target: RemoteTarget, command: str, *, timeout: float = 20.0, max_output
             channel.exec_command("bash -c " + shlex.quote(command))
         except Exception as exc:
             raise _map_op_error(exc) from exc
+        if stdin_text is not None:
+            try:
+                channel.sendall(stdin_text.encode("utf-8"))
+                channel.shutdown_write()
+            except Exception as exc:
+                raise _stdin_error(exc, stdin_text) from exc
         stdout_buf = bytearray()
         stderr_buf = bytearray()
         truncated = False

@@ -507,6 +507,38 @@ export interface TrainingEnvProbe {
   activate_error?: string
 }
 
+
+export type TrainingEnvOverlayStatus = 'unknown' | 'ready' | 'missing' | 'need_sudo' | 'unsupported' | 'error'
+
+/** 环境卡片上的 overlay 依赖探测结果（POST /training-envs/{id}/overlay/check） */
+export interface TrainingEnvOverlay {
+  status: TrainingEnvOverlayStatus
+  detail: string
+  fuse_installed: boolean
+  fuse_path: string
+  fusermount3: boolean
+  is_root: boolean
+  sudo: boolean
+  sudo_nopass: boolean
+  package_manager: string
+  mount_ok: boolean
+  fallback_mount: string
+  checked_at: string
+}
+
+export interface TrainingEnvOverlayResult {
+  ok: boolean
+  overlay: TrainingEnvOverlay
+}
+
+/** 安装结果：need_sudo_password=true 时需在弹窗中输入 sudo 密码后重试 */
+export interface TrainingEnvOverlayInstallResult extends TrainingEnvOverlayResult {
+  installed: boolean
+  need_sudo_password: boolean
+  message: string
+  output_tail?: string
+}
+
 /** 训练环境 DTO（不含任何明文凭据） */
 export type EnvKind = 'training' | 'test' | 'breeding'
 
@@ -534,6 +566,8 @@ export interface TrainingEnv {
   last_error: string | null
   last_check_at: string | null
   last_probe: TrainingEnvProbe | null
+  /** 最近一次 overlay 依赖探测结果（缺省视为未检测） */
+  overlay?: TrainingEnvOverlay
   created_at: string
   updated_at: string
 }

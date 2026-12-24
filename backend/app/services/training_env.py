@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -116,6 +117,7 @@ def env_dto(env: TrainingEnv) -> dict:
         "last_error": env.last_error,
         "last_check_at": _dt(env.last_check_at),
         "last_probe": env.last_probe,
+        "overlay": env.overlay or overlay_default(),
         "env_lock": env.env_lock or "",
         "created_at": _dt(env.created_at),
         "updated_at": _dt(env.updated_at),
@@ -429,6 +431,7 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
     payload = payload or {}
 
     old_host, old_port = env.host, env.port
+    old_username, old_auth_type = env.username, env.auth_type
     if "name" in payload:
         env.name = _validate_name(payload.get("name"))
     if "host" in payload:
@@ -476,6 +479,13 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         if not env.private_key_enc:
             raise HTTPException(status_code=422, detail="密钥认证需要填写 SSH 私钥")
 
+    target_changed = (
+        env.host != old_host
+        or env.port != old_port
+        or env.username != old_username
+        or (env.auth_type or "").strip().lower() != (old_auth_type or "").strip().lower()
+    )
+    credentials_changed = bool(password) or bool(private_key) or bool(passphrase)
     if env.host != old_host or env.port != old_port:
         # 换了主机，旧主机指纹与探测结果不再可信，清空后下次测试连接重新记录
         env.host_key_fp = None
@@ -483,6 +493,9 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         env.last_error = None
         env.last_check_at = None
         env.last_probe = None
+    if target_changed or credentials_changed:
+        # 连接目标或凭据变了，旧的 overlay 探测结果失效
+        env.overlay = None
     db.flush()
     return env
 
@@ -614,3 +627,321 @@ def env_dir_exists(env: TrainingEnv, path: str, *, secret: str | None = None) ->
     target = target_for(env, secret=secret)
     info = remote_ssh.stat(target, path)
     return bool(info and info.get("is_dir"))
+# ---------------------------------------------------------------- overlay 依赖
+OVERLAY_STATUSES = ("unknown", "ready", "missing", "need_sudo", "unsupported", "error")
+
+
+def overlay_default() -> dict:
+    """overlay 状态缺省值（环境从未检测过时返回给前端）。"""
+    return {
+        "status": "unknown",
+        "detail": "尚未检测",
+        "fuse_installed": False,
+        "fuse_path": "",
+        "fusermount3": False,
+        "is_root": False,
+        "sudo": False,
+        "sudo_nopass": False,
+        "package_manager": "",
+        "mount_ok": False,
+        "fallback_mount": "",
+        "checked_at": "",
+    }
+
+
+# 远端探测脚本：只用 set -u（不能 set -e，否则单项命令失败会中断后续探测）。
+OVERLAY_PROBE_SCRIPT = r"""set -u
+printf 'ORBIT_OS=%s\n' "$(uname -s 2>/dev/null || echo unknown)"
+uid=$(id -u 2>/dev/null || echo -1)
+printf 'ORBIT_UID=%s\n' "$uid"
+fuse_path=$(command -v fuse-overlayfs 2>/dev/null || true)
+if [ -n "$fuse_path" ]; then
+  printf 'ORBIT_FUSE=1\n'
+  printf 'ORBIT_FUSE_PATH=%s\n' "$fuse_path"
+else
+  printf 'ORBIT_FUSE=0\n'
+  printf 'ORBIT_FUSE_PATH=\n'
+fi
+if command -v fusermount3 >/dev/null 2>&1; then printf 'ORBIT_FUSERMOUNT3=1\n'; else printf 'ORBIT_FUSERMOUNT3=0\n'; fi
+if command -v sudo >/dev/null 2>&1; then
+  printf 'ORBIT_SUDO=1\n'
+  if sudo -n true >/dev/null 2>&1; then printf 'ORBIT_SUDO_NOPASS=1\n'; else printf 'ORBIT_SUDO_NOPASS=0\n'; fi
+else
+  printf 'ORBIT_SUDO=0\n'
+  printf 'ORBIT_SUDO_NOPASS=0\n'
+fi
+pkg=''
+for candidate in apt-get dnf yum apk pacman; do
+  if command -v "$candidate" >/dev/null 2>&1; then pkg="$candidate"; break; fi
+done
+printf 'ORBIT_PKGMGR=%s\n' "$pkg"
+printf 'ORBIT_MOUNT=0\n'
+if [ -n "$fuse_path" ]; then
+  td=$(mktemp -d 2>/dev/null || true)
+  if [ -n "$td" ]; then
+    mkdir -p "$td/lower" "$td/upper" "$td/work" "$td/merged" 2>/dev/null || true
+    opts="lowerdir=$td/lower,upperdir=$td/upper,workdir=$td/work"
+    if "$fuse_path" -o "$opts" "$td/merged" >/dev/null 2>&1; then
+      printf 'ORBIT_MOUNT=1\n'
+      if command -v fusermount3 >/dev/null 2>&1; then
+        fusermount3 -u "$td/merged" >/dev/null 2>&1 || true
+      elif command -v fusermount >/dev/null 2>&1; then
+        fusermount -u "$td/merged" >/dev/null 2>&1 || true
+      else
+        umount "$td/merged" >/dev/null 2>&1 || true
+      fi
+    fi
+    rm -rf "$td" 2>/dev/null || true
+  fi
+fi
+printf 'ORBIT_ROOT_MOUNT=0\n'
+if [ "$uid" = "0" ]; then
+  td=$(mktemp -d 2>/dev/null || true)
+  if [ -n "$td" ]; then
+    mkdir -p "$td/lower" "$td/upper" "$td/work" "$td/merged" 2>/dev/null || true
+    opts="lowerdir=$td/lower,upperdir=$td/upper,workdir=$td/work"
+    if mount -t overlay overlay -o "$opts" "$td/merged" >/dev/null 2>&1; then
+      printf 'ORBIT_ROOT_MOUNT=1\n'
+      umount "$td/merged" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$td" 2>/dev/null || true
+  fi
+fi
+printf 'ORBIT_SUDO_MOUNT=0\n'
+if [ "$uid" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  td=$(mktemp -d 2>/dev/null || true)
+  if [ -n "$td" ]; then
+    mkdir -p "$td/lower" "$td/upper" "$td/work" "$td/merged" 2>/dev/null || true
+    opts="lowerdir=$td/lower,upperdir=$td/upper,workdir=$td/work"
+    if sudo -n mount -t overlay overlay -o "$opts" "$td/merged" >/dev/null 2>&1; then
+      printf 'ORBIT_SUDO_MOUNT=1\n'
+      sudo -n umount "$td/merged" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$td" 2>/dev/null || true
+  fi
+fi
+exit 0
+"""
+
+
+def _parse_overlay_output(stdout: str) -> dict:
+    values: dict = {}
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("ORBIT_") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key] = value.strip()
+    return values
+
+
+def _overlay_tail(text: str, limit: int = 2000) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return "…" + text[-limit:]
+
+
+def probe_overlay(env: TrainingEnv, secret: str | None = None) -> dict:
+    """探测远端 overlay 运行条件，写入并返回 env.overlay；任何失败都转结构化结果，不抛 500。"""
+    result = overlay_default()
+    result["checked_at"] = local_str(utcnow()) or ""
+    try:
+        target = target_for(env, secret=secret)
+        res = remote_ssh.run(target, OVERLAY_PROBE_SCRIPT, timeout=90.0, max_output=20000)
+    except Exception as exc:  # noqa: BLE001 网络/认证错误也返回结构化失败
+        detail = str(exc).strip() or exc.__class__.__name__
+        result["status"] = "error"
+        result["detail"] = f"overlay 探测失败：{detail}"
+        env.overlay = result
+        return result
+
+    values = _parse_overlay_output(getattr(res, "stdout", "") or "")
+    if not values and getattr(res, "exit_code", -1) != 0:
+        stderr = (getattr(res, "stderr", "") or "").strip()
+        result["status"] = "error"
+        result["detail"] = "overlay 探测脚本执行失败" + (f"：{_overlay_tail(stderr, 300)}" if stderr else "")
+        env.overlay = result
+        return result
+
+    result.update(
+        {
+            "fuse_installed": values.get("ORBIT_FUSE") == "1",
+            "fuse_path": values.get("ORBIT_FUSE_PATH", ""),
+            "fusermount3": values.get("ORBIT_FUSERMOUNT3") == "1",
+            "is_root": values.get("ORBIT_UID") == "0",
+            "sudo": values.get("ORBIT_SUDO") == "1",
+            "sudo_nopass": values.get("ORBIT_SUDO_NOPASS") == "1",
+            "package_manager": values.get("ORBIT_PKGMGR", ""),
+            "mount_ok": values.get("ORBIT_MOUNT") == "1",
+        }
+    )
+    root_mount_ok = values.get("ORBIT_ROOT_MOUNT") == "1"
+    sudo_mount_ok = values.get("ORBIT_SUDO_MOUNT") == "1"
+    result["fallback_mount"] = "root" if root_mount_ok else ("sudo" if sudo_mount_ok else "")
+
+    if result["mount_ok"] or root_mount_ok or sudo_mount_ok:
+        result["status"] = "ready"
+        if result["mount_ok"]:
+            result["detail"] = "overlay 依赖已就绪（fuse-overlayfs 挂载测试通过）"
+        elif root_mount_ok:
+            result["detail"] = "overlay 依赖已就绪（root mount 兜底可用）"
+        else:
+            result["detail"] = "overlay 依赖已就绪（免密 sudo mount 兜底可用）"
+    elif result["fuse_installed"]:
+        result["status"] = "error"
+        result["detail"] = "已安装 fuse-overlayfs，但挂载测试失败（请检查 /dev/fuse 权限或内核 overlay 支持）"
+    elif result["package_manager"]:
+        if result["is_root"] or result["sudo_nopass"]:
+            result["status"] = "missing"
+            result["detail"] = f"未安装 fuse-overlayfs，可通过 {result['package_manager']} 免密安装"
+        elif result["sudo"]:
+            result["status"] = "need_sudo"
+            result["detail"] = "未安装 fuse-overlayfs，安装需要 sudo 密码"
+        else:
+            result["status"] = "unsupported"
+            result["detail"] = "未安装 fuse-overlayfs，且当前用户没有安装权限"
+    else:
+        result["status"] = "unsupported"
+        result["detail"] = "未安装 fuse-overlayfs，且远端没有可用的包管理器"
+
+    env.overlay = result
+    return result
+
+
+OVERLAY_INSTALL_COMMANDS = {
+    "apt-get": "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y fuse-overlayfs fuse3",
+    "dnf": "dnf install -y fuse-overlayfs fuse3",
+    "yum": "yum install -y fuse-overlayfs fuse3",
+    "apk": "apk add --no-cache fuse-overlayfs fuse3",
+    "pacman": "pacman -Sy --noconfirm fuse-overlayfs fuse3",
+}
+OVERLAY_INSTALL_TIMEOUT = 600.0
+
+
+def _sudo_failure_hint(output: str) -> bool:
+    lower = (output or "").lower()
+    markers = (
+        "incorrect password",
+        "sorry, try again",
+        "no password was provided",
+        "not in the sudoers",
+        "a password is required",
+        "no askpass program",
+    )
+    return any(marker in lower for marker in markers)
+
+
+def install_overlay(
+    db: Session, env: TrainingEnv, *, sudo_password: str | None = None, secret: str | None = None
+) -> dict:
+    """安装 fuse-overlayfs 并重新探测。
+
+    sudo 密码只在本次调用内存中使用：通过 SSH channel 的 stdin 传给 ``sudo -S``，
+    不写库、不写审计、不写日志、不返回给前端。
+    """
+    probe = probe_overlay(env, secret)
+    base = {
+        "installed": False,
+        "need_sudo_password": False,
+        "overlay": probe,
+        "message": "",
+    }
+    if probe.get("status") == "ready":
+        db.commit()
+        return {**base, "ok": True, "message": "overlay 依赖已就绪"}
+
+    if probe.get("status") == "error" and probe.get("fuse_installed"):
+        db.commit()
+        return {**base, "ok": False, "message": str(probe.get("detail") or "overlay 挂载测试失败")}
+
+    pkg = str(probe.get("package_manager") or "")
+    is_root = bool(probe.get("is_root"))
+    sudo = bool(probe.get("sudo"))
+    sudo_nopass = bool(probe.get("sudo_nopass"))
+    if not pkg or not (is_root or sudo):
+        db.commit()
+        return {
+            **base,
+            "ok": False,
+            "message": "远端没有可用的包管理器或安装权限，无法安装 fuse-overlayfs",
+        }
+
+    password = str(sudo_password or "")
+    if not is_root and not sudo_nopass and not password:
+        probe["status"] = "need_sudo"
+        probe["detail"] = "未安装 fuse-overlayfs，安装需要 sudo 密码"
+        env.overlay = probe
+        db.commit()
+        return {
+            **base,
+            "ok": False,
+            "need_sudo_password": True,
+            "message": "安装 fuse-overlayfs 需要 sudo 密码",
+        }
+
+    install_cmd = OVERLAY_INSTALL_COMMANDS[pkg]
+    sudo_used = not is_root
+    stdin_text: str | None = None
+    if is_root:
+        command = "sh -c " + shlex.quote(install_cmd)
+    elif sudo_nopass:
+        command = "sudo -n sh -c " + shlex.quote(install_cmd)
+    else:
+        command = "sudo -S -p '' sh -c " + shlex.quote(install_cmd)
+        stdin_text = password + "\n"
+
+    def _scrub(text: str) -> str:
+        if password:
+            text = text.replace(password, "***")
+        return text
+
+    try:
+        target = target_for(env, secret=secret)
+        res = remote_ssh.run(
+            target,
+            command,
+            timeout=OVERLAY_INSTALL_TIMEOUT,
+            max_output=200000,
+            stdin_text=stdin_text,
+        )
+        exit_code = int(getattr(res, "exit_code", -1))
+        stdout = getattr(res, "stdout", "") or ""
+        stderr = getattr(res, "stderr", "") or ""
+    except Exception as exc:  # noqa: BLE001 安装失败也要返回可读结果
+        detail = _scrub(str(exc).strip() or exc.__class__.__name__)
+        env.overlay = {**probe, "status": "error", "detail": f"安装失败：{detail}"}
+        db.commit()
+        return {
+            **base,
+            "ok": False,
+            "message": f"安装失败：{detail}",
+            "output_tail": "",
+            "_sudo_used": sudo_used,
+        }
+
+    output = _scrub((stdout + "\n" + stderr).strip())
+    output_tail = _overlay_tail(output)
+    after = probe_overlay(env, secret)
+    db.commit()
+
+    ok = exit_code == 0 and after.get("status") == "ready"
+    if ok:
+        message = "fuse-overlayfs 安装完成"
+    elif exit_code != 0:
+        if _sudo_failure_hint(output):
+            message = "安装失败：sudo 密码错误或该用户无 sudo 权限"
+        else:
+            message = f"安装命令失败（退出码 {exit_code}）"
+    else:
+        message = f"安装完成但 overlay 仍不可用：{after.get('detail') or '未就绪'}"
+
+    return {
+        "ok": ok,
+        "installed": True,
+        "need_sudo_password": False,
+        "overlay": after,
+        "message": message,
+        "output_tail": output_tail,
+        "_sudo_used": sudo_used,
+    }

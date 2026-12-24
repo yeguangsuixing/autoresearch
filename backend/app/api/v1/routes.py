@@ -1589,6 +1589,47 @@ def test_training_env(env_id: int, request: Request, user: User = Depends(get_cu
     return training_env_svc.test_connection(db, env, secret=request.app.state.settings.fernet_secret)
 
 
+class OverlayInstallBody(BaseModel):
+    sudo_password: str | None = None
+
+
+@router.post("/training-envs/{env_id}/overlay/check")
+def check_training_env_overlay(env_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """探测远端 overlay 运行条件（不安装）；只允许环境所有者。"""
+    env = training_env_svc.get_env(db, user.id, env_id)
+    overlay = training_env_svc.probe_overlay(env, secret=request.app.state.settings.fernet_secret)
+    db.commit()
+    return {"ok": True, "overlay": overlay}
+
+
+@router.post("/training-envs/{env_id}/overlay/install")
+def install_training_env_overlay(env_id: int, body: OverlayInstallBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """安装 fuse-overlayfs（按需 sudo）；密码只用于本次安装，不落库、不写审计、不返回。"""
+    env = training_env_svc.get_env(db, user.id, env_id)
+    result = training_env_svc.install_overlay(
+        db,
+        env,
+        sudo_password=body.sudo_password,
+        secret=request.app.state.settings.fernet_secret,
+    )
+    sudo_used = bool(result.pop("_sudo_used", False))
+    overlay = result.get("overlay") if isinstance(result.get("overlay"), dict) else {}
+    db.add(AuditLog(
+        firm_id=user.firm_id,
+        user_id=user.id,
+        action="env.overlay.install",
+        detail={
+            "env_id": env.id,
+            "ok": bool(result.get("ok")),
+            "installed": bool(result.get("installed")),
+            "sudo_used": sudo_used,
+            "status": overlay.get("status"),
+        },
+    ))
+    db.commit()
+    return result
+
+
 @router.put("/projects/{project_id}/training-env")
 def bind_project_training_env(project_id: int, body: ProjectTrainingEnvBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     project = proj_svc.get_owned_project(db, user, project_id)

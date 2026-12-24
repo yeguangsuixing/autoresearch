@@ -178,6 +178,14 @@
                   <b>{{ chatToolName(t.name) }}</b>
                   <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
                   <span class="tool-summary">{{ t.summary }}</span>
+                  <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                    <li v-for="(q, qi) in askQuestions(t)" :key="qi">
+                      <b>{{ q.question }}</b>
+                      <span v-if="q.options && q.options.length" class="muted">
+                        （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                      </span>
+                    </li>
+                  </ul>
                   <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
                     <summary>参数与输出</summary>
                     <div v-if="toolArgsJson(t)" class="tool-detail-block">
@@ -1348,6 +1356,26 @@ function chatToolName(name: string) {
   return toolLabel(name)
 }
 
+/** ask_user 工具调用里的问题列表（用于在工具卡片里直接展示问题与选项） */
+function askQuestions(t: any): { question: string; options: any[] }[] {
+  let raw = t?.args?.questions
+  if (!Array.isArray(raw)) {
+    try {
+      const parsed = JSON.parse(String(t?.argsText || '{}'))
+      raw = parsed?.questions
+    } catch {
+      raw = null
+    }
+  }
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((q: any) => q && typeof q === 'object' && String(q.question || '').trim())
+    .map((q: any) => ({
+      question: String(q.question),
+      options: Array.isArray(q.options) ? q.options : [],
+    }))
+}
+
 function describeChatToolArgs(ev: any): string {
   const args = ev.arguments || {}
   if (ev.name === 'list_files') return args.path || '.'
@@ -2307,6 +2335,9 @@ async function confirmTerminate() {
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
 .coord-metrics { margin-top: 10px; min-width: 0; }
+.chat-ask-questions { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; color: #1c2f4a; }
+.chat-ask-questions li { margin: 2px 0; }
+.chat-ask-questions b { font-weight: 600; }
 .coord-compression { margin-top: 6px; padding: 7px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; font-size: 12px; color: #42546c; }
 .coord-compression-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .coord-compression-head b { font-size: 12px; color: #1c2f4a; }
