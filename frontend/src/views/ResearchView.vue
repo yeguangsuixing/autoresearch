@@ -170,37 +170,81 @@
           <template v-for="item in chatTimeline" :key="item.key">
             <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
               <div class="who">{{ item.msg.role === 'user' ? '我' : item.msg.role === 'compaction' ? '上下文压缩' : item.msg.role === 'feedback' ? '实验反馈' : '◉ 协调者' }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                <time v-if="item.msg.created_at" :datetime="item.msg.created_at">{{ fmtDateTime(item.msg.created_at) }}</time>
+                <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
               </div>
-              <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" />
-              <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
-                <div class="tool-card" :class="{ warn: t.ok === false }">
-                  <span class="tool-ico">⚙</span>
-                  <b>{{ chatToolName(t.name) }}</b>
-                  <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
-                  <span class="tool-summary">{{ t.summary }}</span>
-                  <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                    <li v-for="(q, qi) in askQuestions(t)" :key="qi">
-                      <b>{{ q.question }}</b>
-                      <span v-if="q.options && q.options.length" class="muted">
-                        （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
-                      </span>
-                    </li>
-                  </ul>
-                  <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                    <summary>参数与输出</summary>
-                    <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                      <small>参数</small>
-                      <pre>{{ toolArgsJson(t) }}</pre>
+              <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
+                <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
+                  <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
+                  <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
+                    <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                    <div class="bubble" v-html="renderMd(seg.text)" />
+                  </div>
+                  <div v-else-if="seg.type === 'tool'" class="tool-row">
+                    <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
+                      <span class="tool-ico">⚙</span>
+                      <b>{{ chatToolName(seg.name || '') }}</b>
+                      <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                      <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ seg.purpose }}</span>
+                      <span class="tool-summary">{{ seg.summary }}</span>
+                      <ul v-if="seg.name === 'ask_user' && askQuestions(seg).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                        <li v-for="(q, qi) in askQuestions(seg)" :key="qi">
+                          <b>{{ q.question }}</b>
+                          <span v-if="q.options && q.options.length" class="muted">
+                            （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                          </span>
+                        </li>
+                      </ul>
+                      <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                        <summary>参数与输出</summary>
+                        <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                          <small>参数</small>
+                          <pre>{{ toolArgsJson(seg) }}</pre>
+                        </div>
+                        <div v-if="seg.output" class="tool-detail-block">
+                          <small>输出</small>
+                          <pre>{{ seg.output }}</pre>
+                        </div>
+                      </details>
                     </div>
-                    <div v-if="t.output" class="tool-detail-block">
-                      <small>输出</small>
-                      <pre>{{ t.output }}</pre>
-                    </div>
-                  </details>
+                  </div>
+                </template>
+              </template>
+              <template v-else>
+                <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" :time="item.msg.created_at" />
+                <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
+                  <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="goal-chat-tool">
+                    <span class="tool-ico">⚙</span>
+                    <b>{{ chatToolName(t.name) }}</b>
+                    <time class="seg-time" :datetime="t.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(t.created_at || item.msg.created_at) || '时间未知' }}</time>
+                    <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
+                    <span class="tool-summary">{{ t.summary }}</span>
+                    <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                      <li v-for="(q, qi) in askQuestions(t)" :key="qi">
+                        <b>{{ q.question }}</b>
+                        <span v-if="q.options && q.options.length" class="muted">
+                          （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                        </span>
+                      </li>
+                    </ul>
+                    <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                      <summary>参数与输出</summary>
+                      <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                        <small>参数</small>
+                        <pre>{{ toolArgsJson(t) }}</pre>
+                      </div>
+                      <div v-if="t.output" class="tool-detail-block">
+                        <small>输出</small>
+                        <pre>{{ t.output }}</pre>
+                      </div>
+                    </details>
+                  </div>
                 </div>
-              </div>
-              <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+                <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
+                  <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+                  <div class="bubble" v-html="renderMd(item.msg.content)" />
+                </div>
+                <div v-else-if="item.msg.role !== 'assistant' && item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+              </template>
             </div>
             <div v-else-if="item.kind === 'event' && item.event" class="chat-event" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
               <div class="chat-event-head">
@@ -211,31 +255,40 @@
               <div class="chat-event-text">{{ item.event.text }}</div>
             </div>
           </template>
-          <p v-for="(note, i) in chatNotes" :key="'note-' + i" class="muted">{{ note }}</p>
+          <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
+            <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
+            <span class="chat-note-text">{{ note.text }}</span>
+          </div>
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
-            <div class="who">◉ 协调者 · 实时生成中…</div>
-            <ReasoningBlock v-if="chatStreamReasoning" :text="chatStreamReasoning" streaming />
-            <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
-              <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="goal-chat-stream-tool">
-                <span class="tool-ico">⚙</span>
-                <b>{{ chatToolName(t.name) }}</b>
-                <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ t.purpose }}</span>
-                <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
-                <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                  <summary>参数与输出</summary>
-                  <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                    <small>参数</small>
-                    <pre>{{ toolArgsJson(t) }}</pre>
-                  </div>
-                  <div v-if="t.output" class="tool-detail-block">
-                    <small>输出</small>
-                    <pre>{{ t.output }}</pre>
-                  </div>
-                </details>
+            <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time></div>
+            <template v-for="(seg, si) in chatStreamSegments" :key="streamSegKey(seg, si)">
+              <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
+              <div v-else-if="seg.type === 'text'" class="bubble-wrap">
+                <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
               </div>
-            </div>
-            <div v-if="chatStreamText" class="bubble streaming" v-html="renderMd(chatStreamText)" />
-            <div v-else-if="!chatStreamTools.length && !chatStreamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+              <div v-else-if="seg.type === 'tool'" class="tool-row">
+                <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
+                  <span class="tool-ico">⚙</span>
+                  <b>{{ chatToolName(seg.name || '') }}</b>
+                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                  <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
+                  <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
+                  <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                    <summary>参数与输出</summary>
+                    <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                      <small>参数</small>
+                      <pre>{{ toolArgsJson(seg) }}</pre>
+                    </div>
+                    <div v-if="seg.output" class="tool-detail-block">
+                      <small>输出</small>
+                      <pre>{{ seg.output }}</pre>
+                    </div>
+                  </details>
+                </div>
+              </div>
+            </template>
+            <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
           </div>
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
@@ -832,7 +885,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
+import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
@@ -947,6 +1000,12 @@ interface ChatTool {
   purpose?: string
   args?: any
   output?: string
+  created_at?: string | null
+}
+
+interface StreamChatSegment extends ChatSegment {
+  argsText?: string
+  status?: 'running' | 'ok' | 'warn'
 }
 const md = MarkdownIt({ html: false, breaks: true })
 const chatPrompt = ref('')
@@ -1099,9 +1158,8 @@ const STOP_REASONS = [
   { code: 'just_ask', label: '只是提问，不需要派发实验' },
   { code: 'other', label: '其他原因（自定义）' },
 ]
-const chatStreamText = ref('')
-const chatStreamReasoning = ref('')
-const chatStreamTools = ref<ChatTool[]>([])
+const chatStreamSegments = ref<StreamChatSegment[]>([])
+const chatStreamStartedAt = ref('')
 const chatExpanded = ref(false)
 const chatError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
@@ -1496,7 +1554,8 @@ function describeChatToolArgs(ev: any): string {
 }
 
 const followChat = ref(true)
-const chatNotes = ref<string[]>([])
+interface ChatNote { text: string; created_at: string }
+const chatNotes = ref<ChatNote[]>([])
 function trackChatScroll() {
   const el = chatThreadRef.value
   if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
@@ -1511,7 +1570,24 @@ function scrollChat() {
 
 function localChatTime() {
   const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function streamSegKey(seg: StreamChatSegment, i: number) {
+  return `${seg.type}-${seg.id || i}-${i}`
+}
+
+/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
+function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
+  if (!delta) return
+  const list = chatStreamSegments.value
+  const last = list[list.length - 1]
+  if (last && last.type === type) {
+    last.text = String(last.text || '') + delta
+    if (!last.created_at) last.created_at = createdAt || localChatTime()
+  } else {
+    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
+  }
 }
 
 async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean } = {}) {
@@ -1578,23 +1654,28 @@ function markChatUserDelivered(content: string) {
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
 function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean } {
   if (goal.value?.id !== gid) return {}
+  const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    chatStreamReasoning.value += String(ev.delta ?? ev.text ?? '')
+    appendChatStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollChat()
   } else if (ev.type === 'text') {
-    chatStreamText.value += ev.text || ''
+    appendChatStreamDelta('text', String(ev.text ?? ev.delta ?? ''), evTime)
     scrollChat()
   } else if (ev.type === 'tool_call') {
-    chatStreamTools.value.push({
-      id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
+    const id = String(ev.id ?? `tool-${chatStreamSegments.value.length}`)
+    chatStreamSegments.value.push({
+      type: 'tool', id, name: String(ev.name || 'tool'), argsText: describeChatToolArgs(ev), status: 'running', summary: '',
       purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
       args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
+      created_at: evTime || localChatTime(),
     })
     scrollChat()
   } else if (ev.type === 'tool_result') {
-    const t = chatStreamTools.value.find((x) => x.id === ev.id)
+    const id = String(ev.id ?? '')
+    const t = [...chatStreamSegments.value].reverse().find((x) => x.type === 'tool' && String(x.id || '') === id)
     if (t) {
       t.status = ev.ok === false ? 'warn' : 'ok'
+      t.ok = ev.ok !== false
       t.summary = ev.summary || ''
       if (ev.args && typeof ev.args === 'object') t.args = ev.args
       if (typeof ev.output === 'string') t.output = ev.output
@@ -1602,7 +1683,7 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     }
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
     const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
-    chatNotes.value = [...chatNotes.value.slice(-9), label + ' · ' + (ev.text || ev.content || ev.summary || '已收到')]
+    chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]
     scrollChat()
   } else if (ev.type === 'user_message') {
     markChatUserDelivered(String(ev.content || ''))
@@ -1715,9 +1796,8 @@ async function submitChat(text: string) {
   chatSending.value = true
   chatStopping.value = false
   chatError.value = ''
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = localChatTime()
   chatInput.value = ''
   chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [] }]
   scrollChat()
@@ -1743,9 +1823,8 @@ async function submitChat(text: string) {
   chatActiveRun = 0
   if (goal.value?.id === gid) {
     chatSending.value = false
-    chatStreamText.value = ''
-    chatStreamReasoning.value = ''
-    chatStreamTools.value = []
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
     if (failed) {
       chatError.value = failed
       clearChatQueuedFlags()
@@ -1755,11 +1834,21 @@ async function submitChat(text: string) {
       // 后台保存尚未反映到列表时，先保留本地助手回复
       const content = doneMsg?.content || ''
       if (content) {
-        chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, reasoning: doneMsg?.reasoning || '', tools: doneMsg?.tools || [], pending: true }]
+        chatMessages.value = [...chatMessages.value, {
+          id: null,
+          created_at: doneMsg?.created_at || localChatTime(),
+          role: 'assistant',
+          content,
+          reasoning: doneMsg?.reasoning || '',
+          tools: doneMsg?.tools || [],
+          segments: Array.isArray(doneMsg?.segments) ? doneMsg.segments : undefined,
+          pending: true,
+        }]
       }
     }
   } else {
     chatSending.value = false
+    chatStreamStartedAt.value = ''
   }
 }
 
@@ -1772,9 +1861,8 @@ async function attachChatStream(gid: number) {
   chatStreamActive = true
   chatSending.value = true
   chatStopping.value = false
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = localChatTime()
   const ctrl = new AbortController()
   chatReconnectAbort = ctrl
   let failed = ''
@@ -1826,15 +1914,13 @@ async function attachChatStream(gid: number) {
   if (ctrl.signal.aborted) return
   if (goal.value?.id !== gid) {
     chatSending.value = false
-    chatStreamText.value = ''
-    chatStreamReasoning.value = ''
-    chatStreamTools.value = []
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
     return
   }
   chatSending.value = false
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = ''
   if (failed) {
     chatError.value = failed
     clearChatQueuedFlags()
@@ -1966,9 +2052,8 @@ async function init() {
   auditSeq += 1
   chatError.value = ''
   chatInput.value = ''
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = ''
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
@@ -2472,6 +2557,12 @@ async function confirmTerminate() {
 .coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
+.bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
+.seg-time { align-self: flex-start; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.tool-card .seg-time { margin-inline-start: auto; flex: none; }
+.chat-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; line-height: 1.6; }
+.chat-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.chat-note-text { min-width: 0; overflow-wrap: anywhere; }
 .chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }
 .conversation.chat-expanded {
   position: fixed; inset: 16px; z-index: 1501; display: flex; flex-direction: column;

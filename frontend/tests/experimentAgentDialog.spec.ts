@@ -235,16 +235,16 @@ describe('ExperimentAgentDialog 时间线', () => {
 
     const times = statusEvents.map((ev) => ev.find('[data-testid="exp-agent-event-time"]').text())
     expect(times).toEqual([
-      localClock('2026-12-24T00:10:00+08:00'),
-      localClock('2026-12-24T00:10:01+08:00'),
-      localClock('2026-12-24T00:10:03+08:00'),
-      localClock('2026-12-24T00:10:04+08:00'),
+      localClock('2026-12-24T00:10:00+08:00', true),
+      localClock('2026-12-24T00:10:01+08:00', true),
+      localClock('2026-12-24T00:10:03+08:00', true),
+      localClock('2026-12-24T00:10:04+08:00', true),
     ])
     expect(times).toEqual([
-      '12-24 00:10:00',
-      '12-24 00:10:01',
-      '12-24 00:10:03',
-      '12-24 00:10:04',
+      '2026-12-24 00:10:00',
+      '2026-12-24 00:10:01',
+      '2026-12-24 00:10:03',
+      '2026-12-24 00:10:04',
     ])
   })
 
@@ -589,7 +589,7 @@ describe('ExperimentAgentDialog 轮询', () => {
 })
 
 describe('ExperimentAgentDialog 事件时间与工具耗时', () => {
-  it('各类事件显示本地时区 HH:mm:ss，缺失或非法 ts 时不显示时间也不报错', async () => {
+  it('各类事件显示本地时区 yyyy-MM-dd HH:mm:ss，缺失 ts 回退执行开始时间，非法 ts 不显示时间', async () => {
     const events: ExperimentAgentEvent[] = [
       { seq: 1, type: 'user', content: '你好', status: 'sent', ts: '2026-12-23T07:00:01' },
       { seq: 2, type: 'assistant', content: '收到', ts: '2026-12-23T07:00:02' },
@@ -604,11 +604,11 @@ describe('ExperimentAgentDialog 事件时间与工具耗时', () => {
     const timeOf = (type: string) =>
       wrapper.find(`[data-testid="exp-agent-event"][data-type="${type}"] [data-testid="exp-agent-event-time"]`)
 
-    expect(timeOf('user').text()).toBe(localClock('2026-12-23T07:00:01'))
-    expect(timeOf('assistant').text()).toBe(localClock('2026-12-23T07:00:02'))
-    expect(timeOf('tool').text()).toBe(localClock('2026-12-23T07:00:03'))
-    expect(timeOf('compaction').text()).toBe(localClock('2026-12-23 07:00:06'))
-    expect(timeOf('status').text()).toBe(localClock('2026-12-23T07:00:07'))
+    expect(timeOf('user').text()).toBe(localClock('2026-12-23T07:00:01', true))
+    expect(timeOf('assistant').text()).toBe(localClock('2026-12-23T07:00:02', true))
+    expect(timeOf('tool').text()).toBe(localClock('2026-12-23T07:00:03', true))
+    expect(timeOf('compaction').text()).toBe(localClock('2026-12-23 07:00:06', true))
+    expect(timeOf('status').text()).toBe(localClock('2026-12-23T07:00:07', true))
 
     // 非法时间不渲染时间元素，事件本身仍正常显示
     const errorEvent = wrapper.find('[data-testid="exp-agent-event"][data-type="error"]')
@@ -921,5 +921,38 @@ describe('ReportDrawer 入口', () => {
     const wrapper = await mountDialogReady(trace)
     expect(wrapper.find('[data-testid="reasoning-block"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="exp-agent-event"]')).toHaveLength(1)
+  })
+})
+
+describe('ExperimentAgentDialog 完整时间与原始顺序', () => {
+  it('reasoning/assistant/tool 按 trace 原始顺序渲染，各条目显示完整日期时间，缺失 ts 回退执行开始时间', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'reasoning', content: '思考一', ts: '2026-12-24T00:10:00+08:00' },
+      { seq: 2, type: 'assistant', content: '正文一', ts: '2026-12-24T00:10:01+08:00' },
+      { seq: 3, type: 'tool_call', call_id: 'c1', name: 'run_bash', args: { command: 'ls' }, ts: '2026-12-24T00:10:02+08:00' },
+      { seq: 4, type: 'tool_result', call_id: 'c1', name: 'run_bash', ok: true, output: 'ok', ts: '2026-12-24T00:10:03+08:00' },
+      { seq: 5, type: 'reasoning', content: '思考二（无 ts）' },
+      { seq: 6, type: 'assistant', content: '正文二', ts: '2026-12-24T00:10:05+08:00' },
+    ]
+    const wrapper = await mountDialogReady(makeTrace({ events }))
+    const kinds = wrapper.findAll('[data-testid="exp-agent-event"]').map((e) => e.attributes('data-type'))
+    expect(kinds).toEqual(['reasoning', 'assistant', 'tool', 'reasoning', 'assistant'])
+
+    const reasoningEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="reasoning"]')
+    expect(reasoningEvents[0].find('[data-testid="reasoning-time"]').text()).toBe(localClock('2026-12-24T00:10:00+08:00', true))
+    expect(reasoningEvents[0].find('[data-testid="exp-agent-event-time"]').text()).toBe(localClock('2026-12-24T00:10:00+08:00', true))
+    // 缺失 ts 回退到 trace.started_at
+    expect(reasoningEvents[1].find('[data-testid="reasoning-time"]').text()).toBe(localClock('2026-12-23T07:00:00', true))
+    expect(reasoningEvents[1].find('[data-testid="exp-agent-event-time"]').text()).toBe(localClock('2026-12-23T07:00:00', true))
+
+    const assistants = wrapper.findAll('[data-testid="exp-agent-event"][data-type="assistant"]')
+    expect(assistants[0].find('[data-testid="exp-agent-event-time"]').text()).toBe(localClock('2026-12-24T00:10:01+08:00', true))
+    expect(assistants[1].find('[data-testid="exp-agent-event-time"]').text()).toBe(localClock('2026-12-24T00:10:05+08:00', true))
+    const tool = wrapper.find('[data-testid="exp-agent-event"][data-type="tool"]')
+    expect(tool.find('[data-testid="exp-agent-event-time"]').text()).toBe(localClock('2026-12-24T00:10:02+08:00', true))
+    // 时间均包含年份，不是 MM-DD 短格式
+    for (const el of wrapper.findAll('[data-testid="exp-agent-event-time"]')) {
+      expect(el.text()).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+    }
   })
 })

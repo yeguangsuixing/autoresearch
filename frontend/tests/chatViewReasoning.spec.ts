@@ -165,3 +165,127 @@ describe('ChatView 草稿对话思考过程展示', () => {
     wrapper.unmount()
   })
 })
+
+describe('ChatView 草稿片段顺序与每段时间', () => {
+  it('历史助手消息含 segments 时严格按 reasoning→text→tool→reasoning→text 顺序渲染，各段显示各自时间', async () => {
+    const wrapper = await mountChat(
+      draftDto({
+        messages: [
+          { role: 'user', content: '问题', created_at: '2026-12-23 09:00:00' },
+          {
+            role: 'assistant',
+            content: '旧正文',
+            reasoning: '旧思考',
+            created_at: '2026-12-23 09:00:01',
+            segments: [
+              { type: 'reasoning', text: '先梳理需求。', created_at: '2026-12-23 09:01:00' },
+              { type: 'text', text: '第一段正文', created_at: '2026-12-23 09:02:00' },
+              { type: 'tool', id: 't1', name: 'read_file', ok: true, summary: '读取完成', purpose: '读文件', args: { path: 'a.py' }, output: '内容', created_at: '2026-12-23 09:03:00' },
+              { type: 'reasoning', text: '再核对字段。', created_at: '2026-12-23 09:04:00' },
+              { type: 'text', text: '第二段正文', created_at: '2026-12-23 09:05:00' },
+            ],
+          },
+        ],
+      }),
+    )
+    const msgs = wrapper.findAll('.msg').filter((m) => !m.classes().includes('me'))
+    expect(msgs).toHaveLength(1)
+    const msg = msgs[0]
+    const nodes = msg.findAll('[data-testid="reasoning-block"], [data-testid="chat-content-time"], [data-testid="chat-tool-card"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'chat-content-time',
+      'chat-tool-card',
+      'reasoning-block',
+      'chat-content-time',
+    ])
+    expect(msg.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:01:00',
+      '2026-12-23 09:04:00',
+    ])
+    expect(msg.findAll('[data-testid="chat-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:02:00',
+      '2026-12-23 09:05:00',
+    ])
+    expect(msg.find('[data-testid="chat-tool-time"]').text()).toBe('2026-12-23 09:03:00')
+    expect(msg.find('[data-testid="chat-tool-card"]').text()).toContain('读取完成')
+    expect(msg.text()).not.toContain('旧思考')
+    wrapper.unmount()
+  })
+
+  it('流式 SSE 交错事件按真实顺序渲染 reasoning→text→tool→reasoning→text，每段保留事件 created_at', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    const wrapper = await mountChat(draftDto())
+    await wrapper.find('[data-testid="chat-input"]').setValue('交错事件')
+    await wrapper.find('[data-testid="chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'reasoning', delta: '先思考。', created_at: '2026-12-23 11:00:01' })
+    onEvent!({ type: 'text', delta: '第一段正文', created_at: '2026-12-23 11:00:02' })
+    onEvent!({ type: 'tool_call', id: 'c1', name: 'read_file', arguments: { path: 'a.py' }, created_at: '2026-12-23 11:00:03' })
+    onEvent!({ type: 'tool_result', id: 'c1', ok: true, summary: '完成读取', created_at: '2026-12-23 11:00:04' })
+    onEvent!({ type: 'reasoning', delta: '再思考。', created_at: '2026-12-23 11:00:05' })
+    onEvent!({ type: 'text', delta: '第二段正文', created_at: '2026-12-23 11:00:06' })
+    await flushPromises()
+
+    const streaming = wrapper.find('[data-testid="chat-streaming"]')
+    const nodes = streaming.findAll('[data-testid="reasoning-block"], [data-testid="chat-stream-content-time"], [data-testid="chat-stream-tool"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'chat-stream-content-time',
+      'chat-stream-tool',
+      'reasoning-block',
+      'chat-stream-content-time',
+    ])
+    expect(streaming.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:01',
+      '2026-12-23 11:00:05',
+    ])
+    expect(streaming.findAll('[data-testid="chat-stream-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:02',
+      '2026-12-23 11:00:06',
+    ])
+    const tool = streaming.find('[data-testid="chat-stream-tool"]')
+    expect(tool.find('[data-testid="chat-stream-tool-time"]').text()).toBe('2026-12-23 11:00:03')
+    expect(tool.text()).toContain('完成读取')
+
+    onEvent!({ type: 'done' })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chat-streaming"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('旧消息无 segments 时 reasoning、正文、工具消息均显示 created_at 的完整日期时间', async () => {
+    const wrapper = await mountChat(
+      draftDto({
+        messages: [
+          {
+            role: 'assistant',
+            content: '旧布局正文',
+            reasoning: '旧布局思考',
+            created_at: '2026-12-23 12:34:56',
+          },
+          {
+            role: 'tool',
+            name: 'read_file',
+            content: '读取结果',
+            ui: { label: '读取文件', summary: '读取成功' },
+            created_at: '2026-12-23 12:35:00',
+          },
+        ],
+      }),
+    )
+    const assistant = wrapper.findAll('.msg').filter((m) => !m.classes().includes('me'))[0]
+    expect(assistant.find('[data-testid="reasoning-time"]').text()).toBe('2026-12-23 12:34:56')
+    expect(assistant.find('[data-testid="chat-content-time"]').text()).toBe('2026-12-23 12:34:56')
+    const tool = wrapper.find('[data-testid="chat-tool-card"]')
+    expect(tool.find('[data-testid="chat-tool-time"]').text()).toBe('2026-12-23 12:35:00')
+    wrapper.unmount()
+  })
+})
