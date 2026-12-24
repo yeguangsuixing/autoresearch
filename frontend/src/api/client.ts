@@ -116,6 +116,11 @@ export function validateProjectContract(projectId: number): Promise<ProjectContr
   return api.post<ProjectContract>(`/projects/${projectId}/contract/validate`, {})
 }
 
+/** 校验草稿（项目创建 / 编辑页）训练契约，返回逐项结果并落库到草稿 */
+export function validateDraftContract(draftId: number): Promise<ProjectContract> {
+  return api.post<ProjectContract>(`/projects/chat-drafts/${draftId}/contract/validate`, {})
+}
+
 /**
  * 删除项目的独立测试集（按名称匹配）。
  * 成功返回更新后的项目 DTO；目标仍引用该测试集时后端返回 409（detail 为中文说明），不存在返回 404。

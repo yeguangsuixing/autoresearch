@@ -39,7 +39,8 @@ CONTRACT_RULE = """训练契约（项目创建 / 修改完成前必须满足）�
 - 参考训练工程根目录必须有 orbit_eval.py：支持 `python orbit_eval.py --checkpoint <file> --split dev|test`，每个 checkpoint 输出一行 JSON，含 checkpoint / epoch / loss / name / value。
 - 训练入口脚本（train.py、train_enhance.py 等）必须每个 epoch 保存 epoch-XXXX.pt，并向 checkpoints.jsonl 追加一行 {"file", "epoch", "loss"}。
 - 项目创建 / 修改完成前必须调用 validate_training_contract 校验并确保通过；缺少脚本时用 write_training_contract_file 生成或更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md 或修正训练入口，然后再次调用 validate_training_contract 自检。
-- 最终回复必须列出契约检查结果（每项名称、是否通过；未通过时说明原因）。"""
+- 最终回复必须列出契约检查结果（每项名称、是否通过；未通过时说明原因）。
+- 校验结果会显示在项目创建 / 编辑页右侧「训练契约」卡片，用户也可手动点击「校验契约」；生成或修改脚本后必须再次校验。"""
 
 
 def _check(name: str, label: str, ok: bool, detail: str) -> dict[str, Any]:

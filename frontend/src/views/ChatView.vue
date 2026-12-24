@@ -236,6 +236,47 @@
               {{ draftHasEnv ? '测试环境：与运行环境相同' : '测试环境：未单独配置（与运行环境相同）' }}
             </div>
           </div>
+          <div class="profile-sec" data-testid="chat-contract-line">
+            <div class="profile-sec-head">
+              <b>训练契约</b>
+              <span class="row" style="gap: 6px; align-items: center">
+                <span class="profile-tag" :class="draftContractTagClass" data-testid="chat-contract-status">{{ draftContractStatus }}</span>
+                <button
+                  type="button"
+                  class="small"
+                  data-testid="chat-contract-validate"
+                  :disabled="!draftHasEnv || contractChecking"
+                  @click="checkDraftContract"
+                >{{ contractChecking ? '校验中…' : '校验契约' }}</button>
+              </span>
+            </div>
+            <p v-if="contractError" class="failure-box" role="alert" data-testid="chat-contract-error">{{ contractError }}</p>
+            <template v-if="!draftHasEnv">
+              <div class="profile-note" data-testid="chat-contract-sim">模拟模式（未绑定训练环境），暂不可校验。</div>
+            </template>
+            <template v-else>
+              <div v-if="draftContract" class="profile-note" data-testid="chat-contract-checked-at">
+                最近校验：{{ fmtDateTime(draftContract.checked_at) || '—' }}
+              </div>
+              <p v-if="draftContract?.error" class="failure-box" role="alert" data-testid="chat-contract-error-detail">{{ draftContract.error }}</p>
+              <ul v-if="draftContract?.checks?.length" class="contract-checks" data-testid="chat-contract-checks">
+                <li
+                  v-for="c in draftContract.checks"
+                  :key="c.name"
+                  class="contract-check"
+                  :class="c.ok ? 'ok' : 'fail'"
+                  data-testid="chat-contract-check"
+                >
+                  <span class="contract-check-label">{{ c.label || c.name }}</span>
+                  <span class="tag" :class="c.ok ? 'run' : 'fail'">{{ c.ok ? '通过' : '未通过' }}</span>
+                  <small>{{ c.detail }}</small>
+                </li>
+              </ul>
+              <div v-else-if="!draftContract" class="profile-note" data-testid="chat-contract-empty">
+                尚未校验。可点击「校验契约」，或让 Agent 生成 orbit_metrics.py / orbit_eval.py 后自检。
+              </div>
+            </template>
+          </div>
           <div class="profile-sec" data-testid="chat-breed-env-line">
             <div class="profile-sec-head">
               <b>繁衍环境</b>
@@ -325,6 +366,7 @@
             {{ confirming ? '提交中…' : draft.kind === 'modify' ? '确认修改（生成新配置版本）' : '确认创建项目' }}
           </button>
         </p>
+        <p v-if="contractWarning" class="contract-warning" data-testid="chat-contract-warning">{{ contractWarning }}</p>
         <small v-if="draft.kind === 'modify'">已有目标继续沿用原配置版本；新目标使用修改后的版本。</small>
         <small v-else>默认私有，可在项目中心共享到企业。</small>
         <p v-if="error" class="failure-box" role="alert" data-testid="chat-error">{{ error }}</p>
@@ -429,14 +471,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest } from '../api/client'
-import type { TrainingEnv } from '../api/types'
+import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
+import type { ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
-import { errText, ratioOf, testKind, testKindLabel } from '../utils/format'
+import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
 
 const route = useRoute()
@@ -491,6 +533,27 @@ const draftHasEnv = computed(() => {
   if (d.env) return true
   return d.env_id !== null && d.env_id !== undefined && d.env_id !== ''
 })
+const draftContract = computed<ProjectContract | null>(() => draft.value?.contract ?? null)
+const draftContractStatus = computed(() => {
+  if (!draftHasEnv.value) return '模拟模式'
+  const c = draftContract.value
+  if (!c) return '未校验'
+  return c.ok ? '通过' : '未通过'
+})
+const draftContractTagClass = computed(() => {
+  if (!draftHasEnv.value) return 'contract-sim'
+  const c = draftContract.value
+  if (!c) return 'contract-unchecked'
+  return c.ok ? 'contract-pass' : 'contract-fail'
+})
+const contractWarning = computed(() => {
+  if (!draftHasEnv.value) return ''
+  const c = draftContract.value
+  if (c?.ok) return ''
+  return '训练契约尚未通过；可先校验，或让 Agent 生成脚本后自检。'
+})
+const contractChecking = ref(false)
+const contractError = ref('')
 const loading = ref(true)
 const error = ref('')
 const input = ref('')
@@ -1409,6 +1472,24 @@ async function addTest() {
   }
 }
 
+async function checkDraftContract() {
+  if (!draft.value || contractChecking.value || !draftHasEnv.value) return
+  const draftId = draft.value.id
+  contractChecking.value = true
+  contractError.value = ''
+  try {
+    const res = await validateDraftContract(draftId)
+    if (draft.value && draft.value.id === draftId) draft.value.contract = res
+    if (res.ok) ElMessage.success('训练契约已通过')
+    else ElMessage.error('训练契约未通过，请查看逐项检查')
+  } catch (e) {
+    contractError.value = errText(e)
+    ElMessage.error(contractError.value)
+  } finally {
+    contractChecking.value = false
+  }
+}
+
 async function confirm() {
   if (!draft.value) return
   confirming.value = true
@@ -1471,5 +1552,61 @@ onBeforeUnmount(() => {
   gap: 4px;
   align-items: baseline;
   min-width: 0;
+}
+.contract-checks {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.contract-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  border: 1px solid #e8eef6;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #fbfdff;
+}
+.contract-check.fail {
+  border-color: #f0cfcd;
+  background: #fff8f7;
+}
+.contract-check-label {
+  font-weight: 600;
+  color: #26364a;
+}
+.contract-check small {
+  flex: 1 1 100%;
+  color: #6c7c90;
+  overflow-wrap: anywhere;
+}
+.profile-tag.contract-pass {
+  color: #1c7c54;
+  background: #e8f7ef;
+  border-color: #bfe6d1;
+}
+.profile-tag.contract-fail {
+  color: #b23b32;
+  background: #fff1ef;
+  border-color: #f0cfcd;
+}
+.profile-tag.contract-unchecked,
+.profile-tag.contract-sim {
+  color: #6c7c90;
+  background: #f4f6f9;
+  border-color: #dde5ee;
+}
+.contract-warning {
+  margin: 6px 0 0;
+  color: #8a6316;
+  background: #fff8e6;
+  border: 1px solid #f2dfb2;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
 }
 </style>

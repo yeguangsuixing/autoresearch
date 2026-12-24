@@ -537,6 +537,24 @@ def get_draft(draft_id: int, request: Request, user: User = Depends(get_current_
     return _draft_response(db, user, d, request.app.state.settings)
 
 
+@router.post("/projects/chat-drafts/{draft_id}/contract/validate")
+def validate_draft_contract(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """按草稿绑定的训练 / 测试环境校验训练契约，结果落库到 draft.contract 并返回逐项结果。"""
+    from app.services import agent as agent_svc
+
+    d = _get_draft(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    _ok, _summary, payload = agent_svc.validate_draft_contract(db, d, request.app.state.settings)
+    d.contract = payload
+    db.add(AuditLog(
+        firm_id=user.firm_id, user_id=user.id, action="draft.contract.validate",
+        detail={"draft_id": d.id, "ok": payload.get("ok"), "env_id": d.env_id, "test_env_id": d.test_env_id},
+    ))
+    db.commit()
+    return payload
+
+
 @router.post("/projects/chat-drafts/{draft_id}/compact")
 def compact_draft(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动压缩较早的对话消息：把 summary_upto 之前的消息折叠进 context_summary，原文仍保留在 draft.messages。"""
@@ -1573,6 +1591,7 @@ def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "training")
     draft.env_id = body.env_id
+    draft.contract = None
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)
 
@@ -1584,6 +1603,7 @@ def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Re
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "test")
     draft.test_env_id = body.env_id
+    draft.contract = None
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)
 

@@ -497,8 +497,10 @@ def delete_env(db: Session, user: User, env_id: int) -> None:
         project.test_env_id = None
     for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.env_id == env.id)).all():
         draft.env_id = None
+        draft.contract = None
     for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.test_env_id == env.id)).all():
         draft.test_env_id = None
+        draft.contract = None
     # 繁衍环境是多选 JSON 列表：移除该环境 id 并保留其余绑定顺序（赋新 list 以触发 JSON 列变更检测）
     for project in db.scalars(select(Project).where(Project.breed_env_ids.is_not(None))).all():
         ids = normalize_env_ids(project.breed_env_ids)

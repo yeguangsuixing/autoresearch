@@ -218,6 +218,8 @@ class ConversationDraft(Base):
     test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     # 草稿阶段绑定的繁衍环境（TrainingEnv id 列表，按绑定顺序）；modify 草稿创建时复制项目当前值
     breed_env_ids = Column(JSON, nullable=True)
+    # 最近一次草稿训练契约校验结果（结构同 Project.contract）
+    contract = Column(JSON, nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)
