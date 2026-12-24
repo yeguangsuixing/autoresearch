@@ -870,6 +870,12 @@ export interface CoordinatorHistory {
   context?: ContextUsage | null
   /** 压缩情况（仅属主且 Agent 可用时返回） */
   compression?: ChatCompression | null
+  /** 协调者调用 ask_user 后的待回答问题（{questions, purpose, created_at}）；刷新后据此恢复弹窗 */
+  pending_question?: {
+    questions: { id?: string; question: string; options?: { label: string; description?: string }[] }[]
+    purpose?: string
+    created_at?: string
+  } | null
 }
 
 /* ---------- 模型训练专家战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */

@@ -435,7 +435,7 @@ def _normalize_questions(raw) -> list[dict]:
                 label = str(opt.get("label")).strip()
                 desc = str(opt.get("description") or "").strip()
                 options.append({"label": label, "description": desc} if desc else {"label": label})
-        out.append({"question": question[:500], "options": options[:6]})
+        out.append({"id": f"q{len(out) + 1}", "question": question[:500], "options": options[:6]})
         if len(out) >= 6:
             break
     return out

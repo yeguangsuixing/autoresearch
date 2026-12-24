@@ -308,6 +308,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     result = {"messages": msgs[-200:], "system_prompt": "", "available_tools": [],
               "notices": notice_items, "notice_pending": notice_pending,
               "notice_processing": notice_processing, "agent_ready": agent_ready,
+              "pending_question": goal.pending_question if isinstance(goal.pending_question, dict) else None,
               "context": None, "compression": None}
     if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
@@ -954,8 +955,58 @@ def consume_stop_reason(db: Session, goal: Goal) -> None:
         log.exception("clear stop reason for goal %s failed", goal.id)
 
 
+def ask_question_pending(body, purpose: str = "") -> dict | None:
+    """把 ask_user 的工具输出解析成待回答问题快照：{questions, purpose, created_at}。"""
+    try:
+        data = json.loads(str(body or ""))
+    except (TypeError, ValueError):
+        return None
+    raw = data.get("questions") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return None
+    questions: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("question") or "").strip()
+        if not text:
+            continue
+        options = [
+            o for o in (item.get("options") or [])
+            if isinstance(o, dict) and str(o.get("label") or "").strip()
+        ]
+        questions.append({
+            "id": str(item.get("id") or f"q{len(questions) + 1}"),
+            "question": text[:500],
+            "options": options[:6],
+        })
+        if len(questions) >= 6:
+            break
+    if not questions:
+        return None
+    return {
+        "questions": questions,
+        "purpose": str(purpose or "").strip()[:500],
+        "created_at": local_str(utcnow()) or "",
+    }
+
+
+def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> None:
+    """保存（或清空）协调者的待回答问题；失败只记日志，不影响本轮已生成的内容。"""
+    try:
+        goal = db.get(Goal, goal_id)
+        if goal is None:
+            return
+        goal.pending_question = pending
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("store pending question for goal %s failed", goal_id)
+
+
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
-                drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None):
+                drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None,
+                user_message: bool = True):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
     claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。"""
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
@@ -967,6 +1018,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
     firm_id, gid = goal.firm_id, goal.id
+    if user_message and goal.pending_question is not None:
+        # 新一轮用户消息：上一轮的待回答问题作废（回答或直接发了新消息），问题本身已随历史进入上下文
+        goal.pending_question = None
     user_texts: list[str] = [text]
     ctx, scopes = _build_context(db, goal, owner_id, settings=settings, transport=transport)
     # 上下文已捕获停止原因，本轮之后不再重复提示
@@ -1141,7 +1195,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     for i, tc in enumerate(calls)
                 ],
             })
-            for i, tc in enumerate(calls):
+            # ask_user 放到最后处理：同批普通工具先执行并写回结果，提问后立即结束本轮等待回答
+            ordered = [tc for tc in calls if str(tc.get("name") or "").strip() != "ask_user"] + \
+                      [tc for tc in calls if str(tc.get("name") or "").strip() == "ask_user"]
+            for i, tc in enumerate(ordered):
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
@@ -1168,6 +1225,36 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     "summary": summary, "purpose": purpose,
                     "args": args, "output": out[:TOOL_DETAIL_LIMIT],
                 }
+                if name == "ask_user" and ok:
+                    pending = ask_question_pending(body, purpose)
+                    if pending is not None:
+                        # 提问即结束本轮：保存问题等待回答，不再继续后续工具与模型调用
+                        store_pending_question(db, gid, pending)
+                        answer = (content or "").strip()
+                        answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
+                        _schedule_save(
+                            session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
+                            items=[("user", t, []) for t in user_texts]
+                            + [("assistant", answer, tools_used, answer_reasoning)],
+                            run_fields={
+                                "provider": provider, "base_url": base_url, "model": model, "status": "ok",
+                                "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
+                                "result": {"tools": tools_used, "rounds": rounds, "pending_question": True},
+                                "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
+                            },
+                            pending_tokens=pending_tokens,
+                        )
+                        yield {"type": "question", **pending}
+                        yield {
+                            "type": "done",
+                            "user_message": {"id": None, "role": "user", "content": text, "tools": [],
+                                             "created_at": local_str(utcnow())},
+                            "message": {"id": None, "role": "assistant", "content": answer,
+                                        "reasoning": answer_reasoning, "tools": tools_used,
+                                        "created_at": local_str(utcnow())},
+                            "pending_question": pending,
+                        }
+                        return
         else:
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
@@ -1250,4 +1337,5 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
         "message": {"id": None, "role": "assistant", "content": answer, "reasoning": answer_reasoning,
                     "tools": tools_used, "created_at": local_str(utcnow())},
+        "pending_question": None,
     }
