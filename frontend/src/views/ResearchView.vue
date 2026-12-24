@@ -161,7 +161,29 @@
           </details>
         </div>
         <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
-          <div v-if="!chatMessages.length && !chatNotices.length && !chatSending" class="empty" data-testid="goal-chat-empty">
+          <div
+            v-if="chatLoading && !chatMessages.length && !chatNotices.length && !chatSending"
+            class="empty"
+            data-testid="goal-chat-loading"
+          >
+            加载中…
+          </div>
+          <div
+            v-else-if="chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
+            class="empty chat-load-error"
+            role="alert"
+            data-testid="goal-chat-load-error"
+          >
+            <span>加载失败：{{ chatLoadError }}</span>
+            <button class="small" data-testid="goal-chat-reload" :disabled="chatLoading" @click="reloadChat">
+              {{ chatLoading ? '加载中…' : '重新加载' }}
+            </button>
+          </div>
+          <div
+            v-else-if="!chatLoading && !chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
+            class="empty"
+            data-testid="goal-chat-empty"
+          >
             还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
           </div>
           <div v-if="chatAgentReady === false" class="agent-missing" data-testid="goal-chat-agent-missing">
@@ -239,6 +261,18 @@
           </div>
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
+        <div
+          v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
+          class="failure-box chat-refresh-error"
+          role="alert"
+          data-testid="goal-chat-refresh-error"
+          style="margin-top: 8px"
+        >
+          <span>对话刷新失败：{{ chatLoadError }}</span>
+          <button class="small" data-testid="goal-chat-refresh-reload" :disabled="chatLoading" @click="reloadChat">
+            {{ chatLoading ? '加载中…' : '重新加载' }}
+          </button>
+        </div>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
         <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
           <ContextMeter v-if="chatContext" :usage="chatContext" :show-compact="false" />
@@ -1157,6 +1191,10 @@ const chatStreamReasoning = ref('')
 const chatStreamTools = ref<ChatTool[]>([])
 const chatExpanded = ref(false)
 const chatError = ref('')
+/** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
+const chatLoading = ref(true)
+/** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
+const chatLoadError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
 let chatTimer: number | undefined
 /** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
@@ -1568,17 +1606,28 @@ function localChatTime() {
 }
 
 async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean } = {}) {
-  if (!goal.value || (chatSending.value && !opts.force)) return
+  if (!goal.value) {
+    // 目标尚未加载（或加载失败）：对话没有可请求的对象，结束加载态避免一直显示“加载中”
+    chatLoading.value = false
+    return
+  }
+  if (chatSending.value && !opts.force) return
   // 周期刷新等非强制请求：已有请求在飞时直接跳过；强制刷新（发送结束/切换目标）允许立即发出并由序号丢弃旧响应
   if (!opts.force && chatReqInFlight) return
   const gid = goal.value.id
   const seq = ++chatReqSeq
   chatReqInFlight = true
+  // 非静默加载（首次进入/切换目标/用户重试）：进入加载态并清除旧错误；静默轮询不打断当前显示
+  if (!opts.silent) {
+    chatLoading.value = true
+    chatLoadError.value = ''
+  }
   try {
     const res = await api.get<CoordinatorHistory>(`/goals/${gid}/coordinator/messages`)
     if (seq !== chatReqSeq) return
     if (goal.value?.id !== gid) return
     if (chatSending.value) return
+    chatLoadError.value = ''
     chatMessages.value = res.messages || []
     chatNotices.value = Array.isArray(res.notices) ? res.notices : []
     chatAgentReady.value = typeof res.agent_ready === 'boolean' ? res.agent_ready : null
@@ -1595,10 +1644,22 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     }
   } catch (e) {
     if (seq !== chatReqSeq) return
-    if (!opts.silent && goal.value?.id === gid) chatError.value = errText(e)
+    if (goal.value?.id !== gid) return
+    const msg = errText(e)
+    // 失败记录为加载错误，不能当成“没有对话”；静默轮询失败也记录，便于恢复后清除
+    chatLoadError.value = msg
+    if (!opts.silent) chatError.value = msg
   } finally {
-    if (seq === chatReqSeq) chatReqInFlight = false
+    if (seq === chatReqSeq) {
+      chatReqInFlight = false
+      chatLoading.value = false
+    }
   }
+}
+
+/** 对话加载失败后的“重新加载”：强制发起请求，绕过节流/在飞跳过 */
+function reloadChat() {
+  void loadChat({ force: true })
 }
 
 /** 周期刷新对话与平台事件：文档隐藏或正在发送/已有请求在飞时跳过，失败不打断当前对话 */
@@ -2018,6 +2079,8 @@ async function init() {
   auditError.value = ''
   auditSeq += 1
   chatError.value = ''
+  chatLoading.value = true
+  chatLoadError.value = ''
   chatInput.value = ''
   chatStreamText.value = ''
   chatStreamReasoning.value = ''
