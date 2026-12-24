@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.db.base import local_str, to_local, utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
@@ -1920,19 +1920,29 @@ def _dispatch_idea(db: Session | None, exp: Experiment) -> dict | None:
     from app.models import AgentRun
 
     try:
-        runs = db.scalars(
-            select(AgentRun).where(AgentRun.goal_id == exp.goal_id, AgentRun.kind == "dispatch")
+        # 在 SQL 层按 result.serial 过滤（命中 (goal_id, kind, id) 索引），只取 result，不加载 prompt/response
+        run = db.scalars(
+            select(AgentRun)
+            .where(
+                AgentRun.goal_id == exp.goal_id,
+                AgentRun.kind == "dispatch",
+                AgentRun.result["serial"].as_integer() == exp.serial,
+                AgentRun.result["idea"].is_not(None),
+            )
+            .options(load_only(AgentRun.result))
             .order_by(AgentRun.id.desc())
-        ).all()
+            .limit(1)
+        ).first()
     except Exception:  # noqa: BLE001 查询失败时按未记录处理
         return None
-    for run in runs:
-        res = run.result if isinstance(run.result, dict) else {}
-        if res.get("serial") != exp.serial or not isinstance(res.get("idea"), dict):
-            continue
-        idea = res["idea"]
-        if any(str(idea.get(k) or "").strip() for k in ("title", "direction", "change", "hypothesis", "risk", "rationale")):
-            return idea
+    if run is None:
+        return None
+    res = run.result if isinstance(run.result, dict) else {}
+    idea = res.get("idea") if isinstance(res.get("idea"), dict) else None
+    if not idea:
+        return None
+    if any(str(idea.get(k) or "").strip() for k in ("title", "direction", "change", "hypothesis", "risk", "rationale")):
+        return idea
     return None
 
 
@@ -1957,10 +1967,11 @@ def _prompt_context(exp: Experiment) -> dict:
     return {}
 
 
-def _direction_label(goal: Goal, exp: Experiment, db: Session | None) -> str:
+def _direction_label(goal: Goal, exp: Experiment, db: Session | None, idea: dict | None = None) -> str:
     """真实实验方向名：优先 dispatch idea 的 title/direction，其次任务书上下文的方向；
     都没有时显示「未指定方向」，不用 IDEAS 模板名。模拟实验仍返回领域方向表。"""
-    idea = _dispatch_idea(db, exp)
+    if idea is None:
+        idea = _dispatch_idea(db, exp)
     if idea:
         title = str(idea.get("title") or "").strip()
         direction = str(idea.get("direction") or "").strip()
@@ -2091,7 +2102,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     activate_cmd = (getattr(env, "activate_cmd", None) or "").strip() if env is not None else ""
     idea = _dispatch_idea(db, exp)
     prompt_ctx = _prompt_context(exp)
-    direction_label = _direction_label(goal, exp, db)
+    # idea 已在上方查过：无记录时传 {} 表示“已查询”，避免 _direction_label 再查一遍 dispatch
+    direction_label = _direction_label(goal, exp, db, idea=idea or {})
     warm_flag = bool(exp.warm)
     changes = experiment_trace.actual_changes(db, exp)
 
@@ -2496,6 +2508,27 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         },
         "sections": sections,
     }
+
+
+def report_experiments(db: Session, goal_id: int) -> list[Experiment]:
+    """报告用实验列表：只加载渲染需要的字段，避免把 prompt_snapshot / remote_log 等大字段整表读出。"""
+    cols = (
+        Experiment.goal_id,
+        Experiment.serial,
+        Experiment.kind,
+        Experiment.state,
+        Experiment.result,
+        Experiment.metrics,
+        Experiment.parent,
+        Experiment.refs_list,
+        Experiment.env_id,
+    )
+    return db.scalars(
+        select(Experiment)
+        .where(Experiment.goal_id == goal_id)
+        .options(load_only(*cols))
+        .order_by(Experiment.serial)
+    ).all()
 
 
 def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Session | None = None) -> dict:

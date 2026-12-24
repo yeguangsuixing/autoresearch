@@ -1,4 +1,16 @@
-from sqlalchemy import JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 
 from app.db.base import Base, utcnow
@@ -533,6 +545,8 @@ class AuditLog(Base):
 
 class AgentRun(Base):
     __tablename__ = "agent_runs"
+    # 报告按 (goal_id, kind) + result.serial 精确取数；旧库由 db/session.py 启动时补建同名索引
+    __table_args__ = (Index("ix_agent_runs_goal_kind_id", "goal_id", "kind", "id"),)
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
