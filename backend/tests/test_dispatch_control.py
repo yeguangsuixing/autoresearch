@@ -1,5 +1,6 @@
 """协调者总结窗口与实验派发控制：hold、冻结槽位、立即派发。"""
 import json
+import time
 from datetime import timedelta
 
 from app.db.base import utcnow
@@ -431,3 +432,114 @@ def test_start_tool_surfaces_dispatch_model_error(client, h_admin1, app, monkeyp
     assert not ok and body == ""
     assert "Agent 调用失败" in msg and "显式派发时协调者仍未给出可执行方向" in msg
     assert "没有战略" not in msg and "研究战略" not in msg
+
+
+def _clear_dispatch_state(gid):
+    sim._DISPATCH_BACKOFF.pop(gid, None)
+    sim._DISPATCH_FAILURE.pop(gid, None)
+
+
+def test_dispatch_blockers_include_last_failure_detail(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "派发失败详情项目")
+    _researching(app, goal["id"])
+    try:
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            sim._DISPATCH_BACKOFF[g.id] = time.monotonic() + 4.0
+            sim._record_dispatch_failure(g.id, serial=16, model="orbit-demo", error="请求超时（20s）")
+            blockers = sim.dispatch_blockers(db, g, None)
+            text = "；".join(blockers)
+            assert "协调者派发失败退避中" in text and "秒后重试" in text
+            assert "#16" in text and "orbit-demo" in text and "请求超时（20s）" in text
+            assert "退避结束后下一轮调度会自动重试" in text
+    finally:
+        _clear_dispatch_state(goal["id"])
+
+
+def test_dispatch_blockers_backoff_without_failure_keeps_original_text(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "派发失败无详情项目")
+    _researching(app, goal["id"])
+    try:
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            sim._DISPATCH_BACKOFF[g.id] = time.monotonic() + 4.0
+            sim._DISPATCH_FAILURE.pop(g.id, None)
+            blockers = sim.dispatch_blockers(db, g, None)
+            text = "；".join(blockers)
+            assert "协调者派发失败退避中" in text and "秒后重试" in text
+            assert "上次派发失败" not in text and "退避结束后" not in text
+            assert "（）" not in text
+    finally:
+        _clear_dispatch_state(goal["id"])
+
+
+def test_start_tool_in_backoff_reports_last_failure_without_model_call(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "退避期内派发项目")
+    _researching(app, goal["id"])
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    calls: list[int] = []
+
+    def fail_if_called(db, g, **kwargs):
+        calls.append(g.id)
+        raise AssertionError("退避期内不应再次调用协调者模型")
+
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", fail_if_called)
+    try:
+        with app.state.session_factory() as db:
+            user = db.get(User, _me(client, h_admin1)["id"])
+            sim._DISPATCH_BACKOFF[goal["id"]] = time.monotonic() + 4.0
+            sim._record_dispatch_failure(
+                goal["id"], serial=16, model="orbit-demo", error="上游网关超时（20s）"
+            )
+            ok, msg, body = execute(
+                db, user, goal["id"], "start_experiment", {"reason": "立即开始"}, settings=app.state.settings
+            )
+        assert ok and "未派发" in msg
+        payload = json.loads(body)
+        assert payload["added"] == 0
+        blockers = payload["blockers"]
+        assert any(
+            "#16" in b and "orbit-demo" in b and "上游网关超时（20s）" in b and "退避结束后下一轮调度会自动重试" in b
+            for b in blockers
+        ), blockers
+        assert "上游网关超时（20s）" in msg
+        assert payload["last_failure"] == {
+            "serial": 16, "model": "orbit-demo", "error": "上游网关超时（20s）"
+        }
+        assert isinstance(payload["retry_in_seconds"], int) and 1 <= payload["retry_in_seconds"] <= 5
+        assert calls == []
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        _clear_dispatch_state(goal["id"])
+
+
+def test_successful_dispatch_clears_last_failure(client, h_admin1, app, monkeypatch):
+    from app.services import agent as agent_svc
+
+    goal = _goal(client, h_admin1, "派发成功清理失败项目")
+    _researching(app, goal["id"])
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        agent_svc, "coordinator_dispatch",
+        lambda db, g, **kwargs: (
+            {"title": "在线方向", "change": "把批量大小翻倍", "hypothesis": "更快收敛", "risk": "显存不足"},
+            None,
+        ),
+    )
+    try:
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal["id"])
+            sim._record_dispatch_failure(g.id, serial=16, model="orbit-demo", error="请求超时（20s）")
+            assert sim.fill_goal(db, g, settings=app.state.settings) == 1
+            db.commit()
+        assert goal["id"] not in sim._DISPATCH_BACKOFF
+        assert goal["id"] not in sim._DISPATCH_FAILURE
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        _clear_dispatch_state(goal["id"])

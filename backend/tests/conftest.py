@@ -30,6 +30,19 @@ DEFAULT_ROWS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _reset_sim_transient_state():
+    """隔离模块级派发退避/失败记录字典，避免测试间因 goal id 复用相互污染。"""
+    from app.services import sim
+
+    maps = (sim._DISPATCH_BACKOFF, sim._DISPATCH_FAILURE, sim._REMOTE_DISPATCH_BACKOFF, sim._decision_wait)
+    for mapping in maps:
+        mapping.clear()
+    yield
+    for mapping in maps:
+        mapping.clear()
+
+
 @pytest.fixture(scope="session")
 def pw_hash():
     return hash_password(PW)

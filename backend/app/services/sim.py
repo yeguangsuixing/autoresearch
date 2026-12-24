@@ -1162,9 +1162,43 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
 
 _DISPATCH_BACKOFF: dict[int, float] = {}
 _DISPATCH_BACKOFF_SECONDS = 5.0
+# 最近一次协调者派发失败详情（goal.id -> {serial, model, error, failed_at}），退避期内用于展示原因
+_DISPATCH_FAILURE: dict[int, dict] = {}
+_DISPATCH_ERROR_LIMIT = 200
 # 真实模式远端工作目录创建 / 任务提交失败后的短暂退避（秒），避免每个 tick 反复 SSH
 _REMOTE_DISPATCH_BACKOFF: dict[int, float] = {}
 _REMOTE_DISPATCH_BACKOFF_SECONDS = 5.0
+
+
+def _record_dispatch_failure(goal_id: int, *, serial: int, model=None, error=None) -> None:
+    _DISPATCH_FAILURE[goal_id] = {
+        "serial": int(serial),
+        "model": str(model or ""),
+        "error": str(error or "未知错误")[:_DISPATCH_ERROR_LIMIT],
+        "failed_at": time.monotonic(),
+    }
+
+
+def _clear_dispatch_backoff(goal_id: int) -> None:
+    _DISPATCH_BACKOFF.pop(goal_id, None)
+    _DISPATCH_FAILURE.pop(goal_id, None)
+
+
+def dispatch_backoff_state(goal_id: int) -> dict | None:
+    """协调者派发退避生效时返回剩余秒数与上次失败详情；未处于退避返回 None。"""
+    now = time.monotonic()
+    until = _DISPATCH_BACKOFF.get(goal_id, 0.0)
+    if until <= now:
+        return None
+    state: dict = {"retry_in_seconds": max(1, int(until - now))}
+    failure = _DISPATCH_FAILURE.get(goal_id)
+    if failure:
+        state["last_failure"] = {
+            "serial": failure.get("serial"),
+            "model": failure.get("model"),
+            "error": failure.get("error"),
+        }
+    return state
 
 
 def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
@@ -1313,7 +1347,19 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
         reasons.append(f"远端派发失败退避中（约 {max(1, int(remote_until - time.monotonic()))} 秒后重试）")
     dispatch_until = _DISPATCH_BACKOFF.get(goal.id, 0.0)
     if dispatch_until > time.monotonic():
-        reasons.append(f"协调者派发失败退避中（约 {max(1, int(dispatch_until - time.monotonic()))} 秒后重试）")
+        seconds = max(1, int(dispatch_until - time.monotonic()))
+        failure = _DISPATCH_FAILURE.get(goal.id)
+        if failure:
+            serial_text = f"#{failure.get('serial')}" if failure.get("serial") is not None else "（序号未知）"
+            model_text = failure.get("model") or "未知模型"
+            error_text = failure.get("error") or "未知错误"
+            reasons.append(
+                f"协调者派发失败退避中（约 {seconds} 秒后重试）："
+                f"上次派发失败 {serial_text}（{model_text}）· {error_text}；"
+                "退避结束后下一轮调度会自动重试"
+            )
+        else:
+            reasons.append(f"协调者派发失败退避中（约 {seconds} 秒后重试）")
     if not reasons and settings is not None:
         try:
             from app.services import agent as agent_svc
@@ -1397,7 +1443,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             if grp is not None:
                 repeat_leader, repeat_members, _repeat_total = grp
         if repeat_leader is None and settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
-            if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
+            # 退避期内不重复调用协调者模型（包括显式 start_experiment，返回阻塞原因即可）
+            if time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
             fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
                            tuple(goal.slots or []), tuple((e.serial, e.state, e.remote_status) for e in live))
@@ -1414,11 +1461,12 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             if agent_run is not None and agent_run.status == "error":
                 err = (agent_run.error or "未知错误")[:200]
                 _DISPATCH_BACKOFF[goal.id] = time.monotonic() + _DISPATCH_BACKOFF_SECONDS
+                _record_dispatch_failure(goal.id, serial=serial, model=agent_run.model, error=err)
                 if raise_on_agent_error:
                     raise HTTPException(status_code=502, detail=f"Agent 调用失败（协调者派发）：{err}")
                 _goal_log_insert(goal, f"协调者派发失败 #{serial}（{agent_run.model}）· {err}", dedupe=True)
                 break
-            _DISPATCH_BACKOFF.pop(goal.id, None)
+            _clear_dispatch_backoff(goal.id)
             if model_idea and model_idea.get("action") == "wait":
                 reason = str(model_idea.get("reason") or "")
                 if ignore_wait:

@@ -11,7 +11,7 @@ from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director
 from app.services.locks import with_goal_lock
-from app.services.sim import dispatch_blockers, fill_goal, metric_names
+from app.services.sim import dispatch_backoff_state, dispatch_blockers, fill_goal, metric_names
 
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer", "minimum": 1}
@@ -304,7 +304,11 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
         if not blockers:
             blockers = ["未获取到可用的实验方向（请重试 start_experiment，显式派发会强制协调者给出方向）"]
         detail = "；".join(blockers)
-        return True, f"未派发：{detail}", json.dumps({"added": 0, "blockers": blockers}, ensure_ascii=False)
+        payload = {"added": 0, "blockers": blockers}
+        backoff = dispatch_backoff_state(goal.id)
+        if backoff:
+            payload.update(backoff)
+        return True, f"未派发：{detail}", json.dumps(payload, ensure_ascii=False)
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     serials = list(range(before + 1, goal.serial + 1))
     return True, f"已派发 {added} 个实验：{'、'.join('#%d' % s for s in serials)}", json.dumps({"added": added, "serials": serials})
