@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from sqlalchemy import select
 
 from app.models import AgentRun, Experiment, Goal, Project, TrainingEnv, User
-from app.services import remote_exec, sim, workspace
+from app.services import goals, remote_exec, sim, workspace
 from app.services.contract import project_contract_blocker
 from app.services.coordinator_tools import execute
 from tests.conftest import configure_agent, create_goal, create_project
@@ -152,9 +152,11 @@ def test_start_experiment_blocked_by_missing_contract(client, h_admin1, app):
         payload = json.loads(data)
         assert ok is True
         assert msg.startswith("未派发：") and "训练契约" in msg and "项目编辑页" in msg
-        assert payload["added"] == 0 and payload["blockers"]
+        assert "自动暂停" in msg and "恢复派发" in msg
+        assert payload["added"] == 0 and payload["blockers"] and payload["paused"] is True
         assert "项目编辑页" in payload["blockers"][0]
-        assert db.get(Goal, goal["id"]).serial == 0
+        g = db.get(Goal, goal["id"])
+        assert g.serial == 0 and g.state == "已暂停"
     assert _experiment_count(app, goal["id"]) == 0
 
 
@@ -176,7 +178,7 @@ def test_start_experiment_dispatches_after_contract_ok(client, h_admin1, app, mo
 
 
 # ---------------------------------------------------------------- 后台 tick / fill_goal
-def test_fill_goal_logs_contract_blocker(client, h_admin1, app):
+def test_fill_goal_pauses_on_contract_blocker(client, h_admin1, app):
     configure_agent(client, h_admin1)
     project, _env = _real_project(client, h_admin1, app, name="后台门禁项目")
     goal = create_goal(client, h_admin1, project["id"], name="后台门禁目标", concurrency=1)
@@ -186,8 +188,30 @@ def test_fill_goal_logs_contract_blocker(client, h_admin1, app):
         assert sim.fill_goal(db, g, settings=app.state.settings) == 0
         db.commit()
         logs = list(g.log or [])
-    assert any("训练契约" in line and "项目编辑页" in line for line in logs)
+        assert g.state == "已暂停" and g.dispatch_hold_until is None
+    assert any("训练契约" in line and "自动暂停" in line and "恢复派发" in line for line in logs)
     assert _experiment_count(app, goal["id"]) == 0
+
+
+def test_fill_goal_pause_keeps_running_experiment(client, h_admin1, app):
+    configure_agent(client, h_admin1)
+    project, env_id = _real_project(client, h_admin1, app, name="在途门禁项目")
+    goal = create_goal(client, h_admin1, project["id"], name="在途门禁目标", concurrency=1)
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        g.state = "研究中"
+        exp = Experiment(
+            firm_id=g.firm_id, goal_id=g.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="", state="running",
+            launch_state="running", env_id=env_id,
+        )
+        db.add(exp)
+        db.commit()
+        assert sim.fill_goal(db, g, settings=app.state.settings) == 0
+        db.commit()
+        assert db.get(Goal, goal["id"]).state == "已暂停"
+        # 在途真实实验不被暂停打断，仍由远端轮询推进
+        assert db.get(Experiment, exp.id).state == "running"
 
 
 def test_dispatch_blockers_puts_contract_first(client, h_admin1, app):
@@ -225,6 +249,23 @@ def test_resume_goal_blocked_without_contract(client, h_admin1, app):
         assert db.get(Goal, goal["id"]).state == "已暂停"
 
 
+def test_resume_after_contract_fixed_dispatches(client, h_admin1, app, monkeypatch):
+    configure_agent(client, h_admin1)
+    project, _env = _real_project(client, h_admin1, app, name="恢复通过项目", contract_ok=True)
+    goal = create_goal(client, h_admin1, project["id"], name="恢复通过目标", concurrency=1)
+    _set_goal_state(app, goal["id"], "已暂停")
+    _seed_plan(app, goal["id"])
+    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **k: True)
+    with app.state.session_factory() as db:
+        user = db.get(User, _owner_id(app))
+        # 无运行时直接走服务层同步执行恢复与派发
+        goals.resume_goal(db, user, goal["id"], settings=app.state.settings)
+        g = db.get(Goal, goal["id"])
+        assert g.state == "研究中" and g.serial == 1
+    assert _experiment_count(app, goal["id"]) == 1
+
+
 def test_redispatch_blocked_without_contract(client, h_admin1, app):
     configure_agent(client, h_admin1)
     project, env_id = _real_project(client, h_admin1, app, name="重派门禁项目")
@@ -244,6 +285,9 @@ def test_redispatch_blocked_without_contract(client, h_admin1, app):
     assert r.status_code == 409, r.text
     detail = r.json()["detail"]
     assert detail.startswith("未派发：") and "项目编辑页" in detail
+    assert "自动暂停" in detail and "恢复派发" in detail
+    with app.state.session_factory() as db:
+        assert db.get(Goal, goal["id"]).state == "已暂停"
     assert _experiment_count(app, goal["id"]) == 1
 
 
