@@ -1147,6 +1147,24 @@ def coordinator_messages(goal_id: int, request: Request, user: User = Depends(ge
     return res
 
 
+@router.get("/goals/{goal_id}/audit")
+def goal_audit(
+    goal_id: int,
+    category: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """目标级后台活动审计：仅目标所有者可查看，返回该目标的后台事件（派发、契约、对话回合等）。"""
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return ops.list_events(
+        db, user, goal_id=goal.id, category=category, status=status, q=q, limit=limit, offset=offset,
+    )
+
+
 @router.post("/goals/{goal_id}/coordinator/messages/queue")
 def coordinator_message_queue(goal_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false。"""
