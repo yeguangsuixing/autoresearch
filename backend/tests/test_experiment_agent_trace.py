@@ -266,7 +266,9 @@ def _assert_contract(data: dict) -> None:
         assert key in ctx
     for ev in data["events"]:
         assert EVENT_KEYS <= set(ev)
-        assert ev["type"] in ("user", "assistant", "tool_call", "tool_result", "compaction", "error", "status")
+        assert ev["type"] in (
+            "user", "assistant", "reasoning", "tool_call", "tool_result", "compaction", "error", "status"
+        )
         assert isinstance(ev["args"], dict) and isinstance(ev["meta"], dict)
 
 

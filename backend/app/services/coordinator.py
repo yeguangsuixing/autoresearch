@@ -95,11 +95,12 @@ _token_seq = itertools.count(1)
 
 
 # ---------- 待写消息（保存前立即可见） ----------
-def _pending_add(goal_id: int, role: str, content: str, tools: list | None = None) -> int:
+def _pending_add(goal_id: int, role: str, content: str, tools: list | None = None, reasoning: str = "") -> int:
     token = next(_token_seq)
     with _pending_lock:
         _pending_turns.setdefault(goal_id, []).append(
-            {"created_at": local_str(utcnow()), "token": token, "role": role, "content": content, "tools": tools or []}
+            {"created_at": local_str(utcnow()), "token": token, "role": role, "content": content,
+             "tools": tools or [], "reasoning": reasoning or ""}
         )
     return token
 
@@ -123,8 +124,8 @@ def _pending_list(goal_id: int) -> list[dict]:
 
 def _message_dto(r: GoalChatMessage) -> dict:
     return {
-        "id": r.id, "role": r.role, "content": r.content or "", "tools": r.tools or [],
-        "created_at": local_str(r.created_at) or "",
+        "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
+        "tools": r.tools or [], "created_at": local_str(r.created_at) or "",
     }
 
 
@@ -262,7 +263,8 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     msgs = [_message_dto(r) for r in rows[-200:]]
     for p in _pending_list(goal.id):
         msgs.append({
-            "id": None, "role": p["role"], "content": p["content"], "tools": p["tools"],
+            "id": None, "role": p["role"], "content": p["content"],
+            "reasoning": p.get("reasoning") or "", "tools": p["tools"],
             "created_at": p["created_at"], "pending": True,
         })
     # 已排队但尚未取走的下一条用户消息（进行中的后台回合）
@@ -332,11 +334,20 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     return result
 
 
-def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple[str, str, list]],
+def _item_fields(item: tuple) -> tuple[str, str, list, str]:
+    """兼容旧 3 元组 (role, content, tools) 与带思考过程的 4 元组 (role, content, tools, reasoning)。"""
+    role, content, tools = item[0], item[1], item[2]
+    reasoning = item[3] if len(item) > 3 else ""
+    return role, content, tools, reasoning or ""
+
+
+def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple],
                 run_fields: dict | None) -> None:
-    for role, content, tools in items:
+    for item in items:
+        role, content, tools, reasoning = _item_fields(item)
         wdb.add(GoalChatMessage(
-            firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content, tools=tools or []
+            firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content,
+            reasoning=reasoning, tools=tools or [],
         ))
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
@@ -344,16 +355,16 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
 
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id: int, user_id: int,
-                   items: list[tuple[str, str, list]], run_fields: dict | None = None,
+                   items: list[tuple], run_fields: dict | None = None,
                    pending_tokens: list[int] | None = None) -> None:
     if pending_tokens is None:
-        tokens = [_pending_add(goal_id, role, content, tools) for role, content, tools in items]
+        tokens = [_pending_add(goal_id, *_item_fields(item)) for item in items]
     else:
         # 用户消息已提前登记待写（刷新立即可见），这里只补充尚未待写的条目（如助手回复）
         tokens = list(pending_tokens)
         extra = len(items) - len(tokens)
         if extra > 0:
-            tokens += [_pending_add(goal_id, role, content, tools) for role, content, tools in items[len(tokens):]]
+            tokens += [_pending_add(goal_id, *_item_fields(item)) for item in items[len(tokens):]]
 
     def finish() -> None:
         _pending_remove(goal_id, tokens)
@@ -996,7 +1007,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         yield {
             "type": "done",
             "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
-            "message": {"id": None, "role": "assistant", "content": answer, "tools": [], "created_at": local_str(utcnow())},
+            "message": {"id": None, "role": "assistant", "content": answer, "reasoning": "", "tools": [],
+                        "created_at": local_str(utcnow())},
         }
         return
 
@@ -1030,6 +1042,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     tools_used: list[dict] = []
     started = time.perf_counter()
     content = ""
+    round_reasoning = ""
+    answer_reasoning = ""
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
@@ -1044,11 +1058,16 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
             prompt_text = _prompt_text(messages)
             content = ""
+            round_reasoning = ""
             final = None
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out
             ):
-                if kind == "text":
+                if kind == "reasoning":
+                    round_reasoning += payload
+                    yield {"type": "reasoning", "delta": payload}
+                    _raise_if_stopped()
+                elif kind == "text":
                     content += payload
                     yield {"type": "text", "text": payload}
                     _raise_if_stopped()
@@ -1059,6 +1078,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
                 answer = (content or final.get("content") or "").strip()
+                answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
                 queued_now = _claim_queued()
                 if queued_now:
                     # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
@@ -1069,6 +1089,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     for qt in queued_now:
                         yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
                     answer = ""
+                    answer_reasoning = ""
                     continue
                 break
             messages.append({
@@ -1137,9 +1158,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         except Exception:  # noqa: BLE001
             db.rollback()
             log.exception("record stop reason for goal %s failed", gid)
+        stopped_reasoning = round_reasoning or ""
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used)],
+            items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used, stopped_reasoning)],
             run_fields={
                 "provider": provider, "base_url": base_url, "model": model, "status": "stopped",
                 "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
@@ -1149,7 +1171,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             },
             pending_tokens=pending_tokens,
         )
-        stopped_msg = {"id": None, "role": "assistant", "content": answer, "tools": tools_used, "created_at": local_str(utcnow())}
+        stopped_msg = {"id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
+                       "tools": tools_used, "created_at": local_str(utcnow())}
         yield {"type": "stopped", "reason_code": code, "reason_label": label, "note": note, "message": stopped_msg}
         yield {
             "type": "done",
@@ -1182,11 +1205,12 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     }
     _schedule_save(
         session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-        items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used)],
+        items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used, answer_reasoning)],
         run_fields=run_fields, pending_tokens=pending_tokens,
     )
     yield {
         "type": "done",
         "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
-        "message": {"id": None, "role": "assistant", "content": answer, "tools": tools_used, "created_at": local_str(utcnow())},
+        "message": {"id": None, "role": "assistant", "content": answer, "reasoning": answer_reasoning,
+                    "tools": tools_used, "created_at": local_str(utcnow())},
     }
