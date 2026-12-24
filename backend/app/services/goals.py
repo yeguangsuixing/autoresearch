@@ -630,7 +630,7 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
     if added <= 0:
         from app.services.sim import dispatch_blockers
 
-        blockers = dispatch_blockers(db, goal)
+        blockers = dispatch_blockers(db, goal, settings)
         if not blockers:
             blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
         raise HTTPException(status_code=409, detail="未派发：" + "；".join(blockers))

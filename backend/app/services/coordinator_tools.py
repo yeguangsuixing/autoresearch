@@ -246,7 +246,7 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
     added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False, ignore_wait=True)
     db.commit()
     if added <= 0:
-        blockers = dispatch_blockers(db, goal)
+        blockers = dispatch_blockers(db, goal, settings)
         if not blockers:
             blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
         detail = "；".join(blockers)

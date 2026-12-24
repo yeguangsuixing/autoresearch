@@ -174,3 +174,12 @@ def test_start_tool_ignores_wait_decision(client, h_admin1, app, monkeypatch):
         db.refresh(g)
         assert g.serial == 1
         assert json.loads(body)["added"] == 1
+
+
+def test_dispatch_blockers_hint_when_no_direction(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "无方向提示项目")
+    _researching(app, goal["id"])
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        blockers = sim.dispatch_blockers(db, g, app.state.settings)
+        assert any("Agent 设置" in b for b in blockers), blockers
