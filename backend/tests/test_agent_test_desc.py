@@ -259,8 +259,8 @@ def test_update_profile_writes_description_and_preserves_when_omitted(
 
 
 # ---------------------------------------------------------------- 提示文案
-def test_draft_system_text_no_longer_points_to_agent_settings_workspace_root(client, h_admin1, app):
-    configure_agent(client, h_admin1)
+def test_draft_system_text_no_longer_points_to_agent_settings_workspace_root(client, h_admin1, app, tmp_path):
+    configure_agent(client, h_admin1, workspace_root=str(tmp_path))
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
     with app.state.session_factory() as db:
         d = db.get(ConversationDraft, draft["id"])
@@ -270,6 +270,14 @@ def test_draft_system_text_no_longer_points_to_agent_settings_workspace_root(cli
     assert "填写训练工程目录" not in text
     assert "configure_training_env" in text
     assert "Agent 设置" not in DRAFT_TOOL_RULE
+    # 不再把平台本机 workspace_root 路径拼进草稿 prompt，也不再声称可以访问用户本地路径
+    assert str(tmp_path) not in text
+    assert "可以访问用户在本对话消息中明确给出的本地路径" not in text
+    assert "训练环境" in text and "测试环境" in text
+    assert "SSH" in text and "env" in text
+    assert "平台本机" in text or "本地磁盘" in text
+    # 未绑定运行环境：提示先配置并绑定环境，文件工具不可用
+    assert "尚未配置运行环境" in text and "bind_training_env" in text
 
 
 def test_local_file_tool_error_message_no_longer_points_to_agent_settings(
@@ -294,9 +302,11 @@ def test_local_file_tool_error_message_no_longer_points_to_agent_settings(
         events = _post_stream(client, h_admin1, draft["id"], {"text": "读一下这个文件"})
     res = next(e for e in events if e["type"] == "tool_result")
     assert res["ok"] is False
-    assert "未配置训练工程目录" in res["summary"]
+    assert "尚未配置运行环境" in res["summary"]
+    assert "configure_training_env" in res["summary"] and "bind_training_env" in res["summary"]
     assert "Agent 设置" not in res["summary"]
     assert tool_contents and "Agent 设置" not in tool_contents[0]
+    assert "top-secret" not in tool_contents[0]
 
 
 def test_scope_path_error_messages_do_not_mention_agent_settings(tmp_path):

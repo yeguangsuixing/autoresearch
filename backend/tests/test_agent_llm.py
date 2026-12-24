@@ -957,14 +957,99 @@ def test_read_profile_tool_returns_draft_state(client, h_admin1, app, install_ll
     assert len(calls) == 2
 
 
-def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, enable_roles, tmp_path):
+def test_draft_file_tools_use_remote_ssh_not_local(
+    client, h_admin1, app, install_llm, enable_roles, tmp_path, monkeypatch,
+):
+    """草稿的文件工具一律经平台 SSH 在远端环境执行，不读取平台本机/用户本地磁盘。"""
+    from types import SimpleNamespace
+
+    from app.models import ConversationDraft
+    from app.services import remote_ssh
+
     configure_agent(client, h_admin1)
     proj = tmp_path / "train_proj"
     proj.mkdir()
-    (proj / "train.py").write_text("def main():\n    print('hello')\n", encoding="utf-8")
-    (proj / "config.yaml").write_text("epochs: 10\nlr: 0.001\n", encoding="utf-8")
-    outside = tmp_path / "secret.txt"
-    outside.write_text("top-secret", encoding="utf-8")
+    (proj / "train.py").write_text("LOCAL-SECRET-SHOULD-NOT-BE-READ\n", encoding="utf-8")
+    (proj / "config.yaml").write_text("epochs: 10\n", encoding="utf-8")
+    local_calls: list[str] = []
+
+    def _boom(*args, **kwargs):
+        local_calls.append(repr(args))
+        raise AssertionError("不应读取平台本机文件")
+
+    monkeypatch.setattr("app.services.agent._list_files_tool", _boom)
+    monkeypatch.setattr("app.services.agent._read_file_tool", _boom)
+    monkeypatch.setattr("app.services.agent._search_files_tool", _boom)
+    monkeypatch.setattr("app.services.agent._run_bash_tool", _boom)
+
+    remote_files = {
+        "/data/ref-project/train.py": b"def main():\n    print('remote-hello')\n",
+        "/data/ref-project/config.yaml": b"epochs: 10\nlr: 0.001\n",
+    }
+    remote_calls: list[tuple] = []
+
+    def fake_probe(target, **kwargs):
+        remote_calls.append(("probe", target.host))
+        return {
+            "fingerprint": "SHA256:FP", "hostname": "node-01", "os": "Linux", "python": "Python 3.11",
+            "gpus": [], "disk_free": "1T", "remote_root_writable": True, "reference_dir_exists": True,
+            "activate_ok": True, "activate_error": "",
+        }
+
+    def fake_stat(target, path):
+        remote_calls.append(("stat", target.host, path))
+        return {"is_dir": True, "size": 0, "mtime": 1.0}
+
+    def fake_listdir(target, path):
+        remote_calls.append(("listdir", target.host, path))
+        return [{"name": "train.py", "is_dir": False, "size": 34}, {"name": "config.yaml", "is_dir": False, "size": 22}]
+
+    def fake_read_file(target, path, *, max_bytes=256 * 1024):
+        remote_calls.append(("read_file", target.host, path))
+        return remote_files[path]
+
+    def fake_run(target, script, **kwargs):
+        remote_calls.append(("run", target.host, script))
+        return SimpleNamespace(stdout="/data/ref-project/train.py:1:def main():", stderr="", exit_code=0)
+
+    monkeypatch.setattr(remote_ssh, "probe", fake_probe)
+    monkeypatch.setattr(remote_ssh, "stat", fake_stat)
+    monkeypatch.setattr(remote_ssh, "listdir", fake_listdir)
+    monkeypatch.setattr(remote_ssh, "read_file", fake_read_file)
+    monkeypatch.setattr(remote_ssh, "run", fake_run)
+
+    r = client.post("/api/v1/training-envs", headers=h_admin1, json={
+        "name": "A100 训练机", "host": "10.0.0.5", "port": 2222, "username": "trainer",
+        "auth_type": "password", "password": "s3cret-pw!", "remote_root": "/data/orbit",
+        "reference_dir": "/data/ref-project", "activate_cmd": "source /opt/env.sh", "max_parallel": 2,
+    })
+    assert r.status_code == 200, r.text
+    env = r.json()
+
+    # 1) 未配置运行环境：工具返回提示并提醒先配置/绑定环境，不读取本机文件
+    def handler_unconfigured(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        last = body["messages"][-1]
+        if last.get("role") == "tool":
+            assert "LOCAL-SECRET-SHOULD-NOT-BE-READ" not in (last.get("content") or "")
+            return _sse_response(*_sse_text("尚未配置环境，请先配置。"))
+        return _sse_response(*_sse_tool("read_file", {"path": str(proj / "train.py")}, call_id="call_u1"))
+
+    install_llm(handler_unconfigured)
+    d0 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    events_u = _post_stream(client, h_admin1, d0["id"], {"text": "读一下 train.py"})
+    res_u = next(e for e in events_u if e["type"] == "tool_result")
+    assert res_u["ok"] is False
+    assert "尚未配置运行环境" in res_u["summary"]
+    assert "configure_training_env" in res_u["summary"] and "bind_training_env" in res_u["summary"]
+    assert not local_calls and not any(c[0] in ("listdir", "read_file", "run") for c in remote_calls)
+
+    # 2) 绑定运行环境后：相对路径经 SSH 在远端参考工程目录执行
+    draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    with app.state.session_factory() as db:
+        d = db.get(ConversationDraft, draft["id"])
+        d.env_id = env["id"]
+        db.commit()
     state = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -972,57 +1057,31 @@ def test_draft_file_tools_read_user_path(client, h_admin1, app, install_llm, ena
         state["n"] += 1
         assert any(t["function"]["name"] == "read_file" for t in body.get("tools", []))
         last = body["messages"][-1]
-        if state["n"] == 1:
-            return _sse_response(*_sse_tool("list_files", {"path": str(proj)}, call_id="call_1"))
         content = last.get("content") or ""
+        assert "LOCAL-SECRET-SHOULD-NOT-BE-READ" not in content
+        if state["n"] == 1:
+            return _sse_response(*_sse_tool("list_files", {"path": "."}, call_id="call_1"))
         if state["n"] == 2:
             assert last.get("role") == "tool" and "train.py" in content and "config.yaml" in content
-            return _sse_response(*_sse_tool("search_files", {"query": "def main", "path": str(proj)}, call_id="call_2"))
+            return _sse_response(*_sse_tool("search_files", {"query": "def main", "path": "."}, call_id="call_2"))
         if state["n"] == 3:
             assert last.get("role") == "tool" and "train.py" in content
-            return _sse_response(*_sse_tool("read_file", {"path": str(proj / "train.py")}, call_id="call_3"))
-        assert last.get("role") == "tool" and "def main" in content
+            return _sse_response(*_sse_tool("read_file", {"path": "train.py"}, call_id="call_3"))
+        assert last.get("role") == "tool" and "remote-hello" in content
         return _sse_response(*_sse_text("脚本入口是 main，config 里 lr=0.001。"))
 
     install_llm(handler)
-    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
-    events = _post_stream(client, h_admin1, d["id"], {"text": f"分析一下现在的训练工程：{proj}"})
+    events = _post_stream(client, h_admin1, draft["id"], {"text": "分析一下现在的训练工程"})
     results = [e for e in events if e["type"] == "tool_result"]
     assert [r["name"] for r in results] == ["list_files", "search_files", "read_file"]
     assert all(r["ok"] for r in results)
     done = events[-1]
     assert done["type"] == "done" and done["draft"]["messages"][-1]["role"] == "assistant"
     assert "main" in done["draft"]["messages"][-1]["content"]
-    assert state["n"] == 4
-
-    # 未配置工作目录且用户未给出路径时，拒绝读取范围外的文件
-    def handler2(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if body["messages"][-1].get("role") == "tool":
-            return _sse_response(*_sse_text("无法读取该文件。"))
-        return _sse_response(*_sse_tool("read_file", {"path": str(outside)}, call_id="call_x"))
-
-    install_llm(handler2)
-    d2 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
-    events2 = _post_stream(client, h_admin1, d2["id"], {"text": "读一下这个文件"})
-    res2 = next(e for e in events2 if e["type"] == "tool_result")
-    assert res2["ok"] is False and ("超出允许范围" in res2["summary"] or "未配置训练工程目录" in res2["summary"])
-
-    # 配置工作目录后可用相对路径读取
-    cfg = configure_agent(client, h_admin1, workspace_root=str(proj))
-    assert cfg["workspace_root"] == str(proj.resolve())
-
-    def handler3(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if body["messages"][-1].get("role") == "tool":
-            assert "def main" in (body["messages"][-1].get("content") or "")
-            return _sse_response(*_sse_text("已读取 train.py。"))
-        return _sse_response(*_sse_tool("read_file", {"path": "train.py"}, call_id="call_rel"))
-
-    install_llm(handler3)
-    d3 = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
-    events3 = _post_stream(client, h_admin1, d3["id"], {"text": "看一下 train.py"})
-    assert any(e["type"] == "tool_result" and e["ok"] for e in events3)
+    assert not local_calls
+    remote_kinds = [c[0] for c in remote_calls]
+    assert "listdir" in remote_kinds and "read_file" in remote_kinds and "run" in remote_kinds
+    assert all(c[1] == "10.0.0.5" for c in remote_calls if len(c) > 1)
 
 
 def test_draft_question_tool_pauses_and_resumes(client, h_admin1, app, install_llm, enable_roles):

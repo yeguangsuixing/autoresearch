@@ -292,6 +292,17 @@ def test_configure_and_read_env_tool_schemas_and_workspace_env_selector():
             assert by_name[name]["env"]["enum"] == ["training", "test"], name
             assert by_name[name]["env"]["type"] == "string"
 
+    # 草稿工具描述改为经 SSH 在远端环境执行，不再提及平台后端主机 / PowerShell；共享常量保持原样
+    from app.services import agent as agent_svc
+
+    draft_by_name = {t["function"]["name"]: t["function"] for t in DRAFT_TOOLS}
+    for name in ("list_files", "read_file", "search_files", "run_bash"):
+        desc = draft_by_name[name]["description"]
+        assert "平台后端主机" not in desc and "PowerShell" not in desc, name
+        assert "SSH" in desc and "env" in desc, name
+    assert "平台后端主机" in agent_svc.RUN_BASH_TOOL["function"]["description"]
+    assert "测试环境只读" in draft_by_name["run_bash"]["description"]
+
 
 # ---------------------------------------------------------------- configure_training_env(role=...)
 def test_configure_training_env_role_test_binds_test_env_and_label(client, h_admin1, app, install_llm, fake_remote):
@@ -575,7 +586,8 @@ def test_draft_remote_tool_for_routes_by_env_and_test_paths(client, h_admin1, ap
 
         # 未单独配置测试环境：env=test 明确报错
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"env": "test"})
-        assert ok is False and summary == "未配置独立测试环境（与运行环境相同或未配置）"
+        assert ok is False and summary.startswith("未配置独立测试环境（与运行环境相同或未配置）")
+        assert 'env="training"' in summary
         # 未传 env：默认运行环境
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"path": "/data/ref-project"})
         assert ok is True
@@ -594,14 +606,16 @@ def test_draft_remote_tool_for_routes_by_env_and_test_paths(client, h_admin1, ap
         assert ok is True and '"label": 1' in body
         assert fake_remote.calls[-1][:2] == ("read_file", "10.0.0.6")
 
-        # 未传 env 但 command 命中测试集路径 → 测试环境（加载测试环境激活命令）
+        # 未传 env 但 command 命中测试集路径 → 测试环境；测试环境只读，run_bash 被拒绝
+        runs_before = len([c for c in fake_remote.calls if c[0] == "run"])
         ok, summary, body = _draft_remote_tool_for(db, d, settings, "run_bash", {"command": "cat /data/test_noise/gt.json"})
-        assert ok is True
-        kind, host, script = fake_remote.calls[-1]
-        assert kind == "run" and host == "10.0.0.6"
-        lines = script.splitlines()
-        assert lines[0] == "source /opt/test-env.sh"
-        assert "cd /data/test || exit 97" in lines
+        assert ok is False and summary == "测试环境只读，仅支持读取测试集"
+        assert len([c for c in fake_remote.calls if c[0] == "run"]) == runs_before
+
+        # env=test 显式调用 run_bash 同样被拒绝
+        ok, summary, _ = _draft_remote_tool_for(db, d, settings, "run_bash", {"env": "test", "command": "ls"})
+        assert ok is False and summary == "测试环境只读，仅支持读取测试集"
+        assert len([c for c in fake_remote.calls if c[0] == "run"]) == runs_before
 
         # 未传 env 且不命中测试集路径 → 运行环境
         ok, summary, _ = _draft_remote_tool_for(db, d, settings, "list_files", {"path": "/data/ref-project"})
@@ -783,3 +797,98 @@ def test_experiment_workspace_agent_separate_test_env_readonly(client, h_admin1,
 
     # 独立测试环境时，训练 scope 不包含测试集路径（未传 env 读取测试集路径被拒绝）
     assert "超出允许范围" in tool_outputs["c7"]
+
+
+# ---------------------------------------------------------------- 草稿未配置环境
+def test_draft_remote_tool_for_unconfigured_env_never_reads_local(client, h_admin1, app, fake_remote, tmp_path):
+    """未配置环境时四个文件/命令工具都返回提示并要求先配置环境，不读取平台本机文件。"""
+    local_file = tmp_path / "secret.txt"
+    local_file.write_text("LOCAL-SECRET-ONLY", encoding="utf-8")
+    draft_id = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()["id"]
+    with app.state.session_factory() as db:
+        d = db.get(ConversationDraft, draft_id)
+        settings = app.state.settings
+        before_calls = list(fake_remote.calls)
+        for name, args in (
+            ("list_files", {"path": str(tmp_path)}),
+            ("read_file", {"path": str(local_file)}),
+            ("search_files", {"query": "LOCAL-SECRET", "path": str(tmp_path)}),
+            ("run_bash", {"command": f"cat {local_file}"}),
+            ("list_files", {"env": "training", "path": str(tmp_path)}),
+            ("read_file", {"env": "test", "path": str(local_file)}),
+        ):
+            ok, summary, body = _draft_remote_tool_for(db, d, settings, name, args)
+            assert ok is False, name
+            assert "LOCAL-SECRET-ONLY" not in summary + body
+            if args.get("env") == "test":
+                assert summary.startswith("未配置独立测试环境")
+            else:
+                assert "尚未配置运行环境" in summary, name
+                assert "configure_training_env" in summary and "bind_training_env" in summary
+        assert fake_remote.calls == before_calls
+
+    # 只配置测试环境、未配置运行环境：测试环境只读可用；run_bash 仍被拒绝；训练环境提示先配置
+    test_env = _create_env(client, h_admin1, TEST_ENV_PAYLOAD)
+    with app.state.session_factory() as db:
+        d = db.get(ConversationDraft, draft_id)
+        settings = app.state.settings
+        d.test_env_id = test_env["id"]
+        d.tests = [["噪声场景", "/data/test_noise", TEST_SET_DESC]]
+        db.commit()
+        fake_remote.listdir_map["/data/test_noise"] = [{"name": "gt.json", "is_dir": False, "size": 12}]
+        ok, summary, body = _draft_remote_tool_for(db, d, settings, "list_files", {"env": "test", "path": "."})
+        assert ok is True and "gt.json" in summary + body
+        assert fake_remote.calls[-1][:2] == ("listdir", "10.0.0.6")
+        ok, summary, _ = _draft_remote_tool_for(db, d, settings, "run_bash", {"env": "training", "command": "ls"})
+        assert ok is False and "尚未配置运行环境" in summary
+        ok, summary, _ = _draft_remote_tool_for(db, d, settings, "run_bash", {"env": "test", "command": "ls"})
+        assert ok is False and summary == "测试环境只读，仅支持读取测试集"
+
+
+def test_draft_stream_unconfigured_env_file_tools_prompt_configure(client, h_admin1, app, install_llm, fake_remote, tmp_path):
+    """端到端：草稿对话未配置环境时调用文件/命令工具，均提示先配置并绑定环境，不读取本机文件。"""
+    configure_agent(client, h_admin1)
+    local_file = tmp_path / "secret.txt"
+    local_file.write_text("LOCAL-SECRET-ONLY", encoding="utf-8")
+    draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    steps = [
+        ("list_files", {"path": str(tmp_path)}, "u1"),
+        ("read_file", {"path": str(local_file)}, "u2"),
+        ("search_files", {"query": "LOCAL-SECRET", "path": str(tmp_path)}, "u3"),
+        ("run_bash", {"command": f"cat {local_file}"}, "u4"),
+    ]
+    tool_outputs: dict[str, str] = {}
+    seen_prompts: list[str] = []
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_prompts.append("\n".join(str(m.get("content") or "") for m in body["messages"]))
+        last = body["messages"][-1]
+        if last.get("role") == "tool":
+            tool_outputs[str(last.get("tool_call_id"))] = str(last.get("content") or "")
+        if state["n"] < len(steps):
+            name, args, call_id = steps[state["n"]]
+            state["n"] += 1
+            return _sse_response(*_sse_tool(name, args, call_id=call_id))
+        return _sse_response(*_sse_text("请先配置并绑定运行环境。"))
+
+    install_llm(handler)
+    with _roles_on(app):
+        events = _post_stream(client, h_admin1, draft["id"], {"text": "看看我的训练工程"})
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert [r["name"] for r in results] == ["list_files", "read_file", "search_files", "run_bash"]
+    for res in results:
+        assert res["ok"] is False
+        assert "尚未配置运行环境" in res["summary"]
+        assert "bind_training_env" in res["summary"]
+    for content in tool_outputs.values():
+        assert "LOCAL-SECRET-ONLY" not in content
+    assert not fake_remote.calls
+    # system prompt 不再输出本机 workspace_root 读取引导，包含远端环境说明与先配置环境提示
+    prompt = seen_prompts[0]
+    assert "平台后端主机" not in prompt
+    assert "通过平台 SSH" in prompt and "env" in prompt
+    assert "当前尚未配置运行环境" in prompt and "bind_training_env" in prompt
+    assert "可以访问用户在本对话消息中明确给出的本地路径" not in prompt
+    assert "不要尝试读取平台本机或用户本地磁盘" in prompt
