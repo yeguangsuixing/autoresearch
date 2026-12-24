@@ -121,6 +121,9 @@ class Project(Base):
     # 数据繁衍配置（项目级）：{command, command_cwd, blacklist:{entries,paths}, quarantine_retention_days, timeout_seconds}
     # 仅定义 nullable 无默认值的列，旧库启动时由 db/session.py 的 _add_missing_columns 自动补列；读取时 None 按 {} 处理
     breeding_config = Column(JSON, nullable=True)
+    # 最近一次训练契约校验结果：{ok, checked_at, env_id, env_name, test_env_id, test_env_name, checks:[{name,label,ok,detail}], error}
+    # 仅保存最近一次结果，旧库启动时由 _add_missing_columns 自动补列
+    contract = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     firm = relationship("Firm", back_populates="projects")

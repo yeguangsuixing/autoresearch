@@ -9,6 +9,7 @@ vi.mock('../src/api/client', () => ({
   checkProjectTests: vi.fn(),
   deleteProjectTest: vi.fn(),
   listTrainingEnvs: vi.fn(),
+  validateProjectContract: vi.fn(),
 }))
 
 vi.mock('element-plus/es/components/message/index', () => ({

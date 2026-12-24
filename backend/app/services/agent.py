@@ -44,6 +44,7 @@ from app.models import (
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
 from app.services import (
+    contract,
     controls,
     experiment_trace,
     history_summary,
@@ -102,6 +103,8 @@ DRAFT_TOOL_RULE = """可用工具：
 - list_training_envs：列出当前用户已配置的全部运行环境（公开字段与最近探测摘要，不含密码/私钥/口令），标注每个环境在当前草稿中已绑定的用途（bound：training 运行环境 / test 测试环境），并返回当前草稿的 env_id / test_env_id。用户提到已配置的环境（如“17服务器”“那台机器”）或要求使用/绑定已有环境时，先调用 list_training_envs 查看可用环境与 id，再用 bind_training_env 绑定。
 - bind_training_env：把已有运行环境绑定到当前草稿（确认后生效到项目）：env_id 必填（来自 list_training_envs），role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。只绑定已有环境，不修改主机/凭据/目录等配置；只有需要新建或修改主机/凭据/目录等配置时才用 configure_training_env。
 - configure_training_env：新建或更新 SSH 远端运行环境并立即测试连接；可用 role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。仅当需要新建或修改主机/凭据/目录等配置时使用本工具；仅绑定已有环境请用 bind_training_env。
+- validate_training_contract：无参，用当前草稿已绑定的训练环境校验训练契约（orbit_metrics.py、orbit_eval.py、训练入口逐 epoch 保存 checkpoint；绑定测试环境时还检查测试环境 orbit_eval.py），返回逐项检查的结构化 JSON。项目创建 / 修改完成前必须调用并确保通过；未绑定环境时会返回明确错误。
+- write_training_contract_file：在参考训练工程目录内写入文本文件（path 为相对路径，禁止 .. 与绝对路径；仅 .py/.md/.yaml/.yml/.json；内容 ≤200KB），用于生成 / 更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md，或修正训练入口的 checkpoint 保存逻辑。写入后必须再次调用 validate_training_contract 自检；不要用它修改测试集、数据或无关文件。
 要求：
 - 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
 - 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
@@ -488,6 +491,45 @@ RUN_BASH_TOOL = {
     },
 }
 
+VALIDATE_TRAINING_CONTRACT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "validate_training_contract",
+        "description": (
+            "在当前草稿已绑定的训练环境上校验训练契约：参考工程根目录必须有 orbit_metrics.py 与 orbit_eval.py，"
+            "训练入口脚本每个 epoch 保存 epoch-XXXX.pt 并追加 checkpoints.jsonl；绑定测试环境时还检查测试环境 orbit_eval.py。"
+            "返回逐项检查的结构化 JSON；项目创建 / 修改完成前必须调用并通过。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"purpose": TOOL_PURPOSE_PROP},
+            "additionalProperties": False,
+        },
+    },
+}
+
+WRITE_TRAINING_CONTRACT_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "write_training_contract_file",
+        "description": (
+            "在训练环境参考训练工程目录内新建或覆盖文本文件，用于生成 / 更新 orbit_metrics.py、orbit_eval.py、"
+            "TRAINING_CONTRACT.md 或修正训练入口保存 checkpoint 的逻辑。path 必须是参考工程目录内的相对路径，"
+            "不能包含 ..；只允许 .py/.md/.yaml/.yml/.json；内容不超过 200KB。写入后应再次调用 validate_training_contract 自检。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "path": {"type": "string", "description": "相对参考训练工程目录的文件路径，例如 orbit_metrics.py"},
+                "content": {"type": "string", "description": "完整的文件内容（UTF-8 文本）"},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 DRAFT_TOOLS = [
     UPDATE_PROFILE_TOOL,
     READ_PROFILE_TOOL,
@@ -496,6 +538,8 @@ DRAFT_TOOLS = [
     LIST_TRAINING_ENVS_TOOL,
     BIND_TRAINING_ENV_TOOL,
     CONFIGURE_TRAINING_ENV_TOOL,
+    VALIDATE_TRAINING_CONTRACT_TOOL,
+    WRITE_TRAINING_CONTRACT_FILE_TOOL,
     ASK_USER_TOOL,
     *FILE_READ_TOOLS,
     RUN_BASH_TOOL,
@@ -1595,6 +1639,7 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
         text += "\n\n【早前对话摘要】\n" + summary
     text += (
         "\n\n" + DRAFT_TOOL_RULE
+        + "\n\n" + contract.CONTRACT_RULE
         + f"\n\n【{prompts.ROLES[role_idx]}】角色说明（模板）：\n{templates[role_idx]}"
     )
     root = _workspace_root_for(db, user_id)
@@ -2092,6 +2137,50 @@ def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str,
     except Exception as exc:  # noqa: BLE001
         return False, f"运行环境不可用：{_error_text(exc)}", ""
     return _draft_remote_tool_in_scope(scope, name, args)
+
+
+def _draft_contract_validate_result(db: Session, draft, settings) -> tuple[bool, str, dict]:
+    """草稿训练契约校验：用草稿绑定的训练环境（modify 草稿回退项目绑定），测试环境同口径。"""
+    env = _draft_env_for(db, draft)
+    test_env = _draft_test_env_for(db, draft)
+    if test_env is None and getattr(draft, "kind", None) == "modify" and getattr(draft, "project_id", None):
+        project = db.get(Project, draft.project_id)
+        if project is not None and project.test_env_id:
+            test_env = db.get(TrainingEnv, project.test_env_id)
+            if test_env is not None and test_env.owner_id != draft.user_id:
+                test_env = None
+    payload = contract.validate_contract(env=env, test_env=test_env, settings=settings)
+    if env is None:
+        payload["ok"] = False
+        payload["error"] = "当前草稿未绑定训练环境，无法校验训练契约；请先用 bind_training_env 或 configure_training_env 绑定环境"
+    failed = [c for c in payload.get("checks") or [] if not c.get("ok")]
+    checks = payload.get("checks") or []
+    if payload.get("ok"):
+        summary = f"训练契约通过（{len(checks)} 项检查）"
+    else:
+        summary = f"训练契约未通过（{len(failed)} 项未通过）"
+    return bool(payload.get("ok")), summary, payload
+
+
+def _draft_contract_write_result(db: Session, draft, settings, args: dict) -> tuple[bool, str, dict]:
+    """草稿写入契约文件：只能写当前草稿绑定的训练环境参考工程目录内的白名单文本文件。"""
+    env = _draft_env_for(db, draft)
+    path = str(args.get("path") or "")
+    payload: dict = {"ok": False, "path": path, "error": ""}
+    if env is None:
+        payload["error"] = "当前草稿未绑定训练环境，无法写入参考训练工程；请先用 bind_training_env 或 configure_training_env 绑定环境"
+        return False, payload["error"], payload
+    try:
+        detail = contract.write_contract_file(env, settings, args.get("path"), args.get("content"))
+    except ValueError as exc:
+        payload["error"] = str(exc)
+        return False, f"写入契约文件失败：{exc}", payload
+    except Exception as exc:  # noqa: BLE001 远端写入异常转为结构化失败
+        payload["error"] = f"远端写入失败：{_error_text(exc)}"
+        return False, payload["error"], payload
+    payload.update(detail)
+    summary = f"已写入 {detail['remote_path']}（{detail['bytes']} bytes）"
+    return True, summary, payload
 
 
 def _draft_remote_tool_for(db: Session, draft, settings, name: str, args: dict) -> tuple[bool, str, str]:
@@ -3096,6 +3185,30 @@ def draft_agent_turn(
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
                 # 草稿绑定立即落库（仅绑定已有环境，不修改环境记录）
                 _save()
+            elif name == "validate_training_contract":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                ok, summary, payload = _draft_contract_validate_result(db, draft, settings)
+                content = summary + "\n\n" + json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "校验训练契约", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+            elif name == "write_training_contract_file":
+                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                ok, summary, payload = _draft_contract_write_result(db, draft, settings, args)
+                content = summary + "\n\n" + json.dumps(payload, ensure_ascii=False)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "写入契约文件", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({

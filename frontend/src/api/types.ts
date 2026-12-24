@@ -122,6 +122,28 @@ export interface GoalSummary {
   conditions?: GoalCondition[]
 }
 
+export interface ProjectContractCheck {
+  /** 检查项稳定键，例如 orbit_metrics / train_entry */
+  name: string
+  /** 展示名称（后端返回；缺省回退 name） */
+  label?: string
+  ok: boolean
+  detail: string
+}
+
+export interface ProjectContract {
+  ok: boolean
+  /** 最近校验时间（东八区） */
+  checked_at: string
+  env_id?: number | null
+  env_name?: string
+  test_env_id?: number | null
+  test_env_name?: string
+  checks: ProjectContractCheck[]
+  /** 远端连接等整体错误（逐项检查仍会返回） */
+  error?: string
+}
+
 export interface Project {
   id: number
   firm_id: number
@@ -150,6 +172,8 @@ export interface Project {
   test_env_id?: number | null
   /** 独立测试环境摘要（仅属主返回；null 表示与训练环境相同或未配置） */
   test_env?: TrainingEnvRef | null
+  /** 最近一次训练契约校验结果；null / 缺省表示尚未校验 */
+  contract?: ProjectContract | null
   /** 项目类型：vision / acoustic / generic / wake_word / asr */
   task_type?: string
   /** 项目类型中文标签（视觉/声学/通用/语音唤醒/语音识别） */

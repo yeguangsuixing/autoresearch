@@ -1,4 +1,11 @@
-import type { Project, ProjectTestsCheck, TrainingEnv, TrainingEnvInput, TrainingEnvTestResult } from './types'
+import type {
+  Project,
+  ProjectContract,
+  ProjectTestsCheck,
+  TrainingEnv,
+  TrainingEnvInput,
+  TrainingEnvTestResult,
+} from './types'
 
 const TOKEN_KEY = 'orbit_token'
 
@@ -92,6 +99,11 @@ export function bindProjectTestEnv(projectId: number, envId: number | null): Pro
 /** 校验项目当前配置版本的独立测试集路径在测试环境（或回退的训练环境）中是否存在 */
 export function checkProjectTests(projectId: number): Promise<ProjectTestsCheck> {
   return api.post<ProjectTestsCheck>(`/projects/${projectId}/tests/check`, {})
+}
+
+/** 校验项目训练契约（参考工程脚本与逐 epoch checkpoint），返回逐项结果并落库（仅项目属主） */
+export function validateProjectContract(projectId: number): Promise<ProjectContract> {
+  return api.post<ProjectContract>(`/projects/${projectId}/contract/validate`, {})
 }
 
 /**

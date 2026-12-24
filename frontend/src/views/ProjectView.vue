@@ -386,6 +386,53 @@
       </template>
     </section>
 
+    <section class="panel" data-testid="project-contract-card">
+      <div class="between">
+        <h2 style="margin: 0">训练契约</h2>
+        <div class="row" style="gap: 6px; align-items: center">
+          <span
+            class="tag"
+            :class="projectContract ? (projectContract.ok ? 'run' : 'fail') : 'gray'"
+            data-testid="project-contract-status"
+          >{{ contractStatusLabel }}</span>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="small"
+            data-testid="project-contract-validate"
+            :disabled="contractChecking"
+            @click="checkContract"
+          >{{ contractChecking ? '校验中…' : '校验契约' }}</button>
+        </div>
+      </div>
+      <small class="muted">参考训练工程需提供 orbit_metrics.py、orbit_eval.py，训练入口每个 epoch 保存 epoch-XXXX.pt 并追加 checkpoints.jsonl；项目创建或修改完成前应通过校验。</small>
+      <p v-if="contractError" class="failure-box" role="alert" data-testid="project-contract-error">{{ contractError }}</p>
+      <template v-if="projectContract">
+        <div class="kv" style="margin-top: 8px">
+          <div><span>训练环境</span><span data-testid="project-contract-env">{{ projectContract.env_name || '—' }}</span></div>
+          <div v-if="projectContract.test_env_name"><span>测试环境</span><span>{{ projectContract.test_env_name }}</span></div>
+          <div><span>最近校验</span><span data-testid="project-contract-checked-at">{{ fmtDateTime(projectContract.checked_at) || '—' }}</span></div>
+        </div>
+        <p v-if="projectContract.error" class="failure-box" role="alert" data-testid="project-contract-error-detail">{{ projectContract.error }}</p>
+        <ul v-if="projectContract.checks.length" class="contract-checks">
+          <li
+            v-for="c in projectContract.checks"
+            :key="c.name"
+            class="contract-check"
+            :class="c.ok ? 'ok' : 'fail'"
+            data-testid="project-contract-check"
+          >
+            <span class="contract-check-label">{{ c.label || c.name }}</span>
+            <span class="tag" :class="c.ok ? 'run' : 'fail'">{{ c.ok ? '通过' : '未通过' }}</span>
+            <small>{{ c.detail }}</small>
+          </li>
+        </ul>
+      </template>
+      <p v-else class="muted" style="margin: 8px 0 0" data-testid="project-contract-empty">
+        尚未校验。{{ project.mine ? '点击「校验契约」检查参考训练工程。' : '项目属主可执行校验。' }}
+      </p>
+    </section>
+
     <section class="panel">
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
@@ -634,12 +681,21 @@ import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
+import {
+  api,
+  bindProjectEnv,
+  bindProjectTestEnv,
+  checkProjectTests,
+  deleteProjectTest,
+  listTrainingEnvs,
+  validateProjectContract,
+} from '../api/client'
 import type {
   BreedingConfig,
   DataBreedingResponse,
   DataBreedingTask,
   Project,
+  ProjectContract,
   ProjectTestsCheck,
   ProjectTestsCheckItem,
   TaskTypeOption,
@@ -650,7 +706,7 @@ import type {
 } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
-import { errText, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
+import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -679,6 +735,14 @@ const testError = ref('')
 const testChecking = ref(false)
 const testCheck = ref<ProjectTestsCheck | null>(null)
 const testCheckError = ref('')
+const contractChecking = ref(false)
+const contractError = ref('')
+const projectContract = computed<ProjectContract | null>(() => project.value?.contract ?? null)
+const contractStatusLabel = computed(() => {
+  const c = projectContract.value
+  if (!c) return '未校验'
+  return c.ok ? '已通过' : '未通过'
+})
 const envs = ref<TrainingEnv[]>([])
 const selectedEnvId = ref('')
 const envSaving = ref(false)
@@ -1378,6 +1442,22 @@ async function cancelBreedingTask(t: DataBreedingTask) {
   }
 }
 
+async function checkContract() {
+  if (!project.value || contractChecking.value) return
+  contractChecking.value = true
+  contractError.value = ''
+  try {
+    const result = await validateProjectContract(project.value.id)
+    project.value.contract = result
+    if (result.ok) ElMessage.success('训练契约已通过')
+  } catch (e) {
+    contractError.value = errText(e)
+    ElMessage.error(contractError.value)
+  } finally {
+    contractChecking.value = false
+  }
+}
+
 async function load() {
   stopBreedingPoll()
   breedingSeq++
@@ -1665,6 +1745,37 @@ watch(
 </script>
 
 <style scoped>
+.contract-checks {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.contract-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  border: 1px solid #e8eef6;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #fbfdff;
+}
+.contract-check.fail {
+  border-color: #f0cfcd;
+  background: #fff8f7;
+}
+.contract-check-label {
+  font-weight: 600;
+  color: #26364a;
+}
+.contract-check small {
+  flex: 1 1 100%;
+  color: #6c7c90;
+  overflow-wrap: anywhere;
+}
 .env-edit-icon {
   padding: 2px 4px;
   border: none;
