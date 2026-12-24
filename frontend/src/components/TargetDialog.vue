@@ -113,7 +113,7 @@
           </label>
           <label class="res-field">
             <span class="res-label">每方向重复次数</span>
-            <span class="res-control">
+            <span class="res-control" title="同一改动连续跑 N 次，结论按组内中位数判定；1 表示与旧行为一致">
               <select v-model.number="repeats" class="res-input" data-testid="target-repeats">
                 <option v-for="n in 5" :key="'rep-' + n" :value="n">{{ n }} 次</option>
               </select>
