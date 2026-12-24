@@ -2861,6 +2861,24 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
     return sys_tokens + hist_tokens
 
 
+def _compaction_client(llm: LLMClient) -> LLMClient:
+    """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。"""
+    if not all(hasattr(llm, key) for key in ("base_url", "api_key", "model", "timeout")):
+        # 测试替身或自定义客户端：无法重建时保持原对象（真实请求仍由调用方保证关闭思考）
+        return llm
+    extra = dict(getattr(llm, "extra_body", {}) or {})
+    extra["enable_thinking"] = False
+    return LLMClient(
+        llm.base_url, llm.api_key, llm.model,
+        timeout=llm.timeout,
+        max_retries=0,
+        backoff_seconds=getattr(llm, "backoff_seconds", 0.5),
+        extra_body=extra,
+        transport=getattr(llm, "transport", None),
+        http_client=getattr(llm, "http_client", None),
+    )
+
+
 def _compact_draft_history(
     db: Session,
     user: User,
@@ -2905,13 +2923,14 @@ def _compact_draft_history(
     if not found:
         raise LLMError("未配置可用的模型，无法压缩对话上下文")
     llm, _cfg, opts = found
+    compaction_llm = _compaction_client(llm)
     prompt = (
         "请把下面的对话压缩成简洁的中文摘要，供后续对话继续使用。保留：用户已确认的项目档案字段与取值、"
         "约束与偏好、未解决的问题；不要编造。只输出摘要正文（不超过 400 字）。\n\n"
         + (f"【已有摘要】\n{prev_summary}\n\n" if prev_summary else "")
         + "【需要压缩的对话】\n" + piece
     )
-    res = llm.chat(
+    res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
         max_tokens=max_summary_tokens,
@@ -3919,6 +3938,7 @@ def _compact_workspace_messages(
     切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整）。
     """
     keep = max(2, int(keep_recent))
+    compaction_llm = _compaction_client(llm)
     start = 2
     prev_summary = ""
     if (
@@ -3961,7 +3981,7 @@ def _compact_workspace_messages(
         + "【需要压缩的执行过程】\n"
         + piece
     )
-    res = llm.chat(
+    res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
         max_tokens=max_summary_tokens,
