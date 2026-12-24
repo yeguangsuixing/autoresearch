@@ -737,6 +737,67 @@ def project_strategy_status(project_id: int, user: User = Depends(get_current_us
     return research_director.strategy_job_status(project_id)
 
 
+@router.get("/projects/{project_id}/director/messages")
+def director_messages(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """项目级研究总监对话记录与状态；共享项目成员可读，仅所有者可发送。"""
+    from app.services import research_director_chat as director_chat
+
+    res = director_chat.list_messages(db, user, project_id, settings=request.app.state.settings)
+    res["generating"] = chat_runtime.hub.is_active(("director", project_id))
+    return res
+
+
+@router.post("/projects/{project_id}/director/messages/queue")
+def director_message_queue(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false。"""
+    project = proj_svc.get_owned_project(db, user, project_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    active, queued = chat_runtime.hub.enqueue(("director", project.id), text)
+    return {"ok": True, "active": active, "queued": queued}
+
+
+@router.get("/projects/{project_id}/director/stream")
+def director_stream_reconnect(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """重新连接进行中的研究总监回合：从头回放已有事件并继续推送；空闲时返回单个 idle 事件。"""
+    project = proj_svc.get_owned_project(db, user, project_id)
+    rt = chat_runtime.hub.get(("director", project.id))
+    if rt is None:
+        return chat_runtime.idle_response()
+    return chat_runtime.sse_response(rt)
+
+
+@router.post("/projects/{project_id}/director/messages/stream")
+def director_message_stream(project_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """与项目级研究总监对话：SSE 逐段推送 text / tool_call / tool_result / user_message / done / error。
+    生成在后台线程中执行（刷新/断开后继续），回合进行中再发送的消息会排队并在下一次模型请求前带上。"""
+    from app.services import agent as agent_svc
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if not agent_svc.agent_roles_enabled(settings):
+        raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 未启用 Agent 模型")
+    cfg = agent_svc._cfg(db, project.owner_id)
+    missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+    if missing:
+        raise HTTPException(status_code=409, detail=missing)
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "project_id": project.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, _action = chat_runtime.hub.submit_or_enqueue(
+        ("director", project.id), chat_runtime.director_turn, ctx,
+        lambda: chat_runtime.director_initial_params(project.id, text),
+        enqueue_text=text,
+    )
+    return chat_runtime.sse_response(rt)
+
+
 @router.patch("/projects/{project_id}/share")
 def share_project(project_id: int, body: ShareBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.set_share(db, user, project_id, body.share)

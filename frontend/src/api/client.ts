@@ -196,13 +196,13 @@ async function consumeSSE(res: Response, onEvent: (ev: any) => void, signal?: Ab
  * POST 请求并按 SSE（`data: {...}\n\n`）逐条回调事件。
  * 用于 Agent 对话的流式文本 / 工具调用 / Question Tool 事件。
  */
-export async function streamRequest(path: string, body: any, onEvent: (ev: any) => void): Promise<void> {
+export async function streamRequest(path: string, body: any, onEvent: (ev: any) => void, opts: { signal?: AbortSignal } = {}): Promise<void> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}) })
+  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
-  await consumeSSE(res, onEvent)
+  await consumeSSE(res, onEvent, opts.signal)
 }
 
 /**

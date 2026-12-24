@@ -303,3 +303,47 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             coord_svc._pending_remove(goal_id, tokens)
             yield {"type": "error", "error": f"内部错误：{exc}"}
             return
+
+
+def director_initial_params(project_id: int, text: str) -> dict:
+    """项目级研究总监新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
+    from app.services import research_director_chat as director_chat
+
+    return {"text": text, "tokens": [director_chat._pending_add(project_id, "user", text)]}
+
+
+def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
+    from app.services import research_director_chat as director_chat
+
+    app_state = ctx["app_state"]
+    project_id = ctx["project_id"]
+    text = (params.get("text") or "").strip()
+    tokens: list[int] = list(params.get("tokens") or [])
+    if text and not tokens:
+        tokens.append(director_chat._pending_add(project_id, "user", text))
+
+    def drain() -> list[str]:
+        items = rt.drain()
+        for t in items:
+            tokens.append(director_chat._pending_add(project_id, "user", t))
+        return items
+
+    with app_state.session_factory() as db2:
+        u = db2.get(User, ctx["user_id"])
+        try:
+            for ev in director_chat.stream_chat(
+                db2, u, project_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
+                session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
+                pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
+            ):
+                yield ev
+        except HTTPException as exc:
+            db2.rollback()
+            director_chat._pending_remove(project_id, tokens)
+            yield {"type": "error", "error": str(exc.detail)}
+            return
+        except Exception as exc:  # noqa: BLE001
+            db2.rollback()
+            director_chat._pending_remove(project_id, tokens)
+            yield {"type": "error", "error": f"内部错误：{exc}"}
+            return

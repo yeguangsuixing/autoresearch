@@ -617,6 +617,10 @@
       </section>
     </div>
 
+    <section v-if="goal.project_id" class="panel" data-testid="goal-director-chat" style="margin-top: 14px">
+      <DirectorChatPanel :project-id="goal.project_id" :goal-id="goal.id" />
+    </section>
+
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
       <div class="row goal-danger-actions" data-testid="goal-danger-actions">
@@ -695,6 +699,7 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
+import DirectorChatPanel from '../components/DirectorChatPanel.vue'
 
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
