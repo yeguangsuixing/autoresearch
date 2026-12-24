@@ -2,6 +2,7 @@
 import copy
 import os
 import tempfile
+import time
 
 # app.main 在导入时会用默认配置执行一次 create_app()（初始化数据库并写入演示数据）。
 # 必须在导入 app.main 之前把默认环境重定向到临时目录，否则测试进程（包括 pytest-xdist 的各 worker）
@@ -33,14 +34,18 @@ DEFAULT_ROWS = [
 @pytest.fixture(autouse=True)
 def _reset_sim_transient_state():
     """隔离模块级派发退避/失败记录字典，避免测试间因 goal id 复用相互污染。"""
-    from app.services import sim
+    from app.services import projects, sim
 
     maps = (sim._DISPATCH_BACKOFF, sim._DISPATCH_FAILURE, sim._REMOTE_DISPATCH_BACKOFF, sim._decision_wait)
     for mapping in maps:
         mapping.clear()
+    with projects._confirm_jobs_lock:
+        projects._confirm_jobs.clear()
     yield
     for mapping in maps:
         mapping.clear()
+    with projects._confirm_jobs_lock:
+        projects._confirm_jobs.clear()
 
 
 @pytest.fixture(scope="session")
@@ -180,9 +185,52 @@ def create_project(client, headers, *, name="测试项目", task="CNN 图像分�
     for t in (tests if tests else [("基准测试集", "/data/test")]):
         r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/tests", headers=headers, json={"name": t[0], "path": t[1]})
         assert r.status_code == 200, r.text
-    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/confirm", headers=headers, json={})
+    return confirm_project(client, headers, draft_id)
+
+
+def wait_draft_confirm(client, headers, draft_id, *, timeout=10.0):
+    """轮询草稿直到后台确认完成（status=confirmed）或失败（confirm_error 非空）。返回草稿 DTO。"""
+    deadline = time.time() + timeout
+    while True:
+        r = client.get(f"/api/v1/projects/chat-drafts/{draft_id}", headers=headers)
+        assert r.status_code == 200, r.text
+        dto = r.json()
+        if dto.get("status") == "confirmed" or dto.get("confirm_error"):
+            return dto
+        assert time.time() < deadline, f"等待草稿确认超时：{dto}"
+        time.sleep(0.05)
+
+
+def confirm_project(client, headers, draft_id, *, body=None, timeout=10.0):
+    """提交异步确认并等待成功，返回新建/修改后的项目 DTO。"""
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/confirm", headers=headers, json=body or {})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] in ("confirming", "confirmed"), r.text
+    dto = wait_draft_confirm(client, headers, draft_id, timeout=timeout)
+    assert dto.get("status") == "confirmed", dto
+    assert dto.get("confirming") is False and dto.get("confirm_error") == "", dto
+    pid = dto.get("confirm_project_id")
+    assert pid, dto
+    r = client.get(f"/api/v1/projects/{pid}", headers=headers)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def confirm_expect_error(client, headers, draft_id, *, body=None, timeout=10.0):
+    """提交异步确认并等待失败，断言草稿已解锁并返回带 confirm_error 的草稿 DTO。"""
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/confirm", headers=headers, json=body or {})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] in ("confirming", "confirmed"), r.text
+    dto = wait_draft_confirm(client, headers, draft_id, timeout=timeout)
+    assert dto.get("status") == "draft", dto
+    assert dto.get("confirming") is False and dto.get("confirm_error"), dto
+    assert dto.get("confirm_project_id") is None, dto
+    return dto
+
+
+# 兼容旧命名
+confirm_draft_api = confirm_project
+confirm_draft_expect_error = confirm_expect_error
 
 
 def create_goal(client, headers, project_id, *, name="提升指标", target=None, tests=None, concurrency=2, slots=None, repeats=None):

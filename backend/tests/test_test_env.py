@@ -6,7 +6,7 @@ import pytest
 
 from app.models import ConversationDraft, Project, TrainingEnv
 from app.services import remote_ssh
-from tests.conftest import create_project
+from tests.conftest import confirm_draft_expect_error, confirm_project, create_project
 from tests.fake_ssh import FakeSSHServer, find_bash
 
 ENV_PAYLOAD = {
@@ -193,19 +193,18 @@ def test_draft_test_env_falls_back_to_project_and_modify_copies(client, h_admin1
     fallback = client.get(f"/api/v1/projects/chat-drafts/{md['id']}", headers=h_admin1).json()
     assert fallback["test_env_id"] is None and fallback["test_env"] == _summary(e1)
 
-    # 未做任何修改直接确认 -> 409
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 409 and "未检测到项目变更" in r.json()["detail"]
+    # 未做任何修改直接确认 -> 后台失败，草稿解锁并给出错误
+    failed = confirm_draft_expect_error(client, h_admin1, md["id"])
+    assert "未检测到项目变更" in failed["confirm_error"]
 
     # 仅修改 test_env_id 也算变更，确认后写回项目
     with app.state.session_factory() as db:
         db.get(ConversationDraft, md["id"]).test_env_id = e2["id"]
         db.commit()
     assert client.get(f"/api/v1/projects/chat-drafts/{md['id']}", headers=h_admin1).json()["changed"] is True
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    assert r.json()["version"] == 2
-    assert r.json()["test_env_id"] == e2["id"] and r.json()["test_env"] == _summary(e2)
+    modified = confirm_project(client, h_admin1, md["id"])
+    assert modified["version"] == 2
+    assert modified["test_env_id"] == e2["id"] and modified["test_env"] == _summary(e2)
     with app.state.session_factory() as db:
         assert db.get(Project, pid).test_env_id == e2["id"]
 
@@ -220,9 +219,7 @@ def test_draft_test_env_falls_back_to_project_and_modify_copies(client, h_admin1
     with app.state.session_factory() as db:
         db.get(ConversationDraft, d["id"]).test_env_id = e2["id"]
         db.commit()
-    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    created = r.json()
+    created = confirm_project(client, h_admin1, d["id"])
     assert created["test_env_id"] == e2["id"] and created["test_env"] == _summary(e2)
 
 

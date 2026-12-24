@@ -48,6 +48,22 @@ def create_project_api(base_url, name, task="CNN 图像分类", rows=None, tests
         assert r.status_code == 200, r.text
     r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/confirm", json={})
     assert r.status_code == 200, r.text
+    assert r.json()["status"] in ("confirming", "confirmed"), r.text
+    # confirm 改为后台异步执行：轮询草稿直到 confirmed 或后台失败
+    deadline = time.time() + 120
+    while True:
+        detail = client.get(f"/api/v1/projects/chat-drafts/{draft['id']}")
+        assert detail.status_code == 200, detail.text
+        dto = detail.json()
+        if dto.get("status") == "confirmed":
+            project_id = dto.get("confirm_project_id")
+            assert project_id, dto
+            break
+        assert not dto.get("confirm_error"), f"草稿确认失败：{dto.get('confirm_error')}"
+        assert time.time() < deadline, f"等待草稿确认超时：{dto}"
+        time.sleep(0.1)
+    r = client.get(f"/api/v1/projects/{project_id}")
+    assert r.status_code == 200, r.text
     created = r.json()
     expected = [[t[0], t[1], t[2] if len(t) > 2 else ""] for t in requested]
     actual = [[t[0], t[1], t[2] if len(t) > 2 else ""] for t in (created.get("tests") or [])]

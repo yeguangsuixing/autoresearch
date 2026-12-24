@@ -101,6 +101,8 @@ class TrainingEnv(Base):
     reference_dir = Column(String(500), nullable=False, default="")
     activate_cmd = Column(String(500), nullable=True)
     max_parallel = Column(Integer, nullable=True)  # 并发实验上限；None=不额外限制
+    # 训练数据目录指纹校验每个目录的超时（秒）；None 回退 3 秒；旧库由 session.py 的 _add_missing_columns 自动补列
+    manifest_timeout_seconds = Column(Float, nullable=True)
     # 实验工作目录模式：auto（优先 overlay，不可用时 copy）| overlay | worktree | copy；仅显式 worktree 才用 git worktree
     workspace_mode = Column(String(20), nullable=True)
     # copy 模式的白名单：相对参考工程目录的 glob；匹配的文件即使超过大小/类型限制也强制复制
@@ -168,7 +170,7 @@ class Project(Base):
 
 
 class ProjectConfigVersion(Base):
-    dataset_manifest = Column(JSON, nullable=True)  # 数据目录指纹：相对路径/大小/内容哈希，用于复现
+    dataset_manifest = Column(JSON, nullable=True)  # 数据目录指纹：经 SSH 在项目绑定的训练环境计算（相对路径/大小/内容哈希），用于复现
     __tablename__ = "project_config_versions"
     __table_args__ = (UniqueConstraint("project_id", "version", name="uq_project_version"),)
     id = Column(Integer, primary_key=True)

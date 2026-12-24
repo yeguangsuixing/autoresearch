@@ -14,7 +14,7 @@ import pytest
 from app.models import ConversationDraft, Project, TrainingEnv
 from app.services import agent as agent_svc
 from app.services import contract, remote_ssh
-from tests.conftest import configure_agent, create_project
+from tests.conftest import configure_agent, confirm_project, create_project
 
 ENV_PAYLOAD = {
     "name": "契约训练机",
@@ -504,10 +504,10 @@ def test_confirm_modify_writes_new_contract_or_clears_stale(client, h_admin1, ap
     md = r.json()
     client.put(f"/api/v1/projects/chat-drafts/{md['id']}/training-env", headers=h_admin1, json={"env_id": env["id"]})
     monkeypatch.setattr(contract, "validate_contract", _fake_validate(True, checked_at="2026-12-24 13:00:00"))
+    monkeypatch.setattr(remote_ssh, "run", lambda *a, **k: remote_ssh.RemoteResult(0, "", ""))
     r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/contract/validate", headers=h_admin1)
     assert r.json()["ok"] is True
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
+    confirm_project(client, h_admin1, md["id"])
     with app.state.session_factory() as db:
         assert db.get(Project, pid).contract["checked_at"] == "2026-12-24 13:00:00"
 
@@ -519,7 +519,6 @@ def test_confirm_modify_writes_new_contract_or_clears_stale(client, h_admin1, ap
     assert r.json()["contract"] is None
     with app.state.session_factory() as db:
         assert db.get(ConversationDraft, md2["id"]).contract is None
-    r = client.post(f"/api/v1/projects/chat-drafts/{md2['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
+    confirm_project(client, h_admin1, md2["id"])
     with app.state.session_factory() as db:
         assert db.get(Project, pid).contract is None

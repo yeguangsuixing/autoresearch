@@ -25,7 +25,7 @@ from app.services.agent import (
     experiment_agent_report,
     experiment_workspace_agent,
 )
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, confirm_draft_expect_error, confirm_project, create_goal, create_project
 
 ENV_PAYLOAD = {
     "name": "A100 训练机",
@@ -702,9 +702,7 @@ def test_draft_confirm_binds_env_to_new_project(client, h_admin1, app, install_l
     assert env_id is not None
     assert fake_remote.probe_calls == []
 
-    r = client.post(f"/api/v1/projects/chat-drafts/{draft['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    project = r.json()
+    project = confirm_project(client, h_admin1, draft["id"])
     assert project["name"] == "远端项目"
     with app.state.session_factory() as db:
         p = db.get(Project, project["id"])
@@ -747,8 +745,7 @@ def test_modify_draft_env_only_change_confirmed_and_untouched_env_preserved(clie
     assert detail["env_id"] == env_b_id
     assert detail["env"]["name"] == "环境B"
     assert detail["changed"] is True  # 仅环境变化也视为有变更
-    r = client.post(f"/api/v1/projects/chat-drafts/{m1['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
+    confirm_project(client, h_admin1, m1["id"])
     with app.state.session_factory() as db:
         p = db.get(Project, pid)
         assert p.env_id == env_b_id
@@ -769,8 +766,7 @@ def test_modify_draft_env_only_change_confirmed_and_untouched_env_preserved(clie
     with _roles_on(app):
         events2 = _post_stream(client, h_admin1, m2["id"], {"text": "约束改为不改变测试集"})
     assert events2[-1]["draft"]["env_id"] == env_b_id
-    r = client.post(f"/api/v1/projects/chat-drafts/{m2['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
+    confirm_project(client, h_admin1, m2["id"])
     with app.state.session_factory() as db:
         p = db.get(Project, pid)
         assert p.env_id == env_b_id
@@ -778,8 +774,8 @@ def test_modify_draft_env_only_change_confirmed_and_untouched_env_preserved(clie
 
     # 3) 修改草稿未做任何修改：confirm 409，绑定不变
     m3 = client.post(f"/api/v1/projects/{pid}/modify-drafts", headers=h_admin1).json()
-    r = client.post(f"/api/v1/projects/chat-drafts/{m3['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 409 and "未检测到项目变更" in r.json()["detail"]
+    failed = confirm_draft_expect_error(client, h_admin1, m3["id"])
+    assert "未检测到项目变更" in failed["confirm_error"]
     with app.state.session_factory() as db:
         assert db.get(Project, pid).env_id == env_b_id
 

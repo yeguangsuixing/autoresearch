@@ -5,7 +5,7 @@
         ◈ Orbit　/　{{ draft.kind === 'modify' ? `修改项目 · ${draft.values[0] || '项目'}` : '新建项目 · 筹备对话' }}
       </h2>
       <div class="row">
-        <button class="small danger" data-testid="chat-delete" :disabled="deleting" @click="deleteOpen = true">删除草稿</button>
+        <button class="small danger" data-testid="chat-delete" :disabled="deleting || pageLocked" @click="deleteOpen = true">删除草稿</button>
         <button class="link" data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
       </div>
     </div>
@@ -117,7 +117,7 @@
         <div class="composer">
           <div class="row" style="justify-content: space-between">
             <div class="row">
-              <button class="small" type="button" @click="insertCode">代码块</button>
+              <button class="small" type="button" data-testid="chat-code-btn" :disabled="pageLocked" @click="insertCode">代码块</button>
               <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
             </div>
             <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
@@ -132,7 +132,7 @@
               <pre data-testid="chat-agent-system-prompt-text">{{ draftSystemPrompt }}</pre>
             </details>
           </div>
-          <ContextMeter :usage="draft.context" :compacting="compacting" :disabled="sending" @compact="compactContext" />
+          <ContextMeter :usage="draft.context" :compacting="compacting" :disabled="sending || pageLocked" @compact="compactContext" />
           <div v-if="draftCompression" class="chat-compression" data-testid="chat-compression">
             <div class="chat-compression-head">
               <b>压缩情况</b>
@@ -161,11 +161,12 @@
             rows="3"
             placeholder="输入消息，或粘贴配置 / 代码…"
             style="margin-top: 6px"
+            :disabled="pageLocked"
             @keydown="onKeydown"
           />
           <div class="between" style="margin-top: 6px">
             <small>已配置模型时由真实 Agent 流式回复（支持工具调用与 Question Tool 提问）；调用失败会直接显示具体错误，不降级为模板。Prompt 注入快照可在右侧查看。</small>
-            <button class="primary" data-testid="chat-send" :disabled="!input.trim()" @click="send">
+            <button class="primary" data-testid="chat-send" :disabled="pageLocked || !input.trim()" @click="send">
               {{ sending ? '排队发送 ↑' : '发送 ↑' }}
             </button>
           </div>
@@ -187,7 +188,7 @@
                   type="button"
                   class="small"
                   data-testid="chat-env-new-btn"
-                  :disabled="envBindPending"
+                  :disabled="envBindPending || pageLocked"
                   @click="openEnvCreate('training')"
                 >＋ 新建运行环境</button>
               </span>
@@ -198,7 +199,7 @@
                 id="chat-env-select"
                 data-testid="chat-env-select"
                 :value="envSelectValue(draft.env_id)"
-                :disabled="envSaving"
+                :disabled="envSaving || pageLocked"
                 @change="onEnvSelectChange('training', $event)"
               >
                 <option value="">模拟模式（不绑定运行环境）</option>
@@ -234,7 +235,7 @@
                   type="button"
                   class="small"
                   data-testid="chat-test-env-new-btn"
-                  :disabled="envBindPending"
+                  :disabled="envBindPending || pageLocked"
                   @click="openEnvCreate('test')"
                 >＋ 新建</button>
               </span>
@@ -245,7 +246,7 @@
                 id="chat-test-env-select"
                 data-testid="chat-test-env-select"
                 :value="envSelectValue(draft.test_env_id)"
-                :disabled="testEnvSaving"
+                :disabled="testEnvSaving || pageLocked"
                 @change="onEnvSelectChange('test', $event)"
               >
                 <option value="">与运行环境相同</option>
@@ -274,7 +275,7 @@
                   type="button"
                   class="small"
                   data-testid="chat-contract-validate"
-                  :disabled="!draftHasEnv || contractChecking"
+                  :disabled="!draftHasEnv || contractChecking || pageLocked"
                   @click="checkDraftContract"
                 >{{ contractChecking ? '校验中…' : '校验契约' }}</button>
               </span>
@@ -321,7 +322,7 @@
                 <input
                   type="checkbox"
                   :checked="draftBreedEnvIds.includes(e.id)"
-                  :disabled="breedEnvSaving"
+                  :disabled="breedEnvSaving || pageLocked"
                   @change="onBreedEnvToggle(e.id, $event)"
                 />
                 <span>
@@ -337,7 +338,7 @@
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
-              <button class="small" data-testid="chat-tests-btn" @click="testOpen = true">追加</button>
+              <button class="small" data-testid="chat-tests-btn" :disabled="pageLocked" @click="testOpen = true">追加</button>
             </div>
             <div v-if="draft.tests.length" class="profile-list">
               <div v-for="(t, i) in draft.tests" :key="i" class="profile-item" data-testid="chat-test-item">
@@ -355,7 +356,7 @@
           <div class="profile-sec" data-testid="chat-rows-section">
             <div class="profile-sec-head">
               <b>训练数据源（{{ draft.rows.length }} 个目录）</b>
-              <button class="small" data-testid="chat-rows-btn" @click="rowsOpen = true">编辑</button>
+              <button class="small" data-testid="chat-rows-btn" :disabled="pageLocked" @click="rowsOpen = true">编辑</button>
             </div>
             <div v-if="draft.rows.length" class="profile-list">
               <div v-for="(r, i) in draft.rows" :key="i" class="profile-item" data-testid="chat-row-item">
@@ -377,7 +378,7 @@
         </div>
         <small>上方已平铺展示独立测试集与训练数据源；需登记至少一个训练数据目录。点击下方任意资料项，通过对话补充或更正。</small>
         <div v-for="(f, i) in fields" :key="f" class="field">
-          <button class="link" style="padding: 0; font-weight: 600" :data-testid="'chat-field-' + i" @click="pickField(i)">{{ f }} ↗</button>
+          <button class="link" style="padding: 0; font-weight: 600" :data-testid="'chat-field-' + i" :disabled="pageLocked" @click="pickField(i)">{{ f }} ↗</button>
           <div class="field-val" :data-testid="'chat-fieldval-' + i">{{ draft.values[i] || '待补充' }}</div>
         </div>
         <hr />
@@ -385,14 +386,17 @@
           <summary>本轮 Prompt 注入快照</summary>
           <pre class="plain" data-testid="chat-last-prompt">{{ lastPrompt }}</pre>
         </details>
+        <p v-if="pageLocked" class="confirm-locked-hint" role="status" data-testid="chat-confirm-locked-hint">
+          提交中：正在生成项目指纹并{{ draft.kind === 'modify' ? '更新项目配置版本' : '创建项目' }}，请稍候…提交期间页面已锁定，禁止对话与修改任何内容。
+        </p>
         <p>
           <button
             class="small chat-confirm-btn"
             data-testid="chat-confirm"
-            :disabled="!draft.ready || (draft.kind === 'modify' && !draft.changed) || confirming"
+            :disabled="!draft.ready || (draft.kind === 'modify' && !draft.changed) || pageLocked"
             @click="confirm"
           >
-            {{ confirming ? '提交中…' : draft.kind === 'modify' ? '确认修改（生成新配置版本）' : '确认创建项目' }}
+            {{ pageLocked ? '提交中…' : draft.kind === 'modify' ? '确认修改（生成新配置版本）' : '确认创建项目' }}
           </button>
         </p>
         <p v-if="contractWarning" class="contract-warning" data-testid="chat-contract-warning">{{ contractWarning }}</p>
@@ -426,7 +430,7 @@
               class="q-option"
               :class="{ selected: answers[qi] === o.label }"
               :data-testid="(qi === 0 ? 'chat-question-option-' : `chat-question-option-${qi}-`) + i"
-              :disabled="sending"
+              :disabled="sending || pageLocked"
               @click="pickOption(qi, o.label)"
             >
               <b>{{ o.label }}</b>
@@ -440,6 +444,7 @@
               rows="2"
               :data-testid="qi === 0 ? 'chat-question-input' : `chat-question-input-${qi}`"
               placeholder="输入你的回答…（Ctrl+Enter 提交）"
+              :disabled="pageLocked"
               @keydown.ctrl.enter.prevent="answerQuestion()"
             />
           </label>
@@ -447,7 +452,7 @@
         <small v-if="question.questions.length > 1" class="muted" data-testid="chat-question-hint">共 {{ question.questions.length }} 个问题，全部回答后一起提交给 Agent。</small>
         <div class="between">
           <button type="button" class="small" data-testid="chat-question-later" @click="question = null">稍后回答</button>
-          <button type="button" class="small" data-testid="chat-question-submit" :disabled="sending || !allAnswered" @click="answerQuestion()">提交回答</button>
+          <button type="button" class="small" data-testid="chat-question-submit" :disabled="sending || !allAnswered || pageLocked" @click="answerQuestion()">提交回答</button>
         </div>
       </template>
     </el-dialog>
@@ -457,7 +462,7 @@
       <p>确定删除这个未完成的项目筹备草稿吗？删除后无法恢复。</p>
       <div class="between">
         <button type="button" class="small" @click="deleteOpen = false">取消</button>
-        <button type="button" class="small danger" data-testid="chat-delete-confirm" :disabled="deleting" @click="removeDraft">{{ deleting ? '删除中…' : '确认删除' }}</button>
+        <button type="button" class="small danger" data-testid="chat-delete-confirm" :disabled="deleting || pageLocked" @click="removeDraft">{{ deleting ? '删除中…' : '确认删除' }}</button>
       </div>
     </el-dialog>
 
@@ -476,11 +481,11 @@
       <div class="row">
         <span v-for="(t, i) in draft.tests" :key="i" class="tag gray">T{{ i + 1 }} · {{ t[0] }}</span>
       </div>
-      <label>测试集名称<input v-model.trim="testName" data-testid="chat-test-name" placeholder="例如 噪声场景" /></label>
-      <label>独立目录<input v-model.trim="testPath" data-testid="chat-test-path" placeholder="例如 /data/test_noise" /></label>
-      <label>描述（可选）<input v-model.trim="testDescription" data-testid="chat-test-desc" maxlength="300" placeholder="例如 噪声场景，仅用于最终验收" /></label>
+      <label>测试集名称<input v-model.trim="testName" data-testid="chat-test-name" placeholder="例如 噪声场景" :disabled="pageLocked" /></label>
+      <label>独立目录<input v-model.trim="testPath" data-testid="chat-test-path" placeholder="例如 /data/test_noise" :disabled="pageLocked" /></label>
+      <label>描述（可选）<input v-model.trim="testDescription" data-testid="chat-test-desc" maxlength="300" placeholder="例如 噪声场景，仅用于最终验收" :disabled="pageLocked" /></label>
       <label v-if="draft.task_type === 'wake_word'">测试集类型
-        <select v-model="testKindValue" data-testid="chat-test-kind">
+        <select v-model="testKindValue" data-testid="chat-test-kind" :disabled="pageLocked">
           <option v-for="o in chatTestKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
       </label>
@@ -488,7 +493,7 @@
       <p v-if="testError" class="failure-box" role="alert" data-testid="chat-test-error">{{ testError }}</p>
       <div class="between">
         <small>追加后写入草稿，确认项目后生效。</small>
-        <button class="small" data-testid="chat-test-save" :disabled="testBusy" @click="addTest">追加到草稿</button>
+        <button class="small" data-testid="chat-test-save" :disabled="testBusy || pageLocked" @click="addTest">追加到草稿</button>
       </div>
     </el-dialog>
   </div>
@@ -496,7 +501,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
@@ -589,6 +594,14 @@ const error = ref('')
 const input = ref('')
 const sending = ref(false)
 const confirming = ref(false)
+/** 提交中锁定整个草稿页：本地确认/轮询中，或后端草稿处于 confirming 状态 */
+const pageLocked = computed(() => confirming.value || draft.value?.status === 'confirming' || draft.value?.confirming === true)
+// 确认提交为后端异步执行：轮询草稿状态直到 confirmed / 失败 / 超时
+const CONFIRM_POLL_INTERVAL_MS = 1000
+const CONFIRM_POLL_TIMEOUT_MS = 5 * 60 * 1000
+const CONFIRM_POLL_MAX_FAILURES = 5
+let confirmPollTimer: number | undefined
+let confirmPollSeq = 0
 const compacting = ref(false)
 const compactError = ref('')
 const draftTools = computed<any[]>(() => (Array.isArray(draft.value?.available_tools) ? draft.value.available_tools : []))
@@ -646,6 +659,14 @@ const testEnvSaving = ref(false)
 const envDialogOpen = ref(false)
 const envDialogRole = ref<'training' | 'test'>('training')
 const envBindPending = ref(false)
+// 进入提交中状态时收起所有可修改草稿的弹窗，避免弹窗内控件仍可操作
+watch(pageLocked, (locked) => {
+  if (!locked) return
+  testOpen.value = false
+  rowsOpen.value = false
+  deleteOpen.value = false
+  envDialogOpen.value = false
+})
 // 繁衍环境（草稿阶段多选）：以 draft.breed_env_ids 为准
 const breedEnvSaving = ref(false)
 const draftBreedEnvIds = computed<number[]>(() => {
@@ -697,6 +718,10 @@ async function onBreedEnvToggle(id: number, event: Event) {
   const current = draft.value
   if (!current) return
   const prev = draftBreedEnvIds.value
+  if (pageLocked.value) {
+    if (el) el.checked = prev.includes(id)
+    return
+  }
   if (breedEnvSaving.value) {
     if (el) el.checked = prev.includes(id)
     return
@@ -996,7 +1021,7 @@ async function loadEnvs() {
 }
 
 function openEnvCreate(kind: 'training' | 'test') {
-  if (envBindPending.value) return
+  if (envBindPending.value || pageLocked.value) return
   envDialogRole.value = kind
   envDialogOpen.value = true
 }
@@ -1007,6 +1032,11 @@ async function onEnvCreated(env: TrainingEnv) {
   const label = kind === 'training' ? '运行环境' : '测试环境'
   if (!env || env.id === undefined || env.id === null) return
   if (envBindPending.value) return
+  if (pageLocked.value) {
+    // 提交中不允许修改草稿：仅刷新环境列表，不自动绑定
+    void loadEnvs()
+    return
+  }
   if (!draft.value) {
     ElMessage.error(`${label}「${env.name}」已创建，但当前草稿不可用，未能自动绑定`)
     void loadEnvs()
@@ -1063,6 +1093,10 @@ async function changeDraftEnv(kind: 'training' | 'test', rawValue: string, el?: 
   if (!current) return
   const savingRef = kind === 'training' ? envSaving : testEnvSaving
   const prevId = (kind === 'training' ? current.env_id : current.test_env_id) ?? null
+  if (pageLocked.value) {
+    if (el) el.value = envSelectValue(prevId)
+    return
+  }
   if (savingRef.value) {
     if (el) el.value = envSelectValue(prevId)
     return
@@ -1110,6 +1144,16 @@ async function load() {
     draft.value = await api.get(`/projects/chat-drafts/${route.params.draftId}`)
     openQuestionFromPending()
     await scrollBottom()
+    // 后端异步确认：刷新/重开页面时若草稿仍在确认中，恢复锁定并自动轮询
+    if (draft.value?.status === 'confirming' || draft.value?.confirming === true) {
+      confirming.value = true
+      startConfirmPolling(draft.value.id, draft.value.kind)
+    } else {
+      // 停止可能残留的轮询（例如切换草稿路由）
+      stopConfirmPolling()
+      confirming.value = false
+      if (draft.value?.confirm_error) error.value = String(draft.value.confirm_error)
+    }
     if (draft.value?.generating && !sending.value) {
       // 刷新/重开页面时后台仍在生成：重新接入 SSE 流以继续显示实时进度
       void attachStream(draft.value.id)
@@ -1122,6 +1166,7 @@ async function load() {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (pageLocked.value) return
   if (e.key === 'Enter' && !e.shiftKey && !(e as any).isComposing) {
     e.preventDefault()
     send()
@@ -1219,7 +1264,7 @@ function handleStreamEvent(ev: any) {
 }
 
 async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
-  if (sending.value || !draft.value) return
+  if (sending.value || !draft.value || pageLocked.value) return
   const draftId = draft.value.id
   streamRunSeq += 1
   const run = streamRunSeq
@@ -1363,7 +1408,7 @@ async function fallbackSend(draftId: number, text: string) {
 }
 
 async function queueMessage(text: string) {
-  if (!draft.value) return
+  if (!draft.value || pageLocked.value) return
   const draftId = draft.value.id
   error.value = ''
   try {
@@ -1389,7 +1434,7 @@ async function queueMessage(text: string) {
 
 async function send() {
   const text = input.value.trim()
-  if (!text || !draft.value) return
+  if (!text || !draft.value || pageLocked.value) return
   if (sending.value) {
     await queueMessage(text)
     return
@@ -1405,7 +1450,7 @@ async function send() {
 
 function pickOption(qi: number, label: string) {
   const q = question.value
-  if (!q || sending.value) return
+  if (!q || sending.value || pageLocked.value) return
   if (q.questions.length === 1 && q.questions[0].options.length) {
     // 单问题：点击选项直接提交（保持原有交互）
     answerQuestion(label)
@@ -1416,7 +1461,7 @@ function pickOption(qi: number, label: string) {
 
 async function answerQuestion(choice?: string) {
   const q = question.value
-  if (!q || sending.value) return
+  if (!q || sending.value || pageLocked.value) return
   let text = ''
   if (choice !== undefined) {
     text = choice.trim()
@@ -1440,7 +1485,7 @@ async function answerQuestion(choice?: string) {
 }
 
 async function compactContext() {
-  if (sending.value || compacting.value || !draft.value) return
+  if (sending.value || compacting.value || !draft.value || pageLocked.value) return
   const draftId = draft.value.id
   compacting.value = true
   compactError.value = ''
@@ -1458,7 +1503,7 @@ async function compactContext() {
 }
 
 async function removeDraft() {
-  if (!draft.value || deleting.value) return
+  if (!draft.value || deleting.value || pageLocked.value) return
   deleting.value = true
   error.value = ''
   try {
@@ -1475,11 +1520,13 @@ async function removeDraft() {
 }
 
 function pickField(i: number) {
+  if (pageLocked.value) return
   input.value = `${fields[i]}：`
   inputRef.value?.focus()
 }
 
 function insertCode() {
+  if (pageLocked.value) return
   const el = inputRef.value
   if (!el) return
   input.value += '\n```bash\n\n```\n'
@@ -1487,10 +1534,12 @@ function insertCode() {
 }
 
 function onRowsSaved(res: any) {
+  if (pageLocked.value) return
   draft.value = res
 }
 
 async function addTest() {
+  if (pageLocked.value) return
   testError.value = ''
   if (!testName.value || !testPath.value) {
     testError.value = '名称和路径不能为空'
@@ -1519,7 +1568,7 @@ async function addTest() {
 }
 
 async function checkDraftContract() {
-  if (!draft.value || contractChecking.value || !draftHasEnv.value) return
+  if (!draft.value || contractChecking.value || !draftHasEnv.value || pageLocked.value) return
   const draftId = draft.value.id
   contractChecking.value = true
   contractError.value = ''
@@ -1536,18 +1585,129 @@ async function checkDraftContract() {
   }
 }
 
+function stopConfirmPolling() {
+  confirmPollSeq += 1
+  if (confirmPollTimer !== undefined) {
+    window.clearTimeout(confirmPollTimer)
+    confirmPollTimer = undefined
+  }
+}
+
+function successText(kind: string): string {
+  return kind === 'modify' ? '项目已更新为新配置版本' : '项目创建成功'
+}
+
+/** 确认成功：停止轮询、解锁并跳转到项目页 */
+function finishConfirmSuccess(projectId: number, kind: string) {
+  stopConfirmPolling()
+  confirming.value = false
+  ElMessage.success(successText(kind))
+  void router.push(`/projects/${projectId}`)
+}
+
+/** 确认失败 / 超时 / 查询失败：解锁界面、展示错误并停止轮询 */
+function finishConfirmFailure(message: string, notify = true) {
+  stopConfirmPolling()
+  confirming.value = false
+  error.value = message
+  if (notify) ElMessage.error(message)
+}
+
+function applyDraftSnapshot(d: any) {
+  if (!draft.value || !d || typeof d !== 'object') return
+  const prevContext = draft.value.context
+  draft.value = d
+  if (!draft.value.context && prevContext) draft.value.context = prevContext
+}
+
+/**
+ * 后端异步确认期间轮询 GET 草稿：
+ * - status=confirmed / confirming=false 且带 confirm_project_id：成功
+ * - confirming=false 且 confirm_error 非空：失败并解锁
+ * - 网络错误可容忍若干次；连续失败或超时 5 分钟后解锁并提示刷新
+ */
+function startConfirmPolling(draftId: number, kind?: string) {
+  stopConfirmPolling()
+  const seq = confirmPollSeq
+  const startedAt = Date.now()
+  let failures = 0
+  const tick = async () => {
+    if (seq !== confirmPollSeq) return
+    if (!draft.value || draft.value.id !== draftId) return
+    let d: any
+    try {
+      d = await api.get(`/projects/chat-drafts/${draftId}`)
+    } catch {
+      if (seq !== confirmPollSeq) return
+      failures += 1
+      if (failures >= CONFIRM_POLL_MAX_FAILURES || Date.now() - startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
+        finishConfirmFailure('提交状态查询失败，请刷新页面确认')
+        return
+      }
+      confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
+      return
+    }
+    if (seq !== confirmPollSeq) return
+    failures = 0
+    applyDraftSnapshot(d)
+    const status = d?.status
+    const isConfirming = status === 'confirming' || d?.confirming === true
+    const projectId = d?.confirm_project_id
+    const confirmErr = String(d?.confirm_error || '').trim()
+    if (status === 'confirmed' || (!isConfirming && projectId !== null && projectId !== undefined && !confirmErr)) {
+      finishConfirmSuccess(Number(projectId), kind || String(d?.kind || draft.value?.kind || 'new'))
+      return
+    }
+    if (!isConfirming) {
+      if (confirmErr) {
+        finishConfirmFailure(confirmErr)
+      } else {
+        finishConfirmFailure('提交状态异常，请刷新页面确认')
+      }
+      return
+    }
+    if (Date.now() - startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
+      finishConfirmFailure('提交状态查询失败，请刷新页面确认')
+      return
+    }
+    confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
+  }
+  confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
+}
+
 async function confirm() {
-  if (!draft.value) return
+  if (!draft.value || pageLocked.value) return
+  const draftId = draft.value.id
+  const kind = String(draft.value.kind || 'new')
+  const seq = confirmPollSeq
   confirming.value = true
   error.value = ''
   try {
-    const res = await api.post(`/projects/chat-drafts/${draft.value.id}/confirm`, {})
-    ElMessage.success(draft.value.kind === 'modify' ? '项目已更新为新配置版本' : '项目创建成功')
-    await router.push(`/projects/${res.id}`)
+    const res = await api.post(`/projects/chat-drafts/${draftId}/confirm`, {})
+    // 组件已卸载或已开始新的轮询：放弃本次响应
+    if (seq !== confirmPollSeq || !draft.value || draft.value.id !== draftId) return
+    // 兼容旧同步响应（直接返回项目 DTO，无 status 字段）：按原逻辑直接成功跳转
+    if (res && typeof res === 'object' && !('status' in res) && res.id !== undefined && res.id !== null) {
+      finishConfirmSuccess(Number(res.id), kind)
+      return
+    }
+    // 兼容后端同步完成（直接返回 confirmed）的响应
+    if (res && typeof res === 'object' && res.status === 'confirmed' && res.confirm_project_id !== undefined && res.confirm_project_id !== null) {
+      finishConfirmSuccess(Number(res.confirm_project_id), kind)
+      return
+    }
+    if (res && typeof res === 'object' && res.status === 'confirmed') {
+      // confirmed 但未带项目 id：继续轮询一次草稿以获取 confirm_project_id
+      startConfirmPolling(draftId, kind)
+      return
+    }
+    // 后端异步确认：{ status: 'confirming', draft_id }；开始轮询草稿
+    startConfirmPolling(draftId, kind)
   } catch (e) {
-    error.value = errText(e)
-  } finally {
+    if (seq !== confirmPollSeq) return
+    stopConfirmPolling()
     confirming.value = false
+    error.value = errText(e)
   }
 }
 
@@ -1556,6 +1716,7 @@ onMounted(() => {
   void loadEnvs()
 })
 onBeforeUnmount(() => {
+  stopConfirmPolling()
   stopThinkingTimer()
   streamRunSeq += 1
   activeStreamRun = 0
@@ -1567,6 +1728,16 @@ onBeforeUnmount(() => {
 <style scoped>
 .chat-confirm-btn {
   width: 100%;
+}
+.confirm-locked-hint {
+  margin: 6px 0 8px;
+  padding: 7px 9px;
+  border: 1px solid #f0d49a;
+  border-radius: 8px;
+  background: #fff8e6;
+  color: #8a6316;
+  font-size: 12px;
+  line-height: 1.55;
 }
 .composer .between,
 .chat-agent-info { margin: 6px 0; padding: 5px 10px; background: #f5f8fd; border-radius: 10px; font-size: 12.5px; }

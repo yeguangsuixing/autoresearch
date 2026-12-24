@@ -15,7 +15,7 @@ from sqlalchemy import inspect, select, text
 from app.db.base import utcnow
 from app.models import AuditLog, ConversationDraft, DataBreedingTask, Project, ProjectConfigVersion, User
 from app.services import coordinator_tools, data_breeding, remote_ssh
-from tests.conftest import DEFAULT_ROWS, create_goal, create_project
+from tests.conftest import DEFAULT_ROWS, confirm_project, create_goal, create_project
 
 ENV_PAYLOAD = {
     "kind": "breeding",
@@ -1073,9 +1073,7 @@ def test_draft_breeding_envs_bind_inherit_confirm_and_delete(client, app, h_admi
 
     # new 草稿确认：写入新项目
     _fill_draft(client, h_admin1, d["id"], name="带繁衍环境的新项目")
-    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    created = r.json()
+    created = confirm_project(client, h_admin1, d["id"])
     assert created["breed_env_ids"] == [e2["id"], e1["id"]]
     assert [x["id"] for x in created["breed_envs"]] == [e2["id"], e1["id"]]
     new_pid = created["id"]
@@ -1094,9 +1092,7 @@ def test_draft_breeding_envs_bind_inherit_confirm_and_delete(client, app, h_admi
         json={"env_ids": [e3["id"], e1["id"]]},
     )
     assert r.status_code == 200 and r.json()["changed"] is True
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    assert r.json()["breed_env_ids"] == [e3["id"], e1["id"]]
+    assert confirm_project(client, h_admin1, md["id"])["breed_env_ids"] == [e3["id"], e1["id"]]
     with app.state.session_factory() as db:
         assert db.get(Project, new_pid).breed_env_ids == [e3["id"], e1["id"]]
 
@@ -1110,9 +1106,7 @@ def test_draft_breeding_envs_bind_inherit_confirm_and_delete(client, app, h_admi
         db.commit()
     detail = client.get(f"/api/v1/projects/chat-drafts/{md2['id']}", headers=h_admin1).json()
     assert detail["breed_env_ids"] == [e3["id"], e1["id"]] and detail["changed"] is True
-    r = client.post(f"/api/v1/projects/chat-drafts/{md2['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    assert r.json()["breed_env_ids"] == [e3["id"], e1["id"]]
+    assert confirm_project(client, h_admin1, md2["id"])["breed_env_ids"] == [e3["id"], e1["id"]]
 
     # 删除环境：清理项目与草稿 breed_env_ids 中的引用并保留其余顺序
     r = client.put(

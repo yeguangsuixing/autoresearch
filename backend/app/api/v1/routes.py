@@ -269,6 +269,8 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
     from app.services import experiment_trace
 
     project = db.get(Project, draft.project_id) if draft.project_id else None
+    if proj_svc.recover_stale_confirm(db, draft):
+        db.commit()
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project, db=db)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
@@ -521,10 +523,16 @@ def list_projects(scope: str = "all", user: User = Depends(get_current_user), db
         projects = [p for p in projects if p.owner_id == user.id]
     elif scope == "shared":
         projects = [p for p in projects if p.share]
+    draft_rows = proj_svc.list_drafts(db, user)
+    recovered = False
+    for d in draft_rows:
+        recovered = proj_svc.recover_stale_confirm(db, d, commit=False) or recovered
+    if recovered:
+        db.commit()
     drafts = [{
         "id": d.id, "kind": d.kind, "project_id": d.project_id, "values": d.values,
         "ready": proj_svc.draft_dto(d, None, None, None)["ready"] if d.kind == "new" else False,
-    } for d in proj_svc.list_drafts(db, user)]
+    } for d in draft_rows]
     return {"projects": [proj_svc.project_dto(db, p, user) for p in projects], "drafts": drafts}
 
 
@@ -699,15 +707,20 @@ def draft_tests(draft_id: int, body: TestBody, user: User = Depends(get_current_
 
 
 @router.post("/projects/chat-drafts/{draft_id}/confirm")
-def draft_confirm(draft_id: int, body: ConfirmBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def draft_confirm(
+    draft_id: int, body: ConfirmBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
     d = _get_draft(db, user, draft_id)
+    if d.status == "confirmed":
+        return {"status": "confirmed", "draft_id": draft_id, "confirm_project_id": d.project_id}
     if not all(d.values):
         raise HTTPException(status_code=422, detail="项目档案尚未补齐")
     ctx = {"档案": d.values, "目录": d.rows, "测试": d.tests, "消息": "确认创建/修改项目"}
     brief = body.brief or prompts.build_prompt(db, user.id, 1 if d.kind == "modify" else 0, ctx)
-    result = proj_svc.confirm_draft(db, user, draft_id, brief=brief)
-    bus.publish(user.firm_id, {"type": "project.updated", "project_id": result["id"]})
-    return result
+    return proj_svc.start_confirm_draft(
+        request.app.state, user, draft_id, brief=brief, settings=request.app.state.settings,
+    )
 
 
 @router.post("/projects/{project_id}/modify-drafts")
@@ -720,7 +733,7 @@ def create_modify_draft(project_id: int, request: Request, user: User = Depends(
             ConversationDraft.user_id == user.id,
             ConversationDraft.kind == "modify",
             ConversationDraft.project_id == project_id,
-            ConversationDraft.status == "draft",
+            ConversationDraft.status.in_(("draft", "confirming")),
         )
         .order_by(ConversationDraft.id.desc())
     )
@@ -850,8 +863,11 @@ def share_project(project_id: int, body: ShareBody, user: User = Depends(get_cur
 
 
 @router.put("/projects/{project_id}/datasets")
-def update_dataset(project_id: int, body: RowsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return proj_svc.update_dataset(db, user, project_id, body.rows)
+def update_dataset(
+    project_id: int, body: RowsBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return proj_svc.update_dataset(db, user, project_id, body.rows, settings=request.app.state.settings)
 
 
 @router.put("/projects/{project_id}/profile")
@@ -1541,6 +1557,7 @@ class TrainingEnvBody(BaseModel):
     workspace_mode: str | None = None
     seed_allowlist: list[str] | None = None
     max_parallel: int | None = None
+    manifest_timeout_seconds: float | None = None
     note: str | None = None
 
 
@@ -1661,6 +1678,8 @@ def bind_project_breeding_envs(project_id: int, body: BreedingEnvsBody, user: Us
 def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
     draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if draft.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "training")
     draft.env_id = body.env_id
@@ -1673,6 +1692,8 @@ def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request
 def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """在草稿阶段绑定/切换/解绑测试环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
     draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if draft.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "test")
     draft.test_env_id = body.env_id
@@ -1684,5 +1705,8 @@ def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Re
 @router.put("/projects/chat-drafts/{draft_id}/breeding-envs")
 def bind_draft_breeding_envs(draft_id: int, body: BreedingEnvsBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """在草稿阶段绑定/解绑繁衍环境（可多选，env_ids=[] 解绑全部）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if draft.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     draft = proj_svc.set_draft_breeding_envs(db, user, draft_id, body.env_ids)
     return _draft_response(db, user, draft, request.app.state.settings)

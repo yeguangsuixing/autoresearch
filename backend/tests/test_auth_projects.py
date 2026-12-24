@@ -4,7 +4,7 @@ from sqlalchemy import select
 
 from app.core.security import decrypt_secret
 from app.models import AgentConfig
-from tests.conftest import DEFAULT_ROWS, PW, configure_agent, create_goal, create_project, login
+from tests.conftest import DEFAULT_ROWS, PW, configure_agent, confirm_project, create_goal, create_project, login
 
 
 def test_health_and_login(client):
@@ -133,9 +133,7 @@ def test_create_project_via_chat_and_visibility(client, h_admin1, h_member1, h_a
     rows2.append(["新数据", "本地", "/data/new", 2, 0, ""])
     r = client.put(f"/api/v1/projects/chat-drafts/{md['id']}/rows", headers=h_admin1, json={"rows": rows2})
     assert r.status_code == 200 and r.json()["ds_changed"] is True
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200
-    modified = r.json()
+    modified = confirm_project(client, h_admin1, md["id"])
     assert modified["version"] == 2 and modified["dataset_version"] == 2 and modified["name"] == "私有CNN v2"
     assert len(modified["dataset"]["rows"]) == 3
     fresh = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
@@ -209,8 +207,7 @@ def test_modify_project_does_not_change_existing_goal_version(client, h_admin1):
     g = create_goal(client, h_admin1, p["id"], name="目标A")
     md = client.post(f"/api/v1/projects/{p['id']}/modify-drafts", headers=h_admin1).json()
     client.post(f"/api/v1/projects/chat-drafts/{md['id']}/messages", headers=h_admin1, json={"text": "环境：CPU 16 核"})
-    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200 and r.json()["version"] == 2
+    assert confirm_project(client, h_admin1, md["id"])["version"] == 2
     old = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
     assert old["config_version"] == 1
     assert client.get(f"/api/v1/projects/{p['id']}", headers=h_admin1).json()["version"] == 2
