@@ -318,7 +318,11 @@ class Experiment(Base):
 
 
 class DataBreedingTask(Base):
-    """数据繁衍任务：在项目绑定的远端训练环境上执行项目配置的繁衍命令，成功后自动登记为新训练数据源。"""
+    """数据繁衍任务：在项目绑定的远端训练环境上执行项目配置的繁衍命令，成功后自动登记为新训练数据源。
+
+    一次任务可选择多个繁衍环境，每个环境对应一条 ``DataBreedingRun`` 子执行（各自独立工作/输出目录）；
+    任务上的 env_id/work_dir/output_dir 等旧列保留为第一条 run 的值以兼容旧数据，核心状态以 runs 为准。
+    """
 
     __tablename__ = "data_breeding_tasks"
     id = Column(Integer, primary_key=True)
@@ -326,9 +330,10 @@ class DataBreedingTask(Base):
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
     config_version_id = Column(Integer, nullable=True)  # 启动时的项目配置版本
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # 发起人（启动任务的项目 owner / 协调者所属用户）
-    env_id = Column(Integer, nullable=True)  # 执行任务的 TrainingEnv id（环境删除后解绑项目，历史任务保留）
+    env_id = Column(Integer, nullable=True)  # 第一条 run 的 TrainingEnv id（兼容旧字段）
+    env_ids = Column(JSON, nullable=True)  # 本次任务选中的繁衍环境 id 列表（保持提交顺序）
     name = Column(String(200), nullable=False, default="")
-    status = Column(String(20), nullable=False, default="pending")  # pending | running | succeeded | failed | cancelled
+    status = Column(String(20), nullable=False, default="pending")  # pending | running | succeeded | partial | failed | cancelled
     source_path = Column(String(600), nullable=False, default="")
     source_row = Column(JSON, nullable=True)  # 若源目录匹配当前数据版本的训练数据源，记录该行快照
     category = Column(String(100), nullable=False, default="音频")
@@ -351,6 +356,40 @@ class DataBreedingTask(Base):
     finished_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project", back_populates="breeding_tasks")
+    runs = relationship(
+        "DataBreedingRun",
+        back_populates="task",
+        cascade="all, delete-orphan",
+        order_by="DataBreedingRun.id",
+    )
+
+
+class DataBreedingRun(Base):
+    """一次繁衍任务在某一台繁衍环境上的子执行（独立工作目录 / 输出目录 / 隔离目录）。"""
+
+    __tablename__ = "data_breeding_runs"
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("data_breeding_tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(Integer, nullable=False)
+    env_id = Column(Integer, nullable=True)  # 执行该子任务的 TrainingEnv id
+    status = Column(String(20), nullable=False, default="pending")  # pending | running | succeeded | failed | cancelled
+    work_dir = Column(String(600), nullable=True)
+    output_dir = Column(String(600), nullable=True)
+    quarantine_dir = Column(String(600), nullable=True)
+    remote_pid = Column(Integer, nullable=True)
+    exit_code = Column(Integer, nullable=True)
+    summary = Column(JSON, nullable=True)
+    error = Column(Text, nullable=False, default="")
+    log_tail = Column(Text, nullable=False, default="")
+    is_registered = Column(Boolean, nullable=False, default=False)
+    dataset_version = Column(Integer, nullable=True)
+    registered_at = Column(DateTime, nullable=True)
+    quarantine_pruned_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    task = relationship("DataBreedingTask", back_populates="runs")
 
 
 class CoordinatorNotice(Base):
