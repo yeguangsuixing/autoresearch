@@ -191,7 +191,7 @@
           </div>
           <template v-for="item in chatTimeline" :key="item.key">
             <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
-              <div class="who">{{ chatWho(item.msg) }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+              <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
                 <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
               </div>
               <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
@@ -1830,7 +1830,7 @@ function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, create
   }
 }
 
-async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean } = {}) {
+async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; allowWhileSending?: boolean } = {}) {
   if (!goal.value) {
     // 目标尚未加载（或加载失败）：对话没有可请求的对象，结束加载态避免一直显示“加载中”
     chatLoading.value = false
@@ -1851,7 +1851,7 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     const res = await api.get<CoordinatorHistory>(`/goals/${gid}/coordinator/messages`)
     if (seq !== chatReqSeq) return
     if (goal.value?.id !== gid) return
-    if (chatSending.value) return
+    if (chatSending.value && !opts.allowWhileSending) return
     chatLoadError.value = ''
     chatMessages.value = res.messages || []
     chatNotices.value = Array.isArray(res.notices) ? res.notices : []
@@ -1903,21 +1903,55 @@ function onChatKeydown(e: KeyboardEvent) {
 }
 
 function clearChatQueuedFlags() {
-  chatMessages.value = chatMessages.value.map((m) => (m.queued || m.pending ? { ...m, pending: false, queued: false } : m))
+  chatMessages.value = chatMessages.value.map((m) =>
+    m.queued || m.pending || m.status === 'queued' || m.status === 'running'
+      ? { ...m, pending: false, queued: false, status: m.status === 'queued' || m.status === 'running' ? 'sent' : m.status }
+      : m,
+  )
+}
+
+/** 历史 DTO 的 status：兼容 queued/running，同时避免与 queued/pending 标记重复显示 */
+function msgQueued(m: ChatMessage): boolean {
+  return !!m.queued || String(m.status || '') === 'queued'
+}
+
+function msgPending(m: ChatMessage): boolean {
+  return !!m.pending || String(m.status || '') === 'running'
 }
 
 function markChatUserDelivered(content: string) {
   const idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
   if (idx >= 0) {
     const item = chatMessages.value[idx]
-    chatMessages.value.splice(idx, 1, { ...item, pending: false, queued: false })
+    chatMessages.value.splice(idx, 1, { ...item, pending: false, queued: false, status: 'sent' })
     return
   }
   if (content) chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content, tools: [] }]
 }
 
+/** 追加带日期的对话提示（重启续跑 / 中断 / 压缩 / 反馈共用） */
+function appendChatNote(text: string, createdAt?: string) {
+  chatNotes.value = [...chatNotes.value.slice(-9), { text, created_at: createdAt || localChatTime() }]
+  scrollChat()
+}
+
+/** 服务重启中断：先刷新已落库历史，再清空流式状态，避免停在半截或永久生成中 */
+async function finishChatInterrupted(gid: number, content: string, createdAt?: string) {
+  if (goal.value?.id !== gid) return
+  appendChatNote(content, createdAt)
+  // 本轮流作废：后续事件与发送收尾不再重复处理
+  chatActiveRun = 0
+  await loadChat({ force: true, skipReattach: true, silent: true, allowWhileSending: true })
+  if (goal.value?.id !== gid) return
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = ''
+  chatSending.value = false
+  chatStopping.value = false
+  scrollChat()
+}
+
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
-function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean } {
+function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean; interrupted?: boolean } {
   if (goal.value?.id !== gid) return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
@@ -1968,6 +2002,17 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
   } else if (ev.type === 'error') {
     chatStopping.value = false
     return { error: ev.error || '对话失败' }
+  } else if (ev.type === 'resumed') {
+    // 服务重启后已自动续跑：显示提示并保持生成态，继续接收后续 text / tool_* 事件
+    appendChatNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
+    if (!chatSending.value) {
+      chatSending.value = true
+      chatStreamStartedAt.value = chatStreamStartedAt.value || localChatTime()
+    }
+  } else if (ev.type === 'interrupted') {
+    // 服务重启导致本轮中断：刷新已落库内容后再结束生成态
+    void finishChatInterrupted(gid, String(ev.text || '服务重启，本轮已中断'), evTime)
+    return { interrupted: true }
   } else if (ev.type === 'idle') {
     return { idle: true }
   }
@@ -2075,12 +2120,14 @@ async function submitChat(text: string) {
   scrollChat()
   let failed = ''
   let doneMsg: any = null
+  let interrupted = false
   try {
     await streamRequest(`/goals/${gid}/coordinator/messages/stream`, { text }, (ev) => {
       if (chatActiveRun !== run) return
       const r = handleChatStreamEvent(ev, gid)
       if (r.done) doneMsg = r.doneMsg
       if (r.error) failed = r.error
+      if (r.interrupted) interrupted = true
     })
   } catch (e) {
     if (chatActiveRun !== run) return
@@ -2093,6 +2140,7 @@ async function submitChat(text: string) {
   }
   if (chatActiveRun !== run) return
   chatActiveRun = 0
+  const eofNoDone = !failed && !doneMsg && !interrupted
   if (goal.value?.id === gid) {
     chatSending.value = false
     chatStreamSegments.value = []
@@ -2118,6 +2166,8 @@ async function submitChat(text: string) {
         }]
       }
     }
+    // SSE 在服务重启时可能直接 EOF（无 done）：历史已刷新，明确提示避免静默
+    if (eofNoDone) appendChatNote('连接中断，已刷新历史', localChatTime())
   } else {
     chatSending.value = false
     chatStreamStartedAt.value = ''
