@@ -1402,10 +1402,31 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
         projects = [p for p in projects if p.share]
     out = []
     totals = {"live_experiments": 0, "goals": 0, "hist_experiments": 0, "achieved": 0}
+
+    def _chunks(items: list, size: int = 500):
+        for i in range(0, len(items), size):
+            yield items[i:i + size]
+
+    # Batch-load goals and experiments to avoid N+1 queries; keep project order
+    # (visible_projects order) and within each project Goal.id order.
+    goals_by_project: dict[int, list[Goal]] = {}
+    all_goals: list[Goal] = []
+    for chunk in _chunks([p.id for p in projects]):
+        for g in db.scalars(select(Goal).where(Goal.project_id.in_(chunk)).order_by(Goal.id)).all():
+            goals_by_project.setdefault(g.project_id, []).append(g)
+            all_goals.append(g)
+
+    exps_by_goal: dict[int, list[Experiment]] = {}
+    for chunk in _chunks([g.id for g in all_goals]):
+        for e in db.scalars(
+            select(Experiment).where(Experiment.goal_id.in_(chunk)).order_by(Experiment.goal_id, Experiment.serial)
+        ).all():
+            exps_by_goal.setdefault(e.goal_id, []).append(e)
+
     for p in projects:
-        goals = db.scalars(select(Goal).where(Goal.project_id == p.id).order_by(Goal.id)).all()
+        goals = goals_by_project.get(p.id, [])
         for g in goals:
-            exps = db.scalars(select(Experiment).where(Experiment.goal_id == g.id).order_by(Experiment.serial)).all()
+            exps = exps_by_goal.get(g.id, [])
             by_serial = {e.serial: e for e in exps}
             live = [e for e in exps if e.state == "running"]
             hist = [e for e in exps if e.state != "running"]

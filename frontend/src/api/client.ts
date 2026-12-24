@@ -31,7 +31,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T = any>(method: string, path: string, body?: any, opts: { auth?: boolean } = {}): Promise<T> {
+export async function request<T = any>(method: string, path: string, body?: any, opts: { auth?: boolean; signal?: AbortSignal } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const token = getToken()
@@ -40,6 +40,7 @@ export async function request<T = any>(method: string, path: string, body?: any,
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: opts.signal,
   })
   let data: any = null
   const ct = res.headers.get('content-type') || ''
@@ -60,7 +61,7 @@ export async function request<T = any>(method: string, path: string, body?: any,
 }
 
 export const api = {
-  get: <T = any>(path: string) => request<T>('GET', path),
+  get: <T = any>(path: string, opts?: { signal?: AbortSignal }) => request<T>('GET', path, undefined, opts),
   post: <T = any>(path: string, body?: any) => request<T>('POST', path, body ?? {}),
   put: <T = any>(path: string, body?: any) => request<T>('PUT', path, body ?? {}),
   patch: <T = any>(path: string, body?: any) => request<T>('PATCH', path, body ?? {}),
