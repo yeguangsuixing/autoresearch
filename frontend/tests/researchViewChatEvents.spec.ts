@@ -336,4 +336,56 @@ describe('ResearchView 协调者对话中的平台事件', () => {
 
     wrapper.unmount()
   })
+
+  it('协调者对话显示上下文占用与压缩情况，与专家对话同款', async () => {
+    const usage = {
+      configured: true,
+      total: 32000,
+      used: 12800,
+      percent: 40,
+      free: 19200,
+      over: false,
+      budget: 30000,
+      compact_ratio: 0.75,
+      compact_trigger: 22500,
+      parts: [
+        { key: 'system', label: 'System Prompt', tokens: 800, percent: 2.5 },
+        { key: 'tools', label: '工具定义', tokens: 1200, percent: 3.8 },
+        { key: 'context', label: '目标上下文', tokens: 9000, percent: 28.1 },
+        { key: 'summary', label: '压缩摘要', tokens: 300, percent: 0.9 },
+        { key: 'messages', label: '对话消息', tokens: 1500, percent: 4.7 },
+      ],
+    }
+    mockBaseApi(() =>
+      Promise.resolve({
+        messages: [],
+        notices: [],
+        agent_ready: true,
+        context: usage,
+        compression: {
+          compacted: true,
+          dropped_messages: 12,
+          kept_messages: 8,
+          summary_tokens: 300,
+          total_messages: 20,
+          summary: '历史对话压缩摘录：早期讨论已折叠',
+        },
+      }),
+    )
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="goal-chat-metrics"]').exists()).toBe(true)
+    // 上下文仪表盘
+    expect(wrapper.find('[data-testid="chat-context-meter"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toContain('40')
+    expect(wrapper.find('[data-testid="chat-context-legend-context"]').text()).toContain('目标上下文')
+    // 压缩情况
+    expect(wrapper.find('[data-testid="goal-chat-compression-status"]').text()).toContain('精简 12 条')
+    expect(wrapper.find('[data-testid="goal-chat-compression-status"]').text()).toContain('保留 8 条')
+    await wrapper.find('[data-testid="goal-chat-compression-summary"] summary').trigger('click')
+    expect(wrapper.find('[data-testid="goal-chat-compression-summary-text"]').text()).toContain('历史对话压缩摘录')
+    wrapper.unmount()
+  })
 })

@@ -753,6 +753,16 @@ export interface ChatMessage {
 }
 
 /** GET /goals/{id}/coordinator/messages 响应 */
+/** 协调者对话的压缩情况（与模型实际收到的历史同口径） */
+export interface ChatCompression {
+  compacted: boolean
+  dropped_messages: number
+  kept_messages: number
+  summary_tokens: number
+  total_messages: number
+  summary?: string | null
+}
+
 export interface CoordinatorHistory {
   messages?: ChatMessage[] | null
   generating?: boolean
@@ -766,6 +776,10 @@ export interface CoordinatorHistory {
   notice_processing?: number
   /** 目标所有者是否配置了可用 Agent 模型（缺省视为未知，不显示缺配置提示） */
   agent_ready?: boolean
+  /** 上下文占用（仅属主且 Agent 可用时返回） */
+  context?: ContextUsage | null
+  /** 压缩情况（仅属主且 Agent 可用时返回） */
+  compression?: ChatCompression | null
 }
 
 /* ---------- 模型训练专家战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */

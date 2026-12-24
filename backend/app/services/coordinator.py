@@ -9,6 +9,7 @@ GET 接口会把待写消息一并返回，保存成功后通过 SSE 推送 goal
 """
 
 import itertools
+import json
 import logging
 import re
 import threading
@@ -45,7 +46,7 @@ from app.services.agent import (
     provider_name,
     require_agent_client,
 )
-from app.services.context import clip_text, fit_context
+from app.services.context import clip_text, estimate_tokens, fit_context, messages_tokens
 from app.services.metric_schema import (
     condition_text,
     goal_task_type,
@@ -189,7 +190,8 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     agent_ready = bool(agent.sim_agent_ready(settings, db, goal.project.owner_id)) if settings is not None else False
     result = {"messages": msgs[-200:], "system_prompt": "", "available_tools": [],
               "notices": notice_items, "notice_pending": notice_pending,
-              "notice_processing": notice_processing, "agent_ready": agent_ready}
+              "notice_processing": notice_processing, "agent_ready": agent_ready,
+              "context": None, "compression": None}
     if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
@@ -201,6 +203,29 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
             result["available_tools"] = [
                 {k: t["function"][k] for k in ("name", "description")} for t in CHAT_TOOLS
             ]
+            # 上下文占用与压缩情况（与协调者本轮实际送入模型的内容同口径）
+            plain = [
+                {"role": m["role"], "content": m["content"]}
+                for m in msgs
+                if m.get("role") in ("user", "assistant", "developer") and str(m.get("content") or "").strip()
+            ]
+            compacted, compression = compact_history_info(plain, max(128, limit // 6))
+            summary_text = str(compression.get("summary") or "")
+            message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
+            try:
+                context_text = _context_text_cached(db, goal, goal.project.owner_id, limit, settings)
+            except Exception:  # noqa: BLE001 - 上下文探测失败不应影响对话本身
+                context_text = ""
+            result["compression"] = compression
+            result["context"] = _context_usage(
+                total=int(opts["context_tokens"]),
+                budget=limit,
+                ratio=float(opts.get("compact_ratio") or 0.75),
+                system_text=prompt,
+                context_text=context_text,
+                message_tokens=message_tokens,
+                summary_text=summary_text,
+            )
     return result
 
 
@@ -510,6 +535,74 @@ def _offline_summary(ctx: dict) -> str:
 
 
 # ---------- 流式对话 ----------
+CONTEXT_SNAPSHOT_TTL = 60.0
+_CTX_CACHE: dict[tuple[int, int], tuple[float, str]] = {}
+_CONTEXT_PART_LABELS = [
+    ("system", "System Prompt"),
+    ("tools", "工具定义"),
+    ("context", "目标上下文"),
+    ("summary", "压缩摘要"),
+    ("messages", "对话消息"),
+]
+
+
+def _context_text_cached(db: Session, goal: Goal, owner_id: int, limit: int, settings=None) -> str:
+    """协调者本轮会看到的「目标上下文」文本；按目标 60 秒缓存，避免轮询重建。"""
+    key = (goal.id, int(limit))
+    now = time.time()
+    hit = _CTX_CACHE.get(key)
+    if hit and now - hit[0] < CONTEXT_SNAPSHOT_TTL:
+        return hit[1]
+    ctx, _scope = _build_context(db, goal, owner_id, settings=settings, transport=None)
+    view = dict(ctx)
+    view["全部历史实验总结"] = history_summary.clip_summary_payload(
+        ctx.get("全部历史实验总结"), max(200, int(limit * 0.35))
+    )
+    share = 0.55 if view.get("全部历史实验总结") else 0.35
+    text = fit_context(view, max(200, int(limit * share)))
+    _CTX_CACHE[key] = (now, text)
+    return text
+
+
+def _context_usage(
+    *,
+    total: int,
+    budget: int,
+    ratio: float,
+    system_text: str,
+    context_text: str,
+    message_tokens: int,
+    summary_text: str,
+) -> dict:
+    raw = {
+        "system": estimate_tokens(system_text) + 64,
+        "tools": estimate_tokens(json.dumps(CHAT_TOOLS, ensure_ascii=False)),
+        "context": estimate_tokens(context_text),
+        "summary": estimate_tokens(summary_text) if summary_text else 0,
+        "messages": max(0, int(message_tokens)),
+    }
+    parts = [
+        {
+            "key": key, "label": label, "tokens": int(raw[key]),
+            "percent": round(int(raw[key]) / total * 100, 1) if total > 0 else 0.0,
+        }
+        for key, label in _CONTEXT_PART_LABELS
+    ]
+    used = sum(p["tokens"] for p in parts)
+    return {
+        "configured": True,
+        "total": total,
+        "used": used,
+        "percent": round(used / total * 100, 1) if total > 0 else 0.0,
+        "free": max(0, total - used),
+        "over": bool(total > 0 and used > total),
+        "budget": budget,
+        "compact_ratio": ratio,
+        "compact_trigger": int(budget * ratio) if total > 0 else 0,
+        "parts": parts,
+    }
+
+
 def developer_feedback(db: Session, user: User, goal_id: int, content: str) -> None:
     goal = goal_svc.get_owned_goal(db, user, goal_id)
     if not content.strip():
@@ -518,20 +611,37 @@ def developer_feedback(db: Session, user: User, goal_id: int, content: str) -> N
     bus.publish(goal.firm_id, {"type": "goal.chat", "goal_id": goal.id})
 
 
-def compact_history(history: list[dict], budget: int) -> list[dict]:
-    from app.services.context import messages_tokens
-
-    if len(history) <= HISTORY_LIMIT and messages_tokens(history) <= budget:
-        return history
-    recent = []
+def compact_history_info(history: list[dict], budget: int) -> tuple[list[dict], dict]:
+    """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。"""
+    total = len(history)
+    if total <= HISTORY_LIMIT and messages_tokens(history) <= budget:
+        return list(history), {
+            "compacted": False, "dropped_messages": 0, "kept_messages": total,
+            "summary_tokens": 0, "total_messages": total, "summary": "",
+        }
+    recent: list[dict] = []
     for msg in reversed(history[-HISTORY_LIMIT:]):
         if messages_tokens([msg, *recent]) > budget * 0.65:
             break
         recent.insert(0, msg)
-    older = history[:len(history) - len(recent)]
-    digest = "\n".join(f"{m['role']}: {clip_text(m['content'], 90)}" for m in older)
-    return [{"role": "user", "content": "历史对话压缩摘录（仅供参考）：\n"
-             + clip_text(digest, max(32, budget // 3), keep_tail=True)}, *recent]
+    older = history[:total - len(recent)]
+    summary_text = ""
+    if older:
+        digest = "\n".join(f"{m['role']}: {clip_text(m['content'], 90)}" for m in older)
+        summary_text = "历史对话压缩摘录（仅供参考）：\n" + clip_text(digest, max(32, budget // 3), keep_tail=True)
+    kept: list[dict] = [{"role": "user", "content": summary_text}] if summary_text else []
+    return [*kept, *recent], {
+        "compacted": bool(older),
+        "dropped_messages": len(older),
+        "kept_messages": len(recent),
+        "summary_tokens": estimate_tokens(summary_text) if summary_text else 0,
+        "total_messages": total,
+        "summary": summary_text,
+    }
+
+
+def compact_history(history: list[dict], budget: int) -> list[dict]:
+    return compact_history_info(history, budget)[0]
 
 
 class TurnStopped(Exception):

@@ -65,6 +65,11 @@ def test_compact():
     history = [{"role": "user", "content": str(i)} for i in range(40)]
     output = coordinator.compact_history(history, 500)
     assert len(output) < len(history) and output[-1] == history[-1]
+    out2, info = coordinator.compact_history_info(history, 500)
+    assert out2 == output
+    assert info["compacted"] is True
+    assert info["dropped_messages"] > 0 and info["kept_messages"] >= 0
+    assert info["total_messages"] == len(history) and info["summary"]
 
 
 def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch):
@@ -75,9 +80,19 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
     _, g = _goal(client, h_admin1, "停止测试")
     gid = g["id"]
     url = f"/api/v1/goals/{gid}/coordinator/messages"
-    assert not client.get(url, headers=h_admin1).json()["available_tools"]
+    unauth = client.get(url, headers=h_admin1).json()
+    assert not unauth["available_tools"]
+    # 未启用 Agent 时不返回上下文/压缩快照
+    assert unauth["context"] is None and unauth["compression"] is None
     monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
     data = client.get(url, headers=h_admin1).json()
+    # 上下文占用：与专家对话同构，包含固定分区
+    ctx = data["context"]
+    assert ctx and ctx["configured"] is True and ctx["total"] > 0
+    assert [p["key"] for p in ctx["parts"]] == ["system", "tools", "context", "summary", "messages"]
+    assert ctx["used"] >= 0 and 0 <= ctx["percent"] <= 100
+    comp = data["compression"]
+    assert comp and comp["total_messages"] == 0 and comp["compacted"] is False
     assert "stop_experiment" in data["system_prompt"]
     assert any(t["name"] == "stop_experiment" for t in data["available_tools"])
     names = [t["name"] for t in data["available_tools"]]

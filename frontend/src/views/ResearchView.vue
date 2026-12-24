@@ -235,6 +235,28 @@
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
+        <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
+          <ContextMeter v-if="chatContext" :usage="chatContext" :show-compact="false" />
+          <div v-if="chatCompression" class="coord-compression" data-testid="goal-chat-compression">
+            <div class="coord-compression-head">
+              <b>压缩情况</b>
+              <span
+                class="coord-compression-status"
+                :class="{ compacted: chatCompression.compacted }"
+                data-testid="goal-chat-compression-status"
+              >{{ chatCompressionText }}</span>
+            </div>
+            <details
+              v-if="chatCompression.compacted || chatCompressionSummary"
+              class="coord-compression-details"
+              data-testid="goal-chat-compression-summary"
+            >
+              <summary>查看压缩摘要</summary>
+              <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
+              <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
+            </details>
+          </div>
+        </div>
         <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
           <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
           <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
@@ -732,7 +754,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { ChatMessage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
+import type { ChatCompression, ChatMessage, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
@@ -751,6 +773,7 @@ import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
+import ContextMeter from '../components/ContextMeter.vue'
 import ToolList from '../components/ToolList.vue'
 import {
   conditionActualFromMetrics,
@@ -849,6 +872,21 @@ interface ChatTool {
 const md = MarkdownIt({ html: false, breaks: true })
 const chatPrompt = ref('')
 const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
+const chatContext = ref<ContextUsage | null>(null)
+const chatCompression = ref<ChatCompression | null>(null)
+const chatCompressionSummary = computed(() => String(chatCompression.value?.summary || '').trim())
+const chatCompressionText = computed(() => {
+  const c = chatCompression.value
+  if (!c) return ''
+  const kept = Number(c.kept_messages || 0)
+  const total = Number(c.total_messages || 0)
+  if (c.compacted) {
+    const dropped = Number(c.dropped_messages || 0)
+    const summaryTokens = Number(c.summary_tokens || 0)
+    return `已压缩：精简 ${dropped} 条，保留 ${kept} 条，摘要 ${summaryTokens} tokens（共 ${total} 条）`
+  }
+  return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
+})
 const chatMessages = ref<ChatMessage[]>([])
 /** 协调者对话中展示的平台事件、排队/处理中计数与 Agent 可用状态（由 coordinator/messages 返回） */
 const chatNotices = ref<CoordinatorNotice[]>([])
@@ -1341,6 +1379,8 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     chatNoticeProcessing.value = Math.max(0, Number(res.notice_processing) || 0)
     chatPrompt.value = res.system_prompt ?? ''
     chatTools.value = res.available_tools ?? []
+    chatContext.value = res.context ?? null
+    chatCompression.value = res.compression ?? null
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -1753,6 +1793,8 @@ async function init() {
   chatAgentReady.value = null
   chatPrompt.value = ''
   chatTools.value = []
+  chatContext.value = null
+  chatCompression.value = null
   chatError.value = ''
   chatInput.value = ''
   chatStreamText.value = ''
@@ -2245,6 +2287,15 @@ async function confirmTerminate() {
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
+.coord-metrics { margin-top: 10px; min-width: 0; }
+.coord-compression { margin-top: 6px; padding: 7px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; font-size: 12px; color: #42546c; }
+.coord-compression-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.coord-compression-head b { font-size: 12px; color: #1c2f4a; }
+.coord-compression-status { color: #52657d; overflow-wrap: anywhere; }
+.coord-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
+.coord-compression-details { margin-top: 5px; }
+.coord-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
+.coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
 .chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }
