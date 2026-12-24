@@ -1,0 +1,162 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { reactive } from 'vue'
+
+vi.mock('../src/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  streamGet: vi.fn(),
+  streamRequest: vi.fn(),
+  getToken: vi.fn(() => ''),
+  setToken: vi.fn(),
+}))
+
+vi.mock('element-plus/es/components/message/index', () => ({
+  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
+}))
+vi.mock('element-plus/es/components/message-box/index', () => ({
+  ElMessageBox: { confirm: vi.fn() },
+}))
+
+const route = reactive({ params: { id: '4' } })
+vi.mock('vue-router', () => ({
+  useRoute: () => route,
+  useRouter: () => ({ push: vi.fn() }),
+}))
+
+import { api } from '../src/api/client'
+import ResearchView from '../src/views/ResearchView.vue'
+
+const stubs = {
+  GraphView: true,
+  ReportDrawer: true,
+  ReviewDialog: true,
+  TargetDialog: true,
+  GoalSlotPanel: true,
+  SlotTimeline: true,
+  TrendChart: true,
+  GoalEditDialog: true,
+  DatasetEditorDialog: true,
+  ExperimentAgentDialog: true,
+  DirectorChatPanel: true,
+  teleport: true,
+  'el-dialog': true,
+  'el-dropdown': true,
+  'el-dropdown-menu': true,
+  'el-dropdown-item': true,
+}
+
+function goalDetail(overrides: Record<string, any> = {}): any {
+  return {
+    id: 4, project_id: 7, project_name: '测试项目', name: '测试目标', domain: 0,
+    metric_names: ['准确率 %'], labels: [], target: [90], desc: '', state: '研究中',
+    n: 2, slots: null, tests: [['测试集A', '/data/a', '', '']], dataset: { ver: 1, rows: [] },
+    dataset_version: 1, best: [80], top: 1, top_exp_id: null, serial: 1, guide: '',
+    held: [], from_goal_id: null, brief: '', version: 1, config_version: 1, config_version_id: 1,
+    owner_name: '测试用户', mine: false, share: false, live_count: 0, hist_count: 12, refresh_count: 4,
+    max_concurrency: 2, device_usage: [{ device: 'GPU-1', running: 1, slots: 2 }],
+    live: [], trend: [], log: ['按方向 A 派发实验 #12'], can_revise: false, prompt_snapshot: '',
+    metric_defs: [], conditions: [], base_metrics: [null],
+    ...overrides,
+  }
+}
+
+function eventsFixture() {
+  return [
+    { id: 1, created_at: '2026-12-24 03:59:11', serial: null, text: '目标状态 研究中，并发 1，冻结 []' },
+    { id: 2, created_at: '2026-12-24 03:59:11', serial: 9, text: '· 实验 #9 派发给 Agent 1 · CPU' },
+    { id: 3, created_at: '2026-12-24 03:59:13', serial: 9, text: '#9 实验回报：远端训练已启动' },
+    { id: 4, created_at: '2026-12-24 04:00:08', serial: 9, text: '#9 实验完成 · 未超越（中位）' },
+    { id: 5, created_at: '2026-12-24 04:00:09', serial: null, text: '协调者处理失败：派发退避中' },
+  ]
+}
+
+function mockApi(goal: any) {
+  vi.mocked(api.get).mockImplementation((url: string) => {
+    if (url === '/goals/4') return Promise.resolve(goal)
+    if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
+    if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+    if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+    return Promise.reject(new Error('unexpected ' + url))
+  })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  route.params.id = '4'
+  setActivePinia(createPinia())
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  ;(Element.prototype as any).scrollIntoView = vi.fn()
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('目标详情页 P0 信息密度优化', () => {
+  it('方向指导默认折叠，摘要一行，正文仍渲染 Markdown', async () => {
+    const guide = '# 方向 A\n\n重点优化 **卷积核**，避免修改测试集。' + '补充说明。'.repeat(40)
+    mockApi(goalDetail({ guide }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const box = wrapper.find('[data-testid="goal-guide"]')
+    expect(box.exists()).toBe(true)
+    expect(box.attributes('open')).toBeUndefined()
+    const preview = wrapper.find('[data-testid="goal-guide-preview"]').text()
+    expect(preview.length).toBeLessThanOrEqual(81)
+    expect(preview).toContain('方向 A')
+    expect(preview).not.toContain('#')
+    expect(wrapper.find('[data-testid="goal-guide-body"]').html()).toContain('<strong>卷积核</strong>')
+    wrapper.unmount()
+  })
+
+  it('协调者卡片去掉与概览重复的计数与设备槽位', async () => {
+    mockApi(goalDetail({ coordinator_events: eventsFixture() }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const latest = wrapper.find('[data-testid="coordinator-latest-log"]')
+    expect(latest.text()).toContain('按方向 A 派发实验 #12')
+    const text = wrapper.text()
+    expect(text).not.toContain('完成 12 次')
+    expect(text).not.toContain('设备槽位：GPU-1 1/2')
+    wrapper.unmount()
+  })
+
+  it('事件列表可按类型筛选，并把同一实验的事件折叠成一组', async () => {
+    mockApi(goalDetail({ coordinator_events: eventsFixture() }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    // 同一实验连续事件折叠为一组，组内 3 条
+    const group = wrapper.find('[data-testid="event-group-9"]')
+    expect(group.exists()).toBe(true)
+    expect(group.findAll('li').length).toBe(3)
+    expect(wrapper.findAll('[data-testid="event-list"] > li').length).toBeLessThan(5)
+
+    // 仅异常：只剩那条失败事件
+    await wrapper.find('[data-testid="event-filter-warn"]').trigger('click')
+    const items = wrapper.findAll('[data-testid="event-list"] > li')
+    expect(items.length).toBe(1)
+    expect(items[0].text()).toContain('派发退避中')
+
+    // 实验筛选：组仍在
+    await wrapper.find('[data-testid="event-filter-experiment"]').trigger('click')
+    expect(wrapper.find('[data-testid="event-group-9"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('页内导航可跳转到对应区块', async () => {
+    mockApi(goalDetail())
+    const wrapper = mount(ResearchView, { global: { stubs }, attachTo: document.body })
+    await flushPromises()
+
+    const nav = wrapper.find('[data-testid="goal-nav"]')
+    expect(nav.exists()).toBe(true)
+    expect(nav.findAll('button').length).toBeGreaterThanOrEqual(4)
+    await wrapper.find('[data-testid="goal-nav-goal-overview"]').trigger('click')
+    expect((Element.prototype as any).scrollIntoView).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
