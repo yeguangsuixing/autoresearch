@@ -51,6 +51,8 @@ def scan(app_state, *, now=None, idle_seconds=SELFCHECK_IDLE_SECONDS) -> int:
             .order_by(Goal.id)
         ).all()
         for goal, owner_id in rows:
+            if goal.selfcheck_enabled is False:
+                continue
             gid = goal.id
             if chat_runtime.hub.is_active(("coordinator", gid)):
                 continue

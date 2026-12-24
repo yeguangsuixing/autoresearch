@@ -275,6 +275,8 @@ export interface GoalDetail {
   owner_name: string
   mine: boolean
   share: boolean
+  /** 协调者 30 分钟自动自检开关（缺省视为开启） */
+  selfcheck_enabled?: boolean
   live_count: number
   hist_count: number
   refresh_count: number

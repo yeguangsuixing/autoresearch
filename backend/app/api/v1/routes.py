@@ -209,6 +209,10 @@ class ConcurrencyBody(BaseModel):
     delta: int | None = None
 
 
+class SelfcheckBody(BaseModel):
+    enabled: bool
+
+
 class InterventionBody(BaseModel):
     action: str
     experiment_ids: list[int] | None = None
@@ -1092,6 +1096,12 @@ def delete_goal(goal_id: int, user: User = Depends(get_current_user), db: Sessio
 @router.post("/goals/{goal_id}/archive")
 def archive_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return goal_svc.archive_goal(db, user, goal_id)
+
+
+@router.put("/goals/{goal_id}/selfcheck")
+def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """开启/关闭目标的协调者 30 分钟自动自检。"""
+    return goal_svc.set_selfcheck(db, user, goal_id, body.enabled)
 
 
 @router.patch("/goals/{goal_id}/concurrency")

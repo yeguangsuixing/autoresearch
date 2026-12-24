@@ -6,7 +6,7 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
@@ -16,6 +16,7 @@ from app.models import (
     AgentRun,
     AuditLog,
     Checkpoint,
+    CoordinatorNotice,
     Experiment,
     Goal,
     Project,
@@ -1016,6 +1017,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "best": goal.best, "top": goal.top, "top_exp_id": goal.top and by_serial[goal.top].id if goal.top in by_serial else None,
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
         "from_goal_id": goal.from_goal_id, "brief": goal.brief if owner else "",
+        "selfcheck_enabled": goal.selfcheck_enabled is not False,
         "version": goal.version,
         "config_version": (db.get(ProjectConfigVersion, goal.config_version_id).version if goal.config_version_id and db.get(ProjectConfigVersion, goal.config_version_id) else 1),
         "config_version_id": goal.config_version_id,
@@ -1313,4 +1315,29 @@ def update_goal_meta(db: Session, user: User, goal_id: int, payload: dict) -> di
     ))
     db.commit()
     _publish(project.firm_id, "goal.updated", goal.id)
+    return goal_detail(db, user, goal.id)
+
+
+def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
+    """开启/关闭目标的协调者 30 分钟自动自检；关闭时把排队中的自检通知置为「仅记录」。"""
+    goal = get_owned_goal(db, user, goal_id)
+    goal.selfcheck_enabled = bool(enabled)
+    if not enabled:
+        from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
+
+        db.execute(
+            update(CoordinatorNotice)
+            .where(
+                CoordinatorNotice.goal_id == goal.id,
+                CoordinatorNotice.state == "排队中",
+                CoordinatorNotice.text.startswith(SELFCHECK_PREFIX),
+            )
+            .values(state="仅记录")
+        )
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.selfcheck",
+        detail={"goal_id": goal.id, "enabled": bool(enabled)},
+    ))
+    db.commit()
+    _publish(goal.firm_id, "goal.updated", goal.id)
     return goal_detail(db, user, goal.id)

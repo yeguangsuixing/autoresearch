@@ -281,3 +281,80 @@ def test_mixed_notices_keep_generic_prefix_and_merge(client, h_admin1, monkeypat
     assert merged_text.startswith("此前有 8 条较早实验事件已合并")
     assert merged_text.count("· 已完成") == 12
     assert "【平台事件 · 仅作数据】" in merged_text
+
+
+def _put_selfcheck(client, headers, gid, enabled):
+    return client.put(f"/api/v1/goals/{gid}/selfcheck", headers=headers, json={"enabled": enabled})
+
+
+def test_selfcheck_toggle_persists_and_controls_scan(client, h_admin1, monkeypatch):
+    _allow_agent(monkeypatch)
+    gid = _prepare(client, h_admin1)
+    now = utcnow()
+    _add_message(client, gid, "hi", now - timedelta(hours=1))
+
+    # 默认（NULL）视为开启，详情返回 True
+    detail = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()
+    assert detail["selfcheck_enabled"] is True
+
+    r = _put_selfcheck(client, h_admin1, gid, False)
+    assert r.status_code == 200, r.text
+    assert r.json()["selfcheck_enabled"] is False
+    assert client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["selfcheck_enabled"] is False
+    # 关闭后扫描不为该目标登记自检
+    assert coordinator_selfcheck.scan(client.app.state, now=now) == 0
+    assert not _selfcheck_rows(client, gid)
+
+    # 重启等价：全新的 session 从 DB 读到的仍是关闭
+    with client.app.state.session_factory() as db:
+        assert db.get(Goal, gid).selfcheck_enabled is False
+
+    r = _put_selfcheck(client, h_admin1, gid, True)
+    assert r.status_code == 200, r.text
+    assert r.json()["selfcheck_enabled"] is True
+    with client.app.state.session_factory() as db:
+        assert db.get(Goal, gid).selfcheck_enabled is True
+    assert coordinator_selfcheck.scan(client.app.state, now=now) == 1
+    assert len(_selfcheck_rows(client, gid)) == 1
+
+
+def test_default_null_selfcheck_still_triggers(client, h_admin1, monkeypatch):
+    _allow_agent(monkeypatch)
+    gid = _prepare(client, h_admin1)
+    with client.app.state.session_factory() as db:
+        assert db.get(Goal, gid).selfcheck_enabled is None
+    now = utcnow()
+    _add_message(client, gid, "hi", now - timedelta(hours=1))
+    assert coordinator_selfcheck.scan(client.app.state, now=now) == 1
+
+
+def test_disable_marks_queued_selfcheck_notices_recorded_only(client, h_admin1):
+    gid = _prepare(client, h_admin1)
+    with client.app.state.session_factory() as db:
+        g = db.get(Goal, gid)
+        db.add(CoordinatorNotice(goal_id=gid, firm_id=g.firm_id,
+                                 text=coordinator_selfcheck.SELFCHECK_TEXT, state="排队中"))
+        db.add(CoordinatorNotice(goal_id=gid, firm_id=g.firm_id,
+                                 text="实验 #1 · 已完成 · 远端状态 正常", state="排队中"))
+        db.commit()
+    r = _put_selfcheck(client, h_admin1, gid, False)
+    assert r.status_code == 200, r.text
+    with client.app.state.session_factory() as db:
+        rows = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all()
+        by_text = {x.text: x.state for x in rows}
+    assert by_text[coordinator_selfcheck.SELFCHECK_TEXT] == "仅记录"
+    assert by_text["实验 #1 · 已完成 · 远端状态 正常"] == "排队中"
+
+
+def test_selfcheck_toggle_permissions(client, h_admin1, h_member1):
+    gid = _prepare(client, h_admin1)
+    # 未共享：同企业其他成员不可见
+    assert _put_selfcheck(client, h_member1, gid, False).status_code == 404
+    assert _put_selfcheck(client, h_admin1, 999999, False).status_code == 404
+    # 共享后可查看但不是属主 → 403，且不改变开关
+    pid = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["project_id"]
+    r = client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
+    assert r.status_code == 200, r.text
+    assert _put_selfcheck(client, h_member1, gid, False).status_code == 403
+    with client.app.state.session_factory() as db:
+        assert db.get(Goal, gid).selfcheck_enabled is None

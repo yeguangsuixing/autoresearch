@@ -288,6 +288,8 @@ class Goal(Base):
     last_stop_label = Column(String(80), nullable=True)
     last_stop_note = Column(Text, nullable=True)
     last_stop_at = Column(DateTime, nullable=True)
+    # 协调者 30 分钟自动自检开关，NULL 视为开启
+    selfcheck_enabled = Column(Boolean, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project")

@@ -758,6 +758,25 @@
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
 
+    <section v-if="goal.mine" class="panel goal-selfcheck-panel" data-testid="goal-selfcheck-panel" style="margin-top: 14px">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px">
+        <div>
+          <strong>◈ 协调者自动自检</strong>
+          <div class="muted" style="margin-top: 4px">协调者对话空闲超过 30 分钟时，平台自动发送一条自检消息，让协调者检查实验是否正常、是否需要停止或新派实验。</div>
+        </div>
+        <button
+          type="button"
+          class="small"
+          :class="{ on: selfcheckOn }"
+          data-testid="goal-selfcheck-toggle"
+          :disabled="selfcheckSaving"
+          :aria-pressed="selfcheckOn"
+          @click="toggleSelfcheck"
+        >{{ selfcheckOn ? '已开启' : '已关闭' }}</button>
+      </div>
+      <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
+    </section>
+
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
       <div class="row goal-danger-actions" data-testid="goal-danger-actions">
@@ -877,6 +896,30 @@ const ui = useUiStore()
 const auth = useAuthStore()
 
 const goal = ref<GoalDetail | null>(null)
+
+const selfcheckSaving = ref(false)
+const selfcheckError = ref('')
+const selfcheckOn = computed(() => goal.value?.selfcheck_enabled !== false)
+
+async function toggleSelfcheck() {
+  const g = goal.value
+  if (!g || selfcheckSaving.value) return
+  const prev = g.selfcheck_enabled
+  const next = !selfcheckOn.value
+  selfcheckError.value = ''
+  selfcheckSaving.value = true
+  g.selfcheck_enabled = next
+  try {
+    const res = await api.put<GoalDetail>(`/goals/${g.id}/selfcheck`, { enabled: next })
+    const saved = res && typeof res === 'object' && 'selfcheck_enabled' in res ? res.selfcheck_enabled !== false : next
+    if (goal.value?.id === g.id) g.selfcheck_enabled = saved
+  } catch (e) {
+    g.selfcheck_enabled = prev
+    selfcheckError.value = errText(e)
+  } finally {
+    selfcheckSaving.value = false
+  }
+}
 
 const canArchive = computed(() => {
   const g = goal.value
