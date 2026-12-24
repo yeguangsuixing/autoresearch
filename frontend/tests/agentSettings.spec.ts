@@ -106,3 +106,70 @@ describe('AgentSettings 后台调度超时', () => {
     expect(wrapper.find('[data-testid="settings-error"]').text()).toContain('后台调度超时需在 5–600 秒之间')
   })
 })
+
+describe('AgentSettings 摘要模型', () => {
+  it('输入框带说明、placeholder 与 200 字符上限', async () => {
+    const wrapper = await mountReady()
+    const input = wrapper.find('[data-testid="opt-compact-model"]')
+    expect(input.exists()).toBe(true)
+    expect(input.attributes('placeholder')).toBe('留空沿用主模型')
+    expect(input.attributes('maxlength')).toBe('200')
+    expect(wrapper.text()).toContain('用于上下文压缩与历史摘要，留空则沿用主模型')
+  })
+
+  it('加载时回填后端返回的 compact_model', async () => {
+    const wrapper = await mountReady(state({ compact_model: 'qwen-plus-lite' }))
+    const input = wrapper.find('[data-testid="opt-compact-model"]')
+    expect((input.element as HTMLInputElement).value).toBe('qwen-plus-lite')
+  })
+
+  it('compact_model 为 null 时回填空串', async () => {
+    const wrapper = await mountReady(state({ compact_model: null }))
+    const input = wrapper.find('[data-testid="opt-compact-model"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+  })
+
+  it('compact_model 缺失时回填空串', async () => {
+    const cfg = state()
+    delete (cfg as any).compact_model
+    const wrapper = await mountReady(cfg)
+    const input = wrapper.find('[data-testid="opt-compact-model"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+  })
+
+  it('保存空值（含纯空白）时发送 null', async () => {
+    const wrapper = await mountReady(state({ compact_model: null }))
+    await wrapper.find('[data-testid="opt-compact-model"]').setValue('   ')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/me/agent-config', expect.objectContaining({ compact_model: null }))
+    expect(wrapper.emitted('saved')).toBeTruthy()
+  })
+
+  it('保存非空值时发送 trim 后的字符串', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-compact-model"]').setValue('  deepseek-chat-lite  ')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/me/agent-config', expect.objectContaining({ compact_model: 'deepseek-chat-lite' }))
+    expect(wrapper.emitted('saved')).toBeTruthy()
+  })
+
+  it('去空白后超过 200 字符时阻止保存并提示', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-compact-model"]').setValue('  ' + 'm'.repeat(201) + '  ')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="settings-error"]').text()).toContain('摘要模型名称不能超过 200 个字符')
+  })
+
+  it('恰好 200 字符允许保存', async () => {
+    const wrapper = await mountReady()
+    const name = 'm'.repeat(200)
+    await wrapper.find('[data-testid="opt-compact-model"]').setValue(name)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/me/agent-config', expect.objectContaining({ compact_model: name }))
+  })
+})

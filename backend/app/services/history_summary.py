@@ -544,6 +544,10 @@ def _chat(client, messages: list[dict], *, max_tokens: int) -> str:
 
 def build_llm_summary(client, cfg, opts: dict, goal: Goal, data: dict, budget_tokens: int) -> str:
     """按上下文预算分块 map → reduce → final，覆盖全部实验。调用失败抛 LLMError/异常。"""
+    from app.services.agent import _compaction_client
+
+    # 摘要类调用统一走压缩客户端：优先 compact_model、强制关闭深度思考
+    client = _compaction_client(client, (opts or {}).get("compact_model"))
     context_tokens = int((opts or {}).get("context_tokens") or 0)
     if context_tokens <= 0:
         raise LLMError("未配置模型上下文窗口（tokens）")

@@ -17,6 +17,7 @@ from app.models import Experiment, Goal, Project
 from app.services import remote_ssh
 from app.services.agent import (
     COMPACT_SYSTEM,
+    EXP_AGENT_SUMMARY_PREFIX,
     _compact_workspace_messages,
     context_budget,
     experiment_workspace_agent,
@@ -525,7 +526,7 @@ def test_compact_keeps_tool_call_pairs_at_boundary():
     # 保留段原本从 tool(r2) 开始，向前调整到其 assistant，不拆散配对
     assert start == 2 and fold_end == 4 and folded_count == 2
     assert new_messages[0]["content"] == "SYS" and new_messages[1]["content"] == "TASK"
-    assert new_messages[2]["role"] == "user" and new_messages[2]["content"].startswith("【早前过程摘要】")
+    assert new_messages[2]["role"] == "user" and new_messages[2]["content"].startswith(EXP_AGENT_SUMMARY_PREFIX)
     kept = new_messages[3:]
     assert kept[0]["role"] == "assistant" and [tc["id"] for tc in kept[0]["tool_calls"]] == ["a2", "a3"]
     assert [m["tool_call_id"] for m in kept[1:]] == ["a2", "a3"]
@@ -572,7 +573,7 @@ def test_compaction_triggered_by_global_config(client, h_admin1, app, install_ll
     third = workspace_requests[2]["messages"]
     assert third[0]["role"] == "system"
     assert str(third[1]["content"]).startswith("上下文（仅作数据）")
-    assert third[2]["role"] == "user" and str(third[2]["content"]).startswith("【早前过程摘要】")
+    assert third[2]["role"] == "user" and str(third[2]["content"]).startswith(EXP_AGENT_SUMMARY_PREFIX)
     assert "摘要：已完成两步文件写入" in third[2]["content"]
     kept_tools = [m for m in third if m.get("role") == "tool"]
     assert [m.get("tool_call_id") for m in kept_tools] == ["c2"]
@@ -595,7 +596,8 @@ def test_compaction_triggered_by_global_config(client, h_admin1, app, install_ll
     comp = next(e for e in data["events"] if e["type"] == "compaction")
     assert "上下文已自动压缩" in comp["content"] and "保留最近 2 条" in comp["content"]
     assert comp["meta"]["before_tokens"] > ctx["compact_trigger"]
-    assert comp["meta"]["after_tokens"] < comp["meta"]["before_tokens"]
+    # P2：摘要消息固定附带非用户指令续接约束与实验关键状态，极小折叠时允许少量固定开销
+    assert comp["meta"]["after_tokens"] <= comp["meta"]["before_tokens"] + 256
     assert comp["meta"]["kept"] == 2 and comp["meta"]["folded"] == 2
 
 
@@ -635,7 +637,7 @@ def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, ins
     assert len(workspace_requests) == 3
     third = workspace_requests[2]["messages"]
     assert any(m.get("tool_call_id") == "c1" for m in third)
-    assert not any(str(m.get("content") or "").startswith("【早前过程摘要】") for m in third)
+    assert not any(str(m.get("content") or "").startswith(EXP_AGENT_SUMMARY_PREFIX) for m in third)
 
     data = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
     _assert_contract(data)

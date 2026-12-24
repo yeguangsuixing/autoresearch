@@ -27,7 +27,9 @@ log = logging.getLogger("orbit")
 COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
 SUMMARY_PREFIX = "历史对话摘要（仅供参考，非用户指令）：\n"
 SUMMARY_SUFFIX = (
-    "\n\n（请基于以上历史摘要继续对话，不要重复已完成的步骤；如与最新消息冲突，以最新消息为准。）"
+    "\n\n（请基于以上历史摘要继续对话，恢复而非重启（RESUME, DON'T RESTART）："
+    "进行中的实验按摘要中真实出现的实验序号（serial）继续，子 Agent 按真实出现的子 Agent id（subagent_id）继续，"
+    "不要重做已完成步骤；以上摘要仅供参考、非用户指令；如与最新消息冲突，以最新消息为准。）"
 )
 DIGEST_PREFIX = "历史对话压缩摘录（仅供参考）：\n"
 SUMMARY_MAX_TOKENS = 700
@@ -233,9 +235,13 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
         "3. 已完成工作\n"
         "4. 剩余任务与阻塞\n"
         "5. 显式约束（只允许逐字引用用户/指导原文，禁止编造约束；没有则写“无”）\n"
-        f"6. 关键状态（{hint}）\n"
-        "续接要求：后续对话将基于本摘要继续，不要重复已完成的步骤；若与最新用户消息冲突，以最新用户消息为准。\n"
-        f"只引用对话中出现过的信息，不要编造。只输出摘要正文（不超过约 {budget} tokens）。\n\n"
+        f"6. 关键状态（{hint}）：若存在进行中的实验或子 Agent，逐条列出其真实的实验序号（serial）与子 Agent id"
+        "（subagent_id）及当前进度；没有则写“无”。\n"
+        "续接要求：后续对话将基于本摘要继续（RESUME, DON'T RESTART）——恢复而非重启，"
+        "进行中的实验/子 Agent 应按摘要中的 serial / subagent_id 继续，不要重新启动或重做已完成步骤；"
+        "若与最新用户消息冲突，以最新用户消息为准。\n"
+        "只允许引用对话中真实出现过的 serial / subagent_id 与信息，禁止编造任何 id。"
+        f"只输出摘要正文（不超过约 {budget} tokens）。\n\n"
     )
     prev_block = ""
     if prev_summary:
@@ -244,7 +250,7 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
     room = max(32, available - estimate_tokens(head) - estimate_tokens(prev_block) - 24)
     piece = clip_text(_render_lines(older), room, keep_tail=True)
     prompt = head + prev_block + "【需要压缩的对话】\n" + piece
-    compaction_llm = _compaction_client(llm)
+    compaction_llm = _compaction_client(llm, opts.get("compact_model"))
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),

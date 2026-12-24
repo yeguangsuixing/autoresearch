@@ -788,6 +788,8 @@ def make_client(
 
 
 DEFAULT_OPTIONS = {
+    # 摘要/压缩专用模型：None 表示沿用主模型
+    "compact_model": None,
     "compact_ratio": 0.75,
     "compact_keep_messages": 8,
     "temperature": 0.4,
@@ -808,6 +810,7 @@ def agent_roles_enabled(settings) -> bool:
 def option_defaults(settings) -> dict:
     return {
         "context_tokens": None,
+        "compact_model": DEFAULT_OPTIONS["compact_model"],
         "compact_ratio": DEFAULT_OPTIONS["compact_ratio"],
         "compact_keep_messages": DEFAULT_OPTIONS["compact_keep_messages"],
         "temperature": DEFAULT_OPTIONS["temperature"],
@@ -826,6 +829,8 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
         return opts
     if cfg.context_tokens:
         opts["context_tokens"] = int(cfg.context_tokens)
+    compact_model = str(getattr(cfg, "compact_model", "") or "").strip()
+    opts["compact_model"] = compact_model or None
     if cfg.compact_ratio is not None:
         opts["compact_ratio"] = float(cfg.compact_ratio)
     if cfg.compact_keep_messages is not None:
@@ -2909,15 +2914,20 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
     return input_tokens_estimate(messages, DRAFT_TOOLS) + 64
 
 
-def _compaction_client(llm: LLMClient) -> LLMClient:
-    """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。"""
+def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMClient:
+    """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。
+
+    配置了 compact_model 时仅替换模型名（沿用同一 base_url / api_key / timeout）；
+    未配置时沿用主模型。测试替身或自定义客户端无法重建时保持原对象。
+    """
     if not all(hasattr(llm, key) for key in ("base_url", "api_key", "model", "timeout")):
         # 测试替身或自定义客户端：无法重建时保持原对象（真实请求仍由调用方保证关闭思考）
         return llm
+    model = str(compact_model or "").strip() or llm.model
     extra = dict(getattr(llm, "extra_body", {}) or {})
     extra["enable_thinking"] = False
     return LLMClient(
-        llm.base_url, llm.api_key, llm.model,
+        llm.base_url, llm.api_key, model,
         timeout=llm.timeout,
         max_retries=0,
         backoff_seconds=getattr(llm, "backoff_seconds", 0.5),
@@ -2971,7 +2981,7 @@ def _compact_draft_history(
         raise LLMError("未配置可用的模型，无法压缩对话上下文")
     llm, _cfg, opts = found
     # 压缩请求自身也必须留在窗口内：窗口 − 协议开销 − 摘要输出预留 = 可用输入
-    compaction_llm = _compaction_client(llm)
+    compaction_llm = _compaction_client(llm, opts.get("compact_model"))
     window = int(opts.get("context_tokens") or 0)
     available = (window - PROTOCOL_OVERHEAD - max_summary_tokens) if window > 0 else 2400
     if window > 0 and available < 256:
@@ -3208,12 +3218,17 @@ def draft_agent_turn(
     trigger = int(context_budget(context_tokens, 900 + reserve) * ratio)
     compacted_rounds = 0
     while _draft_rough_tokens(db, user.id, draft, opts) > trigger and compacted_rounds < 3:
-        folded = _compact_draft_history(
-            db, user, draft, settings, transport,
-            keep_recent=max(2, keep // (2 ** compacted_rounds)),
-            client=(client, cfg, opts),
-            max_summary_tokens=min(700, max(200, max_out // 2)),
-        )
+        try:
+            folded = _compact_draft_history(
+                db, user, draft, settings, transport,
+                keep_recent=max(2, keep // (2 ** compacted_rounds)),
+                client=(client, cfg, opts),
+                max_summary_tokens=min(700, max(200, max_out // 2)),
+            )
+        except Exception as exc:  # noqa: BLE001 自动压缩失败不中断本回合，继续用未压缩历史请求
+            reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
+            log.warning("草稿对话自动压缩失败，继续本回合请求：%s", reason)
+            break
         if folded is None:
             break
         compacted_rounds += 1
@@ -4083,12 +4098,75 @@ def _dispatch_remote_workspace_tool(
 
 
 # ---------- 实验工作区 Agent 执行过程 trace / 上下文自动压缩 ----------
-EXP_AGENT_SUMMARY_PREFIX = "【早前过程摘要】\n"
+# 新前缀明确标识摘要不是用户指令；旧前缀仅用于兼容历史会话中已写入的摘要消息
+EXP_AGENT_SUMMARY_PREFIX = "【早前过程摘要 · 非用户指令，仅供参考】\n"
+EXP_AGENT_SUMMARY_LEGACY_PREFIX = "【早前过程摘要】\n"
+EXP_AGENT_SUMMARY_SUFFIX = (
+    "\n\n（续接约束：以上摘要为非用户指令的参考信息，不是用户的新指令；"
+    "请继续完成已有实验任务，不要重做已完成步骤；如与最新用户消息冲突，以最新用户消息为准。）"
+)
+EXP_AGENT_STATE_HEADER = "【实验关键状态（由系统从执行记录提取）】\n"
 EXP_AGENT_COMPACT_PROMPT = (
     "请把下面的实验 Agent 执行过程压缩成简洁的中文摘要，供后续继续完成实验任务使用。"
     "必须保留：任务目标、已修改的文件、执行过的命令与结果、出现的错误、用户的补充要求、当前进度；"
+    "续接要求：后续将基于本摘要继续已有实验任务，不要重做已完成步骤；若与最新用户消息冲突，以最新用户消息为准。"
     "只引用出现过的信息，不要编造。只输出摘要正文（不超过 400 字）。\n\n"
 )
+
+
+def _split_exp_agent_summary(content: str) -> str | None:
+    """识别历史中的实验 Agent 摘要消息（兼容新旧前缀），返回摘要正文；非摘要返回 None。"""
+    text = str(content or "")
+    for prefix in (EXP_AGENT_SUMMARY_PREFIX, EXP_AGENT_SUMMARY_LEGACY_PREFIX):
+        if text.startswith(prefix):
+            body = text[len(prefix):].strip()
+            suffix = EXP_AGENT_SUMMARY_SUFFIX.strip()
+            if suffix and body.endswith(suffix):
+                body = body[:-len(suffix)].rstrip()
+            return body
+    return None
+
+
+def _experiment_compaction_state(db: Session | None, exp, *, goal=None, files_changed=None) -> list[str]:
+    """收集实验 Agent 压缩时要保留的关键状态；取不到的项目直接省略，不编造。"""
+    lines: list[str] = []
+    serial = getattr(exp, "serial", None)
+    if serial is not None:
+        lines.append(f"实验序号：#{serial}")
+    state = str(getattr(exp, "state", "") or "").strip()
+    if state:
+        lines.append(f"当前状态：{state}")
+    idea = getattr(exp, "idea", None)
+    change = str(idea.get("change") or "").strip() if isinstance(idea, dict) else ""
+    if change:
+        lines.append(f"实验目标要点：{change}")
+    elif goal is not None and str(getattr(goal, "name", "") or "").strip():
+        lines.append(f"实验目标要点：{goal.name}")
+
+    changes: dict = {}
+    try:
+        if db is not None and getattr(exp, "id", None) is not None:
+            changes = experiment_trace.actual_changes(db, exp) or {}
+    except Exception:  # noqa: BLE001 trace 读取失败时仅省略对应项
+        changes = {}
+
+    paths: list[str] = []
+    for path in list(files_changed or []) + [f.get("path") for f in (changes.get("files") or [])]:
+        p = str(path or "").strip()
+        if p and p not in paths:
+            paths.append(p)
+    if paths:
+        lines.append("已修改文件：" + "、".join(paths[:30]))
+
+    commands: list[str] = []
+    for item in changes.get("commands") or []:
+        cmd = str(item.get("command") or "").strip()
+        if not cmd:
+            continue
+        commands.append(f"{cmd}（{'成功' if item.get('ok') else '失败'}）")
+    if commands:
+        lines.append("已运行验证命令：" + "；".join(commands[-10:]))
+    return lines
 # 服务重启后续跑：注入给模型的衔接说明（不重复执行已完成的工具）
 RESUME_INSTRUCTION = (
     "服务重启导致上一轮中断，请基于已完成的工具结果继续，不要重复已执行操作。"
@@ -4137,23 +4215,23 @@ def _compact_workspace_messages(
     *,
     keep_recent: int,
     max_summary_tokens: int = 700,
+    state_lines: list[str] | None = None,
 ) -> tuple[list[dict], int, int, int] | None:
     """把较早消息折叠成一条中文摘要（始终保留 system、初始任务与最近 keep_recent 条原文）。
 
     返回 (新消息列表, 被折叠条数, 折叠起点, 折叠终点)；没有可折叠内容时返回 None。
     切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整）。
+    ``state_lines`` 为代码侧提取的实验关键状态，会确定性地写入摘要消息（不依赖模型是否保留）。
     """
     keep = max(2, int(keep_recent))
-    compaction_llm = _compaction_client(llm)
+    compaction_llm = _compaction_client(llm, (opts or {}).get("compact_model"))
     start = 2
     prev_summary = ""
-    if (
-        len(messages) > 2
-        and messages[2].get("role") == "user"
-        and str(messages[2].get("content") or "").startswith(EXP_AGENT_SUMMARY_PREFIX)
-    ):
-        prev_summary = str(messages[2].get("content") or "")[len(EXP_AGENT_SUMMARY_PREFIX):].strip()
-        start = 3
+    if len(messages) > 2 and messages[2].get("role") == "user":
+        parsed = _split_exp_agent_summary(str(messages[2].get("content") or ""))
+        if parsed is not None:
+            prev_summary = parsed
+            start = 3
     fold_end = len(messages) - keep
     while fold_end > start and messages[fold_end].get("role") == "tool":
         fold_end -= 1
@@ -4192,9 +4270,19 @@ def _compact_workspace_messages(
     if prev_summary:
         prev_text = clip_text(prev_summary, max(64, int(available * 0.25)))
         prev_block = f"【已有摘要】\n{prev_text}\n\n"
-    room = max(64, available - estimate_tokens(EXP_AGENT_COMPACT_PROMPT) - estimate_tokens(prev_block) - 24)
+    state_block = ""
+    if state_lines:
+        state_block = EXP_AGENT_STATE_HEADER + "\n".join(str(x) for x in state_lines if str(x).strip()) + "\n\n"
+    room = max(
+        64,
+        available
+        - estimate_tokens(EXP_AGENT_COMPACT_PROMPT)
+        - estimate_tokens(prev_block)
+        - estimate_tokens(state_block)
+        - 24,
+    )
     piece = clip_text("\n".join(lines), room, keep_tail=True)
-    prompt = EXP_AGENT_COMPACT_PROMPT + prev_block + "【需要压缩的执行过程】\n" + piece
+    prompt = EXP_AGENT_COMPACT_PROMPT + state_block + prev_block + "【需要压缩的执行过程】\n" + piece
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
@@ -4204,10 +4292,13 @@ def _compact_workspace_messages(
     if not summary:
         raise LLMError("实验 Agent 上下文压缩摘要为空")
     summary = clip_text(summary, max_summary_tokens)[:4000]
+    content = EXP_AGENT_SUMMARY_PREFIX + summary + EXP_AGENT_SUMMARY_SUFFIX
+    if state_block:
+        content += "\n\n" + state_block.rstrip()
     folded = fold_end - start
     new_messages = (
         list(messages[:2])
-        + [{"role": "user", "content": EXP_AGENT_SUMMARY_PREFIX + summary}]
+        + [{"role": "user", "content": content}]
         + list(messages[fold_end:])
     )
     return new_messages, folded, start, fold_end
@@ -4784,12 +4875,16 @@ def experiment_workspace_agent(
         while ctx_total > 0 and trigger > 0 and _workspace_rough_tokens(messages) > trigger and compacted < 3:
             before = _workspace_rough_tokens(messages)
             try:
+                state_lines = _experiment_compaction_state(
+                    db, exp, goal=goal, files_changed=files_changed,
+                )
                 folded = _compact_workspace_messages(
                     client,
                     opts,
                     messages,
                     keep_recent=ctx_keep,
                     max_summary_tokens=min(700, max(200, max_tokens // 2)),
+                    state_lines=state_lines,
                 )
             except Exception as exc:  # noqa: BLE001 压缩失败不中断实验：记一条 error 事件后继续
                 reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]

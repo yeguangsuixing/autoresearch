@@ -153,6 +153,8 @@ class AgentConfigBody(BaseModel):
     workspace_root: str | None = None
     # 模型上下文窗口（tokens）必须由用户填写，不使用隐藏默认值
     context_tokens: int | None = None
+    # 摘要/压缩专用模型（不填保持原值；空字符串表示清空，回退主模型）
+    compact_model: str | None = None
     # 可选调用参数（不填时用默认值，保存后回显）
     compact_ratio: float | None = None
     compact_keep_messages: int | None = None
@@ -391,6 +393,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
     db.commit()
     opts = agent_svc.resolve_options(cfg, request.app.state.settings)
     option_fields = {
+        "compact_model": opts.get("compact_model"),
         "compact_ratio": opts["compact_ratio"],
         "compact_keep_messages": opts["compact_keep_messages"],
         "temperature": opts["temperature"],
@@ -438,6 +441,12 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
             workspace_root = agent_svc.normalize_workspace_root(body.workspace_root)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+    compact_model: str | None = None
+    if body.compact_model is not None:
+        compact_model = body.compact_model.strip()
+        if len(compact_model) > 200:
+            raise HTTPException(status_code=422, detail="摘要模型名称不能超过 200 个字符")
+        compact_model = compact_model or None
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
@@ -473,6 +482,8 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         cfg.enable_thinking = None if body.thinking_mode == "default" else body.thinking_mode == "on"
     if workspace_root is not None:
         cfg.workspace_root = workspace_root
+    if body.compact_model is not None:
+        cfg.compact_model = compact_model
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)

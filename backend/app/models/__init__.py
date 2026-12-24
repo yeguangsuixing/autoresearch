@@ -46,6 +46,8 @@ class AgentConfig(Base):
     user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False)
     base_url = Column(String(500), nullable=False)
     model = Column(String(160), nullable=False)
+    # 摘要/压缩专用模型（可空）：为空时沿用主模型 model；同一端点与 API Key
+    compact_model = Column(String(200), nullable=True)
     api_key_enc = Column(Text, nullable=False)
     system_prompt = Column(Text, nullable=False)
     # 模型上下文窗口（tokens，由用户在配置界面填写，不用隐藏默认值）与调用参数

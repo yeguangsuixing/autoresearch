@@ -33,6 +33,18 @@
           </datalist>
         </label>
         <label>
+          摘要模型（可选）
+          <input
+            id="opt-compact-model"
+            v-model="form.compact_model"
+            data-testid="opt-compact-model"
+            type="text"
+            maxlength="200"
+            placeholder="留空沿用主模型"
+          />
+          <small class="muted">用于上下文压缩与历史摘要，留空则沿用主模型</small>
+        </label>
+        <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
           <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，可在「更多」中使用演示配置'" autocomplete="new-password" />
         </label>
@@ -200,6 +212,7 @@ const DEFAULTS = {
   compact_keep_messages: 8,
   thinking_mode: 'default',
   max_tool_rounds: 0,
+  compact_model: '',
 }
 const form = reactive({
   base_url: '',
@@ -254,6 +267,7 @@ watch(visible, async (open) => {
 function apply(data: any) {
   form.base_url = data.base_url || ''
   form.model = data.model || ''
+  form.compact_model = data.compact_model || ''
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
   form.context_tokens = data.context_tokens ?? null
@@ -348,6 +362,11 @@ async function saveConfig() {
     error.value = '工具调用轮次上限需在 0–200 之间的整数（0 表示不限制）。'
     return
   }
+  const compactModel = String(form.compact_model ?? '').trim()
+  if (compactModel.length > 200) {
+    error.value = '摘要模型名称不能超过 200 个字符。'
+    return
+  }
   if (!settings.data?.has_api_key && !form.api_key) {
     error.value = '首次配置需要填写 API Key（可点击“使用演示配置”）。'
     return
@@ -369,6 +388,7 @@ async function saveConfig() {
       compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
       thinking_mode: form.thinking_mode,
       max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
+      compact_model: compactModel ? compactModel : null,
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')

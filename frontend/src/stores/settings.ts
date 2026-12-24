@@ -29,6 +29,8 @@ export interface AgentConfigState {
   thinking_mode?: string
   /** 工具调用轮次上限（0 表示不限制） */
   max_tool_rounds?: number
+  /** 摘要模型（可选）：用于上下文压缩与历史摘要，null 表示沿用主模型 */
+  compact_model?: string | null
 }
 
 export interface AgentConfigPayload {
@@ -46,6 +48,8 @@ export interface AgentConfigPayload {
   max_retries?: number
   thinking_mode?: string
   max_tool_rounds?: number
+  /** 摘要模型（可选）：null 表示沿用主模型 */
+  compact_model?: string | null
 }
 
 export const useSettingsStore = defineStore('settings', () => {
