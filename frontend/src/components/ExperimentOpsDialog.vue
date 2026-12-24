@@ -47,6 +47,19 @@
           <div class="card"><span>磁盘剩余</span><b>{{ data.resources.disk_free_bytes ? fmtBytes(data.resources.disk_free_bytes) : '未知' }}</b><small>工作目录所在盘</small></div>
         </div>
 
+        <h4>工作目录</h4>
+        <div class="tools" data-testid="exp-ops-workspace">
+          <table>
+            <tr><td>实际模式</td><td>{{ workspaceModeText(data.workspace) }}</td></tr>
+            <tr v-if="data.workspace?.requested"><td>配置模式</td><td>{{ data.workspace.requested }}</td></tr>
+            <tr v-if="data.workspace?.path"><td>路径</td><td class="mono">{{ data.workspace.path }}</td></tr>
+            <tr v-if="data.workspace?.source"><td>参考工程</td><td class="mono">{{ data.workspace.source }}</td></tr>
+            <tr v-if="data.workspace?.mode === 'worktree' && data.workspace.base_commit"><td>基准 commit</td><td>{{ data.workspace.base_commit }}</td></tr>
+            <tr v-if="data.workspace?.mode === 'copy'"><td>复制统计</td><td>{{ data.workspace.copied ?? 0 }} 个文件 · {{ fmtBytes(data.workspace.bytes || 0) }}</td></tr>
+          </table>
+          <small v-if="!data.workspace?.recorded" class="muted">该实验创建较早，未记录工作目录模式。</small>
+        </div>
+
         <h4>测试环境评估</h4>
         <div class="tools" data-testid="exp-ops-test-env">
           <template v-if="data.test_env_eval">
@@ -148,6 +161,15 @@ const contextText = computed(() => {
   const total = ctx.total ?? ctx.context_tokens ?? null
   return used !== null && total ? `上下文 ${used}/${total} tokens` : ''
 })
+
+function workspaceModeText(ws: any): string {
+  const mode = ws?.mode
+  if (mode === 'overlay') return 'overlay（零复制）'
+  if (mode === 'worktree') return 'git worktree'
+  if (mode === 'copy') return 'copy（复制）'
+  if (mode === 'local') return '本地模拟'
+  return '未记录'
+}
 
 function testEvalStatusText(status: string | null | undefined): string {
   if (status === 'ok') return '评估完成'

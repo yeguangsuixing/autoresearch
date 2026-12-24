@@ -328,6 +328,8 @@ class Experiment(Base):
     # 该实验独立的工作目录（平台创建；实验 Agent 只在此目录内修改代码/配置）与 Agent 改动摘要
     workspace = Column(String(500), nullable=True)
     workspace_note = Column(Text, nullable=True)
+    # 创建实验工作目录时的实际模式（overlay|worktree|copy|local）与复制统计
+    workspace_stats = Column(JSON, nullable=True)
     # 派发中间态：preparing=Agent 正在准备工作区（尚未真正启动）| submitted=远端已提交 | sim=模拟已开始推进
     # None 表示历史数据。服务重启时据此判断实验是「继续」「未启动」还是「无法跟踪」。
     launch_state = Column(String(20), nullable=True)

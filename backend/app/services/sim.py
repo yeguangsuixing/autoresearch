@@ -1632,11 +1632,13 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
         ws_error: Exception | None = None
         try:
-            workspace_svc.create_experiment_workspace(
+            _, ws_stats = workspace_svc.create_experiment_workspace(
                 session, settings, project=project, goal=goal, exp=exp, idea=idea, env=real_env if real else None
             )
+            exp.workspace_stats = dict(ws_stats)
         except Exception as exc:  # noqa: BLE001 本地 OSError 与远端 RemoteError 等统一记录
             exp.workspace = None
+            exp.workspace_stats = None
             ws_error = exc
             _goal_log_insert(goal, f"实验工作目录创建失败 #{serial}：{exc}", dedupe=True)
         if real and ws_error is not None:

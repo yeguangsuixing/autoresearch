@@ -99,7 +99,7 @@ def test_real_mode_dispatch_uses_real_direction_and_warm_false(client, h_admin1,
         db.commit()
     _seed_plan(app, goal["id"], title="真实方向甲")
 
-    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: (None, {}))
     monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **k: True)
 
     r = client.post(f"/api/v1/goals/{goal['id']}/start", headers=h_admin1)
