@@ -245,7 +245,7 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-        <details class="events" data-testid="coordinator-events">
+        <details class="events" open data-testid="coordinator-events">
           <summary>协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</summary>
           <ol v-if="goal.coordinator_events?.length">
             <li v-for="event in goal.coordinator_events" :key="event.id">
