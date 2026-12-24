@@ -80,7 +80,10 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
     data = client.get(url, headers=h_admin1).json()
     assert "stop_experiment" in data["system_prompt"]
     assert any(t["name"] == "stop_experiment" for t in data["available_tools"])
-    assert any(t["name"] == "release_slot" for t in data["available_tools"])
+    names = [t["name"] for t in data["available_tools"]]
+    assert "release_slot" in names
+    # 冻结/解冻是同一类操作，清单里相邻展示
+    assert names.index("release_slot") == names.index("freeze_slot") + 1
     assert "read_guidance" in data["system_prompt"]
     assert any(t["name"] == "read_guidance" for t in data["available_tools"])
     assert "exampleSecret" not in coordinator._public_prompt("api_key=exampleSecret")
@@ -136,7 +139,8 @@ def test_release_slot_by_owner_instruction(app, client, h_admin1):
 
         for text in ("", "不要解冻槽位 %d" % slot, "解冻槽位 %d" % (slot + 1), "为什么解冻槽位 %d？" % slot):
             assert not release(text)[0]
-        ok, msg, _ = release("把槽位 %d 解冻，谢谢" % slot)
+        # 自然人说话：没点号码也能按意图解冻
+        ok, msg, _ = release("那个槽位可以继续派实验了，谢谢")
         assert ok and "已解除" in msg
         goal = db.get(Goal, gid)
         db.refresh(goal)
