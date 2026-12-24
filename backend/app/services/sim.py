@@ -16,6 +16,7 @@ from app.services import controls, experiment_trace
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
+    TASK_TYPE_LABELS,
     condition_text,
     evaluate_conditions,
     fmt_metric_delta,
@@ -24,6 +25,7 @@ from app.services.metric_schema import (
     goal_metric_defs,
     goal_task_type,
     is_custom_metric_task,
+    normalize_task_type,
     optimization_hint,
     overall_from_test_metrics,
     project_metric_defs,
@@ -222,6 +224,7 @@ def fmt_metrics(goal: Goal, values) -> str:
 def desc(goal: Goal) -> str:
     tt = goal_task_type(goal)
     conditions = goal.conditions or []
+    legacy_texts = getattr(goal, "condition_texts", None) or []
     names = metric_names(goal)
     if not is_custom_metric_task(tt):
         parts = []
@@ -230,6 +233,8 @@ def desc(goal: Goal) -> str:
                 parts.append(f"{names[i]}{' ≤ ' if i == 2 else ' ≥ '}{t}")
         for c in conditions:
             parts.append(condition_text(c))
+        if not conditions:
+            parts.extend(legacy_texts)
         return " · ".join(parts)
     defs = goal_metric_defs(goal)
     parts = []
@@ -241,6 +246,8 @@ def desc(goal: Goal) -> str:
         parts.append(f"{d['name']} {op} {fmt_number(t, int(d.get('decimals') or 0))}")
     for c in conditions:
         parts.append(condition_text(c))
+    if not conditions:
+        parts.extend(legacy_texts)
     return " · ".join(parts)
 
 
@@ -1107,6 +1114,29 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
             exp.refs_list = compute_refs(goal, exp, exps)
 
 
+def _report_config_snapshot(goal: Goal, project: Project) -> dict:
+    """冻结派发时的目标 / 项目配置，供历史实验报告按快照渲染，不随后续修改变化。"""
+    condition_texts = [condition_text(c) for c in (goal.conditions or []) if isinstance(c, dict)]
+    return copy.deepcopy({
+        "项目名称": project.name,
+        "领域": project.domain,
+        "项目任务类型": project_task_type(project),
+        "项目指标名称": project.metric_names or [],
+        "项目信息": project.info or [],
+        "项目基线指标": project.base_metrics or [],
+        "目标名称": goal.name,
+        "目标说明": goal.brief or "",
+        "指标目标": goal.target or [],
+        "目标条件": goal.conditions or [],
+        "目标条件文本": condition_texts,
+        "测试集": goal.tests or [],
+        "人工指导": goal.guide or "",
+        "任务类型": goal_task_type(goal),
+        "指标名称": metric_names(goal),
+        "指标定义": goal_metric_defs(goal),
+    })
+
+
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
                         agent_idea: dict | None = None, *, real: bool = False, settings=None, transport=None) -> dict:
     project = goal.project
@@ -1126,6 +1156,7 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
             {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or [])
         ],
         "人工指导": goal.guide,
+        "报告快照": _report_config_snapshot(goal, project),
         "实验": serial, "执行者": slot, "方向": direction, "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
@@ -1967,6 +1998,167 @@ def _prompt_context(exp: Experiment) -> dict:
     return {}
 
 
+def _as_text(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _as_list(value) -> list:
+    return copy.deepcopy(list(value)) if isinstance(value, list) else []
+
+
+def _normalize_report_snapshot(raw: dict) -> dict:
+    task_type = normalize_task_type(raw.get("任务类型"))
+    domain_raw = raw.get("领域")
+    if isinstance(domain_raw, int) and not isinstance(domain_raw, bool) and 0 <= domain_raw < len(NAMES):
+        domain = domain_raw
+    else:
+        domain = 0 if task_type == "vision" else (1 if task_type == "acoustic" else 2)
+    names = [str(n) for n in raw.get("指标名称") or [] if str(n).strip()] if isinstance(raw.get("指标名称"), list) else []
+    conds_raw = raw.get("目标条件")
+    conditions = [copy.deepcopy(c) for c in conds_raw if isinstance(c, dict)] if isinstance(conds_raw, list) else []
+    cond_texts_raw = raw.get("目标条件文本")
+    cond_texts = [str(c) for c in cond_texts_raw if str(c).strip()] if isinstance(cond_texts_raw, list) else None
+    project_names = raw.get("项目指标名称")
+    return {
+        "project_name": _as_text(raw.get("项目名称")),
+        "domain": domain,
+        "project_task_type": normalize_task_type(raw.get("项目任务类型") or task_type),
+        "project_metric_names": [str(n) for n in project_names] if isinstance(project_names, list) else names,
+        "project_info": _as_list(raw.get("项目信息")),
+        "base_metrics": _as_list(raw.get("项目基线指标")),
+        "goal_name": _as_text(raw.get("目标名称")),
+        "brief": _as_text(raw.get("目标说明")),
+        "target": _as_list(raw.get("指标目标")),
+        "conditions": conditions,
+        "condition_texts": cond_texts,
+        "tests": _as_list(raw.get("测试集")),
+        "guide": _as_text(raw.get("人工指导")),
+        "task_type": task_type,
+        "metric_names": names,
+        "metric_defs": copy.deepcopy(raw.get("指标定义")) if isinstance(raw.get("指标定义"), list) else None,
+    }
+
+
+def _legacy_report_snapshot(ctx: dict) -> dict:
+    """兼容旧实验：仅读取旧任务书上下文中已存在的配置字段，缺失项用安全默认值。"""
+    if not isinstance(ctx, dict):
+        ctx = {}
+    label = _as_text(ctx.get("项目类型"))
+    task_type = next((k for k, v in TASK_TYPE_LABELS.items() if v == label), "generic")
+    domain_raw = ctx.get("领域")
+    if isinstance(domain_raw, int) and not isinstance(domain_raw, bool) and 0 <= domain_raw < len(NAMES):
+        domain = domain_raw
+    elif task_type == "vision":
+        domain = 0
+    elif task_type == "acoustic":
+        domain = 1
+    else:
+        domain = 2
+    names = [str(n) for n in ctx.get("指标名称") or [] if str(n).strip()] if isinstance(ctx.get("指标名称"), list) else []
+    conds_raw = ctx.get("目标条件")
+    if isinstance(conds_raw, list) and any(isinstance(c, dict) for c in conds_raw):
+        conditions = [copy.deepcopy(c) for c in conds_raw if isinstance(c, dict)]
+        condition_texts = None
+    else:
+        conditions = []
+        condition_texts = [str(c) for c in conds_raw if str(c).strip()] if isinstance(conds_raw, list) else None
+    return {
+        "project_name": _as_text(ctx.get("项目")),
+        "domain": domain,
+        "project_task_type": task_type,
+        "project_metric_names": names,
+        "project_info": _as_list(ctx.get("项目信息")),
+        "base_metrics": _as_list(ctx.get("项目基线指标")),
+        "goal_name": _as_text(ctx.get("目标")),
+        "brief": _as_text(ctx.get("目标说明") or ctx.get("brief")),
+        "target": _as_list(ctx.get("指标")),
+        "conditions": conditions,
+        "condition_texts": condition_texts,
+        "tests": _as_list(ctx.get("测试集")),
+        "guide": _as_text(ctx.get("人工指导")),
+        "task_type": task_type,
+        "metric_names": names,
+        "metric_defs": None,
+    }
+
+
+def _report_snapshot_config(exp: Experiment) -> dict:
+    ctx = _prompt_context(exp)
+    raw = ctx.get("报告快照") if isinstance(ctx, dict) else None
+    if isinstance(raw, dict):
+        return _normalize_report_snapshot(raw)
+    return _legacy_report_snapshot(ctx)
+
+
+def _snapshot_guide(exp: Experiment) -> str:
+    """读取实验派发时任务书快照里的人工指导；当时没有则为空，绝不回退读取当前 goal.guide。"""
+    return _report_snapshot_config(exp).get("guide") or ""
+
+
+class _SnapshotConfigVersion:
+    def __init__(self, task_type: str, metric_names: list[str]):
+        self.task_type = task_type
+        self.metric_names = list(metric_names)
+
+
+class _SnapshotProject:
+    def __init__(self, cfg: dict, project_id):
+        self.id = project_id
+        self.name = cfg["project_name"]
+        self.domain = cfg["domain"]
+        self.base_metrics = list(cfg["base_metrics"])
+        self.task_type = cfg["project_task_type"]
+        self.metric_names = list(cfg["project_metric_names"])
+        self.info = list(cfg["project_info"])
+
+
+class _SnapshotGoal:
+    """报告渲染用的目标代理：配置字段全部来自任务书快照，不复用当前 goal / project 配置。"""
+
+    def __init__(self, cfg: dict, goal_id, project_id):
+        self.id = goal_id
+        self.project_id = project_id
+        self.config_version_id = 1
+        self.config_version = _SnapshotConfigVersion(cfg["task_type"], cfg["metric_names"])
+        self.project = _SnapshotProject(cfg, project_id)
+        self.name = cfg["goal_name"]
+        self.brief = cfg["brief"]
+        self.target = list(cfg["target"])
+        self.conditions = list(cfg["conditions"])
+        self.condition_texts = cfg.get("condition_texts")
+        self.tests = list(cfg["tests"])
+        self.guide = cfg["guide"]
+        self.snapshot_metric_defs = cfg.get("metric_defs")
+
+
+def _snapshot_goal(goal: Goal, exp: Experiment) -> _SnapshotGoal:
+    project_id = getattr(goal, "project_id", None)
+    if project_id is None:
+        project_id = getattr(getattr(goal, "project", None), "id", None)
+    return _SnapshotGoal(_report_snapshot_config(exp), getattr(goal, "id", None), project_id)
+
+
+def _report_condition_texts(goal) -> list[str]:
+    if goal.conditions:
+        return [condition_text(c) for c in goal.conditions if isinstance(c, dict)]
+    texts = getattr(goal, "condition_texts", None)
+    return list(texts) if texts is not None else []
+
+
+def _report_metric_defs(goal) -> list[dict]:
+    snap = getattr(goal, "snapshot_metric_defs", None)
+    if isinstance(snap, list) and snap:
+        return copy.deepcopy(snap)
+    return goal_metric_defs(goal)
+
+
+def _latest_best_serial(exps: list[Experiment], exp: Experiment | None = None) -> int:
+    serials = [e.serial for e in exps if e.result == "刷新最佳"]
+    if exp is not None and exp.result == "刷新最佳":
+        serials.append(exp.serial)
+    return max(serials) if serials else 0
+
+
 def _direction_label(goal: Goal, exp: Experiment, db: Session | None, idea: dict | None = None) -> str:
     """真实实验方向名：优先 dispatch idea 的 title/direction，其次任务书上下文的方向；
     都没有时显示「未指定方向」，不用 IDEAS 模板名。模拟实验仍返回领域方向表。"""
@@ -2058,6 +2250,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         from sqlalchemy.orm import object_session
 
         db = object_session(exp) or object_session(goal)
+    goal = _snapshot_goal(goal, exp)
     project = goal.project
     a = project.domain
     names = metric_names(goal)
@@ -2212,12 +2405,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     ]})
 
     target_parts = _target_criteria_text(goal)
-    cond_texts = [condition_text(c) for c in (goal.conditions or [])]
+    cond_texts = _report_condition_texts(goal)
     tests_src = exp.tests or goal.tests or []
     test_desc = "、".join(
         f"{test_parts(t)[0] or '未命名'}（{test_kind_label(test_kind(t))}）" for t in tests_src
     ) or "未登记"
-    guide_txt = (goal.guide or "").strip() or "未提供"
+    guide_txt = _snapshot_guide(exp) or "未提供"
     brief_txt = (goal.brief or "").strip() or "未提供"
     hyp_blocks = [
         {"type": "p", "text": f"实验目标：{goal.name}"},
@@ -2372,7 +2565,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         if int(exp.t or 0) > 0:
             result_blocks.append({"type": "progress", "value": prog, "stage": stage})
         if len(curve_points) >= 2:
-            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": goal.target[0]})
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": (goal.target[0] if goal.target else None)})
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     elif exp.metrics is None:
         tail_lines = [ln for ln in (exp.remote_log or "").splitlines() if ln.strip()][-10:]
@@ -2387,7 +2580,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     else:
         if len(curve_points) >= 2:
-            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": goal.target[0]})
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": (goal.target[0] if goal.target else None)})
         rows = _metric_comparison_rows(goal, exp, parent_vals)
         result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
         cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
@@ -2439,13 +2632,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
         down.sort(key=lambda e: e.serial)
         if exp.result == "刷新最佳":
-            if goal.top == exp.serial:
-                action = f"已更新 goal.top 为 EXP-{exp.serial}（goal.best 为本次指标 {fmt_metrics(goal, goal.best)}）；后续派发待协调者进行。"
-            else:
-                action = f"记录中 goal.top 当前为 {goal.top or '基线'}，与本次「刷新最佳」判定不一致，待核对；后续派发待协调者进行。"
+            action = (
+                f"本次实验判定为刷新最佳，已更新 goal.top 为 EXP-{exp.serial}"
+                f"（当时 goal.best 为本次指标 {fmt_metrics(goal, exp.metrics)}）；后续派发待协调者进行。"
+            )
         else:
-            top_txt = f"EXP-{goal.top}" if goal.top else "基线"
-            action = f"未更新 goal.top（当前为 {top_txt}）；后续动作待协调者派发。"
+            action = f"本次实验判定为「{exp.result or exp.state}」，未更新当时 goal.top；后续动作待协调者派发。"
         evidence_text = (
             f"知识库条目 {k_code}（{lesson_type}）"
             if entry is not None
@@ -2493,16 +2685,16 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
-        "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
+        "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {direction_label} · 实验报告",
-            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and _latest_best_serial(exps, exp) == exp.serial else None,
             "time": _fmt_remote_time(exp.remote_started_at), "duration": duration, "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
-            "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
+            "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
             "conditions": goal.conditions or [], "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
             "test_metrics": exp.test_metrics,
         },
@@ -2538,6 +2730,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         db = object_session(exp) or object_session(goal)
     if exp.env_id:
         return _build_real_report(goal, exp, exps, db=db)
+    goal = _snapshot_goal(goal, exp)
     project = goal.project
     a = project.domain
     names = metric_names(goal)
@@ -2652,7 +2845,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         {"type": "p", "text": f"成功标准（模拟模板）：同一模型版本在固定验证集上主指标优于来源方案（{names[0]} > {_ref_primary_text(goal, parent_vals)}），且其余项目目标不劣化；多指标必须由同一份实验结果同时满足，不能拼接不同实验的最好指标。"},
         {"type": "p", "text": "风险预判（模拟模板）：" + d["risk"]},
         {"type": "p", "text": "研究边界（模拟模板）：禁止修改测试集与指标计算脚本；禁止跨项目读取数据；只允许修改列出的文件及本方向配置；结果必须落盘到独立分支与独立工作目录，可追溯、可复现。"},
-    ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if goal.conditions else [])})
+    ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if (goal.conditions or getattr(goal, "condition_texts", None)) else [])})
     sim_param_kv = {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]}
     changes = experiment_trace.actual_changes(db, exp)
     if changes.get("available"):
@@ -2699,14 +2892,14 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     if live:
         result_blocks.append({"type": "p", "text": f"实验正在执行：{stage} · {prog}%。执行 Agent 正在按任务书训练并在完成后提交回报；下面是基于当前进度的模拟曲线。"})
         result_blocks.append({"type": "progress", "value": prog, "stage": stage})
-        result_blocks.append({"type": "curve", "metric": names[0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": goal.target[0]})
+        result_blocks.append({"type": "curve", "metric": names[0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": (goal.target[0] if goal.target else None)})
         result_blocks.append({"type": "p", "text": "实际指标将在实验 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
     elif exp.metrics is None:
         err = ERRORS[exp.serial % 4]
         result_blocks.append({"type": "failure", "title": "执行失败", "stage": "训练中" if exp.serial % 3 == 0 else "数据加载 / 初始化", "text": err + f"\n[Agent-{sl}] 实验进程退出，退出码 1；失败现场与日志已归档。"})
         result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
     else:
-        result_blocks.append({"type": "curve", "metric": names[0], "points": events, "target": goal.target[0]})
+        result_blocks.append({"type": "curve", "metric": names[0], "points": events, "target": (goal.target[0] if goal.target else None)})
         rows = _metric_comparison_rows(goal, exp, parent_vals)
         result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
         cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
@@ -2786,16 +2979,16 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         },
         "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
-        "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
+        "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
-            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and goal.top == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and _latest_best_serial(exps, exp) == exp.serial else None,
             "time": clock_t(exp.serial), "duration": dur_text(exp.serial), "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
-            "task_type": goal_task_type(goal), "metric_defs": goal_metric_defs(goal),
+            "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
             "conditions": goal.conditions or [], "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
             "test_metrics": exp.test_metrics,
         },

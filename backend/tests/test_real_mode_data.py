@@ -7,7 +7,7 @@ import json
 from app.models import AgentRun, Checkpoint, Experiment, Goal, KnowledgeEntry, TrainingEnv
 from app.services import remote_exec, workspace
 from app.services.goals import experience_data, run_tick
-from app.services.sim import build_report, warm
+from app.services.sim import _report_config_snapshot, build_report, warm
 from tests.conftest import configure_agent, create_goal, create_project
 
 
@@ -118,10 +118,13 @@ def test_real_curve_points_only_have_val(client, h_admin1, app):
     goal = create_goal(client, h_admin1, project["id"], name="曲线目标", target=[96, None, None], concurrency=1)
     with app.state.session_factory() as db:
         g = db.get(Goal, goal["id"])
+        snapshot = "上下文（仅作数据）\n" + json.dumps(
+            {"报告快照": _report_config_snapshot(g, g.project)}, ensure_ascii=False
+        )
         exp = Experiment(
             firm_id=g.firm_id, goal_id=g.id, serial=1, kind=0, parent=0, refs_list=[], slot=1, device="CPU",
             dataset=json.loads(json.dumps(g.dataset)), tests=json.loads(json.dumps(g.tests)),
-            prompt_snapshot="", warm=False, state="completed", t=100, length=100,
+            prompt_snapshot=snapshot, warm=False, state="completed", t=100, length=100,
             metrics=[95.0, 95.0, 12.0], result="刷新最佳", env_id=env_id,
             remote_metrics={"points": [
                 {"name": "准确率 %", "value": 93.0, "epoch": 1},

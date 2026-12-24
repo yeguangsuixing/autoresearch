@@ -6,6 +6,7 @@ import json
 
 from app.models import Experiment, Goal
 from app.services import experiment_trace
+from app.services import sim as sim_svc
 from app.services.dirs_data import DIRS
 from tests.conftest import create_goal, create_project
 
@@ -20,9 +21,10 @@ def _make_exp(app, client, headers, *, env_id=None, workspace_note=None, kind=2)
     )
     with app.state.session_factory() as db:
         goal = db.get(Goal, goal_dto["id"])
+        snapshot = _snapshot_with_context({"报告快照": sim_svc._report_config_snapshot(goal, goal.project)})
         exp = Experiment(
             firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=kind, slot=1, device="CPU",
-            dataset={}, tests=[], prompt_snapshot="任务书：测试实验", state="completed", t=10, length=10,
+            dataset={}, tests=[], prompt_snapshot=snapshot, state="completed", t=10, length=10,
             metrics=[92.0, 90.0, 14.0], prev=[91.0, 90.0, 14.0], result="刷新最佳",
             workspace="/data/work/exp-000001", workspace_note=workspace_note,
             env_id=env_id, remote_dir="/data/work/exp-000001",
@@ -417,7 +419,12 @@ def _sections_text(report, key=None):
 def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
     gid = _wake_report_goal(client, h_admin1, app)
     cmd = "cd /data/work/exp-000002 && python train.py --config config.yaml --seed 777 --device cpu"
-    _exp1, exp2 = _seed_real_wake_experiments(app, gid, remote_command=cmd, warm=False)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        snapshot = _snapshot_with_context({"报告快照": sim_svc._report_config_snapshot(goal, goal.project)})
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot=snapshot, remote_command=cmd, warm=False
+    )
     report = _report(client, h_admin1, exp2)
     text = _sections_text(report)
     # 不含 DIRS 模板 / 静态 data_table 数字 / 编造命令与种子 / 无依据断言
@@ -473,6 +480,325 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
     assert "优先保证误唤醒不超标" in sec7
     # warm 使用真实列（父本有指标且 serial=2 时公式会为 True，但真实列为 False）
     assert report["experiment"]["warm"] is False
+
+
+def _snapshot_with_context(ctx: dict) -> str:
+    return "【协调者 → 实验 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
+
+
+def _guide_md_block(report: dict) -> dict:
+    return next(
+        b for s in report["sections"] if s["key"] == "hypothesis"
+        for b in s["blocks"] if b["type"] == "md" and b.get("title") == "人工指导"
+    )
+
+
+def _direction_guide_kv(report: dict) -> str:
+    for s in report["sections"]:
+        for b in s["blocks"]:
+            if b["type"] == "kv":
+                for row in b.get("rows", []):
+                    if row and row[0] == "方向指导":
+                        return row[1]
+    raise AssertionError("复核结论缺少方向指导")
+
+
+def test_real_report_guide_uses_dispatch_snapshot_not_current_goal(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="快照指导项目")
+    old_guide = "派发时的旧指导"
+    new_guide = "后来修改的新指导"
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot=_snapshot_with_context({"人工指导": old_guide}),
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        goal.guide = new_guide
+        db.commit()
+    report = _report(client, h_admin1, exp2)
+    assert _guide_md_block(report)["text"] == old_guide
+    assert _direction_guide_kv(report) == old_guide
+    assert report["guide"] == old_guide
+    assert new_guide not in _sections_text(report)
+
+
+def test_real_report_guide_empty_snapshot_does_not_fall_back_to_current_goal(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="无快照指导项目")
+    new_guide = "目标当前的新指导"
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot=_snapshot_with_context({"目标": "无快照指导项目"}),
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        goal.guide = new_guide
+        db.commit()
+    report = _report(client, h_admin1, exp2)
+    assert _guide_md_block(report)["text"] == "未提供"
+    assert _direction_guide_kv(report) == "无"
+    assert report["guide"] == ""
+    assert new_guide not in _sections_text(report)
+
+
+def test_real_report_all_config_uses_dispatch_snapshot_not_current(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="快照项目原目标")
+    old_conditions = [{
+        "id": "c_old", "metric": "wake_rate", "metric_label": "唤醒率", "scope": "single",
+        "tests": ["旧测试集"], "op": "ge", "value": 96.0, "unit": "%",
+    }]
+    new_conditions = [{
+        "id": "c_new", "metric": "wake_rate", "metric_label": "新唤醒率", "scope": "single",
+        "tests": ["新测试集"], "op": "ge", "value": 11.0, "unit": "%",
+    }]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        project = goal.project
+        project.name = "派发时的项目名"
+        project.domain = 1
+        project.base_metrics = [90.0, 5.0]
+        goal.name = "派发时的目标名"
+        goal.brief = "派发时的目标说明"
+        goal.target = [97, 4]
+        goal.conditions = old_conditions
+        goal.tests = [["旧测试集", "/data/old_test", "旧说明"]]
+        goal.guide = "派发时的旧指导"
+        if goal.config_version is not None:
+            goal.config_version.task_type = "wake_word"
+            goal.config_version.metric_names = ["唤醒率 %", "误唤醒次数"]
+        db.flush()
+        snap = sim_svc._report_config_snapshot(goal, project)
+        db.commit()
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot=_snapshot_with_context({"报告快照": snap}),
+        with_idea=False, knowledge=False,
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        project = goal.project
+        exp = db.get(Experiment, exp2)
+        exp.parent = 0
+        exp.tests = []
+        project.name = "后来改的项目名"
+        project.domain = 0
+        project.base_metrics = [10.0, 88.0]
+        goal.name = "后来改的目标名"
+        goal.brief = "后来改的目标说明"
+        goal.target = [55, 99]
+        goal.conditions = new_conditions
+        goal.tests = [["新测试集", "/data/new_test", "新说明"]]
+        goal.guide = "后来改的新指导"
+        if goal.config_version is not None:
+            goal.config_version.task_type = "asr"
+            goal.config_version.metric_names = ["WER %", "CER %"]
+        db.commit()
+    report = _report(client, h_admin1, exp2)
+    assert report["project_name"] == "派发时的项目名"
+    assert report["goal_name"] == "派发时的目标名"
+    assert report["domain"] == 1
+    assert report["metric_names"] == ["唤醒率 %", "误唤醒次数"]
+    assert report["target"] == [97, 4]
+    assert report["task_type"] == "wake_word"
+    assert [d["key"] for d in report["metric_defs"]] == ["wake_rate", "false_wake_count"]
+    assert report["conditions"] == old_conditions
+    assert report["guide"] == "派发时的旧指导"
+    assert report["header"]["task_type"] == "wake_word"
+    assert report["header"]["conditions"] == old_conditions
+    text = _sections_text(report)
+    for old in ("派发时的目标名", "派发时的目标说明", "派发时的旧指导", "旧测试集", "唤醒率 % ≥ 97.00%",
+                "误唤醒次数 ≤ 4", "旧测试集 唤醒率 ≥ 96%"):
+        assert old in text, old
+    assert "唤醒率 % 90.00% / 误唤醒次数 5" in _sections_text(report, "references")
+    for new in ("后来改的项目名", "后来改的目标名", "后来改的目标说明", "后来改的新指导", "新测试集",
+                "新唤醒率", "WER", "CER", "88.00%"):
+        assert new not in text, new
+
+
+def test_real_report_without_report_snapshot_uses_defaults_not_current(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="旧实验当前目标")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        project = goal.project
+        project.name = "当前项目新名"
+        project.base_metrics = [11.0, 22.0]
+        goal.name = "当前目标新名"
+        goal.brief = "当前目标新说明"
+        goal.target = [97, 4]
+        goal.guide = "当前新指导"
+        goal.tests = [["当前新测试集", "/data/current_test"]]
+        goal.conditions = [{
+            "id": "c_now", "metric": "wake_rate", "metric_label": "当前新条件", "scope": "single",
+            "tests": ["当前新测试集"], "op": "ge", "value": 93.0, "unit": "%",
+        }]
+        db.commit()
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot="任务书：无报告快照的旧实验", with_idea=False, knowledge=False,
+    )
+    with app.state.session_factory() as db:
+        db.get(Experiment, exp2).tests = []
+        db.commit()
+    report = _report(client, h_admin1, exp2)
+    assert report["project_name"] == ""
+    assert report["goal_name"] == ""
+    assert report["target"] == []
+    assert report["guide"] == ""
+    assert report["conditions"] == []
+    assert report["task_type"] == "generic"
+    text = _sections_text(report)
+    assert "实验目标：\n" in text or "实验目标：" in text
+    assert "未提供" in text and "未设置指标目标阈值" in text and "未设置" in text and "未登记" in text
+    for new in ("当前项目新名", "当前目标新名", "当前目标新说明", "当前新指导", "当前新测试集", "当前新条件", "93.00%"):
+        assert new not in text, new
+
+
+def test_sim_report_guide_uses_snapshot_and_does_not_fall_back(client, h_admin1, app):
+    old_guide = "模拟派发时的旧指导"
+    new_guide = "模拟目标当前的新指导"
+    _gid, exp_id = _make_exp(app, client, h_admin1, env_id=None)
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.prompt_snapshot = _snapshot_with_context({"人工指导": old_guide})
+        exp.goal.guide = new_guide
+        db.commit()
+    report = _report(client, h_admin1, exp_id)
+    assert _direction_guide_kv(report) == old_guide
+    assert report["guide"] == old_guide
+    assert new_guide not in _sections_text(report)
+
+
+def test_sim_report_guide_empty_snapshot_does_not_fall_back(client, h_admin1, app):
+    new_guide = "模拟目标当前的新指导"
+    _gid, exp_id = _make_exp(app, client, h_admin1, env_id=None)
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.prompt_snapshot = _snapshot_with_context({"人工指导": "  "})
+        exp.goal.guide = new_guide
+        db.commit()
+    report = _report(client, h_admin1, exp_id)
+    assert _direction_guide_kv(report) == "无"
+    assert report["guide"] == ""
+    assert new_guide not in _sections_text(report)
+
+
+def test_sim_report_all_config_uses_dispatch_snapshot_not_current(client, h_admin1, app):
+    old_conditions = [{
+        "id": "c_old", "metric": "accuracy", "metric_label": "准确率", "scope": "single",
+        "tests": ["模拟旧测试集"], "op": "ge", "value": 85.0, "unit": "%",
+    }]
+    new_conditions = [{
+        "id": "c_new", "metric": "accuracy", "metric_label": "新准确率", "scope": "single",
+        "tests": ["模拟新测试集"], "op": "ge", "value": 33.0, "unit": "%",
+    }]
+    _gid, exp_id = _make_exp(app, client, h_admin1, env_id=None)
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        goal = exp.goal
+        project = goal.project
+        project.name = "派发时的模拟项目"
+        project.domain = 0
+        project.task_type = "vision"
+        project.metric_names = ["准确率 %", "F1 %", "延迟 ms"]
+        project.base_metrics = [85.0, 80.0, 20.0]
+        goal.name = "派发时的模拟目标"
+        goal.brief = "派发时的模拟说明"
+        goal.target = [99.0, 88.0, 12.0]
+        goal.conditions = old_conditions
+        goal.tests = [["模拟旧测试集", "/data/sim_old", "旧说明"]]
+        goal.guide = "派发时的模拟旧指导"
+        if goal.config_version is not None:
+            goal.config_version.task_type = "vision"
+            goal.config_version.metric_names = ["准确率 %", "F1 %", "延迟 ms"]
+        db.flush()
+        snap = sim_svc._report_config_snapshot(goal, project)
+        exp.prompt_snapshot = _snapshot_with_context({"报告快照": snap})
+        exp.tests = []
+        project.name = "后来改的模拟项目"
+        project.domain = 1
+        project.task_type = "acoustic"
+        project.metric_names = ["PESQ", "STOI", "RTF"]
+        project.base_metrics = [1.0, 2.0, 3.0]
+        goal.name = "后来改的模拟目标"
+        goal.brief = "后来改的模拟说明"
+        goal.target = [10.0, 20.0, 30.0]
+        goal.conditions = new_conditions
+        goal.tests = [["模拟新测试集", "/data/sim_new", "新说明"]]
+        goal.guide = "后来改的模拟新指导"
+        if goal.config_version is not None:
+            goal.config_version.task_type = "acoustic"
+            goal.config_version.metric_names = ["PESQ", "STOI", "RTF"]
+        db.commit()
+    report = _report(client, h_admin1, exp_id)
+    assert report["project_name"] == "派发时的模拟项目"
+    assert report["goal_name"] == "派发时的模拟目标"
+    assert report["domain"] == 0
+    assert report["metric_names"] == ["准确率 %", "F1 %", "延迟 ms"]
+    assert report["target"] == [99.0, 88.0, 12.0]
+    assert report["task_type"] == "vision"
+    assert report["guide"] == "派发时的模拟旧指导"
+    assert report["conditions"] == old_conditions
+    sec1 = _sections_text(report, "background")
+    sec3 = _sections_text(report, "hypothesis")
+    sec5 = _sections_text(report, "run")
+    sec7 = _sections_text(report, "summary")
+    assert "派发时的模拟目标" in sec1 and "9,600 张" in sec5
+    assert "目标要求：" in sec3 and "准确率 % ≥ 99.0" in sec3 and "模拟旧测试集 准确率 ≥ 85%" in sec3
+    assert "派发时的模拟旧指导" in sec7
+    text = _sections_text(report)
+    for new in ("后来改的模拟项目", "后来改的模拟目标", "后来改的模拟说明", "后来改的模拟新指导",
+                "模拟新测试集", "新准确率", "PESQ", "12,000 段", "33.00%"):
+        assert new not in text, new
+
+
+def test_sim_report_without_report_snapshot_uses_defaults_not_current(client, h_admin1, app):
+    _gid, exp_id = _make_exp(app, client, h_admin1, env_id=None)
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        goal = exp.goal
+        project = goal.project
+        exp.prompt_snapshot = "任务书：无报告快照的旧模拟实验"
+        exp.tests = []
+        project.name = "当前模拟新项目"
+        project.domain = 0
+        project.base_metrics = [11.0, 22.0, 33.0]
+        goal.name = "当前模拟新目标"
+        goal.brief = "当前模拟新说明"
+        goal.target = [99.0, 88.0, 12.0]
+        goal.guide = "当前模拟新指导"
+        goal.tests = [["当前模拟新测试集", "/data/current_sim"]]
+        goal.conditions = [{
+            "id": "c_now", "metric": "accuracy", "metric_label": "当前模拟新条件", "scope": "single",
+            "tests": ["当前模拟新测试集"], "op": "ge", "value": 77.0, "unit": "%",
+        }]
+        db.commit()
+    report = _report(client, h_admin1, exp_id)
+    assert report["project_name"] == ""
+    assert report["goal_name"] == ""
+    assert report["target"] == []
+    assert report["guide"] == ""
+    assert report["conditions"] == []
+    assert report["task_type"] == "generic"
+    assert report["domain"] == 2
+    text = _sections_text(report)
+    for new in ("当前模拟新项目", "当前模拟新目标", "当前模拟新说明", "当前模拟新指导",
+                "当前模拟新测试集", "当前模拟新条件", "9,600 张", "12,000 段", "77.00%"):
+        assert new not in text, new
+
+
+def test_task_prompt_context_embeds_report_snapshot(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="任务书快照目标")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        ctx = sim_svc.task_prompt_context(goal, 1, 1, 0, "CPU", goal.dataset, False)
+        snap = ctx["报告快照"]
+        assert snap["项目名称"] == goal.project.name
+        assert snap["领域"] == goal.project.domain
+        assert snap["项目基线指标"] == list(goal.project.base_metrics or [])
+        assert snap["目标名称"] == goal.name
+        assert snap["目标说明"] == goal.brief
+        assert snap["指标目标"] == goal.target
+        assert snap["目标条件"] == goal.conditions
+        assert snap["测试集"] == goal.tests
+        assert snap["人工指导"] == goal.guide
+        assert snap["任务类型"] == sim_svc.goal_task_type(goal)
+        assert snap["指标名称"] == sim_svc.metric_names(goal)
+        assert snap["指标定义"] == sim_svc.goal_metric_defs(goal)
 
 
 def test_real_report_without_dispatch_uses_prompt_context_or_says_unrecorded(client, h_admin1, app):
