@@ -3536,7 +3536,10 @@ def coordinator_dispatch(
                 ctx_text,
                 "",
                 DISPATCH_SCHEMA_HINT.replace("{directions}", "、".join(IDEAS[domain])),
-                '根据目标及实验事件决定是否派发。若需等待其他实验、资源或人工澄清，只返回 {"action":"wait","reason":"具体原因"}；否则返回上述方案。',
+                '根据目标及实验事件决定是否派发。只有在存在具体阻塞时才返回 {"action":"wait","reason":"具体原因"}：'
+                '资源或槽位被占用/冻结、需要人工澄清、或必须先等某个在途实验的结论才能决定方向；'
+                'reason 必须点名具体实验序号或资源。若当前有空闲槽位且存在可检验的下一步方向，必须返回上述方案，'
+                '不得仅因为“已有实验在跑”或“想先观察”而暂缓。',
             ]
         )
         return [

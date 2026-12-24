@@ -194,3 +194,21 @@ def test_redispatch_rejects_other_firm(client, h_admin1, h_admin2, app):
     )
     r = client.post(f"/api/v1/experiments/{exp_id}/redispatch", headers=h_admin2)
     assert r.status_code in (403, 404)
+
+
+def test_redispatch_reports_specific_blockers(client, h_admin1, app):
+    _, goal = _goal(client, h_admin1, "重派阻塞项目")
+    _set_goal_state(app, goal["id"], "研究中", serial=1)
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        g.held = [1]
+        db.commit()
+    exp_id = _add_exp(
+        app, goal["id"], serial=1, state="interrupted", result="中断",
+        note="服务重启：实验尚未提交，本次实验未启动", launch_state="preparing",
+    )
+    r = client.post(f"/api/v1/experiments/{exp_id}/redispatch", headers=h_admin1)
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail.startswith("未派发：")
+    assert "没有可用槽位" in detail and "冻结" in detail
