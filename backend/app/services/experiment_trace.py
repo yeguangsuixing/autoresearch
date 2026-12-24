@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.db.base import local_str, utcnow
 from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, Project
 
-EVENT_TYPES = ("user", "assistant", "tool_call", "tool_result", "compaction", "error", "status")
+EVENT_TYPES = ("user", "assistant", "reasoning", "tool_call", "tool_result", "compaction", "error", "status")
 
 
 def _independent(db: Session) -> Session:

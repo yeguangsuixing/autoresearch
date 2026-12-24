@@ -105,3 +105,50 @@ describe('ExperimentOpsDialog 停止原因', () => {
     expect(box.text()).toContain('服务重启')
   })
 })
+
+describe('ExperimentOpsDialog 工作目录模式', () => {
+  it('展示实际模式、配置模式、路径与复制统计', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      ...OPS,
+      workspace: {
+        mode: 'copy',
+        requested: 'auto',
+        source: '/data/ref-project',
+        copied: 12,
+        bytes: 2048,
+        base_commit: '',
+        path: '/data/orbit/p1/g2/exp-000811',
+        recorded: true,
+      },
+    } as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    const box = wrapper.find('[data-testid="exp-ops-workspace"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('copy（复制）')
+    expect(box.text()).toContain('auto')
+    expect(box.text()).toContain('/data/orbit/p1/g2/exp-000811')
+    expect(box.text()).toContain('12 个文件')
+    expect(box.text()).toContain('2.00 KB')
+  })
+
+  it('旧实验未记录模式时显示未记录', async () => {
+    vi.mocked(api.get).mockResolvedValue(OPS as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    const box = wrapper.find('[data-testid="exp-ops-workspace"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('未记录')
+    expect(box.text()).toContain('该实验创建较早')
+  })
+})

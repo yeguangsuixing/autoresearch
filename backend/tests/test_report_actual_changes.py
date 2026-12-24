@@ -93,16 +93,16 @@ def test_report_plan_uses_actual_tool_changes(client, h_admin1, app):
     text = _plan_text(blocks)
     # 首段说明来自实际工具调用记录
     assert any(b["type"] == "p" and "实际工具调用记录" in b["text"] for b in blocks)
-    # 文件摘要列表
-    lst = next(b for b in blocks if b["type"] == "list")
-    assert "修改 config.yaml（1 次修改，+1 / −1 行）" in lst["items"]
-    assert "新建 orbit_metrics.py（2 行）" in lst["items"]
-    assert any(item.startswith("失败：修改 train.py（文件不存在：train.py）") for item in lst["items"])
-    # 真实 diff 行
-    diff = next(b for b in blocks if b["type"] == "diff")
-    assert diff["lines"][:3] == ["# config.yaml", "-lr: 0.001", "+lr: 0.0005"]
-    assert "# orbit_metrics.py" in diff["lines"]
-    assert "+import json" in diff["lines"] and "+print('metrics')" in diff["lines"]
+    # 只给改动概况 + 审阅入口，不再罗列文件与 diff
+    assert not any(b["type"] == "list" for b in blocks)
+    assert not any(b["type"] == "diff" for b in blocks)
+    summary_p = next(b for b in blocks if b["type"] == "p" and "改动 2 个文件" in b["text"])
+    assert "1 项失败" in summary_p["text"]
+    assert "展开变更审阅" in summary_p["text"]
+    review = next(b for b in blocks if b["type"] == "review")
+    assert "逐文件改动" in review["text"]
+    # 变更明细不再出现在报告区块里（Prompt 快照本身不含 diff 行）
+    assert not any("lr: 0.001" in str(b.get("lines") or []) for b in blocks)
     # 真实命令（失败标记）
     log = next(b for b in blocks if b["type"] == "log")
     assert log["title"] == "执行过的命令（run_bash）"
@@ -643,8 +643,9 @@ def test_real_report_without_report_snapshot_uses_defaults_not_current(client, h
         db.get(Experiment, exp2).tests = []
         db.commit()
     report = _report(client, h_admin1, exp2)
-    assert report["project_name"] == ""
-    assert report["goal_name"] == ""
+    # 标题身份字段在无报告快照时回退到当前真实名称
+    assert report["project_name"] == "当前项目新名"
+    assert report["goal_name"] == "当前目标新名"
     assert report["target"] == []
     assert report["guide"] == ""
     assert report["conditions"] == []
@@ -652,8 +653,43 @@ def test_real_report_without_report_snapshot_uses_defaults_not_current(client, h
     text = _sections_text(report)
     assert "实验目标：\n" in text or "实验目标：" in text
     assert "未提供" in text and "未设置指标目标阈值" in text and "未设置" in text and "未登记" in text
-    for new in ("当前项目新名", "当前目标新名", "当前目标新说明", "当前新指导", "当前新测试集", "当前新条件", "93.00%"):
+    # 当前名称只用于标题字段，不进入报告正文
+    for new in ("当前项目新名", "当前目标新名"):
         assert new not in text, new
+    for new in ("当前目标新说明", "当前新指导", "当前新测试集", "当前新条件", "93.00%"):
+        assert new not in text, new
+
+
+def test_real_report_snapshot_empty_project_name_falls_back_to_current(client, h_admin1, app):
+    gid = _wake_report_goal(client, h_admin1, app, name="空快照项目原目标")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        project = goal.project
+        project.name = "派发时的项目名"
+        project.domain = 1
+        goal.name = "派发时的目标名"
+        db.flush()
+        snap = sim_svc._report_config_snapshot(goal, project)
+        snap["项目名称"] = ""
+        db.commit()
+    _exp1, exp2 = _seed_real_wake_experiments(
+        app, gid, prompt_snapshot=_snapshot_with_context({"报告快照": snap}),
+        with_idea=False, knowledge=False,
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        project = goal.project
+        db.get(Experiment, exp2).tests = []
+        project.name = "当前真实项目名"
+        goal.name = "当前真实目标名"
+        db.commit()
+    report = _report(client, h_admin1, exp2)
+    assert report["project_name"] == "当前真实项目名"
+    assert report["goal_name"] == "派发时的目标名"
+    assert report["domain"] == 1
+    text = _sections_text(report)
+    assert "当前真实项目名" not in text
+    assert "当前真实目标名" not in text
 
 
 def test_sim_report_guide_uses_snapshot_and_does_not_fall_back(client, h_admin1, app):
@@ -776,15 +812,19 @@ def test_sim_report_without_report_snapshot_uses_defaults_not_current(client, h_
         }]
         db.commit()
     report = _report(client, h_admin1, exp_id)
-    assert report["project_name"] == ""
-    assert report["goal_name"] == ""
+    # 标题身份字段在无报告快照时回退到当前真实名称
+    assert report["project_name"] == "当前模拟新项目"
+    assert report["goal_name"] == "当前模拟新目标"
     assert report["target"] == []
     assert report["guide"] == ""
     assert report["conditions"] == []
     assert report["task_type"] == "generic"
     assert report["domain"] == 2
     text = _sections_text(report)
-    for new in ("当前模拟新项目", "当前模拟新目标", "当前模拟新说明", "当前模拟新指导",
+    # 当前名称只用于标题字段，不进入报告正文
+    for new in ("当前模拟新项目", "当前模拟新目标"):
+        assert new not in text, new
+    for new in ("当前模拟新说明", "当前模拟新指导",
                 "当前模拟新测试集", "当前模拟新条件", "9,600 张", "12,000 段", "77.00%"):
         assert new not in text, new
 

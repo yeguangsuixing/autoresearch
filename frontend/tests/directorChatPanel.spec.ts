@@ -810,4 +810,71 @@ describe('DirectorChatPanel 上下文与压缩指标', () => {
     expect(wrapper.find('[data-testid="director-compression-summary-text"]').text()).toBe('Done 事件摘要正文')
     wrapper.unmount()
   })
+
+  it('思考过程：历史消息 reasoning 折叠展示，旧消息不显示空块', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        messages: [
+          { id: 21, role: 'assistant', content: '结论正文', reasoning: '先对比最近实验。\n再检查指标口径。', tools: [], created_at: '2026-12-24 10:00:00' },
+          { id: 22, role: 'assistant', content: '旧消息', tools: [], created_at: '2026-12-24 10:01:00' },
+        ],
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    const blocks = wrapper.findAll('[data-testid="reasoning-block"]')
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0].find('[data-testid="reasoning-text"]').text()).toContain('先对比最近实验。')
+    expect(blocks[0].attributes('open')).toBeUndefined()
+    const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs[0].find('[data-testid="reasoning-block"]').exists()).toBe(true)
+    expect(msgs[1].find('[data-testid="reasoning-block"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('思考过程：流式 reasoning 事件显示思考中，只有思考时不显示“正在思考…”，结束后清空流式区', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      if (getCalls === 1) return Promise.resolve(history({ messages: [] }))
+      return Promise.resolve(
+        history({
+          messages: [
+            { id: 31, role: 'assistant', content: '最终回答', reasoning: '先看数据分布。', tools: [], created_at: '2026-12-24 10:05:00' },
+          ],
+        }),
+      )
+    })
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('分析一下')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').text()).toContain('正在思考')
+    onEvent!({ type: 'reasoning', delta: '先看数据' })
+    onEvent!({ type: 'reasoning', delta: '分布。' })
+    await flushPromises()
+    const block = wrapper.find('[data-testid="director-chat-streaming"] [data-testid="reasoning-block"]')
+    expect(block.exists()).toBe(true)
+    expect(block.find('[data-testid="reasoning-text"]').text()).toBe('先看数据分布。')
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').text()).not.toContain('正在思考')
+
+    onEvent!({ type: 'text', text: '最终' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-stream-text"]').text()).toContain('最终')
+    onEvent!({ type: 'done', message: { id: 31, role: 'assistant', content: '最终回答', reasoning: '先看数据分布。', tools: [], created_at: '2026-12-24 10:05:00' } })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="director-chat-msg"] [data-testid="reasoning-block"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })

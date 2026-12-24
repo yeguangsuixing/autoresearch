@@ -690,6 +690,7 @@ export interface ProjectTestsCheck {
 export type ExperimentAgentEventType =
   | 'user'
   | 'assistant'
+  | 'reasoning'
   | 'tool_call'
   | 'tool_result'
   | 'compaction'
@@ -702,7 +703,7 @@ export interface ExperimentAgentEvent {
   seq: number
   type: ExperimentAgentEventType
   ts?: string
-  /** user / assistant / compaction / error / status 事件的文本内容 */
+  /** user / assistant / reasoning / compaction / error / status 事件的文本内容 */
   content?: string
   /** tool_call / tool_result 的调用 id，用于成对合并 */
   call_id?: string
@@ -808,6 +809,7 @@ export interface ChatMessage {
   id: number | null
   role: string
   content: string
+  reasoning?: string
   tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string }[]
   pending?: boolean
   queued?: boolean

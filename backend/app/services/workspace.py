@@ -511,6 +511,7 @@ def _create_remote_workspace(db: Session, settings: Settings | None, *, project:
     exp.remote_dir = workspace
     if exp.env_id is None:
         exp.env_id = env.id
+    stats["requested"] = requested
     return workspace, stats
 
 def create_experiment_workspace(db: Session, settings: Settings | None, *, project: Project, goal: Goal,
@@ -531,6 +532,8 @@ def create_experiment_workspace(db: Session, settings: Settings | None, *, proje
     ws.mkdir(parents=True, exist_ok=True)
     source = training_dir_for(db, project.owner_id)
     seed = seed_from_source(ws, source)
+    seed["mode"] = "local"
+    seed["requested"] = "sim"
     write_manifest(ws, project=project, goal=goal, exp=exp, idea=idea, seed=seed, source=source)
     exp.workspace = str(ws)
     return ws, seed

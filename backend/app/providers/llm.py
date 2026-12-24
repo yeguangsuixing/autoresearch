@@ -107,6 +107,40 @@ def content_text(content) -> str:
     return "" if content is None else str(content)
 
 
+def reasoning_text(value) -> str:
+    """从 OpenAI 兼容的思考字段（reasoning_content / reasoning / thinking）提取纯文本。
+
+    值可能是字符串，也可能是 list/dict（如 [{"type": "text", "text": "..."}]、{"content": "..."}），
+    无法提取时返回空字符串，绝不影响正文与工具调用解析。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(reasoning_text(item) for item in value)
+    if isinstance(value, dict):
+        for key in ("text", "thinking", "reasoning_content", "reasoning", "content", "value", "summary", "delta"):
+            if value.get(key) is not None:
+                got = reasoning_text(value.get(key))
+                if got:
+                    return got
+        return ""
+    return ""
+
+
+def delta_reasoning(obj) -> str:
+    """从 delta / message 对象提取思考文本：兼容 reasoning_content / reasoning / thinking。"""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        if key in obj:
+            text = reasoning_text(obj.get(key))
+            if text:
+                return text
+    return ""
+
+
 def parse_json_object(text: str) -> dict:
     raw = (text or "").strip()
     if not raw:
@@ -222,6 +256,7 @@ class LLMClient:
         if not isinstance(message, dict):
             raise LLMError("响应格式异常：缺少 choices[0].message")
         text = content_text(message.get("content"))
+        reasoning = delta_reasoning(message)
         tool_calls: list[dict] = []
         for i, tc in enumerate(message.get("tool_calls") or []):
             if not isinstance(tc, dict):
@@ -236,11 +271,14 @@ class LLMClient:
             })
         if not text.strip() and not tool_calls:
             raise empty_content_error(choices[0].get("finish_reason"))
+        if reasoning:
+            yield "reasoning", reasoning
         if text:
             yield "text", text
         yield "done", {
             "content": text,
             "tool_calls": tool_calls,
+            "reasoning": reasoning,
             "model": str(data.get("model") or self.model),
             "finish_reason": choices[0].get("finish_reason"),
         }
@@ -269,6 +307,7 @@ class LLMClient:
             yield from self._yield_json_completion(data)
             return
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         calls: dict[int, dict] = {}
         model = self.model
         finish_reason = None
@@ -305,6 +344,10 @@ class LLMClient:
             delta = choice.get("delta") or choice.get("message") or {}
             if not isinstance(delta, dict):
                 continue
+            reasoning_delta = delta_reasoning(delta)
+            if reasoning_delta:
+                reasoning_parts.append(reasoning_delta)
+                yield "reasoning", reasoning_delta
             text = content_text(delta.get("content"))
             if text:
                 content_parts.append(text)
@@ -336,6 +379,7 @@ class LLMClient:
                 yield from self._yield_json_completion(data)
                 return
         content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
         tool_calls = [
             {
                 "id": calls[i]["id"] or f"call_{i + 1}",
@@ -350,6 +394,7 @@ class LLMClient:
         yield "done", {
             "content": content,
             "tool_calls": tool_calls,
+            "reasoning": reasoning,
             "model": model,
             "finish_reason": finish_reason,
         }
@@ -407,7 +452,12 @@ class LLMClient:
             started = False
             try:
                 for kind, data in self._stream_once(url, payload):
-                    if kind == "text":
+                    if kind == "reasoning":
+                        if data:
+                            # 已向调用方推送过思考内容：后续失败不再重试，避免重复推送
+                            started = True
+                            yield "reasoning", data
+                    elif kind == "text":
                         if data:
                             started = True
                             yield "text", data
@@ -461,6 +511,7 @@ class LLMClient:
             raise empty_content_error(choices[0].get("finish_reason"))
         return {
             "content": text,
+            "reasoning": delta_reasoning(message),
             "model": str(data.get("model") or self.model),
             "usage": data.get("usage") or {},
             "finish_reason": choices[0].get("finish_reason"),

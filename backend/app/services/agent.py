@@ -2861,6 +2861,24 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
     return sys_tokens + hist_tokens
 
 
+def _compaction_client(llm: LLMClient) -> LLMClient:
+    """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。"""
+    if not all(hasattr(llm, key) for key in ("base_url", "api_key", "model", "timeout")):
+        # 测试替身或自定义客户端：无法重建时保持原对象（真实请求仍由调用方保证关闭思考）
+        return llm
+    extra = dict(getattr(llm, "extra_body", {}) or {})
+    extra["enable_thinking"] = False
+    return LLMClient(
+        llm.base_url, llm.api_key, llm.model,
+        timeout=llm.timeout,
+        max_retries=0,
+        backoff_seconds=getattr(llm, "backoff_seconds", 0.5),
+        extra_body=extra,
+        transport=getattr(llm, "transport", None),
+        http_client=getattr(llm, "http_client", None),
+    )
+
+
 def _compact_draft_history(
     db: Session,
     user: User,
@@ -2905,13 +2923,14 @@ def _compact_draft_history(
     if not found:
         raise LLMError("未配置可用的模型，无法压缩对话上下文")
     llm, _cfg, opts = found
+    compaction_llm = _compaction_client(llm)
     prompt = (
         "请把下面的对话压缩成简洁的中文摘要，供后续对话继续使用。保留：用户已确认的项目档案字段与取值、"
         "约束与偏好、未解决的问题；不要编造。只输出摘要正文（不超过 400 字）。\n\n"
         + (f"【已有摘要】\n{prev_summary}\n\n" if prev_summary else "")
         + "【需要压缩的对话】\n" + piece
     )
-    res = llm.chat(
+    res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
         max_tokens=max_summary_tokens,
@@ -3100,12 +3119,16 @@ def draft_agent_turn(
             messages = build_messages()
             prompt_text = _prompt_text(messages)
             content = ""
+            reasoning = ""
             lead_trimmed = False
             try:
                 for kind, payload in client.chat_stream(
                     messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out
                 ):
-                    if kind == "text":
+                    if kind == "reasoning":
+                        reasoning += payload
+                        yield _sse_event("reasoning", delta=payload)
+                    elif kind == "text":
                         if not lead_trimmed:
                             # 部分思考型模型会在正文前输出若干换行，先去掉再流式展示
                             payload = payload.lstrip()
@@ -3118,7 +3141,7 @@ def draft_agent_turn(
                         final = payload
                 break
             except LLMError as exc:
-                if is_context_length_error(exc) and not content and stream_try == 1:
+                if is_context_length_error(exc) and not content and not reasoning and stream_try == 1:
                     # 上游报告上下文超限：把预算减半后重建提示再试一次
                     limit = max(384, limit // 2)
                     continue
@@ -3126,6 +3149,7 @@ def draft_agent_turn(
         if final is None:
             raise LLMError("模型流式响应意外结束")
         model_name = str(final.get("model") or cfg.model)
+        round_reasoning = reasoning or str(final.get("reasoning") or "")
         raw_calls = final.get("tool_calls") or []
         if not raw_calls:
             if not content.strip():
@@ -3134,7 +3158,10 @@ def draft_agent_turn(
             meta: dict = {"model": model_name, "latency_ms": latency_ms}
             if compacted_rounds:
                 meta["compacted"] = True
-            msgs.append({"role": "assistant", "content": content, "agent": meta})
+            assistant_msg: dict = {"role": "assistant", "content": content, "agent": meta}
+            if round_reasoning.strip():
+                assistant_msg["reasoning"] = round_reasoning
+            msgs.append(assistant_msg)
             queued_now = _claim_now()
             if queued_now:
                 # 模型已给出最终答复但用户又发了消息：保留本轮答复，带上新消息继续请求模型
@@ -3167,7 +3194,7 @@ def draft_agent_turn(
             })
         if not tool_calls:
             raise LLMError("模型返回了无法识别的工具调用")
-        msgs.append({
+        tool_assistant_msg: dict = {
             "role": "assistant",
             "content": content,
             "tool_calls": [
@@ -3180,7 +3207,10 @@ def draft_agent_turn(
                 for tc in tool_calls
             ],
             "agent": {"model": model_name, "latency_ms": int((time.perf_counter() - started) * 1000)},
-        })
+        }
+        if round_reasoning.strip():
+            tool_assistant_msg["reasoning"] = round_reasoning
+        msgs.append(tool_assistant_msg)
 
         # ask_user 放到最后处理：同批的 update_profile 先执行并写回结果
         ordered = [tc for tc in tool_calls if tc["name"] != "ask_user"] + [tc for tc in tool_calls if tc["name"] == "ask_user"]
@@ -3908,6 +3938,7 @@ def _compact_workspace_messages(
     切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整）。
     """
     keep = max(2, int(keep_recent))
+    compaction_llm = _compaction_client(llm)
     start = 2
     prev_summary = ""
     if (
@@ -3950,7 +3981,7 @@ def _compact_workspace_messages(
         + "【需要压缩的执行过程】\n"
         + piece
     )
-    res = llm.chat(
+    res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
         max_tokens=max_summary_tokens,
@@ -4336,16 +4367,22 @@ def experiment_workspace_agent(
             _compact_if_needed()
             final: dict | None = None
             content = ""
+            reasoning = ""
             for kind, payload in client.chat_stream(
                 messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry,
             ):
-                if kind == "text":
+                if kind == "reasoning":
+                    reasoning += payload
+                elif kind == "text":
                     content += payload
                 elif kind == "done":
                     final = payload
             if final is None:
                 raise LLMError("模型响应意外结束")
+            round_reasoning = reasoning or str(final.get("reasoning") or "")
+            if round_reasoning.strip():
+                experiment_trace.append_event(db, exp.id, "reasoning", content=round_reasoning)
             reply_text = (content or str(final.get("content") or "") or "").strip()
             if reply_text:
                 experiment_trace.append_event(db, exp.id, "assistant", content=reply_text)

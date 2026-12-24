@@ -1632,11 +1632,13 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
         ws_error: Exception | None = None
         try:
-            workspace_svc.create_experiment_workspace(
+            _, ws_stats = workspace_svc.create_experiment_workspace(
                 session, settings, project=project, goal=goal, exp=exp, idea=idea, env=real_env if real else None
             )
+            exp.workspace_stats = dict(ws_stats)
         except Exception as exc:  # noqa: BLE001 本地 OSError 与远端 RemoteError 等统一记录
             exp.workspace = None
+            exp.workspace_stats = None
             ws_error = exc
             _goal_log_insert(goal, f"实验工作目录创建失败 #{serial}：{exc}", dedupe=True)
         if real and ws_error is not None:
@@ -2003,29 +2005,27 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
 
 
 def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
-    """有 trace 时报告第四部分的真实改动区块（文件摘要 / diff / 命令）。"""
+    """有 trace 时报告第四部分：只给改动概况与审阅入口，具体文件与 diff 在变更审阅里看。"""
     blocks: list[dict] = [{
         "type": "p",
         "text": (
-            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成以下改动"
+            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成改动"
             "（来自实际工具调用记录）。"
         ),
     }]
-    items = [experiment_trace.summarize_file(f) for f in changes.get("files") or []]
-    for fail in changes.get("failed") or []:
-        label = "修改" if fail.get("tool") == "edit_file" else "写入"
-        reason = f"（{fail.get('reason')}）" if fail.get("reason") else ""
-        items.append(f"失败：{label} {fail.get('path') or '（未指定路径）'}{reason}")
-    if not items:
-        items = ["未修改文件，仅执行了命令/检查"]
-    blocks.append({"type": "list", "items": items})
-    diff_lines: list[str] = []
-    for f in changes.get("files") or []:
-        diff_lines.append(f"# {f.get('path') or ''}")
-        diff_lines.extend(f.get("lines") or [])
-    if diff_lines:
-        blocks.append({"type": "diff", "lines": diff_lines})
+    files = changes.get("files") or []
+    failed = changes.get("failed") or []
     commands = changes.get("commands") or []
+    parts = [f"改动 {len(files)} 个文件"]
+    if failed:
+        parts.append(f"{len(failed)} 项失败")
+    if commands:
+        parts.append(f"执行 {len(commands)} 条命令")
+    blocks.append({
+        "type": "p",
+        "text": "；".join(parts) + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
+    })
+    blocks.append({"type": "review", "text": "逐文件改动、diff 与审阅入口"})
     if commands:
         cmd_lines = [
             f"$ {c.get('command') or ''}" + ("" if c.get("ok") else "（失败）")
@@ -2341,8 +2341,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         from sqlalchemy.orm import object_session
 
         db = object_session(exp) or object_session(goal)
+    current_project_name = goal.project.name if goal.project is not None else ""
+    current_goal_name = goal.name
     goal = _snapshot_goal(goal, exp)
     project = goal.project
+    project_name = project.name or current_project_name
+    goal_name = goal.name or current_goal_name
     a = project.domain
     names = metric_names(goal)
     live = exp.state == "running"
@@ -2790,7 +2794,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             "remote_started_at": local_str(exp.remote_started_at),
             "remote_finished_at": local_str(exp.remote_finished_at),
         },
-        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "goal_id": goal.id, "project_id": project.id, "project_name": project_name, "goal_name": goal_name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
         "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],
@@ -2837,8 +2841,12 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         db = object_session(exp) or object_session(goal)
     if exp.env_id:
         return _build_real_report(goal, exp, exps, db=db)
+    current_project_name = goal.project.name if goal.project is not None else ""
+    current_goal_name = goal.name
     goal = _snapshot_goal(goal, exp)
     project = goal.project
+    project_name = project.name or current_project_name
+    goal_name = goal.name or current_goal_name
     a = project.domain
     names = metric_names(goal)
     d = DIRS[a][exp.kind]
@@ -3084,7 +3092,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             "note": exp.note, "prompt_snapshot": exp.prompt_snapshot,
             "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         },
-        "goal_id": goal.id, "project_id": project.id, "project_name": project.name, "goal_name": goal.name,
+        "goal_id": goal.id, "project_id": project.id, "project_name": project_name, "goal_name": goal_name,
         "domain": a, "metric_names": names, "target": goal.target, "guide": goal.guide,
         "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
         "conditions": goal.conditions or [],

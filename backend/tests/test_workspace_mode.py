@@ -153,6 +153,7 @@ def test_auto_falls_back_to_copy_and_never_uses_git_worktree(client, h_admin1, a
         app, client, h_admin1, workspace_mode="auto"
     )
     assert stats["mode"] == "copy" and stats["copied"] == 2
+    assert stats["requested"] == "auto"
     assert remote_dir == exp_workspace == exp_remote_dir
     assert not any("worktree add" in c for c in calls)
     assert any("fuse-overlayfs" in c for c in calls)
@@ -168,6 +169,7 @@ def test_explicit_worktree_still_uses_git_worktree(client, h_admin1, app, monkey
         app, client, h_admin1, workspace_mode="worktree"
     )
     assert stats["mode"] == "worktree" and stats["base_commit"] == "abc123"
+    assert stats["requested"] == "worktree"
     assert remote_dir == exp_workspace
     assert any("worktree add --detach" in c for c in calls)
     assert not any("ORBIT_SEED_COPIED" in c for c in calls)

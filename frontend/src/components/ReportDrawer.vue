@@ -169,6 +169,11 @@
                 </div>
               </template>
 
+              <div v-else-if="b.type === 'review'" class="review-block" data-testid="report-review-hint">
+                <p v-if="b.text" style="margin: 0 0 6px">{{ b.text }}</p>
+                <button class="primary small" data-testid="open-review" @click="emit('open-review', Number(currentId))">展开变更审阅 ↗</button>
+              </div>
+
               <div v-else-if="b.type === 'md'" class="md-block" :data-testid="'report-md-' + bi">
                 <h4 v-if="b.title">{{ b.title }}</h4>
                 <div class="md-body" v-html="renderMd(b.text || '')"></div>
@@ -714,6 +719,7 @@ function sound(noise: boolean, play = true) {
     padding: 8px 6px;
   }
 }
+.review-block { margin: 8px 0 10px; }
 .md-block h4 {
   margin: 8px 0 4px;
   font-size: 13.5px;

@@ -166,7 +166,7 @@ def test_start_experiment_dispatches_after_contract_ok(client, h_admin1, app, mo
     goal = create_goal(client, h_admin1, project["id"], name="已校验目标", concurrency=1)
     _set_goal_state(app, goal["id"], "研究中")
     _seed_plan(app, goal["id"])
-    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: (None, {}))
     monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **k: True)
     with app.state.session_factory() as db:
         user = db.get(User, _owner_id(app))
@@ -255,7 +255,7 @@ def test_resume_after_contract_fixed_dispatches(client, h_admin1, app, monkeypat
     goal = create_goal(client, h_admin1, project["id"], name="恢复通过目标", concurrency=1)
     _set_goal_state(app, goal["id"], "已暂停")
     _seed_plan(app, goal["id"])
-    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: (None, {}))
     monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **k: True)
     with app.state.session_factory() as db:
         user = db.get(User, _owner_id(app))

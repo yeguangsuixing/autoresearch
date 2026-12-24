@@ -155,7 +155,8 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
 
     stages.append(_stage("finish", "总结与归档", exp.finished_at, exp.finished_at, status="done" if exp.finished_at else "unknown"))
 
-    workspace_stats = _dir_stats(exp.workspace)
+    stats = exp.workspace_stats if isinstance(exp.workspace_stats, dict) else {}
+    dir_stats = _dir_stats(exp.workspace)
     raw_cps = list(db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)))
     has_evaluated = any(isinstance(cp.metrics, dict) and cp.metrics for cp in raw_cps)
     cps = [
@@ -189,6 +190,16 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
             "remote_status": exp.remote_status,
             "remote_exit": exp.remote_exit,
         },
+        "workspace": {
+            "mode": stats.get("mode") or "unknown",
+            "requested": stats.get("requested") or "",
+            "source": stats.get("source") or "",
+            "copied": stats.get("copied"),
+            "bytes": stats.get("bytes"),
+            "base_commit": stats.get("base_commit") or "",
+            "path": exp.workspace or exp.remote_dir or "",
+            "recorded": bool(stats),
+        },
         "stages": stages,
         "current_stage": _sim_stage(exp),
         "tools": tools,
@@ -209,9 +220,9 @@ def ops_dto(db: Session, goal, exp: Experiment) -> dict:
             for cp in cps
         ],
         "resources": {
-            "workspace_bytes": workspace_stats["bytes"],
-            "workspace_files": workspace_stats["files"],
-            "workspace_truncated": workspace_stats["truncated"],
+            "workspace_bytes": dir_stats["bytes"],
+            "workspace_files": dir_stats["files"],
+            "workspace_truncated": dir_stats["truncated"],
             "checkpoints_bytes": int(sum(float(cp.size_mb or 0) for cp in cps) * 1024 * 1024),
             "checkpoint_count": len(cps),
             "log_bytes": len(exp.remote_log.encode("utf-8")) if exp.remote_log else 0,

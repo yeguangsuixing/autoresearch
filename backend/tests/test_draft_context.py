@@ -191,7 +191,9 @@ def test_sse_done_snapshot_includes_context(client, h_admin1, app, install_llm, 
 
 # ---------- 手动压缩 ----------
 def test_manual_compact_success(client, h_admin1, app, install_llm, enable_roles):
-    configure_agent(client, h_admin1, context_tokens=32000, compact_keep_messages=2)
+    # 开启深度思考也必须在压缩时强制关闭，否则思考内容会挤占摘要输出
+    configure_agent(client, h_admin1, context_tokens=32000, compact_keep_messages=2, thinking_mode="on")
+    assert client.get("/api/v1/me/agent-config", headers=h_admin1).json()["thinking_mode"] == "on"
     history = _long_history(10)
     d = _create_draft(client, h_admin1)
     _set_messages(app, d["id"], history)
@@ -217,6 +219,7 @@ def test_manual_compact_success(client, h_admin1, app, install_llm, enable_roles
     assert _parts(ctx)["summary"]["tokens"] > 0
     assert ctx["used"] == sum(p["tokens"] for p in ctx["parts"])
     assert len(seen) == 1
+    assert seen[0].get("enable_thinking") is False
 
 
 def test_manual_compact_too_few_messages(client, h_admin1, app, install_llm, enable_roles):
