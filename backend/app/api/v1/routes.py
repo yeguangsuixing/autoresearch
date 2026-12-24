@@ -27,7 +27,7 @@ from app.services import projects as proj_svc
 from app.services import training_env as training_env_svc
 from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
-from app.services.sim import build_report, desc, experiment_to_dto, metric_names
+from app.services.sim import build_report, desc, experiment_to_dto, metric_names, report_experiments
 
 router = APIRouter()
 
@@ -1277,7 +1277,7 @@ def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session 
     from app.services import agent as agent_svc
 
     goal, exp = _get_exp(db, user, exp_id)
-    report = build_report(goal, exp, goal_svc._exps(db, goal), db=db)
+    report = build_report(goal, exp, report_experiments(db, goal.id), db=db)
     agent_report = agent_svc.latest_experiment_report(db, goal.id, exp.serial)
     report["agent_report"] = agent_report
     if agent_report:

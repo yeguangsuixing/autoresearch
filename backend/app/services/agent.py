@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.core.events import bus
 from app.core.security import decrypt_secret
@@ -4580,21 +4580,28 @@ def experiment_agent_report(
 
 def latest_experiment_report(db: Session, goal_id: int, serial: int) -> dict | None:
     """取某次实验最近一次成功的 Agent 回报（供实验报告抽屉展示）。"""
-    runs = db.scalars(
+    # 在 SQL 层按 result.serial 过滤（命中 (goal_id, kind, id) 索引），只取展示所需字段
+    run = db.scalars(
         select(AgentRun)
-        .where(AgentRun.goal_id == goal_id, AgentRun.kind == "experiment", AgentRun.status == "ok")
+        .where(
+            AgentRun.goal_id == goal_id,
+            AgentRun.kind == "experiment",
+            AgentRun.status == "ok",
+            AgentRun.result["serial"].as_integer() == serial,
+        )
+        .options(load_only(AgentRun.model, AgentRun.result, AgentRun.latency_ms, AgentRun.created_at))
         .order_by(AgentRun.id.desc())
-    ).all()
-    for run in runs:
-        res = run.result if isinstance(run.result, dict) else {}
-        if res.get("serial") == serial:
-            return {
-                "model": run.model,
-                "implementation_summary": res.get("implementation_summary") or "",
-                "report": res.get("report") or "",
-                "lesson": res.get("lesson") or "",
-                "next_step": res.get("next_step") or "",
-                "latency_ms": run.latency_ms,
-                "created_at": local_str(run.created_at) or "",
-            }
-    return None
+        .limit(1)
+    ).first()
+    if run is None:
+        return None
+    res = run.result if isinstance(run.result, dict) else {}
+    return {
+        "model": run.model,
+        "implementation_summary": res.get("implementation_summary") or "",
+        "report": res.get("report") or "",
+        "lesson": res.get("lesson") or "",
+        "next_step": res.get("next_step") or "",
+        "latency_ms": run.latency_ms,
+        "created_at": local_str(run.created_at) or "",
+    }
