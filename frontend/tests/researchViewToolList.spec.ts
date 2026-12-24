@@ -147,4 +147,48 @@ describe('ResearchView 协调者工具清单', () => {
 
     wrapper.unmount()
   })
+
+  it('ask_user 工具卡片直接展示问题与选项', async () => {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail())
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
+      if (url === '/goals/4/coordinator/messages')
+        return Promise.resolve({
+          messages: [{
+            id: 9,
+            role: 'assistant',
+            content: '',
+            created_at: '2026-12-24 15:00:00',
+            tools: [{
+              name: 'ask_user',
+              ok: true,
+              purpose: '确认评估口径',
+              summary: '已向用户提出 1 个问题，等待回答',
+              args: {
+                questions: [{
+                  question: '本轮以哪个测试集为准？',
+                  options: [{ label: '基准测试集' }, { label: '唤醒测试集', description: '只看唤醒率' }],
+                }],
+              },
+            }],
+          }],
+          notices: [],
+          agent_ready: true,
+          system_prompt: '你是协调者',
+          available_tools: TOOLS,
+        })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const card = wrapper.find('[data-testid="goal-chat-ask-questions"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('本轮以哪个测试集为准？')
+    expect(card.text()).toContain('基准测试集')
+    expect(card.text()).toContain('唤醒测试集')
+    wrapper.unmount()
+  })
 })

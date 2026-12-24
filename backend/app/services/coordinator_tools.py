@@ -42,7 +42,30 @@ def _tool(name, description, fields, required=()):
     }}
 
 
+ASK_QUESTION_ITEM = {
+    "type": "object",
+    "properties": {
+        "question": TEXT,
+        "options": {
+            "type": "array", "maxItems": 6,
+            "items": {
+                "type": "object",
+                "properties": {"label": TEXT, "description": TEXT},
+                "required": ["label"], "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["question"], "additionalProperties": False,
+}
+
 TOOLS = [
+    _tool(
+        "ask_user",
+        "向用户提问并等待回答（一次可提 1–6 个问题，每个问题可带选项）。信息不足、需要用户确认方向或做取舍时先用它提问；"
+        "提出后结束本轮、等用户回答，不要自行假设答案。用户也可以在对话框直接输入回答。",
+        {"questions": {"type": "array", "minItems": 1, "maxItems": 6, "items": ASK_QUESTION_ITEM}},
+        ["questions"],
+    ),
     _tool("read_project_config", "读取本目标所属项目的最新档案、训练配方与测试集", {}),
     _tool("update_project_config", "按当前版本修改项目。先读取再提交。operation 为 profile(六字段字符串数组)、dataset(完整训练行数组)、append_test(名称和路径对象)。payload 为 JSON 字符串。", {"version": NUMBER, "operation": TEXT, "payload": TEXT}, ["version", "operation", "payload"]),
     _tool("freeze_slot", "冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发。用户表达「冻结槽位 2」「这个槽位先别派了」这类意图时直接执行，不必再要求确认；serial 用于定位相关实验，slot 为槽位号，reason 记录原因",
@@ -396,6 +419,28 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
     return True, f"已派发 {added} 个实验：{'、'.join('#%d' % s for s in serials)}", json.dumps({"added": added, "serials": serials})
 
 
+def _normalize_questions(raw) -> list[dict]:
+    out: list[dict] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        question = str(item.get("question") or "").strip()
+        if not question:
+            continue
+        options: list[dict] = []
+        for opt in item.get("options") or []:
+            if isinstance(opt, str) and opt.strip():
+                options.append({"label": opt.strip()})
+            elif isinstance(opt, dict) and str(opt.get("label") or "").strip():
+                label = str(opt.get("label")).strip()
+                desc = str(opt.get("description") or "").strip()
+                options.append({"label": label, "description": desc} if desc else {"label": label})
+        out.append({"question": question[:500], "options": options[:6]})
+        if len(out) >= 6:
+            break
+    return out
+
+
 def execute(db, user, goal_id, name, args, *, instruction="", settings=None, transport=None):
     try:
         db.expire_all()
@@ -405,6 +450,13 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
         for key in ("serial", "before"):
             if key in args and (type(args[key]) is not int or not 0 < args[key] < 2**63):
                 raise ValueError("序号必须为正整数")
+        if name == "ask_user":
+            questions = _normalize_questions(args.get("questions"))
+            if not questions:
+                raise ValueError("ask_user 需要 questions 数组（1–6 个问题）")
+            return True, f"已向用户提出 {len(questions)} 个问题，等待回答", json.dumps(
+                {"questions": questions}, ensure_ascii=False,
+            )
         if name in ("read_project_config", "update_project_config"):
             from app.services import projects
             p = projects.get_owned_project(db, user, goal.project_id)

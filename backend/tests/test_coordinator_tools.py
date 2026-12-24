@@ -61,6 +61,35 @@ def test_read_guidance(app, client, h_admin1, h_admin2):
         assert db.get(Goal, gid).guide == "保留强增强方向"
 
 
+def test_ask_user_tool(app, client, h_admin1, monkeypatch):
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "提问测试")
+    gid = g["id"]
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    url = f"/api/v1/goals/{gid}/coordinator/messages"
+    data = client.get(url, headers=h_admin1).json()
+    tools = {t["name"]: t for t in data["available_tools"]}
+    assert "ask_user" in tools
+    assert "向用户提问" in tools["ask_user"]["description"]
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        ok, msg, body = execute(db, user, gid, "ask_user", {
+            "purpose": "确认评估口径",
+            "questions": [
+                {"question": "本轮以哪个测试集为准？", "options": [{"label": "基准测试集"}, {"label": "唤醒测试集", "description": "只看唤醒率"}]},
+                {"question": "最多跑几轮？"},
+            ],
+        })
+        assert ok and "2 个问题" in msg
+        payload = json.loads(body)
+        assert [q["question"] for q in payload["questions"]] == ["本轮以哪个测试集为准？", "最多跑几轮？"]
+        assert payload["questions"][0]["options"][1] == {"label": "唤醒测试集", "description": "只看唤醒率"}
+        assert payload["questions"][1]["options"] == []
+
+        bad, bad_msg, _ = execute(db, user, gid, "ask_user", {"questions": []})
+        assert not bad and "questions" in bad_msg
+
+
 def test_compact():
     history = [{"role": "user", "content": str(i)} for i in range(40)]
     output = coordinator.compact_history(history, 500)
