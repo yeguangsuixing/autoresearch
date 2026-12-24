@@ -451,6 +451,7 @@ class GoalChatMessage(Base):
     content = Column(Text, nullable=False, default="")
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
+    segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -466,6 +467,7 @@ class ProjectDirectorMessage(Base):
     content = Column(Text, nullable=False, default="")
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary, ...}]
+    segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="director_messages")
 
