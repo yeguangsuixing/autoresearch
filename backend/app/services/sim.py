@@ -2517,7 +2517,11 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         hyp = str(idea.get("hypothesis") or "").strip()
         rationale = str(idea.get("rationale") or "").strip()
         risk = str(idea.get("risk") or "").strip()
-        hyp_blocks.append({"type": "p", "text": f"本轮假设（协调者派发记录）：{hyp or '未记录到协调者假设'}"})
+        hyp_blocks.append({
+            "type": "md",
+            "title": "本轮假设（协调者派发记录）",
+            "text": hyp or "未记录到协调者假设",
+        })
         hyp_blocks.append({"type": "p", "text": f"本轮方向与改动：{title}；{change or '未记录改动描述'}"})
         if rationale:
             hyp_blocks.append({"type": "p", "text": f"理由：{rationale}"})
@@ -2527,7 +2531,11 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         strategy_txt = str(prompt_ctx.get("优化策略") or "").strip()
         dir_ctx = str(prompt_ctx.get("方向") or "").strip()
         if plan_txt:
-            hyp_blocks.append({"type": "p", "text": f"本轮假设/规划（任务书上下文「Agent 规划」原文）：{plan_txt}"})
+            hyp_blocks.append({
+                "type": "md",
+                "title": "本轮假设/规划（任务书上下文「Agent 规划」原文）",
+                "text": plan_txt,
+            })
         else:
             hyp_blocks.append({"type": "p", "text": "本轮假设：未记录到协调者假设。"})
         if strategy_txt:
@@ -2557,9 +2565,17 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     )})
     hyp_blocks.append({"type": "p", "text": f"对照来源（{parent_label}）指标：{fmt_metrics(goal, parent_vals)}。"})
     if changes.get("available") and changes.get("summary"):
-        hyp_blocks.append({"type": "p", "text": f"实际改动摘要（来自工具调用记录）：{changes['summary']}"})
+        hyp_blocks.append({
+            "type": "md",
+            "title": "实际改动摘要（来自工具调用记录）",
+            "text": str(changes["summary"]),
+        })
     elif exp.workspace_note:
-        hyp_blocks.append({"type": "p", "text": f"实际改动摘要（实验 Agent 记录）：{exp.workspace_note}"})
+        hyp_blocks.append({
+            "type": "md",
+            "title": "实际改动摘要（实验 Agent 记录）",
+            "text": str(exp.workspace_note),
+        })
     sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": hyp_blocks})
 
     if changes.get("available"):

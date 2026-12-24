@@ -450,7 +450,15 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
     md_blocks = [
         b for s in report["sections"] if s["key"] == "hypothesis" for b in s["blocks"] if b["type"] == "md"
     ]
-    assert {b.get("title") for b in md_blocks} == {"人工指导", "目标说明（brief）"}, md_blocks
+    titles = {b.get("title") for b in md_blocks}
+    assert {"人工指导", "目标说明（brief）"} <= titles, md_blocks
+    # 本轮假设同样按 Markdown 渲染（保留原文，不在块内拼前缀）
+    assert "本轮假设（协调者派发记录）" in titles, md_blocks
+    hyp_md = next(b for b in md_blocks if b.get("title") == "本轮假设（协调者派发记录）")
+    assert hyp_md["text"] == "提高阈值可减少误唤醒且唤醒率不下降"
+    # 有实际改动摘要时也必须是 md 块（不再作为正文前缀拼接）
+    if "实际改动摘要" in sec3:
+        assert any(str(b.get("title") or "").startswith("实际改动摘要") for b in md_blocks), md_blocks
     # 协调者 dispatch 真实想法
     assert "提高阈值可减少误唤醒且唤醒率不下降" in sec3
     assert "阈值过高可能导致唤醒率下降，回退到 0.55" in sec3
