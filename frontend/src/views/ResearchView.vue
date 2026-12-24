@@ -192,37 +192,81 @@
           <template v-for="item in chatTimeline" :key="item.key">
             <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
               <div class="who">{{ chatWho(item.msg) }}{{ item.msg.queued ? ' · 排队中' : item.msg.pending ? ' · 保存中' : '' }}<span v-if="item.msg.queued" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                <time v-if="item.msg.created_at" :datetime="item.msg.created_at">{{ fmtDateTime(item.msg.created_at) }}</time>
+                <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
               </div>
-              <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" />
-              <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
-                <div class="tool-card" :class="{ warn: t.ok === false }">
-                  <span class="tool-ico">⚙</span>
-                  <b>{{ chatToolName(t.name) }}</b>
-                  <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
-                  <span class="tool-summary">{{ t.summary }}</span>
-                  <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                    <li v-for="(q, qi) in askQuestions(t)" :key="qi">
-                      <b>{{ q.question }}</b>
-                      <span v-if="q.options && q.options.length" class="muted">
-                        （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
-                      </span>
-                    </li>
-                  </ul>
-                  <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                    <summary>参数与输出</summary>
-                    <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                      <small>参数</small>
-                      <pre>{{ toolArgsJson(t) }}</pre>
+              <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
+                <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
+                  <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
+                  <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
+                    <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                    <div class="bubble" v-html="renderMd(seg.text)" />
+                  </div>
+                  <div v-else-if="seg.type === 'tool'" class="tool-row">
+                    <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
+                      <span class="tool-ico">⚙</span>
+                      <b>{{ chatToolName(seg.name || '') }}</b>
+                      <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                      <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ seg.purpose }}</span>
+                      <span class="tool-summary">{{ seg.summary }}</span>
+                      <ul v-if="seg.name === 'ask_user' && askQuestions(seg).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                        <li v-for="(q, qi) in askQuestions(seg)" :key="qi">
+                          <b>{{ q.question }}</b>
+                          <span v-if="q.options && q.options.length" class="muted">
+                            （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                          </span>
+                        </li>
+                      </ul>
+                      <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                        <summary>参数与输出</summary>
+                        <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                          <small>参数</small>
+                          <pre>{{ toolArgsJson(seg) }}</pre>
+                        </div>
+                        <div v-if="seg.output" class="tool-detail-block">
+                          <small>输出</small>
+                          <pre>{{ seg.output }}</pre>
+                        </div>
+                      </details>
                     </div>
-                    <div v-if="t.output" class="tool-detail-block">
-                      <small>输出</small>
-                      <pre>{{ t.output }}</pre>
-                    </div>
-                  </details>
+                  </div>
+                </template>
+              </template>
+              <template v-else>
+                <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" :time="item.msg.created_at" />
+                <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
+                  <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="goal-chat-tool">
+                    <span class="tool-ico">⚙</span>
+                    <b>{{ chatToolName(t.name) }}</b>
+                    <time class="seg-time" :datetime="t.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(t.created_at || item.msg.created_at) || '时间未知' }}</time>
+                    <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
+                    <span class="tool-summary">{{ t.summary }}</span>
+                    <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                      <li v-for="(q, qi) in askQuestions(t)" :key="qi">
+                        <b>{{ q.question }}</b>
+                        <span v-if="q.options && q.options.length" class="muted">
+                          （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                        </span>
+                      </li>
+                    </ul>
+                    <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                      <summary>参数与输出</summary>
+                      <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                        <small>参数</small>
+                        <pre>{{ toolArgsJson(t) }}</pre>
+                      </div>
+                      <div v-if="t.output" class="tool-detail-block">
+                        <small>输出</small>
+                        <pre>{{ t.output }}</pre>
+                      </div>
+                    </details>
+                  </div>
                 </div>
-              </div>
-              <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+                <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
+                  <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+                  <div class="bubble" v-html="renderMd(item.msg.content)" />
+                </div>
+                <div v-else-if="item.msg.role !== 'assistant' && item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+              </template>
             </div>
             <div v-else-if="item.kind === 'event' && item.event" class="chat-event" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
               <div class="chat-event-head">
@@ -233,31 +277,40 @@
               <div class="chat-event-text">{{ item.event.text }}</div>
             </div>
           </template>
-          <p v-for="(note, i) in chatNotes" :key="'note-' + i" class="muted">{{ note }}</p>
+          <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
+            <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
+            <span class="chat-note-text">{{ note.text }}</span>
+          </div>
           <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
-            <div class="who">◉ 协调者 · 实时生成中…</div>
-            <ReasoningBlock v-if="chatStreamReasoning" :text="chatStreamReasoning" streaming />
-            <div v-for="t in chatStreamTools" :key="t.id" class="tool-row">
-              <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="goal-chat-stream-tool">
-                <span class="tool-ico">⚙</span>
-                <b>{{ chatToolName(t.name) }}</b>
-                <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ t.purpose }}</span>
-                <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
-                <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                  <summary>参数与输出</summary>
-                  <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                    <small>参数</small>
-                    <pre>{{ toolArgsJson(t) }}</pre>
-                  </div>
-                  <div v-if="t.output" class="tool-detail-block">
-                    <small>输出</small>
-                    <pre>{{ t.output }}</pre>
-                  </div>
-                </details>
+            <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time></div>
+            <template v-for="(seg, si) in chatStreamSegments" :key="streamSegKey(seg, si)">
+              <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
+              <div v-else-if="seg.type === 'text'" class="bubble-wrap">
+                <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
               </div>
-            </div>
-            <div v-if="chatStreamText" class="bubble streaming" v-html="renderMd(chatStreamText)" />
-            <div v-else-if="!chatStreamTools.length && !chatStreamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+              <div v-else-if="seg.type === 'tool'" class="tool-row">
+                <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
+                  <span class="tool-ico">⚙</span>
+                  <b>{{ chatToolName(seg.name || '') }}</b>
+                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                  <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
+                  <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
+                  <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                    <summary>参数与输出</summary>
+                    <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                      <small>参数</small>
+                      <pre>{{ toolArgsJson(seg) }}</pre>
+                    </div>
+                    <div v-if="seg.output" class="tool-detail-block">
+                      <small>输出</small>
+                      <pre>{{ seg.output }}</pre>
+                    </div>
+                  </details>
+                </div>
+              </div>
+            </template>
+            <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
           </div>
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
@@ -295,6 +348,11 @@
               <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
             </details>
           </div>
+        </div>
+        <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
+          <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
+          <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
+          <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
         </div>
         <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
           <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
@@ -835,6 +893,57 @@
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
     <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
 
+    <!-- Question Tool 弹窗：协调者调用 ask_user 时结束本轮并等待用户回答 -->
+    <el-dialog
+      v-model="chatQuestionOpen"
+      title="协调者提问（Question Tool）"
+      class="q-dialog"
+      width="min(480px, 94vw)"
+      :close-on-click-modal="false"
+      :show-close="false"
+      data-testid="goal-chat-question-dialog"
+    >
+      <template v-if="chatQuestion">
+        <p v-if="chatQuestion.purpose" class="q-purpose" data-testid="goal-chat-question-purpose">提问目的：{{ chatQuestion.purpose }}</p>
+        <div v-for="(item, qi) in chatQuestion.questions" :key="qi" class="q-item" :data-testid="'goal-chat-question-item-' + qi">
+          <p class="q-text" :data-testid="qi === 0 ? 'goal-chat-question-text' : 'goal-chat-question-text-' + qi">
+            <span v-if="chatQuestion.questions.length > 1" class="q-index">{{ qi + 1 }}.</span>{{ item.question }}
+          </p>
+          <div v-if="item.options.length" class="q-options">
+            <button
+              v-for="(o, oi) in item.options"
+              :key="oi"
+              type="button"
+              class="q-option"
+              :class="{ selected: chatQuestionAnswers[qi] === o.label }"
+              :data-testid="`goal-chat-question-option-${qi}-${oi}`"
+              :disabled="chatQuestionSubmitting"
+              @click="pickChatQuestionOption(qi, o.label)"
+            >
+              <b>{{ o.label }}</b>
+              <small v-if="o.description">{{ o.description }}</small>
+            </button>
+          </div>
+          <label style="margin-top: 6px">
+            {{ item.options.length ? '或者直接输入回答' : '你的回答' }}
+            <textarea
+              v-model="chatQuestionAnswers[qi]"
+              rows="2"
+              :data-testid="qi === 0 ? 'goal-chat-question-answer' : `goal-chat-question-answer-${qi}`"
+              placeholder="输入你的回答…（Ctrl+Enter 提交）"
+              :disabled="chatQuestionSubmitting"
+              @keydown.ctrl.enter.prevent="submitChatQuestion()"
+            />
+          </label>
+        </div>
+        <small v-if="chatQuestion.questions.length > 1" class="muted" data-testid="goal-chat-question-hint">共 {{ chatQuestion.questions.length }} 个问题，全部回答后一起提交给协调者。</small>
+        <div class="between">
+          <button type="button" class="small" data-testid="goal-chat-question-later" @click="chatQuestionOpen = false">稍后回答</button>
+          <button type="button" class="small" data-testid="goal-chat-question-submit" :disabled="chatQuestionSubmitting || !chatQuestionAllAnswered" @click="submitChatQuestion()">提交回答</button>
+        </div>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="stopOpen" title="停止协调者本轮执行" width="min(520px, 96vw)">
     <p class="muted">
       停止后本轮不再继续调用模型或工具；原因会记录下来，协调者下一轮回复时会据此判断是否需要重新派活。
@@ -885,7 +994,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
+import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
@@ -904,6 +1013,7 @@ import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
+import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import ContextMeter from '../components/ContextMeter.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
@@ -1024,6 +1134,12 @@ interface ChatTool {
   purpose?: string
   args?: any
   output?: string
+  created_at?: string | null
+}
+
+interface StreamChatSegment extends ChatSegment {
+  argsText?: string
+  status?: 'running' | 'ok' | 'warn'
 }
 const md = MarkdownIt({ html: false, breaks: true })
 const chatPrompt = ref('')
@@ -1186,9 +1302,8 @@ const STOP_REASONS = [
   { code: 'just_ask', label: '只是提问，不需要派发实验' },
   { code: 'other', label: '其他原因（自定义）' },
 ]
-const chatStreamText = ref('')
-const chatStreamReasoning = ref('')
-const chatStreamTools = ref<ChatTool[]>([])
+const chatStreamSegments = ref<StreamChatSegment[]>([])
+const chatStreamStartedAt = ref('')
 const chatExpanded = ref(false)
 const chatError = ref('')
 /** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
@@ -1196,6 +1311,98 @@ const chatLoading = ref(true)
 /** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
 const chatLoadError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
+
+/** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
+interface ChatQuestionOption { label: string; description: string }
+interface ChatQuestionItem { question: string; options: ChatQuestionOption[] }
+interface ChatQuestionState { questions: ChatQuestionItem[]; purpose: string }
+
+const chatQuestion = ref<ChatQuestionState | null>(null)
+const chatQuestionAnswers = ref<string[]>([])
+const chatQuestionOpen = ref(false)
+const chatQuestionSubmitting = ref(false)
+const chatQuestionAllAnswered = computed(
+  () => !!chatQuestion.value && chatQuestion.value.questions.every((_, i) => !!(chatQuestionAnswers.value[i] || '').trim()),
+)
+
+/** 从 pending_question（或历史里最后一条 assistant 的 ask_user 工具调用）解析出待回答问题 */
+function normalizeChatQuestion(pending: any): ChatQuestionState | null {
+  if (!pending || typeof pending !== 'object') return null
+  const questions = parseAskQuestions(pending)
+  if (!questions.length) return null
+  return { questions, purpose: parseAskPayload(pending).purpose }
+}
+
+function clearChatQuestion() {
+  chatQuestion.value = null
+  chatQuestionAnswers.value = []
+  chatQuestionOpen.value = false
+}
+
+/** 设置待回答问题：问题内容变化时重置答案并自动弹窗；同一组问题刷新时保持用户当前选择与开合状态 */
+function setChatQuestion(pending: any, opts: { open?: boolean } = {}) {
+  const q = normalizeChatQuestion(pending)
+  if (!q) {
+    clearChatQuestion()
+    return
+  }
+  let sig = ''
+  try {
+    sig = JSON.stringify(q.questions)
+  } catch {
+    sig = ''
+  }
+  const changed = sig !== (chatQuestion.value ? JSON.stringify(chatQuestion.value.questions) : '')
+  const empty = !chatQuestion.value
+  chatQuestion.value = q
+  if (changed || empty) {
+    chatQuestionAnswers.value = q.questions.map(() => '')
+    // 只有目标所有者能回答：共享查看者不自动弹窗，工具卡片里仍能看到问题
+    if (opts.open !== false && goal.value?.mine) chatQuestionOpen.value = true
+  }
+}
+
+/** 兼容旧数据/刷新恢复：历史最后一条 assistant 的 ask_user 工具调用视为待回答 */
+function pendingQuestionFromHistory(messages: ChatMessage[]): any | null {
+  const last = messages[messages.length - 1]
+  if (!last || last.role !== 'assistant') return null
+  for (const t of (last.tools || []) as any[]) {
+    if (!t || t.name !== 'ask_user') continue
+    const questions = askQuestions(t)
+    if (questions.length) return { questions, purpose: String(t.purpose || '').trim() }
+  }
+  return null
+}
+
+function pickChatQuestionOption(qi: number, label: string) {
+  if (chatQuestionSubmitting.value) return
+  chatQuestionAnswers.value = chatQuestionAnswers.value.map((v, i) => (i === qi ? label : v))
+}
+
+function chatQuestionAnswerText(): string {
+  const q = chatQuestion.value
+  if (!q) return ''
+  return q.questions
+    .map((item, i) => ({ question: item.question, answer: (chatQuestionAnswers.value[i] || '').trim() }))
+    .filter((x) => !!x.answer)
+    .map((x, i) => `问题${i + 1}：${x.question}\n回答：${x.answer}`)
+    .join('\n')
+}
+
+async function submitChatQuestion() {
+  if (!goal.value?.mine || chatQuestionSubmitting.value) return
+  const text = chatQuestionAnswerText()
+  if (!text) return
+  chatQuestionSubmitting.value = true
+  clearChatQuestion()
+  try {
+    if (chatSending.value) await queueChatMessage(text)
+    else await submitChat(text)
+  } finally {
+    chatQuestionSubmitting.value = false
+  }
+}
+
 let chatTimer: number | undefined
 /** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
 const CHAT_REFRESH_MS = 5000
@@ -1587,7 +1794,8 @@ function describeChatToolArgs(ev: any): string {
 }
 
 const followChat = ref(true)
-const chatNotes = ref<string[]>([])
+interface ChatNote { text: string; created_at: string }
+const chatNotes = ref<ChatNote[]>([])
 function trackChatScroll() {
   const el = chatThreadRef.value
   if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
@@ -1602,7 +1810,24 @@ function scrollChat() {
 
 function localChatTime() {
   const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function streamSegKey(seg: StreamChatSegment, i: number) {
+  return `${seg.type}-${seg.id || i}-${i}`
+}
+
+/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
+function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
+  if (!delta) return
+  const list = chatStreamSegments.value
+  const last = list[list.length - 1]
+  if (last && last.type === type) {
+    last.text = String(last.text || '') + delta
+    if (!last.created_at) last.created_at = createdAt || localChatTime()
+  } else {
+    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
+  }
 }
 
 async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean } = {}) {
@@ -1637,6 +1862,8 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     chatTools.value = res.available_tools ?? []
     chatContext.value = res.context ?? null
     chatCompression.value = res.compression ?? null
+    // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
+    setChatQuestion(res.pending_question ?? pendingQuestionFromHistory(chatMessages.value))
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -1692,23 +1919,28 @@ function markChatUserDelivered(content: string) {
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
 function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean } {
   if (goal.value?.id !== gid) return {}
+  const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    chatStreamReasoning.value += String(ev.delta ?? ev.text ?? '')
+    appendChatStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollChat()
   } else if (ev.type === 'text') {
-    chatStreamText.value += ev.text || ''
+    appendChatStreamDelta('text', String(ev.text ?? ev.delta ?? ''), evTime)
     scrollChat()
   } else if (ev.type === 'tool_call') {
-    chatStreamTools.value.push({
-      id: ev.id, name: ev.name, argsText: describeChatToolArgs(ev), status: 'running', summary: '',
+    const id = String(ev.id ?? `tool-${chatStreamSegments.value.length}`)
+    chatStreamSegments.value.push({
+      type: 'tool', id, name: String(ev.name || 'tool'), argsText: describeChatToolArgs(ev), status: 'running', summary: '',
       purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
       args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
+      created_at: evTime || localChatTime(),
     })
     scrollChat()
   } else if (ev.type === 'tool_result') {
-    const t = chatStreamTools.value.find((x) => x.id === ev.id)
+    const id = String(ev.id ?? '')
+    const t = [...chatStreamSegments.value].reverse().find((x) => x.type === 'tool' && String(x.id || '') === id)
     if (t) {
       t.status = ev.ok === false ? 'warn' : 'ok'
+      t.ok = ev.ok !== false
       t.summary = ev.summary || ''
       if (ev.args && typeof ev.args === 'object') t.args = ev.args
       if (typeof ev.output === 'string') t.output = ev.output
@@ -1716,7 +1948,7 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     }
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
     const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
-    chatNotes.value = [...chatNotes.value.slice(-9), label + ' · ' + (ev.text || ev.content || ev.summary || '已收到')]
+    chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]
     scrollChat()
   } else if (ev.type === 'user_message') {
     markChatUserDelivered(String(ev.content || ''))
@@ -1724,9 +1956,14 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
   } else if (ev.type === 'stopped') {
     chatStopping.value = false
     scrollChat()
+  } else if (ev.type === 'question') {
+    // 协调者调用 ask_user：本轮已结束，等待用户回答
+    setChatQuestion(ev)
+    scrollChat()
   } else if (ev.type === 'done') {
     chatStopping.value = false
     clearChatQueuedFlags()
+    if (ev.pending_question) setChatQuestion(ev.pending_question)
     return { done: true, doneMsg: ev.message }
   } else if (ev.type === 'error') {
     chatStopping.value = false
@@ -1781,6 +2018,8 @@ async function sendChat() {
   if (!goal.value) return
   const text = chatInput.value.trim()
   if (!text) return
+  // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
+  if (chatQuestion.value) clearChatQuestion()
   if (chatSending.value) {
     await queueChatMessage(text)
     return
@@ -1829,9 +2068,8 @@ async function submitChat(text: string) {
   chatSending.value = true
   chatStopping.value = false
   chatError.value = ''
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = localChatTime()
   chatInput.value = ''
   chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [] }]
   scrollChat()
@@ -1857,9 +2095,8 @@ async function submitChat(text: string) {
   chatActiveRun = 0
   if (goal.value?.id === gid) {
     chatSending.value = false
-    chatStreamText.value = ''
-    chatStreamReasoning.value = ''
-    chatStreamTools.value = []
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
     if (failed) {
       chatError.value = failed
       clearChatQueuedFlags()
@@ -1869,11 +2106,21 @@ async function submitChat(text: string) {
       // 后台保存尚未反映到列表时，先保留本地助手回复
       const content = doneMsg?.content || ''
       if (content) {
-        chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, reasoning: doneMsg?.reasoning || '', tools: doneMsg?.tools || [], pending: true }]
+        chatMessages.value = [...chatMessages.value, {
+          id: null,
+          created_at: doneMsg?.created_at || localChatTime(),
+          role: 'assistant',
+          content,
+          reasoning: doneMsg?.reasoning || '',
+          tools: doneMsg?.tools || [],
+          segments: Array.isArray(doneMsg?.segments) ? doneMsg.segments : undefined,
+          pending: true,
+        }]
       }
     }
   } else {
     chatSending.value = false
+    chatStreamStartedAt.value = ''
   }
 }
 
@@ -1886,9 +2133,8 @@ async function attachChatStream(gid: number) {
   chatStreamActive = true
   chatSending.value = true
   chatStopping.value = false
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = localChatTime()
   const ctrl = new AbortController()
   chatReconnectAbort = ctrl
   let failed = ''
@@ -1940,15 +2186,13 @@ async function attachChatStream(gid: number) {
   if (ctrl.signal.aborted) return
   if (goal.value?.id !== gid) {
     chatSending.value = false
-    chatStreamText.value = ''
-    chatStreamReasoning.value = ''
-    chatStreamTools.value = []
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
     return
   }
   chatSending.value = false
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = ''
   if (failed) {
     chatError.value = failed
     clearChatQueuedFlags()
@@ -2082,9 +2326,10 @@ async function init() {
   chatLoading.value = true
   chatLoadError.value = ''
   chatInput.value = ''
-  chatStreamText.value = ''
-  chatStreamReasoning.value = ''
-  chatStreamTools.value = []
+  chatStreamSegments.value = []
+  chatStreamStartedAt.value = ''
+  clearChatQuestion()
+  chatQuestionSubmitting.value = false
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
@@ -2588,6 +2833,12 @@ async function confirmTerminate() {
 .coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
+.bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
+.seg-time { align-self: flex-start; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.tool-card .seg-time { margin-inline-start: auto; flex: none; }
+.chat-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; line-height: 1.6; }
+.chat-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.chat-note-text { min-width: 0; overflow-wrap: anywhere; }
 .chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }
 .conversation.chat-expanded {
   position: fixed; inset: 16px; z-index: 1501; display: flex; flex-direction: column;

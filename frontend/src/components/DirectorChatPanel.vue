@@ -33,56 +33,100 @@
             {{ msg.role === 'user' ? '我' : '◈ 模型训练专家' }}
             <span v-if="msg.queued" class="queued-chip" data-testid="director-chat-queued">排队中</span>
             <span v-else-if="msg.pending" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
-            <time v-if="msg.created_at" :datetime="msg.created_at">{{ fmtDateTime(msg.created_at) }}</time>
+            <time :datetime="msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
           </div>
-          <ReasoningBlock v-if="msg.role === 'assistant' && msg.reasoning" :text="msg.reasoning" />
-          <div v-for="(t, ti) in msg.tools || []" :key="ti" class="tool-row">
-            <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="director-chat-tool">
-              <span class="tool-ico">⚙</span>
-              <b>{{ toolName(t.name) }}</b>
-              <span v-if="t.purpose" class="tool-purpose" data-testid="director-chat-tool-purpose">{{ t.purpose }}</span>
-              <span class="tool-summary">{{ t.summary }}</span>
-              <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="director-chat-tool-details">
-                <summary>参数与输出</summary>
-                <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                  <small>参数</small>
-                  <pre>{{ toolArgsJson(t) }}</pre>
+          <template v-if="msg.role === 'assistant'">
+            <template v-if="msg.segments && msg.segments.length">
+              <template v-for="(seg, si) in msg.segments" :key="'seg-' + si">
+                <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || msg.created_at" />
+                <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
+                  <time class="seg-time" :datetime="seg.created_at || msg.created_at || undefined" data-testid="director-chat-content-time">{{ fmtDateTime(seg.created_at || msg.created_at) || '时间未知' }}</time>
+                  <div class="bubble" data-testid="director-chat-bubble" v-html="renderMd(seg.text)" />
                 </div>
-                <div v-if="t.output" class="tool-detail-block">
-                  <small>输出</small>
-                  <pre>{{ t.output }}</pre>
+                <div v-else-if="seg.type === 'tool'" class="tool-row">
+                  <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="director-chat-tool">
+                    <span class="tool-ico">⚙</span>
+                    <b>{{ toolName(seg.name || '') }}</b>
+                    <time class="seg-time" :datetime="seg.created_at || msg.created_at || undefined" data-testid="director-chat-tool-time">{{ fmtDateTime(seg.created_at || msg.created_at) || '时间未知' }}</time>
+                    <span v-if="seg.purpose" class="tool-purpose" data-testid="director-chat-tool-purpose">{{ seg.purpose }}</span>
+                    <span class="tool-summary">{{ seg.summary }}</span>
+                    <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="director-chat-tool-details">
+                      <summary>参数与输出</summary>
+                      <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                        <small>参数</small>
+                        <pre>{{ toolArgsJson(seg) }}</pre>
+                      </div>
+                      <div v-if="seg.output" class="tool-detail-block">
+                        <small>输出</small>
+                        <pre>{{ seg.output }}</pre>
+                      </div>
+                    </details>
+                  </div>
                 </div>
-              </details>
-            </div>
-          </div>
-          <div v-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+              </template>
+            </template>
+            <template v-else>
+              <ReasoningBlock v-if="msg.reasoning" :text="msg.reasoning" :time="msg.created_at" />
+              <div v-for="(t, ti) in msg.tools || []" :key="ti" class="tool-row">
+                <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="director-chat-tool">
+                  <span class="tool-ico">⚙</span>
+                  <b>{{ toolName(t.name) }}</b>
+                  <time class="seg-time" :datetime="t.created_at || msg.created_at || undefined" data-testid="director-chat-tool-time">{{ fmtDateTime(t.created_at || msg.created_at) || '时间未知' }}</time>
+                  <span v-if="t.purpose" class="tool-purpose" data-testid="director-chat-tool-purpose">{{ t.purpose }}</span>
+                  <span class="tool-summary">{{ t.summary }}</span>
+                  <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="director-chat-tool-details">
+                    <summary>参数与输出</summary>
+                    <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                      <small>参数</small>
+                      <pre>{{ toolArgsJson(t) }}</pre>
+                    </div>
+                    <div v-if="t.output" class="tool-detail-block">
+                      <small>输出</small>
+                      <pre>{{ t.output }}</pre>
+                    </div>
+                  </details>
+                </div>
+              </div>
+              <div v-if="msg.content" class="bubble-wrap">
+                <time class="seg-time" :datetime="msg.created_at || undefined" data-testid="director-chat-content-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
+                <div class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+              </div>
+            </template>
+          </template>
+          <div v-else-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
         </div>
       </template>
 
       <div v-if="streaming" class="turn-stream" data-testid="director-chat-streaming">
-        <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…</div>
-        <ReasoningBlock v-if="streamReasoning" :text="streamReasoning" streaming />
-        <div v-for="t in streamTools" :key="t.id" class="tool-row">
-          <div class="tool-card" :class="{ warn: t.status === 'warn' }" data-testid="director-chat-stream-tool">
-            <span class="tool-ico">⚙</span>
-            <b>{{ toolName(t.name) }}</b>
-            <span v-if="t.purpose" class="tool-purpose" data-testid="director-chat-stream-tool-purpose">{{ t.purpose }}</span>
-            <span class="tool-summary">{{ t.summary || t.argsText || '调用中…' }}</span>
-            <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="director-chat-stream-tool-details">
-              <summary>参数与输出</summary>
-              <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                <small>参数</small>
-                <pre>{{ toolArgsJson(t) }}</pre>
-              </div>
-              <div v-if="t.output" class="tool-detail-block">
-                <small>输出</small>
-                <pre>{{ t.output }}</pre>
-              </div>
-            </details>
+        <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="director-chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time></div>
+        <template v-for="(seg, si) in streamSegments" :key="streamSegKey(seg, si)">
+          <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
+          <div v-else-if="seg.type === 'text'" class="bubble-wrap">
+            <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="director-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+            <div class="bubble streaming" data-testid="director-chat-stream-text" v-html="renderMd(seg.text || '')" />
           </div>
-        </div>
-        <div v-if="streamText" class="bubble streaming" data-testid="director-chat-stream-text" v-html="renderMd(streamText)" />
-        <div v-else-if="!streamTools.length && !streamReasoning" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+          <div v-else-if="seg.type === 'tool'" class="tool-row">
+            <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="director-chat-stream-tool">
+              <span class="tool-ico">⚙</span>
+              <b>{{ toolName(seg.name || '') }}</b>
+              <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="director-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+              <span v-if="seg.purpose" class="tool-purpose" data-testid="director-chat-stream-tool-purpose">{{ seg.purpose }}</span>
+              <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
+              <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="director-chat-stream-tool-details">
+                <summary>参数与输出</summary>
+                <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                  <small>参数</small>
+                  <pre>{{ toolArgsJson(seg) }}</pre>
+                </div>
+                <div v-if="seg.output" class="tool-detail-block">
+                  <small>输出</small>
+                  <pre>{{ seg.output }}</pre>
+                </div>
+              </details>
+            </div>
+          </div>
+        </template>
+        <div v-if="!streamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
       </div>
     </div>
 
@@ -145,7 +189,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import { api, streamGet, streamRequest } from '../api/client'
-import type { ContextUsage } from '../api/types'
+import type { ChatSegment, ContextUsage } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime } from '../utils/format'
@@ -160,6 +204,7 @@ interface DirectorTool {
   purpose?: string
   args?: any
   output?: string
+  created_at?: string | null
 }
 
 interface DirectorMessage {
@@ -168,6 +213,7 @@ interface DirectorMessage {
   content: string
   reasoning?: string
   tools?: DirectorTool[]
+  segments?: ChatSegment[] | null
   created_at?: string | null
   pending?: boolean
   queued?: boolean
@@ -194,15 +240,9 @@ interface DirectorHistory {
   compression?: DirectorCompression | null
 }
 
-interface StreamTool {
-  id: string
-  name: string
-  argsText: string
-  status: 'running' | 'ok' | 'warn'
-  summary: string
-  purpose?: string
-  args?: any
-  output?: string
+interface StreamSegment extends ChatSegment {
+  argsText?: string
+  status?: 'running' | 'ok' | 'warn'
 }
 
 const props = defineProps<{
@@ -223,9 +263,8 @@ const generating = ref(false)
 const loading = ref(false)
 const streaming = ref(false)
 const streamMode = ref<'post' | 'reconnect' | ''>('')
-const streamText = ref('')
-const streamReasoning = ref('')
-const streamTools = ref<StreamTool[]>([])
+const streamSegments = ref<StreamSegment[]>([])
+const streamStartedAt = ref('')
 const input = ref('')
 const error = ref('')
 const queueBusy = ref(false)
@@ -296,7 +335,28 @@ function describeToolArgs(ev: any): string {
 
 function localTime() {
   const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function streamSegKey(seg: StreamSegment, i: number) {
+  return `${seg.type}-${seg.id || i}-${i}`
+}
+
+/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
+function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
+  if (!delta) return
+  const list = streamSegments.value
+  const last = list[list.length - 1]
+  if (last && last.type === type) {
+    last.text = String(last.text || '') + delta
+    if (!last.created_at) last.created_at = createdAt || localTime()
+  } else {
+    list.push({ type, text: delta, created_at: createdAt || localTime() })
+  }
+}
+
+function streamTextContent(): string {
+  return streamSegments.value.filter((s) => s.type === 'text').map((s) => s.text || '').join('')
 }
 
 function trackScroll() {
@@ -346,15 +406,17 @@ function markUserDelivered(content: string, createdAt?: string) {
 
 function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean } {
   if (props.projectId !== pid || !ev || typeof ev !== 'object') return {}
+  const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    streamReasoning.value += String(ev.delta ?? ev.text ?? '')
+    appendStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollToBottom()
   } else if (ev.type === 'text') {
-    streamText.value += String(ev.text || '')
+    appendStreamDelta('text', String(ev.text ?? ev.delta ?? ''), evTime)
     scrollToBottom()
   } else if (ev.type === 'tool_call') {
-    const id = String(ev.id ?? `tool-${streamTools.value.length}`)
-    streamTools.value.push({
+    const id = String(ev.id ?? `tool-${streamSegments.value.length}`)
+    streamSegments.value.push({
+      type: 'tool',
       id,
       name: String(ev.name || 'tool'),
       argsText: describeToolArgs(ev),
@@ -362,23 +424,27 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
       summary: '',
       purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
       args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
+      created_at: evTime || localTime(),
     })
     scrollToBottom()
   } else if (ev.type === 'tool_result') {
     const id = String(ev.id ?? '')
-    let t = streamTools.value.find((x) => x.id === id)
+    let t = [...streamSegments.value].reverse().find((x) => x.type === 'tool' && String(x.id || '') === id)
     if (!t) {
       t = {
-        id: id || `tool-${streamTools.value.length}`,
+        type: 'tool',
+        id: id || `tool-${streamSegments.value.length}`,
         name: String(ev.name || 'tool'),
         argsText: '',
         status: 'running',
         summary: '',
         args: ev.args && typeof ev.args === 'object' ? ev.args : undefined,
+        created_at: evTime || localTime(),
       }
-      streamTools.value.push(t)
+      streamSegments.value.push(t)
     }
     t.status = ev.ok === false ? 'warn' : 'ok'
+    t.ok = ev.ok !== false
     t.summary = String(ev.summary || '')
     if (ev.name) t.name = String(ev.name)
     if (ev.args && typeof ev.args === 'object') {
@@ -467,9 +533,8 @@ function resetState() {
   loading.value = false
   streaming.value = false
   streamMode.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = ''
   input.value = ''
   error.value = ''
   queueBusy.value = false
@@ -566,6 +631,7 @@ function preserveAssistantReply(failed: string, doneMsg: any, fallbackText: stri
       content,
       reasoning: typeof doneMsg?.reasoning === 'string' ? doneMsg.reasoning : '',
       tools: Array.isArray(doneMsg?.tools) ? doneMsg.tools : [],
+      segments: Array.isArray(doneMsg?.segments) ? doneMsg.segments : undefined,
       pending: doneMsg?.id == null,
     },
   ]
@@ -606,9 +672,8 @@ async function submitStream(text: string) {
   streamMode.value = 'post'
   generating.value = true
   error.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = localTime()
   input.value = ''
   messages.value = [
     ...messages.value,
@@ -649,10 +714,9 @@ async function submitStream(text: string) {
   streamMode.value = ''
   generating.value = false
   if (props.projectId !== pid) return
-  const fallbackText = streamText.value
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  const fallbackText = streamTextContent()
+  streamSegments.value = []
+  streamStartedAt.value = ''
   if (ctrl.signal.aborted) return
   if (failed) {
     error.value = failed
@@ -698,9 +762,8 @@ async function attachStream(pid: number) {
   streamMode.value = 'reconnect'
   generating.value = true
   error.value = ''
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  streamSegments.value = []
+  streamStartedAt.value = localTime()
   const ctrl = new AbortController()
   reconnectAbort = ctrl
   const base = messages.value.slice()
@@ -742,10 +805,9 @@ async function attachStream(pid: number) {
   streamMode.value = ''
   generating.value = false
   if (props.projectId !== pid) return
-  const fallbackText = streamText.value
-  streamText.value = ''
-  streamReasoning.value = ''
-  streamTools.value = []
+  const fallbackText = streamTextContent()
+  streamSegments.value = []
+  streamStartedAt.value = ''
   if (ctrl.signal.aborted) return
   if (failed) {
     error.value = failed
@@ -776,6 +838,9 @@ onBeforeUnmount(() => {
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
 .who { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .who time { font-weight: 400; font-size: 12px; white-space: nowrap; }
+.bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
+.seg-time { align-self: flex-start; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.tool-card .seg-time { margin-inline-start: auto; flex: none; }
 .tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
 .tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
 .tool-detail-block { margin-top: 6px; }

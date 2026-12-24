@@ -831,15 +831,45 @@ export interface CoordinatorNotice {
   created_at: string
 }
 
+/** 助手消息按真实发生顺序排列的片段（思考 / 正文 / 工具调用） */
+export interface ChatSegment {
+  type: 'reasoning' | 'text' | 'tool'
+  text?: string
+  created_at?: string | null
+  /** type === 'tool' 时： */
+  id?: string
+  name?: string
+  ok?: boolean
+  summary?: string
+  purpose?: string
+  args?: any
+  output?: string
+}
+
 export interface ChatMessage {
   created_at?: string | null
   id: number | null
   role: string
   content: string
   reasoning?: string
-  tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string }[]
+  tools: { name: string; ok: boolean; summary: string; purpose?: string; args?: any; output?: string; created_at?: string | null }[]
+  /** 历史助手消息的有序片段；有值时按片段顺序渲染 */
+  segments?: ChatSegment[] | null
   pending?: boolean
   queued?: boolean
+}
+
+/** 项目筹备草稿中的单条对话消息（GET /projects/chat-drafts/{id}） */
+export interface ChatDraftMessage {
+  role: string
+  content?: string
+  reasoning?: string
+  created_at?: string | null
+  tool_calls?: any[]
+  segments?: ChatSegment[] | null
+  ui?: any
+  name?: string
+  [key: string]: any
 }
 
 /** GET /goals/{id}/coordinator/messages 响应 */
@@ -870,6 +900,12 @@ export interface CoordinatorHistory {
   context?: ContextUsage | null
   /** 压缩情况（仅属主且 Agent 可用时返回） */
   compression?: ChatCompression | null
+  /** 协调者调用 ask_user 后的待回答问题（{questions, purpose, created_at}）；刷新后据此恢复弹窗 */
+  pending_question?: {
+    questions: { id?: string; question: string; options?: { label: string; description?: string }[] }[]
+    purpose?: string
+    created_at?: string
+  } | null
 }
 
 /* ---------- 模型训练专家战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */

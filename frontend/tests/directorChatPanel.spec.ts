@@ -878,3 +878,127 @@ describe('DirectorChatPanel 上下文与压缩指标', () => {
     wrapper.unmount()
   })
 })
+
+describe('DirectorChatPanel 片段顺序与每段时间', () => {
+  it('历史助手消息含 segments 时严格按 reasoning→text→tool→reasoning→text 顺序渲染，各段显示各自时间', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        messages: [
+          { id: 1, role: 'user', content: '问题', tools: [], created_at: '2026-12-23 09:00:00' },
+          {
+            id: 2,
+            role: 'assistant',
+            content: '旧正文',
+            reasoning: '旧思考',
+            tools: [],
+            created_at: '2026-12-23 09:00:01',
+            segments: [
+              { type: 'reasoning', text: '先看战略。', created_at: '2026-12-23 09:01:00' },
+              { type: 'text', text: '第一段正文', created_at: '2026-12-23 09:02:00' },
+              { type: 'tool', id: 't1', name: 'read_strategy', ok: true, summary: '读取战略成功', purpose: '读战略', args: { project_id: 7 }, output: '战略正文', created_at: '2026-12-23 09:03:00' },
+              { type: 'reasoning', text: '再核对指标。', created_at: '2026-12-23 09:04:00' },
+              { type: 'text', text: '第二段正文', created_at: '2026-12-23 09:05:00' },
+            ],
+          },
+        ],
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    const msg = wrapper.findAll('[data-testid="director-chat-msg"]')[1]
+    const nodes = msg.findAll('[data-testid="reasoning-block"], [data-testid="director-chat-content-time"], [data-testid="director-chat-tool"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'director-chat-content-time',
+      'director-chat-tool',
+      'reasoning-block',
+      'director-chat-content-time',
+    ])
+    expect(msg.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:01:00',
+      '2026-12-23 09:04:00',
+    ])
+    expect(msg.findAll('[data-testid="director-chat-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 09:02:00',
+      '2026-12-23 09:05:00',
+    ])
+    expect(msg.find('[data-testid="director-chat-tool-time"]').text()).toBe('2026-12-23 09:03:00')
+    expect(msg.find('[data-testid="director-chat-tool"]').text()).toContain('读取战略成功')
+    expect(msg.text()).not.toContain('旧思考')
+    wrapper.unmount()
+  })
+
+  it('流式 SSE 交错事件按真实顺序渲染 reasoning→text→tool→reasoning→text，每段保留事件 created_at', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('交错事件')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'reasoning', delta: '先思考。', created_at: '2026-12-23 11:00:01' })
+    onEvent!({ type: 'text', text: '第一段正文', created_at: '2026-12-23 11:00:02' })
+    onEvent!({ type: 'tool_call', id: 'c1', name: 'read_strategy', arguments: { project_id: 7 }, purpose: '读战略', created_at: '2026-12-23 11:00:03' })
+    onEvent!({ type: 'tool_result', id: 'c1', ok: true, summary: '读取成功', created_at: '2026-12-23 11:00:04' })
+    onEvent!({ type: 'reasoning', delta: '再思考。', created_at: '2026-12-23 11:00:05' })
+    onEvent!({ type: 'text', text: '第二段正文', created_at: '2026-12-23 11:00:06' })
+    await flushPromises()
+
+    const streaming = wrapper.find('[data-testid="director-chat-streaming"]')
+    const nodes = streaming.findAll('[data-testid="reasoning-block"], [data-testid="director-chat-stream-content-time"], [data-testid="director-chat-stream-tool"]')
+    expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
+      'reasoning-block',
+      'director-chat-stream-content-time',
+      'director-chat-stream-tool',
+      'reasoning-block',
+      'director-chat-stream-content-time',
+    ])
+    expect(streaming.findAll('[data-testid="reasoning-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:01',
+      '2026-12-23 11:00:05',
+    ])
+    expect(streaming.findAll('[data-testid="director-chat-stream-content-time"]').map((n) => n.text())).toEqual([
+      '2026-12-23 11:00:02',
+      '2026-12-23 11:00:06',
+    ])
+    const tool = streaming.find('[data-testid="director-chat-stream-tool"]')
+    expect(tool.find('[data-testid="director-chat-stream-tool-time"]').text()).toBe('2026-12-23 11:00:03')
+    expect(tool.text()).toContain('读取成功')
+
+    onEvent!({ type: 'done', message: { id: 9, role: 'assistant', content: '结束', tools: [], created_at: '2026-12-23 11:00:07' } })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('旧消息无 segments 时 reasoning、工具、正文均显示消息 created_at 的完整日期时间', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        messages: [
+          {
+            id: 2,
+            role: 'assistant',
+            content: '旧布局正文',
+            reasoning: '旧布局思考',
+            tools: [{ name: 'read_strategy', ok: true, summary: '读取成功', purpose: '读战略' }],
+            created_at: '2026-12-23 12:34:56',
+          },
+        ],
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    const msg = wrapper.find('[data-testid="director-chat-msg"]')
+    expect(msg.find('[data-testid="reasoning-time"]').text()).toBe('2026-12-23 12:34:56')
+    expect(msg.find('[data-testid="director-chat-tool-time"]').text()).toBe('2026-12-23 12:34:56')
+    expect(msg.find('[data-testid="director-chat-content-time"]').text()).toBe('2026-12-23 12:34:56')
+    wrapper.unmount()
+  })
+})

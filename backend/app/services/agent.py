@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, load_only
 
 from app.core.events import bus
 from app.core.security import decrypt_secret
-from app.db.base import local_str
+from app.db.base import local_str, utcnow
 from app.models import (
     AgentConfig,
     AgentRun,
@@ -3056,6 +3056,58 @@ def draft_agent_turn(
     prompt_text = ""
     tools_used: list[str] = []
 
+    # 本轮助手回复的有序片段（reasoning / text / tool）与时间；多轮工具调用间不清空
+    segments: list[dict] = []
+    tool_meta: dict[str, dict] = {}
+
+    def _now_str() -> str:
+        return local_str(utcnow()) or ""
+
+    def _ensure_stream_segment(kind: str, payload: str) -> dict:
+        if not segments or segments[-1].get("type") != kind:
+            segments.append({"type": kind, "text": "", "created_at": _now_str()})
+        seg = segments[-1]
+        seg["text"] = str(seg.get("text") or "") + payload
+        return seg
+
+    def _record_tool_segment(tc: dict, name: str, *, ok: bool, summary: str, purpose: str,
+                             args: dict | None = None, output: str = "") -> dict:
+        meta = tool_meta.pop(tc["id"], None) or {}
+        seg_args = meta.get("arguments") if args is None else args
+        seg = {
+            "type": "tool",
+            "id": tc["id"],
+            "name": name,
+            "ok": bool(ok),
+            "summary": str(summary or ""),
+            "purpose": str(purpose or ""),
+            "args": seg_args if isinstance(seg_args, dict) else {},
+            "output": str(output or ""),
+            "created_at": meta.get("created_at") or _now_str(),
+        }
+        segments.append(seg)
+        return seg
+
+    def _tool_call_event(tc: dict, name: str, arguments: dict, purpose: str) -> dict:
+        created = _now_str()
+        tool_meta[tc["id"]] = {
+            "created_at": created,
+            "arguments": arguments if isinstance(arguments, dict) else {},
+        }
+        return _sse_event("tool_call", id=tc["id"], name=name, arguments=arguments, purpose=purpose, created_at=created)
+
+    def _tool_result_event(tc: dict, name: str, *, ok: bool, summary: str, purpose: str) -> dict:
+        created = _now_str()
+        output = ""
+        if msgs and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "tool" and msgs[-1].get("tool_call_id") == tc["id"]:
+            output = str(msgs[-1].get("content") or "")
+        _record_tool_segment(tc, name, ok=ok, summary=summary, purpose=purpose, output=output)
+        return _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose, created_at=created)
+
+    def _attach_segments(msg: dict) -> None:
+        msg["segments"] = [dict(s) for s in segments]
+        msg["tools"] = [dict(s) for s in segments if s.get("type") == "tool"]
+
     # ---- 1) 记录本轮用户消息 / 工具回答 ----
     if answer is not None:
         answer_text = str(answer).strip()
@@ -3182,13 +3234,17 @@ def draft_agent_turn(
             content = ""
             reasoning = ""
             lead_trimmed = False
+            stream_reasoning_seen = False
             try:
                 for kind, payload in client.chat_stream(
                     messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out
                 ):
                     if kind == "reasoning":
                         reasoning += payload
-                        yield _sse_event("reasoning", delta=payload)
+                        if payload:
+                            stream_reasoning_seen = True
+                            seg = _ensure_stream_segment("reasoning", payload)
+                            yield _sse_event("reasoning", delta=payload, created_at=seg["created_at"])
                     elif kind == "text":
                         if not lead_trimmed:
                             # 部分思考型模型会在正文前输出若干换行，先去掉再流式展示
@@ -3197,7 +3253,8 @@ def draft_agent_turn(
                                 continue
                             lead_trimmed = True
                         content += payload
-                        yield _sse_event("text", delta=payload)
+                        seg = _ensure_stream_segment("text", payload)
+                        yield _sse_event("text", delta=payload, created_at=seg["created_at"])
                     elif kind == "done":
                         final = payload
                 break
@@ -3211,6 +3268,8 @@ def draft_agent_turn(
             raise LLMError("模型流式响应意外结束")
         model_name = str(final.get("model") or cfg.model)
         round_reasoning = reasoning or str(final.get("reasoning") or "")
+        if round_reasoning.strip() and not stream_reasoning_seen:
+            segments.append({"type": "reasoning", "text": round_reasoning, "created_at": _now_str()})
         raw_calls = final.get("tool_calls") or []
         if not raw_calls:
             if not content.strip():
@@ -3222,6 +3281,7 @@ def draft_agent_turn(
             assistant_msg: dict = {"role": "assistant", "content": content, "agent": meta}
             if round_reasoning.strip():
                 assistant_msg["reasoning"] = round_reasoning
+            _attach_segments(assistant_msg)
             msgs.append(assistant_msg)
             queued_now = _claim_now()
             if queued_now:
@@ -3232,6 +3292,8 @@ def draft_agent_turn(
                 _save()
                 for qt in queued_now:
                     yield _sse_event("user_message", content=qt)
+                segments.clear()
+                tool_meta.clear()
                 continue
             draft.messages = list(msgs)
             db.add(AuditLog(
@@ -3283,7 +3345,7 @@ def draft_agent_turn(
             purpose = _tool_purpose(args)
             tools_used.append(name)
             if name == "update_profile":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 updates: dict = {}
                 valid_fields = set(PROFILE_FIELD_MAP.values())
                 dataset_keys = ("测试集", "追加测试集", "测试集列表", "训练集", "追加训练集", "训练数据", "追加训练数据", "训练数据源", "追加训练数据源")
@@ -3315,9 +3377,9 @@ def draft_agent_turn(
                     "content": json.dumps(result_payload, ensure_ascii=False),
                     "ui": {"name": name, "label": "更新项目档案", "ok": ok, "summary": summary, "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "read_profile":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 from app.services.sim import FIELDS
 
                 short_names = list(PROFILE_FIELD_MAP.keys())
@@ -3365,9 +3427,9 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "读取项目档案", "ok": True, "summary": summary, "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=True, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=True, summary=summary, purpose=purpose)
             elif name == "delete_test_set":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 try:
                     ok, summary, payload = _draft_delete_test_set(db, draft, args)
                 except Exception as exc:  # noqa: BLE001
@@ -3381,9 +3443,9 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "删除测试集", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "read_training_env":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 try:
                     ok, summary, payload = _read_training_env_result(db, draft, settings)
                 except Exception as exc:  # noqa: BLE001
@@ -3396,9 +3458,9 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "读取运行环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "configure_training_env":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=_redact_env_args(args), purpose=purpose)
+                yield _tool_call_event(tc, name, _redact_env_args(args), purpose)
                 try:
                     ok, summary, payload = _configure_training_env_result(db, user, draft, settings, args)
                 except Exception as exc:  # noqa: BLE001
@@ -3416,11 +3478,11 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": env_label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
                 # 运行环境记录与草稿绑定立即落库（test=true 时 test_connection 已提交；此处保证 test=false 也持久化）
                 _save()
             elif name == "list_training_envs":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 try:
                     ok, summary, payload = _list_training_envs_result(db, user, draft)
                 except Exception as exc:  # noqa: BLE001
@@ -3433,9 +3495,9 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "列出运行环境", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "bind_training_env":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 try:
                     ok, summary, payload = _bind_training_env_result(db, user, draft, args)
                 except Exception as exc:  # noqa: BLE001
@@ -3453,11 +3515,11 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": env_label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
                 # 草稿绑定立即落库（仅绑定已有环境，不修改环境记录）
                 _save()
             elif name == "validate_training_contract":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 ok, summary, payload = _draft_contract_validate_result(db, draft, settings)
                 content = summary + "\n\n" + json.dumps(payload, ensure_ascii=False)
                 msgs.append({
@@ -3467,11 +3529,11 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "校验训练契约", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
                 # 契约校验结果立即落库，页面下一轮 loadDraft / done 快照即可回显
                 _save()
             elif name == "write_training_contract_file":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 ok, summary, payload = _draft_contract_write_result(db, draft, settings, args)
                 content = summary + "\n\n" + json.dumps(payload, ensure_ascii=False)
                 msgs.append({
@@ -3481,7 +3543,7 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": "写入契约文件", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "ask_user":
                 if ask_pending is not None:
                     msgs.append({
@@ -3491,6 +3553,10 @@ def draft_agent_turn(
                         "content": "（同一轮已向用户提出其他问题，此问题已忽略）",
                         "ui": {"name": name, "label": "提问用户（已忽略）", "ok": False, "summary": "同一轮已有待回答的提问"},
                     })
+                    _record_tool_segment(
+                        tc, name, ok=False, purpose=purpose, args=args,
+                        summary=str(((msgs[-1].get("ui") or {}).get("summary")) or ""),
+                    )
                     continue
                 questions = _normalize_ask_questions(args)
                 if not questions:
@@ -3502,10 +3568,10 @@ def draft_agent_turn(
                         "content": summary,
                         "ui": {"name": name, "label": "提问用户", "ok": False, "summary": summary, "purpose": purpose},
                     })
-                    yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
-                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary, purpose=purpose)
+                    yield _tool_call_event(tc, name, args, purpose)
+                    yield _tool_result_event(tc, name, ok=False, summary=summary, purpose=purpose)
                     continue
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments={"questions": questions}, purpose=purpose)
+                yield _tool_call_event(tc, name, {"questions": questions}, purpose)
                 ask_pending = {
                     "id": uuid.uuid4().hex[:16],
                     "tool_call_id": tc["id"],
@@ -3528,7 +3594,7 @@ def draft_agent_turn(
                             "purpose": purpose, "questions": questions,
                         },
                     })
-                    yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary="用户未回答，已跳过", purpose=purpose)
+                    yield _tool_result_event(tc, name, ok=False, summary="用户未回答，已跳过", purpose=purpose)
                     for qt in queued_now:
                         msgs.append({"role": "user", "content": qt})
                     draft.pending_question = None
@@ -3536,6 +3602,7 @@ def draft_agent_turn(
                     ask_pending = {"skipped": True}
                     continue
                 draft.pending_question = ask_pending
+                _attach_segments(tool_assistant_msg)
                 draft.messages = list(msgs)
                 db.add(AuditLog(
                     firm_id=user.firm_id, user_id=user.id, action="draft.message",
@@ -3550,7 +3617,7 @@ def draft_agent_turn(
                 yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=ask_pending)
                 return
             elif name in ("list_files", "read_file", "search_files"):
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 label = {"list_files": "列出文件", "read_file": "读取文件", "search_files": "搜索文件"}[name]
                 # 草稿的文件工具一律经平台 SSH 在远端环境执行，不再回退到平台本机/用户本地文件
                 ok, summary, body = _draft_remote_tool_for(db, draft, settings, name, args)
@@ -3562,9 +3629,9 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             elif name == "run_bash":
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
                 label = "执行命令"
                 # 草稿的 run_bash 一律经平台 SSH 在远端训练环境执行，不再回退到平台本机
                 ok, summary, body = _draft_remote_tool_for(db, draft, settings, name, args)
@@ -3576,7 +3643,7 @@ def draft_agent_turn(
                     "content": content[:MAX_TOOL_OUTPUT],
                     "ui": {"name": name, "label": label, "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
             else:
                 summary = f"未知工具：{name}"
                 msgs.append({
@@ -3586,8 +3653,8 @@ def draft_agent_turn(
                     "content": summary,
                     "ui": {"name": name, "label": "工具调用", "ok": False, "summary": summary, "purpose": purpose},
                 })
-                yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
-                yield _sse_event("tool_result", id=tc["id"], name=name, ok=False, summary=summary, purpose=purpose)
+                yield _tool_call_event(tc, name, args, purpose)
+                yield _tool_result_event(tc, name, ok=False, summary=summary, purpose=purpose)
         # 工具已执行：把带 tool_calls 的 assistant 消息与工具结果写回草稿，继续下一轮模型调用
         draft.messages = list(msgs)
         _save()

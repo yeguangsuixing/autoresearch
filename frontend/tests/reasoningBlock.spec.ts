@@ -30,3 +30,15 @@ describe('ReasoningBlock 思考过程组件', () => {
     expect(root.find('[data-testid="reasoning-title"]').text()).toContain('思考中')
   })
 })
+
+describe('ReasoningBlock 思考时间', () => {
+  it('传入 time 时在 summary 显示完整日期时间，未传时不渲染时间元素', () => {
+    const withTime = mount(ReasoningBlock, { props: { text: '思考内容', time: '2026-12-23T09:01:05' } })
+    const el = withTime.find('[data-testid="reasoning-summary"] [data-testid="reasoning-time"]')
+    expect(el.exists()).toBe(true)
+    expect(el.text()).toBe('2026-12-23 09:01:05')
+    expect(el.attributes('datetime')).toBe('2026-12-23T09:01:05')
+    const without = mount(ReasoningBlock, { props: { text: '思考内容' } })
+    expect(without.find('[data-testid="reasoning-time"]').exists()).toBe(false)
+  })
+})

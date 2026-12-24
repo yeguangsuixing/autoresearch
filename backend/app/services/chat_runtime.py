@@ -292,6 +292,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 session_factory=app_state.session_factory, drain=drain, claim_done=rt.claim_done,
                 stop_requested=rt.stop_requested, stop_info=rt.stop_info,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
+                # 平台事件/自检触发的无人在场回合不清空用户待回答的问题
+                user_message=not ctx.get("notice_ids"),
             ):
                 yield ev
         except HTTPException as exc:

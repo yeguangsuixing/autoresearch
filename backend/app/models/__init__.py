@@ -288,6 +288,8 @@ class Goal(Base):
     last_stop_label = Column(String(80), nullable=True)
     last_stop_note = Column(Text, nullable=True)
     last_stop_at = Column(DateTime, nullable=True)
+    # 协调者调用 ask_user 后的待回答问题（{questions, purpose, created_at}）；用户回答或发新消息后清空
+    pending_question = Column(JSON, nullable=True)
     # 协调者 30 分钟自动自检开关，NULL 视为开启
     selfcheck_enabled = Column(Boolean, nullable=True)
     created_at = Column(DateTime, default=utcnow)
@@ -453,6 +455,7 @@ class GoalChatMessage(Base):
     content = Column(Text, nullable=False, default="")
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
+    segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -468,6 +471,7 @@ class ProjectDirectorMessage(Base):
     content = Column(Text, nullable=False, default="")
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary, ...}]
+    segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="director_messages")
 

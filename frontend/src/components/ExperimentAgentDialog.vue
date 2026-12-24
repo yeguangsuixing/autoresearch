@@ -194,7 +194,7 @@
 
             <template v-else-if="item.kind === 'reasoning'">
               <div class="exp-agent-reasoning" data-testid="exp-agent-reasoning">
-                <ReasoningBlock :text="item.ev.content || ''" />
+                <ReasoningBlock :text="item.ev.content || ''" :time="eventTs(item.ev)" />
                 <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
               </div>
             </template>
@@ -439,11 +439,17 @@ function formatDateTime(ts?: string | null): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
 }
 
+/** 事件原始时间戳：有 ts 且可解析时用它；缺失 ts 时回退到本次执行开始时间；非法 ts 不展示 */
+function eventTs(ev?: { ts?: string } | null): string | null {
+  const raw = ev?.ts
+  if (raw) return parseTs(raw) ? raw : null
+  const fallback = trace.value?.started_at
+  return fallback && parseTs(fallback) ? fallback : null
+}
+
 function eventClock(ev?: { ts?: string } | null): string {
-  if (!ev?.ts) return ''
-  // 非法时间不展示，避免把 "not-a-time" 这类脏数据当时间渲染出来
-  if (!parseTs(ev.ts)) return ''
-  return fmtDateTime(ev.ts, { short: true })
+  const raw = eventTs(ev)
+  return raw ? fmtDateTime(raw) : ''
 }
 
 /** 毫秒 → 易读耗时；无效或负数返回空串 */
