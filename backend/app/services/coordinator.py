@@ -107,12 +107,29 @@ _token_seq = itertools.count(1)
 
 
 # ---------- 待写消息（保存前立即可见） ----------
-def _pending_add(goal_id: int, role: str, content: str, tools: list | None = None, reasoning: str = "") -> int:
+def _copy_segments(segments) -> list[dict]:
+    if not isinstance(segments, list):
+        return []
+    return [dict(s) for s in segments if isinstance(s, dict)]
+
+
+def _seg_append(segments: list[dict], kind: str, text: str, created_at: str | None = None) -> str:
+    """追加或合并 reasoning/text 片段，返回该片段（首个 delta）的 created_at。"""
+    if segments and segments[-1].get("type") == kind:
+        segments[-1]["text"] = str(segments[-1].get("text") or "") + text
+        return str(segments[-1].get("created_at") or "")
+    ts = created_at or local_str(utcnow())
+    segments.append({"type": kind, "text": text, "created_at": ts})
+    return ts
+
+
+def _pending_add(goal_id: int, role: str, content: str, tools: list | None = None, reasoning: str = "",
+                 segments: list | None = None) -> int:
     token = next(_token_seq)
     with _pending_lock:
         _pending_turns.setdefault(goal_id, []).append(
             {"created_at": local_str(utcnow()), "token": token, "role": role, "content": content,
-             "tools": tools or [], "reasoning": reasoning or ""}
+             "tools": tools or [], "reasoning": reasoning or "", "segments": _copy_segments(segments)}
         )
     return token
 
@@ -137,7 +154,8 @@ def _pending_list(goal_id: int) -> list[dict]:
 def _message_dto(r: GoalChatMessage) -> dict:
     return {
         "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
-        "tools": r.tools or [], "created_at": local_str(r.created_at) or "",
+        "tools": r.tools or [], "segments": _copy_segments(r.segments),
+        "created_at": local_str(r.created_at) or "",
     }
 
 
@@ -277,6 +295,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
         msgs.append({
             "id": None, "role": p["role"], "content": p["content"],
             "reasoning": p.get("reasoning") or "", "tools": p["tools"],
+            "segments": _copy_segments(p.get("segments")),
             "created_at": p["created_at"], "pending": True,
         })
     # 已排队但尚未取走的下一条用户消息（进行中的后台回合）
@@ -284,7 +303,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     if rt is not None:
         for text in rt.pending_snapshot():
             msgs.append({
-                "id": None, "role": "user", "content": text, "tools": [],
+                "id": None, "role": "user", "content": text, "tools": [], "segments": [],
                 "created_at": local_str(utcnow()), "pending": True,
             })
     notice_rows = db.scalars(
@@ -363,13 +382,18 @@ def _item_fields(item: tuple) -> tuple[str, str, list, str]:
     return role, content, tools, reasoning or ""
 
 
+def _item_segments(item: tuple) -> list[dict]:
+    """兼容旧 3/4 元组与带有序片段的 5 元组 (role, content, tools, reasoning, segments)。"""
+    return _copy_segments(item[4]) if len(item) > 4 else []
+
+
 def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple],
                 run_fields: dict | None) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
         wdb.add(GoalChatMessage(
             firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content,
-            reasoning=reasoning, tools=tools or [],
+            reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
         ))
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
@@ -380,13 +404,18 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
                    items: list[tuple], run_fields: dict | None = None,
                    pending_tokens: list[int] | None = None) -> None:
     if pending_tokens is None:
-        tokens = [_pending_add(goal_id, *_item_fields(item)) for item in items]
+        tokens = [
+            _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item)) for item in items
+        ]
     else:
         # 用户消息已提前登记待写（刷新立即可见），这里只补充尚未待写的条目（如助手回复）
         tokens = list(pending_tokens)
         extra = len(items) - len(tokens)
         if extra > 0:
-            tokens += [_pending_add(goal_id, *_item_fields(item)) for item in items[len(tokens):]]
+            tokens += [
+                _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item))
+                for item in items[len(tokens):]
+            ]
 
     def finish() -> None:
         _pending_remove(goal_id, tokens)
@@ -1079,17 +1108,20 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             user_texts.append(qt)
             yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
         answer = _offline_summary(ctx)
-        yield {"type": "text", "text": answer}
+        answer_ts = local_str(utcnow())
+        offline_segments = [{"type": "text", "text": answer, "created_at": answer_ts}]
+        yield {"type": "text", "text": answer, "created_at": answer_ts}
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts] + [("assistant", answer, [])],
+            items=[("user", t, []) for t in user_texts]
+            + [("assistant", answer, [], "", offline_segments)],
             pending_tokens=pending_tokens,
         )
         yield {
             "type": "done",
             "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
             "message": {"id": None, "role": "assistant", "content": answer, "reasoning": "", "tools": [],
-                        "created_at": local_str(utcnow())},
+                        "segments": _copy_segments(offline_segments), "created_at": local_str(utcnow())},
         }
         return
 
@@ -1128,6 +1160,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     content = ""
     round_reasoning = ""
     answer_reasoning = ""
+    segments: list[dict] = []
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
@@ -1156,11 +1189,13 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             ):
                 if kind == "reasoning":
                     round_reasoning += payload
-                    yield {"type": "reasoning", "delta": payload}
+                    seg_ts = _seg_append(segments, "reasoning", payload)
+                    yield {"type": "reasoning", "delta": payload, "created_at": seg_ts}
                     _raise_if_stopped()
                 elif kind == "text":
                     content += payload
-                    yield {"type": "text", "text": payload}
+                    seg_ts = _seg_append(segments, "text", payload)
+                    yield {"type": "text", "text": payload, "created_at": seg_ts}
                     _raise_if_stopped()
                 elif kind == "done":
                     final = payload
@@ -1203,7 +1238,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
                 purpose = _tool_purpose(args)
-                yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args, "purpose": purpose}
+                call_ts = local_str(utcnow())
+                yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
+                       "purpose": purpose, "created_at": call_ts}
                 _raise_if_stopped()
                 if name in coordinator_tools.FIELDS:
                     ok, summary, body = coordinator_tools.execute(
@@ -1215,15 +1252,22 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
                 out = (summary + "\n\n" + body) if body else summary
-                tools_used.append({
+                tool_item = {
                     "name": name, "ok": ok, "summary": summary[:160], "purpose": purpose,
-                    "args": args, "output": out[:TOOL_DETAIL_LIMIT],
+                    "args": args, "output": out[:TOOL_DETAIL_LIMIT], "created_at": call_ts,
+                }
+                tools_used.append(tool_item)
+                segments.append({
+                    "type": "tool", "id": call_id, "name": name, "ok": ok,
+                    "summary": summary[:160], "purpose": purpose,
+                    "args": args, "output": out[:TOOL_DETAIL_LIMIT], "created_at": call_ts,
                 })
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
                 yield {
                     "type": "tool_result", "id": call_id, "name": name, "ok": ok,
                     "summary": summary, "purpose": purpose,
                     "args": args, "output": out[:TOOL_DETAIL_LIMIT],
+                    "created_at": local_str(utcnow()),
                 }
                 if name == "ask_user" and ok:
                     pending = ask_question_pending(body, purpose)
@@ -1235,7 +1279,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                         _schedule_save(
                             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
                             items=[("user", t, []) for t in user_texts]
-                            + [("assistant", answer, tools_used, answer_reasoning)],
+                            + [("assistant", answer, tools_used, answer_reasoning, _copy_segments(segments))],
                             run_fields={
                                 "provider": provider, "base_url": base_url, "model": model, "status": "ok",
                                 "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
@@ -1251,6 +1295,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                                              "created_at": local_str(utcnow())},
                             "message": {"id": None, "role": "assistant", "content": answer,
                                         "reasoning": answer_reasoning, "tools": tools_used,
+                                        "segments": _copy_segments(segments),
                                         "created_at": local_str(utcnow())},
                             "pending_question": pending,
                         }
@@ -1283,9 +1328,11 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             db.rollback()
             log.exception("record stop reason for goal %s failed", gid)
         stopped_reasoning = round_reasoning or ""
+        stopped_segments = _copy_segments(segments)
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used, stopped_reasoning)],
+            items=[("user", t, []) for t in user_texts]
+            + [("assistant", answer, tools_used, stopped_reasoning, stopped_segments)],
             run_fields={
                 "provider": provider, "base_url": base_url, "model": model, "status": "stopped",
                 "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
@@ -1296,7 +1343,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             pending_tokens=pending_tokens,
         )
         stopped_msg = {"id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
-                       "tools": tools_used, "created_at": local_str(utcnow())}
+                       "tools": tools_used, "segments": _copy_segments(stopped_segments),
+                       "created_at": local_str(utcnow())}
         yield {"type": "stopped", "reason_code": code, "reason_label": label, "note": note, "message": stopped_msg}
         yield {
             "type": "done",
@@ -1327,15 +1375,17 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         "prompt": clip_text(prompt_text, 20000), "response": clip_text(answer, 20000),
         "result": {"tools": tools_used, "rounds": rounds}, "error": "", "latency_ms": latency_ms,
     }
+    final_segments = _copy_segments(segments)
     _schedule_save(
         session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
-        items=[("user", t, []) for t in user_texts] + [("assistant", answer, tools_used, answer_reasoning)],
+        items=[("user", t, []) for t in user_texts]
+        + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
         run_fields=run_fields, pending_tokens=pending_tokens,
     )
     yield {
         "type": "done",
         "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
         "message": {"id": None, "role": "assistant", "content": answer, "reasoning": answer_reasoning,
-                    "tools": tools_used, "created_at": local_str(utcnow())},
+                    "tools": tools_used, "segments": final_segments, "created_at": local_str(utcnow())},
         "pending_question": None,
     }
