@@ -23,8 +23,12 @@
 
           <template v-for="(m, i) in draft.messages" :key="i">
             <div v-if="m.role === 'user'" class="msg me">
-              <div class="who">我<time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
+              <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <div class="bubble" v-html="renderMd(m.content)" />
+            </div>
+            <div v-else-if="m.role === 'system' || m.role === 'feedback'" class="chat-system-note" :class="{ pending: m.pending }" data-testid="chat-system-note">
+              <time :datetime="m.created_at || undefined" data-testid="chat-system-note-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
+              <span class="chat-system-note-text">{{ m.content }}</span>
             </div>
             <div v-else-if="m.role === 'tool'" class="tool-row">
               <div class="ask-block">
@@ -843,6 +847,63 @@ function localChatTime() {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
 }
 
+/** 历史消息 DTO 的 status：仅在排队/发送中显示现有中文标签，避免与本地排队气泡重复 */
+function chatStatusLabel(m: any): string {
+  const s = String(m?.status || '')
+  if (s === 'queued') return '排队中'
+  if (s === 'running') return '保存中'
+  return ''
+}
+
+/** 在草稿对话流里插入带日期的本地系统提示（不落库，刷新后由调用方补回） */
+function appendChatSystemNote(content: string, createdAt?: string) {
+  if (!draft.value || !content) return
+  const at = createdAt || localChatTime()
+  const msgs = Array.isArray(draft.value.messages) ? draft.value.messages : []
+  if (msgs.some((m: any) => m?.role === 'system' && String(m.content || '') === content && String(m.created_at || '') === at)) return
+  draft.value = {
+    ...draft.value,
+    messages: [...msgs, { role: 'system', content, created_at: at, pending: true }],
+  }
+}
+
+/** 用服务端快照替换草稿，同时保留本地系统提示（重启续跑 / 中断不会因 done 快照消失） */
+function mergeDraftSystemNotes(prev: any, next: any) {
+  const notes = (Array.isArray(prev?.messages) ? prev.messages : []).filter(
+    (m: any) => m?.role === 'system' || m?.role === 'feedback',
+  )
+  if (!notes.length || !next) return next
+  const msgs = Array.isArray(next.messages) ? next.messages : []
+  const extra = notes.filter(
+    (n: any) =>
+      !msgs.some(
+        (m: any) =>
+          m?.role === n.role &&
+          String(m.content || '') === String(n.content || '') &&
+          String(m.created_at || '') === String(n.created_at || ''),
+      ),
+  )
+  return extra.length ? { ...next, messages: [...msgs, ...extra] } : next
+}
+
+/** 服务重启中断：先刷新已落库历史，再结束生成态，避免界面停在半截 */
+async function finishChatInterrupted(draftId: number, content: string, createdAt?: string) {
+  if (!draft.value || draft.value.id !== draftId) return
+  appendChatSystemNote(content, createdAt)
+  // 本轮流作废：后续事件（含外层 finally）不再重复收尾
+  activeStreamRun = 0
+  try {
+    const fresh = await api.get(`/projects/chat-drafts/${draftId}`)
+    if (draft.value?.id === draftId) draft.value = mergeDraftSystemNotes(draft.value, fresh)
+  } catch {
+    /* 刷新失败时保留当前内容，至少显示中断提示 */
+  }
+  appendChatSystemNote(content, createdAt)
+  resetStreamState()
+  sending.value = false
+  await scrollBottom()
+}
+
 function streamSegKey(seg: StreamSegment, i: number) {
   return `${seg.type}-${seg.id || i}-${i}`
 }
@@ -1217,7 +1278,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    draft.value = await api.get(`/projects/chat-drafts/${route.params.draftId}`)
+    draft.value = mergeDraftSystemNotes(draft.value, await api.get(`/projects/chat-drafts/${route.params.draftId}`))
     openQuestionFromPending()
     await scrollBottom()
     // 后端异步确认：刷新/重开页面时若草稿仍在确认中，恢复锁定并自动轮询
@@ -1284,8 +1345,8 @@ function markUserDelivered(content: string) {
 }
 
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
-function handleStreamEvent(ev: any) {
-  if (!draft.value) return
+function handleStreamEvent(ev: any): { interrupted?: boolean } {
+  if (!draft.value) return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
     appendStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
@@ -1335,7 +1396,7 @@ function handleStreamEvent(ev: any) {
     lastPrompt.value = ev.last_prompt || ''
     if (ev.draft) {
       const prevContext = draft.value?.context
-      draft.value = ev.draft
+      draft.value = mergeDraftSystemNotes(draft.value, ev.draft)
       // 兼容旧响应：done 快照未带 context 时保留原有占用信息
       if (!draft.value.context && prevContext) draft.value.context = prevContext
     }
@@ -1348,7 +1409,22 @@ function handleStreamEvent(ev: any) {
     }
   } else if (ev.type === 'error') {
     error.value = ev.error || 'Agent 调用失败'
+  } else if (ev.type === 'resumed') {
+    // 服务重启后已自动续跑：保留并继续显示流式片段，生成态不变
+    appendChatSystemNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
+    if (!sending.value) {
+      sending.value = true
+      streamStartedAt.value = streamStartedAt.value || localChatTime()
+      startThinkingTimer()
+    }
+    scrollBottom()
+  } else if (ev.type === 'interrupted') {
+    // 服务重启导致本轮中断：先刷新已落库内容再结束生成态
+    const draftId = draft.value.id
+    void finishChatInterrupted(draftId, String(ev.text || '服务重启，本轮已中断'), evTime)
+    return { interrupted: true }
   }
+  return {}
 }
 
 async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
@@ -1368,12 +1444,16 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   startThinkingTimer()
   scrollBottom()
   let gotEvent = false
+  let sawDone = false
+  let interrupted = false
   try {
     await streamRequest(`/projects/chat-drafts/${draftId}/messages/stream`, payload, (ev: any) => {
       gotEvent = true
       if (activeStreamRun !== run) return
       if (!draft.value || draft.value.id !== draftId) return
-      handleStreamEvent(ev)
+      if (ev.type === 'done') sawDone = true
+      const r = handleStreamEvent(ev)
+      if (r.interrupted) interrupted = true
     })
   } catch (e) {
     if (activeStreamRun === run) error.value = errText(e)
@@ -1381,6 +1461,8 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
     if (activeStreamRun !== run) return
     activeStreamRun = 0
     const failed = !!error.value
+    // SSE 在服务重启时可能直接 EOF：没有 done 且仍在生成态视为连接中断
+    const eofNoDone = !failed && !sawDone && !interrupted
     const undelivered = queuedUsers.value.map((q) => q.content)
     resetStreamState()
     sending.value = false
@@ -1388,14 +1470,16 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
       // 未送达的排队消息放回输入框，避免丢失
       input.value = undelivered[undelivered.length - 1]
     }
-    if (failed || !gotEvent) {
+    if (failed || !gotEvent || eofNoDone) {
       // 刷新草稿：保留服务端已记录的消息，同时清掉失败的流式气泡
       try {
-        draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+        const fresh = await api.get(`/projects/chat-drafts/${draftId}`)
+        if (draft.value?.id === draftId) draft.value = mergeDraftSystemNotes(draft.value, fresh)
       } catch {
         /* keep current state */
       }
     }
+    if (eofNoDone) appendChatSystemNote('连接中断，已刷新历史', localChatTime())
     await scrollBottom()
   }
 }
@@ -1814,6 +1898,21 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.chat-system-note {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: #f4f6f9;
+  color: #52657d;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.chat-system-note.pending { background: #fff8e8; border: 1px solid #f0d49a; color: #8a5a00; }
+.chat-system-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.chat-system-note-text { min-width: 0; overflow-wrap: anywhere; }
 .chat-confirm-btn {
   width: 100%;
 }

@@ -857,6 +857,8 @@ export interface ChatMessage {
   segments?: ChatSegment[] | null
   pending?: boolean
   queued?: boolean
+  /** 后端落库状态：queued / running / sent（缺省时沿用 queued/pending） */
+  status?: string | null
 }
 
 /** 项目筹备草稿中的单条对话消息（GET /projects/chat-drafts/{id}） */
@@ -869,6 +871,8 @@ export interface ChatDraftMessage {
   segments?: ChatSegment[] | null
   ui?: any
   name?: string
+  /** 后端落库状态：queued / running / sent（缺省时沿用 queued/pending） */
+  status?: string | null
   [key: string]: any
 }
 

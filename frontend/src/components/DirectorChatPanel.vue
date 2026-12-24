@@ -28,11 +28,15 @@
       </div>
 
       <template v-for="(msg, i) in messages" :key="'msg-' + (msg.id ?? 'local-' + i)">
-        <div class="msg" :class="{ me: msg.role === 'user' }" data-testid="director-chat-msg">
+        <div v-if="msg.role === 'system' || msg.role === 'feedback'" class="director-system-note" :class="{ pending: msg.pending }" data-testid="director-chat-system-note">
+          <time :datetime="msg.created_at || undefined" data-testid="director-chat-system-note-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
+          <span class="director-system-note-text">{{ msg.content }}</span>
+        </div>
+        <div v-else class="msg" :class="{ me: msg.role === 'user' }" data-testid="director-chat-msg">
           <div class="who">
             {{ msg.role === 'user' ? '我' : '◈ 模型训练专家' }}
-            <span v-if="msg.queued" class="queued-chip" data-testid="director-chat-queued">排队中</span>
-            <span v-else-if="msg.pending" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
+            <span v-if="msgQueued(msg)" class="queued-chip" data-testid="director-chat-queued">排队中</span>
+            <span v-else-if="msgPending(msg)" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
             <time :datetime="msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
           </div>
           <template v-if="msg.role === 'assistant'">
@@ -217,6 +221,7 @@ interface DirectorMessage {
   created_at?: string | null
   pending?: boolean
   queued?: boolean
+  status?: string
   optimistic?: boolean
 }
 
@@ -381,7 +386,46 @@ function openAgentSettings() {
 }
 
 function clearQueuedFlags() {
-  messages.value = messages.value.map((m) => (m.queued || m.pending ? { ...m, pending: false, queued: false } : m))
+  messages.value = messages.value.map((m) =>
+    m.queued || m.pending || m.status === 'queued' || m.status === 'running'
+      ? { ...m, pending: false, queued: false, status: m.status === 'queued' || m.status === 'running' ? 'sent' : m.status }
+      : m,
+  )
+}
+
+/** 历史 DTO 的 status：兼容 queued/running，同时避免与 queued/pending 标记重复显示 */
+function msgQueued(m: DirectorMessage): boolean {
+  return !!m.queued || String(m.status || '') === 'queued'
+}
+
+function msgPending(m: DirectorMessage): boolean {
+  return !!m.pending || String(m.status || '') === 'running'
+}
+
+/** 在专家对话流里插入带日期的本地系统提示（不落库，刷新后由调用方补回） */
+function appendSystemNote(content: string, createdAt?: string) {
+  if (!content) return
+  const at = createdAt || localTime()
+  if (messages.value.some((m) => m.role === 'system' && String(m.content || '') === content && String(m.created_at || '') === at)) return
+  messages.value = [...messages.value, { id: null, role: 'system', content, tools: [], created_at: at, pending: true }]
+}
+
+/** 服务重启中断：先刷新已落库历史，再结束生成态，避免界面停在半截 */
+async function handleInterrupted(pid: number, content: string, createdAt?: string) {
+  if (props.projectId !== pid) return
+  appendSystemNote(content, createdAt)
+  // 本轮流作废：后续事件与发送收尾不再重复处理
+  activeRun = 0
+  await loadMessages({ force: true, skipReattach: true, silent: true })
+  if (props.projectId !== pid) return
+  appendSystemNote(content, createdAt)
+  streaming.value = false
+  streamMode.value = ''
+  generating.value = false
+  streamSegments.value = []
+  streamStartedAt.value = ''
+  error.value = ''
+  scrollToBottom()
 }
 
 function markUserDelivered(content: string, createdAt?: string) {
@@ -394,6 +438,7 @@ function markUserDelivered(content: string, createdAt?: string) {
       ...item,
       pending: false,
       queued: false,
+      status: 'sent',
       optimistic: false,
       created_at: createdAt || item.created_at,
     })
@@ -404,7 +449,7 @@ function markUserDelivered(content: string, createdAt?: string) {
   }
 }
 
-function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean } {
+function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?: boolean; doneMsg?: any; doneContext?: any; doneCompression?: any; error?: string; idle?: boolean; interrupted?: boolean } {
   if (props.projectId !== pid || !ev || typeof ev !== 'object') return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
@@ -470,6 +515,17 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
   } else if (ev.type === 'error') {
     const raw = ev.message ?? ev.detail ?? ev.error ?? '对话失败'
     return { error: typeof raw === 'string' ? raw : JSON.stringify(raw) }
+  } else if (ev.type === 'resumed') {
+    // 服务重启后已自动续跑：保留已显示内容并保持生成态，继续接收后续事件
+    appendSystemNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
+    streaming.value = true
+    generating.value = true
+    streamStartedAt.value = streamStartedAt.value || localTime()
+    scrollToBottom()
+  } else if (ev.type === 'interrupted') {
+    // 服务重启导致本轮中断：刷新已落库内容后再结束生成态
+    void handleInterrupted(pid, String(ev.text || '服务重启，本轮已中断'), evTime)
+    return { interrupted: true }
   } else if (ev.type === 'idle') {
     return { idle: true }
   }
@@ -493,7 +549,18 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
     const res = await api.get<DirectorHistory>(url)
     if (seq !== loadSeq || props.projectId !== pid) return
     if (streaming.value && !opts.force) return
+    const localNotes = messages.value.filter((m) => m.role === 'system' || m.role === 'feedback')
     messages.value = Array.isArray(res?.messages) ? res.messages : []
+    if (localNotes.length) {
+      // 本地重启提示不落库：刷新历史时补回，避免 done 后提示消失
+      const extra = localNotes.filter(
+        (n) =>
+          !messages.value.some(
+            (m) => m.role === n.role && String(m.content || '') === String(n.content || '') && String(m.created_at || '') === String(n.created_at || ''),
+          ),
+      )
+      if (extra.length) messages.value = [...messages.value, ...extra]
+    }
     tools.value = Array.isArray(res?.available_tools) ? res.available_tools.filter((t) => t && t.name) : []
     systemPrompt.value = res?.system_prompt ?? ''
     context.value = res?.context && typeof res.context === 'object' ? res.context : null
@@ -684,6 +751,7 @@ async function submitStream(text: string) {
   let doneMsg: any = null
   let doneContext: any = null
   let doneCompression: any = null
+  let interrupted = false
   const goalId = currentGoalId()
   try {
     await streamRequest(
@@ -698,6 +766,7 @@ async function submitStream(text: string) {
           doneCompression = r.doneCompression
         }
         if (r.error) failed = r.error
+        if (r.interrupted) interrupted = true
       },
       { signal: ctrl.signal },
     )
@@ -714,6 +783,8 @@ async function submitStream(text: string) {
   streamMode.value = ''
   generating.value = false
   if (props.projectId !== pid) return
+  // SSE 在服务重启时可能直接 EOF：没有 done 且仍在生成态视为连接中断
+  const eofNoDone = !failed && !doneMsg && !interrupted
   const fallbackText = streamTextContent()
   streamSegments.value = []
   streamStartedAt.value = ''
@@ -723,6 +794,7 @@ async function submitStream(text: string) {
     clearQueuedFlags()
   }
   await finishTurn(pid, failed, doneMsg, doneContext, doneCompression, fallbackText)
+  if (eofNoDone && props.projectId === pid) appendSystemNote('连接中断，已刷新历史', localTime())
 }
 
 function tailUserIndex(base: DirectorMessage[], content: string, claimed?: Set<number>) {
@@ -836,6 +908,10 @@ onBeforeUnmount(() => {
 .director-thread { margin-top: 10px; height: clamp(260px, 42vh, 520px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
 .agent-missing { margin: 8px 2px 4px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
+.director-system-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; padding: 4px 8px; border-radius: 8px; background: #f4f6f9; color: #52657d; font-size: 12.5px; line-height: 1.6; }
+.director-system-note.pending { background: #fff8e8; border: 1px solid #f0d49a; color: #8a5a00; }
+.director-system-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
+.director-system-note-text { min-width: 0; overflow-wrap: anywhere; }
 .who { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .who time { font-weight: 400; font-size: 12px; white-space: nowrap; }
 .bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
