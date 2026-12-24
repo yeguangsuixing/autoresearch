@@ -84,10 +84,11 @@ const settings = useSettingsStore()
 const ui = useUiStore()
 
 const isPublic = computed(() => Boolean(route.meta.public))
+const opsItem = { key: 'ops', icon: '🛠', label: '运维平台' }
 const menu = computed(() => {
   const user = auth.user
   if (!user) return []
-  if (user.is_platform_admin) return [{ key: 'admin', icon: '◎', label: '账号管理' }]
+  if (user.is_platform_admin) return [opsItem, { key: 'admin', icon: '◎', label: '账号管理' }]
   const items = [
     { key: 'overview', icon: '▦', label: '全局总览' },
     { key: 'projects', icon: '▤', label: '项目中心' },
@@ -95,7 +96,7 @@ const menu = computed(() => {
     { key: 'research', icon: '◈', label: '研究详情' },
     { key: 'storage', icon: '◫', label: '存储管理' },
   ]
-  if (user.is_admin) items.push({ key: 'admin', icon: '◎', label: '账号管理' })
+  if (user.is_admin) items.push(opsItem, { key: 'admin', icon: '◎', label: '账号管理' })
   return items
 })
 const activeMenu = computed(() => {
@@ -103,6 +104,7 @@ const activeMenu = computed(() => {
   if (route.path.startsWith('/goals')) return 'research'
   if (route.path === '/environments') return 'environments'
   if (route.path === '/storage') return 'storage'
+  if (route.path.startsWith('/ops')) return 'ops'
   if (route.path === '/admin') return 'admin'
   if (route.path === '/') return 'overview'
   return ''
@@ -224,6 +226,7 @@ async function goMenu(key: string) {
     }
   } else if (key === 'environments') await router.push('/environments')
   else if (key === 'storage') await router.push('/storage')
+  else if (key === 'ops') await router.push('/ops')
   else if (key === 'admin') await router.push('/admin')
 }
 

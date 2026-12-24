@@ -549,22 +549,37 @@ def _prune_empty_dirs(base: Path, root: Path) -> None:
 
 
 def perform_action(db: Session, user: User, action: str, settings=None) -> dict:
+    from app.services import ops as ops_svc
+
     if user.firm_id is None or user.role != "firm_admin":
         raise HTTPException(status_code=403, detail="需要企业管理员权限")
+
+    def _fail(summary: str, status_code: int, detail: str):
+        ops_svc.record_event_detached(
+            db, category="system", action=f"storage.{action}", status="error", actor="user",
+            firm_id=user.firm_id, summary=summary, detail={"action": action, "error": detail},
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
+
     acc = _account(db, user.firm_id)
+    result_summary = ""
     if action == "toggle_lock":
         acc.locked = not acc.locked
-        _append(acc, "已锁定中间文件" if acc.locked else "已解除中间文件锁定")
+        text = "已锁定中间文件" if acc.locked else "已解除中间文件锁定"
+        _append(acc, text)
+        result_summary = f"存储操作：{text}"
     elif action == "toggle_auto":
         acc.auto = not acc.auto
-        _append(acc, "启用自动清理" if acc.auto else "关闭自动清理")
+        text = "启用自动清理" if acc.auto else "关闭自动清理"
+        _append(acc, text)
+        result_summary = f"存储操作：{text}"
     elif action == "cleanup":
         if acc.locked:
-            raise HTTPException(status_code=409, detail="中间文件已锁定，请先解除锁定")
+            _fail("存储清理失败：中间文件已锁定", 409, "中间文件已锁定，请先解除锁定")
         root = _workspace_root(settings)
         size, targets = _reclaimable_files(db, user.firm_id, root)
         if not targets:
-            raise HTTPException(status_code=409, detail="没有可回收的过期中间文件")
+            _fail("存储清理失败：没有可回收的过期中间文件", 409, "没有可回收的过期中间文件")
         removed = 0
         for path in targets:
             if _delete_file(path, root):
@@ -574,18 +589,25 @@ def perform_action(db: Session, user: User, action: str, settings=None) -> dict:
         gb = round(size / 1024 ** 3, 3)
         invalidate_firm_cache(user.firm_id)
         _append(acc, f"手动清理完成：删除 {removed} 个过期中间文件，释放约 {gb} GB")
+        result_summary = f"存储清理完成：删除 {removed} 个过期中间文件，释放约 {gb} GB"
         db.add(AuditLog(
             firm_id=user.firm_id, user_id=user.id, action="storage.cleanup",
             detail={"files": removed, "gb": gb},
         ))
     elif action == "grow":
-        raise HTTPException(
-            status_code=409,
-            detail="本机磁盘不支持在线扩容：请扩容宿主机磁盘，或迁移 WORKSPACE_DIR 到更大的分区",
+        _fail(
+            "存储扩容失败：本机磁盘不支持在线扩容",
+            409,
+            "本机磁盘不支持在线扩容：请扩容宿主机磁盘，或迁移 WORKSPACE_DIR 到更大的分区",
         )
     else:
-        raise HTTPException(status_code=422, detail="未知存储操作")
+        _fail("存储操作失败：未知存储操作", 422, "未知存储操作")
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action=f"storage.{action}", detail={"auto": acc.auto, "locked": acc.locked}))
+    ops_svc.record_event(
+        db, category="system", action=f"storage.{action}", status="ok", actor="user",
+        firm_id=user.firm_id, summary=result_summary,
+        detail={"action": action, "auto": acc.auto, "locked": acc.locked},
+    )
     db.commit()
     db.refresh(acc)
     return storage_view(db, user, settings)

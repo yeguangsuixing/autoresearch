@@ -218,6 +218,8 @@ class ConversationDraft(Base):
     test_env_id = Column(Integer, ForeignKey("training_envs.id"), nullable=True)
     # 草稿阶段绑定的繁衍环境（TrainingEnv id 列表，按绑定顺序）；modify 草稿创建时复制项目当前值
     breed_env_ids = Column(JSON, nullable=True)
+    # 最近一次草稿训练契约校验结果（结构同 Project.contract）
+    contract = Column(JSON, nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)
@@ -541,6 +543,23 @@ class AuditLog(Base):
     action = Column(String(80), nullable=False)
     detail = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, default=utcnow)
+
+
+class OpsEvent(Base):
+    """运维平台审计事件：记录平台在后台执行的关键动作（战略、派发、实验、评估、繁衍、系统）。"""
+
+    __tablename__ = "ops_events"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True, index=True)
+    project_id = Column(Integer, nullable=True, index=True)
+    goal_id = Column(Integer, nullable=True, index=True)
+    category = Column(String(40), nullable=False, default="system", index=True)  # strategy | dispatch | experiment | evaluation | breeding | system
+    action = Column(String(80), nullable=False, default="")
+    actor = Column(String(40), nullable=False, default="system")  # system | scheduler | coordinator | model_expert | user
+    status = Column(String(20), nullable=False, default="ok")  # ok | error | info
+    summary = Column(Text, nullable=False, default="")
+    detail = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow, index=True)
 
 
 class AgentRun(Base):

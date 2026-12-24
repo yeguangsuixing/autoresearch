@@ -19,7 +19,7 @@ from app.core.security import (
 from app.db.base import local_str
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
-from app.services import chat_runtime, prompts, storage
+from app.services import chat_runtime, ops, prompts, storage
 from app.services import contract as contract_svc
 from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
@@ -535,6 +535,24 @@ def create_draft(body: DraftCreateBody, request: Request, user: User = Depends(g
 def get_draft(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     d = _get_draft(db, user, draft_id)
     return _draft_response(db, user, d, request.app.state.settings)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/contract/validate")
+def validate_draft_contract(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """按草稿绑定的训练 / 测试环境校验训练契约，结果落库到 draft.contract 并返回逐项结果。"""
+    from app.services import agent as agent_svc
+
+    d = _get_draft(db, user, draft_id)
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    _ok, _summary, payload = agent_svc.validate_draft_contract(db, d, request.app.state.settings)
+    d.contract = payload
+    db.add(AuditLog(
+        firm_id=user.firm_id, user_id=user.id, action="draft.contract.validate",
+        detail={"draft_id": d.id, "ok": payload.get("ok"), "env_id": d.env_id, "test_env_id": d.test_env_id},
+    ))
+    db.commit()
+    return payload
 
 
 @router.post("/projects/chat-drafts/{draft_id}/compact")
@@ -1411,6 +1429,34 @@ def storage_action(body: StorageActionBody, request: Request, user: User = Depen
     return storage.perform_action(db, user, body.action, getattr(request.app.state, "settings", None))
 
 
+# ---------- ops platform（运维平台） ----------
+@router.get("/ops/overview")
+def ops_overview(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """运维平台总览：后台任务计数、24 小时事件统计、最近事件与错误、服务与后台任务状态。"""
+    ops.require_ops_admin(user)
+    return ops.ops_overview(db, user, getattr(request.app.state, "settings", None))
+
+
+@router.get("/ops/events")
+def ops_events(
+    category: str | None = None,
+    status: str | None = None,
+    project_id: int | None = None,
+    goal_id: int | None = None,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """运维事件审计列表：按租户隔离，支持类别 / 状态 / 项目 / 目标 / 关键字与分页。"""
+    ops.require_ops_admin(user)
+    return ops.list_events(
+        db, user, category=category, status=status, project_id=project_id, goal_id=goal_id,
+        q=q, limit=limit, offset=offset,
+    )
+
+
 @router.get("/admin/firms")
 def admin_firms(user: User = Depends(require_platform_admin), db: Session = Depends(get_db)):
     return {"firms": storage.list_firms(db, user)}
@@ -1573,6 +1619,7 @@ def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "training")
     draft.env_id = body.env_id
+    draft.contract = None
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)
 
@@ -1584,6 +1631,7 @@ def bind_draft_test_env(draft_id: int, body: ProjectTrainingEnvBody, request: Re
     if body.env_id is not None:
         training_env_svc.ensure_kind(training_env_svc.get_env(db, user.id, body.env_id), "test")
     draft.test_env_id = body.env_id
+    draft.contract = None
     db.commit()
     return _draft_response(db, user, draft, request.app.state.settings)
 

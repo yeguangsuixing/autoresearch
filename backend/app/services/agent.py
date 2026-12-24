@@ -1284,6 +1284,23 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
             detail={"goal_id": goal.id, "ok": not error, "model": cfg.model, "latency_ms": latency_ms},
         )
     )
+    from app.services import ops
+
+    if error:
+        ops.record_event(
+            db, category="strategy", action="goal.plan", status="error", actor="model_expert",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究计划失败：{error[:200]}",
+            detail={"goal_id": goal.id, "model": cfg.model, "latency_ms": latency_ms, "error": error[:300]},
+        )
+    else:
+        ops.record_event(
+            db, category="strategy", action="goal.plan", status="ok", actor="model_expert",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=f"为目标「{goal.name}」生成研究计划（{len(plan.get('ideas') or [])} 个候选方向）",
+            detail={"goal_id": goal.id, "model": cfg.model, "latency_ms": latency_ms,
+                    "idea_count": len(plan.get("ideas") or [])},
+        )
     db.commit()
     db.refresh(run)
     bus.publish(goal.firm_id, {"type": "goal.updated", "goal_id": goal.id})
@@ -1659,6 +1676,23 @@ def _draft_context(db: Session, draft) -> dict:
         "运行环境": training_env.env_summary(env) or "未配置",
         "测试环境": training_env.env_summary(test_env) or ("与运行环境相同" if env is not None else "未配置"),
     }
+    if env is None:
+        ctx["训练契约"] = "模拟模式（未绑定训练环境）"
+    else:
+        checked = getattr(draft, "contract", None)
+        if not isinstance(checked, dict):
+            ctx["训练契约"] = {"状态": "未校验", "最近校验": "", "未通过项": []}
+        else:
+            failed = [
+                str(c.get("label") or c.get("name") or "")
+                for c in (checked.get("checks") or [])
+                if not c.get("ok")
+            ]
+            ctx["训练契约"] = {
+                "状态": "已通过" if checked.get("ok") else "未通过",
+                "最近校验": checked.get("checked_at") or "",
+                "未通过项": [label for label in failed if label],
+            }
     if draft.kind == "modify" and draft.project_id:
         proj = db.get(Project, draft.project_id)
         if proj:
@@ -1959,6 +1993,8 @@ def _configure_training_env_result(db: Session, user: User, draft, settings, arg
         draft.test_env_id = env.id
     else:
         draft.env_id = env.id
+    # 绑定 / 重新配置环境后，旧训练契约不再可信
+    draft.contract = None
     test_flag = args.get("test")
     if isinstance(test_flag, str):
         test_flag = test_flag.strip().lower() not in ("false", "0", "no", "off", "")
@@ -2070,6 +2106,8 @@ def _bind_training_env_result(db: Session, user: User, draft, args: dict) -> tup
         draft.test_env_id = env.id
     else:
         draft.env_id = env.id
+    # 换绑环境后旧训练契约不再适用
+    draft.contract = None
     env_data = _env_public_summary(env)
     env_data["note"] = env.note or ""
     env_data["last_check_at"] = local_str(env.last_check_at)
@@ -2203,7 +2241,14 @@ def _draft_contract_validate_result(db: Session, draft, settings) -> tuple[bool,
         summary = f"训练契约通过（{len(checks)} 项检查）"
     else:
         summary = f"训练契约未通过（{len(failed)} 项未通过）"
+    # 工具调用与 HTTP 校验共用：结果立即写回草稿，页面卡片可直接回显
+    draft.contract = payload
     return bool(payload.get("ok")), summary, payload
+
+
+def validate_draft_contract(db: Session, draft, settings) -> tuple[bool, str, dict]:
+    """公开包装：校验草稿训练契约并把结果写入 draft.contract，返回 (ok, summary, payload)。"""
+    return _draft_contract_validate_result(db, draft, settings)
 
 
 def _draft_contract_write_result(db: Session, draft, settings, args: dict) -> tuple[bool, str, dict]:
@@ -3241,6 +3286,8 @@ def draft_agent_turn(
                     "ui": {"name": name, "label": "校验训练契约", "ok": ok, "summary": summary[:160], "purpose": purpose},
                 })
                 yield _sse_event("tool_result", id=tc["id"], name=name, ok=ok, summary=summary, purpose=purpose)
+                # 契约校验结果立即落库，页面下一轮 loadDraft / done 快照即可回显
+                _save()
             elif name == "write_training_contract_file":
                 yield _sse_event("tool_call", id=tc["id"], name=name, arguments=args, purpose=purpose)
                 ok, summary, payload = _draft_contract_write_result(db, draft, settings, args)

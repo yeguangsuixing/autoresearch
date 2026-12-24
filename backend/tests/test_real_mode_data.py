@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 
-from app.models import AgentRun, Checkpoint, Experiment, Goal, KnowledgeEntry, TrainingEnv
+from app.models import AgentRun, Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
 from app.services import remote_exec, workspace
 from app.services.goals import experience_data, run_tick
 from app.services.sim import _report_config_snapshot, build_report, warm
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 
 
 def _add_env(app, owner_id: int, name: str = "测试远端") -> int:
@@ -25,6 +25,14 @@ def _add_env(app, owner_id: int, name: str = "测试远端") -> int:
 def _bind_env(client, headers, project_id: int, env_id: int) -> None:
     r = client.put(f"/api/v1/projects/{project_id}/training-env", headers=headers, json={"env_id": env_id})
     assert r.status_code == 200, r.text
+
+
+def _contract_ok(app, project_id: int, env_id: int) -> None:
+    """真实派发前训练契约必须已校验通过（门禁本身不做测试放宽）。"""
+    with app.state.session_factory() as db:
+        project = db.get(Project, project_id)
+        mark_contract_ok(project, env_id)
+        db.commit()
 
 
 def _seed_plan(app, goal_id: int, title: str = "真实方向甲") -> None:
@@ -52,6 +60,7 @@ def test_real_mode_without_direction_skips_dispatch_and_logs(client, h_admin1, a
     project = create_project(client, h_admin1, name="真实无方向项目")
     env_id = _add_env(app, _owner_id(app))
     _bind_env(client, h_admin1, project["id"], env_id)
+    _contract_ok(app, project["id"], env_id)
     goal = create_goal(client, h_admin1, project["id"], name="无方向目标", target=[96, None, None], concurrency=1)
 
     r = client.post(f"/api/v1/goals/{goal['id']}/start", headers=h_admin1)
@@ -71,6 +80,7 @@ def test_real_mode_dispatch_uses_real_direction_and_warm_false(client, h_admin1,
     project = create_project(client, h_admin1, name="真实方向项目")
     env_id = _add_env(app, _owner_id(app))
     _bind_env(client, h_admin1, project["id"], env_id)
+    _contract_ok(app, project["id"], env_id)
     goal = create_goal(client, h_admin1, project["id"], name="真实方向目标", target=[96, None, None], concurrency=1)
 
     # 构造：已有 EXP-1（完成且有指标，作为 top），下一次派发 serial=2（旧公式会判 warm=True）

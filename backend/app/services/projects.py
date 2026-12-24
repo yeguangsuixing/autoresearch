@@ -299,6 +299,16 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
             or any(d.values[i] != current_info[i] for i in range(6))
             or env_changed or test_env_changed or breed_env_changed
         )
+    contract = getattr(d, "contract", None)
+    if (
+        contract is None
+        and d.kind == "modify"
+        and project is not None
+        and getattr(d, "env_id", None) == getattr(project, "env_id", None)
+        and getattr(d, "test_env_id", None) == getattr(project, "test_env_id", None)
+    ):
+        # 修改草稿未换环境且尚未重新校验时，只读回退展示项目最近一次契约（不写回草稿）
+        contract = getattr(project, "contract", None)
     return {
         "id": d.id, "kind": d.kind, "project_id": d.project_id, "env_id": getattr(d, "env_id", None),
         "test_env_id": getattr(d, "test_env_id", None),
@@ -313,6 +323,7 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "fields": FIELDS, "questions": QUESTIONS, "examples": EXAMPLES,
         "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
         "pending_question": getattr(d, "pending_question", None),
+        "contract": contract,
     }
 
 
@@ -1027,6 +1038,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
             env_id=d.env_id, test_env_id=d.test_env_id, breed_env_ids=breed_ids, task_type=task_type,
             info=list(d.values), metric_keys=keys, base_metrics=base, metric_names=custom_names,
+            contract=copy.deepcopy(d.contract) if d.contract else None,
         )
         db.add(project)
         db.flush()
@@ -1078,6 +1090,11 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
             project.test_env_id = d.test_env_id
         if draft_breed_ids is not None:
             project.breed_env_ids = draft_breed_ids
+        if d.contract:
+            project.contract = copy.deepcopy(d.contract)
+        elif env_changed or test_env_changed:
+            # 训练 / 测试环境已更换且本次没有新契约：旧契约不再适用
+            project.contract = None
     for m in d.messages:
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
                               role=m.get("role", "assistant"), content=m.get("content", "")))

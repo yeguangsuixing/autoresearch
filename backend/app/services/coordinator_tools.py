@@ -10,6 +10,7 @@ from app.db.base import local_str
 from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director
+from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
 from app.services.sim import dispatch_backoff_state, dispatch_blockers, fill_goal, metric_names
 
@@ -42,7 +43,7 @@ TOOLS = [
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
     _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。用户表达「解冻槽位 2」「这个槽位可以继续派了」这类意图时直接执行，不必再要求确认；serial 用于定位实验，reason 记录原因",
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
-    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个",
+    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个；项目训练契约未校验或未通过时不会派发，并返回具体原因",
           {"reason": TEXT}),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
@@ -258,6 +259,15 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
     summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已释放（不冻结，可由后续实验复用）"
     if exp.env_id or exp.remote_dir:
         summary += "；远端取消命令已执行" if exp.remote_status == "cancelled" else "；远端取消未确认，请人工核查"
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="dispatch", action="coordinator.stop_experiment", status="ok", actor="coordinator",
+        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=f"协调者停止实验 #{serial}：{reason.strip()[:120]}",
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "reason": reason.strip()[:200]},
+    )
+    db.commit()
     return True, summary, ""
 
 
@@ -286,6 +296,14 @@ def _release_slot(db, user, goal_id, args, instruction):
         firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.release_slot",
         detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot},
     ))
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="dispatch", action="coordinator.release_slot", status="ok", actor="coordinator",
+        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=f"协调者解冻槽位 {exp.slot}（实验 #{serial}）" + (f" · 原因：{reason}" if reason else ""),
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "reason": reason},
+    )
     db.commit()
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     return True, f"已解除实验 #{serial} 对应槽位 {exp.slot} 的冻结；后续实验会按并发自动补位", ""
@@ -309,6 +327,16 @@ def _freeze_slot(db, user, goal_id, args, instruction):
     if not _owner_said_freeze(instruction, int(serial or 0), int(slot)):
         raise ValueError(f"请先说明要冻结的槽位，例如：冻结槽位 {slot}")
     goals.freeze_slot(db, user, goal_id, int(slot), reason=str(args.get("reason") or ""))
+    reason = str(args.get("reason") or "").strip()[:200]
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="dispatch", action="coordinator.freeze_slot", status="ok", actor="coordinator",
+        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=f"协调者冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""),
+        detail={"goal_id": goal.id, "slot": int(slot), "serial": serial, "reason": reason},
+    )
+    db.commit()
     return True, f"已冻结槽位 {slot}，该槽位不再自动派发；正在运行的实验不受影响", ""
 
 
@@ -320,6 +348,10 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
         raise ValueError("目标当前不是研究中，无法派发")
     if controls.pending_action(goal.id):
         raise ValueError("目标有排队操作，请稍后再试")
+    blocker = project_contract_blocker(goal.project)
+    if blocker:
+        # 契约门禁先于模型调用：不再请求协调者，直接把可执行的修复方式返回给所有者
+        return True, f"未派发：{blocker}", json.dumps({"added": 0, "blockers": [blocker]}, ensure_ascii=False)
     before = goal.serial
     # 显式派发：强制协调者现场给出方向；模型报错/两次都 wait 时 fill_goal 抛 502，
     # 由 execute 汇总真实原因，不再落到“没有战略”的提示。
@@ -337,6 +369,15 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
         backoff = dispatch_backoff_state(goal.id)
         if backoff:
             payload.update(backoff)
+        from app.services import ops as ops_svc
+
+        ops_svc.record_event(
+            db, category="dispatch", action="experiment.dispatch", status="error", actor="coordinator",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=f"未派发实验：{detail[:200]}",
+            detail={"goal_id": goal.id, "blockers": blockers},
+        )
+        db.commit()
         return True, f"未派发：{detail}", json.dumps(payload, ensure_ascii=False)
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     serials = list(range(before + 1, goal.serial + 1))
@@ -431,6 +472,15 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             if not isinstance(guide, str) or not 0 < len(guide.strip()) <= 2000:
                 raise ValueError("指导须为 1 至 2000 字")
             goals.intervene(db, user, goal_id, {"action": "guidance", "guide": guide})
+            from app.services import ops as ops_svc
+
+            ops_svc.record_event(
+                db, category="dispatch", action="coordinator.write_guidance", status="ok", actor="coordinator",
+                firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+                summary=f"协调者更新方向指导（{len(guide.strip())} 字）",
+                detail={"goal_id": goal.id, "chars": len(guide.strip())},
+            )
+            db.commit()
             return True, "已更新方向指导", ""
         if name == "write_plan":
             from app.services import agent as agent_svc
@@ -474,6 +524,14 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 latency_ms=0,
             )
             db.add(run)
+            from app.services import ops as ops_svc
+
+            ops_svc.record_event(
+                db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
+                firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+                summary=f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）",
+                detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"])},
+            )
             db.commit()
             return (
                 True,

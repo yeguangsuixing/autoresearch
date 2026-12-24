@@ -96,13 +96,27 @@
       </div>
     </div>
 
-    <div v-if="goal.guide" class="draft-banner guide-md" style="margin-top: 10px" data-testid="goal-guide">
-      <b>方向指导：</b>
-      <div class="guide-md-body" v-html="renderMarkdown(goal.guide)" />
-    </div>
+    <nav class="goal-nav" data-testid="goal-nav" aria-label="页内导航">
+      <button
+        v-for="n in GOAL_NAV"
+        :key="n.id"
+        type="button"
+        :data-testid="'goal-nav-' + n.id"
+        @click="jumpTo(n.id)"
+      >{{ n.label }}</button>
+    </nav>
+
+    <details v-if="goal.guide" class="draft-banner guide-md goal-guide" data-testid="goal-guide">
+      <summary class="goal-guide-summary">
+        <b>方向指导</b>
+        <span class="goal-guide-preview" data-testid="goal-guide-preview">{{ guidePreview }}</span>
+        <span class="goal-guide-more"><span class="when-closed">展开全文 ▾</span><span class="when-open">收起 ▴</span></span>
+      </summary>
+      <div class="guide-md-body" data-testid="goal-guide-body" v-html="renderMarkdown(goal.guide)" />
+    </details>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
-    <div class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
+    <div id="goal-overview" class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
       <div v-for="(m, i) in goal.metric_names" :key="i">
         <small>{{ m }} · 目标 {{ defAt(i) ? targetText(i) : (goal.target[i] ?? '—') }}</small>
         <b>{{ metricValue(i, goal.best[i]) }}</b>
@@ -128,12 +142,14 @@
       </span>
     </div>
 
-    <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
-    <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
+    <div id="goal-slots">
+      <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
+      <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
+    </div>
 
-    <section class="panel workbench" data-testid="goal-workbench">
+    <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
-      <div class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
+      <div id="goal-conversation" class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
         <div class="row" style="justify-content: space-between; align-items: baseline">
           <b>◈ 与协调者对话</b>
           <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
@@ -241,15 +257,40 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-        <details class="events" open data-testid="coordinator-events">
+        <details id="goal-events" class="events" open data-testid="coordinator-events">
           <summary>协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</summary>
-          <ol v-if="goal.coordinator_events?.length">
-            <li v-for="event in goal.coordinator_events" :key="event.id">
-              <small class="muted">{{ event.created_at }} <b v-if="event.serial != null">· 实验 #{{ event.serial }}</b></small>
-              <div>{{ event.text }}</div>
+          <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
+            <button
+              v-for="f in EVENT_FILTERS"
+              :key="f.key"
+              type="button"
+              class="event-filter"
+              :class="{ on: eventFilter === f.key }"
+              :data-testid="'event-filter-' + f.key"
+              @click="eventFilter = f.key"
+            >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
+          </div>
+          <ol v-if="eventGroups.length" data-testid="event-list">
+            <li v-for="g in eventGroups" :key="g.key" class="event-item">
+              <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
+                <summary>
+                  <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
+                  <small class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
+                </summary>
+                <ul>
+                  <li v-for="event in g.events" :key="event.id">
+                    <small class="muted">{{ event.created_at }}</small>
+                    <div>{{ event.text }}</div>
+                  </li>
+                </ul>
+              </details>
+              <template v-else-if="g.events[0]">
+                <small class="muted">{{ g.events[0].created_at }} <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b></small>
+                <div>{{ g.events[0].text }}</div>
+              </template>
             </li>
           </ol>
-          <small v-else class="muted">暂无协调事件</small>
+          <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
         </details>
       </div>
       <div class="research-content">
@@ -521,11 +562,8 @@
       </section>
       <section>
         <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
-        <p style="margin: 4px 0">完成 {{ goal.hist_count }} 次　·　刷新最佳 {{ goal.refresh_count }} 次</p>
-        <p style="margin: 4px 0">{{ goal.log[0] || '尚未派发任务' }}</p>
-        <p class="muted" style="font-size: 12px">
-          设备槽位：{{ goal.device_usage.map((d) => `${d.device} ${d.running}/${d.slots}`).join('　') }}　·　配置 v{{ goal.config_version }}
-        </p>
+        <p class="muted" style="margin: 2px 0 4px; font-size: 12px">最近一次派发决定</p>
+        <p style="margin: 4px 0" data-testid="coordinator-latest-log">{{ goal.log[0] || '尚未派发任务' }}</p>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
           <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
             {{ strategyGenerating ? `模型训练专家生成中… ${strategyElapsed}s` : '模型训练专家生成战略' }}
@@ -616,7 +654,7 @@
       </section>
     </div>
 
-    <section v-if="goal.project_id" class="panel" data-testid="goal-director-chat" style="margin-top: 14px">
+    <section v-if="goal.project_id" id="goal-director" class="panel" data-testid="goal-director-chat" style="margin-top: 14px">
       <DirectorChatPanel :project-id="goal.project_id" :goal-id="goal.id" />
     </section>
 
@@ -1162,6 +1200,81 @@ function liveCond(x: any): { passed: number; total: number; all: boolean } | nul
 function renderMd(text: string) {
   return md.render(text || '')
 }
+
+/* ---------- 页内导航 ---------- */
+const GOAL_NAV = [
+  { id: 'goal-overview', label: '概览' },
+  { id: 'goal-slots', label: '槽位与时间线' },
+  { id: 'goal-workbench', label: '图谱与趋势' },
+  { id: 'goal-conversation', label: '协调对话' },
+  { id: 'goal-director', label: '专家对话' },
+  { id: 'goal-events', label: '事件' },
+]
+
+function jumpTo(id: string) {
+  const el = document.getElementById(id)
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
+
+/* ---------- 方向指导摘要 ---------- */
+const guidePreview = computed(() => {
+  const raw = String(goal.value?.guide || '')
+  const text = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*_`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 80 ? text.slice(0, 80) + '…' : text
+})
+
+/* ---------- 协调事件：筛选与按实验分组 ---------- */
+type EventItem = NonNullable<GoalDetail['coordinator_events']>[number]
+type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'warn'
+
+const EVENT_FILTERS: { key: EventKind; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'experiment', label: '实验' },
+  { key: 'tool', label: '派发' },
+  { key: 'platform', label: '平台' },
+  { key: 'warn', label: '仅异常' },
+]
+const eventFilter = ref<EventKind>('all')
+
+function eventKindOf(e: EventItem): Exclude<EventKind, 'all'> {
+  const text = String(e.text || '')
+  if (/失败|错误|异常|中断|超时|拦截|error|failed/i.test(text)) return 'warn'
+  if (/派发给|工具|调用/.test(text)) return 'tool'
+  if (e.serial != null) return 'experiment'
+  return 'platform'
+}
+
+const allEvents = computed<EventItem[]>(() => goal.value?.coordinator_events || [])
+
+const eventCounts = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, warn: 0 }
+  for (const e of allEvents.value) counts[eventKindOf(e)] += 1
+  return counts
+})
+
+const filteredEvents = computed<EventItem[]>(() => {
+  if (eventFilter.value === 'all') return allEvents.value
+  return allEvents.value.filter((e) => eventKindOf(e) === eventFilter.value)
+})
+
+const eventGroups = computed<{ key: string; serial: number | null; events: EventItem[] }[]>(() => {
+  const out: { key: string; serial: number | null; events: EventItem[] }[] = []
+  for (const e of filteredEvents.value) {
+    const serial = e.serial ?? null
+    const last = out[out.length - 1]
+    if (serial != null && last && last.serial === serial) last.events.push(e)
+    else out.push({ key: String(e.id), serial, events: [e] })
+  }
+  return out
+})
 
 function toolArgsJson(t: { args?: any; argsText?: string }): string {
   if (t.args && typeof t.args === 'object' && Object.keys(t.args).length) {
@@ -2190,6 +2303,84 @@ async function confirmTerminate() {
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
 .graph-toolbar select { min-width: 0; max-width: 100%; }
+/* 页内导航 */
+.goal-nav {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0 2px;
+  padding: 7px 2px;
+  background: rgba(247, 249, 253, .94);
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid #e6edf7;
+}
+.goal-nav button {
+  border: 1px solid #dfe8f4;
+  background: #fff;
+  color: #42546c;
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
+[id^="goal-"] { scroll-margin-top: 70px; }
+
+/* 方向指导折叠 */
+.goal-guide { display: block; padding: 9px 13px; }
+.goal-guide > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-guide > summary::-webkit-details-marker { display: none; }
+.goal-guide-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #8a6a2a;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-guide-more { flex: 0 0 auto; color: #a37a2c; font-size: 12px; }
+.goal-guide .when-open { display: none; }
+.goal-guide[open] .when-closed { display: none; }
+.goal-guide[open] .when-open { display: inline; }
+.goal-guide[open] .goal-guide-preview { display: none; }
+.goal-guide[open] > summary { margin-bottom: 6px; }
+
+/* 协调事件筛选与分组 */
+.event-filters { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
+.event-filter {
+  border: 1px solid #dfe8f4;
+  background: #fff;
+  color: #4a5f7d;
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.event-filter.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
+.event-filter-count { margin-left: 4px; font-size: 11px; opacity: .72; }
+.event-group {
+  border: 1px solid #e6edf7;
+  border-radius: 8px;
+  background: #fbfdff;
+  padding: 5px 8px;
+  margin: 3px 0;
+}
+.event-group > summary { cursor: pointer; color: #3a5e8c; font-size: 12.5px; }
+.event-group ul { list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; border-left: 2px solid #e8eef8; }
+.event-group li { padding: 2px 0; }
+
 .events { margin-top: 14px; font-size: 13px; }
 .events summary { cursor: pointer; font-weight: 600; }
 .events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }

@@ -327,6 +327,7 @@ def test_draft_contract_tools_schema_and_stream(client, h_admin1, app, monkeypat
     with app.state.session_factory() as db:
         draft = db.get(ConversationDraft, draft_id)
         tool_msgs = [m for m in draft.messages if m.get("role") == "tool" and m.get("name") == "validate_training_contract"]
+        assert draft.contract is not None and draft.contract["ok"] is True
     assert tool_msgs
     raw = tool_msgs[0]["content"]
     assert json.loads(raw[raw.index("{"):])["ok"] is True
@@ -366,3 +367,159 @@ def _parse_sse(text: str) -> list[dict]:
                 if raw and raw != "[DONE]":
                     events.append(json.loads(raw))
     return events
+
+
+# ---------------------------------------------------------------- 草稿训练契约
+def _contract_payload(ok: bool = True, *, error: str = "", checked_at: str = "2026-12-24 12:00:00") -> dict:
+    return {
+        "ok": ok,
+        "checked_at": checked_at,
+        "env_id": 1,
+        "env_name": "契约训练机",
+        "test_env_id": None,
+        "test_env_name": "",
+        "checks": [{"name": "orbit_metrics", "label": "orbit_metrics.py", "ok": ok, "detail": "已找到" if ok else "缺少文件"}],
+        "error": error,
+    }
+
+
+def _fake_validate(ok: bool = True, *, checked_at: str = "2026-12-24 12:00:00"):
+    def fake(*, env, test_env=None, settings=None):
+        payload = _contract_payload(ok, checked_at=checked_at)
+        payload["env_id"] = env.id if env is not None else None
+        payload["env_name"] = env.name if env is not None else ""
+        payload["test_env_id"] = test_env.id if test_env is not None else None
+        payload["test_env_name"] = test_env.name if test_env is not None else ""
+        if not ok:
+            payload["error"] = "缺少文件：/data/ref-project/orbit_metrics.py"
+        return payload
+
+    return fake
+
+
+def test_draft_contract_validate_endpoint_persists_and_dto(client, h_admin1, app, monkeypatch):
+    env = _create_env(client, h_admin1)
+    r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
+    draft_id = r.json()["id"]
+    client.put(f"/api/v1/projects/chat-drafts/{draft_id}/training-env", headers=h_admin1, json={"env_id": env["id"]})
+
+    monkeypatch.setattr(contract, "validate_contract", _fake_validate(True))
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["checked_at"] == "2026-12-24 12:00:00"
+    assert body["checks"][0]["label"] == "orbit_metrics.py"
+    with app.state.session_factory() as db:
+        saved = db.get(ConversationDraft, draft_id)
+        assert saved.contract["ok"] is True
+    r = client.get(f"/api/v1/projects/chat-drafts/{draft_id}", headers=h_admin1)
+    assert r.json()["contract"]["ok"] is True
+
+    monkeypatch.setattr(contract, "validate_contract", _fake_validate(False))
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is False and "orbit_metrics.py" in body["error"]
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, draft_id).contract["ok"] is False
+
+
+def test_draft_contract_validate_without_training_env(client, h_admin1, app):
+    r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
+    draft_id = r.json()["id"]
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is False
+    assert "未绑定训练环境" in body["error"]
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, draft_id).contract["ok"] is False
+
+
+def test_draft_contract_validate_permissions(client, h_admin1, h_admin2, app):
+    r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
+    draft_id = r.json()["id"]
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin2)
+    assert r.status_code == 404
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, draft_id).contract is None
+
+
+def test_draft_env_change_clears_contract(client, h_admin1, app, monkeypatch):
+    env1 = _create_env(client, h_admin1)
+    env2 = _create_env(client, h_admin1, name="第二台训练机")
+    test_env = _create_env(client, h_admin1, TEST_ENV_PAYLOAD)
+    r = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"})
+    draft_id = r.json()["id"]
+    client.put(f"/api/v1/projects/chat-drafts/{draft_id}/training-env", headers=h_admin1, json={"env_id": env1["id"]})
+    monkeypatch.setattr(contract, "validate_contract", _fake_validate(True))
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin1)
+    assert r.json()["ok"] is True
+
+    r = client.put(f"/api/v1/projects/chat-drafts/{draft_id}/training-env", headers=h_admin1, json={"env_id": env2["id"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["contract"] is None
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, draft_id).contract is None
+
+    r = client.post(f"/api/v1/projects/chat-drafts/{draft_id}/contract/validate", headers=h_admin1)
+    assert r.json()["ok"] is True
+    r = client.put(f"/api/v1/projects/chat-drafts/{draft_id}/test-env", headers=h_admin1, json={"env_id": test_env["id"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["contract"] is None
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, draft_id).contract is None
+
+
+def test_confirm_new_draft_copies_contract(client, h_admin1, app):
+    from sqlalchemy import select
+
+    from app.models import User
+    from app.services import projects as proj_svc
+
+    with app.state.session_factory() as db:
+        user = db.scalars(select(User).where(User.email == "admin1@test.local")).one()
+        d = proj_svc.create_draft(db, user, "new")
+        d.values = ["契约项目", "CNN 图像分类", "CPU · Python 3.11", "自动生成，训练/验证/测试 8:1:1", "准确率、F1、延迟", "仅调整训练代码"]
+        d.rows = [["主训练集", "图形", "/data/train", 3, 0, ""]]
+        d.tests = [["基准测试集", "/data/test"]]
+        d.index = 6
+        d.contract = _contract_payload(True)
+        db.commit()
+        result = proj_svc.confirm_draft(db, user, d.id)
+        project = db.get(Project, result["id"])
+        assert project.contract["ok"] is True
+        assert project.contract["checked_at"] == "2026-12-24 12:00:00"
+
+
+def test_confirm_modify_writes_new_contract_or_clears_stale(client, h_admin1, app, monkeypatch):
+    project = create_project(client, h_admin1)
+    pid = project["id"]
+    env = _create_env(client, h_admin1)
+    with app.state.session_factory() as db:
+        db.get(Project, pid).contract = _contract_payload(True, checked_at="2026-01-01 00:00:00")
+        db.commit()
+
+    r = client.post(f"/api/v1/projects/{pid}/modify-drafts", headers=h_admin1)
+    md = r.json()
+    client.put(f"/api/v1/projects/chat-drafts/{md['id']}/training-env", headers=h_admin1, json={"env_id": env["id"]})
+    monkeypatch.setattr(contract, "validate_contract", _fake_validate(True, checked_at="2026-12-24 13:00:00"))
+    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/contract/validate", headers=h_admin1)
+    assert r.json()["ok"] is True
+    r = client.post(f"/api/v1/projects/chat-drafts/{md['id']}/confirm", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid).contract["checked_at"] == "2026-12-24 13:00:00"
+
+    env2 = _create_env(client, h_admin1, name="清空契约训练机")
+    r = client.post(f"/api/v1/projects/{pid}/modify-drafts", headers=h_admin1)
+    md2 = r.json()
+    r = client.put(f"/api/v1/projects/chat-drafts/{md2['id']}/training-env", headers=h_admin1, json={"env_id": env2["id"]})
+    # 换环境后不再回退展示项目旧契约，草稿自身也已清空
+    assert r.json()["contract"] is None
+    with app.state.session_factory() as db:
+        assert db.get(ConversationDraft, md2["id"]).contract is None
+    r = client.post(f"/api/v1/projects/chat-drafts/{md2['id']}/confirm", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    with app.state.session_factory() as db:
+        assert db.get(Project, pid).contract is None

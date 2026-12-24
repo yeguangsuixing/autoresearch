@@ -39,7 +39,8 @@ CONTRACT_RULE = """训练契约（项目创建 / 修改完成前必须满足）�
 - 参考训练工程根目录必须有 orbit_eval.py：支持 `python orbit_eval.py --checkpoint <file> --split dev|test`，每个 checkpoint 输出一行 JSON，含 checkpoint / epoch / loss / name / value。
 - 训练入口脚本（train.py、train_enhance.py 等）必须每个 epoch 保存 epoch-XXXX.pt，并向 checkpoints.jsonl 追加一行 {"file", "epoch", "loss"}。
 - 项目创建 / 修改完成前必须调用 validate_training_contract 校验并确保通过；缺少脚本时用 write_training_contract_file 生成或更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md 或修正训练入口，然后再次调用 validate_training_contract 自检。
-- 最终回复必须列出契约检查结果（每项名称、是否通过；未通过时说明原因）。"""
+- 最终回复必须列出契约检查结果（每项名称、是否通过；未通过时说明原因）。
+- 校验结果会显示在项目创建 / 编辑页右侧「训练契约」卡片，用户也可手动点击「校验契约」；生成或修改脚本后必须再次校验。"""
 
 
 def _check(name: str, label: str, ok: bool, detail: str) -> dict[str, Any]:
@@ -235,3 +236,50 @@ def write_contract_file(env: TrainingEnv | None, settings, path: Any, content: A
         "remote_path": remote_path,
         "bytes": len(data),
     }
+
+
+CONTRACT_MISSING_HINT = "项目训练契约尚未校验：请到项目编辑页补齐项目信息并校验训练契约后再启动实验"
+
+
+def _failed_check_labels(contract: dict[str, Any]) -> list[str]:
+    labels: list[str] = []
+    for item in contract.get("checks") or []:
+        if not isinstance(item, dict) or item.get("ok"):
+            continue
+        label = str(item.get("label") or item.get("name") or "").strip()
+        if label:
+            labels.append(label)
+    return labels
+
+
+def project_contract_blocker(project) -> str:
+    """真实实验启动前的训练契约门禁；返回阻塞原因，空串表示通过或无需契约（模拟模式）。"""
+    if project is None:
+        return ""
+    env_id = getattr(project, "env_id", None)
+    if not env_id:
+        return ""  # 未绑定训练环境 = 模拟模式，不需要训练契约
+    contract = getattr(project, "contract", None)
+    if not isinstance(contract, dict) or not contract:
+        return CONTRACT_MISSING_HINT
+    # 旧契约可能没有 env_id：None 不视为不一致，避免历史数据被误判
+    contract_env_id = contract.get("env_id")
+    if contract_env_id is not None and contract_env_id != env_id:
+        env_name = str(contract.get("env_name") or "其他环境")
+        return (
+            f"项目训练契约是在环境「{env_name}」上校验的，与当前绑定的训练环境不一致："
+            "请到项目编辑页重新校验训练契约后再启动实验"
+        )
+    test_env_id = getattr(project, "test_env_id", None)
+    contract_test_env_id = contract.get("test_env_id")
+    if test_env_id and contract_test_env_id is not None and contract_test_env_id != test_env_id:
+        return "项目训练契约的测试环境与当前绑定不一致：请到项目编辑页重新校验训练契约后再启动实验"
+    if not contract.get("ok"):
+        detail = "、".join(_failed_check_labels(contract)[:5])
+        if not detail:
+            detail = str(contract.get("error") or "").strip()[:200] or "存在未通过项"
+        return (
+            f"项目训练契约未通过（{detail}）："
+            "请到项目编辑页修改项目信息或契约脚本，重新校验后再启动实验"
+        )
+    return ""

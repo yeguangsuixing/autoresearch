@@ -934,3 +934,93 @@ export interface DataBreedingResponse {
   /** 兼容旧字段：首个繁衍环境或 null；前端改用 envs */
   env: DataBreedingEnv | null
 }
+
+/* ---------- 运维平台（后台活动审计 / 运维概览 / 操作审计） ---------- */
+
+export interface OpsCategory {
+  key: string
+  label: string
+}
+
+export interface OpsStatus {
+  key: string
+  label: string
+}
+
+export interface OpsEventItem {
+  id: number
+  firm_id: number
+  project_id: number | null
+  goal_id: number | null
+  project_name: string
+  goal_name: string
+  category: string
+  category_label: string
+  action: string
+  actor: string
+  actor_label: string
+  status: string
+  status_label: string
+  summary: string
+  detail: Record<string, any> | any
+  created_at: string
+}
+
+export interface OpsEventList {
+  items: OpsEventItem[]
+  total: number
+  limit: number
+  offset: number
+  categories: OpsCategory[]
+  statuses: OpsStatus[]
+}
+
+export interface OpsCategoryCount extends OpsCategory {
+  count_24h: number
+  error_count_24h: number
+}
+
+export interface OpsBackgroundJob {
+  kind: string
+  project_id?: number | null
+  goal_id?: number | null
+  running?: boolean
+  elapsed_seconds?: number
+  [key: string]: any
+}
+
+export interface OpsServerInfo {
+  started_at: string
+  uptime_seconds: number
+  generated_at: string
+  tick_seconds: number
+  sim_autostart: boolean
+}
+
+export interface OpsOverviewCounts {
+  running_experiments: number
+  active_goals: number
+  running_breeding: number
+  events_24h: number
+  errors_24h: number
+  ok_24h: number
+  info_24h: number
+}
+
+export interface OpsOverview {
+  counts: OpsOverviewCounts
+  categories: OpsCategoryCount[]
+  recent_errors: OpsEventItem[]
+  recent_events: OpsEventItem[]
+  server: OpsServerInfo
+  background_jobs: OpsBackgroundJob[]
+  statuses: OpsStatus[]
+  actors: Record<string, string>
+}
+
+export interface AdminAuditLog {
+  id: number
+  action: string
+  detail: any
+  created_at: string
+}
