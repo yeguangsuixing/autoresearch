@@ -125,6 +125,30 @@ def _add_strategy(app, project, goal_ids, *, version=None, summary="项目级摘
         return row.id
 
 
+def _add_plan(app, goal_id, *, summary="本目标计划", ideas=None, status="ok", model="coord-model"):
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        result = {}
+        if status == "ok":
+            result = {
+                "summary": summary,
+                "hypotheses": ["计划假设"],
+                "ideas": ideas if ideas is not None else [
+                    {"title": "计划方向", "direction": "几何增强", "kind": 0, "change": "计划改动"},
+                ],
+                "next_steps": ["计划后续"],
+            }
+        row = AgentRun(
+            firm_id=goal.firm_id, goal_id=goal.id, user_id=goal.project.owner_id, kind="plan",
+            status=status, provider="coordinator", base_url="https://api.example.invalid/v1",
+            model=model, result=result, prompt="plan", response="{}", latency_ms=0,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row.id
+
+
 # ---------- 1. normalize_strategy ----------
 def test_normalize_strategy_mapping_filter_and_truncate():
     project = SimpleNamespace(domain=0)
@@ -259,38 +283,49 @@ def test_stagnation_detects_threshold(app, client, h_admin1):
         assert stats["distinct_directions_recent"] == 6
 
 # ---------- 3. plan_ideas 优先研究战略，无战略回退旧规划 ----------
-def test_plan_ideas_prefers_strategy_and_falls_back_to_old_plan(app, client, h_admin1):
-    p = create_project(client, h_admin1, name="候选池项目")
-    g = create_goal(client, h_admin1, p["id"], name="候选池目标", target=[99.9, None, None], concurrency=1)
+def test_plan_ideas_prefers_plan_then_strategy_and_dedupes(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="计划优先项目")
+    g = create_goal(client, h_admin1, p["id"], name="计划优先目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
     with app.state.session_factory() as db:
-        goal = db.get(Goal, g["id"])
-        assert agent.plan_ideas(db, goal.id) == []
-        db.add(AgentRun(
-            firm_id=goal.firm_id, goal_id=goal.id, user_id=goal.project.owner_id, kind="plan",
-            status="ok", provider="coordinator", model="old-model",
-            result={"summary": "旧规划", "hypotheses": [], "ideas": [
-                {"title": "旧规划方向", "direction": "几何增强", "kind": 0, "change": "旧改动"},
-            ]},
-        ))
-        db.commit()
-        # 无研究战略 → 回退旧 AgentRun 规划
-        ideas = agent.plan_ideas(db, goal.id)
-        assert [i["title"] for i in ideas] == ["旧规划方向"]
+        assert agent.plan_ideas(db, gid) == []
 
-    _add_strategy(app, p, [goal.id], ideas=[
-        {"title": "研究战略方向", "direction": "学习率衰减", "kind": 2, "change": "新改动"},
+    _add_plan(app, gid, ideas=[
+        {"title": "计划方向", "direction": "几何增强", "kind": 0, "change": "计划改动"},
     ])
     with app.state.session_factory() as db:
-        ideas = agent.plan_ideas(db, goal.id)
-        assert [i["title"] for i in ideas] == ["研究战略方向"]
-        assert ideas[0]["kind"] == 2
+        ideas = agent.plan_ideas(db, gid)
+        assert [i["title"] for i in ideas] == ["计划方向"]
+        assert ideas[0]["change"] == "计划改动"
 
-    # 最新战略不包含本目标 → strategy_for_goal 无 goal 条目，回退旧规划
+    # 同时有计划与战略：计划在前、战略在后，并按 (title, change) 去重
+    _add_strategy(app, p, [gid], ideas=[
+        {"title": "战略方向", "direction": "学习率衰减", "kind": 2, "change": "战略改动"},
+        {"title": "计划方向", "direction": "几何增强", "kind": 0, "change": "计划改动"},
+    ])
+    with app.state.session_factory() as db:
+        ideas = agent.plan_ideas(db, gid)
+        assert [i["title"] for i in ideas] == ["计划方向", "战略方向"]
+        assert ideas[0]["change"] == "计划改动" and ideas[0]["kind"] == 0
+        assert ideas[1]["change"] == "战略改动" and ideas[1]["kind"] == 2
+
+    # 战略未覆盖本目标：计划候选仍然可用
     _add_strategy(app, p, [], ideas=[])
     with app.state.session_factory() as db:
-        strat = rd.strategy_for_goal(db, goal.id)
-        assert strat is not None and strat["goal"] is None
-        assert [i["title"] for i in agent.plan_ideas(db, goal.id)] == ["旧规划方向"]
+        assert rd.strategy_for_goal(db, gid)["goal"] is None
+        assert [i["title"] for i in agent.plan_ideas(db, gid)] == ["计划方向"]
+
+
+def test_plan_ideas_uses_strategy_only_without_plan(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="纯战略项目")
+    g = create_goal(client, h_admin1, p["id"], name="纯战略目标", target=[99.9, None, None], concurrency=1)
+    _add_strategy(app, p, [g["id"]], ideas=[
+        {"title": "战略方向", "direction": "学习率衰减", "kind": 2, "change": "战略改动"},
+    ])
+    with app.state.session_factory() as db:
+        ideas = agent.plan_ideas(db, g["id"])
+        assert [i["title"] for i in ideas] == ["战略方向"]
+        assert ideas[0]["kind"] == 2
 
 
 # ---------- 2 + 5. generate_strategy / API ----------
@@ -413,25 +448,52 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
     assert client.post(f"{base}/generate", headers=h_member1).status_code == 403
 
 # ---------- 6. coordinator_tools：write_plan 移除，read_strategy 只读 ----------
-def test_coordinator_tools_read_strategy_and_no_write_plan(app, client, h_admin1, h_admin2):
+def test_coordinator_tools_plan_and_strategy_are_separate(app, client, h_admin1, h_admin2):
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="工具战略项目")
     g = create_goal(client, h_admin1, p["id"], name="工具战略目标", target=[99.9, None, None], concurrency=1)
     gid = g["id"]
-    assert "write_plan" not in FIELDS
-    assert "read_strategy" in FIELDS and "read_plan" in FIELDS
-    assert all(t["function"]["name"] != "write_plan" for t in __import__(
-        "app.services.coordinator_tools", fromlist=["TOOLS"]).TOOLS)
+    assert "write_plan" in FIELDS and "read_strategy" in FIELDS and "read_plan" in FIELDS
     with app.state.session_factory() as db:
         user = db.get(User, _me(client, h_admin1)["id"])
         other = db.get(User, _me(client, h_admin2)["id"])
-        # 无战略时返回 None；旧 write_plan 调用被拒绝
+        # 无计划、无战略：read_plan 明确说没有计划，read_strategy 返回 None
         ok, _msg, data = execute(db, user, gid, "read_strategy", {})
         assert ok and json.loads(data) is None
         ok, _msg, data = execute(db, user, gid, "read_plan", {})
-        assert ok and json.loads(data) is None
-        assert not execute(db, user, gid, "write_plan", {"ideas": [{"title": "A", "change": "B"}]})[0]
-        assert not execute(db, other, gid, "read_strategy", {})[0]
+        payload = json.loads(data)
+        assert ok and payload["exists"] is False and payload["ideas"] == []
+        assert payload["summary"] == "" and "write_plan" in payload["hint"]
+        # 其他用户不能读计划，也不能写计划
+        assert not execute(db, other, gid, "read_plan", {})[0]
+        assert not execute(db, other, gid, "write_plan", {
+            "summary": "越权计划", "ideas": [{"title": "A", "change": "B"}],
+        })[0]
+        # 空 ideas 被拒
+        assert not execute(db, user, gid, "write_plan", {"summary": "计划", "ideas": []})[0]
+        # write_plan 写入 ok 计划
+        ok, msg, data = execute(db, user, gid, "write_plan", {
+            "purpose": "记录本目标计划", "summary": "先验证几何增强",
+            "ideas": [{
+                "title": "几何增强", "direction": "几何增强", "change": "加入随机裁剪",
+                "hypothesis": "泛化更好", "rationale": "训练集偏小", "risk": "收敛变慢",
+            }],
+            "hypotheses": ["随机裁剪可提升泛化"], "next_steps": ["观察两轮指标"],
+        })
+        assert ok and "计划已更新" in msg and "1 条候选方向" in msg
+        run_id = json.loads(data)["run_id"]
+        latest = agent.latest_ok_plan(db, gid)
+        assert latest is not None and latest.id == run_id
+        assert latest.kind == "plan" and latest.status == "ok"
+        assert latest.result["summary"] == "先验证几何增强"
+        assert latest.result["next_steps"] == ["观察两轮指标"]
+        ok, _msg, data = execute(db, user, gid, "read_plan", {})
+        payload = json.loads(data)
+        assert ok and payload["exists"] is True and payload["run_id"] == run_id
+        assert payload["summary"] == "先验证几何增强"
+        assert payload["ideas"][0]["title"] == "几何增强"
+        assert payload["hypotheses"] == ["随机裁剪可提升泛化"]
+        assert payload["updated_at"]
 
     _add_strategy(app, p, [gid], focus="聚焦学习率衰减", avoid=["批归一化（无效）"])
     with app.state.session_factory() as db:
@@ -442,14 +504,65 @@ def test_coordinator_tools_read_strategy_and_no_write_plan(app, client, h_admin1
         assert strategy["version"] == 1 and strategy["model"] == "director-model"
         assert strategy["summary"] == "项目级摘要" and strategy["diagnosis"] == "诊断"
         assert strategy["goal"]["focus"] == "聚焦学习率衰减"
-        assert strategy["goal"]["avoid"] == ["批归一化（无效）"]
         assert strategy["goal"]["ideas"][0]["title"] == "学习率衰减"
-        # read_plan 兼容旧称呼，读取同一份最新研究战略
-        ok, _msg, legacy = execute(db, user, gid, "read_plan", {})
-        assert ok and json.loads(legacy) == strategy
-        # 目标落库内容不变（只读工具）
+        # read_plan 仍只返回本目标计划，不回退到研究战略
+        ok, _msg, data = execute(db, user, gid, "read_plan", {})
+        plan_payload = json.loads(data)
+        assert ok and plan_payload["exists"] is True
+        assert plan_payload["summary"] == "先验证几何增强"
+        assert plan_payload["ideas"][0]["title"] == "几何增强"
+        # 目标落库内容不变
         db.expire_all()
         assert db.get(Goal, gid).guide == ""
+
+
+def test_read_plan_returns_no_strategy_when_plan_missing(app, client, h_admin1):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="仅战略项目")
+    g = create_goal(client, h_admin1, p["id"], name="仅战略目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _add_strategy(app, p, [gid], ideas=[
+        {"title": "战略方向", "direction": "学习率衰减", "kind": 2, "change": "战略改动"},
+    ])
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        ok, _msg, data = execute(db, user, gid, "read_plan", {})
+        payload = json.loads(data)
+        assert ok and payload["exists"] is False
+        assert payload["summary"] == "" and payload["ideas"] == []
+        assert "战略方向" not in data and "项目级摘要" not in data
+        ok, _msg, data = execute(db, user, gid, "read_strategy", {})
+        strategy = json.loads(data)
+        assert ok and strategy is not None and strategy["version"] == 1
+        assert strategy["goal"]["ideas"][0]["title"] == "战略方向"
+
+
+def test_plan_ideas_keeps_plan_candidates_when_strategy_misses_goal(app, client, h_admin1):
+    p = create_project(client, h_admin1, name="计划兜底项目")
+    g = create_goal(client, h_admin1, p["id"], name="计划兜底目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _add_plan(app, gid, ideas=[
+        {"title": "计划方向", "direction": "几何增强", "kind": 0, "change": "计划改动"},
+    ])
+    _add_strategy(app, p, [], ideas=[])  # 战略未覆盖本目标
+    with app.state.session_factory() as db:
+        assert rd.strategy_for_goal(db, gid)["goal"] is None
+        ideas = agent.plan_ideas(db, gid)
+        assert [i["title"] for i in ideas] == ["计划方向"]
+        # 派发候选仍非空：即使战略未覆盖本目标，也不会落到“没有本目标的条目”提示
+        assert len(agent.plan_ideas(db, gid)) == 1
+
+
+def test_write_plan_rejects_empty_ideas(app, client, h_admin1):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="空计划项目")
+    g = create_goal(client, h_admin1, p["id"], name="空计划目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        user = db.get(User, _me(client, h_admin1)["id"])
+        assert not execute(db, user, g["id"], "write_plan", {"summary": "计划", "ideas": []})[0]
+        assert not execute(db, user, g["id"], "write_plan", {"summary": "", "ideas": [{"title": "A", "change": "B"}]})[0]
+        assert not execute(db, user, g["id"], "write_plan", {"summary": 3, "ideas": [{"title": "A", "change": "B"}]})[0]
+        assert agent.latest_ok_plan(db, g["id"]) is None
 
 
 # ---------- 7. coordinator 上下文与研究战略 ----------
@@ -460,6 +573,8 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
         goal = db.get(Goal, g["id"])
         ctx, _scope = coordinator._build_context(db, goal, goal.project.owner_id)
         assert ctx["研究总监战略"] is None and "研究总监战略说明" in ctx
+        assert ctx["本目标计划"] is None and "本目标计划说明" in ctx
+        assert "write_plan" in ctx["本目标计划说明"]
         assert "最新规划" not in ctx
 
     _add_strategy(
@@ -483,10 +598,11 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
         summary = coordinator._offline_summary(ctx)
         assert "战略上下文目标" in summary
 
-    # 协调者工具规则：只读战略，不能修改，提示去项目页生成
+    # 协调者工具规则：战略只读，计划由协调者 write_plan 维护
     rule = coordinator.COORDINATOR_TOOL_RULE
-    assert "read_strategy" in rule and "不能修改" in rule
-    assert "只读" in rule and "项目页" in rule
+    assert "read_strategy" in rule and "read_plan" in rule and "write_plan" in rule
+    assert "不能修改" in rule and "只读" in rule and "项目页" in rule
+    assert "人工指导是硬约束" in rule
 
 
 def test_coordinator_dispatch_includes_strategy_focus_and_avoid(app, client, h_admin1, install_llm):

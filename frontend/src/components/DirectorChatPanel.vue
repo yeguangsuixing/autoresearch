@@ -265,7 +265,9 @@ function toolArgsJson(t: { args?: any; argsText?: string }): string {
 }
 
 function toolName(name: string) {
-  if (name === 'read_strategy' || name === 'read_plan') return '读取研究战略'
+  if (name === 'read_strategy') return '读取研究战略'
+  if (name === 'read_plan') return '读取本目标计划'
+  if (name === 'write_plan') return '更新研究计划'
   if (name === 'get_experiments') return '查询实验'
   if (name === 'list_files') return '列出文件'
   if (name === 'read_file') return '读取文件'

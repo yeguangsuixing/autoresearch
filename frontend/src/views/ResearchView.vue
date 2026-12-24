@@ -1187,7 +1187,8 @@ function chatToolName(name: string) {
   if (name === 'get_experiments') return '查询实验'
   if (name === 'get_agent_messages') return '查看 Agent 消息'
   if (name === 'read_strategy') return '读取研究战略'
-  if (name === 'read_plan') return '读取研究战略'
+  if (name === 'read_plan') return '读取本目标计划'
+  if (name === 'write_plan') return '更新研究计划'
   return name
 }
 

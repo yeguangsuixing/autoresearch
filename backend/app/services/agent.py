@@ -1000,6 +1000,31 @@ def _plan_context(
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
     }
+    from app.services import research_director
+
+    strategy = research_director.strategy_for_goal(db, goal.id)
+    if strategy is not None:
+        goal_strategy = strategy.get("goal") or {}
+        ctx["研究战略"] = {
+            "来源": f"研究总监战略·第 {strategy.get('version')} 版（只读参考）",
+            "摘要": strategy.get("summary") or "",
+            "本目标候选方向": [
+                f"{i.get('title', '')}：{i.get('change', '')}"
+                for i in (goal_strategy.get("ideas") or []) if isinstance(i, dict)
+            ][:6],
+            "应避免": (goal_strategy.get("avoid") or [])[:8],
+        }
+    plan_run = latest_ok_plan(db, goal.id)
+    if plan_run is not None and isinstance(plan_run.result, dict):
+        plan_res = plan_run.result
+        ctx["本目标计划"] = {
+            "来源": f"协调者计划（更新于 {local_str(plan_run.created_at) or ''}）",
+            "摘要": plan_res.get("summary") or "",
+            "候选方向": [
+                f"{i.get('title', '')}：{i.get('change', '')}"
+                for i in (plan_res.get("ideas") or []) if isinstance(i, dict)
+            ][:6],
+        }
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
@@ -1299,22 +1324,33 @@ def latest_ok_plan(db: Session, goal_id: int) -> AgentRun | None:
 
 
 def plan_ideas(db: Session, goal_id: int) -> list[dict]:
-    """目标可用的实验候选 ideas：优先取项目研究总监战略中本目标的 ideas，无战略时回退旧版 AgentRun 规划。"""
+    """目标可用的实验候选 ideas：最新计划优先，再用研究战略中本目标的 ideas 补充，按 (title, change) 去重。"""
     from app.services import research_director
 
+    def _valid(raw) -> list[dict]:
+        if not isinstance(raw, list):
+            return []
+        return [i for i in raw if isinstance(i, dict) and (i.get("title") or i.get("change"))]
+
+    plan_items: list[dict] = []
+    run = latest_ok_plan(db, goal_id)
+    if run is not None and isinstance(run.result, dict):
+        plan_items = _valid(run.result.get("ideas"))
+    strategy_items: list[dict] = []
     strategy = research_director.strategy_for_goal(db, goal_id)
     goal_entry = strategy.get("goal") if isinstance(strategy, dict) else None
     if isinstance(goal_entry, dict):
-        ideas = goal_entry.get("ideas")
-        if isinstance(ideas, list):
-            return [i for i in ideas if isinstance(i, dict) and (i.get("title") or i.get("change"))]
-    run = latest_ok_plan(db, goal_id)
-    if not run or not isinstance(run.result, dict):
-        return []
-    ideas = run.result.get("ideas")
-    if not isinstance(ideas, list):
-        return []
-    return [i for i in ideas if isinstance(i, dict) and (i.get("title") or i.get("change"))]
+        strategy_items = _valid(goal_entry.get("ideas"))
+
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*plan_items, *strategy_items]:
+        key = (str(item.get("title") or ""), str(item.get("change") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 def list_runs(db: Session, user: User, goal_id: int, limit: int = 10) -> dict:
@@ -3449,10 +3485,10 @@ def coordinator_dispatch(
     from app.services import research_director
 
     strategy = research_director.strategy_for_goal(db, goal.id)
-    plan_ctx: dict = {}
+    strategy_ctx: dict = {}
     if strategy is not None:
         goal_strategy = strategy.get("goal") or {}
-        plan_ctx = {
+        strategy_ctx = {
             "来源": (
                 f"研究总监战略·第 {strategy.get('version')} 版"
                 f"（只读；{strategy.get('model') or '未知模型'}，{strategy.get('created_at') or ''}）"
@@ -3469,16 +3505,20 @@ def coordinator_dispatch(
             "应避免": (goal_strategy.get("avoid") or [])[:8],
             "后续动作": goal_strategy.get("next_steps") or [],
         }
-    else:
-        # 兼容：项目尚未生成研究战略时沿用旧版目标规划
-        plan_run = latest_ok_plan(db, goal.id)
-        if plan_run and isinstance(plan_run.result, dict):
-            plan_res = plan_run.result
-            plan_ctx = {
-                "摘要": plan_res.get("summary") or "",
-                "假设": (plan_res.get("hypotheses") or [])[:4],
-                "候选方向": [f"{i.get('title', '')}：{i.get('change', '')}" for i in (plan_res.get("ideas") or []) if isinstance(i, dict)][:6],
-            }
+    plan_run = latest_ok_plan(db, goal.id)
+    plan_ctx: dict = {}
+    if plan_run is not None and isinstance(plan_run.result, dict):
+        plan_res = plan_run.result
+        plan_ctx = {
+            "来源": f"本目标计划（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
+            "摘要": plan_res.get("summary") or "",
+            "假设": (plan_res.get("hypotheses") or [])[:4],
+            "候选方向": [
+                f"{i.get('title', '')}：{i.get('change', '')}"
+                for i in (plan_res.get("ideas") or []) if isinstance(i, dict)
+            ][:6],
+            "后续动作": (plan_res.get("next_steps") or [])[:5],
+        }
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
@@ -3503,7 +3543,8 @@ def coordinator_dispatch(
         "最近实验说明": "仅最近 5 条明细；安排新实验前必须先阅读「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
         "最近经验说明": "仅最近 5 条明细；全部知识条目已纳入「全部历史实验总结」",
-        "研究战略": plan_ctx,
+        "研究战略": strategy_ctx,
+        "本目标计划": plan_ctx,
         "人工指导": goal.guide or "",
         "本次任务": {
             "实验": serial,
