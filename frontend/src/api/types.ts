@@ -686,7 +686,7 @@ export interface ExperimentAgentParams {
 
 /** 实验 Agent 运行环境与轮次统计（字段都可能缺省） */
 export interface ExperimentAgentRuntime {
-  mode?: 'remote' | 'local' | string
+  mode?: 'remote' | 'unbound' | 'local' | string
   env?: string
   workspace?: string
   source?: string

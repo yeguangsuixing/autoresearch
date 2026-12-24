@@ -121,7 +121,7 @@ function workspaceModeLabel(mode?: string | null): string {
   if (key === 'overlay') return 'overlay（零复制）'
   if (key === 'worktree') return 'git worktree'
   if (key === 'copy') return '复制代码'
-  return 'auto（自动选择）'
+  return 'auto（优先 overlay，否则复制）'
 }
 
 const envs = ref<TrainingEnv[]>([])

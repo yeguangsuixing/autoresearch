@@ -96,13 +96,13 @@
       <label>
         实验工作目录模式
         <select v-model="form.workspace_mode" data-testid="env-workspace-mode-select">
-          <option value="auto">auto · 优先 overlay，其次 git worktree，最后复制</option>
+          <option value="auto">auto · 优先 overlay，不可用时复制（copy）</option>
           <option value="overlay">overlay · 零复制，参考工程只读，改动写入实验目录</option>
           <option value="worktree">git worktree · 参考工程需为 Git 仓库，每个实验独立工作树</option>
           <option value="copy">copy · 复制轻量代码（单文件 128 KB / 300 个文件 / 6 MB 上限）</option>
         </select>
         <small class="env-hint">
-          auto 会按 overlay → worktree → copy 顺序自动选择；显式选择时失败会直接报错，不会静默降级。
+          auto 会按 overlay → copy 顺序自动选择（overlay 不可用时复制参考工程当前工作树文件，包含未提交改动）；仅显式选择 git worktree 时才使用 git worktree。显式选择时失败会直接报错，不会静默降级。
         </small>
       </label>
       <label>
@@ -115,7 +115,7 @@
         />
         <small class="env-hint">
           copy 模式专用：匹配的文件即使超过单文件大小/总量限制、或属于被跳过的类型，也会强制复制；
-          白名单只影响 copy，overlay / worktree 本身包含完整工程。请只列出脚本运行必需的大文件。
+          白名单只影响 copy，overlay / worktree 本身包含完整工程；auto 回退到 copy 时也按白名单强制复制。请只列出脚本运行必需的大文件。
         </small>
       </label>
 

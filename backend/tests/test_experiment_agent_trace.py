@@ -13,14 +13,15 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import Settings
-from app.models import Experiment, Goal
+from app.models import Experiment, Goal, Project
+from app.services import remote_ssh
 from app.services.agent import (
     COMPACT_SYSTEM,
     _compact_workspace_messages,
     context_budget,
     experiment_workspace_agent,
 )
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 
 DISPATCH_IDEA = {
     "title": "通道剪枝",
@@ -50,6 +51,98 @@ def settings(tmp_path):
         llm_retry_backoff_seconds=0.0,
         llm_agents_enabled=False,
     )
+
+
+ENV_PAYLOAD = {
+    "name": "trace 训练机",
+    "host": "10.0.0.9",
+    "port": 22,
+    "username": "trainer",
+    "auth_type": "password",
+    "password": "s3cret-pw",
+    "remote_root": "/data/orbit",
+    "reference_dir": "/data/ref-project",
+}
+
+
+class FakeRemote:
+    """假远端：记录调用并在内存中保存文件，供实验 Agent 远端工具测试使用。"""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.dirs: set[str] = set()
+        self.calls: list[tuple] = []
+
+    def probe(self, target, *, remote_root, reference_dir, activate_cmd=None):
+        return {"fingerprint": "SHA256:FP-TRACE", "hostname": "node", "os": "Linux", "python": "3.11", "gpus": [],
+                "disk_free": "1T", "remote_root_writable": True, "reference_dir_exists": True, "activate_ok": True,
+                "activate_error": ""}
+
+    def listdir(self, target, path):
+        self.calls.append(("listdir", path))
+        prefix = path.rstrip("/") + "/"
+        names = {}
+        for p in list(self.files) + list(self.dirs):
+            if p.startswith(prefix):
+                rest = p[len(prefix):]
+                if "/" in rest:
+                    names[rest.split("/")[0]] = True
+                else:
+                    names[rest] = p in self.dirs
+        if not names and path not in self.dirs:
+            if path != "/data/ref-project":
+                raise remote_ssh.RemoteError(f"远端目录不存在：{path}")
+        return [{"name": n, "is_dir": d, "size": 0 if d else len(self.files.get(prefix + n, b""))}
+                for n, d in names.items()]
+
+    def stat(self, target, path):
+        self.calls.append(("stat", path))
+        if path in self.dirs:
+            return {"is_dir": True, "size": 0, "mtime": 1.0}
+        if path in self.files:
+            return {"is_dir": False, "size": len(self.files[path]), "mtime": 1.0}
+        return None
+
+    def read_file(self, target, path, *, max_bytes=256 * 1024):
+        self.calls.append(("read_file", path))
+        if path not in self.files:
+            raise remote_ssh.RemoteError(f"远端文件不存在：{path}")
+        return self.files[path][:max_bytes]
+
+    def write_file(self, target, path, data):
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self.calls.append(("write_file", path))
+        self.files[path] = payload
+
+    def run(self, target, command, *, timeout=20.0, max_output=200_000):
+        self.calls.append(("run", command))
+        if "fuse-overlayfs" in command:
+            return remote_ssh.RemoteResult(5, "ORBIT_WS_ERROR=overlay unavailable\n", "", "SHA256:FP-TRACE")
+        if "ORBIT_SEED_COPIED" in command:
+            return remote_ssh.RemoteResult(
+                0, "ORBIT_SEED_COPIED=1\nORBIT_SEED_BYTES=10\nORBIT_SEED_SKIPPED_BIG=0\nORBIT_SEED_TRUNCATED=0\n",
+                "", "SHA256:FP-TRACE",
+            )
+        if "worktree add" in command:
+            return remote_ssh.RemoteResult(0, "ORBIT_WS_MODE=worktree\nORBIT_WS_BASE=abc\n", "", "SHA256:FP-TRACE")
+        return remote_ssh.RemoteResult(0, "ok\n", "", "SHA256:FP-TRACE")
+
+
+@pytest.fixture
+def fake_remote(monkeypatch):
+    fake = FakeRemote()
+    for name in ("probe", "listdir", "stat", "read_file", "write_file", "run"):
+        monkeypatch.setattr(remote_ssh, name, getattr(fake, name))
+    return fake
+
+
+def _bind_env(client, headers, project_id: int) -> dict:
+    r = client.post("/api/v1/training-envs", headers=headers, json=dict(ENV_PAYLOAD))
+    assert r.status_code == 200, r.text
+    env = r.json()
+    r = client.put(f"/api/v1/projects/{project_id}/training-env", headers=headers, json={"env_id": env["id"]})
+    assert r.status_code == 200, r.text
+    return env
 
 
 @pytest.fixture
@@ -124,17 +217,18 @@ def _sse_raw_tool(name: str, raw_args: str, call_id: str = "call_1", text: str =
 
 
 def _create_goal_and_exp(app, client, headers, tmp_path, *, name="trace 项目", agent_kwargs=None) -> tuple[int, int]:
-    """配置 Agent → 建项目/目标 → 直接建一个带工作目录的实验行（已提交）。"""
+    """配置 Agent → 建项目/目标/远端环境 → 直接建一个绑定运行环境的实验行（已提交）。"""
     configure_agent(client, headers, **(agent_kwargs or {"context_tokens": 32000}))
     project = create_project(client, headers, name=name)
+    env = _bind_env(client, headers, project["id"])
     goal_dto = create_goal(client, headers, project["id"], name=name + "目标", target=[99.9, None, None], concurrency=1)
-    ws = tmp_path / f"ws-{goal_dto['id']}"
-    ws.mkdir(parents=True, exist_ok=True)
     with app.state.session_factory() as db:
         goal = db.get(Goal, goal_dto["id"])
+        remote_dir = f"/data/orbit/p{project['id']}/g{goal.id}/exp-000001"
         exp = Experiment(
             firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
-            dataset={}, tests=[], prompt_snapshot="任务书：测试实验", state="running", workspace=str(ws),
+            dataset={}, tests=[], prompt_snapshot="任务书：测试实验", state="running",
+            env_id=env["id"], remote_dir=remote_dir, workspace=remote_dir,
         )
         db.add(exp)
         db.commit()
@@ -177,10 +271,16 @@ def _assert_contract(data: dict) -> None:
 
 
 # ---------------------------------------------------------------- 1) 工具循环事件 & 查询契约
-def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm):
+def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm, fake_remote):
     configure_agent(client, h_admin1, context_tokens=32000)
     p = create_project(client, h_admin1, name="trace 事件项目")
+    env = _bind_env(client, h_admin1, p["id"])
+    with app.state.session_factory() as db:
+        mark_contract_ok(db.get(Project, p["id"]), env["id"])
+        db.commit()
     g = create_goal(client, h_admin1, p["id"], name="trace 事件目标", target=[99.9, None, None], concurrency=1)
+    remote_dir = f"/data/orbit/p{p['id']}/g{g['id']}/exp-000001"
+    fake_remote.dirs.add("/data/ref-project")
     app.state.settings.llm_agents_enabled = True
     try:
         state = {"ws": 0}
@@ -190,6 +290,8 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
             prompt = _prompt_of(body)
             if "指派唯一实验改动" in prompt:
                 return _json_reply(DISPATCH_IDEA)
+            if "向协调者提交回报" in prompt:
+                return _json_reply({"report": "已在远端工作目录完成改动。", "lesson": "远端工作目录调整", "next_step": "复验"})
             if body.get("tools") and "你在实验工作目录中工作" in prompt:
                 state["ws"] += 1
                 if state["ws"] == 1:
@@ -208,7 +310,7 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         with app.state.session_factory() as db:
             exp = db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).first()
             exp_id = exp.id
-            exp_workspace = exp.workspace
+            assert exp.workspace == remote_dir
             assert exp.workspace_note == "已完成 hello.txt 的修改。"
 
         r = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1)
@@ -240,10 +342,11 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         assert data["params"]["max_output_tokens"] == 1600
         assert data["params"]["context_tokens"] == 32000
         assert float(data["params"]["compact_ratio"]) == 0.75
-        assert data["runtime"]["mode"] == "local"
+        assert data["runtime"]["mode"] == "remote"
         assert data["runtime"]["rounds"] >= 1 and data["runtime"]["tool_calls"] == 2
         assert data["runtime"]["duration_ms"] >= 0
-        assert str(exp_id) and data["runtime"]["workspace"] == str(exp_workspace)
+        assert str(exp_id) and data["runtime"]["workspace"] == remote_dir
+        assert f"{remote_dir}/hello.txt" in fake_remote.files
 
         events = data["events"]
         assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
@@ -300,7 +403,7 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
 
 
 # ---------------------------------------------------------------- 2) 运行中发送消息
-def test_runtime_message_injected_into_next_round(client, h_admin1, app, install_llm, tmp_path):
+def test_runtime_message_injected_into_next_round(client, h_admin1, app, install_llm, tmp_path, fake_remote):
     goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path, agent_kwargs={"context_tokens": 32000})
     seen = threading.Event()
     release = threading.Event()
@@ -429,7 +532,7 @@ def test_compact_keeps_tool_call_pairs_at_boundary():
     assert "r2" not in prompt and "r3" not in prompt
 
 
-def test_compaction_triggered_by_global_config(client, h_admin1, app, install_llm, tmp_path):
+def test_compaction_triggered_by_global_config(client, h_admin1, app, install_llm, tmp_path, fake_remote):
     goal_id, exp_id = _create_goal_and_exp(
         app, client, h_admin1, tmp_path,
         agent_kwargs={"context_tokens": 1024, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
@@ -495,7 +598,7 @@ def test_compaction_triggered_by_global_config(client, h_admin1, app, install_ll
 
 
 # ---------------------------------------------------------------- 4) 压缩失败不中断实验
-def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, install_llm, tmp_path):
+def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, install_llm, tmp_path, fake_remote):
     goal_id, exp_id = _create_goal_and_exp(
         app, client, h_admin1, tmp_path,
         agent_kwargs={"context_tokens": 1024, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
@@ -615,7 +718,7 @@ def test_reconcile_keeps_remote_running_session_as_done(client, h_admin1, app):
         assert any("远端训练继续" in line for line in (goal.log or []))
 
 
-def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote):
     from app.providers.llm import LLMClient
 
     goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
@@ -646,7 +749,7 @@ def test_empty_retry_trace(client, h_admin1, app, tmp_path, install_llm, monkeyp
     assert "upstream-private-marker" not in json.dumps(data)
 
 
-def test_empty_retry_trace_skipped_when_no_retries(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+def test_empty_retry_trace_skipped_when_no_retries(client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote):
     """max_retries=0 时模型首次空回复直接跳过重试，落库文案带「未重试」。"""
     from app.providers.llm import LLMClient
 
@@ -691,7 +794,7 @@ def test_empty_retry_trace_skipped_when_no_retries(client, h_admin1, app, tmp_pa
     }
 
 
-def test_empty_retry_trace_exhausted_after_consecutive_empty(client, h_admin1, app, tmp_path, install_llm, monkeypatch):
+def test_empty_retry_trace_exhausted_after_consecutive_empty(client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote):
     """max_retries=1 且连续两次空回复时，最后一次重试落库为「重试次数已耗尽」。"""
     from app.providers.llm import LLMClient
 

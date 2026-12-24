@@ -18,7 +18,13 @@ from app.core.config import Settings
 from app.core.security import decrypt_secret
 from app.models import ConversationDraft, Experiment, Goal, Project, TrainingEnv
 from app.services import remote_ssh, training_env
-from app.services.agent import experiment_agent_report, experiment_workspace_agent
+from app.services.agent import (
+    REMOTE_WORKSPACE_RULE,
+    WORKSPACE_TOOL_RULE,
+    WORKSPACE_TOOLS,
+    experiment_agent_report,
+    experiment_workspace_agent,
+)
 from tests.conftest import configure_agent, create_goal, create_project
 
 ENV_PAYLOAD = {
@@ -899,6 +905,113 @@ def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_l
     assert f"cd {remote_dir} || exit 97" in lines
     assert "export PYTHONIOENCODING=utf-8 PYTHONUTF8=1" in lines
     assert lines[-1] == "python orbit_metrics.py"
+
+
+# ---------------------------------------------------------------- 实验 Agent：工具描述与未配置环境
+def test_workspace_tools_remote_descriptions_and_rules():
+    from app.services import agent as agent_svc
+
+    by_name = {t["function"]["name"]: t["function"] for t in WORKSPACE_TOOLS}
+    assert set(by_name) == {"list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"}
+    for name, fn in by_name.items():
+        desc = fn["description"]
+        assert "平台后端主机" not in desc and "PowerShell" not in desc, name
+        assert "SSH" in desc and "env" in desc, name
+        assert "未配置运行环境" in desc, name
+        assert fn["parameters"]["properties"]["env"]["enum"] == ["training", "test"], name
+    assert "测试环境只读" in by_name["write_file"]["description"]
+    assert "测试环境只读" in by_name["edit_file"]["description"]
+    assert "测试环境只读" in by_name["run_bash"]["description"]
+    # 共享常量保持原样，避免影响草稿/协调者浅拷贝逻辑
+    assert "平台后端主机" in agent_svc.RUN_BASH_TOOL["function"]["description"]
+    assert "平台后端主机" not in WORKSPACE_TOOL_RULE
+    assert "SSH" in WORKSPACE_TOOL_RULE and "env" in WORKSPACE_TOOL_RULE
+    assert "configure_training_env" in WORKSPACE_TOOL_RULE and "bind_training_env" in WORKSPACE_TOOL_RULE
+    assert "平台本机" in WORKSPACE_TOOL_RULE
+    assert "SSH" in REMOTE_WORKSPACE_RULE and "env=\"training\"" in REMOTE_WORKSPACE_RULE
+    assert "env=\"test\"" in REMOTE_WORKSPACE_RULE and "只读" in REMOTE_WORKSPACE_RULE
+
+
+def test_experiment_workspace_agent_unbound_env_rejects_all_tools_and_never_local(
+    client, h_admin1, app, install_llm, fake_remote, tmp_path
+):
+    """未绑定运行环境：6 个工具全部拒绝并提示先配置环境，不读取/写入平台本机，也不执行本机命令。"""
+    configure_agent(client, h_admin1)
+    project = create_project(client, h_admin1, name="未绑定环境项目")
+    goal_dto = create_goal(client, h_admin1, project["id"], name="未绑定环境目标")
+    local_dir = tmp_path / "local-workspace"
+    local_dir.mkdir()
+    secret = local_dir / "secret.txt"
+    secret.write_text("LOCAL-SECRET-ONLY", encoding="utf-8")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=0, device="GPU 0",
+            dataset={}, tests=[], prompt_snapshot="任务书：修改配置", state="running",
+            workspace=str(local_dir),
+        )
+        db.add(exp)
+        db.commit()
+        exp_id = exp.id
+
+    steps = [
+        ("list_files", {"path": str(tmp_path), "purpose": "查看本机目录"}, "u1"),
+        ("read_file", {"path": str(secret), "purpose": "读取本机文件"}, "u2"),
+        ("search_files", {"query": "LOCAL-SECRET", "path": str(tmp_path), "purpose": "搜索本机"}, "u3"),
+        ("write_file", {"path": str(local_dir / "x.txt"), "content": "x", "purpose": "写入本机"}, "u4"),
+        ("edit_file", {"path": str(secret), "old_string": "LOCAL", "new_string": "X", "purpose": "修改本机"}, "u5"),
+        ("run_bash", {"command": f"cat {secret}", "purpose": "执行本机命令"}, "u6"),
+    ]
+    prompts: list[str] = []
+    tool_outputs: dict[str, str] = {}
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts.append("\n".join(str(m.get("content") or "") for m in body["messages"]))
+        last = body["messages"][-1]
+        if last.get("role") == "tool":
+            tool_outputs[str(last.get("tool_call_id"))] = str(last.get("content") or "")
+        if state["n"] < len(steps):
+            name, args, call_id = steps[state["n"]]
+            state["n"] += 1
+            return _sse_response(*_sse_tool(name, args, call_id=call_id))
+        return _sse_response(*_sse_text("请先配置并绑定训练环境。"))
+
+    install_llm(handler)
+    with _roles_on(app):
+        with app.state.session_factory() as db:
+            result, run = experiment_workspace_agent(
+                db, db.get(Goal, goal_dto["id"]), db.get(Experiment, exp_id),
+                idea={"change": "修改配置", "hypothesis": "h", "risk": "r"},
+                settings=app.state.settings, transport=app.state.llm_transport,
+            )
+            db.commit()
+            assert run is not None and run.status == "ok"
+
+    assert result is not None and result["files"] == []
+    assert state["n"] == len(steps)
+    for call_id, output in tool_outputs.items():
+        assert "尚未配置运行环境" in output, call_id
+        assert "configure_training_env" in output and "bind_training_env" in output, call_id
+        assert "LOCAL-SECRET-ONLY" not in output, call_id
+    assert not fake_remote.probe_calls and not fake_remote.listdir_calls and not fake_remote.stat_calls
+    assert not fake_remote.read_calls and not fake_remote.write_calls and not fake_remote.run_calls
+    # 本机文件保持原样，没有创建新文件
+    assert secret.read_text(encoding="utf-8") == "LOCAL-SECRET-ONLY"
+    assert not (local_dir / "x.txt").exists()
+    # system prompt 说明远端 SSH / env / 未配置提示，不出现本机 workspace 路径
+    prompt = prompts[0]
+    assert "平台后端主机" not in prompt
+    assert "通过 SSH" in prompt and "env" in prompt
+    assert "尚未配置运行环境" in prompt and "bind_training_env" in prompt
+    assert str(tmp_path) not in prompt
+    assert "未绑定运行环境" in prompt
+
+    trace = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    assert trace["runtime"]["mode"] == "unbound"
+    assert trace["runtime"]["workspace"] == "未绑定运行环境"
+    assert str(tmp_path) not in json.dumps(trace, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- 实验回报（真实模式 ctx）

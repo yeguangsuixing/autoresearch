@@ -1605,7 +1605,7 @@ def test_tool_round_limit_configurable(client, h_admin1, app, install_llm, enabl
 
 
 def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app, install_llm, tmp_path):
-    """每个实验由平台创建独立工作目录：从训练工程目录复制轻量代码/配置（只读参考），实验 Agent 只能在工作目录内写文件。"""
+    """每个实验由平台创建独立工作目录：从训练工程目录复制轻量代码/配置（只读参考）；未绑定运行环境时实验 Agent 工具全部拒绝且不改本机文件。"""
     from app.models import AgentRun, Experiment
     from app.services.goals import run_tick
 
@@ -1630,7 +1630,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         def handler(request: httpx.Request) -> httpx.Response:
             prompt = _prompt_of(request)
             if "向协调者提交回报" in prompt:
-                return _json_reply({"report": "已在工作目录内完成改动。", "lesson": "在工作目录内调整学习率", "next_step": "复验"})
+                return _json_reply({"report": "当前未配置运行环境，未做改动。", "lesson": "先绑定运行环境", "next_step": "配置环境"})
             if "你在实验工作目录中工作" in prompt:
                 ws_state["n"] += 1
                 n = ws_state["n"]
@@ -1638,11 +1638,11 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
                     return _sse_response(*_sse_tool("edit_file", {
                         "path": "config.yaml", "old_string": "lr: 0.001", "new_string": "lr: 0.002",
                     }, call_id="ws1"))
-                if n == 2:  # 写训练工程目录 → 只读参考，拒绝
+                if n == 2:
                     return _sse_response(*_sse_tool("write_file", {
                         "path": str(train_dir / "hack.py"), "content": "x = 1\n",
                     }, call_id="ws2"))
-                if n == 3:  # 写到工作目录之外 → 拒绝
+                if n == 3:
                     return _sse_response(*_sse_tool("write_file", {
                         "path": "../escape.txt", "content": "x = 1\n",
                     }, call_id="ws3"))
@@ -1650,7 +1650,11 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
                     return _sse_response(*_sse_tool("write_file", {
                         "path": "notes/plan.md", "content": "# 计划\n- 学习率 0.002\n",
                     }, call_id="ws4"))
-                return _sse_response(*_sse_text("已修改 config.yaml 并新建 notes/plan.md。"))
+                if n == 5:
+                    return _sse_response(*_sse_tool("run_bash", {
+                        "command": "echo hacked > hacked.txt",
+                    }, call_id="ws5"))
+                return _sse_response(*_sse_text("当前尚未配置运行环境，未修改任何文件。"))
             assert "指派唯一实验改动" in prompt
             return _json_reply(DISPATCH_IDEA)
 
@@ -1660,7 +1664,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         live = r.json()["live"][0]
         ws = Path(live["workspace"])
         assert ws.is_dir() and ws == Path(app.state.settings.workspace_dir).resolve() / f"p{p['id']}" / f"g{g['id']}" / "exp-000001"
-        assert live["workspace_note"] == "已修改 config.yaml 并新建 notes/plan.md。"
+        assert live["workspace_note"] == "当前尚未配置运行环境，未修改任何文件。"
         # 轻量代码/配置被复制，数据、权重、大文件与隐藏文件不复制
         assert (ws / "train.py").read_text(encoding="utf-8").startswith("def main")
         assert (ws / "sub" / "model.py").is_file() and (ws / "sub" / "model.py").read_text(encoding="utf-8").startswith("class Net")
@@ -1668,14 +1672,13 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         manifest = (ws / "EXPERIMENT.md").read_text(encoding="utf-8")
         assert "工作目录项目" in manifest and "通道剪枝" in manifest and "对第一层卷积剪掉 20% 通道" in manifest
         assert str(train_dir.resolve()) in manifest and "复制了 3 个文本/代码文件" in manifest and "跳过了 1 个超过" in manifest
-        # 实验 Agent 的改动只落在工作目录；训练工程目录保持原样
-        assert (ws / "config.yaml").read_text(encoding="utf-8") == "lr: 0.002\nbatch: 32\n"
+        # 未绑定运行环境：实验 Agent 不读取/修改平台本机文件，工具全部拒绝并提示先配置环境
+        assert (ws / "config.yaml").read_text(encoding="utf-8") == "lr: 0.001\nbatch: 32\n"
         assert (train_dir / "config.yaml").read_text(encoding="utf-8") == "lr: 0.001\nbatch: 32\n"
-        assert (ws / "notes" / "plan.md").is_file() and not (train_dir / "hack.py").exists()
-        assert not (ws.parent / "escape.txt").exists()
-        # 拒绝写只读参考目录 / 越界路径的提示确实回传给了模型
+        assert not (ws / "notes" / "plan.md").exists() and not (train_dir / "hack.py").exists()
+        assert not (ws.parent / "escape.txt").exists() and not (ws / "hacked.txt").exists()
         ws_msgs = ws_state["n"]
-        assert ws_msgs == 5
+        assert ws_msgs == 6
         # 暂停目标，避免实验完成后后台 tick 自动派发下一个实验（暂停在后台执行，等待完成）
         assert client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1).status_code == 200
         for _ in range(100):
@@ -1694,12 +1697,14 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
             exp_id = exp.id
             ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
             assert ws_run is not None and ws_run.status == "ok"
-            assert ws_run.result["files"] == ["config.yaml", "notes/plan.md"] and ws_run.result["rounds"] == 5
-            assert "该目录是只读参考（训练工程目录或其他实验工作目录）" in (ws_run.prompt or "") and "请写入本实验工作目录" in (ws_run.prompt or "")
+            assert ws_run.result["files"] == [] and ws_run.result["rounds"] == 6
+            assert "尚未配置运行环境" in (ws_run.prompt or "")
+            assert "configure_training_env" in (ws_run.prompt or "")
+            assert "bind_training_env" in (ws_run.prompt or "")
 
         report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
         assert report["experiment"]["workspace"] == str(ws)
-        assert report["experiment"]["workspace_note"] == "已修改 config.yaml 并新建 notes/plan.md。"
+        assert report["experiment"]["workspace_note"] == "当前尚未配置运行环境，未修改任何文件。"
         plan = next(s for s in report["sections"] if s["key"] == "plan")
         assert any(b["type"] == "p" and str(ws) in b["text"] for b in plan["blocks"])
         assert any(b["type"] == "prompt" and b["title"] == "实验 Agent 在工作目录中的改动记录" for b in plan["blocks"])

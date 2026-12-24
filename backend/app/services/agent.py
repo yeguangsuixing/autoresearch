@@ -580,22 +580,73 @@ DRAFT_TOOLS = [
     *_draft_file_tools(),
     _tool_with_description(RUN_BASH_TOOL, _DRAFT_RUN_BASH_DESCRIPTION),
 ]
-WORKSPACE_TOOLS = [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS, RUN_BASH_TOOL]
+_WORKSPACE_FILE_TOOL_DESCRIPTIONS = {
+    "list_files": (
+        "列出远端环境目录中的文件与子目录（只读）。用 env 指定环境：training 训练环境（默认，实验工作目录与训练参考工程）/ "
+        "test 测试环境（只读测试集）。由平台通过 SSH 在对应环境执行；不能读取平台本机或用户本地磁盘。未配置运行环境时返回提示。"
+    ),
+    "read_file": (
+        "读取远端环境中的文本文件内容（只读，可指定起止行号）。用 env 指定环境：training 训练环境（默认）/ test 测试环境（只读测试集）。"
+        "由平台通过 SSH 在对应环境执行；不能读取平台本机或用户本地磁盘。未配置运行环境时返回提示。"
+    ),
+    "search_files": (
+        "按关键词搜索远端环境中的文本文件内容（只读）。用 env 指定环境：training 训练环境（默认）/ test 测试环境（只读测试集）。"
+        "由平台通过 SSH 在对应环境执行；不能读取平台本机或用户本地磁盘。未配置运行环境时返回提示。"
+    ),
+    "write_file": (
+        "在远端训练环境的实验工作目录内新建或覆盖文本文件（自动创建父目录）。env 仅支持 training（默认）；"
+        "由平台通过 SSH 在训练环境执行，不能写入参考工程、其他实验目录或平台本机；test 测试环境只读，不支持写入。未配置运行环境时返回提示。"
+    ),
+    "edit_file": (
+        "在远端训练环境的实验工作目录内对已有文本文件做精确字符串替换（old_string 必须在文件中唯一，或用 replace_all 替换全部）。"
+        "env 仅支持 training（默认）；由平台通过 SSH 在训练环境执行；test 测试环境只读，不支持写入。未配置运行环境时返回提示。"
+    ),
+}
 
-WORKSPACE_TOOL_RULE = """你在实验工作目录中工作：
+_WORKSPACE_RUN_BASH_DESCRIPTION = (
+    "通过 SSH 在 env 指定的远端训练环境（training，默认）执行 shell 命令并返回输出，自动加载环境激活命令；"
+    "默认工作目录为远端实验工作目录。可用于运行测试、查看环境、执行指标脚本等；只允许修改实验工作目录内文件，"
+    "不要执行长时间训练或破坏性命令。test 测试环境只读，不支持 run_bash；不能在本机执行；未配置运行环境时返回提示。"
+)
+
+WORKSPACE_ENV_NOT_CONFIGURED = (
+    "尚未配置运行环境，文件与命令工具不可用；请先提示用户配置并绑定训练环境"
+    "（configure_training_env / bind_training_env）后再操作"
+)
+
+
+def _workspace_file_tools() -> list[dict]:
+    out = []
+    for tool in [*FILE_READ_TOOLS, *FILE_WRITE_TOOLS]:
+        name = str((tool.get("function") or {}).get("name") or "")
+        desc = _WORKSPACE_FILE_TOOL_DESCRIPTIONS.get(name) or str(tool["function"].get("description") or "")
+        out.append(_tool_with_description(tool, desc))
+    return out
+
+
+WORKSPACE_TOOLS = [
+    *_workspace_file_tools(),
+    _tool_with_description(RUN_BASH_TOOL, _WORKSPACE_RUN_BASH_DESCRIPTION),
+]
+
+WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训练环境进行，所有文件与命令工具均由平台通过 SSH 在远端环境执行）：
 - 实验工作目录（唯一可写）：{workspace}
 - 训练工程目录（只读参考）：{source}
 - 同项目其他实验工作目录（只读参考）：{siblings}
+- 所有工具（list_files / read_file / search_files / write_file / edit_file / run_bash）都必须通过 env 参数选择执行环境，由平台经 SSH 在对应远端环境执行；Agent 自身不连接远程主机，不能读写平台本机或用户本地路径。
+- env="training"（默认）：训练环境（运行环境）。实验工作目录可写；训练工程参考目录与同项目其他实验目录只读；run_bash 在训练环境自动加载环境激活命令执行，默认工作目录为实验工作目录。
+- env="test"：独立测试环境，只读测试集；仅支持 list_files / read_file / search_files，不支持 write_file / edit_file / run_bash；未单独配置测试环境时会返回提示，测试集在训练环境机器上时请用 env="training" 并给出测试集路径。
 - 用 list_files / read_file / search_files 查看工作目录、参考目录与同项目其他实验目录；用 write_file / edit_file 在工作目录内新建或修改文件。
 - 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
-- run_bash：在平台后端主机上执行 shell 命令（Windows 为 PowerShell，Linux/macOS 为 bash），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
+- run_bash：在训练环境执行 shell 命令（非交互 bash，已自动加载激活命令），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
+- 若尚未配置并绑定运行环境，所有文件与命令工具都不可用（会返回提示）：请提示用户先在平台配置并绑定训练环境（configure_training_env / bind_training_env）后再操作，不要尝试读取平台本机或用户本地路径。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
 - 测试集只读：不要修改测试集；若配置了独立测试环境，可用 env="test" 只读查看测试集目录（write_file / edit_file / run_bash 不支持 env="test"）。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
-- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}；同项目其他实验工作目录（只读参考）：{siblings}。所有文件工具与 run_bash 都在该远端机器上执行，run_bash 使用非交互 bash 并已自动加载环境激活命令。
+- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}；同项目其他实验工作目录（只读参考）：{siblings}。所有文件工具与 run_bash 都由平台经 SSH 在该远端机器上执行（env="training"，默认）；Agent 自身不连接远程主机，不能读写平台本机或用户本地路径。run_bash 使用非交互 bash 并已自动加载环境激活命令。env="test" 时在独立测试环境只读访问测试集（仅 list_files / read_file / search_files）。
 - 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
 - 在工作目录内修改代码/配置后，可以用 run_bash 运行命令检查（如语法检查、查看文件、短时间试运行）；不要执行长时间训练或常驻命令。
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
@@ -1826,9 +1877,9 @@ def _tool_purpose(args: dict) -> str:
     return str(raw).strip()[:80]
 
 
-# ---------- 本地文件工具（仅实验 Agent 本地模拟模式使用） ----------
-# 草稿对话的文件/命令工具一律经平台 SSH 在远端环境执行（见 _draft_remote_tool_for），不使用本地文件工具；
-# 实验 Agent 本地模拟模式：只读训练工程目录与实验工作目录，只写实验工作目录。
+# ---------- 本地文件工具（历史兼容 / 单元测试使用） ----------
+# 草稿对话与实验 Agent 的文件/命令工具一律经平台 SSH 在远端环境执行（见 _draft_remote_tool_for /
+# _dispatch_remote_workspace_tool），实验 Agent 不再调用这些本地工具，也不访问平台本机文件系统。
 WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
 MAX_FILE_BYTES = 512 * 1024
 MAX_READ_LINES = 200
@@ -3962,8 +4013,6 @@ def experiment_workspace_agent(
         test_env = None
     if not remote_mode:
         test_env = None
-    workspace: Path | None = None
-    source: Path | None = None
     source_text = ""
     remote_dir = ""
     target = None
@@ -3972,7 +4021,6 @@ def experiment_workspace_agent(
     siblings_root: object = ""
     test_error = ""
     remote_error = ""
-    scope: FileScope | None = None
     entries: list[str] = []
     if remote_mode:
         remote_dir = (exp.remote_dir or exp.workspace or "").strip()
@@ -4032,31 +4080,16 @@ def experiment_workspace_agent(
                     activate_cmd=test_env.activate_cmd,
                 )
     else:
-        workspace = Path(exp.workspace).resolve() if exp.workspace else None
-        if workspace is None or not workspace.is_dir():
-            return None, None
-        source = workspace_svc.training_dir_for(db, user_id)
-        if source is not None and source == workspace:
-            source = None
-        siblings_root = workspace_svc.workspace_base(settings) / f"p{project.id}"
-        local_roots = [workspace] + ([source] if source is not None else [])
-        if siblings_root.is_dir():
-            local_roots.append(siblings_root)
-        scope = FileScope(local_roots, [workspace], workspace)
-        try:
-            entries = sorted(p.name + ("/" if p.is_dir() else "") for p in workspace.iterdir())
-        except OSError:
-            entries = []
+        # 未绑定运行环境：不读取平台本机 workspace 目录，也不构造本地 FileScope；
+        # 所有文件/命令工具统一返回「尚未配置运行环境」提示。
+        entries = []
     domain = project.domain
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
 
-    if remote_mode:
-        siblings_text = str(siblings_root or "未配置")
-    else:
-        siblings_text = str(siblings_root) if isinstance(siblings_root, Path) and siblings_root.is_dir() else "未配置"
-    workspace_text = remote_dir if remote_mode else str(workspace)
-    source_label = (source_text or "未配置") if remote_mode else (str(source) if source else "未配置")
+    siblings_text = str(siblings_root or "未配置") if remote_mode else "未配置"
+    workspace_text = remote_dir if remote_mode else "未绑定运行环境"
+    source_label = (source_text or "未配置") if remote_mode else "未配置"
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
@@ -4076,7 +4109,9 @@ def experiment_workspace_agent(
         "任务书摘要": clip_text(exp.prompt_snapshot or "", 800),
         "测试集": test_sets,
         "测试环境": (
-            f"{test_env.name} · {test_env.username}@{test_env.host}" if test_env is not None else "与运行环境相同"
+            f"{test_env.name} · {test_env.username}@{test_env.host}"
+            if test_env is not None
+            else ("与运行环境相同" if remote_mode else "未配置")
         ),
     }
     hint = optimization_hint(goal)
@@ -4084,6 +4119,8 @@ def experiment_workspace_agent(
         ctx["优化策略"] = hint
     if remote_mode:
         ctx["运行环境"] = f"{env.name} · {env.username}@{env.host}"
+    else:
+        ctx["运行环境"] = "未配置（请先配置并绑定训练环境）"
     try:
         ws_summary = history_summary.history_summary_payload(
             db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
@@ -4116,6 +4153,12 @@ def experiment_workspace_agent(
             metrics=metric_keys_text,
             test_contract=test_contract,
         )
+    else:
+        rule += (
+            "\n\n当前尚未配置运行环境（训练环境）：所有文件与命令工具均不可用；"
+            "请先提示用户配置并绑定训练环境（configure_training_env / bind_training_env）后再操作；"
+            "不要尝试读取平台本机或用户本地磁盘。"
+        )
     if remote_mode and test_env is not None:
         shown_paths = "、".join(test_paths) or (test_env.reference_dir or test_env.remote_root or "")
         rule += (
@@ -4138,7 +4181,11 @@ def experiment_workspace_agent(
             "完成后用 run_bash 运行 `python orbit_metrics.py` 验证，最后用中文总结改了哪些文件、每个文件改了什么。"
         )
     else:
-        user_tail = "请按「唯一改动」在工作目录中修改代码或配置，完成后用中文总结改了哪些文件、每个文件改了什么。"
+        user_tail = (
+            "当前尚未配置运行环境，文件与命令工具不可用；请提示用户先配置并绑定训练环境"
+            "（configure_training_env / bind_training_env）后再操作，不要尝试读取平台本机或用户本地磁盘。"
+            "如需回复，请用中文简要说明当前状态。"
+        )
     messages: list[dict] = [
         {"role": "system", "content": clip_text(system_text, 8000)},
         {
@@ -4188,7 +4235,7 @@ def experiment_workspace_agent(
             "compact_ratio": float(opts.get("compact_ratio") or 0),
         },
         runtime={
-            "mode": "remote" if remote_mode else "local",
+            "mode": "remote" if remote_mode else "unbound",
             "env": (
                 f"{env.name} · {env.username}@{env.host}:{env.port}"
                 if remote_mode and env is not None else ""
@@ -4336,24 +4383,12 @@ def experiment_workspace_agent(
                 experiment_trace.append_event(
                     db, exp.id, "tool_call", call_id=call_id, name=name, args=trace_args, meta=trace_meta
                 )
-                if remote_mode:
+                if not remote_mode:
+                    ok, note, body = False, WORKSPACE_ENV_NOT_CONFIGURED, ""
+                else:
                     ok, note, body = _dispatch_remote_workspace_tool(
                         remote_scope, test_scope, name, args, test_error=test_error,
                     )
-                elif name == "list_files":
-                    ok, note, body = _list_files_tool(scope, args)
-                elif name == "read_file":
-                    ok, note, body = _read_file_tool(scope, args)
-                elif name == "search_files":
-                    ok, note, body = _search_files_tool(scope, args)
-                elif name == "write_file":
-                    ok, note, body = _write_file_tool(scope, args)
-                elif name == "edit_file":
-                    ok, note, body = _edit_file_tool(scope, args)
-                elif name == "run_bash":
-                    ok, note, body = _run_bash_tool(scope, args)
-                else:
-                    ok, note, body = False, f"未知工具：{name}", ""
                 if ok and name in ("write_file", "edit_file"):
                     rel = str(args.get("path") or "").strip()
                     if rel and rel not in files_changed:

@@ -101,7 +101,7 @@ class TrainingEnv(Base):
     reference_dir = Column(String(500), nullable=False, default="")
     activate_cmd = Column(String(500), nullable=True)
     max_parallel = Column(Integer, nullable=True)  # 并发实验上限；None=不额外限制
-    # 实验工作目录模式：auto（优先 overlay → worktree → copy）| overlay | worktree | copy
+    # 实验工作目录模式：auto（优先 overlay，不可用时 copy）| overlay | worktree | copy；仅显式 worktree 才用 git worktree
     workspace_mode = Column(String(20), nullable=True)
     # copy 模式的白名单：相对参考工程目录的 glob；匹配的文件即使超过大小/类型限制也强制复制
     seed_allowlist = Column(JSON, nullable=True)

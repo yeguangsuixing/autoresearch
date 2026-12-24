@@ -522,7 +522,10 @@ const runtimeRows = computed<{ label: string; value: string }[]>(() => {
   const runtime = t?.runtime || {}
   const mode = typeof runtime.mode === 'string' ? runtime.mode.trim() : ''
   if (mode) {
-    rows.push({ label: '运行环境', value: mode === 'remote' ? '远端' : mode === 'local' ? '本地' : mode })
+    rows.push({
+      label: '运行环境',
+      value: mode === 'remote' ? '远端' : mode === 'unbound' ? '未绑定运行环境' : mode === 'local' ? '本地' : mode,
+    })
   }
   if (runtime.env) rows.push({ label: '环境', value: String(runtime.env) })
   if (runtime.workspace) rows.push({ label: '工作区', value: String(runtime.workspace) })

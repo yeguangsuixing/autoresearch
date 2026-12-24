@@ -6,8 +6,10 @@
   并把训练工程目录里的文本/代码文件（跳过数据、权重、日志、依赖缓存与大型二进制）复制进去；
 - 实验 Agent 只在这个工作目录内修改代码或配置。
 - 项目绑定 SSH 训练环境（project.env_id 非空）时进入「真实训练模式」：远端工作目录为
-  <remote_root>/p<项目>/g<目标>/exp-<序号>，从 env.reference_dir 复制同样的轻量文件，
-  并在远端写 EXPERIMENT.md。
+  <remote_root>/p<项目>/g<目标>/exp-<序号>，按环境配置的 workspace_mode 准备文件：
+  auto（默认）优先 overlay（零复制，参考工程只读），overlay 不可用时回退 copy（复制参考工程当前工作树
+  的轻量文本/代码文件）；只有环境显式配置 workspace_mode="worktree" 时才使用 git worktree。
+  参考目录为 env.reference_dir，并在远端写 EXPERIMENT.md。
 """
 
 from __future__ import annotations
@@ -329,9 +331,14 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
     mode_label = {
         "overlay": "overlay（参考工程只读，改动与训练产物写入 upper/）",
         "worktree": "git worktree（代码基线 HEAD" + (f" {seed.get('base_commit')}" if seed.get("base_commit") else "") + "；参考工程未提交改动不会带入）",
-        "copy": "复制轻量文本/代码（有文件数与体积上限）",
+        "copy": "复制轻量文本/代码（有文件数与体积上限；包含参考工程当前工作树文件，未提交改动也会带入）",
     }.get(mode, mode)
     lines.append(f"- 工作目录模式：{mode_label}")
+    requested_mode = str(getattr(env, "workspace_mode", "") or "auto").strip().lower() or "auto"
+    if requested_mode not in WS_MODES:
+        requested_mode = "auto"
+    if requested_mode == "auto":
+        lines.append("- 工作目录模式 auto：按 overlay → copy 自动选择（仅在环境显式配置 workspace_mode=worktree 时才使用 git worktree）。")
     allowlist = list(seed.get("allowlist") or [])
     if allowlist:
         lines.append(f"- 复制白名单（强制复制，可能包含大文件）：{'、'.join(allowlist)}")
@@ -366,10 +373,11 @@ WS_MODES = ("auto", "overlay", "worktree", "copy")
 
 
 def workspace_mode_candidates(mode) -> list[str]:
+    """返回尝试顺序：auto/空/非法 → overlay → copy（不自动回退 git worktree）；显式配置时只用该模式。"""
     requested = str(mode or "auto").strip().lower()
     if requested not in WS_MODES:
         requested = "auto"
-    return ["overlay", "worktree", "copy"] if requested == "auto" else [requested]
+    return ["overlay", "copy"] if requested == "auto" else [requested]
 
 
 def remote_overlay_script(remote_dir: str, source_dir: str) -> str:
@@ -469,7 +477,7 @@ def _create_remote_workspace(db: Session, settings: Settings | None, *, project:
                 break
             last_error = info.get("ws_error") or (res.stderr or res.stdout or "").strip()[:200] or f"exit {res.exit_code}"
             continue
-        # copy（现有方案，作为兜底）
+        # copy（auto 兜底 / 显式 copy）：复制参考工程当前工作树文件，包含未提交改动
         if source:
             allowlist = list(getattr(env, "seed_allowlist", None) or [])
             res = remote_ssh.run(target, remote_seed_script(remote_dir, source, allowlist), timeout=timeout)
