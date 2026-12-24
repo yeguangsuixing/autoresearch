@@ -3,7 +3,7 @@ import json
 from datetime import timedelta
 
 from app.db.base import utcnow
-from app.models import Goal, User
+from app.models import Goal, ProjectStrategy, User
 from app.services import notices, sim
 from app.services.coordinator_tools import execute
 from tests.conftest import configure_agent, create_goal, create_project
@@ -183,3 +183,54 @@ def test_dispatch_blockers_hint_when_no_direction(client, h_admin1, app):
         g = db.get(Goal, goal["id"])
         blockers = sim.dispatch_blockers(db, g, app.state.settings)
         assert any("Agent 设置" in b for b in blockers), blockers
+
+
+def _enable_coordinator(client, headers, app):
+    configure_agent(client, headers)
+    app.state.settings.llm_agents_enabled = True
+
+
+def test_dispatch_blockers_hint_when_project_has_no_strategy(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "无战略提示项目")
+    _researching(app, goal["id"])
+    _enable_coordinator(client, h_admin1, app)
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        blockers = sim.dispatch_blockers(db, g, app.state.settings)
+        assert any("还没有研究战略" in b for b in blockers), blockers
+
+
+def test_dispatch_blockers_hint_when_strategy_misses_goal(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "战略漏目标提示项目")
+    _researching(app, goal["id"])
+    _enable_coordinator(client, h_admin1, app)
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        uid = _me(client, h_admin1)["id"]
+        db.add(ProjectStrategy(
+            firm_id=g.firm_id, project_id=g.project_id, user_id=uid, version=1, status="ok",
+            provider="test", base_url="https://api.example.invalid/v1", model="orbit-demo",
+            result={"summary": "仅覆盖其他目标", "goals": [{"goal_id": g.id + 100, "ideas": [{"title": "别的目标", "change": "x"}]}]},
+            prompt="{}", response="{}", latency_ms=1,
+        ))
+        db.commit()
+        blockers = sim.dispatch_blockers(db, g, app.state.settings)
+        assert any("v1" in b and "没有本目标的条目" in b for b in blockers), blockers
+
+
+def test_dispatch_blockers_hint_when_goal_entry_has_no_ideas(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "本目标无候选提示项目")
+    _researching(app, goal["id"])
+    _enable_coordinator(client, h_admin1, app)
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        uid = _me(client, h_admin1)["id"]
+        db.add(ProjectStrategy(
+            firm_id=g.firm_id, project_id=g.project_id, user_id=uid, version=1, status="ok",
+            provider="test", base_url="https://api.example.invalid/v1", model="orbit-demo",
+            result={"summary": "本目标无候选", "goals": [{"goal_id": g.id, "ideas": []}]},
+            prompt="{}", response="{}", latency_ms=1,
+        ))
+        db.commit()
+        blockers = sim.dispatch_blockers(db, g, app.state.settings)
+        assert any("没有可用候选思路" in b for b in blockers), blockers

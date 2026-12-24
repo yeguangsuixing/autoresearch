@@ -1217,6 +1217,38 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     return view
 
 
+def _direction_hint(session: Session, goal: Goal) -> str:
+    """按研究战略的实际状态，给出“没有可用实验方向”的可执行提示。"""
+    from app.services import research_director
+
+    strategy = research_director.strategy_for_goal(session, goal.id)
+    if not isinstance(strategy, dict):
+        return (
+            "项目还没有研究战略：请到项目页用研究总监生成研究战略，"
+            "或在目标详情页点「Agent 规划」生成回退候选"
+        )
+    version = strategy.get("version")
+    ver = f"v{version}" if version is not None else "v?"
+    entry = strategy.get("goal")
+    if not isinstance(entry, dict):
+        return (
+            f"研究战略 {ver} 没有本目标的条目（可能生成于本目标创建之前，或模型漏掉了本目标）；"
+            "请到项目页重新生成研究战略后再派发"
+        )
+    ideas = entry.get("ideas")
+    valid = (
+        [i for i in ideas if isinstance(i, dict) and (i.get("title") or i.get("change"))]
+        if isinstance(ideas, list)
+        else []
+    )
+    if not valid:
+        return f"研究战略 {ver} 中本目标没有可用候选思路；请到项目页重新生成研究战略后再派发"
+    return (
+        f"研究战略 {ver} 中本目标有 {len(valid)} 条候选，但本轮未取到方向；"
+        "请重试或重新生成研究战略"
+    )
+
+
 def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     """返回“为什么现在派发不出去”的具体原因；空列表表示没有已知阻塞。"""
     project = goal.project
@@ -1257,7 +1289,7 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
             if not ready:
                 reasons.append("协调者派发模型未启用或未配置（请在「Agent 设置」中配置模型）")
             elif not agent_svc.plan_ideas(session, goal.id):
-                reasons.append("没有研究战略候选（请在项目研究总监或目标「Agent 规划」中生成至少一条方向）")
+                reasons.append(_direction_hint(session, goal))
         except Exception:  # noqa: BLE001 诊断失败不阻断工具返回
             pass
     return reasons
