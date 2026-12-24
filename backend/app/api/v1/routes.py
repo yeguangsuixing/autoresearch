@@ -45,6 +45,7 @@ class DraftCreateBody(BaseModel):
 
 class MessageBody(BaseModel):
     text: str
+    goal_id: int | None = None
 
 
 class StopBody(BaseModel):
@@ -738,11 +739,16 @@ def project_strategy_status(project_id: int, user: User = Depends(get_current_us
 
 
 @router.get("/projects/{project_id}/director/messages")
-def director_messages(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def director_messages(
+    project_id: int, request: Request, goal_id: int | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
     """项目级研究总监对话记录与状态；共享项目成员可读，仅所有者可发送。"""
     from app.services import research_director_chat as director_chat
 
-    res = director_chat.list_messages(db, user, project_id, settings=request.app.state.settings)
+    res = director_chat.list_messages(
+        db, user, project_id, settings=request.app.state.settings, goal_id=goal_id,
+    )
     res["generating"] = chat_runtime.hub.is_active(("director", project_id))
     return res
 
@@ -788,11 +794,11 @@ def director_message_stream(project_id: int, body: MessageBody, request: Request
         raise HTTPException(status_code=409, detail=missing)
     ctx = {
         "app_state": request.app.state, "user_id": user.id, "project_id": project.id,
-        "settings": settings, "transport": transport,
+        "goal_id": body.goal_id, "settings": settings, "transport": transport,
     }
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         ("director", project.id), chat_runtime.director_turn, ctx,
-        lambda: chat_runtime.director_initial_params(project.id, text),
+        lambda: chat_runtime.director_initial_params(project.id, text, body.goal_id),
         enqueue_text=text,
     )
     return chat_runtime.sse_response(rt)

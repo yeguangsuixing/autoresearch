@@ -103,6 +103,38 @@ describe('DirectorChatPanel 研究总监对话', () => {
     wrapper.unmount()
   })
 
+  it('工具卡片将 write_strategy / list_goals / get_goal_experiments 映射为中文标签', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        messages: [
+          {
+            id: 3,
+            role: 'assistant',
+            content: '已更新研究战略。',
+            tools: [
+              { name: 'write_strategy', ok: true, summary: '已写入研究战略 v2', purpose: '更新战略' },
+              { name: 'list_goals', ok: true, summary: '共 3 个目标' },
+              { name: 'get_goal_experiments', ok: true, summary: '返回 10 条实验' },
+            ],
+            created_at: '2026-12-23 10:02:00',
+          },
+        ],
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    const cards = wrapper.findAll('[data-testid="director-chat-tool"]')
+    expect(cards).toHaveLength(3)
+    expect(cards[0].text()).toContain('写入研究战略')
+    expect(cards[0].text()).not.toContain('write_strategy')
+    expect(cards[0].find('[data-testid="director-chat-tool-purpose"]').text()).toBe('更新战略')
+    expect(cards[0].text()).toContain('已写入研究战略 v2')
+    expect(cards[1].text()).toContain('列出研究目标')
+    expect(cards[2].text()).toContain('查询目标实验')
+    wrapper.unmount()
+  })
+
   it('渲染可用工具列表（含 read_strategy）与系统提示词', async () => {
     vi.mocked(api.get).mockResolvedValue(history())
     const wrapper = mountPanel(7)
@@ -506,6 +538,70 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('重连完成')
     wrapper.unmount()
+  })
+
+  it('带 goalId 时 GET 追加 goal_id 查询参数，流式与排队请求体携带 goal_id', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+
+    const wrapper = mountPanel(7, { goalId: 4 })
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('/projects/7/director/messages?goal_id=4')
+
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('这个目标为什么停滞？')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/projects/7/director/messages/stream')
+    expect(vi.mocked(streamRequest).mock.calls[0][1]).toEqual({ text: '这个目标为什么停滞？', goal_id: 4 })
+
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('补充问题')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/projects/7/director/messages/queue', { text: '补充问题', goal_id: 4 })
+
+    onEvent!({ type: 'done', message: { id: 61, role: 'assistant', content: '完成', tools: [], created_at: '2026-12-24 10:00:00' } })
+    stream.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('goalId 变化时按新目标重新加载；goalId 为 0/缺省时不传 goal_id', async () => {
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+
+    const zero = mountPanel(7, { goalId: 0 })
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('/projects/7/director/messages')
+    expect(api.get).not.toHaveBeenCalledWith('/projects/7/director/messages?goal_id=0')
+
+    await zero.setProps({ goalId: 5 })
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith('/projects/7/director/messages?goal_id=5')
+
+    await zero.setProps({ goalId: 6 })
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith('/projects/7/director/messages?goal_id=6')
+
+    // 移除 goalId 后 GET 与流式请求体均不带 goal_id
+    await zero.setProps({ goalId: undefined })
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith('/projects/7/director/messages')
+
+    const stream = deferred<void>()
+    vi.mocked(streamRequest).mockReturnValue(stream.promise as any)
+    await zero.find('[data-testid="director-chat-input"]').setValue('普通提问')
+    await zero.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(streamRequest).mock.calls[0][1]).toEqual({ text: '普通提问' })
+    stream.resolve()
+    await flushPromises()
+    zero.unmount()
   })
 
   it('切换 projectId 时清空旧对话并重新加载', async () => {
