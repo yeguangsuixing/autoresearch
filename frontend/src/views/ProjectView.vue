@@ -503,6 +503,10 @@
       </div>
     </section>
 
+    <section class="panel" data-testid="project-director-chat">
+      <DirectorChatPanel :project-id="project.id" />
+    </section>
+
     <el-dialog
       v-model="profileOpen"
       title="编辑项目档案"
@@ -895,6 +899,7 @@ import type {
 } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
+import DirectorChatPanel from '../components/DirectorChatPanel.vue'
 import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
 
 const route = useRoute()

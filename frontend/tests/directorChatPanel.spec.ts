@@ -1,0 +1,577 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+vi.mock('../src/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  streamGet: vi.fn(),
+  streamRequest: vi.fn(),
+  getToken: vi.fn(() => ''),
+  setToken: vi.fn(),
+}))
+
+import { api, streamGet, streamRequest } from '../src/api/client'
+import { useUiStore } from '../src/stores/ui'
+import DirectorChatPanel from '../src/components/DirectorChatPanel.vue'
+
+function history(overrides: Record<string, any> = {}): any {
+  return {
+    messages: [
+      { id: 1, role: 'user', content: '项目为什么连续停滞？', tools: [], created_at: '2026-12-23 10:00:00' },
+      {
+        id: 2,
+        role: 'assistant',
+        content: '我查看了最近十次实验与当前战略。',
+        tools: [
+          {
+            name: 'read_strategy',
+            ok: true,
+            summary: '已读取项目战略 v3',
+            purpose: '了解当前研究方向',
+            args: { goal_id: 4 },
+            output: '战略正文',
+          },
+        ],
+        created_at: '2026-12-23 10:01:00',
+      },
+    ],
+    generating: false,
+    available_tools: [
+      { name: 'read_strategy', description: '读取项目研究战略与目标方向台账' },
+      { name: 'get_experiments', description: '查询项目实验记录' },
+    ],
+    system_prompt: '你是项目研究总监。',
+    agent_ready: true,
+    can_send: true,
+    ...overrides,
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: any) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function mountPanel(projectId = 7, extra: Record<string, any> = {}) {
+  return mount(DirectorChatPanel, {
+    props: { projectId, ...extra },
+    global: { stubs: { teleport: true } },
+  })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  setActivePinia(createPinia())
+})
+
+describe('DirectorChatPanel 研究总监对话', () => {
+  it('加载并渲染 GET messages：用户/助手消息、时间与工具卡片', async () => {
+    vi.mocked(api.get).mockResolvedValue(history())
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledWith('/projects/7/director/messages')
+    expect(wrapper.find('[data-testid="director-chat-title"]').text()).toContain('与研究总监对话')
+    expect(wrapper.find('[data-testid="director-chat-empty"]').exists()).toBe(false)
+
+    const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs).toHaveLength(2)
+    expect(msgs[0].classes()).toContain('me')
+    expect(msgs[0].text()).toContain('项目为什么连续停滞？')
+    expect(msgs[0].text()).toContain('2026-12-23 10:00:00')
+    expect(msgs[1].text()).toContain('我查看了最近十次实验与当前战略。')
+    expect(msgs[1].text()).toContain('研究总监')
+
+    const tool = msgs[1].find('[data-testid="director-chat-tool"]')
+    expect(tool.exists()).toBe(true)
+    expect(tool.text()).toContain('读取研究战略')
+    expect(tool.find('[data-testid="director-chat-tool-purpose"]').text()).toBe('了解当前研究方向')
+    expect(tool.text()).toContain('已读取项目战略 v3')
+    const details = tool.find('[data-testid="director-chat-tool-details"]')
+    expect(details.exists()).toBe(true)
+    expect(details.text()).toContain('战略正文')
+    expect(details.text()).toContain('"goal_id": 4')
+    wrapper.unmount()
+  })
+
+  it('渲染可用工具列表（含 read_strategy）与系统提示词', async () => {
+    vi.mocked(api.get).mockResolvedValue(history())
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    const tools = wrapper.find('[data-testid="director-chat-tools"]')
+    expect(tools.exists()).toBe(true)
+    expect(tools.text()).toContain('可用工具（2）')
+    expect(tools.text()).toContain('read_strategy')
+    expect(tools.text()).toContain('读取项目研究战略与目标方向台账')
+    expect(tools.text()).toContain('get_experiments')
+
+    const prompt = wrapper.find('[data-testid="director-chat-system-prompt"]')
+    expect(prompt.exists()).toBe(true)
+    expect(prompt.text()).toContain('你是项目研究总监。')
+    wrapper.unmount()
+  })
+
+  it('无消息时显示空状态引导文案', async () => {
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    const empty = wrapper.find('[data-testid="director-chat-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('这个项目为什么连续多次没有提升')
+    wrapper.unmount()
+  })
+
+  it('发送消息调用 stream 接口，流式渲染文本并在 done 后显示最终消息', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      if (getCalls === 1) return Promise.resolve(history({ messages: [] }))
+      return Promise.resolve(
+        history({
+          messages: [{ id: 11, role: 'user', content: '下一步策略怎么调整？', tools: [], created_at: '2026-12-23 10:10:00' }],
+        }),
+      )
+    })
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('下一步策略怎么调整？')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/projects/7/director/messages/stream')
+    expect(vi.mocked(streamRequest).mock.calls[0][1]).toEqual({ text: '下一步策略怎么调整？' })
+
+    // 生成中可继续看到流式文本与实时区域
+    onEvent!({ type: 'text', text: '先检查' })
+    onEvent!({ type: 'text', text: '数据分布。' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="director-chat-stream-text"]').text()).toContain('先检查数据分布。')
+
+    // 生成中再次触发发送不会重复发起 stream
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('补一句')
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(api.post).toHaveBeenCalledWith('/projects/7/director/messages/queue', { text: '补一句' })
+
+    onEvent!({
+      type: 'done',
+      message: { id: 12, role: 'assistant', content: '最终建议：先排查数据泄漏。', tools: [], created_at: '2026-12-23 10:11:00' },
+    })
+    stream.resolve()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('最终建议：先排查数据泄漏。')
+    expect(wrapper.find('[data-testid="director-chat-msg"]').text()).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('渲染流式 tool_call / tool_result 工具卡片与展开输出', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('分析停滞原因')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({
+      type: 'tool_call',
+      id: 'call-1',
+      name: 'read_strategy',
+      arguments: { project_id: 7 },
+      purpose: '读取当前战略',
+    })
+    await flushPromises()
+    let card = wrapper.find('[data-testid="director-chat-stream-tool"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('读取研究战略')
+    expect(card.text()).toContain('读取当前战略')
+    expect(card.text()).toContain('"project_id":7')
+
+    onEvent!({
+      type: 'tool_result',
+      id: 'call-1',
+      name: 'read_strategy',
+      ok: true,
+      summary: '读取战略 v3 成功',
+      purpose: '读取当前战略',
+      args: { project_id: 7 },
+      output: '{"summary":"提升数据质量"}',
+    })
+    await flushPromises()
+    card = wrapper.find('[data-testid="director-chat-stream-tool"]')
+    expect(card.text()).toContain('读取战略 v3 成功')
+    const details = card.find('[data-testid="director-chat-stream-tool-details"]')
+    expect(details.exists()).toBe(true)
+    expect(details.text()).toContain('提升数据质量')
+    expect(details.text()).toContain('"project_id": 7')
+
+    onEvent!({ type: 'done', message: { id: 21, role: 'assistant', content: '完成分析', tools: [], created_at: '2026-12-23 10:20:00' } })
+    stream.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('生成中发送走 queue 接口并显示排队消息', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('第一问')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="director-chat-queue-hint"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('第二问（排队）')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith('/projects/7/director/messages/queue', { text: '第二问（排队）' })
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    const queued = wrapper.find('[data-testid="director-chat-queued"]')
+    expect(queued.exists()).toBe(true)
+    expect(queued.text()).toBe('排队中')
+    const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(msgs[msgs.length - 1].text()).toContain('第二问（排队）')
+
+    // user_message 事件到达后排队标记消失
+    onEvent!({ type: 'user_message', content: '第二问（排队）', created_at: '2026-12-23 10:30:00' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-queued"]').exists()).toBe(false)
+
+    onEvent!({ type: 'done', message: { id: 31, role: 'assistant', content: '已处理', tools: [], created_at: '2026-12-23 10:31:00' } })
+    stream.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('agent_ready=false 显示配置提示，can_send=false 禁用输入并显示只读提示', async () => {
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [], agent_ready: false, can_send: true }))
+    const notReady = mountPanel(7)
+    await flushPromises()
+    const hint = notReady.find('[data-testid="director-chat-agent-missing"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('未配置 Agent 模型')
+    expect(hint.text()).toContain('Agent 设置')
+    expect(notReady.find('[data-testid="director-chat-input"]').attributes('disabled')).toBeUndefined()
+    const ui = useUiStore()
+    expect(ui.settingsOpen).toBe(false)
+    await hint.find('[data-testid="director-chat-open-settings"]').trigger('click')
+    expect(ui.settingsOpen).toBe(true)
+    expect(ui.settingsTab).toBe('config')
+    notReady.unmount()
+
+    vi.clearAllMocks()
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [], agent_ready: true, can_send: false }))
+    const readonly = mountPanel(7)
+    await flushPromises()
+    expect(readonly.find('[data-testid="director-chat-input"]').attributes('disabled')).toBeDefined()
+    expect(readonly.find('[data-testid="director-chat-send"]').attributes('disabled')).toBeDefined()
+    expect(readonly.find('[data-testid="director-chat-readonly"]').exists()).toBe(true)
+    await readonly.find('[data-testid="director-chat-input"]').setValue('只读不能发')
+    await readonly.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(streamRequest).not.toHaveBeenCalled()
+    expect(api.post).not.toHaveBeenCalled()
+    readonly.unmount()
+  })
+
+  it('GET 加载失败与流式 error 事件均在面板内显示错误信息', async () => {
+    vi.mocked(api.get).mockRejectedValue(new Error('网络异常'))
+    const failedLoad = mountPanel(7)
+    await flushPromises()
+    expect(failedLoad.find('[data-testid="director-chat-error"]').text()).toContain('网络异常')
+    failedLoad.unmount()
+
+    vi.clearAllMocks()
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('触发错误')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    onEvent!({ type: 'error', message: '模型调用失败' })
+    stream.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-error"]').text()).toContain('模型调用失败')
+    wrapper.unmount()
+  })
+
+  it('GET 返回 generating=true 时接入 GET 重连流并渲染回放事件', async () => {
+    const reconnect = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    let getCalls = 0
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url !== '/projects/7/director/messages') return Promise.reject(new Error('unexpected ' + url))
+      getCalls += 1
+      return Promise.resolve(history({ generating: getCalls === 1, messages: [] }))
+    })
+    vi.mocked(streamGet).mockImplementation(((path: string, cb: (ev: any) => void) => {
+      onEvent = cb
+      return reconnect.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    expect(streamGet).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamGet).mock.calls[0][0]).toBe('/projects/7/director/stream')
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').text()).toContain('重连中')
+
+    onEvent!({ type: 'text', text: '重连后的回复' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-stream-text"]').text()).toContain('重连后的回复')
+
+    onEvent!({ type: 'done', message: { id: 41, role: 'assistant', content: '重连完成', tools: [], created_at: '2026-12-23 10:40:00' } })
+    reconnect.resolve()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="director-chat-streaming"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('重连完成')
+    wrapper.unmount()
+  })
+
+  it('切换 projectId 时清空旧对话并重新加载', async () => {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/projects/7/director/messages') return Promise.resolve(history())
+      if (url === '/projects/8/director/messages') {
+        return Promise.resolve(
+          history({
+            messages: [{ id: 1, role: 'assistant', content: '项目八的回答', tools: [], created_at: '2026-12-23 11:00:00' }],
+            available_tools: [{ name: 'read_strategy', description: '读取战略' }],
+          }),
+        )
+      }
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    expect(wrapper.text()).toContain('我查看了最近十次实验与当前战略。')
+
+    await wrapper.setProps({ projectId: 8 })
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('/projects/8/director/messages')
+    expect(wrapper.text()).toContain('项目八的回答')
+    expect(wrapper.text()).not.toContain('我查看了最近十次实验与当前战略。')
+    wrapper.unmount()
+  })
+})
+
+describe('DirectorChatPanel 上下文与压缩指标', () => {
+  const ctxUsage = (overrides: Record<string, any> = {}) => ({
+    configured: true,
+    total: 1000,
+    used: 500,
+    percent: 50,
+    free: 500,
+    over: false,
+    budget: 800,
+    compact_ratio: 0.75,
+    compact_trigger: 600,
+    parts: [
+      { key: 'system', label: 'System Prompt', tokens: 200, percent: 20 },
+      { key: 'tools', label: '工具定义', tokens: 100, percent: 10 },
+      { key: 'context', label: '项目上下文', tokens: 100, percent: 10 },
+      { key: 'summary', label: '压缩摘要', tokens: 0, percent: 0 },
+      { key: 'messages', label: '对话消息', tokens: 100, percent: 10 },
+    ],
+    ...overrides,
+  })
+  const uncompressed = {
+    compacted: false,
+    dropped_messages: 0,
+    kept_messages: 5,
+    summary_tokens: 0,
+    total_messages: 5,
+    summary: '',
+  }
+
+  it('渲染上下文用量条、分项、剩余百分比与未压缩提示，且不显示手动压缩按钮', async () => {
+    vi.mocked(api.get).mockResolvedValue(history({ context: ctxUsage(), compression: uncompressed }))
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="director-metrics"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-context-meter"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toBe('已用 500 / 1000 tokens（50%）')
+    expect(wrapper.find('[data-testid="chat-context-legend-system"]').text()).toContain('System Prompt 20%')
+    expect(wrapper.find('[data-testid="chat-context-legend-messages"]').text()).toContain('对话消息 10%')
+    expect(wrapper.find('[data-testid="chat-context-legend-free"]').text()).toContain('剩余 50%')
+    expect(wrapper.find('[data-testid="chat-compact-btn"]').exists()).toBe(false)
+
+    const status = wrapper.find('[data-testid="director-compression-status"]')
+    expect(status.text()).toContain('未压缩')
+    expect(status.text()).toContain('保留全部 5 条消息')
+    expect(status.text()).toContain('共 5 条')
+    expect(wrapper.find('[data-testid="director-compression-summary"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('已压缩时展示精简/保留/摘要 token 数，并可展开查看压缩摘要正文', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        context: ctxUsage({
+          used: 700,
+          percent: 70,
+          free: 300,
+          parts: [
+            { key: 'system', label: 'System Prompt', tokens: 200, percent: 20 },
+            { key: 'tools', label: '工具定义', tokens: 100, percent: 10 },
+            { key: 'context', label: '项目上下文', tokens: 100, percent: 10 },
+            { key: 'summary', label: '压缩摘要', tokens: 120, percent: 12 },
+            { key: 'messages', label: '对话消息', tokens: 180, percent: 18 },
+          ],
+        }),
+        compression: {
+          compacted: true,
+          dropped_messages: 8,
+          kept_messages: 4,
+          summary_tokens: 120,
+          total_messages: 12,
+          summary: '历史对话压缩摘录：第1-8轮讨论内容',
+        },
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toBe('已用 700 / 1000 tokens（70%）')
+    expect(wrapper.find('[data-testid="chat-context-legend-summary"]').text()).toContain('压缩摘要 12%')
+    expect(wrapper.find('[data-testid="chat-context-legend-free"]').text()).toContain('剩余 30%')
+
+    const status = wrapper.find('[data-testid="director-compression-status"]')
+    expect(status.text()).toBe('已压缩：精简 8 条，保留 4 条，摘要 120 tokens（共 12 条）')
+    expect(status.classes()).toContain('compacted')
+
+    const details = wrapper.find('[data-testid="director-compression-summary"]')
+    expect(details.exists()).toBe(true)
+    expect(details.find('summary').text()).toBe('查看压缩摘要')
+    expect(details.find('[data-testid="director-compression-summary-text"]').text()).toBe('历史对话压缩摘录：第1-8轮讨论内容')
+    expect(details.element.textContent).toContain('历史对话压缩摘录')
+    wrapper.unmount()
+  })
+
+  it('已压缩但无摘要正文时显示空提示', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        context: ctxUsage(),
+        compression: {
+          compacted: true,
+          dropped_messages: 3,
+          kept_messages: 2,
+          summary_tokens: 60,
+          total_messages: 5,
+          summary: '   ',
+        },
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    const details = wrapper.find('[data-testid="director-compression-summary"]')
+    expect(details.exists()).toBe(true)
+    expect(details.find('[data-testid="director-compression-summary-empty"]').text()).toContain('暂无压缩摘要')
+    expect(wrapper.find('[data-testid="director-compression-summary-text"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('done 事件携带 context/compression 时立即刷新界面，且不被旧 GET 快照覆盖', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [], context: ctxUsage(), compression: uncompressed }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toContain('已用 500 / 1000')
+    expect(wrapper.find('[data-testid="director-compression-status"]').text()).toContain('未压缩')
+
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('继续分析')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    const nextCtx = ctxUsage({
+      used: 900,
+      percent: 90,
+      free: 100,
+      parts: [
+        { key: 'system', label: 'System Prompt', tokens: 200, percent: 20 },
+        { key: 'tools', label: '工具定义', tokens: 100, percent: 10 },
+        { key: 'context', label: '项目上下文', tokens: 100, percent: 10 },
+        { key: 'summary', label: '压缩摘要', tokens: 120, percent: 12 },
+        { key: 'messages', label: '对话消息', tokens: 380, percent: 38 },
+      ],
+    })
+    const nextComp = {
+      compacted: true,
+      dropped_messages: 8,
+      kept_messages: 4,
+      summary_tokens: 120,
+      total_messages: 12,
+      summary: 'Done 事件摘要正文',
+    }
+    onEvent!({
+      type: 'done',
+      message: { id: 51, role: 'assistant', content: '更新后的回答', tools: [], created_at: '2026-12-24 10:00:00' },
+      context: nextCtx,
+      compression: nextComp,
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toBe('已用 900 / 1000 tokens（90%）')
+    expect(wrapper.find('[data-testid="chat-context-legend-summary"]').text()).toContain('压缩摘要 12%')
+    expect(wrapper.find('[data-testid="director-compression-status"]').text()).toBe(
+      '已压缩：精简 8 条，保留 4 条，摘要 120 tokens（共 12 条）',
+    )
+    expect(wrapper.find('[data-testid="director-compression-summary-text"]').text()).toBe('Done 事件摘要正文')
+
+    stream.resolve()
+    await flushPromises()
+    // 完成后 GET 仍返回旧快照时，保留 done 事件带来的新快照
+    expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toBe('已用 900 / 1000 tokens（90%）')
+    expect(wrapper.find('[data-testid="director-compression-status"]').text()).toContain('已压缩')
+    expect(wrapper.find('[data-testid="director-compression-summary-text"]').text()).toBe('Done 事件摘要正文')
+    wrapper.unmount()
+  })
+})

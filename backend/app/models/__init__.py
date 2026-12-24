@@ -133,6 +133,12 @@ class Project(Base):
     owner = relationship("User")
     versions = relationship("ProjectConfigVersion", back_populates="project", cascade="all, delete-orphan")
     strategies = relationship("ProjectStrategy", back_populates="project", cascade="all, delete-orphan", order_by="ProjectStrategy.id")
+    director_messages = relationship(
+        "ProjectDirectorMessage",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        order_by="ProjectDirectorMessage.id",
+    )
     breeding_tasks = relationship(
         "DataBreedingTask",
         back_populates="project",
@@ -417,6 +423,21 @@ class GoalChatMessage(Base):
     content = Column(Text, nullable=False, default="")
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
     created_at = Column(DateTime, default=utcnow)
+
+
+class ProjectDirectorMessage(Base):
+    """用户与项目级研究总监的对话记录（按项目保存，上下文为项目全部目标与最新战略）。"""
+
+    __tablename__ = "project_director_messages"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    role = Column(String(20), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False, default="")
+    tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary, ...}]
+    created_at = Column(DateTime, default=utcnow)
+    project = relationship("Project", back_populates="director_messages")
 
 
 class KnowledgeEntry(Base):
