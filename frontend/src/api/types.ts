@@ -559,6 +559,8 @@ export interface TrainingEnv {
   reference_dir: string
   activate_cmd: string | null
   max_parallel: number | null
+  /** 训练数据目录指纹校验时每个目录的超时秒数；为空时后端回退默认 3 秒 */
+  manifest_timeout_seconds?: number | null
   workspace_mode?: TrainingEnvWorkspaceMode
   seed_allowlist?: string[]
   note: string | null
@@ -589,6 +591,7 @@ export interface TrainingEnvInput {
   reference_dir?: string
   activate_cmd?: string | null
   max_parallel?: number | null
+  manifest_timeout_seconds?: number | null
   workspace_mode?: TrainingEnvWorkspaceMode
   seed_allowlist?: string[]
   note?: string | null
@@ -662,6 +665,30 @@ export interface ContextUsage {
   /** 配置过小导致预算不可用时的可读提示（空串表示正常） */
   error?: string
   parts: ContextPart[]
+}
+
+/** 草稿确认状态：draft 草稿 / confirming 后台确认中 / confirmed 已确认 */
+export type ChatDraftStatus = 'draft' | 'confirming' | 'confirmed'
+
+/** 项目筹备草稿（GET /projects/chat-drafts/{id}）的异步确认状态字段 */
+export interface ChatDraftConfirmFields {
+  /** 草稿状态；确认成功后为 confirmed */
+  status: ChatDraftStatus | string
+  /** 等价于 status === 'confirming' */
+  confirming: boolean
+  /** 后台确认失败时非空，同时 status 回到 draft、confirming=false */
+  confirm_error: string
+  /** 确认成功后新建/修改后的项目 id */
+  confirm_project_id: number | null
+}
+
+/** POST /projects/chat-drafts/{id}/confirm 响应（异步确认立即返回 confirming） */
+export interface ChatDraftConfirmResponse {
+  status: ChatDraftStatus | string
+  draft_id?: number
+  confirm_project_id?: number | null
+  /** 兼容旧同步响应：直接返回项目 id（无 status 字段） */
+  id?: number
 }
 
 export interface ProjectTestsCheck {

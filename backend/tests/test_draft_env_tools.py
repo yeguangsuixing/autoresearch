@@ -24,7 +24,7 @@ from app.services.agent import (
     _bind_training_env_result,
     _list_training_envs_result,
 )
-from tests.conftest import configure_agent
+from tests.conftest import configure_agent, confirm_project
 
 ENV_PAYLOAD = {
     "name": "A100 训练机",
@@ -292,9 +292,7 @@ def test_draft_confirm_inherits_env_and_test_env(client, h_admin1, app):
     )
     assert r.status_code == 200, r.text
 
-    r = client.post(f"/api/v1/projects/chat-drafts/{did}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    project = r.json()
+    project = confirm_project(client, h_admin1, did)
     assert project["env_id"] == train_env["id"] and project["test_env_id"] == test_env["id"]
     with app.state.session_factory() as db:
         p = db.get(Project, project["id"])

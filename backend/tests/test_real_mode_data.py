@@ -8,7 +8,7 @@ from app.models import AgentRun, Checkpoint, Experiment, Goal, KnowledgeEntry, P
 from app.services import remote_exec, workspace
 from app.services.goals import experience_data, run_tick
 from app.services.sim import _report_config_snapshot, build_report, warm
-from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
+from tests.conftest import configure_agent, confirm_draft_expect_error, create_goal, create_project, mark_contract_ok
 
 
 def _add_env(app, owner_id: int, name: str = "测试远端") -> int:
@@ -243,8 +243,8 @@ def test_new_draft_has_no_default_fake_tests_and_project_message_is_honest(clien
     assert r.status_code == 200, r.text
     for msg in ("名称：空测试集", "任务：CNN 图像分类", "环境：CPU", "数据：自动", "指标：准确率、F1、延迟", "约束：仅训练"):
         client.post(f"/api/v1/projects/chat-drafts/{d['id']}/messages", headers=h_admin1, json={"text": msg})
-    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 422 and "独立测试集" in r.json()["detail"]
+    failed = confirm_draft_expect_error(client, h_admin1, d["id"])
+    assert "独立测试集" in failed["confirm_error"]
 
     project = create_project(client, h_admin1, name="留言项目")
     before = client.get(f"/api/v1/projects/{project['id']}", headers=h_admin1).json()

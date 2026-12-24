@@ -1,14 +1,14 @@
 import copy
-import hashlib
-import os
+import json
 import re
+import threading
 import time
-from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.events import bus
 from app.db.base import local_str
 from app.models import (
     AuditLog,
@@ -309,8 +309,17 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
     ):
         # 修改草稿未换环境且尚未重新校验时，只读回退展示项目最近一次契约（不写回草稿）
         contract = getattr(project, "contract", None)
+    job = _confirm_job(d.id)
+    confirming = d.status == "confirming"
+    confirm_error = (job.get("error") or "") if d.status == "draft" else ""
+    if d.status == "confirmed":
+        confirm_project_id = job.get("project_id") or d.project_id
+    else:
+        confirm_project_id = None
     return {
         "id": d.id, "kind": d.kind, "project_id": d.project_id, "env_id": getattr(d, "env_id", None),
+        "status": d.status, "confirming": confirming, "confirm_error": confirm_error,
+        "confirm_project_id": confirm_project_id,
         "test_env_id": getattr(d, "test_env_id", None),
         "breed_env_ids": breed_env_ids,
         "breed_envs": [training_env.env_summary(e) for e in breed_envs],
@@ -847,6 +856,8 @@ def delete_draft(db: Session, user: User, draft_id: int) -> dict:
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认，不能删除")
     db.delete(d)
+    with _confirm_jobs_lock:
+        _confirm_jobs.pop(draft_id, None)
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="draft.delete", detail={"draft_id": draft_id}))
     db.flush()
     return {"ok": True, "id": draft_id}
@@ -944,73 +955,414 @@ def add_draft_test(db: Session, user: User, draft_id: int, name: str, path: str,
 
 MANIFEST_MAX_FILES = 2000
 MANIFEST_BUDGET_SECONDS = 3.0
+MANIFEST_MARKER = "@@ORBIT_MANIFEST "
+MANIFEST_MAX_OUTPUT = 200_000
+MANIFEST_HEREDOC = "ORBIT_MANIFEST_PY"
+MANIFEST_SCRIPT = r'''
+import hashlib
+import json
+import os
+import stat
+import time
+
+PATHS = __ORBIT_PATHS__
+MAX_FILES = __ORBIT_MAX_FILES__
+BUDGET_SECONDS = __ORBIT_BUDGET_SECONDS__
 
 
-def dataset_manifest(rows, *, max_files: int = MANIFEST_MAX_FILES, budget_seconds: float = MANIFEST_BUDGET_SECONDS) -> list[dict]:
+def _scan(path):
+    entry = {"exists": False, "file_count": 0, "total_bytes": 0, "hash": None, "truncated": False}
+    started = time.monotonic()
+    root = os.path.expanduser(str(path))
+    try:
+        st = os.lstat(root)
+    except OSError:
+        return entry
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return entry
+    entry["exists"] = True
+    hasher = hashlib.sha256()
+    files = 0
+    total = 0
+    stop = False
+    for current, dirs, names in os.walk(root, followlinks=False):
+        if stop or time.monotonic() - started > BUDGET_SECONDS or files >= MAX_FILES:
+            entry["truncated"] = True
+            break
+        kept = []
+        for d in sorted(dirs):
+            try:
+                if os.path.islink(os.path.join(current, d)):
+                    continue
+            except OSError:
+                continue
+            kept.append(d)
+        dirs[:] = kept
+        names.sort()
+        for fn in names:
+            if stop or time.monotonic() - started > BUDGET_SECONDS or files >= MAX_FILES:
+                entry["truncated"] = True
+                stop = True
+                break
+            fp = os.path.join(current, fn)
+            try:
+                lst = os.lstat(fp)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                continue
+            rel = os.path.relpath(fp, root).replace(os.sep, "/")
+            size = int(lst.st_size)
+            mtime = int(lst.st_mtime)
+            if size <= 1024 * 1024:
+                try:
+                    with open(fp, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                except OSError:
+                    digest = f"{size}:{mtime}"
+            else:
+                digest = f"{rel}:{size}:{mtime}"
+            hasher.update(f"{rel}\0{size}\0{digest}\n".encode("utf-8"))
+            files += 1
+            total += size
+            if files >= MAX_FILES:
+                entry["truncated"] = True
+                stop = True
+                break
+    entry["file_count"] = files
+    entry["total_bytes"] = total
+    entry["hash"] = hasher.hexdigest()[:32] if files else None
+    return entry
+
+
+print("@@ORBIT_MANIFEST " + json.dumps([_scan(p) for p in PATHS], ensure_ascii=True))
+'''
+
+
+def _manifest_limit(max_files) -> int:
+    try:
+        return max(0, int(max_files))
+    except (TypeError, ValueError):
+        return MANIFEST_MAX_FILES
+
+
+def _manifest_budget(budget_seconds) -> float:
+    try:
+        value = float(budget_seconds)
+    except (TypeError, ValueError):
+        return MANIFEST_BUDGET_SECONDS
+    if not (value >= 0):  # NaN / 负数
+        return MANIFEST_BUDGET_SECONDS
+    return 1e12 if value == float("inf") else value
+
+
+def _env_manifest_budget(env) -> float | None:
+    """训练环境配置的每目录校验超时（秒）；仅合法值 1–120 才采用，否则返回 None。"""
+    raw = getattr(env, "manifest_timeout_seconds", None) if env is not None else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    lo = training_env.MANIFEST_TIMEOUT_MIN_SECONDS
+    hi = training_env.MANIFEST_TIMEOUT_MAX_SECONDS
+    if not (lo <= value <= hi):
+        return None
+    return value
+
+
+def build_manifest_script(
+    paths, *, max_files: int = MANIFEST_MAX_FILES, budget_seconds: float = MANIFEST_BUDGET_SECONDS
+) -> str:
+    """生成远端训练环境执行的 Python 脚本（路径以 JSON 字面量安全嵌入，禁止 shell 拼接）。"""
+    script = MANIFEST_SCRIPT
+    script = script.replace("__ORBIT_PATHS__", json.dumps([str(p) for p in (paths or [])], ensure_ascii=True))
+    script = script.replace("__ORBIT_MAX_FILES__", str(_manifest_limit(max_files)))
+    script = script.replace("__ORBIT_BUDGET_SECONDS__", repr(_manifest_budget(budget_seconds)))
+    return script.strip("\n")
+
+
+def build_manifest_command(env, script: str) -> str:
+    """包装远端命令：有环境激活命令时前置，脚本经带引号的 heredoc 传入（不经过 shell 展开）。"""
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} && " if activate else ""
+    return f"{prefix}python - <<'{MANIFEST_HEREDOC}'\n{script}\n{MANIFEST_HEREDOC}\n"
+
+
+def parse_manifest_output(stdout: str) -> list[dict]:
+    """解析远端脚本输出的 @@ORBIT_MANIFEST JSON 行；无标记或格式错误抛 ValueError。"""
+    payload = None
+    for raw in (stdout or "").splitlines():
+        if raw.startswith(MANIFEST_MARKER):
+            payload = raw[len(MANIFEST_MARKER):]
+    if payload is None:
+        raise ValueError("远端脚本未返回数据指纹")
+    data = json.loads(payload)
+    if not isinstance(data, list):
+        raise ValueError("远端数据指纹格式不正确")
+    return data
+
+
+def _manifest_scrub(text: str, target=None, settings=None) -> str:
+    """压缩错误信息并抹去可能出现的密码 / 私钥 / 口令 / 平台密钥。"""
+    secrets: list[str] = []
+    if target is not None:
+        for attr in ("password", "private_key", "passphrase"):
+            value = getattr(target, attr, None)
+            if value:
+                raw = str(value)
+                secrets.append(raw)
+                secrets.extend(line.strip() for line in raw.splitlines() if len(line.strip()) >= 8)
+    fernet = getattr(settings, "fernet_secret", None) if settings is not None else None
+    if fernet:
+        secrets.append(str(fernet))
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    one_line = " ".join(text.split())
+    return one_line[:200] if len(one_line) > 200 else one_line
+
+
+def _manifest_env(db: Session, user_id: int, env_id) -> TrainingEnv | None:
+    """取用于远端指纹校验的训练环境；不存在或不属于该用户时返回 None。"""
+    if not env_id:
+        return None
+    try:
+        env = db.get(TrainingEnv, int(env_id))
+    except (TypeError, ValueError):
+        return None
+    if env is None or env.owner_id != user_id:
+        return None
+    return env
+
+
+def dataset_manifest(
+    rows, *, env=None, settings=None,
+    max_files: int = MANIFEST_MAX_FILES, budget_seconds: float | None = None,
+) -> list[dict]:
     """为训练数据源生成可复现指纹：相对路径 + 大小 + 内容/元数据哈希。
 
+    指纹通过平台 SSH 在项目绑定的训练环境（env）里执行 Python 脚本计算，不访问平台本机路径：
     - ≤1MB 的文件按内容哈希；更大的文件按（相对路径、大小、修改时间）哈希，避免读大文件；
     - 文件数 / 耗时受上限保护，触顶时标记 truncated；
-    - 目录不在本机（远端训练机）时 exists=False，并给出 remote_hint。
+    - 未绑定训练环境、远端路径不存在或 SSH 校验失败时 exists=False，并给出中文 remote_hint。
     """
-    out: list[dict] = []
+    entries: list[dict] = []
     for row in rows or []:
         try:
             name, path = str(row[0]), str(row[2])
         except Exception:  # noqa: BLE001 脏数据跳过
             continue
-        entry = {
+        entries.append({
             "name": name, "path": path, "exists": False, "file_count": 0,
             "total_bytes": 0, "hash": None, "truncated": False, "remote_hint": "",
-        }
-        root = Path(os.path.expanduser(path))
-        if not root.is_dir():
-            entry["remote_hint"] = "路径不在本机（可能位于远端训练机）"
-            out.append(entry)
+        })
+    if not entries:
+        return []
+    if env is None:
+        for entry in entries:
+            entry["remote_hint"] = "未绑定训练环境，无法在远端校验数据目录"
+        return entries
+    target = None
+    try:
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+        if budget_seconds is not None:
+            budget = _manifest_budget(budget_seconds)
+        else:
+            env_budget = _env_manifest_budget(env)
+            budget = env_budget if env_budget is not None else MANIFEST_BUDGET_SECONDS
+        script = build_manifest_script(
+            [entry["path"] for entry in entries], max_files=max_files, budget_seconds=budget
+        )
+        command = build_manifest_command(env, script)
+        manifest_timeout = min(600.0, max(10.0, budget * max(1, len(entries)) + 10.0))
+        result = remote_ssh.run(
+            target, command, timeout=manifest_timeout, max_output=MANIFEST_MAX_OUTPUT
+        )
+        exit_code = int(getattr(result, "exit_code", -1))
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        if exit_code != 0:
+            detail = " ".join(stderr.split())[:200] or f"退出码 {exit_code}"
+            raise RuntimeError(detail)
+        remote_entries = parse_manifest_output(stdout)
+        if len(remote_entries) != len(entries):
+            raise ValueError("远端数据指纹结果数量不一致")
+    except Exception as exc:  # noqa: BLE001 SSH / 脚本失败不抛 500
+        detail = _manifest_scrub(str(exc).strip() or exc.__class__.__name__, target, settings)
+        for entry in entries:
+            entry["exists"] = False
+            entry["file_count"] = 0
+            entry["total_bytes"] = 0
+            entry["hash"] = None
+            entry["truncated"] = False
+            entry["remote_hint"] = f"远端校验失败：{detail}"
+        return entries
+    for entry, remote in zip(entries, remote_entries):
+        if not isinstance(remote, dict):
+            entry["remote_hint"] = f"远端校验失败：{entry['path']} 结果格式不正确"
+            continue
+        if not remote.get("exists"):
+            entry["remote_hint"] = f"远端路径不存在：{entry['path']}"
             continue
         entry["exists"] = True
-        hasher = hashlib.sha256()
-        files = 0
-        total = 0
-        started = time.monotonic()
-        stop = False
-        for current, dirs, names in os.walk(root):
-            if stop or time.monotonic() - started > budget_seconds or files >= max_files:
-                entry["truncated"] = True
-                break
-            dirs.sort()
-            names.sort()
-            for fn in names:
-                fp = Path(current) / fn
+        entry["file_count"] = max(0, int(remote.get("file_count") or 0))
+        entry["total_bytes"] = max(0, int(remote.get("total_bytes") or 0))
+        digest = remote.get("hash")
+        entry["hash"] = str(digest) if digest else None
+        entry["truncated"] = bool(remote.get("truncated"))
+        entry["remote_hint"] = ""
+    return entries
+
+
+_confirm_jobs: dict[int, dict] = {}
+_confirm_jobs_lock = threading.Lock()
+CONFIRM_JOB_KEEP_SECONDS = 900.0
+CONFIRM_STALE_ERROR = "上次提交已中断，请重新提交"
+
+
+def _confirm_job(draft_id: int) -> dict:
+    with _confirm_jobs_lock:
+        return dict(_confirm_jobs.get(draft_id) or {})
+
+
+def confirm_job_status(draft_id: int) -> dict:
+    """草稿确认的异步任务状态：running / error / project_id。"""
+    job = _confirm_job(draft_id)
+    if not job:
+        return {"running": False, "done": False, "error": "", "project_id": None, "started_at": None, "duration": 0.0}
+    return {
+        "running": not job.get("done"),
+        "done": bool(job.get("done")),
+        "error": job.get("error") or "",
+        "project_id": job.get("project_id"),
+        "started_at": job.get("started_at"),
+        "duration": float(job.get("duration") or 0.0),
+    }
+
+
+def recover_stale_confirm(db: Session, d: ConversationDraft, *, commit: bool = True) -> bool:
+    """服务重启后草稿可能卡在 confirming 且内存中无活跃任务：重置回 draft 并记录可读错误。"""
+    if d.status != "confirming":
+        return False
+    with _confirm_jobs_lock:
+        job = _confirm_jobs.get(d.id)
+        if job and not job.get("done"):
+            return False
+        succeeded = bool(job and job.get("done") and not job.get("error") and job.get("project_id") is not None)
+        if not succeeded:
+            if job:
+                # 保留后台任务已记录的真实失败原因，避免被「已中断」覆盖
+                if not job.get("error"):
+                    job["error"] = CONFIRM_STALE_ERROR
+            else:
+                _confirm_jobs[d.id] = {
+                    "started_at": time.time(), "done": True, "error": CONFIRM_STALE_ERROR,
+                    "project_id": None, "duration": 0.0,
+                }
+    if succeeded:
+        # 后台已成功，本次请求读到的是旧快照：以数据库最新状态为准，不覆盖 confirmed
+        db.refresh(d)
+        return False
+    db.refresh(d)
+    if d.status != "confirming":
+        return False
+    d.status = "draft"
+    if commit:
+        db.commit()
+    return True
+
+
+def _prune_confirm_jobs(keep_id: int | None = None) -> None:
+    cutoff = time.time() - CONFIRM_JOB_KEEP_SECONDS
+    with _confirm_jobs_lock:
+        for did, item in list(_confirm_jobs.items()):
+            if did != keep_id and item.get("done") and float(item.get("started_at") or 0.0) < cutoff:
+                _confirm_jobs.pop(did, None)
+
+
+def start_confirm_draft(app_state, user: User, draft_id: int, brief: str = "", settings=None) -> dict:
+    """异步确认草稿：立即返回 confirming / confirmed 状态，后台线程执行 confirm_draft。"""
+    user_id = user.id
+    with app_state.session_factory() as db:
+        d = get_draft_for_user(db, user, draft_id)
+        firm_id = d.firm_id
+        if d.status == "confirmed":
+            return {"status": "confirmed", "draft_id": draft_id, "confirm_project_id": d.project_id}
+        if d.status == "confirming":
+            with _confirm_jobs_lock:
+                job = _confirm_jobs.get(draft_id)
+                active = bool(job and not job.get("done"))
+                done_ok = bool(job and job.get("done") and not job.get("error") and job.get("project_id") is not None)
+                done_ok_pid = job.get("project_id") if done_ok else None
+            if active:
+                return {"status": "confirming", "draft_id": draft_id}
+            if done_ok_pid is not None:
+                return {"status": "confirmed", "draft_id": draft_id, "confirm_project_id": done_ok_pid}
+            # 服务重启导致的中断：重置回 draft 并保留可读错误，然后重新启动
+            with _confirm_jobs_lock:
+                _confirm_jobs[draft_id] = {
+                    "started_at": time.time(), "done": True, "error": CONFIRM_STALE_ERROR,
+                    "project_id": None, "duration": 0.0,
+                }
+            d.status = "draft"
+            db.commit()
+        with _confirm_jobs_lock:
+            job = _confirm_jobs.get(draft_id)
+            if job and not job.get("done"):
+                return {"status": "confirming", "draft_id": draft_id}
+            job = {
+                "started_at": time.time(), "done": False, "error": "",
+                "project_id": None, "duration": 0.0,
+            }
+            _confirm_jobs[draft_id] = job
+        try:
+            d.status = "confirming"
+            db.commit()
+        except Exception:
+            with _confirm_jobs_lock:
+                _confirm_jobs.pop(draft_id, None)
+            raise
+
+    def worker() -> None:
+        started = time.time()
+        error = ""
+        project_id = None
+        try:
+            with app_state.session_factory() as db2:
+                u = db2.get(User, user_id)
+                result = confirm_draft(db2, u, draft_id, brief=brief, settings=settings)
+                project_id = result["id"]
+        except HTTPException as exc:
+            error = str(exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            error = f"内部错误：{exc}"
+        finally:
+            # 先记录任务结果，再解锁草稿；即使解锁写库失败，GET 的 recover_stale_confirm 也能带回真实错误
+            job["done"] = True
+            job["error"] = error[:400]
+            job["project_id"] = project_id
+            job["duration"] = time.time() - started
+            if error:
                 try:
-                    st = fp.stat()
-                except OSError:
-                    continue
-                rel = str(fp.relative_to(root))
-                if st.st_size <= 1024 * 1024:
-                    try:
-                        digest = hashlib.sha256(fp.read_bytes()).hexdigest()
-                    except OSError:
-                        digest = f"{st.st_size}:{int(st.st_mtime)}"
-                else:
-                    digest = f"{rel}:{st.st_size}:{int(st.st_mtime)}"
-                hasher.update(f"{rel}\0{st.st_size}\0{digest}\n".encode())
-                files += 1
-                total += st.st_size
-                if files >= max_files:
-                    entry["truncated"] = True
-                    stop = True
-                    break
-        entry["file_count"] = files
-        entry["total_bytes"] = total
-        entry["hash"] = hasher.hexdigest()[:32] if files else None
-        out.append(entry)
-    return out
+                    with app_state.session_factory() as db3:
+                        d3 = db3.get(ConversationDraft, draft_id)
+                        if d3 is not None and d3.status == "confirming":
+                            d3.status = "draft"
+                            db3.commit()
+                except Exception:  # noqa: BLE001
+                    pass
+            if project_id is not None:
+                bus.publish(firm_id, {"type": "project.updated", "project_id": project_id})
+            _prune_confirm_jobs(keep_id=draft_id)
+
+    threading.Thread(target=worker, name=f"orbit-confirm-{draft_id}", daemon=True).start()
+    return {"status": "confirming", "draft_id": draft_id}
 
 
-def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> dict:
+def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", settings=None) -> dict:
     d = get_draft_for_user(db, user, draft_id)
-    if d.status != "draft":
+    if d.status not in ("draft", "confirming"):
         raise HTTPException(status_code=409, detail="草稿已处理")
     if not all(d.values):
         raise HTTPException(status_code=422, detail="项目档案尚未补齐")
@@ -1032,6 +1384,7 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         raise HTTPException(status_code=422, detail="至少保留一个独立测试集")
 
     if d.kind == "new":
+        manifest_env = _manifest_env(db, user.id, d.env_id)
         base = empty_base_metrics(metric_count_for(custom_names, task_type))
         breed_ids = [e.id for e in training_env.valid_envs_for_owner(db, user.id, getattr(d, "breed_env_ids", None))]
         project = Project(
@@ -1046,14 +1399,16 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
             project_id=project.id, version=1, info=list(d.values), metric_keys=keys,
             metric_names=custom_names, task_type=task_type,
             base_metrics=base, dataset={"ver": 1, "rows": clean_rows},
-            dataset_manifest=dataset_manifest(clean_rows),
+            dataset_manifest=dataset_manifest(clean_rows, env=manifest_env, settings=settings),
             tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
         db.flush()
         project.current_version_id = ver.id
+        d.project_id = project.id
     else:
         project = get_owned_project(db, user, d.project_id)
+        manifest_env = _manifest_env(db, user.id, d.env_id or project.env_id)
         prev = current_version(db, project)
         env_changed = d.env_id is not None and d.env_id != project.env_id
         test_env_changed = d.test_env_id is not None and d.test_env_id != project.test_env_id
@@ -1073,7 +1428,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
         ver = ProjectConfigVersion(
             project_id=project.id, version=prev.version + 1, info=list(d.values), metric_keys=keys,
             metric_names=custom_names, task_type=task_type,
-            base_metrics=base, dataset=dataset, dataset_manifest=dataset_manifest(clean_rows),
+            base_metrics=base, dataset=dataset,
+            dataset_manifest=dataset_manifest(clean_rows, env=manifest_env, settings=settings),
             tests=copy.deepcopy(d.tests), brief=brief,
         )
         db.add(ver)
@@ -1106,17 +1462,18 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "") -> di
     return project_dto(db, project, user)
 
 
-def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: str = "") -> dict:
+def update_dataset(db: Session, user: User, project_id: int, rows: list, brief: str = "", settings=None) -> dict:
     project = get_owned_project(db, user, project_id)
     clean = _validate_rows(rows)
     prev = current_version(db, project)
     new_ds = {"ver": prev.dataset["ver"] + 1, "rows": clean}
+    manifest_env = _manifest_env(db, user.id, project.env_id)
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
         task_type=version_task_type(prev, project),
         base_metrics=list(prev.base_metrics or []), dataset=new_ds,
-        dataset_manifest=dataset_manifest(clean),
+        dataset_manifest=dataset_manifest(clean, env=manifest_env, settings=settings),
         tests=copy.deepcopy(prev.tests), brief=brief or prev.brief,
     )
     db.add(ver)
@@ -1443,4 +1800,9 @@ def project_message(db: Session, user: User, project_id: int, text: str) -> dict
 
 
 def list_drafts(db: Session, user: User) -> list[ConversationDraft]:
-    return db.scalars(select(ConversationDraft).where(ConversationDraft.user_id == user.id, ConversationDraft.status == "draft").order_by(ConversationDraft.id.desc())).all()
+    return db.scalars(
+        select(ConversationDraft).where(
+            ConversationDraft.user_id == user.id,
+            ConversationDraft.status.in_(("draft", "confirming")),
+        ).order_by(ConversationDraft.id.desc())
+    ).all()

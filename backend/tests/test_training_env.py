@@ -155,6 +155,50 @@ def test_training_env_validation(client, h_admin1):
     data = r.json()
     assert data["port"] == 22 and data["auth_type"] == "password"
     assert data["remote_root"] == "/tmp/orbit" and data["reference_dir"] == ""
+    assert data["manifest_timeout_seconds"] is None
+
+
+def test_manifest_timeout_seconds_configurable(client, h_admin1, app):
+    # 创建时可保存，并随查询 / 列表返回
+    r = _create_env(client, h_admin1, manifest_timeout_seconds=12.5)
+    assert r.status_code == 200, r.text
+    env_id = r.json()["id"]
+    assert r.json()["manifest_timeout_seconds"] == 12.5
+    assert client.get(f"/api/v1/training-envs/{env_id}", headers=h_admin1).json()["manifest_timeout_seconds"] == 12.5
+    assert client.get("/api/v1/training-envs", headers=h_admin1).json()["items"][0]["manifest_timeout_seconds"] == 12.5
+
+    # 边界 1 / 120 秒合法
+    for value in (1, 120):
+        r = client.put(
+            f"/api/v1/training-envs/{env_id}", headers=h_admin1, json={"manifest_timeout_seconds": value}
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["manifest_timeout_seconds"] == float(value)
+
+    # 0 / 121 / 负数 / 非数字 -> 422，且不覆盖已保存值
+    for bad in (0, 121, -5, 0.5, "abc", {"a": 1}):
+        r = client.put(
+            f"/api/v1/training-envs/{env_id}", headers=h_admin1, json={"manifest_timeout_seconds": bad}
+        )
+        assert r.status_code == 422, (bad, r.text)
+    assert client.get(f"/api/v1/training-envs/{env_id}", headers=h_admin1).json()["manifest_timeout_seconds"] == 120.0
+
+    # 创建时传非法值同样 422
+    for bad in (0, 121, "abc"):
+        r = _create_env(client, h_admin1, manifest_timeout_seconds=bad)
+        assert r.status_code == 422, (bad, r.text)
+
+    # 清空为 null
+    r = client.put(
+        f"/api/v1/training-envs/{env_id}", headers=h_admin1, json={"manifest_timeout_seconds": None}
+    )
+    assert r.status_code == 200 and r.json()["manifest_timeout_seconds"] is None
+    with app.state.session_factory() as db:
+        assert db.get(TrainingEnv, env_id).manifest_timeout_seconds is None
+
+    # 服务层：空字符串也视为留空
+    assert training_env._validate_manifest_timeout("") is None
+    assert training_env._validate_manifest_timeout(None) is None
 
 
 def test_training_env_isolation(client, h_admin1, h_admin2, h_member1):

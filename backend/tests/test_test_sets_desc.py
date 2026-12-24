@@ -7,7 +7,7 @@ from app.services import projects as proj_svc
 from app.services.sim import default_tests
 from app.services.test_sets import make_test
 from app.services.test_sets import test_parts as parts
-from tests.conftest import create_goal, create_project
+from tests.conftest import confirm_project, create_goal, create_project
 
 
 def _draft(tests, rows=None):
@@ -214,9 +214,7 @@ def test_confirm_new_project_keeps_descriptions_and_goals_copy_full_item(client,
         json={"name": "验收集", "path": "/data/test_accept", "description": "仅最终验收"},
     )
     assert r.status_code == 200, r.text
-    r = client.post(f"/api/v1/projects/chat-drafts/{d['id']}/confirm", headers=h_admin1, json={})
-    assert r.status_code == 200, r.text
-    created = r.json()
+    created = confirm_project(client, h_admin1, d["id"])
     assert ["验收集", "/data/test_accept", "仅最终验收"] in created["tests"]
     assert len(created["tests"]) == 1
 

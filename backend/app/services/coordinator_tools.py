@@ -472,7 +472,7 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 if op == "profile" and isinstance(data, list) and all(isinstance(t,str) for t in data):
                     projects.update_profile(db, user, p.id, data)
                 elif op == "dataset" and isinstance(data, list):
-                    projects.update_dataset(db, user, p.id, data)
+                    projects.update_dataset(db, user, p.id, data, settings=settings)
                 elif op == "append_test" and isinstance(data, dict):
                     projects.append_test(db, user, p.id, str(data.get("name") or ""), str(data.get("path") or ""))
                 else:

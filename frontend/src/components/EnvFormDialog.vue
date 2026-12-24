@@ -142,6 +142,19 @@
           备注（可选）
           <input v-model.trim="form.note" data-testid="env-note-input" placeholder="例如 仅夜间可用 / 双卡 4090" />
         </label>
+        <label>
+          数据目录校验超时（秒/目录，可选）
+          <input
+            v-model.number="form.manifest_timeout_seconds"
+            data-testid="env-manifest-timeout-input"
+            type="number"
+            min="1"
+            max="120"
+            step="1"
+            placeholder="留空 = 默认 3 秒"
+          />
+          <small class="env-hint">训练数据目录指纹校验时每个目录的时间预算；目录大或机器/网络慢可调大，默认 3 秒。</small>
+        </label>
       </div>
 
       <p v-if="formError" class="failure-box" role="alert" data-testid="env-form-error">{{ formError }}</p>
@@ -238,6 +251,7 @@ interface EnvForm {
   reference_dir: string
   activate_cmd: string
   max_parallel: number | string
+  manifest_timeout_seconds: number | string
   workspace_mode: TrainingEnvWorkspaceMode
   seed_allowlist: string
   note: string
@@ -282,6 +296,7 @@ function emptyForm(kind: EnvKind = 'training'): EnvForm {
     reference_dir: '',
     activate_cmd: '',
     max_parallel: '',
+    manifest_timeout_seconds: '',
     workspace_mode: 'auto',
     seed_allowlist: '',
     note: '',
@@ -303,6 +318,7 @@ function formFromEnv(e: TrainingEnv): EnvForm {
     reference_dir: e.reference_dir || '',
     activate_cmd: e.activate_cmd || '',
     max_parallel: e.max_parallel ?? '',
+    manifest_timeout_seconds: e.manifest_timeout_seconds ?? '',
     workspace_mode: (e.workspace_mode || 'auto') as TrainingEnvWorkspaceMode,
     seed_allowlist: (e.seed_allowlist || []).join('\n'),
     note: e.note || '',
@@ -407,6 +423,19 @@ function buildPayload(): TrainingEnvInput | null {
     }
     maxParallel = n
   }
+  let manifestTimeout: number | null = null
+  if (
+    f.manifest_timeout_seconds !== '' &&
+    f.manifest_timeout_seconds !== null &&
+    f.manifest_timeout_seconds !== undefined
+  ) {
+    const t = Number(f.manifest_timeout_seconds)
+    if (!Number.isFinite(t) || t < 1 || t > 120) {
+      formError.value = '数据目录校验超时需在 1–120 秒之间'
+      return null
+    }
+    manifestTimeout = t
+  }
 
   const payload: TrainingEnvInput = {
     name: f.name.trim(),
@@ -419,6 +448,7 @@ function buildPayload(): TrainingEnvInput | null {
     reference_dir: f.reference_dir.trim(),
     activate_cmd: f.activate_cmd.trim() || null,
     max_parallel: maxParallel,
+    manifest_timeout_seconds: manifestTimeout,
     workspace_mode: f.workspace_mode || 'auto',
     seed_allowlist: f.seed_allowlist
       .split('\n')

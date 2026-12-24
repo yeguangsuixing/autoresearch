@@ -22,6 +22,9 @@ from app.services import remote_ssh
 AUTH_TYPES = ("password", "key")
 DEFAULT_REMOTE_ROOT = "/tmp/orbit"
 WORKSPACE_MODES = ("auto", "overlay", "worktree", "copy")
+# 数据目录指纹校验每个目录的超时范围（秒）
+MANIFEST_TIMEOUT_MIN_SECONDS = 1.0
+MANIFEST_TIMEOUT_MAX_SECONDS = 120.0
 
 
 # ---------------------------------------------------------------- 凭据工具
@@ -108,6 +111,7 @@ def env_dto(env: TrainingEnv) -> dict:
         "reference_dir": env.reference_dir or "",
         "activate_cmd": env.activate_cmd,
         "max_parallel": env.max_parallel,
+        "manifest_timeout_seconds": env.manifest_timeout_seconds,
         "workspace_mode": env.workspace_mode or "auto",
         "seed_allowlist": env.seed_allowlist or [],
         "kind": env_kind(env),
@@ -312,6 +316,21 @@ def _validate_max_parallel(value) -> int | None:
     return n
 
 
+def _validate_manifest_timeout(value) -> float | None:
+    """数据目录指纹校验每个目录的超时（秒）；空值回退默认 3 秒，合法范围 1–120。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise HTTPException(status_code=422, detail="数据目录校验超时需在 1–120 秒之间")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="数据目录校验超时需在 1–120 秒之间") from exc
+    if not (MANIFEST_TIMEOUT_MIN_SECONDS <= seconds <= MANIFEST_TIMEOUT_MAX_SECONDS):  # NaN 也在此被拒绝
+        raise HTTPException(status_code=422, detail="数据目录校验超时需在 1–120 秒之间")
+    return seconds
+
+
 # ---------------------------------------------------------------- CRUD
 def list_envs(db: Session, user_id: int) -> list[TrainingEnv]:
     return list(
@@ -397,6 +416,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
     activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     kind = _validate_kind(payload.get("kind"))
     max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    manifest_timeout_seconds = _validate_manifest_timeout(payload.get("manifest_timeout_seconds"))
     workspace_mode = _validate_workspace_mode(payload.get("workspace_mode"))
     seed_allowlist = _validate_seed_allowlist(payload.get("seed_allowlist"))
     note = _clean_optional(payload.get("note"))
@@ -417,6 +437,7 @@ def create_env(db: Session, user: User, payload: dict, *, secret: str | None = N
         reference_dir=reference_dir,
         activate_cmd=activate_cmd,
         max_parallel=max_parallel,
+        manifest_timeout_seconds=manifest_timeout_seconds,
         note=note,
     )
     db.add(env)
@@ -450,6 +471,8 @@ def update_env(db: Session, user: User, env_id: int, payload: dict, *, secret: s
         env.activate_cmd = _validate_activate_cmd(payload.get("activate_cmd"))
     if "max_parallel" in payload:
         env.max_parallel = _validate_max_parallel(payload.get("max_parallel"))
+    if "manifest_timeout_seconds" in payload:
+        env.manifest_timeout_seconds = _validate_manifest_timeout(payload.get("manifest_timeout_seconds"))
     if "kind" in payload and payload.get("kind") is not None:
         env.kind = _validate_kind(payload.get("kind"), default=env_kind(env))
     if "workspace_mode" in payload:
