@@ -558,7 +558,7 @@ def test_director_context_grows_with_messages_and_done_snapshot(client, h_admin1
 
 
 def test_director_context_compaction_and_summary_tokens(client, h_admin1, app):
-    configure_agent(client, h_admin1, context_tokens=1024, max_output_tokens=200, compact_ratio=0.75)
+    configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=200, compact_ratio=0.75)
     p = create_project(client, h_admin1, name="模型训练专家压缩项目")
     pid = p["id"]
     seeded: list[tuple[str, str]] = []
@@ -570,7 +570,7 @@ def test_director_context_compaction_and_summary_tokens(client, h_admin1, app):
     data = client.get(f"/api/v1/projects/{pid}/director/messages", headers=h_admin1).json()
     ctx = data["context"]
     comp = data["compression"]
-    assert ctx["configured"] is True and ctx["total"] == 1024
+    assert ctx["configured"] is True and ctx["total"] == 8000
     assert comp["compacted"] is True
     assert comp["total_messages"] == len(seeded)
     assert comp["dropped_messages"] > 0 and comp["kept_messages"] > 0
@@ -610,7 +610,7 @@ def test_director_context_compaction_and_summary_tokens(client, h_admin1, app):
         assert done["type"] == "done"
         dctx = done["context"]
         dcomp = done["compression"]
-        assert dctx["configured"] is True and dctx["total"] == 1024
+        assert dctx["configured"] is True and dctx["total"] == 8000
         assert dcomp["compacted"] is True and dcomp["summary_tokens"] > 0
         assert dcomp["summary"].startswith("历史对话压缩摘录")
         assert dcomp["summary_tokens"] == estimate_tokens(dcomp["summary"])

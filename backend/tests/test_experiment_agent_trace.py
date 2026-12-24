@@ -537,7 +537,7 @@ def test_compact_keeps_tool_call_pairs_at_boundary():
 def test_compaction_triggered_by_global_config(client, h_admin1, app, install_llm, tmp_path, fake_remote):
     goal_id, exp_id = _create_goal_and_exp(
         app, client, h_admin1, tmp_path,
-        agent_kwargs={"context_tokens": 1024, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
+        agent_kwargs={"context_tokens": 8000, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
     )
     compaction_requests: list[dict] = []
     workspace_requests: list[dict] = []
@@ -589,8 +589,8 @@ def test_compaction_triggered_by_global_config(client, h_admin1, app, install_ll
     _assert_contract(data)
     assert data["status"] == "done"
     ctx = data["context"]
-    assert ctx["total"] == 1024 and ctx["compact_ratio"] == 0.3
-    assert ctx["compact_trigger"] == int(context_budget(1024, 900 + 128) * 0.3)
+    assert ctx["total"] == 8000 and ctx["compact_ratio"] == 0.3
+    assert ctx["compact_trigger"] == int(context_budget(8000, 900 + 128) * 0.3)
     assert ctx["compactions"] == 1
     comp = next(e for e in data["events"] if e["type"] == "compaction")
     assert "上下文已自动压缩" in comp["content"] and "保留最近 2 条" in comp["content"]
@@ -603,7 +603,7 @@ def test_compaction_triggered_by_global_config(client, h_admin1, app, install_ll
 def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, install_llm, tmp_path, fake_remote):
     goal_id, exp_id = _create_goal_and_exp(
         app, client, h_admin1, tmp_path,
-        agent_kwargs={"context_tokens": 1024, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
+        agent_kwargs={"context_tokens": 8000, "compact_ratio": 0.3, "compact_keep_messages": 2, "max_output_tokens": 128},
     )
     workspace_requests: list[dict] = []
 

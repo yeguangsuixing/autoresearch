@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.models import ConversationDraft, User
+from app.providers.llm import LLMError
 
 log = logging.getLogger("orbit")
 
@@ -298,6 +299,12 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             coord_svc._pending_remove(goal_id, tokens)
             yield {"type": "error", "error": str(exc.detail)}
             return
+        except LLMError as exc:
+            # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
+            db2.rollback()
+            coord_svc._pending_remove(goal_id, tokens)
+            yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
+            return
         except Exception as exc:  # noqa: BLE001
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
@@ -347,6 +354,12 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
             yield {"type": "error", "error": str(exc.detail)}
+            return
+        except LLMError as exc:
+            # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
+            db2.rollback()
+            director_chat._pending_remove(project_id, tokens)
+            yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
             return
         except Exception as exc:  # noqa: BLE001
             db2.rollback()

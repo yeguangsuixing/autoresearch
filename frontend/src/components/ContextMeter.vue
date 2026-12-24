@@ -15,6 +15,13 @@
         {{ compacting ? '压缩中…' : '手动压缩' }}
       </button>
     </div>
+    <div v-if="thinkingTokens > 0" class="context-meter-thinking" data-testid="chat-context-thinking">
+      上次思考 {{ thinkingTokens }} tokens（输出，不计入输入）
+    </div>
+    <details v-if="calc" class="context-meter-calc" data-testid="chat-context-calc">
+      <summary>计算方式</summary>
+      <span class="context-meter-calc-text">{{ calcText }}</span>
+    </details>
     <div class="context-meter-bar" data-testid="chat-context-bar" role="img" :aria-label="summaryText">
       <span
         v-for="seg in segments"
@@ -94,6 +101,35 @@ const summaryText = computed(() =>
     : '未配置上下文窗口',
 )
 const compactDisabled = computed(() => !!props.compacting || !!props.disabled || !configured.value)
+
+// 最近一次思考的 token：属于输出侧，单独一行展示，不进入占用条 / 百分比
+const thinkingTokens = computed(() => {
+  const n = Number(props.usage?.thinking_tokens)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+})
+
+// 计算方式：窗口 − 协议开销 − 输出预留 = 输入预算；后端未给出 calc 时隐藏
+const calc = computed(() => {
+  const raw = props.usage?.calc
+  if (!raw || typeof raw !== 'object') return null
+  const window = Number(raw.window)
+  const budget = Number(raw.input_budget)
+  if (!Number.isFinite(window) || window <= 0) return null
+  if (!Number.isFinite(budget) || budget <= 0) return null
+  return {
+    window,
+    protocol: Number(raw.protocol) || 0,
+    maxOutput: Number(raw.max_output) || 0,
+    thinking: Number(raw.thinking) || 0,
+    inputBudget: budget,
+    ratio: Number(raw.compact_ratio) || 0,
+  }
+})
+const calcText = computed(() => {
+  const c = calc.value
+  if (!c) return ''
+  return `窗口 ${c.window} − 协议 ${c.protocol} − 输出预留 max(${c.maxOutput}, ${c.thinking}) = 输入预算 ${c.inputBudget}；压缩触发 = 输入预算 × ${c.ratio}`
+})
 
 const segments = computed(() => {
   const rawParts = Array.isArray(props.usage?.parts) ? props.usage.parts : []
@@ -175,6 +211,26 @@ function onCompact() {
   white-space: nowrap;
   padding: 2px 9px;
   font-size: 12px;
+}
+.context-meter-thinking {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: #6b7a90;
+}
+.context-meter-calc {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: #6b7a90;
+  min-width: 0;
+}
+.context-meter-calc summary {
+  cursor: pointer;
+  color: #7a8aa0;
+}
+.context-meter-calc-text {
+  display: block;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
 }
 .context-meter-bar {
   display: flex;

@@ -31,10 +31,20 @@ from app.services.agent import (
     _parse_tool_args,
     _tool_purpose,
     agent_roles_enabled,
-    context_budget,
+    display_budget,
     require_agent_client,
 )
-from app.services.context import clip_text, estimate_tokens, fit_context
+from app.services.context import (
+    PROTOCOL_OVERHEAD,
+    clip_text,
+    context_calc,
+    context_overflow_message,
+    estimate_tokens,
+    fit_context,
+    input_tokens_estimate,
+    output_reserve,
+    thinking_tokens_of,
+)
 from app.services.metric_schema import condition_text
 from app.services.sim import direction_name, fmt_metrics, metric_names
 
@@ -512,9 +522,15 @@ def _context_usage(
     opts: dict,
     total: int,
     configured: bool,
+    thinking_tokens: int = 0,
 ) -> dict:
     max_out = int(opts.get("max_output_tokens") or 0)
-    budget = context_budget(total, 900 + max_out) if total > 0 else 0
+    if total > 0:
+        budget, budget_error = display_budget(
+            total, PROTOCOL_OVERHEAD + output_reserve(max_out, thinking_tokens),
+        )
+    else:
+        budget, budget_error = 0, ""
     ratio = float(opts.get("compact_ratio") or 0)
     raw = {
         "system": estimate_tokens(system_text) + 64,
@@ -540,7 +556,10 @@ def _context_usage(
         "percent": round(used / total * 100, 1) if total > 0 else 0.0,
         "free": max(0, total - used),
         "over": bool(total > 0 and used > total),
+        "thinking_tokens": int(thinking_tokens),
         "budget": budget,
+        "error": budget_error,
+        "calc": context_calc(total, thinking_tokens, max_out, budget, ratio),
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "parts": parts,
@@ -557,6 +576,7 @@ def context_snapshot(
     system_text: str | None = None,
     ctx_text: str | None = None,
     goal_id: int | None = None,
+    thinking_tokens: int | None = None,
 ) -> dict:
     """计算当前对话的 context（上下文占用）与 compression（压缩情况）快照。
 
@@ -565,7 +585,14 @@ def context_snapshot(
     """
     opts, total, configured = _owner_config(db, project, settings)
     max_out = int(opts.get("max_output_tokens") or 0)
-    budget = context_budget(total, 900 + max_out) if total > 0 else 0
+    if thinking_tokens is None:
+        thinking_tokens = thinking_tokens_of(history or [])
+    if total > 0:
+        budget, _budget_error = display_budget(
+            total, PROTOCOL_OVERHEAD + output_reserve(max_out, thinking_tokens),
+        )
+    else:
+        budget = 0
     limit = budget if budget > 0 else 8000
     if system_text is None:
         rule = system_prompt if system_prompt is not None else prompts.system_rule(db, project.owner_id)
@@ -583,6 +610,7 @@ def context_snapshot(
         }
     usage = _context_usage(
         system_text, ctx_text, summary_msg, recent, opts=opts, total=total, configured=configured,
+        thinking_tokens=thinking_tokens,
     )
     return {"context": usage, "compression": compression}
 
@@ -699,7 +727,12 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
         if agent_roles_enabled(settings) and not agent.missing_config_detail(cfg, opts):
-            limit = context_budget(int(opts["context_tokens"]), 900 + int(opts["max_output_tokens"]))
+            thinking = thinking_tokens_of(msgs)
+            budget, _budget_error = display_budget(
+                int(opts["context_tokens"]),
+                PROTOCOL_OVERHEAD + output_reserve(int(opts["max_output_tokens"]), thinking),
+            )
+            limit = budget if budget > 0 else 8000
             prompt = _system_text(prompts.system_rule(db, user.id), limit)
             result["system_prompt"] = _public_prompt(prompt)
             result["available_tools"] = [
@@ -710,7 +743,10 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
         for m in result["messages"]
         if m["role"] in ("user", "assistant") and (m["content"] or "").strip()
     ]
-    snapshot = context_snapshot(db, project, conversation, settings=settings, goal_id=goal_id)
+    snapshot = context_snapshot(
+        db, project, conversation, settings=settings, goal_id=goal_id,
+        thinking_tokens=thinking_tokens_of(msgs),
+    )
     result["context"] = snapshot["context"]
     result["compression"] = snapshot["compression"]
     return result
@@ -757,7 +793,13 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     raw_history = [dict(m) for m in history]
     client, cfg, opts = found
     max_out = int(opts["max_output_tokens"])
-    limit = context_budget(int(opts["context_tokens"]), 900 + max_out)
+    thinking = thinking_tokens_of(
+        [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
+    )
+    _budget, _budget_error = display_budget(
+        int(opts["context_tokens"]), PROTOCOL_OVERHEAD + output_reserve(max_out, thinking),
+    )
+    limit = _budget if _budget > 0 else 8000
     system_prompt = prompts.system_rule(db, owner_id)
     ctx = build_context(
         db, project, settings=settings, transport=transport, limit=limit, current_goal_id=current_goal_id,
@@ -812,6 +854,13 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             content = ""
             round_reasoning = ""
             final = None
+            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口，超了直接报错、不发请求
+            overflow = context_overflow_message(
+                int(opts["context_tokens"]), input_tokens_estimate(messages, tools),
+                output_reserve(max_out, thinking),
+            )
+            if overflow:
+                raise LLMError(overflow)
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out
             ):
@@ -914,6 +963,11 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     snapshot = context_snapshot(
         db, project, resulting, settings=settings, system_text=system_text, ctx_text=ctx_text,
         goal_id=current_goal_id,
+        thinking_tokens=(
+            estimate_tokens(answer_reasoning)
+            if str(answer_reasoning or "").strip()
+            else thinking
+        ),
     )
     yield {
         "type": "done",

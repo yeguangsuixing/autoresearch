@@ -47,10 +47,22 @@ from app.services.agent import (
     _tool_purpose,
     agent_roles_enabled,
     context_budget,
+    display_budget,
     provider_name,
     require_agent_client,
 )
-from app.services.context import clip_text, estimate_tokens, fit_context, messages_tokens
+from app.services.context import (
+    PROTOCOL_OVERHEAD,
+    clip_text,
+    context_calc,
+    context_overflow_message,
+    estimate_tokens,
+    fit_context,
+    input_tokens_estimate,
+    messages_tokens,
+    output_reserve,
+    thinking_tokens_of,
+)
 from app.services.metric_schema import (
     condition_text,
     goal_task_type,
@@ -301,7 +313,13 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
         if agent_roles_enabled(settings) and not agent.missing_config_detail(cfg, opts):
-            limit = context_budget(int(opts["context_tokens"]), 900 + int(opts["max_output_tokens"]))
+            thinking = thinking_tokens_of(msgs)
+            max_out = int(opts["max_output_tokens"])
+            budget, budget_error = display_budget(
+                int(opts["context_tokens"]),
+                PROTOCOL_OVERHEAD + output_reserve(max_out, thinking),
+            )
+            limit = budget if budget > 0 else 8000
             prompt = _system_text(prompts.system_rule(db, user.id), prompts.get_templates(db, user.id),
                                   goal.last_stop_at, limit)
             result["system_prompt"] = _public_prompt(prompt)
@@ -330,6 +348,9 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
                 context_text=context_text,
                 message_tokens=message_tokens,
                 summary_text=summary_text,
+                thinking_tokens=thinking,
+                max_output=max_out,
+                budget_error=budget_error,
             )
     return result
 
@@ -820,6 +841,9 @@ def _context_usage(
     context_text: str,
     message_tokens: int,
     summary_text: str,
+    thinking_tokens: int = 0,
+    max_output: int = 0,
+    budget_error: str = "",
 ) -> dict:
     raw = {
         "system": estimate_tokens(system_text) + 64,
@@ -843,7 +867,10 @@ def _context_usage(
         "percent": round(used / total * 100, 1) if total > 0 else 0.0,
         "free": max(0, total - used),
         "over": bool(total > 0 and used > total),
+        "thinking_tokens": int(thinking_tokens),
         "budget": budget,
+        "error": budget_error,
+        "calc": context_calc(total, thinking_tokens, max_output, budget, ratio),
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "parts": parts,
@@ -1014,7 +1041,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
 
     client, _, opts = found
     max_out = int(opts["max_output_tokens"])
-    limit = context_budget(int(opts["context_tokens"]), 900 + max_out)
+    thinking = thinking_tokens_of(
+        [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
+    )
+    limit = context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, thinking))
     history = compact_history(history, max(128, limit // 6))
     system_text = _system_text(system_prompt, templates, ctx.get("最近一次用户停止"), limit)
     ctx_view = dict(ctx)
@@ -1060,6 +1090,13 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             content = ""
             round_reasoning = ""
             final = None
+            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口，超了直接报错、不发请求
+            overflow = context_overflow_message(
+                int(opts["context_tokens"]), input_tokens_estimate(messages, tools),
+                output_reserve(max_out, thinking),
+            )
+            if overflow:
+                raise LLMError(overflow)
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out
             ):

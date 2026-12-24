@@ -636,6 +636,17 @@ export interface ContextPart {
   percent: number
 }
 
+/** 上下文预算的计算方式（窗口 − 协议开销 − 输出预留 = 输入预算），用于界面说明 */
+export interface ContextCalc {
+  window: number
+  protocol: number
+  max_output: number
+  thinking: number
+  output_reserve: number
+  input_budget: number
+  compact_ratio: number
+}
+
 /** 草稿对话上下文占用信息（GET 草稿 / SSE done 快照 / 手动压缩响应中的 context 字段） */
 export interface ContextUsage {
   configured: boolean
@@ -647,6 +658,12 @@ export interface ContextUsage {
   budget: number
   compact_ratio: number
   compact_trigger: number
+  /** 最近一条带思考过程的助手消息的思考 token（输出侧展示，不计入 used / parts） */
+  thinking_tokens?: number
+  /** 计算方式说明；配置过小时后端不给，前端隐藏 */
+  calc?: ContextCalc | null
+  /** 配置过小导致预算不可用时的可读提示（空串表示正常） */
+  error?: string
   parts: ContextPart[]
 }
 
@@ -724,6 +741,14 @@ export interface ExperimentAgentContext {
   total: number
   used: number
   percent: number
+  /** 最近一轮思考的 token（输出侧展示，不计入 used / percent） */
+  thinking_tokens?: number
+  /** 输入预算（窗口 − 协议开销 − 输出预留） */
+  budget?: number
+  /** 计算方式说明；配置过小时后端不给，前端隐藏 */
+  calc?: ContextCalc | null
+  /** 配置过小导致预算不可用时的可读提示（空串表示正常） */
+  error?: string
   compact_ratio?: number
   compact_trigger?: number
   compactions?: number
