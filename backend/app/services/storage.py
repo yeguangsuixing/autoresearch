@@ -1,4 +1,5 @@
 import os
+import secrets
 import shutil
 import time
 from datetime import timedelta
@@ -676,6 +677,111 @@ def list_users(db: Session, user: User) -> list[dict]:
         "firm_id": u.firm_id, "firm_name": firms.get(u.firm_id, "平台"),
         "is_active": u.is_active, "is_admin": u.role in ("firm_admin", "platform_admin"),
     } for u in users]
+
+
+def _password_error(password: str) -> str:
+    if len(password) < 6:
+        return "密码至少 6 位"
+    if len(password) > 64:
+        return "密码不能超过 64 位"
+    return ""
+
+
+def change_own_password(db: Session, user: User, old_password: str, new_password: str) -> None:
+    """登录用户修改自己的密码：必须验证原密码。"""
+    from app.core.security import hash_password, verify_password
+
+    if not verify_password(str(old_password or ""), user.password_hash):
+        raise HTTPException(status_code=422, detail="原密码不正确")
+    err = _password_error(str(new_password or ""))
+    if err:
+        raise HTTPException(status_code=422, detail=err)
+    if verify_password(str(new_password), user.password_hash):
+        raise HTTPException(status_code=422, detail="新密码不能与原密码相同")
+    user.password_hash = hash_password(str(new_password))
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="user.change_password",
+                    detail={"user_id": user.id}))
+    db.commit()
+
+
+def _get_manageable_user(db: Session, actor: User, target_id: int) -> User:
+    target = db.get(User, int(target_id))
+    if target is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if actor.role == "platform_admin":
+        return target
+    if actor.role == "firm_admin":
+        if target.firm_id != actor.firm_id:
+            raise HTTPException(status_code=403, detail="只能管理本企业成员")
+        if target.role != "member":
+            raise HTTPException(status_code=403, detail="企业管理员只能管理成员账号")
+        return target
+    raise HTTPException(status_code=403, detail="需要管理员权限")
+
+
+def _active_platform_admins(db: Session) -> list[User]:
+    return list(db.scalars(select(User).where(User.role == "platform_admin", User.is_active.is_(True))).all())
+
+
+def reset_user_password(db: Session, actor: User, target_id: int, password: str | None = None) -> dict:
+    """管理员重置成员密码；不传新密码时生成一次性临时密码并返回。"""
+    from app.core.security import hash_password
+
+    if actor.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    if int(target_id) == actor.id:
+        raise HTTPException(status_code=422, detail="请使用「修改密码」修改自己的密码")
+    target = _get_manageable_user(db, actor, target_id)
+    generated = not (password or "").strip()
+    new_password = (password or "").strip() or secrets.token_urlsafe(9)
+    err = _password_error(new_password)
+    if err:
+        raise HTTPException(status_code=422, detail=err)
+    target.password_hash = hash_password(new_password)
+    db.add(AuditLog(
+        firm_id=target.firm_id, user_id=actor.id, action="user.reset_password",
+        detail={"user_id": target.id, "generated": generated},
+    ))
+    db.commit()
+    return {"user_id": target.id, "password": new_password, "generated": generated}
+
+
+def admin_update_user(db: Session, actor: User, target_id: int, payload: dict) -> dict:
+    """管理员调整成员姓名 / 角色 / 启用状态。"""
+    if actor.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    if int(target_id) == actor.id and (payload.get("role") is not None or payload.get("is_active") is not None):
+        raise HTTPException(status_code=422, detail="不能修改自己的角色或启用状态")
+    target = _get_manageable_user(db, actor, target_id)
+    role = payload.get("role")
+    if role is not None:
+        if actor.role != "platform_admin":
+            raise HTTPException(status_code=403, detail="只有平台管理员可以调整角色")
+        if role not in ("member", "firm_admin"):
+            raise HTTPException(status_code=422, detail="角色不合法")
+        if target.role == "platform_admin":
+            raise HTTPException(status_code=422, detail="平台管理员角色不可在此调整")
+        target.role = role
+    is_active = payload.get("is_active")
+    if is_active is not None:
+        if target.role == "platform_admin" and not is_active:
+            others = [u for u in _active_platform_admins(db) if u.id != target.id]
+            if not others:
+                raise HTTPException(status_code=422, detail="至少保留一个启用的平台管理员")
+        target.is_active = bool(is_active)
+    name = payload.get("name")
+    if name is not None:
+        name = str(name).strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="姓名不能为空")
+        target.name = name
+    db.add(AuditLog(
+        firm_id=target.firm_id, user_id=actor.id, action="user.update",
+        detail={k: payload[k] for k in ("role", "is_active", "name") if k in payload},
+    ))
+    db.commit()
+    return {"id": target.id, "name": target.name, "email": target.email, "role": target.role,
+            "firm_id": target.firm_id, "is_active": target.is_active}
 
 
 def create_user(db: Session, user: User, payload: dict) -> dict:
