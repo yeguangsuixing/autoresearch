@@ -23,6 +23,7 @@ export interface AgentConfigState {
   temperature?: number
   max_output_tokens?: number
   timeout_seconds?: number
+  sim_timeout_seconds?: number
   max_retries?: number
   /** 深度思考开关：default=模型默认，on=开启，off=关闭 */
   thinking_mode?: string
@@ -41,6 +42,7 @@ export interface AgentConfigPayload {
   temperature?: number
   max_output_tokens?: number
   timeout_seconds?: number
+  sim_timeout_seconds?: number
   max_retries?: number
   thinking_mode?: string
   max_tool_rounds?: number
