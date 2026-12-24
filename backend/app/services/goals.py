@@ -623,12 +623,17 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
     if controls.pending_action(goal.id):
         raise HTTPException(status_code=409, detail="目标有排队操作，请稍后再试")
     with goal_lock:
-        added = fill_goal(db, goal, settings=settings, transport=transport, respect_hold=False)
-    if added <= 0:
-        raise HTTPException(
-            status_code=409,
-            detail="当前没有空闲槽位或派发条件未满足（请检查并发、Agent 配置与训练环境）",
+        added = fill_goal(
+            db, goal, settings=settings, transport=transport,
+            respect_hold=False, ignore_wait=True,
         )
+    if added <= 0:
+        from app.services.sim import dispatch_blockers
+
+        blockers = dispatch_blockers(db, goal)
+        if not blockers:
+            blockers = ["未获取到可用的实验方向（真实模式需要协调者指派或研究战略）"]
+        raise HTTPException(status_code=409, detail="未派发：" + "；".join(blockers))
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="experiment.redispatch",
         detail={"experiment_id": exp.id, "goal_id": goal.id, "added": added},
