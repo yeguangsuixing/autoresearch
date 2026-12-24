@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -17,6 +19,30 @@ from app.db.base import local_str, utcnow
 from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, Project
 
 EVENT_TYPES = ("user", "assistant", "reasoning", "tool_call", "tool_result", "compaction", "error", "status")
+
+log = logging.getLogger("orbit")
+
+# 目标仍活跃时实验才可能继续跟踪
+ACTIVE_GOAL_STATES = ("待开始", "研究中", "已暂停", "干预中", "达标收尾")
+# 重启后需要接管的会话状态：running 是崩溃时状态；resuming 是续跑过程中再次崩溃留下的
+SESSION_OPEN_STATUSES = ("running", "resuming")
+
+# 进程内续跑占用：同一实验已有续跑在执行时直接跳过（数据库侧另有 running→resuming 条件更新兜底）
+_RESUME_SLOTS: set[int] = set()
+_RESUME_SLOTS_LOCK = threading.Lock()
+
+
+def _claim_resume_slot(experiment_id: int) -> bool:
+    with _RESUME_SLOTS_LOCK:
+        if experiment_id in _RESUME_SLOTS:
+            return False
+        _RESUME_SLOTS.add(experiment_id)
+        return True
+
+
+def _release_resume_slot(experiment_id: int) -> None:
+    with _RESUME_SLOTS_LOCK:
+        _RESUME_SLOTS.discard(experiment_id)
 
 
 def _independent(db: Session) -> Session:
@@ -64,6 +90,33 @@ def append_event(db: Session, experiment_id: int, type_: str, **fields) -> int:
             return seq
 
     return int(_with_retry(work))
+
+
+def update_event(db: Session, experiment_id: int, seq: int, **fields) -> bool:
+    """更新已存在事件的 data 字段（独立短事务）。
+
+    用于流式增量：推理 / 正文先以 ``partial=True`` 落一条事件并原地增长，整轮结束时再用同一
+    事件补全（``partial=False``），避免重启后丢失且不重复展示。
+    """
+    data = {k: v for k, v in fields.items() if v is not None}
+
+    def work() -> bool:
+        with _independent(db) as s:
+            ev = s.scalar(
+                select(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.seq == int(seq),
+                )
+            )
+            if ev is None:
+                return False
+            payload = dict(ev.data or {})
+            payload.update(data)
+            ev.data = payload
+            s.commit()
+            return True
+
+    return bool(_with_retry(work))
 
 
 def start_session(
@@ -151,73 +204,277 @@ def finish_session(
     update_session(db, experiment_id, **fields)
 
 
-def reconcile_interrupted_sessions(db: Session) -> int:
-    """服务启动对账：把仍标记为 running 的会话按实验真实状态收尾，避免误判。
+def _resume_verdict(db: Session, row: ExperimentAgentSession) -> tuple[str, str, str]:
+    """判断重启后被中断的会话应如何处理：(动作, 目标状态, 说明)。
 
-    进程重启时正在执行的 Agent 调用会随进程结束而消失；实验本身可能仍在远端训练、
-    模拟仍在推进，也可能从未启动。这里按实验状态给出不同结论。
+    动作取 ``resume``（重新投递续跑）/ ``done``（Agent 阶段已结束，平台继续跟踪）/
+    ``interrupted``（实验已结束或已被判定中断，不再续跑）。
+    """
+    exp = db.get(Experiment, row.experiment_id)
+    goal = db.get(Goal, row.goal_id) if row.goal_id else None
+    note = str(getattr(exp, "note", "") or "").strip()
+    if exp is None:
+        return "interrupted", "interrupted", "服务重启：实验记录不存在，本次 Agent 执行无法续跑；此前事件已保留"
+    if goal is None or goal.state not in ACTIVE_GOAL_STATES:
+        return "interrupted", "interrupted", "服务重启：目标已结束或归档，本次 Agent 执行不再续跑；此前事件已保留"
+    if exp.state != "running":
+        reason = note or f"实验当前状态：{exp.state}"
+        return (
+            "interrupted",
+            "interrupted",
+            f"服务重启：实验已结束或已被判定中断（{reason}），Agent 不再续跑；此前事件已保留，可在实验报告里重派",
+        )
+    remote_live = bool(
+        getattr(exp, "env_id", None)
+        and str(getattr(exp, "remote_status", "") or "") in ("submitted", "running")
+        and getattr(exp, "remote_exit", None) is None
+    )
+    if remote_live or str(getattr(exp, "launch_state", "") or "") == "submitted":
+        return (
+            "done",
+            "done",
+            "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪，完成后自动回收结果",
+        )
+    if not getattr(exp, "env_id", None):
+        # 模拟实验由模拟引擎继续推进；无运行环境时 Agent 的文件改动本就无法落地，续跑只会空转
+        return (
+            "done",
+            "done",
+            "服务重启：Agent 执行已结束；模拟实验由平台继续推进（Agent 改动未生效）",
+        )
+    return "resume", "resuming", ""
+
+
+def _finalize_session(
+    db: Session,
+    row: ExperimentAgentSession,
+    *,
+    status: str,
+    note: str,
+    kind: str,
+    log_text: str = "",
+) -> int:
+    """收尾一个不再续跑的会话并写说明事件；返回被置为 expired 的排队消息数。"""
+    exp = db.get(Experiment, row.experiment_id)
+    goal = db.get(Goal, row.goal_id) if row.goal_id else None
+    row.status = status
+    if status == "error":
+        row.error = note
+    else:
+        row.error = ""
+        row.summary = note
+    row.finished_at = utcnow()
+    if goal is not None and log_text:
+        serial = getattr(exp, "serial", row.experiment_id)
+        goal.log = [log_text.format(serial=serial)] + list(goal.log or [])
+    db.commit()
+    append_event(db, row.experiment_id, "status", content=note, status=status, meta={"kind": kind})
+    expired = expire_queued_messages(db, row.experiment_id, reason=note[:200])
+    if expired:
+        append_event(
+            db,
+            row.experiment_id,
+            "status",
+            content=f"服务重启：{expired} 条未送达的用户消息已过期（会话已结束，未发送）",
+            meta={"kind": "queued_expired", "count": expired},
+        )
+    return expired
+
+
+def reconcile_interrupted_sessions(db: Session) -> int:
+    """服务启动对账：只收尾明确不能续跑的会话，可续跑的留给 ``resume_interrupted_sessions``。
+
+    进程重启时正在执行的 Agent 调用会随进程结束而消失。以前的实现把仍为 running 的会话
+    直接收尾为 done/error 并追加说明，导致这一轮永远无法继续；现在可续跑的会话保持原状态，
+    由启动入口重新投递续跑轮次（避免与 ``resume_interrupted_sessions`` 重复处理）。
+    返回本次收尾的会话数。
     """
     rows = db.scalars(
-        select(ExperimentAgentSession).where(ExperimentAgentSession.status == "running")
+        select(ExperimentAgentSession).where(ExperimentAgentSession.status.in_(SESSION_OPEN_STATUSES))
     ).all()
-    if not rows:
-        return 0
+    closed = 0
     for row in rows:
-        exp = db.get(Experiment, row.experiment_id)
-        note = str(getattr(exp, "note", "") or "")
-        remote_live = bool(
-            exp is not None
-            and getattr(exp, "env_id", None)
-            and str(getattr(exp, "remote_status", "") or "") in ("submitted", "running")
-            and getattr(exp, "remote_exit", None) is None
-        )
-        sim_running = bool(exp is not None and exp.state == "running" and not getattr(exp, "env_id", None))
-        unstarted = bool(
-            exp is not None
-            and exp.state == "interrupted"
-            and ("未启动" in note or "服务重启" in note)
-        )
-        if unstarted:
-            row.status = "error"
-            row.error = "服务重启：本次实验未启动（Agent 执行中断），已标记为未启动，可在实验报告里重派"
-            event_type = "error"
-            event_text = row.error
-            log_line = "服务重启 · 实验 #{serial} 未启动（Agent 执行中断，可重派）"
-        elif remote_live:
-            row.status = "done"
-            row.summary = "服务重启：Agent 执行已结束；远端训练仍在进行，结果将自动回收"
-            row.error = ""
-            event_type = "status"
-            event_text = "服务重启：Agent 执行已结束；远端训练仍在进行，实验由平台继续跟踪，完成后自动回收结果"
-            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（远端训练继续）"
-        elif sim_running:
-            row.status = "done"
-            row.summary = "服务重启：Agent 执行已结束；模拟实验由平台继续推进（Agent 改动未生效）"
-            row.error = ""
-            event_type = "status"
-            event_text = row.summary
-            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（模拟继续，改动未生效）"
+        action, status, note = _resume_verdict(db, row)
+        if action == "resume":
+            continue
+        if status == "done":
+            log_text = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（平台继续跟踪）"
         else:
-            row.status = "error"
-            row.error = "服务重启，本次 Agent 执行已中断（此前的事件与输出已保留）"
-            event_type = "error"
-            event_text = row.error
-            log_line = "服务重启 · 实验 #{serial} 的 Agent 执行已中断"
-        row.finished_at = utcnow()
-        seq = _next_seq(db, row.experiment_id)
-        db.add(ExperimentAgentEvent(
-            experiment_id=row.experiment_id,
-            seq=seq,
-            type=event_type,
-            data={"content": event_text},
-            created_at=utcnow(),
-        ))
-        goal = db.get(Goal, row.goal_id)
-        if goal is not None:
-            serial = exp.serial if exp is not None else row.experiment_id
-            goal.log = [log_line.format(serial=serial)] + list(goal.log or [])
-    db.commit()
-    return len(rows)
+            log_text = "服务重启 · 实验 #{serial} 的 Agent 会话已收尾（未自动续跑）"
+        _finalize_session(db, row, status=status, note=note, kind=f"startup_{status}", log_text=log_text)
+        closed += 1
+    return closed
+
+
+def _mark_resuming(session_factory, experiment_id: int) -> bool:
+    """数据库条件更新 running/resuming → resuming，保证同一会话只有一个续跑执行者。"""
+    with session_factory() as db:
+        res = db.execute(
+            update(ExperimentAgentSession)
+            .where(
+                ExperimentAgentSession.experiment_id == experiment_id,
+                ExperimentAgentSession.status.in_(SESSION_OPEN_STATUSES),
+            )
+            .values(status="resuming")
+        )
+        db.commit()
+        return bool(res.rowcount)
+
+
+def _resume_failure(session_factory, experiment_id: int, reason: str) -> None:
+    """续跑执行异常时把仍在 resuming 的会话收尾，避免永远停留在恢复中。"""
+    try:
+        with session_factory() as db:
+            row = db.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None or row.status not in SESSION_OPEN_STATUSES:
+                return
+            _finalize_session(
+                db,
+                row,
+                status="interrupted",
+                note=f"服务重启续跑失败：{(reason or '未知错误')[:300]}",
+                kind="resume_failed",
+                log_text="服务重启 · 实验 #{serial} 的 Agent 续跑失败（可重派）",
+            )
+    except Exception:  # noqa: BLE001 收尾失败只记日志，不能影响启动流程
+        log.exception("finalize failed resume session #%s failed", experiment_id)
+
+
+def _resume_worker(session_factory, experiment_id: int, settings, transport) -> None:
+    """在独立会话里执行一次续跑轮次；无论成功失败都释放进程内占用。"""
+    try:
+        with session_factory() as db:
+            row = db.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None or row.status != "resuming":
+                return
+            exp = db.get(Experiment, experiment_id)
+            goal = db.get(Goal, row.goal_id) if row.goal_id else None
+            if exp is None or goal is None:
+                _finalize_session(
+                    db, row, status="interrupted", note="服务重启：实验或目标记录不存在，Agent 续跑已跳过",
+                    kind="resume_skipped",
+                )
+                return
+            from app.services import agent as agent_svc
+
+            ready = False
+            try:
+                project = goal.project
+                ready = bool(
+                    settings is not None and project is not None
+                    and agent_svc.sim_agent_ready(settings, db, project.owner_id)
+                )
+            except Exception:  # noqa: BLE001 配置读取失败按未就绪处理
+                ready = False
+            if not ready:
+                _finalize_session(
+                    db,
+                    row,
+                    status="interrupted",
+                    note="服务重启：Agent 未启用或未配置模型，续跑已跳过；此前事件已保留，可在实验报告里重派",
+                    kind="resume_skipped",
+                    log_text="服务重启 · 实验 #{serial} 的 Agent 续跑已跳过（未启用模型）",
+                )
+                return
+            idea = dict(exp.idea) if isinstance(exp.idea, dict) else None
+            result, run = agent_svc.experiment_workspace_agent(
+                db, goal, exp, idea=idea, settings=settings, transport=transport, resume=True,
+            )
+            if result is None and run is None:
+                # 开关或配置在续跑前失效：Agent 未真正执行，避免会话停留在 resuming
+                db.expire_all()
+                fresh = db.scalar(
+                    select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+                )
+                if fresh is not None and fresh.status in SESSION_OPEN_STATUSES:
+                    _finalize_session(
+                        db,
+                        fresh,
+                        status="interrupted",
+                        note="服务重启：Agent 续跑未能启动（开关已关闭或模型未配置），可在实验报告里重派",
+                        kind="resume_skipped",
+                    )
+    except Exception as exc:  # noqa: BLE001 续跑异常统一收尾，不影响服务启动
+        log.exception("experiment agent resume failed #%s", experiment_id)
+        _resume_failure(session_factory, experiment_id, str(exc) or "未知错误")
+    finally:
+        _release_resume_slot(experiment_id)
+
+
+def _spawn_resume_worker(session_factory, experiment_id: int, *, settings, transport) -> None:
+    threading.Thread(
+        target=_resume_worker,
+        args=(session_factory, experiment_id, settings, transport),
+        name=f"exp-agent-resume-{experiment_id}",
+        daemon=True,
+    ).start()
+
+
+def resume_interrupted_sessions(session_factory, *, settings=None, transport=None, dispatch=None) -> dict:
+    """服务启动入口：接管重启前仍在执行的实验 Agent 会话并重新投递续跑轮次。
+
+    - 不能续跑的会话（实验已结束/未启动、远端任务已在跑、模拟实验）收尾为 ``done`` /
+      ``interrupted`` 并写说明事件；遗留 ``status=queued`` 的用户消息置为 ``expired``，
+      避免前端一直显示排队中。
+    - 可续跑的会话用数据库条件更新（running/resuming → resuming）+ 进程内占用双重防重，
+      已在续跑的会话直接跳过；随后调用 ``dispatch(experiment_id)``。
+    - 默认 dispatch 在后台线程里执行 ``agent.experiment_workspace_agent(..., resume=True)``，
+      启动流程不等待模型调用；测试可传同步 dispatch。
+    - 返回统计：scanned / resumed / done / interrupted / skipped / expired_messages。
+    """
+    stats = {
+        "scanned": 0,
+        "resumed": 0,
+        "done": 0,
+        "interrupted": 0,
+        "skipped": 0,
+        "expired_messages": 0,
+    }
+    pending: list[int] = []
+    with session_factory() as db:
+        rows = db.scalars(
+            select(ExperimentAgentSession).where(ExperimentAgentSession.status.in_(SESSION_OPEN_STATUSES))
+        ).all()
+        for row in rows:
+            stats["scanned"] += 1
+            action, status, note = _resume_verdict(db, row)
+            if action == "resume":
+                pending.append(int(row.experiment_id))
+                continue
+            if status == "done":
+                log_text = "服务重启 · 实验 #{serial} 的 Agent 执行已结束（平台继续跟踪）"
+            else:
+                log_text = "服务重启 · 实验 #{serial} 的 Agent 会话已收尾（未自动续跑）"
+            expired = _finalize_session(
+                db, row, status=status, note=note, kind=f"startup_{status}", log_text=log_text
+            )
+            stats["expired_messages"] += expired
+            stats["done" if status == "done" else "interrupted"] += 1
+    for experiment_id in pending:
+        if not _claim_resume_slot(experiment_id):
+            stats["skipped"] += 1
+            continue
+        if not _mark_resuming(session_factory, experiment_id):
+            _release_resume_slot(experiment_id)
+            stats["skipped"] += 1
+            continue
+        stats["resumed"] += 1
+        if dispatch is None:
+            _spawn_resume_worker(session_factory, experiment_id, settings=settings, transport=transport)
+        else:
+            try:
+                dispatch(experiment_id)
+            except Exception:  # noqa: BLE001 自定义 dispatch 失败只收尾该会话
+                log.exception("resume dispatch failed #%s", experiment_id)
+                _resume_failure(session_factory, experiment_id, "dispatch 执行失败")
+            finally:
+                _release_resume_slot(experiment_id)
+    return stats
+
 
 
 def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None:
@@ -228,7 +485,7 @@ def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None
             row = s.scalar(
                 select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
             )
-            if row is None or row.status != "running":
+            if row is None or row.status not in SESSION_OPEN_STATUSES:
                 return None
             seq = _next_seq(s, experiment_id)
             s.add(
@@ -271,6 +528,31 @@ def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple[int, st
     return list(_with_retry(work) or [])
 
 
+def expire_queued_messages(db: Session, experiment_id: int, *, reason: str = "") -> int:
+    """把遗留的排队用户消息标记为 expired（会话不再运行/不续跑时使用），返回处理条数。"""
+    def work() -> int:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user")
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            count = 0
+            for r in rows:
+                data = dict(r.data or {})
+                if str(data.get("status") or "") == "queued":
+                    data["status"] = "expired"
+                    if reason:
+                        data["expire_reason"] = reason
+                    r.data = data
+                    count += 1
+            if count:
+                s.commit()
+            return count
+
+    return int(_with_retry(work) or 0)
+
+
 def tool_manifest(tools) -> list[dict]:
     """把 OpenAI 工具 schema 归一化成前端可展示的清单（名称 / 描述 / 参数 schema）。"""
     out: list[dict] = []
@@ -305,6 +587,8 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
         "output": str(data.get("output") or ""),
         "status": str(data.get("status") or ""),
         "meta": meta if isinstance(meta, dict) else {},
+        # 流式增量事件在整轮结束前为 partial=True，重启后可直接从事件还原到最后一段内容
+        "partial": bool(data.get("partial", False)),
     }
 
 
@@ -365,6 +649,7 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
             "serial": exp.serial,
             "status": "none",
             "active": False,
+            "resuming": False,
             "model": "",
             "started_at": None,
             "finished_at": None,
@@ -397,7 +682,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
         "experiment_id": exp.id,
         "serial": exp.serial,
         "status": status,
-        "active": status == "running",
+        "active": status in SESSION_OPEN_STATUSES,
+        "resuming": status == "resuming",
         "model": str(row.model or ""),
         "started_at": local_str(row.started_at),
         "finished_at": local_str(row.finished_at),
