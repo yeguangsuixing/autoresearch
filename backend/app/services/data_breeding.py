@@ -4,14 +4,17 @@
 - 繁衍命令完全由项目配置（Project.breeding_config），平台只负责调度与约定：
   输入目录 -> 输出目录，命令模板占位符 ``{input}`` ``{output}`` ``{work_dir}`` ``{config}``
   ``{blacklist}`` ``{quarantine}`` 全部以 ``shlex.quote`` 替换；
-- 任务在项目绑定的繁衍环境（Project.breed_env_ids，独立于训练环境 / 测试环境）上执行，
-  同一项目可绑定多台繁衍环境：请求可指定 env_id，未指定时自动选择当前 running/pending
-  繁衍任务最少的一台（并列按项目绑定顺序），不把数据拉回后端本机；
-- 远端任务工作目录 ``<env.remote_root>/p<project_id>/breed/<task_id>`` 内写入
-  config.json / blacklist.json / blacklist.txt / run.sh / manifest.json；
+- 任务在项目绑定的繁衍环境（Project.breed_env_ids，独立于训练环境 / 测试环境）上执行：
+  一次任务可选择多个已绑定的繁衍环境（env_ids / 兼容单个 env_id），每个环境对应一条
+  ``DataBreedingRun`` 子执行并行运行、各自产出独立输出目录；未指定时自动选择当前
+  pending/running 繁衍 run 最少的一台（并列按项目绑定顺序），不把数据拉回后端本机；
+- 每个 run 的远端工作目录 ``<env.remote_root>/p<project_id>/breed/<task_id>/env-<env_id>``
+  内写入 config.json / blacklist.json / blacklist.txt / run.sh / manifest.json；
 - 轮询仅使用 remote_ssh 的 run / read_file / read_range / write_file，便于测试 monkeypatch；
-- 成功且输出目录非空时自动生成新的 ProjectConfigVersion（数据版本 D{n+1}）并追加数据源行；
-- 黑名单与保留期均为项目级配置；隔离目录只允许清理 work_dir 下的 quarantine 目录。
+- 任务全部 run 进入终态后汇总状态（含 partial 部分成功）；至少一个 run 成功时，为所有成功
+  输出一次性生成一个新的 ProjectConfigVersion（数据版本 D{n+1}）并各追加一行数据源；
+- 黑名单与保留期均为项目级配置；隔离目录只允许清理 run.work_dir 下的 quarantine 目录。
+- 旧任务（无 runs）在轮询/清理时按旧字段延迟补建一条 run，DTO 读取时也能合成 run。
 """
 
 from __future__ import annotations
@@ -31,7 +34,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.base import to_local, utcnow
-from app.models import AuditLog, DataBreedingTask, Project, ProjectConfigVersion, TrainingEnv, User
+from app.models import (
+    AuditLog,
+    DataBreedingRun,
+    DataBreedingTask,
+    Project,
+    ProjectConfigVersion,
+    TrainingEnv,
+    User,
+)
 from app.services import projects as proj_svc
 from app.services import remote_ssh
 from app.services import training_env as training_env_svc
@@ -64,6 +75,9 @@ RESULT_JSON_LIMIT = 200 * 1024  # result.json 最多读取 200KB
 VANISH_GRACE_SECONDS = 20.0  # 启动后多少秒内既无退出码也无存活进程仍视为启动中
 PENDING_GRACE_SECONDS = 300.0  # pending 超过该秒数仍未启动视为失败
 POLL_TIMEOUT_FLOOR = 10.0
+
+RUN_TERMINAL = ("succeeded", "failed", "cancelled")
+TASK_TERMINAL = ("succeeded", "partial", "failed", "cancelled")
 
 _PLACEHOLDER_RE = re.compile(r"\{(input|output|work_dir|config|blacklist|quarantine)\}")
 
@@ -264,42 +278,161 @@ def breeding_envs(db: Session, project: Project) -> list[TrainingEnv]:
     return training_env_svc.valid_envs_for_owner(db, project.owner_id, project.breed_env_ids)
 
 
+def _no_runs_clause():
+    return ~select(DataBreedingRun.id).where(DataBreedingRun.task_id == DataBreedingTask.id).exists()
+
+
 def _active_counts(db: Session, env_ids) -> dict[int, int]:
-    """统计各环境当前 pending/running 繁衍任务数（跨项目、跨用户，仅按 env_id 聚合）。"""
+    """统计各环境当前 pending/running 的繁衍 run 数（跨项目、跨用户，仅按 env_id 聚合）。
+
+    同时兼容没有 runs 的旧任务：旧任务按 task.env_id 计入一次。
+    """
     ids = [int(i) for i in (env_ids or []) if i]
     if not ids:
         return {}
+    counts: dict[int, int] = {}
     rows = db.execute(
+        select(DataBreedingRun.env_id, func.count(DataBreedingRun.id))
+        .where(
+            DataBreedingRun.env_id.in_(ids),
+            DataBreedingRun.status.in_(("pending", "running")),
+        )
+        .group_by(DataBreedingRun.env_id)
+    ).all()
+    for env_id, count in rows:
+        if env_id is not None:
+            counts[int(env_id)] = counts.get(int(env_id), 0) + int(count)
+    legacy = db.execute(
         select(DataBreedingTask.env_id, func.count(DataBreedingTask.id))
         .where(
             DataBreedingTask.env_id.in_(ids),
             DataBreedingTask.status.in_(("pending", "running")),
+            _no_runs_clause(),
         )
         .group_by(DataBreedingTask.env_id)
     ).all()
-    return {int(env_id): int(count) for env_id, count in rows}
+    for env_id, count in legacy:
+        if env_id is not None:
+            counts[int(env_id)] = counts.get(int(env_id), 0) + int(count)
+    return counts
 
 
 def _env_name_map(db: Session, env_ids) -> dict[int, str]:
-    ids = {int(i) for i in (env_ids or []) if i}
+    ids = {int(i) for i in (env_ids or []) if isinstance(i, int) and not isinstance(i, bool) and i}
     if not ids:
         return {}
     envs = db.scalars(select(TrainingEnv).where(TrainingEnv.id.in_(ids))).all()
     return {e.id: e.name for e in envs}
 
 
+def _run_env_ids(task: DataBreedingTask, runs) -> list[int]:
+    """任务选中的繁衍环境 id 列表（以 task.env_ids 为准，旧任务从 runs/env_id 推导）。"""
+    if isinstance(task.env_ids, list) and task.env_ids:
+        out: list[int] = []
+        for item in task.env_ids:
+            if isinstance(item, int) and not isinstance(item, bool) and item not in out:
+                out.append(item)
+        if out:
+            return out
+    out = []
+    for run in runs:
+        if isinstance(run.env_id, int) and run.env_id not in out:
+            out.append(run.env_id)
+    if not out and isinstance(task.env_id, int):
+        out = [task.env_id]
+    return out
+
+
 # ---------------------------------------------------------------- DTO
-def task_dto(task: DataBreedingTask, env_name: str = "") -> dict:
+def run_dto(run: DataBreedingRun, env_name: str = "") -> dict:
+    return {
+        "id": run.id,
+        "task_id": run.task_id,
+        "env_id": run.env_id,
+        "env_name": env_name or "",
+        "status": run.status,
+        "work_dir": run.work_dir,
+        "output_dir": run.output_dir,
+        "quarantine_dir": run.quarantine_dir,
+        "remote_pid": run.remote_pid,
+        "exit_code": run.exit_code,
+        "summary": run.summary,
+        "error": run.error or "",
+        "log_tail": run.log_tail or "",
+        "is_registered": bool(run.is_registered),
+        "dataset_version": run.dataset_version,
+        "created_at": _iso(run.created_at),
+        "started_at": _iso(run.started_at),
+        "finished_at": _iso(run.finished_at),
+    }
+
+
+def _legacy_run_dto(task: DataBreedingTask, env_name: str = "") -> dict:
+    """旧任务没有 runs 时，按任务原字段合成一条只读 run 供 DTO 展示。"""
+    return {
+        "id": 0,
+        "task_id": task.id,
+        "env_id": task.env_id,
+        "env_name": env_name or "",
+        "status": task.status,
+        "work_dir": task.work_dir,
+        "output_dir": task.output_dir,
+        "quarantine_dir": task.quarantine_dir,
+        "remote_pid": task.remote_pid,
+        "exit_code": task.exit_code,
+        "summary": task.summary,
+        "error": task.error or "",
+        "log_tail": task.log_tail or "",
+        "is_registered": bool(task.is_registered),
+        "dataset_version": task.dataset_version,
+        "created_at": _iso(task.created_at),
+        "started_at": _iso(task.started_at),
+        "finished_at": _iso(task.finished_at),
+    }
+
+
+def task_dto(task: DataBreedingTask, env_name: str = "", *, runs=None, names: dict[int, str] | None = None) -> dict:
+    names = names or {}
+    if runs is None:
+        runs = list(task.runs or [])
+    run_dicts: list[dict] = []
+    if runs:
+        for run in runs:
+            run_dicts.append(run_dto(run, names.get(run.env_id, "") if run.env_id else ""))
+    elif task.env_id is not None or task.work_dir:
+        run_dicts.append(_legacy_run_dto(task, env_name))
+    env_ids = _run_env_ids(task, runs)
+    env_names = [names.get(eid, "") for eid in env_ids]
+    if tasks_first := (task.env_id if task.env_id is not None else (env_ids[0] if env_ids else None)):
+        first_env_name = names.get(tasks_first, "") or (env_name if env_name else "")
+    else:
+        first_env_name = env_name or ""
+    joined_names = "、".join(n for n in env_names if n)
+    output_dirs = [
+        r.output_dir for r in runs
+        if r.status == "succeeded" and isinstance(r.output_dir, str) and r.output_dir
+    ]
+    legacy_output = task.output_dir
+    legacy_work = task.work_dir
+    legacy_env_id = task.env_id
+    if runs:
+        legacy_env_id = runs[0].env_id
+        legacy_work = runs[0].work_dir
+        legacy_output = runs[0].output_dir
     return {
         "id": task.id,
         "project_id": task.project_id,
         "name": task.name,
         "status": task.status,
         "source_path": task.source_path,
-        "output_dir": task.output_dir,
-        "work_dir": task.work_dir,
-        "env_id": task.env_id,
-        "env_name": env_name or "",
+        "output_dir": legacy_output,
+        "work_dir": legacy_work,
+        "env_id": legacy_env_id,
+        "env_name": joined_names or first_env_name,
+        "env_ids": env_ids,
+        "env_names": env_names,
+        "runs": run_dicts,
+        "output_dirs": output_dirs,
         "category": task.category,
         "weight": float(task.weight) if task.weight is not None else 1.0,
         "params": task.params if isinstance(task.params, dict) else {},
@@ -315,9 +448,32 @@ def task_dto(task: DataBreedingTask, env_name: str = "") -> dict:
     }
 
 
-def task_dto_for(db: Session, task: DataBreedingTask) -> dict:
-    env = db.get(TrainingEnv, task.env_id) if task.env_id else None
-    return task_dto(task, env.name if env is not None else "")
+def task_dto_for(db: Session, task: DataBreedingTask, *, runs=None) -> dict:
+    if runs is None:
+        runs = list(task.runs or [])
+    env_ids = _run_env_ids(task, runs)
+    if task.env_id is not None and task.env_id not in env_ids:
+        env_ids = [*env_ids, task.env_id]
+    names = _env_name_map(db, env_ids)
+    env_name = names.get(task.env_id, "") if task.env_id is not None else ""
+    if not env_name and env_ids:
+        env_name = names.get(env_ids[0], "")
+    return task_dto(task, env_name, runs=runs, names=names)
+
+
+def _runs_by_task(db: Session, task_ids) -> dict[int, list[DataBreedingRun]]:
+    ids = [int(i) for i in (task_ids or []) if i]
+    if not ids:
+        return {}
+    grouped: dict[int, list[DataBreedingRun]] = {i: [] for i in ids}
+    rows = db.scalars(
+        select(DataBreedingRun)
+        .where(DataBreedingRun.task_id.in_(ids))
+        .order_by(DataBreedingRun.id)
+    ).all()
+    for run in rows:
+        grouped.setdefault(run.task_id, []).append(run)
+    return grouped
 
 
 def breeding_view(db: Session, project: Project, user: User) -> dict:
@@ -343,10 +499,20 @@ def breeding_view(db: Session, project: Project, user: User) -> dict:
                 "remote_root": e.remote_root,
                 "running": counts.get(e.id, 0),
             })
-    names = _env_name_map(db, [t.env_id for t in tasks])
+    grouped = _runs_by_task(db, [t.id for t in tasks])
+    env_ids: set[int] = set()
+    for t in tasks:
+        if isinstance(t.env_ids, list):
+            env_ids.update(i for i in t.env_ids if isinstance(i, int) and not isinstance(i, bool))
+        if isinstance(t.env_id, int):
+            env_ids.add(t.env_id)
+        for r in grouped.get(t.id, []):
+            if isinstance(r.env_id, int):
+                env_ids.add(r.env_id)
+    names = _env_name_map(db, env_ids)
     return {
         "config": cfg,
-        "tasks": [task_dto(t, names.get(t.env_id, "")) for t in tasks],
+        "tasks": [task_dto(t, names.get(t.env_id, ""), runs=grouped.get(t.id, []), names=names) for t in tasks],
         "can_manage": owner,
         "env_bound": bool(envs),
         "envs": env_items,
@@ -361,6 +527,45 @@ def get_task(db: Session, user: User, project_id: int, task_id: int) -> DataBree
     if task is None or task.project_id != project.id:
         raise HTTPException(status_code=404, detail="繁衍任务不存在")
     return task
+
+
+# ---------------------------------------------------------------- 旧任务兼容
+def _ensure_runs(db: Session, task: DataBreedingTask) -> list[DataBreedingRun]:
+    """旧任务没有 runs 时按任务原字段补建一条 run（仅在轮询/取消/清理等写路径调用）。"""
+    runs = list(task.runs or [])
+    if runs:
+        return runs
+    if task.env_id is None and not task.work_dir:
+        return []
+    status = task.status if task.status in ("pending", "running", *RUN_TERMINAL) else (
+        "succeeded" if task.status == "partial" else "failed"
+    )
+    run = DataBreedingRun(
+        task_id=task.id,
+        project_id=task.project_id,
+        env_id=task.env_id,
+        status=status,
+        work_dir=task.work_dir,
+        output_dir=task.output_dir or (f"{task.work_dir}/output" if task.work_dir else None),
+        quarantine_dir=task.quarantine_dir or (f"{task.work_dir}/quarantine" if task.work_dir else None),
+        remote_pid=task.remote_pid,
+        exit_code=task.exit_code,
+        summary=task.summary,
+        error=task.error or "",
+        log_tail=task.log_tail or "",
+        is_registered=bool(task.is_registered),
+        dataset_version=task.dataset_version,
+        registered_at=task.registered_at,
+        quarantine_pruned_at=task.quarantine_pruned_at,
+        created_at=task.created_at or utcnow(),
+        started_at=task.started_at,
+        finished_at=task.finished_at,
+    )
+    task.runs.append(run)
+    if not (isinstance(task.env_ids, list) and task.env_ids) and task.env_id is not None:
+        task.env_ids = [task.env_id]
+    db.flush()
+    return list(task.runs)
 
 
 # ---------------------------------------------------------------- 远端脚本与文件
@@ -378,21 +583,44 @@ def _blacklist_text(entries: list[str], paths: list[str]) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
-def _files_for_task(task: DataBreedingTask, project: Project, cfg: dict, *, env_activate: str = "") -> dict[str, str]:
-    """构建写入远端工作目录的文本文件（键为远端绝对路径）。"""
-    work_dir = task.work_dir
+def _run_dirs(task: DataBreedingTask, run: DataBreedingRun | None) -> tuple[str, str, str]:
+    if run is not None:
+        work = run.work_dir or ""
+        output = run.output_dir or (f"{work}/output" if work else "")
+        quarantine = run.quarantine_dir or (f"{work}/quarantine" if work else "")
+        return work, output, quarantine
+    work = task.work_dir or ""
+    output = task.output_dir or (f"{work}/output" if work else "")
+    quarantine = task.quarantine_dir or (f"{work}/quarantine" if work else "")
+    return work, output, quarantine
+
+
+def _files_for_run(
+    task: DataBreedingTask,
+    run: DataBreedingRun,
+    project: Project,
+    cfg: dict,
+    env_name: str = "",
+    *,
+    env_activate: str = "",
+) -> dict[str, str]:
+    """构建写入某个 run 远端工作目录的文本文件（键为远端绝对路径）。"""
+    work_dir, output_dir, quarantine_dir = _run_dirs(task, run)
     entries = cfg["blacklist"]["entries"]
     paths = cfg["blacklist"]["paths"]
     config_payload = {
         "task_id": task.id,
+        "run_id": run.id,
         "task_name": task.name,
         "project_id": project.id,
         "project_name": project.name,
+        "env_id": run.env_id,
+        "env_name": env_name,
         "input_dir": task.source_path,
         "source_path": task.source_path,
-        "output_dir": task.output_dir,
+        "output_dir": output_dir,
         "work_dir": work_dir,
-        "quarantine_dir": task.quarantine_dir,
+        "quarantine_dir": quarantine_dir,
         "blacklist": {"entries": entries, "paths": paths},
         "blacklist_file": f"{work_dir}/blacklist.txt",
         "blacklist_json": f"{work_dir}/blacklist.json",
@@ -405,8 +633,10 @@ def _files_for_task(task: DataBreedingTask, project: Project, cfg: dict, *, env_
         "created_at": _iso(task.created_at),
     }
     blacklist_payload = {"entries": entries, "paths": paths}
-    manifest_payload = _manifest_payload(task, project, cfg, status="running", result=None)
-    script = build_run_script(task, cfg, env_activate=env_activate)
+    manifest_payload = _manifest_payload(
+        task, project, cfg, run=run, env_name=env_name, status=run.status, result=run.summary,
+    )
+    script = build_run_script(task, cfg, run=run, env_activate=env_activate)
     return {
         f"{work_dir}/config.json": json.dumps(config_payload, ensure_ascii=False, indent=2),
         f"{work_dir}/blacklist.json": json.dumps(blacklist_payload, ensure_ascii=False, indent=2),
@@ -416,15 +646,17 @@ def _files_for_task(task: DataBreedingTask, project: Project, cfg: dict, *, env_
     }
 
 
-def build_run_script(task: DataBreedingTask, cfg: dict, *, env_activate: str | None = None) -> str:
-    work_dir = task.work_dir
+def build_run_script(
+    task: DataBreedingTask, cfg: dict, *, run: DataBreedingRun | None = None, env_activate: str | None = None,
+) -> str:
+    work_dir, output_dir, quarantine_dir = _run_dirs(task, run)
     mapping = {
         "input": task.source_path,
-        "output": task.output_dir,
+        "output": output_dir,
         "work_dir": work_dir,
         "config": f"{work_dir}/config.json",
         "blacklist": f"{work_dir}/blacklist.txt",
-        "quarantine": task.quarantine_dir,
+        "quarantine": quarantine_dir,
     }
     command = render_command(cfg["command"], mapping)
     cwd = (cfg.get("command_cwd") or "").strip() or work_dir
@@ -463,21 +695,34 @@ def build_launch_command(env: TrainingEnv, work_dir: str) -> str:
     )
 
 
-def _manifest_payload(task: DataBreedingTask, project: Project, cfg: dict, *, status: str, result) -> dict:
+def _manifest_payload(
+    task: DataBreedingTask,
+    project: Project,
+    cfg: dict,
+    *,
+    run: DataBreedingRun | None = None,
+    env_name: str = "",
+    status: str | None = None,
+    result,
+) -> dict:
+    work_dir, output_dir, quarantine_dir = _run_dirs(task, run)
+    env_id = run.env_id if run is not None else task.env_id
     entries = cfg["blacklist"]["entries"]
     paths = cfg["blacklist"]["paths"]
     return {
         "task_id": task.id,
+        "run_id": run.id if run is not None else None,
         "project_id": project.id,
         "project_name": project.name,
         "task_name": task.name,
-        "env_id": task.env_id,
-        "status": status,
+        "env_id": env_id,
+        "env_name": env_name,
+        "status": status if status is not None else (run.status if run is not None else task.status),
         "input_dir": task.source_path,
         "source_path": task.source_path,
-        "output_dir": task.output_dir,
-        "work_dir": task.work_dir,
-        "quarantine_dir": task.quarantine_dir,
+        "output_dir": output_dir,
+        "work_dir": work_dir,
+        "quarantine_dir": quarantine_dir,
         "category": task.category,
         "weight": float(task.weight if task.weight is not None else 1.0),
         "params": task.params if isinstance(task.params, dict) else {},
@@ -489,30 +734,36 @@ def _manifest_payload(task: DataBreedingTask, project: Project, cfg: dict, *, st
             "paths": list(paths),
             "entries_preview": list(entries[:20]),
         },
-        "blacklist_file": f"{task.work_dir}/blacklist.txt",
-        "blacklist_json": f"{task.work_dir}/blacklist.json",
+        "blacklist_file": f"{work_dir}/blacklist.txt",
+        "blacklist_json": f"{work_dir}/blacklist.json",
         "created_at": _iso(task.created_at),
-        "started_at": _iso(task.started_at),
-        "finished_at": _iso(task.finished_at),
+        "started_at": _iso(run.started_at if run is not None else task.started_at),
+        "finished_at": _iso(run.finished_at if run is not None else task.finished_at),
         "updated_at": _iso(utcnow()),
         "result": result,
-        "error": task.error or "",
-        "log_tail": task.log_tail or "",
-        "is_registered": bool(task.is_registered),
-        "dataset_version": task.dataset_version,
+        "error": (run.error or "") if run is not None else (task.error or ""),
+        "log_tail": (run.log_tail or "") if run is not None else (task.log_tail or ""),
+        "is_registered": bool(run.is_registered if run is not None else task.is_registered),
+        "dataset_version": run.dataset_version if run is not None else task.dataset_version,
     }
 
 
-def _write_manifest_safe(target, task: DataBreedingTask, project: Project, cfg: dict) -> None:
-    if not task.work_dir:
+def _write_manifest_safe(
+    target, task: DataBreedingTask, run: DataBreedingRun,
+    project: Project, cfg: dict, env_name: str = "",
+) -> None:
+    work_dir, _, _ = _run_dirs(task, run)
+    if not work_dir:
         return
     try:
-        payload = _manifest_payload(task, project, cfg, status=task.status, result=task.summary)
+        payload = _manifest_payload(
+            task, project, cfg, run=run, env_name=env_name, status=run.status, result=run.summary,
+        )
         remote_ssh.write_file(
-            target, f"{task.work_dir}/manifest.json", json.dumps(payload, ensure_ascii=False, indent=2),
+            target, f"{work_dir}/manifest.json", json.dumps(payload, ensure_ascii=False, indent=2),
         )
     except Exception as exc:  # noqa: BLE001 manifest 回写失败不影响任务状态
-        log.warning("写回繁衍任务 #%s manifest 失败：%s", task.id, exc)
+        log.warning("写回繁衍 run #%s（任务 #%s）manifest 失败：%s", run.id, task.id, exc)
 
 
 # ---------------------------------------------------------------- 启动任务
@@ -542,31 +793,88 @@ def _resolve_source_row(prev: ProjectConfigVersion, source_path: str):
     return None
 
 
+def _select_envs(db: Session, project: Project, envs: list[TrainingEnv], payload: dict) -> list[TrainingEnv]:
+    """解析请求选择的一个或多个繁衍环境。
+
+    规则：
+    - env_ids 非 None 时以 env_ids 为准（同时传 env_id 也忽略 env_id）；
+      必须为非空 list，元素为非 bool 正整数，去重保持提交顺序，且全部已绑定到项目；
+    - 仅 env_id：等价 env_ids=[env_id]；
+    - 两者都未传：从已绑定环境中自动选择当前全局 pending/running run 最少的一台（并列按绑定顺序）。
+    """
+    by_id = {e.id: e for e in envs}
+    unbound_detail = "所选繁衍环境未绑定到该项目或不可用"
+    raw_env_ids = payload.get("env_ids")
+    if raw_env_ids is not None:
+        if not isinstance(raw_env_ids, list):
+            raise HTTPException(status_code=422, detail=unbound_detail)
+        if not raw_env_ids:
+            raise HTTPException(status_code=422, detail="请至少选择一个繁衍环境")
+        selected_ids: list[int] = []
+        for item in raw_env_ids:
+            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+                raise HTTPException(status_code=422, detail=unbound_detail)
+            if item in selected_ids:
+                continue
+            if item not in by_id:
+                raise HTTPException(status_code=422, detail=unbound_detail)
+            selected_ids.append(item)
+        return [by_id[i] for i in selected_ids]
+
+    raw_env_id = payload.get("env_id")
+    if raw_env_id is not None:
+        if isinstance(raw_env_id, bool) or not isinstance(raw_env_id, int) or raw_env_id <= 0:
+            raise HTTPException(status_code=422, detail=unbound_detail)
+        env = by_id.get(raw_env_id)
+        if env is None:
+            raise HTTPException(status_code=422, detail=unbound_detail)
+        return [env]
+
+    counts = _active_counts(db, [e.id for e in envs])
+    # min 在并列时返回迭代顺序中的第一个，即项目绑定顺序
+    return [min(envs, key=lambda e: counts.get(e.id, 0))]
+
+
+def _launch_run(
+    settings, env: TrainingEnv, task: DataBreedingTask, run: DataBreedingRun,
+    project: Project, cfg: dict, env_name: str,
+) -> str:
+    """写入某个 run 的远端文件并启动；成功返回空串，失败返回错误描述。"""
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    files = _files_for_run(task, run, project, cfg, env_name, env_activate=activate)
+    try:
+        target = training_env_svc.target_for(env, secret=_secret(settings))
+        for path, content in files.items():
+            remote_ssh.write_file(target, path, content)
+        launch = build_launch_command(env, run.work_dir or "")
+        result = remote_ssh.run(target, launch, timeout=_command_timeout(settings))
+        if result.exit_code != 0 or "launched" not in (result.stdout or ""):
+            detail = (result.stderr or result.stdout or "").strip()[:300]
+            return (
+                f"启动远端繁衍任务失败（退出码 {result.exit_code}）"
+                + (f"：{detail}" if detail else "")
+            )
+        return ""
+    except Exception as exc:  # noqa: BLE001 远端写入 / 执行失败
+        return f"启动远端繁衍任务失败：{str(exc).strip() or exc.__class__.__name__}"
+
+
 def start_task(
     db: Session, user: User, project_id: int, payload: dict, *, settings=None,
 ) -> dict:
     project = proj_svc.get_owned_project(db, user, project_id)
     payload = payload or {}
+    settings_obj = settings or get_settings()
 
-    # 1) 繁衍环境（独立于训练环境 / 测试环境）：必须已绑定；可指定 env_id，否则按活跃任务数最少自动选择
+    # 1) 繁衍环境（独立于训练环境 / 测试环境）：必须已绑定；可选择多台
     envs = breeding_envs(db, project)
     if not envs:
         raise HTTPException(
             status_code=409,
             detail="项目未绑定繁衍环境，请先在项目页绑定繁衍环境后再启动数据繁衍",
         )
-    raw_env_id = payload.get("env_id")
-    if raw_env_id is not None:
-        if isinstance(raw_env_id, bool) or not isinstance(raw_env_id, int):
-            raise HTTPException(status_code=422, detail="所选繁衍环境未绑定到该项目或不可用")
-        by_id = {e.id: e for e in envs}
-        env = by_id.get(raw_env_id)
-        if env is None:
-            raise HTTPException(status_code=422, detail="所选繁衍环境未绑定到该项目或不可用")
-    else:
-        counts = _active_counts(db, [e.id for e in envs])
-        # min 在并列时返回迭代顺序中的第一个，即项目绑定顺序
-        env = min(envs, key=lambda e: counts.get(e.id, 0))
+    selected = _select_envs(db, project, envs, payload)
+    env_map = {e.id: e for e in selected}
 
     # 2) 繁衍命令配置
     cfg = normalize_config(project.breeding_config)
@@ -623,12 +931,15 @@ def start_task(
         raise HTTPException(status_code=422, detail="params 过大")
 
     now = utcnow()
+    env_ids = [e.id for e in selected]
+    first_env = selected[0]
     task = DataBreedingTask(
         firm_id=project.firm_id,
         project_id=project.id,
         config_version_id=prev.id,
         user_id=user.id,
-        env_id=env.id,
+        env_id=first_env.id,
+        env_ids=env_ids,
         name=name,
         status="pending",
         source_path=source_path,
@@ -644,36 +955,46 @@ def start_task(
     )
     db.add(task)
     db.flush()
-    remote_root = (env.remote_root or "").strip() or "/tmp/orbit"
-    task.work_dir = f"{remote_root.rstrip('/')}/p{project.id}/breed/{task.id}"
-    task.output_dir = f"{task.work_dir}/output"
-    task.quarantine_dir = f"{task.work_dir}/quarantine"
 
-    activate = (getattr(env, "activate_cmd", None) or "").strip()
-    files = _files_for_task(task, project, cfg, env_activate=activate)
+    runs: list[DataBreedingRun] = []
+    for env in selected:
+        remote_root = (env.remote_root or "").strip() or "/tmp/orbit"
+        work_dir = f"{remote_root.rstrip('/')}/p{project.id}/breed/{task.id}/env-{env.id}"
+        run = DataBreedingRun(
+            task_id=task.id,
+            project_id=project.id,
+            env_id=env.id,
+            status="pending",
+            work_dir=work_dir,
+            output_dir=f"{work_dir}/output",
+            quarantine_dir=f"{work_dir}/quarantine",
+            error="",
+            log_tail="",
+            is_registered=False,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(run)
+        runs.append(run)
+    db.flush()
 
-    launch_error = ""
-    try:
-        target = training_env_svc.target_for(env, secret=_secret(settings or get_settings()))
-        for path, content in files.items():
-            remote_ssh.write_file(target, path, content)
-        launch = build_launch_command(env, task.work_dir)
-        result = remote_ssh.run(target, launch, timeout=_command_timeout(settings or get_settings()))
-        if result.exit_code != 0 or "launched" not in (result.stdout or ""):
-            detail = (result.stderr or result.stdout or "").strip()[:300]
-            launch_error = f"启动远端繁衍任务失败（退出码 {result.exit_code}）" + (f"：{detail}" if detail else "")
-    except Exception as exc:  # noqa: BLE001 远端写入 / 执行失败
-        launch_error = f"启动远端繁衍任务失败：{str(exc).strip() or exc.__class__.__name__}"
+    for run in runs:
+        env = env_map[run.env_id]
+        env_name = env.name or ""
+        launch_error = _launch_run(settings_obj, env, task, run, project, cfg, env_name)
+        stamp = utcnow()
+        if launch_error:
+            run.status = "failed"
+            run.error = launch_error[:1000]
+            run.finished_at = stamp
+        else:
+            run.status = "running"
+            run.started_at = stamp
+            run.error = ""
+            run.log_tail = ""
+        run.updated_at = stamp
 
-    if launch_error:
-        task.status = "failed"
-        task.error = launch_error[:1000]
-        task.finished_at = utcnow()
-    else:
-        task.status = "running"
-        task.started_at = utcnow()
-        task.error = ""
-        task.log_tail = ""
+    _aggregate_task(db, task, project, runs, utcnow(), register=True, settings=settings_obj)
 
     db.add(AuditLog(
         firm_id=project.firm_id,
@@ -684,22 +1005,35 @@ def start_task(
             "task_id": task.id,
             "name": task.name,
             "source_path": task.source_path,
-            "env_id": env.id,
-            "env_name": env.name,
+            "env_id": task.env_id,
+            "env_name": (env_map.get(task.env_id).name if task.env_id in env_map else ""),
+            "env_ids": env_ids,
+            "env_names": [(env_map.get(i).name if i in env_map else "") for i in env_ids],
+            "run_count": len(runs),
+            "runs": [
+                {
+                    "id": r.id,
+                    "env_id": r.env_id,
+                    "env_name": (env_map.get(r.env_id).name if r.env_id in env_map else ""),
+                    "status": r.status,
+                }
+                for r in runs
+            ],
             "status": task.status,
         },
     ))
     db.commit()
     db.refresh(task)
-    return task_dto(task, env.name)
+    return task_dto_for(db, task)
 
 
 # ---------------------------------------------------------------- 轮询
-def _build_poll_script(task: DataBreedingTask) -> str:
-    work = shlex.quote(task.work_dir)
-    output = shlex.quote(task.output_dir)
-    log_path = shlex.quote(f"{task.work_dir}/breed.log")
-    result_path = shlex.quote(f"{task.output_dir}/result.json")
+def _build_poll_script(task: DataBreedingTask, run: DataBreedingRun | None = None) -> str:
+    work_dir, output_dir, _ = _run_dirs(task, run)
+    work = shlex.quote(work_dir)
+    output = shlex.quote(output_dir)
+    log_path = shlex.quote(f"{work_dir}/breed.log")
+    result_path = shlex.quote(f"{output_dir}/result.json")
     lines = [
         f"d={work}",
         f"printf '@@BREED {int(task.id)}\\n'",
@@ -763,17 +1097,18 @@ def parse_poll_output(stdout: str, task_id: int | None = None) -> dict | None:
     return found
 
 
-def _collect_tail(target, task: DataBreedingTask, logsize: int) -> str:
+def _collect_tail(target, task: DataBreedingTask, run: DataBreedingRun, logsize: int) -> str:
     if not logsize or logsize <= 0:
-        return ""
+        return run.log_tail or ""
+    work_dir, _, _ = _run_dirs(task, run)
     offset = max(0, int(logsize) - LOG_TAIL_CHARS)
     try:
         data = remote_ssh.read_range(
-            target, f"{task.work_dir}/breed.log", offset=offset, max_bytes=LOG_TAIL_CHARS,
+            target, f"{work_dir}/breed.log", offset=offset, max_bytes=LOG_TAIL_CHARS,
         )
     except Exception as exc:  # noqa: BLE001 日志读取失败沿用已有 tail
-        log.warning("读取繁衍任务 #%s 日志失败：%s", task.id, exc)
-        return task.log_tail or ""
+        log.warning("读取繁衍 run #%s（任务 #%s）日志失败：%s", run.id, task.id, exc)
+        return run.log_tail or ""
     text = (data or b"").decode("utf-8", errors="replace")
     return text[-LOG_TAIL_CHARS:]
 
@@ -796,11 +1131,12 @@ def _nonneg_int(value):
     return None
 
 
-def _read_result_json(target, task: DataBreedingTask) -> dict | None:
+def _read_result_json(target, task: DataBreedingTask, run: DataBreedingRun) -> dict | None:
+    _, output_dir, _ = _run_dirs(task, run)
     try:
-        raw = remote_ssh.read_file(target, f"{task.output_dir}/result.json", max_bytes=RESULT_JSON_LIMIT)
+        raw = remote_ssh.read_file(target, f"{output_dir}/result.json", max_bytes=RESULT_JSON_LIMIT)
     except Exception as exc:  # noqa: BLE001 无 result.json / 读取失败
-        log.debug("读取繁衍任务 #%s result.json 失败：%s", task.id, exc)
+        log.debug("读取繁衍 run #%s（任务 #%s）result.json 失败：%s", run.id, task.id, exc)
         return None
     if not raw:
         return None
@@ -836,94 +1172,352 @@ def _build_summary(result_obj: dict | None, out_count: int, quarantine_dir: str 
     }
 
 
-def _register_output(db: Session, task: DataBreedingTask, project: Project) -> str:
-    """把繁衍输出目录登记为项目新的训练数据源并生成 D{n+1}；幂等。返回 registered|existing|skipped。"""
+# ---------------------------------------------------------------- 自动登记
+def _register_outputs(
+    db: Session, task: DataBreedingTask, project: Project, runs: list[DataBreedingRun],
+) -> str:
+    """把任务下所有成功 run 的输出目录登记为项目新的训练数据源，只生成一个新 D 版本；幂等。
+
+    返回 registered（新增了 D 版本）/ existing（输出均已登记或已存在）/ skipped（无可登记输出）。
+    """
+    succeeded = [
+        r for r in runs
+        if r.status == "succeeded" and isinstance(r.output_dir, str) and r.output_dir.strip()
+    ]
+    if not succeeded:
+        return "skipped"
+    if task.is_registered and all(r.is_registered for r in succeeded):
+        return "existing"
+
     prev = proj_svc.current_version(db, project)
     ds = copy.deepcopy(prev.dataset) if isinstance(prev.dataset, dict) else {"ver": 1, "rows": []}
     rows = list(ds.get("rows") or [])
     ds_ver = int(ds.get("ver") or prev.version or 1)
-    out_path = _norm_path(task.output_dir)
-    if any(
-        isinstance(r, (list, tuple)) and len(r) >= 3 and _norm_path(r[2]) == out_path for r in rows
-    ):
-        # 同路径已登记：不重复追加，仍算成功
-        task.is_registered = True
-        task.dataset_version = ds_ver
-        if task.registered_at is None:
-            task.registered_at = utcnow()
-        db.add(AuditLog(
-            firm_id=project.firm_id,
-            user_id=task.user_id or project.owner_id,
-            action="project.breeding.register",
-            detail={
-                "project_id": project.id,
-                "task_id": task.id,
-                "dataset_version": ds_ver,
-                "path": out_path,
-                "existing": True,
-            },
-        ))
-        return "existing"
+    existing_paths = {
+        _norm_path(r[2]) for r in rows
+        if isinstance(r, (list, tuple)) and len(r) >= 3
+    }
     test_paths = {_norm_path(test_parts(t)[1]) for t in (prev.tests or []) if test_parts(t)[1]}
-    if out_path in test_paths:
-        log.warning("繁衍任务 #%s 输出目录与测试集目录相同，跳过自动登记", task.id)
-        return "skipped"
-
-    base_name = _truncate(task.name or f"繁衍-{task.id}", 200)
-    used = {str(r[0]).strip() for r in rows if isinstance(r, (list, tuple)) and len(r) >= 1}
-    name = base_name
-    if name in used:
-        suffix = f" #{task.id}"
-        name = (base_name[: max(1, 200 - len(suffix))] + suffix).strip()
-        seq = 2
-        while name in used:
-            suffix = f" #{task.id}-{seq}"
-            name = (base_name[: max(1, 200 - len(suffix))] + suffix).strip()
-            seq += 1
+    used_names = {
+        str(r[0]).strip() for r in rows
+        if isinstance(r, (list, tuple)) and len(r) >= 1
+    }
+    env_names = _env_name_map(db, [r.env_id for r in succeeded])
+    multi = len(succeeded) > 1
+    base_task_name = _truncate(task.name or f"繁衍-{task.id}", 200)
     category = _truncate(task.category or "音频", CATEGORY_MAX_LEN) or "音频"
     weight = float(task.weight if task.weight is not None else 1.0)
-    note = _truncate(f"繁衍生成 · 任务 #{task.id} · 源 {task.source_path}", 500)
-    rows.append([name, category, out_path, weight, 1, note])
-    ds["ver"] = ds_ver + 1
-    ds["rows"] = rows
-    ver = ProjectConfigVersion(
-        project_id=project.id,
-        version=int(prev.version or 0) + 1,
-        info=list(prev.info),
-        metric_keys=list(prev.metric_keys),
-        metric_names=list(prev.metric_names) if prev.metric_names else None,
-        task_type=version_task_type(prev, project),
-        base_metrics=list(prev.base_metrics or []),
-        dataset=ds,
-        tests=copy.deepcopy(prev.tests),
-        brief=prev.brief,
-    )
-    db.add(ver)
-    db.flush()
-    project.current_version_id = ver.id
+
+    appended: list[tuple[DataBreedingRun, str, str]] = []
+    handled: list[tuple[DataBreedingRun, str, str, bool]] = []
+    skipped = 0
+    for run in succeeded:
+        out_path = _norm_path(run.output_dir)
+        if not out_path:
+            skipped += 1
+            continue
+        env_name = env_names.get(run.env_id, "") if run.env_id else ""
+        if out_path in existing_paths:
+            handled.append((run, out_path, "", True))
+            continue
+        if out_path in test_paths:
+            log.warning("繁衍任务 #%s 输出目录与测试集目录相同，跳过自动登记：%s", task.id, out_path)
+            skipped += 1
+            continue
+        base_name = base_task_name
+        if multi:
+            label = env_name or (f"环境 {run.env_id}" if run.env_id else f"运行 {run.id}")
+            base_name = _truncate(f"{base_task_name} · {label}", 200)
+        name = base_name
+        if name in used_names:
+            suffix = f" #{task.id}"
+            name = (base_name[: max(1, 200 - len(suffix))] + suffix).strip()
+            seq = 2
+            while name in used_names:
+                suffix = f" #{task.id}-{seq}"
+                name = (base_name[: max(1, 200 - len(suffix))] + suffix).strip()
+                seq += 1
+        used_names.add(name)
+        existing_paths.add(out_path)
+        note_parts = [f"繁衍生成 · 任务 #{task.id}"]
+        if env_name:
+            note_parts.append(f"环境 {env_name}")
+        elif run.env_id:
+            note_parts.append(f"环境 #{run.env_id}")
+        note_parts.append(f"源 {task.source_path}")
+        note = _truncate(" · ".join(note_parts), 500)
+        rows.append([name, category, out_path, weight, 1, note])
+        appended.append((run, out_path, name))
+        handled.append((run, out_path, name, False))
+
+    now = utcnow()
+    ver = None
+    if appended:
+        ds["ver"] = ds_ver + 1
+        ds["rows"] = rows
+        ver = ProjectConfigVersion(
+            project_id=project.id,
+            version=int(prev.version or 0) + 1,
+            info=list(prev.info),
+            metric_keys=list(prev.metric_keys),
+            metric_names=list(prev.metric_names) if prev.metric_names else None,
+            task_type=version_task_type(prev, project),
+            base_metrics=list(prev.base_metrics or []),
+            dataset=ds,
+            tests=copy.deepcopy(prev.tests),
+            brief=prev.brief,
+        )
+        db.add(ver)
+        db.flush()
+        project.current_version_id = ver.id
+        target_ver = ds["ver"]
+    else:
+        target_ver = ds_ver
+
+    if not handled:
+        return "skipped"
+
+    for run, _path, _name, _is_existing in handled:
+        run.is_registered = True
+        run.dataset_version = target_ver
+        if run.registered_at is None:
+            run.registered_at = now
     task.is_registered = True
-    task.dataset_version = ds["ver"]
-    task.registered_at = utcnow()
+    task.dataset_version = target_ver
+    if task.registered_at is None:
+        task.registered_at = now
+
+    detail = {
+        "project_id": project.id,
+        "task_id": task.id,
+        "dataset_version": target_ver,
+        "outputs": [
+            {
+                "env_id": run.env_id,
+                "path": path,
+                "name": name,
+                "existing": is_existing,
+            }
+            for run, path, name, is_existing in handled
+        ],
+    }
+    if ver is not None:
+        detail["config_version"] = ver.version
+    else:
+        detail["existing"] = True
     db.add(AuditLog(
         firm_id=project.firm_id,
         user_id=task.user_id or project.owner_id,
         action="project.breeding.register",
-        detail={
-            "project_id": project.id,
-            "task_id": task.id,
-            "dataset_version": ds["ver"],
-            "config_version": ver.version,
-            "name": name,
-            "path": out_path,
-        },
+        detail=detail,
     ))
-    return "registered"
+    return "registered" if appended else "existing"
 
 
-def _kill_script(task: DataBreedingTask, marker: str) -> str:
-    fallback = str(int(task.remote_pid)) if task.remote_pid else ""
+def _register_output(db: Session, task: DataBreedingTask, project: Project) -> str:
+    """兼容旧调用：登记任务当前成功输出（以 runs 为准；无 runs 的旧任务按任务字段合成）。"""
+    runs = list(task.runs or [])
+    if not runs:
+        if task.env_id is None and not task.work_dir:
+            return "skipped"
+        runs = [DataBreedingRun(
+            id=0,
+            task_id=task.id,
+            project_id=task.project_id,
+            env_id=task.env_id,
+            status=task.status if task.status in RUN_TERMINAL else ("succeeded" if task.status == "partial" else "failed"),
+            work_dir=task.work_dir,
+            output_dir=task.output_dir,
+            quarantine_dir=task.quarantine_dir,
+            summary=task.summary,
+            error=task.error or "",
+            log_tail=task.log_tail or "",
+            is_registered=bool(task.is_registered),
+            dataset_version=task.dataset_version,
+            registered_at=task.registered_at,
+        )]
+    return _register_outputs(db, task, project, runs)
+
+
+# ---------------------------------------------------------------- 状态汇总
+def _problem_message(run: DataBreedingRun) -> str:
+    msg = (run.error or "").strip()
+    if msg:
+        return msg
+    return "已取消" if run.status == "cancelled" else "繁衍任务失败"
+
+
+def _aggregate_task(
+    db: Session,
+    task: DataBreedingTask,
+    project: Project,
+    runs: list[DataBreedingRun],
+    now,
+    *,
+    register: bool = True,
+    settings=None,
+) -> bool:
+    """根据 runs 汇总任务 status / summary / error / log_tail / 旧列，并在终态时自动登记。"""
+    runs = list(runs or [])
+    if not runs:
+        return False
+    old_status = task.status
+    statuses = [r.status for r in runs]
+    active = any(s in ("pending", "running") for s in statuses)
+    env_ids = _run_env_ids(task, runs)
+    if not (isinstance(task.env_ids, list) and task.env_ids) and env_ids:
+        task.env_ids = env_ids
+    env_names = _env_name_map(db, env_ids)
+    now = now or utcnow()
+
+    if active:
+        task.status = "pending" if all(s == "pending" for s in statuses) else "running"
+        started = [r.started_at for r in runs if r.started_at is not None]
+        if started:
+            task.started_at = min(started)
+        task.finished_at = None
+    else:
+        status_set = set(statuses)
+        if status_set == {"succeeded"}:
+            new_status = "succeeded"
+        elif "succeeded" in status_set:
+            new_status = "partial"
+        elif status_set == {"cancelled"}:
+            new_status = "cancelled"
+        else:
+            new_status = "failed"
+        task.status = new_status
+        finished = [r.finished_at for r in runs if r.finished_at is not None]
+        task.finished_at = max(finished) if finished else now
+        if task.started_at is None:
+            started = [r.started_at for r in runs if r.started_at is not None]
+            if started:
+                task.started_at = min(started)
+
+    # 旧列兼容：记录第一条 run 的值
+    first = runs[0]
+    task.env_id = first.env_id if first.env_id is not None else task.env_id
+    if first.work_dir:
+        task.work_dir = first.work_dir
+    if first.output_dir:
+        task.output_dir = first.output_dir
+    if first.quarantine_dir:
+        task.quarantine_dir = first.quarantine_dir
+    task.remote_pid = first.remote_pid
+    task.exit_code = first.exit_code
+    if first.quarantine_pruned_at is not None:
+        task.quarantine_pruned_at = first.quarantine_pruned_at
+
+    # 汇总成功 run 的 summary
+    succeeded = [r for r in runs if r.status == "succeeded"]
+    if succeeded:
+        kept = rejected = total = out_files = 0
+        dirs: list[dict] = []
+        stats_by_env: list[dict] = []
+        for run in succeeded:
+            sm = run.summary if isinstance(run.summary, dict) else {}
+            kept += int(sm.get("kept") or 0)
+            rejected += int(sm.get("rejected") or 0)
+            total += int(sm.get("total") or 0)
+            out_files += int(sm.get("output_files") or 0)
+            env_name = env_names.get(run.env_id, "") if run.env_id else ""
+            dirs.append({
+                "env_id": run.env_id,
+                "env_name": env_name,
+                "output_dir": run.output_dir,
+                "summary": run.summary,
+            })
+            stats_by_env.append({
+                "env_id": run.env_id,
+                "env_name": env_name,
+                "stats": sm.get("stats") if isinstance(sm.get("stats"), dict) else {},
+            })
+        if len(succeeded) == 1:
+            summary = dict(succeeded[0].summary or {})
+            summary.update({
+                "kept": kept,
+                "rejected": rejected,
+                "total": total,
+                "output_files": out_files,
+            })
+            summary["dirs"] = dirs
+            summary["outputs"] = dirs
+        else:
+            summary = {
+                "kept": kept,
+                "rejected": rejected,
+                "total": total,
+                "output_files": out_files,
+                "quarantine_dir": succeeded[0].quarantine_dir or "",
+                "stats": {"by_env": stats_by_env},
+                "exit_code": 0,
+                "dirs": dirs,
+                "outputs": dirs,
+            }
+        task.summary = summary
+    else:
+        task.summary = None
+
+    # 汇总错误信息
+    problems = [r for r in runs if r.status in ("failed", "cancelled")]
+    if problems:
+        if len(runs) == 1:
+            task.error = (problems[0].error or "")[:1000]
+        else:
+            parts = []
+            for run in problems:
+                label = env_names.get(run.env_id, "") if run.env_id else ""
+                label = label or (f"环境 #{run.env_id}" if run.env_id else f"运行 #{run.id}")
+                parts.append(f"{label}：{_problem_message(run)}")
+            task.error = _truncate("；".join(parts), 1000)
+    else:
+        task.error = ""
+
+    # 汇总日志尾部
+    if len(runs) == 1:
+        task.log_tail = runs[0].log_tail or ""
+    else:
+        parts = []
+        for run in runs:
+            tail = (run.log_tail or "").strip()
+            if tail:
+                label = env_names.get(run.env_id, "") if run.env_id else ""
+                label = label or (f"环境 #{run.env_id}" if run.env_id else f"运行 #{run.id}")
+                parts.append(f"[{label}]\n{tail}")
+        task.log_tail = "\n".join(parts)[-LOG_TAIL_CHARS:]
+
+    if not active and register and succeeded and not task.is_registered:
+        outcome = _register_outputs(db, task, project, runs)
+        if outcome in ("registered", "existing"):
+            # 登记后回写成功 run 的 manifest（包含 is_registered / dataset_version）
+            cfg = normalize_config(project.breeding_config)
+            for run in succeeded:
+                env = db.get(TrainingEnv, run.env_id) if run.env_id else None
+                if env is None:
+                    continue
+                try:
+                    target = training_env_svc.target_for(env, secret=_secret(settings or get_settings()))
+                    _write_manifest_safe(target, task, run, project, cfg, env.name or "")
+                except Exception as exc:  # noqa: BLE001 manifest 回写失败不影响登记结果
+                    log.warning("登记后回写繁衍 run #%s manifest 失败：%s", run.id, exc)
+    return old_status != task.status
+
+
+# ---------------------------------------------------------------- 单 run 轮询
+def _run_elapsed_base(task: DataBreedingTask, run: DataBreedingRun):
+    candidates = [
+        run.started_at, run.created_at,
+        task.started_at, task.created_at,
+    ]
+    present = [value for value in candidates if value is not None]
+    return min(present) if present else None
+
+
+def _kill_script(target_obj, marker: str) -> str:
+    fallback = str(int(target_obj.remote_pid)) if getattr(target_obj, "remote_pid", None) else ""
+    work_dir = getattr(target_obj, "work_dir", "") or ""
     return (
-        f"cd {shlex.quote(task.work_dir)} && "
+        f"cd {shlex.quote(work_dir)} && "
         "{ pid=''; if [ -f orbit.pid ]; then pid=$(cat orbit.pid 2>/dev/null | tr -dc '0-9'); fi; "
         f"if [ -z \"$pid\" ]; then pid={shlex.quote(fallback)}; fi; "
         "if [ -n \"$pid\" ]; then kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null || true; "
@@ -932,104 +1526,107 @@ def _kill_script(task: DataBreedingTask, marker: str) -> str:
     )
 
 
-def _poll_one(db: Session, settings, task: DataBreedingTask, now) -> bool:
-    project = db.get(Project, task.project_id)
-    if project is None:
-        task.status = "failed"
-        task.error = "项目不存在"
-        task.finished_at = now
-        return True
+def _fail_run(run: DataBreedingRun, message: str, now) -> None:
+    run.status = "failed"
+    run.error = message[:1000]
+    run.finished_at = now
 
-    if task.status == "pending":
-        started = task.started_at or task.created_at
-        elapsed = (now - started).total_seconds() if started is not None else 0.0
-        if task.started_at is None and elapsed > PENDING_GRACE_SECONDS:
-            task.status = "failed"
-            task.error = "繁衍任务未能成功启动"
-            task.finished_at = now
+
+def _poll_run(
+    db: Session,
+    settings,
+    task: DataBreedingTask,
+    project: Project,
+    cfg: dict,
+    run: DataBreedingRun,
+    env: TrainingEnv | None,
+    env_name: str,
+    now,
+) -> bool:
+    """轮询单个 run；返回该 run 是否有状态变化。"""
+    if run.status not in ("pending", "running"):
+        return False
+
+    base = _run_elapsed_base(task, run)
+    elapsed = (now - base).total_seconds() if base is not None else 0.0
+
+    if run.status == "pending":
+        if run.started_at is None and elapsed > PENDING_GRACE_SECONDS:
+            _fail_run(run, "繁衍任务未能成功启动", now)
             return True
         return False
 
-    cfg = normalize_config(project.breeding_config)
-    env = db.get(TrainingEnv, task.env_id) if task.env_id else None
     if env is None:
-        task.status = "failed"
-        task.error = "繁衍环境不存在或已删除"
-        task.finished_at = now
+        _fail_run(run, "繁衍环境不存在或已删除", now)
         return True
-    if not task.work_dir:
-        task.status = "failed"
-        task.error = "繁衍任务工作目录缺失"
-        task.finished_at = now
+    if not run.work_dir:
+        _fail_run(run, "繁衍任务工作目录缺失", now)
         return True
 
     try:
         target = training_env_svc.target_for(env, secret=_secret(settings))
-        result = remote_ssh.run(target, _build_poll_script(task), timeout=_command_timeout(settings))
+        result = remote_ssh.run(target, _build_poll_script(task, run), timeout=_command_timeout(settings))
     except Exception as exc:  # noqa: BLE001 SSH 暂不可用：保持 running，下次重试
-        log.warning("轮询繁衍任务 #%s 失败：%s", task.id, exc)
+        log.warning("轮询繁衍 run #%s（任务 #%s）失败：%s", run.id, task.id, exc)
         return False
     poll = parse_poll_output(result.stdout, task.id)
     if poll is None:
         if result.exit_code != 0:
             log.warning(
-                "轮询繁衍任务 #%s 返回退出码 %s：%s",
-                task.id, result.exit_code, (result.stderr or result.stdout or "").strip()[:200],
+                "轮询繁衍 run #%s（任务 #%s）返回退出码 %s：%s",
+                run.id, task.id, result.exit_code, (result.stderr or result.stdout or "").strip()[:200],
             )
         return False
 
     changed = False
-    if poll.get("pid") and task.remote_pid != poll["pid"]:
-        task.remote_pid = int(poll["pid"])
+    if poll.get("pid") and run.remote_pid != poll["pid"]:
+        run.remote_pid = int(poll["pid"])
         changed = True
 
-    started = task.started_at or task.created_at
-    elapsed = (now - started).total_seconds() if started is not None else 0.0
     exit_code = poll.get("exit")
 
     # 1) 已写出退出码：按结果处理（即使略超时也以真实结果为准）
     if exit_code is not None:
         logsize = int(poll.get("logsize") or 0)
-        tail = _collect_tail(target, task, logsize)
-        task.log_tail = tail
-        task.exit_code = int(exit_code)
-        task.finished_at = now
+        tail = _collect_tail(target, task, run, logsize)
+        run.log_tail = tail
+        run.exit_code = int(exit_code)
+        run.finished_at = now
         if int(exit_code) != 0:
             last = _last_line(tail)
-            task.status = "failed"
-            task.error = f"繁衍任务失败，退出码 {int(exit_code)}" + (f"；日志末尾：{last}" if last else "")
-            _write_manifest_safe(target, task, project, cfg)
+            run.status = "failed"
+            run.error = f"繁衍任务失败，退出码 {int(exit_code)}" + (f"；日志末尾：{last}" if last else "")
+            _write_manifest_safe(target, task, run, project, cfg, env_name)
             return True
         out_count = int(poll.get("outcount") or 0)
         if out_count <= 0:
-            task.status = "failed"
-            task.error = "繁衍任务完成但输出目录为空"
-            _write_manifest_safe(target, task, project, cfg)
+            run.status = "failed"
+            run.error = "繁衍任务完成但输出目录为空"
+            _write_manifest_safe(target, task, run, project, cfg, env_name)
             return True
-        result_obj = _read_result_json(target, task) if poll.get("result") else None
-        summary = _build_summary(result_obj, out_count, task.quarantine_dir)
-        task.summary = summary
-        task.status = "succeeded"
-        task.error = ""
-        _register_output(db, task, project)
-        _write_manifest_safe(target, task, project, cfg)
+        result_obj = _read_result_json(target, task, run) if poll.get("result") else None
+        summary = _build_summary(result_obj, out_count, run.quarantine_dir)
+        run.summary = summary
+        run.status = "succeeded"
+        run.error = ""
+        _write_manifest_safe(target, task, run, project, cfg, env_name)
         return True
 
     # 2) 超时：终止远端进程组并标记失败
     if elapsed > float(cfg["timeout_seconds"]):
         try:
             remote_ssh.run(
-                target, _kill_script(task, "orbit.timeout"),
+                target, _kill_script(run, "orbit.timeout"),
                 timeout=max(_command_timeout(settings), POLL_TIMEOUT_FLOOR),
             )
         except Exception as exc:  # noqa: BLE001 终止失败也按超时收尾
-            log.warning("终止超时繁衍任务 #%s 失败：%s", task.id, exc)
-        tail = _collect_tail(target, task, int(poll.get("logsize") or 0))
-        task.log_tail = tail
-        task.status = "failed"
-        task.error = "繁衍任务超时"
-        task.finished_at = now
-        _write_manifest_safe(target, task, project, cfg)
+            log.warning("终止超时繁衍 run #%s（任务 #%s）失败：%s", run.id, task.id, exc)
+        tail = _collect_tail(target, task, run, int(poll.get("logsize") or 0))
+        run.log_tail = tail
+        run.status = "failed"
+        run.error = "繁衍任务超时"
+        run.finished_at = now
+        _write_manifest_safe(target, task, run, project, cfg, env_name)
         return True
 
     # 3) 进程存活：继续等待
@@ -1039,18 +1636,71 @@ def _poll_one(db: Session, settings, task: DataBreedingTask, now) -> bool:
     # 4) 无退出码且进程不存在：宽限期后按异常消失失败
     if elapsed <= VANISH_GRACE_SECONDS:
         return changed
-    tail = _collect_tail(target, task, int(poll.get("logsize") or 0))
-    task.log_tail = tail
+    tail = _collect_tail(target, task, run, int(poll.get("logsize") or 0))
+    run.log_tail = tail
     last = _last_line(tail)
-    task.status = "failed"
-    task.error = "远端繁衍进程已消失（未写入 orbit.exit）" + (f"；日志末尾：{last}" if last else "")
-    task.finished_at = now
-    _write_manifest_safe(target, task, project, cfg)
+    run.status = "failed"
+    run.error = "远端繁衍进程已消失（未写入 orbit.exit）" + (f"；日志末尾：{last}" if last else "")
+    run.finished_at = now
+    _write_manifest_safe(target, task, run, project, cfg, env_name)
     return True
 
 
+def _poll_one(db: Session, settings, task: DataBreedingTask, now) -> bool:
+    project = db.get(Project, task.project_id)
+    runs = _ensure_runs(db, task)
+    if project is None:
+        if runs:
+            for run in runs:
+                if run.status in ("pending", "running"):
+                    _fail_run(run, "项目不存在", now)
+            task.status = "failed"
+            task.error = "项目不存在"
+            task.finished_at = now
+        else:
+            task.status = "failed"
+            task.error = "项目不存在"
+            task.finished_at = now
+        return True
+    if not runs:
+        if task.status == "pending":
+            started = task.started_at or task.created_at
+            elapsed = (now - started).total_seconds() if started is not None else 0.0
+            if task.started_at is None and elapsed > PENDING_GRACE_SECONDS:
+                task.status = "failed"
+                task.error = "繁衍任务未能成功启动"
+                task.finished_at = now
+                return True
+            return False
+        task.status = "failed"
+        task.error = "繁衍任务工作目录缺失"
+        task.finished_at = now
+        return True
+
+    cfg = normalize_config(project.breeding_config)
+    env_ids = {r.env_id for r in runs if r.env_id is not None}
+    envs = {
+        e.id: e for e in db.scalars(select(TrainingEnv).where(TrainingEnv.id.in_(env_ids))).all()
+    } if env_ids else {}
+    changed = False
+    for run in runs:
+        if run.status not in ("pending", "running"):
+            continue
+        try:
+            env = envs.get(run.env_id) if run.env_id is not None else None
+            env_name = env.name if env is not None else ""
+            did = _poll_run(db, settings, task, project, cfg, run, env, env_name, now)
+        except Exception as exc:  # noqa: BLE001 单个 run 异常不影响其它 run
+            log.exception("处理繁衍 run #%s（任务 #%s）失败：%s", run.id, task.id, exc)
+            did = False
+        if did:
+            changed = True
+    status_changed = _aggregate_task(db, task, project, runs, now, settings=settings)
+    return bool(changed or status_changed)
+
+
 def poll_tasks(db: Session, settings=None) -> bool:
-    """扫描 pending/running 任务并推进状态；同时执行到期的隔离样本清理。返回是否有变化。"""
+    """扫描 pending/running 任务并推进各 run 状态；同时执行到期的隔离样本清理。返回是否有变化。"""
     settings = settings if settings is not None else get_settings()
     now = utcnow()
     changed = False
@@ -1084,31 +1734,48 @@ def poll_tasks(db: Session, settings=None) -> bool:
 
 
 def prune_quarantines(db: Session, settings=None) -> int:
-    """清理超过保留期的隔离样本目录；仅删除 work_dir 下的 quarantine 目录，0 天表示永久保留。"""
+    """按 run 清理超过保留期的隔离样本目录；仅删除 run.work_dir 下的 quarantine 目录，0 天永久保留。"""
     settings = settings if settings is not None else get_settings()
     now = utcnow()
-    tasks = db.scalars(
+    # 旧任务无 runs：先按旧字段补建一条 run，保持旧库可清理
+    legacy_tasks = db.scalars(
         select(DataBreedingTask).where(
-            DataBreedingTask.status.in_(("succeeded", "failed", "cancelled")),
+            DataBreedingTask.status.in_(TASK_TERMINAL),
             DataBreedingTask.quarantine_pruned_at.is_(None),
             DataBreedingTask.quarantine_dir.is_not(None),
             DataBreedingTask.finished_at.is_not(None),
+            _no_runs_clause(),
         )
     ).all()
+    for task in legacy_tasks:
+        try:
+            _ensure_runs(db, task)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("补建旧繁衍任务 #%s run 失败：%s", task.id, exc)
+    if legacy_tasks:
+        db.flush()
+    runs = db.scalars(
+        select(DataBreedingRun).where(
+            DataBreedingRun.status.in_(RUN_TERMINAL),
+            DataBreedingRun.quarantine_pruned_at.is_(None),
+            DataBreedingRun.quarantine_dir.is_not(None),
+            DataBreedingRun.finished_at.is_not(None),
+        ).order_by(DataBreedingRun.id)
+    ).all()
     pruned = 0
-    for task in tasks:
-        project = db.get(Project, task.project_id)
+    for run in runs:
+        project = db.get(Project, run.project_id)
         cfg = normalize_config(project.breeding_config if project is not None else None)
         days = int(cfg["quarantine_retention_days"])
         if days <= 0:
             continue  # 永久保留
-        if task.finished_at is None or (now - task.finished_at) < timedelta(days=days):
+        if run.finished_at is None or (now - run.finished_at) < timedelta(days=days):
             continue
-        q = _norm_path(task.quarantine_dir)
-        w = _norm_path(task.work_dir)
+        q = _norm_path(run.quarantine_dir)
+        w = _norm_path(run.work_dir)
         if not q or not w or q == w or not q.startswith(w + "/") or posixpath.basename(q) != "quarantine":
-            continue  # 安全保护：只清理任务工作目录内的 quarantine 目录
-        env = db.get(TrainingEnv, task.env_id) if task.env_id else None
+            continue  # 安全保护：只清理 run 工作目录内的 quarantine 目录
+        env = db.get(TrainingEnv, run.env_id) if run.env_id else None
         if env is None:
             continue
         try:
@@ -1116,11 +1783,18 @@ def prune_quarantines(db: Session, settings=None) -> int:
             script = f"if [ -d {shlex.quote(q)} ]; then rm -rf -- {shlex.quote(q)}; fi"
             result = remote_ssh.run(target, script, timeout=_command_timeout(settings))
             if result.exit_code == 0:
-                task.quarantine_pruned_at = now
+                run.quarantine_pruned_at = now
                 db.flush()
+                task = db.get(DataBreedingTask, run.task_id)
+                if task is not None and task.quarantine_pruned_at is None:
+                    first_run = task.runs[0] if task.runs else None
+                    if first_run is not None and first_run.quarantine_pruned_at is not None:
+                        task.quarantine_pruned_at = first_run.quarantine_pruned_at
+                    elif first_run is None or first_run.id == run.id:
+                        task.quarantine_pruned_at = now
                 pruned += 1
         except Exception as exc:  # noqa: BLE001 清理失败留待下次
-            log.warning("清理繁衍任务 #%s 隔离目录失败：%s", task.id, exc)
+            log.warning("清理繁衍 run #%s（任务 #%s）隔离目录失败：%s", run.id, run.task_id, exc)
     if pruned:
         db.commit()
     return pruned
@@ -1134,28 +1808,44 @@ def cancel_task(db: Session, user: User, project_id: int, task_id: int, *, setti
         raise HTTPException(status_code=404, detail="繁衍任务不存在")
     if task.status not in ("pending", "running"):
         raise HTTPException(status_code=409, detail=f"任务已结束（{task.status}），无法取消")
+    settings_obj = settings or get_settings()
     now = utcnow()
-    note = ""
-    if task.status == "running" and task.work_dir:
-        env = db.get(TrainingEnv, task.env_id) if task.env_id else None
-        if env is not None:
-            try:
-                target = training_env_svc.target_for(env, secret=_secret(settings or get_settings()))
-                remote_ssh.run(
-                    target, _kill_script(task, "orbit.cancelled"),
-                    timeout=max(_command_timeout(settings or get_settings()), POLL_TIMEOUT_FLOOR),
-                )
-            except Exception as exc:  # noqa: BLE001 远端终止失败仍按用户意图取消
-                note = f"取消时远端终止失败：{str(exc).strip()[:200]}"
-                log.warning("取消繁衍任务 #%s 时远端终止失败：%s", task.id, exc)
-    task.status = "cancelled"
-    task.finished_at = now
-    task.error = note
+    runs = _ensure_runs(db, task)
+    env_ids = _run_env_ids(task, runs)
+    env_names = _env_name_map(db, env_ids)
+    cancelled_ids: list[int] = []
+    for run in runs:
+        if run.status not in ("pending", "running"):
+            continue  # 已成功 / 已失败的 run 保持原状态
+        if run.status == "running" and run.work_dir:
+            env = db.get(TrainingEnv, run.env_id) if run.env_id else None
+            if env is not None:
+                try:
+                    target = training_env_svc.target_for(env, secret=_secret(settings_obj))
+                    remote_ssh.run(
+                        target, _kill_script(run, "orbit.cancelled"),
+                        timeout=max(_command_timeout(settings_obj), POLL_TIMEOUT_FLOOR),
+                    )
+                except Exception as exc:  # noqa: BLE001 远端终止失败仍按用户意图取消
+                    run.error = f"取消时远端终止失败：{str(exc).strip()[:200]}"
+                    log.warning("取消繁衍 run #%s（任务 #%s）时远端终止失败：%s", run.id, task.id, exc)
+        run.status = "cancelled"
+        run.finished_at = now
+        run.updated_at = now
+        cancelled_ids.append(run.id)
+    _aggregate_task(db, task, project, runs, now, register=True, settings=settings_obj)
     db.add(AuditLog(
         firm_id=project.firm_id,
         user_id=user.id,
         action="project.breeding.cancel",
-        detail={"project_id": project.id, "task_id": task.id},
+        detail={
+            "project_id": project.id,
+            "task_id": task.id,
+            "env_ids": env_ids,
+            "env_names": [env_names.get(i, "") for i in env_ids],
+            "run_ids": cancelled_ids,
+            "status": task.status,
+        },
     ))
     db.commit()
     db.refresh(task)
@@ -1163,6 +1853,26 @@ def cancel_task(db: Session, user: User, project_id: int, task_id: int, *, setti
 
 
 # ---------------------------------------------------------------- Agent / 协调者概览
+def _compact_runs(task: DataBreedingTask, runs: list[DataBreedingRun], names: dict[int, str]) -> list[dict]:
+    if not runs:
+        return []
+    return [
+        {
+            "id": r.id,
+            "task_id": r.task_id,
+            "env_id": r.env_id,
+            "env_name": names.get(r.env_id, "") if r.env_id else "",
+            "status": r.status,
+            "output_dir": r.output_dir,
+            "is_registered": bool(r.is_registered),
+            "dataset_version": r.dataset_version,
+            "summary": r.summary,
+            "error": r.error or "",
+        }
+        for r in runs
+    ]
+
+
 def tool_overview(db: Session, project: Project) -> dict:
     cfg = normalize_config(project.breeding_config)
     tasks = db.scalars(
@@ -1172,7 +1882,41 @@ def tool_overview(db: Session, project: Project) -> dict:
         .limit(10)
     ).all()
     envs = breeding_envs(db, project)
-    names = _env_name_map(db, [t.env_id for t in tasks])
+    grouped = _runs_by_task(db, [t.id for t in tasks])
+    env_ids: set[int] = set()
+    for t in tasks:
+        if isinstance(t.env_ids, list):
+            env_ids.update(i for i in t.env_ids if isinstance(i, int) and not isinstance(i, bool))
+        if isinstance(t.env_id, int):
+            env_ids.add(t.env_id)
+        for r in grouped.get(t.id, []):
+            if isinstance(r.env_id, int):
+                env_ids.add(r.env_id)
+    names = _env_name_map(db, env_ids)
+    task_items: list[dict] = []
+    for t in tasks:
+        runs = grouped.get(t.id, [])
+        dto = task_dto(t, names.get(t.env_id, ""), runs=runs, names=names)
+        task_items.append({
+            "id": t.id,
+            "name": t.name,
+            "status": t.status,
+            "source_path": t.source_path,
+            "env_id": dto["env_id"],
+            "env_name": dto["env_name"],
+            "env_ids": dto["env_ids"],
+            "env_names": dto["env_names"],
+            "runs": _compact_runs(t, runs, names),
+            "output_dirs": dto["output_dirs"],
+            "is_registered": bool(t.is_registered),
+            "dataset_version": t.dataset_version,
+            "summary": t.summary,
+            "error": t.error or "",
+            "log_tail": t.log_tail or "",
+            "created_at": _iso(t.created_at),
+            "started_at": _iso(t.started_at),
+            "finished_at": _iso(t.finished_at),
+        })
     return {
         "configured": bool(cfg["command"]),
         "command_configured": bool(cfg["command"]),
@@ -1183,20 +1927,5 @@ def tool_overview(db: Session, project: Project) -> dict:
         "timeout_seconds": cfg["timeout_seconds"],
         "env_bound": bool(envs),
         "envs": [{"id": e.id, "name": e.name} for e in envs],
-        "tasks": [
-            {
-                "id": t.id,
-                "name": t.name,
-                "status": t.status,
-                "source_path": t.source_path,
-                "env_id": t.env_id,
-                "env_name": names.get(t.env_id, ""),
-                "is_registered": bool(t.is_registered),
-                "dataset_version": t.dataset_version,
-                "summary": t.summary,
-                "error": t.error or "",
-                "created_at": _iso(t.created_at),
-            }
-            for t in tasks
-        ],
+        "tasks": task_items,
     }

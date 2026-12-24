@@ -50,8 +50,12 @@ TOOLS = [
     ),
     _tool(
         "start_data_breeding",
-        "按项目配置的繁衍命令在绑定的繁衍环境上启动数据繁衍任务（远端输入目录 -> 输出目录）；source_path 必填且不能是独立测试集目录；可选 env_id 指定已绑定的繁衍环境，不指定时自动选择当前 running/pending 繁衍任务最少的一台。成功后平台自动把输出目录登记为新训练数据源并生成新数据版本 D{n+1}",
-        {"source_path": TEXT, "name": TEXT, "weight": NUMBER_FLOAT, "params": {"type": "object"}, "env_id": NUMBER},
+        "按项目配置的繁衍命令在绑定的繁衍环境上启动数据繁衍任务（远端输入目录 -> 输出目录）；source_path 必填且不能是独立测试集目录；可选 env_ids（整数数组）一次选择多个已绑定的繁衍环境，在同一任务下为每个环境并行启动一份繁衍命令并各自输出独立目录，可选 env_id 指定单个环境（env_ids 优先）；都不指定时自动选择当前 running/pending 繁衍任务最少的一台。一次可选择多个繁衍环境，并行输出多个目录并全部自动登记：任务全部结束后把每个成功输出目录都登记为新训练数据源并只生成一个新数据版本 D{n+1}",
+        {
+            "source_path": TEXT, "name": TEXT, "weight": NUMBER_FLOAT, "params": {"type": "object"},
+            "env_id": NUMBER,
+            "env_ids": {"type": "array", "items": {"type": "integer"}},
+        },
         ["source_path"],
     ),
     _tool("cancel_data_breeding", "取消排队中或运行中的数据繁衍任务", {"task_id": NUMBER}, ["task_id"]),
@@ -296,15 +300,19 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                         raise ValueError("params 必须是 JSON 对象") from exc
                 if raw_params is not None and not isinstance(raw_params, dict):
                     raise ValueError("params 必须是对象")
-                payload = {k: args.get(k) for k in ("source_path", "name", "weight", "env_id") if k in args}
+                payload = {k: args.get(k) for k in ("source_path", "name", "weight", "env_id", "env_ids") if k in args}
                 if raw_params is not None:
                     payload["params"] = raw_params
                 task = data_breeding.start_task(db, user, project.id, payload, settings=settings)
                 ok = task["status"] == "running"
                 if ok:
-                    env_name = task.get("env_name") or ""
+                    env_names = [n for n in (task.get("env_names") or []) if n]
+                    env_name = task.get("env_name") or "、".join(env_names)
+                    run_count = len(task.get("runs") or []) or len(task.get("env_ids") or [])
+                    out_count = len(task.get("output_dirs") or []) or run_count
                     summary = (
                         f"已启动繁衍任务 #{task['id']}（{task['name']}）"
+                        f"，{run_count} 台繁衍环境 / {out_count} 个输出目录"
                         + (f"，繁衍环境：{env_name}" if env_name else "")
                     )
                 else:

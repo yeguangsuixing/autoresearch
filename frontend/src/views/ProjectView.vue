@@ -88,7 +88,7 @@
           请先配置并保存繁衍命令后再新建任务。
         </p>
         <div v-if="breedingEnvs.length" style="margin-top: 8px" data-testid="breeding-env-list">
-          <small class="muted">已绑定繁衍环境（任务会分配到以下环境并行执行）：</small>
+          <small class="muted">已绑定繁衍环境（新建任务时可多选，多个环境会并行执行并各自输出目录）：</small>
           <div class="row" style="gap: 6px; flex-wrap: wrap; margin-top: 4px">
             <span v-for="e in breedingEnvs" :key="e.id" class="tag run" :data-testid="'breeding-env-item-' + e.id">
               {{ e.name }}（进行中 {{ breedingEnvRunning(e) }}）
@@ -106,7 +106,7 @@
             <span class="code-inline">{config}</span>
             <span class="code-inline">{blacklist}</span>
             <span class="code-inline">{quarantine}</span>
-            ；输入与输出均为目录。任务会分配到项目已绑定的繁衍环境；多绑定几台可并行提速，未指定环境时自动选择当前进行中任务最少的繁衍环境。
+            ；输入与输出均为目录。新建任务时可勾选一个或多个已绑定的繁衍环境，每个环境并行执行同一命令并各自输出目录；任务完成后所有成功输出目录都会自动登记为新的训练数据源。
           </small>
           <div class="form-grid" style="margin-top: 6px">
             <label style="grid-column: 1 / -1">
@@ -198,14 +198,47 @@
                 <div v-if="breedingTaskEnvLabel(t)" :data-testid="'breeding-task-env-' + t.id">
                   <span>繁衍环境</span><span>{{ breedingTaskEnvLabel(t) }}</span>
                 </div>
-                <div v-if="t.status === 'succeeded' && t.output_dir">
-                  <span>输出目录</span><span class="code-inline">{{ t.output_dir }}</span>
-                </div>
                 <div v-if="breedingSummaryText(t)">
                   <span>样本统计</span><span :data-testid="'breeding-task-summary-' + t.id">{{ breedingSummaryText(t) }}</span>
                 </div>
                 <div v-if="t.error">
                   <span>失败原因</span><span class="breeding-task-error" :data-testid="'breeding-task-error-' + t.id">{{ t.error }}</span>
+                </div>
+              </div>
+              <div v-if="breedingTaskOutputDirs(t).length" class="breeding-task-outputs" data-testid="breeding-task-outputs">
+                <span class="breeding-task-outputs-label">输出目录</span>
+                <div v-for="(dir, idx) in breedingTaskOutputDirs(t)" :key="dir + '-' + idx" class="breeding-task-output-row">
+                  <span class="code-inline" :data-testid="'breeding-task-output-' + idx">{{ dir }}</span>
+                </div>
+              </div>
+              <div v-if="breedingTaskRuns(t).length" class="breeding-task-runs" data-testid="breeding-task-runs">
+                <div v-for="r in breedingTaskRuns(t)" :key="r.id" class="breeding-run" :data-testid="'breeding-task-run-' + r.id">
+                  <div class="row" style="gap: 6px; flex-wrap: wrap; align-items: center">
+                    <b>{{ breedingRunEnvLabel(t, r) }}</b>
+                    <span
+                      class="tag breeding-status"
+                      :class="'is-' + r.status"
+                      :data-testid="'breeding-run-status-' + r.id"
+                    >{{ breedingStatusLabel(r.status) }}</span>
+                    <span v-if="r.is_registered" class="tag run" :data-testid="'breeding-run-version-' + r.id">
+                      {{ breedingRunRegisteredLabel(r) }}
+                    </span>
+                  </div>
+                  <div class="breeding-task-meta">
+                    <div v-if="r.status === 'succeeded' && r.output_dir">
+                      <span>输出目录</span><span class="code-inline" :data-testid="'breeding-run-output-' + r.id">{{ r.output_dir }}</span>
+                    </div>
+                    <div v-if="breedingRunSummaryText(r)">
+                      <span>样本统计</span><span :data-testid="'breeding-run-summary-' + r.id">{{ breedingRunSummaryText(r) }}</span>
+                    </div>
+                    <div v-if="r.error">
+                      <span>失败原因</span><span class="breeding-task-error" :data-testid="'breeding-run-error-' + r.id">{{ r.error }}</span>
+                    </div>
+                  </div>
+                  <details v-if="r.log_tail" style="margin-top: 4px" :data-testid="'breeding-run-log-' + r.id">
+                    <summary>日志末尾</summary>
+                    <pre class="plain">{{ r.log_tail }}</pre>
+                  </details>
                 </div>
               </div>
               <details v-if="t.log_tail" style="margin-top: 4px" :data-testid="'breeding-task-log-' + t.id">
@@ -667,17 +700,43 @@
       @closed="resetBreedingTaskForm"
     >
       <p class="muted" style="margin-top: 0">
-        基于选定的原始语料目录运行项目繁衍命令；成功后自动登记输出目录为新的训练数据源并生成新的数据版本 D。
+        基于选定的原始语料目录运行项目繁衍命令，可在多个繁衍环境上并行执行并各自输出目录；成功后自动登记所有成功输出目录为新的训练数据源并生成新的数据版本 D。
       </p>
-      <label>
-        繁衍环境（可选）
-        <select v-model="breedingEnvId" data-testid="breeding-env-select">
-          <option value="">自动分配（优先任务最少的繁衍环境）</option>
-          <option v-for="e in breedingEnvs" :key="e.id" :value="String(e.id)">
-            {{ e.name }} · {{ e.host }}（进行中 {{ breedingEnvRunning(e) }}）
-          </option>
-        </select>
-      </label>
+      <div class="breeding-env-picker">
+        <div class="between" style="gap: 8px">
+          <span>繁衍环境（可多选，至少选择一台；每个环境会并行执行并各自输出目录）</span>
+          <span class="row" style="gap: 4px">
+            <button
+              type="button"
+              class="link"
+              data-testid="breeding-env-select-all"
+              :disabled="breedingCreating"
+              @click="selectAllBreedingEnvs"
+            >全选</button>
+            <button
+              type="button"
+              class="link"
+              data-testid="breeding-env-clear-all"
+              :disabled="breedingCreating"
+              @click="clearBreedingEnvSelection"
+            >全不选</button>
+          </span>
+        </div>
+        <div v-if="breedingEnvChoices.length" class="breed-env-options" data-testid="breeding-env-options" style="margin-top: 4px">
+          <label v-for="e in breedingEnvChoices" :key="e.id" class="breed-env-option" :data-testid="'breeding-env-option-' + e.id">
+            <input
+              v-model="breedingEnvIds"
+              type="checkbox"
+              :value="e.id"
+              :disabled="breedingCreating"
+              :data-testid="'breeding-env-checkbox-' + e.id"
+              @change="breedingCreateError = ''"
+            />
+            <span>{{ e.name }} · {{ e.host }}（进行中 {{ breedingEnvRunning(e) }}）</span>
+          </label>
+        </div>
+        <p v-else class="muted" style="margin: 4px 0 0" data-testid="breeding-env-options-empty">暂无可选的繁衍环境</p>
+      </div>
       <label>
         原始语料目录
         <select v-model="breedingSourcePath" data-testid="breeding-source-select">
@@ -736,8 +795,11 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api, bindProjectBreedEnvs, bindProjectEnv, bindProjectTestEnv, checkProjectTests, deleteProjectTest, listTrainingEnvs } from '../api/client'
 import type {
   BreedingConfig,
+  DataBreedingEnv,
   DataBreedingResponse,
+  DataBreedingRun,
   DataBreedingTask,
+  DataBreedingTaskSummary,
   Project,
   ProjectTestsCheck,
   ProjectTestsCheckItem,
@@ -1194,7 +1256,7 @@ const breedingSaving = ref(false)
 const breedingConfigError = ref('')
 const breedingCancelId = ref<number | null>(null)
 const breedingTaskOpen = ref(false)
-const breedingEnvId = ref('')
+const breedingEnvIds = ref<number[]>([])
 const breedingSourcePath = ref('')
 const breedingSourceCustom = ref('')
 const breedingTaskName = ref('')
@@ -1276,6 +1338,36 @@ function applyBreedingResponse(res: any, opts: { syncForm?: boolean } = {}) {
 /** 项目已绑定的繁衍环境列表（缺省按 [] 处理；非 owner 后端返回 []） */
 const breedingEnvs = computed(() => breeding.value?.envs || [])
 
+/** 新建任务弹窗可选的繁衍环境：优先 envs，旧响应缺省 envs 时回退到 env */
+const breedingEnvChoices = computed<DataBreedingEnv[]>(() => {
+  if (breedingEnvs.value.length) return breedingEnvs.value
+  const e = breeding.value?.env
+  return e && typeof e === 'object' ? [e] : []
+})
+
+/** 新任务默认勾选全部已绑定繁衍环境 */
+function defaultBreedingEnvIds(): number[] {
+  const ids: number[] = []
+  const seen = new Set<number>()
+  for (const e of breedingEnvChoices.value) {
+    const id = Number(e?.id)
+    if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  return ids
+}
+
+function selectAllBreedingEnvs() {
+  breedingEnvIds.value = defaultBreedingEnvIds()
+  breedingCreateError.value = ''
+}
+
+function clearBreedingEnvSelection() {
+  breedingEnvIds.value = []
+}
+
 /** 是否已绑定繁衍环境：以 breeding.env_bound 为准（非 owner 不返回 envs 列表但仍返回 env_bound） */
 const breedingEnvBound = computed(() => {
   const b = breeding.value
@@ -1297,14 +1389,64 @@ const breedingEnvBadgeLabel = computed(() => {
   return '已绑定繁衍环境'
 })
 
+function breedingEnvNameById(id: number | null | undefined): string {
+  if (id === null || id === undefined) return ''
+  const found = breedingEnvChoices.value.find((e) => e.id === id)
+  if (found?.name) return found.name
+  return `环境 #${id}`
+}
+
+/** 任务级执行环境展示：env_names > runs 中的 env_name > 旧字段 env_name > env_id 匹配 > 环境 #id */
 function breedingTaskEnvLabel(t: DataBreedingTask): string {
+  const names = Array.isArray(t?.env_names)
+    ? t!.env_names!.map((n) => String(n ?? '').trim()).filter(Boolean)
+    : []
+  if (names.length) return names.join('、')
+  const runs = breedingTaskRuns(t)
+  const runNames = runs.map((r) => breedingRunEnvLabel(t, r)).filter(Boolean)
+  if (runNames.length) return runNames.join('、')
   const name = String(t?.env_name || '').trim()
   if (name) return name
   const id = t?.env_id
   if (id === null || id === undefined) return ''
-  const found = breedingEnvs.value.find((e) => e.id === id)
-  if (found?.name) return found.name
-  return `环境 #${id}`
+  return breedingEnvNameById(id)
+}
+
+function breedingTaskRuns(t: DataBreedingTask): DataBreedingRun[] {
+  return Array.isArray(t?.runs) ? t.runs.filter((r) => r && typeof r === 'object') : []
+}
+
+function breedingRunEnvLabel(t: DataBreedingTask, r: DataBreedingRun): string {
+  const name = String(r?.env_name || '').trim()
+  if (name) return name
+  const id = r?.env_id
+  if (id !== null && id !== undefined) return breedingEnvNameById(id)
+  return breedingTaskEnvLabel(t) || '未知环境'
+}
+
+function breedingRunRegisteredLabel(r: DataBreedingRun): string {
+  const v = r.dataset_version
+  return v !== null && v !== undefined && String(v) !== '' ? `已登记 D${v}` : '已登记'
+}
+
+function breedingTaskOutputDirs(t: DataBreedingTask): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (v: any) => {
+    const s = String(v ?? '').trim()
+    if (s && !seen.has(s)) {
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  if (Array.isArray(t?.output_dirs)) t!.output_dirs!.forEach(push)
+  if (!out.length) {
+    for (const r of breedingTaskRuns(t)) {
+      if (r.status === 'succeeded') push(r.output_dir)
+    }
+  }
+  if (!out.length && (t?.status === 'succeeded' || t?.status === 'partial')) push(t?.output_dir)
+  return out
 }
 
 const breedingHasActive = computed(() =>
@@ -1359,6 +1501,7 @@ function breedingStatusLabel(status: string): string {
     pending: '排队中',
     running: '运行中',
     succeeded: '已完成',
+    partial: '部分成功',
     failed: '失败',
     cancelled: '已取消',
   }
@@ -1374,14 +1517,52 @@ function breedingRegisteredLabel(t: DataBreedingTask): string {
   return v !== null && v !== undefined && String(v) !== '' ? `已登记 D${v}` : '已登记'
 }
 
-function breedingSummaryText(t: DataBreedingTask): string {
-  const s = t.summary
+function breedingSummaryTextFrom(s: DataBreedingTaskSummary | null | undefined): string {
   if (!s || typeof s !== 'object') return ''
   const parts: string[] = []
   if (s.kept !== null && s.kept !== undefined && Number.isFinite(Number(s.kept))) parts.push(`保留 ${Number(s.kept)}`)
   if (s.rejected !== null && s.rejected !== undefined && Number.isFinite(Number(s.rejected))) parts.push(`过滤 ${Number(s.rejected)}`)
   if (s.total !== null && s.total !== undefined && Number.isFinite(Number(s.total))) parts.push(`总计 ${Number(s.total)}`)
   return parts.join(' · ')
+}
+
+function breedingSummaryText(t: DataBreedingTask): string {
+  const own = breedingSummaryTextFrom(t?.summary)
+  if (own) return own
+  // 旧/简化响应缺省任务级 summary 时，用各 run 的 summary 聚合
+  const runs = breedingTaskRuns(t)
+  if (!runs.length) return ''
+  let kept = 0
+  let rejected = 0
+  let total = 0
+  let hasKept = false
+  let hasRejected = false
+  let hasTotal = false
+  for (const r of runs) {
+    const s = r.summary
+    if (!s || typeof s !== 'object') continue
+    if (s.kept !== null && s.kept !== undefined && Number.isFinite(Number(s.kept))) {
+      kept += Number(s.kept)
+      hasKept = true
+    }
+    if (s.rejected !== null && s.rejected !== undefined && Number.isFinite(Number(s.rejected))) {
+      rejected += Number(s.rejected)
+      hasRejected = true
+    }
+    if (s.total !== null && s.total !== undefined && Number.isFinite(Number(s.total))) {
+      total += Number(s.total)
+      hasTotal = true
+    }
+  }
+  const parts: string[] = []
+  if (hasKept) parts.push(`保留 ${kept}`)
+  if (hasRejected) parts.push(`过滤 ${rejected}`)
+  if (hasTotal) parts.push(`总计 ${total}`)
+  return parts.join(' · ')
+}
+
+function breedingRunSummaryText(r: DataBreedingRun): string {
+  return breedingSummaryTextFrom(r?.summary)
 }
 
 function breedingLines(text: string): string[] {
@@ -1502,7 +1683,7 @@ async function saveBreedingConfig() {
 }
 
 function resetBreedingTaskForm() {
-  breedingEnvId.value = ''
+  breedingEnvIds.value = []
   breedingSourcePath.value = ''
   breedingSourceCustom.value = ''
   breedingTaskName.value = ''
@@ -1514,7 +1695,35 @@ function resetBreedingTaskForm() {
 function openBreedingTaskDialog() {
   if (!breedingCanCreate.value) return
   resetBreedingTaskForm()
+  // 默认勾选全部已绑定繁衍环境（可取消勾选，至少保留一台）
+  breedingEnvIds.value = defaultBreedingEnvIds()
   breedingTaskOpen.value = true
+}
+
+/** 按 breeding.envs 的稳定顺序返回选中的环境 id */
+function selectedBreedingEnvIds(): number[] {
+  const chosen = new Set<number>()
+  for (const v of breedingEnvIds.value) {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0) chosen.add(n)
+  }
+  const ordered: number[] = []
+  for (const e of breedingEnvChoices.value) {
+    const id = Number(e?.id)
+    if (chosen.has(id)) {
+      chosen.delete(id)
+      ordered.push(id)
+    }
+  }
+  // 理论上不会出现不在可选列表里的 id，兜底保持顺序稳定
+  for (const v of breedingEnvIds.value) {
+    const n = Number(v)
+    if (chosen.has(n)) {
+      chosen.delete(n)
+      ordered.push(n)
+    }
+  }
+  return ordered
 }
 
 async function createBreedingTask() {
@@ -1522,6 +1731,11 @@ async function createBreedingTask() {
   const p = project.value
   if (!p) return
   breedingCreateError.value = ''
+  const envIds = selectedBreedingEnvIds()
+  if (!envIds.length) {
+    breedingCreateError.value = '请至少选择一个繁衍环境'
+    return
+  }
   const sourcePath = breedingEffectiveSource.value
   if (!sourcePath) {
     breedingCreateError.value = '请选择或填写原始语料目录'
@@ -1554,19 +1768,15 @@ async function createBreedingTask() {
     name?: string
     weight: number
     params: Record<string, any>
-    env_id?: number
+    env_ids: number[]
   } = {
     source_path: sourcePath,
     weight,
     params,
+    env_ids: envIds,
   }
   const name = breedingTaskName.value.trim()
   if (name) body.name = name
-  const envIdText = String(breedingEnvId.value || '').trim()
-  if (envIdText) {
-    const envId = Number(envIdText)
-    if (Number.isInteger(envId) && envId > 0) body.env_id = envId
-  }
   breedingCreating.value = true
   try {
     await api.post<DataBreedingTask>(`/projects/${p.id}/breeding/tasks`, body)
@@ -1974,6 +2184,38 @@ watch(
 .breeding-status.is-running {
   background: #e6eeff;
   color: #2455cc;
+}
+.breeding-task-outputs {
+  margin-top: 6px;
+  display: grid;
+  gap: 2px;
+}
+.breeding-task-outputs-label {
+  color: #6c7c90;
+  font-size: 12px;
+}
+.breeding-task-output-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.breeding-task-runs {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+.breeding-run {
+  border: 1px solid #e8eef6;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: #fff;
+  min-width: 0;
+}
+.breeding-env-picker {
+  margin-bottom: 10px;
+}
+.breeding-status.is-partial {
+  background: #fff0dd;
+  color: #b25e00;
 }
 .breeding-status.is-succeeded {
   background: #e6f7ef;

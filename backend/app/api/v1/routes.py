@@ -76,8 +76,10 @@ class BreedingTaskBody(BaseModel):
     weight: float | None = None
     category: str | None = None
     params: dict | None = None
-    # 可选：指定已绑定的繁衍环境 id；用 Any 接收，由服务层严格校验必须为整数（bool 不算）
+    # 可选：指定一个或多个已绑定的繁衍环境 id；用 Any 接收，由服务层严格校验
+    # （env_ids 必须为非空 list，元素为非 bool 正整数；同时传 env_id 时以 env_ids 为准）
     env_id: Any = None
+    env_ids: Any = None
 
 
 class BreedingEnvsBody(BaseModel):

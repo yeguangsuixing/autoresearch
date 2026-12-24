@@ -819,10 +819,34 @@ export interface DataBreedingTaskSummary {
   rejected?: number
   total?: number
   stats?: Record<string, any>
+  output_files?: string[]
   [key: string]: any
 }
 
-export type DataBreedingTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+export type DataBreedingTaskStatus = 'pending' | 'running' | 'succeeded' | 'partial' | 'failed' | 'cancelled' | string
+
+/** 单个繁衍环境上的一次执行（多环境任务每个环境一个 run） */
+export interface DataBreedingRun {
+  id: number
+  task_id: number
+  env_id: number | null
+  /** 执行该 run 的繁衍环境名称（后端返回，可为空） */
+  env_name?: string
+  status: DataBreedingTaskStatus
+  work_dir: string
+  output_dir: string
+  quarantine_dir?: string
+  remote_pid?: number | null
+  exit_code: number | null
+  summary: DataBreedingTaskSummary | null
+  error: string
+  log_tail: string
+  is_registered: boolean
+  dataset_version: number | null
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
 
 export interface DataBreedingTask {
   id: number
@@ -835,6 +859,14 @@ export interface DataBreedingTask {
   env_id: number | null
   /** 执行该任务的繁衍环境名称（前端补充显示用，可为空） */
   env_name?: string
+  /** 任务选择的繁衍环境 id 列表（旧响应缺省按 [] 处理） */
+  env_ids?: number[]
+  /** 任务选择的繁衍环境名称列表（旧响应缺省按 [] 处理） */
+  env_names?: string[]
+  /** 每个环境的执行明细（旧响应缺省按 [] 处理） */
+  runs?: DataBreedingRun[]
+  /** 成功 run 的输出目录列表（旧响应缺省按 [] 处理） */
+  output_dirs?: string[]
   category: string
   weight: number
   params: Record<string, any>

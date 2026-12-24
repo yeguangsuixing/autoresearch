@@ -76,8 +76,8 @@ def _ready_project(client, headers, *, name="繁衍项目", config=True):
     return project, env
 
 
-def _work_dir(pid, tid):
-    return f"/data/orbit/p{pid}/breed/{tid}"
+def _work_dir(pid, tid, env_id):
+    return f"/data/orbit/p{pid}/breed/{tid}/env-{env_id}"
 
 
 class FakeRemote:
@@ -92,6 +92,7 @@ class FakeRemote:
         self.launch_exit = 0
         self.launch_stdout = "launched\n"
         self.launch_error: Exception | None = None
+        self.launch_fail_hosts: set[str] = set()
         self.write_error: Exception | None = None
 
     # -- helpers -------------------------------------------------------------
@@ -142,6 +143,8 @@ class FakeRemote:
             if self.launch_error is not None:
                 raise self.launch_error
             work_dir = self._work_dir_of(command)
+            if getattr(target, "host", None) in self.launch_fail_hosts:
+                return remote_ssh.RemoteResult(1, "", "host unreachable")
             self.ensure(work_dir)
             return remote_ssh.RemoteResult(self.launch_exit, self.launch_stdout, "")
         if "kill -TERM" in command:
@@ -353,7 +356,7 @@ def test_start_task_writes_remote_files(client, app, fake, h_admin1):
     assert r.status_code == 201, r.text
     task = r.json()
     tid = task["id"]
-    work = _work_dir(pid, tid)
+    work = _work_dir(pid, tid, env["id"])
     assert task["status"] == "running"
     assert task["name"] == "繁衍-train"
     assert task["category"] == "图形"
@@ -364,15 +367,20 @@ def test_start_task_writes_remote_files(client, app, fake, h_admin1):
     assert task["output_dir"] == f"{work}/output"
     assert task["env_id"] == env["id"]
     assert task["env_name"] == "繁衍训练机"
+    assert task["env_ids"] == [env["id"]] and task["env_names"] == ["繁衍训练机"]
+    assert len(task["runs"]) == 1 and task["runs"][0]["env_id"] == env["id"]
+    assert task["runs"][0]["work_dir"] == work and task["runs"][0]["status"] == "running"
+    assert task["output_dirs"] == []
     assert task["is_registered"] is False and task["dataset_version"] is None
     assert task["started_at"] and task["finished_at"] is None
-    for key in ("output_dir", "work_dir", "env_id", "env_name", "category", "weight", "params", "summary",
-                "error", "log_tail", "exit_code", "created_at"):
+    for key in ("output_dir", "work_dir", "env_id", "env_name", "env_ids", "env_names", "runs", "output_dirs",
+                "category", "weight", "params", "summary", "error", "log_tail", "exit_code", "created_at"):
         assert key in task
 
     # config.json
     config = json.loads(fake.files[f"{work}/config.json"].decode())
     assert config["task_id"] == tid and config["project_id"] == pid
+    assert config["env_id"] == env["id"] and config["env_name"] == "繁衍训练机"
     assert config["input_dir"] == "/data/train" and config["source_path"] == "/data/train"
     assert config["output_dir"] == f"{work}/output"
     assert config["quarantine_dir"] == f"{work}/quarantine"
@@ -407,13 +415,19 @@ def test_start_task_writes_remote_files(client, app, fake, h_admin1):
     # manifest.json
     manifest = json.loads(fake.files[f"{work}/manifest.json"].decode())
     assert manifest["task_id"] == tid and manifest["command"] == COMMAND
+    assert manifest["env_id"] == env["id"] and manifest["env_name"] == "繁衍训练机"
     assert manifest["blacklist"]["entries_count"] == 2 and manifest["blacklist"]["paths_count"] == 1
     assert manifest["input_dir"] == "/data/train" and manifest["output_dir"] == f"{work}/output"
 
     # 审计日志与列表
     assert "project.breeding.start" in _audit_actions(app)
+    with app.state.session_factory() as db:
+        log = db.scalars(
+            select(AuditLog).where(AuditLog.action == "project.breeding.start").order_by(AuditLog.id.desc())
+        ).first()
+        assert log.detail["env_ids"] == [env["id"]] and log.detail["run_count"] == 1
     listing = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
-    assert listing["tasks"][0]["id"] == tid
+    assert listing["tasks"][0]["id"] == tid and len(listing["tasks"][0]["runs"]) == 1
     got = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
     assert got["id"] == tid and got["status"] == "running"
 
@@ -761,6 +775,9 @@ def test_old_db_gets_breeding_config_column(tmp_path):
     assert "breed_env_ids" in cols
     tables = set(inspect(engine).get_table_names())
     assert "data_breeding_tasks" in tables
+    assert "data_breeding_runs" in tables
+    task_cols = {c["name"] for c in inspect(engine).get_columns("data_breeding_tasks")}
+    assert "env_ids" in task_cols
     assert "breed_env_ids" in {c.name for c in Project.__table__.columns}
     assert "breed_env_ids" in {c.name for c in ConversationDraft.__table__.columns}
 
@@ -893,9 +910,10 @@ def test_multiple_breeding_envs_auto_balance(client, app, fake, h_admin1):
     assert [t["env_id"] for t in tasks] == [ids[0], ids[1], ids[2], ids[0]]
     assert [t["env_name"] for t in tasks] == ["繁衍机 1", "繁衍机 2", "繁衍机 3", "繁衍机 1"]
     for t, env in zip(tasks, [envs[0], envs[1], envs[2], envs[0]]):
-        work = f"{env['remote_root']}/p{pid}/breed/{t['id']}"
+        work = f"{env['remote_root']}/p{pid}/breed/{t['id']}/env-{env['id']}"
         assert t["work_dir"] == work and t["output_dir"] == f"{work}/output"
         assert f"{work}/config.json" in fake.files and f"{work}/run.sh" in fake.files
+        assert t["env_ids"] == [env["id"]] and len(t["runs"]) == 1
 
     view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
     assert view["env_bound"] is True
@@ -921,7 +939,8 @@ def test_start_with_explicit_env_id_and_invalid(client, app, fake, h_admin1, h_a
     assert r.status_code == 201, r.text
     task = r.json()
     assert task["env_id"] == envs[2]["id"] and task["env_name"] == "繁衍机 3"
-    assert task["work_dir"] == f"/data/orbit-c/p{pid}/breed/{task['id']}"
+    assert task["env_ids"] == [envs[2]["id"]] and len(task["runs"]) == 1
+    assert task["work_dir"] == f"/data/orbit-c/p{pid}/breed/{task['id']}/env-{envs[2]['id']}"
     assert f"{task['work_dir']}/config.json" in fake.files
 
     baseline = len(fake.files)
@@ -1208,7 +1227,8 @@ def test_shared_breeding_env_across_projects(client, app, fake, h_admin1):
     assert r.status_code == 201, r.text
     t1 = r.json()
     assert t1["env_id"] == env_a["id"] and t1["status"] == "running"
-    assert t1["work_dir"] == f"/data/orbit-a/p{pid1}/breed/{t1['id']}"
+    assert t1["work_dir"] == f"/data/orbit-a/p{pid1}/breed/{t1['id']}/env-{env_a['id']}"
+    assert t1["env_ids"] == [env_a["id"]] and len(t1["runs"]) == 1
 
     # P2 视角：envA.running 计入 P1 的全局活跃任务，envB.running=0；不返回/泄露 P1 任务
     r2 = client.get(f"/api/v1/projects/{pid2}/breeding", headers=h_admin1)
@@ -1224,7 +1244,8 @@ def test_shared_breeding_env_across_projects(client, app, fake, h_admin1):
     assert r.status_code == 201, r.text
     t2 = r.json()
     assert t2["env_id"] == env_b["id"] and t2["env_name"] == "共用繁衍机 B"
-    assert t2["work_dir"] == f"/data/orbit-b/p{pid2}/breed/{t2['id']}"
+    assert t2["env_ids"] == [env_b["id"]] and len(t2["runs"]) == 1
+    assert t2["work_dir"] == f"/data/orbit-b/p{pid2}/breed/{t2['id']}/env-{env_b['id']}"
     view2 = client.get(f"/api/v1/projects/{pid2}/breeding", headers=h_admin1).json()
     assert [e["running"] for e in view2["envs"]] == [1, 1]
     assert [t["id"] for t in view2["tasks"]] == [t2["id"]]
@@ -1249,3 +1270,441 @@ def test_shared_breeding_env_across_projects(client, app, fake, h_admin1):
         body = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
         assert body["breed_env_ids"] == [env_b["id"]]
         assert [e["id"] for e in body["breed_envs"]] == [env_b["id"]]
+
+
+# ---------------------------------------------------------------- 多环境并行（多 run 模型）
+def _multi_project(client, headers, *, name="多环境任务项目", count=3):
+    project = create_project(client, headers, name=name)
+    pid = project["id"]
+    envs = _create_multi_envs(client, headers, count=count)
+    _bind_env(client, headers, pid, [e["id"] for e in envs])
+    _put_config(client, headers, pid)
+    return project, envs
+
+
+def test_start_multi_env_task_creates_independent_runs(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="多环境启动项目", count=3)
+    pid = project["id"]
+    order = [envs[2]["id"], envs[0]["id"]]  # 提交顺序与项目绑定顺序不同
+    r = _start(client, h_admin1, pid, env_ids=order, name="多机任务", weight=1.2, params={"k": 1})
+    assert r.status_code == 201, r.text
+    task = r.json()
+    tid = task["id"]
+    assert task["status"] == "running"
+    assert task["env_ids"] == order
+    assert task["env_names"] == ["繁衍机 3", "繁衍机 1"]
+    assert task["env_name"] == "繁衍机 3、繁衍机 1"
+    assert task["env_id"] == order[0]
+    assert len(task["runs"]) == 2
+    assert [run["env_id"] for run in task["runs"]] == order
+    assert [run["env_name"] for run in task["runs"]] == ["繁衍机 3", "繁衍机 1"]
+    assert all(run["status"] == "running" and run["started_at"] for run in task["runs"])
+    assert task["output_dirs"] == []
+    env_by_id = {e["id"]: e for e in envs}
+    works = []
+    for run, env in zip(task["runs"], [env_by_id[i] for i in order]):
+        work = f"{env['remote_root']}/p{pid}/breed/{tid}/env-{env['id']}"
+        works.append(work)
+        assert run["work_dir"] == work
+        assert run["output_dir"] == f"{work}/output"
+        assert run["quarantine_dir"] == f"{work}/quarantine"
+        assert fake.status[work]["alive"] is True
+        for fname in ("config.json", "blacklist.json", "blacklist.txt", "manifest.json", "run.sh"):
+            assert f"{work}/{fname}" in fake.files
+        cfg = json.loads(fake.files[f"{work}/config.json"].decode())
+        assert cfg["env_id"] == env["id"] and cfg["env_name"] == env["name"]
+        assert cfg["output_dir"] == run["output_dir"] and cfg["params"] == {"k": 1}
+        assert cfg["task_id"] == tid and cfg["run_id"] == run["id"]
+        script = fake.files[f"{work}/run.sh"].decode()
+        assert f"--output {work}/output" in script and f"--quarantine {work}/quarantine" in script
+        manifest = json.loads(fake.files[f"{work}/manifest.json"].decode())
+        assert manifest["env_id"] == env["id"] and manifest["run_id"] == run["id"]
+    assert len(set(works)) == 2  # 每个环境独立工作目录
+    assert task["work_dir"] == works[0] and task["output_dir"] == f"{works[0]}/output"
+
+    # GET /breeding：每台环境 running 各计 1（跨任务按 run 聚合）
+    view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
+    assert [e["running"] for e in view["envs"]] == [1, 0, 1]
+    assert view["tasks"][0]["id"] == tid and len(view["tasks"][0]["runs"]) == 2
+    got = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert got["env_ids"] == order and len(got["runs"]) == 2
+    with app.state.session_factory() as db:
+        log = db.scalars(
+            select(AuditLog).where(AuditLog.action == "project.breeding.start").order_by(AuditLog.id.desc())
+        ).first()
+        assert log.detail["env_ids"] == order and log.detail["run_count"] == 2
+
+
+def test_multi_env_task_success_registers_all_outputs_once(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="多环境成功项目", count=3)
+    pid = project["id"]
+    order = [envs[0]["id"], envs[1]["id"], envs[2]["id"]]
+    task = _start(client, h_admin1, pid, env_ids=order, name="多机繁衍", category="语音", weight=2.0).json()
+    tid = task["id"]
+    for i, run in enumerate(task["runs"]):
+        work, out = run["work_dir"], run["output_dir"]
+        fake.set_status(work, exit=0, alive=False)
+        fake.put_file(f"{out}/s{i}.wav", f"RIFF{i}".encode())
+        fake.put_file(
+            f"{out}/result.json",
+            json.dumps({"kept": 1, "rejected": i, "total": 1 + i, "stats": {"env": i}}),
+        )
+        fake.put_file(f"{work}/breed.log", f"done {i}\n".encode())
+    _poll(app)
+
+    row = _task(app, tid)
+    assert row["status"] == "succeeded", row
+    assert row["summary"]["kept"] == 3 and row["summary"]["rejected"] == 3 and row["summary"]["total"] == 6
+    assert row["summary"]["output_files"] == 6  # 每个目录 1 wav + 1 result.json = 2 个文件，共 3 台
+    assert row["is_registered"] is True and row["dataset_version"] == 2
+
+    detail = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert detail["status"] == "succeeded"
+    assert detail["output_dirs"] == [r["output_dir"] for r in detail["runs"]]
+    assert all(r["status"] == "succeeded" for r in detail["runs"])
+    assert all(r["is_registered"] is True and r["dataset_version"] == 2 for r in detail["runs"])
+    expected_dirs = [
+        {"env_id": r["env_id"], "env_name": r["env_name"], "output_dir": r["output_dir"], "summary": r["summary"]}
+        for r in detail["runs"]
+    ]
+    assert detail["summary"]["dirs"] == expected_dirs
+    assert detail["summary"]["outputs"] == expected_dirs
+    assert [x["env_id"] for x in detail["summary"]["dirs"]] == order
+
+    # 只生成一个新的数据版本 D2，每个成功输出各追加一行
+    dto = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto["dataset_version"] == 2
+    rows = dto["dataset"]["rows"]
+    assert len(rows) == 2 + 3
+    new_rows = rows[-3:]
+    assert [r[2] for r in new_rows] == [r["output_dir"] for r in detail["runs"]]
+    assert len({r[0] for r in new_rows}) == 3  # 名称唯一
+    for r, run in zip(new_rows, detail["runs"]):
+        assert r[0] == f"多机繁衍 · {run['env_name']}"
+        assert r[1] == "语音" and r[3] == 2.0 and r[4] == 1
+        assert "繁衍生成" in r[5] and f"#{tid}" in r[5] and run["env_name"] in r[5] and "/data/train" in r[5]
+    with app.state.session_factory() as db:
+        versions = db.scalars(
+            select(ProjectConfigVersion).where(ProjectConfigVersion.project_id == pid).order_by(ProjectConfigVersion.version)
+        ).all()
+        assert [v.version for v in versions] == [1, 2]
+        assert len(versions[-1].dataset["rows"]) == 5
+    for run in detail["runs"]:
+        manifest = json.loads(fake.files[f"{run['work_dir']}/manifest.json"].decode())
+        assert manifest["status"] == "succeeded" and manifest["is_registered"] is True
+        assert manifest["dataset_version"] == 2
+
+    # 重复轮询 / 重复登记幂等：不追加行、不生成新版本
+    _poll(app)
+    assert client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()["dataset_version"] == 2
+    with app.state.session_factory() as db:
+        t = db.get(DataBreedingTask, tid)
+        p = db.get(Project, pid)
+        assert data_breeding._register_output(db, t, p) == "existing"
+        db.commit()
+        ver = db.get(ProjectConfigVersion, p.current_version_id)
+        assert ver.version == 2 and len(ver.dataset["rows"]) == 5
+
+
+def test_multi_env_partial_and_all_failed(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="多环境部分失败项目", count=2)
+    pid = project["id"]
+    order = [e["id"] for e in envs]
+    task = _start(client, h_admin1, pid, env_ids=order, name="部分任务").json()
+    tid = task["id"]
+    ok_run, bad_run = task["runs"]
+    fake.set_status(ok_run["work_dir"], exit=0, alive=False)
+    fake.put_file(f"{ok_run['output_dir']}/ok.wav", b"ok")
+    fake.set_status(bad_run["work_dir"], exit=3, alive=False)
+    fake.put_file(f"{bad_run['work_dir']}/breed.log", b"boom failure\n")
+    _poll(app)
+
+    detail = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert detail["status"] == "partial" and detail["finished_at"] is not None
+    assert detail["is_registered"] is True and detail["dataset_version"] == 2
+    ok_dto, bad_dto = detail["runs"]
+    assert ok_dto["status"] == "succeeded" and ok_dto["is_registered"] is True and ok_dto["dataset_version"] == 2
+    assert bad_dto["status"] == "failed" and bad_dto["is_registered"] is False and bad_dto["dataset_version"] is None
+    assert bad_dto["exit_code"] == 3
+    assert "退出码 3" in bad_dto["error"] and "boom failure" in bad_dto["error"]
+    assert "boom failure" in bad_dto["log_tail"]
+    assert "繁衍机 2" in detail["error"] and "退出码 3" in detail["error"]
+    assert detail["output_dirs"] == [ok_run["output_dir"]]
+    dto = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto["dataset_version"] == 2 and len(dto["dataset"]["rows"]) == 3
+    assert dto["dataset"]["rows"][-1][2] == ok_run["output_dir"]
+    assert bad_run["output_dir"] not in json.dumps(dto["dataset"]["rows"])
+
+    # 全部失败 -> failed，不生成新 D 版本
+    task2 = _start(client, h_admin1, pid, env_ids=order, name="全败任务").json()
+    tid2 = task2["id"]
+    for run in task2["runs"]:
+        fake.set_status(run["work_dir"], exit=1, alive=False)
+        fake.put_file(f"{run['work_dir']}/breed.log", b"all fail\n")
+    _poll(app)
+    d2 = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid2}", headers=h_admin1).json()
+    assert d2["status"] == "failed"
+    assert d2["is_registered"] is False and d2["dataset_version"] is None
+    assert all(r["status"] == "failed" and not r["is_registered"] for r in d2["runs"])
+    assert "繁衍机 1" in d2["error"] and "繁衍机 2" in d2["error"]
+    dto2 = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto2["dataset_version"] == 2 and len(dto2["dataset"]["rows"]) == 3
+
+
+def test_cancel_multi_env_partial_and_all_cancelled(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="多环境取消项目", count=2)
+    pid = project["id"]
+    order = [e["id"] for e in envs]
+
+    # 先成功一台，另一台仍在跑：不提前登记；取消后 -> partial 并登记成功输出
+    task = _start(client, h_admin1, pid, env_ids=order, name="取消部分").json()
+    tid = task["id"]
+    ok_run, run_run = task["runs"]
+    fake.set_status(ok_run["work_dir"], exit=0, alive=False)
+    fake.put_file(f"{ok_run['output_dir']}/x.wav", b"x")
+    _poll(app)
+    mid = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert mid["status"] == "running" and mid["is_registered"] is False
+    assert client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()["dataset_version"] == 1
+    fake.set_status(run_run["work_dir"], alive=True, pid=777)
+
+    r = client.post(f"/api/v1/projects/{pid}/breeding/tasks/{tid}/cancel", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "partial"
+    assert body["runs"][0]["status"] == "succeeded" and body["runs"][0]["is_registered"] is True
+    assert body["runs"][1]["status"] == "cancelled" and body["runs"][1]["is_registered"] is False
+    assert body["is_registered"] is True and body["dataset_version"] == 2
+    assert len(fake.kill_commands) == 1
+    assert "orbit.cancelled" in fake.kill_commands[0] and "kill -TERM" in fake.kill_commands[0]
+    dto = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto["dataset_version"] == 2 and len(dto["dataset"]["rows"]) == 3
+    assert dto["dataset"]["rows"][-1][2] == ok_run["output_dir"]
+    assert client.post(f"/api/v1/projects/{pid}/breeding/tasks/{tid}/cancel", headers=h_admin1).status_code == 409
+
+    # 全部 running 取消 -> cancelled，不登记
+    task2 = _start(client, h_admin1, pid, env_ids=order, name="全取消").json()
+    tid2 = task2["id"]
+    for run in task2["runs"]:
+        fake.set_status(run["work_dir"], alive=True, pid=888)
+    before_kills = len(fake.kill_commands)
+    r2 = client.post(f"/api/v1/projects/{pid}/breeding/tasks/{tid2}/cancel", headers=h_admin1)
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["status"] == "cancelled"
+    assert all(run["status"] == "cancelled" for run in b2["runs"])
+    assert b2["is_registered"] is False and b2["dataset_version"] is None
+    assert len(fake.kill_commands) - before_kills == 2
+    dto2 = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto2["dataset_version"] == 2 and len(dto2["dataset"]["rows"]) == 3
+    assert client.post(f"/api/v1/projects/{pid}/breeding/tasks/{tid2}/cancel", headers=h_admin1).status_code == 409
+
+
+def test_start_env_ids_validation_and_precedence(client, app, fake, h_admin1, h_admin2):
+    project = create_project(client, h_admin1, name="多环境校验项目")
+    pid = project["id"]
+    envs = _create_multi_envs(client, h_admin1)
+    extra = _create_env(client, h_admin1, name="未绑定繁衍机", host="10.0.9.1", remote_root="/data/orbit-x")
+    foreign = _create_env(client, h_admin2, name="他人繁衍机", host="10.0.9.2", remote_root="/data/orbit-y")
+    _bind_env(client, h_admin1, pid, [e["id"] for e in envs])
+    _put_config(client, h_admin1, pid)
+    baseline_files = len(fake.files)
+
+    bad_payloads = [
+        [], True, 1, "1", {"a": 1}, [True], ["1"], [1.5], [0], [-1],
+        [envs[0]["id"], extra["id"]], [envs[0]["id"], foreign["id"]], [envs[0]["id"], 999999],
+    ]
+    for bad in bad_payloads:
+        r = _start(client, h_admin1, pid, env_ids=bad)
+        assert r.status_code == 422, (bad, r.text)
+    r = _start(client, h_admin1, pid, env_ids=[])
+    assert "请至少选择一个繁衍环境" in r.json()["detail"]
+    assert len(fake.files) == baseline_files  # 失败请求不写远端文件
+    with app.state.session_factory() as db:
+        assert db.scalars(select(DataBreedingTask)).all() == []
+
+    # env_id 与 env_ids 同时传：以 env_ids 为准；去重保持提交顺序
+    r = _start(
+        client, h_admin1, pid, env_id=envs[0]["id"],
+        env_ids=[envs[1]["id"], envs[1]["id"], envs[2]["id"]],
+    )
+    assert r.status_code == 201, r.text
+    task = r.json()
+    assert task["env_ids"] == [envs[1]["id"], envs[2]["id"]]
+    assert [run["env_id"] for run in task["runs"]] == [envs[1]["id"], envs[2]["id"]]
+    assert task["env_id"] == envs[1]["id"]  # 兼容字段 = 第一条 run
+
+    # env_ids 为 null / 不传时仍按全局活跃 run 最少自动选一台
+    # 当前 active 计数：e1=1, e2=1, e0=0 -> 自动选 e0
+    r = _start(client, h_admin1, pid, name="自动选一", env_ids=None)
+    assert r.status_code == 201, r.text
+    assert r.json()["env_ids"] == [envs[0]["id"]]
+    # 此时三台各 1 -> 并列按绑定顺序选 e0
+    r = _start(client, h_admin1, pid, name="自动选二")
+    assert r.status_code == 201, r.text
+    assert r.json()["env_ids"] == [envs[0]["id"]]
+    view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
+    assert [e["running"] for e in view["envs"]] == [2, 1, 1]
+
+
+def test_prune_quarantine_per_run_multi_env(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="多环境清理项目", count=3)
+    pid = project["id"]
+    _put_config(client, h_admin1, pid, quarantine_retention_days=0)
+    task = _start(client, h_admin1, pid, env_ids=[e["id"] for e in envs], name="多机清理").json()
+    tid = task["id"]
+    for i, run in enumerate(task["runs"]):
+        fake.put_file(f"{run['quarantine_dir']}/bad{i}.wav", b"bad")
+        fake.put_file(f"{run['output_dir']}/keep{i}.wav", b"keep")
+    outside = "/etc/quarantine"
+    fake.put_file(f"{outside}/x", b"x")
+    with app.state.session_factory() as db:
+        t = db.get(DataBreedingTask, tid)
+        old = utcnow() - timedelta(days=10)
+        t.status = "succeeded"
+        t.finished_at = old
+        for i, r in enumerate(t.runs):
+            r.status = "succeeded"
+            r.finished_at = old
+            if i == 2:
+                r.quarantine_dir = outside
+        db.commit()
+
+    # 0 天永久保留
+    with app.state.session_factory() as db:
+        assert data_breeding.prune_quarantines(db, app.state.settings) == 0
+    assert fake.removed == [] and f"{outside}/x" in fake.files
+
+    # 7 天到期：按 run 清理，仅删除 work_dir 下的 quarantine；越界路径不删
+    _put_config(client, h_admin1, pid, quarantine_retention_days=7)
+    with app.state.session_factory() as db:
+        assert data_breeding.prune_quarantines(db, app.state.settings) == 2
+    assert sorted(fake.removed) == sorted([task["runs"][0]["quarantine_dir"], task["runs"][1]["quarantine_dir"]])
+    for i, run in enumerate(task["runs"]):
+        assert f"{run['output_dir']}/keep{i}.wav" in fake.files
+        if i < 2:
+            assert f"{run['quarantine_dir']}/bad{i}.wav" not in fake.files
+    assert f"{outside}/x" in fake.files
+    with app.state.session_factory() as db:
+        t = db.get(DataBreedingTask, tid)
+        assert t.runs[0].quarantine_pruned_at is not None and t.runs[1].quarantine_pruned_at is not None
+        assert t.runs[2].quarantine_pruned_at is None
+        assert t.quarantine_pruned_at is not None
+    # 再次清理不重复删除
+    fake.removed.clear()
+    with app.state.session_factory() as db:
+        assert data_breeding.prune_quarantines(db, app.state.settings) == 0
+    assert fake.removed == []
+
+
+def test_coordinator_breeding_tools_multi_env_ids(client, app, fake, h_admin1):
+    project = create_project(client, h_admin1, name="工具多机繁衍项目")
+    pid = project["id"]
+    goal = create_goal(client, h_admin1, pid)
+    gid = goal["id"]
+    envs = _create_multi_envs(client, h_admin1)
+    _bind_env(client, h_admin1, pid, [e["id"] for e in envs])
+    _put_config(client, h_admin1, pid)
+
+    with app.state.session_factory() as db:
+        user = db.get(User, _me_id(client, h_admin1))
+        start_fn = next(
+            t["function"] for t in coordinator_tools.TOOLS if t["function"]["name"] == "start_data_breeding"
+        )
+        props = start_fn["parameters"]["properties"]
+        assert props["env_id"]["type"] == "integer"
+        assert props["env_ids"]["type"] == "array" and props["env_ids"]["items"]["type"] == "integer"
+        assert "多个" in start_fn["description"] and "自动登记" in start_fn["description"]
+
+        order = [envs[2]["id"], envs[0]["id"]]
+        ok, summary, body = coordinator_tools.execute(
+            db, user, gid, "start_data_breeding",
+            {"source_path": "/data/train", "name": "工具多机", "env_ids": order},
+            settings=app.state.settings,
+        )
+        assert ok, summary
+        assert "2 台繁衍环境" in summary and "2 个输出目录" in summary
+        task = json.loads(body)
+        assert task["env_ids"] == order and [r["env_id"] for r in task["runs"]] == order
+
+        ok, _summary, body = coordinator_tools.execute(db, user, gid, "list_data_breeding", {})
+        assert ok
+        data = json.loads(body)
+        item = data["tasks"][0]
+        assert item["id"] == task["id"]
+        assert item["env_ids"] == order and item["env_names"] == ["繁衍机 3", "繁衍机 1"]
+        assert len(item["runs"]) == 2 and [r["env_id"] for r in item["runs"]] == order
+        assert item["output_dirs"] == []
+        assert "dataset_version" in item and "summary" in item
+
+
+def test_multi_env_partial_launch_failure_continues_others(client, app, fake, h_admin1):
+    project, envs = _multi_project(client, h_admin1, name="部分启动失败项目", count=2)
+    pid = project["id"]
+    order = [envs[0]["id"], envs[1]["id"]]
+    fake.launch_fail_hosts.add(envs[0]["host"])
+    r = _start(client, h_admin1, pid, env_ids=order, name="部分启动")
+    assert r.status_code == 201, r.text
+    task = r.json()
+    assert task["status"] == "running"  # 一台启动失败，其余仍继续启动
+    assert task["runs"][0]["status"] == "failed"
+    assert "启动远端繁衍任务失败" in task["runs"][0]["error"]
+    assert task["runs"][1]["status"] == "running"
+    assert task["env_ids"] == order
+    assert "繁衍机 1" in task["error"] and "启动" in task["error"]
+    assert task["is_registered"] is False
+    ok = task["runs"][1]
+    fake.set_status(ok["work_dir"], exit=0, alive=False)
+    fake.put_file(f"{ok['output_dir']}/good.wav", b"g")
+    _poll(app)
+    detail = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{task['id']}", headers=h_admin1).json()
+    assert detail["status"] == "partial"
+    assert detail["runs"][0]["status"] == "failed" and detail["runs"][0]["is_registered"] is False
+    assert detail["runs"][1]["status"] == "succeeded" and detail["runs"][1]["is_registered"] is True
+    assert detail["output_dirs"] == [ok["output_dir"]]
+    dto = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()
+    assert dto["dataset_version"] == 2 and len(dto["dataset"]["rows"]) == 3
+    assert dto["dataset"]["rows"][-1][2] == ok["output_dir"]
+
+
+def test_legacy_task_without_runs_dto_and_poll(client, app, fake, h_admin1):
+    project, env = _ready_project(client, h_admin1, name="旧任务兼容项目")
+    pid = project["id"]
+    work = f"/data/orbit/p{pid}/breed/99"
+    out = f"{work}/output"
+    with app.state.session_factory() as db:
+        p = db.get(Project, pid)
+        now = utcnow()
+        t = DataBreedingTask(
+            firm_id=p.firm_id, project_id=pid, user_id=p.owner_id, env_id=env["id"],
+            name="旧任务", status="running", source_path="/data/train",
+            category="图形", weight=1.0, params={},
+            work_dir=work, output_dir=out, quarantine_dir=f"{work}/quarantine",
+            created_at=now, started_at=now, error="", log_tail="",
+        )
+        db.add(t)
+        db.commit()
+        tid = t.id
+
+    # DTO 合成 run（不写库）
+    got = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert got["status"] == "running" and got["env_ids"] == [env["id"]]
+    assert got["env_names"] == ["繁衍训练机"] and len(got["runs"]) == 1
+    r0 = got["runs"][0]
+    assert r0["id"] == 0 and r0["env_id"] == env["id"] and r0["work_dir"] == work and r0["output_dir"] == out
+    view = client.get(f"/api/v1/projects/{pid}/breeding", headers=h_admin1).json()
+    assert len(view["tasks"][0]["runs"]) == 1
+    with app.state.session_factory() as db:
+        assert db.get(DataBreedingTask, tid).runs == []
+
+    # 轮询补建 run 并按旧工作目录完成自动登记
+    fake.set_status(work, exit=0, alive=False)
+    fake.put_file(f"{out}/legacy.wav", b"L")
+    fake.put_file(f"{out}/result.json", json.dumps({"kept": 1, "total": 1}))
+    _poll(app)
+    row = _task(app, tid)
+    assert row["status"] == "succeeded" and row["is_registered"] is True and row["dataset_version"] == 2
+    got2 = client.get(f"/api/v1/projects/{pid}/breeding/tasks/{tid}", headers=h_admin1).json()
+    assert len(got2["runs"]) == 1 and got2["runs"][0]["id"] > 0 and got2["runs"][0]["status"] == "succeeded"
+    rows = client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()["dataset"]["rows"]
+    assert len(rows) == 3 and rows[-1][0] == "旧任务" and rows[-1][2] == out
