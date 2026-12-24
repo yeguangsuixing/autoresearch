@@ -7,8 +7,9 @@ import httpx
 import pytest
 
 from app.core.config import Settings
+from app.models import Project
 from app.services import chat_runtime
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool
 
 
@@ -447,9 +448,33 @@ def test_draft_post_stream_while_active_enqueues(client, h_admin1, app, install_
 
 
 # ---------- 协调者对话：排队消息 ----------
-def test_coordinator_queued_message_during_tool_round(client, h_admin1, app):
+def test_coordinator_queued_message_during_tool_round(client, h_admin1, app, monkeypatch):
+    from app.services import remote_ssh
+
+    monkeypatch.setattr(remote_ssh, "stat", lambda target, path: {"is_dir": True, "size": 0, "mtime": 1.0})
+    monkeypatch.setattr(remote_ssh, "listdir", lambda target, path: [])
+    monkeypatch.setattr(
+        remote_ssh, "run",
+        lambda target, command, *, timeout=20.0, max_output=200_000: remote_ssh.RemoteResult(
+            0, "hello-queue\n", "", "SHA256:FP"
+        ),
+    )
     configure_agent(client, h_admin1)
-    _, g = _goal(client, h_admin1, "协调排队工具项目")
+    p = create_project(client, h_admin1, name="协调排队工具项目")
+    r = client.post("/api/v1/training-envs", headers=h_admin1, json={
+        "name": "A100 训练机", "host": "10.0.0.5", "port": 2222, "username": "trainer",
+        "auth_type": "password", "password": "s3cret-pw!", "remote_root": "/data/orbit",
+        "reference_dir": "/data/ref-project", "max_parallel": 2,
+    })
+    assert r.status_code == 200, r.text
+    r = client.put(f"/api/v1/projects/{p['id']}/training-env", headers=h_admin1, json={"env_id": r.json()["id"]})
+    assert r.status_code == 200, r.text
+    # 真实派发要求训练契约已校验通过；门禁本身由 test_contract_gate.py 覆盖
+    with client.app.state.session_factory() as db:
+        mark_contract_ok(db.get(Project, p["id"]), r.json()["env_id"])
+        db.commit()
+    g = create_goal(client, h_admin1, p["id"], name="协调排队工具项目目标", target=[99.9, None, None], concurrency=1)
+    assert client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1).status_code == 200
     gid = g["id"]
     calls = []
     queued = {}

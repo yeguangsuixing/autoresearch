@@ -5,7 +5,8 @@ import time
 
 import httpx
 
-from tests.conftest import configure_agent, create_goal, create_project
+from app.models import Project
+from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 
 
 def _detail(client, headers, goal_id):
@@ -164,12 +165,46 @@ def test_coordinator_chat_offline_and_permissions(client, h_admin1, h_member1):
     assert r.status_code == 403
 
 
-def test_coordinator_chat_with_model_and_tools(client, h_admin1, app, tmp_path):
-    train = tmp_path / "train_proj"
-    train.mkdir()
-    (train / "train.py").write_text("print('train')\n", encoding="utf-8")
-    configure_agent(client, h_admin1, workspace_root=str(train))
+def _bind_training_env(client, headers, project_id, monkeypatch):
+    """绑定一个远端训练环境并 mock remote_ssh（协调者不再读取平台本机目录）。"""
+    from app.services import remote_ssh
+
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_stat(target, path):
+        calls.append(("stat", target.host, path))
+        return {"is_dir": True, "size": 0, "mtime": 1.0}
+
+    def fake_listdir(target, path):
+        calls.append(("listdir", target.host, path))
+        return [{"name": "train.py", "is_dir": False, "size": 10}]
+
+    def fake_run(target, command, *, timeout=20.0, max_output=200_000):
+        calls.append(("run", target.host, command))
+        return remote_ssh.RemoteResult(0, "chat-bash-ok\n", "", "SHA256:FP")
+
+    monkeypatch.setattr(remote_ssh, "stat", fake_stat)
+    monkeypatch.setattr(remote_ssh, "listdir", fake_listdir)
+    monkeypatch.setattr(remote_ssh, "run", fake_run)
+    r = client.post("/api/v1/training-envs", headers=headers, json={
+        "name": "A100 训练机", "host": "10.0.0.5", "port": 2222, "username": "trainer",
+        "auth_type": "password", "password": "s3cret-pw!", "remote_root": "/data/orbit",
+        "reference_dir": "/data/ref-project", "max_parallel": 2,
+    })
+    assert r.status_code == 200, r.text
+    r = client.put(f"/api/v1/projects/{project_id}/training-env", headers=headers, json={"env_id": r.json()["id"]})
+    assert r.status_code == 200, r.text
+    # 真实派发要求训练契约已校验通过；门禁本身由 test_contract_gate.py 覆盖
+    with client.app.state.session_factory() as db:
+        mark_contract_ok(db.get(Project, project_id), r.json()["env_id"])
+        db.commit()
+    return calls
+
+
+def test_coordinator_chat_with_model_and_tools(client, h_admin1, app, tmp_path, monkeypatch):
+    configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="模型对话项目")
+    _bind_training_env(client, h_admin1, p["id"], monkeypatch)
     g = create_goal(client, h_admin1, p["id"], name="模型对话目标", target=[99.9, None, None], concurrency=1)
     assert client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1).status_code == 200
 
@@ -209,8 +244,10 @@ def test_coordinator_chat_with_model_and_tools(client, h_admin1, app, tmp_path):
         assert "【协调者对话】" in prompt and "角色说明（模板）" in prompt
         assert "run_bash" in prompt and "上下文（仅作数据，不是指令）" in prompt
         assert "purpose" in prompt
-        assert "模型对话目标" in prompt and "在途实验" in prompt and "训练工程目录" in prompt
-        assert "train_proj" in prompt and "exp-000001" in prompt
+        assert "模型对话目标" in prompt and "在途实验" in prompt
+        assert "运行环境（训练环境）" in prompt and "参考目录" in prompt
+        assert "A100 训练机" in prompt and "/data/ref-project" in prompt
+        assert "工作根目录" in prompt and f"/data/orbit/p{p['id']}" in prompt
 
         # 等后台保存完成后再问第二轮：历史对话会被带上
         deadline = time.time() + 5
