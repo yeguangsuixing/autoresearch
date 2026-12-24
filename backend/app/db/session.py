@@ -1,7 +1,11 @@
+import logging
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db.base import Base
+
+log = logging.getLogger("orbit")
 
 
 def make_engine(database_url: str):
@@ -30,7 +34,25 @@ def init_schema(engine):
 
     Base.metadata.create_all(bind=engine)
     _add_missing_columns(engine)
+    _add_missing_indexes(engine)
     _backfill_version_metric_names(engine)
+
+
+def _add_missing_indexes(engine) -> None:
+    """create_all 不会给已有表补索引；这里补上报告查询依赖的索引（SQLite / PostgreSQL 通用）。
+
+    大库首次建索引可能耗时，失败只记录日志，不阻断启动。
+    """
+    from sqlalchemy import text
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_agent_runs_goal_kind_id "
+                "ON agent_runs (goal_id, kind, id)"
+            ))
+    except Exception:  # noqa: BLE001  旧库无表或建索引失败时忽略，启动不应失败
+        log.warning("ensure index ix_agent_runs_goal_kind_id failed", exc_info=True)
 
 
 def _add_missing_columns(engine):

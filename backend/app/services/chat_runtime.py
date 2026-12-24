@@ -306,7 +306,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
 
 def director_initial_params(project_id: int, text: str, goal_id: int | None = None) -> dict:
-    """项目级研究总监新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
+    """项目级模型训练专家新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
     from app.services import research_director_chat as director_chat
 
     return {

@@ -40,7 +40,7 @@ function history(overrides: Record<string, any> = {}): any {
       { name: 'read_strategy', description: '读取项目研究战略与目标方向台账' },
       { name: 'get_experiments', description: '查询项目实验记录' },
     ],
-    system_prompt: '你是项目研究总监。',
+    system_prompt: '你是项目模型训练专家。',
     agent_ready: true,
     can_send: true,
     ...overrides,
@@ -73,14 +73,14 @@ beforeEach(() => {
   setActivePinia(createPinia())
 })
 
-describe('DirectorChatPanel 研究总监对话', () => {
+describe('DirectorChatPanel 模型训练专家对话', () => {
   it('加载并渲染 GET messages：用户/助手消息、时间与工具卡片', async () => {
     vi.mocked(api.get).mockResolvedValue(history())
     const wrapper = mountPanel(7)
     await flushPromises()
 
     expect(api.get).toHaveBeenCalledWith('/projects/7/director/messages')
-    expect(wrapper.find('[data-testid="director-chat-title"]').text()).toContain('与研究总监对话')
+    expect(wrapper.find('[data-testid="director-chat-title"]').text()).toContain('与模型训练专家对话')
     expect(wrapper.find('[data-testid="director-chat-empty"]').exists()).toBe(false)
 
     const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
@@ -89,7 +89,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(msgs[0].text()).toContain('项目为什么连续停滞？')
     expect(msgs[0].text()).toContain('2026-12-23 10:00:00')
     expect(msgs[1].text()).toContain('我查看了最近十次实验与当前战略。')
-    expect(msgs[1].text()).toContain('研究总监')
+    expect(msgs[1].text()).toContain('模型训练专家')
 
     const tool = msgs[1].find('[data-testid="director-chat-tool"]')
     expect(tool.exists()).toBe(true)
@@ -149,7 +149,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
 
     const prompt = wrapper.find('[data-testid="director-chat-system-prompt"]')
     expect(prompt.exists()).toBe(true)
-    expect(prompt.text()).toContain('你是项目研究总监。')
+    expect(prompt.text()).toContain('你是项目模型训练专家。')
     wrapper.unmount()
   })
 
@@ -244,11 +244,11 @@ describe('DirectorChatPanel 研究总监对话', () => {
     await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
     await flushPromises()
 
-    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({ type: 'text', text: '你好，我是模型训练专家。' })
     onEvent!({
       type: 'done',
       user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
-      message: { id: null, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+      message: { id: null, role: 'assistant', content: '你好，我是模型训练专家。', tools: [], created_at: '2026-12-24 10:00:01' },
     })
     stream.resolve()
     await flushPromises()
@@ -257,7 +257,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(userMsgs(wrapper)).toHaveLength(1)
     let msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
     expect(msgs).toHaveLength(2)
-    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    expect(msgs[1].text()).toContain('你好，我是模型训练专家。')
 
     // GET 返回只含用户消息的旧快照：仍为 1 条用户气泡 + 1 条助手回复
     finalGet.resolve(
@@ -269,7 +269,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(userMsgs(wrapper)).toHaveLength(1)
     msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
     expect(msgs).toHaveLength(2)
-    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    expect(msgs[1].text()).toContain('你好，我是模型训练专家。')
     wrapper.unmount()
   })
 
@@ -294,11 +294,11 @@ describe('DirectorChatPanel 研究总监对话', () => {
     await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
     await flushPromises()
 
-    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({ type: 'text', text: '你好，我是模型训练专家。' })
     onEvent!({
       type: 'done',
       user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
-      message: { id: null, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+      message: { id: null, role: 'assistant', content: '你好，我是模型训练专家。', tools: [], created_at: '2026-12-24 10:00:01' },
     })
     stream.resolve()
     await flushPromises()
@@ -306,7 +306,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(userMsgs(wrapper)).toHaveLength(1)
     const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
     expect(msgs).toHaveLength(2)
-    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    expect(msgs[1].text()).toContain('你好，我是模型训练专家。')
     wrapper.unmount()
   })
 
@@ -318,7 +318,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     const assistantMessage = {
       id: 82,
       role: 'assistant',
-      content: '你好，我是研究总监。',
+      content: '你好，我是模型训练专家。',
       tools: [],
       created_at: '2026-12-24 10:00:01',
     }
@@ -338,12 +338,12 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(streamGet).toHaveBeenCalledTimes(1)
     expect(userMsgs(wrapper)).toHaveLength(1)
 
-    onEvent!({ type: 'text', text: '你好，我是研究总监。' })
+    onEvent!({ type: 'text', text: '你好，我是模型训练专家。' })
     onEvent!({ type: 'user_message', content: '你好', created_at: '2026-12-24 10:00:00' })
     onEvent!({
       type: 'done',
       user_message: { id: null, role: 'user', content: '你好', tools: [], created_at: '2026-12-24 10:00:00' },
-      message: { id: 82, role: 'assistant', content: '你好，我是研究总监。', tools: [], created_at: '2026-12-24 10:00:01' },
+      message: { id: 82, role: 'assistant', content: '你好，我是模型训练专家。', tools: [], created_at: '2026-12-24 10:00:01' },
     })
     await flushPromises()
     expect(userMsgs(wrapper)).toHaveLength(1)
@@ -353,7 +353,7 @@ describe('DirectorChatPanel 研究总监对话', () => {
     expect(userMsgs(wrapper)).toHaveLength(1)
     const msgs = wrapper.findAll('[data-testid="director-chat-msg"]')
     expect(msgs).toHaveLength(2)
-    expect(msgs[1].text()).toContain('你好，我是研究总监。')
+    expect(msgs[1].text()).toContain('你好，我是模型训练专家。')
     wrapper.unmount()
   })
 

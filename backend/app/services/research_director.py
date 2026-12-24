@@ -1,4 +1,4 @@
-"""项目级研究总监（Research Director）服务。
+"""项目级模型训练专家（Research Director）服务。
 
 低频读取项目全部目标的历史实验总结、方向台账与停滞检测，产出可版本化的项目研究战略
 （ProjectStrategy），供各目标协调者、协调者派发与目标规划候选池参考，替代旧的
@@ -32,19 +32,28 @@ RECENT_EXPERIMENTS = 5
 RECENT_KNOWLEDGE = 8
 MAX_IDEAS_PER_GOAL = 8
 
-DIRECTOR_ROLE = "研究总监"
+DIRECTOR_ROLE = "模型训练专家"
 DIRECTOR_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出任何解释、Markdown 代码块或多余文字。"
 GOAL_DIRECTOR_SYSTEM_RULE = (
-    "你是项目级研究总监，现在只负责为目标「{goal_name}」（goal_id={goal_id}）制定可版本化的目标研究战略。\n"
+    "你是项目级模型训练专家，负责模型训练实验的设计、诊断与改进，"
+    "现在只负责为目标「{goal_name}」（goal_id={goal_id}）制定可版本化的目标研究战略，"
+    "为该目标提出具体、可执行的实验改动与训练策略。\n"
+    "你应具备：扎实的机器学习/深度学习基础和真实训练经验；熟悉数据质量、模型架构、损失函数、"
+    "优化器与学习率调度、正则化、训练稳定性、过拟合与欠拟合、数据泄漏、指标与评估设计；"
+    "坚持严谨的实验方法（控制变量、基线对照、消融、统计显著性、可复现性）；"
+    "以证据推理，明确区分事实与假设，绝不编造实验、指标或结论；"
+    "具备风险意识，给出回退方案；把人工指导当作硬约束，对不确定之处保持坦诚。\n"
     "人工指导是硬约束、研究战略是候选池：与人工指导冲突的方向不要建议、不要派发。\n"
     "给出建议前必须先阅读该目标的「历史实验总结」「方向台账」与「停滞检测」："
+    "结合训练指标与日志诊断训练问题（如发散、振荡、过拟合、欠拟合、数据泄漏等），"
     "避免重复已经验证无效的改动或方向；停滞或重复实验时明确给出诊断，并优先建议与近期方向不同的探索。\n"
     "summary、diagnosis、hypotheses、next_steps 都必须只针对该目标；其他目标仅作简要参考（不输出它们的战略）。\n"
-    "该目标给出的 ideas 必须是可在真实训练工程中落地的唯一实验改动（具体、可执行），"
+    "该目标给出的 ideas 必须是可在真实训练工程中落地的唯一实验改动（具体、可执行，"
+    "尽量单变量、相对基线可比较，并写明风险与回退），"
     "direction 必须从该项目的可选方向中选择；没有把握的方向不要凑数。\n"
-    "所有结论只依据上下文中的真实数据，不得编造实验、指标或结论。"
+    "所有结论只依据上下文中的真实数据，不得编造实验、指标或结论；不确定时如实说明。"
 )
-GOAL_STRATEGY_SCHEMA_HINT = """请以项目研究总监身份，只针对目标 {goal_id}「{goal_name}」的现状、方向台账与历史实验总结，输出该目标的研究战略。输出 JSON 对象，字段如下：
+GOAL_STRATEGY_SCHEMA_HINT = """请以项目模型训练专家身份，只针对目标 {goal_id}「{goal_name}」的现状、方向台账与历史实验总结，输出该目标的研究战略。输出 JSON 对象，字段如下：
 {
   "summary": "该目标研究战略总判断（不超过 300 字，只针对该目标）",
   "diagnosis": "该目标的停滞、重复、局部最优等诊断（不超过 500 字）",
@@ -64,7 +73,8 @@ GOAL_STRATEGY_SCHEMA_HINT = """请以项目研究总监身份，只针对目标 
   "next_steps": ["该目标后续动作"]
 }
 要求：goals 只能包含目标 {goal_id} 这一个条目（不要编造其他 goal_id）；
-该目标的 ideas 最多 8 条（可以为空）；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
+该目标的 ideas 最多 8 条（可以为空）；每条 idea 的 change 应为单变量、具体可执行的训练改动，
+rationale 需引用真实实验或方向台账作为证据；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
 
 
 def direction_ledger(db: Session, goal: Goal) -> list[dict]:
@@ -261,7 +271,7 @@ def _project_context(
     summary_tokens: int | None = None,
     goal_id: int | None = None,
 ) -> dict:
-    """研究总监项目上下文：项目信息 + 全部目标（含历史总结/方向台账/停滞检测/最近实验与知识）。
+    """模型训练专家项目上下文：项目信息 + 全部目标（含历史总结/方向台账/停滞检测/最近实验与知识）。
 
     传入 goal_id 时附带该目标上一版战略摘要（战略一律按目标存储）。
     """
@@ -299,7 +309,7 @@ def _goal_strategy_context(
     *,
     summary_tokens: int | None = None,
 ) -> dict:
-    """目标级研究总监上下文：项目基本信息 + 目标完整上下文 + 兄弟目标简要列表 + 该目标上一版战略摘要。"""
+    """目标级模型训练专家上下文：项目基本信息 + 目标完整上下文 + 兄弟目标简要列表 + 该目标上一版战略摘要。"""
     goals = _project_goals(db, project)
     domain = project.domain
     directions = list(IDEAS[domain]) if isinstance(domain, int) and 0 <= domain < len(IDEAS) else list(IDEAS[2])
@@ -423,7 +433,7 @@ def _normalize_idea(item, directions: list[str]) -> dict | None:
 
 
 def normalize_strategy(data, project, goals) -> dict:
-    """规范化研究总监输出：过滤不存在的 goal_id、按项目领域映射方向 kind、截断长文本。"""
+    """规范化模型训练专家输出：过滤不存在的 goal_id、按项目领域映射方向 kind、截断长文本。"""
     if not isinstance(data, dict):
         raise LLMError("研究战略结果不是 JSON 对象")
     domain = project.domain
@@ -558,7 +568,7 @@ def generate_strategy(
     db.refresh(row)
     bus.publish(project.firm_id, {"type": "project.strategy", "project_id": project.id, "goal_id": goal.id})
     if error:
-        raise HTTPException(status_code=502, detail=f"研究总监生成失败：{error}")
+        raise HTTPException(status_code=502, detail=f"模型训练专家生成失败：{error}")
     return {"ok": True, "goal_id": goal.id, "strategy": strategy_dto(row), "version": row.version}
 
 

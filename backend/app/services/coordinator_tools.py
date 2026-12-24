@@ -38,25 +38,25 @@ def _tool(name, description, fields, required=()):
 TOOLS = [
     _tool("read_project_config", "读取本目标所属项目的最新档案、训练配方与测试集", {}),
     _tool("update_project_config", "按当前版本修改项目。先读取再提交。operation 为 profile(六字段字符串数组)、dataset(完整训练行数组)、append_test(名称和路径对象)。payload 为 JSON 字符串。", {"version": NUMBER, "operation": TEXT, "payload": TEXT}, ["version", "operation", "payload"]),
-    _tool("freeze_slot", "按所有者明确指令冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发；需所有者明确指令，例如：冻结槽位 2",
+    _tool("freeze_slot", "冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发。用户表达「冻结槽位 2」「这个槽位先别派了」这类意图时直接执行，不必再要求确认；serial 用于定位相关实验，slot 为槽位号，reason 记录原因",
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
+    _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。用户表达「解冻槽位 2」「这个槽位可以继续派了」这类意图时直接执行，不必再要求确认；serial 用于定位实验，reason 记录原因",
+          {"serial": NUMBER, "reason": TEXT}, ["serial"]),
     _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个",
           {"reason": TEXT}),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
-    _tool("release_slot", "按所有者明确指令解除指定实验所在槽位的冻结（不影响正在运行的实验）；需所有者明确指令，例如：解冻槽位 2",
-          {"serial": NUMBER, "reason": TEXT}, ["serial"]),
     _tool("get_experiments", "查询当前目标实验状态、进度与结果；按序号倒序，before 为翻页上界（不含）",
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
     _tool("read_guidance", "只读读取当前目标的方向指导（人工指导原文），不修改指导", {}),
     _tool("write_guidance", "更新当前目标的方向指导，不停止实验", {"guide": TEXT}, ["guide"]),
-    _tool("read_strategy", "只读读取项目研究总监最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
+    _tool("read_strategy", "只读读取项目模型训练专家最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
     _tool("read_plan", "读取当前目标的研究计划（协调者自己维护；与只读的研究战略分开）", {}),
     _tool(
         "write_plan",
-        "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目研究总监、协调者只读，不能用本工具修改；"
+        "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目模型训练专家、协调者只读，不能用本工具修改；"
         "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，其余可选），"
         "hypotheses 为可检验假设，next_steps 为后续动作",
         {
@@ -138,8 +138,14 @@ def _query(db, goal, name, args):
 
 
 STOP_VERBS = ("停止", "停掉", "停了", "中断", "终止", "停下")
-RELEASE_VERBS = ("解冻", "释放", "解除冻结", "不冻结", "取消冻结", "解除占用", "解封", "恢复派发")
-FREEZE_VERBS = ("冻结", "停用", "暂停派发", "别再派发", "先不派", "留着别派", "暂时不用")
+RELEASE_VERBS = (
+    "解冻", "释放", "解除冻结", "不冻结", "取消冻结", "解除占用", "解封",
+    "恢复派发", "继续派", "可以派", "恢复派", "放开",
+)
+FREEZE_VERBS = (
+    "冻结", "冻住", "停用", "暂停派发", "别再派发", "别派", "先不派", "先别派",
+    "留着别派", "暂时不用", "先不启用",
+)
 _FREEZE_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:冻结|停用|暂停派发)")
 _STOP_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:停止|停掉|停了|中断|终止|停下)")
 _RELEASE_NEGATION = re.compile(r"(?:不要|别|不必|无需|先别|暂不|取消|不能|禁止)[^,，。；;！!]{0,8}(?:解冻|释放|解除)")
@@ -183,27 +189,50 @@ def _owner_said_stop(instruction: str, serial: int) -> bool:
     )
 
 
-def _owner_said_freeze(instruction: str, serial: int, slot: int) -> bool:
+def _clause_is_request(clause: str, *, verbs: tuple[str, ...], negative: re.Pattern) -> bool:
+    """子句是否表达了对应动作的请求：含动作动词、不是问句、不含否定。"""
+    if not clause or "？" in clause or "?" in clause:
+        return False
+    if any(q in clause for q in _INQUIRY):
+        return False
+    if not any(v in clause for v in verbs):
+        return False
+    return not negative.search(clause)
+
+
+def _clause_numbers(clause: str) -> set[int]:
+    return {int(n) for n in re.findall(r"\d+", clause)}
+
+
+def _owner_expressed(instruction: str, *, verbs: tuple[str, ...], negative: re.Pattern, wanted: set[int]) -> bool:
+    """自然人说话就执行：子句里有明确序号时要求与目标对齐；没有任何序号时按意图执行。
+
+    自动轮次（instruction 为空）不会命中，避免模型自行冻结/解冻。
+    """
     text = re.sub(r"[ \t\u3000]", "", instruction or "")
     if not text:
         return False
-    targets = [_slot_re(slot)]
-    if serial:
-        targets.append(_serial_re(serial))
-    return any(
-        _clause_allows(c, verbs=FREEZE_VERBS, negative=_FREEZE_NEGATION, targets=targets)
-        for c in _split_clauses(text)
+    wanted = {n for n in wanted if n}
+    for clause in _split_clauses(text):
+        if not _clause_is_request(clause, verbs=verbs, negative=negative):
+            continue
+        nums = _clause_numbers(clause)
+        if not nums:
+            return True
+        if nums & wanted:
+            return True
+    return False
+
+
+def _owner_said_freeze(instruction: str, serial: int, slot: int) -> bool:
+    return _owner_expressed(
+        instruction, verbs=FREEZE_VERBS, negative=_FREEZE_NEGATION, wanted={slot, serial},
     )
 
 
 def _owner_said_release(instruction: str, serial: int, slot: int) -> bool:
-    text = re.sub(r"[ \t\u3000]", "", instruction or "")
-    if not text:
-        return False
-    targets = [_serial_re(serial), _slot_re(slot)]
-    return any(
-        _clause_allows(c, verbs=RELEASE_VERBS, negative=_RELEASE_NEGATION, targets=targets)
-        for c in _split_clauses(text)
+    return _owner_expressed(
+        instruction, verbs=RELEASE_VERBS, negative=_RELEASE_NEGATION, wanted={slot, serial},
     )
 
 
@@ -243,7 +272,7 @@ def _release_slot(db, user, goal_id, args, instruction):
     if exp is None:
         raise ValueError("当前目标中未找到实验")
     if not _owner_said_release(instruction, int(serial), int(exp.slot or 0)):
-        raise ValueError(f"需所有者明确指令，例如：解冻槽位 {exp.slot}（实验 #{serial}）")
+        raise ValueError(f"请先说明要解除冻结的槽位，例如：解冻槽位 {exp.slot}（实验 #{serial}）")
     held = list(goal.held or [])
     if exp.slot not in held:
         return True, f"槽位 {exp.slot}（实验 #{serial}）当前未冻结", ""
@@ -278,7 +307,7 @@ def _freeze_slot(db, user, goal_id, args, instruction):
     if not isinstance(slot, int) or slot < 1:
         raise ValueError("槽位必须为正整数")
     if not _owner_said_freeze(instruction, int(serial or 0), int(slot)):
-        raise ValueError(f"需所有者明确指令，例如：冻结槽位 {slot}")
+        raise ValueError(f"请先说明要冻结的槽位，例如：冻结槽位 {slot}")
     goals.freeze_slot(db, user, goal_id, int(slot), reason=str(args.get("reason") or ""))
     return True, f"已冻结槽位 {slot}，该槽位不再自动派发；正在运行的实验不受影响", ""
 
