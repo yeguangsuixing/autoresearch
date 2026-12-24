@@ -59,16 +59,20 @@
           </span>
           <span v-else-if="breeding" class="tag gray" data-testid="breeding-env-badge">未绑定繁衍环境</span>
         </div>
-        <button
-          v-if="breeding && breeding.can_manage"
-          class="primary small"
-          data-testid="breeding-new-task-btn"
-          :disabled="!breedingCanCreate"
-          :title="breedingCreateDisabledReason"
-          @click="openBreedingTaskDialog"
-        >
-          ＋ 新建繁衍任务
-        </button>
+        <div v-if="breeding && breeding.can_manage" class="row" style="gap: 8px">
+          <button class="small" data-testid="breeding-open-config-btn" @click="openBreedingConfigDialog">
+            繁衍配置
+          </button>
+          <button
+            class="primary small"
+            data-testid="breeding-new-task-btn"
+            :disabled="!breedingCanCreate"
+            :title="breedingCreateDisabledReason"
+            @click="openBreedingTaskDialog"
+          >
+            ＋ 新建繁衍任务
+          </button>
+        </div>
       </div>
       <small class="muted" style="display: block; margin-top: 4px">
         基于选定的原始语料目录调用项目自己的繁衍命令，输入/输出都是目录；项目级黑名单会随任务传入工具；成功后平台自动把输出目录登记为新的训练数据源并生成新的数据版本 D（无需人工审核）。
@@ -96,68 +100,17 @@
           </div>
         </div>
 
-        <div v-if="breeding.can_manage" style="margin-top: 8px" data-testid="breeding-config">
-          <h3 style="margin: 0 0 2px">繁衍配置</h3>
-          <small class="muted">
-            命令模板支持占位符
-            <span class="code-inline">{input}</span>
-            <span class="code-inline">{output}</span>
-            <span class="code-inline">{work_dir}</span>
-            <span class="code-inline">{config}</span>
-            <span class="code-inline">{blacklist}</span>
-            <span class="code-inline">{quarantine}</span>
-            ；输入与输出均为目录。新建任务时可勾选一个或多个已绑定的繁衍环境，每个环境并行执行同一命令并各自输出目录；任务完成后所有成功输出目录都会自动登记为新的训练数据源。
-          </small>
-          <div class="form-grid" style="margin-top: 6px">
-            <label style="grid-column: 1 / -1">
-              繁衍命令模板
-              <textarea
-                v-model="breedingCommand"
-                rows="3"
-                data-testid="breeding-command"
-                placeholder="python /opt/breed/run.py --input {input} --output {output} --blacklist {blacklist}"
-              />
-            </label>
-            <label style="grid-column: 1 / -1">
-              命令工作目录（可选，留空使用任务工作目录）
-              <input v-model="breedingCommandCwd" data-testid="breeding-command-cwd" placeholder="例如 /opt/breed" maxlength="500" />
-            </label>
-            <label style="grid-column: 1 / -1">
-              项目级黑名单条目（每行一条）
-              <textarea
-                v-model="breedingBlacklistEntries"
-                rows="3"
-                data-testid="breeding-blacklist-entries"
-                placeholder="每行一条黑名单条目"
-              />
-            </label>
-            <label style="grid-column: 1 / -1">
-              黑名单远端路径（每行一个）
-              <textarea
-                v-model="breedingBlacklistPaths"
-                rows="2"
-                data-testid="breeding-blacklist-paths"
-                placeholder="每行一个远端黑名单路径"
-              />
-            </label>
-            <label>
-              隔离样本保留天数（0 表示永久保留）
-              <input v-model.number="breedingRetentionDays" type="number" min="0" step="1" data-testid="breeding-retention-days" />
-            </label>
-            <label>
-              超时秒数
-              <input v-model.number="breedingTimeout" type="number" min="0" step="1" data-testid="breeding-timeout" />
-            </label>
-          </div>
-          <p v-if="breedingConfigError" role="alert" data-testid="breeding-config-error" style="color: #b0322c; margin: 6px 0 0">
-            {{ breedingConfigError }}
-          </p>
-          <div class="row" style="margin-top: 8px">
-            <button class="primary small" data-testid="breeding-save-config-btn" :disabled="breedingSaving" @click="saveBreedingConfig">
-              {{ breedingSaving ? '保存中…' : '保存配置' }}
-            </button>
-          </div>
-        </div>
+        <p
+          v-if="breeding.can_manage"
+          class="muted breeding-config-summary"
+          data-testid="breeding-config-summary"
+        >
+          繁衍命令：{{ breedingHasCommand ? '已配置' : '未配置' }}
+          <span v-if="breedingHasCommand" class="breeding-config-summary-meta">
+            · 黑名单 {{ breedingBlacklistCount }} 条 · 隔离保留 {{ breeding.config.quarantine_retention_days }} 天 · 超时 {{ breeding.config.timeout_seconds }} 秒
+          </span>
+          <span class="breeding-config-summary-hint">（点击右上角「繁衍配置」修改）</span>
+        </p>
         <p v-else class="muted" style="margin: 8px 0 0" data-testid="breeding-readonly-note">
           仅项目所有者可配置数据繁衍并新建繁衍任务。
         </p>
@@ -821,6 +774,80 @@
         </button>
       </div>
     </el-dialog>
+    <el-dialog
+      v-model="breedingConfigOpen"
+      title="数据繁衍配置"
+      width="min(640px, 96vw)"
+      destroy-on-close
+      data-testid="breeding-config-dialog"
+      :close-on-click-modal="!breedingSaving"
+      @closed="onBreedingConfigClosed"
+    >
+      <div v-if="breeding && breeding.can_manage" data-testid="breeding-config">
+        <small class="muted" style="display: block; margin-bottom: 8px">
+          命令模板支持占位符
+          <span class="code-inline">{input}</span>
+          <span class="code-inline">{output}</span>
+          <span class="code-inline">{work_dir}</span>
+          <span class="code-inline">{config}</span>
+          <span class="code-inline">{blacklist}</span>
+          <span class="code-inline">{quarantine}</span>
+          ；输入与输出均为目录。新建任务时可勾选一个或多个已绑定的繁衍环境，每个环境并行执行同一命令并各自输出目录；任务完成后所有成功输出目录都会自动登记为新的训练数据源。
+        </small>
+        <div class="breeding-config-scroll">
+          <div class="form-grid" style="margin-top: 6px">
+            <label style="grid-column: 1 / -1">
+              繁衍命令模板
+              <textarea
+                v-model="breedingCommand"
+                rows="3"
+                data-testid="breeding-command"
+                placeholder="python /opt/breed/run.py --input {input} --output {output} --blacklist {blacklist}"
+              />
+            </label>
+            <label style="grid-column: 1 / -1">
+              命令工作目录（可选，留空使用任务工作目录）
+              <input v-model="breedingCommandCwd" data-testid="breeding-command-cwd" placeholder="例如 /opt/breed" maxlength="500" />
+            </label>
+            <label style="grid-column: 1 / -1">
+              项目级黑名单条目（每行一条）
+              <textarea
+                v-model="breedingBlacklistEntries"
+                rows="3"
+                data-testid="breeding-blacklist-entries"
+                placeholder="每行一条黑名单条目"
+              />
+            </label>
+            <label style="grid-column: 1 / -1">
+              黑名单远端路径（每行一个）
+              <textarea
+                v-model="breedingBlacklistPaths"
+                rows="2"
+                data-testid="breeding-blacklist-paths"
+                placeholder="每行一个远端黑名单路径"
+              />
+            </label>
+            <label>
+              隔离样本保留天数（0 表示永久保留）
+              <input v-model.number="breedingRetentionDays" type="number" min="0" step="1" data-testid="breeding-retention-days" />
+            </label>
+            <label>
+              超时秒数
+              <input v-model.number="breedingTimeout" type="number" min="0" step="1" data-testid="breeding-timeout" />
+            </label>
+          </div>
+        </div>
+        <p v-if="breedingConfigError" role="alert" data-testid="breeding-config-error" style="color: #b0322c; margin: 6px 0 0">
+          {{ breedingConfigError }}
+        </p>
+        <div class="row" style="justify-content: flex-end; margin-top: 14px; gap: 8px">
+          <button data-testid="breeding-config-cancel" :disabled="breedingSaving" @click="breedingConfigOpen = false">取消</button>
+          <button class="primary" data-testid="breeding-save-config-btn" :disabled="breedingSaving" @click="saveBreedingConfig">
+            {{ breedingSaving ? '保存中…' : '保存配置' }}
+          </button>
+        </div>
+      </div>
+    </el-dialog>
     <DatasetEditorDialog
       v-model="datasetOpen"
       :rows="project.dataset.rows"
@@ -1319,6 +1346,7 @@ const breedingRetentionDays = ref<number | string>(7)
 const breedingTimeout = ref<number | string>(86400)
 const breedingSaving = ref(false)
 const breedingConfigError = ref('')
+const breedingConfigOpen = ref(false)
 const breedingCancelId = ref<number | null>(null)
 const breedingTaskOpen = ref(false)
 const breedingEnvIds = ref<number[]>([])
@@ -1517,6 +1545,13 @@ function breedingTaskOutputDirs(t: DataBreedingTask): string[] {
 const breedingHasActive = computed(() =>
   (breeding.value?.tasks || []).some((t) => t.status === 'pending' || t.status === 'running'),
 )
+
+const breedingHasCommand = computed(() => !!String(breeding.value?.config?.command || '').trim())
+
+const breedingBlacklistCount = computed(() => {
+  const bl = breeding.value?.config?.blacklist
+  return (Array.isArray(bl?.entries) ? bl!.entries.length : 0) + (Array.isArray(bl?.paths) ? bl!.paths.length : 0)
+})
 
 const breedingCanCreate = computed(() => {
   const b = breeding.value
@@ -1738,6 +1773,7 @@ async function saveBreedingConfig() {
     const nextCfg = hasBreedingConfigShape(rawCfg) ? normalizeBreedingConfig(rawCfg) : payload
     if (breeding.value) breeding.value = { ...breeding.value, config: nextCfg }
     syncBreedingForm(nextCfg)
+    breedingConfigOpen.value = false
     breedingConfigError.value = ''
     ElMessage.success('数据繁衍配置已保存')
   } catch (e) {
@@ -1764,6 +1800,22 @@ function openBreedingTaskDialog() {
   breedingEnvIds.value = defaultBreedingEnvIds()
   breedingTaskOpen.value = true
 }
+
+function openBreedingConfigDialog() {
+  const b = breeding.value
+  if (!b || !b.can_manage) return
+  breedingConfigError.value = ''
+  syncBreedingForm(b.config)
+  breedingConfigOpen.value = true
+}
+
+function onBreedingConfigClosed() {
+  breedingConfigError.value = ''
+}
+
+watch(breedingConfigOpen, (open) => {
+  if (!open) breedingConfigError.value = ''
+})
 
 /** 按 breeding.envs 的稳定顺序返回选中的环境 id */
 function selectedBreedingEnvIds(): number[] {
@@ -2224,6 +2276,22 @@ watch(
 .env-edit-icon:hover {
   color: #2455cc;
   background: #eef4ff;
+}
+.breeding-config-summary {
+  margin: 8px 0 0;
+  line-height: 1.6;
+}
+.breeding-config-summary-meta {
+  color: #6b7a90;
+}
+.breeding-config-summary-hint {
+  margin-left: 4px;
+  color: #9aa7b8;
+}
+.breeding-config-scroll {
+  max-height: 56vh;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 .breed-env-options {
   display: grid;

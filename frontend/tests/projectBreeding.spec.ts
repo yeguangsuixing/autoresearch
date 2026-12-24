@@ -213,12 +213,31 @@ afterEach(() => {
 })
 
 describe('ProjectView 数据繁衍', () => {
-  it('加载后展示繁衍配置与任务列表', async () => {
+  it('加载后展示繁衍配置摘要与任务列表；点击繁衍配置按钮在弹窗中带出当前配置', async () => {
     const wrapper = mountProject(project(), breedingPayload())
     await flushPromises()
 
     expect(api.get).toHaveBeenCalledWith('/projects/1/breeding')
     expect(wrapper.find('[data-testid="project-breeding-section"]').text()).toContain('项目级黑名单会随任务传入工具')
+
+    // 未打开弹窗前，配置表单不直接平铺在卡片里
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-command"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-command-cwd"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-blacklist-entries"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-blacklist-paths"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-retention-days"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-timeout"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-save-config-btn"]').exists()).toBe(false)
+    const openConfigBtn = wrapper.find('[data-testid="breeding-open-config-btn"]')
+    expect(openConfigBtn.exists()).toBe(true)
+    expect(openConfigBtn.text()).toContain('繁衍配置')
+    expect(wrapper.find('[data-testid="breeding-config-summary"]').text()).toContain('繁衍命令：已配置')
+
+    await openConfigBtn.trigger('click')
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').text()).toContain('数据繁衍配置')
     expect((wrapper.find('[data-testid="breeding-command"]').element as HTMLTextAreaElement).value).toBe(COMMAND)
     expect((wrapper.find('[data-testid="breeding-command-cwd"]').element as HTMLInputElement).value).toBe('')
     expect((wrapper.find('[data-testid="breeding-blacklist-entries"]').element as HTMLTextAreaElement).value).toBe(
@@ -262,6 +281,7 @@ describe('ProjectView 数据繁衍', () => {
     expect(wrapper.find('[data-testid="breeding-new-task-btn"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="breeding-command-missing"]').exists()).toBe(true)
 
+    await wrapper.find('[data-testid="breeding-open-config-btn"]').trigger('click')
     await wrapper.find('[data-testid="breeding-command"]').setValue('  python /opt/run.py --input {input} --output {output}  ')
     await wrapper.find('[data-testid="breeding-command-cwd"]').setValue(' /opt/breed ')
     await wrapper
@@ -283,18 +303,32 @@ describe('ProjectView 数据繁衍', () => {
     })
     expect(ElMessage.success).toHaveBeenCalledWith('数据繁衍配置已保存')
     expect(wrapper.find('[data-testid="breeding-config-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-command"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config-summary"]').text()).toContain('繁衍命令：已配置')
     expect(wrapper.find('[data-testid="breeding-new-task-btn"]').attributes('disabled')).toBeUndefined()
+
+    // 保存后再次打开弹窗，应带出刚保存的配置（而非旧草稿）
+    await wrapper.find('[data-testid="breeding-open-config-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="breeding-command"]').element as HTMLTextAreaElement).value).toBe(
+      'python /opt/run.py --input {input} --output {output}',
+    )
+    expect((wrapper.find('[data-testid="breeding-command-cwd"]').element as HTMLInputElement).value).toBe('/opt/breed')
+    expect((wrapper.find('[data-testid="breeding-retention-days"]').element as HTMLInputElement).value).toBe('14')
   })
 
-  it('保存配置校验非负整数；后端失败展示错误', async () => {
+  it('保存配置校验非负整数；后端失败展示错误并保持弹窗打开', async () => {
     const wrapper = mountProject(project(), breedingPayload())
     await flushPromises()
 
+    await wrapper.find('[data-testid="breeding-open-config-btn"]').trigger('click')
     await wrapper.find('[data-testid="breeding-retention-days"]').setValue('-1')
     await wrapper.find('[data-testid="breeding-save-config-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="breeding-config-error"]').text()).toContain('非负整数')
     expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(true)
 
     await wrapper.find('[data-testid="breeding-retention-days"]').setValue('7')
     vi.mocked(api.put).mockRejectedValue(new Error('黑名单路径不能超过 600 个字符'))
@@ -303,6 +337,13 @@ describe('ProjectView 数据繁衍', () => {
     expect(wrapper.find('[data-testid="breeding-config-error"]').text()).toContain('黑名单路径不能超过 600 个字符')
     expect(ElMessage.success).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="breeding-save-config-btn"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(true)
+
+    // 关闭弹窗后错误清空，再次打开不残留旧错误
+    await wrapper.find('[data-testid="breeding-config-cancel"]').trigger('click')
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="breeding-open-config-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="breeding-config-error"]').exists()).toBe(false)
   })
 
   it('未绑定繁衍环境时显示提示且新建任务按钮禁用；已绑定训练环境不等于已绑定繁衍环境', async () => {
@@ -979,7 +1020,12 @@ describe('ProjectView 数据繁衍', () => {
     )
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="breeding-open-config-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-config-summary"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="breeding-command"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="breeding-command-cwd"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="breeding-blacklist-entries"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="breeding-save-config-btn"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="breeding-new-task-btn"]').exists()).toBe(false)
