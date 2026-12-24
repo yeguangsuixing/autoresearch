@@ -83,41 +83,73 @@
       </p>
 
       <hr />
-      <p><b>计算资源</b></p>
-      <p class="muted" data-testid="target-env-info" style="margin: 2px 0 6px">{{ envInfo }}</p>
-      <div class="row">
-        <select v-if="canUseGpu" v-model="mode" data-testid="resource-mode" style="width: 120px">
-          <option value="CPU">CPU</option>
-          <option value="GPU">GPU</option>
-        </select>
-        <template v-if="mode === 'CPU' || !canUseGpu">
-          <span>并发实验数</span>
-          <input v-model.number="concurrency" type="number" min="1" :max="cpuMax" data-testid="target-concurrency" style="width: 90px" />
-        </template>
-      </div>
-      <div class="row" style="margin-top: 8px; align-items: center; gap: 8px">
-        <span>每方向重复次数</span>
-        <select v-model.number="repeats" data-testid="target-repeats" style="width: 90px">
-          <option v-for="n in 5" :key="'rep-' + n" :value="n">{{ n }}</option>
-        </select>
-        <small class="muted">
-          同一改动连续跑 N 次，结论按<strong>组内中位数</strong>判定；1 表示与旧行为一致
-        </small>
-      </div>
-      <p v-if="resourceNote" class="muted" data-testid="target-resource-note" style="margin: 4px 0 0">{{ resourceNote }}</p>
-      <div v-if="canUseGpu && mode === 'GPU'" style="margin-top: 8px">
-        <div v-for="g in gpuList" :key="g.index" class="row gpu-row">
-          <label class="gpu-name" :title="g.label">
-            <input v-model="gpuUse[g.index]" type="checkbox" :data-testid="'gpu-use-' + g.index" /> {{ g.label }}
-          </label>
-          <span>每卡</span>
-          <input v-model.number="gpuLimit[g.index]" type="number" min="1" :max="slotMax" :disabled="!gpuUse[g.index]" :data-testid="'gpu-limit-' + g.index" style="width: 76px" />
-          <span>个实验</span>
+      <div class="res-card" data-testid="target-resources">
+        <div class="res-head">
+          <span class="res-badge" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="15" height="15">
+              <path
+                fill="currentColor"
+                d="M6 1h4v2h3a1 1 0 0 1 1 1v3h2v4h-2v3a1 1 0 0 1-1 1h-3v2H6v-2H3a1 1 0 0 1-1-1v-3H0V7h2V4a1 1 0 0 1 1-1h3V1Zm1 5v4h2V6H7Z"
+              />
+            </svg>
+          </span>
+          <div class="res-title">
+            <b>计算资源</b>
+            <small class="muted res-env" data-testid="target-env-info">{{ envInfo }}</small>
+          </div>
+          <select v-if="canUseGpu" v-model="mode" class="res-mode" data-testid="resource-mode" aria-label="资源类型">
+            <option value="CPU">CPU 并发</option>
+            <option value="GPU">GPU 显卡</option>
+          </select>
         </div>
+
+        <div class="res-fields">
+          <label v-if="mode === 'CPU' || !canUseGpu" class="res-field">
+            <span class="res-label">并发实验数</span>
+            <span class="res-control">
+              <input v-model.number="concurrency" class="res-input" type="number" min="1" :max="cpuMax" data-testid="target-concurrency" />
+              <small class="muted">上限 {{ cpuMax }}</small>
+            </span>
+          </label>
+          <label class="res-field">
+            <span class="res-label">每方向重复次数</span>
+            <span class="res-control" title="同一改动连续跑 N 次，结论按组内中位数判定；1 表示与旧行为一致">
+              <select v-model.number="repeats" class="res-input" data-testid="target-repeats">
+                <option v-for="n in 5" :key="'rep-' + n" :value="n">{{ n }} 次</option>
+              </select>
+              <small class="muted">按组内中位数判定</small>
+            </span>
+          </label>
+        </div>
+
+        <div v-if="canUseGpu && mode === 'GPU'" class="res-gpus" data-testid="target-gpu-list">
+          <div v-for="g in gpuList" :key="g.index" class="gpu-card" :class="{ on: gpuUse[g.index] }">
+            <label class="gpu-toggle">
+              <input v-model="gpuUse[g.index]" type="checkbox" :data-testid="'gpu-use-' + g.index" />
+              <span class="gpu-name" :title="g.label">{{ g.label }}</span>
+            </label>
+            <label class="gpu-limit">
+              <span class="muted">每卡</span>
+              <input
+                v-model.number="gpuLimit[g.index]"
+                class="res-input sm"
+                type="number"
+                min="1"
+                :max="slotMax"
+                :disabled="!gpuUse[g.index]"
+                :data-testid="'gpu-limit-' + g.index"
+              />
+              <span class="muted">个</span>
+            </label>
+          </div>
+        </div>
+
+        <p v-if="resourceNote" class="res-note" data-testid="target-resource-note">{{ resourceNote }}</p>
+        <p class="res-total" :class="{ warn: overLimit }" data-testid="target-total">
+          <span class="res-total-dot" aria-hidden="true"></span>
+          <span>{{ totalText }}</span>
+        </p>
       </div>
-      <p data-testid="target-total" class="muted">
-        {{ totalText }}
-      </p>
       <p v-if="error" class="error-text" role="alert" data-testid="target-error">{{ error }}</p>
       <div class="between dialog-foot">
         <small>创建后需手动点击「开始研究」，不会自动消耗资源。</small>
@@ -262,6 +294,15 @@ const totalText = computed(() => {
   if (isSsh.value && Number(concurrency.value) > cpuMax.value) s += ` · 超过运行环境上限 ${cpuMax.value}`
   return s
 })
+
+/** 是否超出运行环境上限：用于合计条高亮告警 */
+const overLimit = computed(() =>
+  isSsh.value
+    ? mode.value === 'GPU'
+      ? slots.value.length > slotMax.value
+      : Number(concurrency.value) > cpuMax.value
+    : false,
+)
 
 /* ---------- 目标要求构建 ---------- */
 
@@ -681,17 +722,113 @@ async function submit() {
 .error-text { color: #b0322c; }
 .req-box { border: 1px solid #e3eaf4; border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: #fafcff; }
 .req-preview { display: block; margin-top: 4px; }
-/* GPU rows: keep name on one line, let it shrink with ellipsis, never wrap the row */
-.gpu-row { flex-wrap: nowrap; margin: 5px 0; }
-.gpu-row > span { flex: 0 0 auto; white-space: nowrap; }
-.gpu-row > input { flex: 0 0 auto; }
-.gpu-row > label {
-  margin: 0;
-  flex: 0 1 auto;
-  min-width: 140px;
-  max-width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+
+/* ---------- 计算资源卡片 ---------- */
+.res-card {
+  margin-top: 8px;
+  padding: 12px 14px 10px;
+  border: 1px solid #e3eaf4;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #fbfdff 0%, #f6f9fe 100%);
+  box-shadow: inset 0 1px 0 #fff;
 }
+.res-head { display: flex; align-items: flex-start; gap: 10px; }
+.res-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  color: #1d6ff2;
+  background: #e8f1ff;
+  border: 1px solid #d6e6ff;
+}
+.res-title { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.res-title b { font-size: 14px; }
+.res-env { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.res-mode,
+.res-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid #d8e2f0;
+  border-radius: 8px;
+  background: #fff;
+  color: #1c2f4a;
+  font-size: 13px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.res-mode { flex: 0 0 auto; width: 118px; }
+.res-mode:focus,
+.res-input:focus {
+  outline: none;
+  border-color: #5b9bff;
+  box-shadow: 0 0 0 3px rgba(45, 120, 255, .14);
+}
+.res-input.sm { height: 28px; width: 64px; padding: 0 8px; }
+.res-input:disabled { background: #f2f5fa; color: #9aa8bd; }
+
+.res-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.res-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid #e6edf7;
+  border-radius: 10px;
+  background: #fff;
+}
+.res-label { font-size: 12px; color: #5c6f8a; letter-spacing: .01em; }
+.res-control { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.res-control .res-input { width: 92px; }
+.res-control small { font-size: 11.5px; }
+
+.res-gpus { display: grid; gap: 8px; margin-top: 10px; }
+.gpu-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border: 1px solid #e6edf7;
+  border-radius: 10px;
+  background: #fff;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.gpu-card.on { border-color: #bcd6ff; background: #f7fbff; box-shadow: 0 2px 10px -6px rgba(29, 111, 242, .5); }
+.gpu-toggle { display: flex; align-items: center; gap: 8px; margin: 0; min-width: 0; cursor: pointer; }
+.gpu-toggle input { flex: 0 0 auto; width: 15px; height: 15px; accent-color: #1d6ff2; }
+.gpu-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.gpu-limit { display: flex; align-items: center; gap: 6px; margin: 0; flex: 0 0 auto; font-size: 12px; }
+
+.res-note {
+  margin: 10px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #f3e2bd;
+  background: #fffaf0;
+  color: #8a6415;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.res-total {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: #eef4ff;
+  color: #1d4f9e;
+  font-size: 12.5px;
+}
+.res-total-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: #1d6ff2; }
+.res-total.warn { background: #fff1f0; color: #b0322c; }
+.res-total.warn .res-total-dot { background: #d64541; }
 </style>
