@@ -8,11 +8,7 @@
     <div v-if="tools.length || systemPrompt.trim()" class="chat-info director-info">
       <details v-if="tools.length" data-testid="director-chat-tools">
         <summary>可用工具（{{ tools.length }}） · 工具清单</summary>
-        <ul>
-          <li v-for="tool in tools" :key="tool.name">
-            <code>{{ tool.name }}</code> {{ tool.description }}
-          </li>
-        </ul>
+        <ToolList :tools="tools" />
       </details>
       <details v-if="systemPrompt.trim()" data-testid="director-chat-system-prompt">
         <summary>系统提示词</summary>
@@ -151,6 +147,8 @@ import type { ContextUsage } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime } from '../utils/format'
+import { toolLabel } from '../utils/toolLabels'
+import ToolList from './ToolList.vue'
 
 interface DirectorTool {
   name: string
@@ -265,20 +263,7 @@ function toolArgsJson(t: { args?: any; argsText?: string }): string {
 }
 
 function toolName(name: string) {
-  if (name === 'read_strategy') return '读取研究战略'
-  if (name === 'read_plan') return '读取本目标计划'
-  if (name === 'write_plan') return '更新研究计划'
-  if (name === 'get_experiments') return '查询实验'
-  if (name === 'list_files') return '列出文件'
-  if (name === 'read_file') return '读取文件'
-  if (name === 'search_files') return '搜索文件'
-  if (name === 'run_bash') return '执行命令'
-  if (name === 'get_agent_messages') return '查看 Agent 消息'
-  if (name === 'write_guidance') return '更新方向指导'
-  if (name === 'write_strategy') return '写入研究战略'
-  if (name === 'list_goals') return '列出研究目标'
-  if (name === 'get_goal_experiments') return '查询目标实验'
-  return name
+  return toolLabel(name)
 }
 
 function describeToolArgs(ev: any): string {
@@ -771,9 +756,7 @@ onBeforeUnmount(() => {
 .director-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
-.chat-info ul, .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
-.chat-info ul { padding-left: 18px; }
-.chat-info pre { white-space: pre-wrap; font: inherit; }
+.chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; white-space: pre-wrap; font: inherit; }
 .director-thread { margin-top: 10px; height: clamp(260px, 42vh, 520px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
 .agent-missing { margin: 8px 2px 4px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }

@@ -130,23 +130,16 @@
             <small v-if="!toolsOpen" class="exp-agent-tools-preview" data-testid="exp-agent-tools-preview">
               {{ toolNames }}
             </small>
-            <ul v-if="toolsOpen" class="exp-agent-tools" data-testid="exp-agent-tools-list">
-              <li
-                v-for="(tool, idx) in tools"
-                :key="tool.name + '-' + idx"
-                class="exp-agent-tool-item"
-                data-testid="exp-agent-tool-item"
-              >
-                <div class="exp-agent-tool-item-head">
-                  <code class="exp-agent-tool-name" data-testid="exp-agent-tool-name">{{ tool.name }}</code>
-                  <span v-if="tool.description" class="exp-agent-tool-desc">{{ tool.description }}</span>
-                </div>
-                <details v-if="hasParams(tool)" class="exp-agent-tool-params" data-testid="exp-agent-tool-params">
-                  <summary>参数</summary>
-                  <pre>{{ prettyJson(tool.parameters) }}</pre>
-                </details>
-              </li>
-            </ul>
+            <ToolList
+              v-if="toolsOpen"
+              :tools="tools"
+              :scroll="false"
+              show-params
+              list-testid="exp-agent-tools-list"
+              item-testid="exp-agent-tool-item"
+              name-testid="exp-agent-tool-name"
+              params-testid="exp-agent-tool-params"
+            />
           </section>
 
           <div v-if="!hasInfoBlocks" class="exp-agent-info-empty" data-testid="exp-agent-info-empty">
@@ -280,6 +273,8 @@ import type {
   ExperimentAgentTrace,
 } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
+import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
+import ToolList from './ToolList.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -461,11 +456,6 @@ function prettyJson(value: any): string {
   } catch {
     return ''
   }
-}
-
-function hasParams(tool: ExperimentAgentTool): boolean {
-  const p = tool.parameters
-  return !!p && typeof p === 'object' && Object.keys(p).length > 0
 }
 
 /* ---------- 运行信息面板 ---------- */
@@ -717,17 +707,8 @@ const timeline = computed<TimelineItem[]>(() => {
   return out
 })
 
-const TOOL_LABELS: Record<string, string> = {
-  run_bash: '执行命令',
-  list_files: '列出文件',
-  read_file: '读取文件',
-  search_files: '搜索文件',
-  write_file: '写入文件',
-  edit_file: '编辑文件',
-}
-
 function toolLabel(name: string): string {
-  return TOOL_LABELS[name] || name || '工具调用'
+  return sharedToolLabel(name)
 }
 
 function clip(text: any, max = 160): string {

@@ -144,6 +144,7 @@ describe('DirectorChatPanel 模型训练专家对话', () => {
     expect(tools.exists()).toBe(true)
     expect(tools.text()).toContain('可用工具（2）')
     expect(tools.text()).toContain('read_strategy')
+    expect(tools.find('.tool-title').text()).toBe('读取研究战略')
     expect(tools.text()).toContain('读取项目研究战略与目标方向台账')
     expect(tools.text()).toContain('get_experiments')
 
