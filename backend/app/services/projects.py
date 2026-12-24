@@ -273,6 +273,27 @@ def _draft_breed_raw_ids(d: ConversationDraft, project=None):
     return raw
 
 
+def _draft_messages_dto(messages) -> list:
+    """草稿消息 DTO：助手消息补充有序片段 segments（旧数据缺失时返回 []），并保持旧字段兼容。"""
+    out: list = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        item = dict(m)
+        if item.get("role") == "assistant":
+            segs = item.get("segments")
+            item["segments"] = [dict(seg) for seg in segs if isinstance(seg, dict)] if isinstance(segs, list) else []
+            tools = item.get("tools")
+            if isinstance(tools, list):
+                item["tools"] = [
+                    {**t, "created_at": t.get("created_at") or ""} if isinstance(t, dict) else t
+                    for t in tools
+                ]
+        out.append(item)
+    return out
+
+
 def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: int | None = None, project=None, db=None) -> dict:
     tt = project_task_type(project) if project is not None else _draft_task_type(d)
     _, keys = resolve_task_metrics(domain, tt, d.values[4]) if domain is not None else (None, [])
@@ -324,7 +345,7 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "breed_env_ids": breed_env_ids,
         "breed_envs": [training_env.env_summary(e) for e in breed_envs],
         "values": d.values, "rows": d.rows,
-        "tests": d.tests, "messages": d.messages, "index": d.index, "test_changed": d.test_changed,
+        "tests": d.tests, "messages": _draft_messages_dto(d.messages), "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "task_type": tt, "task_type_label": task_type_label(tt),
         "task_type_options": task_type_options(domain if domain is not None else getattr(project, "domain", None)),

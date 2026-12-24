@@ -214,7 +214,9 @@ def test_manual_compact_success(client, h_admin1, app, install_llm, enable_roles
     assert res["summary_upto"] == len(history) - 2
     # 原始消息不丢失
     assert len(res["messages"]) == len(history)
-    assert res["messages"][0] == history[0] and res["messages"][-1] == history[-1]
+    assert {k: v for k, v in res["messages"][0].items() if k != "segments"} == history[0]
+    assert {k: v for k, v in res["messages"][-1].items() if k != "segments"} == history[-1]
+    assert res["messages"][0]["segments"] == [] and res["messages"][-1]["segments"] == []
     ctx = res["context"]
     assert _parts(ctx)["summary"]["tokens"] > 0
     assert ctx["used"] == sum(p["tokens"] for p in ctx["parts"])
