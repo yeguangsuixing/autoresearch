@@ -245,7 +245,7 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-        <details class="events" data-testid="coordinator-events">
+        <details class="events" open data-testid="coordinator-events">
           <summary>协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</summary>
           <ol v-if="goal.coordinator_events?.length">
             <li v-for="event in goal.coordinator_events" :key="event.id">
@@ -2175,20 +2175,18 @@ async function confirmTerminate() {
   display: grid;
   grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
   gap: 18px;
-  align-items: stretch;
+  align-items: start;
 }
 .workbench > div { min-width: 0; overflow-wrap: anywhere; }
 .workbench > .conversation {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  contain: size;
+  min-width: 0;
 }
-/* 桌面两列布局：左列高度锁定为右侧内容决定的 grid 行高，超出时整体纵向滚动 */
+/* 左列按自身内容自然撑开：右列（图谱 / 指标表格）再高也不会压缩聊天区与时间线 */
 .workbench > .conversation:not(.chat-expanded) {
-  overflow-y: auto;
-  overflow-x: hidden;
-  max-height: 100%;
+  overflow: visible;
+  max-height: none;
 }
 .conversation .between { flex-wrap: wrap; gap: 6px; }
 .conversation .thread { overscroll-behavior: contain; }
