@@ -514,6 +514,30 @@ class GoalHistorySummary(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class ChatHistorySummary(Base):
+    """协调者 / 项目模型训练专家对话的滚动摘要持久化（按维度只保留一份，记录折叠边界）。
+
+    scope_type：coordinator（scope_id=goal_id）| director（scope_id=project_id）；
+    covered_id：摘要已覆盖到的最后一条消息 id（消息被删除/重置导致边界失效时自动重算）。
+    """
+
+    __tablename__ = "chat_history_summaries"
+    __table_args__ = (
+        UniqueConstraint("scope_type", "scope_id", name="uq_chat_history_summary_scope"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False, default=0)
+    scope_type = Column(String(20), nullable=False)
+    scope_id = Column(Integer, nullable=False)
+    covered_id = Column(Integer, nullable=True)
+    # 边界消息（id + 角色 + 内容）的哈希：消息被删除/重置导致 id 复用时可识别边界失效
+    covered_hash = Column(String(64), nullable=True)
+    summary = Column(Text, nullable=False, default="")
+    model = Column(String(160), nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Checkpoint(Base):
     __tablename__ = "checkpoints"
     id = Column(Integer, primary_key=True)

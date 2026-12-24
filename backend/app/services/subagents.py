@@ -35,10 +35,12 @@ from app.services import agent as agent_svc
 from app.services import chat_runtime, chat_turns, prompts
 from app.services.context import (
     clip_text,
+    clip_tool_output,
     context_overflow_message,
     fit_context,
     input_tokens_estimate,
     output_reserve,
+    remaining_context_tokens,
 )
 from app.services.locks import goal_lock
 
@@ -827,14 +829,17 @@ def subagent_turn(rt, ctx: dict, params: dict):
                     scopes=scopes,
                 )
                 out = (summary + "\n\n" + body) if body else summary
+                remaining = remaining_context_tokens(
+                    int(opts.get("context_tokens") or 0), messages, tools, output_reserve(max_out, 0),
+                )
+                clipped = clip_tool_output(out, remaining, agent_svc.MAX_TOOL_OUTPUT)
                 append_event(session_factory, sid, {
                     "type": "tool_result", "id": call_id, "name": name, "ok": bool(ok),
                     "summary": str(summary or "")[:300], "purpose": purpose, "args": args,
-                    "output": out[:TOOL_DETAIL_LIMIT], "created_at": local_str(utcnow()) or "",
+                    "output": clipped[:TOOL_DETAIL_LIMIT], "created_at": local_str(utcnow()) or "",
                 })
                 messages.append({
-                    "role": "tool", "tool_call_id": call_id, "name": name,
-                    "content": out[:agent_svc.MAX_TOOL_OUTPUT],
+                    "role": "tool", "tool_call_id": call_id, "name": name, "content": clipped,
                 })
         else:
             raise LLMError(

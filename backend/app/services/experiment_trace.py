@@ -594,7 +594,7 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
 
 def _default_context(db: Session, goal, settings) -> dict:
     from app.services.agent import _cfg, display_budget, resolve_options
-    from app.services.context import context_calc
+    from app.services.context import context_calc, context_warning_fields
 
     owner_id = None
     try:
@@ -622,6 +622,7 @@ def _default_context(db: Session, goal, settings) -> dict:
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "compactions": 0,
+        **context_warning_fields(0.0, ratio),
     }
 
 

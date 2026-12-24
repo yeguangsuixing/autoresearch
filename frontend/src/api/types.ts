@@ -664,6 +664,12 @@ export interface ContextUsage {
   budget: number
   compact_ratio: number
   compact_trigger: number
+  /** 是否达到上下文预警阈值（percent >= warning_threshold，默认 70）；旧响应可能缺省 */
+  warning?: boolean
+  /** 预警级别：ok / warn（>=70%）/ critical（达到压缩阈值或 90%）；旧响应可能缺省，前端按 percent 推断 */
+  warning_level?: 'ok' | 'warn' | 'critical' | string
+  /** 预警百分比阈值（默认 70） */
+  warning_threshold?: number
   /** 最近一条带思考过程的助手消息的思考 token（输出侧展示，不计入 used / parts） */
   thinking_tokens?: number
   /** 计算方式说明；配置过小时后端不给，前端隐藏 */

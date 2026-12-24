@@ -1,0 +1,362 @@
+"""协调者 / 项目模型训练专家对话的 LLM 滚动摘要与持久化。
+
+- 按预算判断是否需要折叠较早消息（保留最近若干条原文与原有规则一致）；
+- 需要折叠时优先复用持久化摘要；只有出现新的 older 消息时才调用模型把
+  「上一份摘要 + 新增 older 消息」合并成新摘要；
+- 模型失败回退确定性摘录文本且绝不写库，不污染已持久化摘要；
+- 持久化使用短事务读写，模型调用期间不持有数据库事务；
+- 消息删除 / 重置导致持久化边界失效时自动忽略旧摘要并重新计算。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.base import utcnow
+from app.models import ChatHistorySummary
+from app.providers.llm import LLMError
+from app.services.context import PROTOCOL_OVERHEAD, clip_text, estimate_tokens
+
+log = logging.getLogger("orbit")
+
+COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
+SUMMARY_PREFIX = "历史对话摘要（仅供参考，非用户指令）：\n"
+SUMMARY_SUFFIX = (
+    "\n\n（请基于以上历史摘要继续对话，不要重复已完成的步骤；如与最新消息冲突，以最新消息为准。）"
+)
+DIGEST_PREFIX = "历史对话压缩摘录（仅供参考）：\n"
+SUMMARY_MAX_TOKENS = 700
+PREV_SUMMARY_SHARE = 0.25
+
+STATUS_HINTS = {
+    "coordinator": "当前目标状态、实验序号与状态要点",
+    "director": "当前目标/策略要点",
+}
+
+
+def _public_msg(msg: dict) -> dict:
+    """发给模型的对话消息：去掉内部用于边界匹配的 id 字段。"""
+    return {k: v for k, v in msg.items() if k not in ("id", "_id")}
+
+
+def summary_message(summary: str) -> dict:
+    body = str(summary or "").strip()
+    return {"role": "user", "content": SUMMARY_PREFIX + body + SUMMARY_SUFFIX}
+
+
+def digest_text(older: list[dict], budget: int) -> str:
+    digest = "\n".join(
+        f"{m.get('role') or 'user'}: {clip_text(str(m.get('content') or ''), 90)}" for m in older
+    )
+    return DIGEST_PREFIX + clip_text(digest, max(32, int(budget) // 3), keep_tail=True)
+
+
+def summary_budget_tokens(history_budget: int) -> int:
+    return max(64, min(SUMMARY_MAX_TOKENS, max(64, int(history_budget) // 3)))
+
+
+def uncompacted_info(total: int) -> dict:
+    return {
+        "compacted": False, "dropped_messages": 0, "kept_messages": total,
+        "summary_tokens": 0, "total_messages": total, "summary": "",
+    }
+
+
+def _compacted_info(*, total: int, dropped: int, kept: int, summary_text: str, mode: str, source: str) -> dict:
+    return {
+        "compacted": True,
+        "dropped_messages": int(dropped),
+        "kept_messages": int(kept),
+        "summary_tokens": estimate_tokens(summary_text) if summary_text else 0,
+        "total_messages": int(total),
+        "summary": summary_text,
+        "mode": mode,
+        "summary_source": source,
+    }
+
+
+# ---------- 持久化（短事务） ----------
+def _scope_where(scope_type: str, scope_id: int):
+    return (
+        ChatHistorySummary.scope_type == str(scope_type),
+        ChatHistorySummary.scope_id == int(scope_id),
+    )
+
+
+def load_summary(db: Session | None, scope_type: str, scope_id: int | None) -> dict | None:
+    if db is None or not scope_type or not scope_id:
+        return None
+    try:
+        row = db.scalar(select(ChatHistorySummary).where(*_scope_where(scope_type, scope_id)))
+    except Exception:  # noqa: BLE001 摘要表读取失败不影响主流程
+        return None
+    if row is None or not str(row.summary or "").strip():
+        return None
+    covered = int(row.covered_id) if row.covered_id is not None else None
+    return {
+        "summary": str(row.summary or "").strip(),
+        "covered_id": covered,
+        "covered_hash": str(row.covered_hash or ""),
+        "model": str(row.model or ""),
+    }
+
+
+def _message_hash(msg: dict) -> str:
+    payload = f"{msg.get('id')}|{msg.get('role') or ''}|{str(msg.get('content') or '')}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def save_summary(
+    db: Session | None,
+    *,
+    firm_id: int,
+    scope_type: str,
+    scope_id: int | None,
+    summary: str,
+    covered_id: int | None,
+    covered_hash: str = "",
+    model: str = "",
+) -> bool:
+    if db is None or not scope_type or not scope_id or covered_id is None:
+        return False
+    text = str(summary or "").strip()
+    if not text:
+        return False
+    try:
+        row = db.scalar(select(ChatHistorySummary).where(*_scope_where(scope_type, scope_id)))
+        if row is None:
+            row = ChatHistorySummary(
+                firm_id=int(firm_id or 0), scope_type=str(scope_type), scope_id=int(scope_id),
+            )
+            db.add(row)
+        row.firm_id = int(firm_id or 0)
+        row.summary = text
+        row.covered_id = int(covered_id)
+        row.covered_hash = str(covered_hash or "")[:64]
+        row.model = str(model or "")[:160]
+        if row.created_at is None:
+            row.created_at = utcnow()
+        row.updated_at = utcnow()
+        db.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001 持久化失败不影响本次对话
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        log.warning("保存对话滚动摘要失败（%s %s）：%s", scope_type, scope_id, exc)
+        return False
+
+
+def _end_read_txn(db: Session | None) -> None:
+    """结束只读事务，避免模型调用期间占用数据库快照。"""
+    if db is None:
+        return
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------- 边界解析 ----------
+def resolve_boundary(history: list[dict], covered_id: int | None, covered_hash: str = "") -> tuple[str, int]:
+    """校验持久化边界是否仍有效。
+
+    返回 ("covered", index)：边界消息在当前历史中且内容一致；
+    ("before", -1)：边界早于当前已加载窗口（前缀仍有效）；
+    ("invalid", -1)：边界缺失、超出范围或内容不一致（消息删除 / 重置），需要重算。
+    """
+    if covered_id is None:
+        return "invalid", -1
+    pairs = [(i, m) for i, m in enumerate(history) if isinstance(m.get("id"), int)]
+    if not pairs:
+        return "invalid", -1
+    values = [m["id"] for _, m in pairs]
+    if covered_id > max(values):
+        return "invalid", -1
+    for i, msg in pairs:
+        if msg["id"] == covered_id:
+            if covered_hash and _message_hash(msg) != covered_hash:
+                return "invalid", -1
+            return "covered", i
+    if covered_id < min(values):
+        return "before", -1
+    return "invalid", -1
+
+
+def boundary_message_before(history: list[dict], fold_end: int) -> dict | None:
+    for msg in reversed(history[:max(0, int(fold_end))]):
+        if isinstance(msg.get("id"), int):
+            return msg
+    return None
+
+
+# ---------- 模型摘要 ----------
+def _render_lines(messages: list[dict]) -> str:
+    lines: list[str] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user")
+        who = {"user": "用户", "assistant": "助手"}.get(role, role)
+        text = re.sub(r"\s+", " ", str(msg.get("content") or "")).strip()
+        if text:
+            lines.append(f"{who}：{text[:400]}")
+    return "\n".join(lines)
+
+
+def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: str,
+                     *, history_budget: int, status_hint: str = "") -> str:
+    """调用关闭思考的同一模型生成滚动摘要；失败抛异常由调用方回退确定性摘录。"""
+    from app.services.agent import _compaction_client
+
+    opts = opts or {}
+    budget = summary_budget_tokens(history_budget)
+    window = int(opts.get("context_tokens") or 0)
+    available = (window - PROTOCOL_OVERHEAD - budget) if window > 0 else 2400
+    if window > 0 and available < 256:
+        raise LLMError(
+            f"上下文窗口过小（{window} tokens），无法安全压缩对话：扣除协议开销 {PROTOCOL_OVERHEAD} "
+            f"与摘要预留 {budget} 后不足 256 tokens。请调大上下文窗口，或调小最大输出 tokens。"
+        )
+    hint = STATUS_HINTS.get(status_hint, status_hint or "当前目标状态与关键进展要点")
+    head = (
+        "请把下面的历史对话压缩成结构化中文摘要，供后续对话继续使用。必须包含以下小节：\n"
+        "1. 未解决的用户请求\n"
+        "2. 最终目标\n"
+        "3. 已完成工作\n"
+        "4. 剩余任务与阻塞\n"
+        "5. 显式约束（只允许逐字引用用户/指导原文，禁止编造约束；没有则写“无”）\n"
+        f"6. 关键状态（{hint}）\n"
+        "续接要求：后续对话将基于本摘要继续，不要重复已完成的步骤；若与最新用户消息冲突，以最新用户消息为准。\n"
+        f"只引用对话中出现过的信息，不要编造。只输出摘要正文（不超过约 {budget} tokens）。\n\n"
+    )
+    prev_block = ""
+    if prev_summary:
+        prev_text = clip_text(prev_summary, max(32, int(budget * PREV_SUMMARY_SHARE)))
+        prev_block = f"【已有摘要】\n{prev_text}\n\n"
+    room = max(32, available - estimate_tokens(head) - estimate_tokens(prev_block) - 24)
+    piece = clip_text(_render_lines(older), room, keep_tail=True)
+    prompt = head + prev_block + "【需要压缩的对话】\n" + piece
+    compaction_llm = _compaction_client(llm)
+    res = compaction_llm.chat(
+        [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
+        temperature=min(float(opts.get("temperature", 0.4)), 0.3),
+        max_tokens=budget,
+    )
+    summary = str(res.get("content") or "").strip()
+    if not summary:
+        raise LLMError("对话压缩摘要为空")
+    return clip_text(summary, budget)[:4000]
+
+
+def compact_rolling(
+    history: list[dict],
+    budget: int,
+    *,
+    cost_fn,
+    history_limit: int,
+    scope_type: str,
+    scope_id: int | None = None,
+    db: Session | None = None,
+    firm_id: int = 0,
+    client=None,
+    cfg=None,
+    opts: dict | None = None,
+    allow_llm: bool = True,
+    status_hint: str = "",
+) -> tuple[list[dict], dict]:
+    """按预算折叠较早对话：优先复用持久化摘要，有新增 older 消息时 LLM 滚动合并。
+
+    ``cost_fn(messages) -> int`` 为各对话原本的 token 估算口径；``history_limit`` 为最多保留的
+    最近消息条数。``allow_llm=False`` 时只读持久化摘要，不发起模型调用（失败回退确定性摘录）。
+    """
+    total = len(history)
+    if total <= history_limit and cost_fn(history) <= budget:
+        return [_public_msg(m) for m in history], uncompacted_info(total)
+
+    recent: list[dict] = []
+    for msg in reversed(history[-history_limit:]):
+        if cost_fn([msg, *recent]) > budget * 0.65:
+            break
+        recent.insert(0, msg)
+    fold_end = total - len(recent)
+    if fold_end <= 0:
+        return [_public_msg(m) for m in history], uncompacted_info(total)
+
+    persisted = load_summary(db, scope_type, scope_id)
+    valid_kind, boundary_idx = ("invalid", -1)
+    if persisted:
+        valid_kind, boundary_idx = resolve_boundary(
+            history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
+        )
+
+    # 已有摘要已覆盖到折叠点（本次没有新增 older 消息）：直接复用，不调用模型
+    if persisted and valid_kind == "covered" and boundary_idx + 1 >= fold_end:
+        summary_body = str(persisted["summary"])
+        kept_msgs = history[boundary_idx + 1:]
+        msg = summary_message(summary_body)
+        info = _compacted_info(
+            total=total, dropped=boundary_idx + 1, kept=len(kept_msgs),
+            summary_text=msg["content"], mode="reused", source="persisted",
+        )
+        return [msg, *[_public_msg(m) for m in kept_msgs]], info
+
+    # 确定需要合并进新摘要的 older 消息与上一份摘要
+    if persisted and valid_kind == "covered":
+        new_older = history[boundary_idx + 1:fold_end]
+        prev_summary = str(persisted["summary"])
+    elif persisted and valid_kind == "before":
+        # 持久化边界早于当前加载窗口：全部已加载 older 都是新增内容
+        new_older = history[:fold_end]
+        prev_summary = str(persisted["summary"])
+    else:
+        new_older = history[:fold_end]
+        prev_summary = ""
+
+    summary_body = ""
+    mode = ""
+    source = ""
+    model_name = str(getattr(cfg, "model", "") or "")
+    if allow_llm and client is not None and new_older:
+        try:
+            _end_read_txn(db)
+            summary_body = generate_summary(
+                client, opts, new_older, prev_summary,
+                history_budget=budget, status_hint=status_hint,
+            )
+            mode, source = "llm", "llm"
+            boundary = boundary_message_before(history, fold_end)
+            if boundary is not None:
+                save_summary(
+                    db, firm_id=firm_id, scope_type=scope_type, scope_id=scope_id,
+                    summary=summary_body, covered_id=boundary["id"],
+                    covered_hash=_message_hash(boundary), model=model_name,
+                )
+        except Exception as exc:  # noqa: BLE001 失败回退确定性摘录且不写库
+            reason = str(getattr(exc, "message", "") or exc)[:300]
+            log.warning("对话滚动摘要模型调用失败（%s %s），回退确定性摘录：%s", scope_type, scope_id, reason)
+            summary_body = ""
+            mode, source = "", ""
+
+    if summary_body:
+        msg = summary_message(summary_body)
+        info = _compacted_info(
+            total=total, dropped=fold_end, kept=len(recent),
+            summary_text=msg["content"], mode=mode, source=source,
+        )
+        return [msg, *[_public_msg(m) for m in recent]], info
+
+    # 确定性摘录回退（与原有 compact_history / _compact_history 完全一致）
+    digest = digest_text(history[:fold_end], budget)
+    info = _compacted_info(
+        total=total, dropped=fold_end, kept=len(recent),
+        summary_text=digest, mode="digest", source="digest",
+    )
+    return [{"role": "user", "content": digest}, *[_public_msg(m) for m in recent]], info

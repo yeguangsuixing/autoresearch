@@ -141,7 +141,11 @@
           <b>压缩情况</b>
           <span
             class="director-compression-status"
-            :class="{ compacted: compression.compacted }"
+            :class="[
+              { compacted: compression.compacted },
+              'context-level-' + contextWarning.level,
+            ]"
+            :title="contextWarning.text || undefined"
             data-testid="director-compression-status"
           >{{ compressionStatusText }}</span>
         </div>
@@ -198,6 +202,7 @@ import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
+import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 
@@ -289,6 +294,8 @@ const compressionStatusText = computed(() => {
   }
   return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
 })
+// 与 ContextMeter 同源：接近/达到阈值时给「压缩情况」状态同样风格的配色，不重复堆叠提示文案
+const contextWarning = computed(() => resolveContextWarning(context.value))
 let loadSeq = 0
 let runSeq = 0
 let activeRun = 0
@@ -932,6 +939,8 @@ onBeforeUnmount(() => {
 .director-compression-head b { font-size: 12px; color: #1c2f4a; }
 .director-compression-status { color: #52657d; overflow-wrap: anywhere; }
 .director-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
+.director-compression-status.context-level-warn { color: #92400e; }
+.director-compression-status.context-level-critical { color: #b91c1c; }
 .director-compression-details { margin-top: 5px; }
 .director-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
 .director-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }

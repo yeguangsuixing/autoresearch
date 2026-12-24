@@ -373,7 +373,11 @@
               <b>压缩情况</b>
               <span
                 class="coord-compression-status"
-                :class="{ compacted: chatCompression.compacted }"
+                :class="[
+                  { compacted: chatCompression.compacted },
+                  'context-level-' + chatContextWarning.level,
+                ]"
+                :title="chatContextWarning.text || undefined"
                 data-testid="goal-chat-compression-status"
               >{{ chatCompressionText }}</span>
             </div>
@@ -1088,6 +1092,7 @@ import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
+import { resolveContextWarning } from '../utils/contextWarning'
 import ContextMeter from '../components/ContextMeter.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
@@ -1496,6 +1501,8 @@ const chatCompressionText = computed(() => {
   }
   return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
 })
+// 与 ContextMeter 同源：接近/达到阈值时给「压缩情况」状态同样风格的配色，不重复堆叠提示文案
+const chatContextWarning = computed(() => resolveContextWarning(chatContext.value))
 const chatMessages = ref<ChatMessage[]>([])
 /** 协调者对话中展示的平台事件、排队/处理中计数与 Agent 可用状态（由 coordinator/messages 返回） */
 const chatNotices = ref<CoordinatorNotice[]>([])
@@ -3175,6 +3182,8 @@ async function confirmTerminate() {
 .coord-compression-head b { font-size: 12px; color: #1c2f4a; }
 .coord-compression-status { color: #52657d; overflow-wrap: anywhere; }
 .coord-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
+.coord-compression-status.context-level-warn { color: #92400e; }
+.coord-compression-status.context-level-critical { color: #b91c1c; }
 .coord-compression-details { margin-top: 5px; }
 .coord-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
 .coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }

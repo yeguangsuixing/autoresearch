@@ -19,6 +19,7 @@ import shlex
 import time
 
 from app.services import remote_ssh
+from app.services.context import TOOL_OUTPUT_SUPPRESSED
 
 WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
 MAX_FILE_BYTES = 512 * 1024
@@ -117,6 +118,10 @@ def _resolve_path(scope: RemoteScope, rel: str, *, write: bool = False) -> str:
 
 
 def _clip_output(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
+    """按字符上限截断工具输出；limit<=0 表示上下文剩余窗口已耗尽，直接抑制输出。"""
+    limit = MAX_TOOL_OUTPUT if limit is None else int(limit)
+    if limit <= 0:
+        return TOOL_OUTPUT_SUPPRESSED
     if len(text) <= limit:
         return text
     head = limit // 2
@@ -181,7 +186,7 @@ def list_files(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
     return True, f"列出 {shown}：{len(entries)} 项", "\n".join(entries)
 
 
-def read_file(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
+def read_file(scope: RemoteScope, args: dict, *, limit: int = MAX_TOOL_OUTPUT) -> tuple[bool, str, str]:
     rel = str(args.get("path") or "").strip()
     if not rel:
         return False, "缺少文件路径", ""
@@ -214,13 +219,16 @@ def read_file(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
     end = max(start, min(total, end, start + MAX_READ_LINES - 1))
     selected = lines[start - 1:end]
     body = "\n".join(f"{start + i}: {line}" for i, line in enumerate(selected))
-    if len(body) > MAX_TOOL_OUTPUT:
-        body = body[:MAX_TOOL_OUTPUT] + "\n…（内容过长，已截断）"
+    limit = MAX_TOOL_OUTPUT if limit is None else int(limit)
+    if limit <= 0:
+        body = TOOL_OUTPUT_SUPPRESSED
+    elif len(body) > limit:
+        body = body[:limit] + "\n…（内容过长，已截断）"
     note = f"读取 {rel} 第 {start}-{end} 行（共 {total} 行" + ("，文件较大仅读取前 512KB" if truncated else "") + "）"
     return True, note, body or "（空文件）"
 
 
-def search_files(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
+def search_files(scope: RemoteScope, args: dict, *, limit: int = MAX_TOOL_OUTPUT) -> tuple[bool, str, str]:
     query = str(args.get("query") or "").strip()
     if not query:
         return False, "缺少搜索关键词", ""
@@ -276,8 +284,11 @@ def search_files(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
     if not results:
         return True, f"未找到包含「{query}」的内容", ""
     body = "\n".join(results)
-    if len(body) > MAX_TOOL_OUTPUT:
-        body = body[:MAX_TOOL_OUTPUT] + "\n…（内容过长，已截断）"
+    limit = MAX_TOOL_OUTPUT if limit is None else int(limit)
+    if limit <= 0:
+        body = TOOL_OUTPUT_SUPPRESSED
+    elif len(body) > limit:
+        body = body[:limit] + "\n…（内容过长，已截断）…"
     return True, f"找到 {len(results)} 处匹配", body
 
 
@@ -359,7 +370,7 @@ def edit_file(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
     return True, f"修改 {rel}：替换 {count if replace_all else 1} 处", ""
 
 
-def run_bash(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
+def run_bash(scope: RemoteScope, args: dict, *, limit: int = MAX_TOOL_OUTPUT) -> tuple[bool, str, str]:
     """在远端训练机执行 shell 命令（bash -c，前置环境激活命令）；默认工作目录为 base。"""
     command = str(args.get("command") or "").strip()
     if not command:
@@ -408,4 +419,4 @@ def run_bash(scope: RemoteScope, args: dict) -> tuple[bool, str, str]:
     summary = f"退出码 {res.exit_code}（{elapsed:.1f}s，目录 {cwd}）"
     if not body.strip():
         return ok, summary, "（无输出）"
-    return ok, summary, _clip_output(body)
+    return ok, summary, _clip_output(body, limit)

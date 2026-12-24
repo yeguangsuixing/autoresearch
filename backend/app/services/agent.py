@@ -59,12 +59,16 @@ from app.services import (
 from app.services.context import (
     PROTOCOL_OVERHEAD,
     clip_text,
+    clip_tool_output,
     context_calc,
     context_overflow_message,
+    context_warning_fields,
+    dynamic_tool_budget,
     estimate_tokens,
     fit_context,
     input_tokens_estimate,
     output_reserve,
+    remaining_context_tokens,
     thinking_tokens_of,
 )
 from app.services.metric_schema import (
@@ -2871,11 +2875,12 @@ def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict
     else:
         budget, budget_error = 0, ""
     ratio = float(opts.get("compact_ratio") or 0)
+    percent = round(used / total * 100, 1) if total > 0 else 0.0
     return {
         "configured": configured,
         "total": total,
         "used": used,
-        "percent": round(used / total * 100, 1) if total > 0 else 0.0,
+        "percent": percent,
         "free": max(0, total - used),
         "over": bool(total > 0 and used > total),
         "thinking_tokens": int(thinking),
@@ -2885,6 +2890,7 @@ def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "parts": parts,
+        **context_warning_fields(percent, ratio),
     }
 
 
@@ -4028,9 +4034,14 @@ def _dispatch_remote_workspace_tool(
     args: dict,
     *,
     test_error: str = "",
+    output_limit: int | None = None,
 ) -> tuple[bool, str, str]:
-    """实验 Agent 远端工具分发：env="test" 只读访问独立测试环境；默认在运行环境工作目录执行。"""
+    """实验 Agent 远端工具分发：env="test" 只读访问独立测试环境；默认在运行环境工作目录执行。
+
+    ``output_limit`` 为调用方按当前剩余上下文计算的输出字符上限；None 时保持默认上限。
+    """
     args = args if isinstance(args, dict) else {}
+    limit_kw = {} if output_limit is None else {"limit": max(0, int(output_limit))}
     env_name = str(args.get("env") or "training").strip().lower()
     if env_name == "test":
         if test_scope is None:
@@ -4042,8 +4053,8 @@ def _dispatch_remote_workspace_tool(
                 if name == "list_files":
                     return remote_tools.list_files(test_scope, args)
                 if name == "read_file":
-                    return remote_tools.read_file(test_scope, args)
-                return remote_tools.search_files(test_scope, args)
+                    return remote_tools.read_file(test_scope, args, **limit_kw)
+                return remote_tools.search_files(test_scope, args, **limit_kw)
             except Exception as exc:  # noqa: BLE001
                 return False, f"远端操作失败：{_error_text(exc)}", ""
         if name in _REMOTE_WRITE_TOOLS:
@@ -4057,15 +4068,15 @@ def _dispatch_remote_workspace_tool(
         if name == "list_files":
             return remote_tools.list_files(remote_scope, args)
         if name == "read_file":
-            return remote_tools.read_file(remote_scope, args)
+            return remote_tools.read_file(remote_scope, args, **limit_kw)
         if name == "search_files":
-            return remote_tools.search_files(remote_scope, args)
+            return remote_tools.search_files(remote_scope, args, **limit_kw)
         if name == "write_file":
             return remote_tools.write_file(remote_scope, args)
         if name == "edit_file":
             return remote_tools.edit_file(remote_scope, args)
         if name == "run_bash":
-            return remote_tools.run_bash(remote_scope, args)
+            return remote_tools.run_bash(remote_scope, args, **limit_kw)
     except Exception as exc:  # noqa: BLE001
         return False, f"远端操作失败：{_error_text(exc)}", ""
     return False, f"未知工具：{name}", ""
@@ -4642,10 +4653,11 @@ def experiment_workspace_agent(
 
     def _ctx_payload(used: int) -> dict:
         budget, budget_error = _ctx_budget()
+        percent = round(used / ctx_total * 100, 1) if ctx_total > 0 else 0.0
         return {
             "total": ctx_total,
             "used": int(used),
-            "percent": round(used / ctx_total * 100, 1) if ctx_total > 0 else 0.0,
+            "percent": percent,
             "thinking_tokens": int(thinking_tokens),
             "budget": budget,
             "error": budget_error,
@@ -4653,6 +4665,7 @@ def experiment_workspace_agent(
             "compact_ratio": ctx_ratio,
             "compact_trigger": int(budget * ctx_ratio) if budget > 0 else 0,
             "compactions": compactions,
+            **context_warning_fields(percent, ctx_ratio),
         }
 
     def _update_ctx(used: int | None = None) -> int:
@@ -4910,11 +4923,16 @@ def experiment_workspace_agent(
                 experiment_trace.append_event(
                     db, exp.id, "tool_call", call_id=call_id, name=name, args=trace_args, meta=trace_meta
                 )
+                remaining = remaining_context_tokens(
+                    ctx_total, messages, WORKSPACE_TOOLS, _ctx_reserve(),
+                )
+                output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
                 if not remote_mode:
                     ok, note, body = False, WORKSPACE_ENV_NOT_CONFIGURED, ""
                 else:
                     ok, note, body = _dispatch_remote_workspace_tool(
                         remote_scope, test_scope, name, args, test_error=test_error,
+                        output_limit=output_limit,
                     )
                 if ok and name in ("write_file", "edit_file"):
                     rel = str(args.get("path") or "").strip()
@@ -4930,7 +4948,8 @@ def experiment_workspace_agent(
                     ok=bool(ok),
                     output=_clip_trace_output(out),
                 )
-                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
+                clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
+                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": clipped})
             _update_ctx()
         else:
             error = f"已达到工具调用轮次上限（{max_rounds}）"

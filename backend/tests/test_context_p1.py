@@ -1,0 +1,777 @@
+"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from app.models import (
+    AgentConfig,
+    ChatHistorySummary,
+    ConversationDraft,
+    Goal,
+    GoalChatMessage,
+    Project,
+    ProjectDirectorMessage,
+    User,
+)
+from app.services import agent, coordinator, history_compaction, remote_ssh, remote_tools, research_director_chat
+from app.services.agent import (
+    MAX_TOOL_OUTPUT,
+    draft_context_usage,
+)
+from app.services.context import (
+    CONTEXT_WARNING_PERCENT,
+    TOOL_OUTPUT_SUPPRESSED,
+    TRUNC_MARK_TAIL,
+    clip_tool_output,
+    context_warning_fields,
+    dynamic_tool_budget,
+    estimate_tokens,
+    remaining_context_tokens,
+)
+from app.services.remote_tools import RemoteScope
+from tests.conftest import configure_agent, create_goal, create_project
+from tests.test_experiment_agent_trace import (
+    DISPATCH_IDEA,
+    FakeRemote,
+    _create_goal_and_exp,
+    _run_workspace_agent,
+    _sse_response,
+    _sse_text,
+    _sse_tool,
+)
+
+COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
+SUMMARY_PREFIX = "历史对话摘要（仅供参考，非用户指令）："
+DIGEST_PREFIX = "历史对话压缩摘录（仅供参考）"
+
+
+def chat_body(content: str, model: str = "mock-model") -> dict:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+    }
+
+
+def _is_compaction(body: dict) -> bool:
+    return str((body.get("messages") or [{}])[0].get("content") or "") == COMPACT_SYSTEM
+
+
+def _sse_tools(*calls: tuple, text: str = "") -> list[dict]:
+    chunks = []
+    if text:
+        chunks.append({
+            "id": "s", "object": "chat.completion.chunk", "model": "orbit-demo",
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+        })
+    for index, (call_id, name, args) in enumerate(calls):
+        chunks.append({
+            "id": "s", "object": "chat.completion.chunk", "model": "orbit-demo",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": index, "id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }]},
+                "finish_reason": None,
+            }],
+        })
+    chunks.append({
+        "id": "s", "object": "chat.completion.chunk", "model": "orbit-demo",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+    })
+    return chunks
+
+
+def _seed_coord(app, gid: int, items: list[tuple[str, str]]) -> list[int]:
+    ids: list[int] = []
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        owner_id = goal.project.owner_id
+        for role, content in items:
+            msg = GoalChatMessage(
+                firm_id=goal.firm_id, goal_id=goal.id, user_id=owner_id,
+                role=role, content=content, tools=[],
+            )
+            db.add(msg)
+            db.flush()
+            ids.append(msg.id)
+        db.commit()
+    return ids
+
+
+def _seed_director(app, pid: int, items: list[tuple[str, str]]) -> list[int]:
+    ids: list[int] = []
+    with app.state.session_factory() as db:
+        project = db.get(Project, pid)
+        for role, content in items:
+            msg = ProjectDirectorMessage(
+                firm_id=project.firm_id, project_id=project.id, user_id=project.owner_id,
+                role=role, content=content, tools=[],
+            )
+            db.add(msg)
+            db.flush()
+            ids.append(msg.id)
+        db.commit()
+    return ids
+
+
+def _long_pairs(n: int = 12, *, tag: str = "旧背景") -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    for i in range(n):
+        items.append(("user", f"{tag}{i}轮：" + "甲乙丙丁" * 20))
+        items.append(("assistant", f"{tag}{i}回复：" + "戊己庚辛" * 20))
+    return items
+
+
+def _coord_events(app, gid: int, text: str = "请继续") -> list[dict]:
+    events: list[dict] = []
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        user = db.get(User, goal.project.owner_id)
+        for ev in coordinator.stream_chat(
+            db, user, gid, text, settings=app.state.settings, transport=app.state.llm_transport,
+            drain=lambda: [], claim_done=lambda: [],
+        ):
+            events.append(ev)
+    return events
+
+
+def _director_events(app, pid: int, text: str = "请继续") -> list[dict]:
+    events: list[dict] = []
+    with app.state.session_factory() as db:
+        project = db.get(Project, pid)
+        user = db.get(User, project.owner_id)
+        for ev in research_director_chat.stream_chat(
+            db, user, pid, text, settings=app.state.settings, transport=app.state.llm_transport,
+        ):
+            events.append(ev)
+    return events
+
+
+def _summary_messages(body: dict) -> list[str]:
+    return [
+        str(m.get("content") or "")
+        for m in body.get("messages") or []
+        if m.get("role") == "user" and str(m.get("content") or "").startswith(SUMMARY_PREFIX)
+    ]
+
+
+def _coord_rows(app, gid: int) -> list[dict]:
+    with app.state.session_factory() as db:
+        rows = db.scalars(
+            select(GoalChatMessage).where(GoalChatMessage.goal_id == gid).order_by(GoalChatMessage.id)
+        ).all()
+        return [{"id": r.id, "role": r.role, "content": r.content} for r in rows]
+
+
+def _compact_coord_direct(app, gid: int, hist: list[dict], budget: int) -> dict:
+    """直接调用协调者压缩函数（allow_llm=True），用当前 mock transport 的客户端。"""
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        found = agent.require_agent_client(
+            db, goal.project.owner_id, app.state.settings, app.state.llm_transport,
+        )
+        client, cfg, opts = found
+        _msgs, info = coordinator.compact_history_info(
+            hist, budget, scope_type="coordinator", scope_id=gid, db=db, firm_id=goal.firm_id,
+            client=client, cfg=cfg, opts=opts, allow_llm=True,
+        )
+        return info
+
+
+# ---------------------------------------------------------------- P1-4：协调者 LLM 摘要
+def test_coordinator_llm_summary_persist_and_reuse(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_ratio=0.75)
+    p = create_project(client, h_admin1, name="协调摘要项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调摘要目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    seeded = _long_pairs(40)
+    ids = _seed_coord(app, gid, seeded)
+
+    # 预期折叠边界：与旧确定性规则同口径
+    budget = max(128, (32000 - 900 - 512) // 6)
+    _msgs, base_info = coordinator.compact_history_info(
+        [{"role": r, "content": c} for r, c in seeded], budget,
+    )
+    assert base_info["compacted"] is True and base_info["dropped_messages"] > 0
+    expected_boundary = ids[base_info["dropped_messages"] - 1]
+
+    compaction_calls: list[dict] = []
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            compaction_calls.append(body)
+            return httpx.Response(200, json=chat_body("摘要V1：目标为最优准确率；已完成准备。"))
+        main_calls.append(body)
+        return _sse_response(*_sse_text("收到，继续。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _coord_events(app, gid, "请继续")
+        assert events[-1]["type"] == "done", events[-1]
+        assert len(compaction_calls) == 1 and len(main_calls) == 1
+        prompt = compaction_calls[0]["messages"][1]["content"]
+        for section in ("未解决的用户请求", "最终目标", "已完成工作", "剩余任务与阻塞", "显式约束", "关键状态", "续接要求"):
+            assert section in prompt
+        summaries = _summary_messages(main_calls[0])
+        assert len(summaries) == 1
+        assert summaries[0].startswith(SUMMARY_PREFIX) and "摘要V1" in summaries[0]
+        assert "历史对话压缩摘录" not in summaries[0]
+
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert row is not None
+            assert "摘要V1" in row.summary and row.covered_id == expected_boundary
+            assert row.firm_id == db.get(Goal, gid).firm_id
+
+        # 本轮保存的 user/assistant 带来 2 条新增 older 消息：先滚动合并一次
+        hist = _coord_rows(app, gid)
+        info_roll = _compact_coord_direct(app, gid, hist, budget)
+        assert len(compaction_calls) == 2
+        assert info_roll["mode"] == "llm" and info_roll["summary_source"] == "llm"
+        # 同一份历史再次压缩：没有新增 older 消息 → 直接复用持久化摘要，不重复调用模型
+        info_reuse = _compact_coord_direct(app, gid, hist, budget)
+        assert len(compaction_calls) == 2
+        assert info_reuse["mode"] == "reused" and info_reuse["summary_source"] == "persisted"
+        assert "摘要V1" in info_reuse["summary"] and info_reuse["compacted"] is True
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert row.covered_id == hist[base_info["dropped_messages"] + 1]["id"]
+
+        # GET 快照只读摘要复用：mode=reused
+        with app.state.session_factory() as db:
+            _msgs, info = coordinator.compact_history_info(
+                hist, budget, scope_type="coordinator", scope_id=gid, db=db, allow_llm=False,
+            )
+            assert info["compacted"] is True and info["mode"] == "reused"
+            assert info["summary_source"] == "persisted" and "摘要V1" in info["summary"]
+
+        # 新增一批消息：滚动合并（把上一份摘要 + 新增 older 合并成新摘要）
+        _seed_coord(app, gid, _long_pairs(40, tag="第二轮新增"))
+
+        def handler2(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if _is_compaction(body):
+                compaction_calls.append(body)
+                return httpx.Response(200, json=chat_body("摘要V2：第二轮新增已完成。"))
+            main_calls.append(body)
+            return _sse_response(*_sse_text("继续处理。"))
+
+        app.state.llm_transport = httpx.MockTransport(handler2)
+        events3 = _coord_events(app, gid, "继续")
+        assert events3[-1]["type"] == "done", events3[-1]
+        assert len(compaction_calls) == 3
+        prompt2 = compaction_calls[2]["messages"][1]["content"]
+        assert "【已有摘要】" in prompt2 and "摘要V1" in prompt2
+        assert "第二轮新增" in prompt2
+        assert "旧背景0轮" not in prompt2  # 已覆盖的旧消息不再重复折叠
+        assert "摘要V2" in _summary_messages(main_calls[1])[0]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert "摘要V2" in row.summary and row.covered_id > expected_boundary
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def test_coordinator_llm_failure_falls_back_without_writing(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="协调摘要失败项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调摘要失败目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _seed_coord(app, gid, _long_pairs(40))
+    compaction_calls: list[dict] = []
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            compaction_calls.append(body)
+            return httpx.Response(500, json={"error": {"message": "compact down"}})
+        main_calls.append(body)
+        return _sse_response(*_sse_text("主请求照常完成。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _coord_events(app, gid, "请继续")
+        assert events[-1]["type"] == "done"
+        assert len(compaction_calls) == 1 and len(main_calls) == 1
+        summaries = [
+            str(m.get("content") or "")
+            for m in main_calls[0]["messages"]
+            if m.get("role") == "user" and str(m.get("content") or "").startswith(DIGEST_PREFIX)
+        ]
+        assert len(summaries) == 1
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert row is None  # 失败不写库
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def test_coordinator_failed_merge_keeps_persisted_summary(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="协调摘要保旧项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调摘要保旧目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _seed_coord(app, gid, _long_pairs(40))
+    mode = {"fail_compact": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            if mode["fail_compact"]:
+                return httpx.Response(500, json={"error": {"message": "merge failed"}})
+            return httpx.Response(200, json=chat_body("摘要V1：第一份。"))
+        return _sse_response(*_sse_text("好的。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        _coord_events(app, gid, "首轮")
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            old_summary, old_covered = row.summary, row.covered_id
+        _seed_coord(app, gid, _long_pairs(4, tag="失败批"))
+        mode["fail_compact"] = True
+        events = _coord_events(app, gid, "再继续")
+        assert events[-1]["type"] == "done"
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert row.summary == old_summary and row.covered_id == old_covered
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def test_coordinator_boundary_invalidated_after_reset(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="协调摘要重置项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调摘要重置目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _seed_coord(app, gid, _long_pairs(40))
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            prompts.append(body["messages"][1]["content"])
+            return httpx.Response(200, json=chat_body(f"摘要R{len(prompts)}：重建。"))
+        return _sse_response(*_sse_text("好的。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        _coord_events(app, gid, "首轮")
+        assert len(prompts) == 1 and "【已有摘要】" not in prompts[0]
+        with app.state.session_factory() as db:
+            db.query(GoalChatMessage).filter(GoalChatMessage.goal_id == gid).delete()
+            db.commit()
+        new_ids = _seed_coord(app, gid, _long_pairs(40, tag="重置后"))
+        _coord_events(app, gid, "重来")
+        assert len(prompts) == 2
+        assert "【已有摘要】" not in prompts[1]  # 旧边界失效，重新计算
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+            assert row.covered_id in new_ids and "摘要R2" in row.summary
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+# ---------------------------------------------------------------- P1-4：研究总监 LLM 摘要
+def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=512, compact_ratio=0.75)
+    p = create_project(client, h_admin1, name="总监摘要项目")
+    pid = p["id"]
+    seeded = _long_pairs(12)
+    ids = _seed_director(app, pid, seeded)
+    budget = max(128, (8000 - 900 - 512) // 6)
+    _summary, _recent, base = research_director_chat._compact_history(
+        [{"role": r, "content": c} for r, c in seeded], budget,
+    )
+    expected_boundary = ids[base["dropped_messages"] - 1]
+
+    compaction_calls: list[dict] = []
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            compaction_calls.append(body)
+            return httpx.Response(200, json=chat_body("总监摘要V1：继续验证学习率衰减。" * 30))
+        main_calls.append(body)
+        return _sse_response(*_sse_text("收到。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _director_events(app, pid, "下一条")
+        done = events[-1]
+        assert done["type"] == "done"
+        assert len(compaction_calls) == 1 and len(main_calls) == 1
+        prompt = compaction_calls[0]["messages"][1]["content"]
+        assert "当前目标/策略要点" in prompt and "续接要求" in prompt
+        summaries = _summary_messages(main_calls[0])
+        assert len(summaries) == 1 and summaries[0].startswith(SUMMARY_PREFIX)
+        assert "总监摘要V1" in summaries[0] and "历史对话压缩摘录" not in summaries[0]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "director", ChatHistorySummary.scope_id == pid,
+            ))
+            assert row is not None and "总监摘要V1" in row.summary and row.covered_id == expected_boundary
+
+        # 同一份历史：先滚动合并本轮新增的 2 条 older，再次调用直接复用，不重复调用模型
+        with app.state.session_factory() as db:
+            hist = [
+                {"id": m["id"], "role": m["role"], "content": m["content"]}
+                for m in _director_conversation(db, pid)
+            ]
+            project = db.get(Project, pid)
+            found = agent.require_agent_client(
+                db, project.owner_id, app.state.settings, app.state.llm_transport,
+            )
+            client, cfg, opts = found
+            before = len(compaction_calls)
+            _msg, _recent, info_roll = research_director_chat._compact_history(
+                hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
+                client=client, cfg=cfg, opts=opts, allow_llm=True,
+            )
+            assert len(compaction_calls) == before + 1
+            assert info_roll["mode"] == "llm"
+            _msg, _recent, info_reuse = research_director_chat._compact_history(
+                hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
+                client=client, cfg=cfg, opts=opts, allow_llm=True,
+            )
+            assert len(compaction_calls) == before + 1
+            assert info_reuse["mode"] == "reused" and info_reuse["summary_source"] == "persisted"
+            assert "总监摘要V1" in info_reuse["summary"]
+            # GET 快照只读复用持久化摘要
+            snap = research_director_chat.context_snapshot(db, project, hist, settings=app.state.settings)
+            assert snap["compression"]["mode"] == "reused"
+            assert snap["compression"]["summary_source"] == "persisted"
+            assert "总监摘要V1" in snap["compression"]["summary"]
+
+        # 新增消息滚动合并 + 上一份摘要按约 25% 摘要预算喂回
+        _seed_director(app, pid, _long_pairs(40, tag="总监新增"))
+        summary_budget = history_compaction.summary_budget_tokens(budget)
+
+        def handler2(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if _is_compaction(body):
+                compaction_calls.append(body)
+                return httpx.Response(200, json=chat_body("总监摘要V2：新增消息已合并。"))
+            main_calls.append(body)
+            return _sse_response(*_sse_text("继续。"))
+
+        app.state.llm_transport = httpx.MockTransport(handler2)
+        events3 = _director_events(app, pid, "继续")
+        assert events3[-1]["type"] == "done", events3[-1]
+        assert len(compaction_calls) == 3
+        prompt2 = compaction_calls[2]["messages"][1]["content"]
+        assert "【已有摘要】" in prompt2 and "总监摘要V1" in prompt2
+        assert "总监新增" in prompt2 and "旧背景0轮" not in prompt2
+        prev_seg = prompt2.split("【已有摘要】\n", 1)[1].split("\n\n【需要压缩的对话】", 1)[0]
+        assert estimate_tokens(prev_seg) <= max(32, int(summary_budget * 0.25))
+        assert "总监摘要V2" in _summary_messages(main_calls[1])[0]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "director", ChatHistorySummary.scope_id == pid,
+            ))
+            assert "总监摘要V2" in row.summary and row.covered_id > expected_boundary
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def _director_conversation(db, pid: int) -> list[dict]:
+    rows = db.scalars(
+        select(ProjectDirectorMessage).where(ProjectDirectorMessage.project_id == pid)
+        .order_by(ProjectDirectorMessage.id)
+    ).all()
+    return [{"id": r.id, "role": r.role, "content": r.content} for r in rows]
+
+
+def test_director_llm_failure_falls_back_without_writing(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="总监摘要失败项目")
+    pid = p["id"]
+    _seed_director(app, pid, _long_pairs(12))
+    compaction_calls: list[dict] = []
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            compaction_calls.append(body)
+            return httpx.Response(500, json={"error": {"message": "down"}})
+        main_calls.append(body)
+        return _sse_response(*_sse_text("主请求正常。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _director_events(app, pid, "请继续")
+        assert events[-1]["type"] == "done"
+        assert len(compaction_calls) == 1 and len(main_calls) == 1
+        assert any(
+            m.get("role") == "user" and str(m.get("content") or "").startswith(DIGEST_PREFIX)
+            for m in main_calls[0]["messages"]
+        )
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "director", ChatHistorySummary.scope_id == pid,
+            ))
+            assert row is None
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+# ---------------------------------------------------------------- P1-5：工具输出动态截断
+def test_dynamic_tool_budget_and_clip_helpers():
+    assert dynamic_tool_budget(None, 16000) == 16000
+    assert dynamic_tool_budget(100000, 16000) == 16000
+    assert dynamic_tool_budget(0, 16000) == 0
+    assert dynamic_tool_budget(-10, 16000) == 0
+    assert dynamic_tool_budget(100, 16000) == 80
+
+    body = "x" * 5000
+    assert clip_tool_output(body, None, 16000) == body
+    assert clip_tool_output(body, 100000, 16000) == body
+    tight = clip_tool_output("y" * 5000, 100, 16000)
+    assert len(tight) < 5000 and TRUNC_MARK_TAIL in tight
+    assert len(tight) <= 80
+    assert clip_tool_output("y" * 100, 0, 16000) == TOOL_OUTPUT_SUPPRESSED
+    assert clip_tool_output("y" * 100, -3, 16000) == TOOL_OUTPUT_SUPPRESSED
+
+    assert remaining_context_tokens(0, [], None, 0) is None
+    assert remaining_context_tokens(5000, [], None, 900) == 5000 - 900 - 900
+
+
+def test_remote_tools_limit_param(fake_remote):
+    fake_remote.files["/data/ref/big.txt"] = b"Z" * 5000
+    fake_remote.dirs.add("/data/ref")
+    scope = RemoteScope(None, read_roots=["/data/ref"], write_roots=[], base="/data/ref")
+    ok, _summary, body = remote_tools.read_file(scope, {"path": "big.txt"}, limit=200)
+    assert ok and len(body) <= 220 and "内容过长" in body
+    ok, _summary, body = remote_tools.read_file(scope, {"path": "big.txt"}, limit=0)
+    assert ok and body == TOOL_OUTPUT_SUPPRESSED
+    ok, _summary, body = remote_tools.run_bash(scope, {"command": "cat big"}, limit=100)
+    assert ok and len(body) <= 140 and "输出过长" in body
+    ok, _summary, body = remote_tools.run_bash(scope, {"command": "cat big"}, limit=0)
+    assert ok and body == TOOL_OUTPUT_SUPPRESSED
+
+
+def test_coordinator_tool_output_dynamically_clipped(app, client, h_admin1, monkeypatch):
+    configure_agent(client, h_admin1, context_tokens=16000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="协调截断项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调截断目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    monkeypatch.setattr(
+        coordinator.coordinator_tools, "execute",
+        lambda *a, **k: (True, "工具输出很大", "A" * 60000),
+    )
+    build_plan: dict = {"n": 0}
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        main_calls.append(body)
+        build_plan["n"] += 1
+        if build_plan["n"] == 1:
+            return _sse_response(*_sse_tools(("c1", "read_guidance", {"purpose": "读取指导"})))
+        return _sse_response(*_sse_text("已读取。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _coord_events(app, gid, "查一下指导")
+        assert events[-1]["type"] == "done"
+        assert len(main_calls) == 2
+        tool_msgs = [m for m in main_calls[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        content = str(tool_msgs[0].get("content") or "")
+        assert len(content) < MAX_TOOL_OUTPUT and len(content) < 60000
+        assert TRUNC_MARK_TAIL.strip() in content
+        tool_result = next(e for e in events if e["type"] == "tool_result")
+        assert len(tool_result["output"]) <= coordinator.TOOL_DETAIL_LIMIT
+        assert len(tool_result["output"]) <= len(content)
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def test_director_tool_output_dynamically_clipped(app, client, h_admin1, monkeypatch):
+    configure_agent(client, h_admin1, context_tokens=16000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="总监截断项目")
+    pid = p["id"]
+    monkeypatch.setattr(
+        research_director_chat, "execute",
+        lambda *a, **k: (True, "总监工具输出很大", "B" * 60000),
+    )
+    n = {"v": 0}
+    main_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        main_calls.append(body)
+        n["v"] += 1
+        if n["v"] == 1:
+            return _sse_response(*_sse_tools(("d1", "read_strategy", {"purpose": "读取战略"})))
+        return _sse_response(*_sse_text("已读取。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _director_events(app, pid, "读一下战略")
+        assert events[-1]["type"] == "done"
+        assert len(main_calls) == 2
+        tool_msgs = [m for m in main_calls[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        content = str(tool_msgs[0].get("content") or "")
+        assert len(content) < MAX_TOOL_OUTPUT and len(content) < 60000
+        assert TRUNC_MARK_TAIL.strip() in content
+        tool_result = next(e for e in events if e["type"] == "tool_result")
+        assert len(tool_result["output"]) <= research_director_chat.TOOL_DETAIL_LIMIT
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+class _BigFakeRemote(FakeRemote):
+    def run(self, target, command, *, timeout=20.0, max_output=200_000):
+        if "cat big" in command:
+            self.calls.append(("run", command))
+            return remote_ssh.RemoteResult(0, "C" * 60000, "", "SHA256:FP-TRACE")
+        return super().run(target, command, timeout=timeout, max_output=max_output)
+
+
+@pytest.fixture
+def fake_remote(monkeypatch):
+    fake = _BigFakeRemote()
+    for name in ("probe", "listdir", "stat", "read_file", "write_file", "run"):
+        monkeypatch.setattr(remote_ssh, name, getattr(fake, name))
+    return fake
+
+
+def test_experiment_agent_tool_output_dynamically_clipped(app, client, h_admin1, tmp_path, fake_remote):
+    goal_id, exp_id = _create_goal_and_exp(
+        app, client, h_admin1, tmp_path,
+        agent_kwargs={"context_tokens": 16000, "max_output_tokens": 512},
+    )
+    workspace_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        workspace_calls.append(body)
+        if len(workspace_calls) == 1:
+            return _sse_response(*_sse_tool(
+                "run_bash", {"command": "cat big", "purpose": "查看大输出"}, call_id="tc-big",
+            ))
+        return _sse_response(*_sse_text("已完成查看。"))
+
+    app.state.llm_transport = httpx.MockTransport(handler)
+    app.state.settings.llm_agents_enabled = True
+    out: dict = {}
+    try:
+        _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    finally:
+        app.state.settings.llm_agents_enabled = False
+    assert "error" not in out, out.get("error")
+    assert len(workspace_calls) == 2
+    tool_msgs = [m for m in workspace_calls[1]["messages"] if m.get("role") == "tool"]
+    assert tool_msgs
+    content = str(tool_msgs[-1].get("content") or "")
+    assert len(content) < MAX_TOOL_OUTPUT and len(content) < 60000
+    assert TRUNC_MARK_TAIL.strip() in content or "输出过长" in content
+
+
+# ---------------------------------------------------------------- P1-6：70% 预警字段
+def _total_for_percent(used: int, target: float) -> int:
+    base = int(used * 100 / target)
+    for total in range(max(1, base - 200), base + 220):
+        if round(used / total * 100, 1) == float(target):
+            return total
+    raise AssertionError(f"no total yields percent {target} for used={used}")
+
+
+def test_context_warning_fields_thresholds():
+    assert context_warning_fields(0, 0.75) == {
+        "warning": False, "warning_level": "ok", "warning_threshold": 70,
+    }
+    assert CONTEXT_WARNING_PERCENT == 70
+    assert context_warning_fields(69, 0.75)["warning_level"] == "ok"
+    assert context_warning_fields(69, 0.75)["warning"] is False
+    assert context_warning_fields(70, 0.75) == {
+        "warning": True, "warning_level": "warn", "warning_threshold": 70,
+    }
+    assert context_warning_fields(74.9, 0.75)["warning_level"] == "warn"
+    assert context_warning_fields(75, 0.75)["warning_level"] == "critical"
+    assert context_warning_fields(89.9, 0.95)["warning_level"] == "warn"
+    assert context_warning_fields(90, 0.95)["warning_level"] == "critical"
+
+
+def test_draft_and_coordinator_usage_warning_fields(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=100000, max_output_tokens=1000, compact_ratio=0.75)
+    p = create_project(client, h_admin1, name="预警字段项目")
+    create_goal(client, h_admin1, p["id"], name="预警字段目标", target=[99.9, None, None], concurrency=1)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+
+    with app.state.session_factory() as db:
+        draft = db.get(ConversationDraft, d["id"])
+        user_id = draft.user_id
+        cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user_id))
+        base = draft_context_usage(db, user_id, draft, app.state.settings)
+        used = base["used"]
+        assert used > 0
+        for target, level, warn in ((69.0, "ok", False), (70.0, "warn", True), (90.0, "critical", True)):
+            total = _total_for_percent(used, target)
+            cfg.context_tokens = total
+            db.commit()
+            res = draft_context_usage(db, user_id, draft, app.state.settings)
+            assert res["percent"] == target
+            assert res["warning_level"] == level and res["warning"] is warn
+            assert res["warning_threshold"] == 70
+
+    kw = {
+        "total": 100000, "budget": 98000, "ratio": 0.75,
+        "system_text": "系统规则", "context_text": "目标上下文", "message_tokens": 100,
+        "summary_text": "摘要", "thinking_tokens": 0, "max_output": 1000, "budget_error": "",
+    }
+    base_c = coordinator._context_usage(**kw)
+    used_c = base_c["used"]
+    for target, level, warn in ((69.0, "ok", False), (70.0, "warn", True), (90.0, "critical", True)):
+        total = _total_for_percent(used_c, target)
+        cur = dict(kw, total=total, budget=max(128, total - 900 - 1000))
+        res = coordinator._context_usage(**cur)
+        assert res["percent"] == target
+        assert res["warning_level"] == level and res["warning"] is warn
+        assert res["warning_threshold"] == 70

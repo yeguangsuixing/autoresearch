@@ -1,62 +1,104 @@
 <template>
-  <div class="context-meter" data-testid="chat-context-meter">
-    <div class="context-meter-head">
-      <span class="context-meter-title">上下文</span>
-      <span class="context-meter-summary" data-testid="chat-context-summary">{{ summaryText }}</span>
-      <button
-        v-if="showCompact"
-        type="button"
-        class="small context-meter-btn"
-        data-testid="chat-compact-btn"
-        :disabled="compactDisabled"
-        :title="configured ? '把较早的消息压缩为摘要，保留最近若干条原文' : '请先在个人 Agent 设置中配置模型与上下文窗口'"
-        @click="onCompact"
+  <div
+    class="context-meter"
+    :class="'context-meter-' + warningInfo.level"
+    data-testid="context-meter"
+    :data-warning-level="warningInfo.level"
+  >
+    <div class="context-meter-body" data-testid="chat-context-meter">
+      <div class="context-meter-head">
+        <span class="context-meter-title">上下文</span>
+        <span class="context-meter-summary" data-testid="chat-context-summary"><template v-if="configured">已用 {{ used }} / {{ total }} tokens（<span
+            class="context-meter-percent"
+            :class="'level-' + warningInfo.level"
+            data-testid="context-percent"
+          >{{ percent }}%</span>）</template><template v-else>未配置上下文窗口</template></span>
+        <button
+          v-if="showCompact"
+          type="button"
+          class="small context-meter-btn"
+          data-testid="chat-compact-btn"
+          :disabled="compactDisabled"
+          :title="configured ? '把较早的消息压缩为摘要，保留最近若干条原文' : '请先在个人 Agent 设置中配置模型与上下文窗口'"
+          @click="onCompact"
+        >
+          {{ compacting ? '压缩中…' : '手动压缩' }}
+        </button>
+      </div>
+      <div
+        v-if="warningInfo.warning"
+        class="context-meter-warning"
+        :class="warningInfo.level"
+        data-testid="context-warning"
+        :data-level="warningInfo.level"
+        role="status"
       >
-        {{ compacting ? '压缩中…' : '手动压缩' }}
-      </button>
-    </div>
-    <div v-if="thinkingTokens > 0" class="context-meter-thinking" data-testid="chat-context-thinking">
-      上次思考 {{ thinkingTokens }} tokens（输出，不计入输入）
-    </div>
-    <details v-if="calc" class="context-meter-calc" data-testid="chat-context-calc">
-      <summary>计算方式</summary>
-      <span class="context-meter-calc-text">{{ calcText }}</span>
-    </details>
-    <div class="context-meter-bar" data-testid="chat-context-bar" role="img" :aria-label="summaryText">
-      <span
-        v-for="seg in segments"
-        :key="seg.key"
-        class="context-meter-seg"
-        :data-testid="'chat-context-seg-' + seg.key"
-        :style="{ width: seg.width + '%', background: seg.color }"
-        :title="seg.title"
-      />
-      <span
-        v-if="freeWidth > 0"
-        class="context-meter-seg"
-        data-testid="chat-context-seg-free"
-        :style="{ width: freeWidth + '%', background: FREE_COLOR }"
-        :title="freeTitle"
-      />
-    </div>
-    <div class="context-meter-legend">
-      <span
-        v-for="seg in segments"
-        :key="seg.key"
-        class="context-meter-legend-item"
-        :data-testid="'chat-context-legend-' + seg.key"
+        {{ warningInfo.text }}
+      </div>
+      <div v-if="thinkingTokens > 0" class="context-meter-thinking" data-testid="chat-context-thinking">
+        上次思考 {{ thinkingTokens }} tokens（输出，不计入输入）
+      </div>
+      <details v-if="calc" class="context-meter-calc" data-testid="chat-context-calc">
+        <summary>计算方式</summary>
+        <span class="context-meter-calc-text">{{ calcText }}</span>
+      </details>
+      <div
+        class="context-meter-bar"
+        :class="'level-' + warningInfo.level"
+        data-testid="chat-context-bar"
+        role="img"
+        :aria-label="summaryText"
       >
-        <i :style="{ background: seg.color }" />{{ seg.label }} {{ seg.percent }}%
-      </span>
-      <span v-if="configured" class="context-meter-legend-item" data-testid="chat-context-legend-free">
-        <i :style="{ background: FREE_COLOR }" />剩余 {{ freePercent }}%
-      </span>
+        <span
+          v-for="seg in segments"
+          :key="seg.key"
+          class="context-meter-seg"
+          :data-testid="'chat-context-seg-' + seg.key"
+          :style="{ width: seg.width + '%', background: seg.color }"
+          :title="seg.title"
+        />
+        <span
+          v-if="freeWidth > 0"
+          class="context-meter-seg"
+          data-testid="chat-context-seg-free"
+          :style="{ width: freeWidth + '%', background: FREE_COLOR }"
+          :title="freeTitle"
+        />
+        <span
+          v-if="showMarks && warningInfo.threshold <= 100"
+          class="context-meter-mark mark-warn"
+          data-testid="context-mark-warn"
+          :style="{ left: warningInfo.threshold + '%' }"
+          :title="'预警阈值 ' + warningInfo.threshold + '%'"
+        />
+        <span
+          v-if="showMarks && compactPercent != null && compactPercent <= 100"
+          class="context-meter-mark mark-compact"
+          data-testid="context-mark-compact"
+          :style="{ left: compactPercent + '%' }"
+          :title="'压缩触发 ' + compactPercent + '%'"
+        />
+      </div>
+      <div class="context-meter-legend">
+        <span
+          v-for="seg in segments"
+          :key="seg.key"
+          class="context-meter-legend-item"
+          :data-testid="'chat-context-legend-' + seg.key"
+        >
+          <i :style="{ background: seg.color }" />{{ seg.label }} {{ seg.percent }}%
+        </span>
+        <span v-if="configured" class="context-meter-legend-item" data-testid="chat-context-legend-free">
+          <i :style="{ background: FREE_COLOR }" />剩余 {{ freePercent }}%
+        </span>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { resolveContextWarning } from '../utils/contextWarning'
 
 const props = withDefaults(defineProps<{
   usage?: any
@@ -101,6 +143,12 @@ const summaryText = computed(() =>
     : '未配置上下文窗口',
 )
 const compactDisabled = computed(() => !!props.compacting || !!props.disabled || !configured.value)
+
+// 70% 预警 / 压缩阈值 critical：优先使用后端 warning_level，旧响应按 percent 与 compact_ratio 推断
+const warningInfo = computed(() => resolveContextWarning(props.usage))
+const compactPercent = computed(() => warningInfo.value.compactPercent)
+// 配置了上下文窗口且知道压缩触发比例时，在占用条上标出 70% 与压缩触发刻度
+const showMarks = computed(() => configured.value && compactPercent.value != null)
 
 // 最近一次思考的 token：属于输出侧，单独一行展示，不进入占用条 / 百分比
 const thinkingTokens = computed(() => {
@@ -186,6 +234,14 @@ function onCompact() {
   margin: 6px 0 2px;
   min-width: 0;
 }
+.context-meter.context-meter-warn {
+  border-color: #f5d78e;
+  background: #fffdf6;
+}
+.context-meter.context-meter-critical {
+  border-color: #f3b4b4;
+  background: #fffafa;
+}
 .context-meter-head {
   display: flex;
   align-items: center;
@@ -205,6 +261,33 @@ function onCompact() {
   font-size: 12px;
   color: #42546c;
   overflow-wrap: anywhere;
+}
+.context-meter-percent {
+  font-weight: 600;
+}
+.context-meter-percent.level-warn {
+  color: #b45309;
+}
+.context-meter-percent.level-critical {
+  color: #b91c1c;
+}
+.context-meter-warning {
+  margin-top: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.context-meter-warning.warn {
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+.context-meter-warning.critical {
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
 }
 .context-meter-btn {
   flex: 0 0 auto;
@@ -233,6 +316,7 @@ function onCompact() {
   overflow-wrap: anywhere;
 }
 .context-meter-bar {
+  position: relative;
   display: flex;
   align-items: stretch;
   height: 9px;
@@ -241,11 +325,32 @@ function onCompact() {
   overflow: hidden;
   background: #e5e7eb;
 }
+.context-meter-bar.level-warn {
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.55);
+}
+.context-meter-bar.level-critical {
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.6);
+}
 .context-meter-seg {
   display: block;
   height: 100%;
   flex: 0 0 auto;
   transition: width 0.25s ease;
+}
+.context-meter-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  pointer-events: auto;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+}
+.context-meter-mark.mark-warn {
+  background: #d97706;
+}
+.context-meter-mark.mark-compact {
+  background: #dc2626;
 }
 .context-meter-legend {
   display: flex;

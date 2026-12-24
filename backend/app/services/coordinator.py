@@ -30,6 +30,7 @@ from app.services import (
     chat_turns,
     controls,
     coordinator_tools,
+    history_compaction,
     history_summary,
     prompts,
     remote_exec,
@@ -55,13 +56,16 @@ from app.services.agent import (
 from app.services.context import (
     PROTOCOL_OVERHEAD,
     clip_text,
+    clip_tool_output,
     context_calc,
     context_overflow_message,
+    context_warning_fields,
     estimate_tokens,
     fit_context,
     input_tokens_estimate,
     messages_tokens,
     output_reserve,
+    remaining_context_tokens,
     thinking_tokens_of,
 )
 from app.services.metric_schema import (
@@ -367,11 +371,15 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
             ]
             # 上下文占用与压缩情况（与协调者本轮实际送入模型的内容同口径）
             plain = [
-                {"role": m["role"], "content": m["content"]}
+                {"id": m.get("id"), "role": m["role"], "content": m["content"]}
                 for m in msgs
                 if m.get("role") in ("user", "assistant", "developer") and str(m.get("content") or "").strip()
             ]
-            compacted, compression = compact_history_info(plain, max(128, limit // 6))
+            compacted, compression = compact_history_info(
+                plain, max(128, limit // 6),
+                scope_type="coordinator", scope_id=goal.id, db=db, firm_id=goal.firm_id,
+                allow_llm=False, status_hint="coordinator",
+            )
             summary_text = str(compression.get("summary") or "")
             message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
             try:
@@ -914,11 +922,12 @@ def _context_usage(
         for key, label in _CONTEXT_PART_LABELS
     ]
     used = sum(p["tokens"] for p in parts)
+    percent = round(used / total * 100, 1) if total > 0 else 0.0
     return {
         "configured": True,
         "total": total,
         "used": used,
-        "percent": round(used / total * 100, 1) if total > 0 else 0.0,
+        "percent": percent,
         "free": max(0, total - used),
         "over": bool(total > 0 and used > total),
         "thinking_tokens": int(thinking_tokens),
@@ -928,6 +937,7 @@ def _context_usage(
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "parts": parts,
+        **context_warning_fields(percent, ratio),
     }
 
 
@@ -939,33 +949,30 @@ def developer_feedback(db: Session, user: User, goal_id: int, content: str) -> N
     bus.publish(goal.firm_id, {"type": "goal.chat", "goal_id": goal.id})
 
 
-def compact_history_info(history: list[dict], budget: int) -> tuple[list[dict], dict]:
-    """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。"""
-    total = len(history)
-    if total <= HISTORY_LIMIT and messages_tokens(history) <= budget:
-        return list(history), {
-            "compacted": False, "dropped_messages": 0, "kept_messages": total,
-            "summary_tokens": 0, "total_messages": total, "summary": "",
-        }
-    recent: list[dict] = []
-    for msg in reversed(history[-HISTORY_LIMIT:]):
-        if messages_tokens([msg, *recent]) > budget * 0.65:
-            break
-        recent.insert(0, msg)
-    older = history[:total - len(recent)]
-    summary_text = ""
-    if older:
-        digest = "\n".join(f"{m['role']}: {clip_text(m['content'], 90)}" for m in older)
-        summary_text = "历史对话压缩摘录（仅供参考）：\n" + clip_text(digest, max(32, budget // 3), keep_tail=True)
-    kept: list[dict] = [{"role": "user", "content": summary_text}] if summary_text else []
-    return [*kept, *recent], {
-        "compacted": bool(older),
-        "dropped_messages": len(older),
-        "kept_messages": len(recent),
-        "summary_tokens": estimate_tokens(summary_text) if summary_text else 0,
-        "total_messages": total,
-        "summary": summary_text,
-    }
+def compact_history_info(
+    history: list[dict], budget: int, *, scope_type: str | None = None, scope_id: int | None = None,
+    db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
+    allow_llm: bool = False, status_hint: str = "coordinator",
+) -> tuple[list[dict], dict]:
+    """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
+
+    传入 scope 与 db 时复用/更新持久化滚动摘要（allow_llm=False 只读摘要不调用模型）；
+    否则按原有确定性摘录规则处理。
+    """
+    return history_compaction.compact_rolling(
+        history, budget,
+        cost_fn=messages_tokens,
+        history_limit=HISTORY_LIMIT,
+        scope_type=scope_type or "",
+        scope_id=scope_id,
+        db=db,
+        firm_id=firm_id,
+        client=client,
+        cfg=cfg,
+        opts=opts,
+        allow_llm=allow_llm,
+        status_hint=status_hint,
+    )
 
 
 def compact_history(history: list[dict], budget: int) -> list[dict]:
@@ -1090,8 +1097,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     ).all()
     own_tokens = set(pending_tokens or [])
     history = [
-        {"role": "user", "content": "开发者反馈：" + r.content} if r.role == "developer"
-        else {"role": r.role, "content": r.content}
+        {"id": r.id, "role": "user", "content": "开发者反馈：" + r.content} if r.role == "developer"
+        else {"id": r.id, "role": r.role, "content": r.content}
         for r in reversed(history_rows)
         if r.role in ("user", "assistant", "developer") and (r.content or "").strip()
     ]
@@ -1099,7 +1106,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         if p.get("token") in own_tokens:
             continue
         if p["role"] in ("user", "assistant") and (p["content"] or "").strip():
-            history.append({"role": p["role"], "content": p["content"]})
+            history.append({"id": None, "role": p["role"], "content": p["content"]})
     # Keep source messages intact; compress only the model-facing view.
     templates = prompts.get_templates(db, owner_id)
     system_prompt = prompts.system_rule(db, owner_id)
@@ -1153,13 +1160,17 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         }
         return
 
-    client, _, opts = found
+    client, found_cfg, opts = found
     max_out = int(opts["max_output_tokens"])
     thinking = thinking_tokens_of(
         [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
     )
     limit = context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, thinking))
-    history = compact_history(history, max(128, limit // 6))
+    history, _coord_compression = compact_history_info(
+        history, max(128, limit // 6),
+        scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
+        client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
+    )
     system_text = _system_text(system_prompt, templates, ctx.get("最近一次用户停止"), limit)
     ctx_view = dict(ctx)
     ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
@@ -1290,21 +1301,26 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
                 out = (summary + "\n\n" + body) if body else summary
+                remaining = remaining_context_tokens(
+                    int(opts.get("context_tokens") or 0), messages, tools, output_reserve(max_out, thinking),
+                )
+                clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
+                detail = clipped[:TOOL_DETAIL_LIMIT]
                 tool_item = {
                     "name": name, "ok": ok, "summary": summary[:160], "purpose": purpose,
-                    "args": args, "output": out[:TOOL_DETAIL_LIMIT], "created_at": call_ts,
+                    "args": args, "output": detail, "created_at": call_ts,
                 }
                 tools_used.append(tool_item)
                 segments.append({
                     "type": "tool", "id": call_id, "name": name, "ok": ok,
                     "summary": summary[:160], "purpose": purpose,
-                    "args": args, "output": out[:TOOL_DETAIL_LIMIT], "created_at": call_ts,
+                    "args": args, "output": detail, "created_at": call_ts,
                 })
-                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": out[:MAX_TOOL_OUTPUT]})
+                messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": clipped})
                 yield {
                     "type": "tool_result", "id": call_id, "name": name, "ok": ok,
                     "summary": summary, "purpose": purpose,
-                    "args": args, "output": out[:TOOL_DETAIL_LIMIT],
+                    "args": args, "output": detail,
                     "created_at": local_str(utcnow()),
                 }
                 if name == "ask_user" and ok:

@@ -188,7 +188,11 @@
               <b>压缩情况</b>
               <span
                 class="chat-compression-status"
-                :class="{ compacted: draftCompression.compacted }"
+                :class="[
+                  { compacted: draftCompression.compacted },
+                  'context-level-' + draftContextWarning.level,
+                ]"
+                :title="draftContextWarning.text || undefined"
                 data-testid="chat-compression-status"
               >{{ draftCompressionText }}</span>
             </div>
@@ -566,6 +570,7 @@ import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
+import { resolveContextWarning } from '../utils/contextWarning'
 
 const route = useRoute()
 const router = useRouter()
@@ -667,6 +672,8 @@ const draftCompressionText = computed(() => {
   }
   return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
 })
+// 与 ContextMeter 同源：接近/达到阈值时给「压缩情况」状态同样风格的配色，不重复堆叠提示文案
+const draftContextWarning = computed(() => resolveContextWarning(draft.value?.context))
 const lastPrompt = ref('')
 const rowsOpen = ref(false)
 const testOpen = ref(false)
@@ -1935,6 +1942,8 @@ onBeforeUnmount(() => {
 .chat-compression-head b { font-size: 12px; color: #1c2f4a; }
 .chat-compression-status { color: #52657d; overflow-wrap: anywhere; }
 .chat-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
+.chat-compression-status.context-level-warn { color: #92400e; }
+.chat-compression-status.context-level-critical { color: #b91c1c; }
 .chat-compression-details { margin-top: 5px; }
 .chat-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
 .chat-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }

@@ -16,6 +16,14 @@ TRUNC_MARK_TAIL = "\n…（内容过长，已截断）…"
 TRUNC_MARK_HEAD = "…（内容过长，已截断）…\n"
 # 每次请求的协议 / 传输额外开销估算（角色包装、工具调用格式、服务端模板等），与消息条数无关
 PROTOCOL_OVERHEAD = 900
+# 单条工具输出默认字符上限（与 agent.MAX_TOOL_OUTPUT 一致，避免循环导入）
+DEFAULT_TOOL_MAX_CHARS = 16000
+# 剩余窗口已耗尽时，工具输出进入上下文前替换为该明确标记
+TOOL_OUTPUT_SUPPRESSED = "[输出因上下文窗口不足已抑制]"
+# 上下文用量预警阈值（百分比）
+CONTEXT_WARNING_PERCENT = 70
+CONTEXT_CRITICAL_PERCENT = 90
+DEFAULT_COMPACT_RATIO = 0.75
 
 
 def estimate_tokens(text: str) -> int:
@@ -95,6 +103,78 @@ def context_calc(
         "output_reserve": output_reserve(max_output, thinking),
         "input_budget": budget,
         "compact_ratio": float(ratio or 0),
+    }
+
+
+def remaining_context_tokens(
+    window: int,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    reserve: int = 0,
+) -> int | None:
+    """当前请求还剩多少输入 token 可用（窗口 − 协议开销 − 输出预留 − 已用输入）。
+
+    窗口未知（<= 0）时返回 None，调用方据此保持原有行为。
+    """
+    window = int(window or 0)
+    if window <= 0:
+        return None
+    return window - PROTOCOL_OVERHEAD - int(reserve or 0) - input_tokens_estimate(messages, tools)
+
+
+def dynamic_tool_budget(remaining_tokens: int | None, max_chars: int = DEFAULT_TOOL_MAX_CHARS) -> int:
+    """按当前剩余上下文窗口收紧单条工具输出的字符上限。
+
+    - 窗口未知（None）：保持原上限；
+    - 剩余窗口充裕：保持原上限（不改变原输出）；
+    - 剩余窗口紧张：按剩余 token 收紧（CJK 最坏约 1 token/字符，再留 20% 余量）；
+    - 剩余 <= 0：返回 0，表示应抑制该输出。
+    """
+    max_chars = max(0, int(max_chars or 0))
+    if remaining_tokens is None:
+        return max_chars
+    remaining = int(remaining_tokens)
+    if remaining <= 0:
+        return 0
+    allowance = int(remaining * 0.8)
+    return max(0, min(max_chars, allowance))
+
+
+def clip_tool_output(
+    text: str,
+    remaining_tokens: int | None,
+    max_chars: int = DEFAULT_TOOL_MAX_CHARS,
+) -> str:
+    """把即将进入上下文的工具输出按剩余窗口动态截断，保留现有截断标记。"""
+    text = text or ""
+    if remaining_tokens is not None and int(remaining_tokens) <= 0:
+        return TOOL_OUTPUT_SUPPRESSED
+    budget = dynamic_tool_budget(remaining_tokens, max_chars)
+    if len(text) <= budget:
+        return text
+    if budget <= 0:
+        return TOOL_OUTPUT_SUPPRESSED
+    if budget <= len(TRUNC_MARK_TAIL):
+        return text[:budget]
+    return text[: budget - len(TRUNC_MARK_TAIL)] + TRUNC_MARK_TAIL
+
+
+def context_warning_fields(percent: float, compact_ratio: float = DEFAULT_COMPACT_RATIO) -> dict:
+    """上下文用量统一预警字段（70% 提示；达到压缩触发比例或 90% 为严重）。"""
+    pct = float(percent or 0)
+    ratio = float(compact_ratio or 0)
+    if ratio <= 0:
+        ratio = DEFAULT_COMPACT_RATIO
+    if pct >= ratio * 100 or pct >= CONTEXT_CRITICAL_PERCENT:
+        level = "critical"
+    elif pct >= CONTEXT_WARNING_PERCENT:
+        level = "warn"
+    else:
+        level = "ok"
+    return {
+        "warning": level != "ok",
+        "warning_level": level,
+        "warning_threshold": CONTEXT_WARNING_PERCENT,
     }
 
 

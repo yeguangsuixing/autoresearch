@@ -587,13 +587,20 @@ def test_director_context_compaction_and_summary_tokens(client, h_admin1, app):
     assert ctx["used"] == sum(x["tokens"] for x in ctx["parts"])
 
     captured: list[dict] = []
+    compaction_calls: list[dict] = []
 
     def handler(request):
-        captured.append(json.loads(request.content))
+        body = json.loads(request.content)
+        if str(body["messages"][0].get("content") or "").startswith("你是对话压缩助手"):
+            compaction_calls.append(body)
+            return httpx.Response(500, json={"error": {"message": "compact down"}})
+        captured.append(body)
         return _sse_response(*_sse_text("压缩后的回复"))
 
     with _roles_on(app, handler):
         events = _post_director_stream(client, h_admin1, pid, {"text": "新问题"})
+        assert len(compaction_calls) == 1
+        assert "【需要压缩的对话】" in compaction_calls[0]["messages"][1]["content"]
         assert len(captured) == 1
         req_msgs = captured[0]["messages"]
         summaries = [
