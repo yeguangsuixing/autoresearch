@@ -20,6 +20,7 @@ from app.db.base import local_str
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
 from app.services import chat_runtime, prompts, storage
+from app.services import contract as contract_svc
 from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
@@ -749,6 +750,19 @@ def update_dataset(project_id: int, body: RowsBody, user: User = Depends(get_cur
 @router.put("/projects/{project_id}/profile")
 def update_profile(project_id: int, body: ProfileBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.update_profile(db, user, project_id, body.values, brief=body.brief)
+
+
+@router.post("/projects/{project_id}/contract/validate")
+def validate_project_contract(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """按项目绑定的训练 / 测试环境校验训练契约，返回逐项结果并落库到 project.contract（仅项目属主）。"""
+    project = proj_svc.get_owned_project(db, user, project_id)
+    result = contract_svc.validate_project_contract(db, project, request.app.state.settings)
+    db.add(AuditLog(
+        firm_id=user.firm_id, user_id=user.id, action="project.contract.validate",
+        detail={"project_id": project.id, "ok": bool(result.get("ok")), "env_id": result.get("env_id")},
+    ))
+    db.commit()
+    return result
 
 
 @router.post("/projects/{project_id}/tests/check")

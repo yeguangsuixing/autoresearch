@@ -236,6 +236,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "test_env": training_env.env_summary(test_env) if owner else None,
         "breed_env_ids": [e.id for e in breed_envs],
         "breed_envs": [training_env.env_summary(e) for e in breed_envs] if owner else [],
+        "contract": project.contract,
         "created_at": local_str(project.created_at), "updated_at": local_str(project.updated_at),
     }
     if with_goals:
