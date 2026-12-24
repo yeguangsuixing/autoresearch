@@ -259,7 +259,9 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         assert call2["meta"]["raw_arguments"] == "{bad-json"
         res2 = next(e for e in events if e["type"] == "tool_result" and e["call_id"] == "tc-2")
         assert res2["ok"] is False
-        assert events[-1]["type"] == "status" and events[-1]["content"] == "已完成 hello.txt 的修改。"
+        assert events[-1]["type"] == "status" and events[-1]["content"] == "实验 Agent 已完成"
+        assert events[-1]["meta"].get("kind") == "done"
+        assert not any(e["type"] == "status" and e["content"] == "已完成 hello.txt 的修改。" for e in events)
     finally:
         app.state.settings.llm_agents_enabled = False
 
@@ -532,7 +534,9 @@ def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, ins
     err = next(e for e in data["events"] if e["type"] == "error")
     assert "上下文自动压缩失败" in err["content"] and "compact down" in err["content"]
     assert err["meta"].get("stage") == "compaction"
-    assert data["events"][-1]["type"] == "status" and data["events"][-1]["content"] == "压缩失败但实验继续完成。"
+    assert data["summary"] == "压缩失败但实验继续完成。"
+    assert data["events"][-1]["type"] == "status" and data["events"][-1]["content"] == "实验 Agent 已完成"
+    assert not any(e["type"] == "status" and e["content"] == "压缩失败但实验继续完成。" for e in data["events"])
 
 
 def test_reconcile_marks_running_sessions_interrupted(client, h_admin1, app):

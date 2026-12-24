@@ -263,6 +263,68 @@ describe('ExperimentAgentDialog 时间线', () => {
   })
 })
 
+describe('ExperimentAgentDialog 摘要展示去重', () => {
+  const summaryMd = '## 结论\n\n已写入 **hello.txt**。'
+
+  it('trace.summary 有值时头部不再渲染原文，保留运行信息按钮与模型/时间', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({ summary: summaryMd, events: [{ seq: 1, type: 'assistant', content: summaryMd }] }),
+    )
+    expect(wrapper.find('.exp-agent-summary').exists()).toBe(false)
+    const meta = wrapper.find('.exp-agent-meta')
+    expect(meta.text()).not.toContain('## 结论')
+    expect(meta.text()).not.toContain('hello.txt')
+    expect(meta.find('[data-testid="exp-agent-info-toggle"]').exists()).toBe(true)
+    expect(meta.find('[data-testid="exp-agent-model"]').text()).toContain('gpt-test')
+    expect(meta.text()).toContain('开始')
+    expect(meta.text()).toContain('结束')
+    // 最终回复仍在时间线气泡中以 Markdown 渲染
+    const bubbles = wrapper.findAll('.bubble')
+    expect(bubbles).toHaveLength(1)
+    expect(bubbles[0].find('h2').text()).toBe('结论')
+    expect(bubbles[0].find('strong').text()).toBe('hello.txt')
+  })
+
+  it('旧数据 status 事件与 summary 完全相同时过滤，只保留 assistant 气泡', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        summary: summaryMd,
+        events: [
+          { seq: 1, type: 'user', content: '开始实验' },
+          { seq: 2, type: 'assistant', content: summaryMd },
+          { seq: 3, type: 'status', content: summaryMd, status: 'done' },
+        ],
+      }),
+    )
+    expect(wrapper.findAll('[data-testid="exp-agent-status-event"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-testid="exp-agent-event"][data-type="status"]')).toHaveLength(0)
+    const events = wrapper.findAll('[data-testid="exp-agent-event"]')
+    expect(events).toHaveLength(2)
+    expect(events[1].attributes('data-type')).toBe('assistant')
+    expect(events[1].find('.bubble strong').text()).toBe('hello.txt')
+  })
+
+  it('正常短 status 事件仍居中显示，标题与事件数量正确', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        summary: summaryMd,
+        events: [
+          { seq: 1, type: 'assistant', content: summaryMd },
+          { seq: 2, type: 'status', content: '实验 Agent 已完成', meta: { kind: 'done' } },
+          { seq: 3, type: 'status', content: '模型首次返回空内容' },
+        ],
+      }),
+    )
+    const statusLines = wrapper.findAll('[data-testid="exp-agent-status-event"]')
+    expect(statusLines.map((n) => n.text())).toEqual(['实验 Agent 已完成', '模型首次返回空内容'])
+    expect(statusLines[0].classes()).toContain('exp-agent-status-line')
+    const events = wrapper.findAll('[data-testid="exp-agent-event"]')
+    expect(events).toHaveLength(3)
+    expect(events.map((e) => e.attributes('data-type'))).toEqual(['assistant', 'status', 'status'])
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-5')
+  })
+})
+
 describe('ExperimentAgentDialog 头部与状态', () => {
   it('标题带 EXP 编号、状态标签、模型名与上下文占用', async () => {
     const wrapper = await mountDialogReady(

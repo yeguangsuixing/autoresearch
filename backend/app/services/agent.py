@@ -4337,9 +4337,9 @@ def experiment_workspace_agent(
         db,
         exp.id,
         "status",
-        content=summary if not error else (error or "实验 Agent 执行失败"),
+        content=(error or "实验 Agent 执行失败") if error else "实验 Agent 已完成",
         status=final_status,
-        meta={"error": error} if error else {},
+        meta={"error": error} if error else {"kind": "done"},
     )
     latency_ms = int((time.perf_counter() - started) * 1000)
     result: dict | None = None

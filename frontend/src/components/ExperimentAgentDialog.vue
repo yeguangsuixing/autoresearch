@@ -13,7 +13,6 @@
           <span v-if="trace?.model" class="exp-agent-model" data-testid="exp-agent-model">模型 {{ trace.model }}</span>
           <small v-if="startedText" class="muted">开始 {{ startedText }}</small>
           <small v-if="finishedText" class="muted">结束 {{ finishedText }}</small>
-          <small v-if="trace?.summary" class="muted exp-agent-summary">{{ trace.summary }}</small>
           <button
             v-if="trace"
             type="button"
@@ -665,6 +664,9 @@ type TimelineItem =
 
 const timeline = computed<TimelineItem[]>(() => {
   const events = trace.value?.events || []
+  // 旧会话的收尾 status 事件曾直接写入整段 summary（与最终 assistant 回复重复），此处过滤掉该重复项
+  const summaryText = (trace.value?.summary || '').trim()
+  const hasAssistant = events.some((ev) => ev.type === 'assistant')
   const resultByCall = new Map<string, ExperimentAgentEvent>()
   const callIds = new Set<string>()
   for (const ev of events) {
@@ -674,6 +676,14 @@ const timeline = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = []
   events.forEach((ev, i) => {
     const baseKey = `${ev.seq ?? i}-${i}`
+    if (
+      ev.type === 'status' &&
+      hasAssistant &&
+      summaryText &&
+      String(ev.content || '').trim() === summaryText
+    ) {
+      return
+    }
     if (ev.type === 'tool_call') {
       out.push({
         kind: 'tool',
@@ -995,9 +1005,6 @@ onBeforeUnmount(() => {
   border: 1px solid #e2e9f4;
   border-radius: 999px;
   padding: 1px 8px;
-  overflow-wrap: anywhere;
-}
-.exp-agent-summary {
   overflow-wrap: anywhere;
 }
 .exp-agent-context {
