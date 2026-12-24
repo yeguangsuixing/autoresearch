@@ -1217,7 +1217,7 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     return view
 
 
-def dispatch_blockers(session: Session, goal: Goal) -> list[str]:
+def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     """返回“为什么现在派发不出去”的具体原因；空列表表示没有已知阻塞。"""
     project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
@@ -1248,6 +1248,18 @@ def dispatch_blockers(session: Session, goal: Goal) -> list[str]:
     dispatch_until = _DISPATCH_BACKOFF.get(goal.id, 0.0)
     if dispatch_until > time.monotonic():
         reasons.append(f"协调者派发失败退避中（约 {max(1, int(dispatch_until - time.monotonic()))} 秒后重试）")
+    if not reasons and settings is not None:
+        try:
+            from app.services import agent as agent_svc
+
+            owner_id = project.owner_id if project is not None else goal.project.owner_id
+            ready = agent_svc.agent_roles_enabled(settings) and agent_svc.sim_agent_ready(settings, session, owner_id)
+            if not ready:
+                reasons.append("协调者派发模型未启用或未配置（请在「Agent 设置」中配置模型）")
+            elif not agent_svc.plan_ideas(session, goal.id):
+                reasons.append("没有研究战略候选（请在项目研究总监或目标「Agent 规划」中生成至少一条方向）")
+        except Exception:  # noqa: BLE001 诊断失败不阻断工具返回
+            pass
     return reasons
 
 
