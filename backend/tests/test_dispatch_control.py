@@ -129,3 +129,20 @@ def test_start_experiment_tool_bypasses_hold(client, h_admin1, app):
         assert json.loads(body)["added"] == 1
         db.refresh(goal)
         assert goal.serial == 1
+
+
+def test_start_tool_reports_specific_blockers(client, h_admin1, app):
+    goal = _goal(client, h_admin1, "派发阻塞项目", n=2)
+    _researching(app, goal["id"])
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        g.held = [1, 2]
+        db.commit()
+        user = db.get(User, _me(client, h_admin1)["id"])
+        ok, msg, body = execute(
+            db, user, goal["id"], "start_experiment", {"reason": "补派"}, settings=app.state.settings
+        )
+        assert ok
+        assert "没有可用槽位" in msg and "冻结" in msg
+        blockers = json.loads(body)["blockers"]
+        assert any("没有可用槽位" in b for b in blockers)
