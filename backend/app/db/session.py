@@ -67,11 +67,28 @@ def _add_missing_columns(engine):
                 continue
             present = {c["name"] for c in inspector.get_columns(table.name)}
             for col in table.columns:
-                if col.name in present or not col.nullable or col.primary_key:
+                if col.name in present or col.primary_key:
                     continue
                 if col.default is not None and not col.default.is_scalar:
                     continue
                 col_type = col.type.compile(engine.dialect)
+                if not col.nullable:
+                    # 非空列必须带常量默认值才能给已有表补列（如 reasoning TEXT NOT NULL DEFAULT ''）
+                    if col.default is None or callable(col.default.arg):
+                        continue
+                    default = col.default.arg
+                    if isinstance(default, bool):
+                        literal = "TRUE" if default else "FALSE"
+                    elif isinstance(default, (int, float)):
+                        literal = str(default)
+                    elif isinstance(default, str):
+                        literal = "'" + default.replace("'", "''") + "'"
+                    else:
+                        continue
+                    conn.execute(text(
+                        f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type} DEFAULT {literal} NOT NULL'
+                    ))
+                    continue
                 conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}'))
 
 

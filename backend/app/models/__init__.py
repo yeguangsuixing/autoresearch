@@ -445,6 +445,7 @@ class GoalChatMessage(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     role = Column(String(20), nullable=False)  # user | assistant
     content = Column(Text, nullable=False, default="")
+    reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
     created_at = Column(DateTime, default=utcnow)
 
@@ -459,6 +460,7 @@ class ProjectDirectorMessage(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     role = Column(String(20), nullable=False)  # user | assistant
     content = Column(Text, nullable=False, default="")
+    reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary, ...}]
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="director_messages")

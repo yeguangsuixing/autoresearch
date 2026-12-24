@@ -3049,12 +3049,16 @@ def draft_agent_turn(
             messages = build_messages()
             prompt_text = _prompt_text(messages)
             content = ""
+            reasoning = ""
             lead_trimmed = False
             try:
                 for kind, payload in client.chat_stream(
                     messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out
                 ):
-                    if kind == "text":
+                    if kind == "reasoning":
+                        reasoning += payload
+                        yield _sse_event("reasoning", delta=payload)
+                    elif kind == "text":
                         if not lead_trimmed:
                             # 部分思考型模型会在正文前输出若干换行，先去掉再流式展示
                             payload = payload.lstrip()
@@ -3067,7 +3071,7 @@ def draft_agent_turn(
                         final = payload
                 break
             except LLMError as exc:
-                if is_context_length_error(exc) and not content and stream_try == 1:
+                if is_context_length_error(exc) and not content and not reasoning and stream_try == 1:
                     # 上游报告上下文超限：把预算减半后重建提示再试一次
                     limit = max(384, limit // 2)
                     continue
@@ -3075,6 +3079,7 @@ def draft_agent_turn(
         if final is None:
             raise LLMError("模型流式响应意外结束")
         model_name = str(final.get("model") or cfg.model)
+        round_reasoning = reasoning or str(final.get("reasoning") or "")
         raw_calls = final.get("tool_calls") or []
         if not raw_calls:
             if not content.strip():
@@ -3083,7 +3088,10 @@ def draft_agent_turn(
             meta: dict = {"model": model_name, "latency_ms": latency_ms}
             if compacted_rounds:
                 meta["compacted"] = True
-            msgs.append({"role": "assistant", "content": content, "agent": meta})
+            assistant_msg: dict = {"role": "assistant", "content": content, "agent": meta}
+            if round_reasoning.strip():
+                assistant_msg["reasoning"] = round_reasoning
+            msgs.append(assistant_msg)
             queued_now = _claim_now()
             if queued_now:
                 # 模型已给出最终答复但用户又发了消息：保留本轮答复，带上新消息继续请求模型
@@ -3116,7 +3124,7 @@ def draft_agent_turn(
             })
         if not tool_calls:
             raise LLMError("模型返回了无法识别的工具调用")
-        msgs.append({
+        tool_assistant_msg: dict = {
             "role": "assistant",
             "content": content,
             "tool_calls": [
@@ -3129,7 +3137,10 @@ def draft_agent_turn(
                 for tc in tool_calls
             ],
             "agent": {"model": model_name, "latency_ms": int((time.perf_counter() - started) * 1000)},
-        })
+        }
+        if round_reasoning.strip():
+            tool_assistant_msg["reasoning"] = round_reasoning
+        msgs.append(tool_assistant_msg)
 
         # ask_user 放到最后处理：同批的 update_profile 先执行并写回结果
         ordered = [tc for tc in tool_calls if tc["name"] != "ask_user"] + [tc for tc in tool_calls if tc["name"] == "ask_user"]
@@ -4289,16 +4300,22 @@ def experiment_workspace_agent(
             _compact_if_needed()
             final: dict | None = None
             content = ""
+            reasoning = ""
             for kind, payload in client.chat_stream(
                 messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry,
             ):
-                if kind == "text":
+                if kind == "reasoning":
+                    reasoning += payload
+                elif kind == "text":
                     content += payload
                 elif kind == "done":
                     final = payload
             if final is None:
                 raise LLMError("模型响应意外结束")
+            round_reasoning = reasoning or str(final.get("reasoning") or "")
+            if round_reasoning.strip():
+                experiment_trace.append_event(db, exp.id, "reasoning", content=round_reasoning)
             reply_text = (content or str(final.get("content") or "") or "").strip()
             if reply_text:
                 experiment_trace.append_event(db, exp.id, "assistant", content=reply_text)
