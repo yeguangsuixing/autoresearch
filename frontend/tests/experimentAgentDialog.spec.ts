@@ -668,6 +668,29 @@ describe('ExperimentAgentDialog 运行信息', () => {
     expect(tools[1].find('[data-testid="exp-agent-tool-params"]').exists()).toBe(false)
   })
 
+  it('会话未记录工具清单时回退展示当前可用工具，并标注来源', async () => {
+    const trace = makeTrace({
+      tools_source: 'current',
+      tools: [
+        { name: 'list_files', description: '列出目录中的文件与子目录（只读）。', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+        { name: 'run_bash', description: '执行 shell 命令', parameters: {} },
+      ],
+    })
+    const wrapper = await mountDialogReady(trace)
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+
+    const section = wrapper.find('[data-testid="exp-agent-info-tools"]')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('可用工具（2）')
+    expect(wrapper.find('[data-testid="exp-agent-tools-source"]').text()).toContain('当前实验 Agent 可调用的工具')
+
+    await wrapper.find('[data-testid="exp-agent-tools-toggle"]').trigger('click')
+    const items = wrapper.findAll('[data-testid="exp-agent-tool-item"]')
+    expect(items.length).toBe(2)
+    expect(items[0].find('.tool-title').text()).toBe('列出文件')
+    expect(items[1].find('.tool-title').text()).toBe('执行命令')
+  })
+
   it('运行信息按工具聚合调用次数，可展开查看具体工具', async () => {
     const events: ExperimentAgentEvent[] = [
       { seq: 1, type: 'tool_call', call_id: 'c1', name: 'read_file', args: { path: 'a.py' } },

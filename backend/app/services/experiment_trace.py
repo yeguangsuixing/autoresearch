@@ -335,6 +335,15 @@ def _default_context(db: Session, goal, settings) -> dict:
     }
 
 
+def _current_workspace_tools() -> list[dict]:
+    """当前实验 Agent 可调用的工具清单（用于会话未记录时报展示能力）。"""
+    try:
+        from app.services.agent import WORKSPACE_TOOLS
+    except Exception:  # pragma: no cover - 防御循环导入
+        return []
+    return tool_manifest(WORKSPACE_TOOLS)
+
+
 def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     """组装 GET /experiments/{exp_id}/agent-trace 的返回体（字段契约固定，键始终存在）。"""
     defaults = _default_context(db, goal, settings)
@@ -358,7 +367,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
             "context": defaults,
             "system_prompt": "",
             "user_prompt": "",
-            "tools": [],
+            "tools": _current_workspace_tools(),
+            "tools_source": "current",
             "params": {},
             "runtime": {},
             "events": [],
@@ -375,6 +385,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     if runtime.get("duration_ms") in (None, "") and row.started_at is not None:
         end = row.finished_at or utcnow()
         runtime["duration_ms"] = int(max(0.0, (end - row.started_at).total_seconds() * 1000))
+    stored_tools = [t for t in (row.tools or []) if isinstance(t, dict)]
+    tools = stored_tools or _current_workspace_tools()
     return {
         "experiment_id": exp.id,
         "serial": exp.serial,
@@ -388,7 +400,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
         "context": ctx,
         "system_prompt": str(row.system_prompt or ""),
         "user_prompt": str(row.user_prompt or ""),
-        "tools": [t for t in (row.tools or []) if isinstance(t, dict)],
+        "tools": tools,
+        "tools_source": "session" if stored_tools else "current",
         "params": dict(row.params or {}) if isinstance(row.params, dict) else {},
         "runtime": runtime,
         "events": [_event_dto(ev) for ev in events],

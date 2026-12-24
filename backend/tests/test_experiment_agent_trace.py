@@ -235,6 +235,8 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm)
         } <= tool_names
         assert all(tool["description"] for tool in data["tools"])
         assert isinstance(data["tools"][0]["parameters"], dict)
+        # 会话记录了工具清单时以会话为准
+        assert data["tools_source"] == "session"
         assert data["params"]["max_output_tokens"] == 1600
         assert data["params"]["context_tokens"] == 32000
         assert float(data["params"]["compact_ratio"]) == 0.75
@@ -276,7 +278,12 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
     assert data["status"] == "none" and data["active"] is False and data["events"] == []
     assert data["model"] == "" and data["started_at"] is None and data["finished_at"] is None
     assert data["system_prompt"] == "" and data["user_prompt"] == ""
-    assert data["tools"] == [] and data["params"] == {} and data["runtime"] == {}
+    # 没有会话记录时仍展示当前实验 Agent 可调用的工具（来自当前工具清单）
+    assert data["tools_source"] == "current"
+    names = {t["name"] for t in data["tools"]}
+    assert {"list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"} <= names
+    assert all(t["description"] for t in data["tools"])
+    assert data["params"] == {} and data["runtime"] == {}
     assert data["context"]["total"] == 32000 and data["context"]["used"] == 0
     assert data["context"]["percent"] == 0.0 and data["context"]["compact_ratio"] == 0.75
     assert data["context"]["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)

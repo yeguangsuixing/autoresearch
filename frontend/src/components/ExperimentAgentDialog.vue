@@ -116,7 +116,7 @@
 
           <section v-if="tools.length" class="exp-agent-info-sec" data-testid="exp-agent-info-tools">
             <h4 class="exp-agent-info-title">
-              可用工具（{{ tools.length }}）
+              可用工具（{{ tools.length }}） · 工具清单
               <button
                 type="button"
                 class="exp-agent-tools-toggle"
@@ -129,6 +129,9 @@
             </h4>
             <small v-if="!toolsOpen" class="exp-agent-tools-preview" data-testid="exp-agent-tools-preview">
               {{ toolNames }}
+            </small>
+            <small v-if="toolsSource === 'current'" class="exp-agent-tools-source" data-testid="exp-agent-tools-source">
+              该实验未记录会话工具清单，以下为当前实验 Agent 可调用的工具
             </small>
             <ToolList
               v-if="toolsOpen"
@@ -487,6 +490,9 @@ const tools = computed<ExperimentAgentTool[]>(() => {
 
 const toolNames = computed(() => tools.value.map((tool) => tool.name).filter(Boolean).join(' · '))
 
+/** 工具清单来源：session（该会话记录）/ current（回退到当前可用工具） */
+const toolsSource = computed(() => String(trace.value?.tools_source || ''))
+
 function numText(value: any): string {
   if (value === null || value === undefined || value === '') return ''
   const n = Number(value)
@@ -836,6 +842,7 @@ function normalizeTrace(raw: any, id: number): ExperimentAgentTrace {
     system_prompt: typeof r.system_prompt === 'string' ? r.system_prompt : '',
     user_prompt: typeof r.user_prompt === 'string' ? r.user_prompt : '',
     tools: Array.isArray(r.tools) ? r.tools.filter((t: any) => t && typeof t === 'object') : [],
+    tools_source: typeof r.tools_source === 'string' ? r.tools_source : '',
     params: r.params && typeof r.params === 'object' ? r.params : null,
     runtime: r.runtime && typeof r.runtime === 'object' ? r.runtime : null,
     context: r.context && typeof r.context === 'object' ? r.context : null,
@@ -1279,6 +1286,12 @@ onBeforeUnmount(() => {
 }
 .exp-agent-tools-toggle:hover {
   background: #eef4ff;
+}
+.exp-agent-tools-source {
+  display: block;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #8a6415;
 }
 .exp-agent-tools-preview {
   display: block;

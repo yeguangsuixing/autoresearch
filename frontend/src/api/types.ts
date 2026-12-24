@@ -714,6 +714,8 @@ export interface ExperimentAgentTrace {
   user_prompt?: string
   /** 可用工具清单（后端新增，可能缺省） */
   tools?: ExperimentAgentTool[]
+  /** 工具清单来源：session=该实验会话记录；current=会话未记录时回退到当前可用工具 */
+  tools_source?: 'session' | 'current' | string
   /** 运行参数（后端新增，可能为 null） */
   params?: ExperimentAgentParams | null
   /** 运行环境与轮次统计（后端新增，可能为 null） */
