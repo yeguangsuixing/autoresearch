@@ -18,8 +18,19 @@ from app.core.security import (
 )
 from app.db.base import local_str
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
-from app.models import AgentConfig, AuditLog, ConversationDraft, Firm, Goal, Project, TrainingEnv, User
-from app.services import chat_runtime, ops, prompts, storage
+from app.models import (
+    AgentConfig,
+    AuditLog,
+    ConversationDraft,
+    Firm,
+    Goal,
+    GoalChatMessage,
+    Project,
+    ProjectDirectorMessage,
+    TrainingEnv,
+    User,
+)
+from app.services import chat_runtime, chat_turns, ops, prompts, storage
 from app.services import contract as contract_svc
 from app.services import data_breeding as breeding_svc
 from app.services import goals as goal_svc
@@ -661,6 +672,7 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
     existing = chat_runtime.hub.get(key)
     if existing is not None and not existing.is_closed():
         if text:
+            chat_turns.queue_message(request.app.state.session_factory, "draft", d.id, text)
             ok, _queued = existing.enqueue(text)
             if ok:
                 return chat_runtime.sse_response(existing)
@@ -689,7 +701,8 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
 
 
 @router.post("/projects/chat-drafts/{draft_id}/messages/queue")
-def draft_message_queue(draft_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def draft_message_queue(draft_id: int, body: MessageBody, request: Request,
+                        user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false（前端回退到普通流式请求）。"""
     d = _get_draft(db, user, draft_id)
     if d.status != "draft":
@@ -697,18 +710,23 @@ def draft_message_queue(draft_id: int, body: MessageBody, user: User = Depends(g
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
-    active, queued = chat_runtime.hub.enqueue(("draft", d.id), text)
+    rt = chat_runtime.hub.get(("draft", d.id))
+    if rt is None or rt.is_closed():
+        return {"ok": True, "active": False, "queued": 0}
+    queued_turn_id = chat_turns.queue_message(request.app.state.session_factory, "draft", d.id, text)
+    active, queued = rt.enqueue(text)
+    if not active and queued_turn_id:
+        # 回合刚好结束：排队事件不会被取用，保留为中断轮次的可恢复排队消息
+        pass
     return {"ok": True, "active": active, "queued": queued}
 
 
 @router.get("/projects/chat-drafts/{draft_id}/stream")
-def draft_stream_reconnect(draft_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """重新连接进行中的后台回合：从头回放已有事件并继续推送实时事件；空闲时返回单个 idle 事件。"""
+def draft_stream_reconnect(draft_id: int, request: Request, user: User = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """重新连接后台回合：进程重启后回放数据库事件并接续；空闲时返回单个 idle 事件。"""
     d = _get_draft(db, user, draft_id)
-    rt = chat_runtime.hub.get(("draft", d.id))
-    if rt is None:
-        return chat_runtime.idle_response()
-    return chat_runtime.sse_response(rt)
+    return chat_runtime.reconnect_response(request.app.state, "draft", d.id)
 
 
 @router.delete("/projects/chat-drafts/{draft_id}")
@@ -839,18 +857,28 @@ def director_message_queue(project_id: int, body: MessageBody, user: User = Depe
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
-    active, queued = chat_runtime.hub.enqueue(("director", project.id), text)
+    rt = chat_runtime.hub.get(("director", project.id))
+    if rt is None or rt.is_closed():
+        return {"ok": True, "active": False, "queued": 0}
+    msg = ProjectDirectorMessage(
+        firm_id=project.firm_id, project_id=project.id, user_id=user.id,
+        role="user", content=text, status="queued",
+    )
+    db.add(msg)
+    db.commit()
+    active, queued = rt.enqueue(text, msg.id)
+    if not active:
+        msg.status = ""
+        db.commit()
     return {"ok": True, "active": active, "queued": queued}
 
 
 @router.get("/projects/{project_id}/director/stream")
-def director_stream_reconnect(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """重新连接进行中的模型训练专家回合：从头回放已有事件并继续推送；空闲时返回单个 idle 事件。"""
+def director_stream_reconnect(project_id: int, request: Request, user: User = Depends(get_current_user),
+                              db: Session = Depends(get_db)):
+    """重新连接模型训练专家回合：进程重启后回放数据库事件并接续；空闲时返回 idle。"""
     project = proj_svc.get_owned_project(db, user, project_id)
-    rt = chat_runtime.hub.get(("director", project.id))
-    if rt is None:
-        return chat_runtime.idle_response()
-    return chat_runtime.sse_response(rt)
+    return chat_runtime.reconnect_response(request.app.state, "director", project.id)
 
 
 @router.post("/projects/{project_id}/director/messages/stream")
@@ -875,6 +903,17 @@ def director_message_stream(project_id: int, body: MessageBody, request: Request
         "app_state": request.app.state, "user_id": user.id, "project_id": project.id,
         "goal_id": body.goal_id, "settings": settings, "transport": transport,
     }
+    active_rt = chat_runtime.hub.get(("director", project.id))
+    if active_rt is not None and not active_rt.is_closed():
+        msg = ProjectDirectorMessage(
+            firm_id=project.firm_id, project_id=project.id, user_id=user.id,
+            role="user", content=text, status="queued",
+        )
+        db.add(msg)
+        db.commit()
+        ok, _queued = active_rt.enqueue(text, msg.id)
+        if ok:
+            return chat_runtime.sse_response(active_rt)
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         ("director", project.id), chat_runtime.director_turn, ctx,
         lambda: chat_runtime.director_initial_params(project.id, text, body.goal_id),
@@ -1182,7 +1221,19 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, user: User = Depe
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
-    active, queued = chat_runtime.hub.enqueue(("coordinator", goal.id), text)
+    rt = chat_runtime.hub.get(("coordinator", goal.id))
+    if rt is None or rt.is_closed():
+        return {"ok": True, "active": False, "queued": 0}
+    msg = GoalChatMessage(
+        firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id,
+        role="user", content=text, status="queued",
+    )
+    db.add(msg)
+    db.commit()
+    active, queued = rt.enqueue(text, msg.id)
+    if not active:
+        msg.status = ""
+        db.commit()
     return {"ok": True, "active": active, "queued": queued}
 
 
@@ -1206,13 +1257,11 @@ def coordinator_stop(goal_id: int, body: StopBody, user: User = Depends(get_curr
 
 
 @router.get("/goals/{goal_id}/coordinator/stream")
-def coordinator_stream_reconnect(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """重新连接进行中的协调者回合：从头回放已有事件并继续推送实时事件；空闲时返回单个 idle 事件。"""
+def coordinator_stream_reconnect(goal_id: int, request: Request, user: User = Depends(get_current_user),
+                                 db: Session = Depends(get_db)):
+    """重新连接协调者回合：进程重启后回放数据库事件并接续；空闲时返回 idle。"""
     goal = goal_svc.get_owned_goal(db, user, goal_id)
-    rt = chat_runtime.hub.get(("coordinator", goal.id))
-    if rt is None:
-        return chat_runtime.idle_response()
-    return chat_runtime.sse_response(rt)
+    return chat_runtime.reconnect_response(request.app.state, "coordinator", goal.id)
 
 
 @router.post("/goals/{goal_id}/coordinator/messages/stream")
@@ -1237,6 +1286,17 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
         "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id,
         "settings": settings, "transport": transport,
     }
+    active_rt = chat_runtime.hub.get(("coordinator", goal.id))
+    if active_rt is not None and not active_rt.is_closed():
+        msg = GoalChatMessage(
+            firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id,
+            role="user", content=text, status="queued",
+        )
+        db.add(msg)
+        db.commit()
+        ok, _queued = active_rt.enqueue(text, msg.id)
+        if ok:
+            return chat_runtime.sse_response(active_rt)
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         ("coordinator", goal.id), chat_runtime.coordinator_turn, ctx,
         lambda: chat_runtime.coordinator_initial_params(goal.id, text),

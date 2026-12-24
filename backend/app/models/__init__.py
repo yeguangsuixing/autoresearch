@@ -456,6 +456,8 @@ class GoalChatMessage(Base):
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary}]
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
+    # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
+    status = Column(String(20), nullable=False, default="")
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -472,6 +474,8 @@ class ProjectDirectorMessage(Base):
     reasoning = Column(Text, nullable=False, default="")  # 助手回复对应的思考过程
     tools = Column(JSON, nullable=False, default=list)  # 本轮使用的工具摘要 [{name, ok, summary, ...}]
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
+    # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
+    status = Column(String(20), nullable=False, default="")
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="director_messages")
 
@@ -631,5 +635,48 @@ class ExperimentAgentEvent(Base):
     experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False)
     seq = Column(Integer, nullable=False)
     type = Column(String(20), nullable=False)  # user | assistant | tool_call | tool_result | compaction | error | status
+    data = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class ChatTurn(Base):
+    """一轮对话（草稿 / 目标协调者 / 项目模型训练专家）的持久化状态。
+
+    生成在后台线程执行；用户消息在轮次开始时立即落库，思考/正文/工具事件按 seq 追加到
+    ``ChatTurnEvent``。服务重启时 running 轮次统一改为 interrupted，再由启动流程续跑。
+    """
+
+    __tablename__ = "chat_turns"
+    __table_args__ = (
+        Index("ix_chat_turns_target", "kind", "target_id", "id"),
+        Index("ix_chat_turns_status", "status"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    kind = Column(String(20), nullable=False)  # draft | coordinator | director
+    target_id = Column(Integer, nullable=False)  # 草稿 id / 目标 id / 项目 id
+    user_id = Column(Integer, nullable=True)
+    status = Column(String(20), nullable=False, default="running")  # running | done | error | stopped | interrupted
+    user_text = Column(Text, nullable=False, default="")
+    user_message_id = Column(Integer, nullable=True)
+    error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    last_seq = Column(Integer, nullable=False, default=0)
+
+
+class ChatTurnEvent(Base):
+    """对话轮次事件日志：seq 从 1 递增，独立短事务写入，重启后按 seq 重放。"""
+
+    __tablename__ = "chat_turn_events"
+    __table_args__ = (
+        UniqueConstraint("turn_id", "seq", name="uq_chat_turn_event_seq"),
+        Index("ix_chat_turn_events_turn", "turn_id", "seq"),
+    )
+    id = Column(Integer, primary_key=True)
+    turn_id = Column(Integer, ForeignKey("chat_turns.id"), nullable=False)
+    seq = Column(Integer, nullable=False)
+    type = Column(String(30), nullable=False)
     data = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, default=utcnow)

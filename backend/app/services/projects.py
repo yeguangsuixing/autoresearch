@@ -719,7 +719,7 @@ def _draft_result(db: Session, user: User, d: ConversationDraft, inject: str = "
 
 def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer: str | None = None,
                       question_id: str | None = None, settings=None, transport=None,
-                      drain=None, claim_done=None, persist=None):
+                      drain=None, claim_done=None, persist=None, resume=None):
     """流式对话回合（生成器）：角色开关开启时走真实 Agent（流式 + 工具 + Question Tool），
     关闭时走内置规则助手（离线演示 / E2E）。调用方负责 commit。
     后台运行时模式下传入 drain（取走排队用户消息）/ claim_done（回合收尾原子关闭）/ persist（提交数据库）。
@@ -754,6 +754,11 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
             })
             draft.pending_question = None
         for qt in queued:
+            for i in range(len(msgs) - 1, -1, -1):
+                m = msgs[i]
+                if m.get("role") == "user" and m.get("status") == "queued" and str(m.get("content") or "") == qt:
+                    msgs.pop(i)
+                    break
             msgs.append({"role": "user", "content": qt})
         draft.messages = msgs
         if persist is not None:
@@ -764,6 +769,7 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
             yield from agent_svc.draft_agent_turn(
                 db, user, draft, text=text, answer=answer, question_id=question_id,
                 settings=settings, transport=transport, drain=drain, claim_done=claim_done, persist=persist,
+                resume=resume,
             )
         except HTTPException as exc:
             queued = _take_queued()

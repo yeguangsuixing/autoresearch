@@ -1560,6 +1560,8 @@ def _api_history(draft) -> list[dict]:
     for m in draft.messages or []:
         role = m.get("role")
         if role == "user":
+            if m.get("status") == "queued":
+                continue
             out.append({"role": "user", "content": str(m.get("content") or "")})
         elif role == "assistant":
             content = str(m.get("content") or "")
@@ -3006,6 +3008,7 @@ def draft_agent_turn(
     drain=None,
     claim_done=None,
     persist=None,
+    resume: dict | None = None,
 ):
     """项目筹备 / 变更对话的真实 Agent 回合（生成器）：逐段产出前端事件。
 
@@ -3054,10 +3057,13 @@ def draft_agent_turn(
     msgs = list(draft.messages or [])
     started = time.perf_counter()
     prompt_text = ""
-    tools_used: list[str] = []
 
     # 本轮助手回复的有序片段（reasoning / text / tool）与时间；多轮工具调用间不清空
-    segments: list[dict] = []
+    segments: list[dict] = [dict(s) for s in ((resume or {}).get("segments") or []) if isinstance(s, dict)]
+    tools_used: list[str] = [
+        str(s.get("name") or "") for s in segments if s.get("type") == "tool" and s.get("name")
+    ]
+    resume_tail: list[dict] = []
     tool_meta: dict[str, dict] = {}
 
     def _now_str() -> str:
@@ -3140,10 +3146,50 @@ def draft_agent_turn(
             # 用户没有回答问题而直接发送新消息：补齐 tool 结果以保证消息序列合法
             _append_skip_question(msgs, pending)
             draft.pending_question = None
-        msgs.append({"role": "user", "content": text})
+        if not (resume and any(m.get("role") == "user" and str(m.get("content") or "") == text for m in msgs)):
+            for i in range(len(msgs) - 1, -1, -1):
+                m = msgs[i]
+                if m.get("role") == "user" and m.get("status") == "queued" and str(m.get("content") or "") == text:
+                    msgs.pop(i)
+                    break
+            msgs.append({"role": "user", "content": text})
     draft.messages = list(msgs)
     # 用户消息（或提问回答）立即落库：页面刷新后仍能看到，后台回合继续执行
     _save()
+
+    if resume and resume.get("has_output"):
+        existing_calls: set[str] = set()
+        existing_tools: set[str] = set()
+        existing_assistant: set[str] = set()
+        for m in msgs:
+            for tc in (m.get("tool_calls") or []):
+                existing_calls.add(str(tc.get("id") or ""))
+            if m.get("role") == "tool":
+                existing_tools.add(str(m.get("tool_call_id") or ""))
+            if m.get("role") == "assistant":
+                existing_assistant.add(str(m.get("content") or ""))
+        for item in resume.get("messages") or []:
+            item = dict(item)
+            if item.get("role") == "assistant":
+                calls = [c for c in (item.get("tool_calls") or []) if str(c.get("id") or "") not in existing_calls]
+                content = str(item.get("content") or "")
+                if not calls:
+                    if not content or content in existing_assistant:
+                        continue
+                    item.pop("tool_calls", None)
+                else:
+                    item["tool_calls"] = calls
+                for call in item.get("tool_calls") or []:
+                    existing_calls.add(str(call.get("id") or ""))
+                msgs.append(item)
+            elif item.get("role") == "tool":
+                if str(item.get("tool_call_id") or "") in existing_tools:
+                    continue
+                existing_tools.add(str(item.get("tool_call_id") or ""))
+                msgs.append(item)
+        resume_tail = [{"role": "user", "content": "服务重启导致上一轮中断，请基于已完成的工具结果继续完成任务，不要重复已执行的操作。"}]
+        draft.messages = list(msgs)
+        _save()
 
     # ---- 2) 自动压缩（触发比例与保留条数来自用户配置） ----
     max_out = int(opts["max_output_tokens"])
@@ -3197,7 +3243,7 @@ def draft_agent_turn(
         # tool 消息必须紧跟带对应 tool_calls 的 assistant 消息；裁掉开头孤立的 tool 消息
         while kept and kept[0].get("role") == "tool":
             kept.pop(0)
-        return base + kept
+        return base + kept + [dict(m) for m in resume_tail]
 
     # ---- 4) 工具调用循环（流式）；轮次上限由用户配置，0 表示不限制 ----
     max_rounds = int(opts.get("max_tool_rounds") or 0)
@@ -3212,6 +3258,11 @@ def draft_agent_turn(
                 _append_skip_question(msgs, pending)
                 draft.pending_question = None
             for qt in queued_in:
+                for i in range(len(msgs) - 1, -1, -1):
+                    m = msgs[i]
+                    if m.get("role") == "user" and m.get("status") == "queued" and str(m.get("content") or "") == qt:
+                        msgs.pop(i)
+                        break
                 msgs.append({"role": "user", "content": qt})
             draft.messages = list(msgs)
             _save()
@@ -3287,6 +3338,11 @@ def draft_agent_turn(
             if queued_now:
                 # 模型已给出最终答复但用户又发了消息：保留本轮答复，带上新消息继续请求模型
                 for qt in queued_now:
+                    for i in range(len(msgs) - 1, -1, -1):
+                        m = msgs[i]
+                        if m.get("role") == "user" and m.get("status") == "queued" and str(m.get("content") or "") == qt:
+                            msgs.pop(i)
+                            break
                     msgs.append({"role": "user", "content": qt})
                 draft.messages = list(msgs)
                 _save()
@@ -3655,7 +3711,8 @@ def draft_agent_turn(
                 })
                 yield _tool_call_event(tc, name, args, purpose)
                 yield _tool_result_event(tc, name, ok=False, summary=summary, purpose=purpose)
-        # 工具已执行：把带 tool_calls 的 assistant 消息与工具结果写回草稿，继续下一轮模型调用
+        # 工具已执行：把带 tool_calls 的 assistant 消息（含已产生片段）与工具结果写回草稿
+        _attach_segments(tool_assistant_msg)
         draft.messages = list(msgs)
         _save()
         for qt in queued_after_ask:
