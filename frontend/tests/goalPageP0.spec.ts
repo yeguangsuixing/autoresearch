@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
+import { defineComponent, h } from 'vue'
 
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
@@ -40,7 +41,13 @@ const stubs = {
   ExperimentAgentDialog: true,
   DirectorChatPanel: true,
   teleport: true,
-  'el-dialog': true,
+  'el-dialog': defineComponent({
+    name: 'ElDialog',
+    props: { modelValue: Boolean, title: String },
+    setup(props, { slots }) {
+      return () => (props.modelValue ? h('div', { class: 'dialog-stub' }, [h('h3', props.title || ''), slots.default?.()]) : null)
+    },
+  }),
   'el-dropdown': true,
   'el-dropdown-menu': true,
   'el-dropdown-item': true,
@@ -144,6 +151,35 @@ describe('目标详情页 P0 信息密度优化', () => {
     // 实验筛选：组仍在
     await wrapper.find('[data-testid="event-filter-experiment"]').trigger('click')
     expect(wrapper.find('[data-testid="event-group-9"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('战略与事件各自独立成卡片，专家对话改为按钮弹出', async () => {
+    mockApi(goalDetail({ coordinator_events: eventsFixture(), guide: '', mine: true }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const chat = wrapper.find('[data-testid="goal-chat-tab"]')
+    const strategy = wrapper.find('[data-testid="goal-strategy-panel"]')
+    expect(strategy.exists()).toBe(true)
+    expect(strategy.text()).toContain('研究战略')
+    expect(strategy.find('[data-testid="btn-research-strategy"]').exists()).toBe(true)
+    // 不再挂在协调者对话面板里
+    expect(chat.find('[data-testid="goal-strategy-panel"]').exists()).toBe(false)
+
+    const events = wrapper.find('[data-testid="goal-events-panel"]')
+    expect(events.exists()).toBe(true)
+    expect(events.text()).toContain('协调时间线与事件通知')
+    expect(events.find('[data-testid="event-filters"]').exists()).toBe(true)
+    expect(chat.find('[data-testid="goal-events-panel"]').exists()).toBe(false)
+
+    // 专家对话默认只显示入口卡片，不加载面板
+    expect(wrapper.find('.dialog-stub').exists()).toBe(false)
+    await wrapper.find('[data-testid="goal-director-open"]').trigger('click')
+    const dialog = wrapper.find('.dialog-stub')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('与模型训练专家对话')
+    expect(dialog.html()).toContain('director-chat-panel')
     wrapper.unmount()
   })
 

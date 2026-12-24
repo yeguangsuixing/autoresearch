@@ -389,3 +389,6 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 /* 前端构建版本提示：不自动刷新，避免打断正在看的页面 */
 .update-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:4000;display:flex;align-items:center;gap:10px;background:#12243d;color:#fff;padding:8px 14px;border-radius:10px;box-shadow:0 10px 30px -12px rgba(9,24,48,.6);font-size:13px}
 .update-banner button{padding:4px 10px;border-radius:7px;font-size:12px}
+
+/* 目标页专家对话弹窗：标题由弹窗承担，隐藏面板内部重复标题 */
+.goal-director-dialog .director-head { display: none; }

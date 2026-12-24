@@ -279,41 +279,6 @@
           </div>
         </div>
         <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-        <details id="goal-events" class="events" open data-testid="coordinator-events">
-          <summary>协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</summary>
-          <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
-            <button
-              v-for="f in EVENT_FILTERS"
-              :key="f.key"
-              type="button"
-              class="event-filter"
-              :class="{ on: eventFilter === f.key }"
-              :data-testid="'event-filter-' + f.key"
-              @click="eventFilter = f.key"
-            >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
-          </div>
-          <ol v-if="eventGroups.length" data-testid="event-list">
-            <li v-for="g in eventGroups" :key="g.key" class="event-item">
-              <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
-                <summary>
-                  <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
-                  <small class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
-                </summary>
-                <ul>
-                  <li v-for="event in g.events" :key="event.id">
-                    <small class="muted">{{ event.created_at }}</small>
-                    <div>{{ event.text }}</div>
-                  </li>
-                </ul>
-              </details>
-              <template v-else-if="g.events[0]">
-                <small class="muted">{{ g.events[0].created_at }} <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b></small>
-                <div>{{ g.events[0].text }}</div>
-              </template>
-            </li>
-          </ol>
-          <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
-        </details>
       </div>
       <div class="research-content">
       <div class="row tabs">
@@ -586,6 +551,15 @@
         <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
         <p class="muted" style="margin: 2px 0 4px; font-size: 12px">最近一次派发决定</p>
         <p style="margin: 4px 0" data-testid="coordinator-latest-log">{{ goal.log[0] || '尚未派发任务' }}</p>
+        <small class="muted" style="display: block; margin-top: 6px">每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
+      </section>
+    </div>
+
+    <section id="goal-strategy" class="panel goal-strategy-panel" data-testid="goal-strategy-panel" style="margin-top: 14px">
+      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
+        <h3 style="margin: 0">◈ 研究战略</h3>
+        <small class="muted">模型训练专家结合本目标历史实验与方向台账生成；后续派发会参考其中的方向与避免事项。</small>
+      </div>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
           <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
             {{ strategyGenerating ? `模型训练专家生成中… ${strategyElapsed}s` : '模型训练专家生成战略' }}
@@ -672,13 +646,59 @@
           <summary>目标 Prompt 快照</summary>
           <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
         </details>
-        <small>每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
-      </section>
-    </div>
-
-    <section v-if="goal.project_id" id="goal-director" class="panel" data-testid="goal-director-chat" style="margin-top: 14px">
-      <DirectorChatPanel :project-id="goal.project_id" :goal-id="goal.id" />
     </section>
+
+    <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
+      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
+        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</h3>
+        <small class="muted">平台事件与协调动作；可按类型筛选，同一实验的连续事件会折叠成一组</small>
+      </div>
+          <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
+            <button
+              v-for="f in EVENT_FILTERS"
+              :key="f.key"
+              type="button"
+              class="event-filter"
+              :class="{ on: eventFilter === f.key }"
+              :data-testid="'event-filter-' + f.key"
+              @click="eventFilter = f.key"
+            >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
+          </div>
+          <ol v-if="eventGroups.length" data-testid="event-list">
+            <li v-for="g in eventGroups" :key="g.key" class="event-item">
+              <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
+                <summary>
+                  <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
+                  <small class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
+                </summary>
+                <ul>
+                  <li v-for="event in g.events" :key="event.id">
+                    <small class="muted">{{ event.created_at }}</small>
+                    <div>{{ event.text }}</div>
+                  </li>
+                </ul>
+              </details>
+              <template v-else-if="g.events[0]">
+                <small class="muted">{{ g.events[0].created_at }} <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b></small>
+                <div>{{ g.events[0].text }}</div>
+              </template>
+            </li>
+          </ol>
+          <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
+    </section>
+
+    <section v-if="goal.project_id" id="goal-director" class="panel director-entry" data-testid="goal-director-chat" style="margin-top: 14px">
+      <div class="between" style="align-items: center; gap: 10px; flex-wrap: wrap">
+        <div>
+          <b>◈ 与模型训练专家对话</b>
+          <div><small class="muted">项目级战略对话 · 可讨论研究方向、假设、停滞与下一步思路</small></div>
+        </div>
+        <button class="small" data-testid="goal-director-open" @click="directorOpen = true">打开专家对话</button>
+      </div>
+    </section>
+    <el-dialog v-model="directorOpen" title="与模型训练专家对话" width="min(960px, 96vw)" class="goal-director-dialog" append-to-body>
+      <DirectorChatPanel v-if="directorOpen && goal.project_id" :project-id="goal.project_id" :goal-id="goal.id" />
+    </el-dialog>
 
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
@@ -1017,6 +1037,7 @@ const reportExp = ref<number | null>(null)
 const agentOpen = ref(false)
 const agentExp = ref<number | null>(null)
 const agentSerial = ref<number | null>(null)
+const directorOpen = ref(false)
 const reviewOpen = ref(false)
 const reviewExp = ref(0)
 
@@ -1250,6 +1271,10 @@ const GOAL_NAV = [
 ]
 
 function jumpTo(id: string) {
+  if (id === 'goal-director') {
+    directorOpen.value = true
+    return
+  }
   const el = document.getElementById(id)
   if (el && typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -2379,6 +2404,10 @@ async function confirmTerminate() {
   transition: border-color .15s, color .15s, background .15s;
 }
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
+.goal-strategy-panel .strategy-board { margin-top: 10px; }
+.goal-events-panel ol { max-height: 320px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
+.goal-events-panel .event-group ul { max-height: none; overflow: visible; }
+.director-entry b { font-size: 14px; }
 [id^="goal-"] { scroll-margin-top: 70px; }
 
 /* 方向指导折叠 */
