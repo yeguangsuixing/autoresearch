@@ -164,160 +164,216 @@
     </section>
 
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
-      <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
-      <div id="goal-conversation" class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
-        <div class="row" style="justify-content: space-between; align-items: baseline">
-          <b>◈ 与协调者对话</b>
-          <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
-          <span class="chat-head-actions" style="display: inline-flex; align-items: center; gap: 6px">
-            <button
-              type="button"
-              class="small"
-              data-testid="goal-chat-summary-btn"
-              :aria-expanded="chatSummaryOpen"
-              :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
-              @click="toggleChatSummary"
-            >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
-            <button
-              type="button"
-              class="small"
-              data-testid="goal-chat-export"
-              :disabled="!canExportChat"
-              :title="chatExportTitle"
-              @click="exportChat"
-            >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
-            <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
-          </span>
+      <div class="goal-chat-entry" data-testid="goal-chat-entry">
+        <div class="goal-chat-entry-text">
+          <b>◉ 与协调者对话</b>
+          <small class="muted">在浮动窗口中询问进展、反馈实验结果或调整下一步方向；窗口可拖动、缩放，最小化后从顶栏恢复。</small>
         </div>
-        <div
-          v-if="chatSummaryOpen"
-          class="chat-summary-panel"
-          data-testid="goal-chat-summary-panel"
-          style="margin-top: 8px; border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 10px; background: #f8fafd"
-        >
-          <div v-if="chatSummaryLoading" class="muted" data-testid="goal-chat-summary-loading">加载摘要中…</div>
-          <div v-else-if="chatSummaryError" class="failure-box" role="alert" data-testid="goal-chat-summary-error">
-            <span>摘要加载失败：{{ chatSummaryError }}</span>
-            <button class="small" type="button" data-testid="goal-chat-summary-retry" :disabled="chatSummaryLoading" @click="retryChatSummary">重试</button>
-          </div>
-          <template v-else-if="chatSummary">
-            <div v-if="!chatSummary.has_summary" class="muted" data-testid="goal-chat-summary-empty">暂无压缩摘要（对话尚未压缩）</div>
-            <template v-else>
-              <pre
-                class="chat-summary-text"
-                data-testid="goal-chat-summary-text"
-                style="margin: 0 0 6px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto"
-              >{{ chatSummary.summary }}</pre>
-              <small class="muted chat-summary-meta" data-testid="goal-chat-summary-meta">{{ chatSummaryMeta }}</small>
-            </template>
-          </template>
-        </div>
-        <div v-if="!chatLoading" class="chat-first-request" data-testid="goal-chat-first-request">
-          <span class="chat-first-request-ico" aria-hidden="true">ℹ</span>
-          <span class="chat-first-request-label">首轮请求（目标简报生成）</span>
+        <button type="button" class="small primary" data-testid="goal-chat-open-window" @click="openChatWindow">与协调者对话</button>
+      </div>
+      <FloatingWindow
+        id="goal-coordinator"
+        title="与协调者对话"
+        icon="◉"
+        :min-width="520"
+        :min-height="420"
+      >
+        <template #header-actions>
           <button
             type="button"
-            class="small chat-first-request-btn"
-            data-testid="goal-chat-first-request-info"
-            title="查看首轮目标简报生成的 LLM 请求"
-            @click="openGoalBriefLlmRequests"
-          >查看</button>
-        </div>
-        <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
-          <div class="chat-search-bar">
-            <input
-              v-model="chatSearchInput"
-              class="chat-search-input"
-              type="text"
-              data-testid="goal-chat-search-input"
-              placeholder="搜索对话内容"
-              aria-label="搜索对话内容"
-              @keydown.enter.prevent="applyChatSearch(true)"
-            />
-            <span v-if="chatSearchQuery" class="chat-search-count" data-testid="goal-chat-search-count">{{ chatSearchCountText }}</span>
-            <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-prev" :disabled="!chatSearchMatches.length" @click="stepChatSearch(-1)">↑ 上一条</button>
-            <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-next" :disabled="!chatSearchMatches.length" @click="stepChatSearch(1)">↓ 下一条</button>
-            <button v-if="chatSearchInput || chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-clear" @click="clearChatSearch">清除</button>
-          </div>
-          <ul v-if="chatSearchQuery && chatSearchMatches.length" class="chat-search-results" data-testid="goal-chat-search-results">
-            <li v-for="(m, mi) in chatSearchMatches" :key="m.index" :class="{ active: mi === chatSearchCurrentIndex }">
-              <button type="button" class="chat-search-result" :data-testid="'goal-chat-search-result-' + mi" @click="jumpChatSearch(mi)">
-                <span class="chat-search-result-meta">{{ chatWho(chatMessages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
-                <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, chatSearchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
-              </button>
-            </li>
-          </ul>
-        </div>
-        <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
-          <details v-if="chatTools.length" data-testid="goal-chat-tools">
-            <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
-            <ToolList :tools="chatTools" />
-          </details>
-          <details v-if="chatPrompt.trim()" data-testid="goal-chat-system-prompt">
-            <summary>系统提示词</summary>
-            <pre>{{ chatPrompt }}</pre>
-          </details>
-        </div>
-        <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
+            class="small"
+            data-testid="goal-chat-summary-btn"
+            :aria-expanded="chatSummaryOpen"
+            :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
+            @click="toggleChatSummary"
+          >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
+          <button
+            type="button"
+            class="small"
+            data-testid="goal-chat-export"
+            :disabled="!canExportChat"
+            :title="chatExportTitle"
+            @click="exportChat"
+          >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
+        </template>
+        <div id="goal-conversation" class="conversation" data-testid="goal-chat-tab">
           <div
-            v-if="chatLoading && !chatMessages.length && !chatNotices.length && !chatSending"
-            class="empty"
-            data-testid="goal-chat-loading"
+            v-if="chatSummaryOpen"
+            class="chat-summary-panel"
+            data-testid="goal-chat-summary-panel"
+            style="margin-top: 8px; border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 10px; background: #f8fafd"
           >
-            加载中…
+            <div v-if="chatSummaryLoading" class="muted" data-testid="goal-chat-summary-loading">加载摘要中…</div>
+            <div v-else-if="chatSummaryError" class="failure-box" role="alert" data-testid="goal-chat-summary-error">
+              <span>摘要加载失败：{{ chatSummaryError }}</span>
+              <button class="small" type="button" data-testid="goal-chat-summary-retry" :disabled="chatSummaryLoading" @click="retryChatSummary">重试</button>
+            </div>
+            <template v-else-if="chatSummary">
+              <div v-if="!chatSummary.has_summary" class="muted" data-testid="goal-chat-summary-empty">暂无压缩摘要（对话尚未压缩）</div>
+              <template v-else>
+                <pre
+                  class="chat-summary-text"
+                  data-testid="goal-chat-summary-text"
+                  style="margin: 0 0 6px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto"
+                >{{ chatSummary.summary }}</pre>
+                <small class="muted chat-summary-meta" data-testid="goal-chat-summary-meta">{{ chatSummaryMeta }}</small>
+              </template>
+            </template>
           </div>
-          <div
-            v-else-if="chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
-            class="empty chat-load-error"
-            role="alert"
-            data-testid="goal-chat-load-error"
-          >
-            <span>加载失败：{{ chatLoadError }}</span>
-            <button class="small" data-testid="goal-chat-reload" :disabled="chatLoading" @click="reloadChat">
-              {{ chatLoading ? '加载中…' : '重新加载' }}
-            </button>
+          <div v-if="!chatLoading" class="chat-first-request" data-testid="goal-chat-first-request">
+            <span class="chat-first-request-ico" aria-hidden="true">ℹ</span>
+            <span class="chat-first-request-label">首轮请求（目标简报生成）</span>
+            <button
+              type="button"
+              class="small chat-first-request-btn"
+              data-testid="goal-chat-first-request-info"
+              title="查看首轮目标简报生成的 LLM 请求"
+              @click="openGoalBriefLlmRequests"
+            >查看</button>
           </div>
-          <div
-            v-else-if="!chatLoading && !chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
-            class="empty"
-            data-testid="goal-chat-empty"
-          >
-            还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
+          <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
+            <div class="chat-search-bar">
+              <input
+                v-model="chatSearchInput"
+                class="chat-search-input"
+                type="text"
+                data-testid="goal-chat-search-input"
+                placeholder="搜索对话内容"
+                aria-label="搜索对话内容"
+                @keydown.enter.prevent="applyChatSearch(true)"
+              />
+              <span v-if="chatSearchQuery" class="chat-search-count" data-testid="goal-chat-search-count">{{ chatSearchCountText }}</span>
+              <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-prev" :disabled="!chatSearchMatches.length" @click="stepChatSearch(-1)">↑ 上一条</button>
+              <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-next" :disabled="!chatSearchMatches.length" @click="stepChatSearch(1)">↓ 下一条</button>
+              <button v-if="chatSearchInput || chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-clear" @click="clearChatSearch">清除</button>
+            </div>
+            <ul v-if="chatSearchQuery && chatSearchMatches.length" class="chat-search-results" data-testid="goal-chat-search-results">
+              <li v-for="(m, mi) in chatSearchMatches" :key="m.index" :class="{ active: mi === chatSearchCurrentIndex }">
+                <button type="button" class="chat-search-result" :data-testid="'goal-chat-search-result-' + mi" @click="jumpChatSearch(mi)">
+                  <span class="chat-search-result-meta">{{ chatWho(chatMessages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+                  <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, chatSearchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+                </button>
+              </li>
+            </ul>
           </div>
-          <div v-if="chatAgentReady === false" class="agent-missing" data-testid="goal-chat-agent-missing">
-            {{ chatAgentMissingText }}
+          <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
+            <details v-if="chatTools.length" data-testid="goal-chat-tools">
+              <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
+              <ToolList :tools="chatTools" />
+            </details>
+            <details v-if="chatPrompt.trim()" data-testid="goal-chat-system-prompt">
+              <summary>系统提示词</summary>
+              <pre>{{ chatPrompt }}</pre>
+            </details>
           </div>
-          <template v-for="item in chatTimeline" :key="item.key">
+          <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
+            <div v-if="chatHiddenCount" class="chat-load-earlier">
+              <button type="button" class="small" data-testid="goal-chat-load-earlier" @click="loadEarlierChat">加载更早 {{ chatLoadEarlierStep }} 条</button>
+            </div>
             <div
-              v-if="item.kind === 'msg' && item.msg"
-              class="msg"
-              :class="{
-                me: item.msg.role === 'user',
-                'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
-                'chat-search-current': chatSearchCurrentMessageIndex === item.index,
-              }"
-              :data-chat-index="item.index"
-              data-testid="goal-chat-msg"
+              v-if="chatLoading && !chatMessages.length && !chatNotices.length && !chatSending"
+              class="empty"
+              data-testid="goal-chat-loading"
             >
-              <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-              </div>
-              <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
-                <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
-                  <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
-                  <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
-                    <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
-                    <div class="bubble" v-html="renderMd(seg.text)" />
-                  </div>
-                  <div v-else-if="seg.type === 'tool'" class="tool-row">
-                    <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
+              加载中…
+            </div>
+            <div
+              v-else-if="chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
+              class="empty chat-load-error"
+              role="alert"
+              data-testid="goal-chat-load-error"
+            >
+              <span>加载失败：{{ chatLoadError }}</span>
+              <button class="small" data-testid="goal-chat-reload" :disabled="chatLoading" @click="reloadChat">
+                {{ chatLoading ? '加载中…' : '重新加载' }}
+              </button>
+            </div>
+            <div
+              v-else-if="!chatLoading && !chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
+              class="empty"
+              data-testid="goal-chat-empty"
+            >
+              还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
+            </div>
+            <div v-if="chatAgentReady === false" class="agent-missing" data-testid="goal-chat-agent-missing">
+              {{ chatAgentMissingText }}
+            </div>
+            <template v-for="item in chatTimelineVisible" :key="item.key">
+              <div
+                v-if="item.kind === 'msg' && item.msg"
+                class="msg chat-cv"
+                :class="{
+                  me: item.msg.role === 'user',
+                  'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
+                  'chat-search-current': chatSearchCurrentMessageIndex === item.index,
+                }"
+                :data-chat-index="item.index"
+                data-testid="goal-chat-msg"
+              >
+                <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                  <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+                </div>
+                <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
+                  <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
+                    <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
+                    <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
+                      <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                      <div class="bubble" v-html="renderMd(seg.text)" />
+                    </div>
+                    <div v-else-if="seg.type === 'tool'" class="tool-row">
+                      <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
+                        <span class="tool-ico">⚙</span>
+                        <b>{{ chatToolName(seg.name || '') }}</b>
+                        <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
+                        <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ seg.purpose }}</span>
+                        <span class="tool-summary">{{ seg.summary }}</span>
+                        <ul v-if="seg.name === 'ask_user' && askQuestions(seg).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                          <li v-for="(q, qi) in askQuestions(seg)" :key="qi">
+                            <b>{{ q.question }}</b>
+                            <span v-if="q.options && q.options.length" class="muted">
+                              （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
+                            </span>
+                          </li>
+                        </ul>
+                        <button
+                          v-if="toolSubagentId(seg) !== null"
+                          type="button"
+                          class="small subagent-open-btn"
+                          data-testid="goal-chat-subagent-open"
+                          @click="openSubagent(toolSubagentId(seg))"
+                        >查看子 Agent #{{ toolSubagentId(seg) }}</button>
+                        <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                          <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
+                            <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
+                            <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
+                          </li>
+                        </ul>
+                        <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                          <summary>参数与输出</summary>
+                          <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                            <small>参数</small>
+                            <pre>{{ toolArgsJson(seg) }}</pre>
+                          </div>
+                          <div v-if="seg.output" class="tool-detail-block">
+                            <small>输出</small>
+                            <pre>{{ seg.output }}</pre>
+                          </div>
+                        </details>
+                      </div>
+                    </div>
+                  </template>
+                </template>
+                <template v-else>
+                  <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" :time="item.msg.created_at" />
+                  <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
+                    <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="goal-chat-tool">
                       <span class="tool-ico">⚙</span>
-                      <b>{{ chatToolName(seg.name || '') }}</b>
-                      <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
-                      <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ seg.purpose }}</span>
-                      <span class="tool-summary">{{ seg.summary }}</span>
-                      <ul v-if="seg.name === 'ask_user' && askQuestions(seg).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                        <li v-for="(q, qi) in askQuestions(seg)" :key="qi">
+                      <b>{{ chatToolName(t.name) }}</b>
+                      <time class="seg-time" :datetime="t.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(t.created_at || item.msg.created_at) || '时间未知' }}</time>
+                      <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
+                      <span class="tool-summary">{{ t.summary }}</span>
+                      <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
+                        <li v-for="(q, qi) in askQuestions(t)" :key="qi">
                           <b>{{ q.question }}</b>
                           <span v-if="q.options && q.options.length" class="muted">
                             （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
@@ -325,296 +381,252 @@
                         </li>
                       </ul>
                       <button
-                        v-if="toolSubagentId(seg) !== null"
+                        v-if="toolSubagentId(t) !== null"
                         type="button"
                         class="small subagent-open-btn"
                         data-testid="goal-chat-subagent-open"
-                        @click="openSubagent(toolSubagentId(seg))"
-                      >查看子 Agent #{{ toolSubagentId(seg) }}</button>
-                      <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                        <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
+                        @click="openSubagent(toolSubagentId(t))"
+                      >查看子 Agent #{{ toolSubagentId(t) }}</button>
+                      <ul v-if="subagentItemsOfTool(t).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                        <li v-for="s in subagentItemsOfTool(t)" :key="s.id">
                           <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
                           <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
                         </li>
                       </ul>
-                      <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
+                      <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
                         <summary>参数与输出</summary>
-                        <div v-if="toolArgsJson(seg)" class="tool-detail-block">
+                        <div v-if="toolArgsJson(t)" class="tool-detail-block">
                           <small>参数</small>
-                          <pre>{{ toolArgsJson(seg) }}</pre>
+                          <pre>{{ toolArgsJson(t) }}</pre>
                         </div>
-                        <div v-if="seg.output" class="tool-detail-block">
+                        <div v-if="t.output" class="tool-detail-block">
                           <small>输出</small>
-                          <pre>{{ seg.output }}</pre>
+                          <pre>{{ t.output }}</pre>
                         </div>
                       </details>
                     </div>
                   </div>
+                  <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
+                    <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+                    <div class="bubble" v-html="renderMd(item.msg.content)" />
+                  </div>
+                  <template v-else-if="item.msg.role !== 'assistant'">
+                    <div v-if="isEditingMessage(item.msg)" class="msg-edit">
+                      <textarea
+                        v-model="editText"
+                        class="msg-edit-input"
+                        data-testid="goal-chat-edit-input"
+                        rows="3"
+                        placeholder="修改后保存并重新发送…"
+                        :disabled="editSaving"
+                        aria-label="编辑消息内容"
+                      />
+                      <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="goal-chat-edit-error">{{ editError }}</p>
+                      <div class="msg-edit-actions">
+                        <button
+                          type="button"
+                          class="small primary"
+                          data-testid="goal-chat-edit-save"
+                          :disabled="!editText.trim() || editSaving"
+                          @click="saveEditMessage"
+                        >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
+                        <button
+                          type="button"
+                          class="small"
+                          data-testid="goal-chat-edit-cancel"
+                          :disabled="editSaving"
+                          @click="cancelEditMessage"
+                        >取消</button>
+                      </div>
+                    </div>
+                    <div v-else-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+                  </template>
                 </template>
-              </template>
-              <template v-else>
-                <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" :time="item.msg.created_at" />
-                <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
-                  <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="goal-chat-tool">
+                <div class="msg-actions">
+                  <button
+                    type="button"
+                    class="msg-action-btn"
+                    data-testid="goal-chat-llm-info"
+                    aria-label="查看 LLM 请求"
+                    title="查看这条消息对应的 LLM 请求"
+                    @click="openMessageLlmRequests(item.msg)"
+                  >ℹ</button>
+                  <button
+                    v-if="canEditMessage(item.msg)"
+                    type="button"
+                    class="msg-action-btn msg-edit-btn"
+                    data-testid="goal-chat-edit"
+                    aria-label="编辑并重新发送"
+                    title="编辑这条消息并重新发送"
+                    @click="startEditMessage(item.msg)"
+                  >✎</button>
+                </div>
+              </div>
+              <div v-else-if="item.kind === 'event' && item.event" class="chat-event chat-cv" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
+                <div class="chat-event-head">
+                  <span class="chat-event-tag">平台事件</span>
+                  <span class="chat-event-status" data-testid="goal-chat-event-status">{{ item.event.state || '未知' }}</span>
+                  <time v-if="item.event.created_at" :datetime="item.event.created_at">{{ fmtDateTime(item.event.created_at) }}</time>
+                </div>
+                <div class="chat-event-text">{{ item.event.text }}</div>
+              </div>
+            </template>
+            <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
+              <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
+              <span class="chat-note-text">{{ note.text }}</span>
+            </div>
+            <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
+              <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time>
+                <button
+                  type="button"
+                  class="msg-action-btn streaming-llm-info"
+                  data-testid="goal-chat-streaming-llm-info"
+                  aria-label="查看本次请求的 LLM 请求"
+                  title="查看本次请求的 LLM 请求"
+                  @click="openStreamingLlmRequests"
+                >ℹ 查看本次请求</button>
+              </div>
+              <template v-for="(seg, si) in chatStreamSegments" :key="streamSegKey(seg, si)">
+                <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
+                <div v-else-if="seg.type === 'text'" class="bubble-wrap">
+                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                  <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
+                </div>
+                <div v-else-if="seg.type === 'tool'" class="tool-row">
+                  <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
                     <span class="tool-ico">⚙</span>
-                    <b>{{ chatToolName(t.name) }}</b>
-                    <time class="seg-time" :datetime="t.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(t.created_at || item.msg.created_at) || '时间未知' }}</time>
-                    <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
-                    <span class="tool-summary">{{ t.summary }}</span>
-                    <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                      <li v-for="(q, qi) in askQuestions(t)" :key="qi">
-                        <b>{{ q.question }}</b>
-                        <span v-if="q.options && q.options.length" class="muted">
-                          （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
-                        </span>
-                      </li>
-                    </ul>
+                    <b>{{ chatToolName(seg.name || '') }}</b>
+                    <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
+                    <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
+                    <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
                     <button
-                      v-if="toolSubagentId(t) !== null"
+                      v-if="toolSubagentId(seg) !== null"
                       type="button"
                       class="small subagent-open-btn"
                       data-testid="goal-chat-subagent-open"
-                      @click="openSubagent(toolSubagentId(t))"
-                    >查看子 Agent #{{ toolSubagentId(t) }}</button>
-                    <ul v-if="subagentItemsOfTool(t).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                      <li v-for="s in subagentItemsOfTool(t)" :key="s.id">
+                      @click="openSubagent(toolSubagentId(seg))"
+                    >查看子 Agent #{{ toolSubagentId(seg) }}</button>
+                    <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
+                      <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
                         <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
                         <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
                       </li>
                     </ul>
-                    <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
+                    <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
                       <summary>参数与输出</summary>
-                      <div v-if="toolArgsJson(t)" class="tool-detail-block">
+                      <div v-if="toolArgsJson(seg)" class="tool-detail-block">
                         <small>参数</small>
-                        <pre>{{ toolArgsJson(t) }}</pre>
+                        <pre>{{ toolArgsJson(seg) }}</pre>
                       </div>
-                      <div v-if="t.output" class="tool-detail-block">
+                      <div v-if="seg.output" class="tool-detail-block">
                         <small>输出</small>
-                        <pre>{{ t.output }}</pre>
+                        <pre>{{ seg.output }}</pre>
                       </div>
                     </details>
                   </div>
                 </div>
-                <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
-                  <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-                  <div class="bubble" v-html="renderMd(item.msg.content)" />
-                </div>
-                <template v-else-if="item.msg.role !== 'assistant'">
-                  <div v-if="isEditingMessage(item.msg)" class="msg-edit">
-                    <textarea
-                      v-model="editText"
-                      class="msg-edit-input"
-                      data-testid="goal-chat-edit-input"
-                      rows="3"
-                      placeholder="修改后保存并重新发送…"
-                      :disabled="editSaving"
-                      aria-label="编辑消息内容"
-                    />
-                    <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="goal-chat-edit-error">{{ editError }}</p>
-                    <div class="msg-edit-actions">
-                      <button
-                        type="button"
-                        class="small primary"
-                        data-testid="goal-chat-edit-save"
-                        :disabled="!editText.trim() || editSaving"
-                        @click="saveEditMessage"
-                      >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
-                      <button
-                        type="button"
-                        class="small"
-                        data-testid="goal-chat-edit-cancel"
-                        :disabled="editSaving"
-                        @click="cancelEditMessage"
-                      >取消</button>
-                    </div>
-                  </div>
-                  <div v-else-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
-                </template>
               </template>
-              <div class="msg-actions">
-                <button
-                  type="button"
-                  class="msg-action-btn"
-                  data-testid="goal-chat-llm-info"
-                  aria-label="查看 LLM 请求"
-                  title="查看这条消息对应的 LLM 请求"
-                  @click="openMessageLlmRequests(item.msg)"
-                >ℹ</button>
-                <button
-                  v-if="canEditMessage(item.msg)"
-                  type="button"
-                  class="msg-action-btn msg-edit-btn"
-                  data-testid="goal-chat-edit"
-                  aria-label="编辑并重新发送"
-                  title="编辑这条消息并重新发送"
-                  @click="startEditMessage(item.msg)"
-                >✎</button>
-              </div>
+              <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
             </div>
-            <div v-else-if="item.kind === 'event' && item.event" class="chat-event" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
-              <div class="chat-event-head">
-                <span class="chat-event-tag">平台事件</span>
-                <span class="chat-event-status" data-testid="goal-chat-event-status">{{ item.event.state || '未知' }}</span>
-                <time v-if="item.event.created_at" :datetime="item.event.created_at">{{ fmtDateTime(item.event.created_at) }}</time>
-              </div>
-              <div class="chat-event-text">{{ item.event.text }}</div>
-            </div>
-          </template>
-          <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
-            <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
-            <span class="chat-note-text">{{ note.text }}</span>
-          </div>
-          <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
-            <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time>
-              <button
-                type="button"
-                class="msg-action-btn streaming-llm-info"
-                data-testid="goal-chat-streaming-llm-info"
-                aria-label="查看本次请求的 LLM 请求"
-                title="查看本次请求的 LLM 请求"
-                @click="openStreamingLlmRequests"
-              >ℹ 查看本次请求</button>
-            </div>
-            <template v-for="(seg, si) in chatStreamSegments" :key="streamSegKey(seg, si)">
-              <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
-              <div v-else-if="seg.type === 'text'" class="bubble-wrap">
-                <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-                <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
-              </div>
-              <div v-else-if="seg.type === 'tool'" class="tool-row">
-                <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
-                  <span class="tool-ico">⚙</span>
-                  <b>{{ chatToolName(seg.name || '') }}</b>
-                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-                  <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
-                  <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
-                  <button
-                    v-if="toolSubagentId(seg) !== null"
-                    type="button"
-                    class="small subagent-open-btn"
-                    data-testid="goal-chat-subagent-open"
-                    @click="openSubagent(toolSubagentId(seg))"
-                  >查看子 Agent #{{ toolSubagentId(seg) }}</button>
-                  <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                    <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
-                      <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
-                      <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
-                    </li>
-                  </ul>
-                  <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
-                    <summary>参数与输出</summary>
-                    <div v-if="toolArgsJson(seg)" class="tool-detail-block">
-                      <small>参数</small>
-                      <pre>{{ toolArgsJson(seg) }}</pre>
-                    </div>
-                    <div v-if="seg.output" class="tool-detail-block">
-                      <small>输出</small>
-                      <pre>{{ seg.output }}</pre>
-                    </div>
-                  </details>
+            <!-- 排队中的用户消息：始终位于所有历史消息与流式块之后，紧贴输入框上方的对话最底部 -->
+            <div v-if="chatQueuedMessages.length" class="goal-chat-queued-list" data-testid="goal-chat-queued-list">
+              <div
+                v-for="item in chatQueuedMessages"
+                :key="item.key"
+                class="turn-queued"
+                :class="{
+                  'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
+                  'chat-search-current': chatSearchCurrentMessageIndex === item.index,
+                }"
+                :data-chat-index="item.index"
+                data-testid="goal-chat-msg"
+              >
+                <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                  <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
                 </div>
+                <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
               </div>
-            </template>
-            <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
-          </div>
-          <!-- 排队中的用户消息：始终位于所有历史消息与流式块之后，紧贴输入框上方的对话最底部 -->
-          <div v-if="chatQueuedMessages.length" class="goal-chat-queued-list" data-testid="goal-chat-queued-list">
-            <div
-              v-for="item in chatQueuedMessages"
-              :key="item.key"
-              class="turn-queued"
-              :class="{
-                'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
-                'chat-search-current': chatSearchCurrentMessageIndex === item.index,
-              }"
-              :data-chat-index="item.index"
-              data-testid="goal-chat-msg"
-            >
-              <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-              </div>
-              <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
             </div>
           </div>
-        </div>
-        <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
-        <div
-          v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
-          class="failure-box chat-refresh-error"
-          role="alert"
-          data-testid="goal-chat-refresh-error"
-          style="margin-top: 8px"
-        >
-          <span>对话刷新失败：{{ chatLoadError }}</span>
-          <button class="small" data-testid="goal-chat-refresh-reload" :disabled="chatLoading" @click="reloadChat">
-            {{ chatLoading ? '加载中…' : '重新加载' }}
-          </button>
-        </div>
-        <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
-        <div v-if="editError && editSaving === false && editingMsgId === null" class="failure-box" role="alert" data-testid="goal-chat-edit-error" style="margin-top: 8px">{{ editError }}</div>
-        <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
-        <div v-if="chatExportError" class="failure-box" role="alert" data-testid="goal-chat-export-error" style="margin-top: 8px">{{ chatExportError }}</div>
-        <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
-          <ContextMeter
-            v-if="chatContext"
-            :usage="chatContext"
-            :compacting="chatCompacting"
-            confirm-compact
-            compact-test-id="context-compact-btn"
-            @compact="compactCoordinatorContext"
-          />
-          <div v-if="chatCompression" class="coord-compression" data-testid="goal-chat-compression">
-            <div class="coord-compression-head">
-              <b>压缩情况</b>
-              <span
-                class="coord-compression-status"
-                :class="[
-                  { compacted: chatCompression.compacted },
-                  'context-level-' + chatContextWarning.level,
-                ]"
-                :title="chatContextWarning.text || undefined"
-                data-testid="goal-chat-compression-status"
-              >{{ chatCompressionText }}</span>
+          <button v-if="!followChat" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
+          <div
+            v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
+            class="failure-box chat-refresh-error"
+            role="alert"
+            data-testid="goal-chat-refresh-error"
+            style="margin-top: 8px"
+          >
+            <span>对话刷新失败：{{ chatLoadError }}</span>
+            <button class="small" data-testid="goal-chat-refresh-reload" :disabled="chatLoading" @click="reloadChat">
+              {{ chatLoading ? '加载中…' : '重新加载' }}
+            </button>
+          </div>
+          <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
+          <div v-if="editError && editSaving === false && editingMsgId === null" class="failure-box" role="alert" data-testid="goal-chat-edit-error" style="margin-top: 8px">{{ editError }}</div>
+          <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
+          <div v-if="chatExportError" class="failure-box" role="alert" data-testid="goal-chat-export-error" style="margin-top: 8px">{{ chatExportError }}</div>
+          <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
+            <ContextMeter
+              v-if="chatContext"
+              :usage="chatContext"
+              :compacting="chatCompacting"
+              confirm-compact
+              compact-test-id="context-compact-btn"
+              @compact="compactCoordinatorContext"
+            />
+            <div v-if="chatCompression" class="coord-compression" data-testid="goal-chat-compression">
+              <div class="coord-compression-head">
+                <b>压缩情况</b>
+                <span
+                  class="coord-compression-status"
+                  :class="[
+                    { compacted: chatCompression.compacted },
+                    'context-level-' + chatContextWarning.level,
+                  ]"
+                  :title="chatContextWarning.text || undefined"
+                  data-testid="goal-chat-compression-status"
+                >{{ chatCompressionText }}</span>
+              </div>
+              <details
+                v-if="chatCompression.compacted || chatCompressionSummary"
+                class="coord-compression-details"
+                data-testid="goal-chat-compression-summary"
+              >
+                <summary>查看压缩摘要</summary>
+                <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
+                <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
+              </details>
             </div>
-            <details
-              v-if="chatCompression.compacted || chatCompressionSummary"
-              class="coord-compression-details"
-              data-testid="goal-chat-compression-summary"
-            >
-              <summary>查看压缩摘要</summary>
-              <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
-              <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
-            </details>
           </div>
-        </div>
-        <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
-          <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
-          <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
-          <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
-        </div>
-        <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
-          <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
-          <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
-          <textarea
-            v-model="chatInput"
-            data-testid="goal-chat-input"
-            rows="2"
-            placeholder="向协调者询问最新进展，例如：现在进展如何？下一步准备做什么？"
-            style="margin-top: 6px"
-            @keydown="onChatKeydown"
-          />
-          <div class="between" style="margin-top: 6px">
-            <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
-            <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
-              {{ chatStopping ? '停止中…' : '停止' }}
-            </button>
-            <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
-              {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
-            </button>
+          <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
+            <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
+            <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
+            <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
           </div>
+          <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
+            <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
+            <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
+            <textarea
+              v-model="chatInput"
+              data-testid="goal-chat-input"
+              rows="2"
+              placeholder="向协调者询问最新进展，例如：现在进展如何？下一步准备做什么？"
+              style="margin-top: 6px"
+              @keydown="onChatKeydown"
+            />
+            <div class="between" style="margin-top: 6px">
+              <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
+              <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
+                {{ chatStopping ? '停止中…' : '停止' }}
+              </button>
+              <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
+                {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
+              </button>
+            </div>
+          </div>
+          <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
         </div>
-        <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
-      </div>
+      </FloatingWindow>
       <div class="research-content">
       <div class="row tabs">
         <button
@@ -1376,6 +1388,7 @@ import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmReques
 import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
+import FloatingWindow from '../components/FloatingWindow.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
@@ -1389,6 +1402,7 @@ import GoalSlotPanel from '../components/GoalSlotPanel.vue'
 import SlotTimeline from '../components/SlotTimeline.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
+import { useWindowsStore } from '../stores/windows'
 import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
@@ -1431,6 +1445,7 @@ const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
 const auth = useAuthStore()
+const windows = useWindowsStore()
 
 const goal = ref<GoalDetail | null>(null)
 
@@ -2101,7 +2116,6 @@ const STOP_REASONS = [
 ]
 const chatStreamSegments = ref<StreamChatSegment[]>([])
 const chatStreamStartedAt = ref('')
-const chatExpanded = ref(false)
 const chatError = ref('')
 /** 手动压缩协调者上下文的状态与错误提示 */
 const chatCompacting = ref(false)
@@ -2936,12 +2950,104 @@ function describeChatToolArgs(ev: any): string {
   return ''
 }
 
+/* ---------- 协调者对话浮动窗口 ---------- */
+
+/** 目标详情页协调者对话在 windows store 中的窗口 id，App 顶栏据此显示最小化图标 */
+const GOAL_CHAT_WINDOW_ID = 'goal-coordinator'
+
+function goalChatWindowTitle(): string {
+  const name = String(goal.value?.name || '').trim()
+  return name ? `与协调者对话 · ${name}` : '与协调者对话'
+}
+
+function goalChatWindowPath(): string | undefined {
+  const id = goal.value?.id
+  return id ? `/goals/${id}` : undefined
+}
+
+/** 注册（或更新）当前目标的对话窗口：默认打开，bounds 由 FloatingWindow 自己维护 */
+function syncGoalChatWindow() {
+  windows.register(GOAL_CHAT_WINDOW_ID, {
+    title: goalChatWindowTitle(),
+    icon: '◉',
+    path: goalChatWindowPath(),
+    width: 760,
+    height: 640,
+  })
+  windows.setOpen(GOAL_CHAT_WINDOW_ID, true)
+}
+
+/** 入口按钮 / 顶栏图标：打开或从最小化恢复，并置于最前 */
+function openChatWindow() {
+  const item = windows.items.find((entry) => entry.id === GOAL_CHAT_WINDOW_ID)
+  if (item?.minimized) windows.restore(GOAL_CHAT_WINDOW_ID)
+  else windows.setOpen(GOAL_CHAT_WINDOW_ID, true)
+  windows.bringToFront(GOAL_CHAT_WINDOW_ID)
+}
+
+/** 对话是否至少成功加载过一次：最小化/关闭会卸载内容，恢复时按需补拉 */
+const chatLoadedOnce = ref(false)
+
+// 顶栏最小化图标点击（restoreSeq 自增）：窗口展开后若内容尚未加载过则补一次拉取
+watch(
+  () => windows.restoreSeq,
+  () => {
+    const item = windows.items.find((entry) => entry.id === GOAL_CHAT_WINDOW_ID)
+    if (!item || !item.open || item.minimized) return
+    // 顶栏图标可能属于别的目标页，只处理当前目标的窗口
+    if (item.path && item.path !== goalChatWindowPath()) return
+    if (!chatLoadedOnce.value && !chatLoading.value) void loadChat({ force: true })
+    else scrollChat()
+  },
+)
+
+// 标题随目标名称变化；刻意不监听 bounds —— 拖拽/缩放不触发消息重新计算
+watch(
+  () => [goal.value?.id, goal.value?.name] as const,
+  () => {
+    if (!goal.value) return
+    windows.updateMeta(GOAL_CHAT_WINDOW_ID, { title: goalChatWindowTitle(), path: goalChatWindowPath() })
+  },
+)
+
+/* ---------- 长对话渲染窗口：默认只渲染最近 60 条，每次向前补 40 条 ---------- */
+
+const CHAT_INITIAL_VISIBLE = 60
+const CHAT_LOAD_STEP = 40
+/** 已渲染的时间线条数（从最新往前数）；窗口下的计算只依赖它，与窗口 bounds 无关 */
+const chatVisibleCount = ref(CHAT_INITIAL_VISIBLE)
+/** 搜索时直接渲染全部消息，避免只搜到已渲染的部分 */
+const chatTimelineVisible = computed<ChatTimelineEntry[]>(() => {
+  const list = chatTimeline.value
+  if (chatSearchQuery.value) return list
+  const n = chatVisibleCount.value
+  if (!Number.isFinite(n) || n >= list.length) return list
+  return list.slice(list.length - n)
+})
+const chatHiddenCount = computed(() => Math.max(0, chatTimeline.value.length - chatTimelineVisible.value.length))
+const chatLoadEarlierStep = computed(() => Math.min(CHAT_LOAD_STEP, chatHiddenCount.value))
+
+/** 向前补渲染更早的消息，并保持当前阅读位置不跳动 */
+function loadEarlierChat() {
+  if (!chatHiddenCount.value) return
+  const el = chatThreadRef.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  chatVisibleCount.value = Math.min(chatTimeline.value.length, chatVisibleCount.value + CHAT_LOAD_STEP)
+  nextTick(() => {
+    const node = chatThreadRef.value
+    if (!node) return
+    node.scrollTop = node.scrollHeight - prevHeight + prevTop
+  })
+}
+
 const followChat = ref(true)
 interface ChatNote { text: string; created_at: string }
 const chatNotes = ref<ChatNote[]>([])
 function trackChatScroll() {
   const el = chatThreadRef.value
-  if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  // 距底 < 80px 视为仍在跟随最新消息，否则放开跟随并显示「回到最新」
+  if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
 function scrollChat() {
@@ -2949,6 +3055,12 @@ function scrollChat() {
   nextTick(() => {
     if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
   })
+}
+
+/** 从"回到最新"按钮恢复跟随：滚到底部后继续自动跟随新消息 */
+function followToLatestChat() {
+  followChat.value = true
+  scrollChat()
 }
 
 function localChatTime() {
@@ -2996,6 +3108,7 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     if (goal.value?.id !== gid) return
     if (chatSending.value && !opts.allowWhileSending) return
     chatLoadError.value = ''
+    chatLoadedOnce.value = true
     chatMessages.value = res.messages || []
     chatNotices.value = Array.isArray(res.notices) ? res.notices : []
     chatAgentReady.value = typeof res.agent_ready === 'boolean' ? res.agent_ready : null
@@ -3661,6 +3774,8 @@ async function init() {
   agentExp.value = null
   agentSerial.value = null
   followChat.value = true
+  chatVisibleCount.value = CHAT_INITIAL_VISIBLE
+  chatLoadedOnce.value = false
   chatNotes.value = []
   tab.value = 'graph'
   mode.value = 'focus'
@@ -3668,6 +3783,7 @@ async function init() {
   subagentOpen.value = false
   subagentId.value = null
   await loadGoal(true)
+  if (goal.value) syncGoalChatWindow()
   if (goal.value?.mine) {
     void loadAudit(true)
     void loadSubagentList()
@@ -4057,6 +4173,7 @@ onBeforeUnmount(() => {
   chatReconnectAbort?.abort()
   chatReconnectAbort = null
   window.removeEventListener('orbit:event', onEvent)
+  windows.unregister(GOAL_CHAT_WINDOW_ID)
 })
 async function confirmTerminate() {
   try {
@@ -4099,17 +4216,18 @@ async function confirmTerminate() {
 .chat-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; line-height: 1.6; }
 .chat-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
 .chat-note-text { min-width: 0; overflow-wrap: anywhere; }
-.chat-expand-mask { position: fixed; inset: 0; background: rgba(16, 32, 56, 0.45); z-index: 1500; }
-.conversation.chat-expanded {
-  position: fixed; inset: 16px; z-index: 1501; display: flex; flex-direction: column;
-  background: #fff; border-radius: 14px; padding: 16px 18px;
-  box-shadow: 0 18px 50px rgba(16, 32, 56, 0.28); overflow: hidden;
-}
-.conversation.chat-expanded .chat-info { flex: none; }
-.conversation.chat-expanded .goal-chat-thread { flex: 1; min-height: 0; height: auto; }
-.conversation.chat-expanded .composer { flex: none; }
-.conversation.chat-expanded .events { flex: none; max-height: 120px; overflow: auto; }
-.goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); flex: none; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.conversation .composer { flex: none; }
+.goal-chat-thread { flex: 1; min-height: 0; margin-top: 10px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+/* 离屏消息跳过布局与绘制：长对话只为可见区域付渲染成本 */
+.goal-chat-thread .msg.chat-cv,
+.goal-chat-thread .chat-event.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
+.chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
+.chat-back-latest { flex: none; margin-top: 6px; }
+.goal-chat-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; padding: 11px 14px; border: 1px solid #e2e9f4; border-radius: 12px; background: #fbfdff; }
+.goal-chat-entry-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.goal-chat-entry-text b { color: #1c2f4a; }
+@media (max-width: 767px) { .goal-chat-entry { align-items: flex-start; } }
 .chat-search { margin-top: 8px; }
 .chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .chat-search-input { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 12.5px; background: #fff; }
@@ -4169,22 +4287,9 @@ async function confirmTerminate() {
 .tool-detail-block small { display: block; color: #6b7c93; margin-bottom: 2px; }
 .tool-detail-block pre { margin: 0; max-height: 220px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .workbench {
-  display: grid;
-  grid-template-columns: minmax(320px, 35%) minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
+  display: block;
 }
 .workbench > div { min-width: 0; overflow-wrap: anywhere; }
-.workbench > .conversation {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-/* 左列按自身内容自然撑开：右列（图谱 / 指标表格）再高也不会压缩聊天区与时间线 */
-.workbench > .conversation:not(.chat-expanded) {
-  overflow: visible;
-  max-height: none;
-}
 .conversation .between { flex-wrap: wrap; gap: 6px; }
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
@@ -4315,9 +4420,6 @@ async function confirmTerminate() {
 .strategy-stagnant { margin: 6px 0; padding: 6px 10px; border: 1px solid #f0c27a; border-radius: 9px; background: #fff5e0; color: #8a4b00; font-size: 12.5px; }
 .strategy-last-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f3c9c4; border-radius: 9px; background: #fff4f3; color: #b0322c; font-size: 12.5px; }
 @media (max-width: 1080px) {
-  .workbench { grid-template-columns: minmax(0, 1fr); }
-  .workbench > .conversation { contain: none; }
-  .workbench > .conversation:not(.chat-expanded) { overflow: visible; max-height: none; }
   .conversation:not(.chat-expanded) .events[open] > ol,
   .conversation:not(.chat-expanded) .events[open] > small { max-height: 50vh; }
 }
