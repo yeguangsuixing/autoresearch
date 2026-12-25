@@ -75,8 +75,10 @@ TOOLS = [
     _tool(
         "start_experiment",
         "按协调者已确定的方向立即开一个实验（幂等，可跳过总结窗口）。本工具只执行、不生成方向："
-        "direction 必填（title 与 change 至少），平台按此在后台创建工作区、让实验 Agent 改代码，"
-        "工具立即返回「准备中」；训练是否提交由实验 Agent 判断。未提供 direction 时不会派发。"
+        "direction 必填（title 与 change 至少）。调用后只创建实验并返回「准备中」，不会等待工作区创建、实验 Agent 改代码或训练提交；"
+        "后台结果通过平台事件通知：提交成功会收到「实验 #N 已提交训练」，放弃或准备失败会收到通知及原因。"
+        "调用后不要反复调用 start_experiment 等待结果，也不要假设训练已开始；可以继续处理其他工作或结束本轮。"
+        "需要查看当前阶段时用 get_experiments 看 launch_state（preparing/submitted/sim）与实验状态。"
         "项目训练契约未校验或未通过时不会派发，并自动暂停目标、返回具体原因。",
         {
             "reason": TEXT,
