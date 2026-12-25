@@ -532,6 +532,8 @@ class GoalChatMessage(Base):
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
     status = Column(String(20), nullable=False, default="")
+    # 用户消息附件（上传文件描述 [{id, filename, mime, kind, url}]）；旧数据为 NULL
+    attachments = Column(JSON, nullable=True)
     # 关联的对话轮次（ChatTurn.id）；助手消息用于按轮次查询 LLM 请求日志
     turn_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
@@ -552,6 +554,8 @@ class ProjectDirectorMessage(Base):
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
     status = Column(String(20), nullable=False, default="")
+    # 用户消息附件（上传文件描述 [{id, filename, mime, kind, url}]）；旧数据为 NULL
+    attachments = Column(JSON, nullable=True)
     # 关联的对话轮次（ChatTurn.id）；助手消息用于按轮次查询 LLM 请求日志
     turn_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
@@ -912,5 +916,23 @@ class MCPServer(Base):
     env_enc = Column(Text, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True)
     timeout_seconds = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class UploadedFile(Base):
+    """对话附件上传记录（图片 / 纯文本）。文件本体存 ``backend/uploads/<firm_id>/<uuid><ext>``。
+
+    ``path`` 是相对存储根目录的路径，不对外暴露；接口返回的 url 为 ``/api/v1/uploads/{id}``，
+    下载需登录且仅上传者或同 firm 用户可见。新表由 create_all 自动创建。
+    """
+
+    __tablename__ = "uploaded_files"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    filename = Column(String(255), nullable=False, default="")
+    mime = Column(String(120), nullable=False, default="")
+    size = Column(Integer, nullable=False, default=0)
+    path = Column(String(500), nullable=False, default="")
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

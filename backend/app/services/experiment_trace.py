@@ -39,6 +39,141 @@ SESSION_OPEN_STATUSES = ("running", "resuming")
 _RESUME_SLOTS: set[int] = set()
 _RESUME_SLOTS_LOCK = threading.Lock()
 
+# 实验 Agent 协作式停止标记（进程内，按实验 id）：请求停止置位，Agent 循环在每段流式输出 /
+# 工具轮次之间检查；同时持久化一条 queued 的 stop_request 状态事件供跨进程 / 重启续跑判定。
+_STOP_FLAGS: dict[int, threading.Event] = {}
+_STOP_INFO: dict[int, dict] = {}
+_STOP_LOCK = threading.Lock()
+
+
+def _stop_event(experiment_id: int) -> threading.Event:
+    exp_id = int(experiment_id)
+    with _STOP_LOCK:
+        event = _STOP_FLAGS.get(exp_id)
+        if event is None:
+            event = threading.Event()
+            _STOP_FLAGS[exp_id] = event
+        return event
+
+
+def clear_stop_signal(experiment_id: int) -> None:
+    """清除进程内停止标记（新一轮开始 / 停止已处理完成时调用）。"""
+    exp_id = int(experiment_id)
+    with _STOP_LOCK:
+        event = _STOP_FLAGS.get(exp_id)
+        if event is not None:
+            event.clear()
+        _STOP_INFO.pop(exp_id, None)
+
+
+def stop_requested(experiment_id: int) -> bool:
+    """协作式停止检查（仅查进程内标记，开销极小，可在流式回调中高频调用）。"""
+    with _STOP_LOCK:
+        event = _STOP_FLAGS.get(int(experiment_id))
+        return bool(event is not None and event.is_set())
+
+
+def stop_info(experiment_id: int) -> dict:
+    with _STOP_LOCK:
+        return dict(_STOP_INFO.get(int(experiment_id)) or {})
+
+
+def _has_queued_stop_request(s: Session, experiment_id: int) -> bool:
+    rows = s.scalars(
+        select(ExperimentAgentEvent)
+        .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "status")
+        .order_by(ExperimentAgentEvent.seq)
+    ).all()
+    for r in rows:
+        data = dict(r.data or {})
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        if str(meta.get("kind") or "") == "stop_request" and str(data.get("status") or "") == "queued":
+            return True
+    return False
+
+
+def request_stop(db: Session, experiment_id: int, *, reason_code: str = "other",
+                 reason_label: str = "用户主动停止", note: str = "") -> dict:
+    """请求停止正在运行的实验 Agent（协作式）：置进程内停止标记并落一条 queued 的 stop_request 事件。
+
+    返回 ``{"requested": bool, "active": bool}``：会话未在运行时 requested=False（200 幂等）。
+    """
+
+    def work() -> dict:
+        with _independent(db) as s:
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            running = row is not None and str(row.status or "") in SESSION_OPEN_STATUSES
+            existing_seq: int | None = None
+            for ev in s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "status")
+                .order_by(ExperimentAgentEvent.seq)
+            ).all():
+                data = dict(ev.data or {})
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") == "stop_request" and str(data.get("status") or "") == "queued":
+                    existing_seq = int(ev.seq)
+                    break
+            if not running:
+                return {"requested": False, "active": False, "seq": existing_seq}
+            if existing_seq is None:
+                seq = _next_seq(s, experiment_id)
+                s.add(
+                    ExperimentAgentEvent(
+                        experiment_id=experiment_id,
+                        seq=seq,
+                        type="status",
+                        data={
+                            "content": f"已请求停止实验 Agent：{reason_label}",
+                            "status": "queued",
+                            "meta": {
+                                "kind": "stop_request",
+                                "reason_code": reason_code,
+                                "reason_label": reason_label,
+                                "note": note,
+                            },
+                        },
+                        created_at=utcnow(),
+                    )
+                )
+                s.commit()
+                existing_seq = seq
+        with _STOP_LOCK:
+            _STOP_INFO[int(experiment_id)] = {
+                "reason_code": reason_code, "reason_label": reason_label, "note": note,
+            }
+        _stop_event(experiment_id).set()
+        return {"requested": True, "active": True, "seq": existing_seq}
+
+    return dict(_with_retry(work) or {"requested": False, "active": False, "seq": None})
+
+
+def mark_stop_request_handled(db: Session, experiment_id: int, status: str = "stopped") -> None:
+    """把已处理的 stop_request 事件置为已处理状态（stopped / expired）。"""
+    def work() -> None:
+        with _independent(db) as s:
+            changed = False
+            for ev in s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "status")
+                .order_by(ExperimentAgentEvent.seq)
+            ).all():
+                data = dict(ev.data or {})
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") == "stop_request" and str(data.get("status") or "") == "queued":
+                    data["status"] = status
+                    ev.data = data
+                    changed = True
+            if changed:
+                s.commit()
+
+    try:
+        _with_retry(work)
+    except Exception:  # noqa: BLE001 标记失败不影响停止收尾
+        log.exception("mark stop request handled failed #%s", experiment_id)
+
 
 def _claim_resume_slot(experiment_id: int) -> bool:
     with _RESUME_SLOTS_LOCK:
@@ -168,6 +303,9 @@ def start_session(
             s.commit()
 
     _with_retry(work)
+    # 新一轮开始：清除上一轮遗留的停止信号与未处理的 stop_request 事件
+    clear_stop_signal(experiment_id)
+    mark_stop_request_handled(db, experiment_id, status="expired")
 
 
 def update_session(db: Session, experiment_id: int, **fields) -> None:
@@ -250,6 +388,12 @@ def _resume_verdict(db: Session, row: ExperimentAgentSession) -> tuple[str, str,
             "done",
             "服务重启：Agent 执行已结束；模拟实验由平台继续推进（Agent 改动未生效）",
         )
+    if _has_queued_stop_request(db, row.experiment_id):
+        return (
+            "interrupted",
+            "stopped",
+            "服务重启：用户此前已请求停止实验 Agent，本次执行不再续跑；此前事件已保留",
+        )
     return "resume", "resuming", ""
 
 
@@ -277,6 +421,8 @@ def _finalize_session(
         goal.log = [log_text.format(serial=serial)] + list(goal.log or [])
     db.commit()
     append_event(db, row.experiment_id, "status", content=note, status=status, meta={"kind": kind})
+    if status == "stopped":
+        mark_stop_request_handled(db, row.experiment_id, status="stopped")
     expired = expire_queued_messages(db, row.experiment_id, reason=note[:200])
     expire_compact_requests(db, row.experiment_id, reason=note[:200])
     if expired:
@@ -439,6 +585,7 @@ def resume_interrupted_sessions(session_factory, *, settings=None, transport=Non
         "scanned": 0,
         "resumed": 0,
         "done": 0,
+        "stopped": 0,
         "interrupted": 0,
         "skipped": 0,
         "expired_messages": 0,
@@ -462,7 +609,10 @@ def resume_interrupted_sessions(session_factory, *, settings=None, transport=Non
                 db, row, status=status, note=note, kind=f"startup_{status}", log_text=log_text
             )
             stats["expired_messages"] += expired
-            stats["done" if status == "done" else "interrupted"] += 1
+            if status in ("done", "stopped"):
+                stats[status] += 1
+            else:
+                stats["interrupted"] += 1
     for experiment_id in pending:
         if not _claim_resume_slot(experiment_id):
             stats["skipped"] += 1
@@ -486,7 +636,7 @@ def resume_interrupted_sessions(session_factory, *, settings=None, transport=Non
 
 
 
-def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None:
+def queue_user_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> int | None:
     """运行中 Agent 的消息入队：插入 type=user、status=queued 事件。未在运行返回 None。"""
 
     def work() -> int | None:
@@ -497,12 +647,15 @@ def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None
             if row is None or row.status not in SESSION_OPEN_STATUSES:
                 return None
             seq = _next_seq(s, experiment_id)
+            data: dict = {"content": text, "status": "queued"}
+            if attachments:
+                data["attachments"] = list(attachments)
             s.add(
                 ExperimentAgentEvent(
                     experiment_id=experiment_id,
                     seq=seq,
                     type="user",
-                    data={"content": text, "status": "queued"},
+                    data=data,
                     created_at=utcnow(),
                 )
             )
@@ -512,24 +665,31 @@ def queue_user_message(db: Session, experiment_id: int, text: str) -> int | None
     return _with_retry(work)
 
 
-def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple[int, str]]:
-    """取走尚未注入的 queued 用户消息（按 seq 升序），并把事件 status 更新为 sent。"""
+def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple]:
+    """取走尚未注入的 queued 用户消息（按 seq 升序），并把事件 status 更新为 sent。
 
-    def work() -> list[tuple[int, str]]:
+    返回 ``(seq, text)`` 二元组（无附件）或 ``(seq, text, attachments)`` 三元组（带附件）。
+    """
+
+    def work() -> list[tuple]:
         with _independent(db) as s:
             rows = s.scalars(
                 select(ExperimentAgentEvent)
                 .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user")
                 .order_by(ExperimentAgentEvent.seq)
             ).all()
-            out: list[tuple[int, str]] = []
+            out: list[tuple] = []
             for r in rows:
                 data = dict(r.data or {})
                 if str(data.get("status") or "") == "queued":
                     text = str(data.get("content") or "")
                     data["status"] = "sent"
                     r.data = data
-                    out.append((int(r.seq), text))
+                    atts = data.get("attachments")
+                    if atts:
+                        out.append((int(r.seq), text, list(atts)))
+                    else:
+                        out.append((int(r.seq), text))
             if out:
                 s.commit()
             return out
@@ -727,7 +887,7 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
     data = ev.data if isinstance(ev.data, dict) else {}
     args = data.get("args")
     meta = data.get("meta")
-    return {
+    dto = {
         "seq": int(ev.seq),
         "type": str(ev.type or ""),
         "ts": local_str(ev.created_at) or "",
@@ -742,6 +902,14 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
         # 流式增量事件在整轮结束前为 partial=True，重启后可直接从事件还原到最后一段内容
         "partial": bool(data.get("partial", False)),
     }
+    atts = data.get("attachments")
+    if atts:
+        from app.services import uploads as uploads_svc
+
+        normalized = uploads_svc.normalize_descriptors(atts)
+        if normalized:
+            dto["attachments"] = normalized
+    return dto
 
 
 def _default_context(db: Session, goal, settings) -> dict:
@@ -1051,8 +1219,8 @@ def actual_changes(db: Session | None, exp) -> dict:
     }
 
 
-def post_message(db: Session, experiment_id: int, text: str) -> dict:
-    seq = queue_user_message(db, experiment_id, text)
+def post_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> dict:
+    seq = queue_user_message(db, experiment_id, text, attachments=attachments)
     if seq is None:
         raise HTTPException(status_code=409, detail="实验 Agent 当前未在运行，无法发送消息")
     return {"ok": True, "queued": True, "seq": seq}
@@ -1151,6 +1319,7 @@ def agent_llm_requests(
 def edit_resend_message(
     db: Session, experiment_id: int, seq: int, text: str, *,
     firm_id: int | None = None, goal_id: int | None = None,
+    attachments: list | None = None,
 ) -> dict:
     """重写最后一条用户消息：更新内容、删除其后的旧事件与旧请求日志，并把会话标回 running。
 
@@ -1219,6 +1388,11 @@ def edit_resend_message(
             data = dict(ev.data or {})
             data["content"] = text
             data["status"] = "sent"
+            if attachments is not None:
+                if attachments:
+                    data["attachments"] = list(attachments)
+                else:
+                    data.pop("attachments", None)
             ev.data = data
             if row is None and firm_id is not None and goal_id is not None:
                 row = ExperimentAgentSession(
@@ -1279,7 +1453,7 @@ def _edit_resend_worker(session_factory, experiment_id: int, seq: int, settings,
 
 
 def edit_resend(
-    db: Session, goal, exp, seq: int, text: str, *, settings, transport=None,
+    db: Session, goal, exp, seq: int, text: str, *, settings, transport=None, attachments: list | None = None,
 ) -> dict:
     """编辑最后一条用户消息并重新运行实验 Agent（后台线程执行，返回与 agent-messages 相同的键）。"""
     from app.services import agent as agent_svc
@@ -1294,6 +1468,7 @@ def edit_resend(
         raise HTTPException(status_code=409, detail=missing)
     result = edit_resend_message(
         db, exp.id, int(seq), text, firm_id=getattr(goal, "firm_id", None), goal_id=getattr(goal, "id", None),
+        attachments=attachments,
     )
     if not result.get("ok"):
         reason = result.get("reason")

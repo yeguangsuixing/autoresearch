@@ -20,7 +20,7 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.services import prompts, remote_ssh, training_env
+from app.services import prompts, remote_ssh, training_env, uploads
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
     DOMAIN_TASK_TYPES,
@@ -282,6 +282,9 @@ def _draft_messages_dto(messages) -> list:
     for m in messages or []:
         if not isinstance(m, dict):
             out.append(m)
+            continue
+        if m.get("role") == "user" and m.get("status") == "queued":
+            # 排队占位消息（等待 drain 进本轮请求）不在历史里展示，由排队接口/SSe 另行呈现
             continue
         item = dict(m)
         if item.get("role") == "assistant":
@@ -724,7 +727,8 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
                       question_id: str | None = None, settings=None, transport=None,
                       drain=None, claim_done=None, persist=None, resume=None,
                       session_factory=None, turn_id: int | None = None, message_id: int | None = None,
-                      edit_message_id: int | None = None):
+                      edit_message_id: int | None = None, stop_requested=None, stop_info=None,
+                      attachments: list | None = None, app_state=None, edit_attachments: list | None = None):
     """流式对话回合（生成器）：角色开关开启时走真实 Agent（流式 + 工具 + Question Tool），
     关闭时走内置规则助手（离线演示 / E2E）。调用方负责 commit。
     后台运行时模式下传入 drain（取走排队用户消息）/ claim_done（回合收尾原子关闭）/ persist（提交数据库）。
@@ -740,13 +744,32 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
     from app.providers.llm import LLMError
     from app.services import agent as agent_svc
 
-    def _take_queued() -> list[str]:
+    def _queued_items(raw) -> list[dict]:
+        from app.services import uploads as uploads_svc
+
+        out: list[dict] = []
+        for item in raw or []:
+            if isinstance(item, dict):
+                t = str(item.get("text") or "").strip()
+                a = uploads_svc.normalize_descriptors(item.get("attachments"))
+            else:
+                t = str(item or "").strip()
+                a = []
+            if t or a:
+                out.append({"text": t, "attachments": a or None})
+        return out
+
+    def _take_queued() -> list[dict]:
         if drain is None:
             return []
-        return [str(x).strip() for x in (drain() or []) if str(x).strip()]
+        return _queued_items(drain())
 
-    def _persist_error_queued(queued: list[str]) -> None:
+    def _take_queued_texts() -> list[str]:
+        return [entry["text"] for entry in _take_queued() if entry.get("text")]
+
+    def _persist_error_queued(queued: list[dict]) -> None:
         """出错时把已排队的用户消息也保留为草稿中的用户消息，避免丢失。"""
+        queued = [entry for entry in queued if entry.get("text")]
         if not queued:
             return
         msgs = list(draft.messages or [])
@@ -760,13 +783,20 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
                 "ui": {"name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过", "purpose": pending.get("purpose") or ""},
             })
             draft.pending_question = None
-        for qt in queued:
+        for entry in queued:
+            qt = entry.get("text") or ""
             for i in range(len(msgs) - 1, -1, -1):
                 m = msgs[i]
-                if m.get("role") == "user" and m.get("status") == "queued" and str(m.get("content") or "") == qt:
+                if (
+                    m.get("role") == "user" and m.get("status") == "queued"
+                    and str(m.get("content") or "") == qt
+                ):
                     msgs.pop(i)
                     break
-            msgs.append({"role": "user", "content": qt})
+            user_msg = {"role": "user", "content": qt}
+            if entry.get("attachments"):
+                user_msg["attachments"] = entry["attachments"]
+            msgs.append(user_msg)
         draft.messages = msgs
         if persist is not None:
             persist()
@@ -782,24 +812,30 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
         }
         return
     if settings is not None and agent_svc.agent_roles_enabled(settings):
+        def _user_message_events(entries: list[dict]):
+            for entry in entries:
+                ev = {"type": "user_message", "content": entry.get("text") or ""}
+                if entry.get("attachments"):
+                    ev["attachments"] = list(entry["attachments"])
+                yield ev
+
         try:
             yield from agent_svc.draft_agent_turn(
                 db, user, draft, text=text, answer=answer, question_id=question_id,
                 settings=settings, transport=transport, drain=drain, claim_done=claim_done, persist=persist,
                 resume=resume, session_factory=session_factory, turn_id=turn_id, message_id=message_id,
-                edit_message_id=edit_message_id,
+                edit_message_id=edit_message_id, attachments=attachments, edit_attachments=edit_attachments,
+                stop_requested=stop_requested, stop_info=stop_info, app_state=app_state,
             )
         except HTTPException as exc:
             queued = _take_queued()
             _persist_error_queued(queued)
-            for qt in queued:
-                yield {"type": "user_message", "content": qt}
+            yield from _user_message_events(queued)
             yield {"type": "error", "error": str(exc.detail)}
         except LLMError as exc:
             queued = _take_queued()
             _persist_error_queued(queued)
-            for qt in queued:
-                yield {"type": "user_message", "content": qt}
+            yield from _user_message_events(queued)
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
         return
     content_text = text if answer is None else str(answer or "")
@@ -808,23 +844,32 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
     except HTTPException as exc:
         yield {"type": "error", "error": str(exc.detail)}
         return
-    for qt in _take_queued():
-        yield {"type": "user_message", "content": qt}
+    for entry in _take_queued():
+        qt = entry.get("text") or ""
+        um = {"type": "user_message", "content": qt}
+        if entry.get("attachments"):
+            um["attachments"] = list(entry["attachments"])
+        yield um
         try:
-            res = send_message(db, user, draft.id, qt, settings=None, transport=transport)
+            res = send_message(
+                db, user, draft.id, qt, settings=None, transport=transport,
+                attachments=entry.get("attachments"),
+            )
         except HTTPException as exc:
             yield {"type": "error", "error": str(exc.detail)}
             return
     yield {"type": "done", "draft": res, "last_prompt": res.get("last_prompt", ""), "pending_question": None}
 
 
-def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=None, transport=None) -> dict:
+def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=None, transport=None,
+                 attachments: list | None = None) -> dict:
     d = get_draft_for_user(db, user, draft_id)
     if d.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     text = (text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = list(attachments or []) or None
     if settings is not None:
         from app.providers.llm import LLMError
         from app.services import agent as agent_svc
@@ -835,7 +880,10 @@ def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=
             out: dict | None = None
             errors: list[str] = []
             try:
-                for ev in agent_svc.draft_agent_turn(db, user, d, text=text, settings=settings, transport=transport):
+                for ev in agent_svc.draft_agent_turn(
+                    db, user, d, text=text, settings=settings, transport=transport,
+                    attachments=attachments, edit_message_id=None,
+                ):
                     if ev.get("type") == "done":
                         last_prompt = ev.get("last_prompt") or last_prompt
                         out = ev.get("draft")
@@ -856,7 +904,10 @@ def send_message(db: Session, user: User, draft_id: int, text: str, *, settings=
     ctx = {"档案": d.values, "目录": d.rows, "测试": d.tests, "消息": text}
     inject = prompts.build_prompt(db, user.id, 1 if editing else 0, ctx)
     msgs = list(d.messages or [])
-    msgs.append(_user(text))
+    user_msg = _user(text)
+    if attachments:
+        user_msg["attachments"] = uploads.normalize_descriptors(attachments)
+    msgs.append(user_msg)
     # 角色开关关闭（ORBIT_LLM_AGENTS_ENABLED=false）：沿用内置规则助手
     m = PREFIX.match(text)
     idx = ["名称", "任务", "环境", "数据", "指标", "约束"].index(m.group(1)) if m else d.index

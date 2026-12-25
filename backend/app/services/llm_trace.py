@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import local_str, utcnow
 from app.models import ChatTurn, LLMRequestLog
-from app.providers.llm import redact_headers  # noqa: F401  对外导出，便于测试与调用方脱敏
+from app.providers.llm import content_text, redact_headers, sanitize_payload_for_log  # noqa: F401  对外导出，便于测试与调用方脱敏
 
 log = logging.getLogger("orbit")
 
@@ -194,7 +194,7 @@ class RequestRecorder:
                 base_url=self.base_url,
                 request_url=str(data.get("url") or "")[:500],
                 request_headers=redact_headers(_jsonable(headers)),
-                request_body=_jsonable(payload),
+                request_body=_jsonable(sanitize_payload_for_log(payload)),
                 prompt_segments=self.prompt_segments,
                 response_body=None,
                 error="",
@@ -531,7 +531,7 @@ def build_coordinator_prompt_segments(
     history_lines: list[str] = []
     for msg in history_list:
         role = str(msg.get("role") or "user")
-        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        content = content_text(msg.get("content")).replace("\n", " ").strip()
         if len(content) > 500:
             content = content[:500] + "…"
         history_lines.append(f"{role}: {content}")
@@ -546,7 +546,7 @@ def build_coordinator_prompt_segments(
     for idx in range(len(msg_list) - 1, -1, -1):
         if str(msg_list[idx].get("role") or "") == "user":
             user_index = idx
-            user_text = str(msg_list[idx].get("content") or "")
+            user_text = content_text(msg_list[idx].get("content"))
             break
     segments.append(_segment(
         "user_message", "本轮用户消息", "user", user_index, user_text,
@@ -570,7 +570,7 @@ def build_coordinator_prompt_segments(
             result_lines: list[str] = []
             for msg in appended:
                 name = str(msg.get("name") or "tool")
-                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                content = content_text(msg.get("content")).replace("\n", " ").strip()
                 if len(content) > 600:
                     content = content[:600] + "…"
                 result_lines.append(f"- {name}: {content}")
@@ -639,7 +639,7 @@ def build_experiment_agent_prompt_segments(
     history_lines: list[str] = []
     for msg in history_list:
         role = str(msg.get("role") or "user")
-        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        content = content_text(msg.get("content")).replace("\n", " ").strip()
         if len(content) > 500:
             content = content[:500] + "…"
         if content:
@@ -655,7 +655,7 @@ def build_experiment_agent_prompt_segments(
     for idx in range(len(msg_list) - 1, -1, -1):
         if str(msg_list[idx].get("role") or "") != "user":
             continue
-        content = str(msg_list[idx].get("content") or "")
+        content = content_text(msg_list[idx].get("content"))
         if not user_text or content == user_text or content.endswith(user_text):
             user_index = idx
             break
@@ -680,7 +680,7 @@ def build_experiment_agent_prompt_segments(
             result_lines: list[str] = []
             for msg in appended:
                 name = str(msg.get("name") or "tool")
-                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                content = content_text(msg.get("content")).replace("\n", " ").strip()
                 if len(content) > 600:
                     content = content[:600] + "…"
                 result_lines.append(f"- {name}: {content}")
@@ -810,7 +810,7 @@ def build_director_prompt_segments(
     history_lines: list[str] = []
     for msg in history_list:
         role = str(msg.get("role") or "user")
-        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        content = content_text(msg.get("content")).replace("\n", " ").strip()
         if len(content) > 500:
             content = content[:500] + "…"
         history_lines.append(f"{role}: {content}")
@@ -826,7 +826,7 @@ def build_director_prompt_segments(
     for idx in range(len(msg_list) - 1, -1, -1):
         if str(msg_list[idx].get("role") or "") == "user":
             user_index = idx
-            user_text = str(msg_list[idx].get("content") or "")
+            user_text = content_text(msg_list[idx].get("content"))
             break
     segments.append(_segment(
         "user_message", "本轮用户消息", "user", user_index, user_text,
@@ -848,7 +848,7 @@ def build_director_prompt_segments(
             result_lines: list[str] = []
             for msg in appended:
                 name = str(msg.get("name") or "tool")
-                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                content = content_text(msg.get("content")).replace("\n", " ").strip()
                 if len(content) > 600:
                     content = content[:600] + "…"
                 result_lines.append(f"- {name}: {content}")
@@ -1042,7 +1042,7 @@ def build_draft_prompt_segments(
         m_name = str(m.get("name") or tool_names.get(str(m.get("tool_call_id") or ""), "") or "")
         if m_name != "ask_user":
             continue
-        answer_text = str(m.get("content") or "").strip()
+        answer_text = content_text(m.get("content")).strip()
         if answer_text and not answer_text.startswith("（用户未回答该问题"):
             last_user_idx = idx
             break
@@ -1057,7 +1057,7 @@ def build_draft_prompt_segments(
     history_lines: list[str] = []
     for msg in history_list:
         role = str(msg.get("role") or "user")
-        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        content = content_text(msg.get("content")).replace("\n", " ").strip()
         if len(content) > 500:
             content = content[:500] + "…"
         calls = msg.get("tool_calls") or []
@@ -1076,7 +1076,7 @@ def build_draft_prompt_segments(
     user_text = ""
     user_index = None
     if last_user_idx is not None:
-        user_text = str(msg_list_valid[last_user_idx].get("content") or "")
+        user_text = content_text(msg_list_valid[last_user_idx].get("content"))
         user_index = last_user_idx
     user_text = user_text.strip()
     segments.append(_segment(
@@ -1102,7 +1102,7 @@ def build_draft_prompt_segments(
                 name = str(
                     msg.get("name") or tool_names.get(str(msg.get("tool_call_id") or ""), "") or "tool"
                 )
-                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                content = content_text(msg.get("content")).replace("\n", " ").strip()
                 if len(content) > 600:
                     content = content[:600] + "…"
                 result_lines.append(f"- {name}: {content}")
@@ -1260,7 +1260,7 @@ def build_subagent_prompt_segments(
     history_lines: list[str] = []
     for msg in history_list:
         role = str(msg.get("role") or "user")
-        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        content = content_text(msg.get("content")).replace("\n", " ").strip()
         if len(content) > 500:
             content = content[:500] + "…"
         calls = msg.get("tool_calls") or []
@@ -1285,7 +1285,7 @@ def build_subagent_prompt_segments(
         for idx in range(len(msg_list) - 1, -1, -1):
             if (
                 str(msg_list[idx].get("role") or "") == "user"
-                and str(msg_list[idx].get("content") or "") == hint_text
+                and content_text(msg_list[idx].get("content")) == hint_text
             ):
                 hint_index = idx
                 break
@@ -1300,7 +1300,7 @@ def build_subagent_prompt_segments(
     for idx in range(len(msg_list) - 1, -1, -1):
         if str(msg_list[idx].get("role") or "") != "user":
             continue
-        if not user_text or str(msg_list[idx].get("content") or "") == user_text:
+        if not user_text or content_text(msg_list[idx].get("content")) == user_text:
             user_index = idx
             break
     segments.append(_segment(
@@ -1324,7 +1324,7 @@ def build_subagent_prompt_segments(
             result_lines: list[str] = []
             for msg in appended:
                 name = str(msg.get("name") or "tool")
-                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                content = content_text(msg.get("content")).replace("\n", " ").strip()
                 if len(content) > 600:
                     content = content[:600] + "…"
                 result_lines.append(f"- {name}: {content}")

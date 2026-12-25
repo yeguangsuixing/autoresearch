@@ -46,6 +46,7 @@ class TurnRuntime:
         self.events: list[dict] = []
         self.pending: deque[str] = deque()
         self.pending_ids: deque[int | None] = deque()
+        self.pending_atts: deque[list | None] = deque()
         self.closed = False
         self.finished = False
         self.worker_done = threading.Event()
@@ -67,41 +68,55 @@ class TurnRuntime:
     def is_closed(self) -> bool:
         return self.closed
 
-    def enqueue(self, text: str, msg_id: int | None = None) -> tuple[bool, int]:
+    def enqueue(self, text: str, msg_id: int | None = None,
+                attachments: list | None = None) -> tuple[bool, int]:
         with self.cond:
             if self.closed:
                 return False, 0
             self.pending.append(text)
             self.pending_ids.append(msg_id)
+            self.pending_atts.append(list(attachments) if attachments else None)
             return True, len(self.pending)
+
+    def _take_locked(self) -> list[dict]:
+        entries = [
+            {"msg_id": mid, "text": text, "attachments": atts}
+            for mid, text, atts in zip(self.pending_ids, self.pending, self.pending_atts)
+        ]
+        self.pending.clear()
+        self.pending_ids.clear()
+        self.pending_atts.clear()
+        return entries
 
     def drain(self) -> list[str]:
         """取走当前排队的全部用户消息（回合继续，仍可继续排队）。"""
         return [text for _msg_id, text in self.drain_with_ids()]
 
     def drain_with_ids(self) -> list[tuple[int | None, str]]:
+        return [(e["msg_id"], e["text"]) for e in self.drain_entries()]
+
+    def drain_entries(self) -> list[dict]:
+        """取走当前排队的全部条目：``[{"msg_id", "text", "attachments"}]``。"""
         with self.cond:
-            items = list(zip(self.pending_ids, self.pending))
-            self.pending.clear()
-            self.pending_ids.clear()
-            return items
+            return self._take_locked()
 
     def claim_done(self) -> list[str]:
         """回合将要结束：有排队消息则取出（回合继续），否则关闭以拒绝新的排队消息。"""
         return [text for _msg_id, text in self.claim_done_with_ids()]
 
     def claim_done_with_ids(self) -> list[tuple[int | None, str]]:
+        return [(e["msg_id"], e["text"]) for e in self.claim_done_entries()]
+
+    def claim_done_entries(self) -> list[dict]:
         with self.cond:
             if self.stop.is_set():
                 self.pending.clear()
                 self.pending_ids.clear()
+                self.pending_atts.clear()
                 self.closed = True
                 return []
             if self.pending:
-                items = list(zip(self.pending_ids, self.pending))
-                self.pending.clear()
-                self.pending_ids.clear()
-                return items
+                return self._take_locked()
             self.closed = True
             return []
 
@@ -109,10 +124,56 @@ class TurnRuntime:
         with self.cond:
             self.pending.extendleft(reversed(items))
             self.pending_ids.extendleft([None] * len(items))
+            self.pending_atts.extendleft([None] * len(items))
+
+    def prepend_entries(self, entries: list[dict]) -> None:
+        with self.cond:
+            for entry in reversed(entries or []):
+                self.pending.appendleft(str(entry.get("text") or ""))
+                self.pending_ids.appendleft(entry.get("msg_id"))
+                atts = entry.get("attachments")
+                self.pending_atts.appendleft(list(atts) if atts else None)
+
+    def cancel_queued(self, msg_id: int | None = None, *, text: str | None = None) -> bool:
+        """撤回仍在内存队列里、尚未被取走的用户消息（按 msg_id，缺省按文本匹配最新一条）。
+
+        返回 True 表示已移除；已被 drain 进当前 LLM 请求或不存在时返回 False。
+        """
+        with self.cond:
+            texts = list(self.pending)
+            ids = list(self.pending_ids)
+            atts = list(self.pending_atts)
+            idx = -1
+            if msg_id is not None:
+                for i, value in enumerate(ids):
+                    if value == msg_id:
+                        idx = i
+                        break
+            elif text is not None:
+                for i in range(len(texts) - 1, -1, -1):
+                    if str(texts[i]).strip() == str(text).strip():
+                        idx = i
+                        break
+            if idx < 0:
+                return False
+            texts.pop(idx)
+            ids.pop(idx)
+            atts.pop(idx)
+            self.pending = deque(texts)
+            self.pending_ids = deque(ids)
+            self.pending_atts = deque(atts)
+            return True
 
     def pending_snapshot(self) -> list[str]:
         with self.cond:
             return list(self.pending)
+
+    def pending_entries_snapshot(self) -> list[dict]:
+        with self.cond:
+            return [
+                {"msg_id": mid, "text": text, "attachments": atts}
+                for mid, text, atts in zip(self.pending_ids, self.pending, self.pending_atts)
+            ]
 
     def request_stop(self, info: dict | None = None) -> bool:
         """登记停止请求与原因；回合已结束时返回 False。"""
@@ -163,12 +224,13 @@ class ChatRuntimeHub:
             return False
         return rt.request_stop(info)
 
-    def enqueue(self, key: tuple[str, int], text: str, msg_id: int | None = None) -> tuple[bool, int]:
+    def enqueue(self, key: tuple[str, int], text: str, msg_id: int | None = None,
+                attachments: list | None = None) -> tuple[bool, int]:
         """排队一条用户消息；没有进行中的回合时返回 (False, 0) 且不排队。"""
         rt = self.get(key)
         if rt is None:
             return False, 0
-        return rt.enqueue(text, msg_id)
+        return rt.enqueue(text, msg_id, attachments)
 
     def submit_or_enqueue(self, key: tuple[str, int], make_turn, ctx: dict, make_initial_params,
                           *, enqueue_text: str | None = None, seed_events: list[dict] | None = None
@@ -229,17 +291,20 @@ class ChatRuntimeHub:
             except Exception as exc:  # noqa: BLE001
                 log.exception("chat turn %s failed", rt.key)
                 rt.publish({"type": "error", "error": _turn_error_text(exc)})
-            leftovers = rt.claim_done_with_ids()
+            leftovers = rt.claim_done_entries()
             if not leftovers:
                 return
             if rt.persist_queued is not None:
                 try:
-                    rt.persist_queued(leftovers)
+                    rt.persist_queued([(e["msg_id"], e["text"]) for e in leftovers])
                 except Exception:  # noqa: BLE001
                     log.exception("persist leftover queued messages failed")
-            params = {"text": leftovers[0][1], "answer": None, "question_id": None}
+            params = {
+                "text": leftovers[0]["text"], "answer": None, "question_id": None,
+                "attachments": leftovers[0].get("attachments"),
+            }
             if leftovers[1:]:
-                rt.prepend([text for _msg_id, text in leftovers[1:]])
+                rt.prepend_entries(leftovers[1:])
 
 
 class _CompatHub(ChatRuntimeHub):
@@ -443,6 +508,7 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
     app_state = ctx["app_state"]
     text = (params.get("text") or "") or (params.get("answer") or "")
+    attachments = params.get("attachments") or None
     edit_message_id = params.get("edit_message_id")
     # 先开轮次（草稿编辑重发在这里更新 draft.messages 并校验可编辑），再加载草稿
     # 确保 db2 中的 draft 看到的是 start_turn 提交后的最新消息列表
@@ -463,15 +529,22 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
             chat_turns.resume_payload(app_state.session_factory, turn.id, style="draft")
             if params.get("resume_turn_id") else None
         )
-        for _msg_id, item in params.get("queued") or []:
-            rt.enqueue(str(item))
+        for entry in params.get("queued") or []:
+            # 兼容旧格式 (msg_id, text) 与新格式 {"msg_id", "text", "attachments"}
+            if isinstance(entry, dict):
+                rt.enqueue(str(entry.get("text") or ""), entry.get("msg_id"), entry.get("attachments"))
+            else:
+                rt.enqueue(str(entry[1] if isinstance(entry, (list, tuple)) else entry))
         try:
             for ev in proj_svc.stream_draft_turn(
                 db2, u, d2, text=(params.get("text") or ""), answer=params.get("answer"),
                 question_id=params.get("question_id"), settings=ctx.get("settings"), transport=ctx.get("transport"),
-                drain=rt.drain, claim_done=rt.claim_done, persist=db2.commit, resume=resume,
+                drain=rt.drain_entries, claim_done=rt.claim_done_entries, persist=db2.commit, resume=resume,
+                stop_requested=rt.stop_requested, stop_info=rt.stop_info,
+                attachments=attachments, app_state=app_state,
                 session_factory=app_state.session_factory, turn_id=turn.id,
                 message_id=turn.user_message_id, edit_message_id=edit_message_id,
+                edit_attachments=params.get("edit_attachments"),
             ):
                 # 先提交本轮会话中尚未落库的改动：事件记录使用独立会话，
                 # 若本会话仍持有未提交写事务，SQLite 下会与事件写入互相等待（自锁）。
@@ -496,11 +569,16 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
         rec.finish()
 
 
-def coordinator_initial_params(goal_id: int, text: str, session_id: int | None = None) -> dict:
+def coordinator_initial_params(goal_id: int, text: str, session_id: int | None = None,
+                               attachments: list | None = None) -> dict:
     """新回合的初始参数：用户消息先在待写列表中登记（按会话），刷新后立即可见。"""
     from app.services import coordinator as coord_svc
 
-    return {"text": text, "tokens": [coord_svc._pending_add(goal_id, "user", text, session_id=session_id)]}
+    return {
+        "text": text,
+        "tokens": [coord_svc._pending_add(goal_id, "user", text, session_id=session_id, attachments=attachments)],
+        "attachments": attachments or None,
+    }
 
 
 def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
@@ -533,8 +611,14 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             chat_turns.resume_payload(app_state.session_factory, turn.id, style="openai")
             if params.get("resume_turn_id") else None
         )
-        for msg_id, item in params.get("queued") or []:
-            rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+        for entry in params.get("queued") or []:
+            if isinstance(entry, dict):
+                rt.enqueue(str(entry.get("text") or ""), entry.get("msg_id"), entry.get("attachments"))
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                msg_id, item = entry
+                rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+            else:
+                rt.enqueue(str(entry))
 
         def persist_pairs(pairs) -> None:
             for msg_id, item in pairs:
@@ -555,10 +639,21 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             persist_pairs(pairs)
             return [item for _msg_id, item in pairs]
 
+        def drain_entries() -> list[dict]:
+            entries = rt.drain_entries()
+            persist_pairs([(e["msg_id"], e["text"]) for e in entries])
+            return entries
+
+        def claim_entries() -> list[dict]:
+            entries = rt.claim_done_entries()
+            persist_pairs([(e["msg_id"], e["text"]) for e in entries])
+            return entries
+
         try:
             for ev in coord_svc.stream_chat(
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=claim,
+                drain_entries=drain_entries, claim_done_entries=claim_entries,
                 stop_requested=rt.stop_requested, stop_info=rt.stop_info,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
                 # 平台事件/自检触发的无人在场回合不清空用户待回答的问题
@@ -567,6 +662,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id, session_id=session_id,
+                attachments=params.get("attachments") or None, app_state=app_state,
             ):
                 # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
                 db2.commit()
@@ -600,14 +696,16 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
         rec.finish()
 
 
-def director_initial_params(project_id: int, text: str, goal_id: int | None = None) -> dict:
+def director_initial_params(project_id: int, text: str, goal_id: int | None = None,
+                            attachments: list | None = None) -> dict:
     """项目级模型训练专家新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
     from app.services import research_director_chat as director_chat
 
     return {
         "text": text,
-        "tokens": [director_chat._pending_add(project_id, "user", text)],
+        "tokens": [director_chat._pending_add(project_id, "user", text, attachments=attachments)],
         "goal_id": goal_id,
+        "attachments": attachments or None,
     }
 
 
@@ -640,8 +738,14 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             chat_turns.resume_payload(app_state.session_factory, turn.id, style="openai")
             if params.get("resume_turn_id") else None
         )
-        for msg_id, item in params.get("queued") or []:
-            rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+        for entry in params.get("queued") or []:
+            if isinstance(entry, dict):
+                rt.enqueue(str(entry.get("text") or ""), entry.get("msg_id"), entry.get("attachments"))
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                msg_id, item = entry
+                rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
+            else:
+                rt.enqueue(str(entry))
 
         def persist_pairs(pairs) -> None:
             for msg_id, item in pairs:
@@ -661,16 +765,29 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             persist_pairs(pairs)
             return [item for _msg_id, item in pairs]
 
+        def drain_entries() -> list[dict]:
+            entries = rt.drain_entries()
+            persist_pairs([(e["msg_id"], e["text"]) for e in entries])
+            return entries
+
+        def claim_entries() -> list[dict]:
+            entries = rt.claim_done_entries()
+            persist_pairs([(e["msg_id"], e["text"]) for e in entries])
+            return entries
+
         try:
             for ev in director_chat.stream_chat(
                 db2, u, project_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=claim,
+                drain_entries=drain_entries, claim_done_entries=claim_entries,
+                stop_requested=rt.stop_requested, stop_info=rt.stop_info,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
                 current_goal_id=goal_id,
                 save_user_messages=False,
                 exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id,
+                attachments=params.get("attachments") or None, app_state=app_state,
             ):
                 # 同上：先结束写事务再记录事件，避免与事件写入互相等待
                 db2.commit()
@@ -745,7 +862,8 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
             params = {
                 "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id,
                 "queued": [
-                    (row.id, row.content or "") for row in db.scalars(
+                    {"msg_id": row.id, "text": row.content or "", "attachments": row.attachments or None}
+                    for row in db.scalars(
                         select(GoalChatMessage).where(
                             GoalChatMessage.goal_id == goal.id, GoalChatMessage.status == "queued",
                             or_(GoalChatMessage.session_id == sid, GoalChatMessage.session_id.is_(None)),
@@ -766,7 +884,8 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
             params = {
                 "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id, "goal_id": None,
                 "queued": [
-                    (row.id, row.content or "") for row in db.scalars(
+                    {"msg_id": row.id, "text": row.content or "", "attachments": row.attachments or None}
+                    for row in db.scalars(
                         select(ProjectDirectorMessage).where(
                             ProjectDirectorMessage.project_id == project.id,
                             ProjectDirectorMessage.status == "queued",
@@ -786,9 +905,11 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
             }
             params = {
                 "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id,
-                "queued": [(None, text) for text in chat_turns.queued_events(
-                    app_state.session_factory, turn.id
-                ) if text],
+                "queued": [
+                    {"msg_id": None, "text": e["text"], "attachments": e.get("attachments")}
+                    for e in chat_turns.queued_event_entries(app_state.session_factory, turn.id)
+                    if (e.get("text") or "").strip()
+                ],
             }
             return ("draft", draft.id), ctx, params
     return None

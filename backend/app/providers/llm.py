@@ -116,7 +116,16 @@ def _error_text(resp: httpx.Response) -> str:
     return json.dumps(data, ensure_ascii=False)[:300]
 
 
+IMAGE_PLACEHOLDER = "[图片]"
+
+
 def content_text(content) -> str:
+    """把消息 content 归一化成纯文本。
+
+    兼容字符串、OpenAI 内容块数组（``[{"type": "text", "text": ...},
+    {"type": "image_url", "image_url": {"url": ...}}]``）。图片块不展开 base64，
+    只输出 ``[图片]`` 占位，供摘要 / 日志 / 标题等纯文本场景降级使用。
+    """
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -124,10 +133,87 @@ def content_text(content) -> str:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and item.get("text") is not None:
-                parts.append(str(item["text"]))
+            elif isinstance(item, dict):
+                if item.get("type") == "image_url" or item.get("image_url") is not None:
+                    parts.append(IMAGE_PLACEHOLDER)
+                elif item.get("text") is not None:
+                    parts.append(str(item["text"]))
+                elif item.get("content") is not None:
+                    parts.append(content_text(item.get("content")))
         return "".join(parts)
+    if isinstance(content, dict):
+        if content.get("type") == "image_url" or content.get("image_url") is not None:
+            return IMAGE_PLACEHOLDER
+        if content.get("text") is not None:
+            return str(content["text"])
+        return ""
     return "" if content is None else str(content)
+
+
+def content_blocks(text: str, images: list[dict] | None = None) -> list[dict]:
+    """构造 OpenAI 内容块数组：文本块 + 若干 ``image_url`` 图片块（data URL 或 http URL）。"""
+    blocks: list[dict] = [{"type": "text", "text": str(text or "")}]
+    for image in images or []:
+        if not isinstance(image, dict):
+            continue
+        url = str(image.get("url") or "").strip()
+        if not url:
+            continue
+        detail = str(image.get("detail") or "").strip()
+        image_url: dict = {"url": url}
+        if detail:
+            image_url["detail"] = detail
+        blocks.append({"type": "image_url", "image_url": image_url})
+    return blocks
+
+
+def user_message_content(text_value, images: list[dict] | None = None):
+    """组装 user 消息的 content：无图片时保持纯字符串（兼容所有上游），有图片时输出内容块数组。"""
+    text = content_text(text_value)
+    if not images:
+        return text
+    return content_blocks(text, images)
+
+
+def sanitize_messages_for_log(messages) -> list:
+    """脱敏用于日志/追踪的消息列表：把内联图片 data URL 替换为短占位，避免把 base64 写进数据库。"""
+    out: list = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        item = dict(msg)
+        content = item.get("content")
+        if isinstance(content, list):
+            blocks = []
+            for block in content:
+                if isinstance(block, dict) and (
+                    block.get("type") == "image_url" or block.get("image_url") is not None
+                ):
+                    image_url = block.get("image_url")
+                    url = image_url.get("url") if isinstance(image_url, dict) else str(image_url or "")
+                    mime = ""
+                    if url.startswith("data:") and ";" in url:
+                        mime = url[5:url.find(";")]
+                    blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime or 'image'};base64,<省略图片数据>"},
+                    })
+                else:
+                    blocks.append(block)
+            item["content"] = blocks
+        out.append(item)
+    return out
+
+
+def sanitize_payload_for_log(payload: dict) -> dict:
+    """复制请求体并脱敏 messages 中的内联图片，供 LLMRequestLog 落库。"""
+    if not isinstance(payload, dict):
+        return {}
+    out = dict(payload)
+    if isinstance(out.get("messages"), list):
+        out["messages"] = sanitize_messages_for_log(out["messages"])
+    return out
 
 
 def reasoning_text(value) -> str:

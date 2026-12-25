@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 
+from app.providers.llm import content_text
+
 _CJK = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
 TRUNC_MARK_TAIL = "\n…（内容过长，已截断）…"
 TRUNC_MARK_HEAD = "…（内容过长，已截断）…\n"
@@ -36,7 +38,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def messages_tokens(messages: list[dict]) -> int:
-    return sum(estimate_tokens(str(m.get("content", ""))) + 6 for m in messages)
+    return sum(estimate_tokens(content_text(m.get("content", ""))) + 6 for m in messages)
 
 
 def thinking_tokens_of(messages: list[dict]) -> int:
@@ -65,7 +67,7 @@ def input_tokens_estimate(messages: list[dict], tools: list[dict] | None = None)
     for msg in messages or []:
         if not isinstance(msg, dict):
             continue
-        total += estimate_tokens(str(msg.get("content") or ""))
+        total += estimate_tokens(content_text(msg.get("content")))
         total += estimate_tokens(json.dumps(msg.get("tool_calls") or [], ensure_ascii=False))
         total += 8
     return total
