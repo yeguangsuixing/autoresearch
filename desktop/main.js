@@ -1119,9 +1119,10 @@ function positionTrayPanel() {
   } catch {
     workArea = null
   }
-  // 面板高度按当前待回答/通知列表估算内容高度（上限 600）
+  // 面板高度按当前待回答/通知列表估算内容高度（上限 600）；更新横幅显示时再增加 46px
   const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62
-  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra)
+  const updaterExtra = (updaterState.status === 'downloaded' || updaterState.status === 'downloading' || updaterState.status === 'checking') ? 46 : 0
+  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra + updaterExtra)
   const pos = computeTrayPanelPosition(trayBounds, { width: TRAY_PANEL_WIDTH, height }, workArea)
   trayPanelWindow.setBounds({ x: pos.x, y: pos.y, width: TRAY_PANEL_WIDTH, height })
 }
@@ -1200,6 +1201,9 @@ async function win_trayPanelSmoke() {
       numPending: (document.getElementById('num-pending') || {}).textContent || '',
       numUnread: (document.getElementById('num-unread') || {}).textContent || '',
       hasQuit: Boolean(document.getElementById('btn-quit')),
+      updaterBanner: Boolean((document.getElementById('upd-banner') || {}).style && document.getElementById('upd-banner').style.display !== 'none'),
+      updaterText: (document.getElementById('upd-text') || {}).textContent || '',
+      hasInstallUpdate: Boolean(document.getElementById('btn-install') && document.getElementById('btn-install').style.display !== 'none'),
       viewport: { width: window.innerWidth, height: window.innerHeight },
       mainScroll: { scrollHeight: (document.querySelector('main') || {}).scrollHeight || 0, clientHeight: (document.querySelector('main') || {}).clientHeight || 0 },
       footerBottom: Math.round((document.querySelector('footer') || { getBoundingClientRect: () => ({ bottom: 0 }) }).getBoundingClientRect().bottom),
@@ -1712,6 +1716,11 @@ app.whenReady().then(async () => {
       created_at: '2026-12-26 04:50:00', link_path: '/goals/1',
     }]
     lastServerOk = true
+    if (process.env.ORBIT_SMOKE_TRAY_UPDATER === 'downloaded') {
+      updaterState.status = 'downloaded'
+      updaterState.version = '0.4.1'
+      updaterState.percent = 100
+    }
   }
   // 托盘快捷面板：预创建（隐藏）并启动服务器健康轮询
   createTrayPanelWindow()
