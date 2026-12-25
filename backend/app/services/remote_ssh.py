@@ -601,6 +601,20 @@ def _tail(text: str, limit: int) -> str:
     return "…" + text[-limit:]
 
 
+# 探测 GPU：优先使用 PATH 中的 nvidia-smi；WSL 等非交互 SSH 会话的 PATH 可能不含
+# /usr/lib/wsl/lib，因此兜底检查常见安装路径（仅当目标存在且可执行时才采用）。
+# 命令必须兼容 POSIX sh（不使用 bash 专属语法），stdout 每行一条 nvidia-smi -L 文本。
+_GPU_PROBE_CANDIDATES = ("/usr/lib/wsl/lib/nvidia-smi", "/usr/local/nvidia/bin/nvidia-smi")
+_GPU_PROBE_COMMAND = (
+    "SMI=$(command -v nvidia-smi 2>/dev/null || true); "
+    'if [ -z "$SMI" ]; then '
+    "for p in " + " ".join(_GPU_PROBE_CANDIDATES) + "; do "
+    '[ -x "$p" ] && SMI="$p" && break; '
+    "done; fi; "
+    'if [ -n "$SMI" ]; then "$SMI" -L 2>/dev/null || true; fi'
+)
+
+
 def probe(target: RemoteTarget, *, remote_root: str, reference_dir: str, activate_cmd: str | None = None) -> dict:
     """探测远端训练环境，返回结构化结果（首次连接时 fingerprint 为实际主机指纹）。
 
@@ -651,7 +665,7 @@ def probe(target: RemoteTarget, *, remote_root: str, reference_dir: str, activat
     except ValueError:
         info["cpu_count"] = 0
 
-    res = _run("command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null || true")
+    res = _run(_GPU_PROBE_COMMAND)
     info["gpus"] = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
 
     root = (remote_root or "").strip()

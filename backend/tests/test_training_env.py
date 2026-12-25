@@ -1,6 +1,10 @@
+import os
 import shlex
+import shutil
+import subprocess
 
 import paramiko
+import pytest
 
 from app.core.security import decrypt_secret
 from app.models import ConversationDraft, Experiment, Project, TrainingEnv
@@ -344,6 +348,107 @@ def test_probe_failures_and_optional_activate(monkeypatch):
     info2 = remote_ssh.probe(target, remote_root="/srv/orbit", reference_dir="", activate_cmd=None)
     assert info2["activate_ok"] is True and info2["activate_error"] == ""
     assert info2["reference_dir_exists"] is False
+
+
+def test_probe_gpu_command_has_wsl_fallback_and_parses_gtx970(monkeypatch):
+    """SSH 非交互会话 PATH 不含 nvidia-smi 时，探针通过 /usr/lib/wsl/lib 兜底并解析出 GPU 行。"""
+    command = remote_ssh._GPU_PROBE_COMMAND
+    # 先查 PATH，再按常见路径兜底；命令保持 POSIX sh 兼容（不能用 bash 专属 [[ ]]）
+    assert "command -v nvidia-smi" in command
+    assert "/usr/lib/wsl/lib/nvidia-smi" in command
+    assert "/usr/local/nvidia/bin/nvidia-smi" in command
+    assert '"$SMI" -L' in command
+    assert "[[" not in command
+
+    def fake_run(target, cmd, *, timeout=20.0, max_output=200_000):
+        if cmd.startswith("uname -srm"):
+            return remote_ssh.RemoteResult(0, "Linux 6.6.87.2-microsoft-standard-WSL2 x86_64\n", "")
+        if cmd.startswith("hostname"):
+            return remote_ssh.RemoteResult(0, "wsl-host\n", "")
+        if "python3 --version" in cmd:
+            return remote_ssh.RemoteResult(0, "Python 3.12.3\n", "")
+        if "nproc" in cmd:
+            return remote_ssh.RemoteResult(0, "8\n", "")
+        if "nvidia-smi" in cmd:
+            assert cmd == command
+            # 模拟远端 PATH 中没有 nvidia-smi、只有 /usr/lib/wsl/lib/nvidia-smi 可执行
+            return remote_ssh.RemoteResult(
+                0,
+                "GPU 0: NVIDIA GeForce GTX 970 (UUID: GPU-d3acaab5-b5e5-4178-6a97-ec36db3e0086)\n",
+                "",
+            )
+        if cmd.startswith("mkdir -p"):
+            return remote_ssh.RemoteResult(0, "", "")
+        if cmd.startswith("df -hP"):
+            return remote_ssh.RemoteResult(0, "45G\n", "")
+        if cmd.startswith("test -d"):
+            return remote_ssh.RemoteResult(0, "", "")
+        raise AssertionError("unexpected command: " + cmd)
+
+    monkeypatch.setattr(remote_ssh, "run", fake_run)
+    target = remote_ssh.RemoteTarget(host="127.0.0.1", port=2222, username="orbit", password="x")
+    info = remote_ssh.probe(target, remote_root="/home/orbit/orbit", reference_dir="")
+    assert info["gpus"] == [
+        "GPU 0: NVIDIA GeForce GTX 970 (UUID: GPU-d3acaab5-b5e5-4178-6a97-ec36db3e0086)"
+    ]
+    assert training_env.parse_probe_gpus(info["gpus"]) == [
+        {"index": 0, "name": "NVIDIA GeForce GTX 970", "label": "GPU 0 · NVIDIA GeForce GTX 970"}
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="需要本机 POSIX sh 才能实际执行探针命令")
+def test_gpu_probe_command_shell_semantics(tmp_path):
+    """在 POSIX sh 下实际执行探针：PATH 优先、WSL 路径兜底、均不存在时静默返回空。"""
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("本机没有 POSIX sh")
+
+    wsl_stub = tmp_path / "wsl-nvidia-smi"
+    wsl_stub.write_text(
+        "#!/bin/sh\necho 'GPU 0: NVIDIA GeForce GTX 970 (UUID: GPU-wsl)'\n", encoding="utf-8"
+    )
+    wsl_stub.chmod(0o755)
+    # 把 WSL 兜底路径替换为临时可执行桩，其余命令保持原样
+    command = remote_ssh._GPU_PROBE_COMMAND.replace(
+        "/usr/lib/wsl/lib/nvidia-smi", shlex.quote(str(wsl_stub))
+    )
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    env = {"PATH": str(empty_bin), "HOME": str(tmp_path)}
+
+    fallback = subprocess.run(
+        [sh, "-c", command], env=env, capture_output=True, text=True, check=False
+    )
+    assert fallback.returncode == 0
+    assert fallback.stdout.splitlines() == ["GPU 0: NVIDIA GeForce GTX 970 (UUID: GPU-wsl)"]
+
+    # PATH 中有 nvidia-smi 时优先使用 PATH 中的版本（普通 Linux 探测行为不变）
+    path_bin = tmp_path / "path-bin"
+    path_bin.mkdir()
+    path_stub = path_bin / "nvidia-smi"
+    path_stub.write_text(
+        "#!/bin/sh\necho 'GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-path)'\n", encoding="utf-8"
+    )
+    path_stub.chmod(0o755)
+    preferred = subprocess.run(
+        [sh, "-c", command],
+        env={"PATH": f"{path_bin}{os.pathsep}{empty_bin}", "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert preferred.returncode == 0
+    assert preferred.stdout.splitlines() == ["GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-path)"]
+
+    # 任何候选都不存在时输出为空且退出码 0
+    command_none = remote_ssh._GPU_PROBE_COMMAND.replace(
+        "/usr/lib/wsl/lib/nvidia-smi", "/nonexistent/nvidia-smi"
+    ).replace("/usr/local/nvidia/bin/nvidia-smi", "/nonexistent/nvidia-smi-2")
+    missing = subprocess.run(
+        [sh, "-c", command_none], env=env, capture_output=True, text=True, check=False
+    )
+    assert missing.returncode == 0
+    assert missing.stdout == ""
 
 
 def test_connection_records_fingerprint_and_rejects_change(client, h_admin1, app, monkeypatch):
