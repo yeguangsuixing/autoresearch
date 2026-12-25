@@ -148,7 +148,17 @@
         <div class="row" style="justify-content: space-between; align-items: baseline">
           <b>◈ 与协调者对话</b>
           <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
-          <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
+          <span class="chat-head-actions" style="display: inline-flex; align-items: center; gap: 6px">
+            <button
+              type="button"
+              class="small"
+              data-testid="goal-chat-export"
+              :disabled="!canExportChat"
+              :title="chatExportTitle"
+              @click="exportChat"
+            >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
+            <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
+          </span>
         </div>
         <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
           <div class="chat-search-bar">
@@ -402,6 +412,7 @@
         </div>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
         <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
+        <div v-if="chatExportError" class="failure-box" role="alert" data-testid="goal-chat-export-error" style="margin-top: 8px">{{ chatExportError }}</div>
         <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
           <ContextMeter
             v-if="chatContext"
@@ -1163,7 +1174,7 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
-import { api, compactCoordinator, streamGet, streamRequest } from '../api/client'
+import { api, compactCoordinator, exportCoordinatorChat, streamGet, streamRequest } from '../api/client'
 import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
@@ -1188,6 +1199,7 @@ import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { downloadTextFile } from '../utils/download'
 import {
   isSubagentActive,
   sortSubagents,
@@ -1780,6 +1792,19 @@ const chatError = ref('')
 /** 手动压缩协调者上下文的状态与错误提示 */
 const chatCompacting = ref(false)
 const chatCompactError = ref('')
+/** 对话导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响消息 */
+const chatExporting = ref(false)
+const chatExportError = ref('')
+const canExportChat = computed(
+  () => !!goal.value?.id && chatMessages.value.length > 0 && !chatLoading.value && !chatSending.value && !chatExporting.value,
+)
+const chatExportTitle = computed(() => {
+  if (chatExporting.value) return '正在导出对话…'
+  if (!chatMessages.value.length) return '暂无可导出的对话'
+  if (chatSending.value) return '生成中暂不能导出，请稍后再试'
+  if (chatLoading.value) return '对话加载中…'
+  return '导出对话为 Markdown 文件'
+})
 /** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
 const chatLoading = ref(true)
 /** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
@@ -2426,6 +2451,25 @@ async function compactCoordinatorContext() {
   }
 }
 
+/** 导出协调者对话为 Markdown：下载文件并提示，不修改消息/搜索/流式状态 */
+async function exportChat() {
+  const gid = goal.value?.id
+  if (!gid || chatExporting.value || !canExportChat.value) return
+  chatExporting.value = true
+  chatExportError.value = ''
+  try {
+    const res = await exportCoordinatorChat(gid)
+    if (goal.value?.id !== gid) return
+    if (!res || typeof res.content !== 'string') throw new Error('导出结果为空')
+    downloadTextFile(res.filename || `goal-${gid}-coordinator-chat.md`, res.content)
+    ElMessage.success('已导出对话')
+  } catch (e) {
+    if (goal.value?.id === gid) chatExportError.value = errText(e)
+  } finally {
+    chatExporting.value = false
+  }
+}
+
 /** 对话加载失败后的“重新加载”：强制发起请求，绕过节流/在飞跳过 */
 function reloadChat() {
   void loadChat({ force: true })
@@ -2919,6 +2963,8 @@ async function init() {
   chatError.value = ''
   chatCompacting.value = false
   chatCompactError.value = ''
+  chatExporting.value = false
+  chatExportError.value = ''
   chatLoading.value = true
   chatLoadError.value = ''
   chatInput.value = ''

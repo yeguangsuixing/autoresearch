@@ -906,6 +906,14 @@ export interface CompactResult {
   compression: ChatCompression
 }
 
+/** GET /goals/{id}/coordinator/export 与 /projects/{id}/director-chat/export 响应 */
+export interface ChatExportResult {
+  filename: string
+  content: string
+  format?: string
+  message_count?: number
+}
+
 export interface CoordinatorHistory {
   messages?: ChatMessage[] | null
   generating?: boolean

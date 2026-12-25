@@ -3,6 +3,14 @@
     <div class="director-head">
       <b data-testid="director-chat-title">◈ 与模型训练专家对话</b>
       <small class="muted">项目级战略对话 · 可讨论研究方向、假设、停滞与下一步思路</small>
+      <button
+        type="button"
+        class="small"
+        data-testid="director-chat-export"
+        :disabled="!canExportDirector"
+        :title="directorExportTitle"
+        @click="exportChat"
+      >{{ exporting ? '导出中…' : '导出对话' }}</button>
     </div>
 
     <div v-if="messages.length" class="chat-search" data-testid="director-chat-search">
@@ -217,6 +225,7 @@
 
     <div v-if="error" class="failure-box" role="alert" data-testid="director-chat-error">{{ error }}</div>
     <div v-if="compactError" class="failure-box" role="alert" data-testid="director-compact-error">{{ compactError }}</div>
+    <div v-if="exportError" class="failure-box" role="alert" data-testid="director-chat-export-error">{{ exportError }}</div>
 
     <div class="composer director-composer">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
@@ -251,7 +260,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, compactDirector, streamGet, streamRequest } from '../api/client'
+import { api, compactDirector, exportDirectorChat, streamGet, streamRequest } from '../api/client'
 import type { ChatSegment, ContextUsage } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
@@ -262,6 +271,7 @@ import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { downloadTextFile } from '../utils/download'
 
 interface DirectorTool {
   name: string
@@ -336,6 +346,20 @@ const input = ref('')
 const error = ref('')
 const compacting = ref(false)
 const compactError = ref('')
+/** 对话导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响消息 */
+const exporting = ref(false)
+const exportError = ref('')
+const canExportDirector = computed(
+  () => !!props.projectId && canSend.value && messages.value.length > 0 && !loading.value && !exporting.value,
+)
+const directorExportTitle = computed(() => {
+  if (exporting.value) return '正在导出对话…'
+  if (!props.projectId) return '未选择项目'
+  if (!canSend.value) return '仅项目创建者可导出对话'
+  if (!messages.value.length) return '暂无可导出的对话'
+  if (loading.value) return '对话加载中…'
+  return '导出对话为 Markdown 文件'
+})
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const follow = ref(true)
@@ -716,6 +740,26 @@ async function compactContext() {
   }
 }
 
+/** 导出研究总监对话为 Markdown：需项目权限，下载文件并提示，不修改消息/搜索/流式状态 */
+async function exportChat() {
+  const pid = props.projectId
+  if (!pid || exporting.value || !canExportDirector.value) return
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const res = await exportDirectorChat(pid)
+    if (props.projectId !== pid) return
+    if (!res || typeof res.content !== 'string') throw new Error('导出结果为空')
+    downloadTextFile(res.filename || `project-${pid}-director-chat.md`, res.content)
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.success('已导出对话')
+  } catch (e) {
+    if (props.projectId === pid) exportError.value = errText(e)
+  } finally {
+    exporting.value = false
+  }
+}
+
 function resetState() {
   loadSeq += 1
   runSeq += 1
@@ -742,6 +786,8 @@ function resetState() {
   error.value = ''
   compacting.value = false
   compactError.value = ''
+  exporting.value = false
+  exportError.value = ''
   queueBusy.value = false
   pendingQueued = ''
   follow.value = true

@@ -932,6 +932,17 @@ def director_messages(
     return res
 
 
+@router.get("/projects/{project_id}/director-chat/export")
+def director_chat_export(
+    project_id: int, format: str = "markdown",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """导出项目研究总监对话为 Markdown（仅项目所有者可导出）。"""
+    from app.services import chat_export
+
+    return chat_export.export_director_chat(db, user, project_id, export_format=format)
+
+
 @router.post("/projects/{project_id}/director-chat/compact")
 def director_compact(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动压缩模型训练专家对话：强制折叠最近保留条数之外的较早消息并持久化滚动摘要。"""
@@ -1377,6 +1388,17 @@ def coordinator_messages(goal_id: int, request: Request, user: User = Depends(ge
     res = coord_svc.list_messages(db, user, goal_id, settings=request.app.state.settings)
     res["generating"] = chat_runtime.hub.is_active(("coordinator", goal_id))
     return res
+
+
+@router.get("/goals/{goal_id}/coordinator/export")
+def coordinator_export(
+    goal_id: int, format: str = "markdown",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """导出目标协调者对话为 Markdown（仅项目所有者可导出）。"""
+    from app.services import chat_export
+
+    return chat_export.export_coordinator_chat(db, user, goal_id, export_format=format)
 
 
 @router.get("/goals/{goal_id}/audit")

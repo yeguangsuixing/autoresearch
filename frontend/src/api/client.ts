@@ -1,4 +1,5 @@
 import type {
+  ChatExportResult,
   CompactResult,
   PendingQuestionsResult,
   Project,
@@ -253,6 +254,18 @@ export function compactCoordinator(goalId: number): Promise<CompactResult> {
 /** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
 export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
+}
+
+/* ---------- 对话导出 Markdown API（协调者 / 研究总监） ---------- */
+
+/** 导出目标协调者对话为 Markdown（仅目标属主 / 有权限者） */
+export function exportCoordinatorChat(goalId: number): Promise<ChatExportResult> {
+  return api.get<ChatExportResult>(`/goals/${goalId}/coordinator/export`)
+}
+
+/** 导出项目研究总监对话为 Markdown（仅项目属主 / 有权限者） */
+export function exportDirectorChat(projectId: number): Promise<ChatExportResult> {
+  return api.get<ChatExportResult>(`/projects/${projectId}/director-chat/export`)
 }
 
 /* ---------- 待回答问题全局提醒 API ---------- */
