@@ -248,26 +248,30 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     if env is not None and env.owner_id != project.owner_id:
         env = None
     opts = training_env.resource_options(env)
-    slots = payload.get("slots")
-    if slots:
-        if not isinstance(slots, list):
-            raise HTTPException(status_code=422, detail="GPU 槽位配置错误")
-        for d in slots:
-            if not isinstance(d, str) or not d.startswith("GPU ") or not d[4:].isdigit():
-                raise HTTPException(status_code=422, detail="设备槽位格式应为 GPU 编号")
+    raw_slots = payload.get("slots")
+    if raw_slots:
+        if not isinstance(raw_slots, list):
+            raise HTTPException(status_code=422, detail="槽位配置错误")
+        slots = [_normalize_create_slot_spec(d) for d in raw_slots]
+        gpu_labels = [d for d in slots if not _is_cpu_device(d)]
+        cpu_count = len(slots) - len(gpu_labels)
+        gpu_count = len(gpu_labels)
         if env is not None:
-            if not opts["probed"] or not opts["has_gpu"]:
-                raise HTTPException(status_code=422, detail="运行环境尚未探测到可用 GPU，请先在运行环境页测试连接或改用 CPU 并发")
-            gpu_count = len(opts["gpus"])
-            for d in slots:
-                if int(d[4:]) >= gpu_count:
-                    raise HTTPException(status_code=422, detail="所选 GPU 不在运行环境可用 GPU 范围内")
-            if len(slots) > opts["slot_max"]:
-                raise HTTPException(status_code=422, detail=f"GPU 并发槽位不能超过运行环境上限 {opts['slot_max']}")
+            if gpu_count:
+                if not opts["probed"] or not opts["has_gpu"]:
+                    raise HTTPException(status_code=422, detail="运行环境尚未探测到可用 GPU，请先在运行环境页测试连接或改用 CPU 并发")
+                probed_count = len(opts["gpus"])
+                for d in gpu_labels:
+                    if (_gpu_slot_index(d) or 0) >= probed_count:
+                        raise HTTPException(status_code=422, detail="所选 GPU 不在运行环境可用 GPU 范围内")
+                if gpu_count > opts["slot_max"]:
+                    raise HTTPException(status_code=422, detail=f"GPU 并发槽位不能超过运行环境上限 {opts['slot_max']}")
+            if cpu_count > opts["cpu_max"]:
+                raise HTTPException(status_code=422, detail=f"CPU 槽位数不能超过运行环境上限 {opts['cpu_max']}")
         elif len(slots) > 50:
-            raise HTTPException(status_code=422, detail="GPU 槽位配置错误")
+            detail = "GPU 槽位配置错误" if cpu_count == 0 else "槽位总数不能超过 50"
+            raise HTTPException(status_code=422, detail=detail)
         n = len(slots)
-        slots = list(slots)
     else:
         slots = None
         try:
@@ -679,6 +683,65 @@ def _gpu_slot_index(label) -> int | None:
     return int(rest) if rest.isdigit() else None
 
 
+def _is_cpu_device(label) -> bool:
+    """槽位设备标签是否为 CPU（大小写不敏感）。"""
+    return str(label or "").strip().upper() == "CPU"
+
+
+def _goal_slots(goal: Goal) -> list[str]:
+    """目标槽位列表：显式 slots 优先（归一化 CPU 大小写），旧数据 slots=None 按 n 展开为纯 CPU 槽位。"""
+    raw = goal.slots if goal.slots else ["CPU"] * max(int(goal.n or 0), 0)
+    return ["CPU" if _is_cpu_device(s) else str(s) for s in raw]
+
+
+def _cpu_slot_count(slots) -> int:
+    return sum(1 for s in slots or [] if _is_cpu_device(s))
+
+
+def _gpu_slot_count(slots) -> int:
+    return sum(1 for s in slots or [] if not _is_cpu_device(s))
+
+
+def _cpu_slot_max(opts: dict) -> int:
+    return int(opts.get("cpu_max") or 50)
+
+
+def _gpu_slot_max(opts: dict) -> int:
+    return int(opts.get("slot_max") or 50)
+
+
+def _probed_gpu_indexes(opts: dict) -> list[int]:
+    return [
+        g["index"] for g in (opts.get("gpus") or [])
+        if isinstance(g, dict) and isinstance(g.get("index"), int)
+    ]
+
+
+def _normalize_device(value) -> str:
+    """规范化指定设备：CPU（大小写不敏感）或 GPU <序号>；非法返回 422。"""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="设备必须是字符串，形如「CPU」或「GPU 0」")
+    text = value.strip()
+    if text.upper() == "CPU":
+        return "CPU"
+    return _normalize_gpu_device(value)
+
+
+def _normalize_create_slot_spec(value) -> str:
+    """新建目标时校验并规范化槽位条目：允许 CPU（大小写不敏感）与「GPU <序号>」。"""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="设备槽位格式应为 CPU 或 GPU 编号")
+    text = value.strip()
+    if _is_cpu_device(text):
+        return "CPU"
+    if not text.startswith("GPU "):
+        raise HTTPException(status_code=422, detail="设备槽位格式应为 CPU 或 GPU 编号")
+    rest = text[4:].strip()
+    if not rest.isdigit():
+        raise HTTPException(status_code=422, detail="设备槽位格式应为 CPU 或 GPU 编号")
+    return f"GPU {int(rest)}"
+
+
 def _gpu_resource_options(db: Session, goal: Goal) -> dict:
     """目标所属项目绑定的训练环境资源选项；未绑定或环境已删除时按模拟模式（slot_max=50）。"""
     project = goal.project
@@ -691,30 +754,33 @@ def _gpu_resource_options(db: Session, goal: Goal) -> dict:
 
 
 def _slot_options(goal: Goal, opts: dict) -> list[dict]:
-    """目标详情页加槽位菜单：优先探测到的 GPU 全量（含未使用），否则回退到当前 slots 去重。"""
-    if not goal.slots:
-        return []
-    slots = [str(s) for s in goal.slots]
+    """目标详情页加槽位菜单：始终含 CPU（可多次追加），其后为探测到的 GPU 全量（含未使用）；
+    无探测数据（模拟模式 / 未探测）时回退到当前 slots 去重后的非 CPU 设备。"""
+    slots = _goal_slots(goal)
     counts: dict[str, int] = {}
     for label in slots:
         counts[label] = counts.get(label, 0) + 1
+    out: list[dict] = [{
+        "device": "CPU", "index": None, "name": "", "label": "CPU",
+        "slots": counts.get("CPU", 0), "kind": "cpu",
+    }]
     probed = [
         g for g in (opts.get("gpus") or [])
         if isinstance(g, dict) and isinstance(g.get("index"), int)
     ]
     if probed:
-        return [
-            {
-                "device": f"GPU {g['index']}",
+        for g in probed:
+            key = f"GPU {g['index']}"
+            out.append({
+                "device": key,
                 "index": g["index"],
                 "name": str(g.get("name") or ""),
-                "label": str(g.get("label") or f"GPU {g['index']}"),
-                "slots": counts.get(f"GPU {g['index']}", 0),
-            }
-            for g in probed
-        ]
-    out: list[dict] = []
-    seen: set[str] = set()
+                "label": str(g.get("label") or key),
+                "slots": counts.get(key, 0),
+                "kind": "gpu",
+            })
+        return out
+    seen: set[str] = {"CPU"}
     for label in slots:
         if label in seen:
             continue
@@ -725,6 +791,7 @@ def _slot_options(goal: Goal, opts: dict) -> list[dict]:
             "name": "",
             "label": label,
             "slots": counts.get(label, 0),
+            "kind": "gpu",
         })
     return out
 
@@ -732,10 +799,7 @@ def _slot_options(goal: Goal, opts: dict) -> list[dict]:
 def _gpu_append_device(slots: list[str], opts: dict) -> str:
     """追加槽位时选卡：优先未占用的已探测 GPU（index 升序），其次补最少使用的已有 GPU。"""
     used = [i for i in (_gpu_slot_index(s) for s in slots) if i is not None]
-    probed = [
-        g["index"] for g in (opts.get("gpus") or [])
-        if isinstance(g, dict) and isinstance(g.get("index"), int)
-    ]
+    probed = _probed_gpu_indexes(opts)
     unused = [i for i in probed if i not in used]
     if unused:
         return f"GPU {unused[0]}"
@@ -751,6 +815,48 @@ def _gpu_append_device(slots: list[str], opts: dict) -> str:
     # 没有环境 / 未探测到 GPU（模拟模式）时允许重复已有设备标签；同次数按 slots 首次出现顺序
     candidates = [i for i in order if i in probed] or order
     return f"GPU {min(candidates, key=lambda i: counts[i])}"
+
+
+def _auto_append_slots(slots: list[str], opts: dict, count: int) -> list[str]:
+    """无 device 时自动追加 count 个槽位：有 GPU 可加优先 GPU（受 slot_max 限制），到上限后剩余加到 CPU（受 cpu_max 限制）。"""
+    probed = _probed_gpu_indexes(opts)
+    slot_max = _gpu_slot_max(opts)
+    cpu_max = _cpu_slot_max(opts)
+    added: list[str] = []
+    for _ in range(count):
+        gpu_count = _gpu_slot_count(slots)
+        cpu_count = _cpu_slot_count(slots)
+        gpu_capable = bool(probed) or gpu_count > 0
+        if gpu_capable and gpu_count < slot_max:
+            picked = _gpu_append_device(slots, opts)
+            slots.append(picked)
+            added.append(picked)
+            continue
+        if cpu_count < cpu_max:
+            slots.append("CPU")
+            added.append("CPU")
+            continue
+        if gpu_capable:
+            if gpu_count >= slot_max and cpu_count >= cpu_max:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"槽位数已达上限：CPU 槽位数不能超过上限 {cpu_max}（当前 {cpu_count} 个），"
+                        f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {gpu_count} 个，最多可加到 {slot_max} 个）"
+                    ),
+                )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {gpu_count} 个，最多可加到 {slot_max} 个）；"
+                    f"CPU 槽位数不能超过上限 {cpu_max}（当前 {cpu_count} 个）"
+                ),
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=f"CPU 槽位数不能超过上限 {cpu_max}（当前 {cpu_count} 个）",
+        )
+    return added
 
 
 def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
@@ -796,17 +902,37 @@ def _ensure_gpu_device_available(slots: list[str], opts: dict, device: str) -> N
         raise HTTPException(status_code=422, detail="模拟模式下只能选择目标已有的 GPU 设备")
 
 
-def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> dict | None:
-    """GPU 目标增删槽位（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；返回是否有变化。
+def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | None:
+    """统一槽位增减（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；无变化返回 None。
 
-    增加：未指定 device 时按 `_gpu_append_device` 选卡，指定时只允许加一个槽位并直接追加该卡；
-    不得超过运行环境 slot_max；减少：只从末尾移除，已有槽位设备与序号不变，只校验 ≥1 与被移除槽位无在途/冻结。
-    无变化返回 None；有变化返回 {"old", "new", "slots", "changed"}（changed 为新增或移除的设备列表）；
+    纯 CPU 旧目标（slots=None）且未指定 device、也没有 GPU 可加时保持旧语义（n 按 1–50 钳制，
+    日志「调整并发」且不改写 slots）；其余情况按统一槽位模型：增加可指定 CPU / GPU（一次一个），
+    或自动选卡（GPU 优先，到 slot_max 后剩余加 CPU，受 cpu_max 约束）；减少只从末尾移除。
     不在此处改写 goal，由调用方先登记【槽位调整】通知再落库。
     """
-    slots = [str(s) for s in (goal.slots or [])]
-    old_slots = list(slots)
+    slots_explicit = bool(goal.slots)
+    device_present = payload.get("device") is not None
+    slots = _goal_slots(goal)
     cur = len(slots)
+    has_gpu_option = bool(_probed_gpu_indexes(opts)) or _gpu_slot_count(slots) > 0
+    if not slots_explicit and not device_present and not has_gpu_option:
+        if "n" in payload:
+            try:
+                new = int(payload["n"])
+            except Exception:
+                raise HTTPException(status_code=422, detail="并发数必须是整数")
+        else:
+            try:
+                new = cur + int(payload.get("delta", 0))
+            except Exception:
+                raise HTTPException(status_code=422, detail="并发变化量必须是整数")
+        new = max(1, min(50, new))
+        if new == cur:
+            return None
+        added = ["CPU"] * (new - cur) if new > cur else []
+        removed = ["CPU"] * (cur - new) if new < cur else []
+        _log(goal, f"调整并发 {cur} → {new}")
+        return {"old": cur, "new": new, "slots": None, "slot_mode": False, "added": added, "removed": removed}
     if "n" in payload:
         try:
             new = int(payload["n"])
@@ -818,76 +944,61 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> dict | None:
         except Exception:
             raise HTTPException(status_code=422, detail="槽位变化量必须是整数")
     device = None
-    if payload.get("device") is not None:
-        device = _normalize_gpu_device(payload["device"])
+    if device_present:
+        device = _normalize_device(payload["device"])
         if new != cur + 1:
-            raise HTTPException(status_code=422, detail="指定 GPU 时一次只能增加一个槽位")
+            raise HTTPException(status_code=422, detail="指定设备时一次只能增加一个槽位")
     if new == cur:
         return None
     if new < 1:
-        raise HTTPException(status_code=422, detail="GPU 目标至少保留 1 个槽位")
+        raise HTTPException(status_code=422, detail="至少保留 1 个槽位")
     if new > cur:
         # 上限只约束「增加」：环境上限被下调到低于当前槽位数时，仍允许逐步减少
-        opts = _gpu_resource_options(db, goal)
-        slot_max = opts.get("slot_max") or 50
-        if new > slot_max:
-            raise HTTPException(
-                status_code=409,
-                detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {cur} 个，最多可加到 {slot_max} 个）",
-            )
         if device is not None:
-            _ensure_gpu_device_available(slots, opts, device)
-            slots.append(device)
+            if _is_cpu_device(device):
+                cpu_max = _cpu_slot_max(opts)
+                cpu_count = _cpu_slot_count(slots)
+                if cpu_count + 1 > cpu_max:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"CPU 槽位数不能超过上限 {cpu_max}（当前 {cpu_count} 个）",
+                    )
+                slots.append("CPU")
+            else:
+                slot_max = _gpu_slot_max(opts)
+                gpu_count = _gpu_slot_count(slots)
+                if gpu_count + 1 > slot_max:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {gpu_count} 个，最多可加到 {slot_max} 个）",
+                    )
+                _ensure_gpu_device_available(slots, opts, device)
+                slots.append(device)
             added = [device]
         else:
-            added = []
-            for _ in range(new - cur):
-                picked = _gpu_append_device(slots, opts)
-                slots.append(picked)
-                added.append(picked)
+            added = _auto_append_slots(slots, opts, new - cur)
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
-        return {"old": cur, "new": new, "slots": slots, "changed": added}
+        return {"old": cur, "new": new, "slots": slots, "slot_mode": True, "added": added, "removed": []}
     _gpu_removed_slots_guard(db, goal, new)
-    removed = old_slots[new:]
+    removed = slots[new:]
     _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
-    return {"old": cur, "new": new, "slots": old_slots[:new], "changed": removed}
-
-
-def _adjust_cpu_concurrency(goal: Goal, payload: dict) -> bool:
-    """CPU 目标调整并发：保持原有 delta / n、1–50 钳制与「调整并发」日志；返回是否有变化。"""
-    cur = goal.n
-    if "n" in payload:
-        try:
-            new = int(payload["n"])
-        except Exception:
-            raise HTTPException(status_code=422, detail="并发数必须是整数")
-    else:
-        try:
-            new = cur + int(payload.get("delta", 0))
-        except Exception:
-            raise HTTPException(status_code=422, detail="并发变化量必须是整数")
-    new = max(1, min(50, new))
-    if new == cur:
-        return False
-    goal.n = new
-    _log(goal, f"调整并发 {cur} → {new}")
-    return True
+    return {"old": cur, "new": new, "slots": slots[:new], "slot_mode": True, "added": [], "removed": removed}
 
 
 def _slot_devices_summary(slots) -> str:
-    """按 slots 计数展示设备占用：GPU 0×2、GPU 1×1（顺序按首次出现）。"""
+    """按 slots 计数展示设备占用：CPU×2、GPU 0×1（顺序按首次出现）。"""
     counts: dict[str, int] = {}
     for label in slots or []:
-        key = str(label)
+        key = "CPU" if _is_cpu_device(label) else str(label)
         counts[key] = counts.get(key, 0) + 1
     return "、".join(f"{k}×{v}" for k, v in counts.items()) or "无"
 
 
-def _slot_change_text(gpu: bool, old: int, new: int, slots: list, added: list, removed: list) -> str:
+def _slot_change_text(slot_mode: bool, old: int, new: int, slots: list, added: list, removed: list) -> str:
     """所有者增减槽位 / 调整并发后发给协调者对话的【槽位调整】事件正文。"""
     from app.services.notices import SLOT_CHANGE_PREFIX
 
-    if gpu:
+    if slot_mode:
         detail = _slot_devices_summary(slots)
         if new > old:
             return (f"{SLOT_CHANGE_PREFIX}所有者新增槽位：共 {new} 个槽位（{detail}），"
@@ -900,26 +1011,26 @@ def _slot_change_text(gpu: bool, old: int, new: int, slots: list, added: list, r
     return f"{SLOT_CHANGE_PREFIX}所有者{verb}并发：{old} → {new}（当前共 {new} 个并发槽位）"
 
 
-def _slot_change_event(old: int, new: int, gpu: bool, slots: list, added: list, removed: list) -> dict:
+def _slot_change_event(old: int, new: int, slots: list, added: list, removed: list) -> dict:
     """goal.slots.changed 事件载荷：delta、新槽位数、本次变动的设备与调整后设备汇总。"""
-    payload: dict = {"delta": new - old, "n": new, "old_n": old}
-    if gpu:
-        payload.update({
-            "device": added[-1] if added else (removed[0] if removed else None),
-            "added": list(added),
-            "removed": list(removed),
-            "devices": _slot_devices_summary(slots),
-            "slots": list(slots),
-        })
-    else:
-        payload["device"] = "CPU"
-    return payload
+    return {
+        "delta": new - old,
+        "n": new,
+        "old_n": old,
+        "device": added[-1] if added else (removed[-1] if removed else "CPU"),
+        "added": list(added),
+        "removed": list(removed),
+        "devices": _slot_devices_summary(slots),
+        "slots": list(slots),
+    }
 
 
 @with_goal_lock
 def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
-    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。
+    """调整并发 / 槽位：统一槽位模型下 n = len(slots)，末位增删，已有设备顺序不变。
 
+    纯 CPU 旧目标（slots=None 且无 GPU 可加、未指定 device）保持 1–50 并发语义；
+    其他目标可给同一目标混合追加 CPU 与多个 GPU 槽位（每卡可多槽位）。
     真正发生变化时给协调者对话写一条【槽位调整】事件（研究中「排队中」，否则「仅记录」），
     并发布 goal.slots.changed 供前端刷新；notices.collect 不再为同一变化补通用通知。
     """
@@ -927,48 +1038,40 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     _ensure_no_pending(goal)
     if goal.held:
         raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
-    gpu = bool(goal.slots)
     if goal.state not in ("待开始", "研究中", "已暂停"):
-        raise _transition_error(goal, "调整槽位" if gpu else "调整并发")
-    if not gpu and payload.get("device") is not None:
-        raise HTTPException(status_code=422, detail="CPU 目标不能指定 GPU，请直接调整并发")
+        raise _transition_error(goal, "调整槽位" if goal.slots else "调整并发")
     from app.services import notices as notices_svc
 
-    old_slots = [str(s) for s in (goal.slots or [])]
-    old_n = goal.n
-    if gpu:
-        changes = _adjust_gpu_slots(db, goal, payload)
-        if changes is None:
-            return goal
-        old, new = changes["old"], changes["new"]
-        new_slots = list(changes["slots"])
-        added = list(changes["changed"]) if new > old else []
-        removed = list(changes["changed"]) if new < old else []
-    else:
-        if not _adjust_cpu_concurrency(goal, payload) or goal.n == old_n:
-            return goal
-        old, new = old_n, goal.n
-        new_slots = old_slots
-        added, removed = [], []
+    opts = _gpu_resource_options(db, goal)
+    changes = _adjust_slots(db, goal, payload, opts)
+    if changes is None:
+        return goal
+    old, new = changes["old"], changes["new"]
+    slot_mode = changes["slot_mode"]
+    new_slots = changes["slots"]
+    added = list(changes["added"])
+    removed = list(changes["removed"])
+    logical_slots = new_slots if new_slots is not None else ["CPU"] * new
     # 先登记【槽位调整】通知，再改写 goal.slots / goal.n：notices.collect 依据 db.info 标记跳过
     # 同一目标的通用「目标状态…并发…冻结…」通知；若 state/held 同时变化，collect 仍照常写通用通知
     db.add(CoordinatorNotice(
         goal_id=goal.id,
         firm_id=goal.firm_id,
         state="排队中" if goal.state == "研究中" else "仅记录",
-        text=_slot_change_text(gpu, old, new, new_slots, added, removed),
+        text=_slot_change_text(slot_mode, old, new, logical_slots, added, removed),
     ))
     db.info[notices_svc.SLOT_NOTICE_MARK] = goal.id
-    if gpu:
-        goal.slots = new_slots
-    goal.n = new
-    if goal.state == "研究中":
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
-    db.commit()
-    db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
+    try:
+        goal.slots = new_slots if slot_mode else None
+        goal.n = new
+        if goal.state == "研究中":
+            fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+        db.commit()
+    finally:
+        db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
     _publish(goal.firm_id, "goal.updated", goal.id)
     _publish(goal.firm_id, "goal.slots.changed", goal.id,
-             _slot_change_event(old, new, gpu, new_slots, added, removed))
+             _slot_change_event(old, new, logical_slots, added, removed))
     return goal
 
 
@@ -1256,12 +1359,10 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     a = project.domain
     owner = project.owner_id == user.id
     devices: dict[str, dict] = {}
-    if goal.slots:
-        for d in goal.slots:
-            devices.setdefault(d, {"device": d, "slots": 0, "running": 0})
-            devices[d]["slots"] += 1
-    else:
-        devices["CPU"] = {"device": "CPU", "slots": goal.n, "running": 0}
+    slot_list = _goal_slots(goal)
+    for d in slot_list:
+        devices.setdefault(d, {"device": d, "slots": 0, "running": 0})
+        devices[d]["slots"] += 1
     for e in live:
         devices.setdefault(e.device, {"device": e.device, "slots": 0, "running": 0})
         devices[e.device]["running"] += 1
@@ -1281,7 +1382,11 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     if env is not None and env.owner_id != project.owner_id:
         env = None
     opts = training_env.resource_options(env)
-    max_concurrency = opts["slot_max"] if goal.slots else opts["cpu_max"]
+    if goal.slots:
+        # 统一槽位模型：总上限 = CPU 上限 + GPU 槽位上限，且不小于当前槽位数
+        max_concurrency = max(opts["cpu_max"] + opts["slot_max"], len(slot_list))
+    else:
+        max_concurrency = max(opts["cpu_max"], len(slot_list))
     slot_options = _slot_options(goal, opts)
     from app.services.agent import latest_ok_plan, recent_runs, run_dto
     from app.services.notices import timeline

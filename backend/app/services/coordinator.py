@@ -816,7 +816,7 @@ def _build_context(
                 {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
             ],
             "最佳方案": f"EXP-{goal.top}" if goal.top else "基线", "并发": goal.n,
-            "设备槽位": goal.slots or "CPU", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
+            "设备槽位": goal.slots or f"CPU × {goal.n}", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
             "数据版本": f"D{goal.dataset.get('ver', 1)}", "测试集": [t[0] for t in (goal.tests or []) if t],
             "人工指导": goal.guide or "", "项目": project.name,
             "研究任务": project.info[1] if len(project.info or []) > 1 else "",

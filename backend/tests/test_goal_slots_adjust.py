@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from app.models import Goal, Project, TrainingEnv
+from sqlalchemy import select
+
+from app.models import Experiment, Goal, Project, TrainingEnv
 from tests.conftest import configure_agent, create_goal, create_project
 
 GPU_PROBE = {
@@ -106,7 +108,7 @@ def test_cpu_concurrency_adjust_keeps_legacy_behaviour(client, h_admin1):
 def test_gpu_add_prefers_unused_probed_gpu_then_least_used(client, h_admin1, app):
     _, g = _gpu_project(client, h_admin1, app, slots=["GPU 0"])
     assert g["n"] == 1 and g["slots"] == ["GPU 0"]
-    assert g["max_concurrency"] == 6  # slot_max 来自训练环境 max_parallel
+    assert g["max_concurrency"] == 12  # 统一槽位模型总上限 = cpu_max + slot_max（6 + 6）
 
     # 优先用已探测但未出现的 GPU 1
     r = _patch(client, h_admin1, g["id"], {"delta": 1})
@@ -165,7 +167,7 @@ def test_gpu_sim_mode_repeats_device_label(client, h_admin1):
     body = r.json()
     assert body["slots"] == ["GPU 0", "GPU 0"] and body["n"] == 2
     assert body["log"][0] == "调整槽位 1 → 2（新增 GPU 0）"
-    assert body["max_concurrency"] == 50
+    assert body["max_concurrency"] == 100  # 模拟模式 cpu_max 50 + slot_max 50
     # 非法变化量仍是 422
     r = _patch(client, h_admin1, g["id"], {"delta": "x"})
     assert r.status_code == 422
@@ -208,13 +210,30 @@ def test_gpu_adjust_blocked_by_held_slot(client, h_admin1):
 
 def test_gpu_add_rejected_beyond_slot_max(client, h_admin1, app):
     _, g = _gpu_project(client, h_admin1, app, slots=["GPU 0", "GPU 1"], max_parallel=2)
+    # 指定 GPU：GPU 槽位总数已到 slot_max，直接 409
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "GPU 槽位数不能超过运行环境上限 2（当前 2 个，最多可加到 2 个）"
+    # 不指定设备：GPU 到上限后剩余自动加到 CPU（cpu_max=2）
     r = _patch(client, h_admin1, g["id"], {"delta": 1})
-    assert r.status_code == 409
-    assert "不能超过运行环境上限 2" in r.json()["detail"]
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["GPU 0", "GPU 1", "CPU"] and body["n"] == 3
+    assert body["log"][0] == "调整槽位 2 → 3（新增 CPU）"
+    body = _patch(client, h_admin1, g["id"], {"n": 4}).json()
+    assert body["slots"] == ["GPU 0", "GPU 1", "CPU", "CPU"] and body["n"] == 4
+    # CPU 到上限：指定 CPU 409
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "CPU"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "CPU 槽位数不能超过上限 2（当前 2 个）"
+    # 自动增加：GPU 与 CPU 都到上限 → 409
     r = _patch(client, h_admin1, g["id"], {"n": 5})
-    assert r.status_code == 409
+    assert r.status_code == 409, r.text
+    assert "槽位数已达上限" in r.json()["detail"]
+    assert "CPU 槽位数不能超过上限 2（当前 2 个）" in r.json()["detail"]
+    assert "GPU 槽位数不能超过运行环境上限 2（当前 2 个，最多可加到 2 个）" in r.json()["detail"]
     d = _detail(client, h_admin1, g["id"])
-    assert d["slots"] == ["GPU 0", "GPU 1"] and d["n"] == 2
+    assert d["slots"] == ["GPU 0", "GPU 1", "CPU", "CPU"] and d["n"] == 4
 
 
 def test_gpu_adjust_rejected_after_goal_finished(client, h_admin1, app):
@@ -254,14 +273,14 @@ def test_gpu_remove_allowed_when_env_slot_max_lowered(client, h_admin1, app):
     """运行环境上限被下调到低于当前槽位数时仍可逐步减少；只有增加才受 slot_max 限制。"""
     slots = ["GPU 0", "GPU 1", "GPU 0", "GPU 1", "GPU 0", "GPU 1"]
     project, g = _gpu_project(client, h_admin1, app, slots=slots, max_parallel=6)
-    assert g["n"] == 6 and g["max_concurrency"] == 6
+    assert g["n"] == 6 and g["max_concurrency"] == 12
 
-    # 环境上限后来被下调到 4：当前槽位数（6）已超过上限
+    # 环境上限后来被下调到 4：当前槽位数（6）已超过上限；max_concurrency 仍不小于当前槽位数
     _set_env_max_parallel(app, project["id"], 4)
     d = _detail(client, h_admin1, g["id"])
-    assert d["n"] == 6 and d["max_concurrency"] == 4
+    assert d["n"] == 6 and d["max_concurrency"] == 8
 
-    # 6 → 5 → 4 可逐步完成：减少只看 ≥1 与被移除槽位是否空闲
+    # 6 → 5 → 4 可逐步完成：减少只看 ≥1 与被移除槽位是否空闲（不校验上限）
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -272,13 +291,26 @@ def test_gpu_remove_allowed_when_env_slot_max_lowered(client, h_admin1, app):
     assert r.status_code == 200, r.text
     assert r.json()["n"] == 4 and r.json()["slots"] == slots[:4]
 
-    # 降到上限后再增加仍被拦（6 → 7 / 回到 5）
-    for payload in ({"delta": 1}, {"n": 5}):
-        r = _patch(client, h_admin1, g["id"], payload)
-        assert r.status_code == 409, r.text
-        assert "不能超过运行环境上限 4" in r.json()["detail"]
+    # 降到 GPU 上限（4）后：自动增加先加 CPU（GPU 到上限则剩余加到 CPU），直到 CPU 也到上限
+    r = _patch(client, h_admin1, g["id"], {"delta": 1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 5 and body["slots"] == slots[:4] + ["CPU"]
+    assert body["log"][0] == "调整槽位 4 → 5（新增 CPU）"
+    for expected_n in (6, 7, 8):
+        r = _patch(client, h_admin1, g["id"], {"delta": 1})
+        assert r.status_code == 200, r.text
+        assert r.json()["n"] == expected_n and r.json()["slots"].count("CPU") == expected_n - 4
+    # GPU 与 CPU 都到上限 4 后：自动增加 409，指定设备也各自 409
+    r = _patch(client, h_admin1, g["id"], {"delta": 1})
+    assert r.status_code == 409, r.text
+    assert "槽位数已达上限" in r.json()["detail"]
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
+    assert r.status_code == 409 and "GPU 槽位数不能超过运行环境上限 4" in r.json()["detail"]
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "CPU"})
+    assert r.status_code == 409 and "CPU 槽位数不能超过上限 4（当前 4 个）" == r.json()["detail"]
     d = _detail(client, h_admin1, g["id"])
-    assert d["n"] == 4 and d["slots"] == slots[:4]
+    assert d["n"] == 8 and d["slots"] == slots[:4] + ["CPU"] * 4
 
 
 # ---------------------------------------------------------------- 详情：槽位选卡菜单
@@ -287,20 +319,21 @@ def test_goal_detail_slot_options_lists_all_probed_gpus(client, h_admin1, app):
 
     d = _detail(client, h_admin1, g["id"])
     assert d["slot_options"] == [
+        {"device": "CPU", "index": None, "name": "", "label": "CPU", "slots": 0, "kind": "cpu"},
         {
             "device": "GPU 0", "index": 0, "name": "NVIDIA A100-SXM4-80GB",
-            "label": "GPU 0 · NVIDIA A100-SXM4-80GB", "slots": 2,
+            "label": "GPU 0 · NVIDIA A100-SXM4-80GB", "slots": 2, "kind": "gpu",
         },
         {
             "device": "GPU 1", "index": 1, "name": "NVIDIA H100 PCIe",
-            "label": "GPU 1 · NVIDIA H100 PCIe", "slots": 1,
+            "label": "GPU 1 · NVIDIA H100 PCIe", "slots": 1, "kind": "gpu",
         },
         {
             "device": "GPU 2", "index": 2, "name": "NVIDIA L40S",
-            "label": "GPU 2 · NVIDIA L40S", "slots": 0,
+            "label": "GPU 2 · NVIDIA L40S", "slots": 0, "kind": "gpu",
         },
     ]
-    assert d["max_concurrency"] == 6
+    assert d["max_concurrency"] == 12
 
 
 def test_goal_detail_slot_options_sim_falls_back_to_existing_slots(client, h_admin1):
@@ -309,16 +342,20 @@ def test_goal_detail_slot_options_sim_falls_back_to_existing_slots(client, h_adm
 
     d = _detail(client, h_admin1, g["id"])
     assert d["slot_options"] == [
-        {"device": "GPU 0", "index": 0, "name": "", "label": "GPU 0", "slots": 2},
-        {"device": "GPU 2", "index": 2, "name": "", "label": "GPU 2", "slots": 1},
+        {"device": "CPU", "index": None, "name": "", "label": "CPU", "slots": 0, "kind": "cpu"},
+        {"device": "GPU 0", "index": 0, "name": "", "label": "GPU 0", "slots": 2, "kind": "gpu"},
+        {"device": "GPU 2", "index": 2, "name": "", "label": "GPU 2", "slots": 1, "kind": "gpu"},
     ]
 
 
-def test_goal_detail_slot_options_empty_for_cpu(client, h_admin1):
+def test_goal_detail_slot_options_cpu_goal_lists_cpu(client, h_admin1):
     p = create_project(client, h_admin1, name="CPU 槽位菜单项目")
     g = create_goal(client, h_admin1, p["id"], name="CPU 槽位菜单目标", concurrency=2)
 
-    assert _detail(client, h_admin1, g["id"])["slot_options"] == []
+    d = _detail(client, h_admin1, g["id"])
+    assert d["slot_options"] == [
+        {"device": "CPU", "index": None, "name": "", "label": "CPU", "slots": 2, "kind": "cpu"},
+    ]
 
 
 # ---------------------------------------------------------------- 加槽位：指定 GPU
@@ -359,15 +396,23 @@ def test_gpu_selected_device_not_probed_rejected(client, h_admin1, app):
     assert _detail(client, h_admin1, g["id"])["slots"] == ["GPU 0"]
 
 
-def test_cpu_target_rejects_selected_device(client, h_admin1):
+def test_cpu_target_sim_selected_device_rules(client, h_admin1):
     p = create_project(client, h_admin1, name="CPU 选卡项目")
     g = create_goal(client, h_admin1, p["id"], name="CPU 选卡目标", concurrency=2)
 
+    # 模拟模式（无探测 GPU）指定 GPU：沿用规则只能选目标已有设备，纯 CPU 目标没有 GPU → 422
     r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
     assert r.status_code == 422, r.text
-    assert r.json()["detail"] == "CPU 目标不能指定 GPU，请直接调整并发"
+    assert r.json()["detail"] == "模拟模式下只能选择目标已有的 GPU 设备"
     d = _detail(client, h_admin1, g["id"])
     assert d["n"] == 2 and d["slots"] is None
+
+    # 指定 CPU（大小写不敏感）可用：纯 CPU 旧目标转为显式槽位列表
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": " cpu "})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["CPU", "CPU", "CPU"] and body["n"] == 3
+    assert body["log"][0] == "调整槽位 2 → 3（新增 CPU）"
 
 
 def test_gpu_selected_device_requires_single_increase(client, h_admin1, app):
@@ -381,7 +426,7 @@ def test_gpu_selected_device_requires_single_increase(client, h_admin1, app):
     ):
         r = _patch(client, h_admin1, g["id"], body)
         assert r.status_code == 422, r.text
-        assert r.json()["detail"] == "指定 GPU 时一次只能增加一个槽位"
+        assert r.json()["detail"] == "指定设备时一次只能增加一个槽位"
     d = _detail(client, h_admin1, g["id"])
     assert d["slots"] == ["GPU 0", "GPU 1"] and d["n"] == 2
 
@@ -398,3 +443,206 @@ def test_gpu_sim_mode_selected_device_only_existing(client, h_admin1):
     assert r.status_code == 422, r.text
     assert r.json()["detail"] == "模拟模式下只能选择目标已有的 GPU 设备"
     assert _detail(client, h_admin1, g["id"])["slots"] == ["GPU 0", "GPU 2", "GPU 2"]
+
+# ---------------------------------------------------------------- 统一槽位模型：CPU 加 GPU / 混合增删 / 多槽位
+def test_cpu_legacy_goal_add_gpu_probed_env_makes_mixed(client, h_admin1, app):
+    project = create_project(client, h_admin1, name="CPU 加卡项目")
+    env_id = _make_env(client, h_admin1, app, max_parallel=6, probe=GPU_PROBE)
+    r = client.put(f"/api/v1/projects/{project['id']}/training-env", headers=h_admin1, json={"env_id": env_id})
+    assert r.status_code == 200, r.text
+    g = create_goal(client, h_admin1, project["id"], name="CPU 加卡目标", concurrency=2)
+    assert g["slots"] is None and g["n"] == 2
+
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["CPU", "CPU", "GPU 0"] and body["n"] == 3
+    assert body["log"][0] == "调整槽位 2 → 3（新增 GPU 0）"
+    usage = {d["device"]: d for d in body["device_usage"]}
+    assert usage["CPU"]["slots"] == 2 and usage["GPU 0"]["slots"] == 1
+
+    # 后续不指定设备自动增加：探测到 GPU 时优先未占用 GPU 1
+    body = _patch(client, h_admin1, g["id"], {"delta": 1}).json()
+    assert body["slots"] == ["CPU", "CPU", "GPU 0", "GPU 1"] and body["n"] == 4
+    assert body["log"][0] == "调整槽位 3 → 4（新增 GPU 1）"
+
+
+def test_mixed_slots_add_selected_cpu_gpu_and_remove_tail(client, h_admin1, app):
+    _, g = _gpu_project(
+        client, h_admin1, app, slots=["CPU", "GPU 0", "GPU 0"], probe=GPU3_PROBE, max_parallel=6,
+    )
+    assert g["n"] == 3 and g["slots"] == ["CPU", "GPU 0", "GPU 0"]
+
+    body = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 1"}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1"] and body["n"] == 4
+    assert body["log"][0] == "调整槽位 3 → 4（新增 GPU 1）"
+
+    body = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "cpu"}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1", "CPU"] and body["n"] == 5
+    assert body["log"][0] == "调整槽位 4 → 5（新增 CPU）"
+
+    # 同一张 GPU 可追加多个槽位
+    body = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1", "CPU", "GPU 0"] and body["n"] == 6
+    assert body["log"][0] == "调整槽位 5 → 6（新增 GPU 0）"
+
+    # 移除末尾 GPU 0
+    body = _patch(client, h_admin1, g["id"], {"delta": -1}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1", "CPU"] and body["n"] == 5
+    assert body["log"][0] == "调整槽位 6 → 5（移除 GPU 0）"
+
+    # 移除末尾 CPU：前序 GPU 槽位与序号保留
+    body = _patch(client, h_admin1, g["id"], {"delta": -1}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1"] and body["n"] == 4
+    assert body["log"][0] == "调整槽位 5 → 4（移除 CPU）"
+
+    # 自动选卡：未占用的探测 GPU 2 优先
+    body = _patch(client, h_admin1, g["id"], {"delta": 1}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "GPU 1", "GPU 2"] and body["n"] == 5
+    assert body["log"][0] == "调整槽位 4 → 5（新增 GPU 2）"
+
+
+def test_mixed_slots_limits_cpu_and_gpu_409(client, h_admin1, app):
+    _, g = _gpu_project(client, h_admin1, app, slots=["CPU", "GPU 0"], max_parallel=2, probe=GPU_PROBE)
+    body = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "CPU"}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "CPU"] and body["n"] == 3
+
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "CPU"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "CPU 槽位数不能超过上限 2（当前 2 个）"
+
+    # 同一张 GPU 可多槽位，但 GPU 总数受 slot_max 限制
+    body = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"}).json()
+    assert body["slots"] == ["CPU", "GPU 0", "CPU", "GPU 0"] and body["n"] == 4
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 1"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "GPU 槽位数不能超过运行环境上限 2（当前 2 个，最多可加到 2 个）"
+
+    # CPU 与 GPU 都到上限后，自动增加 409
+    r = _patch(client, h_admin1, g["id"], {"delta": 1})
+    assert r.status_code == 409, r.text
+    assert "槽位数已达上限" in r.json()["detail"]
+    d = _detail(client, h_admin1, g["id"])
+    assert d["slots"] == ["CPU", "GPU 0", "CPU", "GPU 0"] and d["n"] == 4
+
+def test_mixed_remove_tail_guard_running_and_held(client, h_admin1, app):
+    p = create_project(client, h_admin1, name="混合槽位保护项目")
+    g = create_goal(client, h_admin1, p["id"], name="混合槽位保护目标", slots=["GPU 0", "CPU"])
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=goal.serial + 1, kind=0,
+            slot=2, device="CPU", state="running", remote_status="运行中",
+        ))
+        db.commit()
+
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "槽位 2 上有运行中的实验，请先停止后再减少槽位"
+    assert _detail(client, h_admin1, g["id"])["slots"] == ["GPU 0", "CPU"]
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.held = [2]
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 409, r.text
+    assert "冻结槽位存在时不能调整并发" in r.json()["detail"]
+
+    # 解冻并停止末尾槽位的运行中实验后：减少末尾 CPU 成功，前序 GPU 保留
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.held = []
+        for exp in db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all():
+            exp.state = "interrupted"
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["GPU 0"] and body["n"] == 1
+    assert body["log"][0] == "调整槽位 2 → 1（移除 CPU）"
+
+
+def test_mixed_slots_dispatch_uses_slot_devices(client, h_admin1):
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="混合派发项目")
+    slots = ["CPU", "GPU 0", "CPU", "GPU 0"]
+    g = create_goal(client, h_admin1, p["id"], name="混合派发目标", slots=slots)
+    r = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    live = sorted(body["live"], key=lambda x: x["slot"])
+    assert [x["slot"] for x in live] == [1, 2, 3, 4]
+    assert [x["device"] for x in live] == slots
+    assert body["n"] == 4
+
+
+# ---------------------------------------------------------------- 统一槽位模型：create_goal 混合 slots
+def test_create_goal_mixed_slots_allows_cpu_and_repeated_gpu(client, h_admin1, app):
+    project = create_project(client, h_admin1, name="混合创建项目")
+    env_id = _make_env(client, h_admin1, app, max_parallel=6, probe=GPU3_PROBE)
+    r = client.put(f"/api/v1/projects/{project['id']}/training-env", headers=h_admin1, json={"env_id": env_id})
+    assert r.status_code == 200, r.text
+
+    g = create_goal(
+        client, h_admin1, project["id"], name="混合创建目标",
+        slots=["CPU", "GPU 0", "GPU 0", "cpu", "GPU 2"],
+    )
+    assert g["n"] == 5 and g["slots"] == ["CPU", "GPU 0", "GPU 0", "CPU", "GPU 2"]
+    assert g["n"] == len(g["slots"])
+    assert g["max_concurrency"] == 12
+
+    opts = _detail(client, h_admin1, g["id"])["slot_options"]
+    assert opts == [
+        {"device": "CPU", "index": None, "name": "", "label": "CPU", "slots": 2, "kind": "cpu"},
+        {
+            "device": "GPU 0", "index": 0, "name": "NVIDIA A100-SXM4-80GB",
+            "label": "GPU 0 · NVIDIA A100-SXM4-80GB", "slots": 2, "kind": "gpu",
+        },
+        {
+            "device": "GPU 1", "index": 1, "name": "NVIDIA H100 PCIe",
+            "label": "GPU 1 · NVIDIA H100 PCIe", "slots": 0, "kind": "gpu",
+        },
+        {
+            "device": "GPU 2", "index": 2, "name": "NVIDIA L40S",
+            "label": "GPU 2 · NVIDIA L40S", "slots": 1, "kind": "gpu",
+        },
+    ]
+
+
+def test_create_goal_mixed_slots_validates_limits_and_probe_range(client, h_admin1, app):
+    project = create_project(client, h_admin1, name="混合校验项目")
+    env_id = _make_env(client, h_admin1, app, max_parallel=2, probe=GPU_PROBE)
+    r = client.put(f"/api/v1/projects/{project['id']}/training-env", headers=h_admin1, json={"env_id": env_id})
+    assert r.status_code == 200, r.text
+
+    def post_slots(slots, project_id=None):
+        return client.post("/api/v1/goals", headers=h_admin1, json={
+            "project_id": project_id or project["id"], "name": "混合校验目标",
+            "target": [96, None, None], "tests": [["基准测试集", "/data/test"]],
+            "concurrency": 2, "slots": slots,
+        })
+
+    r = post_slots(["GPU 2"])
+    assert r.status_code == 422 and r.json()["detail"] == "所选 GPU 不在运行环境可用 GPU 范围内"
+    r = post_slots(["CPU", "CPU", "CPU"])
+    assert r.status_code == 422 and r.json()["detail"] == "CPU 槽位数不能超过运行环境上限 2"
+    r = post_slots(["GPU 0", "GPU 1", "GPU 0"])
+    assert r.status_code == 422 and r.json()["detail"] == "GPU 并发槽位不能超过运行环境上限 2"
+    r = post_slots(["CPU", "TPU 0"])
+    assert r.status_code == 422 and r.json()["detail"] == "设备槽位格式应为 CPU 或 GPU 编号"
+
+    r = post_slots(["CPU", "GPU 0", "GPU 0"])
+    assert r.status_code == 200, r.text
+    assert r.json()["slots"] == ["CPU", "GPU 0", "GPU 0"] and r.json()["n"] == 3
+    r = post_slots(["CPU", "GPU 0", "GPU 1"])
+    assert r.status_code == 200, r.text
+    assert r.json()["slots"] == ["CPU", "GPU 0", "GPU 1"] and r.json()["max_concurrency"] == 4
+
+    # 未绑定环境：不虚构探测范围，但总数不超过 50；允许 CPU 与重复 GPU 混合
+    p2 = create_project(client, h_admin1, name="混合未绑定项目")
+    r = post_slots(["CPU"] * 51, p2["id"])
+    assert r.status_code == 422 and r.json()["detail"] == "槽位总数不能超过 50"
+    r = post_slots(["CPU", "GPU 0", "GPU 0", "CPU"], p2["id"])
+    assert r.status_code == 200, r.text
+    assert r.json()["slots"] == ["CPU", "GPU 0", "GPU 0", "CPU"] and r.json()["n"] == 4
