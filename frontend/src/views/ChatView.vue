@@ -365,6 +365,21 @@
           </div>
           <p v-if="compactError" class="failure-box" role="alert" data-testid="chat-compact-error">{{ compactError }}</p>
           <small v-if="sending" class="queue-hint" data-testid="chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
+          <ChatInputOverlays
+            :mention-open="chatMentionOpen"
+            :mention-items="chatMentionItems"
+            :mention-index="chatMentionIndex"
+            :command-open="chatCommandOpen"
+            :command-items="chatCommandItems"
+            :command-index="chatCommandIndex"
+            :help-open="chatHelpOpen"
+            :help-commands="chatHelpCommands"
+            @select-mention="selectChatMention"
+            @hover-mention="setChatMentionIndex"
+            @select-command="selectChatCommand"
+            @hover-command="setChatCommandIndex"
+            @close-help="closeChatHelp"
+          />
           <textarea
             ref="inputRef"
             v-model="input"
@@ -745,6 +760,8 @@ import { parseAskPayload, type AskQuestion } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useChatInput, type ChatCommand } from '../utils/useChatInput'
+import ChatInputOverlays from '../components/ChatInputOverlays.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -872,6 +889,78 @@ const exportError = ref('')
 let exportSeq = 0
 const threadRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+
+/* ---------- 输入框体验原语：草稿 / 历史 / @ 提及 / / 命令 / Esc 停止 ---------- */
+
+const stopDraftBusy = ref(false)
+
+/** 草稿对话停止当前回合（预留接口 POST /projects/chat-drafts/{id}/stop；后端未实现时 404/405 优雅降级） */
+async function stopDraftFromInput() {
+  const d = draft.value
+  if (!d || pageLocked.value || stopDraftBusy.value) return
+  if (!sending.value && !d.generating) {
+    ElMessage.info('当前没有进行中的回合')
+    return
+  }
+  const draftId = d.id
+  stopDraftBusy.value = true
+  try {
+    const res = await api.post<{ ok?: boolean; active?: boolean }>(`/projects/chat-drafts/${draftId}/stop`, {
+      reason_code: 'other',
+      reason_label: '用户主动停止',
+      note: '',
+    })
+    if (!draft.value || draft.value.id !== draftId) return
+    if (res && res.active === false) ElMessage.info('本轮已经结束，无需停止')
+    else ElMessage.success('已请求停止')
+  } catch (e) {
+    const status = Number((e as any)?.status)
+    if (status === 404 || status === 405) {
+      // 后端尚未实现停止接口：不改动现有生成态，仅提示
+      ElMessage.warning('当前对话暂不支持停止')
+    } else {
+      ElMessage.error(errText(e))
+    }
+  } finally {
+    stopDraftBusy.value = false
+  }
+}
+
+const draftChatCommands: ChatCommand[] = [
+  { name: 'compact', description: '压缩较早的对话上下文（调用手动压缩接口）', run: () => compactContext() },
+  { name: 'export', description: '导出当前对话为 Markdown', run: () => exportDraft() },
+  { name: 'stop', description: '停止当前回合生成', run: () => stopDraftFromInput() },
+]
+
+const {
+  mentionOpen: chatMentionOpen,
+  mentionItems: chatMentionItems,
+  mentionIndex: chatMentionIndex,
+  selectMention: selectChatMention,
+  setMentionIndex: setChatMentionIndex,
+  commandOpen: chatCommandOpen,
+  commandItems: chatCommandItems,
+  commandIndex: chatCommandIndex,
+  selectCommand: selectChatCommand,
+  setCommandIndex: setChatCommandIndex,
+  helpOpen: chatHelpOpen,
+  helpCommands: chatHelpCommands,
+  closeHelp: closeChatHelp,
+  recordHistory: recordInputHistory,
+  clearDraft: clearChatInputDraft,
+  onKeydown: onChatInputKeydown,
+} = useChatInput({
+  kind: 'draft',
+  id: () => draft.value?.id,
+  input,
+  textarea: inputRef,
+  // 草稿对话暂无可靠的提及数据源：输入 @ 不弹面板（不伪造数据）
+  mentions: () => [],
+  commands: draftChatCommands,
+  locked: () => pageLocked.value,
+  send: () => send(),
+  stop: () => stopDraftFromInput(),
+})
 
 // 运行环境列表与草稿环境绑定保存状态
 const envs = ref<TrainingEnv[]>([])
@@ -1632,11 +1721,8 @@ async function load() {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (pageLocked.value) return
-  if (e.key === 'Enter' && !e.shiftKey && !(e as any).isComposing) {
-    e.preventDefault()
-    send()
-  }
+  // 统一交给 useChatInput：弹层拦截 → Esc 退出历史/停止 → ↑↓ 历史 → Enter 发送（Shift+Enter 换行、isComposing 保护）
+  onChatInputKeydown(e)
 }
 
 function stopThinkingTimer() {
@@ -1965,6 +2051,7 @@ async function queueMessage(text: string) {
 async function send() {
   const text = input.value.trim()
   if (!text || !draft.value || pageLocked.value) return
+  recordInputHistory(text)
   if (sending.value) {
     await queueMessage(text)
     return
@@ -1974,6 +2061,7 @@ async function send() {
     answers.value = []
   }
   input.value = ''
+  clearChatInputDraft()
   await submitTurn({ text }, text)
   inputRef.value?.focus()
 }

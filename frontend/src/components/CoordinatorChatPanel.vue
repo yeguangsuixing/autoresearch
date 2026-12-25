@@ -531,9 +531,25 @@
         <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
         <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
       </div>
+      <ChatInputOverlays
+        :mention-open="chatMentionOpen"
+        :mention-items="chatMentionItems"
+        :mention-index="chatMentionIndex"
+        :command-open="chatCommandOpen"
+        :command-items="chatCommandItems"
+        :command-index="chatCommandIndex"
+        :help-open="chatHelpOpen"
+        :help-commands="chatHelpCommands"
+        @select-mention="selectChatMention"
+        @hover-mention="setChatMentionIndex"
+        @select-command="selectChatCommand"
+        @hover-command="setChatCommandIndex"
+        @close-help="closeChatHelp"
+      />
       <div v-if="goalMine" class="composer composer-with-send" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
         <div class="composer-input-wrap">
           <textarea
+            ref="chatInputRef"
             v-model="chatInput"
             data-testid="goal-chat-input"
             rows="2"
@@ -660,6 +676,8 @@ import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useChatInput, type ChatCommand, type ChatMention } from '../utils/useChatInput'
+import ChatInputOverlays from './ChatInputOverlays.vue'
 import { subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
 import { useUiStore } from '../stores/ui'
@@ -678,8 +696,11 @@ const props = withDefaults(
     winKey?: string
     /** 工具栏（摘要/搜索/工具/提示词/压缩/导出）要 Teleport 到的窗口标题栏容器 id */
     headerTargetId?: string
+    /** 可被 `@` 提及的实验（由宿主页面按当前目标提供；缺省不弹提及面板） */
+    mentionExperiments?: { serial?: number | null; title?: string; kind_name?: string; status?: string; metrics?: (number | null)[] | null }[]
   }>(),
   {
+    mentionExperiments: () => [],
     sessionId: null,
     projectId: null,
     sessionTitle: '',
@@ -948,6 +969,80 @@ const chatAgentMissingText = computed(() =>
 )
 
 const chatInput = ref('')
+const chatInputRef = ref<HTMLTextAreaElement | null>(null)
+
+/* ---------- 输入框体验原语：草稿 / 历史 / @ 提及 / / 命令 / Esc 停止 ---------- */
+
+/** 当前目标实验作为 `@` 提及候选：只读宿主传入的数据，无数据时不弹面板 */
+const chatMentions = computed<ChatMention[]>(() => {
+  const list = Array.isArray(props.mentionExperiments) ? props.mentionExperiments : []
+  const out: ChatMention[] = []
+  for (const e of list) {
+    const serial = Number(e?.serial)
+    if (!Number.isInteger(serial) || serial <= 0) continue
+    const parts: string[] = []
+    if (e.title) parts.push(String(e.title))
+    if (e.kind_name) parts.push(String(e.kind_name))
+    if (e.status) parts.push(String(e.status))
+    out.push({
+      key: `exp-${serial}`,
+      title: `EXP-${serial}`,
+      detail: parts.join(' · '),
+      insert: `@EXP-${serial}`,
+      keywords: `exp-${serial} exp${serial} ${serial}`,
+    })
+  }
+  return out
+})
+
+/** 协调者对话 Esc 停止：快捷停止当前会话回合并弹出停止原因框（复用 confirmStop / 停止原因记录） */
+async function stopCoordinatorFromInput() {
+  const gid = runGid
+  if (!gid) return
+  // 协调者已有停止原因弹窗：直接打开，由用户确认原因后走现有 coordinator/stop 接口
+  if (stopOpen.value) return
+  openStopDialog()
+}
+
+const coordinatorChatCommands: ChatCommand[] = [
+  { name: 'compact', description: '压缩当前会话较早的对话上下文', run: () => compactCoordinatorContext() },
+  { name: 'export', description: '导出当前会话对话为 Markdown', run: () => exportChat() },
+  { name: 'stop', description: '停止当前回合（弹出停止原因确认）', run: () => stopCoordinatorFromInput() },
+]
+
+const {
+  mentionOpen: chatMentionOpen,
+  mentionItems: chatMentionItems,
+  mentionIndex: chatMentionIndex,
+  selectMention: selectChatMention,
+  setMentionIndex: setChatMentionIndex,
+  commandOpen: chatCommandOpen,
+  commandItems: chatCommandItems,
+  commandIndex: chatCommandIndex,
+  selectCommand: selectChatCommand,
+  setCommandIndex: setChatCommandIndex,
+  helpOpen: chatHelpOpen,
+  helpCommands: chatHelpCommands,
+  closeHelp: closeChatHelp,
+  recordHistory: recordChatHistory,
+  clearDraft: clearChatInputDraft,
+  onKeydown: onChatInputKeydown,
+} = useChatInput({
+  kind: 'coordinator',
+  // 协调者按「目标 + 会话」分草稿/历史；默认会话无 id（0）时退化为仅目标
+  id: () => {
+    const gid = Number(props.goalId)
+    if (!Number.isInteger(gid) || gid <= 0) return ''
+    const sid = sessionArg(props.sessionId)
+    return sid !== undefined ? `${gid}.${sid}` : String(gid)
+  },
+  input: chatInput,
+  textarea: chatInputRef,
+  mentions: () => chatMentions.value,
+  commands: coordinatorChatCommands,
+  send: () => sendChat(),
+  stop: () => stopCoordinatorFromInput(),
+})
 const chatSending = ref(false)
 const chatStopping = ref(false)
 const stopOpen = ref(false)
@@ -1715,10 +1810,8 @@ function refreshChatSilently() {
 }
 
 function onChatKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    sendChat()
-  }
+  // 统一交给 useChatInput：弹层拦截 → Esc 退出历史/停止 → ↑↓ 历史 → Enter 发送（Shift+Enter 换行、isComposing 保护）
+  onChatInputKeydown(e)
 }
 
 function clearChatQueuedFlags() {
@@ -1883,6 +1976,7 @@ async function sendChat() {
   if (!gid) return
   const text = chatInput.value.trim()
   if (!text) return
+  recordChatHistory(text)
   // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
   if (chatQuestion.value) clearChatQuestion()
   emit('activity')
@@ -1905,12 +1999,14 @@ async function queueChatMessage(text: string) {
     if (!stillCurrent(gid)) return
     if (res?.active) {
       chatInput.value = ''
+      clearChatInputDraft()
       chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [], pending: true, queued: true }]
       scrollChat()
       return
     }
     // 当前没有进行中的轮次：回退为普通流式发送
     chatInput.value = ''
+    clearChatInputDraft()
     await submitChat(text)
   } catch (e) {
     if (unmounted) return
@@ -2018,6 +2114,7 @@ async function submitChat(text: string) {
   const gid = runGid
   if (!gid) return
   chatInput.value = ''
+  clearChatInputDraft()
   await runChatStream(gid, `/coordinator/messages/stream`, { text }, {
     appendUserText: text,
     onTransportError: () => {
