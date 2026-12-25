@@ -796,13 +796,16 @@ def _ensure_gpu_device_available(slots: list[str], opts: dict, device: str) -> N
         raise HTTPException(status_code=422, detail="模拟模式下只能选择目标已有的 GPU 设备")
 
 
-def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
+def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> dict | None:
     """GPU 目标增删槽位（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；返回是否有变化。
 
     增加：未指定 device 时按 `_gpu_append_device` 选卡，指定时只允许加一个槽位并直接追加该卡；
     不得超过运行环境 slot_max；减少：只从末尾移除，已有槽位设备与序号不变，只校验 ≥1 与被移除槽位无在途/冻结。
+    无变化返回 None；有变化返回 {"old", "new", "slots", "changed"}（changed 为新增或移除的设备列表）；
+    不在此处改写 goal，由调用方先登记【槽位调整】通知再落库。
     """
     slots = [str(s) for s in (goal.slots or [])]
+    old_slots = list(slots)
     cur = len(slots)
     if "n" in payload:
         try:
@@ -820,7 +823,7 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
         if new != cur + 1:
             raise HTTPException(status_code=422, detail="指定 GPU 时一次只能增加一个槽位")
     if new == cur:
-        return False
+        return None
     if new < 1:
         raise HTTPException(status_code=422, detail="GPU 目标至少保留 1 个槽位")
     if new > cur:
@@ -842,15 +845,12 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
                 picked = _gpu_append_device(slots, opts)
                 slots.append(picked)
                 added.append(picked)
-        goal.slots = slots
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
-    else:
-        _gpu_removed_slots_guard(db, goal, new)
-        removed = slots[new:]
-        goal.slots = slots[:new]
-        _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
-    goal.n = new
-    return True
+        return {"old": cur, "new": new, "slots": slots, "changed": added}
+    _gpu_removed_slots_guard(db, goal, new)
+    removed = old_slots[new:]
+    _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
+    return {"old": cur, "new": new, "slots": old_slots[:new], "changed": removed}
 
 
 def _adjust_cpu_concurrency(goal: Goal, payload: dict) -> bool:
@@ -874,9 +874,55 @@ def _adjust_cpu_concurrency(goal: Goal, payload: dict) -> bool:
     return True
 
 
+def _slot_devices_summary(slots) -> str:
+    """按 slots 计数展示设备占用：GPU 0×2、GPU 1×1（顺序按首次出现）。"""
+    counts: dict[str, int] = {}
+    for label in slots or []:
+        key = str(label)
+        counts[key] = counts.get(key, 0) + 1
+    return "、".join(f"{k}×{v}" for k, v in counts.items()) or "无"
+
+
+def _slot_change_text(gpu: bool, old: int, new: int, slots: list, added: list, removed: list) -> str:
+    """所有者增减槽位 / 调整并发后发给协调者对话的【槽位调整】事件正文。"""
+    from app.services.notices import SLOT_CHANGE_PREFIX
+
+    if gpu:
+        detail = _slot_devices_summary(slots)
+        if new > old:
+            return (f"{SLOT_CHANGE_PREFIX}所有者新增槽位：共 {new} 个槽位（{detail}），"
+                    f"{old} → {new}；新增 {'、'.join(added) or '无'}。"
+                    "如需利用新槽位请按方向派发实验")
+        return (f"{SLOT_CHANGE_PREFIX}所有者减少槽位：共 {new} 个槽位（{detail}），"
+                f"{old} → {new}；已移除 {'、'.join(removed) or '无'}；"
+                "被移除槽位上的运行中实验已停止或本来空闲")
+    verb = "增加" if new > old else "减少"
+    return f"{SLOT_CHANGE_PREFIX}所有者{verb}并发：{old} → {new}（当前共 {new} 个并发槽位）"
+
+
+def _slot_change_event(old: int, new: int, gpu: bool, slots: list, added: list, removed: list) -> dict:
+    """goal.slots.changed 事件载荷：delta、新槽位数、本次变动的设备与调整后设备汇总。"""
+    payload: dict = {"delta": new - old, "n": new, "old_n": old}
+    if gpu:
+        payload.update({
+            "device": added[-1] if added else (removed[0] if removed else None),
+            "added": list(added),
+            "removed": list(removed),
+            "devices": _slot_devices_summary(slots),
+            "slots": list(slots),
+        })
+    else:
+        payload["device"] = "CPU"
+    return payload
+
+
 @with_goal_lock
 def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
-    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。"""
+    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。
+
+    真正发生变化时给协调者对话写一条【槽位调整】事件（研究中「排队中」，否则「仅记录」），
+    并发布 goal.slots.changed 供前端刷新；notices.collect 不再为同一变化补通用通知。
+    """
     goal = get_owned_goal(db, user, goal_id)
     _ensure_no_pending(goal)
     if goal.held:
@@ -886,13 +932,43 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
         raise _transition_error(goal, "调整槽位" if gpu else "调整并发")
     if not gpu and payload.get("device") is not None:
         raise HTTPException(status_code=422, detail="CPU 目标不能指定 GPU，请直接调整并发")
-    changed = _adjust_gpu_slots(db, goal, payload) if gpu else _adjust_cpu_concurrency(goal, payload)
-    if not changed:
-        return goal
+    from app.services import notices as notices_svc
+
+    old_slots = [str(s) for s in (goal.slots or [])]
+    old_n = goal.n
+    if gpu:
+        changes = _adjust_gpu_slots(db, goal, payload)
+        if changes is None:
+            return goal
+        old, new = changes["old"], changes["new"]
+        new_slots = list(changes["slots"])
+        added = list(changes["changed"]) if new > old else []
+        removed = list(changes["changed"]) if new < old else []
+    else:
+        if not _adjust_cpu_concurrency(goal, payload) or goal.n == old_n:
+            return goal
+        old, new = old_n, goal.n
+        new_slots = old_slots
+        added, removed = [], []
+    # 先登记【槽位调整】通知，再改写 goal.slots / goal.n：notices.collect 依据 db.info 标记跳过
+    # 同一目标的通用「目标状态…并发…冻结…」通知；若 state/held 同时变化，collect 仍照常写通用通知
+    db.add(CoordinatorNotice(
+        goal_id=goal.id,
+        firm_id=goal.firm_id,
+        state="排队中" if goal.state == "研究中" else "仅记录",
+        text=_slot_change_text(gpu, old, new, new_slots, added, removed),
+    ))
+    db.info[notices_svc.SLOT_NOTICE_MARK] = goal.id
+    if gpu:
+        goal.slots = new_slots
+    goal.n = new
     if goal.state == "研究中":
         fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     db.commit()
+    db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
     _publish(goal.firm_id, "goal.updated", goal.id)
+    _publish(goal.firm_id, "goal.slots.changed", goal.id,
+             _slot_change_event(old, new, gpu, new_slots, added, removed))
     return goal
 
 
