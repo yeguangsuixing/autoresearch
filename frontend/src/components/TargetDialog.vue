@@ -97,18 +97,21 @@
             <b>计算资源</b>
             <small class="muted res-env" data-testid="target-env-info">{{ envInfo }}</small>
           </div>
-          <select v-if="canUseGpu" v-model="mode" class="res-mode" data-testid="resource-mode" aria-label="资源类型">
-            <option value="CPU">CPU 并发</option>
-            <option value="GPU">GPU 显卡</option>
-          </select>
         </div>
 
         <div class="res-fields">
-          <label v-if="mode === 'CPU' || !canUseGpu" class="res-field">
-            <span class="res-label">并发实验数</span>
+          <label class="res-field">
+            <span class="res-label">{{ canUseGpu ? 'CPU 槽位数' : '并发实验数' }}</span>
             <span class="res-control">
-              <input v-model.number="concurrency" class="res-input" type="number" min="1" :max="cpuMax" data-testid="target-concurrency" />
-              <small class="muted">上限 {{ cpuMax }}</small>
+              <input
+                v-model.number="cpuSlots"
+                class="res-input"
+                type="number"
+                :min="canUseGpu ? 0 : 1"
+                :max="cpuMax"
+                data-testid="target-concurrency"
+              />
+              <small class="muted">上限 {{ cpuMax }}<template v-if="canUseGpu">；可设 0 表示只用 GPU</template></small>
             </span>
           </label>
           <label class="res-field">
@@ -122,24 +125,24 @@
           </label>
         </div>
 
-        <div v-if="canUseGpu && mode === 'GPU'" class="res-gpus" data-testid="target-gpu-list">
+        <div v-if="canUseGpu" class="res-gpus" data-testid="target-gpu-list">
           <div v-for="g in gpuList" :key="g.index" class="gpu-card" :class="{ on: gpuUse[g.index] }">
             <label class="gpu-toggle">
               <input v-model="gpuUse[g.index]" type="checkbox" :data-testid="'gpu-use-' + g.index" />
               <span class="gpu-name" :title="g.label">{{ g.label }}</span>
             </label>
-            <label class="gpu-limit">
+            <label class="gpu-limit" :title="gpuUse[g.index] ? '该 GPU 的槽位数，设为 0 表示不使用' : '勾选后可为该 GPU 分配多个槽位'">
               <span class="muted">每卡</span>
               <input
                 v-model.number="gpuLimit[g.index]"
                 class="res-input sm"
                 type="number"
-                min="1"
+                min="0"
                 :max="slotMax"
                 :disabled="!gpuUse[g.index]"
                 :data-testid="'gpu-limit-' + g.index"
               />
-              <span class="muted">个</span>
+              <span class="muted">槽</span>
             </label>
           </div>
         </div>
@@ -209,8 +212,7 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'crea
 const name = ref('')
 const requirements = ref<ReqDraft[]>([])
 const selectedTests = ref<string[]>([])
-const mode = ref<'CPU' | 'GPU'>('CPU')
-const concurrency = ref(4)
+const cpuSlots = ref(0)
 const repeats = ref(1)
 const gpuUse = reactive<Record<number, boolean>>({})
 const gpuLimit = reactive<Record<number, number>>({})
@@ -245,10 +247,12 @@ const cpuMax = computed(() => (isSsh.value ? Math.max(1, Number(ro.value?.cpu_ma
 const slotMax = computed(() => (isSsh.value ? Math.max(1, Number(ro.value?.slot_max) || 50) : 0))
 const gpuList = computed<GpuRow[]>(() => {
   if (!isSsh.value) return []
-  return sshGpus.value.map((g) => ({
-    index: Number(g.index),
-    label: String(g.label || (g.name ? `${g.name}` : `GPU ${g.index}`)),
-  }))
+  return sshGpus.value
+    .map((g) => ({
+      index: Number(g.index),
+      label: String(g.label || (g.name ? `${g.name}` : `GPU ${g.index}`)),
+    }))
+    .sort((a, b) => a.index - b.index)
 })
 
 const envInfo = computed(() => {
@@ -272,37 +276,38 @@ const resourceNote = computed(() => {
   return ''
 })
 
-const slots = computed(() => {
-  const out: string[] = []
-  if (mode.value !== 'GPU') return out
+/** 当前资源规划：CPU 槽位数 + 各 GPU 槽位数（混合槽位，每张 GPU 可多槽） */
+const slotPlan = computed(() => {
+  const cpu = Math.max(0, Math.floor(Number(cpuSlots.value) || 0))
+  const gpus: { index: number; count: number }[] = []
+  let gpuTotal = 0
   for (const g of gpuList.value) {
-    if (!gpuUse[g.index]) continue
-    const lim = Math.max(1, Math.floor(Number(gpuLimit[g.index]) || 1))
-    for (let k = 0; k < lim; k++) out.push(`GPU ${g.index}`)
+    const count = gpuUse[g.index] ? Math.max(0, Math.floor(Number(gpuLimit[g.index]) || 0)) : 0
+    if (count > 0) {
+      gpus.push({ index: g.index, count })
+      gpuTotal += count
+    }
   }
-  return out
+  return { cpu, gpus, gpuTotal, total: cpu + gpuTotal }
 })
+
+const overCpu = computed(() => isSsh.value && slotPlan.value.cpu > cpuMax.value)
+const overGpu = computed(() => isSsh.value && slotPlan.value.gpuTotal > slotMax.value)
+
 const totalText = computed(() => {
-  if (mode.value === 'GPU') {
-    const names = [...new Set(slots.value)]
-    const detail = names.map((d) => d + '×' + slots.value.filter((x) => x === d).length).join('，') || '未选择显卡'
-    let s = `合计 ${slots.value.length} 个槽位（${detail}）`
-    if (isSsh.value && slots.value.length > slotMax.value) s += ` · 超过运行环境上限 ${slotMax.value}`
-    return s
-  }
-  let s = `合计 ${concurrency.value} 个并发槽位`
-  if (isSsh.value && Number(concurrency.value) > cpuMax.value) s += ` · 超过运行环境上限 ${cpuMax.value}`
+  const { cpu, gpus, total } = slotPlan.value
+  const parts: string[] = []
+  if (cpu > 0) parts.push(`CPU×${cpu}`)
+  for (const g of gpus) parts.push(`GPU ${g.index}×${g.count}`)
+  const detail = parts.length ? parts.join('，') : '未选择设备'
+  let s = `合计 ${total} 个槽位（${detail}）`
+  if (overCpu.value) s += ` · 超过运行环境上限 ${cpuMax.value}`
+  if (overGpu.value) s += ` · 超过运行环境上限 ${slotMax.value}`
   return s
 })
 
 /** 是否超出运行环境上限：用于合计条高亮告警 */
-const overLimit = computed(() =>
-  isSsh.value
-    ? mode.value === 'GPU'
-      ? slots.value.length > slotMax.value
-      : Number(concurrency.value) > cpuMax.value
-    : false,
-)
+const overLimit = computed(() => overCpu.value || overGpu.value)
 
 /* ---------- 目标要求构建 ---------- */
 
@@ -527,27 +532,38 @@ function initResource(prev: PreviousGoal | null | undefined) {
     gpuUse[g.index] = false
     gpuLimit[g.index] = defLimit
   }
-  const prevSlots = prev?.slots && prev.slots.length ? prev.slots : null
-  if (prevSlots && canUseGpu.value) {
-    mode.value = 'GPU'
+  repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
+  const prevSlots = prev && Array.isArray(prev.slots) && prev.slots.length ? prev.slots : null
+  if (prevSlots) {
+    // 混合槽位回填：CPU 槽位数 = "CPU" 出现次数；每张 GPU 槽位数 = "GPU <n>" 出现次数
+    const cpuCount = prevSlots.filter((x) => x === 'CPU').length
     for (const g of gpuList.value) {
-      const n = prevSlots.filter((s) => s === `GPU ${g.index}`).length
+      const n = prevSlots.filter((x) => x === `GPU ${g.index}`).length
       gpuUse[g.index] = n > 0
       gpuLimit[g.index] = n > 0 ? n : defLimit
     }
-  } else {
-    mode.value = 'CPU'
-    repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
-    const rawConc = prev ? Number(prev.concurrency ?? prev.n ?? 4) : 4
+    let cpu = Math.max(0, Math.min(cpuMax.value, cpuCount))
+    if (!canUseGpu.value && cpu < 1) {
+      // 当前环境不可用 GPU 但旧目标全是 GPU 槽位：退回旧并发字段兜底
+      const rawConc = Number(prev!.concurrency ?? prev!.n ?? 1)
+      const wanted = Number.isFinite(rawConc) && rawConc >= 1 ? Math.floor(rawConc) : 1
+      cpu = Math.max(1, Math.min(cpuMax.value, wanted))
+    }
+    cpuSlots.value = cpu
+  } else if (prev) {
+    // 旧数据 slots=null：concurrency / n 作为 CPU 槽位数
+    const rawConc = Number(prev.concurrency ?? prev.n ?? 4)
     const wanted = Number.isFinite(rawConc) && rawConc >= 1 ? Math.floor(rawConc) : 4
-    const base = ssh && prev ? Math.min(wanted, cpuMax.value) : ssh ? Math.min(4, cpuMax.value) : wanted
-    concurrency.value = Math.max(1, Math.min(cpuMax.value, base))
+    cpuSlots.value = ssh ? Math.max(1, Math.min(cpuMax.value, wanted)) : wanted
+  } else if (canUseGpu.value) {
+    // 新建且环境可用 GPU：默认不占用 CPU，用户按需勾选 GPU / 设置 CPU 槽位
+    cpuSlots.value = 0
+  } else {
+    cpuSlots.value = ssh ? Math.min(4, cpuMax.value) : 4
   }
-  if (!canUseGpu.value) mode.value = 'CPU'
 }
 
-watch(
-  () => [props.modelValue, props.project, props.previousGoal],
+watch(  () => [props.modelValue, props.project, props.previousGoal],
   ([open]) => {
     if (!open || !props.project) return
     error.value = ''
@@ -667,36 +683,53 @@ async function submit() {
   const payload: any = { name: name.value, target, tests, repeats: Math.max(1, Math.min(5, Number(repeats.value) || 1)) }
   if (condPayload.length) payload.conditions = condPayload
 
-  if (mode.value === 'GPU') {
-    if (!canUseGpu.value) {
-      error.value = '当前运行环境不可使用 GPU，请改用 CPU 并发'
+  // 统一提交混合槽位数组（元素为 "CPU" 或 "GPU <n>"，可重复）
+  let cpuCount = 0
+  if (ssh) {
+    const rawCpu = Number(cpuSlots.value)
+    const minCpu = canUseGpu.value ? 0 : 1
+    if (!Number.isFinite(rawCpu) || !Number.isInteger(rawCpu) || rawCpu < minCpu) {
+      error.value = minCpu === 0 ? 'CPU 槽位数必须为不小于 0 的整数' : '并发实验数必须为不小于 1 的整数'
       return
     }
-    if (!slots.value.length) {
-      error.value = '请至少选择一张显卡并设置每卡并发'
+    if (rawCpu > cpuMax.value) {
+      error.value = `并发数不能超过运行环境上限 ${cpuMax.value}`
       return
     }
-    if (ssh && slots.value.length > slotMax.value) {
-      error.value = `GPU 并发槽位不能超过运行环境上限 ${slotMax.value}`
-      return
-    }
-    payload.slots = slots.value
+    cpuCount = rawCpu
   } else {
-    const conc = Number(concurrency.value)
-    if (ssh) {
-      if (!Number.isFinite(conc) || !Number.isInteger(conc) || conc < 1) {
-        error.value = '并发实验数必须为不小于 1 的整数'
-        return
-      }
-      if (conc > cpuMax.value) {
-        error.value = `并发数不能超过运行环境上限 ${cpuMax.value}`
-        return
-      }
-      payload.concurrency = conc
-    } else {
-      payload.concurrency = Math.max(1, Math.min(50, Math.floor(conc) || 1))
+    const rawCpu = Number(cpuSlots.value)
+    cpuCount = Math.max(1, Math.min(50, Math.floor(rawCpu) || 1))
+  }
+
+  const gpuCounts: { index: number; count: number }[] = []
+  let gpuTotal = 0
+  for (const g of gpuList.value) {
+    if (!gpuUse[g.index]) continue
+    const raw = Number(gpuLimit[g.index])
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
+      error.value = `GPU ${g.index} 的槽位数必须为不小于 0 的整数`
+      return
+    }
+    if (raw > 0) {
+      gpuCounts.push({ index: g.index, count: raw })
+      gpuTotal += raw
     }
   }
+  if (ssh && gpuTotal > slotMax.value) {
+    error.value = `GPU 并发槽位不能超过运行环境上限 ${slotMax.value}`
+    return
+  }
+  const totalSlots = cpuCount + gpuTotal
+  if (totalSlots < 1) {
+    error.value = '请至少设置 1 个 CPU 槽位或 1 个 GPU 槽位'
+    return
+  }
+  gpuCounts.sort((a, b) => a.index - b.index)
+  payload.slots = [
+    ...Array.from({ length: cpuCount }, () => 'CPU'),
+    ...gpuCounts.flatMap((g) => Array.from({ length: g.count }, () => `GPU ${g.index}`)),
+  ]
 
   saving.value = true
   try {

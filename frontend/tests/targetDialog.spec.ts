@@ -316,7 +316,8 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     ])
     expect(payload.tests.map((t: TestItem) => t[0])).toContain('唤醒测试集A')
     expect(payload.tests.map((t: TestItem) => t[0])).toContain('误唤醒测试集X')
-    expect(payload.concurrency).toBe(4)
+    expect(payload.concurrency).toBeUndefined()
+    expect(payload.slots).toEqual(['CPU', 'CPU', 'CPU', 'CPU'])
   })
 
   it('空列表提示与校验；全部整体清空后仅条件仍可提交', async () => {
@@ -441,8 +442,8 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await missing.find('[data-testid="req-value-0"]').setValue('95')
     await submitForm(missing)
     const payload = vi.mocked(api.post).mock.calls[0][1]
-    expect(payload.slots).toBeUndefined()
-    expect(payload.concurrency).toBe(4)
+    expect(payload.slots).toEqual(['CPU', 'CPU', 'CPU', 'CPU'])
+    expect(payload.concurrency).toBeUndefined()
 
     const undefinedRo = mountDialog({ project: wakeProject({ resource_options: undefined }) })
     expect(undefinedRo.find('[data-testid="target-env-info"]').text()).not.toContain('模拟模式')
@@ -472,8 +473,8 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await wrapper.find('[data-testid="target-concurrency"]').setValue('6')
     await submitForm(wrapper)
     const payload = vi.mocked(api.post).mock.calls[0][1]
-    expect(payload.slots).toBeUndefined()
-    expect(payload.concurrency).toBe(6)
+    expect(payload.slots).toEqual(['CPU', 'CPU', 'CPU', 'CPU', 'CPU', 'CPU'])
+    expect(payload.concurrency).toBeUndefined()
   })
 
   it('新建目标不预填假目标值；metric_defs 缺失时按真实 metric_names 计数且方向显示中性', async () => {
@@ -519,7 +520,9 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(wrapper.find('[data-testid="target-resource-note"]').exists()).toBe(false)
     await wrapper.find('[data-testid="target-name"]').setValue('SSH 目标')
     await wrapper.find('[data-testid="req-value-0"]').setValue('95')
-    await wrapper.find('[data-testid="resource-mode"]').setValue('GPU')
+    // 不再有 CPU / GPU 单选：GPU 列表与 CPU 槽位数同时可见
+    expect(wrapper.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="target-concurrency"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="gpu-use-1"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="gpu-use-2"]').exists()).toBe(false)
@@ -530,6 +533,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await wrapper.find('[data-testid="gpu-use-1"]').setValue(true)
     await wrapper.find('[data-testid="gpu-limit-1"]').setValue('1')
     expect(wrapper.find('[data-testid="target-total"]').text()).toContain('超过运行环境上限 2')
+    expect(wrapper.find('[data-testid="target-total"]').classes()).toContain('warn')
     await submitForm(wrapper)
     expect(wrapper.find('[data-testid="target-error"]').text()).toBe('GPU 并发槽位不能超过运行环境上限 2')
     expect(api.post).not.toHaveBeenCalled()
@@ -542,6 +546,135 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(payload.concurrency).toBeUndefined()
   })
 
+  it('混合槽位：GPU 0 每卡 2 槽 + CPU 2 → slots 为 ["CPU","CPU","GPU 0","GPU 0"]', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [
+        { index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' },
+        { index: 1, name: 'RTX 4090', label: 'GPU 1 · RTX 4090' },
+      ],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 4,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    await wrapper.find('[data-testid="target-name"]').setValue('混合目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
+    // 新建且环境有 GPU：默认 0 个 CPU 槽位、不勾选任何 GPU
+    expect((wrapper.find('[data-testid="target-concurrency"]').element as HTMLInputElement).value).toBe('0')
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('2')
+    await wrapper.find('[data-testid="gpu-use-0"]').setValue(true)
+    await wrapper.find('[data-testid="gpu-limit-0"]').setValue('2')
+    expect((wrapper.find('[data-testid="gpu-limit-1"]').element as HTMLInputElement).disabled).toBe(true)
+    const total = wrapper.find('[data-testid="target-total"]').text()
+    expect(total).toContain('合计 4 个槽位')
+    expect(total).toContain('CPU×2')
+    expect(total).toContain('GPU 0×2')
+    expect(wrapper.find('[data-testid="target-total"]').classes()).not.toContain('warn')
+
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const [path, payload] = vi.mocked(api.post).mock.calls[0]
+    expect(path).toBe('/goals')
+    expect(payload.slots).toEqual(['CPU', 'CPU', 'GPU 0', 'GPU 0'])
+    expect(payload.concurrency).toBeUndefined()
+  })
+
+  it('新建目标全 CPU 2 槽 → slots 为两个 CPU；CPU 槽位数为 0 且未选 GPU 时报错', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [{ index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' }],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 4,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    await wrapper.find('[data-testid="target-name"]').setValue('纯 CPU 目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toBe('请至少设置 1 个 CPU 槽位或 1 个 GPU 槽位')
+    expect(api.post).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('2')
+    await submitForm(wrapper)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(api.post).mock.calls[0][1]
+    expect(payload.slots).toEqual(['CPU', 'CPU'])
+    expect(payload.concurrency).toBeUndefined()
+  })
+
+  it('ssh 模式 CPU 槽位数超过 cpu_max 时报错；超限合计条高亮', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [{ index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' }],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 4,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }) })
+    await wrapper.find('[data-testid="target-name"]').setValue('超限目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
+    await wrapper.find('[data-testid="target-concurrency"]').setValue('5')
+    expect(wrapper.find('[data-testid="target-total"]').text()).toContain('超过运行环境上限 4')
+    expect(wrapper.find('[data-testid="target-total"]').classes()).toContain('warn')
+    await submitForm(wrapper)
+    expect(wrapper.find('[data-testid="target-error"]').text()).toBe('并发数不能超过运行环境上限 4')
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('修订目标回填混合槽位（CPU 计数 + 每张 GPU 计数）', async () => {
+    const resource: ResourceOptions = {
+      mode: 'ssh',
+      env_id: 3,
+      env_name: 'A100 训练机',
+      max_parallel: 2,
+      probed: true,
+      cpu_count: 16,
+      gpus: [
+        { index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090' },
+        { index: 1, name: 'RTX 4090', label: 'GPU 1 · RTX 4090' },
+      ],
+      has_gpu: true,
+      cpu_max: 4,
+      slot_max: 6,
+    }
+    const prev = {
+      id: 9,
+      name: '混合原目标',
+      target: [95, null],
+      tests: [WAKE_TESTS[1]],
+      slots: ['CPU', 'CPU', 'GPU 0', 'GPU 0', 'GPU 0', 'GPU 1'],
+      n: 6,
+    }
+    const wrapper = mountDialog({ project: wakeProject({ resource_options: resource }), previousGoal: prev })
+    expect((wrapper.find('[data-testid="target-concurrency"]').element as HTMLInputElement).value).toBe('2')
+    expect((wrapper.find('[data-testid="gpu-use-0"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="gpu-limit-0"]').element as HTMLInputElement).value).toBe('3')
+    expect((wrapper.find('[data-testid="gpu-use-1"]').element as HTMLInputElement).checked).toBe(true)
+    expect((wrapper.find('[data-testid="gpu-limit-1"]').element as HTMLInputElement).value).toBe('1')
+    expect(wrapper.find('[data-testid="target-total"]').text()).toContain('合计 6 个槽位')
+
+    await submitForm(wrapper)
+    const [path, payload] = vi.mocked(api.post).mock.calls[0]
+    expect(path).toBe('/goals/9/revise')
+    expect(payload.slots).toEqual(['CPU', 'CPU', 'GPU 0', 'GPU 0', 'GPU 0', 'GPU 1'])
+    expect(payload.concurrency).toBeUndefined()
+  })
   it('ssh CPU 并发超过 cpu_max 时报错；未探测到 GPU 时仅显示 CPU 并发', async () => {
     const resource: ResourceOptions = {
       mode: 'ssh',
@@ -560,6 +693,7 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(wrapper.find('[data-testid="gpu-use-0"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="target-resource-note"]').text()).toContain('未探测到 GPU')
     expect(wrapper.find('[data-testid="target-concurrency"]').attributes('max')).toBe('6')
+    expect(wrapper.find('[data-testid="target-concurrency"]').attributes('min')).toBe('1')
     await wrapper.find('[data-testid="target-name"]').setValue('CPU 目标')
     await wrapper.find('[data-testid="req-value-0"]').setValue('95')
     await wrapper.find('[data-testid="target-concurrency"]').setValue('8')
@@ -570,9 +704,9 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await wrapper.find('[data-testid="target-concurrency"]').setValue('3')
     await submitForm(wrapper)
     expect(api.post).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(api.post).mock.calls[0][1].concurrency).toBe(3)
+    expect(vi.mocked(api.post).mock.calls[0][1].slots).toEqual(['CPU', 'CPU', 'CPU'])
+    expect(vi.mocked(api.post).mock.calls[0][1].concurrency).toBeUndefined()
   })
-
   it('ssh 未探测时隐藏 GPU 选项并提示先测试连接', async () => {
     const resource: ResourceOptions = {
       mode: 'ssh',
@@ -632,9 +766,11 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect((wrapper.find('[data-testid="req-test-1"]').element as HTMLSelectElement).value).toBe('唤醒测试集A')
     expect(wrapper.find('[data-testid="req-preview-1"]').text()).toBe('唤醒测试集A 唤醒率 ≥ 95%')
     expect((wrapper.find('[data-testid="target-test-1"]').element as HTMLInputElement).checked).toBe(true)
-    expect((wrapper.find('[data-testid="resource-mode"]').element as HTMLSelectElement).value).toBe('GPU')
+    expect(wrapper.find('[data-testid="resource-mode"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="target-concurrency"]').element as HTMLInputElement).value).toBe('0')
     expect((wrapper.find('[data-testid="gpu-use-0"]').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.find('[data-testid="gpu-limit-0"]').element as HTMLInputElement).value).toBe('2')
+    expect((wrapper.find('[data-testid="gpu-use-1"]').element as HTMLInputElement).checked).toBe(false)
 
     await submitForm(wrapper)
     const [path, payload] = vi.mocked(api.post).mock.calls[0]

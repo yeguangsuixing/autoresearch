@@ -17,7 +17,7 @@ const props = withDefaults(
     canAdjust?: boolean
     /** 并发调整请求进行中：步进器按钮禁用 */
     busy?: boolean
-    /** 加槽时可选的 GPU 设备；CPU 目标为空数组，旧数据可能缺省 */
+    /** 加槽时可选的设备（CPU 与已探测 GPU 混合；旧数据可能缺省） */
     slotOptions?: SlotOption[]
   }>(),
   { unfreezingSlot: null, freezingSlot: null, canAdjust: false, busy: false, slotOptions: () => [] },
@@ -25,34 +25,60 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'unfreeze', slot: number): void
   (e: 'freeze', slot: number): void
-  /** CPU：并发 −/+ 直接发 changeConcurrency(±1)；GPU：＋直接 {delta:1} 或下拉选卡后 {delta:1, device} */
+  /** 无设备菜单时：{delta:±1}（±1 自动选卡/CPU）；下拉选定设备后：{delta:1, device} */
   (e: 'adjust', delta: number, device?: string): void
 }>()
 
-/** 目标是否按 GPU 槽位管理并发：slots 非空即视为槽位模式 */
-const hasSlotMode = computed(() => (props.goal.slots?.length ?? 0) > 0)
+/** 目标是否包含任意 GPU 槽位（混合槽位数组如 ["CPU","GPU 0"] 也算）：有 GPU 即按槽位管理并发 */
+const hasGpuSlot = computed(() => (props.goal.slots ?? []).some((s) => String(s).startsWith('GPU')))
 
-/** 步进器文案：槽位模式显示「槽位」，CPU 目标显示「并发」 */
-const concurrencyWord = computed(() => (hasSlotMode.value ? '槽位' : '并发'))
+/** 步进器文案：含 GPU 槽位显示「槽位」，纯 CPU 显示「并发」 */
+const concurrencyWord = computed(() => (hasGpuSlot.value ? '槽位' : '并发'))
 
 const concurrencyDecreaseTitle = computed(() =>
-  hasSlotMode.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
+  hasGpuSlot.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
 )
 
-/** GPU 目标且后端返回了可选设备时，加号改为下拉选择具体 GPU */
-const useGpuPicker = computed(() => hasSlotMode.value && props.slotOptions.length > 0)
+/** 后端返回了可选设备（CPU 与 GPU 混合列表）时，加号改为下拉选择具体设备；空数组时退回旧版直接加号 */
+const useDevicePicker = computed(() => props.slotOptions.length > 0)
 
-const concurrencyIncreaseTitle = computed(() => {
-  if (!hasSlotMode.value) return '增加并发'
-  return useGpuPicker.value ? '增加槽位（选择 GPU）' : '增加槽位（优先使用未占用 GPU）'
+/** 菜单项排序：CPU 在前，GPU 按序号升序 */
+const sortedSlotOptions = computed<SlotOption[]>(() => {
+  const isCpu = (o: SlotOption) => o.kind === 'cpu' || o.device === 'CPU'
+  return [...props.slotOptions].sort((a, b) => {
+    const ca = isCpu(a)
+    const cb = isCpu(b)
+    if (ca !== cb) return ca ? -1 : 1
+    if (ca && cb) return 0
+    const ia = a.index ?? Number(a.device.replace(/^GPU\s*/i, ''))
+    const ib = b.index ?? Number(b.device.replace(/^GPU\s*/i, ''))
+    return (Number.isFinite(ia) ? ia : 0) - (Number.isFinite(ib) ? ib : 0)
+  })
 })
 
-/** 下拉项的可读 data-testid：优先用 GPU 序号，缺省时退回设备名 */
+/** 菜单中可选设备的描述：CPU / GPU / GPU / CPU */
+const pickerDeviceDesc = computed(() => {
+  const hasCpu = props.slotOptions.some((o) => o.kind === 'cpu' || o.device === 'CPU')
+  const hasGpu = props.slotOptions.some((o) => o.kind === 'gpu' || String(o.device).startsWith('GPU'))
+  if (hasCpu && hasGpu) return 'GPU / CPU'
+  return hasCpu ? 'CPU' : 'GPU'
+})
+
+const concurrencyIncreaseTitle = computed(() => {
+  if (!hasGpuSlot.value) {
+    if (!useDevicePicker.value) return '增加并发'
+    return pickerDeviceDesc.value === 'CPU' ? '增加并发（选择 CPU）' : `增加并发（选择 ${pickerDeviceDesc.value}）`
+  }
+  if (!useDevicePicker.value) return '增加槽位（优先使用未占用 GPU）'
+  return `增加槽位（选择 ${pickerDeviceDesc.value}）`
+})
+
+/** 下拉项的可读 data-testid：优先用 GPU 序号，缺省时（CPU index=null）退回设备名 */
 function slotOptionTestId(opt: { device: string; index: number | null }) {
   return 'add-slot-' + (opt.index === null || opt.index === undefined ? opt.device : opt.index)
 }
 
-/** 下拉选中具体 GPU 后加一个槽位 */
+/** 下拉选中具体设备后追加一个槽位 */
 function onPickSlot(device: string) {
   if (props.busy) return
   emit('adjust', 1, device)
@@ -89,7 +115,7 @@ const rows = computed(() => {
           </button>
           <b data-testid="concurrency-value">{{ goal.n }}</b>
           <el-dropdown
-            v-if="useGpuPicker"
+            v-if="useDevicePicker"
             trigger="click"
             :disabled="busy"
             @command="onPickSlot"
@@ -100,7 +126,7 @@ const rows = computed(() => {
             <template #dropdown>
               <el-dropdown-menu data-testid="concurrency-gpu-menu">
                 <el-dropdown-item
-                  v-for="opt in slotOptions"
+                  v-for="opt in sortedSlotOptions"
                   :key="opt.device"
                   :command="opt.device"
                   :data-testid="slotOptionTestId(opt)"

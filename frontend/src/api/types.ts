@@ -103,6 +103,7 @@ export interface GoalSummary {
   desc: string
   version: number
   n: number
+  /** 混合槽位数组：每个元素是一个槽位，取值 "CPU" 或 "GPU <n>"，可重复（如 ["CPU","CPU","GPU 0","GPU 0"]）；null 表示旧数据（goal.n 个纯 CPU 槽位）。goal.n 始终等于槽位数 */
   slots: string[] | null
   tests: TestItem[]
   live_count: number
@@ -241,8 +242,8 @@ export interface ExperimentDTO {
 }
 
 export interface GoalDetail {
-  /** 加槽时可选的设备（由训练环境探测提供；CPU 目标为空数组，旧数据可能缺省） */
-  slot_options?: { device: string; index: number | null; name: string; label: string; slots: number }[]
+  /** 加槽时可选的设备列表：CPU 目标也包含 CPU 项，另含已探测 GPU 全量及现有槽位去重设备；旧数据可能缺省 */
+  slot_options?: { device: string; index: number | null; name: string; label: string; slots: number; kind?: 'cpu' | 'gpu' }[]
   slot_history?: { id: number; serial: number; slot: number; device: string | null; start: string | null; end: string | null; state: string; result: string | null }[]
   coordinator_events?: { id: number | string; text: string; created_at: string; serial: number | null }[]
   id: number
@@ -258,6 +259,7 @@ export interface GoalDetail {
   desc: string
   state: string
   n: number
+  /** 混合槽位数组：每个元素是一个槽位，取值 "CPU" 或 "GPU <n>"，可重复（如 ["CPU","CPU","GPU 0","GPU 0"]）；null 表示旧数据（goal.n 个纯 CPU 槽位）。goal.n 始终等于槽位数 */
   slots: string[] | null
   tests: TestItem[]
   dataset: { ver: number; rows: (string | number)[][] }

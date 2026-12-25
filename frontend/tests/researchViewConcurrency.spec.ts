@@ -247,6 +247,88 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     wrapper.unmount()
   })
 
+  it('混合槽位目标（CPU + GPU）显示「槽位」，下拉含 CPU 与 GPU，选 GPU 2 发 {delta:1, device:"GPU 2"}', async () => {
+    vi.mocked(api.patch).mockResolvedValue(
+      goalDetail({ n: 5, slots: ['CPU', 'CPU', 'GPU 0', 'GPU 0', 'GPU 2'] }),
+    )
+    const wrapper = mountViewWithRealDropdown(goalDetail({
+      n: 4,
+      slots: ['CPU', 'CPU', 'GPU 0', 'GPU 0'],
+      slot_options: [
+        { device: 'CPU', index: null, name: 'CPU', label: 'CPU', slots: 2, kind: 'cpu' },
+        { device: 'GPU 0', index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090', slots: 2, kind: 'gpu' },
+        { device: 'GPU 2', index: 2, name: 'RTX 4090', label: 'GPU 2 · RTX 4090', slots: 0, kind: 'gpu' },
+      ],
+    }))
+    await flushPromises()
+
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
+    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
+    expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('4')
+    const cards = wrapper.findAll('.slot-card')
+    expect(cards).toHaveLength(4)
+    expect(cards[0]!.text()).toContain('槽 1 · CPU')
+    expect(cards[2]!.text()).toContain('槽 3 · GPU 0')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加槽位（选择 GPU / CPU）')
+
+    await plus.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const menu = document.querySelector('[data-testid="concurrency-gpu-menu"]')
+    expect(menu).toBeTruthy()
+    const items = Array.from(document.querySelectorAll('[data-testid^="add-slot-"]'))
+    expect(items.map((el) => el.getAttribute('data-testid'))).toEqual(['add-slot-CPU', 'add-slot-0', 'add-slot-2'])
+    const cpuItem = document.querySelector('[data-testid="add-slot-CPU"]') as HTMLElement
+    expect(cpuItem.textContent).toContain('CPU')
+    expect(cpuItem.textContent).toContain('当前 2 槽')
+    const target = document.querySelector('[data-testid="add-slot-2"]') as HTMLElement
+    expect(target).toBeTruthy()
+    expect(target.textContent).toContain('GPU 2 · RTX 4090')
+    expect(target.textContent).toContain('当前 0 槽')
+
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1, device: 'GPU 2' })
+    expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('5')
+    wrapper.unmount()
+  })
+
+  it('纯 CPU 目标携带 slot_options（含 CPU 与 GPU）时，点加号下拉选 CPU 发 {delta:1, device:"CPU"}', async () => {
+    vi.mocked(api.patch).mockResolvedValue(goalDetail({ n: 3, slots: ['CPU', 'CPU', 'CPU'] }))
+    const wrapper = mountViewWithRealDropdown(goalDetail({
+      n: 2,
+      slots: null,
+      slot_options: [
+        { device: 'CPU', index: null, name: 'CPU', label: 'CPU', slots: 2, kind: 'cpu' },
+        { device: 'GPU 0', index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090', slots: 0, kind: 'gpu' },
+      ],
+    }))
+    await flushPromises()
+
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
+    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('并发')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加并发（选择 GPU / CPU）')
+
+    await plus.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const cpuItem = document.querySelector('[data-testid="add-slot-CPU"]') as HTMLElement
+    expect(cpuItem).toBeTruthy()
+    expect(cpuItem.textContent).toContain('当前 2 槽')
+    cpuItem.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1, device: 'CPU' })
+    expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('3')
+    wrapper.unmount()
+  })
   it('不属于当前用户或已归档/冻结/已结束的目标不显示步进器', async () => {
     for (const overrides of [
       { mine: false },

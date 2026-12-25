@@ -1,12 +1,15 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import GoalSlotPanel from '../src/components/GoalSlotPanel.vue'
 
 function render(
   overrides: Record<string, unknown> = {},
   props: { canAdjust?: boolean; busy?: boolean; slotOptions?: unknown[] } = {},
+  attach = false,
 ) {
   return mount(GoalSlotPanel, {
+    attachTo: attach ? document.body : undefined,
     props: {
       goal: {
         n: 3,
@@ -21,6 +24,33 @@ function render(
     },
   })
 }
+
+const MIXED_OPTIONS = [
+  { device: 'CPU', index: null, name: 'CPU', label: 'CPU', slots: 2, kind: 'cpu' },
+  { device: 'GPU 0', index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090', slots: 1, kind: 'gpu' },
+  { device: 'GPU 1', index: 1, name: 'RTX 4090', label: 'GPU 1 · RTX 4090', slots: 0, kind: 'gpu' },
+]
+
+/** 打开加号设备下拉并返回菜单元素（Element Plus 弹层挂在 body 上） */
+async function openSlotMenu(wrapper: ReturnType<typeof render>) {
+  await wrapper.find('[data-testid="concurrency-plus"]').trigger('click')
+  await flushPromises()
+  await nextTick()
+  const menu = document.querySelector('[data-testid="concurrency-gpu-menu"]')
+  expect(menu).toBeTruthy()
+  return menu as HTMLElement
+}
+
+async function pickSlot(testid: string) {
+  const el = document.querySelector(`[data-testid="${testid}"]`) as HTMLElement
+  expect(el).toBeTruthy()
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await flushPromises()
+}
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 
 describe('GoalSlotPanel', () => {
   it('为每个槽位渲染一张卡片，运行中的实验显示进度', () => {
@@ -116,5 +146,101 @@ describe('GoalSlotPanel', () => {
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
     expect(plus.attributes('aria-label')).toBe('增加槽位（选择 GPU）')
     expect(plus.attributes('title')).toBe('增加槽位（选择 GPU）')
+  })
+  it('混合槽位（CPU + GPU）菜单同时包含 CPU 与 GPU 项，显示当前槽数，选择后 emit adjust(1, device)', async () => {
+    const wrapper = render(
+      { n: 3, slots: ['CPU', 'CPU', 'GPU 0'] },
+      { slotOptions: MIXED_OPTIONS },
+      true,
+    )
+    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
+    expect(wrapper.findAll('.slot-card')[0]!.text()).toContain('槽 1 · CPU')
+    expect(wrapper.findAll('.slot-card')[2]!.text()).toContain('槽 3 · GPU 0')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加槽位（选择 GPU / CPU）')
+
+    await openSlotMenu(wrapper)
+    const items = Array.from(document.querySelectorAll('[data-testid^="add-slot-"]'))
+    expect(items.map((el) => el.getAttribute('data-testid'))).toEqual(['add-slot-CPU', 'add-slot-0', 'add-slot-1'])
+    const cpuItem = document.querySelector('[data-testid="add-slot-CPU"]') as HTMLElement
+    expect(cpuItem.textContent).toContain('CPU')
+    expect(cpuItem.textContent).toContain('当前 2 槽')
+    const gpu0 = document.querySelector('[data-testid="add-slot-0"]') as HTMLElement
+    expect(gpu0.textContent).toContain('GPU 0 · RTX 4090')
+    expect(gpu0.textContent).toContain('当前 1 槽')
+    const gpu1 = document.querySelector('[data-testid="add-slot-1"]') as HTMLElement
+    expect(gpu1.textContent).toContain('当前 0 槽')
+
+    await pickSlot('add-slot-CPU')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([1, 'CPU'])
+
+    await openSlotMenu(wrapper)
+    await pickSlot('add-slot-1')
+    expect(wrapper.emitted('adjust')?.[1]).toEqual([1, 'GPU 1'])
+    wrapper.unmount()
+  })
+
+  it('纯 CPU 目标且 slotOptions 含 CPU 时同样走下拉，选中 CPU 后 emit adjust(1, "CPU")', async () => {
+    const wrapper = render(
+      { n: 2, slots: null },
+      { slotOptions: MIXED_OPTIONS },
+      true,
+    )
+    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('并发')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加并发（选择 GPU / CPU）')
+
+    await openSlotMenu(wrapper)
+    const ids = Array.from(document.querySelectorAll('[data-testid^="add-slot-"]')).map((el) =>
+      el.getAttribute('data-testid'),
+    )
+    expect(ids).toEqual(['add-slot-CPU', 'add-slot-0', 'add-slot-1'])
+    const cpuItem = document.querySelector('[data-testid="add-slot-CPU"]') as HTMLElement
+    expect(cpuItem.textContent).toContain('CPU')
+    expect(cpuItem.textContent).toContain('当前 2 槽')
+
+    await pickSlot('add-slot-CPU')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([1, 'CPU'])
+    wrapper.unmount()
+  })
+
+  it('纯 CPU 目标且 slotOptions 只有 CPU 时，下拉文案为「增加并发（选择 CPU）」', async () => {
+    const wrapper = render(
+      { n: 2, slots: null },
+      { slotOptions: [{ device: 'CPU', index: null, name: 'CPU', label: 'CPU', slots: 2, kind: 'cpu' }] },
+      true,
+    )
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加并发（选择 CPU）')
+    await openSlotMenu(wrapper)
+    const ids = Array.from(document.querySelectorAll('[data-testid^="add-slot-"]')).map((el) =>
+      el.getAttribute('data-testid'),
+    )
+    expect(ids).toEqual(['add-slot-CPU'])
+    await pickSlot('add-slot-CPU')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([1, 'CPU'])
+    wrapper.unmount()
+  })
+
+  it('slotOptions 为空数组时加号不弹菜单，直接 emit adjust(1)', async () => {
+    const wrapper = render({ n: 2, slots: ['GPU 0'] }, { slotOptions: [] })
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加槽位（优先使用未占用 GPU）')
+    await plus.trigger('click')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([1])
+    expect(wrapper.find('[data-testid="concurrency-gpu-menu"]').exists()).toBe(false)
+  })
+
+  it('有 slotOptions 且 n<=1 时减号仍禁用；busy 时下拉加号禁用', async () => {
+    const wrapper = render(
+      { n: 1, slots: ['CPU'] },
+      { slotOptions: MIXED_OPTIONS },
+    )
+    expect(wrapper.find('[data-testid="concurrency-minus"]').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ busy: true })
+    expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-testid="concurrency-plus"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('adjust')).toBeUndefined()
   })
 })
