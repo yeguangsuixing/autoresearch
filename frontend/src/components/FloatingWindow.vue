@@ -502,6 +502,9 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
   contain: content;
+  /* 内容与窗口边框留出呼吸空间；聊天区内层滚动不受影响 */
+  padding: 12px 16px 14px;
+  box-sizing: border-box;
 }
 .fw-resize {
   position: absolute;
