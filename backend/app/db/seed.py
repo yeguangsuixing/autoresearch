@@ -54,7 +54,6 @@ def _seed_project(db: Session, owner: User, name: str, domain: int, share: bool,
         firm_id=owner.firm_id, project_id=project.id, config_version_id=ver.id, version=version, name=goal_name,
         target=target, n=n, slots=None, tests=copy.deepcopy(ver.tests), dataset=copy.deepcopy(ver.dataset),
         state="研究中", best=list(BASE[domain]), top=0, serial=0, log=[], guide="", held=[],
-        brief=prompts.build_prompt(db, owner.id, 2, {"项目": name, "目标": goal_name, "指标": NAMES[domain], "阈值": target, "测试": ver.tests, "并发": n, "设备": None}),
     )
     db.add(goal)
     db.flush()

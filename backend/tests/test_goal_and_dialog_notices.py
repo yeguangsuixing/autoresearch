@@ -1,13 +1,11 @@
-"""目标状态变化 / 战略与简报生成失败 / 对话异常接入用户通知的回归测试。
+"""目标状态变化 / 战略生成失败 / 对话异常接入用户通知的回归测试。
 
-覆盖：暂停 / 恢复 / 终止各发一次且冷却去重、战略失败、简报失败、
+覆盖：暂停 / 恢复 / 终止各发一次且冷却去重、战略失败、
 三类对话异常（截断 / 上下文超限 / 工具轮次）各发一次并按目标去重，
 以及通知写入异常不影响业务返回。
 """
 
 from __future__ import annotations
-
-import time
 
 import pytest
 from fastapi import HTTPException
@@ -15,7 +13,6 @@ from sqlalchemy import select
 
 from app.models import ConversationDraft, Goal, User, UserNotification
 from app.providers.llm import LLMError, empty_content_error
-from app.services import agent as agent_svc
 from app.services import chat_runtime, dialog_notices, sim, user_notifications
 from app.services import goals as goal_svc
 from app.services import research_director as rd
@@ -24,16 +21,6 @@ from tests.conftest import configure_agent, create_goal, create_project
 OWNER_EMAIL = "admin1@test.local"
 TOOL_ROUNDS_ERROR = "已达到工具调用轮次上限（8）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整"
 CONTEXT_ERROR = "上下文仍超出窗口：估算输入 9000 + 协议开销 200 + 输出预留 2000 > 窗口 8192。请调大上下文窗口、调小最大输出，或清理历史。"
-
-
-@pytest.fixture(autouse=True)
-def _isolate_goal_brief_jobs():
-    """后台简报任务表是模块级状态，按用例清空避免 goal id 复用时串状态。"""
-    with goal_svc._goal_brief_jobs_lock:
-        goal_svc._goal_brief_jobs.clear()
-    yield
-    with goal_svc._goal_brief_jobs_lock:
-        goal_svc._goal_brief_jobs.clear()
 
 
 def _owner(db) -> User:
@@ -52,17 +39,6 @@ def _set_state(app, goal_id: int, state: str) -> None:
     with app.state.session_factory() as db:
         db.get(Goal, goal_id).state = state
         db.commit()
-
-
-def _wait_brief(client, headers, goal_id: int, timeout: float = 10.0) -> dict:
-    deadline = time.time() + timeout
-    status: dict = {}
-    while time.time() < deadline:
-        status = client.get(f"/api/v1/goals/{goal_id}/brief/status", headers=headers).json()
-        if not status["running"]:
-            return status
-        time.sleep(0.05)
-    raise AssertionError(f"目标简报生成超时：{status}")
 
 
 # ---------------- 1. 目标状态变化 ----------------
@@ -192,39 +168,7 @@ def test_strategy_failure_notifies_once(client, h_admin1, app, monkeypatch):
     assert len(_notes(app, "strategy_failed")) == 1
 
 
-# ---------------- 3. 目标简报生成失败 ----------------
-def test_brief_failure_notifies_once(client, h_admin1, app, monkeypatch):
-    configure_agent(client, h_admin1)
-    project = create_project(client, h_admin1, name="简报失败通知项目")
-
-    def boom(db, user, ctx, *, settings, transport=None):
-        raise LLMError("简报模型失败：context length exceeded")
-
-    monkeypatch.setattr(agent_svc, "generate_goal_brief", boom)
-    app.state.settings.llm_agents_enabled = True
-    try:
-        goal = create_goal(client, h_admin1, project["id"], name="简报失败通知目标", concurrency=1)
-        status = _wait_brief(client, h_admin1, goal["id"])
-        assert status["error"], status
-
-        rows = _notes(app, "brief_failed")
-        assert len(rows) == 1
-        row = rows[0]
-        assert row.title == "目标简报生成失败" and row.severity == "warning"
-        assert "简报模型失败" in row.body and "重试" in row.body
-        assert row.link_path == f"/goals/{goal['id']}"
-        assert row.dedupe_key == f"brief_failed:{goal['id']}"
-
-        # 手动重试仍失败：一小时内冷却合并
-        r = client.post(f"/api/v1/goals/{goal['id']}/brief/generate", headers=h_admin1)
-        assert r.status_code == 200, r.text
-        assert _wait_brief(client, h_admin1, goal["id"])["error"]
-        assert len(_notes(app, "brief_failed")) == 1
-    finally:
-        app.state.settings.llm_agents_enabled = False
-
-
-# ---------------- 4. 对话异常 ----------------
+# ---------------- 3. 对话异常 ----------------
 def test_dialog_error_classification():
     assert dialog_notices.classify_dialog_error(empty_content_error("length").message) == dialog_notices.KIND_TRUNCATED
     assert dialog_notices.classify_dialog_error("输出被截断（finish_reason=length）") == dialog_notices.KIND_TRUNCATED
@@ -310,7 +254,7 @@ def _owner_id(app) -> int:
         return _owner(db).id
 
 
-# ---------------- 5. 通知异常不影响业务 ----------------
+# ---------------- 4. 通知异常不影响业务 ----------------
 def test_notification_failure_does_not_break_goal_state(client, h_admin1, app, monkeypatch):
     project = create_project(client, h_admin1, name="通知异常项目")
     goal = create_goal(client, h_admin1, project["id"], name="通知异常目标", concurrency=1)

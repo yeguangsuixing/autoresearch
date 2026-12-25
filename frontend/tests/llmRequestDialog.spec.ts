@@ -110,8 +110,8 @@ describe('LlmRequestDialog', () => {
   })
 
   it('支持自定义空态文案', () => {
-    const wrapper = mountDialog({ emptyText: '暂无首轮请求记录（旧目标未记录）' })
-    expect(wrapper.find('[data-testid="llm-request-empty"]').text()).toBe('暂无首轮请求记录（旧目标未记录）')
+    const wrapper = mountDialog({ emptyText: '暂无自定义请求记录' })
+    expect(wrapper.find('[data-testid="llm-request-empty"]').text()).toBe('暂无自定义请求记录')
     wrapper.unmount()
   })
 

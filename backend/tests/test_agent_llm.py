@@ -1215,39 +1215,33 @@ def test_draft_context_auto_compaction(client, h_admin1, app, install_llm, enabl
     assert sum(1 for m in main if m["role"] in ("user", "assistant")) == 2  # 2 条历史（本轮用户消息已在其中）
 
 
-def test_goal_brief_uses_llm_and_errors_without_fallback(client, h_admin1, app, install_llm):
+def test_create_goal_has_no_brief_and_does_not_call_llm(client, h_admin1, app, install_llm):
+    """目标简报已移除：建目标不调用模型，响应不含 brief / prompt_snapshot / brief_generating。"""
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="目标简报项目")  # 角色默认关闭 → 内置助手建项
+    p = create_project(client, h_admin1, name="目标简报移除项目")
     app.state.settings.llm_agents_enabled = True
     try:
-        seen: list[str] = []
+        calls: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            prompt = _prompt_of(request)
-            seen.append(prompt)
-            return httpx.Response(200, json=chat_body("可验收目标：准确率 ≥ 96%。\n缺失信息：无。"))
+            calls.append(_prompt_of(request))
+            return httpx.Response(200, json=chat_body("不应被调用"))
 
         install_llm(handler)
-        g = create_goal(client, h_admin1, p["id"], name="简报目标", target=[96, None, None])
-        assert g["brief"].startswith("可验收目标：准确率 ≥ 96%")
-        assert "【新建目标】" in seen[0] and "你是测试公共规则" in seen[0] and "简报目标" in seen[0]
+        g = create_goal(client, h_admin1, p["id"], name="无简报目标", target=[96, None, None])
+        assert calls == []
+        for key in ("brief", "prompt_snapshot", "brief_generating"):
+            assert key not in g, key
         with app.state.session_factory() as db:
             from app.models import AgentRun
 
-            run = db.scalars(select(AgentRun).where(AgentRun.kind == "goal_brief")).all()[-1]
-            assert run.status == "ok" and run.model == "orbit-demo" and run.result["brief"].startswith("可验收目标")
-
-        # 上游失败 → 创建目标直接 502 报错（带具体错误），不再降级为模板简报，也不留下目标
-        install_llm(lambda request: httpx.Response(500, json={"error": {"message": "boom"}}))
-        r = client.post(
-            "/api/v1/goals", headers=h_admin1,
-            json={"project_id": p["id"], "name": "简报失败目标", "target": [96, None, None],
-                  "tests": [["基准测试集", "/data/test"]], "concurrency": 1},
-        )
-        assert r.status_code == 502
-        assert "Agent 调用失败" in r.json()["detail"] and "boom" in r.json()["detail"]
-        detail = client.get(f"/api/v1/projects/{p['id']}", headers=h_admin1).json()
-        assert all(x["name"] != "简报失败目标" for x in detail["goals"])
+            runs = db.scalars(
+                select(AgentRun).where(AgentRun.goal_id == g["id"], AgentRun.kind == "goal_brief")
+            ).all()
+            assert runs == []
+        # 已移除的简报路由不再存在
+        assert client.get(f"/api/v1/goals/{g['id']}/brief/status", headers=h_admin1).status_code == 404
+        assert client.post(f"/api/v1/goals/{g['id']}/brief/generate", headers=h_admin1).status_code == 404
     finally:
         app.state.settings.llm_agents_enabled = False
 
@@ -1480,7 +1474,7 @@ def test_roles_disabled_keeps_builtin_templates(client, h_admin1, install_llm):
     install_llm(handler)
     p = create_project(client, h_admin1, name="关闭角色项目")
     g = create_goal(client, h_admin1, p["id"], name="关闭角色目标", target=[96, None, None], concurrency=1)
-    assert "【新建目标】" in g["brief"]
+    assert "brief" not in g
     detail = client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1).json()
     assert "协调者指派" not in detail["log"][0] and "Agent 规划" not in detail["live"][0]["prompt_snapshot"]
     assert calls == []

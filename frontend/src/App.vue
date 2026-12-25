@@ -8,7 +8,17 @@
       <button class="primary" data-testid="update-reload" @click="reloadForUpdate">点击刷新</button>
     </div>
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">◉</span><span class="brand-name">Orbit</span></div>
+      <div class="brand">
+        <span class="brand-mark">◉</span><span class="brand-name">Orbit</span>
+        <button
+          class="nav-toggle side-toggle"
+          data-testid="nav-collapse-toggle-side"
+          :aria-label="navCollapsed ? '展开菜单' : '折叠菜单'"
+          :aria-expanded="!navCollapsed"
+          :title="navCollapsed ? '展开菜单' : '折叠菜单'"
+          @click="toggleNavCollapsed"
+        >{{ navCollapsed ? '»' : '☰' }}</button>
+      </div>
       <div class="brand-sub">自主研究平台</div>
       <nav>
         <button
@@ -863,6 +873,20 @@ async function logout() {
 </script>
 
 <style scoped>
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.side-toggle {
+  margin-left: auto;
+  width: 26px;
+  height: 24px;
+  font-size: 13px;
+}
+.shell.nav-collapsed .side-toggle {
+  margin: 0 auto;
+}
 .topbar-left {
   display: flex;
   align-items: center;

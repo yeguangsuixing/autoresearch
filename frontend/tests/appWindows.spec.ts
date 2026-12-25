@@ -208,3 +208,25 @@ describe('App 顶栏窗口坞', () => {
     expect(wrapper.find('[data-testid="window-dock"]').exists()).toBe(false)
   })
 })
+
+describe('侧栏左上角折叠入口', () => {
+  it('侧栏品牌区也有折叠按钮，点击与顶栏按钮效果一致', async () => {
+    setViewport(1400)
+    const { wrapper } = await mountApp()
+    const shell = wrapper.find('.shell')
+    expect(shell.classes()).not.toContain('nav-collapsed')
+
+    const side = wrapper.find('[data-testid="nav-collapse-toggle-side"]')
+    expect(side.exists()).toBe(true)
+    expect(side.attributes('aria-expanded')).toBe('true')
+
+    await side.trigger('click')
+    expect(shell.classes()).toContain('nav-collapsed')
+    expect(wrapper.find('[data-testid="nav-collapse-toggle-side"]').attributes('aria-expanded')).toBe('false')
+    expect(window.localStorage.getItem(NAV_KEY)).toBe('1')
+
+    await wrapper.find('[data-testid="nav-collapse-toggle-side"]').trigger('click')
+    expect(shell.classes()).not.toContain('nav-collapsed')
+    expect(window.localStorage.getItem(NAV_KEY)).toBe('0')
+  })
+})

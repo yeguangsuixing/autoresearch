@@ -111,6 +111,9 @@ const displayBounds = computed<FloatingBounds>(() => {
   return fitBounds(base)
 })
 
+/** 浮动窗口基准层级：高于顶栏(15)、页面标签栏(14)与侧边栏(20)，低于报告/评审等模态(2000+)。 */
+const WINDOW_Z_BASE = 800
+
 const rootStyle = computed<CSSProperties>(() => {
   if (isCompact.value) {
     return {
@@ -118,7 +121,7 @@ const rootStyle = computed<CSSProperties>(() => {
       top: '0px',
       width: '100vw',
       height: '100vh',
-      zIndex: meta.value?.z ?? 1,
+      zIndex: WINDOW_Z_BASE + (meta.value?.z ?? 1),
     }
   }
   const b = displayBounds.value
@@ -127,7 +130,7 @@ const rootStyle = computed<CSSProperties>(() => {
     top: `${b.y}px`,
     width: `${b.width}px`,
     height: `${b.height}px`,
-    zIndex: meta.value?.z ?? 1,
+    zIndex: WINDOW_Z_BASE + (meta.value?.z ?? 1),
   }
 })
 

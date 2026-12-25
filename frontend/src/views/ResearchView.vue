@@ -179,22 +179,59 @@
         :min-height="420"
       >
         <template #header-actions>
-          <button
-            type="button"
-            class="small"
-            data-testid="goal-chat-summary-btn"
-            :aria-expanded="chatSummaryOpen"
-            :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
-            @click="toggleChatSummary"
-          >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
-          <button
-            type="button"
-            class="small"
-            data-testid="goal-chat-export"
-            :disabled="!canExportChat"
-            :title="chatExportTitle"
-            @click="exportChat"
-          >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
+          <div class="chat-header-actions">
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-summary-btn"
+              :aria-expanded="chatSummaryOpen"
+              :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
+              @click="toggleChatSummary"
+            >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-search-toggle"
+              :aria-expanded="chatSearchOpen"
+              :title="chatSearchOpen ? '收起对话搜索' : '搜索对话内容'"
+              @click="toggleChatPanel('search')"
+            >搜索</button>
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-tools-toggle"
+              :aria-expanded="chatToolsOpen"
+              :disabled="!chatTools.length"
+              :title="chatTools.length ? (chatToolsOpen ? '收起工具清单' : '查看可用工具清单') : '暂无可用工具'"
+              @click="toggleChatPanel('tools')"
+            >工具</button>
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-prompt-toggle"
+              :aria-expanded="chatPromptOpen"
+              :disabled="!chatPrompt.trim()"
+              :title="chatPrompt.trim() ? (chatPromptOpen ? '收起系统提示词' : '查看系统提示词') : '暂无系统提示词'"
+              @click="toggleChatPanel('prompt')"
+            >提示词</button>
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-compression-toggle"
+              :aria-expanded="chatCompressionOpen"
+              :disabled="!chatCompression && !chatContext"
+              :title="!chatCompression && !chatContext ? '暂无压缩信息' : (chatCompressionOpen ? '收起压缩情况' : '查看压缩情况')"
+              @click="toggleChatPanel('compression')"
+            >压缩</button>
+            <button
+              type="button"
+              class="small chat-header-btn"
+              data-testid="goal-chat-export"
+              :disabled="!canExportChat"
+              :title="chatExportTitle"
+              @click="exportChat"
+            >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
+          </div>
         </template>
         <div id="goal-conversation" class="conversation" data-testid="goal-chat-tab">
           <div
@@ -220,18 +257,7 @@
               </template>
             </template>
           </div>
-          <div v-if="!chatLoading" class="chat-first-request" data-testid="goal-chat-first-request">
-            <span class="chat-first-request-ico" aria-hidden="true">ℹ</span>
-            <span class="chat-first-request-label">首轮请求（目标简报生成）</span>
-            <button
-              type="button"
-              class="small chat-first-request-btn"
-              data-testid="goal-chat-first-request-info"
-              title="查看首轮目标简报生成的 LLM 请求"
-              @click="openGoalBriefLlmRequests"
-            >查看</button>
-          </div>
-          <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
+          <div v-if="chatMessages.length && chatSearchOpen" class="chat-search" data-testid="goal-chat-search">
             <div class="chat-search-bar">
               <input
                 v-model="chatSearchInput"
@@ -256,14 +282,51 @@
               </li>
             </ul>
           </div>
-          <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
-            <details v-if="chatTools.length" data-testid="goal-chat-tools">
-              <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
-              <ToolList :tools="chatTools" />
-            </details>
-            <details v-if="chatPrompt.trim()" data-testid="goal-chat-system-prompt">
-              <summary>系统提示词</summary>
-              <pre>{{ chatPrompt }}</pre>
+          <div v-if="chatToolsOpen && chatTools.length" class="chat-info chat-info-panel" data-testid="goal-chat-tools">
+            <div class="chat-info-head">
+              <span>可用工具（{{ chatTools.length }}） · 工具清单</span>
+              <button type="button" class="small" title="收起工具清单" @click="toggleChatPanel('tools')">收起</button>
+            </div>
+            <ToolList :tools="chatTools" />
+          </div>
+          <div v-if="chatPromptOpen && chatPrompt.trim()" :key="goal?.id" class="chat-info chat-info-panel" data-testid="goal-chat-system-prompt">
+            <div class="chat-info-head">
+              <span>系统提示词</span>
+              <button type="button" class="small" title="收起系统提示词" @click="toggleChatPanel('prompt')">收起</button>
+            </div>
+            <pre>{{ chatPrompt }}</pre>
+          </div>
+          <div v-if="chatCompressionOpen && (chatCompression || chatContext)" class="coord-compression chat-info-panel" data-testid="goal-chat-compression">
+            <div class="coord-compression-head">
+              <b>压缩情况</b>
+              <span
+                v-if="chatCompression"
+                class="coord-compression-status"
+                :class="[
+                  { compacted: chatCompression.compacted },
+                  'context-level-' + chatContextWarning.level,
+                ]"
+                :title="chatContextWarning.text || undefined"
+                data-testid="goal-chat-compression-status"
+              >{{ chatCompressionText }}</span>
+              <span v-else class="muted" data-testid="goal-chat-compression-status">暂无压缩信息</span>
+              <button
+                type="button"
+                class="small"
+                data-testid="goal-chat-compact-btn"
+                :disabled="chatCompacting || !chatContext"
+                title="把较早的消息压缩为摘要，保留最近若干条原文"
+                @click="confirmCompactCoordinatorContext"
+              >{{ chatCompacting ? '压缩中…' : '立即压缩' }}</button>
+            </div>
+            <details
+              v-if="chatCompression && (chatCompression.compacted || chatCompressionSummary)"
+              class="coord-compression-details"
+              data-testid="goal-chat-compression-summary"
+            >
+              <summary>查看压缩摘要</summary>
+              <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
+              <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
             </details>
           </div>
           <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
@@ -565,38 +628,16 @@
           <div v-if="editError && editSaving === false && editingMsgId === null" class="failure-box" role="alert" data-testid="goal-chat-edit-error" style="margin-top: 8px">{{ editError }}</div>
           <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
           <div v-if="chatExportError" class="failure-box" role="alert" data-testid="goal-chat-export-error" style="margin-top: 8px">{{ chatExportError }}</div>
-          <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
+          <div v-if="chatContext" class="coord-metrics" data-testid="goal-chat-metrics">
             <ContextMeter
-              v-if="chatContext"
               :usage="chatContext"
+              :collapsed="!chatContextOpen"
               :compacting="chatCompacting"
               confirm-compact
               compact-test-id="context-compact-btn"
               @compact="compactCoordinatorContext"
+              @toggle="chatContextOpen = !chatContextOpen"
             />
-            <div v-if="chatCompression" class="coord-compression" data-testid="goal-chat-compression">
-              <div class="coord-compression-head">
-                <b>压缩情况</b>
-                <span
-                  class="coord-compression-status"
-                  :class="[
-                    { compacted: chatCompression.compacted },
-                    'context-level-' + chatContextWarning.level,
-                  ]"
-                  :title="chatContextWarning.text || undefined"
-                  data-testid="goal-chat-compression-status"
-                >{{ chatCompressionText }}</span>
-              </div>
-              <details
-                v-if="chatCompression.compacted || chatCompressionSummary"
-                class="coord-compression-details"
-                data-testid="goal-chat-compression-summary"
-              >
-                <summary>查看压缩摘要</summary>
-                <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
-                <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
-              </details>
-            </div>
           </div>
           <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
             <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
@@ -604,14 +645,11 @@
             <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
           </div>
           <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
-            <small v-if="chatSending" class="queue-hint" data-testid="goal-chat-queue-hint" style="display:block;margin-top:4px">生成中可继续发送，消息会在下一次模型请求前带上</small>
-            <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
             <textarea
               v-model="chatInput"
               data-testid="goal-chat-input"
               rows="2"
-              placeholder="向协调者询问最新进展，例如：现在进展如何？下一步准备做什么？"
-              style="margin-top: 6px"
+              placeholder="向协调者询问最新进展，例如：现在进展如何？（生成中可继续发送，消息会在下一次模型请求前带上；Enter 发送 / Shift+Enter 换行）"
               @keydown="onChatKeydown"
             />
             <div class="between" style="margin-top: 6px">
@@ -1398,7 +1436,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import FloatingWindow from '../components/FloatingWindow.vue'
@@ -2197,7 +2235,7 @@ function retryChatSummary() {
   void loadChatSummary()
 }
 
-/* ---------- 消息 / 流式气泡 / 首轮目标简报对应的 LLM 请求记录弹窗 ---------- */
+/* ---------- 消息 / 流式气泡对应的 LLM 请求记录弹窗 ---------- */
 
 interface LlmRequestsQuery {
   messageId?: number
@@ -2251,7 +2289,7 @@ function openLlmDialog(title: string, gid: number, query: LlmRequestsQuery | nul
 }
 
 function llmDialogShouldBeLive(query: LlmRequestsQuery, resActive: boolean, running: boolean): boolean {
-  // 首轮目标简报（goal_brief）不做实时提示
+  // 按 kind 筛选的查询不做实时提示
   if (query.kind) return false
   return resActive || running || chatSending.value
 }
@@ -2326,12 +2364,6 @@ function openStreamingLlmRequests() {
   const gid = goal.value?.id
   if (!gid) return
   openLlmDialog('本轮 LLM 请求', gid, { latest: true })
-}
-
-function openGoalBriefLlmRequests() {
-  const gid = goal.value?.id
-  if (!gid) return
-  openLlmDialog('首轮请求 · 目标简报', gid, { kind: 'goal_brief' }, '暂无首轮请求记录（旧目标未记录）')
 }
 
 // 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
@@ -2434,6 +2466,33 @@ const {
   jump: jumpChatSearch,
   clear: clearChatSearch,
 } = useChatSearch(chatMessages, scrollToChatSearchMatch)
+
+/** 顶部按钮收纳的对话面板：默认全部收起，把空间留给对话内容 */
+const chatSearchOpen = ref(false)
+const chatToolsOpen = ref(false)
+const chatPromptOpen = ref(false)
+const chatCompressionOpen = ref(false)
+/** 底部上下文默认只显示颜色条，点击后展开完整明细 */
+const chatContextOpen = ref(false)
+
+type ChatPanelKey = 'search' | 'tools' | 'prompt' | 'compression'
+
+/** 顶部面板互斥展开：打开一个时收起其他，避免面板叠加侵占对话空间 */
+function toggleChatPanel(key: ChatPanelKey) {
+  const panels = {
+    search: chatSearchOpen,
+    tools: chatToolsOpen,
+    prompt: chatPromptOpen,
+    compression: chatCompressionOpen,
+  }
+  const target = panels[key]
+  const next = !target.value
+  for (const panel of Object.values(panels)) panel.value = false
+  if (key === 'search') chatSearchQuery.value = ''
+  target.value = next
+  // 收起搜索时保留输入，重新打开后按原输入恢复匹配结果
+  if (key === 'search' && next && chatSearchInput.value.trim()) applyChatSearch()
+}
 
 /** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
 interface ChatQuestionOption { label: string; description: string }
@@ -3263,6 +3322,22 @@ async function compactCoordinatorContext() {
   }
 }
 
+/** 顶部压缩面板的「立即压缩」：与 ContextMeter 一样先确认，再复用同一压缩流程 */
+async function confirmCompactCoordinatorContext() {
+  if (chatCompacting.value || !chatContext.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将把较早对话压缩为摘要，原文仍保留在历史记录中。',
+      '立即压缩',
+      { confirmButtonText: '立即压缩', cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    // 用户取消确认
+    return
+  }
+  await compactCoordinatorContext()
+}
+
 /** 导出协调者对话为 Markdown：下载文件并提示，不修改消息/搜索/流式状态 */
 async function exportChat() {
   const gid = goal.value?.id
@@ -3841,6 +3916,11 @@ async function init() {
   chatExporting.value = false
   chatExportError.value = ''
   chatSummaryOpen.value = false
+  chatSearchOpen.value = false
+  chatToolsOpen.value = false
+  chatPromptOpen.value = false
+  chatCompressionOpen.value = false
+  chatContextOpen.value = false
   chatSummaryLoading.value = false
   chatSummaryError.value = ''
   chatSummary.value = null
@@ -4289,7 +4369,13 @@ async function confirmTerminate() {
 </script>
 
 <style scoped>
+.chat-header-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 62vw; overflow-x: auto; padding-bottom: 1px; scrollbar-width: thin; }
+.chat-header-actions::-webkit-scrollbar { height: 4px; }
+.chat-header-btn { flex: 0 0 auto; white-space: nowrap; padding: 1px 6px; font-size: 11.5px; line-height: 1.6; }
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.chat-info-panel { margin-top: 8px; }
+.chat-info-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #32588c; }
+.chat-info-head .small { flex: 0 0 auto; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
 .coord-metrics { margin-top: 10px; min-width: 0; }
@@ -4634,32 +4720,7 @@ async function confirmTerminate() {
   margin-top: 4px;
 }
 
-/* 协调者对话：首轮请求入口、消息操作（查看 LLM 请求 / 编辑重发） */
-.chat-first-request {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 5px 10px;
-  border: 1px solid #e2e9f4;
-  border-radius: 9px;
-  background: #f8fafd;
-  font-size: 12.5px;
-  color: #42546c;
-}
-.chat-first-request-ico {
-  color: #32588c;
-  font-size: 12px;
-  line-height: 1;
-}
-.chat-first-request-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.chat-first-request-btn {
-  flex: none;
-}
+/* 协调者对话：消息操作（查看 LLM 请求 / 编辑重发） */
 .msg-actions {
   display: flex;
   align-items: center;

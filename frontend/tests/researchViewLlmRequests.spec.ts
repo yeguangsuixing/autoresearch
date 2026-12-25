@@ -477,58 +477,6 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   })
 })
 
-describe('ResearchView 首轮请求（目标简报生成）入口', () => {
-  it('加载完成后显示首轮请求入口，点击以 kind=goal_brief 查询并打开弹窗', async () => {
-    mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
-    vi.mocked(getCoordinatorLlmRequests).mockResolvedValue({
-      requests: [llmRequest({ id: 21, kind: 'goal_brief', message_id: null, response_body: { content: '目标简报内容' } })],
-    } as any)
-    const wrapper = mountView()
-    await flushPromises()
-
-    const row = wrapper.find('[data-testid="goal-chat-first-request"]')
-    expect(row.exists()).toBe(true)
-    expect(row.text()).toContain('首轮请求（目标简报生成）')
-    expect(row.find('[data-testid="goal-chat-first-request-info"]').exists()).toBe(true)
-
-    await row.find('[data-testid="goal-chat-first-request-info"]').trigger('click')
-    await flushPromises()
-    expect(getCoordinatorLlmRequests).toHaveBeenCalledWith(4, { kind: 'goal_brief' })
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('首轮请求 · 目标简报')
-    expect(wrapper.find('[data-testid="llm-request-card-0"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="llm-request-response-content-0"]').text()).toBe('目标简报内容')
-    // 首轮请求不做实时提示/轮询
-    expect(wrapper.find('[data-testid="llm-request-live-hint"]').exists()).toBe(false)
-    vi.advanceTimersByTime(3000)
-    await flushPromises()
-    expect(getCoordinatorLlmRequests).toHaveBeenCalledTimes(1)
-    wrapper.unmount()
-  })
-
-  it('首轮请求记录为空时展示旧目标空态文案', async () => {
-    mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
-    vi.mocked(getCoordinatorLlmRequests).mockResolvedValue({ requests: [] } as any)
-    const wrapper = mountView()
-    await flushPromises()
-    await wrapper.find('[data-testid="goal-chat-first-request-info"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="llm-request-empty"]').text()).toBe('暂无首轮请求记录（旧目标未记录）')
-    wrapper.unmount()
-  })
-
-  it('对话加载中不显示首轮请求入口', async () => {
-    const history = deferred<any>()
-    mockApi(() => history.promise)
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.find('[data-testid="goal-chat-first-request"]').exists()).toBe(false)
-    history.resolve({ messages: [], notices: [], agent_ready: true })
-    await flushPromises()
-    expect(wrapper.find('[data-testid="goal-chat-first-request"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-})
-
 describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('仅最后一条用户消息显示编辑铅笔，其余消息不显示', async () => {
     mockApi()
@@ -614,7 +562,9 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
     expect(msgs[2].text()).toContain('修改后的问题')
     expect(wrapper.find('[data-testid="goal-chat-thread"]').text()).not.toContain('回答二')
     expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="goal-chat-queue-hint"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="goal-chat-queue-hint"]').exists()).toBe(false)
+    const composerInput = wrapper.find('[data-testid="goal-chat-input"]')
+    expect(composerInput.attributes('placeholder')).toContain('生成中可继续发送')
     expect(wrapper.findAll('[data-testid="goal-chat-edit"]')).toHaveLength(0)
 
     cap.emit({ type: 'text', text: '新的回复' })
