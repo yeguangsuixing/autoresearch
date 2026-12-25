@@ -907,7 +907,7 @@
         <h3 style="margin: 0">◈ 研究战略</h3>
         <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
           <small class="muted">模型训练专家结合本目标历史实验与方向台账生成；后续派发会参考其中的方向与避免事项。</small>
-          <button class="small" data-testid="goal-director-open" @click="directorOpen = true">与模型训练专家对话</button>
+          <button class="small" data-testid="goal-director-open" @click="openDirectorWindow">与模型训练专家对话</button>
         </div>
       </div>
         <div v-if="goal.mine" class="row" style="margin: 8px 0">
@@ -1069,9 +1069,22 @@
       </div>
     </section>
 
-    <el-dialog v-model="directorOpen" title="与模型训练专家对话" width="min(960px, 96vw)" class="goal-director-dialog" append-to-body>
-      <DirectorChatPanel v-if="directorOpen && goal.project_id" :project-id="goal.project_id" :goal-id="goal.id" />
-    </el-dialog>
+    <FloatingWindow
+      id="goal-director"
+      title="与模型训练专家对话"
+      icon="◈"
+      :min-width="520"
+      :min-height="420"
+    >
+      <DirectorChatPanel
+        v-if="directorWindowVisible && goal.project_id"
+        :key="directorPanelKey"
+        :project-id="goal.project_id"
+        :goal-id="goal.id"
+        @vue:mounted="onDirectorPanelMounted"
+        @vue:unmounted="onDirectorPanelUnmounted"
+      />
+    </FloatingWindow>
 
     <section id="goal-slots" class="panel goal-slots-panel" data-testid="goal-slots-panel" style="margin-top: 14px">
       <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
@@ -2545,7 +2558,6 @@ const reportExp = ref<number | null>(null)
 const agentOpen = ref(false)
 const agentExp = ref<number | null>(null)
 const agentSerial = ref<number | null>(null)
-const directorOpen = ref(false)
 const reviewOpen = ref(false)
 const reviewExp = ref(0)
 
@@ -2815,7 +2827,7 @@ const GOAL_NAV = [
 
 function jumpTo(id: string) {
   if (id === 'goal-director') {
-    directorOpen.value = true
+    openDirectorWindow()
     return
   }
   const el = document.getElementById(id)
@@ -3007,6 +3019,90 @@ watch(
   () => {
     if (!goal.value) return
     windows.updateMeta(GOAL_CHAT_WINDOW_ID, { title: goalChatWindowTitle(), path: goalChatWindowPath() })
+  },
+)
+
+/* ---------- 模型训练专家对话浮动窗口 ---------- */
+
+const GOAL_DIRECTOR_WINDOW_ID = 'goal-director'
+
+function goalDirectorWindowTitle(): string {
+  const name = String(goal.value?.name || '').trim()
+  return name ? `与模型训练专家对话 · ${name}` : '与模型训练专家对话'
+}
+
+function goalDirectorWindowPath(): string | undefined {
+  const id = goal.value?.id
+  return id ? `/goals/${id}` : undefined
+}
+
+/** 窗口仅在打开且未最小化时渲染；关闭/最小化会卸载面板，节省资源 */
+const directorWindowVisible = computed(() => {
+  const item = windows.items[GOAL_DIRECTOR_WINDOW_ID]
+  return Boolean(item && item.open && !item.minimized)
+})
+
+/** 面板是否已挂载：顶栏恢复时若尚未挂载，重新挂载（挂载即拉取历史） */
+const directorPanelMounted = ref(false)
+const directorPanelKey = ref(0)
+/** 首次注册时强制默认关闭；之后切换目标/刷新不再改变打开状态 */
+let directorWindowInitialized = false
+
+/** 注册（或更新）当前目标的专家窗口：默认关闭，点击入口才打开 */
+function syncDirectorWindow() {
+  if (!goal.value) return
+  windows.register(GOAL_DIRECTOR_WINDOW_ID, {
+    title: goalDirectorWindowTitle(),
+    icon: '◈',
+    path: goalDirectorWindowPath(),
+    width: 820,
+    height: 680,
+  })
+  if (!directorWindowInitialized) {
+    windows.setOpen(GOAL_DIRECTOR_WINDOW_ID, false)
+    directorWindowInitialized = true
+  }
+}
+
+/** 入口按钮 / 页内导航：打开或从最小化恢复，并置于最前 */
+function openDirectorWindow() {
+  const item = windows.items[GOAL_DIRECTOR_WINDOW_ID]
+  if (!item) return
+  if (item.minimized) windows.restore(GOAL_DIRECTOR_WINDOW_ID)
+  else windows.setOpen(GOAL_DIRECTOR_WINDOW_ID, true)
+  windows.bringToFront(GOAL_DIRECTOR_WINDOW_ID)
+}
+
+function onDirectorPanelMounted() {
+  directorPanelMounted.value = true
+}
+
+function onDirectorPanelUnmounted() {
+  directorPanelMounted.value = false
+}
+
+// 顶栏最小化图标点击（restoreSeq 自增）：窗口展开后若面板尚未挂载则重新挂载
+watch(
+  () => windows.restoreSeq,
+  () => {
+    const item = windows.items[GOAL_DIRECTOR_WINDOW_ID]
+    if (!item || !item.open || item.minimized) return
+    // 顶栏图标可能属于别的目标页，只处理当前目标的窗口
+    if (item.path && item.path !== goalDirectorWindowPath()) return
+    if (directorPanelMounted.value) return
+    directorPanelKey.value += 1
+  },
+)
+
+// 标题随目标变化；刻意不监听 bounds —— 拖拽/缩放不触发消息重新计算
+watch(
+  () => [goal.value?.id, goal.value?.name] as const,
+  (next, prev) => {
+    if (!goal.value) return
+    const targetChanged = Boolean(next[0] && prev && next[0] !== prev[0])
+    windows.updateMeta(GOAL_DIRECTOR_WINDOW_ID, { title: goalDirectorWindowTitle(), path: goalDirectorWindowPath() })
+    // 切换到另一个目标时默认收起，避免误以为窗口属于新目标
+    if (targetChanged) windows.setOpen(GOAL_DIRECTOR_WINDOW_ID, false)
   },
 )
 
@@ -3784,6 +3880,7 @@ async function init() {
   subagentId.value = null
   await loadGoal(true)
   if (goal.value) syncGoalChatWindow()
+  if (goal.value) syncDirectorWindow()
   if (goal.value?.mine) {
     void loadAudit(true)
     void loadSubagentList()
@@ -4174,6 +4271,7 @@ onBeforeUnmount(() => {
   chatReconnectAbort = null
   window.removeEventListener('orbit:event', onEvent)
   windows.unregister(GOAL_CHAT_WINDOW_ID)
+  windows.unregister(GOAL_DIRECTOR_WINDOW_ID)
 })
 async function confirmTerminate() {
   try {
