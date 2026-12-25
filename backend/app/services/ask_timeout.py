@@ -92,6 +92,18 @@ def timeout_text(elapsed_minutes: int, pending: dict) -> str:
     )
 
 
+SAMPLE_PENDING = {
+    "questions": [{"id": "q1", "question": "是否继续派发第 10 个实验？", "options": []}],
+    "purpose": "确认下一步",
+}
+
+
+def preview_text(minutes: int) -> str:
+    """给页面预览用：按设定分钟数展示超时后会发给协调者的 Prompt（示例问题）。"""
+    elapsed = max(1, int(minutes or 0))
+    return timeout_text(elapsed, SAMPLE_PENDING)
+
+
 def _is_terminal(state: str | None) -> bool:
     return str(state or "") in ("已终止", "已达成", "已修订", "终止中")
 

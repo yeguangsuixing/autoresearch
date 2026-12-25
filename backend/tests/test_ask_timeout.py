@@ -102,5 +102,16 @@ def test_set_ask_timeout_api(client, app, h_admin1):
     r = client.put(f"/api/v1/goals/{gid}/ask-timeout", headers=h_admin1, json={"minutes": None})
     assert r.status_code == 200 and r.json()["ask_timeout_minutes"] == 10
 
+    # 超时 Prompt 预览：不传 minutes 用当前生效值，0 表示关闭不发送
+    prev = client.get(f"/api/v1/goals/{gid}/ask-timeout/preview", headers=h_admin1).json()
+    assert prev["minutes"] == 10 and prev["enabled"] is True
+    assert prev["text"].startswith(ask_timeout.ASK_TIMEOUT_PREFIX)
+    assert "等待约 10 分钟" in prev["text"] and "按你自己的判断" in prev["text"]
+    assert "是否继续派发第 10 个实验？" in prev["text"]
+    prev30 = client.get(f"/api/v1/goals/{gid}/ask-timeout/preview?minutes=30", headers=h_admin1).json()
+    assert prev30["minutes"] == 30 and "等待约 30 分钟" in prev30["text"]
+    off = client.get(f"/api/v1/goals/{gid}/ask-timeout/preview?minutes=0", headers=h_admin1).json()
+    assert off == {"minutes": 0, "enabled": False, "text": ""}
+
     assert client.put(f"/api/v1/goals/{gid}/ask-timeout", headers=h_admin1, json={"minutes": -1}).status_code == 422
     assert client.put(f"/api/v1/goals/{gid}/ask-timeout", headers=h_admin1, json={"minutes": 99999}).status_code == 422
