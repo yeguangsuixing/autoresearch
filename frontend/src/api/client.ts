@@ -1,4 +1,5 @@
 import type {
+  ChatAttachment,
   ChatExportResult,
   ChatSummaryInfo,
   CompactResult,
@@ -294,8 +295,22 @@ export interface ChatStopPayload {
 export interface ChatStopResult {
   ok: boolean
   active?: boolean
+  /** 已接受停止请求、正在等待当前步骤结束（草稿 / 总监 / 实验 Agent 返回） */
+  stopping?: boolean
   stopped_subagents?: number
+  reason_code?: string
+  reason_label?: string
+  note?: string
   [key: string]: any
+}
+
+/** 撤回排队消息的结果（草稿 / 协调者 / 总监统一返回同构字段） */
+export interface QueueCancelResult {
+  ok: boolean
+  cancelled?: boolean
+  /** 草稿为 draft.messages 下标；协调者 / 总监为消息 id */
+  id?: number
+  status?: string
 }
 
 /**
@@ -322,6 +337,224 @@ export function stopDirectorChat(projectId: number, payload: ChatStopPayload = {
     note: '',
     ...payload,
   })
+}
+
+/**
+ * 停止运行中的实验 Agent（协作式取消：在当前流式片段 / 工具轮次之间生效）。
+ * 幂等：未运行时返回 200 + active=false；after stop, trace.status=stopped、不再继续下一工具 / 轮次。
+ */
+export function stopExperimentAgent(expId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
+  return api.post<ChatStopResult>(`/experiments/${expId}/agent-stop`, {
+    reason_code: 'other',
+    reason_label: '用户主动停止',
+    note: '',
+    ...payload,
+  })
+}
+
+/* ---------- 排队消息撤回 API（草稿 / 研究总监 / 协调者） ---------- */
+
+/**
+ * 撤回草稿对话仍在排队中的用户消息。
+ * messageId 为 draft.messages 的 0 基下标；已被消费返回 409，不存在返回 404。
+ */
+export function cancelDraftQueuedMessage(draftId: number, messageId: number): Promise<QueueCancelResult> {
+  return api.del<QueueCancelResult>(`/projects/chat-drafts/${draftId}/messages/${messageId}/queue`)
+}
+
+/** 撤回研究总监对话仍在排队中的用户消息（messageId 为消息 id；已被消费返回 409） */
+export function cancelDirectorQueuedMessage(projectId: number, messageId: number): Promise<QueueCancelResult> {
+  return api.del<QueueCancelResult>(`/projects/${projectId}/director/messages/${messageId}/queue`)
+}
+
+/** 撤回协调者对话仍在排队中的用户消息（messageId 为消息 id；按会话隔离，已消费返回 409） */
+export function cancelCoordinatorQueuedMessage(
+  goalId: number,
+  messageId: number,
+  sessionId?: number | null,
+): Promise<QueueCancelResult> {
+  const q = sessionQuery(sessionId)
+  return api.del<QueueCancelResult>(`/goals/${goalId}/coordinator/messages/${messageId}/queue${q ? '?' + q : ''}`)
+}
+
+/* ---------- 对话附件上传 / 鉴权取图 API ---------- */
+
+/** 附件上传失败时从 ApiError 等错误里取出可读文案（后端 detail 优先） */
+export function apiErrorDetail(e: any, fallback = '操作失败'): string {
+  if (!e) return fallback
+  const detail = e.detail
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  if (detail && typeof detail === 'object') {
+    try {
+      return JSON.stringify(detail)
+    } catch {
+      /* fallthrough */
+    }
+  }
+  if (typeof e === 'string' && e.trim()) return e
+  if (e instanceof Error && e.message) return e.message
+  return fallback
+}
+
+/**
+ * 上传对话附件（POST /api/v1/uploads，multipart 字段名 file）。
+ * multipart 由浏览器自动设置 Content-Type（含 boundary），不能走 JSON 的 request()；
+ * 其余（baseURL / Authorization / 401 处理 / 错误解析）与 request() 保持一致。
+ */
+export async function uploadChatFile(file: File): Promise<ChatAttachment> {
+  const form = new FormData()
+  form.append('file', file, file.name || 'upload')
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch('/api/v1/uploads', { method: 'POST', headers, body: form })
+  let data: any = null
+  const ct = res.headers.get('content-type') || ''
+  if (ct.includes('application/json')) {
+    data = await res.json().catch(() => null)
+  } else {
+    data = await res.text().catch(() => '')
+  }
+  if (!res.ok) {
+    const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
+    if (res.status === 401) {
+      setToken('')
+      window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
+    }
+    throw new ApiError(res.status, detail || res.statusText)
+  }
+  return data as ChatAttachment
+}
+
+/** 一个共享的 object URL：blob 图缓存 + 引用计数，多个面板同时展示时只取一次图 */
+interface SharedBlobEntry {
+  promise: Promise<string>
+  /** 已创建（异步完成后）的 object URL，用于释放 */
+  objectUrl: string
+}
+
+const blobCache = new Map<string, SharedBlobEntry>()
+const blobRefs = new Map<string, number>()
+
+/** 把附件 url 归一化为绝对可比对的 key（相对路径 + 当前 location.origin） */
+function blobKey(path: string): string {
+  try {
+    return new URL(path, typeof location !== 'undefined' ? location.href : 'http://localhost/').href
+  } catch {
+    return path
+  }
+}
+
+function fetchUploadObjectUrl(path: string): Promise<string> {
+  const key = blobKey(path)
+  const hit = blobCache.get(key)
+  if (hit) return hit.promise
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const entry: SharedBlobEntry = { promise: Promise.resolve(''), objectUrl: '' }
+  entry.promise = fetch(path, { headers })
+    .then(async (res) => {
+      if (!res.ok) {
+        if (res.status === 401) {
+          setToken('')
+          window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
+        }
+        throw new ApiError(res.status, res.statusText || '附件加载失败')
+      }
+      const blob = await res.blob()
+      const objectUrl = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : ''
+      entry.objectUrl = objectUrl
+      return objectUrl
+    })
+    .catch((e) => {
+      // 失败不长期缓存，允许下次重试
+      if (blobCache.get(key) === entry) blobCache.delete(key)
+      throw e
+    })
+  blobCache.set(key, entry)
+  return entry.promise
+}
+
+function releaseUploadObjectUrl(path: string): void {
+  const key = blobKey(path)
+  const left = (blobRefs.get(key) || 0) - 1
+  if (left > 0) {
+    blobRefs.set(key, left)
+    return
+  }
+  blobRefs.delete(key)
+  const entry = blobCache.get(key)
+  if (!entry) return
+  blobCache.delete(key)
+  void entry.promise.then(
+    (u) => {
+      if (!u) return
+      try {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u)
+      } catch {
+        /* ignore */
+      }
+    },
+    () => {
+      /* ignore */
+    },
+  )
+}
+
+/**
+ * 带鉴权把附件 `url`（`/api/v1/uploads/{id}`）取成 blob（`<img>` 不会带 Authorization 头，
+ * 而后端 get_current_user 只认 Bearer 头，不支持 ?token=）。
+ *
+ * 返回值按 url 在模块级缓存（多个面板同时展示同一附件只取一次图）；
+ * 调用方需与 releaseUploadBlobUrl 成对使用（组件卸载时释放），确保 object URL 可回收。
+ */
+export function resolveUploadBlobUrl(attOrId: ChatAttachment | number | null | undefined): Promise<string> {
+  if (attOrId === null || attOrId === undefined) return Promise.reject(new Error('附件为空'))
+  let url = ''
+  if (typeof attOrId === 'number') url = `/api/v1/uploads/${attOrId}`
+  else url = String(attOrId.url || '').trim() || (attOrId.id ? `/api/v1/uploads/${attOrId.id}` : '')
+  if (!url) return Promise.reject(new Error('附件地址为空'))
+  const key = blobKey(url)
+  blobRefs.set(key, (blobRefs.get(key) || 0) + 1)
+  return fetchUploadObjectUrl(url).catch((e) => {
+    // 取图失败：本次引用立即回收，不占引用计数
+    const left = (blobRefs.get(key) || 1) - 1
+    if (left > 0) blobRefs.set(key, left)
+    else blobRefs.delete(key)
+    throw e
+  })
+}
+
+/** 释放一次 resolveUploadBlobUrl 的引用（组件卸载时调用；归零时 URL.revokeObjectURL） */
+export function releaseUploadBlobUrl(attOrId: ChatAttachment | number | null | undefined): void {
+  if (attOrId === null || attOrId === undefined) return
+  let url = ''
+  if (typeof attOrId === 'number') url = `/api/v1/uploads/${attOrId}`
+  else url = String(attOrId.url || '').trim() || (attOrId.id ? `/api/v1/uploads/${attOrId.id}` : '')
+  if (url) releaseUploadObjectUrl(url)
+}
+
+/** 释放本模块全部缓存的 object URL（测试 / 登出时使用） */
+export function releaseUploadBlobUrls(): void {
+  for (const key of Array.from(blobCache.keys())) {
+    const entry = blobCache.get(key)
+    blobCache.delete(key)
+    if (!entry) continue
+    void entry.promise.then(
+      (u) => {
+        if (u && typeof URL.revokeObjectURL === 'function') {
+          try {
+            URL.revokeObjectURL(u)
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      () => {},
+    )
+  }
+  blobRefs.clear()
 }
 
 /** 人工干预目标：当前用于用户在目标详情页编辑人工指导（guidance），返回最新目标详情 */

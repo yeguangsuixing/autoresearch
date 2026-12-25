@@ -68,7 +68,16 @@
               }"
               :data-chat-index="i"
             >
-              <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
+              <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><button
+                v-if="m.status === 'queued' && !isEditingMessage(i)"
+                type="button"
+                class="small msg-action-btn btn-cancel-queued"
+                data-testid="btn-cancel-queued"
+                aria-label="撤回排队消息"
+                title="撤回这条还没发送的排队消息"
+                :disabled="cancelQueuedBusyId === -(i + 1)"
+                @click="cancelQueuedMessage({ id: -(i + 1), index: i, content: String(m.content || '') })"
+              >{{ cancelQueuedBusyId === -(i + 1) ? '撤回中…' : '撤回' }}</button><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <div v-if="isEditingMessage(i)" class="msg-edit">
                 <textarea
                   v-model="editText"
@@ -98,6 +107,11 @@
                 </div>
               </div>
               <div v-else class="bubble" v-html="renderMd(m.content)" />
+              <ChatAttachmentChips
+                v-if="m.attachments && m.attachments.length"
+                :attachments="m.attachments"
+                chip-test-id="chat-attachment-chip"
+              />
               <div class="msg-actions">
                 <button
                   v-if="messageCopyText(m)"
@@ -273,6 +287,7 @@
           <div v-if="pendingUser" class="turn-pending" data-testid="chat-pending-user">
             <div class="who">我</div>
             <div class="bubble" v-html="renderMd(pendingUser)" />
+            <ChatAttachmentChips v-if="pendingUserAttachments.length" :attachments="pendingUserAttachments" chip-test-id="chat-attachment-chip" />
           </div>
           <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
             <div class="who">◉ Orbit · Agent · 实时生成中…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time>
@@ -307,10 +322,29 @@
             </div>
             <div v-if="!streamSegments.length && !streamUsers.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…<span v-if="thinkingSeconds >= 2" class="thinking-elapsed">已等待 {{ thinkingSeconds }}s</span></div>
           </div>
-          <div v-for="q in queuedUsers" :key="'q-' + q.id" class="turn-queued" data-testid="chat-queued-user">
-            <div class="who">我 <span class="queued-chip">排队中 · 下一次模型请求前发送</span></div>
+          <div
+            v-for="q in queuedUsers"
+            :key="'q-' + q.id"
+            class="turn-queued"
+            data-testid="chat-queued-user"
+            :data-chat-index="q.index !== undefined ? q.index : undefined"
+          >
+            <div class="who">
+              我 <span class="queued-chip">排队中 · 下一次模型请求前发送</span>
+              <button
+                type="button"
+                class="small msg-action-btn btn-cancel-queued"
+                data-testid="btn-cancel-queued"
+                aria-label="撤回排队消息"
+                title="撤回这条还没发送的排队消息"
+                :disabled="cancelQueuedBusyId === q.id"
+                @click="cancelQueuedMessage(q)"
+              >{{ cancelQueuedBusyId === q.id ? '撤回中…' : '撤回' }}</button>
+            </div>
             <div class="bubble" v-html="renderMd(q.content)" />
+            <ChatAttachmentChips v-if="q.attachments && q.attachments.length" :attachments="q.attachments" chip-test-id="chat-attachment-chip" />
           </div>
+          <p v-if="cancelQueuedNotice" class="failure-box" role="alert" data-testid="chat-queued-cancel-error" style="margin-top: 6px">{{ cancelQueuedNotice }}</p>
 
           <div v-if="pendingNotice && !questionOpen" class="pending-q-banner" data-testid="chat-pending-question">
             <span v-if="pendingNotice.questions && pendingNotice.questions.length > 1">❝ Agent 有 {{ pendingNotice.questions.length }} 个待回答的问题：{{ pendingNotice.questions[0].question }} 等</span>
@@ -380,21 +414,73 @@
             @hover-command="setChatCommandIndex"
             @close-help="closeChatHelp"
           />
-          <textarea
-            ref="inputRef"
-            v-model="input"
-            data-testid="chat-input"
-            rows="3"
-            placeholder="输入消息，或粘贴配置 / 代码…"
-            style="margin-top: 6px"
-            :disabled="pageLocked"
-            @keydown="onKeydown"
-          />
+          <div
+            class="composer-attach-zone"
+            :class="{ dragging: attachDragging }"
+            data-testid="chat-attach-dropzone"
+            @dragover.prevent="onAttachDragOver"
+            @dragleave.prevent="onAttachDragLeave"
+            @drop.prevent="onAttachDrop"
+          >
+            <ChatAttachmentChips
+              v-if="attachUploading || pendingAttachList.length"
+              class="composer-attachments"
+              :attachments="pendingAttachList"
+              removable
+              chip-test-id="chat-attachment-chip"
+              @remove="removePendingAttachment"
+            />
+            <small v-if="attachUploading" class="attach-uploading" data-testid="chat-attachment-uploading">附件上传中…</small>
+          </div>
+          <div class="composer-input-row">
+            <label class="attach-btn" data-testid="btn-chat-attach" aria-label="添加附件" title="添加附件（图片 / 文本 / 代码，≤10MB）">
+              <span aria-hidden="true">📎</span>
+              <input
+                ref="attachInputRef"
+                type="file"
+                multiple
+                class="attach-input"
+                data-testid="chat-attach-input"
+                :accept="attachAccept"
+                :disabled="pageLocked"
+                @change="onAttachFileChange"
+              />
+            </label>
+            <textarea
+              ref="inputRef"
+              v-model="input"
+              data-testid="chat-input"
+              rows="3"
+              placeholder="输入消息，或粘贴配置 / 代码…"
+              style="margin-top: 6px"
+              :disabled="pageLocked"
+              @keydown="onKeydown"
+              @paste="onKeydownPaste"
+            />
+          </div>
           <div class="between" style="margin-top: 6px">
             <small>已配置模型时由真实 Agent 流式回复（支持工具调用与 Question Tool 提问）；调用失败会直接显示具体错误，不降级为模板。Prompt 注入快照可在右侧查看。</small>
-            <button class="primary" data-testid="chat-send" :disabled="pageLocked || !input.trim()" @click="send">
-              {{ sending ? '排队发送 ↑' : '发送 ↑' }}
-            </button>
+            <div class="composer-action-row">
+              <button
+                v-if="sending || draft.generating"
+                type="button"
+                class="danger"
+                data-testid="btn-stop-chat"
+                aria-label="停止生成"
+                :disabled="stopDraftBusy || stoppingDraft"
+                @click="stopDraftFromInput()"
+              >
+                {{ stopDraftBusy || stoppingDraft ? '停止中…' : '停止' }}
+              </button>
+              <button
+                class="primary"
+                data-testid="chat-send"
+                :disabled="pageLocked || !input.trim() || attachUploading"
+                @click="send"
+              >
+                {{ sending ? '排队发送 ↑' : '发送 ↑' }}
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -737,11 +823,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
-import type { ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
+import type { ChatAttachment, ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import LlmRequestDialog from '../components/LlmRequestDialog.vue'
 import ContextMeter from '../components/ContextMeter.vue'
@@ -761,6 +847,8 @@ import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
+import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
+import ChatAttachmentChips from '../components/ChatAttachmentChips.vue'
 import ChatInputOverlays from '../components/ChatInputOverlays.vue'
 
 const route = useRoute()
@@ -793,6 +881,9 @@ interface StreamSegment extends ChatSegment {
 interface QueuedUser {
   id: number
   content: string
+  /** 已落库的排队占位在 draft.messages 中的 0 基下标（用于 DELETE .../messages/{index}/queue）；本地未落库时缺省 */
+  index?: number
+  attachments?: ChatAttachment[]
 }
 interface AskDetailData {
   purpose: string
@@ -889,11 +980,170 @@ const exportError = ref('')
 let exportSeq = 0
 const threadRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+const attachInputRef = ref<HTMLInputElement | null>(null)
 
+/* ---------- 对话附件：选择 / 粘贴 / 拖拽 → POST /api/v1/uploads → 待发送 chips ---------- */
+
+const attachAccept = CHAT_ATTACHMENT_ACCEPT
+const {
+  pending: pendingAttachments,
+  uploading: attachUploading,
+  dragging: attachDragging,
+  attachmentIds: pendingAttachmentIds,
+  removeAttachment: removePendingAttachment,
+  clear: clearPendingAttachments,
+  onFileChange: onAttachFileChange,
+  onPaste: onAttachPaste,
+  onDragOver: onAttachDragOver,
+  onDragLeave: onAttachDragLeave,
+  onDrop: onAttachDrop,
+} = useChatAttachments()
+/** 待发送附件（模板 v-for 用）；ChatAttachmentChips 组件内过滤空值 */
+const pendingAttachList = computed<ChatAttachment[]>(() => pendingAttachments.value)
+/** 本轮已发送、正在流式中的 user 消息附件（pendingUser 气泡渲染；与待发送列表分离） */
+const pendingUserAttachments = ref<ChatAttachment[]>([])
+
+function hasAttachments(list: any): boolean {
+  // 模板里的 list 可能来自 draft（reactive Proxy），Array.isArray(Proxy) 为 false，需先 toRaw
+  const raw = toRaw(list)
+  return Array.isArray(raw) && raw.length > 0
+}
+
+/** textarea paste：剪贴板里有图片 / 文件时上传（纯文本粘贴不拦截） */
+function onKeydownPaste(e: ClipboardEvent) {
+  if (onAttachPaste(e)) e.preventDefault()
+}
 /* ---------- 输入框体验原语：草稿 / 历史 / @ 提及 / / 命令 / Esc 停止 ---------- */
 
 const stopDraftBusy = ref(false)
+/** 停止请求已受理（接口返回 active/stopping），等待 SSE stopped / done 后恢复 */
+const stoppingDraft = ref(false)
 
+/** 排队消息撤回：正在撤回的排队气泡 id（有值时禁用对应撤回按钮） */
+const cancelQueuedBusyId = ref<number | null>(null)
+/** 撤回失败（409 已进入本轮 / 404 已失效 / 其他错误）的可见错误提示 */
+const cancelQueuedNotice = ref('')
+
+/** 取草稿里排队的用户占位下标（status=queued，按内容匹配，从尾部找未占用的） */
+function queuedIndexInDraft(messages: any[], content: string, claimed: Set<number>): number | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (
+      m &&
+      m.role === 'user' &&
+      String(m.status || '') === 'queued' &&
+      String(m.content || '') === String(content || '') &&
+      !claimed.has(i)
+    ) {
+      return i
+    }
+  }
+  return null
+}
+
+/**
+ * 撤回仍在排队中的草稿消息（messageId 为 draft.messages 的 0 基下标）。
+ * 刚提交的排队气泡还没有下标（服务端占位尚未刷新到本地）：先拉一次草稿拿到真实下标再撤回。
+ */
+async function cancelQueuedMessage(q: QueuedUser) {
+  const d = draft.value
+  if (!d || cancelQueuedBusyId.value !== null) return
+  const draftId = d.id
+  const key = q.id
+  cancelQueuedBusyId.value = key
+  cancelQueuedNotice.value = ''
+  try {
+    let index = q.index
+    if (index === undefined) {
+      const fresh = await api.get(`/projects/chat-drafts/${draftId}`)
+      if (!draft.value || draft.value.id !== draftId) return
+      const claimed = new Set<number>()
+      for (const other of queuedUsers.value) if (other.id !== key && other.index !== undefined) claimed.add(other.index)
+      const msgs = Array.isArray(fresh?.messages) ? fresh.messages : []
+      const found = queuedIndexInDraft(msgs, q.content, claimed)
+      if (found === null) {
+        const msg = '无法定位排队消息，请刷新后重试'
+        cancelQueuedNotice.value = msg
+        ElMessage.error(msg)
+        return
+      }
+      index = found
+      // 回填下标（刷新后的占位顺序与下一致）
+      q.index = found
+    }
+    await api.del(`/projects/chat-drafts/${draftId}/messages/${index}/queue`)
+    if (!draft.value || draft.value.id !== draftId) return
+    // 移除本地排队气泡 + 重新拉取草稿（服务端已移除占位，后续消息下标会前移）
+    removeQueuedFromLocal(q)
+    ElMessage.success('已撤回排队消息')
+    void refreshDraftAfterQueueChange(draftId)
+  } catch (e) {
+    const status = Number((e as any)?.status)
+    if (status === 409) {
+      // 消息已进入本轮请求：从排队区移除并刷新（此时已作为本轮 user 消息落库）
+      if (draft.value && draft.value.id === draftId) {
+        removeQueuedFromLocal(q)
+        void refreshDraftAfterQueueChange(draftId)
+      }
+      cancelQueuedNotice.value = '消息已进入本轮请求，无法撤回'
+      ElMessage.error('消息已进入本轮请求，无法撤回')
+    } else if (status === 404) {
+      if (draft.value && draft.value.id === draftId) {
+        removeQueuedFromLocal(q)
+        void refreshDraftAfterQueueChange(draftId)
+      }
+      cancelQueuedNotice.value = '消息不存在或已失效'
+      ElMessage.warning('消息不存在或已失效')
+    } else {
+      cancelQueuedNotice.value = errText(e)
+      ElMessage.error(errText(e))
+    }
+  } finally {
+    if (cancelQueuedBusyId.value === key) cancelQueuedBusyId.value = null
+  }
+}
+
+function removeQueuedFromLocal(q: QueuedUser) {
+  if (q.index !== undefined) {
+    const i = queuedUsers.value.findIndex((x) => x.index === q.index)
+    if (i >= 0) queuedUsers.value.splice(i, 1)
+  } else {
+    const i = queuedUsers.value.findIndex((x) => x.id === q.id)
+    if (i >= 0) queuedUsers.value.splice(i, 1)
+  }
+}
+
+async function refreshDraftAfterQueueChange(draftId: number) {
+  try {
+    const fresh = await api.get(`/projects/chat-drafts/${draftId}`)
+    if (!draft.value || draft.value.id !== draftId) return
+    const merged = mergeDraftSystemNotes(draft.value, fresh)
+    draft.value = merged
+    syncQueuedFromDraft(draftId, Array.isArray(merged?.messages) ? merged.messages : [])
+  } catch {
+    /* 刷新失败时保留本地移除后的状态 */
+  }
+}
+
+/**
+ * 刷新草稿后，服务端 draft.messages 已带排队占位（role=user & status=queued，主列表渲染并带撤回按钮）：
+ * 把已在主列表出现的本地排队气泡移除，避免重复；尚未落库的本地排队气泡保留。
+ */
+function syncQueuedFromDraft(draftId: number, messages: any[]) {
+  if (!draft.value || draft.value.id !== draftId) return
+  if (!queuedUsers.value.length) return
+  const claimed = new Set<number>()
+  const remaining: QueuedUser[] = []
+  for (const q of queuedUsers.value) {
+    const found = queuedIndexInDraft(messages, q.content, claimed)
+    if (found !== null) {
+      claimed.add(found)
+      continue
+    }
+    remaining.push(q)
+  }
+  queuedUsers.value = remaining
+}
 /** 草稿对话停止当前回合（预留接口 POST /projects/chat-drafts/{id}/stop；后端未实现时 404/405 优雅降级） */
 async function stopDraftFromInput() {
   const d = draft.value
@@ -905,14 +1155,20 @@ async function stopDraftFromInput() {
   const draftId = d.id
   stopDraftBusy.value = true
   try {
-    const res = await api.post<{ ok?: boolean; active?: boolean }>(`/projects/chat-drafts/${draftId}/stop`, {
+    const res = await api.post<{ ok?: boolean; active?: boolean; stopping?: boolean }>(`/projects/chat-drafts/${draftId}/stop`, {
       reason_code: 'other',
       reason_label: '用户主动停止',
       note: '',
     })
     if (!draft.value || draft.value.id !== draftId) return
-    if (res && res.active === false) ElMessage.info('本轮已经结束，无需停止')
-    else ElMessage.success('已请求停止')
+    if (res && res.active === false) {
+      // 无进行中的回合：不改动生成态（可能有流收尾竞态），仅提示
+      ElMessage.info('当前没有进行中的回合')
+    } else {
+      // 停止已受理：按钮进入「停止中…」，等 SSE stopped / done 后由 resetStreamState 恢复
+      stoppingDraft.value = true
+      ElMessage.success('已请求停止')
+    }
   } catch (e) {
     const status = Number((e as any)?.status)
     if (status === 404 || status === 405) {
@@ -1743,20 +1999,28 @@ function startThinkingTimer() {
 function resetStreamState() {
   stopThinkingTimer()
   pendingUser.value = ''
+  pendingUserAttachments.value = []
   streamSegments.value = []
   streamStartedAt.value = ''
   queuedUsers.value = []
   streamUsers.value = []
+  // SSE 收到 stopped / done 或流结束：恢复停止按钮
+  stoppingDraft.value = false
 }
 
-function markUserDelivered(content: string) {
+function markUserDelivered(content: string, attachments?: ChatAttachment[]) {
   const idx = queuedUsers.value.findIndex((q) => q.content === content)
   if (idx >= 0) {
     const [item] = queuedUsers.value.splice(idx, 1)
+    if (hasAttachments(attachments)) item.attachments = attachments
     streamUsers.value.push(item)
     return
   }
-  if (content) streamUsers.value.push({ id: ++queuedSeq, content })
+  if (content) {
+    const item: QueuedUser = { id: ++queuedSeq, content }
+    if (hasAttachments(attachments)) item.attachments = attachments
+    streamUsers.value.push(item)
+  }
 }
 
 // POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑；onError 用于编辑重发时把错误交给内联编辑器
@@ -1770,8 +2034,12 @@ function handleStreamEvent(ev: any, onError?: (msg: string) => void): { interrup
     appendStreamDelta('text', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollBottom()
   } else if (ev.type === 'user_message') {
-    markUserDelivered(String(ev.content || ''))
+    markUserDelivered(String(ev.content || ''), Array.isArray(ev.attachments) ? ev.attachments : undefined)
     scrollBottom()
+  } else if (ev.type === 'stopped') {
+    // 用户主动停止：本轮已收尾（随后仍可能有 done 快照），立即恢复停止按钮并刷新草稿
+    stoppingDraft.value = false
+    onStreamStoppedEvent(ev)
   } else if (ev.type === 'tool_call') {
     const id = String(ev.id || `tool-${streamSegments.value.length}`)
     streamSegments.value.push({
@@ -1808,6 +2076,7 @@ function handleStreamEvent(ev: any, onError?: (msg: string) => void): { interrup
   } else if (ev.type === 'question') {
     setQuestion(ev)
   } else if (ev.type === 'done') {
+    stoppingDraft.value = false
     lastPrompt.value = ev.last_prompt || ''
     if (ev.draft) {
       const prevContext = draft.value?.context
@@ -1922,9 +2191,15 @@ async function runTurnStream(
   }
 }
 
-async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
+async function submitTurn(
+  payload: { text?: string; answer?: string; question_id?: string; attachments?: number[] },
+  echo = '',
+  echoAttachments: ChatAttachment[] = [],
+) {
   if (sending.value || !draft.value || pageLocked.value) return
   const draftId = draft.value.id
+  // 本轮 user 气泡的附件缩略图（pendingUser 渲染）
+  pendingUserAttachments.value = echoAttachments.slice()
   await runTurnStream(draftId, `/projects/chat-drafts/${draftId}/messages/stream`, payload, echo)
 }
 
@@ -1941,6 +2216,7 @@ async function attachStream(draftId: number) {
   streamStartedAt.value = localChatTime()
   streamUsers.value = []
   queuedUsers.value = []
+  stoppingDraft.value = false
   startThinkingTimer()
   scrollBottom()
   const ctrl = new AbortController()
@@ -1997,6 +2273,7 @@ async function attachStream(draftId: number) {
     if (draft.value?.id === draftId) {
       try {
         draft.value = await api.get(`/projects/chat-drafts/${draftId}`)
+        syncQueuedFromDraft(draftId, Array.isArray(draft.value?.messages) ? draft.value.messages : [])
       } catch {
         /* keep current state */
       }
@@ -2005,7 +2282,14 @@ async function attachStream(draftId: number) {
   }
 }
 
-async function fallbackSend(draftId: number, text: string) {
+/** SSE 收到 stopped 事件：清掉「停止中」并刷新草稿（拿到最终消息与排队占位） */
+function onStreamStoppedEvent(ev: any) {
+  const draftId = draft.value?.id
+  if (!draftId) return
+  void refreshDraftAfterQueueChange(draftId)
+}
+
+async function fallbackSend(draftId: number, text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
   if (!draft.value || draft.value.id !== draftId) return
   // 后端表示当前没有进行中的轮次：结束本地重连/流式状态后走普通发送流程
   reconnectAbort?.abort()
@@ -2019,28 +2303,37 @@ async function fallbackSend(draftId: number, text: string) {
     answers.value = []
   }
   input.value = ''
-  await submitTurn({ text }, text)
+  const payload: { text?: string; attachments?: number[] } = { text }
+  if (attachments.length) payload.attachments = attachments
+  await submitTurn(payload, text, echoAttachments)
   inputRef.value?.focus()
 }
 
-async function queueMessage(text: string) {
+async function queueMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
   if (!draft.value || pageLocked.value) return
   const draftId = draft.value.id
   error.value = ''
   try {
+    const body: { text: string; attachments?: number[] } = { text }
+    if (attachments.length) body.attachments = attachments
     const res = await api.post<{ ok: boolean; active: boolean; queued: number }>(
       `/projects/chat-drafts/${draftId}/messages/queue`,
-      { text },
+      body,
     )
     if (!draft.value || draft.value.id !== draftId) return
     if (res?.active) {
       input.value = ''
-      queuedUsers.value.push({ id: ++queuedSeq, content: text })
+      clearPendingAttachments()
+      queuedUsers.value.push({
+        id: ++queuedSeq,
+        content: text,
+        attachments: echoAttachments.length ? echoAttachments : undefined,
+      })
       await scrollBottom()
       inputRef.value?.focus()
       return
     }
-    await fallbackSend(draftId, text)
+    await fallbackSend(draftId, text, attachments, echoAttachments)
   } catch (e) {
     const msg = errText(e)
     error.value = msg
@@ -2050,10 +2343,17 @@ async function queueMessage(text: string) {
 
 async function send() {
   const text = input.value.trim()
-  if (!text || !draft.value || pageLocked.value) return
+  const attachIds = pendingAttachmentIds.value.slice()
+  const attachEcho = pendingAttachments.value.slice()
+  if ((!text && !attachIds.length) || !draft.value || pageLocked.value) return
+  if (attachUploading.value) {
+    ElMessage.info('附件上传中，请稍候')
+    return
+  }
   recordInputHistory(text)
   if (sending.value) {
-    await queueMessage(text)
+    if (!text) return
+    await queueMessage(text, attachIds, attachEcho)
     return
   }
   if (question.value) {
@@ -2062,7 +2362,10 @@ async function send() {
   }
   input.value = ''
   clearChatInputDraft()
-  await submitTurn({ text }, text)
+  const payload: { text?: string; attachments?: number[] } = { text }
+  if (attachIds.length) payload.attachments = attachIds
+  if (attachIds.length) clearPendingAttachments()
+  await submitTurn(payload, text, attachEcho)
   inputRef.value?.focus()
 }
 
@@ -2616,6 +2919,7 @@ onBeforeUnmount(() => {
   llmDialogOpen.value = false
   llmDialogQuery = null
   llmDialogDraftId = null
+  clearPendingAttachments()
 })
 </script>
 
@@ -2841,3 +3145,19 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
 }
 </style>
+
+/* ---------- 对话附件 / 停止按钮 / 排队撤回 ---------- */
+.composer-attach-zone { border-radius: 10px; transition: background .15s, outline-color .15s; }
+.composer-attach-zone.dragging { background: #eef4ff; outline: 2px dashed #8fb0e6; outline-offset: 2px; }
+.composer-attachments { margin: 0 0 4px; }
+.attach-uploading { display: inline-block; margin: 2px 0 4px; color: #52657d; font-size: 12px; }
+.composer-input-row { display: flex; align-items: flex-start; gap: 6px; }
+.attach-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; margin-top: 6px; border: 1px solid #d9e2ee; border-radius: 8px; background: #fff; color: #32588c; font-size: 16px; cursor: pointer; position: relative; }
+.attach-btn:hover { background: #eef4ff; border-color: #b9cdf0; }
+.attach-btn:focus-within { outline: 2px solid #8fb0e6; outline-offset: 1px; }
+.attach-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }
+.composer-input-row textarea { flex: 1 1 auto; min-width: 0; }
+.composer-action-row { display: inline-flex; align-items: center; gap: 6px; }
+.btn-cancel-queued { padding: 1px 8px; font-size: 11.5px; color: #b23b32; background: #fff1ef; border: 1px solid #f0cfcd; border-radius: 999px; }
+.btn-cancel-queued:hover:not(:disabled) { color: #fff; background: #c9443a; border-color: #c9443a; }
+.btn-cancel-queued:disabled { opacity: .55; cursor: default; }
