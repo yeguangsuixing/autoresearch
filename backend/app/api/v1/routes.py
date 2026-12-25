@@ -1884,6 +1884,44 @@ def coordinator_summary(
     return history_compaction.summary_view(db, scope_type, scope_id)
 
 
+@router.get("/goals/{goal_id}/coordinator/todos")
+def coordinator_todos(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """目标协调者维护的待办清单（仅 pending，按 sort_id 排序）；需登录且目标可见。"""
+    from sqlalchemy import func as sa_func
+
+    from app.db.base import local_str
+    from app.models import CoordinatorTodo
+
+    goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    rows = db.scalars(
+        select(CoordinatorTodo)
+        .where(CoordinatorTodo.goal_id == goal.id, CoordinatorTodo.status == "pending")
+        .order_by(CoordinatorTodo.sort_id, CoordinatorTodo.id)
+    ).all()
+    todos = [
+        {
+            "id": t.id,
+            "content": t.content,
+            "status": t.status,
+            "created_at": local_str(t.created_at) or "",
+            "updated_at": local_str(t.updated_at) or "",
+        }
+        for t in rows
+    ]
+    pending_count = db.scalar(
+        select(sa_func.count()).select_from(CoordinatorTodo).where(
+            CoordinatorTodo.goal_id == goal.id, CoordinatorTodo.status == "pending"
+        )
+    ) or 0
+    done_count = db.scalar(
+        select(sa_func.count()).select_from(CoordinatorTodo).where(
+            CoordinatorTodo.goal_id == goal.id, CoordinatorTodo.status == "done"
+        )
+    ) or 0
+    db.commit()
+    return {"todos": todos, "pending_count": int(pending_count), "done_count": int(done_count)}
+
+
 # ---------- sessions CRUD ----------
 @router.get("/goals/{goal_id}/coordinator/sessions")
 def coordinator_sessions(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):

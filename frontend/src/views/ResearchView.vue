@@ -158,6 +158,17 @@
       <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
     </section>
 
+    <section class="panel goal-plan-panel" data-testid="goal-todo-card">
+      <div class="row" style="justify-content: space-between; align-items: baseline; gap: 8px">
+        <b>◈ 协调者待办</b>
+        <small v-if="coordinatorTodos.length" class="muted" data-testid="goal-todo-meta">{{ coordinatorTodos.length }} 条待完成</small>
+      </div>
+      <ul v-if="coordinatorTodos.length" class="goal-plan-ideas" data-testid="goal-todo-list">
+        <li v-for="t in coordinatorTodos" :key="t.id" data-testid="goal-todo-item">{{ t.content }}</li>
+      </ul>
+      <p v-else class="muted" data-testid="goal-todo-empty">协调者暂无待办事项</p>
+    </section>
+
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div class="goal-chat-entry" data-testid="goal-chat-entry">
         <div class="goal-chat-entry-text">
@@ -1833,6 +1844,34 @@ const planMeta = computed(() => {
   return [at ? `更新于 ${at}` : '', p.model ? `模型 ${p.model}` : ''].filter(Boolean).join(' · ')
 })
 
+/* ---------- 协调者待办（只读小面板；数据来自 /goals/{id}/coordinator/todos） ---------- */
+interface CoordinatorTodoItem {
+  id: number
+  content: string
+  status: string
+  created_at: string
+  updated_at: string
+}
+const coordinatorTodos = ref<CoordinatorTodoItem[]>([])
+let todoReqInFlight = false
+
+async function loadCoordinatorTodos() {
+  const gid = goal.value?.id
+  if (!gid || todoReqInFlight) return
+  todoReqInFlight = true
+  try {
+    const res = await api.get<{ todos: CoordinatorTodoItem[]; pending_count: number; done_count: number }>(
+      `/goals/${gid}/coordinator/todos`,
+    )
+    if (goal.value?.id !== gid) return
+    coordinatorTodos.value = res?.todos || []
+  } catch {
+    /* 加载失败不打断主流程，面板保持空态 */
+  } finally {
+    todoReqInFlight = false
+  }
+}
+
 /* ---------- 协调事件：筛选与按实验分组 ---------- */
 type EventItem = NonNullable<GoalDetail['coordinator_events']>[number]
 type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'log' | 'warn'
@@ -2627,6 +2666,7 @@ async function init() {
   void loadStrategy()
   await loadGraph()
   void loadProjectMode()
+  void loadCoordinatorTodos()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
 }
 
@@ -2955,6 +2995,7 @@ function onEvent(ev: Event) {
   loadGoal()
   loadGraph()
   if (detail?.type === 'goal.chat') chatRefreshTick.value += 1
+  if (detail?.type === 'goal.plan' || detail?.type === 'goal.chat') void loadCoordinatorTodos()
 }
 
 onMounted(() => {
