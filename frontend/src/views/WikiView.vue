@@ -5,7 +5,7 @@
         <h1>接入文档</h1>
         <p class="muted">
           把 Orbit 的通知接到你的 IM、工单系统或自动化平台。站内铃铛始终可用，Webhook 是可选的外发通道。
-          页面末尾还包含数据库（PostgreSQL）的切换、迁移与回退说明。
+          页面末尾还包含数据库（PostgreSQL）的切换、迁移与回退说明，以及从旧版本升级到当前 main 的环境升级指南。
         </p>
       </div>
       <nav class="wiki-toc" aria-label="本页目录">
@@ -15,6 +15,7 @@
         <a href="#troubleshooting">排错</a>
         <a href="#notifications-api">站内通知 API</a>
         <a href="#database">数据库（PostgreSQL）</a>
+        <a href="#upgrade">环境升级</a>
       </nav>
     </div>
 
@@ -511,6 +512,162 @@
         <code>null</code>，页面显示「未知」。
       </p>
     </section>
+
+    <section id="upgrade" class="panel" data-testid="wiki-upgrade">
+      <h2>环境升级指南</h2>
+      <p class="muted">
+        适用于已在本机或服务器跑起来的 Orbit：把代码与依赖升级到当前 <code>main</code>，再按需决定继续使用 SQLite
+        还是切换到 PostgreSQL。全程不需要重新构建前端——<code>frontend/dist</code> 是随仓库提交的产物，拉取代码后即更新。
+      </p>
+
+      <h3>升级前</h3>
+      <ul class="wiki-list">
+        <li>
+          <b>备份数据库</b>：停止 Orbit 后备份 <code>backend/orbit.db</code>，连同同目录的
+          <code>orbit.db-wal</code> / <code>orbit.db-shm</code> 一起复制；确认备份可读再继续。
+        </li>
+        <li>
+          <b>记录当前版本</b>：在仓库根目录执行 <code>git rev-parse --short HEAD</code>，出问题时便于对照与回退。
+        </li>
+        <li>
+          <b>确认没有正在运行的关键实验</b>：升级需要重启服务，运行中的实验会中断；等实验结束或先暂停调度。
+        </li>
+      </ul>
+      <CodeBlock label="升级前备份" :code="upgradeBackupExample" />
+
+      <h3>第 1 步：拉取代码</h3>
+      <p>
+        在仓库根目录执行 <code>git pull --ff-only origin main</code>。若提示本地有未提交改动，先提交、
+        暂存或还原后再拉取，不要强行覆盖。拉取完成后 <code>frontend/dist</code> 已随代码更新，
+        <b>无需执行 <code>npm run build</code></b>。
+      </p>
+      <CodeBlock label="拉取代码" :code="upgradePullExample" />
+
+      <h3>第 2 步：更新后端依赖</h3>
+      <p>
+        本次新增了 PostgreSQL 驱动 <code>psycopg[binary]&gt;=3.2</code>（声明在
+        <code>backend/pyproject.toml</code>）。在仓库根目录用后端虚拟环境的 Python 安装一次即可，
+        之后升级不必重复。
+      </p>
+      <CodeBlock label="更新依赖" :code="upgradeDepsExample" />
+
+      <h3>第 3 步 A：继续用 SQLite（最小升级）</h3>
+      <p>
+        不做任何数据库配置时，Orbit 仍使用 <code>sqlite:///./orbit.db</code>（位于 <code>backend</code> 目录），
+        数据与升级前完全一致。直接用原来的方式重启服务，然后确认 <code>/healthz</code> 与页面正常即可。
+      </p>
+      <CodeBlock label="最小升级" :code="upgradeSqliteExample" />
+
+      <h3>第 3 步 B：切换到 PostgreSQL</h3>
+      <p>
+        需要多实例并发、更大数据量或集中备份时再切换。切换只影响服务端存储，页面与接口保持不变；
+        确认迁移成功前不要删除 SQLite 文件。
+      </p>
+
+      <h4>B-1. 启动 PostgreSQL</h4>
+      <p>
+        先安装 Docker（如未安装）。仓库根目录提供了 <code>docker-compose.postgres.yml</code>：项目名
+        <code>orbit</code>、容器 <code>orbit-postgres</code>、数据卷 <code>orbit_pg_data</code>、
+        端口 <code>15433</code>，用户 / 密码 / 库名均为 <code>orbit</code>。
+      </p>
+      <CodeBlock label="启动 PostgreSQL" :code="upgradePgStartExample" />
+
+      <h4>B-2. 停止 Orbit 服务</h4>
+      <p>迁移期间必须停服，避免新写入只落在 SQLite 而在切换后丢失。</p>
+
+      <h4>B-3. 备份并复制 SQLite</h4>
+      <p>
+        在 <code>backend</code> 目录执行下面的 Python backup 一行命令，生成一份一致的副本供迁移使用
+        （Windows / macOS / Linux 通用，无需安装 <code>sqlite3</code> 命令行工具）。
+      </p>
+      <CodeBlock label="复制 SQLite" :code="upgradePgCopyExample" />
+
+      <h4>B-4. 初始化目标表结构</h4>
+      <p>目标表需先建好，迁移脚本只负责写数据。在 <code>backend</code> 目录执行：</p>
+      <CodeBlock label="初始化表结构" :code="upgradePgInitExample" />
+
+      <h4>B-5. 迁移数据</h4>
+      <p>
+        先 <code>--dry-run</code> 演练，确认表清单与行数无误；再执行正式迁移，<code>--truncate</code>
+        会先清空目标库同名表，避免主键冲突。脚本逐表输出 <code>source</code> / <code>target</code> 行数，
+        完成后按各表最大 <code>id</code> 重置 PostgreSQL 自增序列。
+      </p>
+      <CodeBlock label="迁移数据" :code="upgradePgMigrateExample" />
+
+      <h4>B-6. 设置环境变量并重启</h4>
+      <p>
+        把 <code>ORBIT_DATABASE_URL</code> 指向同一个 PostgreSQL，再用原来的方式启动服务。Windows 的计划任务 /
+        启动脚本、macOS/Linux 的 systemd 或 shell 都要写到实际启动进程的那一层。
+      </p>
+      <CodeBlock label="环境变量" :code="upgradePgEnvExample" />
+
+      <h4>B-7. 验证</h4>
+      <p>
+        登录后请求 <code>GET /api/v1/system/database</code>，返回 <code>dialect</code> 为
+        <code>postgresql</code> 即切换成功；也可以直接刷新本页上方「数据库」卡片查看。最后对比迁移输出的
+        逐表行数，确认与 SQLite 一致。
+      </p>
+      <CodeBlock label="迁移后验证" :code="upgradePgVerifyExample" />
+
+      <h3>回退</h3>
+      <p>
+        回退只需删掉 <code>ORBIT_DATABASE_URL</code>（或改回 <code>sqlite:///./orbit.db</code>）并重启服务，
+        SQLite 文件仍保留切换前的数据。注意：<b>切换后写入 PostgreSQL 的新数据不会自动回到 SQLite</b>，
+        需要保留时先导出。
+      </p>
+      <CodeBlock label="回退" :code="upgradeRollbackExample" />
+
+      <h3>升级后检查清单</h3>
+      <div class="scroll">
+        <table class="wiki-table">
+          <thead>
+            <tr><th>检查项</th><th>预期</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>版本页与通知铃铛</td>
+              <td>能正常打开，版本号与 <code>git rev-parse --short HEAD</code> 一致，未读徽标正常。</td>
+            </tr>
+            <tr>
+              <td>数据库卡片</td>
+              <td>本页「数据库」卡片显示 SQLite 或 PostgreSQL，与当前配置一致。</td>
+            </tr>
+            <tr>
+              <td><code>/healthz</code></td>
+              <td>返回 200 与健康状态。</td>
+            </tr>
+            <tr>
+              <td>最近实验与对话</td>
+              <td>列表、详情与历史消息均可打开，数据没有缺失。</td>
+            </tr>
+            <tr>
+              <td>通知 Webhook</td>
+              <td>原已启用的 Webhook 仍为「已启用」，可点「发送测试通知」确认外发链路。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>跨平台注意</h3>
+      <ul class="wiki-list">
+        <li>
+          <b>Windows</b>：环境变量要写在计划任务实际执行的启动脚本里（<code>$env:ORBIT_DATABASE_URL = ...</code>），
+          在交互式 PowerShell 里临时设置不会传递到已注册的计划任务。
+        </li>
+        <li>
+          <b>macOS / Linux</b>：systemd 服务用 <code>Environment=ORBIT_DATABASE_URL=...</code>；
+          也可以写进项目根目录的 <code>.env</code>，但<b>不要提交</b>（已被 <code>.gitignore</code> 忽略）。
+        </li>
+        <li>
+          <b>Docker 不可用</b>：也可以连接已有的 PostgreSQL，只需把 <code>ORBIT_DATABASE_URL</code>
+          指向对应实例，并同样先建表、再迁移。
+        </li>
+        <li>
+          <b>端口冲突</b>：<code>15433</code> 被占用时修改 compose 的端口映射，并同步修改
+          <code>ORBIT_DATABASE_URL</code> 中的端口。
+        </li>
+      </ul>
+    </section>
   </div>
 </template>
 
@@ -839,6 +996,90 @@ pg_dump -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
 # 恢复示例
 pg_restore -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
   --clean --if-exists "orbit-20261225.dump"`
+
+const upgradeBackupExample = `# backend 目录、停止服务后执行：用 sqlite3 backup API 生成一致备份（含 WAL 中已提交的数据）
+python -c "import sqlite3, datetime; s = sqlite3.connect('orbit.db'); d = sqlite3.connect('orbit.db.bak-' + datetime.datetime.now().strftime('%Y%m%d%H%M%S')); s.backup(d); d.close(); s.close()"
+
+# 记录当前提交，便于对照与回退
+git rev-parse --short HEAD`
+
+const upgradePullExample = `# 仓库根目录：先确认本地没有未提交改动
+git status --short
+
+# 快进拉取 main；若因本地改动失败，先提交、暂存或还原
+git pull --ff-only origin main
+
+# 确认前端构建产物与提交一致（dist 随仓库提交，无输出即正常）
+git status --short frontend/dist`
+
+const upgradeDepsExample = `# 仓库根目录，Windows：
+backend\\.venv\\Scripts\\python.exe -m pip install -e backend
+
+# 仓库根目录，macOS / Linux：
+backend/.venv/bin/python -m pip install -e backend
+
+# 也可以只补装本次新增的 PostgreSQL 驱动（在 backend 目录执行）
+python -m pip install "psycopg[binary]>=3.2"`
+
+const upgradeSqliteExample = `# 继续使用默认 SQLite：不要设置 ORBIT_DATABASE_URL，按原来的方式重启服务
+# 数据库仍是 backend/orbit.db，升级不会改动其中数据
+
+# 重启后确认健康检查（端口按实际部署调整）
+curl -s http://127.0.0.1:8000/healthz`
+
+const upgradePgStartExample = `# 仓库根目录：后台启动 PostgreSQL
+docker compose -f docker-compose.postgres.yml up -d
+
+# 确认容器就绪，STATUS 应显示 orbit-postgres ... (healthy)
+docker ps --filter name=orbit-postgres
+
+# 首次启动初始化数据目录可能需要几十秒；异常时查看日志
+docker compose -f docker-compose.postgres.yml logs -f`
+
+const upgradePgCopyExample = `# backend 目录：生成一份一致的 SQLite 副本供迁移使用（Windows / macOS / Linux 通用）
+python -c "import sqlite3; s = sqlite3.connect('orbit.db'); d = sqlite3.connect('orbit.db.pgcopy'); s.backup(d); d.close(); s.close()"`
+
+const upgradePgInitExample = `# backend 目录：先按模型建好目标表（可重复执行）
+python -c "from app.db.session import make_engine, init_schema; init_schema(make_engine('postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit'))"`
+
+const upgradePgMigrateExample = `# backend 目录：先演练，只读 SQLite 并逐表打印行数
+python -m scripts.migrate_sqlite_to_pg \\
+  --sqlite ./orbit.db.pgcopy \\
+  --pg "postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit" \\
+  --dry-run
+
+# 再正式迁移：--truncate 先清空目标同名表，适合首次切换或重复演练
+python -m scripts.migrate_sqlite_to_pg \\
+  --sqlite ./orbit.db.pgcopy \\
+  --pg "postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit" \\
+  --truncate
+
+# 直接迁移 ./orbit.db 也可以；使用副本可避免迁移期间的文件锁冲突`
+
+const upgradePgEnvExample = `# Windows：写进计划任务实际执行的启动脚本
+$env:ORBIT_DATABASE_URL = 'postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit'
+
+# macOS / Linux：systemd 用 Environment=，或在启动前 export
+export ORBIT_DATABASE_URL="postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit"`
+
+const upgradePgVerifyExample = `# 登录后查询当前数据库（<token> 换成自己的 Bearer Token）
+curl -s -H "Authorization: Bearer <token>" \\
+  http://127.0.0.1:8000/api/v1/system/database
+
+# 期望 dialect 为 postgresql，例如：
+# {"dialect":"postgresql","driver":"psycopg","version":"PostgreSQL 18.x","database":"orbit"}
+
+# 再对照迁移输出的逐表 source / target 行数，确认一致`
+
+const upgradeRollbackExample = `# Windows：删除环境变量后重启服务
+Remove-Item Env:ORBIT_DATABASE_URL
+
+# macOS / Linux：unset，或从 systemd 配置里删掉 Environment=
+unset ORBIT_DATABASE_URL
+
+# 回退前如需保留 PostgreSQL 中的新数据，先导出
+pg_dump -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
+  -Fc -f "orbit-before-rollback.dump"`
 </script>
 
 <style scoped>
