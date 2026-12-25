@@ -241,6 +241,8 @@ export interface ExperimentDTO {
 }
 
 export interface GoalDetail {
+  /** 加槽时可选的设备（由训练环境探测提供；CPU 目标为空数组，旧数据可能缺省） */
+  slot_options?: { device: string; index: number | null; name: string; label: string; slots: number }[]
   slot_history?: { id: number; serial: number; slot: number; device: string | null; start: string | null; end: string | null; state: string; result: string | null }[]
   coordinator_events?: { id: number | string; text: string; created_at: string; serial: number | null }[]
   id: number
