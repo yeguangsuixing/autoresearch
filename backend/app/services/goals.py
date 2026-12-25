@@ -772,16 +772,27 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
     return goal
 
 
+GUIDE_MAX_LEN = 2000
+
+
 def _set_guidance(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
-    """快速保存约束限制：不获取 goal_lock，避免被调度线程的模型调用阻塞。"""
+    """快速保存约束限制：不获取 goal_lock，避免被调度线程的模型调用阻塞。
+
+    guide 允许留空表示「不设置约束限制」：空串或纯空白按清除处理，写入空串而不是报错，
+    这样清除后协调者 / 实验 Agent 的 system prompt 不再带【约束限制（硬约束）】块。
+    """
     goal = get_owned_goal(db, user, goal_id)
     if goal.state in ("已终止", "已修订", "已达成"):
         raise _transition_error(goal, "人工干预")
     guide = str(payload.get("guide", "") or "").strip()
-    if not guide:
-        raise HTTPException(status_code=422, detail="请填写约束限制")
-    goal.guide = guide
-    _log(goal, f"人工干预 · 更新约束限制 · {guide}")
+    if len(guide) > GUIDE_MAX_LEN:
+        raise HTTPException(status_code=422, detail=f"约束限制不能超过 {GUIDE_MAX_LEN} 字")
+    if guide:
+        goal.guide = guide
+        _log(goal, f"人工干预 · 更新约束限制 · {guide}")
+    else:
+        goal.guide = ""
+        _log(goal, "人工干预 · 清除约束限制")
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.intervene.guidance",
         detail={"goal_id": goal.id, "guide": goal.guide},
