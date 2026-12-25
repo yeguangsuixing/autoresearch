@@ -9,6 +9,9 @@ import type {
   ExperimentAgentCompactResult,
   GoalDetail,
   LlmRequestsResult,
+  MCPServer,
+  MCPServerListResult,
+  MCPTestResult,
   PendingQuestionsResult,
   Project,
   ProjectContract,
@@ -533,4 +536,40 @@ export function connectEvents(token: string, onEvent: (ev: any) => void, onState
     if (reconnectTimer) window.clearTimeout(reconnectTimer)
     es?.close()
   }
+}
+
+/* ---------- 个人 MCP 服务器管理 API（Streamable HTTP） ---------- */
+
+/** 新增 / 修改 MCP 服务器的请求体；编辑时省略 headers 表示保留原有 headers，传 [] 表示清空 */
+export interface MCPServerPayload {
+  name: string
+  url: string
+  transport?: 'http'
+  headers?: { name: string; value: string }[]
+  enabled?: boolean
+  timeout_seconds?: number
+}
+
+export function listMcpServers(): Promise<MCPServerListResult> {
+  return api.get<MCPServerListResult>('/me/mcp-servers')
+}
+
+export function createMcpServer(payload: MCPServerPayload): Promise<MCPServer> {
+  return api.post<MCPServer>('/me/mcp-servers', payload)
+}
+
+export function updateMcpServer(id: number | string, payload: MCPServerPayload): Promise<MCPServer> {
+  return api.put<MCPServer>(`/me/mcp-servers/${encodeURIComponent(String(id))}`, payload)
+}
+
+export function deleteMcpServer(id: number | string): Promise<{ ok?: boolean }> {
+  return api.del<{ ok?: boolean }>(`/me/mcp-servers/${encodeURIComponent(String(id))}`)
+}
+
+export function testMcpServer(id: number | string): Promise<MCPTestResult> {
+  return api.post<MCPTestResult>(`/me/mcp-servers/${encodeURIComponent(String(id))}/test`, {})
+}
+
+export function probeMcpServer(payload: MCPServerPayload): Promise<MCPTestResult> {
+  return api.post<MCPTestResult>('/me/mcp-servers/probe', payload)
 }

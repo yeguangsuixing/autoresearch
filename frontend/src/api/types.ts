@@ -1478,3 +1478,32 @@ export interface LlmRequestsResult {
   message_id?: number | null
   active?: boolean
 }
+
+/** 个人 MCP 服务器（Streamable HTTP；凭据只保存不返回） */
+export interface MCPServer {
+  id: number | string
+  name: string
+  transport: 'http' | string
+  url: string
+  enabled: boolean
+  timeout_seconds: number
+  /** 已保存的请求头名称（不含值） */
+  header_names: string[]
+  created_at?: string | null
+}
+
+/** MCP 工具预览（测试连接返回） */
+export interface MCPToolPreview {
+  name: string
+  description?: string | null
+}
+
+/** MCP 测试连接 / 保存前探测结果 */
+export interface MCPTestResult {
+  ok: boolean
+  message: string
+  tools: MCPToolPreview[]
+}
+
+/** GET /me/mcp-servers 响应（兼容直接返回数组） */
+export type MCPServerListResult = { servers?: MCPServer[] } | MCPServer[]
