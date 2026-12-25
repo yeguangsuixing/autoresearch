@@ -118,7 +118,7 @@ def test_draft_context_usage_unconfigured_and_configured(client, h_admin1):
     detail = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
     assert detail["context"] == ctx
 
-    configure_agent(client, h_admin1, context_tokens=32000, compact_ratio=0.75, max_output_tokens=1600)
+    configure_agent(client, h_admin1, context_tokens=32000, compact_ratio=0.8, max_output_tokens=1600)
     detail = client.get(f"/api/v1/projects/chat-drafts/{d['id']}", headers=h_admin1).json()
     ctx = detail["context"]
     assert ctx["configured"] is True and ctx["total"] == 32000
@@ -127,8 +127,8 @@ def test_draft_context_usage_unconfigured_and_configured(client, h_admin1):
     for p in ctx["parts"]:
         assert p["percent"] == round(p["tokens"] / 32000 * 100, 1)
     assert ctx["budget"] == 32000 - 900 - 1600
-    assert ctx["compact_ratio"] == 0.75
-    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.75)
+    assert ctx["compact_ratio"] == 0.8
+    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.8)
     assert ctx["free"] == 32000 - ctx["used"] and ctx["over"] is False
 
 

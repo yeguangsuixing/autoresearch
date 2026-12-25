@@ -117,7 +117,7 @@ def test_draft_long_thinking_shrinks_budget_and_triggers_earlier(client, h_admin
     # 输出预留取较大值 → 输入预算与触发阈值同步变小
     assert ctx["budget"] == 32000 - 900 - thinking
     assert ctx["budget"] < base["budget"]
-    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.75)
+    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.8)
     assert ctx["compact_trigger"] < base["compact_trigger"]
     # 占用 used 不变，只有预算 / 触发点随思考前移
 # ---------------------------------------------------------------- 3) 协调者
@@ -164,7 +164,7 @@ def test_coordinator_messages_report_latest_thinking(client, h_admin1, app):
     assert _parts(ctx)["messages"]["tokens"] > 0
     # 思考小于输出上限：预算与触发阈值保持原口径
     assert ctx["budget"] == 32000 - 900 - 1600
-    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.75)
+    assert ctx["compact_trigger"] == int(ctx["budget"] * 0.8)
 
 
 # ---------------------------------------------------------------- 4) 模型训练专家
@@ -261,6 +261,6 @@ def test_experiment_agent_trace_thinking_tokens_outside_used(client, h_admin1, a
     assert with_ctx["used"] == plain_ctx["used"]
     assert with_ctx["percent"] == plain_ctx["percent"]
     # 输出预留变大 → 压缩触发阈值降低
-    assert plain_ctx["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)
-    assert with_ctx["compact_trigger"] == int(context_budget(32000, 900 + estimate_tokens(reasoning)) * 0.75)
+    assert plain_ctx["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.8)
+    assert with_ctx["compact_trigger"] == int(context_budget(32000, 900 + estimate_tokens(reasoning)) * 0.8)
     assert with_ctx["compact_trigger"] < plain_ctx["compact_trigger"]

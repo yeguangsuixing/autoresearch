@@ -55,7 +55,7 @@ from app.services.sim import direction_name, fmt_metrics, metric_names
 
 log = logging.getLogger("orbit")
 
-HISTORY_LIMIT = 20
+HISTORY_LIMIT = 40
 # 工具调用详情（参数 + 输出）单条截断，避免会话消息过大
 TOOL_DETAIL_LIMIT = 2000
 # 单目标历史总结注入预算占上下文预算的比例
@@ -490,16 +490,51 @@ def _history_cost(history: list[dict]) -> int:
     return sum(_message_tokens(m) for m in history)
 
 
+def history_budget_for(limit: int, system_text: str, ctx_text: str, *, max_ratio: float = 0.65) -> int:
+    """模型训练专家对话历史预算：按剩余输入预算计算，并封顶 limit * max_ratio。
+
+    固定内容（system + 工具定义 + 项目上下文）每轮注入，历史是唯一可折叠部分；
+    封顶避免历史挤占系统提示/上下文与输出预留，小窗口下也保持压缩可触发。
+    """
+    fixed = (
+        estimate_tokens(system_text)
+        + estimate_tokens(json.dumps(TOOLS, ensure_ascii=False))
+        + estimate_tokens(ctx_text)
+    )
+    base = history_compaction.history_budget_for(limit, fixed_tokens=fixed)
+    cap = max(max(128, limit // 6), int(limit * max_ratio))
+    return min(base, max(128, cap))
+
+
+def history_budget_for_project(
+    db: Session, project: Project, owner_id: int, limit: int, *,
+    settings=None, transport=None, current_goal_id: int | None = None,
+) -> int:
+    """模型训练专家该项目的对话历史预算（按剩余输入空间计算，封顶 limit*0.65）；探测失败退回旧口径。"""
+    try:
+        system_text = _system_text(prompts.system_rule(db, owner_id), limit)
+        ctx = build_context(
+            db, project, settings=settings, transport=transport, limit=limit, current_goal_id=current_goal_id,
+        )
+        ctx_text = _fit_director_context(ctx, max(200, int(limit * 0.5)))
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        return max(128, int(limit or 0) // 6)
+    return history_budget_for(limit, system_text, ctx_text)
+
+
 def _compact_history(
     history: list[dict], budget: int, *, scope_type: str = "director", scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
     allow_llm: bool = False, status_hint: str = "director", observer=None,
+    keep_tokens: int | None = None,
 ) -> tuple[dict | None, list[dict], dict]:
     """按历史预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
     传入 scope 与 db 时复用/更新持久化滚动摘要（allow_llm=False 只读摘要不调用模型）；
     否则按原有确定性摘录规则处理。返回 (summary_msg | None, kept_recent, compression_info)。
     """
+    if keep_tokens is None:
+        keep_tokens = history_compaction.keep_tokens_limit(opts)
     messages, info = history_compaction.compact_rolling(
         history, budget,
         cost_fn=_history_cost,
@@ -514,6 +549,7 @@ def _compact_history(
         allow_llm=allow_llm,
         status_hint=status_hint,
         observer=observer,
+        keep_tokens=keep_tokens,
     )
     if not info.get("compacted"):
         return None, messages, info
@@ -557,6 +593,14 @@ def compact_chat(db: Session, user: User, project_id: int, settings, transport=N
         total, PROTOCOL_OVERHEAD + output_reserve(max_out, 0),
     )
     limit = budget if budget > 0 else 8000
+    # 与自动压缩同口径：历史预算按剩余输入空间计算
+    try:
+        system_text = _system_text(prompts.system_rule(db, project.owner_id), limit)
+        ctx = build_context(db, project, settings=settings, transport=transport, limit=limit, current_goal_id=None)
+        ctx_text = _fit_director_context(ctx, max(200, int(limit * 0.5)))
+        history_budget = history_budget_for(limit, system_text, ctx_text)
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        history_budget = max(128, limit // 6)
     return history_compaction.compact_now(
         history,
         keep=keep,
@@ -567,8 +611,9 @@ def compact_chat(db: Session, user: User, project_id: int, settings, transport=N
         client=client,
         cfg=cfg,
         opts=opts,
-        history_budget=max(128, limit // 6),
+        history_budget=history_budget,
         status_hint="director",
+        keep_tokens=history_compaction.keep_tokens_limit(opts),
     )
 
 
@@ -673,9 +718,9 @@ def context_snapshot(
         ctx_text = _fit_director_context(ctx, max(200, int(limit * 0.5)))
     if total > 0 and budget > 0:
         summary_msg, recent, compression = _compact_history(
-            history, max(128, limit // 6),
+            history, history_budget_for(limit, system_text, ctx_text),
             scope_type="director", scope_id=project.id, db=db, firm_id=project.firm_id,
-            allow_llm=False, status_hint="director",
+            allow_llm=False, status_hint="director", opts=opts,
         )
     else:
         summary_msg, recent = None, list(history)
@@ -960,6 +1005,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     )
     limit = _budget if _budget > 0 else 8000
     system_prompt = prompts.system_rule(db, owner_id)
+    system_text = _system_text(system_prompt, limit)
     ctx = build_context(
         db, project, settings=settings, transport=transport, limit=limit, current_goal_id=current_goal_id,
     )
@@ -970,14 +1016,13 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         model=model, provider=provider, base_url=base_url,
     )
     summary_msg, recent_history, _ = _compact_history(
-        history, max(128, limit // 6),
+        history, history_budget_for(limit, system_text, ctx_text),
         scope_type="director", scope_id=project.id, db=db, firm_id=project.firm_id,
         client=client, cfg=cfg, opts=opts, allow_llm=True, status_hint="director",
         observer=compaction_recorder.observer,
     )
     compaction_summary_text = str((summary_msg or {}).get("content") or "") if summary_msg else ""
     model_history = ([summary_msg] if summary_msg else []) + recent_history
-    system_text = _system_text(system_prompt, limit)
     messages: list[dict] = [
         {"role": "system", "content": system_text},
         {

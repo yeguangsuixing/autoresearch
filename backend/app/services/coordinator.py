@@ -83,7 +83,7 @@ from app.services.test_sets import test_kind, test_parts
 log = logging.getLogger("orbit")
 
 COORDINATOR_ROLE = 4
-HISTORY_LIMIT = 20
+HISTORY_LIMIT = 40
 # 工具调用详情（参数/输出）单条截断，避免会话消息过大
 TOOL_DETAIL_LIMIT = 2000
 
@@ -380,22 +380,22 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
                 for m in msgs
                 if m.get("role") in ("user", "assistant", "developer") and str(m.get("content") or "").strip()
             ]
-            compacted, compression = compact_history_info(
-                plain, max(128, limit // 6),
-                scope_type="coordinator", scope_id=goal.id, db=db, firm_id=goal.firm_id,
-                allow_llm=False, status_hint="coordinator",
-            )
-            summary_text = str(compression.get("summary") or "")
-            message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
             try:
                 context_text = _context_text_cached(db, goal, goal.project.owner_id, limit, settings)
             except Exception:  # noqa: BLE001 - 上下文探测失败不应影响对话本身
                 context_text = ""
+            compacted, compression = compact_history_info(
+                plain, history_budget_for(limit, prompt, context_text),
+                scope_type="coordinator", scope_id=goal.id, db=db, firm_id=goal.firm_id,
+                allow_llm=False, status_hint="coordinator", opts=opts,
+            )
+            summary_text = str(compression.get("summary") or "")
+            message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
             result["compression"] = compression
             result["context"] = _context_usage(
                 total=int(opts["context_tokens"]),
                 budget=limit,
-                ratio=float(opts.get("compact_ratio") or 0.75),
+                ratio=float(opts.get("compact_ratio") or 0.8),
                 system_text=prompt,
                 context_text=context_text,
                 message_tokens=message_tokens,
@@ -923,6 +923,35 @@ _CONTEXT_PART_LABELS = [
 ]
 
 
+def history_budget_for(limit: int, system_text: str, context_text: str, *, max_ratio: float = 0.65) -> int:
+    """协调者对话历史预算：按剩余输入预算计算，并封顶 limit * max_ratio。
+
+    固定内容（system + 工具定义 + 目标上下文）每轮注入，历史是唯一可折叠部分；
+    封顶避免历史挤占系统提示/上下文与输出预留，小窗口下也保持压缩可触发。
+    """
+    fixed = (
+        estimate_tokens(system_text)
+        + estimate_tokens(json.dumps(CHAT_TOOLS, ensure_ascii=False))
+        + estimate_tokens(context_text)
+    )
+    base = history_compaction.history_budget_for(limit, fixed_tokens=fixed)
+    cap = max(max(128, limit // 6), int(limit * max_ratio))
+    return min(base, max(128, cap))
+
+
+def history_budget_for_goal(db: Session, goal: Goal, owner_id: int, limit: int, settings=None) -> int:
+    """协调者该目标本轮对话历史预算（按剩余输入空间计算，封顶 limit*0.65）；探测失败退回旧口径。"""
+    try:
+        prompt = _system_text(
+            prompts.system_rule(db, owner_id), prompts.get_templates(db, owner_id),
+            goal.last_stop_at, limit, goal.guide,
+        )
+        context_text = _context_text_cached(db, goal, owner_id, limit, settings)
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        return max(128, int(limit or 0) // 6)
+    return history_budget_for(limit, prompt, context_text)
+
+
 def _context_text_cached(db: Session, goal: Goal, owner_id: int, limit: int, settings=None) -> str:
     """协调者本轮会看到的「目标上下文」文本；按目标 60 秒缓存，避免轮询重建。"""
     key = (goal.id, int(limit))
@@ -1000,12 +1029,16 @@ def compact_history_info(
     history: list[dict], budget: int, *, scope_type: str | None = None, scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
     allow_llm: bool = False, status_hint: str = "coordinator", pending_note: str = "",
+    keep_tokens: int | None = None,
 ) -> tuple[list[dict], dict]:
     """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
     传入 scope 与 db 时复用/更新持久化滚动摘要（allow_llm=False 只读摘要不调用模型）；
-    否则按原有确定性摘录规则处理。
+    否则按原有确定性摘录规则处理。``keep_tokens`` 为最近原文保留的 token 预算
+    （缺省取 opts.compact_keep_tokens / 默认 12000）。
     """
+    if keep_tokens is None:
+        keep_tokens = history_compaction.keep_tokens_limit(opts)
     return history_compaction.compact_rolling(
         history, budget,
         cost_fn=messages_tokens,
@@ -1020,6 +1053,7 @@ def compact_history_info(
         allow_llm=allow_llm,
         status_hint=status_hint,
         pending_note=pending_note,
+        keep_tokens=keep_tokens,
     )
 
 
@@ -1103,6 +1137,16 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         int(opts.get("context_tokens") or 0), PROTOCOL_OVERHEAD + output_reserve(max_out, 0),
     )
     limit = budget if budget > 0 else 8000
+    # 与自动压缩同口径：历史预算按剩余输入空间计算
+    try:
+        system_text = _system_text(
+            prompts.system_rule(db, goal.project.owner_id), prompts.get_templates(db, goal.project.owner_id),
+            goal.last_stop_at, limit, goal.guide,
+        )
+        context_text = _context_text_cached(db, goal, goal.project.owner_id, limit, settings)
+        history_budget = history_budget_for(limit, system_text, context_text)
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        history_budget = max(128, limit // 6)
     return history_compaction.compact_now(
         history,
         keep=keep,
@@ -1113,12 +1157,13 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         client=client,
         cfg=cfg,
         opts=opts,
-        history_budget=max(128, limit // 6),
+        history_budget=history_budget,
         status_hint="coordinator",
         pending_note=pending_note,
         pending=pending,
         protect_message_id=protect_id,
         on_delta=on_delta,
+        keep_tokens=history_compaction.keep_tokens_limit(opts),
     )
 
 
@@ -1318,12 +1363,6 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
     )
     limit = context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, thinking))
-    history, _coord_compression = compact_history_info(
-        history, max(128, limit // 6),
-        scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
-        client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
-        pending_note=pending_note,
-    )
     system_text = _system_text(system_prompt, templates, ctx.get("最近一次用户停止"), limit, goal.guide)
     ctx_view = dict(ctx)
     ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
@@ -1331,6 +1370,12 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     )
     ctx_share = 0.55 if ctx_view.get("全部历史实验总结") else 0.35
     ctx_text = fit_context(ctx_view, max(200, int(limit * ctx_share)))
+    history, _coord_compression = compact_history_info(
+        history, history_budget_for(limit, system_text, ctx_text),
+        scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
+        client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
+        pending_note=pending_note,
+    )
     messages: list[dict] = [
         {"role": "system", "content": system_text},
         {

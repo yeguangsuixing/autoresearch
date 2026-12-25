@@ -35,6 +35,12 @@ SUMMARY_SUFFIX = (
 DIGEST_PREFIX = "历史对话压缩摘录（仅供参考）：\n"
 SUMMARY_MAX_TOKENS = 4096
 PREV_SUMMARY_SHARE = 0.25
+# 保留最近对话原文的 token 预算（手动与自动压缩共用）；可按 opts["compact_keep_tokens"] 覆盖
+DEFAULT_KEEP_TOKENS = 12000
+# 历史预算按剩余空间计算时为当前用户消息与包装文案预留的 token
+HISTORY_RESERVE_TOKENS = 2000
+# 手动压缩至少保留的最新消息条数（即使单条超过 keep 预算）
+KEEP_FLOOR_MESSAGES = 2
 
 STATUS_HINTS = {
     "coordinator": "当前目标状态、实验序号与状态要点",
@@ -92,6 +98,53 @@ def digest_text(older: list[dict], budget: int) -> str:
 
 def summary_budget_tokens(history_budget: int) -> int:
     return max(64, min(SUMMARY_MAX_TOKENS, max(64, int(history_budget) // 3)))
+
+
+def keep_tokens_limit(opts: dict | None = None) -> int:
+    """保留最近对话原文的 token 预算（默认 12000；opts 可用 compact_keep_tokens 覆盖）。"""
+    opts = opts or {}
+    try:
+        val = int(opts.get("compact_keep_tokens") or 0)
+    except (TypeError, ValueError):
+        val = 0
+    return val if val > 0 else DEFAULT_KEEP_TOKENS
+
+
+def history_budget_for(
+    limit: int, *, fixed_tokens: int = 0, reserve: int = HISTORY_RESERVE_TOKENS,
+) -> int:
+    """对话历史可用的 token 预算。
+
+    固定内容（system prompt + 工具定义 + 目标/项目上下文）每轮都会注入，历史是唯一可折叠的部分：
+    历史预算 = max(limit // 6, limit − 固定内容 − 预留)。固定内容少时历史拿到更多空间；
+    固定内容多时仍保底 limit // 6（与原有规则一致，下限 128）。
+    """
+    limit = int(limit or 0)
+    floor = max(128, limit // 6)
+    if limit <= 0:
+        return 128
+    room = limit - max(0, int(fixed_tokens or 0)) - max(0, int(reserve or 0))
+    return max(floor, room)
+
+
+def _kept_recent_count(history: list[dict], keep: int, keep_budget: int) -> int:
+    """手动压缩保留多少条最近消息：最多 keep 条，且累计 token 不超过 keep_budget。
+
+    始终保留最新的 KEEP_FLOOR_MESSAGES（不超过 keep）条，即使单条内容超出 token 预算。
+    """
+    total = len(history)
+    floor = min(keep, KEEP_FLOOR_MESSAGES)
+    kept = 0
+    cost = 0
+    for i in range(total - 1, -1, -1):
+        if kept >= keep:
+            break
+        msg_cost = estimate_tokens(str(history[i].get("content") or "")) + 6
+        if kept >= floor and cost + msg_cost > keep_budget:
+            break
+        kept += 1
+        cost += msg_cost
+    return kept
 
 
 def uncompacted_info(total: int) -> dict:
@@ -400,41 +453,64 @@ def compact_rolling(
     status_hint: str = "",
     pending_note: str = "",
     observer=None,
+    keep_tokens: int | None = None,
 ) -> tuple[list[dict], dict]:
     """按预算折叠较早对话：优先复用持久化摘要，有新增 older 消息时 LLM 滚动合并。
 
     ``cost_fn(messages) -> int`` 为各对话原本的 token 估算口径；``history_limit`` 为最多保留的
-    最近消息条数。``allow_llm=False`` 时只读持久化摘要，不发起模型调用（失败回退确定性摘录）。
+    最近消息条数（安全上限）；``keep_tokens`` 为最近原文保留的 token 预算（默认 12000）。
+    ``allow_llm=False`` 时只读持久化摘要，不发起模型调用（失败回退确定性摘录）。
     """
     total = len(history)
+    persisted = load_summary(db, scope_type, scope_id)
+
+    # 保留最新原文：按 token 预算（keep_tokens，最多 history_limit 条，最少 4 条）
+    # 历史总量在预算内且条数不超过上限时不做压缩；但已有有效持久化摘要时仍复用摘要视图。
+    keep_budget = int(keep_tokens) if keep_tokens and int(keep_tokens) > 0 else DEFAULT_KEEP_TOKENS
     if total <= history_limit and cost_fn(history) <= budget:
+        if persisted:
+            valid_kind, boundary_idx = resolve_boundary(
+                history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
+            )
+            if valid_kind == "covered" and 0 <= boundary_idx < total - 1:
+                kept_msgs = history[boundary_idx + 1:]
+                msg = summary_message(str(persisted["summary"]))
+                info = _compacted_info(
+                    total=total, dropped=boundary_idx + 1, kept=len(kept_msgs),
+                    summary_text=msg["content"], mode="reused", source="persisted",
+                )
+                info["covered_id"] = persisted.get("covered_id")
+                return [msg, *[_public_msg(m) for m in kept_msgs]], info
         return [_public_msg(m) for m in history], uncompacted_info(total)
 
+    recent_limit = max(1, min(int(budget * 0.65), keep_budget))
     recent: list[dict] = []
     for msg in reversed(history[-history_limit:]):
-        if cost_fn([msg, *recent]) > budget * 0.65:
+        if cost_fn([msg, *recent]) > recent_limit:
             break
         recent.insert(0, msg)
+    # token 预算吃光导致只保留极少数消息时，仍保证保留最近 min(history_limit, 4) 条原文
+    floor_keep = min(history_limit, 4)
+    if len(recent) < floor_keep and total > floor_keep:
+        recent = list(history[-floor_keep:])
     fold_end = total - len(recent)
     if fold_end <= 0:
         return [_public_msg(m) for m in history], uncompacted_info(total)
 
-    persisted = load_summary(db, scope_type, scope_id)
+    # 持久化摘要已覆盖到折叠点之后（例如手动压缩后保留区更长）：直接复用，不调用模型
     valid_kind, boundary_idx = ("invalid", -1)
     if persisted:
         valid_kind, boundary_idx = resolve_boundary(
             history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
         )
-
-    # 已有摘要已覆盖到折叠点（本次没有新增 older 消息）：直接复用，不调用模型
     if persisted and valid_kind == "covered" and boundary_idx + 1 >= fold_end:
-        summary_body = str(persisted["summary"])
         kept_msgs = history[boundary_idx + 1:]
-        msg = summary_message(summary_body)
+        msg = summary_message(str(persisted["summary"]))
         info = _compacted_info(
             total=total, dropped=boundary_idx + 1, kept=len(kept_msgs),
             summary_text=msg["content"], mode="reused", source="persisted",
         )
+        info["covered_id"] = persisted.get("covered_id")
         return [msg, *[_public_msg(m) for m in kept_msgs]], info
 
     # 确定需要合并进新摘要的 older 消息与上一份摘要
@@ -515,15 +591,17 @@ def _manual_lock(scope_type: str, scope_id: int | None) -> threading.Lock:
         return lock
 
 
-def _uncompacted_message(total: int, keep: int) -> dict:
+def _uncompacted_message(total: int, keep: int, keep_tokens: int | None = None) -> dict:
     """无可折叠消息时的返回：保留 uncompacted_info 原有键，并附带只读提示（不改变已有键语义）。"""
     info = uncompacted_info(total)
+    floor = max(1, min(int(keep or KEEP_FLOOR_MESSAGES), KEEP_FLOOR_MESSAGES))
+    budget = int(keep_tokens) if keep_tokens and int(keep_tokens) > 0 else DEFAULT_KEEP_TOKENS
     info.update({
         "mode": "none",
         "summary_source": "",
         "covered_id": None,
         "kept_messages": total,
-        "message": f"暂无可压缩的较早消息（至少保留最近 {keep} 条）",
+        "message": f"暂无可压缩的较早消息（至少保留最近 {floor} 条，最多 {keep} 条且不超过 {budget} tokens）",
     })
     return info
 
@@ -545,8 +623,12 @@ def compact_now(
     pending: dict | None = None,
     protect_message_id: int | None = None,
     on_delta=None,
+    keep_tokens: int | None = None,
 ) -> dict:
-    """手动压缩：强制把最近 ``keep`` 条之外的有效消息折叠进持久化滚动摘要。
+    """手动压缩：强制把最近保留区之外的有效消息折叠进持久化滚动摘要。
+
+    保留最近消息：最多 ``keep`` 条，且累计 token 不超过 ``keep_tokens``（默认 12000），
+    至少保留最新 2 条；超长工具输出等会优先被折叠进摘要，不再让条数口径吃光上下文。
 
     与自动压缩共用同一套客户端 / compact_model 解析、结构化 prompt、pending_note 保护、
     持久化边界（covered_id + covered_hash）与摘要写入函数，因此后续自动 / 请求压缩会直接
@@ -556,7 +638,9 @@ def compact_now(
     """
     total = len(history)
     keep = max(2, int(keep or 8))
-    fold_end = max(0, total - keep)
+    keep_budget = int(keep_tokens) if keep_tokens and int(keep_tokens) > 0 else DEFAULT_KEEP_TOKENS
+    kept_count = _kept_recent_count(history, keep, keep_budget)
+    fold_end = max(0, total - kept_count)
 
     # 未回答的 ask_user 提问必须留在保留区，不得被折叠进摘要
     if isinstance(pending, dict):
@@ -572,7 +656,7 @@ def compact_now(
                 break
 
     if fold_end <= 0:
-        return _uncompacted_message(total, keep)
+        return _uncompacted_message(total, keep, keep_budget)
 
     lock = _manual_lock(scope_type, scope_id)
     with lock:
@@ -606,7 +690,7 @@ def compact_now(
             prev_summary = ""
 
         if not new_older:
-            return _uncompacted_message(total, keep)
+            return _uncompacted_message(total, keep, keep_budget)
         if client is None:
             raise LLMError("未配置可用的模型，无法压缩对话上下文")
 

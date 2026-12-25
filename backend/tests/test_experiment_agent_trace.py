@@ -326,8 +326,8 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm,
         assert data["started_at"] and data["finished_at"]
         assert data["summary"] == "已完成 hello.txt 的修改。" and data["error"] == ""
         ctx = data["context"]
-        assert ctx["total"] == 32000 and ctx["compact_ratio"] == 0.75 and ctx["compactions"] == 0
-        assert ctx["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)
+        assert ctx["total"] == 32000 and ctx["compact_ratio"] == 0.8 and ctx["compactions"] == 0
+        assert ctx["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.8)
         assert ctx["used"] > 0 and ctx["percent"] > 0
 
         # 可观测性：system prompt / 首轮用户消息 / 工具清单 / 参数 / 运行环境
@@ -344,7 +344,7 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm,
         assert data["tools_source"] == "session"
         assert data["params"]["max_output_tokens"] == 1600
         assert data["params"]["context_tokens"] == 32000
-        assert float(data["params"]["compact_ratio"]) == 0.75
+        assert float(data["params"]["compact_ratio"]) == 0.8
         assert data["runtime"]["mode"] == "remote"
         assert data["runtime"]["rounds"] >= 1 and data["runtime"]["tool_calls"] == 2
         assert data["runtime"]["duration_ms"] >= 0
@@ -391,8 +391,8 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
     assert all(t["description"] for t in data["tools"])
     assert data["params"] == {} and data["runtime"] == {}
     assert data["context"]["total"] == 32000 and data["context"]["used"] == 0
-    assert data["context"]["percent"] == 0.0 and data["context"]["compact_ratio"] == 0.75
-    assert data["context"]["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.75)
+    assert data["context"]["percent"] == 0.0 and data["context"]["compact_ratio"] == 0.8
+    assert data["context"]["compact_trigger"] == int(context_budget(32000, 900 + 1600) * 0.8)
     assert data["context"]["compactions"] == 0
 
     # 未运行时发送消息 → 409

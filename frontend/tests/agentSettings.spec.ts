@@ -45,7 +45,7 @@ function state(overrides: Record<string, any> = {}) {
     timeout_seconds: 180,
     sim_timeout_seconds: 120,
     max_retries: 1,
-    compact_ratio: 0.75,
+    compact_ratio: 0.8,
     compact_keep_messages: 8,
     thinking_mode: 'default',
     max_tool_rounds: 0,
@@ -171,5 +171,15 @@ describe('AgentSettings 摘要模型', () => {
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/me/agent-config', expect.objectContaining({ compact_model: name }))
+  })
+})
+
+describe('AgentSettings 压缩默认值', () => {
+  it('默认自动压缩触发比例为 0.80（与后端 DEFAULT_OPTIONS 一致）', async () => {
+    const cfg = state()
+    delete (cfg as any).compact_ratio
+    const wrapper = await mountReady(cfg)
+    const input = wrapper.find('[data-testid="opt-compact-ratio"]')
+    expect((input.element as HTMLInputElement).value).toBe('0.8')
   })
 })

@@ -504,7 +504,7 @@ def test_director_context_unconfigured_structure(client, h_admin1):
     assert parts["context"]["tokens"] > 0 and parts["summary"]["tokens"] == 0
     assert parts["messages"]["tokens"] == 0
     assert ctx["free"] == 0 and ctx["over"] is False
-    assert ctx["budget"] == 0 and ctx["compact_trigger"] == 0 and ctx["compact_ratio"] == 0.75
+    assert ctx["budget"] == 0 and ctx["compact_trigger"] == 0 and ctx["compact_ratio"] == 0.8
     assert data["compression"] == {
         "compacted": False, "dropped_messages": 0, "kept_messages": 0,
         "summary_tokens": 0, "total_messages": 0, "summary": "",
@@ -562,9 +562,9 @@ def test_director_context_compaction_and_summary_tokens(client, h_admin1, app):
     p = create_project(client, h_admin1, name="模型训练专家压缩项目")
     pid = p["id"]
     seeded: list[tuple[str, str]] = []
-    for i in range(12):
-        seeded.append(("user", f"第{i}轮用户消息：" + "较早对话背景。" * 4))
-        seeded.append(("assistant", f"第{i}轮回复：" + "已记录讨论内容。" * 4))
+    for i in range(30):
+        seeded.append(("user", f"第{i}轮用户消息：" + "较早对话背景。" * 8))
+        seeded.append(("assistant", f"第{i}轮回复：" + "已记录讨论内容。" * 8))
     _seed_messages(app, pid, seeded)
 
     data = client.get(f"/api/v1/projects/{pid}/director/messages", headers=h_admin1).json()

@@ -837,7 +837,7 @@ def make_client(
 DEFAULT_OPTIONS = {
     # 摘要/压缩专用模型：None 表示沿用主模型
     "compact_model": None,
-    "compact_ratio": 0.75,
+    "compact_ratio": 0.8,
     "compact_keep_messages": 8,
     "temperature": 0.4,
     "max_output_tokens": 1600,

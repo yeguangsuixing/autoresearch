@@ -196,8 +196,14 @@ def test_coordinator_llm_summary_persist_and_reuse(app, client, h_admin1):
     seeded = _long_pairs(40)
     ids = _seed_coord(app, gid, seeded)
 
-    # 预期折叠边界：与旧确定性规则同口径
-    budget = max(128, (32000 - 900 - 512) // 6)
+    # 预期折叠边界：与本轮实际历史预算同口径（按剩余输入空间计算）
+    limit = 32000 - 900 - 512
+    with app.state.session_factory() as db:
+        _goal = db.get(Goal, gid)
+        budget = coordinator.history_budget_for_goal(
+            db, _goal, _goal.project.owner_id, limit, settings=app.state.settings,
+        )
+    assert budget > max(128, limit // 6)  # 固定内容少时历史拿到更多空间
     _msgs, base_info = coordinator.compact_history_info(
         [{"role": r, "content": c} for r, c in seeded], budget,
     )
@@ -413,7 +419,11 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
     pid = p["id"]
     seeded = _long_pairs(12)
     ids = _seed_director(app, pid, seeded)
-    budget = max(128, (8000 - 900 - 512) // 6)
+    with app.state.session_factory() as db:
+        _project = db.get(Project, pid)
+        budget = research_director_chat.history_budget_for_project(
+            db, _project, _project.owner_id, 8000 - 900 - 512, settings=app.state.settings,
+        )
     _summary, _recent, base = research_director_chat._compact_history(
         [{"role": r, "content": c} for r, c in seeded], budget,
     )
@@ -464,13 +474,19 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
                 hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
                 client=client, cfg=cfg, opts=opts, allow_llm=True,
             )
-            assert len(compaction_calls) == before + 1
-            assert info_roll["mode"] == "llm"
+            # 本轮新增的 2 条消息可能仍落在保留区内（token 预算未被占满）：此时直接复用持久化摘要，
+            # 只有折叠点越过摘要边界时才滚动合并（见下方新增一批消息的用例）
+            calls_after_first = len(compaction_calls)
+            assert info_roll["mode"] in ("llm", "reused")
+            if info_roll["mode"] == "llm":
+                assert calls_after_first == before + 1
+            else:
+                assert calls_after_first == before
             _msg, _recent, info_reuse = research_director_chat._compact_history(
                 hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
                 client=client, cfg=cfg, opts=opts, allow_llm=True,
             )
-            assert len(compaction_calls) == before + 1
+            assert len(compaction_calls) == calls_after_first
             assert info_reuse["mode"] == "reused" and info_reuse["summary_source"] == "persisted"
             assert "总监摘要V1" in info_reuse["summary"]
             # GET 快照只读复用持久化摘要
@@ -492,10 +508,11 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
             return _sse_response(*_sse_text("继续。"))
 
         app.state.llm_transport = httpx.MockTransport(handler2)
+        before_events = len(compaction_calls)
         events3 = _director_events(app, pid, "继续")
         assert events3[-1]["type"] == "done", events3[-1]
-        assert len(compaction_calls) == 3
-        prompt2 = compaction_calls[2]["messages"][1]["content"]
+        assert len(compaction_calls) == before_events + 1
+        prompt2 = compaction_calls[-1]["messages"][1]["content"]
         assert "【已有摘要】" in prompt2 and "总监摘要V1" in prompt2
         assert "总监新增" in prompt2 and "旧背景0轮" not in prompt2
         prev_seg = prompt2.split("【已有摘要】\n", 1)[1].split("\n\n【需要压缩的对话】", 1)[0]
@@ -881,3 +898,67 @@ def test_generate_summary_prompt_has_update_rules_and_length_detection():
             )
     finally:
         agent_mod._compaction_client = orig
+
+
+# ---------------------------------------------------------------- 第 2 档：token 制保留与剩余预算
+def test_history_budget_by_remaining_space():
+    # 固定内容少：历史拿到剩余空间
+    assert history_compaction.history_budget_for(100000, fixed_tokens=5000) == 100000 - 5000 - 2000
+    # 固定内容多：保底 limit // 6
+    assert history_compaction.history_budget_for(10000, fixed_tokens=9000) == max(128, 10000 // 6)
+    # 窗口 0：128
+    assert history_compaction.history_budget_for(0, fixed_tokens=100) == 128
+    # 默认保留 token 预算
+    assert history_compaction.DEFAULT_KEEP_TOKENS == 12000
+    assert history_compaction.keep_tokens_limit({}) == 12000
+    assert history_compaction.keep_tokens_limit({"compact_keep_tokens": 8000}) == 8000
+    # 协调者 / 总监的 history_budget_for 封顶 limit * 0.65
+    assert coordinator.history_budget_for(100000, "", "") == 65000
+    assert research_director_chat.history_budget_for(100000, "", "") == 65000
+    # 固定内容占比大时退回 limit // 6 保底
+    assert coordinator.history_budget_for(8000, "系" * 5000, "") == max(128, 8000 // 6)
+
+
+def test_compact_now_keeps_recent_by_tokens():
+    history = []
+    for i in range(10):
+        history.append({"id": i * 2 + 1, "role": "user", "content": f"第{i}轮用户消息" + "内容说明" * 30})
+        history.append({"id": i * 2 + 2, "role": "assistant", "content": f"第{i}轮回复" + "回复说明" * 30})
+    # 只保留最近 2 条（token 预算很小）
+    assert history_compaction._kept_recent_count(history, 8, 10) == history_compaction.KEEP_FLOOR_MESSAGES == 2
+    # 预算充足：最多 8 条
+    assert history_compaction._kept_recent_count(history, 8, 10**6) == 8
+    # 条数上限：keep=2 时即使预算很大也只保留 2 条
+    assert history_compaction._kept_recent_count(history, 2, 10**6) == 2
+    # 单条超长：至少保留最新 2 条
+    long_hist = [
+        {"id": 1, "role": "user", "content": "旧" * 100},
+        {"id": 2, "role": "assistant", "content": "长" * 5000},
+        {"id": 3, "role": "user", "content": "最近" * 100},
+    ]
+    assert history_compaction._kept_recent_count(long_hist, 8, 100) == 2
+
+
+def test_compact_rolling_token_keep_limit_default():
+    msgs = [
+        {"id": i + 1, "role": "user" if i % 2 == 0 else "assistant",
+         "content": ("长" * 1200) if i == 4 else f"消息{i}" + "内容" * 10}
+        for i in range(8)
+    ]
+    out, info = history_compaction.compact_rolling(
+        msgs, 1000, cost_fn=lambda m: sum(estimate_tokens(x["content"]) + 6 for x in m),
+        history_limit=40, scope_type="", allow_llm=False,
+    )
+    assert info["compacted"] is True
+    assert info["kept_messages"] > 0 and info["dropped_messages"] > 0
+    assert len(out) == 1 + info["kept_messages"]
+    # 条数上限提高到 40
+    assert coordinator.HISTORY_LIMIT == 40 and research_director_chat.HISTORY_LIMIT == 40
+    # 默认自动压缩触发比例 0.80
+    assert agent.DEFAULT_OPTIONS["compact_ratio"] == 0.8
+    assert context_compaction_ratio_default() == 0.8
+
+
+def context_compaction_ratio_default() -> float:
+    from app.services.context import DEFAULT_COMPACT_RATIO
+    return DEFAULT_COMPACT_RATIO

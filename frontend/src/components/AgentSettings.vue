@@ -208,7 +208,7 @@ const DEFAULTS = {
   timeout_seconds: 45,
   sim_timeout_seconds: 20,
   max_retries: 1,
-  compact_ratio: 0.75,
+  compact_ratio: 0.8,
   compact_keep_messages: 8,
   thinking_mode: 'default',
   max_tool_rounds: 0,
