@@ -36,18 +36,16 @@
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
-          <template v-if="!goal.slots">
-            <span class="muted">并发</span>
-            <span class="stepper" role="group" aria-label="并发控制">
-              <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy" title="减少并发" aria-label="减少并发" @click="changeConcurrency(-1)">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
-              </button>
-              <b data-testid="concurrency-value">{{ goal.n }}</b>
-              <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" title="增加并发" aria-label="增加并发" @click="changeConcurrency(1)">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
-              </button>
-            </span>
-          </template>
+          <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
+          <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
+            <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy || goal.n <= 1" :title="concurrencyDecreaseTitle" :aria-label="concurrencyDecreaseTitle" @click="changeConcurrency(-1)">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+            </button>
+            <b data-testid="concurrency-value">{{ goal.n }}</b>
+            <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle" @click="changeConcurrency(1)">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+            </button>
+          </span>
           <button
             v-if="goal.state === '待开始'"
             class="primary"
@@ -2762,6 +2760,20 @@ const bestSummary = computed(() => {
   if (!hasBest.value) return '尚无基线实验'
   return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
 })
+
+/** 目标是否按 GPU 槽位管理并发：slots 非空即视为槽位模式 */
+const hasSlotMode = computed(() => (goal.value?.slots?.length ?? 0) > 0)
+
+/** 顶部步进器文案：槽位模式显示「槽位」，CPU 目标显示「并发」 */
+const concurrencyWord = computed(() => (hasSlotMode.value ? '槽位' : '并发'))
+
+const concurrencyDecreaseTitle = computed(() =>
+  hasSlotMode.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
+)
+
+const concurrencyIncreaseTitle = computed(() =>
+  hasSlotMode.value ? '增加槽位（优先使用未占用 GPU）' : '增加并发',
+)
 
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
   const label = remoteStatusLabel(status, exitCode)
