@@ -722,10 +722,14 @@ def _draft_result(db: Session, user: User, d: ConversationDraft, inject: str = "
 
 def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer: str | None = None,
                       question_id: str | None = None, settings=None, transport=None,
-                      drain=None, claim_done=None, persist=None, resume=None):
+                      drain=None, claim_done=None, persist=None, resume=None,
+                      session_factory=None, turn_id: int | None = None, message_id: int | None = None,
+                      edit_message_id: int | None = None):
     """流式对话回合（生成器）：角色开关开启时走真实 Agent（流式 + 工具 + Question Tool），
     关闭时走内置规则助手（离线演示 / E2E）。调用方负责 commit。
     后台运行时模式下传入 drain（取走排队用户消息）/ claim_done（回合收尾原子关闭）/ persist（提交数据库）。
+    session_factory / turn_id / message_id / edit_message_id 透传给 draft_agent_turn，
+    用于把本回合的 LLM 请求写入 llm_request_logs（见 agent.draft_agent_turn）。
     """
     if draft is None or draft.user_id != user.id or draft.firm_id != user.firm_id:
         yield {"type": "error", "error": "草稿不存在"}
@@ -782,7 +786,8 @@ def stream_draft_turn(db: Session, user: User, draft, *, text: str = "", answer:
             yield from agent_svc.draft_agent_turn(
                 db, user, draft, text=text, answer=answer, question_id=question_id,
                 settings=settings, transport=transport, drain=drain, claim_done=claim_done, persist=persist,
-                resume=resume,
+                resume=resume, session_factory=session_factory, turn_id=turn_id, message_id=message_id,
+                edit_message_id=edit_message_id,
             )
         except HTTPException as exc:
             queued = _take_queued()

@@ -69,7 +69,54 @@
               :data-chat-index="i"
             >
               <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
-              <div class="bubble" v-html="renderMd(m.content)" />
+              <div v-if="isEditingMessage(i)" class="msg-edit">
+                <textarea
+                  v-model="editText"
+                  class="msg-edit-input"
+                  data-testid="draft-chat-edit-input"
+                  rows="3"
+                  placeholder="修改后保存并重新发送…"
+                  :disabled="editSaving"
+                  aria-label="编辑消息内容"
+                />
+                <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error">{{ editError }}</p>
+                <div class="msg-edit-actions">
+                  <button
+                    type="button"
+                    class="small primary"
+                    data-testid="draft-chat-edit-save"
+                    :disabled="!editText.trim() || editSaving"
+                    @click="saveEditMessage"
+                  >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
+                  <button
+                    type="button"
+                    class="small"
+                    data-testid="draft-chat-edit-cancel"
+                    :disabled="editSaving"
+                    @click="cancelEditMessage"
+                  >取消</button>
+                </div>
+              </div>
+              <div v-else class="bubble" v-html="renderMd(m.content)" />
+              <div class="msg-actions">
+                <button
+                  type="button"
+                  class="msg-action-btn"
+                  data-testid="draft-chat-llm-info"
+                  aria-label="查看 LLM 请求"
+                  title="查看这条消息对应的 LLM 请求"
+                  @click="openMessageLlmRequests(m, i)"
+                >ℹ</button>
+                <button
+                  v-if="canEditMessage(m, i)"
+                  type="button"
+                  class="msg-action-btn msg-edit-btn"
+                  data-testid="draft-chat-edit"
+                  aria-label="编辑并重新发送"
+                  title="编辑这条消息并重新发送"
+                  @click="startEditMessage(m, i)"
+                >✎</button>
+              </div>
             </div>
             <div
               v-else-if="m.role === 'system' || m.role === 'feedback'"
@@ -191,6 +238,16 @@
                   <div class="bubble" v-html="renderMd(m.content)" />
                 </div>
               </template>
+              <div class="msg-actions">
+                <button
+                  type="button"
+                  class="msg-action-btn"
+                  data-testid="draft-chat-llm-info"
+                  aria-label="查看 LLM 请求"
+                  title="查看这条消息对应的 LLM 请求"
+                  @click="openMessageLlmRequests(m, i)"
+                >ℹ</button>
+              </div>
             </div>
           </template>
 
@@ -200,7 +257,16 @@
             <div class="bubble" v-html="renderMd(pendingUser)" />
           </div>
           <div v-if="sending" class="turn-stream" data-testid="chat-streaming">
-            <div class="who">◉ Orbit · Agent · 实时生成中…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time></div>
+            <div class="who">◉ Orbit · Agent · 实时生成中…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time>
+              <button
+                type="button"
+                class="msg-action-btn streaming-llm-info"
+                data-testid="draft-chat-streaming-llm-info"
+                aria-label="查看本次请求的 LLM 请求"
+                title="查看本次请求的 LLM 请求"
+                @click="openStreamingLlmRequests"
+              >ℹ 查看本次请求</button>
+            </div>
             <template v-for="(seg, si) in streamSegments" :key="streamSegKey(seg, si)">
               <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
               <div v-else-if="seg.type === 'text'" class="bubble-wrap">
@@ -234,6 +300,8 @@
             <button class="small" data-testid="chat-reopen-question" @click="reopenQuestion">回答</button>
           </div>
         </div>
+
+        <p v-if="editError && !editSaving && editingMsgIndex === null" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error" style="margin-top: 8px">{{ editError }}</p>
 
         <div class="composer">
           <div class="row" style="justify-content: space-between">
@@ -591,6 +659,16 @@
       </div>
     </el-dialog>
 
+    <LlmRequestDialog
+      v-model="llmDialogOpen"
+      :title="llmDialogTitle"
+      :loading="llmDialogLoading"
+      :error="llmDialogError"
+      :requests="llmDialogRequests"
+      :live="llmDialogLive"
+      :empty-text="llmDialogEmptyText"
+    />
+
     <DatasetEditorDialog v-model="rowsOpen" :rows="draft.rows" mode="draft" :target-id="draft.id" @saved="onRowsSaved" />
 
     <!-- 新建运行环境（新建后自动绑定到当前草稿） -->
@@ -630,9 +708,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, bindDraftBreedEnvs, exportDraftChat, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
-import type { ChatSegment, ProjectContract, TrainingEnv } from '../api/types'
+import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
+import type { ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
+import LlmRequestDialog from '../components/LlmRequestDialog.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import ToolList from '../components/ToolList.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
@@ -1561,8 +1640,8 @@ function markUserDelivered(content: string) {
   if (content) streamUsers.value.push({ id: ++queuedSeq, content })
 }
 
-// POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
-function handleStreamEvent(ev: any): { interrupted?: boolean } {
+// POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑；onError 用于编辑重发时把错误交给内联编辑器
+function handleStreamEvent(ev: any, onError?: (msg: string) => void): { interrupted?: boolean } {
   if (!draft.value) return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
@@ -1625,7 +1704,9 @@ function handleStreamEvent(ev: any): { interrupted?: boolean } {
       setQuestion(ev.pending_question)
     }
   } else if (ev.type === 'error') {
-    error.value = ev.error || 'Agent 调用失败'
+    const msg = ev.error || 'Agent 调用失败'
+    if (onError) onError(msg)
+    else error.value = msg
   } else if (ev.type === 'resumed') {
     // 服务重启后已自动续跑：保留并继续显示流式片段，生成态不变
     appendChatSystemNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
@@ -1644,9 +1725,22 @@ function handleStreamEvent(ev: any): { interrupted?: boolean } {
   return {}
 }
 
-async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
-  if (sending.value || !draft.value || pageLocked.value) return
-  const draftId = draft.value.id
+interface TurnStreamOptions {
+  /** 编辑重发：错误交给内联编辑器而非页面错误框；结束后总是重新拉取草稿 */
+  editMode?: boolean
+}
+
+/**
+ * 发送 / 编辑重发共用的 SSE 回合执行器：维护 sending / 流式气泡 / 排队消息，
+ * 事件统一交给 handleStreamEvent。返回是否失败与错误文案。
+ */
+async function runTurnStream(
+  draftId: number,
+  path: string,
+  payload: Record<string, any>,
+  echo: string,
+  opts: TurnStreamOptions = {},
+): Promise<{ failed: boolean; errorMessage: string }> {
   streamRunSeq += 1
   const run = streamRunSeq
   activeStreamRun = run
@@ -1663,21 +1757,28 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
   let gotEvent = false
   let sawDone = false
   let interrupted = false
+  let errorMessage = ''
   try {
-    await streamRequest(`/projects/chat-drafts/${draftId}/messages/stream`, payload, (ev: any) => {
+    await streamRequest(path, payload, (ev: any) => {
       gotEvent = true
       if (activeStreamRun !== run) return
       if (!draft.value || draft.value.id !== draftId) return
       if (ev.type === 'done') sawDone = true
-      const r = handleStreamEvent(ev)
+      const r = handleStreamEvent(ev, (msg) => {
+        errorMessage = msg
+        if (!opts.editMode) error.value = msg
+      })
       if (r.interrupted) interrupted = true
     })
   } catch (e) {
-    if (activeStreamRun === run) error.value = errText(e)
+    if (activeStreamRun === run) {
+      errorMessage = errText(e)
+      if (!opts.editMode) error.value = errorMessage
+    }
   } finally {
-    if (activeStreamRun !== run) return
+    if (activeStreamRun !== run) return { failed: false, errorMessage: '' }
     activeStreamRun = 0
-    const failed = !!error.value
+    const failed = !!errorMessage
     // SSE 在服务重启时可能直接 EOF：没有 done 且仍在生成态视为连接中断
     const eofNoDone = !failed && !sawDone && !interrupted
     const undelivered = queuedUsers.value.map((q) => q.content)
@@ -1687,7 +1788,7 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
       // 未送达的排队消息放回输入框，避免丢失
       input.value = undelivered[undelivered.length - 1]
     }
-    if (failed || !gotEvent || eofNoDone) {
+    if (opts.editMode || failed || !gotEvent || eofNoDone) {
       // 刷新草稿：保留服务端已记录的消息，同时清掉失败的流式气泡
       try {
         const fresh = await api.get(`/projects/chat-drafts/${draftId}`)
@@ -1696,9 +1797,16 @@ async function submitTurn(payload: { text?: string; answer?: string; question_id
         /* keep current state */
       }
     }
-    if (eofNoDone) appendChatSystemNote('连接中断，已刷新历史', localChatTime())
+    if (eofNoDone && !opts.editMode) appendChatSystemNote('连接中断，已刷新历史', localChatTime())
     await scrollBottom()
+    return { failed, errorMessage }
   }
+}
+
+async function submitTurn(payload: { text?: string; answer?: string; question_id?: string }, echo = '') {
+  if (sending.value || !draft.value || pageLocked.value) return
+  const draftId = draft.value.id
+  await runTurnStream(draftId, `/projects/chat-drafts/${draftId}/messages/stream`, payload, echo)
 }
 
 // 页面刷新后后台仍在生成：GET 重连流会从头重放事件并继续实时推送，直到 done
@@ -2132,6 +2240,244 @@ async function confirm() {
   }
 }
 
+/* ---------- 草稿消息 / 流式气泡对应的 LLM 请求记录弹窗 ---------- */
+
+interface LlmRequestsQuery {
+  messageId?: number
+  latest?: boolean
+  kind?: string
+}
+
+const llmDialogOpen = ref(false)
+const llmDialogTitle = ref('草稿对话 · 查看 LLM 请求')
+const llmDialogLoading = ref(false)
+const llmDialogError = ref('')
+const llmDialogRequests = ref<LlmRequestLog[]>([])
+const llmDialogLive = ref(false)
+const llmDialogEmptyText = ref('')
+let llmPollTimer: number | undefined
+let llmDialogToken = 0
+let llmDialogQuery: LlmRequestsQuery | null = null
+let llmDialogDraftId: number | null = null
+
+function clearLlmPollTimer() {
+  if (llmPollTimer !== undefined) {
+    window.clearTimeout(llmPollTimer)
+    llmPollTimer = undefined
+  }
+}
+
+function llmRequestsRunning(list: LlmRequestLog[]): boolean {
+  return list.some((r) => !!r && String(r.status || '') === 'running')
+}
+
+/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
+function openLlmDialog(title: string, draftId: number, query: LlmRequestsQuery | null, emptyText = '') {
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  const token = llmDialogToken
+  llmDialogOpen.value = true
+  llmDialogTitle.value = title
+  llmDialogError.value = ''
+  llmDialogRequests.value = []
+  llmDialogEmptyText.value = emptyText
+  llmDialogQuery = query
+  llmDialogDraftId = query ? draftId : null
+  if (!query) {
+    llmDialogLoading.value = false
+    llmDialogLive.value = false
+    return
+  }
+  llmDialogLoading.value = true
+  llmDialogLive.value = !query.kind && !!query.latest && sending.value
+  void fetchLlmRequests(token, false)
+}
+
+function llmDialogShouldBeLive(query: LlmRequestsQuery, resActive: boolean, running: boolean): boolean {
+  if (query.kind) return false
+  return resActive || running || sending.value
+}
+
+/** 仍在生成 / 有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
+function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
+  clearLlmPollTimer()
+  const query = llmDialogQuery
+  if (!llmDialogOpen.value || token !== llmDialogToken || !query) return
+  const sendingDrives = !query.kind && sending.value
+  if (!(resActive || running || sendingDrives)) {
+    llmDialogLive.value = false
+    return
+  }
+  llmPollTimer = window.setTimeout(() => {
+    llmPollTimer = undefined
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    void fetchLlmRequests(token, true)
+  }, 1500)
+}
+
+async function fetchLlmRequests(token: number, isPoll: boolean) {
+  const query = llmDialogQuery
+  const draftId = llmDialogDraftId
+  if (!query || !draftId) return
+  if (!isPoll) {
+    llmDialogLoading.value = true
+    llmDialogError.value = ''
+  }
+  try {
+    const res = await getDraftLlmRequests(draftId, query)
+    if (token !== llmDialogToken || !llmDialogOpen.value || draft.value?.id !== draftId) return
+    const list = Array.isArray(res?.requests) ? res.requests : []
+    llmDialogRequests.value = list
+    llmDialogError.value = ''
+    llmDialogLoading.value = false
+    const running = llmRequestsRunning(list)
+    const resActive = !!res?.active
+    llmDialogLive.value = llmDialogShouldBeLive(query, resActive, running)
+    scheduleLlmPoll(token, resActive, running)
+  } catch (e) {
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    if (!isPoll) {
+      llmDialogError.value = errText(e)
+      llmDialogLoading.value = false
+      llmDialogLive.value = false
+      return
+    }
+    // 轮询失败：保留已有记录；仍在生成中则继续重试，否则停止
+    if (llmDialogLive.value && (sending.value || llmRequestsRunning(llmDialogRequests.value))) {
+      scheduleLlmPoll(token, false, true)
+    } else {
+      llmDialogLive.value = false
+    }
+  }
+}
+
+/**
+ * 打开某条消息对应的 LLM 请求。
+ * 草稿消息没有数据库 id，message_id 即 draft.messages 的 0 基下标（与后端持久化数组一致）。
+ */
+function openMessageLlmRequests(m: any, idx: number) {
+  const draftId = draft.value?.id
+  if (!draftId) return
+  const title = '草稿对话 · 查看 LLM 请求'
+  if (!m || m.pending || m.local) {
+    // 本地未持久化消息：生成中查最近一轮，否则直接空态
+    if (sending.value) openLlmDialog(title, draftId, { latest: true })
+    else openLlmDialog(title, draftId, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    return
+  }
+  openLlmDialog(title, draftId, { messageId: idx })
+}
+
+function openStreamingLlmRequests() {
+  const draftId = draft.value?.id
+  if (!draftId) return
+  openLlmDialog('草稿对话 · 本轮 LLM 请求', draftId, { latest: true })
+}
+
+// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
+watch(llmDialogOpen, (open) => {
+  if (open) return
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmDialogQuery = null
+  llmDialogDraftId = null
+})
+
+/* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
+
+const editingMsgIndex = ref<number | null>(null)
+const editText = ref('')
+const editError = ref('')
+const editSaving = ref(false)
+
+/** 当前对话中最后一条用户消息在 draft.messages 中的下标（仅最后一条可编辑） */
+const lastUserMessageIndex = computed<number | null>(() => {
+  const list = Array.isArray(draft.value?.messages) ? draft.value.messages : []
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]
+    if (m && m.role === 'user') return i
+  }
+  return null
+})
+
+function isEditingMessage(idx: number): boolean {
+  return editingMsgIndex.value !== null && editingMsgIndex.value === idx
+}
+
+function canEditMessage(m: any, idx: number): boolean {
+  if (!m || m.role !== 'user') return false
+  if (idx !== lastUserMessageIndex.value) return false
+  if (sending.value || editSaving.value) return false
+  if (editingMsgIndex.value !== null) return false
+  if (pageLocked.value) return false
+  return draft.value?.status === 'draft'
+}
+
+function startEditMessage(m: any, idx: number) {
+  if (!canEditMessage(m, idx)) return
+  editingMsgIndex.value = idx
+  editText.value = String(m.content || '')
+  editError.value = ''
+}
+
+function cancelEditMessage() {
+  if (editSaving.value) return
+  editingMsgIndex.value = null
+  editText.value = ''
+  editError.value = ''
+}
+
+async function saveEditMessage() {
+  const idx = editingMsgIndex.value
+  const text = editText.value.trim()
+  const d = draft.value
+  if (idx === null || !text || editSaving.value || sending.value || !d || pageLocked.value) return
+  const msgs = Array.isArray(d.messages) ? d.messages : []
+  if (idx < 0 || idx >= msgs.length || msgs[idx]?.role !== 'user' || idx !== lastUserMessageIndex.value) return
+  if (d.status !== 'draft') return
+  const draftId = d.id
+  editSaving.value = true
+  editError.value = ''
+  editingMsgIndex.value = null
+  // 乐观更新：替换该用户消息正文并丢弃其后的旧助手 / 工具消息（下标保持不变）
+  const edited: any = { ...msgs[idx], content: text }
+  delete edited.status
+  draft.value = {
+    ...d,
+    messages: [...msgs.slice(0, idx), edited],
+    pending_question: null,
+  }
+  await scrollBottom()
+  let res: { failed: boolean; errorMessage: string }
+  try {
+    res = await runTurnStream(
+      draftId,
+      `/projects/chat-drafts/${draftId}/messages/${idx}/edit-resend`,
+      { text },
+      '',
+      { editMode: true },
+    )
+  } finally {
+    editSaving.value = false
+  }
+  if (!draft.value || draft.value.id !== draftId) return
+  if (res.failed) {
+    editError.value = res.errorMessage || '保存失败，请稍后重试'
+    const now = Array.isArray(draft.value.messages) ? draft.value.messages : []
+    if (now[idx]?.role === 'user') {
+      editingMsgIndex.value = idx
+      editText.value = text
+    } else {
+      editingMsgIndex.value = null
+      editText.value = ''
+    }
+  } else {
+    editText.value = ''
+  }
+}
+
 onMounted(() => {
   void load()
   void loadEnvs()
@@ -2144,6 +2490,11 @@ onBeforeUnmount(() => {
   activeStreamRun = 0
   reconnectAbort?.abort()
   reconnectAbort = null
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogOpen.value = false
+  llmDialogQuery = null
+  llmDialogDraftId = null
 })
 </script>
 
@@ -2292,5 +2643,80 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   padding: 6px 8px;
   font-size: 12px;
+}
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  min-height: 20px;
+}
+.msg.me .msg-actions {
+  justify-content: flex-end;
+}
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9aa7b8;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+.msg-action-btn:hover:not(:disabled) {
+  color: #2455cc;
+  background: #eef4ff;
+}
+.msg-action-btn:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.streaming-llm-info {
+  margin-inline-start: 8px;
+  font-size: 11.5px;
+  color: #32588c;
+  background: #f3f7ff;
+}
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.msg-edit-input {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  padding: 6px 9px;
+  border: 1px solid #b9cdf0;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #1c2f4a;
+  background: #fff;
+  box-sizing: border-box;
+}
+.msg-edit-input:focus {
+  outline: none;
+  border-color: #8fb0e6;
+  box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12);
+}
+.msg-edit-error {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
 }
 </style>

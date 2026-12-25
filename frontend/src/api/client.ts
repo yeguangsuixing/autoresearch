@@ -324,6 +324,26 @@ export function getExperimentAgentLlmRequests(
   return api.get<LlmRequestsResult>(`/experiments/${experimentId}/agent-llm-requests${query ? '?' + query : ''}`)
 }
 
+/* ---------- 项目草稿对话 LLM 请求记录 API ---------- */
+
+/**
+ * 查询项目草稿对话的 LLM 请求记录。
+ * - messageId：draft.messages 的 0 基下标（用户消息取该轮；助手/其他消息取之前最近一条用户输入所属轮次）
+ * - latest：最近一轮 / 进行中的请求（用于流式气泡）
+ * - kind：按请求类型筛选（如 compaction）
+ */
+export function getDraftLlmRequests(
+  draftId: number,
+  params: { messageId?: number; latest?: boolean; kind?: string } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  if (params.kind) qs.set('kind', params.kind)
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(`/projects/chat-drafts/${draftId}/llm-requests${query ? '?' + query : ''}`)
+}
+
 /** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */
 export function exportExperimentAgent(expId: number, format = 'markdown'): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/experiments/${expId}/agent-export?format=${encodeURIComponent(format)}`)

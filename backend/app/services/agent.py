@@ -46,6 +46,7 @@ from app.models import (
 )
 from app.providers.llm import LLMClient, LLMError, is_context_length_error
 from app.services import (
+    chat_turns,
     contract,
     controls,
     experiment_trace,
@@ -3033,6 +3034,7 @@ def _compact_draft_history(
     keep_recent: int,
     client: tuple | None = None,
     max_summary_tokens: int = 700,
+    observer_factory=None,
 ) -> str | None:
     """把较早的消息滚动压缩进 draft.context_summary（保留最近 keep_recent 条原文）。
 
@@ -3040,6 +3042,8 @@ def _compact_draft_history(
     这一次压缩会覆盖 messages[summary_upto:fold_end]，完整原文仍保留在 draft.messages 里供页面回溯。
     折叠切点不拆散 assistant tool_calls 与其 tool 结果，且不越过未回答的 ask_user 提问；
     有待答问题时在摘要 prompt 与摘要中显式保留问题原文。
+    observer_factory(compaction_llm, prompt, folded_lines, prev_summary, pending_lines) 用于
+    把本次压缩请求写入 LLM 请求日志（可选）。
     """
     msgs = list(draft.messages or [])
     pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
@@ -3106,10 +3110,20 @@ def _compact_draft_history(
                - estimate_tokens(prev_block) - 24)
     piece = clip_text("\n".join(lines), room, keep_tail=True)
     prompt = head + pending_block + prev_block + "【需要压缩的对话】\n" + piece
+    chat_kwargs: dict = {
+        "temperature": min(float(opts.get("temperature", 0.4)), 0.3),
+        "max_tokens": max_summary_tokens,
+    }
+    if observer_factory is not None:
+        try:
+            observer = observer_factory(compaction_llm, prompt, list(lines), prev_summary, list(pending_lines))
+        except Exception:  # noqa: BLE001 日志构造失败不影响压缩请求
+            observer = None
+        if observer is not None:
+            chat_kwargs["observer"] = observer
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
-        temperature=min(float(opts.get("temperature", 0.4)), 0.3),
-        max_tokens=max_summary_tokens,
+        **chat_kwargs,
     )
     summary = (res.get("content") or "").strip()
     if not summary:
@@ -3137,6 +3151,10 @@ def draft_agent_turn(
     claim_done=None,
     persist=None,
     resume: dict | None = None,
+    session_factory=None,
+    turn_id: int | None = None,
+    message_id: int | None = None,
+    edit_message_id: int | None = None,
 ):
     """项目筹备 / 变更对话的真实 Agent 回合（生成器）：逐段产出前端事件。
 
@@ -3145,6 +3163,14 @@ def draft_agent_turn(
     调用方负责 commit；本函数只修改 draft 的字段（不 flush，模型调用期间不占写锁）。
     后台运行时模式下由调用方传入 drain / claim_done / persist：每轮 LLM 请求前取走排队的用户消息，
     最终答复后若又有排队消息则继续下一轮请求，并在关键节点落库。
+
+    LLM 请求日志（scope_type="draft", scope_id=draft.id, kind="chat" / "compaction"）：
+    每次 HTTP 尝试经 ``llm_trace.RequestRecorder`` 写入 llm_request_logs。草稿消息保存在
+    ``draft.messages`` JSON 列表中没有主键，均以 0 基下标作为 message_id：
+    本轮用户消息（或 ask_user 回答的 tool 消息）的下标；会话中途注入排队用户消息后切换为
+    最新一条用户消息的下标。``edit_message_id`` 指定编辑重发的用户消息下标：不追加新用户消息，
+    直接复用该消息继续请求模型。``turn_id`` / ``message_id`` 由后台运行时传入，用户消息下标
+    追加后通过 ``chat_turns.set_turn_message_id`` 回填到 ChatTurn.user_message_id。
     """
     def _drain_now() -> list[str]:
         if drain is None:
@@ -3185,6 +3211,33 @@ def draft_agent_turn(
     msgs = list(draft.messages or [])
     started = time.perf_counter()
     prompt_text = ""
+    # ---- LLM 请求日志上下文（scope=draft；message_id 为 draft.messages 的 0 基下标）----
+    log_session_factory = llm_trace.session_factory_for(db)
+    log_firm_id = getattr(draft, "firm_id", None)
+    log_model = str(cfg.model or "")
+    log_base_url = str(cfg.base_url or "")
+    log_provider = provider_name(cfg.base_url)
+    current_message_id: int | None = message_id if message_id is not None else edit_message_id
+
+    def _bind_turn_message(idx: int | None) -> None:
+        """切换本轮归属的用户消息下标，并回填到 ChatTurn.user_message_id。"""
+        nonlocal current_message_id
+        if idx is None:
+            return
+        current_message_id = int(idx)
+        if turn_id is not None and session_factory is not None:
+            chat_turns.set_turn_message_id(session_factory, turn_id, current_message_id)
+
+    def _end_read_tx() -> None:
+        """模型请求前结束/提交外层 Session 的事务：LLM 请求日志走独立连接写入，
+        避免 SQLite WAL 下读事务升级写冲突（与实验工作区 Agent 的处理一致）。"""
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001 提交失败时回滚，不中断对话主流程
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
 
     # 本轮助手回复的有序片段（reasoning / text / tool）与时间；多轮工具调用间不清空
     segments: list[dict] = [dict(s) for s in ((resume or {}).get("segments") or []) if isinstance(s, dict)]
@@ -3243,6 +3296,7 @@ def draft_agent_turn(
         msg["tools"] = [dict(s) for s in segments if s.get("type") == "tool"]
 
     # ---- 1) 记录本轮用户消息 / 工具回答 ----
+    appended_index: int | None = None
     if answer is not None:
         answer_text = str(answer).strip()
         pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
@@ -3265,6 +3319,25 @@ def draft_agent_turn(
             },
         })
         draft.pending_question = None
+        appended_index = len(msgs) - 1
+    elif edit_message_id is not None:
+        # 编辑重发：复用已存在的用户消息（路由已更新内容并删除其后的消息），不追加新用户消息
+        if (
+            not isinstance(edit_message_id, int) or edit_message_id < 0 or edit_message_id >= len(msgs)
+            or not isinstance(msgs[edit_message_id], dict)
+            or msgs[edit_message_id].get("role") != "user"
+        ):
+            yield _sse_event("error", error="仅支持编辑用户消息")
+            return
+        if not text:
+            yield _sse_event("error", error="消息不能为空")
+            return
+        edited = dict(msgs[edit_message_id])
+        edited["content"] = text
+        edited.pop("status", None)
+        msgs[edit_message_id] = edited
+        draft.pending_question = None
+        appended_index = int(edit_message_id)
     else:
         if not text:
             yield _sse_event("error", error="消息不能为空")
@@ -3281,9 +3354,15 @@ def draft_agent_turn(
                     msgs.pop(i)
                     break
             msgs.append({"role": "user", "content": text})
+            appended_index = len(msgs) - 1
     draft.messages = list(msgs)
     # 用户消息（或提问回答）立即落库：页面刷新后仍能看到，后台回合继续执行
     _save()
+    if appended_index is not None:
+        _bind_turn_message(appended_index)
+    elif current_message_id is None:
+        # 续跑等已存在用户消息的轮次：回退到最近一条用户输入（role=user 或 ask_user 回答）
+        _bind_turn_message(llm_trace.draft_last_user_input_index(msgs))
 
     if resume and resume.get("has_output"):
         existing_calls: set[str] = set()
@@ -3327,13 +3406,31 @@ def draft_agent_turn(
     reserve = output_reserve(max_out, thinking_tokens_of(list(draft.messages or [])))
     trigger = int(context_budget(context_tokens, 900 + reserve) * ratio)
     compacted_rounds = 0
+
+    def _compaction_observer(compaction_llm, prompt, folded_lines, prev_summary, pending_lines):
+        segs = llm_trace.build_draft_compaction_segments(
+            prompt=prompt, system_text=COMPACT_SYSTEM, prev_summary=prev_summary,
+            pending_lines=pending_lines, folded_lines=folded_lines, draft_kind=str(draft.kind or ""),
+        )
+        c_base = str(getattr(compaction_llm, "base_url", "") or log_base_url)
+        rec = llm_trace.RequestRecorder(
+            log_session_factory, db, firm_id=log_firm_id, scope_type=llm_trace.DRAFT_SCOPE,
+            scope_id=draft.id, kind="compaction", message_id=current_message_id, turn_id=turn_id,
+            round_no=compacted_rounds + 1, prompt_segments=segs,
+            model=str(getattr(compaction_llm, "model", "") or log_model),
+            provider=provider_name(c_base), base_url=c_base,
+        )
+        return rec.observer
+
     while _draft_rough_tokens(db, user.id, draft, opts) > trigger and compacted_rounds < 3:
+        _end_read_tx()
         try:
             folded = _compact_draft_history(
                 db, user, draft, settings, transport,
                 keep_recent=max(2, keep // (2 ** compacted_rounds)),
                 client=(client, cfg, opts),
                 max_summary_tokens=min(700, max(200, max_out // 2)),
+                observer_factory=_compaction_observer,
             )
         except Exception as exc:  # noqa: BLE001 自动压缩失败不中断本回合，继续用未压缩历史请求
             reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
@@ -3350,7 +3447,10 @@ def draft_agent_turn(
     tools_tokens = estimate_tokens(json.dumps(DRAFT_TOOLS, ensure_ascii=False))
     prompt_budget = max(256, limit - tools_tokens)
     system_text = clip_text(_draft_system_text(db, user.id, draft), max(256, int(prompt_budget * 0.55)))
-    ctx_text = fit_context(_draft_context(db, draft), max(160, int(prompt_budget * 0.3)))
+    draft_ctx_raw = _draft_context(db, draft)
+    ctx_text = fit_context(draft_ctx_raw, max(160, int(prompt_budget * 0.3)))
+    # 组装完成、进入模型请求前结束只读事务：请求日志由独立连接写入
+    _end_read_tx()
 
     def build_messages() -> list[dict]:
         # 合并为单条 system 消息：部分 OpenAI 兼容服务（如 SiliconFlow 上的 Qwen）不接受多条 system
@@ -3381,6 +3481,7 @@ def draft_agent_turn(
     # ---- 4) 工具调用循环（流式）；轮次上限由用户配置，0 表示不限制 ----
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     loop_rounds = 0
+    initial_message_count: int | None = None
     while max_rounds <= 0 or loop_rounds < max_rounds:
         loop_rounds += 1
         # 每次请求模型前取走排队中的用户消息，作为用户消息追加到对话里
@@ -3399,12 +3500,15 @@ def draft_agent_turn(
                 msgs.append({"role": "user", "content": qt})
             draft.messages = list(msgs)
             _save()
+            # 本轮归属的用户消息切换为最新注入的排队用户消息
+            _bind_turn_message(len(msgs) - 1)
             for qt in queued_in:
                 yield _sse_event("user_message", content=qt)
         prompt_text = _prompt_text(build_messages())
         content = ""
         final: dict | None = None
         stream_try = 0
+        round_attempt_base = 0
         while True:
             stream_try += 1
             messages = build_messages()
@@ -3423,13 +3527,30 @@ def draft_agent_turn(
                 )
             if overflow:
                 raise LLMError(overflow)
+            if initial_message_count is None:
+                initial_message_count = len(messages)
+            prompt_segments = llm_trace.build_draft_prompt_segments(
+                messages=messages, system_text=system_text, ctx=draft_ctx_raw, tools=DRAFT_TOOLS,
+                compaction_summary=str(draft.context_summary or ""),
+                pending_question=draft.pending_question,
+                draft_kind=str(getattr(draft, "kind", "") or ""),
+                draft_values=list(draft.values or []),
+                initial_count=initial_message_count,
+            )
+            recorder = llm_trace.RequestRecorder(
+                log_session_factory, db, firm_id=log_firm_id, scope_type=llm_trace.DRAFT_SCOPE,
+                scope_id=draft.id, kind="chat", message_id=current_message_id, turn_id=turn_id,
+                round_no=loop_rounds, attempt_base=round_attempt_base, prompt_segments=prompt_segments,
+                model=log_model, provider=log_provider, base_url=log_base_url,
+            )
             content = ""
             reasoning = ""
             lead_trimmed = False
             stream_reasoning_seen = False
             try:
                 for kind, payload in client.chat_stream(
-                    messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out
+                    messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out,
+                    observer=recorder.observer,
                 ):
                     if kind == "reasoning":
                         reasoning += payload
@@ -3451,6 +3572,8 @@ def draft_agent_turn(
                         final = payload
                 break
             except LLMError as exc:
+                # 本轮已消耗的 HTTP 尝试数：重建重试沿用同一 round_no，attempt_no 顺序递增
+                round_attempt_base += len(recorder._rows)
                 if is_context_length_error(exc) and not content and not reasoning and stream_try == 1:
                     # 上游报告上下文超限：把预算减半后重建提示再试一次
                     limit = max(384, limit // 2)
@@ -3487,6 +3610,7 @@ def draft_agent_turn(
                     msgs.append({"role": "user", "content": qt})
                 draft.messages = list(msgs)
                 _save()
+                _bind_turn_message(len(msgs) - 1)
                 for qt in queued_now:
                     yield _sse_event("user_message", content=qt)
                 segments.clear()
@@ -3798,6 +3922,7 @@ def draft_agent_turn(
                     for qt in queued_now:
                         msgs.append({"role": "user", "content": qt})
                     draft.pending_question = None
+                    _bind_turn_message(len(msgs) - 1)
                     queued_after_ask = queued_now
                     ask_pending = {"skipped": True}
                     continue

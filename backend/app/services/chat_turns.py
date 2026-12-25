@@ -128,8 +128,12 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
     同一目标只允许一个 running 轮次：发现遗留的 running 轮次先标记为 interrupted，
     避免进程崩溃后旧状态永久阻塞新消息。
 
-    edit_message_id（仅 coordinator）：编辑最后一条用户消息并重跑——不插入新用户消息，
-    复用该 GoalChatMessage（更新内容与状态），并以它的 id 作为本轮 user_message_id。
+    edit_message_id（coordinator / draft）：编辑最后一条用户消息并重跑——不插入新用户消息，
+    复用该消息并以它的 id 作为本轮 user_message_id。
+    - coordinator：GoalChatMessage 主键 id，更新内容与状态；
+    - draft：``ConversationDraft.messages`` JSON 列表中的 0 基下标（仅 role=user 的消息可编辑），
+      更新该消息的 content 并去掉旧的 status 标记。普通（非编辑）草稿回合不在此插入消息，
+      user_message_id 由 draft_agent_turn 追加用户消息后回填（``set_turn_message_id``）。
     """
     if kind not in KINDS:
         raise ValueError(f"unknown chat turn kind: {kind}")
@@ -187,6 +191,23 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                 db.add(msg)
                 db.flush()
                 message_id = msg.id
+            elif kind == "draft":
+                if edit_message_id is not None:
+                    msgs = list(target.messages or [])
+                    if (
+                        not isinstance(edit_message_id, int) or edit_message_id < 0
+                        or edit_message_id >= len(msgs) or not isinstance(msgs[edit_message_id], dict)
+                        or str(msgs[edit_message_id].get("role") or "") != "user"
+                    ):
+                        raise ValueError(f"chat message {edit_message_id} not editable")
+                    msg_dict = dict(msgs[edit_message_id])
+                    if text:
+                        msg_dict["content"] = text
+                        msg_dict.pop("status", None)
+                        msgs[edit_message_id] = msg_dict
+                        target.messages = msgs
+                    turn_text = text or str(msg_dict.get("content") or "")
+                    message_id = int(edit_message_id)
             turn = ChatTurn(
                 firm_id=firm_id, kind=kind, target_id=target_id, user_id=user_id,
                 status="running", user_text=turn_text, user_message_id=message_id,
@@ -320,6 +341,31 @@ def set_message_status(session_factory, kind: str, message_id: int | None, statu
         _with_retry(work)
     except Exception:  # noqa: BLE001
         log.exception("update chat message status failed (%s %s)", kind, message_id)
+
+
+def set_turn_message_id(session_factory, turn_id: int | None, message_id: int | None) -> None:
+    """回填轮次关联的用户消息 id / 下标（草稿对话的消息保存在 draft.messages JSON 中，
+    追加用户消息后由 draft_agent_turn 回填；会话中途注入排队消息时更新为最新一条用户消息）。"""
+    if session_factory is None or turn_id is None or message_id is None:
+        return
+    try:
+        msg_idx = int(message_id)
+    except (TypeError, ValueError):
+        return
+
+    def work():
+        with session_factory() as db:
+            _begin_write(db)
+            db.execute(
+                update(ChatTurn).where(ChatTurn.id == int(turn_id)).values(user_message_id=msg_idx)
+            )
+            db.commit()
+            return None
+
+    try:
+        _with_retry(work)
+    except Exception:  # noqa: BLE001 回填失败不应影响对话主流程
+        log.exception("update chat turn message id failed (%s %s)", turn_id, message_id)
 
 
 def mark_queued_sent(session_factory, kind: str, target_id: int, user_id: int | None, text: str,
