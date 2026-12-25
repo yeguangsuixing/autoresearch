@@ -143,6 +143,17 @@
         </div>
         <p v-if="error" class="error-text" role="alert" data-testid="settings-error">{{ error }}</p>
       </form>
+      <section v-if="webTools" class="web-search-card" data-testid="web-search-status">
+        <div class="web-search-head">
+          <h4 class="group-title">网络搜索</h4>
+          <span :class="['tag', webTools.enabled ? 'run' : 'idle']" data-testid="web-search-badge">{{ webToolsBadge }}</span>
+        </div>
+        <p v-if="webTools.enabled" class="web-search-desc" data-testid="web-search-desc">
+          {{ webToolsToolsText }} 已注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent；搜索结果属于外部数据。
+        </p>
+        <p v-else class="web-search-desc" data-testid="web-search-desc">{{ webToolsMessage }}</p>
+        <small class="muted">由部署环境变量统一配置，此处只读。</small>
+      </section>
     </div>
 
     <div v-else-if="tab === 'prompts'">
@@ -364,8 +375,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { createMcpServer, deleteMcpServer, listMcpServers, probeMcpServer, testMcpServer, updateMcpServer, type MCPServerPayload } from '../api/client'
-import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult, MCPTransport } from '../api/types'
+import { createMcpServer, deleteMcpServer, getWebTools, listMcpServers, probeMcpServer, testMcpServer, updateMcpServer, type MCPServerPayload } from '../api/client'
+import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult, MCPTransport, WebToolsStatus } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
@@ -429,6 +440,7 @@ watch(visible, async (open) => {
   if (!open) return
   tab.value = ui.settingsTab
   if (tab.value === 'mcp' && !mcpLoaded.value) void loadMcpServers()
+  void loadWebTools()
   error.value = ''
   notice.value = ''
   previewText.value = ''
@@ -636,6 +648,61 @@ async function doPreview() {
     notice.value = errText(e)
   }
 }
+
+/* ---------- 网络搜索工具状态（只读） ---------- */
+const webTools = ref<WebToolsStatus | null>(null)
+const WEB_TOOLS_DEFAULT_TOOLS = ['web_search', 'web_fetch']
+const WEB_TOOLS_MESSAGE = '未配置搜索引擎：请设置环境变量 ORBIT_SEARCH_PROVIDER（searxng / tavily / brave）、ORBIT_SEARCH_API_KEY，SearXNG 还需 ORBIT_SEARCH_BASE_URL 后重启服务'
+const WEB_TOOLS_PROVIDER_LABELS: Record<string, string> = { searxng: 'SearXNG', tavily: 'Tavily', brave: 'Brave' }
+
+function webToolsProviderLabel(provider: string): string {
+  const key = String(provider ?? '').trim().toLowerCase()
+  if (!key) return ''
+  return WEB_TOOLS_PROVIDER_LABELS[key] || String(provider).trim()
+}
+
+function normalizeWebTools(raw: any): WebToolsStatus | null {
+  if (!raw || typeof raw !== 'object' || typeof raw.enabled !== 'boolean') return null
+  const tools = Array.isArray(raw.tools) ? raw.tools.map((t: any) => String(t ?? '').trim()).filter(Boolean) : []
+  return {
+    enabled: raw.enabled,
+    provider: String(raw.provider ?? '').trim(),
+    tools,
+    message: raw.message == null ? '' : String(raw.message),
+  }
+}
+
+const webToolsBadge = computed(() => {
+  const w = webTools.value
+  if (!w) return ''
+  if (!w.enabled) return '未启用'
+  const label = webToolsProviderLabel(w.provider)
+  if (!label) return '已启用'
+  return '已启用 · ' + label
+})
+
+const webToolsToolsText = computed(() => {
+  const tools = webTools.value?.tools?.length ? webTools.value.tools : WEB_TOOLS_DEFAULT_TOOLS
+  return tools.map((t) => '`' + t + '`').join('、')
+})
+
+const webToolsMessage = computed(() => {
+  const msg = (webTools.value?.message || '').trim()
+  return msg || WEB_TOOLS_MESSAGE
+})
+
+/** 加载网络搜索状态；旧后端无 /me/web-tools 接口或请求失败时静默隐藏该区块 */
+async function loadWebTools() {
+  try {
+    const res = await getWebTools()
+    // 请求期间弹窗已关闭 / 重开时丢弃过期结果
+    if (!visible.value) return
+    webTools.value = normalizeWebTools(res)
+  } catch {
+    webTools.value = null
+  }
+}
+
 /* ---------- MCP 服务器管理 ---------- */
 const mcpServers = ref<MCPServer[]>([])
 const mcpLoading = ref(false)
@@ -1067,4 +1134,9 @@ async function confirmDeleteMcp(srv: MCPServer) {
 .mcp-header-edit input { flex: 1; min-width: 0; }
 .mcp-enabled-edit { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #33475f; margin-top: 4px; }
 .mcp-transport-badge { font-weight: 600; }
-.mcp-args-edit { min-height: 84px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.45; }</style>
+.mcp-args-edit { min-height: 84px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.45; }
+.web-search-card { border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 12px; margin-top: 12px; background: #f9fbff; }
+.web-search-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.web-search-head .group-title { margin: 4px 0; }
+.web-search-desc { margin: 4px 0 2px; font-size: 13px; color: #33475f; line-height: 1.5; word-break: break-word; }
+</style>
