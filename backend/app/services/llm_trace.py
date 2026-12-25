@@ -105,11 +105,12 @@ class RequestRecorder:
         self, session_factory=None, db=None, *, firm_id=None, scope_type: str, scope_id: int | None,
         kind: str = "chat", message_id: int | None = None, turn_id: int | None = None,
         round_no: int = 1, prompt_segments=None, model: str = "", provider: str = "",
-        base_url: str = "", commit: bool = True, attempt_base: int = 0,
+        base_url: str = "", commit: bool = True, attempt_base: int = 0, user_id: int | None = None,
     ):
         self.session_factory = session_factory
         self.db = db
         self.firm_id = firm_id
+        self.user_id = user_id
         self.scope_type = str(scope_type or "")
         self.scope_id = scope_id
         self.kind = str(kind or "chat")
@@ -125,6 +126,7 @@ class RequestRecorder:
         # 后续调用的 attempt_no 从 base+1 开始编号，保证 (round_no, attempt_no) 连续不重复。
         self.attempt_base = max(0, int(attempt_base or 0))
         self._rows: dict[int, int] = {}
+        self._last_payload: dict = {}
         self._lock = threading.Lock()
 
     # ----- 写入 -----
@@ -177,6 +179,8 @@ class RequestRecorder:
         payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
         headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
         now = utcnow()
+        with self._lock:
+            self._last_payload = payload
 
         def write(db):
             row = LLMRequestLog(
@@ -223,6 +227,20 @@ class RequestRecorder:
         response = data.get("response") if data.get("response") is not None else {}
         duration = int(data.get("duration_ms") or 0)
 
+        # token 用量账本：从响应提取 usage，上游未返回时基于请求体本地估算
+        from app.services import usage_ledger
+
+        usage = usage_ledger.extract_usage(response)
+        try:
+            if not usage and self._session_factory_for_estimate() is not None:
+                body = data.get("payload")
+                body = body if isinstance(body, dict) else self._last_payload
+                msgs = (body or {}).get("messages") or []
+                text = str(response.get("content") or "") if isinstance(response, dict) else ""
+                usage = usage_ledger.estimate_usage(msgs, text)
+        except Exception:  # noqa: BLE001 估算失败不影响日志
+            usage = {}
+
         def write(db):
             row = db.get(LLMRequestLog, row_id)
             if row is None:
@@ -232,9 +250,42 @@ class RequestRecorder:
             row.duration_ms = duration
             row.error = ""
             row.updated_at = utcnow()
-            return True
+            return row
 
         self._write(write)
+        # 用量账本写入：独立事务，失败只记日志（在 row 写入成功后执行以获得 message/turn 上下文）
+        if usage:
+            try:
+                if self.session_factory is not None:
+                    with self.session_factory() as udb:
+                        usage_ledger.record_usage(
+                            udb, None,
+                            firm_id=self.firm_id, user_id=self.user_id,
+                            scope_type=self.scope_type, scope_id=self.scope_id,
+                            kind=self.kind, model=(response.get("model") if isinstance(response, dict) else "") or self.model,
+                            provider=self.provider, base_url=self.base_url,
+                            message_id=self.message_id, turn_id=self.turn_id,
+                            attempt_no=int(data.get("attempt") or 1) + self.attempt_base,
+                            status="success", usage=usage, duration_ms=duration,
+                        )
+                        udb.commit()
+                elif self.db is not None:
+                    usage_ledger.record_usage(
+                        self.db, None,
+                        firm_id=self.firm_id, user_id=self.user_id,
+                        scope_type=self.scope_type, scope_id=self.scope_id,
+                        kind=self.kind, model=(response.get("model") if isinstance(response, dict) else "") or self.model,
+                        provider=self.provider, base_url=self.base_url,
+                        message_id=self.message_id, turn_id=self.turn_id,
+                        attempt_no=int(data.get("attempt") or 1) + self.attempt_base,
+                        status="success", usage=usage, duration_ms=duration,
+                    )
+                    self.db.commit()
+            except Exception:  # noqa: BLE001
+                log.warning("token usage ledger write failed", exc_info=True)
+
+    def _session_factory_for_estimate(self):
+        return self.session_factory or (self.db and session_factory_for(self.db)) or None
 
     def _on_error(self, data: dict) -> None:
         row_id = self._row_id(data)

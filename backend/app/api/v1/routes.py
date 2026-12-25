@@ -900,7 +900,7 @@ def compact_draft(draft_id: int, request: Request, user: User = Depends(get_curr
         rec = llm_trace.RequestRecorder(
             log_session_factory, None, firm_id=d.firm_id, scope_type=llm_trace.DRAFT_SCOPE,
             scope_id=d.id, kind="compaction", message_id=None, turn_id=None, round_no=1,
-            prompt_segments=segs,
+            prompt_segments=segs, user_id=user.id,
             model=str(getattr(compaction_llm, "model", "") or getattr(_cfg, "model", "") or ""),
             provider=agent_svc.provider_name(c_base), base_url=c_base,
         )
@@ -2565,6 +2565,85 @@ def ops_events(
     return ops.list_events(
         db, user, category=category, status=status, project_id=project_id, goal_id=goal_id,
         q=q, limit=limit, offset=offset,
+    )
+
+
+@router.get("/ops/usage")
+def ops_usage_stats(
+    user_id: int | None = None,
+    scope_type: str | None = None,
+    scope_id: int | None = None,
+    kind: str | None = None,
+    model: str | None = None,
+    goal_id: int | None = None,
+    project_id: int | None = None,
+    tool_name: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    time_bucket: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多维 LLM token 用量与成本统计（运维/管理员）。
+
+    可按 user/scope_type/kind/model/goal/project/tool_name/status 过滤，
+    指定时间范围（since/until，ISO 格式），并用 group_by（逗号分隔，如
+    "model,kind"）与 time_bucket（hour/day/week/month）做分组聚合。
+    平台管理员可见全部；企业管理员仅见本企业数据。
+    """
+    ops.require_ops_admin(user)
+    from datetime import datetime as dt
+
+    from app.services import usage_ledger
+
+    since_dt = dt.fromisoformat(since) if since else None
+    until_dt = dt.fromisoformat(until) if until else None
+    group_dims = [g.strip() for g in (group_by or "").split(",") if g.strip()]
+    if user.role != "platform_admin" and not getattr(user, "is_platform_admin", False):
+        # 企业管理员按本企业过滤
+        return usage_ledger.aggregate_usage(
+            db, firm_id=user.firm_id, user_id=user_id, scope_type=scope_type,
+            scope_id=scope_id, kind=kind, model=model, goal_id=goal_id,
+            project_id=project_id, tool_name=tool_name, status=status,
+            since=since_dt, until=until_dt, group_by=group_dims, time_bucket=time_bucket,
+        )
+    return usage_ledger.aggregate_usage(
+        db, user_id=user_id, scope_type=scope_type, scope_id=scope_id,
+        kind=kind, model=model, goal_id=goal_id, project_id=project_id,
+        tool_name=tool_name, status=status, since=since_dt, until=until_dt,
+        group_by=group_dims, time_bucket=time_bucket,
+    )
+
+
+@router.get("/me/usage")
+def me_usage_stats(
+    scope_type: str | None = None,
+    scope_id: int | None = None,
+    kind: str | None = None,
+    model: str | None = None,
+    goal_id: int | None = None,
+    project_id: int | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    time_bucket: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """当前用户自己的 LLM token 用量与成本统计（多维度过滤与分组）。"""
+    from datetime import datetime as dt
+
+    from app.services import usage_ledger
+
+    since_dt = dt.fromisoformat(since) if since else None
+    until_dt = dt.fromisoformat(until) if until else None
+    group_dims = [g.strip() for g in (group_by or "").split(",") if g.strip()]
+    return usage_ledger.aggregate_usage(
+        db, user_id=user.id, scope_type=scope_type, scope_id=scope_id,
+        kind=kind, model=model, goal_id=goal_id, project_id=project_id,
+        since=since_dt, until=until_dt, group_by=group_dims, time_bucket=time_bucket,
     )
 
 

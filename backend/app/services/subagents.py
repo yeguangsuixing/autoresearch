@@ -801,7 +801,7 @@ def subagent_turn(rt, ctx: dict, params: dict):
                 log_session_factory, None, firm_id=firm_id, scope_type=llm_trace.SUBAGENT_SCOPE,
                 scope_id=sid, kind="chat", message_id=None, turn_id=None, round_no=rounds,
                 prompt_segments=prompt_segments, model=log_model, provider=log_provider,
-                base_url=log_base_url,
+                base_url=log_base_url, user_id=user.id,
             )
             round_bound = False
 

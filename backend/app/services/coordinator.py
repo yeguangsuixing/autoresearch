@@ -1536,6 +1536,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,
                 kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
                 prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
+                user_id=owner_id,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,

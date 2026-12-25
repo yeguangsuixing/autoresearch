@@ -3478,7 +3478,7 @@ def draft_agent_turn(
         rec = llm_trace.RequestRecorder(
             log_session_factory, db, firm_id=log_firm_id, scope_type=llm_trace.DRAFT_SCOPE,
             scope_id=draft.id, kind="compaction", message_id=current_message_id, turn_id=turn_id,
-            round_no=compacted_rounds + 1, prompt_segments=segs,
+            round_no=compacted_rounds + 1, prompt_segments=segs, user_id=user.id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
             provider=provider_name(c_base), base_url=c_base,
         )
@@ -3606,7 +3606,7 @@ def draft_agent_turn(
                 log_session_factory, db, firm_id=log_firm_id, scope_type=llm_trace.DRAFT_SCOPE,
                 scope_id=draft.id, kind="chat", message_id=current_message_id, turn_id=turn_id,
                 round_no=loop_rounds, attempt_base=round_attempt_base, prompt_segments=prompt_segments,
-                model=log_model, provider=log_provider, base_url=log_base_url,
+                model=log_model, provider=log_provider, base_url=log_base_url, user_id=user.id,
             )
             content = ""
             reasoning = ""
@@ -5359,7 +5359,7 @@ def experiment_workspace_agent(
         rec = llm_trace.RequestRecorder(
             log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
             scope_id=exp.id, kind="compaction", message_id=current_message_id, turn_id=None,
-            round_no=rounds, prompt_segments=segs,
+            round_no=rounds, prompt_segments=segs, user_id=goal.project.owner_id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
             provider=provider_name(c_base), base_url=c_base,
         )
@@ -5520,6 +5520,7 @@ def experiment_workspace_agent(
                 log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
                 scope_id=exp.id, kind="chat", message_id=current_message_id, turn_id=None, round_no=rounds,
                 prompt_segments=prompt_segments, model=log_model, provider=log_provider, base_url=log_base_url,
+                user_id=goal.project.owner_id,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,

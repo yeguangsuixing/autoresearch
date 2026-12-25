@@ -1066,7 +1066,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     compaction_recorder = llm_trace.RequestRecorder(
         session_factory, db, firm_id=firm_id, scope_type="director", scope_id=pid,
         kind="compaction", message_id=message_id, turn_id=turn_id, round_no=1,
-        model=model, provider=provider, base_url=base_url,
+        model=model, provider=provider, base_url=base_url, user_id=owner_id,
     )
     summary_msg, recent_history, _ = _compact_history(
         history, history_budget_for(limit, system_text, ctx_text),
@@ -1156,6 +1156,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 session_factory, db, firm_id=firm_id, scope_type="director", scope_id=pid,
                 kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
                 prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
+                user_id=owner_id,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
