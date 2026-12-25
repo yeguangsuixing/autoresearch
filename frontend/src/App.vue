@@ -2,13 +2,13 @@
   <div v-if="isPublic" class="public-shell">
     <router-view />
   </div>
-  <div v-else class="shell">
+  <div v-else class="shell" :class="{ 'nav-collapsed': navCollapsed }">
     <div v-if="updateAvailable" class="update-banner" data-testid="update-banner">
       <span>系统已更新</span>
       <button class="primary" data-testid="update-reload" @click="reloadForUpdate">点击刷新</button>
     </div>
     <aside class="sidebar">
-      <div class="brand">◉ Orbit</div>
+      <div class="brand"><span class="brand-mark">◉</span><span class="brand-name">Orbit</span></div>
       <div class="brand-sub">自主研究平台</div>
       <nav>
         <button
@@ -16,9 +16,12 @@
           :key="item.key"
           :class="{ on: activeMenu === item.key }"
           :data-testid="'nav-' + item.key"
+          :title="item.label"
+          :aria-label="item.label"
           @click="goMenu(item.key)"
         >
-          {{ item.icon }}　{{ item.label }}
+          <span class="nav-icon" aria-hidden="true">{{ item.icon }}</span>
+          <span class="nav-label">{{ item.label }}</span>
         </button>
       </nav>
       <footer class="side-foot">
@@ -28,8 +31,32 @@
     </aside>
     <main class="main">
       <header ref="topbarRef" class="topbar">
-        <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
+        <div class="topbar-left">
+          <button
+            class="nav-toggle"
+            data-testid="nav-collapse-toggle"
+            :aria-label="navCollapsed ? '展开菜单' : '折叠菜单'"
+            :aria-expanded="!navCollapsed"
+            :title="navCollapsed ? '展开菜单' : '折叠菜单'"
+            @click="toggleNavCollapsed"
+          >{{ navCollapsed ? '»' : '☰' }}</button>
+          <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
+        </div>
         <div class="top-actions">
+          <div v-if="dockItems.length" class="window-dock" data-testid="window-dock">
+            <button
+              v-for="item in dockItems"
+              :key="item.id"
+              class="window-dock-item"
+              data-testid="window-dock-item"
+              :data-window-id="item.id"
+              :title="item.title"
+              :aria-label="`打开 ${item.title}`"
+              @click="openDockWindow(item.id)"
+            >
+              <span class="window-dock-icon" aria-hidden="true">{{ item.icon || '▣' }}</span>
+            </button>
+          </div>
           <div v-if="pendingVisible" ref="pendingWrap" class="pending-wrap">
             <button
               class="soft pending-btn"
@@ -226,6 +253,7 @@ import ChangePasswordDialog from './components/ChangePasswordDialog.vue'
 import { useAuthStore } from './stores/auth'
 import { useSettingsStore } from './stores/settings'
 import { useUiStore } from './stores/ui'
+import { useWindowsStore } from './stores/windows'
 import { identityAccounts as identityAccountsOf } from './utils/identity'
 import { errText, fmtDateTime } from './utils/format'
 
@@ -240,6 +268,53 @@ const auth = useAuthStore()
 const identityAccounts = computed(() => identityAccountsOf(auth.accounts, auth.user))
 const settings = useSettingsStore()
 const ui = useUiStore()
+const windows = useWindowsStore()
+
+/* ---------- 顶栏菜单折叠 / 窗口坞 ---------- */
+
+const NAV_COLLAPSED_KEY = 'orbit.nav.collapsed'
+const NARROW_MENU_WIDTH = 1100
+
+function readNavCollapsedPreference(): boolean | null {
+  try {
+    const raw = window.localStorage.getItem(NAV_COLLAPSED_KEY)
+    if (raw === '1') return true
+    if (raw === '0') return false
+  } catch {
+    /* 忽略隐私模式等存储异常 */
+  }
+  return null
+}
+
+// 用户手动选择优先；没有选择时窄屏默认折叠。
+const navCollapsed = ref(readNavCollapsedPreference() ?? window.innerWidth < NARROW_MENU_WIDTH)
+
+function toggleNavCollapsed() {
+  navCollapsed.value = !navCollapsed.value
+  try {
+    window.localStorage.setItem(NAV_COLLAPSED_KEY, navCollapsed.value ? '1' : '0')
+  } catch {
+    /* 忽略存储异常 */
+  }
+}
+
+function onNavViewportResize() {
+  if (readNavCollapsedPreference() !== null) return
+  navCollapsed.value = window.innerWidth < NARROW_MENU_WIDTH
+}
+
+const dockItems = computed(() =>
+  Object.values(windows.items)
+    .filter((item) => item.minimized)
+    .sort((a, b) => a.z - b.z),
+)
+
+async function openDockWindow(id: string) {
+  const meta = windows.items[id]
+  if (!meta) return
+  if (meta.path && route.path !== meta.path) await router.push(meta.path)
+  windows.restore(id)
+}
 
 const isPublic = computed(() => Boolean(route.meta.public))
 const opsItem = { key: 'ops', icon: '🛠', label: '运维平台' }
@@ -670,6 +745,7 @@ onMounted(async () => {
     topbarObserver.observe(topbarRef.value)
   }
   window.addEventListener('resize', syncTopbarHeight)
+  window.addEventListener('resize', onNavViewportResize)
   window.addEventListener('orbit:unauthorized', onUnauthorized)
   window.addEventListener('orbit:event', onOrbitEvent)
   document.addEventListener('mousedown', onPendingDocClick)
@@ -718,6 +794,7 @@ onBeforeUnmount(() => {
   topbarObserver?.disconnect()
   topbarObserver = null
   window.removeEventListener('resize', syncTopbarHeight)
+  window.removeEventListener('resize', onNavViewportResize)
   if (buildTimer) window.clearInterval(buildTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
@@ -784,3 +861,96 @@ async function logout() {
   await router.push('/login')
 }
 </script>
+
+<style scoped>
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.topbar-left .page-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nav-toggle {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d7e0ec;
+  border-radius: 7px;
+  background: #fff;
+  color: #42546c;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.nav-toggle:hover {
+  background: #eef3ff;
+  color: #2455cc;
+  border-color: #c5d6f7;
+}
+.sidebar,
+.main {
+  transition: width 0.18s ease, margin-left 0.18s ease, padding 0.18s ease;
+}
+.shell.nav-collapsed .sidebar {
+  width: 64px;
+  padding: 24px 8px;
+}
+.shell.nav-collapsed .brand-name,
+.shell.nav-collapsed .brand-sub,
+.shell.nav-collapsed .nav-label,
+.shell.nav-collapsed .side-foot {
+  display: none;
+}
+.shell.nav-collapsed .brand {
+  font-size: 20px;
+  text-align: center;
+}
+.shell.nav-collapsed .sidebar nav {
+  width: 100%;
+}
+.shell.nav-collapsed .sidebar nav button {
+  padding: 10px 0;
+  text-align: center;
+  box-shadow: none;
+}
+.shell.nav-collapsed .main {
+  margin-left: 64px;
+}
+.window-dock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 2px;
+  padding-right: 8px;
+  border-right: 1px solid #e3eaf4;
+}
+.window-dock-item {
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d7e0ec;
+  border-radius: 7px;
+  background: #fff;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.window-dock-item:hover {
+  background: #eef3ff;
+  border-color: #c5d6f7;
+}
+</style>
+
