@@ -424,3 +424,29 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .pending-options{display:flex;flex-wrap:wrap;gap:4px;width:100%}
 .pending-option{font-size:11.5px;background:#f1f5fb;border:1px solid #dfe7f2;border-radius:999px;padding:0 8px;color:#415570}
 .pending-more{font-size:11.5px;text-align:center;flex:none}
+
+/* 顶部栏：通知中心 */
+.notif-wrap{position:relative;display:inline-flex}
+.notif-btn{display:inline-flex;align-items:center;gap:5px;position:relative}
+.notif-btn.has-unread{border-color:#f0c27a;background:#fffaf0;color:#8a5a06}
+.notif-icon{font-size:14px;line-height:1}
+.notif-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:11px;font-weight:700;line-height:1;background:#e2542c;color:#fff}
+.notif-panel{position:absolute;top:calc(100% + 8px);right:0;width:min(460px,calc(100vw - 32px));max-height:480px;display:flex;flex-direction:column;gap:8px;background:#fff;border:1px solid #dbe4f0;border-radius:14px;padding:12px;box-shadow:0 18px 40px -18px rgba(9,24,48,.45);z-index:2000;text-align:left;overflow:hidden}
+.notif-panel-head{display:flex;align-items:center;gap:8px}
+.notif-panel-head b{font-size:14px}
+.notif-panel-head .muted{margin-right:auto;font-size:12px}
+.notif-list{list-style:none;margin:0;padding:0;overflow:auto;display:flex;flex-direction:column;gap:8px;min-height:0}
+.notif-item{display:flex;gap:9px;border:1px solid #e3eaf4;border-left:4px solid #2f7bd6;border-radius:10px;padding:9px 11px;cursor:pointer;transition:background .15s,border-color .15s;min-width:0}
+.notif-item:hover{background:#f5f8ff}
+.notif-item.sev-warning{border-left-color:#e08a1e}
+.notif-item.sev-critical{border-left-color:#d63a32}
+.notif-item.read{opacity:.62;background:#fafbfd;border-left-color:#c3cddb}
+.notif-severity{flex:none;align-self:flex-start;font-size:11px;border-radius:6px;padding:1px 6px;font-weight:600;background:#e8f0ff;color:#2455cc}
+.notif-severity.sev-warning{background:#fff2e0;color:#a25c05}
+.notif-severity.sev-critical{background:#ffe9e7;color:#b0322c}
+.notif-item-main{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.notif-item-head{display:flex;align-items:baseline;gap:8px;min-width:0}
+.notif-title{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.notif-time{flex:none;margin-left:auto;font-size:11px}
+.notif-body{margin:0;font-size:12.5px;color:#3d5169;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.notif-go{font-size:11.5px;color:#2455cc;align-self:flex-end}
