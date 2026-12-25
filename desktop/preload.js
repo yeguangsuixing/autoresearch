@@ -4,7 +4,9 @@
  * 注入到主窗口页面：
  * - window.__ORBIT_DESKTOP__ = true
  * - window.__ORBIT_API_BASE__ = 用户配置的远程服务器地址（如 http://192.168.1.10:8000）
- * - window.orbitDesktop = { notify, setUnread, quit, navigate 监听, 服务器切换事件 }
+ * - window.__ORBIT_UI_BUILD__ = 当前展示界面的构建标识（本地内置或服务器回退界面）
+ * - window.__ORBIT_DESKTOP_VERSION__ = 桌面端版本
+ * - window.orbitDesktop = { notify, setUnread, quit, checkUpdate, openExternal, useRemoteUi, ... }
  * 设置窗口（setup.html）通过 window.orbitDesktop.getConfig/saveServer 读写配置。
  */
 const { contextBridge, ipcRenderer } = require('electron')
@@ -32,12 +34,20 @@ const api = {
   isDesktop: true,
   version: config.version || '',
   serverUrl: config.serverUrl || '',
+  uiBuild: config.uiBuild || config.localUiBuild || '',
+  localUiBuild: config.localUiBuild || '',
+  remoteUi: Boolean(config.remoteUi),
   getConfig: () => ipcRenderer.sendSync('orbit:get-config') || {},
   testServer: (url) => ipcRenderer.invoke('orbit:test-server', url),
   saveServer: (url) => ipcRenderer.invoke('orbit:save-server', url),
   notify: (title, body, linkPath) => ipcRenderer.send('orbit:notify', { title, body, linkPath }),
   setUnread: (count) => ipcRenderer.send('orbit:set-unread', count),
   quit: () => ipcRenderer.send('orbit:quit'),
+  checkUpdate: () => ipcRenderer.invoke('orbit:check-update'),
+  pollUpdate: (silent) => ipcRenderer.invoke('orbit:poll-update', Boolean(silent)),
+  openExternal: (url) => ipcRenderer.invoke('orbit:open-external', url),
+  useRemoteUi: () => ipcRenderer.invoke('orbit:use-remote-ui'),
+  useLocalUi: () => ipcRenderer.invoke('orbit:use-local-ui'),
   onNavigate: (fn) => addListener('orbit:navigate', fn),
   onServerChanged: (fn) => addListener('orbit:server-changed', fn),
 }
@@ -51,4 +61,6 @@ if (!config.serverUrl) {
   contextBridge.exposeInMainWorld('__ORBIT_DESKTOP__', desktopFlag)
   contextBridge.exposeInMainWorld('__ORBIT_API_BASE__', config.serverUrl)
   contextBridge.exposeInMainWorld('__ORBIT_SERVER_URL__', config.serverUrl)
+  contextBridge.exposeInMainWorld('__ORBIT_UI_BUILD__', api.uiBuild)
+  contextBridge.exposeInMainWorld('__ORBIT_DESKTOP_VERSION__', api.version)
 }

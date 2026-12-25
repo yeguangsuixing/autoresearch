@@ -1,12 +1,29 @@
 <template>
+  <!-- 更新提示放在最外层：登录页等公开页面同样可见（网页版 / 桌面端均适用） -->
+  <div v-if="updateAvailable" class="update-banner" data-testid="update-banner">
+    <span>{{ updateBannerText }}</span>
+    <button
+      v-if="!isDesktopUpdate || desktopUpdate?.state === 'ui-stale'"
+      class="primary"
+      data-testid="update-reload"
+      @click="reloadForUpdate"
+    >{{ updateReloadLabel }}</button>
+    <button
+      v-if="isDesktopUpdate && updateDownloadUrl"
+      class="primary"
+      data-testid="update-download"
+      @click="openUpdateDownload"
+    >下载新版桌面端</button>
+    <button
+      v-if="isDesktopUpdate"
+      data-testid="update-dismiss"
+      @click="dismissUpdate"
+    >稍后</button>
+  </div>
   <div v-if="isPublic" class="public-shell">
     <router-view />
   </div>
   <div v-else class="shell" :class="{ 'nav-collapsed': navCollapsed }">
-    <div v-if="updateAvailable" class="update-banner" data-testid="update-banner">
-      <span>系统已更新</span>
-      <button class="primary" data-testid="update-reload" @click="reloadForUpdate">点击刷新</button>
-    </div>
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark">◉</span><span class="brand-name">Orbit</span>
@@ -738,8 +755,84 @@ async function desktopNotifyNew() {
 }
 
 const updateAvailable = ref(false)
+/** 桌面端专用：服务器界面 / 桌面端版本提示的状态（非桌面端始终为 null） */
+const desktopUpdate = ref<{
+  state: string
+  localBuild?: string
+  remoteBuild?: string
+  latestVersion?: string
+  minVersion?: string
+  downloadUrl?: string
+  currentVersion?: string
+} | null>(null)
 let currentBuild = ''
 let buildTimer: number | undefined
+
+/** 运行模式：桌面端内置界面（app://）显示桌面端更新横幅；服务器托管页面（网页版 / 远程回退界面）显示刷新横幅 */
+const isDesktopBundle = computed(
+  () => Boolean((window as any).__ORBIT_DESKTOP__) && window.location.protocol === 'app:',
+)
+const isDesktopUpdate = computed(
+  () => isDesktopBundle.value && Boolean(desktopUpdate.value) && updateAvailable.value,
+)
+const updateBannerText = computed(() => {
+  const d = desktopUpdate.value
+  if (!isDesktopBundle.value || !d) return '系统已更新'
+  if (d.state === 'unsupported') {
+    return `服务器要求升级桌面端（当前 ${d.currentVersion || ''} → 最低 ${d.minVersion || ''}）`
+  }
+  if (d.state === 'desktop-outdated') {
+    return `桌面端有新版本 ${d.latestVersion || ''}（当前 ${d.currentVersion || ''}）`
+  }
+  return `服务器界面已更新（本地 ${d.localBuild || ''} → 服务器 ${d.remoteBuild || ''}）`
+})
+const updateReloadLabel = computed(() => {
+  const d = desktopUpdate.value
+  if (d && d.state === 'ui-stale') return '改用服务器界面'
+  return '点击刷新'
+})
+const updateDownloadUrl = computed(() => desktopUpdate.value?.downloadUrl || '')
+
+/** 桌面端版本握手：拿到服务器 /api/v1/meta/build 响应后比较本地界面构建与桌面端版本 */
+function applyDesktopPolicy(data: any) {
+  if (!isDesktopBundle.value) return
+  const deskApi = (window as any).orbitDesktop
+  const cfg = deskApi && typeof deskApi.getConfig === 'function' ? deskApi.getConfig() || {} : {}
+  const localBuild = String(cfg.localUiBuild || cfg.uiBuild || (window as any).__ORBIT_UI_BUILD__ || '')
+  const remoteBuild = String(data?.build || '')
+  const policy = data?.desktop && typeof data.desktop === 'object' ? data.desktop : {}
+  const currentVersion = String(deskApi?.version || cfg.version || (window as any).__ORBIT_DESKTOP_VERSION__ || '')
+  const latestVersion = String(policy.latest_version || '')
+  const minVersion = String(policy.min_version || '')
+  const downloadUrl = String(policy.download_url || '')
+  let next: NonNullable<typeof desktopUpdate.value> | null = null
+  if (minVersion && compareSemver(currentVersion, minVersion) < 0) {
+    next = { state: 'unsupported', minVersion, latestVersion, downloadUrl, currentVersion, remoteBuild, localBuild }
+  } else if (latestVersion && compareSemver(currentVersion, latestVersion) < 0) {
+    next = { state: 'desktop-outdated', latestVersion, minVersion, downloadUrl, currentVersion, remoteBuild, localBuild }
+  } else if (remoteBuild && remoteBuild !== 'unknown' && localBuild && remoteBuild !== localBuild) {
+    next = { state: 'ui-stale', remoteBuild, localBuild, downloadUrl, currentVersion, latestVersion, minVersion }
+  }
+  desktopUpdate.value = next
+  updateAvailable.value = Boolean(next) && updateDismissedKey !== updateKeyOf(next)
+}
+
+let updateDismissedKey = ''
+function updateKeyOf(d: { state: string; remoteBuild?: string; latestVersion?: string; minVersion?: string }): string {
+  return `${d.state}:${d.remoteBuild || ''}:${d.latestVersion || ''}:${d.minVersion || ''}`
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0)
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i += 1) {
+    const x = pa[i] || 0
+    const y = pb[i] || 0
+    if (x !== y) return x > y ? 1 : -1
+  }
+  return 0
+}
 
 async function checkBuild() {
   try {
@@ -748,18 +841,44 @@ async function checkBuild() {
     const data = await res.json()
     const id = String(data.build || '')
     if (!id || id === 'unknown') return
-    if (!currentBuild) {
-      currentBuild = id
-      return
+    applyDesktopPolicy(data)
+    if (!isDesktopBundle.value) {
+      if (!currentBuild) {
+        currentBuild = id
+      } else if (id !== currentBuild) {
+        updateAvailable.value = true
+      }
     }
-    if (id !== currentBuild) updateAvailable.value = true
   } catch {
     /* 网络抖动不打扰用户 */
   }
 }
 
 function reloadForUpdate() {
+  const d = desktopUpdate.value
+  if (isDesktopBundle.value && d && d.state === 'ui-stale') {
+    // 桌面端：回退加载服务器托管的最新界面
+    const deskApi = (window as any).orbitDesktop
+    if (deskApi && typeof deskApi.useRemoteUi === 'function') {
+      void deskApi.useRemoteUi()
+      return
+    }
+  }
   window.location.reload()
+}
+
+function openUpdateDownload() {
+  const url = updateDownloadUrl.value
+  if (!url) return
+  const deskApi = (window as any).orbitDesktop
+  if (deskApi && typeof deskApi.openExternal === 'function') void deskApi.openExternal(url)
+  else window.open(url, '_blank', 'noopener')
+}
+
+function dismissUpdate() {
+  // 「稍后」：本轮提示不再出现；服务器构建 / 版本要求变化后会重新提示
+  updateDismissedKey = desktopUpdate.value ? updateKeyOf(desktopUpdate.value) : ''
+  updateAvailable.value = false
 }
 
 function onVisibilityChange() {

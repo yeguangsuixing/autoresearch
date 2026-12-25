@@ -23,10 +23,30 @@ const {
 } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
+const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 
 const APP_NAME = 'Orbit'
 const UI_DIR = path.join(__dirname, 'ui')
+// 本地界面构建标识：index.html 的 sha256 前 12 位，与服务器 /api/v1/meta/build 的 build 口径一致。
+// 服务器升级后 build 不同，主进程据此提示下载新版桌面端，并回退到服务器托管的最新界面。
+const LOCAL_UI_BUILD = computeUiBuild()
+// 主进程轮询服务器版本策略的间隔（毫秒）
+const UPDATE_CHECK_MS = 5 * 60 * 1000
+// 服务器返回的桌面端策略缓存（供 preload 同步读取）
+let serverPolicy = {}
+let updateTimer = null
+let updateNoticeShown = false
+// 是否已回退到服务器托管的界面（loadURL 到 serverUrl）
+let usingRemoteUi = false
+
+function computeUiBuild() {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(path.join(UI_DIR, 'index.html'))).digest('hex').slice(0, 12)
+  } catch {
+    return 'unknown'
+  }
+}
 // 支持通过环境变量指定配置文件（便于多实例/自动化冒烟测试）；默认用户数据目录
 const CONFIG_FILE = process.env.ORBIT_DESKTOP_CONFIG || path.join(app.getPath('userData'), 'config.json')
 const SMOKE_TEST = process.argv.includes('--smoke')
@@ -83,6 +103,163 @@ async function testServer(url) {
     return { ok: false, error: '无法连接服务器：' + (e?.message || String(e)) }
   } finally {
     clearTimeout(timer)
+  }
+}
+
+// ---------- 服务端版本握手 / 更新策略 ----------
+function compareVersions(a, b) {
+  // 语义化版本比较：只比较数字段，缺段按 0 处理；a>b 返回 1，a<b 返回 -1，相等 0
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0)
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i += 1) {
+    const x = pa[i] || 0
+    const y = pb[i] || 0
+    if (x !== y) return x > y ? 1 : -1
+  }
+  return 0
+}
+
+function serverOrigin() {
+  return normalizeServerUrl(config.serverUrl)
+}
+
+/**
+ * 拉取服务器 /api/v1/meta/build，比较本地界面构建与自身的桌面端版本，给出处理建议：
+ * - state: 'ok' | 'ui-stale'（服务器界面更新，可回退远程界面）| 'desktop-outdated'（建议下载新版桌面端）
+ *          | 'unsupported'（低于最低兼容版本，要求升级）
+ * - 兼容旧服务器：响应里没有 desktop 字段时只比较 build，不会报错。
+ */
+async function checkServerUpdate() {
+  const base = serverOrigin()
+  if (!base) return { state: 'unknown', localBuild: LOCAL_UI_BUILD }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
+  try {
+    const res = await net.fetch(base + '/api/v1/meta/build', { cache: 'no-store', signal: controller.signal })
+    if (!res.ok) return { state: 'ok', localBuild: LOCAL_UI_BUILD }
+    const data = await res.json()
+    const remoteBuild = String(data?.build || '')
+    const desktopPolicy = data?.desktop && typeof data.desktop === 'object' ? data.desktop : {}
+    serverPolicy = { ...desktopPolicy, remoteBuild, localBuild: LOCAL_UI_BUILD }
+    const version = app.getVersion()
+    const minVersion = String(desktopPolicy.min_version || '')
+    const latestVersion = String(desktopPolicy.latest_version || '')
+    if (minVersion && compareVersions(version, minVersion) < 0) {
+      return { state: 'unsupported', localBuild: LOCAL_UI_BUILD, remoteBuild, ...desktopPolicy }
+    }
+    if (latestVersion && compareVersions(version, latestVersion) < 0) {
+      return { state: 'desktop-outdated', localBuild: LOCAL_UI_BUILD, remoteBuild, ...desktopPolicy }
+    }
+    if (remoteBuild && remoteBuild !== 'unknown' && remoteBuild !== LOCAL_UI_BUILD) {
+      return { state: 'ui-stale', localBuild: LOCAL_UI_BUILD, remoteBuild, ...desktopPolicy }
+    }
+    return { state: 'ok', localBuild: LOCAL_UI_BUILD, remoteBuild, ...desktopPolicy }
+  } catch {
+    // 网络抖动不打扰用户，下次轮询再试
+    return { state: 'ok', localBuild: LOCAL_UI_BUILD }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 回退加载服务器托管的最新界面（服务器旧版本未下发 build 时不会走这里） */
+function loadRemoteUi() {
+  const base = serverOrigin()
+  if (!base || !mainWindow || mainWindow.isDestroyed()) return false
+  usingRemoteUi = true
+  mainWindow.loadURL(base + '/')
+  return true
+}
+
+function showUpdateDialog(result) {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  const version = app.getVersion()
+  if (result.state === 'unsupported') {
+    const url = result.download_url || result.downloadUrl || ''
+    const buttons = url ? ['前往下载', '稍后再说'] : ['知道了']
+    dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      title: '需要升级桌面端',
+      message: `当前桌面端版本 ${version} 已低于服务器要求的最低版本 ${result.min_version}，请升级后继续使用。`,
+      detail: url ? `下载地址：${url}` : '请联系管理员获取新版 Orbit 桌面端安装包。',
+      buttons,
+      defaultId: 0,
+      cancelId: buttons.length - 1,
+    }).then(({ response }) => {
+      if (url && response === 0) shell.openExternal(url)
+    })
+    return
+  }
+  if (result.state === 'desktop-outdated') {
+    const url = result.download_url || ''
+    dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '桌面端有新版本',
+      message: `服务器提供新版桌面端 ${result.latest_version}，当前为 ${version}。`,
+      detail: '升级桌面端可获得与新版服务器匹配的界面与功能；不升级也可继续使用。' +
+        (url ? `\n下载地址：${url}` : ''),
+      buttons: url ? ['前往下载', '稍后'] : ['知道了'],
+      defaultId: 0,
+      cancelId: url ? 1 : 0,
+    }).then(({ response }) => {
+      if (url && response === 0) shell.openExternal(url)
+    })
+    return
+  }
+  if (result.state === 'ui-stale') {
+    dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '服务器界面已更新',
+      message: '服务器已升级到新的界面版本，是否改用服务器提供的最新界面？',
+      detail: `本地界面构建 ${result.localBuild}，服务器构建 ${result.remoteBuild}。\n改用后页面从服务器加载，下次升级无需更新桌面端。`,
+      buttons: ['改用服务器界面', '继续使用本地界面'],
+      defaultId: 0,
+      cancelId: 1,
+    }).then(({ response }) => {
+      if (response === 0) loadRemoteUi()
+    })
+  }
+}
+
+/**
+ * 轮询服务器版本：发现差异时通过通知/对话框告知用户，并记录到 config，避免每次启动都重复弹窗。
+ */
+async function pollServerUpdate(options = {}) {
+  const result = await checkServerUpdate()
+  if (options.onResult) options.onResult(result)
+  const state = result.state
+  if (state === 'ok' || state === 'unknown') return result
+  // 同一状态（含远程 build / 目标版本）只弹一次，避免每 5 分钟骚扰
+  const key = `${state}:${result.remoteBuild || ''}:${result.latest_version || ''}:${result.min_version || ''}`
+  if (config.notifiedUpdateKey === key) return result
+  saveConfig({ notifiedUpdateKey: key, pendingUpdate: result })
+  if (mainWindow && !mainWindow.isDestroyed() && !options.silent && !SMOKE_TEST) {
+    showUpdateDialogOnce(result)
+  }
+  return result
+}
+
+let showingUpdateDialog = false
+async function showUpdateDialogOnce(result) {
+  if (showingUpdateDialog) return
+  showingUpdateDialog = true
+  try {
+    showUpdateDialog(result)
+  } catch (e) {
+    console.warn('[orbit] update dialog failed', e)
+  } finally {
+    setTimeout(() => { showingUpdateDialog = false }, 500)
+  }
+}
+
+function startUpdateWatcher() {
+  if (updateTimer) clearInterval(updateTimer)
+  updateTimer = setInterval(() => { void pollServerUpdate({ silent: false }) }, UPDATE_CHECK_MS)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.once('did-finish-load', () => {
+      void pollServerUpdate({ silent: false })
+    })
   }
 }
 
@@ -250,9 +427,17 @@ function createMainWindow() {
     }
     return { action: 'deny' }
   })
-  // 只允许留在 app:// 内，外部链接交给系统浏览器
+  // 允许留在 app:// 内；回退远程界面时允许停留在配置的服务器源内；其余外部链接交给系统浏览器
   win.webContents.on('will-navigate', (ev, url) => {
-    if (!url.startsWith('app://')) {
+    let allowed = url.startsWith('app://')
+    if (!allowed && usingRemoteUi) {
+      try {
+        allowed = new URL(url).origin === new URL(serverOrigin()).origin
+      } catch {
+        allowed = false
+      }
+    }
+    if (!allowed) {
       ev.preventDefault()
       if (/^https?:\/\//i.test(url)) shell.openExternal(url)
     }
@@ -279,6 +464,18 @@ function createMainWindow() {
               const r = await fetch((window.__ORBIT_API_BASE__ || '') + '/api/v1/meta/build', { cache: 'no-store' })
               apiStatus = r.status
             } catch (e) { apiStatus = -1 }
+            let update = null
+            try {
+              if (window.orbitDesktop && typeof window.orbitDesktop.checkUpdate === 'function') {
+                update = await window.orbitDesktop.checkUpdate()
+              }
+            } catch (e) { update = { state: 'error', error: String(e && e.message || e) } }
+            // 等待前端 checkBuild 完成并渲染更新横幅（最多 2.5 秒）
+            for (let i = 0; i < 25; i += 1) {
+              if (document.querySelector('[data-testid="update-banner"]')) break
+              await new Promise((r) => setTimeout(r, 100))
+            }
+            const banner = document.querySelector('[data-testid="update-banner"]')
             return {
               href: location.href,
               title: document.title,
@@ -287,10 +484,34 @@ function createMainWindow() {
               bodyLen: document.body ? document.body.innerText.length : 0,
               hasOrbit: Boolean(window.orbitDesktop),
               apiStatus,
+              localUiBuild: window.orbitDesktop && typeof window.orbitDesktop.getConfig === 'function'
+                ? (window.orbitDesktop.getConfig().uiBuild || '') : '',
+              updateState: update ? update.state : '',
+              updateRemoteBuild: update ? (update.remoteBuild || '') : '',
+              hasUpdateBanner: Boolean(banner),
+              updateBannerText: banner ? banner.innerText.replace(/\s+/g, ' ').trim() : '',
             }
           })()`,
         )
         console.log('SMOKE_RESULT ' + JSON.stringify(info))
+        if (process.env.ORBIT_SMOKE_REMOTE && info.hasUpdateBanner) {
+          // 自动化冒烟：点击横幅「改用服务器界面」，等待导航到服务器托管页面后再退出
+          win.webContents.once('did-finish-load', async () => {
+            try {
+              const href = await win.webContents.executeJavaScript('location.href')
+              const title = await win.webContents.executeJavaScript('document.title')
+              console.log('SMOKE_REMOTE_RESULT ' + JSON.stringify({ href, title }))
+            } catch (e) {
+              console.error('SMOKE_REMOTE_ERROR ' + (e?.message || e))
+            }
+            app.isQuitting = true
+            app.exit(0)
+          })
+          await win.webContents.executeJavaScript(
+            `(() => { const b = document.querySelector('[data-testid="update-reload"]'); if (b) b.click(); return Boolean(b) })()`,
+          )
+          return
+        }
         setTimeout(() => {
           app.isQuitting = true
           app.exit(0)
@@ -339,6 +560,7 @@ function createTray() {
     const menu = Menu.buildFromTemplate([
       { label: '显示主窗口', click: () => showMainWindow() },
       { label: '重新加载', click: () => mainWindow && mainWindow.webContents.reload() },
+      { label: '检查更新', click: () => { void pollServerUpdate({ silent: false }) } },
       { label: '切换服务器…', click: () => createSetupWindow() },
       { type: 'separator' },
       {
@@ -363,6 +585,7 @@ function buildAppMenu() {
       label: '文件',
       submenu: [
         { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => mainWindow && mainWindow.webContents.reload() },
+        { label: '检查更新', click: () => { void pollServerUpdate({ silent: false }) } },
         { label: '切换服务器…', click: () => createSetupWindow() },
         { type: 'separator' },
         { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => { app.isQuitting = true; app.quit() } },
@@ -390,7 +613,7 @@ function buildAppMenu() {
           dialog.showMessageBox(mainWindow || undefined, {
             type: 'info', title: '关于 Orbit',
             message: `${APP_NAME} 桌面端`,
-            detail: `版本 ${app.getVersion()}\n连接服务器：${config.serverUrl || '未配置'}`,
+            detail: `版本 ${app.getVersion()}\n本地界面构建：${LOCAL_UI_BUILD}\n当前界面来源：${usingRemoteUi ? '服务器提供' : '本地内置'}\n连接服务器：${config.serverUrl || '未配置'}`,
           })
         } },
       ],
@@ -405,7 +628,31 @@ ipcMain.on('orbit:get-config', (event) => {
     serverUrl: config.serverUrl || '',
     isDesktop: true,
     version: app.getVersion(),
+    // 当前展示界面的构建标识（与服务器 /api/v1/meta/build 的 build 口径一致），供前端 banner 判断
+    uiBuild: usingRemoteUi ? (serverPolicy.remoteBuild || LOCAL_UI_BUILD) : LOCAL_UI_BUILD,
+    localUiBuild: LOCAL_UI_BUILD,
+    remoteUi: usingRemoteUi,
+    serverPolicy,
   }
+})
+
+ipcMain.handle('orbit:check-update', async () => checkServerUpdate())
+ipcMain.handle('orbit:poll-update', async (_event, silent) => pollServerUpdate({ silent: Boolean(silent) }))
+ipcMain.handle('orbit:open-external', async (_event, url) => {
+  if (/^https?:\/\//i.test(String(url || ''))) {
+    await shell.openExternal(String(url))
+    return true
+  }
+  return false
+})
+ipcMain.handle('orbit:use-remote-ui', async () => loadRemoteUi())
+ipcMain.handle('orbit:use-local-ui', async () => {
+  usingRemoteUi = false
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL('app://bundle/index.html')
+    return true
+  }
+  return false
 })
 
 ipcMain.handle('orbit:test-server', async (_event, url) => testServer(url))
@@ -413,14 +660,20 @@ ipcMain.handle('orbit:test-server', async (_event, url) => testServer(url))
 ipcMain.handle('orbit:save-server', async (_event, url) => {
   const normalized = normalizeServerUrl(url)
   if (!normalized) return { ok: false, error: '地址格式不正确' }
-  saveConfig({ serverUrl: normalized })
+  // 切换服务器后清空更新提示状态，重新轮询
+  saveConfig({ serverUrl: normalized, notifiedUpdateKey: '', pendingUpdate: null })
+  serverPolicy = {}
+  usingRemoteUi = false
   if (setupWindow && !setupWindow.isDestroyed()) setupWindow.close()
   if (mainWindow && !mainWindow.isDestroyed()) {
     // 重新加载让 preload 注入新地址
-    mainWindow.webContents.reload()
+    usingRemoteUi = false
+    mainWindow.loadURL('app://bundle/index.html')
     showMainWindow()
+    void pollServerUpdate({ silent: false })
   } else {
     createMainWindow()
+    startUpdateWatcher()
   }
   return { ok: true, url: normalized }
 })
@@ -474,6 +727,7 @@ app.whenReady().then(async () => {
   }
   if (config.serverUrl) {
     createMainWindow()
+    startUpdateWatcher()
   } else {
     createSetupWindow()
   }

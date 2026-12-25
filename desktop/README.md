@@ -67,12 +67,47 @@ node_modules\electron\dist\electron.exe . --smoke
 
 输出 `SMOKE_RESULT {...}` / `SMOKE_SETUP_RESULT {...}` 即通过；设置 `ORBIT_SMOKE_SAVE=http://127.0.0.1:8000` 可自动执行一次「保存服务器 → 进入主窗口」链路。
 
+版本握手另有专项验证：
+
+```powershell
+# 版本号比较与本地界面哈希的纯函数单测
+node scripts/test-version-policy.js
+
+# 把 ORBIT_DESKTOP_CONFIG 指向一个返回不同 build / latest_version / min_version 的测试服务器，
+# SMOKE_RESULT 会带 updateState（ok / ui-stale / desktop-outdated / unsupported）
+# 与 hasUpdateBanner / updateBannerText；设置 ORBIT_SMOKE_REMOTE=1 会在 ui-stale 时点击
+# 「改用服务器界面」并输出 SMOKE_REMOTE_RESULT（导航到服务器地址）。
+```
+
 ## 首次使用
 
 1. 双击安装并启动 Orbit，首次进入「连接 Orbit 服务器」窗口；
 2. 输入服务器地址（如 `http://192.168.1.10:8000` 或 `https://orbit.example.com`），点「测试连接」；
 3. 点「保存并进入」，之后每次启动直接进主界面；需换服务器时用菜单「文件 → 切换服务器…」或托盘菜单。
 
+## 服务端升级与客户端版本兼容
+
+服务端升级后，旧桌面端可能还在用安装包内置的旧界面（`desktop/ui`）。处理机制如下：
+
+1. **构建握手**：服务端 `GET /api/v1/meta/build` 返回 `build`（服务器 `frontend/dist/index.html` 的 sha256 前 12 位），以及桌面端版本策略 `desktop: { latest_version, min_version, download_url, remote_ui }`；桌面端启动时和每 5 分钟各拉取一次，与本地内置界面构建（`LOCAL_UI_BUILD`，同一哈希口径）及自身版本比较。
+2. **界面过期 → 改用服务器最新界面**：服务器 `build` 与本地内置不一致时，弹出提示/页面横幅「服务器界面已更新」，可一键「改用服务器界面」（主窗口 `loadURL` 到服务器地址，仍由 preload 注入桌面端能力，页面使用 hash 路由）；下次服务端升级只需刷新即可，无需重新安装桌面端。选「稍后」本轮不再打扰，服务器再次构建变化后会重新提示。
+3. **桌面端有新版本 → 提示下载**：服务器配置 `ORBIT_DESKTOP_LATEST_VERSION`（高于当前版本时提示，不阻断）与 `ORBIT_DESKTOP_DOWNLOAD_URL`（「下载新版桌面端」按钮通过系统浏览器打开）。
+4. **API 不兼容 → 强制升级**：服务器配置 `ORBIT_DESKTOP_MIN_VERSION`，低于该版本的桌面端会弹窗要求升级并给出下载地址。
+5. **旧服务器兼容**：服务器未返回 `desktop` 字段时按「仅比较 build」处理；`build` 为 `unknown`（未构建前端）时不触发提示。
+6. **手动检查**：菜单「文件 → 检查更新」、托盘菜单「检查更新」可立即重新拉取策略。
+
+服务端策略通过环境变量（或 `.env`）配置：
+
+```powershell
+ORBIT_DESKTOP_LATEST_VERSION=0.2.0
+ORBIT_DESKTOP_MIN_VERSION=0.2.0
+ORBIT_DESKTOP_DOWNLOAD_URL=https://orbit.example.com/desktop/Orbit-Setup-0.2.0.exe
+```
+
+发版流程：构建并发布新版桌面端后，把安装包上传到 `ORBIT_DESKTOP_DOWNLOAD_URL`，并更新 `LATEST_VERSION`（如有不兼容 API 变更再提高到 `MIN_VERSION`）；服务端其余升级不需要改动桌面端策略。`0.1.0` 及更早版本没有版本握手逻辑，需要手动升级一次到带握手的版本，之后即可享受自动提示与界面回退。
+
+> 说明：当前采用「服务端下发版本策略 + 远程界面回退」，不依赖外部更新服务器，也无需代码签名；后续若需要静默自动下载安装，可再接入 `electron-updater`（generic provider 指向服务器上的安装包目录）。
+
 ## 与网页版的关系
 
-同一份 `frontend/dist`：网页版由 FastAPI 托管在服务器上；桌面端把同一份产物打进安装包，API 指向远程服务器。前端只需 `getApiBase()` 一处可配置基地址，其余代码无需区分。
+同一份 `frontend/dist`：网页版由 FastAPI 托管在服务器上；桌面端把同一份产物打进安装包，API 指向远程服务器。前端只需 `getApiBase()` 一处可配置基地址，其余代码无需区分。桌面端内置界面过期时，会自动回退到服务器托管的最新前端（此时等价于网页版界面 + 桌面端壳）。

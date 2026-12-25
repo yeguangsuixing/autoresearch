@@ -1,6 +1,6 @@
 {
   "name": "orbit-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Orbit 自主研究平台桌面端（本地界面 + 连接远程服务器）",
   "main": "main.js",
   "private": true,
@@ -8,6 +8,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "sync-ui": "node scripts/sync-ui.js",
+    "test": "node scripts/test-version-policy.js",
     "start": "electron .",
     "dev": "npm run sync-ui && electron .",
     "dist": "npm run sync-ui && electron-builder",

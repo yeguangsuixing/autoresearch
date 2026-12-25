@@ -2435,12 +2435,16 @@ def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, p
 
 @router.get("/meta/build", include_in_schema=False)
 def meta_build(request: Request):
-    """前端构建标识：前端每 30 秒比对，变化时提示刷新（不自动打断页面）。"""
-    from app.services.build_info import frontend_build
+    """前端构建标识 + 桌面端版本策略。
+
+    前端每 30 秒比对 build，变化时提示刷新（不自动打断页面）；
+    桌面端比对内置界面 build 与自身版本，决定回退服务器界面或提示升级。
+    """
+    from app.services.build_info import meta_payload
 
     settings = getattr(request.app.state, "settings", None)
     dist = getattr(settings, "frontend_dist", "") or None
-    return frontend_build(dist)
+    return meta_payload(dist, settings)
 
 
 @router.post("/sim/tick")
