@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
 from app.models import Experiment, Firm, Goal, Project, ProjectConfigVersion, StorageAccount, User
-from app.services import prompts
 from app.services.metric_schema import project_task_type
 from app.services.sim import BASE, NAMES, default_dataset, default_tests, fill_goal, finish_experiment
 

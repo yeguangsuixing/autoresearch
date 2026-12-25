@@ -1,6 +1,7 @@
 """Goal-bound coordinator tools. Never take the goal or actor from model arguments."""
 import json
 import re
+import time
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -15,7 +16,6 @@ from app.services.locks import with_goal_lock
 from app.services.sim import (
     dispatch_backoff_state,
     dispatch_blockers,
-    fill_goal,
     metric_names,
     pause_for_contract,
 )
@@ -74,10 +74,10 @@ TOOLS = [
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
     _tool(
         "start_experiment",
-        "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个；"
-        "项目训练契约未校验或未通过时不会派发，并自动暂停目标、返回具体原因。"
-        "协调者已经想清楚改什么时，务必带上 direction（至少 title 与 change）：平台直接按此派发，"
-        "不再额外请求模型生成方向；未提供 direction 时平台才调用模型生成方向",
+        "按协调者已确定的方向立即开一个实验（幂等，可跳过总结窗口）。本工具只执行、不生成方向："
+        "direction 必填（title 与 change 至少），平台按此在后台创建工作区、让实验 Agent 改代码，"
+        "工具立即返回「准备中」；训练是否提交由实验 Agent 判断。未提供 direction 时不会派发。"
+        "项目训练契约未校验或未通过时不会派发，并自动暂停目标、返回具体原因。",
         {
             "reason": TEXT,
             "direction": {
@@ -90,6 +90,7 @@ TOOLS = [
                 "additionalProperties": False,
             },
         },
+        ["direction"],
     ),
     _tool("stop_experiment", "停止当前目标指定序号实验（不冻结槽位）。协调者可根据实验状态自行判断（明显异常、反复失败、偏离约束、长时间无进展或资源浪费），需说明具体原因；停止后槽位立即可复用",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
@@ -436,57 +437,115 @@ def _seed_direction(raw) -> dict | None:
     return idea
 
 
-@with_goal_lock
-def _start_experiment(db, user, goal_id, args, settings, transport):
-    db.expire_all()
-    goal = goals.get_owned_goal(db, user, goal_id)
-    if goal.state != "研究中":
-        raise ValueError("目标当前不是研究中，无法派发")
-    if controls.pending_action(goal.id):
-        raise ValueError("目标有排队操作，请稍后再试")
-    blocker = project_contract_blocker(goal.project)
-    if blocker:
-        # 契约门禁先于模型调用：自动暂停目标，不再请求协调者，也避免下一轮继续派发
-        paused = pause_for_contract(db, goal, blocker)
-        db.commit()
-        return (
-            True,
-            f"未派发：{blocker}；目标已自动暂停，修复并重新校验训练契约后点击「恢复派发」",
-            json.dumps({"added": 0, "blockers": [blocker], "paused": paused}, ensure_ascii=False),
-        )
-    before = goal.serial
-    seed_idea = _seed_direction(args.get("direction"))
-    # 显式派发：带 direction 时直接按协调者给的方向派发，不再请求模型；未提供时才强制
-    # 协调者现场给出方向。模型报错/两次都 wait 时 fill_goal 抛 502，由 execute 汇总真实原因，
-    # 不再落到“没有战略”的提示。
-    added = fill_goal(
-        db, goal, settings=settings, transport=transport,
-        respect_hold=False, ignore_wait=True, raise_on_agent_error=True,
-        seed_idea=seed_idea,
-    )
-    db.commit()
-    if added <= 0:
-        blockers = dispatch_blockers(db, goal, settings)
-        if not blockers:
-            blockers = ["未获取到可用的实验方向（请重试 start_experiment，显式派发会强制协调者给出方向）"]
-        detail = "；".join(blockers)
-        payload = {"added": 0, "blockers": blockers}
-        backoff = dispatch_backoff_state(goal.id)
-        if backoff:
-            payload.update(backoff)
-        from app.services import ops as ops_svc
+def _start_experiment(db, user, goal_id, args, settings, transport, session_factory=None):
+    """协调者显式派发：方向必须由协调者给出；只创建「准备中」实验并立即返回。
 
-        ops_svc.record_event(
-            db, category="dispatch", action="experiment.dispatch", status="error", actor="coordinator",
-            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-            summary=f"未派发实验：{detail[:200]}",
-            detail={"goal_id": goal.id, "blockers": blockers},
+    工作区创建、实验 Agent 改代码、远端提交都在后台线程完成（dispatch_jobs），
+    不在 goal_lock 内跑模型或 SSH，其他目标操作不会被一次派发长时间阻塞。
+    """
+    from app.models import TrainingEnv
+    from app.services import dispatch_jobs, llm_trace, sim
+    from app.services.locks import goal_lock
+
+    with goal_lock:
+        db.expire_all()
+        goal = goals.get_owned_goal(db, user, goal_id)
+        if goal.state != "研究中":
+            raise ValueError("目标当前不是研究中，无法派发")
+        if controls.pending_action(goal.id):
+            raise ValueError("目标有排队操作，请稍后再试")
+        blocker = project_contract_blocker(goal.project)
+        if blocker:
+            # 契约门禁先于任何派发动作：自动暂停目标，不再请求协调者，也避免下一轮继续派发
+            paused = pause_for_contract(db, goal, blocker)
+            db.commit()
+            return (
+                True,
+                f"未派发：{blocker}；目标已自动暂停，修复并重新校验训练契约后点击「恢复派发」",
+                json.dumps({"added": 0, "blockers": [blocker], "paused": paused}, ensure_ascii=False),
+            )
+        try:
+            seed_idea = _seed_direction(args.get("direction"))
+        except ValueError as exc:
+            raise ValueError(
+                "未派发：start_experiment 需要 direction（title 与 change 必填），请先决定方向再派发"
+            ) from exc
+        if not seed_idea:
+            raise ValueError("未派发：start_experiment 需要 direction（title 与 change 必填），请先决定方向再派发")
+        factory = session_factory or llm_trace.session_factory_for(db)
+        if factory is None:
+            raise ValueError("缺少数据库会话工厂，无法后台准备实验")
+        project = goal.project
+        exps = db.scalars(
+            select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)
+        ).all()
+        live = [e for e in exps if e.state == "running"]
+        real_env = db.get(TrainingEnv, project.env_id) if project.env_id else None
+        real = real_env is not None
+        if project.env_id and real_env is None:
+            sim._goal_log_insert(
+                goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True
+            )
+        limit = sim.dispatch_limit(goal, real, real_env)
+        slot = sim.dispatch_slot(goal, live)
+        if len(live) >= limit or slot is None or (
+            real and time.monotonic() < sim._REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0)
+        ):
+            blockers = dispatch_blockers(db, goal, settings) or ["当前没有空闲槽位"]
+            detail = "；".join(blockers)
+            from app.services import ops as ops_svc
+
+            ops_svc.record_event(
+                db, category="dispatch", action="experiment.dispatch", status="error", actor="coordinator",
+                firm_id=goal.firm_id, project_id=project.id, goal_id=goal.id,
+                summary=f"未派发实验：{detail[:200]}",
+                detail={"goal_id": goal.id, "blockers": blockers},
+            )
+            db.commit()
+            payload = {"added": 0, "blockers": blockers}
+            backoff = dispatch_backoff_state(goal.id)
+            if backoff:
+                payload.update(backoff)
+            return True, f"未派发：{detail}", json.dumps(payload, ensure_ascii=False)
+        # 重复实验组未派满时沿用组长方向，避免把同一组拆成不同改动
+        repeat_leader = None
+        repeat_members: list = []
+        if sim.repeat_total(goal) > 1:
+            group = sim._open_repeat_group(goal, exps)
+            if group is not None:
+                repeat_leader, repeat_members, _total = group
+        if repeat_leader is not None:
+            idea = dict(repeat_leader.idea or {})
+        else:
+            seed_kind = seed_idea.get("kind")
+            # 与 fill_goal 的 seed 方向保持同一结构（action/kind 供报告与方向名使用）
+            idea = {**seed_idea, "action": "dispatch", "kind": seed_kind if seed_kind is not None else "model"}
+        serial = goal.serial + 1
+        exp = sim.create_experiment_row(
+            db, goal, project, idea=idea, slot=slot, serial=serial, real=real, real_env=real_env,
+            exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
+        )
+        db.flush()
+        exp_id = int(exp.id)
+        firm_id = goal.firm_id
+        title = str(idea.get("title") or "").strip()
+        sim._goal_log_insert(
+            goal,
+            f"开始准备 #{serial} → Agent {slot}"
+            + (f" · 协调者指派「{title}」" if title else "")
+            + (" · 沿用重复组方向" if repeat_leader is not None else ""),
         )
         db.commit()
-        return True, f"未派发：{detail}", json.dumps(payload, ensure_ascii=False)
-    goals._publish(goal.firm_id, "goal.updated", goal.id)
-    serials = list(range(before + 1, goal.serial + 1))
-    return True, f"已派发 {added} 个实验：{'、'.join('#%d' % s for s in serials)}", json.dumps({"added": added, "serials": serials})
+
+    # 锁外提交后台准备：工作区、实验 Agent 与远端提交都不在 goal_lock 内执行
+    dispatch_jobs.start_preparation(None, factory, exp_id, idea, settings, transport=transport)
+    goals._publish(firm_id, "goal.updated", goal_id)
+    return (
+        True,
+        f"已开始准备实验 #{serial}（准备中）",
+        json.dumps({"added": 1, "serials": [serial], "state": "preparing"}, ensure_ascii=False),
+    )
+
 
 
 def _normalize_questions(raw) -> list[dict]:
@@ -627,7 +686,9 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
         if name == "freeze_slot":
             return _freeze_slot(db, user, goal_id, args, instruction)
         if name == "start_experiment":
-            return _start_experiment(db, user, goal_id, args, settings, transport)
+            return _start_experiment(
+                db, user, goal_id, args, settings, transport, session_factory=session_factory,
+            )
         if name == "stop_experiment":
             return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "release_slot":

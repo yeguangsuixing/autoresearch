@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from sqlalchemy import select
 
 from app.models import AgentRun, Experiment, Goal, Project, TrainingEnv, User
-from app.services import goals, remote_exec, sim, workspace
+from app.services import dispatch_jobs, goals, remote_exec, sim, workspace
 from app.services.contract import project_contract_blocker
 from app.services.coordinator_tools import execute
 from tests.conftest import configure_agent, create_goal, create_project
@@ -165,16 +165,24 @@ def test_start_experiment_dispatches_after_contract_ok(client, h_admin1, app, mo
     project, _env = _real_project(client, h_admin1, app, name="已校验项目", contract_ok=True)
     goal = create_goal(client, h_admin1, project["id"], name="已校验目标", concurrency=1)
     _set_goal_state(app, goal["id"], "研究中")
-    _seed_plan(app, goal["id"])
     monkeypatch.setattr(workspace, "create_experiment_workspace", lambda *a, **k: (None, {}))
     monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **k: True)
     with app.state.session_factory() as db:
         user = db.get(User, _owner_id(app))
-        ok, msg, data = execute(db, user, goal["id"], "start_experiment", {"purpose": "契约通过后派发"})
-        assert ok is True and msg.startswith("已派发 1 个实验"), msg
-        assert json.loads(data)["added"] == 1
+        ok, msg, data = execute(
+            db, user, goal["id"], "start_experiment",
+            {"purpose": "契约通过后派发",
+             "direction": {"title": "真实小步", "change": "把学习率减半"}},
+            settings=app.state.settings,
+        )
+        assert ok is True and msg.startswith("已开始准备实验"), msg
+        assert json.loads(data)["added"] == 1 and json.loads(data)["state"] == "preparing"
         assert db.get(Goal, goal["id"]).serial == 1
+    assert dispatch_jobs.wait_for_idle(15)
     assert _experiment_count(app, goal["id"]) == 1
+    with app.state.session_factory() as db:
+        exp = db.query(Experiment).filter(Experiment.goal_id == goal["id"]).one()
+        assert exp.state == "running" and exp.launch_state == "submitted"
 
 
 # ---------------------------------------------------------------- 后台 tick / fill_goal
