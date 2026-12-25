@@ -171,13 +171,11 @@ def test_release_slot_by_owner_instruction(app, client, h_admin1):
         def release(text):
             return execute(db, user, gid, "release_slot", {"serial": 1, "reason": "确认空闲"}, instruction=text)
 
-        for text in ("", "不要解冻槽位 %d" % slot, "解冻槽位 %d" % (slot + 1), "为什么解冻槽位 %d？" % slot):
-            assert not release(text)[0]
-        # 自然人说话：没点号码也能按意图解冻
-        ok, msg, _ = release("那个槽位可以继续派实验了，谢谢")
+        # 协调者可自主解冻，不再要求用户消息表达意图
+        ok, msg, _ = release("")
         assert ok and "已解除" in msg
         goal = db.get(Goal, gid)
         db.refresh(goal)
         assert slot not in goal.held and goal.state == "研究中"
-        ok, msg, _ = release("解冻槽位 %d" % slot)
+        ok, msg, _ = release("")
         assert ok and "未冻结" in msg

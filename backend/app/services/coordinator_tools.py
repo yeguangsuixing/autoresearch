@@ -68,9 +68,9 @@ TOOLS = [
     ),
     _tool("read_project_config", "读取本目标所属项目的最新档案、训练配方与测试集", {}),
     _tool("update_project_config", "按当前版本修改项目。先读取再提交。operation 为 profile(六字段字符串数组)、dataset(完整训练行数组)、append_test(名称和路径对象)。payload 为 JSON 字符串。", {"version": NUMBER, "operation": TEXT, "payload": TEXT}, ["version", "operation", "payload"]),
-    _tool("freeze_slot", "冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发。用户表达「冻结槽位 2」「这个槽位先别派了」这类意图时直接执行，不必再要求确认；serial 用于定位相关实验，slot 为槽位号，reason 记录原因",
+    _tool("freeze_slot", "冻结指定槽位（不停止正在运行的实验），冻结后该槽位不再自动派发。协调者可自行判断（槽位连续失败、远端异常、需要保留资源、维护等）并说明原因；serial 用于定位相关实验，slot 为槽位号",
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
-    _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。用户表达「解冻槽位 2」「这个槽位可以继续派了」这类意图时直接执行，不必再要求确认；serial 用于定位实验，reason 记录原因",
+    _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。协调者可自行判断（问题已解决、资源恢复等）并说明原因；serial 用于定位实验",
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
     _tool(
         "start_experiment",
@@ -351,8 +351,6 @@ def _release_slot(db, user, goal_id, args, instruction):
     exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
     if exp is None:
         raise ValueError("当前目标中未找到实验")
-    if not _owner_said_release(instruction, int(serial), int(exp.slot or 0)):
-        raise ValueError(f"请先说明要解除冻结的槽位，例如：解冻槽位 {exp.slot}（实验 #{serial}）")
     held = list(goal.held or [])
     if exp.slot not in held:
         return True, f"槽位 {exp.slot}（实验 #{serial}）当前未冻结", ""
@@ -394,8 +392,6 @@ def _freeze_slot(db, user, goal_id, args, instruction):
         slot = exp.slot
     if not isinstance(slot, int) or slot < 1:
         raise ValueError("槽位必须为正整数")
-    if not _owner_said_freeze(instruction, int(serial or 0), int(slot)):
-        raise ValueError(f"请先说明要冻结的槽位，例如：冻结槽位 {slot}")
     goals.freeze_slot(db, user, goal_id, int(slot), reason=str(args.get("reason") or ""))
     reason = str(args.get("reason") or "").strip()[:200]
     from app.services import ops as ops_svc

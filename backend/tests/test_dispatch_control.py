@@ -107,15 +107,13 @@ def test_freeze_tool_guards(client, h_admin1, app):
         def freeze(text, slot=2):
             return execute(db, user, g["id"], "freeze_slot", {"slot": slot, "reason": "维护"}, instruction=text)
 
-        for text in ("", "不要冻结槽位 2", "冻结槽位 1", "为什么冻结槽位 2？"):
-            assert not freeze(text)[0]
-        # 自然人说话：没有点号码、只表达意图也执行
-        ok, msg, _ = freeze("这个槽位先别派实验了，我要检修")
+        # 协调者可自主冻结，不再要求用户消息表达意图
+        ok, msg, _ = freeze("")
         assert ok and "已冻结" in msg
         db.refresh(goal)
         assert goal.held == [2]
         # 重复冻结同一槽位 → 明确提示已冻结
-        ok, msg, _ = freeze("冻结槽位 2")
+        ok, msg, _ = freeze("")
         assert not ok and "已经冻结" in msg
 
 
