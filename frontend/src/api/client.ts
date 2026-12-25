@@ -12,6 +12,7 @@ import type {
   MCPServer,
   MCPServerListResult,
   MCPTestResult,
+  MCPTransport,
   PendingQuestionsResult,
   Project,
   ProjectContract,
@@ -538,14 +539,22 @@ export function connectEvents(token: string, onEvent: (ev: any) => void, onState
   }
 }
 
-/* ---------- 个人 MCP 服务器管理 API（Streamable HTTP） ---------- */
+/* ---------- 个人 MCP 服务器管理 API（Streamable HTTP / 旧版 SSE / stdio） ---------- */
 
-/** 新增 / 修改 MCP 服务器的请求体；编辑时省略 headers 表示保留原有 headers，传 [] 表示清空 */
+/** 新增 / 修改 MCP 服务器的请求体（也用于 POST /me/mcp-servers/probe） */
 export interface MCPServerPayload {
   name: string
-  url: string
-  transport?: 'http'
+  /** http / sse 时必填（http/https）；stdio 时不发送 */
+  url?: string
+  transport?: MCPTransport
+  /** stdio 可执行文件名或路径；http / sse 时不发送 */
+  command?: string
+  /** stdio 启动参数；省略表示保留原值，数组表示整体替换 */
+  args?: string[]
+  /** http / sse 请求头；编辑时省略表示保留原值，[] 清空，旧项 value 留空串表示保留旧值 */
   headers?: { name: string; value: string }[]
+  /** stdio 环境变量（值加密保存）；编辑规则同 headers */
+  env?: { name: string; value: string }[]
   enabled?: boolean
   timeout_seconds?: number
 }

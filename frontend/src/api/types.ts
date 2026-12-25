@@ -1479,16 +1479,30 @@ export interface LlmRequestsResult {
   active?: boolean
 }
 
-/** 个人 MCP 服务器（Streamable HTTP；凭据只保存不返回） */
+/** MCP 传输方式：http = Streamable HTTP，sse = 旧版 SSE，stdio = 本地命令子进程 */
+export type MCPTransport = 'http' | 'sse' | 'stdio'
+
+/**
+ * 个人 MCP 服务器（凭据只保存不返回）。
+ * http / sse 使用 url + header_names；stdio 使用 command + args + env_names。
+ * 旧数据可能缺少 args / env_names / command，均为可空。
+ */
 export interface MCPServer {
   id: number | string
   name: string
-  transport: 'http' | string
+  transport: MCPTransport
+  /** http / sse 端点；stdio 为空串 */
   url: string
+  /** stdio 可执行文件名或路径；http / sse 为空 */
+  command?: string | null
+  /** stdio 启动参数；http / sse 为空或 null */
+  args?: string[] | null
   enabled: boolean
   timeout_seconds: number
-  /** 已保存的请求头名称（不含值） */
+  /** 已保存的请求头名称（不含值），仅 http / sse */
   header_names: string[]
+  /** 已保存的环境变量名称（不含值），仅 stdio；旧数据可能缺失 */
+  env_names?: string[]
   created_at?: string | null
 }
 

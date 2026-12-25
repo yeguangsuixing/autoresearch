@@ -195,6 +195,7 @@
         <div v-for="srv in mcpServers" :key="srv.id" class="mcp-row" :data-testid="'mcp-row-' + srv.id">
           <div class="mcp-row-head">
             <strong :data-testid="'mcp-name-' + srv.id">{{ srv.name }}</strong>
+            <span class="tag mcp-transport-badge" :data-testid="'mcp-transport-badge-' + srv.id">{{ mcpTransportLabel(srv.transport) }}</span>
             <span :class="['tag', srv.enabled ? 'run' : 'idle']" :data-testid="'mcp-status-' + srv.id">{{ srv.enabled ? '启用' : '停用' }}</span>
             <label class="mcp-toggle">
               <input
@@ -214,9 +215,13 @@
             </div>
           </div>
           <div class="mcp-meta">
-            <span class="mcp-url">{{ srv.url }}</span>
+            <span v-if="isMcpStdio(srv)" class="mcp-url" :data-testid="'mcp-command-summary-' + srv.id">{{ mcpCommandSummary(srv) }}</span>
+            <span v-else class="mcp-url">{{ srv.url }}</span>
             <span>超时 {{ srv.timeout_seconds ?? 30 }} 秒</span>
-            <span :data-testid="'mcp-headers-' + srv.id">
+            <span v-if="isMcpStdio(srv)" :data-testid="'mcp-env-' + srv.id">
+              {{ srv.env_names?.length ? '环境变量：' + srv.env_names.join('、') + '（值已加密保存，不显示）' : '未配置环境变量' }}
+            </span>
+            <span v-else :data-testid="'mcp-headers-' + srv.id">
               {{ srv.header_names?.length ? '请求头：' + srv.header_names.join('、') + '（值已加密保存，不显示）' : '未配置请求头' }}
             </span>
           </div>
@@ -243,26 +248,80 @@
             <input v-model.trim="mcpForm.name" data-testid="mcp-name" type="text" required maxlength="100" placeholder="例如：知识库检索" />
           </label>
           <label>
-            URL（Streamable HTTP）
-            <input v-model.trim="mcpForm.url" data-testid="mcp-url" type="url" required placeholder="https://example.com/mcp" />
+            传输方式
+            <select v-model="mcpForm.transport" data-testid="mcp-transport">
+              <option value="http">Streamable HTTP</option>
+              <option value="sse">旧版 SSE</option>
+              <option value="stdio">本地命令 stdio</option>
+            </select>
           </label>
-          <h4 class="group-title">请求头 Headers</h4>
-          <div v-for="(h, i) in mcpForm.headers" :key="h.uid" class="mcp-header-edit">
-            <input v-model.trim="h.name" :data-testid="'mcp-header-name-' + i" type="text" placeholder="Header 名称，如 Authorization" />
-            <input
-              v-model="h.value"
-              :data-testid="'mcp-header-value-' + i"
-              type="password"
-              autocomplete="new-password"
-              :placeholder="h.existing ? '留空表示不修改' : 'Header 值'"
-            />
-            <button type="button" class="small danger" :data-testid="'mcp-header-remove-' + i" @click="removeMcpHeader(i)">移除</button>
-          </div>
-          <div class="field-action">
-            <small v-if="mcpEditingId !== null" class="muted" data-testid="mcp-header-hint">已有 header 只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
-            <small v-else class="muted">凭据只保存不显示；Header 值加密保存。</small>
-            <button type="button" class="small" data-testid="mcp-header-add" @click="addMcpHeader()">添加 Header</button>
-          </div>
+          <template v-if="mcpForm.transport === 'stdio'">
+            <div class="warn-box" data-testid="mcp-stdio-warning">
+              stdio 命令会在 Orbit 后端所在主机上作为子进程运行，请只配置可信命令
+            </div>
+            <label>
+              命令
+              <input v-model.trim="mcpForm.command" data-testid="mcp-command" type="text" placeholder="npx / python / uvx" />
+            </label>
+            <label>
+              参数 Args（每行一个，空行忽略）
+              <textarea
+                v-model="mcpForm.argsText"
+                data-testid="mcp-args"
+                class="mcp-args-edit"
+                rows="4"
+                placeholder="每行一个参数，例如 -y"
+              ></textarea>
+            </label>
+            <div data-testid="mcp-env">
+              <h4 class="group-title">环境变量 Env</h4>
+              <div v-for="(e, i) in mcpForm.env" :key="e.uid" class="mcp-header-edit">
+                <input v-model.trim="e.name" :data-testid="'mcp-env-name-' + i" type="text" placeholder="环境变量名称，如 API_KEY" />
+                <input
+                  v-model="e.value"
+                  :data-testid="'mcp-env-value-' + i"
+                  type="password"
+                  autocomplete="new-password"
+                  :placeholder="e.existing ? '留空表示不修改' : '环境变量值'"
+                />
+                <button type="button" class="small danger" :data-testid="'mcp-env-remove-' + i" @click="removeMcpEnv(i)">移除</button>
+              </div>
+              <div class="field-action">
+                <small v-if="mcpEditingId !== null" class="muted" data-testid="mcp-env-hint">已有环境变量只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+                <small v-else class="muted">环境变量值加密保存，只保存不显示。</small>
+                <button type="button" class="small" data-testid="mcp-env-add" @click="addMcpEnv()">添加环境变量</button>
+              </div>
+            </div>
+          </template>
+          <template v-else>
+            <label>
+              {{ mcpForm.transport === 'sse' ? '旧版 SSE 端点' : 'Streamable HTTP 端点' }}
+              <input
+                v-model.trim="mcpForm.url"
+                data-testid="mcp-url"
+                type="url"
+                required
+                :placeholder="mcpForm.transport === 'sse' ? 'https://example.com/sse' : 'https://example.com/mcp'"
+              />
+            </label>
+            <h4 class="group-title">请求头 Headers</h4>
+            <div v-for="(h, i) in mcpForm.headers" :key="h.uid" class="mcp-header-edit">
+              <input v-model.trim="h.name" :data-testid="'mcp-header-name-' + i" type="text" placeholder="Header 名称，如 Authorization" />
+              <input
+                v-model="h.value"
+                :data-testid="'mcp-header-value-' + i"
+                type="password"
+                autocomplete="new-password"
+                :placeholder="h.existing ? '留空表示不修改' : 'Header 值'"
+              />
+              <button type="button" class="small danger" :data-testid="'mcp-header-remove-' + i" @click="removeMcpHeader(i)">移除</button>
+            </div>
+            <div class="field-action">
+              <small v-if="mcpEditingId !== null" class="muted" data-testid="mcp-header-hint">已有 header 只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+              <small v-else class="muted">凭据只保存不显示；Header 值加密保存。</small>
+              <button type="button" class="small" data-testid="mcp-header-add" @click="addMcpHeader()">添加 Header</button>
+            </div>
+          </template>
           <div class="form-grid">
             <label>
               启用
@@ -306,7 +365,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { createMcpServer, deleteMcpServer, listMcpServers, probeMcpServer, testMcpServer, updateMcpServer, type MCPServerPayload } from '../api/client'
-import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult } from '../api/types'
+import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult, MCPTransport } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
@@ -590,15 +649,39 @@ const mcpProbing = ref(false)
 const mcpSaving = ref(false)
 const mcpDialogError = ref('')
 const mcpDialogResult = ref<MCPTestResult | null>(null)
-let mcpHeaderUid = 0
-interface McpHeaderEdit { uid: number; name: string; value: string; existing: boolean }
+let mcpPairUid = 0
+interface McpPairEdit { uid: number; name: string; value: string; existing: boolean }
 const mcpForm = reactive({
   name: '',
+  transport: 'http' as MCPTransport,
   url: '',
-  headers: [] as McpHeaderEdit[],
+  command: '',
+  argsText: '',
+  headers: [] as McpPairEdit[],
+  env: [] as McpPairEdit[],
   enabled: true,
   timeout_seconds: 30,
 })
+
+function normalizeMcpTransport(value: any): MCPTransport {
+  return value === 'sse' || value === 'stdio' ? value : 'http'
+}
+
+function mcpTransportLabel(transport: any): string {
+  const t = normalizeMcpTransport(transport)
+  return t === 'stdio' ? 'stdio' : t === 'sse' ? 'SSE' : 'HTTP'
+}
+
+function isMcpStdio(srv: MCPServer): boolean {
+  return normalizeMcpTransport(srv.transport) === 'stdio'
+}
+
+/** stdio 列表摘要：命令 + 参数 */
+function mcpCommandSummary(srv: MCPServer): string {
+  const command = String(srv.command ?? '').trim()
+  const args = (srv.args || []).map((a) => String(a ?? '')).filter((a) => a.length > 0)
+  return [command, ...args].join(' ').trim()
+}
 
 function switchTab(next: 'config' | 'prompts' | 'mcp') {
   tab.value = next
@@ -607,17 +690,19 @@ function switchTab(next: 'config' | 'prompts' | 'mcp') {
     if (!mcpLoaded.value) void loadMcpServers()
   }
 }
-
 function normalizeMcpServers(res: any): MCPServer[] {
   const list = Array.isArray(res) ? res : Array.isArray(res?.servers) ? res.servers : []
   return list.map((s: any) => ({
     id: s.id,
     name: String(s.name ?? ''),
-    transport: s.transport || 'http',
+    transport: normalizeMcpTransport(s.transport),
     url: String(s.url ?? ''),
+    command: s.command == null ? null : String(s.command),
+    args: Array.isArray(s.args) ? s.args.map(String) : null,
     enabled: s.enabled !== false,
     timeout_seconds: Number(s.timeout_seconds ?? 30),
     header_names: Array.isArray(s.header_names) ? s.header_names.map(String) : [],
+    env_names: Array.isArray(s.env_names) ? s.env_names.map(String) : [],
     created_at: s.created_at ?? null,
   }))
 }
@@ -640,11 +725,19 @@ function truncate(text: string, max = 80) {
 }
 
 function addMcpHeader() {
-  mcpForm.headers.push({ uid: ++mcpHeaderUid, name: '', value: '', existing: false })
+  mcpForm.headers.push({ uid: ++mcpPairUid, name: '', value: '', existing: false })
 }
 
 function removeMcpHeader(index: number) {
   mcpForm.headers.splice(index, 1)
+}
+
+function addMcpEnv() {
+  mcpForm.env.push({ uid: ++mcpPairUid, name: '', value: '', existing: false })
+}
+
+function removeMcpEnv(index: number) {
+  mcpForm.env.splice(index, 1)
 }
 
 function openMcpDialog(srv: MCPServer | null) {
@@ -653,19 +746,29 @@ function openMcpDialog(srv: MCPServer | null) {
   mcpProbing.value = false
   mcpSaving.value = false
   mcpForm.headers = []
+  mcpForm.env = []
   if (srv) {
     mcpEditingId.value = srv.id
+    mcpForm.transport = normalizeMcpTransport(srv.transport)
     mcpForm.name = srv.name
-    mcpForm.url = srv.url
+    mcpForm.url = srv.url || ''
+    mcpForm.command = String(srv.command ?? '')
+    mcpForm.argsText = (srv.args || []).join('\n')
     mcpForm.enabled = srv.enabled !== false
     mcpForm.timeout_seconds = Number(srv.timeout_seconds ?? 30)
     for (const hn of srv.header_names || []) {
-      mcpForm.headers.push({ uid: ++mcpHeaderUid, name: hn, value: '', existing: true })
+      mcpForm.headers.push({ uid: ++mcpPairUid, name: hn, value: '', existing: true })
+    }
+    for (const en of srv.env_names || []) {
+      mcpForm.env.push({ uid: ++mcpPairUid, name: en, value: '', existing: true })
     }
   } else {
     mcpEditingId.value = null
+    mcpForm.transport = 'http'
     mcpForm.name = ''
     mcpForm.url = ''
+    mcpForm.command = ''
+    mcpForm.argsText = ''
     mcpForm.enabled = true
     mcpForm.timeout_seconds = 30
   }
@@ -674,65 +777,134 @@ function openMcpDialog(srv: MCPServer | null) {
 
 function validateMcpForm(): string {
   if (!mcpForm.name.trim()) return '请填写 MCP 服务器名称。'
-  const url = mcpForm.url.trim()
-  if (!url) return '请填写 MCP 服务器 URL。'
-  if (!/^https?:\/\//i.test(url)) return 'MCP 服务器 URL 需以 http:// 或 https:// 开头。'
+  if (mcpForm.transport === 'stdio') {
+    if (!mcpForm.command.trim()) return '请填写 stdio 命令（可执行文件名或路径）。'
+  } else {
+    const url = mcpForm.url.trim()
+    if (!url) return '请填写 MCP 服务器 URL。'
+    if (!/^https?:\/\//i.test(url)) return 'MCP 服务器 URL 需以 http:// 或 https:// 开头。'
+  }
   const timeout = Number(mcpForm.timeout_seconds)
   if (!Number.isFinite(timeout) || timeout < 5 || timeout > 120) return '超时时间需在 5–120 秒之间。'
   return ''
 }
+/** 参数 textarea：一行一个参数，忽略空行 */
+function parseMcpArgs(text: string): string[] {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+}
+
+interface McpSecretPairMessages {
+  existingName: string
+  newName: string
+  newValue: (name: string) => string
+  renamed: string
+}
+
+function mcpSecretPairMessages(label: 'Header' | '环境变量'): McpSecretPairMessages {
+  if (label === 'Header') {
+    return {
+      existingName: '已有 Header 名称不能为空；如需删除请点击「移除」。',
+      newName: '存在未填写名称的 Header，请补全名称或移除该行。',
+      newValue: (name) => `Header「${name}」缺少值。`,
+      renamed: 'Header 名称已修改，请填写对应的新值。',
+    }
+  }
+  return {
+    existingName: '已有环境变量名称不能为空；如需删除请点击「移除」。',
+    newName: '存在未填写名称的环境变量，请补全名称或移除该行。',
+    newValue: (name) => `环境变量「${name}」缺少值。`,
+    renamed: '环境变量名称已修改，请填写对应的新值。',
+  }
+}
+
+interface McpSecretPairsResult {
+  /** 需要发送的数组；undefined 表示省略该字段以保留后端原值 */
+  rows?: { name: string; value: string }[]
+  error?: string
+}
 
 /**
- * 组装请求体。
- * - 新增：始终发送 headers 数组（可为空）。
- * - 编辑：已有 header 只显示名称，值留空且名称未变视作「不修改」；若全部原有 header 均未修改且无新增，
- *   则省略 headers 字段（后端保留原值）；有新增/覆盖/移除/改名时发送完整 headers 数组
- *   （未填值的保留项发送空值，由后端视作保留原值）；全部移除且无新增时发送 [] 清空。
+ * 组装 headers / env 名值对（两者规则一致）。
+ * - 新增：始终发送完整数组（可为空）。
+ * - 编辑：已有项只显示名称，值留空且名称未变视作「不修改」；若全部原有项均未修改且无新增，
+ *   则省略该字段（后端保留原值）；有新增/覆盖/移除/改名时发送完整数组
+ *   （未填值的保留项发送空串，由后端视作保留原值）；全部移除且无新增时发送 [] 清空。
  */
-function buildMcpPayload(): { payload?: MCPServerPayload; error?: string } {
-  const payload: MCPServerPayload = {
-    name: mcpForm.name.trim(),
-    url: mcpForm.url.trim(),
-    transport: 'http',
-    enabled: !!mcpForm.enabled,
-    timeout_seconds: Math.round(Number(mcpForm.timeout_seconds)),
-  }
-  const headers: { name: string; value: string }[] = []
+function buildMcpSecretPairs(
+  rows: McpPairEdit[],
+  original: string[],
+  isEdit: boolean,
+  label: 'Header' | '环境变量',
+): McpSecretPairsResult {
+  const msgs = mcpSecretPairMessages(label)
+  const list: { name: string; value: string }[] = []
   let changed = false
-  for (const h of mcpForm.headers) {
-    const name = h.name.trim()
-    const value = h.value
-    if (h.existing) {
-      if (!name) return { error: '已有 Header 名称不能为空；如需删除请点击「移除」。' }
+  for (const row of rows) {
+    const name = row.name.trim()
+    const value = row.value
+    if (row.existing) {
+      if (!name) return { error: msgs.existingName }
       if (value) {
-        headers.push({ name, value })
+        list.push({ name, value })
         changed = true
       } else {
-        headers.push({ name, value: '' })
+        list.push({ name, value: '' })
       }
     } else {
       if (!name && !value) continue
-      if (!name) return { error: '存在未填写名称的 Header，请补全名称或移除该行。' }
-      if (!value) return { error: `Header「${name}」缺少值。` }
-      headers.push({ name, value })
+      if (!name) return { error: msgs.newName }
+      if (!value) return { error: msgs.newValue(name) }
+      list.push({ name, value })
       changed = true
     }
   }
-  const original = mcpServers.value.find((s) => s.id === mcpEditingId.value)?.header_names || []
-  const existingList = mcpForm.headers.filter((h) => h.existing)
+  const existingList = rows.filter((h) => h.existing)
   const renamed = existingList.some((h) => !original.includes(h.name.trim()))
   if (renamed) {
-    if (existingList.some((h) => !h.value)) return { error: 'Header 名称已修改，请填写对应的新值。' }
+    if (existingList.some((h) => !h.value)) return { error: msgs.renamed }
     changed = true
   }
   const presentNames = new Set(existingList.map((h) => h.name.trim()))
   const removed = original.some((n) => !presentNames.has(n))
-  if (mcpEditingId.value === null) {
-    payload.headers = headers
-  } else if (changed || removed) {
-    payload.headers = headers
+  if (!isEdit || changed || removed) return { rows: list }
+  return {}
+}
+
+/**
+ * 按当前传输方式组装请求体：
+ * - http / sse：带 url（+ headers），不带 command / args / env。
+ * - stdio：带 command / args（+ env），不带 url / headers。
+ */
+function buildMcpPayload(): { payload?: MCPServerPayload; error?: string } {
+  const transport = normalizeMcpTransport(mcpForm.transport)
+  const isEdit = mcpEditingId.value !== null
+  const editingSrv = mcpServers.value.find((s) => s.id === mcpEditingId.value)
+  const payload: MCPServerPayload = {
+    name: mcpForm.name.trim(),
+    transport,
+    enabled: !!mcpForm.enabled,
+    timeout_seconds: Math.round(Number(mcpForm.timeout_seconds)),
+  }
+  if (transport === 'stdio') {
+    payload.command = mcpForm.command.trim()
+    payload.args = parseMcpArgs(mcpForm.argsText)
+    const envResult = buildMcpSecretPairs(mcpForm.env, editingSrv?.env_names || [], isEdit, '环境变量')
+    if (envResult.error) return { error: envResult.error }
+    if (envResult.rows) payload.env = envResult.rows
+  } else {
+    payload.url = mcpForm.url.trim()
+    const headersResult = buildMcpSecretPairs(mcpForm.headers, editingSrv?.header_names || [], isEdit, 'Header')
+    if (headersResult.error) return { error: headersResult.error }
+    if (headersResult.rows) payload.headers = headersResult.rows
   }
   return { payload }
+}
+
+function mcpPayloadErrorFallback(): string {
+  return mcpForm.transport === 'stdio' ? '请检查环境变量配置。' : '请检查 Header 配置。'
 }
 
 async function probeMcp() {
@@ -745,7 +917,7 @@ async function probeMcp() {
   }
   const { payload, error: perr } = buildMcpPayload()
   if (!payload) {
-    mcpDialogError.value = perr || '请检查 Header 配置。'
+    mcpDialogError.value = perr || mcpPayloadErrorFallback()
     return
   }
   mcpProbing.value = true
@@ -767,7 +939,7 @@ async function saveMcp() {
   }
   const { payload, error: perr } = buildMcpPayload()
   if (!payload) {
-    mcpDialogError.value = perr || '请检查 Header 配置。'
+    mcpDialogError.value = perr || mcpPayloadErrorFallback()
     return
   }
   mcpSaving.value = true
@@ -800,18 +972,33 @@ async function testMcpRow(srv: MCPServer) {
   }
 }
 
+function buildMcpTogglePayload(srv: MCPServer, enabled: boolean): MCPServerPayload {
+  const transport = normalizeMcpTransport(srv.transport)
+  if (transport === 'stdio') {
+    return {
+      name: srv.name,
+      transport,
+      command: String(srv.command ?? ''),
+      args: Array.isArray(srv.args) ? srv.args.map(String) : [],
+      enabled,
+      timeout_seconds: srv.timeout_seconds,
+    }
+  }
+  return {
+    name: srv.name,
+    url: srv.url,
+    transport,
+    enabled,
+    timeout_seconds: srv.timeout_seconds,
+  }
+}
+
 async function toggleMcp(srv: MCPServer, enabled: boolean) {
   const prev = srv.enabled
   mcpBusyId.value = srv.id
   srv.enabled = enabled
   try {
-    await updateMcpServer(srv.id, {
-      name: srv.name,
-      url: srv.url,
-      transport: 'http',
-      enabled,
-      timeout_seconds: srv.timeout_seconds,
-    })
+    await updateMcpServer(srv.id, buildMcpTogglePayload(srv, enabled))
     ElMessage.success(enabled ? 'MCP 服务器已启用' : 'MCP 服务器已停用')
     await loadMcpServers()
   } catch (e) {
@@ -824,7 +1011,7 @@ async function toggleMcp(srv: MCPServer, enabled: boolean) {
 
 async function confirmDeleteMcp(srv: MCPServer) {
   try {
-    await ElMessageBox.confirm(`确定删除 MCP 服务器「${srv.name}」？其已保存的请求头凭据也会一并删除，且无法恢复。`, '删除 MCP 服务器', {
+    await ElMessageBox.confirm(`确定删除 MCP 服务器「${srv.name}」？其已保存的凭据（请求头/环境变量）也会一并删除，且无法恢复。`, '删除 MCP 服务器', {
       type: 'warning',
       confirmButtonText: '删除',
       cancelButtonText: '取消',
@@ -878,4 +1065,6 @@ async function confirmDeleteMcp(srv: MCPServer) {
 .mcp-tools li { margin: 2px 0; word-break: break-word; }
 .mcp-header-edit { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
 .mcp-header-edit input { flex: 1; min-width: 0; }
-.mcp-enabled-edit { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #33475f; margin-top: 4px; }</style>
+.mcp-enabled-edit { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #33475f; margin-top: 4px; }
+.mcp-transport-badge { font-weight: 600; }
+.mcp-args-edit { min-height: 84px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.45; }</style>
