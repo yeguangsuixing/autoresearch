@@ -1,11 +1,23 @@
 <template>
   <div
     class="context-meter"
-    :class="'context-meter-' + warningInfo.level"
-    data-testid="context-meter"
+    :class="['context-meter-' + warningInfo.level, { 'context-meter-is-collapsed': collapsed }]"
+    :data-testid="collapsed ? 'chat-context-collapsed' : 'context-meter'"
     :data-warning-level="warningInfo.level"
+    :role="collapsed ? 'button' : undefined"
+    :tabindex="collapsed ? 0 : undefined"
+    :aria-expanded="collapsed ? 'false' : undefined"
+    :aria-label="collapsed ? collapsedLabel : undefined"
+    :title="collapsed ? '点击展开上下文详情' : undefined"
+    @click="collapsed ? emit('toggle') : undefined"
+    @keydown.enter.prevent="collapsed ? emit('toggle') : undefined"
+    @keydown.space.prevent="collapsed ? emit('toggle') : undefined"
   >
-    <div class="context-meter-body" data-testid="chat-context-meter">
+    <div v-if="collapsed" class="context-meter-collapsed">
+      <span class="context-meter-collapsed-text"><template v-if="configured">上下文 {{ percentLabel }}%</template><template v-else>上下文未配置</template></span>
+      <span class="context-meter-collapsed-hint">展开</span>
+    </div>
+    <div v-else class="context-meter-body" data-testid="chat-context-meter">
       <div class="context-meter-head">
         <span class="context-meter-title">上下文</span>
         <span class="context-meter-summary" data-testid="chat-context-summary"><template v-if="configured">已用 {{ used }} / {{ total }} tokens（<span
@@ -42,56 +54,58 @@
         <summary>计算方式</summary>
         <span class="context-meter-calc-text">{{ calcText }}</span>
       </details>
-      <div
-        class="context-meter-bar"
-        :class="'level-' + warningInfo.level"
-        data-testid="chat-context-bar"
-        role="img"
-        :aria-label="summaryText"
+    </div>
+    <div
+      class="context-meter-bar"
+      :class="'level-' + warningInfo.level"
+      data-testid="chat-context-bar"
+      role="img"
+      :aria-label="summaryText"
+      :title="collapsed ? undefined : '点击收起上下文详情'"
+      @click.stop="emit('toggle')"
+    >
+      <span
+        v-for="seg in segments"
+        :key="seg.key"
+        class="context-meter-seg"
+        :data-testid="'chat-context-seg-' + seg.key"
+        :style="{ width: seg.width + '%', background: seg.color }"
+        :title="seg.title"
+      />
+      <span
+        v-if="freeWidth > 0"
+        class="context-meter-seg"
+        data-testid="chat-context-seg-free"
+        :style="{ width: freeWidth + '%', background: FREE_COLOR }"
+        :title="freeTitle"
+      />
+      <span
+        v-if="showMarks && warningInfo.threshold <= 100"
+        class="context-meter-mark mark-warn"
+        data-testid="context-mark-warn"
+        :style="{ left: warningInfo.threshold + '%' }"
+        :title="'预警阈值 ' + warningInfo.threshold + '%'"
+      />
+      <span
+        v-if="showMarks && compactPercent != null && compactPercent <= 100"
+        class="context-meter-mark mark-compact"
+        data-testid="context-mark-compact"
+        :style="{ left: compactPercent + '%' }"
+        :title="'压缩触发 ' + compactPercent + '%'"
+      />
+    </div>
+    <div v-if="!collapsed" class="context-meter-legend">
+      <span
+        v-for="seg in segments"
+        :key="seg.key"
+        class="context-meter-legend-item"
+        :data-testid="'chat-context-legend-' + seg.key"
       >
-        <span
-          v-for="seg in segments"
-          :key="seg.key"
-          class="context-meter-seg"
-          :data-testid="'chat-context-seg-' + seg.key"
-          :style="{ width: seg.width + '%', background: seg.color }"
-          :title="seg.title"
-        />
-        <span
-          v-if="freeWidth > 0"
-          class="context-meter-seg"
-          data-testid="chat-context-seg-free"
-          :style="{ width: freeWidth + '%', background: FREE_COLOR }"
-          :title="freeTitle"
-        />
-        <span
-          v-if="showMarks && warningInfo.threshold <= 100"
-          class="context-meter-mark mark-warn"
-          data-testid="context-mark-warn"
-          :style="{ left: warningInfo.threshold + '%' }"
-          :title="'预警阈值 ' + warningInfo.threshold + '%'"
-        />
-        <span
-          v-if="showMarks && compactPercent != null && compactPercent <= 100"
-          class="context-meter-mark mark-compact"
-          data-testid="context-mark-compact"
-          :style="{ left: compactPercent + '%' }"
-          :title="'压缩触发 ' + compactPercent + '%'"
-        />
-      </div>
-      <div class="context-meter-legend">
-        <span
-          v-for="seg in segments"
-          :key="seg.key"
-          class="context-meter-legend-item"
-          :data-testid="'chat-context-legend-' + seg.key"
-        >
-          <i :style="{ background: seg.color }" />{{ seg.label }} {{ seg.percent }}%
-        </span>
-        <span v-if="configured" class="context-meter-legend-item" data-testid="chat-context-legend-free">
-          <i :style="{ background: FREE_COLOR }" />剩余 {{ freePercent }}%
-        </span>
-      </div>
+        <i :style="{ background: seg.color }" />{{ seg.label }} {{ seg.percent }}%
+      </span>
+      <span v-if="configured" class="context-meter-legend-item" data-testid="chat-context-legend-free">
+        <i :style="{ background: FREE_COLOR }" />剩余 {{ freePercent }}%
+      </span>
     </div>
   </div>
 </template>
@@ -110,9 +124,11 @@ const props = withDefaults(defineProps<{
   confirmCompact?: boolean
   /** 压缩按钮 data-testid，协调者 / 研究总监可传入独立标识；默认沿用 chat-compact-btn */
   compactTestId?: string
-}>(), { showCompact: true, confirmCompact: false, compactTestId: 'chat-compact-btn' })
+  /** 收起时只保留一行极简用量与颜色条，点击后由父组件切换展开 */
+  collapsed?: boolean
+}>(), { showCompact: true, confirmCompact: false, compactTestId: 'chat-compact-btn', collapsed: false })
 
-const emit = defineEmits<{ (e: 'compact'): void }>()
+const emit = defineEmits<{ (e: 'compact'): void; (e: 'toggle'): void }>()
 
 const PART_COLORS: Record<string, string> = {
   system: '#6c5ce7',
@@ -145,6 +161,12 @@ const summaryText = computed(() =>
   configured.value
     ? `已用 ${used.value} / ${total.value} tokens（${percent.value}%）`
     : '未配置上下文窗口',
+)
+const percentLabel = computed(() => Math.round(percent.value))
+const collapsedLabel = computed(() =>
+  configured.value
+    ? `上下文已用 ${percentLabel.value}%，点击展开详情`
+    : '上下文未配置，点击展开详情',
 )
 const compactDisabled = computed(() => !!props.compacting || !!props.disabled || !configured.value)
 
@@ -335,12 +357,33 @@ async function onCompact() {
   margin-top: 2px;
   overflow-wrap: anywhere;
 }
+.context-meter-is-collapsed {
+  cursor: pointer;
+}
+.context-meter-is-collapsed .context-meter-bar {
+  margin-top: 4px;
+}
+.context-meter-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.context-meter-collapsed-text {
+  font-size: 12px;
+  color: #42546c;
+}
+.context-meter-collapsed-hint {
+  font-size: 11px;
+  color: #7a8aa0;
+}
 .context-meter-bar {
   position: relative;
   display: flex;
   align-items: stretch;
   height: 9px;
   margin-top: 6px;
+  cursor: pointer;
   border-radius: 999px;
   overflow: hidden;
   background: #e5e7eb;

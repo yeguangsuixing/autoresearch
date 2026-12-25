@@ -326,6 +326,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
     await flushPromises()
     expect(wrapper.findAll('[data-testid="goal-chat-msg"]').length).toBe(60)
 
+    await wrapper.find('[data-testid="goal-chat-search-toggle"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-search-input"]').setValue('消息 5')
     await wrapper.find('[data-testid="goal-chat-search-input"]').trigger('keydown.enter')
     await flushPromises()
