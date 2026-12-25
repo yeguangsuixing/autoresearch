@@ -163,6 +163,12 @@ def test_partial_halt_freeze_slot_and_resume_with_new_dataset(client, h_admin1, 
     r = client.post(f"/api/v1/goals/{g['id']}/interventions", headers=h_admin1, json={"action": "halt_selected", "experiment_ids": [victim["id"]]})
     assert r.status_code == 409
     assert client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1}).status_code == 409
+    # 停止实验会进入 10 分钟兜底窗口（dispatch_hold_until）；本用例只验证解冻后的补位，先手动解除
+    with app.state.session_factory() as db:
+        from app.models import Goal
+
+        db.get(Goal, g["id"]).dispatch_hold_until = None
+        db.commit()
     for _ in range(120):
         _tick(client, h_admin1)
         d = _detail(client, h_admin1, g["id"])

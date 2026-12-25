@@ -458,6 +458,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-chat-summary-text"]').text()).toBe('压缩前的旧摘要')
 
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
     await flushPromises()

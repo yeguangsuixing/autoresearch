@@ -144,6 +144,7 @@ describe('ResearchView 协调者工具清单', () => {
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
 
+    await wrapper.find('[data-testid="goal-chat-tools-toggle"]').trigger('click')
     const panel = wrapper.find('[data-testid="goal-chat-tools"]')
     expect(panel.exists()).toBe(true)
     expect(panel.text()).toContain('可用工具（3）')

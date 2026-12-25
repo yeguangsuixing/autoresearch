@@ -722,7 +722,9 @@ def arm_dispatch_hold(session: Session, goal: Goal, settings) -> None:
             return
     except Exception:  # noqa: BLE001 判断失败不阻断实验收尾
         return
-    goal.dispatch_hold_until = utcnow() + timedelta(seconds=seconds)
+    until = utcnow() + timedelta(seconds=seconds)
+    if goal.dispatch_hold_until is None or goal.dispatch_hold_until < until:
+        goal.dispatch_hold_until = until
 
 
 # ---------- 重复实验组：同一改动的 N 次重复 + 中位数判定 ----------
@@ -1149,7 +1151,6 @@ def _report_config_snapshot(goal: Goal, project: Project) -> dict:
         "项目信息": project.info or [],
         "项目基线指标": project.base_metrics or [],
         "目标名称": goal.name,
-        "目标说明": goal.brief or "",
         "指标目标": goal.target or [],
         "目标条件": goal.conditions or [],
         "目标条件文本": condition_texts,
@@ -2028,6 +2029,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         exps.append(exp)
         live.append(exp)
         added += 1
+    if added:
+        # 停止实验兜底已因新派发失效：有实验进来就清空，避免随后误报“时间到”
+        goal.stop_fallback_until = None
+        goal.stop_fallback_state = None
     return added
 
 
@@ -2412,7 +2417,6 @@ def _normalize_report_snapshot(raw: dict) -> dict:
         "project_info": _as_list(raw.get("项目信息")),
         "base_metrics": _as_list(raw.get("项目基线指标")),
         "goal_name": _as_text(raw.get("目标名称")),
-        "brief": _as_text(raw.get("目标说明")),
         "target": _as_list(raw.get("指标目标")),
         "conditions": conditions,
         "condition_texts": cond_texts,
@@ -2455,7 +2459,6 @@ def _legacy_report_snapshot(ctx: dict) -> dict:
         "project_info": _as_list(ctx.get("项目信息")),
         "base_metrics": _as_list(ctx.get("项目基线指标")),
         "goal_name": _as_text(ctx.get("目标")),
-        "brief": _as_text(ctx.get("目标说明") or ctx.get("brief")),
         "target": _as_list(ctx.get("指标")),
         "conditions": conditions,
         "condition_texts": condition_texts,
@@ -2507,7 +2510,6 @@ class _SnapshotGoal:
         self.config_version = _SnapshotConfigVersion(cfg["task_type"], cfg["metric_names"])
         self.project = _SnapshotProject(cfg, project_id)
         self.name = cfg["goal_name"]
-        self.brief = cfg["brief"]
         self.target = list(cfg["target"])
         self.conditions = list(cfg["conditions"])
         self.condition_texts = cfg.get("condition_texts")

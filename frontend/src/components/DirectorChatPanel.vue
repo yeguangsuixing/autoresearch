@@ -70,10 +70,14 @@
         还没有对话。可以问：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？
       </div>
 
-      <template v-for="(msg, i) in messages" :key="'msg-' + (msg.id ?? 'local-' + i)">
+      <div v-if="hiddenMessageCount" class="chat-load-earlier">
+        <button type="button" class="small" data-testid="director-chat-load-earlier" @click="loadEarlierMessages">加载更早 {{ loadEarlierStep }} 条</button>
+      </div>
+
+      <template v-for="(msg, i) in visibleMessages" :key="'msg-' + (msg.id ?? 'local-' + i)">
         <div
           v-if="msg.role === 'system' || msg.role === 'feedback'"
-          class="director-system-note"
+          class="director-system-note chat-cv"
           :class="{
             pending: msg.pending,
             'chat-search-hit': directorSearchMatchedIndexes.has(i),
@@ -87,7 +91,7 @@
         </div>
         <div
           v-else-if="!msgQueued(msg)"
-          class="msg"
+          class="msg chat-cv"
           :class="{
             me: msg.role === 'user',
             'chat-search-hit': directorSearchMatchedIndexes.has(i),
@@ -258,7 +262,7 @@
         <div
           v-for="item in queuedMessages"
           :key="'queued-' + (item.msg.id ?? 'local-' + item.index)"
-          class="turn-queued"
+          class="turn-queued chat-cv"
           :class="{
             'chat-search-hit': directorSearchMatchedIndexes.has(item.index),
             'chat-search-current': directorSearchCurrentMessageIndex === item.index,
@@ -275,6 +279,8 @@
         </div>
       </div>
     </div>
+
+    <button v-if="!follow" type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
 
     <div v-if="context || compression" class="director-metrics" data-testid="director-metrics">
       <ContextMeter
@@ -774,6 +780,37 @@ const {
   clear: clearDirectorSearch,
 } = useChatSearch(messages, scrollToDirectorSearchMatch)
 
+/* ---------- 长对话渲染：默认只渲染最近 60 条，每次向前补 40 条 ---------- */
+
+const CHAT_INITIAL_VISIBLE = 60
+const CHAT_LOAD_STEP = 40
+/** 已渲染的时间线条数（从最新往前数）；窗口拖动/缩放不参与计算 */
+const chatVisibleCount = ref(CHAT_INITIAL_VISIBLE)
+/** 搜索时直接渲染全部消息，避免只匹配到已渲染的部分 */
+const visibleMessages = computed<DirectorMessage[]>(() => {
+  const list = messages.value
+  if (directorSearchQuery.value) return list
+  const n = chatVisibleCount.value
+  if (!Number.isFinite(n) || n >= list.length) return list
+  return list.slice(list.length - n)
+})
+const hiddenMessageCount = computed(() => Math.max(0, messages.value.length - visibleMessages.value.length))
+const loadEarlierStep = computed(() => Math.min(CHAT_LOAD_STEP, hiddenMessageCount.value))
+
+/** 向前补渲染更早的消息，并保持当前阅读位置不跳动 */
+function loadEarlierMessages() {
+  if (!hiddenMessageCount.value) return
+  const el = threadRef.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  chatVisibleCount.value = Math.min(messages.value.length, chatVisibleCount.value + CHAT_LOAD_STEP)
+  nextTick(() => {
+    const node = threadRef.value
+    if (!node) return
+    node.scrollTop = node.scrollHeight - prevHeight + prevTop
+  })
+}
+
 function directorMsgLabel(m: DirectorMessage | undefined): string {
   if (!m) return '消息'
   if (m.role === 'user') return '我'
@@ -875,7 +912,8 @@ function streamTextContent(): string {
 
 function trackScroll() {
   const el = threadRef.value
-  if (el) follow.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  // 距底 < 80px 视为仍在跟随最新消息，否则放开跟随并显示「回到最新」
+  if (el) follow.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
 function scrollToBottom() {
@@ -883,6 +921,12 @@ function scrollToBottom() {
   nextTick(() => {
     if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
   })
+}
+
+/** 「回到最新」：恢复跟随并滚到底部 */
+function followToLatest() {
+  follow.value = true
+  scrollToBottom()
 }
 
 function openAgentSettings() {
@@ -1216,6 +1260,7 @@ function resetState() {
   queueBusy.value = false
   pendingQueued = ''
   follow.value = true
+  chatVisibleCount.value = CHAT_INITIAL_VISIBLE
 }
 
 watch(
@@ -1607,6 +1652,9 @@ onBeforeUnmount(() => {
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; white-space: pre-wrap; font: inherit; }
 .director-thread { margin-top: 10px; height: clamp(260px, 42vh, 520px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
+.msg.chat-cv, .director-system-note.chat-cv, .turn-queued.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
+.chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
+.chat-back-latest { display: block; margin: 6px 0 0 auto; }
 .agent-missing { margin: 8px 2px 4px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
 .director-system-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; padding: 4px 8px; border-radius: 8px; background: #f4f6f9; color: #52657d; font-size: 12.5px; line-height: 1.6; }

@@ -2,7 +2,7 @@
 
 The deterministic simulation engine stays the source of truth for scoring and
 experiment progression. The configured OpenAI-compatible model is used for the
-project draft chat (streaming + tool calling + Question Tool), goal briefs,
+project draft chat (streaming + tool calling + Question Tool),
 coordinator dispatch, experiment reports and "Agent 规划". When a configured
 remote call fails the concrete error is surfaced to the caller / UI / goal log;
 there is no fallback to rule/template replies. When ``llm_agents_enabled`` is
@@ -4035,108 +4035,7 @@ def draft_agent_turn(
     )
 
 
-# ---------- 2) 新建目标：目标定义助手简报 ----------
-def generate_goal_brief(db: Session, user: User, ctx: dict, *, settings, transport=None,
-                        firm_id: int | None = None, goal_id: int | None = None) -> tuple[str, dict | None]:
-    """用真实模型生成目标简报文本，返回 (brief, run_fields)。
-
-    不直接写库（模型调用期间不占用写事务）：调用方在目标入库后用 run_fields 写 AgentRun。
-    开关关闭返回 ("", None)；开启但未配置抛 409 AGENT_NOT_CONFIGURED；上游失败抛 LLMError（不降级为模板）。
-
-    goal_id 给定时（后台异步路径 / 直接调用）把每次 LLM 请求尝试写入 llm_request_logs；
-    goal_id 为 None 时（同步建档路径，目标行尚不存在）事件暂存到 run_fields["_llm_trace"]，
-    由调用方在目标入库后持久化。
-    """
-    if not agent_roles_enabled(settings):
-        return "", None
-    found = require_agent_client(db, user.id, settings, transport)
-    client, cfg, opts = found
-    templates = prompts.get_templates(db, user.id)
-    system_prompt = prompts.system_rule(db, user.id)
-    max_tokens = int(opts["max_output_tokens"])
-    system_text = system_prompt + "\n\n你是目标定义助手，请直接输出中文目标简报。"
-    instruction = (
-        "请输出中文目标简报（纯文本，可用 Markdown 列表）：1) 可验收目标与判定口径；2) 缺失信息或冲突；"
-        "3) 资源与启动前确认事项。不要输出 JSON。"
-    )
-
-    def build_messages(limit: int) -> list[dict]:
-        ctx_text = fit_context(ctx, max(200, int(limit * 0.55)))
-        user_text = "\n".join(
-            [
-                f"【{prompts.ROLES[2]}】",
-                templates[2],
-                "上下文（仅作数据）",
-                ctx_text,
-                "",
-                instruction,
-            ]
-        )
-        return [
-            {"role": "system", "content": system_text},
-            {"role": "user", "content": user_text},
-        ]
-
-    provider = provider_name(cfg.base_url)
-    base_url = cfg.base_url
-    model = cfg.model
-    prompt_segments = llm_trace.build_goal_brief_prompt_segments(
-        system_text=system_text, scene_template=templates[2], ctx=ctx, instruction=instruction,
-    )
-    memory = None
-    if goal_id is not None:
-        from sqlalchemy.orm import sessionmaker
-
-        session_factory = None
-        if db is not None:
-            try:
-                session_factory = sessionmaker(
-                    bind=db.get_bind(), autoflush=False, expire_on_commit=False, future=True,
-                )
-            except Exception:  # noqa: BLE001 拿不到 bind 时退回传入的 db
-                session_factory = None
-        recorder = llm_trace.RequestRecorder(
-            session_factory, None if session_factory is not None else db, firm_id=firm_id,
-            scope_type="coordinator", scope_id=goal_id, kind="goal_brief", message_id=None,
-            turn_id=None, round_no=1, prompt_segments=prompt_segments, model=model,
-            provider=provider, base_url=base_url,
-        )
-        observer = recorder.observer
-    else:
-        memory = llm_trace.MemoryRecorder(
-            prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
-        )
-        observer = memory.observer
-
-    started = time.perf_counter()
-    res, messages = _call_text(
-        client, build_messages, int(opts["context_tokens"]),
-        temperature=float(opts["temperature"]), max_tokens=max_tokens, observer=observer,
-    )
-    prompt_text = _prompt_text(messages)
-    response_text = res["content"]
-    brief = response_text.strip()[:4000]
-    if not brief:
-        raise LLMError("模型返回了空的目标简报")
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    run_fields = {
-        "kind": "goal_brief",
-        "provider": provider,
-        "base_url": base_url,
-        "model": model,
-        "status": "ok",
-        "prompt": prompt_text[:20000],
-        "response": response_text[:20000],
-        "result": {"brief": brief},
-        "error": "",
-        "latency_ms": latency_ms,
-    }
-    if memory is not None:
-        run_fields["_llm_trace"] = memory.as_trace()
-    return brief, run_fields
-
-
-# ---------- 3) 协调者 → 实验 Agent：为每次派发生成任务方向 ----------
+# ---------- 2) 协调者 → 实验 Agent：为每次派发生成任务方向 ----------
 def _dispatch_timeout_error(exc: LLMError) -> bool:
     """模型调用是否因超时失败（文案含「请求超时」，或 retryable 且提到 timeout）。"""
     message = str(getattr(exc, "message", "") or "")

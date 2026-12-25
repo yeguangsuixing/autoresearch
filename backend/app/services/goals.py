@@ -1,10 +1,8 @@
 import contextlib
 import copy
-import inspect
 import logging
 import math
-import threading
-import time
+from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, select, update
@@ -26,19 +24,17 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.services import controls, prompts, training_env
+from app.services import controls, training_env
 from app.services import projects as proj
 from app.services.contract import project_contract_blocker
 from app.services.locks import goal_lock, with_goal_lock
 from app.services.metric_schema import (
     CONDITION_SCOPES,
     MAX_CONDITIONS,
-    condition_text,
     evaluate_conditions,
     goal_metric_defs,
     goal_task_type,
     task_type_label,
-    test_kind_label,
     version_metric_defs,
     version_task_type,
 )
@@ -51,7 +47,6 @@ from app.services.sim import (
     fill_goal,
     is_unstarted,
     metric_names,
-    metric_names_for_version,
     pause_for_contract,
     tick_goal,
 )
@@ -89,6 +84,12 @@ def _log(goal: Goal, text: str) -> None:
 
 def _publish(firm_id: int, kind: str, goal_id: int, extra: dict | None = None) -> None:
     bus.publish(firm_id, {"type": kind, "goal_id": goal_id, **(extra or {})})
+
+
+def _clear_stop_fallback(goal: Goal) -> None:
+    """清空停止实验兜底：出现新派发或槽位/目标状态变化后条件不再成立。"""
+    goal.stop_fallback_until = None
+    goal.stop_fallback_state = None
 
 
 def _kill_remote_experiment(db: Session, goal: Goal, exp: Experiment, settings=None) -> None:
@@ -177,48 +178,6 @@ def _normalize_conditions(raw_conditions, project: Project, ver: ProjectConfigVe
             "tests": names, "op": op, "value": value, "unit": defn.get("unit", ""),
         })
     return out
-
-
-def _goal_ctx(project: Project, ver: ProjectConfigVersion, *, name: str, target: list, tests: list,
-              n: int, slots, conditions: list, task_type: str, base_metrics: list) -> dict:
-    """构造目标简报上下文：建档与后台重新生成共用同一套字段，保证两次提示词一致。"""
-    baseline = [
-        v if isinstance(v, (int, float)) and not isinstance(v, bool) else "未测量（待首个实验）"
-        for v in (base_metrics or [])
-    ]
-    return {
-        "项目": project.name, "项目档案": ver.info, "目标": name, "指标": metric_names_for_version(ver, project), "阈值": target,
-        "当前基线": baseline, "测试": tests, "并发": n, "设备": slots, "数据版本": f"D{ver.dataset.get('ver', 1)}",
-        "项目类型": task_type_label(task_type),
-        "目标条件": [condition_text(c) for c in conditions],
-        "测试集类型": [{"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in tests],
-    }
-
-
-def _goal_brief_ctx(db: Session, goal: Goal) -> dict:
-    """用目标落库时所属的项目版本重建简报上下文（后台线程里调用）。"""
-    project = goal.project
-    ver = db.get(ProjectConfigVersion, goal.config_version_id) if goal.config_version_id else None
-    if ver is None:
-        ver = proj.current_version(db, project)
-    return _goal_ctx(
-        project, ver, name=goal.name, target=list(goal.target or []), tests=list(goal.tests or []),
-        n=goal.n, slots=goal.slots, conditions=list(goal.conditions or []),
-        task_type=goal_task_type(goal), base_metrics=list(goal.best or project.base_metrics or []),
-    )
-
-
-def goal_brief_async_enabled(settings, transport=None, goal: Goal | None = None) -> bool:
-    """是否走「后台生成目标简报」。
-
-    模型关闭（离线 / E2E）一律同步用模板；测试显式注入 MockTransport 时保留原来的
-    同步模型调用（便于断言 502 等既有行为）；真实部署 transport 为 None，走异步。
-    """
-    if settings is None or transport is not None:
-        return False
-    if goal is not None and goal.state != "待开始":
-        return False
-    return agent_svc_roles_enabled(settings)
 
 
 @with_goal_lock
@@ -322,27 +281,6 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
                 raise HTTPException(status_code=422, detail=f"并发数不能超过运行环境上限 {opts['cpu_max']}")
         elif n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
-    ctx = _goal_ctx(
-        project, ver, name=name, target=target, tests=tests, n=n, slots=slots,
-        conditions=conditions, task_type=task_type, base_metrics=project.base_metrics,
-    )
-    fallback_brief = prompts.build_prompt(db, user.id, 2, ctx)
-    brief, brief_run = "", None
-    use_model = settings is not None and agent_svc_roles_enabled(settings)
-    async_brief = goal_brief_async_enabled(settings, transport)
-    if use_model and not async_brief:
-        from app.providers.llm import LLMError
-        from app.services import agent as agent_svc
-
-        # 目标定义助手（真实模型）在写库前生成简报，避免模型调用期间占用数据库写事务；
-        # 调用失败直接报错（502 + 具体原因），不再降级为模板文本。
-        # 只有测试注入 transport（MockTransport）或离线模式才走这条同步路径；
-        # 真实部署由 generate_goal_brief_async 在后台生成，建目标立即返回。
-        try:
-            brief, brief_run = agent_svc.generate_goal_brief(db, user, ctx, settings=settings, transport=transport)
-        except LLMError as exc:
-            raise HTTPException(status_code=502, detail=f"Agent 调用失败（目标简报）：{exc.message}")
-    final_brief = brief if (use_model and not async_brief) else fallback_brief
     # 新项目基线为与指标数量等长的 None 列表（未测量）；此处原样继承，保持 best 含 null。
     initial_best = list(project.base_metrics or [])
     if len(initial_best) != len(defs):
@@ -359,205 +297,21 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
-        held=[], from_goal_id=(previous.id if previous else None), brief=final_brief,
+        held=[], from_goal_id=(previous.id if previous else None),
     )
-    trace = None
-    if isinstance(brief_run, dict):
-        brief_run = dict(brief_run)
-        trace = brief_run.pop("_llm_trace", None)
     db.add(goal)
     db.flush()
-    if trace:
-        from app.services import llm_trace as llm_trace_svc
-
-        # 目标行已落库（flush 得到 goal.id）：把同步简报的 LLM 请求事件写入 llm_request_logs
-        llm_trace_svc.replay_memory_trace(
-            trace, db=db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=goal.id,
-            kind="goal_brief", commit=False,
-        )
-    if brief_run is not None:
-        db.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id, **brief_run))
     if previous:
         previous.state = "已修订"
         _log(previous, "已创建修订目标")
         goal.version = previous.version + 1
     _log(goal, "创建目标（待开始）")
-    if async_brief:
-        _log(goal, "目标简报后台生成中")
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
                     detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions, "slots": slots, "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
     return goal
-
-
-_goal_brief_jobs: dict[int, dict] = {}
-_goal_brief_jobs_lock = threading.Lock()
-GOAL_BRIEF_JOB_KEEP_SECONDS = 900.0
-
-
-def goal_brief_status(goal_id: int, db: Session | None = None) -> dict:
-    """目标简报后台任务状态；传入 db 时 brief 取目标当前落库内容（服务重启后也能读到）。"""
-    with _goal_brief_jobs_lock:
-        job = dict(_goal_brief_jobs.get(goal_id) or {})
-    brief = ""
-    if db is not None:
-        goal = db.get(Goal, goal_id)
-        if goal is not None:
-            brief = goal.brief or ""
-    if not job:
-        return {"running": False, "started_at": None, "elapsed_seconds": 0, "error": "", "brief": brief, "finished": False}
-    running = not job.get("done")
-    started = float(job.get("started_at") or 0.0)
-    seconds = (time.time() - started) if running else float(job.get("duration") or 0.0)
-    return {
-        "running": running,
-        "started_at": started or None,
-        "elapsed_seconds": int(max(0.0, seconds)),
-        "error": job.get("error") or "",
-        # 任务刚完成时请求会话可能读到提交前快照，优先用任务记录的简报避免一次轮询返回旧值
-        "brief": (job.get("brief") or "") or brief,
-        "finished": bool(job.get("done")),
-    }
-
-
-def _call_generate_goal_brief(fn, db, author, ctx, *, settings, transport, firm_id: int, goal_id: int):
-    """调用 generate_goal_brief；测试替身若仍是旧签名（不接受 firm_id/goal_id）则按旧参数调用。"""
-    kwargs = {"settings": settings, "transport": transport}
-    try:
-        params = inspect.signature(fn).parameters
-        accepts = bool(params) and (
-            "firm_id" in params or "goal_id" in params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
-    except (TypeError, ValueError):
-        accepts = False
-    if accepts:
-        kwargs["firm_id"] = firm_id
-        kwargs["goal_id"] = goal_id
-    return fn(db, author, ctx, **kwargs)
-
-
-def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, transport=None) -> dict:
-    """后台线程生成目标简报：先同步校验并立即返回状态，前端轮询 goal_brief_status。
-
-    仅「待开始」的目标可生成；同一目标已有任务在跑时复用，不并发调用模型。
-    失败不抛给请求线程：错误写进 goal.log 并反映在状态里，可用 /brief/generate 重试。
-    """
-    from app.services import agent as agent_svc
-
-    if not agent_svc.agent_roles_enabled(settings):
-        raise HTTPException(status_code=409, detail="未启用模型 Agent，目标简报由内置模板生成")
-    with app_state.session_factory() as db:
-        goal = get_owned_goal(db, user, goal_id)
-        if goal.state != "待开始":
-            state = controls.effective_state(goal.id, goal.state)
-            raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能生成目标简报")
-        firm_id = goal.firm_id
-        user_id = user.id
-        current_brief = goal.brief or ""
-
-    with _goal_brief_jobs_lock:
-        job = _goal_brief_jobs.get(goal_id)
-        if job and not job.get("done"):
-            started = float(job.get("started_at") or 0.0)
-            return {
-                "running": True, "already": True, "started_at": started,
-                "elapsed_seconds": int(max(0.0, time.time() - started)),
-                "error": job.get("error") or "", "brief": current_brief or (job.get("brief") or ""),
-                "finished": False,
-            }
-        job = {"started_at": time.time(), "done": False, "error": "", "duration": 0.0, "brief": current_brief}
-        _goal_brief_jobs[goal_id] = job
-
-    def worker() -> None:
-        from app.providers.llm import LLMError
-
-        started = time.time()
-        error = ""
-        brief = current_brief
-        try:
-            with app_state.session_factory() as db2:
-                goal = db2.get(Goal, goal_id)
-                if goal is None:
-                    raise HTTPException(status_code=404, detail="目标不存在")
-                author = db2.get(User, user_id)
-                ctx = _goal_brief_ctx(db2, goal)
-                try:
-                    brief, run_fields = _call_generate_goal_brief(
-                        agent_svc.generate_goal_brief, db2, author, ctx, settings=settings,
-                        transport=transport, firm_id=goal.firm_id, goal_id=goal.id,
-                    )
-                except LLMError as exc:
-                    error = str(exc.message or exc)
-                    _log(goal, f"目标简报生成失败：{error}")
-                except Exception as exc:  # noqa: BLE001 后台任务不把异常抛回请求线程
-                    error = f"内部错误：{exc}"
-                    _log(goal, f"目标简报生成失败：{error}")
-                else:
-                    if not brief:
-                        error = "模型返回了空的目标简报"
-                        _log(goal, f"目标简报生成失败：{error}")
-                    else:
-                        goal.brief = brief
-                        _log(goal, "目标简报已生成")
-                        if run_fields:
-                            db2.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user_id, **run_fields))
-                from app.services import ops
-
-                if error:
-                    try:
-                        from app.services import user_notifications
-
-                        user_notifications.emit_to_goal(
-                            db2, goal,
-                            kind="brief_failed",
-                            title="目标简报生成失败",
-                            body=f"目标简报生成失败：{error[:200]}；可在目标页点击「重新生成简报」重试。",
-                            severity="warning",
-                            link_path=f"/goals/{goal.id}",
-                            dedupe_key=f"brief_failed:{goal.id}",
-                            cooldown_seconds=3600,
-                        )
-                    except Exception:  # noqa: BLE001 通知失败不影响简报生成主流程
-                        log.warning("goal %s 简报失败通知写入失败", goal.id, exc_info=True)
-                    ops.record_event(
-                        db2, category="strategy", action="goal.brief", status="error", actor="model_expert",
-                        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-                        summary=f"为目标「{goal.name}」生成目标简报失败：{error[:200]}",
-                        detail={"goal_id": goal.id, "error": error[:300]},
-                    )
-                else:
-                    ops.record_event(
-                        db2, category="strategy", action="goal.brief", status="ok", actor="model_expert",
-                        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-                        summary=f"为目标「{goal.name}」生成目标简报",
-                        detail={"goal_id": goal.id, "brief_chars": len(brief or "")},
-                    )
-                db2.commit()
-        except Exception as exc:  # noqa: BLE001
-            error = error or f"内部错误：{exc}"
-        finally:
-            with _goal_brief_jobs_lock:
-                job["done"] = True
-                job["error"] = error[:400]
-                job["brief"] = brief
-                job["duration"] = time.time() - started
-                cutoff = time.time() - GOAL_BRIEF_JOB_KEEP_SECONDS
-                for gid, item in list(_goal_brief_jobs.items()):
-                    if item.get("done") and float(item.get("started_at") or 0.0) < cutoff:
-                        _goal_brief_jobs.pop(gid, None)
-            bus.publish(firm_id, {"type": "goal.updated", "goal_id": goal_id})
-
-    threading.Thread(target=worker, name=f"orbit-goal-brief-{goal_id}", daemon=True).start()
-    return {"running": True, "already": False, **goal_brief_status(goal_id)}
-
-
-def agent_svc_roles_enabled(settings) -> bool:
-    from app.services import agent as agent_svc
-
-    return agent_svc.agent_roles_enabled(settings)
 
 
 def _transition_error(goal: Goal, action: str) -> HTTPException:
@@ -623,6 +377,7 @@ def pause_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
                     g = db2.get(Goal, gid)
                     if g is not None and g.state == "研究中":
                         g.state = "已暂停"
+                        _clear_stop_fallback(g)
                         _log(g, "暂停派发新实验（在途实验继续完成）")
                         try:
                             from app.services import user_notifications
@@ -671,6 +426,7 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                     if g is not None and g.state == "已暂停":
                         try:
                             g.state = "研究中"
+                            _clear_stop_fallback(g)
                             fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             _log(g, "恢复派发")
                             try:
@@ -758,6 +514,7 @@ def unfreeze_slot(db: Session, user: User, goal_id: int, slot: int, *, settings=
     if resumed:
         goal.state = "研究中"
     _log(goal, f"人工干预 · 解冻槽位 {slot}" + (" · 冻结已全部解除" if not goal.held else ""))
+    _clear_stop_fallback(goal)
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.unfreeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held},
@@ -793,6 +550,7 @@ def freeze_slot(db: Session, user: User, goal_id: int, slot: int, *, reason: str
         goal.state = "干预中"
     reason = str(reason or "").strip()[:200]
     _log(goal, f"人工干预 · 冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""))
+    _clear_stop_fallback(goal)
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.freeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held, "reason": reason},
@@ -842,6 +600,7 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                                 e.finished_at = utcnow()
                                 stopped += 1
                         g.state = "已终止"
+                        _clear_stop_fallback(g)
                         _log(g, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
                         db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
                                          detail={"goal_id": gid, "stopped": stopped}))
@@ -945,6 +704,7 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
                             g.dataset = copy.deepcopy(ver.dataset)
                             g.held = []
                             g.state = "研究中"
+                            _clear_stop_fallback(g)
                             _log(g, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
                             try:
                                 from app.services import user_notifications
@@ -1037,6 +797,25 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
         if payload.get("refill", False):
             fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+        if settings is not None:
+            seconds = float(getattr(settings, "stop_fallback_seconds", 600.0) or 0)
+            if seconds > 0:
+                # 停止后兜底：10 分钟内协调者从未派发新实验且槽位/目标状态未变时提醒它总结。
+                live = [e for e in exps if e.state == "running"]
+                live_slots = {e.slot for e in live}
+                held = set(goal.held or [])
+                free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in held]
+                now = utcnow()
+                goal.stop_fallback_until = now + timedelta(seconds=seconds)
+                goal.stop_fallback_state = {
+                    "serials": sorted({e.serial for e in targets}),
+                    "free_slots": free_slots,
+                    "live_count": len(live),
+                    "held": list(goal.held or []),
+                    "goal_state": goal.state,
+                }
+                base = goal.dispatch_hold_until if goal.dispatch_hold_until and goal.dispatch_hold_until > now else now
+                goal.dispatch_hold_until = max(base, goal.stop_fallback_until)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
         if guide:
@@ -1053,6 +832,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
                 held.append(e.slot)
         goal.held = sorted(held)
         goal.state = "干预中"
+        _clear_stop_fallback(goal)
         _log(goal, f"人工干预 · 全部停止并锁定 {len(running)} 个实验 · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
     if settings is not None and goal.state == "研究中":
         # 停止实验也进入协调者总结窗口：先禁止自动补位，等协调者处理中断通知、总结完再恢复。
@@ -1073,6 +853,60 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
     db.refresh(goal)
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
+
+
+def check_stop_fallbacks(db: Session, settings) -> int:
+    """检查到期的停止兜底：状态未变则给协调者投递一条“时间到”通知，返回发送条数。"""
+    from app.db.base import utcnow as _utcnow
+
+    now = _utcnow()
+    rows = db.scalars(select(Goal).where(
+        Goal.stop_fallback_until.is_not(None),
+        Goal.stop_fallback_until <= now,
+    )).all()
+    if not rows:
+        return 0
+    try:
+        minutes = max(1, int(round(float(getattr(settings, "stop_fallback_seconds", 600.0) or 600.0) / 60)))
+    except (TypeError, ValueError):
+        minutes = 10
+    sent = 0
+    for goal in rows:
+        state = goal.stop_fallback_state if isinstance(goal.stop_fallback_state, dict) else {}
+        serials = list(state.get("serials") or [])
+        live = db.scalars(select(Experiment).where(
+            Experiment.goal_id == goal.id, Experiment.state == "running")).all()
+        live_slots = {e.slot for e in live}
+        held = sorted(goal.held or [])
+        free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in set(held)]
+        current = {
+            "serials": serials,
+            "free_slots": free_slots,
+            "live_count": len(live),
+            "held": held,
+            "goal_state": goal.state,
+        }
+        unchanged = all(
+            current.get(k) == state.get(k)
+            for k in ("serials", "free_slots", "live_count", "held", "goal_state")
+        )
+        if goal.state != "研究中" or not unchanged:
+            _clear_stop_fallback(goal)
+            continue
+        serial_text = "、".join(f"#{s}" for s in serials) or "（未知）"
+        slot_text = f"槽位 {'、'.join(str(s) for s in free_slots)} 仍可用" if free_slots else "当前没有空闲槽位"
+        db.add(CoordinatorNotice(
+            goal_id=goal.id,
+            firm_id=goal.firm_id,
+            state="排队中",
+            text=(
+                f"【兜底提醒】停止实验 {serial_text} 已等待 {minutes} 分钟：期间没有新实验派发，{slot_text}。"
+                "请先总结本次实验并决定下一步；需要继续时调用 start_experiment。"
+            ),
+        ))
+        _clear_stop_fallback(goal)
+        sent += 1
+    return sent
 
 
 @with_goal_lock
@@ -1153,7 +987,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "dataset_version": goal.dataset.get("ver", 1),
         "best": goal.best, "top": goal.top, "top_exp_id": goal.top and by_serial[goal.top].id if goal.top in by_serial else None,
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
-        "from_goal_id": goal.from_goal_id, "brief": goal.brief if owner else "",
+        "from_goal_id": goal.from_goal_id,
         "selfcheck_enabled": goal.selfcheck_enabled is not False,
         "ask_timeout_minutes": _ask_timeout_effective(goal),
         "subagent_max_parallel": (
@@ -1183,7 +1017,6 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "trend": trend, "log": (goal.log or [])[:100],
 
         "can_revise": owner and state == "干预中",
-        "prompt_snapshot": goal.brief if owner else "",
         "project_tests": cur_ver.tests,
         "project_dataset_version": cur_ver.dataset.get("ver", 1),
         "project_metric_keys": cur_ver.metric_keys,

@@ -362,8 +362,8 @@ describe('api client', () => {
     await getCoordinatorLlmRequests(42, { latest: true })
     expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/goals/42/coordinator/llm-requests?latest=1')
 
-    await getCoordinatorLlmRequests(42, { kind: 'goal_brief' })
-    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/goals/42/coordinator/llm-requests?kind=goal_brief')
+    await getCoordinatorLlmRequests(42, { kind: 'coordinator_turn' })
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/goals/42/coordinator/llm-requests?kind=coordinator_turn')
   })
 
   it('getCoordinatorLlmRequests encodes query values and handles combined/default params', async () => {

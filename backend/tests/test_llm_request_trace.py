@@ -1,4 +1,4 @@
-"""显式 LLM 请求日志：observer 事件、RequestRecorder、提示词出处、协调者对话与目标简报、编辑重发。"""
+"""显式 LLM 请求日志：observer 事件、RequestRecorder、提示词出处、协调者对话、编辑重发。"""
 
 import json
 import time
@@ -12,15 +12,10 @@ from sqlalchemy.exc import OperationalError
 from app.core.config import Settings
 from app.models import AgentConfig, ChatTurn, GoalChatMessage, LLMRequestLog, User
 from app.providers.llm import LLMClient, LLMError, redact_headers
-from app.services import agent as agent_svc
 from app.services import chat_runtime, llm_trace
 from app.services import coordinator as coord_svc
-from app.services import goals as goal_svc
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool, chat_body
-
-BRIEF = "可验收目标：准确率 ≥ 96%。\n缺失信息：无。"
-
 
 @pytest.fixture
 def settings(tmp_path):
@@ -37,15 +32,6 @@ def settings(tmp_path):
         llm_retry_backoff_seconds=0.0,
         llm_agents_enabled=False,
     )
-
-
-@pytest.fixture(autouse=True)
-def _isolate_brief_jobs():
-    with goal_svc._goal_brief_jobs_lock:
-        goal_svc._goal_brief_jobs.clear()
-    yield
-    with goal_svc._goal_brief_jobs_lock:
-        goal_svc._goal_brief_jobs.clear()
 
 
 # ---------------------------------------------------------------- helpers
@@ -126,14 +112,6 @@ class _Collector:
 
     def names(self):
         return [e for e, _d in self.events]
-
-
-def _brief_ctx():
-    return {
-        "项目": "简报项目", "项目档案": ["任务：图像分类"], "目标": "提升准确率",
-        "指标": ["准确率"], "阈值": [96, None, None], "当前基线": ["未测量（待首个实验）"],
-        "测试": [["基准测试集", "/data/test"]], "并发": 1, "设备": None,
-    }
 
 
 # ---------------------------------------------------------------- 1) observer 事件
@@ -349,7 +327,7 @@ def test_list_requests_filters(app):
                           message_id=1, turn_id=10, round_no=1, attempt_no=1, status="success"),
             LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=77, kind="chat",
                           message_id=2, turn_id=20, round_no=1, attempt_no=1, status="success"),
-            LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=77, kind="goal_brief",
+            LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=77, kind="dispatch",
                           message_id=None, turn_id=None, round_no=1, attempt_no=1, status="success"),
         ])
         db.commit()
@@ -359,7 +337,7 @@ def test_list_requests_filters(app):
         sf(), scope_type="coordinator", scope_id=77, message_id=2)] == [2]
     assert [r["turn_id"] for r in llm_trace.list_requests(
         sf(), scope_type="coordinator", scope_id=77, turn_id=10)] == [10]
-    assert len(llm_trace.list_requests(sf(), scope_type="coordinator", scope_id=77, kind="goal_brief")) == 1
+    assert len(llm_trace.list_requests(sf(), scope_type="coordinator", scope_id=77, kind="dispatch")) == 1
 
 
 def test_latest_turn_requests_uses_latest_turn(app):
@@ -376,7 +354,7 @@ def test_latest_turn_requests_uses_latest_turn(app):
                           message_id=101, turn_id=t1.id, round_no=1, attempt_no=1, status="success"),
             LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=88, kind="chat",
                           message_id=102, turn_id=t2.id, round_no=1, attempt_no=1, status="success"),
-            LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=88, kind="goal_brief",
+            LLMRequestLog(firm_id=1, scope_type="coordinator", scope_id=88, kind="dispatch",
                           message_id=None, turn_id=None, round_no=1, attempt_no=1, status="success"),
         ])
         db.commit()
@@ -497,25 +475,6 @@ def test_build_coordinator_prompt_segments_tool_results_round_two():
     seg = next(s for s in round2 if s["key"] == "tool_results")
     assert seg["source"] == "tool_results" and seg["empty"] is False
     assert "read_guidance" in seg["text"] and "指导内容" in seg["text"]
-
-
-def test_build_goal_brief_prompt_segments():
-    segs = llm_trace.build_goal_brief_prompt_segments(
-        system_text="规则\n\n你是目标定义助手，请直接输出中文目标简报。",
-        scene_template="【目标】场景模板内容",
-        ctx=_brief_ctx(), instruction="请输出中文目标简报。",
-    )
-    by_key = {s["key"]: s for s in segs}
-    assert segs[0]["key"] == "system_prompt" and segs[0]["message_index"] == 0
-    assert by_key["scene_template"]["label"] == "场景模板：目标简报"
-    assert by_key["scene_template"]["source"] == "scene_template"
-    assert by_key["scene_template"]["text"] == "【目标】场景模板内容"
-    assert by_key["goal"]["label"] == "目标信息" and "提升准确率" in by_key["goal"]["text"]
-    assert by_key["project"]["label"] == "项目信息"
-    assert by_key["devices"]["empty"] is True and by_key["devices"]["text"] == "（空）"
-    assert by_key["user_instruction"]["label"] == "输出要求"
-    assert by_key["user_instruction"]["text"] == "请输出中文目标简报。"
-    assert all(set(s.keys()) == {"key", "label", "source", "message_index", "text", "empty", "note"} for s in segs)
 
 
 # ---------------------------------------------------------------- 4) 协调者对话端到端
@@ -694,135 +653,6 @@ def test_coordinator_error_attempt_logged(client, h_admin1, app):
     assert rows[0].message_id is not None and rows[0].turn_id is not None
 
 
-# ---------------------------------------------------------------- 5) 目标简报（首轮请求）
-def test_goal_brief_direct_logs_goal_brief_kind(client, h_admin1, app):
-    configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="直接简报项目")
-    g = create_goal(client, h_admin1, p["id"], name="直接简报目标", target=[96, None, None])
-    gid = g["id"]
-    app.state.settings.llm_agents_enabled = True
-    try:
-        with app.state.session_factory() as db:
-            user = db.scalar(select(User).where(User.email == "admin1@test.local"))
-            transport = httpx.MockTransport(lambda request: httpx.Response(200, json=chat_body(BRIEF)))
-            brief, run_fields = agent_svc.generate_goal_brief(
-                db, user, _brief_ctx(), settings=app.state.settings, transport=transport,
-                firm_id=user.firm_id, goal_id=gid,
-            )
-    finally:
-        app.state.settings.llm_agents_enabled = False
-    assert brief == BRIEF and run_fields["kind"] == "goal_brief"
-    assert "_llm_trace" not in run_fields
-    rows = _logs(app, goal_id=gid, kind="goal_brief")
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.scope_type == "coordinator" and row.scope_id == gid
-    assert row.message_id is None and row.turn_id is None
-    assert row.round_no == 1 and row.attempt_no == 1 and row.status == "success"
-    assert row.request_body["stream"] is False
-    assert row.response_body["content"] == BRIEF
-    segs = {s["key"]: s for s in row.prompt_segments}
-    assert {"system_prompt", "scene_template", "goal", "project", "user_instruction"} <= set(segs)
-    assert segs["system_prompt"]["text"].endswith("你是目标定义助手，请直接输出中文目标简报。")
-    assert segs["user_instruction"]["source"] == "user"
-
-
-def test_goal_brief_direct_failure_logs_error(client, h_admin1, app):
-    configure_agent(client, h_admin1, max_retries=0)
-    p = create_project(client, h_admin1, name="失败简报项目")
-    g = create_goal(client, h_admin1, p["id"], name="失败简报目标", target=[96, None, None])
-    gid = g["id"]
-    app.state.settings.llm_agents_enabled = True
-    try:
-        with app.state.session_factory() as db:
-            user = db.scalar(select(User).where(User.email == "admin1@test.local"))
-            transport = httpx.MockTransport(
-                lambda request: httpx.Response(500, json={"error": {"message": "brief boom"}})
-            )
-            with pytest.raises(LLMError):
-                agent_svc.generate_goal_brief(
-                    db, user, _brief_ctx(), settings=app.state.settings, transport=transport,
-                    firm_id=user.firm_id, goal_id=gid,
-                )
-    finally:
-        app.state.settings.llm_agents_enabled = False
-    rows = _logs(app, goal_id=gid, kind="goal_brief")
-    assert len(rows) == 1 and rows[0].status == "error"
-    assert "brief boom" in rows[0].error
-    assert rows[0].response_body == {"partial": False, "status": 500}
-
-
-def test_sync_create_goal_persists_goal_brief_logs(client, h_admin1, app):
-    configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="同步建档项目")
-    app.state.settings.llm_agents_enabled = True
-    app.state.llm_transport = httpx.MockTransport(lambda request: httpx.Response(200, json=chat_body(BRIEF)))
-    try:
-        r = client.post("/api/v1/goals", headers=h_admin1, json={
-            "project_id": p["id"], "name": "同步简报目标", "target": [96, None, None],
-            "tests": [["基准测试集", "/data/test"]], "concurrency": 1,
-        })
-        assert r.status_code == 200, r.text
-        g = r.json()
-    finally:
-        app.state.settings.llm_agents_enabled = False
-        app.state.llm_transport = None
-    assert g["brief"] == BRIEF
-    rows = _logs(app, goal_id=g["id"], kind="goal_brief")
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.scope_type == "coordinator" and row.scope_id == g["id"]
-    assert row.message_id is None and row.turn_id is None and row.status == "success"
-    assert row.response_body["content"] == BRIEF
-    assert row.request_body["messages"][0]["role"] == "system"
-    segs = {s["key"]: s for s in row.prompt_segments}
-    assert "system_prompt" in segs and "goal" in segs and "user_instruction" in segs
-    # 首轮请求接口可直接取回
-    api = client.get(f"/api/v1/goals/{g['id']}/coordinator/llm-requests?kind=goal_brief", headers=h_admin1).json()
-    assert api["turn_id"] is None and api["message_id"] is None and api["active"] is False
-    assert len(api["requests"]) == 1 and api["requests"][0]["kind"] == "goal_brief"
-
-
-def test_goal_brief_async_path_logs_directly(client, h_admin1, app, monkeypatch):
-    configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="异步简报项目")
-
-    def fake_build_client(settings, cfg, opts, transport=None, **kwargs):
-        return LLMClient(
-            cfg.base_url, "demo-only", cfg.model,
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=chat_body(BRIEF))),
-            max_retries=0, backoff_seconds=0.0,
-        )
-
-    monkeypatch.setattr(agent_svc, "_build_client", fake_build_client)
-    app.state.settings.llm_agents_enabled = True
-    app.state.llm_transport = None
-    try:
-        r = client.post("/api/v1/goals", headers=h_admin1, json={
-            "project_id": p["id"], "name": "异步简报目标", "target": [96, None, None],
-            "tests": [["基准测试集", "/data/test"]], "concurrency": 1,
-        })
-        assert r.status_code == 200, r.text
-        g = r.json()
-        assert g["brief_generating"] is True
-        deadline = time.time() + 10.0
-        status = {}
-        while time.time() < deadline:
-            status = client.get(f"/api/v1/goals/{g['id']}/brief/status", headers=h_admin1).json()
-            if not status["running"]:
-                break
-            time.sleep(0.05)
-        assert status and status.get("running") is False and status.get("error") == "", status
-        assert status.get("brief") == BRIEF
-    finally:
-        app.state.settings.llm_agents_enabled = False
-    rows = _logs(app, goal_id=g["id"], kind="goal_brief")
-    assert len(rows) == 1 and rows[0].status == "success"
-    assert rows[0].scope_type == "coordinator" and rows[0].scope_id == g["id"]
-    assert rows[0].response_body["content"] == BRIEF
-    assert any(s["key"] == "scene_template" for s in rows[0].prompt_segments)
-
-
 # ---------------------------------------------------------------- 6) 查询 API
 def _one_turn(client, h_admin1, app, name="查询日志项目", reply="第一轮答复"):
     configure_agent(client, h_admin1)
@@ -873,24 +703,6 @@ def test_api_llm_requests_latest_default_and_flag(client, h_admin1, app):
         assert data["turn_id"] is not None and data["message_id"] == user_msg["id"]
         assert len(data["requests"]) == 1 and data["active"] is False
         assert data["requests"][0]["status"] == "success"
-
-
-def test_api_llm_requests_kind_goal_brief(client, h_admin1, app):
-    configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="类型查询项目")
-    app.state.settings.llm_agents_enabled = True
-    app.state.llm_transport = httpx.MockTransport(lambda request: httpx.Response(200, json=chat_body(BRIEF)))
-    try:
-        g = client.post("/api/v1/goals", headers=h_admin1, json={
-            "project_id": p["id"], "name": "类型查询目标", "target": [96, None, None],
-            "tests": [["基准测试集", "/data/test"]], "concurrency": 1,
-        }).json()
-    finally:
-        app.state.settings.llm_agents_enabled = False
-        app.state.llm_transport = None
-    data = client.get(f"/api/v1/goals/{g['id']}/coordinator/llm-requests?kind=goal_brief", headers=h_admin1).json()
-    assert data["turn_id"] is None and data["message_id"] is None and data["active"] is False
-    assert [r["kind"] for r in data["requests"]] == ["goal_brief"]
 
 
 def test_api_llm_requests_old_message_empty_and_auth(client, h_admin1, h_admin2, app):

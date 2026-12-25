@@ -155,6 +155,17 @@ def _notice_worker_once(app: FastAPI) -> None:
             log.info("dispatched %s user notification(s) to webhook", sent)
     except Exception:  # noqa: BLE001 外发失败不影响其余定时任务
         log.exception("notification webhook dispatch failed")
+    # 停止实验兜底提醒：与调度是否启用无关，必须放在 sim_autostart 提前返回之前
+    try:
+        from app.services import goals as goals_svc
+
+        with app.state.session_factory() as db:
+            sent = goals_svc.check_stop_fallbacks(db, app.state.settings)
+            db.commit()
+        if sent:
+            log.info("sent %s stop fallback notice(s)", sent)
+    except Exception:  # noqa: BLE001 兜底检查失败不影响其余定时任务
+        log.exception("stop fallback check failed")
     if not getattr(app.state.settings, "sim_autostart", False):
         # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
         return

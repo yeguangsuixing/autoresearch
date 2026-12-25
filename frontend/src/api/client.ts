@@ -301,7 +301,7 @@ export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> 
  * 查询目标协调者的 LLM 请求记录。
  * - messageId：某条消息对应的全部请求（含多轮/重试）
  * - latest：最近一轮/进行中的请求（用于流式气泡）
- * - kind：按请求类型筛选（如 goal_brief 首轮目标简报生成）
+ * - kind：按请求类型筛选
  */
 export function getCoordinatorLlmRequests(
   goalId: number,

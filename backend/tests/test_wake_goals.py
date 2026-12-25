@@ -234,10 +234,8 @@ def test_goal_conditions_normalization_desc_and_auto_merge(client, h_admin1):
     assert [d["key"] for d in g["metric_defs"]] == ["wake_rate", "false_wake_count"]
     assert g["condition_results"] and all(x["missing"] and not x["satisfied"] for x in g["condition_results"])
     assert g["best_test_metrics"] is None
-    # brief 上下文包含项目类型 / 目标条件 / 测试集类型
-    assert '"项目类型": "语音唤醒"' in g["brief"]
-    assert "目标条件" in g["brief"] and "唤醒测试集A 唤醒率 ≥ 95%" in g["brief"]
-    assert "测试集类型" in g["brief"] and "唤醒测试集" in g["brief"]
+    # 目标简报已移除，目标详情不再返回 brief
+    assert "brief" not in g and "prompt_snapshot" not in g
 
     # avg / sum 条件 + 去重
     p2 = _wake_project(client, h_admin1, name="聚合条件项目")
