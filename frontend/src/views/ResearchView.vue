@@ -1048,6 +1048,7 @@
             style="width: 96px"
             data-testid="goal-ask-timeout-input"
             :disabled="askTimeoutSaving"
+            @change="loadAskTimeoutPreview"
             @keyup.enter="saveAskTimeout"
           />
           <small class="muted">分钟</small>
@@ -1061,6 +1062,13 @@
         </div>
       </div>
       <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
+      <details class="ask-timeout-preview" data-testid="goal-ask-timeout-preview" style="margin-top: 8px">
+        <summary>超时后发给 Agent 的 Prompt 预览</summary>
+        <small class="muted">示例问题「是否继续派发第 10 个实验？」，实际会替换为协调者当时提出的问题与已等待分钟数。</small>
+        <p v-if="askTimeoutPreviewLoading && !askTimeoutPreviewText" class="muted">加载预览中…</p>
+        <pre v-else-if="askTimeoutPreviewEnabled" data-testid="goal-ask-timeout-preview-text">{{ askTimeoutPreviewText }}</pre>
+        <p v-else class="muted" data-testid="goal-ask-timeout-preview-disabled">已关闭（0 分钟）：超时后不会发送任何消息，协调者会一直等待人工回答。</p>
+      </details>
     </section>
 
     <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
@@ -1385,10 +1393,42 @@ function normalizeAskTimeout(value: any): number {
 const askTimeoutEffective = computed(() => normalizeAskTimeout(goal.value?.ask_timeout_minutes))
 const askTimeoutText = computed(() => (askTimeoutEffective.value > 0 ? `${askTimeoutEffective.value} 分钟` : '已关闭'))
 
+const askTimeoutPreviewText = ref('')
+const askTimeoutPreviewEnabled = ref(true)
+const askTimeoutPreviewLoading = ref(false)
+let askTimeoutPreviewSeq = 0
+
+async function loadAskTimeoutPreview() {
+  const g = goal.value
+  if (!g) return
+  const raw = String(askTimeoutInput.value ?? '').trim()
+  const n = Number(raw)
+  const minutes = raw && Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= ASK_TIMEOUT_MAX ? n : askTimeoutEffective.value
+  const seq = ++askTimeoutPreviewSeq
+  if (minutes <= 0) {
+    askTimeoutPreviewEnabled.value = false
+    askTimeoutPreviewText.value = ''
+    return
+  }
+  askTimeoutPreviewLoading.value = true
+  try {
+    const res = await api.get<{ minutes: number; enabled: boolean; text: string }>(`/goals/${g.id}/ask-timeout/preview?minutes=${minutes}`)
+    if (seq !== askTimeoutPreviewSeq) return
+    askTimeoutPreviewEnabled.value = res?.enabled !== false
+    askTimeoutPreviewText.value = String(res?.text || '')
+  } catch {
+    if (seq !== askTimeoutPreviewSeq) return
+    // 预览失败不影响配置保存，保留已有文本
+  } finally {
+    if (seq === askTimeoutPreviewSeq) askTimeoutPreviewLoading.value = false
+  }
+}
+
 watch(
   () => goal.value?.ask_timeout_minutes,
   (val) => {
     askTimeoutInput.value = String(normalizeAskTimeout(val))
+    void loadAskTimeoutPreview()
   },
   { immediate: true },
 )
@@ -1398,6 +1438,7 @@ watch(
     if (id === prev) return
     askTimeoutError.value = ''
     askTimeoutInput.value = String(normalizeAskTimeout(goal.value?.ask_timeout_minutes))
+    void loadAskTimeoutPreview()
   },
 )
 
@@ -1417,6 +1458,7 @@ async function saveAskTimeout() {
     const saved = normalizeAskTimeout(res && typeof res === 'object' && 'ask_timeout_minutes' in res ? res.ask_timeout_minutes : n)
     askTimeoutInput.value = String(saved)
     if (goal.value?.id === g.id) goal.value.ask_timeout_minutes = saved
+    void loadAskTimeoutPreview()
     ElMessage.success(saved > 0 ? `提问超时已设为 ${saved} 分钟` : '提问超时已关闭')
   } catch (e) {
     askTimeoutError.value = errText(e)
@@ -4021,6 +4063,8 @@ async function confirmTerminate() {
 }
 .goal-strategy-panel .strategy-board { margin-top: 10px; }
 .goal-events-panel ol { max-height: 320px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
+.goal-ask-timeout-panel .ask-timeout-preview summary { cursor: pointer; color: #32588c; font-size: 12.5px; }
+.goal-ask-timeout-panel .ask-timeout-preview pre { margin: 6px 0 0; padding: 8px 10px; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.6; max-height: 260px; overflow: auto; }
 .goal-audit-panel .audit-nowrap { white-space: nowrap; }
 .goal-audit-panel .audit-summary { min-width: 220px; }
 .goal-audit-panel .audit-detail { margin-top: 4px; }

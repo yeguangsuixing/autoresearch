@@ -84,6 +84,12 @@ function mockGet(goal: any) {
     if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
     if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
     if (url.startsWith('/goals/4/audit')) return Promise.resolve({ items: [], total: 0, limit: 20, offset: 0 })
+    if (url.startsWith('/goals/4/ask-timeout/preview')) {
+      const m = Number(new URL(url, 'http://x').searchParams.get('minutes') || 0)
+      return Promise.resolve(m > 0
+        ? { minutes: m, enabled: true, text: `【提问超时】你此前提出的问题已等待约 ${m} 分钟，用户没有答复（提问超时）。` }
+        : { minutes: 0, enabled: false, text: '' })
+    }
     if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
     return Promise.reject(new Error('unexpected ' + url))
   })
@@ -174,6 +180,7 @@ describe('目标详情页提问超时自动继续配置', () => {
     const panel = wrapper.find('[data-testid="goal-ask-timeout-panel"]')
     expect(panel.exists()).toBe(true)
     expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('10 分钟')
+    expect(panel.find('[data-testid="goal-ask-timeout-preview-text"]').text()).toContain('等待约 10 分钟')
     const input = panel.find('[data-testid="goal-ask-timeout-input"]')
     expect((input.element as HTMLInputElement).value).toBe('10')
 
@@ -204,6 +211,7 @@ describe('目标详情页提问超时自动继续配置', () => {
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/goals/4/ask-timeout', { minutes: 0 })
     expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('已关闭')
+    expect(panel.find('[data-testid="goal-ask-timeout-preview-disabled"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })

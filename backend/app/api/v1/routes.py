@@ -1370,6 +1370,20 @@ def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(g
     return goal_svc.set_selfcheck(db, user, goal_id, body.enabled)
 
 
+@router.get("/goals/{goal_id}/ask-timeout/preview")
+def preview_goal_ask_timeout(goal_id: int, minutes: int | None = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """预览提问超时后发给协调者的 Prompt（示例问题；不传 minutes 用目标当前生效值）。"""
+    from app.services import ask_timeout
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    m = ask_timeout.effective_minutes(goal) if minutes is None else max(0, min(ask_timeout.ASK_TIMEOUT_MAX_MINUTES, int(minutes)))
+    return {
+        "minutes": m,
+        "enabled": m > 0,
+        "text": ask_timeout.preview_text(m) if m > 0 else "",
+    }
+
+
 @router.put("/goals/{goal_id}/ask-timeout")
 def set_goal_ask_timeout(goal_id: int, body: AskTimeoutBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """设置协调者提问（ask_user）超时自动继续的分钟数：0 关闭，null 恢复默认 10。"""
