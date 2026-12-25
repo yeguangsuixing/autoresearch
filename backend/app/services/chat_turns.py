@@ -13,6 +13,7 @@ import json
 import logging
 import threading
 import time
+from datetime import timedelta
 
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
@@ -197,6 +198,12 @@ def end_turn(session_factory, turn_id: int, status: str, error: str = "") -> Non
             if turn is None:
                 return None
             _close_turn(db, turn, status, error)
+            db.flush()
+            if status in ("error", "interrupted"):
+                try:
+                    expire_stale_queued(db)
+                except Exception:  # noqa: BLE001 过期清理失败不应影响轮次收尾
+                    log.exception("expire stale queued messages failed")
             db.commit()
             return None
 
@@ -204,6 +211,62 @@ def end_turn(session_factory, turn_id: int, status: str, error: str = "") -> Non
         _with_retry(work)
     except Exception:  # noqa: BLE001 收尾失败不应影响已回答内容
         log.exception("finish chat turn %s failed", turn_id)
+
+
+def _emit_queued_expired(db, kind: str, row) -> None:
+    try:
+        from app.services import user_notifications as notify
+
+        text = str(row.content or "")[:80]
+        if kind == "coordinator":
+            goal = db.get(Goal, row.goal_id)
+            if goal is None:
+                return
+            notify.emit_to_goal(
+                db, goal, kind="queued_expired", title="排队消息已过期",
+                body=f"回合异常结束或服务重启，排队消息未能处理，已丢弃：{text}",
+                severity="warning", link_path=f"/goals/{goal.id}",
+                dedupe_key=f"queued_expired:coordinator:{row.id}", cooldown_seconds=3600,
+            )
+        else:
+            project = db.get(Project, row.project_id)
+            if project is None:
+                return
+            notify.emit_to_project(
+                db, project, kind="queued_expired", title="排队消息已过期",
+                body=f"回合异常结束或服务重启，排队消息未能处理，已丢弃：{text}",
+                severity="warning", link_path=f"/projects/{project.id}",
+                dedupe_key=f"queued_expired:director:{row.id}", cooldown_seconds=3600,
+            )
+    except Exception:  # noqa: BLE001 通知失败不能阻塞过期清理
+        log.exception("emit queued_expired notification failed (%s %s)", kind, getattr(row, "id", None))
+
+
+def expire_stale_queued(db, older_than_seconds: int = 600) -> int:
+    """把无活跃回合且创建超过阈值的「排队中」用户消息改为 expired，并通知属主。"""
+    try:
+        span = max(0, int(older_than_seconds))
+    except (TypeError, ValueError):
+        span = 600
+    cutoff = utcnow() - timedelta(seconds=span)
+    total = 0
+    for kind, model, target_attr in (
+        ("coordinator", GoalChatMessage, "goal_id"),
+        ("director", ProjectDirectorMessage, "project_id"),
+    ):
+        active_targets = set(db.scalars(
+            select(ChatTurn.target_id).where(
+                ChatTurn.kind == kind, ChatTurn.status == "running"
+            )
+        ).all())
+        stmt = select(model).where(model.status == "queued", model.created_at < cutoff)
+        if active_targets:
+            stmt = stmt.where(getattr(model, target_attr).notin_(active_targets))
+        for row in db.scalars(stmt).all():
+            row.status = "expired"
+            total += 1
+            _emit_queued_expired(db, kind, row)
+    return total
 
 
 def set_message_status(session_factory, kind: str, message_id: int | None, status: str) -> None:

@@ -711,6 +711,32 @@ def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
     wdb.commit()
 
 
+def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, project_id: int,
+                        user_id: int, error) -> None:
+    """保存最终失败时通知项目属主；后台线程用独立短事务写通知，不阻塞收尾。"""
+    from app.services import user_notifications as notify
+
+    summary = str(error or "未知错误")[:300]
+    kwargs = dict(
+        firm_id=firm_id, user_id=user_id, kind="reply_save_failed",
+        title="专家回复未能保存",
+        body=f"保存失败原因：{summary}\n项目：/projects/{project_id}",
+        severity="critical", target_type="project", target_id=project_id,
+        link_path=f"/projects/{project_id}",
+        dedupe_key=f"reply_save_failed:project:{project_id}", cooldown_seconds=1800,
+    )
+    try:
+        if session_factory is not None:
+            with session_factory() as ndb:
+                notify.emit(ndb, **kwargs)
+                ndb.commit()
+        elif db is not None:
+            notify.emit(db, **kwargs)
+            db.commit()
+    except Exception:  # noqa: BLE001 通知失败不能阻塞收尾
+        log.exception("emit reply_save_failed notification failed (project %s)", project_id)
+
+
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project_id: int, user_id: int,
                    items: list[tuple], pending_tokens: list[int] | None = None,
                    save_user_messages: bool = True) -> None:
@@ -731,35 +757,49 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
                 for item in items[len(tokens):]
             ]
 
-    def finish() -> None:
-        _pending_remove(project_id, tokens)
+    def finish(keep_pending: bool = False) -> None:
+        if not keep_pending:
+            _pending_remove(project_id, tokens)
         bus.publish(firm_id, {"type": "project.director_chat", "project_id": project_id})
 
     if session_factory is None:
+        error = None
         try:
             _save_items(db, firm_id, project_id, user_id, items, save_user_messages)
-        finally:
-            finish()
+        except Exception as exc:  # noqa: BLE001 保留待写消息并通知属主
+            error = exc
+            log.exception("director chat save failed")
+        if error is not None:
+            _notify_save_failed(None, db, firm_id=firm_id, project_id=project_id,
+                                user_id=user_id, error=error)
+        finish(keep_pending=error is not None)
         return
 
     def work():
         delay = 0.5
+        error = None
         for _ in range(120):
             try:
                 with session_factory() as wdb:
                     _save_items(wdb, firm_id, project_id, user_id, items, save_user_messages)
+                error = None
                 break
             except OperationalError as exc:
+                error = exc
                 msg = str(exc).lower()
                 if "locked" not in msg and "busy" not in msg:
                     log.exception("director chat save failed")
                     break
                 time.sleep(delay)
                 delay = min(3.0, delay * 1.5)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                error = exc
                 log.exception("director chat save failed")
                 break
-        finish()
+        if error is not None:
+            _notify_save_failed(session_factory, None, firm_id=firm_id, project_id=project_id,
+                                user_id=user_id, error=error)
+        finish(keep_pending=error is not None)
 
     try:
         _save_executor.submit(work)
