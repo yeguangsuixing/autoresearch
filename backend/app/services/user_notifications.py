@@ -154,6 +154,61 @@ def emit_to_goal(db: Session, goal, **kwargs) -> int | None:
     return emit(db, firm_id=row.firm_id, user_id=project.owner_id, **kwargs)
 
 
+GOAL_STATE_META = {
+    "已暂停": ("warning", "目标已暂停派发"),
+    "干预中": ("warning", "目标已暂停派发"),
+    "已终止": ("critical", "目标已终止"),
+    "研究中": ("info", "目标已恢复研究"),
+}
+
+GOAL_STATE_DEFAULT_BODY = {
+    "已暂停": "目标已暂停派发新实验，在途实验会继续完成；可在目标页点击「恢复派发」继续研究。",
+    "干预中": "目标已冻结全部槽位，暂停派发新实验；在途实验会继续完成，解冻后自动恢复研究。",
+    "已终止": "目标已终止，在途实验已中断并保存记录；该操作不可撤销。",
+    "研究中": "目标已恢复研究，将按并发继续派发新实验。",
+}
+
+
+def _goal_stop_reason(goal) -> str:
+    label = str(getattr(goal, "last_stop_label", "") or "").strip()
+    note = str(getattr(goal, "last_stop_note", "") or "").strip()
+    if label and note:
+        return f"{label}：{note}"
+    return label or note
+
+
+def emit_goal_state(db: Session, goal, state: str, *, reason: str = "",
+                    cooldown_seconds: int = 600) -> int | None:
+    """目标状态变化通知（暂停 / 终止 / 恢复）：给目标属主，同目标同状态冷却窗口内不重复。
+
+    覆盖 ``已暂停`` / ``干预中``（视为暂停派发）/ ``已终止`` / ``研究中``；调用方负责与业务变更
+    处于同一事务并提交（本函数只 add/flush，不 commit）。
+    """
+    state = str(state or "").strip()
+    meta = GOAL_STATE_META.get(state)
+    if meta is None:
+        return None
+    severity, title = meta
+    parts = [GOAL_STATE_DEFAULT_BODY[state]]
+    reason_text = str(reason or "").strip()
+    stop_text = _goal_stop_reason(goal)
+    if reason_text:
+        parts.append(f"原因：{reason_text[:200]}")
+    if stop_text and stop_text not in reason_text:
+        parts.append(f"最近停止原因：{stop_text[:200]}")
+    return emit_to_goal(
+        db,
+        goal,
+        kind="goal_state",
+        title=title,
+        body="\n".join(parts),
+        severity=severity,
+        link_path=f"/goals/{goal.id}",
+        dedupe_key=f"goal_state:{goal.id}:{state}",
+        cooldown_seconds=cooldown_seconds,
+    )
+
+
 def unread_count(db: Session, user: User) -> int:
     """当前用户未读通知数。"""
     stmt = select(UserNotification.id).where(

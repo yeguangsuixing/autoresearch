@@ -1415,6 +1415,8 @@ def pause_for_contract(session: Session, goal: Goal, blocker: str) -> bool:
         if project is not None:
             user_notifications.emit_to_project(session, project, **notice_kwargs)
         user_notifications.emit_to_goal(session, goal, **notice_kwargs)
+        # 目标状态变化：已暂停（与上方契约原因通知相互独立，各自按 dedupe_key 冷却）
+        user_notifications.emit_goal_state(session, goal, "已暂停", reason=f"训练契约未通过：{blocker}")
     except Exception:  # noqa: BLE001 通知失败不影响暂停
         log.warning("goal %s 契约暂停通知写入失败", goal.id, exc_info=True)
     return True

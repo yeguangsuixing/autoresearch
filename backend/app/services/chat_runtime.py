@@ -15,6 +15,7 @@ from collections import deque
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.db.base import local_str, utcnow
 from app.models import (
@@ -26,7 +27,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMError
-from app.services import chat_turns
+from app.services import chat_turns, dialog_notices
 
 log = logging.getLogger("orbit")
 
@@ -242,6 +243,64 @@ class ChatRuntimeHub:
 hub = ChatRuntimeHub()
 
 
+def _notify_dialog_issue(app_state, chain: str, *, kind: str | None = None, error: str = "",
+                         goal_id=None, project_id=None, draft_id=None) -> None:
+    """对话异常（截断 / 上下文超限 / 工具轮次上限）写入用户通知。
+
+    通知单独开会话提交，与对话业务事务解耦：写入失败（含 SQLite 短暂锁冲突）只记日志，
+    绝不影响本轮对话返回。普通报错由 ``classify_dialog_error`` 过滤，不刷通知。
+    """
+    try:
+        kind = kind or dialog_notices.classify_dialog_error(error)
+        if not kind:
+            return
+        for attempt in range(3):
+            try:
+                with app_state.session_factory() as db:
+                    goal = db.get(Goal, goal_id) if goal_id else None
+                    project = db.get(Project, project_id) if project_id else None
+                    if project is None and goal is not None:
+                        project = goal.project or db.get(Project, goal.project_id)
+                    if project is None and draft_id:
+                        draft = db.get(ConversationDraft, draft_id)
+                        if draft is not None and not draft.project_id:
+                            dialog_notices.notify_dialog_issue(
+                                db, kind=kind, chain=chain,
+                                user_id=draft.user_id, firm_id=draft.firm_id, detail=error,
+                            )
+                            db.commit()
+                            return
+                        if draft is not None:
+                            project = db.get(Project, draft.project_id)
+                    dialog_notices.notify_dialog_issue(
+                        db, kind=kind, chain=chain, goal=goal, project=project, detail=error,
+                    )
+                    db.commit()
+                    return
+            except OperationalError:
+                if attempt >= 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:  # noqa: BLE001 通知失败不影响对话主流程
+        log.warning("对话异常通知写入失败（%s）", kind, exc_info=True)
+
+
+def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None, draft_id=None) -> None:
+    """从流式事件识别对话异常：error 事件按文案分类，done 事件带 truncated 标记时补发截断通知。"""
+    if not isinstance(ev, dict):
+        return
+    if ev.get("type") == "error":
+        _notify_dialog_issue(
+            app_state, chain, error=str(ev.get("error") or ""),
+            goal_id=goal_id, project_id=project_id, draft_id=draft_id,
+        )
+    elif ev.get("type") == "done" and ev.get("truncated"):
+        _notify_dialog_issue(
+            app_state, chain, kind=dialog_notices.KIND_TRUNCATED,
+            goal_id=goal_id, project_id=project_id, draft_id=draft_id,
+        )
+
+
 # ---------- SSE ----------
 def sse_format(ev: dict) -> str:
     return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
@@ -357,6 +416,7 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 drain=rt.drain, claim_done=rt.claim_done, persist=db2.commit, resume=resume,
             ):
                 rec.record(ev)
+                _note_turn_event(app_state, "draft", ev, draft_id=ctx["draft_id"])
                 yield ev
         except HTTPException as exc:
             db2.rollback()
@@ -365,6 +425,7 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": str(exc.detail)}
             return
         except Exception as exc:  # noqa: BLE001
+            _notify_dialog_issue(app_state, "draft", error=str(exc), draft_id=ctx["draft_id"])
             db2.rollback()
             rec.record({"type": "error", "error": f"内部错误：{exc}"})
             rec.finish("error")
@@ -442,6 +503,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
             ):
                 rec.record(ev)
+                _note_turn_event(app_state, "coordinator", ev, goal_id=goal_id)
                 yield ev
         except HTTPException as exc:
             db2.rollback()
@@ -452,6 +514,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             return
         except LLMError as exc:
             # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
+            _notify_dialog_issue(app_state, "coordinator", error=exc.message, goal_id=goal_id)
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
             rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
@@ -459,6 +522,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
             return
         except Exception as exc:  # noqa: BLE001
+            _notify_dialog_issue(app_state, "coordinator", error=str(exc), goal_id=goal_id)
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
             rec.record({"type": "error", "error": f"内部错误：{exc}"})
@@ -539,6 +603,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
             ):
                 rec.record(ev)
+                _note_turn_event(app_state, "director", ev, project_id=project_id)
                 yield ev
         except HTTPException as exc:
             db2.rollback()
@@ -549,6 +614,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             return
         except LLMError as exc:
             # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
+            _notify_dialog_issue(app_state, "director", error=exc.message, project_id=project_id)
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
             rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
@@ -556,6 +622,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
             return
         except Exception as exc:  # noqa: BLE001
+            _notify_dialog_issue(app_state, "director", error=str(exc), project_id=project_id)
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
             rec.record({"type": "error", "error": f"内部错误：{exc}"})

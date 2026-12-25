@@ -474,6 +474,21 @@ def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, tra
                 from app.services import ops
 
                 if error:
+                    try:
+                        from app.services import user_notifications
+
+                        user_notifications.emit_to_goal(
+                            db2, goal,
+                            kind="brief_failed",
+                            title="目标简报生成失败",
+                            body=f"目标简报生成失败：{error[:200]}；可在目标页点击「重新生成简报」重试。",
+                            severity="warning",
+                            link_path=f"/goals/{goal.id}",
+                            dedupe_key=f"brief_failed:{goal.id}",
+                            cooldown_seconds=3600,
+                        )
+                    except Exception:  # noqa: BLE001 通知失败不影响简报生成主流程
+                        log.warning("goal %s 简报失败通知写入失败", goal.id, exc_info=True)
                     ops.record_event(
                         db2, category="strategy", action="goal.brief", status="error", actor="model_expert",
                         firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
@@ -576,6 +591,14 @@ def pause_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
                     if g is not None and g.state == "研究中":
                         g.state = "已暂停"
                         _log(g, "暂停派发新实验（在途实验继续完成）")
+                        try:
+                            from app.services import user_notifications
+
+                            user_notifications.emit_goal_state(
+                                db2, g, "已暂停", reason="已按用户操作暂停派发",
+                            )
+                        except Exception:  # noqa: BLE001 通知失败不影响暂停
+                            log.warning("goal %s 暂停通知写入失败", gid, exc_info=True)
                         db2.commit()
         except Exception as exc:  # noqa: BLE001
             log.exception("pause goal %s failed", gid)
@@ -617,6 +640,12 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                             g.state = "研究中"
                             fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             _log(g, "恢复派发")
+                            try:
+                                from app.services import user_notifications
+
+                                user_notifications.emit_goal_state(db2, g, "研究中")
+                            except Exception:  # noqa: BLE001 通知失败不影响恢复
+                                log.warning("goal %s 恢复通知写入失败", gid, exc_info=True)
                             db2.commit()
                         except HTTPException as exc:
                             db2.rollback()
@@ -692,13 +721,21 @@ def unfreeze_slot(db: Session, user: User, goal_id: int, slot: int, *, settings=
         raise HTTPException(status_code=409, detail="该槽位当前未被冻结")
     held.remove(slot)
     goal.held = sorted(held)
-    if not goal.held and goal.state == "干预中":
+    resumed = not goal.held and goal.state == "干预中"
+    if resumed:
         goal.state = "研究中"
     _log(goal, f"人工干预 · 解冻槽位 {slot}" + (" · 冻结已全部解除" if not goal.held else ""))
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.unfreeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held},
     ))
+    if resumed:
+        try:
+            from app.services import user_notifications
+
+            user_notifications.emit_goal_state(db, goal, "研究中", reason="冻结槽位已全部解除")
+        except Exception:  # noqa: BLE001 通知失败不影响解冻
+            log.warning("goal %s 解冻恢复通知写入失败", goal.id, exc_info=True)
     db.commit()
     db.refresh(goal)
     _publish(goal.firm_id, "goal.updated", goal.id)
@@ -718,7 +755,8 @@ def freeze_slot(db: Session, user: User, goal_id: int, slot: int, *, reason: str
         raise HTTPException(status_code=409, detail="该槽位已经冻结")
     held.append(slot)
     goal.held = sorted(held)
-    if len(goal.held) >= goal.n and goal.state == "研究中":
+    became_intervening = len(goal.held) >= goal.n and goal.state == "研究中"
+    if became_intervening:
         goal.state = "干预中"
     reason = str(reason or "").strip()[:200]
     _log(goal, f"人工干预 · 冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""))
@@ -726,6 +764,15 @@ def freeze_slot(db: Session, user: User, goal_id: int, slot: int, *, reason: str
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.freeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held, "reason": reason},
     ))
+    if became_intervening:
+        try:
+            from app.services import user_notifications
+
+            user_notifications.emit_goal_state(
+                db, goal, "干预中", reason=f"已冻结全部 {goal.n} 个槽位" + (f"：{reason}" if reason else ""),
+            )
+        except Exception:  # noqa: BLE001 通知失败不影响冻结
+            log.warning("goal %s 干预暂停通知写入失败", goal.id, exc_info=True)
     db.commit()
     db.refresh(goal)
     _publish(goal.firm_id, "goal.updated", goal.id)
@@ -765,6 +812,15 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                         _log(g, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
                         db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
                                          detail={"goal_id": gid, "stopped": stopped}))
+                        try:
+                            from app.services import user_notifications
+
+                            user_notifications.emit_goal_state(
+                                db2, g, "已终止",
+                                reason=f"用户终止研究，{stopped} 个在途实验已中断",
+                            )
+                        except Exception:  # noqa: BLE001 通知失败不影响终止
+                            log.warning("goal %s 终止通知写入失败", gid, exc_info=True)
                         db2.commit()
                         try:
                             from app.services import subagents
@@ -853,6 +909,12 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
                             g.held = []
                             g.state = "研究中"
                             _log(g, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
+                            try:
+                                from app.services import user_notifications
+
+                                user_notifications.emit_goal_state(db2, g, "研究中", reason="人工干预后恢复派发")
+                            except Exception:  # noqa: BLE001 通知失败不影响恢复
+                                log.warning("goal %s 干预恢复通知写入失败", gid, exc_info=True)
                             fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.intervene.resume",
                                              detail={"goal_id": gid, "held": g.held, "guide": g.guide}))
