@@ -391,17 +391,21 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
     app_state = ctx["app_state"]
     text = (params.get("text") or "") or (params.get("answer") or "")
+    edit_message_id = params.get("edit_message_id")
+    # 先开轮次（草稿编辑重发在这里更新 draft.messages 并校验可编辑），再加载草稿
+    # 确保 db2 中的 draft 看到的是 start_turn 提交后的最新消息列表
+    try:
+        turn = chat_turns.start_turn(
+            app_state.session_factory, "draft", ctx["draft_id"], ctx["user_id"], text,
+            resume_turn_id=params.get("resume_turn_id"),
+            edit_message_id=edit_message_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        yield {"type": "error", "error": f"内部错误：{exc}"}
+        return
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
         d2 = db2.get(ConversationDraft, ctx["draft_id"])
-        try:
-            turn = chat_turns.start_turn(
-                app_state.session_factory, "draft", ctx["draft_id"], ctx["user_id"], text,
-                resume_turn_id=params.get("resume_turn_id"),
-            )
-        except Exception as exc:  # noqa: BLE001
-            yield {"type": "error", "error": f"内部错误：{exc}"}
-            return
         rec = chat_turns.TurnRecorder(app_state.session_factory, turn.id)
         resume = (
             chat_turns.resume_payload(app_state.session_factory, turn.id, style="draft")
@@ -414,6 +418,8 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 db2, u, d2, text=(params.get("text") or ""), answer=params.get("answer"),
                 question_id=params.get("question_id"), settings=ctx.get("settings"), transport=ctx.get("transport"),
                 drain=rt.drain, claim_done=rt.claim_done, persist=db2.commit, resume=resume,
+                session_factory=app_state.session_factory, turn_id=turn.id,
+                message_id=turn.user_message_id, edit_message_id=edit_message_id,
             ):
                 rec.record(ev)
                 _note_turn_event(app_state, "draft", ev, draft_id=ctx["draft_id"])

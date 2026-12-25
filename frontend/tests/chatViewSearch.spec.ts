@@ -16,6 +16,7 @@ vi.mock('../src/api/client', () => ({
   bindProjectBreedEnvs: vi.fn(),
   bindDraftBreedEnvs: vi.fn(),
   validateDraftContract: vi.fn(),
+  getDraftLlmRequests: vi.fn(),
 }))
 
 vi.mock('element-plus/es/components/message/index', () => ({

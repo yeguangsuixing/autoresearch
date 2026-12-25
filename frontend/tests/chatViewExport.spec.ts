@@ -17,6 +17,7 @@ vi.mock('../src/api/client', () => ({
   bindDraftBreedEnvs: vi.fn(),
   validateDraftContract: vi.fn(),
   exportDraftChat: vi.fn(),
+  getDraftLlmRequests: vi.fn(),
   ApiError: class ApiError extends Error {
     status: number
     detail: any

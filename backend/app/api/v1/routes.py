@@ -757,6 +757,89 @@ def draft_chat_export(
     return chat_export.export_draft_chat(db, user, draft_id, export_format=format)
 
 
+@router.get("/projects/chat-drafts/{draft_id}/llm-requests")
+def draft_llm_requests(
+    draft_id: int,
+    message_id: int | None = None,
+    latest: int = 0,
+    kind: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询项目草稿对话（对话式项目草稿 / 配置对话）的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+
+    草稿消息保存在 ConversationDraft.messages JSON 列表中（没有数据库主键），
+    message_id 即该列表中消息的 0 基下标（与 GET 草稿返回的 messages 数组下标一致）。
+    仅草稿所有者可查询，他人草稿或越界下标返回 404。
+
+    - kind 指定时（如 compaction）按类型返回该草稿全部日志；
+    - message_id 指定时：用户消息（role=user，或用户对 ask_user 的回答 tool 消息）按其下标取
+      message_id 等于该下标的日志；助手 / 其他消息按它之前最近一条用户输入所属轮次
+      （ChatTurn.user_message_id == 前一条用户输入下标的最新草稿轮次）取日志；
+    - 否则返回最新一轮草稿对话（latest / 默认）的请求日志。
+    """
+    from app.services import llm_trace
+
+    d = _get_draft(db, user, draft_id)
+    hub_active = chat_runtime.hub.is_active(("draft", d.id))
+    if kind:
+        requests = llm_trace.list_requests(db, scope_type="draft", scope_id=d.id, kind=kind)
+        active = hub_active or any(r.get("status") == "running" for r in requests)
+        return {"requests": requests, "turn_id": None, "message_id": None, "active": active}
+    msgs = d.messages if isinstance(d.messages, list) else []
+    if message_id is not None:
+        if message_id < 0 or message_id >= len(msgs) or not isinstance(msgs[message_id], dict):
+            raise HTTPException(status_code=404, detail="消息不存在")
+        msg = msgs[message_id]
+        requests: list[dict] = []
+        turn_id = None
+        if llm_trace.draft_is_user_input(msg):
+            requests = llm_trace.list_requests(
+                db, scope_type="draft", scope_id=d.id, kind="chat", message_id=message_id,
+            )
+            turn_id = next((r.get("turn_id") for r in requests if r.get("turn_id") is not None), None)
+            if turn_id is None:
+                turn = db.scalar(
+                    select(ChatTurn).where(
+                        ChatTurn.kind == "draft", ChatTurn.target_id == d.id,
+                        ChatTurn.user_message_id == message_id,
+                    ).order_by(ChatTurn.id.desc()).limit(1)
+                )
+                if turn is not None:
+                    turn_id = turn.id
+                    requests = llm_trace.list_requests(
+                        db, scope_type="draft", scope_id=d.id, kind="chat", turn_id=turn.id,
+                    )
+        else:
+            prev_idx = llm_trace.draft_last_user_input_index(msgs, before=message_id)
+            if prev_idx is not None:
+                turn = db.scalar(
+                    select(ChatTurn).where(
+                        ChatTurn.kind == "draft", ChatTurn.target_id == d.id,
+                        ChatTurn.user_message_id == prev_idx,
+                    ).order_by(ChatTurn.id.desc()).limit(1)
+                )
+                if turn is not None:
+                    turn_id = turn.id
+                    requests = llm_trace.list_requests(
+                        db, scope_type="draft", scope_id=d.id, kind="chat", turn_id=turn.id,
+                    )
+                else:
+                    requests = llm_trace.list_requests(
+                        db, scope_type="draft", scope_id=d.id, kind="chat", message_id=prev_idx,
+                    )
+                    turn_id = next((r.get("turn_id") for r in requests if r.get("turn_id") is not None), None)
+        active = hub_active or any(r.get("status") == "running" for r in requests)
+        return {"requests": requests, "turn_id": turn_id, "message_id": message_id, "active": active}
+    data = llm_trace.latest_turn_requests(db, scope_type="draft", scope_id=d.id, kind="chat")
+    requests = data.get("requests") or []
+    active = hub_active or any(r.get("status") == "running" for r in requests)
+    return {
+        "requests": requests, "turn_id": data.get("turn_id"),
+        "message_id": data.get("message_id"), "active": active,
+    }
+
+
 @router.post("/projects/chat-drafts/{draft_id}/contract/validate")
 def validate_draft_contract(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """按草稿绑定的训练 / 测试环境校验训练契约，结果落库到 draft.contract 并返回逐项结果。"""
@@ -793,12 +876,32 @@ def compact_draft(draft_id: int, request: Request, user: User = Depends(get_curr
         raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
     _llm, _cfg, opts = client
     keep = max(2, int(opts["compact_keep_messages"]))
+    from app.services import llm_trace
+
+    log_session_factory = llm_trace.session_factory_for(db)
+
+    def _compact_observer(compaction_llm, prompt, folded_lines, prev_summary, pending_lines):
+        segs = llm_trace.build_draft_compaction_segments(
+            prompt=prompt, system_text=agent_svc.COMPACT_SYSTEM, prev_summary=prev_summary,
+            pending_lines=pending_lines, folded_lines=folded_lines, draft_kind=str(d.kind or ""),
+        )
+        c_base = str(getattr(compaction_llm, "base_url", "") or getattr(_cfg, "base_url", "") or "")
+        rec = llm_trace.RequestRecorder(
+            log_session_factory, None, firm_id=d.firm_id, scope_type=llm_trace.DRAFT_SCOPE,
+            scope_id=d.id, kind="compaction", message_id=None, turn_id=None, round_no=1,
+            prompt_segments=segs,
+            model=str(getattr(compaction_llm, "model", "") or getattr(_cfg, "model", "") or ""),
+            provider=agent_svc.provider_name(c_base), base_url=c_base,
+        )
+        return rec.observer
+
     try:
         summary = agent_svc._compact_draft_history(
             db, user, d, settings, transport,
             keep_recent=keep,
             client=client,
             max_summary_tokens=min(700, max(200, int(opts["max_output_tokens"]) // 2)),
+            observer_factory=_compact_observer,
         )
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=f"对话压缩失败：{exc.message}") from exc
@@ -865,6 +968,77 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
         key, chat_runtime.draft_turn, ctx,
         lambda: {"text": text, "answer": answer, "question_id": question_id},
         enqueue_text=text if text else None,
+    )
+    if action == "busy":
+        raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
+    return chat_runtime.sse_response(rt)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/messages/{message_id}/edit-resend")
+def draft_message_edit_resend(
+    draft_id: int, message_id: int, body: MessageBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """编辑最后一条用户消息并重新生成：更新内容、删除其后的消息与旧请求日志，再启动新一轮草稿回合。
+
+    message_id 为 draft.messages 的 0 基下标；仅 role=user 且之后没有更新用户消息时可编辑。
+    新轮次复用该消息（不重复插入用户消息），返回与 messages/stream 相同格式的 SSE。
+    """
+    from app.services import agent as agent_svc
+
+    d = _get_draft(db, user, draft_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    if d.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    msgs = list(d.messages or [])
+    if message_id < 0 or message_id >= len(msgs) or not isinstance(msgs[message_id], dict):
+        raise HTTPException(status_code=404, detail="消息不存在")
+    msg = msgs[message_id]
+    if str(msg.get("role") or "") != "user":
+        raise HTTPException(status_code=422, detail="仅支持编辑用户消息")
+    active_rt = chat_runtime.hub.get(("draft", d.id))
+    if active_rt is not None and not active_rt.is_closed():
+        raise HTTPException(status_code=409, detail="正在生成中，无法编辑")
+    if any(isinstance(m, dict) and m.get("role") == "user" for m in msgs[message_id + 1:]):
+        raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.agent_roles_enabled(settings):
+        cfg = agent_svc._cfg(db, user.id)
+        missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+        if missing:
+            raise HTTPException(status_code=409, detail=missing)
+    edited = dict(msg)
+    edited["content"] = text
+    edited.pop("status", None)
+    # 更新该用户消息内容，删除其后的助手回复 / 工具调用与结果，并清掉基于旧回复的待回答问题
+    d.messages = [dict(m) if isinstance(m, dict) else m for m in msgs[:message_id]] + [edited]
+    d.pending_question = None
+    turn_ids = list(db.scalars(
+        select(ChatTurn.id).where(
+            ChatTurn.kind == "draft", ChatTurn.target_id == d.id,
+            ChatTurn.user_message_id == message_id,
+        )
+    ).all())
+    log_filters = [LLMRequestLog.message_id == message_id]
+    if turn_ids:
+        log_filters.append(LLMRequestLog.turn_id.in_(turn_ids))
+    db.execute(
+        delete(LLMRequestLog).where(
+            LLMRequestLog.scope_type == "draft", LLMRequestLog.scope_id == d.id,
+            or_(*log_filters),
+        )
+    )
+    db.commit()
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "draft_id": d.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, action = chat_runtime.hub.submit_or_enqueue(
+        ("draft", d.id), chat_runtime.draft_turn, ctx,
+        lambda: {"text": text, "answer": None, "question_id": None, "edit_message_id": message_id},
     )
     if action == "busy":
         raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
