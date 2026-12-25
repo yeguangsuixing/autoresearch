@@ -7,9 +7,7 @@ const TOOL_LABELS: Record<string, string> = {
   release_slot: '解冻槽位',
   get_experiments: '查询实验',
   get_agent_messages: '查看 Agent 消息',
-  // 计划、指导与战略
-  read_guidance: '读取方向指导',
-  write_guidance: '更新方向指导',
+  // 计划与战略
   read_plan: '读取本目标计划',
   write_plan: '更新研究计划',
   read_strategy: '读取研究战略',

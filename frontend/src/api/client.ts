@@ -5,6 +5,7 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  GoalDetail,
   LlmRequestsResult,
   PendingQuestionsResult,
   Project,
@@ -260,6 +261,14 @@ export function compactCoordinator(goalId: number): Promise<CompactResult> {
 /** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
 export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
+}
+
+/** 人工干预目标：当前用于用户在目标详情页编辑人工指导（guidance），返回最新目标详情 */
+export function interveneGoal(
+  goalId: number,
+  payload: { action: string; guide?: string; experiment_ids?: number[]; reason?: string; freeze?: boolean },
+): Promise<GoalDetail> {
+  return api.post<GoalDetail>(`/goals/${goalId}/interventions`, payload)
 }
 
 /* ---------- 对话导出 Markdown API（协调者 / 研究总监） ---------- */

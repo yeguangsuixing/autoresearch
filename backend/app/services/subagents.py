@@ -65,7 +65,6 @@ TOOL_DETAIL_LIMIT = 2000
 READONLY_COORDINATOR_TOOLS = (
     "get_experiments",
     "get_agent_messages",
-    "read_guidance",
     "read_strategy",
     "read_plan",
     "read_project_config",
@@ -505,8 +504,8 @@ def _run_subagent_tool(db_factory, user_id: int, goal_id: int, name: str, args: 
     return False, f"子 Agent 不可使用工具：{name or '（空）'}", ""
 
 
-def _subagent_system_text(system_prompt: str, limit: int) -> str:
-    text_value = (system_prompt or "") + "\n\n" + SUBAGENT_RULE
+def _subagent_system_text(system_prompt: str, limit: int, guide: str = "") -> str:
+    text_value = (system_prompt or "") + "\n\n" + SUBAGENT_RULE + prompts.guide_hard_block(guide)
     return clip_text(text_value, max(256, limit // 3))
 
 
@@ -720,7 +719,7 @@ def subagent_turn(rt, ctx: dict, params: dict):
 
         max_out = int(opts["max_output_tokens"])
         limit = agent_svc.context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, 0))
-        system_text = _subagent_system_text(system_prompt, limit)
+        system_text = _subagent_system_text(system_prompt, limit, getattr(goal, "guide", "") or "")
         ctx_view = dict(ctx_data or {})
         try:
             from app.services import history_summary

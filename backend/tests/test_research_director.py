@@ -635,7 +635,7 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
     rule = coordinator.COORDINATOR_TOOL_RULE
     assert "read_strategy" in rule and "read_plan" in rule and "write_plan" in rule
     assert "不能修改" in rule and "只读" in rule and "项目页" in rule
-    assert "人工指导是硬约束" in rule
+    assert "约束限制是硬约束" in rule
 
 
 def test_coordinator_dispatch_includes_strategy_focus_and_avoid(app, client, h_admin1, install_llm):

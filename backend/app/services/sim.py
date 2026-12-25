@@ -2745,7 +2745,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         {"type": "p", "text": "指标目标：" + ("；".join(target_parts) if target_parts else "未设置指标目标阈值")},
         {"type": "p", "text": "目标条件：" + ("；".join(cond_texts) if cond_texts else "未设置")},
         {"type": "p", "text": f"测试集：{test_desc}"},
-        {"type": "md", "title": "人工指导", "text": guide_txt},
+        {"type": "md", "title": "约束限制", "text": guide_txt},
     ]
     if idea:
         title = str(idea.get("title") or "").strip() or direction_label
@@ -3003,7 +3003,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
                 ["可信度", credibility],
                 ["反例 / 支撑", evidence_text],
                 ["写入时间", written_at],
-                ["方向指导", goal.guide or "无"],
+                ["约束限制", goal.guide or "无"],
             ]},
             {"type": "p", "text": "协调者后续动作：" + action},
             {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
@@ -3307,7 +3307,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             {"type": "p", "text": "复核判定（模拟模板）：" + verdict},
             {"type": "p", "text": f"（模拟模板）知识库条目：K-{goal.id:02d}-{exp.serial} · {lesson_type} · 来源 EXP-{exp.serial}"},
             {"type": "p", "text": "（模拟模板）" + (lesson_txt or "")},
-            {"type": "kv", "rows": [["证据类型", lesson_type], ["可信度", "中（单次实验，待复验）"], ["反例 / 支撑", "支撑 +1，暂无明确反例" if exp.result == "刷新最佳" else "反例 +1，提示避免直接复用相同配置"], ["写入时间", clock_t(exp.serial, 7) + "（模拟时间）"], ["方向指导", goal.guide or "无"]]},
+            {"type": "kv", "rows": [["证据类型", lesson_type], ["可信度", "中（单次实验，待复验）"], ["反例 / 支撑", "支撑 +1，暂无明确反例" if exp.result == "刷新最佳" else "反例 +1，提示避免直接复用相同配置"], ["写入时间", clock_t(exp.serial, 7) + "（模拟时间）"], ["约束限制", goal.guide or "无"]]},
             {"type": "p", "text": "协调者后续动作（模拟模板）：" + action},
             {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]

@@ -15,13 +15,13 @@ def test_goal_tools(app, client, h_admin1, h_admin2):
         user = db.get(User, _me(client, h_admin1)["id"])
         other = db.get(User, _me(client, h_admin2)["id"])
         assert not execute(db, other, gid, "read_plan", {})[0]
-        assert not execute(db, other, gid, "write_guidance", {"guide": "bad"})[0]
         assert not execute(db, user, gid, "get_experiments", {"goal_id": gid + 1})[0]
-        assert execute(db, user, gid, "write_guidance", {"guide": "check"})[0]
-        assert db.get(Goal, gid).guide == "check"
+        # 人工指导改由用户在目标详情页维护：协调者侧不再有 guidance 工具
+        assert "read_guidance" not in FIELDS and "write_guidance" not in FIELDS
+        assert not execute(db, user, gid, "write_guidance", {"guide": "check"})[0]
+        assert db.get(Goal, gid).guide in (None, "")
         # 计划归协调者维护：write_plan 可写、read_plan 读计划；read_strategy 只读研究战略
         assert "write_plan" in FIELDS and "read_strategy" in FIELDS and "read_plan" in FIELDS
-        assert "read_guidance" in FIELDS
         ok, msg, data = execute(db, user, gid, "write_plan", {
             "purpose": "记录本目标计划", "summary": "工具验证计划",
             "ideas": [{"title": "几何增强", "change": "加入随机裁剪"}],
@@ -39,26 +39,19 @@ def test_goal_tools(app, client, h_admin1, h_admin2):
         assert coordinator.list_messages(db, user, gid)["messages"][-1]["role"] == "developer"
 
 
-def test_read_guidance(app, client, h_admin1, h_admin2):
+def test_guidance_tools_removed(app, client, h_admin1):
+    """人工指导由用户在界面维护：协调者没有 read_guidance / write_guidance 工具。"""
     configure_agent(client, h_admin1)
-    _, g = _goal(client, h_admin1, "方向指导读取")
+    _, g = _goal(client, h_admin1, "方向指导由界面维护")
     gid = g["id"]
+    assert "read_guidance" not in FIELDS and "write_guidance" not in FIELDS
     with app.state.session_factory() as db:
         user = db.get(User, _me(client, h_admin1)["id"])
-        other = db.get(User, _me(client, h_admin2)["id"])
-        # 非所有者不能读取；参数只允许公共 purpose
-        assert not execute(db, other, gid, "read_guidance", {})[0]
-        assert not execute(db, user, gid, "read_guidance", {"guide": "x"})[0]
-        ok, msg, data = execute(db, user, gid, "read_guidance", {"purpose": "确认当前方向指导"})
-        assert ok and json.loads(data) == {"guide": ""}
-        assert msg == "当前目标尚未设置方向指导"
+        ok, msg, _data = execute(db, user, gid, "read_guidance", {"purpose": "确认当前方向指导"})
+        assert not ok and "未知工具" in msg
+        ok, msg, _data = execute(db, user, gid, "write_guidance", {"guide": "保留强增强方向"})
+        assert not ok and "未知工具" in msg
         assert db.get(Goal, gid).guide in (None, "")
-        # 写入后再读取，返回刚写入的指导且不改变其内容
-        assert execute(db, user, gid, "write_guidance", {"guide": "保留强增强方向"})[0]
-        ok, msg, data = execute(db, user, gid, "read_guidance", {"purpose": "确认写入结果"})
-        assert ok and json.loads(data) == {"guide": "保留强增强方向"}
-        assert msg == "已读取方向指导（7 字）"
-        assert db.get(Goal, gid).guide == "保留强增强方向"
 
 
 def test_ask_user_tool(app, client, h_admin1, monkeypatch):
@@ -128,8 +121,8 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
     assert "release_slot" in names
     # 冻结/解冻是同一类操作，清单里相邻展示
     assert names.index("release_slot") == names.index("freeze_slot") + 1
-    assert "read_guidance" in data["system_prompt"]
-    assert any(t["name"] == "read_guidance" for t in data["available_tools"])
+    assert "read_guidance" not in data["system_prompt"] and "write_guidance" not in data["system_prompt"]
+    assert not any(t["name"] in ("read_guidance", "write_guidance") for t in data["available_tools"])
     assert "exampleSecret" not in coordinator._public_prompt("api_key=exampleSecret")
     calls = []
     monkeypatch.setattr(goals, "_kill_remote_experiment", lambda *a: calls.append(a[2].serial))
