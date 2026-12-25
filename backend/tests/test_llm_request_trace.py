@@ -11,11 +11,12 @@ from sqlalchemy.exc import OperationalError
 
 from app.core.config import Settings
 from app.models import AgentConfig, ChatTurn, GoalChatMessage, LLMRequestLog, User
-from app.providers.llm import LLMClient, LLMError, redact_headers
+from app.providers.llm import LLMClient, redact_headers
 from app.services import chat_runtime, llm_trace
 from app.services import coordinator as coord_svc
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool, chat_body
+
 
 @pytest.fixture
 def settings(tmp_path):

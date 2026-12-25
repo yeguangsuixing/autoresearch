@@ -3,9 +3,12 @@ import json
 import time
 from datetime import timedelta
 
+import pytest
+from fastapi import HTTPException
+
 from app.db.base import utcnow
 from app.models import Goal, ProjectStrategy, User
-from app.services import notices, sim
+from app.services import dispatch_jobs, notices, sim
 from app.services.coordinator_tools import execute
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_coordinator_stop import _me
@@ -125,11 +128,16 @@ def test_start_experiment_tool_bypasses_hold(client, h_admin1, app):
         goal.dispatch_hold_until = utcnow() + timedelta(seconds=120)
         db.commit()
         user = db.get(User, _me(client, h_admin1)["id"])
-        ok, msg, body = execute(db, user, g["id"], "start_experiment", {"reason": "总结完成"}, settings=app.state.settings)
-        assert ok and "已派发" in msg
+        ok, msg, body = execute(
+            db, user, g["id"], "start_experiment",
+            {"reason": "总结完成", "direction": {"title": "小步改动", "change": "把学习率减半"}},
+            settings=app.state.settings,
+        )
+        assert ok and "已开始准备实验" in msg and "准备中" in msg, msg
         assert json.loads(body)["added"] == 1
         db.refresh(goal)
         assert goal.serial == 1
+    assert dispatch_jobs.wait_for_idle(15)
 
 
 def test_start_tool_reports_specific_blockers(client, h_admin1, app):
@@ -141,7 +149,9 @@ def test_start_tool_reports_specific_blockers(client, h_admin1, app):
         db.commit()
         user = db.get(User, _me(client, h_admin1)["id"])
         ok, msg, body = execute(
-            db, user, goal["id"], "start_experiment", {"reason": "补派"}, settings=app.state.settings
+            db, user, goal["id"], "start_experiment",
+            {"reason": "补派", "direction": {"title": "小步改动", "change": "把学习率减半"}},
+            settings=app.state.settings,
         )
         assert ok
         assert "没有可用槽位" in msg and "冻结" in msg
@@ -164,18 +174,25 @@ def test_start_tool_ignores_wait_decision(client, h_admin1, app, monkeypatch):
         db.commit()
         user = db.get(User, _me(client, h_admin1)["id"])
         monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
-        # 显式派发会传 force_dispatch=True；替身仍返回 wait 时由计划候选兜底派发（断言保持）
-        monkeypatch.setattr(
-            agent_svc, "coordinator_dispatch",
-            lambda db, goal, **kwargs: ({"action": "wait", "reason": "先观察"}, None),
-        )
+        calls: list[dict] = []
+
+        def fake_dispatch(db, goal, **kwargs):
+            calls.append(kwargs)
+            return {"action": "wait", "reason": "先观察"}, None
+
+        monkeypatch.setattr(agent_svc, "coordinator_dispatch", fake_dispatch)
         ok, msg, body = execute(
-            db, user, goal["id"], "start_experiment", {"reason": "补派"}, settings=app.state.settings
+            db, user, goal["id"], "start_experiment",
+            {"reason": "补派", "direction": {"title": "忽略暂缓", "change": "把学习率减半"}},
+            settings=app.state.settings,
         )
-        assert ok and "已派发" in msg, msg
+        # 显式派发只执行协调者给的方向：不再调用协调者模型，也不受“暂不派发”决策影响
+        assert ok and "已开始准备实验" in msg, msg
+        assert calls == []
         db.refresh(g)
         assert g.serial == 1
         assert json.loads(body)["added"] == 1
+    assert dispatch_jobs.wait_for_idle(15)
 
 
 def test_dispatch_blockers_hint_when_no_direction(client, h_admin1, app):
@@ -378,13 +395,13 @@ def test_start_tool_dispatches_without_plan_or_strategy(client, h_admin1, app, m
     configure_agent(client, h_admin1)
     app.state.settings.llm_agents_enabled = True
     monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
-    monkeypatch.setattr(
-        agent_svc, "coordinator_dispatch",
-        lambda db, g, **kwargs: (
-            {"title": "在线方向", "change": "把批量大小翻倍", "hypothesis": "更快收敛", "risk": "显存不足"},
-            None,
-        ),
-    )
+    calls: list[dict] = []
+
+    def fake_dispatch(db, g, **kwargs):
+        calls.append(kwargs)
+        return {"title": "在线方向", "change": "把批量大小翻倍"}, None
+
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", fake_dispatch)
     try:
         with app.state.session_factory() as db:
             user = db.get(User, _me(client, h_admin1)["id"])
@@ -392,12 +409,16 @@ def test_start_tool_dispatches_without_plan_or_strategy(client, h_admin1, app, m
             assert agent_svc.latest_ok_plan(db, g.id) is None
             assert research_director.strategy_for_goal(db, g.id) is None
             ok, msg, body = execute(
-                db, user, goal["id"], "start_experiment", {"reason": "立即开始"}, settings=app.state.settings
+                db, user, goal["id"], "start_experiment",
+                {"reason": "立即开始", "direction": {"title": "无计划方向", "change": "把批量大小翻倍"}},
+                settings=app.state.settings,
             )
-        assert ok and "已派发" in msg, msg
+        assert ok and "已开始准备实验" in msg, msg
+        assert calls == []
         assert json.loads(body)["added"] == 1
     finally:
         app.state.settings.llm_agents_enabled = False
+    assert dispatch_jobs.wait_for_idle(15)
 
 
 def test_start_tool_surfaces_dispatch_model_error(client, h_admin1, app, monkeypatch):
@@ -422,16 +443,20 @@ def test_start_tool_surfaces_dispatch_model_error(client, h_admin1, app, monkeyp
     monkeypatch.setattr(agent_svc, "coordinator_dispatch", fake_dispatch)
     try:
         with app.state.session_factory() as db:
-            user = db.get(User, _me(client, h_admin1)["id"])
-            ok, msg, body = execute(
-                db, user, goal["id"], "start_experiment", {"reason": "派发"}, settings=app.state.settings
-            )
+            g = db.get(Goal, goal["id"])
+            # 显式派发不再生成方向；协调者模型失败的真实原因只在 fill_goal 显式路径上返回
+            with pytest.raises(HTTPException) as excinfo:
+                sim.fill_goal(
+                    db, g, settings=app.state.settings, respect_hold=False, ignore_wait=True,
+                    raise_on_agent_error=True,
+                )
+            db.rollback()
     finally:
         app.state.settings.llm_agents_enabled = False
         sim._DISPATCH_BACKOFF.pop(goal["id"], None)
-    assert not ok and body == ""
-    assert "Agent 调用失败" in msg and "显式派发时协调者仍未给出可执行方向" in msg
-    assert "没有战略" not in msg and "研究战略" not in msg
+    detail = str(excinfo.value.detail)
+    assert "Agent 调用失败" in detail and "显式派发时协调者仍未给出可执行方向" in detail
+    assert "没有战略" not in detail and "研究战略" not in detail
 
 
 def _clear_dispatch_state(gid):

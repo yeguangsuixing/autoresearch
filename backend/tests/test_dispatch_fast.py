@@ -3,12 +3,13 @@ import json
 import time
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.models import Experiment, Goal, User
 from app.providers.llm import LLMError
 from app.services import agent as agent_svc
-from app.services import sim
+from app.services import dispatch_jobs, sim
 from app.services.coordinator_tools import execute
 from tests.conftest import configure_agent
 from tests.test_coordinator_stop import _me
@@ -63,7 +64,10 @@ def test_start_experiment_with_direction_skips_model(client, h_admin1, app, monk
 
     monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *a, **k: True)
     monkeypatch.setattr(agent_svc, "coordinator_dispatch", fail_if_called)
-    monkeypatch.setattr(agent_svc, "experiment_workspace_agent", lambda *a, **k: ({"summary": "按方向改动"}, None))
+    monkeypatch.setattr(
+        agent_svc, "experiment_workspace_agent",
+        lambda *a, **k: ({"summary": "按方向改动", "decision": "submit"}, None),
+    )
     try:
         with app.state.session_factory() as db:
             user = db.get(User, _me(client, h_admin1)["id"])
@@ -72,13 +76,16 @@ def test_start_experiment_with_direction_skips_model(client, h_admin1, app, monk
                 {"reason": "总结完成，按计划开下一个", "direction": _direction()},
                 settings=app.state.settings,
             )
-        assert ok and "已派发" in msg, msg
-        assert json.loads(body)["added"] == 1
+        assert ok and "已开始准备实验" in msg and "准备中" in msg, msg
+        payload = json.loads(body)
+        assert payload["added"] == 1 and payload["state"] == "preparing" and payload["serials"] == [1]
         assert calls == []
         assert goal["id"] not in sim._DISPATCH_BACKOFF
+        assert dispatch_jobs.wait_for_idle(15)
         with app.state.session_factory() as db:
             exp = db.scalar(select(Experiment).where(Experiment.goal_id == goal["id"]))
             assert exp is not None
+            assert exp.launch_state == "sim"
             assert exp.idea["title"] == "余弦退火"
             assert exp.idea["change"] == "把固定学习率换成分段余弦退火"
             assert exp.idea["hypothesis"] == "后期收敛更稳，验证集波动变小"
@@ -188,6 +195,7 @@ def _capture_build_timeouts(monkeypatch) -> list[float | None]:
 
 
 def test_explicit_dispatch_timeout_retries_with_doubled_timeout(client, h_admin1, app, monkeypatch):
+    """显式派发（fill_goal 路径）超时后自动加长超时重试一次。"""
     goal = _goal(client, h_admin1, "超时加长重试项目")
     _researching(app, goal["id"])
     configure_agent(client, h_admin1, timeout_seconds=300, sim_timeout_seconds=60)
@@ -200,13 +208,12 @@ def test_explicit_dispatch_timeout_retries_with_doubled_timeout(client, h_admin1
     monkeypatch.setattr(agent_svc, "experiment_workspace_agent", lambda *a, **k: (None, None))
     try:
         with app.state.session_factory() as db:
-            user = db.get(User, _me(client, h_admin1)["id"])
-            ok, msg, body = execute(
-                db, user, goal["id"], "start_experiment", {"reason": "立即开始"},
-                settings=app.state.settings,
-            )
-        assert ok and "已派发" in msg, msg
-        assert json.loads(body)["added"] == 1
+            g = db.get(Goal, goal["id"])
+            assert sim.fill_goal(
+                db, g, settings=app.state.settings, respect_hold=False, ignore_wait=True,
+                raise_on_agent_error=True,
+            ) == 1
+            db.commit()
         assert len(calls) == 2
         assert timeouts == [60.0, 120.0]
         assert goal["id"] not in sim._DISPATCH_BACKOFF
@@ -219,6 +226,7 @@ def test_explicit_dispatch_timeout_retries_with_doubled_timeout(client, h_admin1
 
 
 def test_explicit_dispatch_timeout_twice_reports_actionable_error(client, h_admin1, app, monkeypatch):
+    """显式派发两次超时：返回可执行的错误提示并进入退避。"""
     goal = _goal(client, h_admin1, "两次超时项目")
     _researching(app, goal["id"])
     configure_agent(client, h_admin1, timeout_seconds=300, sim_timeout_seconds=60)
@@ -227,14 +235,16 @@ def test_explicit_dispatch_timeout_twice_reports_actionable_error(client, h_admi
     timeouts = _capture_build_timeouts(monkeypatch)
     try:
         with app.state.session_factory() as db:
-            user = db.get(User, _me(client, h_admin1)["id"])
-            ok, msg, body = execute(
-                db, user, goal["id"], "start_experiment", {"reason": "立即开始"},
-                settings=app.state.settings,
-            )
-        assert not ok and body == ""
-        assert "调大「后台调度超时」" in msg
-        assert "60s" in msg and "120s 重试仍失败" in msg
+            g = db.get(Goal, goal["id"])
+            with pytest.raises(HTTPException) as excinfo:
+                sim.fill_goal(
+                    db, g, settings=app.state.settings, respect_hold=False, ignore_wait=True,
+                    raise_on_agent_error=True,
+                )
+            db.rollback()
+        detail = str(excinfo.value.detail)
+        assert "调大「后台调度超时」" in detail
+        assert "60s" in detail and "120s 重试仍失败" in detail
         assert len(calls) == 2
         assert timeouts == [60.0, 120.0]
         remaining = sim._DISPATCH_BACKOFF[goal["id"]] - time.monotonic()
