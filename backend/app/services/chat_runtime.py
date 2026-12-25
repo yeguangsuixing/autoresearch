@@ -561,6 +561,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             turn = chat_turns.start_turn(
                 app_state.session_factory, "director", project_id, u.id, text,
                 resume_turn_id=params.get("resume_turn_id"),
+                edit_message_id=params.get("edit_message_id"),
             )
         except Exception as exc:  # noqa: BLE001
             director_chat._pending_remove(project_id, tokens)
@@ -604,6 +605,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 save_user_messages=False,
                 exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
                 resume=resume,
+                turn_id=turn.id, message_id=turn.user_message_id,
             ):
                 rec.record(ev)
                 _note_turn_event(app_state, "director", ev, project_id=project_id)

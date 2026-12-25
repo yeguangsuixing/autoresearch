@@ -484,6 +484,8 @@ class ProjectDirectorMessage(Base):
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
     status = Column(String(20), nullable=False, default="")
+    # 关联的对话轮次（ChatTurn.id）；助手消息用于按轮次查询 LLM 请求日志
+    turn_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     project = relationship("Project", back_populates="director_messages")
 

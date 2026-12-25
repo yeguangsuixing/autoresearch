@@ -1145,6 +1145,164 @@ def director_message_stream(project_id: int, body: MessageBody, request: Request
     return chat_runtime.sse_response(rt)
 
 
+@router.post("/projects/{project_id}/director/messages/{message_id}/edit-resend")
+def director_message_edit_resend(
+    project_id: int, message_id: int, body: MessageBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """编辑最后一条用户消息并重新生成：更新内容、删除其后的助手回复与旧请求日志，再启动新一轮。
+
+    项目级对话中的消息不按目标归属（goal_id 只表示当前查看目标），因此「最后一条用户消息」
+    在整个项目范围内判断；body.goal_id 仅作为新一轮的当前查看目标传入。
+    """
+    from app.services import agent as agent_svc
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    msg = db.get(ProjectDirectorMessage, message_id)
+    if msg is None or msg.project_id != project.id:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    if msg.role != "user":
+        raise HTTPException(status_code=422, detail="仅支持编辑用户消息")
+    active_rt = chat_runtime.hub.get(("director", project.id))
+    if active_rt is not None and not active_rt.is_closed():
+        raise HTTPException(status_code=409, detail="正在生成中，无法编辑")
+    later_user = db.scalar(
+        select(ProjectDirectorMessage.id).where(
+            ProjectDirectorMessage.project_id == project.id, ProjectDirectorMessage.role == "user",
+            ProjectDirectorMessage.id > msg.id,
+        ).limit(1)
+    )
+    if later_user is not None:
+        raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if not agent_svc.agent_roles_enabled(settings):
+        raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 未启用 Agent 模型")
+    cfg = agent_svc._cfg(db, project.owner_id)
+    missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+    if missing:
+        raise HTTPException(status_code=409, detail=missing)
+    msg.content = text
+    msg.status = "running"
+    db.execute(
+        delete(ProjectDirectorMessage).where(
+            ProjectDirectorMessage.project_id == project.id, ProjectDirectorMessage.id > msg.id,
+            ProjectDirectorMessage.role != "user",
+        )
+    )
+    turn_ids = list(db.scalars(
+        select(ChatTurn.id).where(
+            ChatTurn.kind == "director", ChatTurn.target_id == project.id,
+            ChatTurn.user_message_id == msg.id,
+        )
+    ).all())
+    log_filters = [LLMRequestLog.message_id == msg.id]
+    if turn_ids:
+        log_filters.append(LLMRequestLog.turn_id.in_(turn_ids))
+    db.execute(
+        delete(LLMRequestLog).where(
+            LLMRequestLog.scope_type == "director", LLMRequestLog.scope_id == project.id,
+            or_(*log_filters),
+        )
+    )
+    db.commit()
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "project_id": project.id,
+        "goal_id": body.goal_id, "settings": settings, "transport": transport,
+    }
+    rt, _action = chat_runtime.hub.submit_or_enqueue(
+        ("director", project.id), chat_runtime.director_turn, ctx,
+        lambda: {"text": text, "tokens": [], "edit_message_id": msg.id, "goal_id": body.goal_id},
+    )
+    return chat_runtime.sse_response(rt)
+
+
+@router.get("/projects/{project_id}/director/llm-requests")
+def director_llm_requests(
+    project_id: int,
+    message_id: int | None = None,
+    latest: int = 0,
+    kind: str | None = None,
+    goal_id: int | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询项目研究总监（模型训练专家）对话的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+
+    项目级对话的消息与请求日志不按目标归属：``goal_id`` 仅为与前端调用保持参数兼容而接受，
+    不参与过滤（当前查看目标只影响该轮提示词上下文，不改变日志归属）。
+
+    - kind 指定时（如 chat / compaction）按类型返回该项目的全部日志。
+    - message_id 指定时：用户消息按其 id（或所属轮次）取日志；助手消息按其 turn_id（或上一条
+      用户消息所属轮次）取日志。
+    - 否则返回最新一轮对话（latest / 默认）的请求日志。
+    """
+    from app.services import llm_trace
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    hub_active = chat_runtime.hub.is_active(("director", project.id))
+    if kind:
+        requests = llm_trace.list_requests(db, scope_type="director", scope_id=project.id, kind=kind)
+        return {"requests": requests, "turn_id": None, "message_id": None, "active": False}
+    if message_id is not None:
+        msg = db.get(ProjectDirectorMessage, message_id)
+        if msg is None or msg.project_id != project.id:
+            raise HTTPException(status_code=404, detail="消息不存在")
+        turn_id = None
+        requests: list[dict] = []
+        if msg.role == "user":
+            requests = llm_trace.list_requests(
+                db, scope_type="director", scope_id=project.id, kind="chat", message_id=msg.id,
+            )
+            if requests:
+                turn_id = next((r.get("turn_id") for r in requests if r.get("turn_id")), None)
+            else:
+                turn = db.scalar(
+                    select(ChatTurn).where(
+                        ChatTurn.kind == "director", ChatTurn.target_id == project.id,
+                        ChatTurn.user_message_id == msg.id,
+                    ).order_by(ChatTurn.id.desc()).limit(1)
+                )
+                if turn is not None:
+                    turn_id = turn.id
+                    requests = llm_trace.list_requests(
+                        db, scope_type="director", scope_id=project.id, kind="chat", turn_id=turn.id,
+                    )
+        else:
+            turn_id = msg.turn_id
+            if turn_id is None:
+                prev_user_id = db.scalar(
+                    select(func.max(ProjectDirectorMessage.id)).where(
+                        ProjectDirectorMessage.project_id == project.id,
+                        ProjectDirectorMessage.role == "user", ProjectDirectorMessage.id < msg.id,
+                    )
+                )
+                if prev_user_id is not None:
+                    turn = db.scalar(
+                        select(ChatTurn).where(
+                            ChatTurn.kind == "director", ChatTurn.target_id == project.id,
+                            ChatTurn.user_message_id == prev_user_id,
+                        ).order_by(ChatTurn.id.desc()).limit(1)
+                    )
+                    turn_id = turn.id if turn is not None else None
+            if turn_id is not None:
+                requests = llm_trace.list_requests(
+                    db, scope_type="director", scope_id=project.id, kind="chat", turn_id=turn_id,
+                )
+        active = hub_active or any(r.get("status") == "running" for r in requests)
+        return {"requests": requests, "turn_id": turn_id, "message_id": msg.id, "active": active}
+    data = llm_trace.latest_turn_requests(db, scope_type="director", scope_id=project.id, kind="chat")
+    requests = data.get("requests") or []
+    active = hub_active or any(r.get("status") == "running" for r in requests)
+    return {
+        "requests": requests, "turn_id": data.get("turn_id"),
+        "message_id": data.get("message_id"), "active": active,
+    }
+
+
 @router.patch("/projects/{project_id}/share")
 def share_project(project_id: int, body: ShareBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.set_share(db, user, project_id, body.share)
