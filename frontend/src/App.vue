@@ -112,6 +112,67 @@
               </div>
             </div>
           </div>
+          <div v-if="notifVisible" ref="notifWrap" class="notif-wrap">
+            <button
+              class="soft notif-btn"
+              :class="{ 'has-unread': notifUnread > 0, on: notifOpen }"
+              data-testid="notifications-btn"
+              aria-label="通知"
+              :aria-expanded="notifOpen"
+              @click="toggleNotifications"
+            >
+              <span class="notif-icon" aria-hidden="true">🔔</span>
+              <span v-if="notifBadgeText" class="notif-badge" data-testid="notifications-badge">{{ notifBadgeText }}</span>
+            </button>
+            <div v-if="notifOpen" class="notif-panel" data-testid="notifications-panel">
+              <div class="notif-panel-head">
+                <b>通知</b>
+                <span class="muted">{{ notifUnread > 0 ? notifUnread + ' 条未读' : '暂无未读' }}</span>
+                <button
+                  class="link small"
+                  data-testid="notifications-read-all"
+                  :disabled="notifReadingAll || notifUnread <= 0"
+                  @click="readAllNotifications"
+                >全部已读</button>
+              </div>
+              <div v-if="notifError" class="pending-error" data-testid="notifications-error">
+                <span>{{ notifError }}</span>
+                <button class="small" data-testid="notifications-retry" @click="loadNotifications()">重试</button>
+              </div>
+              <div v-if="notifLoading && !notifLoaded" class="pending-hint" data-testid="notifications-loading">
+                加载中…
+              </div>
+              <div
+                v-else-if="notifLoaded && !notifItems.length && !notifError"
+                class="pending-hint"
+                data-testid="notifications-empty"
+              >暂时没有通知</div>
+              <ul v-else-if="notifItems.length" class="notif-list">
+                <li
+                  v-for="item in notifItems"
+                  :key="item.id"
+                  class="notif-item"
+                  :class="['sev-' + item.severity, { read: item.state === 'read' }]"
+                  data-testid="notification-item"
+                  :data-notification-id="item.id"
+                  :data-severity="item.severity"
+                  @click="openNotification(item)"
+                >
+                  <span class="notif-severity" :class="'sev-' + item.severity" data-testid="notification-severity">
+                    {{ notifSeverityLabel(item.severity) }}
+                  </span>
+                  <div class="notif-item-main">
+                    <div class="notif-item-head">
+                      <b class="notif-title">{{ item.title }}</b>
+                      <span class="muted notif-time" data-testid="notification-time">{{ fmtDateTime(item.created_at) }}</span>
+                    </div>
+                    <p class="notif-body" data-testid="notification-body">{{ item.body }}</p>
+                    <span v-if="notificationTargetPath(item)" class="notif-go" data-testid="notification-open">查看 ›</span>
+                  </div>
+                </li>
+              </ul>
+            </div>
+          </div>
           <small class="muted">演示身份</small>
           <el-select
             :model-value="auth.user?.id"
@@ -151,7 +212,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, connectEvents } from './api/client'
-import type { PendingQuestion, PendingQuestionItem, PendingQuestionsResult } from './api/types'
+import type {
+  NotificationListResult,
+  NotificationReadResult,
+  NotificationUnreadResult,
+  PendingQuestion,
+  PendingQuestionItem,
+  PendingQuestionsResult,
+  UserNotification,
+} from './api/types'
 import AgentSettings from './components/AgentSettings.vue'
 import ChangePasswordDialog from './components/ChangePasswordDialog.vue'
 import { useAuthStore } from './stores/auth'
@@ -355,6 +424,201 @@ function onPendingDocKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape' && pendingOpen.value) pendingOpen.value = false
 }
 
+/* ---------- 顶栏通知中心 ---------- */
+
+const NOTIF_POLL_MS = 30000
+const NOTIF_EVENT_DEBOUNCE_MS = 500
+const NOTIF_LIMIT = 50
+
+// 与待回答提醒一致：未登录、公开页、平台管理员（firm_id 为 null）不显示入口
+const notifVisible = computed(() => !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null))
+
+const notifOpen = ref(false)
+const notifItems = ref<UserNotification[]>([])
+const notifUnread = ref(0)
+const notifBadgeText = computed(() =>
+  notifUnread.value <= 0 ? '' : notifUnread.value > 99 ? '99+' : String(notifUnread.value),
+)
+const notifLoading = ref(false)
+const notifLoaded = ref(false)
+const notifError = ref('')
+const notifReadingAll = ref(false)
+const notifWrap = ref<HTMLElement | null>(null)
+let notifSeq = 0
+let notifKey = ''
+let notifTimer: number | undefined
+let notifDebounceTimer: number | undefined
+
+/** 与 SSE 条件一致：公开页、未登录或平台管理员（firm_id 为 null）不请求 */
+function notifEligibleKey(): string {
+  if (isPublic.value) return ''
+  if (!auth.token || !auth.user || auth.user.firm_id === null) return ''
+  return `${auth.token}|${auth.user.id}`
+}
+
+const NOTIF_SEVERITY_LABEL: Record<string, string> = { info: '提示', warning: '警告', critical: '严重' }
+
+function notifSeverityLabel(severity: string): string {
+  return NOTIF_SEVERITY_LABEL[severity] || NOTIF_SEVERITY_LABEL.info
+}
+
+/**
+ * 通知点击后的站内路径：优先用后端给的 link_path。
+ * 缺失时按 target_type + target_id 推导；experiment 只有最近访问的目标才能定位，
+ * 定位不到时返回空串（只标记已读，不跳转）。
+ */
+function notificationTargetPath(item: UserNotification): string {
+  const link = String(item.link_path || '').trim()
+  if (link) return link
+  const id = item.target_id
+  if (id === null || id === undefined) return ''
+  if (item.target_type === 'goal') return `/goals/${id}`
+  if (item.target_type === 'project') return `/projects/${id}`
+  if (item.target_type === 'chat') return `/chat/${id}`
+  if (item.target_type === 'experiment' && ui.lastGoalId) return `/goals/${ui.lastGoalId}?experiment=${id}`
+  return ''
+}
+
+function stopNotifPolling() {
+  if (notifTimer) {
+    window.clearInterval(notifTimer)
+    notifTimer = undefined
+  }
+  if (notifDebounceTimer) {
+    window.clearTimeout(notifDebounceTimer)
+    notifDebounceTimer = undefined
+  }
+}
+
+async function loadNotifUnread() {
+  const key = notifEligibleKey()
+  if (!key || key !== notifKey) return
+  try {
+    const res = await api.get<NotificationUnreadResult>('/notifications/unread-count')
+    const unread = Number(res?.unread)
+    notifUnread.value = Number.isFinite(unread) ? Math.max(0, Math.floor(unread)) : 0
+  } catch (e: any) {
+    // 401 由 request 统一触发 orbit:unauthorized 登出；轮询失败静默保留旧值
+    if (e?.status === 401) return
+  }
+}
+
+async function loadNotifications(opts: { silent?: boolean } = {}) {
+  const key = notifEligibleKey()
+  if (!key || key !== notifKey) return
+  const seq = ++notifSeq
+  const silent = Boolean(opts.silent)
+  if (!silent) notifLoading.value = true
+  try {
+    // 后端契约：GET /notifications → { items, unread }
+    const res = await api.get<NotificationListResult>(`/notifications?limit=${NOTIF_LIMIT}`)
+    if (seq !== notifSeq) return
+    notifItems.value = Array.isArray(res?.items) ? res.items : []
+    const unread = Number(res?.unread)
+    if (Number.isFinite(unread)) notifUnread.value = Math.max(0, Math.floor(unread))
+    notifLoaded.value = true
+    notifError.value = ''
+  } catch (e: any) {
+    if (seq !== notifSeq) return
+    if (e?.status === 401) return
+    if (!silent || !notifLoaded.value) notifError.value = errText(e) || '加载失败'
+  } finally {
+    if (seq === notifSeq) notifLoading.value = false
+  }
+}
+
+function syncNotifications() {
+  const key = notifEligibleKey()
+  if (key === notifKey) return
+  notifKey = key
+  stopNotifPolling()
+  notifSeq++
+  notifOpen.value = false
+  notifItems.value = []
+  notifUnread.value = 0
+  notifLoading.value = false
+  notifLoaded.value = false
+  notifError.value = ''
+  notifReadingAll.value = false
+  if (!key) return
+  void loadNotifUnread()
+  void loadNotifications()
+  notifTimer = window.setInterval(() => {
+    // 页面在后台时不轮询，省掉无意义请求
+    if (document.hidden) return
+    void loadNotifUnread()
+  }, NOTIF_POLL_MS)
+}
+
+function toggleNotifications() {
+  notifOpen.value = !notifOpen.value
+  if (notifOpen.value) {
+    void loadNotifUnread()
+    void loadNotifications({ silent: notifLoaded.value })
+  }
+}
+
+/** 标记若干条通知已读：先写后端，再弱化本地条目并同步未读数 */
+async function markNotificationsRead(ids: number[]): Promise<boolean> {
+  if (!ids.length) return true
+  try {
+    const res = await api.post<NotificationReadResult>('/notifications/read', { ids })
+    const set = new Set(ids)
+    notifItems.value = notifItems.value.map((n) =>
+      set.has(n.id) && n.state === 'unread' ? { ...n, state: 'read' as const } : n,
+    )
+    const updated = Number(res?.updated)
+    const dec = Number.isFinite(updated) ? Math.max(0, Math.floor(updated)) : ids.length
+    notifUnread.value = Math.max(0, notifUnread.value - dec)
+    return true
+  } catch (e: any) {
+    if (e?.status !== 401) notifError.value = errText(e) || '标记已读失败'
+    return false
+  }
+}
+
+async function openNotification(item: UserNotification) {
+  if (item.state === 'unread') await markNotificationsRead([item.id])
+  const path = notificationTargetPath(item)
+  notifOpen.value = false
+  if (path) await router.push(path)
+}
+
+async function readAllNotifications() {
+  if (notifReadingAll.value) return
+  notifReadingAll.value = true
+  try {
+    await api.post<NotificationReadResult>('/notifications/read', { all: true })
+    notifItems.value = notifItems.value.map((n) => (n.state === 'unread' ? { ...n, state: 'read' as const } : n))
+    notifUnread.value = 0
+    await Promise.all([loadNotifUnread(), loadNotifications({ silent: true })])
+  } catch (e: any) {
+    if (e?.status !== 401) notifError.value = errText(e) || '标记已读失败'
+  } finally {
+    notifReadingAll.value = false
+  }
+}
+
+function onNotifDocClick(ev: Event) {
+  if (!notifOpen.value) return
+  const target = ev.target as Node | null
+  if (target && notifWrap.value?.contains(target)) return
+  notifOpen.value = false
+}
+
+function onNotifDocKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && notifOpen.value) notifOpen.value = false
+}
+
+function onNotifEvent() {
+  if (!notifKey) return
+  if (notifDebounceTimer) window.clearTimeout(notifDebounceTimer)
+  notifDebounceTimer = window.setTimeout(() => {
+    notifDebounceTimer = undefined
+    void loadNotifUnread()
+  }, NOTIF_EVENT_DEBOUNCE_MS)
+}
+
 const updateAvailable = ref(false)
 let currentBuild = ''
 let buildTimer: number | undefined
@@ -381,7 +645,10 @@ function reloadForUpdate() {
 }
 
 function onVisibilityChange() {
-  if (!document.hidden) void checkBuild()
+  if (document.hidden) return
+  void checkBuild()
+  void loadNotifUnread()
+  if (notifOpen.value) void loadNotifications({ silent: true })
 }
 
 onMounted(async () => {
@@ -389,6 +656,9 @@ onMounted(async () => {
   window.addEventListener('orbit:event', onOrbitEvent)
   document.addEventListener('mousedown', onPendingDocClick)
   window.addEventListener('keydown', onPendingDocKeydown)
+  window.addEventListener('orbit:event', onNotifEvent)
+  document.addEventListener('mousedown', onNotifDocClick)
+  window.addEventListener('keydown', onNotifDocKeydown)
   void checkBuild()
   buildTimer = window.setInterval(checkBuild, 30000)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -399,12 +669,16 @@ onMounted(async () => {
     startSse()
   }
   syncPending()
+  syncNotifications()
 })
 
 // 登录 / 退出 / 恢复会话 / 切换身份 / 进入或离开公开页时重新同步提醒状态
 watch(
   () => [auth.token, auth.user?.id ?? null, auth.user?.firm_id ?? null, isPublic.value] as const,
-  () => syncPending(),
+  () => {
+    syncPending()
+    syncNotifications()
+  },
 )
 
 watch(
@@ -433,6 +707,9 @@ onBeforeUnmount(() => {
   stopPendingPolling()
   pendingKey = ''
   pendingSeq++
+  stopNotifPolling()
+  notifKey = ''
+  notifSeq++
 })
 
 async function switchIdentity(id: number) {
