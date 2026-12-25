@@ -228,9 +228,6 @@
           <button class="soft" data-testid="open-settings" @click="ui.openSettings('config')">
             Agent 设置 · {{ settings.data?.model || '未配置' }}
           </button>
-          <button v-if="!auth.user?.is_platform_admin" class="primary" data-testid="new-project" @click="startNewProject">
-            ＋ 新建项目
-          </button>
           <button class="soft" data-testid="change-password" @click="pwdOpen = true">修改密码</button>
           <button class="soft" data-testid="logout" @click="logout">退出</button>
         </div>
@@ -855,15 +852,6 @@ async function goMenu(key: string) {
   else if (key === 'ops') await router.push('/ops')
   else if (key === 'wiki') await router.push('/wiki')
   else if (key === 'admin') await router.push('/admin')
-}
-
-async function startNewProject() {
-  try {
-    const draft = await api.post('/projects/chat-drafts', { kind: 'new' })
-    await router.push(`/chat/${draft.id}`)
-  } catch (e) {
-    ElMessage.error(errText(e))
-  }
 }
 
 async function logout() {
