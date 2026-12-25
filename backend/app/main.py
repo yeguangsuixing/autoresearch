@@ -166,6 +166,17 @@ def _notice_worker_once(app: FastAPI) -> None:
             log.info("sent %s stop fallback notice(s)", sent)
     except Exception:  # noqa: BLE001 兜底检查失败不影响其余定时任务
         log.exception("stop fallback check failed")
+    # 定时消息：到点把协调者写的提醒投递回本目标对话；与调度是否启用无关，必须放在 sim_autostart 提前返回之前
+    try:
+        from app.services import scheduled_messages
+
+        with app.state.session_factory() as db:
+            fired = scheduled_messages.fire_due(db)
+            db.commit()
+        if fired:
+            log.info("fired %s scheduled message(s)", fired)
+    except Exception:  # noqa: BLE001 定时消息失败不影响其余定时任务
+        log.exception("scheduled message dispatch failed")
     if not getattr(app.state.settings, "sim_autostart", False):
         # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
         return

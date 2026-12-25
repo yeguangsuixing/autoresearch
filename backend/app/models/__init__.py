@@ -451,6 +451,25 @@ class CoordinatorNotice(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class CoordinatorScheduledMessage(Base):
+    """协调者给自己设的定时提醒：到点由平台在本目标协调者对话里投递一条消息。
+
+    state：待触发 -> 已触发；「仅记录」表示目标已结束，只留痕、不触发回合。
+    新表由 create_all 自动创建，不需要 alembic。
+    """
+
+    __tablename__ = "coordinator_scheduled_messages"
+    id = Column(Integer, primary_key=True)
+    goal_id = Column(Integer, nullable=False, index=True)
+    firm_id = Column(Integer, nullable=False)
+    message = Column(Text, nullable=False)
+    due_at = Column(DateTime, nullable=False, index=True)
+    state = Column(String(20), default="待触发", index=True)
+    created_at = Column(DateTime, default=utcnow)
+    fired_at = Column(DateTime, nullable=True)
+    notice_id = Column(Integer, nullable=True)
+
+
 class GoalChatMessage(Base):
     """用户与目标协调者的对话记录（按目标保存，可随时询问最新进展）。"""
 

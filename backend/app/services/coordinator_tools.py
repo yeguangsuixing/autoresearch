@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.base import local_str
 from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
-from app.services import controls, goals, research_director
+from app.services import controls, goals, research_director, scheduled_messages
 from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
 from app.services.sim import (
@@ -72,6 +72,18 @@ TOOLS = [
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
     _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。协调者可自行判断（问题已解决、资源恢复等）并说明原因；serial 用于定位实验",
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
+    _tool(
+        "schedule_message",
+        "设置一条定时消息（协调者给自己设的提醒）：调用后立即返回、不会等待；到点平台会在本目标协调者对话里发一条以"
+        "「【定时消息】」开头的消息，内容就是 message。适合需要等一段时间再回来决策的场景（观察训练进展、等冷却期结束），"
+        "不要用它做高频轮询（看实验进度用 get_experiments 或等平台事件）。只能设置未来提醒，不能取消；"
+        "目标当前不是「研究中」（已结束）时会被拒绝。",
+        {
+            "delay_seconds": {"type": "integer", "minimum": 30, "maximum": 604800},
+            "message": {"type": "string", "minLength": 1, "maxLength": 2000},
+        },
+        ["delay_seconds", "message"],
+    ),
     _tool(
         "start_experiment",
         "按协调者已确定的方向立即开一个实验（幂等，可跳过总结窗口）。本工具只执行、不生成方向："
@@ -381,6 +393,32 @@ def _release_slot(db, user, goal_id, args, instruction):
     db.commit()
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     return True, f"已解除实验 #{serial} 对应槽位 {exp.slot} 的冻结；后续实验会按并发自动补位", ""
+
+
+SCHEDULE_MIN_SECONDS = 30
+SCHEDULE_MAX_SECONDS = 604800
+SCHEDULE_MESSAGE_MAX_CHARS = 2000
+
+
+def _schedule_message(db, goal, args):
+    """协调者给自己设的定时提醒：只登记不等待，到点由后台任务投递回本目标协调者对话。"""
+    if goal.state != "研究中":
+        raise ValueError(f"目标当前状态为 {goal.state}，只有「研究中」的目标可以设置定时消息")
+    delay = args.get("delay_seconds")
+    if type(delay) is not int or not SCHEDULE_MIN_SECONDS <= delay <= SCHEDULE_MAX_SECONDS:
+        raise ValueError("delay_seconds 须为 30 至 604800 之间的整数秒")
+    message = args.get("message")
+    if not isinstance(message, str) or not 0 < len(message.strip()) <= SCHEDULE_MESSAGE_MAX_CHARS:
+        raise ValueError("message 须为 1 至 2000 字的提醒内容")
+    row = scheduled_messages.schedule(db, goal, message.strip(), delay)
+    db.commit()
+    due_at = local_str(row.due_at) or ""
+    minutes = max(1, int(round(delay / 60)))
+    return (
+        True,
+        f"已设置定时消息：{due_at}（约 {minutes} 分钟后）",
+        json.dumps({"id": row.id, "due_at": due_at, "delay_seconds": delay}, ensure_ascii=False),
+    )
 
 
 @with_goal_lock
@@ -695,6 +733,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "release_slot":
             return _release_slot(db, user, goal_id, args, instruction)
+        if name == "schedule_message":
+            return _schedule_message(db, goal, args)
         if name == "write_plan":
             from app.services import agent as agent_svc
 
