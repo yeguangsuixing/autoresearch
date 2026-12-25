@@ -462,6 +462,8 @@ class GoalChatMessage(Base):
     segments = Column(JSON, nullable=True)  # 有序片段：reasoning / text / tool，按真实发生顺序
     # 用户消息处理状态：queued（排队中）/ running（本轮执行中）/ sent（已送入模型）；空字符串为历史数据
     status = Column(String(20), nullable=False, default="")
+    # 关联的对话轮次（ChatTurn.id）；助手消息用于按轮次查询 LLM 请求日志
+    turn_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -776,3 +778,40 @@ class UserNotification(Base):
     state = Column(String(16), nullable=False, default="unread")    # unread / read / dismissed
     created_at = Column(DateTime, default=utcnow, index=True)
     read_at = Column(DateTime, nullable=True)
+
+
+class LLMRequestLog(Base):
+    """显式 LLM 请求日志（协调者对话 / 目标简报等），记录每次 HTTP 尝试的请求体、响应与耗时。
+
+    scope_type：coordinator（scope_id=goal_id）等；kind：chat / goal_brief。
+    prompt_segments 记录本次提示词各部分的来源说明（每段含 key/label/source/message_index/text/empty/note）。
+    新表由 create_all 自动创建。
+    """
+
+    __tablename__ = "llm_request_logs"
+    __table_args__ = (
+        Index("ix_llm_request_logs_scope", "scope_type", "scope_id", "message_id"),
+        Index("ix_llm_request_logs_turn", "turn_id"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True)
+    scope_type = Column(String(30), nullable=False)
+    scope_id = Column(Integer, nullable=False)
+    kind = Column(String(30), nullable=False, default="chat")
+    message_id = Column(Integer, nullable=True)
+    turn_id = Column(Integer, nullable=True)
+    round_no = Column(Integer, nullable=False, default=1)
+    attempt_no = Column(Integer, nullable=False, default=1)
+    status = Column(String(20), nullable=False, default="running")
+    model = Column(String(120), nullable=False, default="")
+    provider = Column(String(60), nullable=False, default="")
+    base_url = Column(String(300), nullable=False, default="")
+    request_url = Column(String(500), nullable=False, default="")
+    request_headers = Column(JSON, nullable=True)
+    request_body = Column(JSON, nullable=True)
+    prompt_segments = Column(JSON, nullable=True)
+    response_body = Column(JSON, nullable=True)
+    error = Column(Text, nullable=False, default="")
+    duration_ms = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

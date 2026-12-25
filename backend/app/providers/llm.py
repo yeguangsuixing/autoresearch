@@ -75,6 +75,29 @@ def chat_url(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+def redact_headers(headers: dict | None) -> dict:
+    """复制请求头并脱敏凭证类字段（Authorization / api-key / x-api-key）。"""
+    out: dict = {}
+    for key, value in (headers or {}).items():
+        low = str(key).strip().lower()
+        if low in ("authorization", "api-key", "x-api-key"):
+            text = str(value or "")
+            out[key] = "Bearer ***" if text.lower().startswith("bearer ") else "***"
+        else:
+            out[key] = value
+    return out
+
+
+def _emit_observer(observer, event: str, data: dict) -> None:
+    """调用请求观测回调；回调自身异常一律吞掉，绝不影响模型请求。"""
+    if observer is None:
+        return
+    try:
+        observer(event, data)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _error_text(resp: httpx.Response) -> str:
     try:
         data = resp.json()
@@ -207,6 +230,7 @@ class LLMClient:
         temperature: float = 0.4,
         max_tokens: int = 1200,
         response_format: dict | None = None,
+        observer: Callable[[str, dict], None] | None = None,
     ) -> dict:
         payload: dict = {
             "model": self.model,
@@ -222,6 +246,12 @@ class LLMClient:
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
         for attempt in range(self.max_retries + 1):
+            attempt_no = attempt + 1
+            started_at = time.perf_counter()
+            _emit_observer(observer, "attempt_start", {
+                "attempt": attempt_no, "url": url, "headers": redact_headers(self._headers()),
+                "payload": payload, "stream": False,
+            })
             try:
                 resp = self._post(url, payload)
             except httpx.TimeoutException as exc:
@@ -231,15 +261,28 @@ class LLMClient:
             else:
                 if resp.status_code < 400:
                     try:
-                        return self._parse(resp)
+                        parsed = self._parse(resp)
                     except LLMError as exc:
                         last_error = exc
+                    else:
+                        _emit_observer(observer, "attempt_end", {
+                            "attempt": attempt_no, "ok": True, "response": parsed,
+                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                        })
+                        return parsed
                 else:
                     last_error = LLMError(
                         f"HTTP {resp.status_code}：{_error_text(resp)}",
                         status=resp.status_code,
                         retryable=resp.status_code in RETRYABLE_STATUS,
                     )
+            _emit_observer(observer, "attempt_error", {
+                "attempt": attempt_no, "ok": False, "error": last_error.message,
+                "status": getattr(last_error, "status", None),
+                "retryable": bool(getattr(last_error, "retryable", False)),
+                "partial": False,
+                "duration_ms": int((time.perf_counter() - started_at) * 1000),
+            })
             if attempt < self.max_retries and last_error.retryable:
                 if self.backoff_seconds:
                     time.sleep(self.backoff_seconds * (attempt + 1))
@@ -424,6 +467,7 @@ class LLMClient:
         temperature: float = 0.4,
         max_tokens: int = 1200,
         on_empty_retry: Callable[[str, int, int, str], None] | None = None,
+        observer: Callable[[str, dict], None] | None = None,
     ):
         """流式调用（支持 function calling）。
 
@@ -447,9 +491,17 @@ class LLMClient:
         # Count only requests actually made after the first empty completion.
         first_empty: int | None = None
         for attempt in range(self.max_retries + 1):
+            attempt_no = attempt + 1
+            started_at = time.perf_counter()
             if first_empty is not None and on_empty_retry:
                 on_empty_retry("start", attempt - first_empty, self.max_retries - first_empty, "")
             started = False
+            stream_headers = self._headers()
+            stream_headers["Accept"] = "text/event-stream"
+            _emit_observer(observer, "attempt_start", {
+                "attempt": attempt_no, "url": url, "headers": redact_headers(stream_headers),
+                "payload": payload, "stream": True,
+            })
             try:
                 for kind, data in self._stream_once(url, payload):
                     if kind == "reasoning":
@@ -464,6 +516,10 @@ class LLMClient:
                     elif kind == "done":
                         if first_empty is not None and on_empty_retry:
                             on_empty_retry("success", attempt - first_empty, self.max_retries - first_empty, "")
+                        _emit_observer(observer, "attempt_end", {
+                            "attempt": attempt_no, "ok": True, "response": data,
+                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                        })
                         yield "done", data
                 return
             except LLMError as exc:
@@ -472,6 +528,13 @@ class LLMClient:
                 last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
             except httpx.HTTPError as exc:
                 last_error = LLMError(f"网络错误：{exc}", retryable=True)
+            _emit_observer(observer, "attempt_error", {
+                "attempt": attempt_no, "ok": False, "error": last_error.message,
+                "status": getattr(last_error, "status", None),
+                "retryable": bool(getattr(last_error, "retryable", False)),
+                "partial": bool(started),
+                "duration_ms": int((time.perf_counter() - started_at) * 1000),
+            })
             stop = started or attempt >= self.max_retries or not last_error.retryable
             empty = isinstance(last_error, EmptyContentError)
             if empty and first_empty is None:

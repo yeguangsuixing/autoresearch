@@ -122,11 +122,14 @@ def _user_message_target(db, kind: str, target_id: int):
 
 
 def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, text: str, *,
-               resume_turn_id: int | None = None) -> ChatTurn:
+               resume_turn_id: int | None = None, edit_message_id: int | None = None) -> ChatTurn:
     """开始（或恢复）一个轮次，并立即把本轮用户消息落库。
 
     同一目标只允许一个 running 轮次：发现遗留的 running 轮次先标记为 interrupted，
     避免进程崩溃后旧状态永久阻塞新消息。
+
+    edit_message_id（仅 coordinator）：编辑最后一条用户消息并重跑——不插入新用户消息，
+    复用该 GoalChatMessage（更新内容与状态），并以它的 id 作为本轮 user_message_id。
     """
     if kind not in KINDS:
         raise ValueError(f"unknown chat turn kind: {kind}")
@@ -156,14 +159,26 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
             if target is None:
                 raise ValueError(f"chat target {kind}:{target_id} not found")
             message_id = None
+            turn_text = text or ""
             if kind == "coordinator":
-                msg = GoalChatMessage(
-                    firm_id=firm_id, goal_id=target_id, user_id=user_id or target.project.owner_id,
-                    role="user", content=text or "", status="running",
-                )
-                db.add(msg)
-                db.flush()
-                message_id = msg.id
+                if edit_message_id is not None:
+                    msg = db.get(GoalChatMessage, edit_message_id)
+                    if msg is None or msg.goal_id != target_id or msg.role != "user":
+                        raise ValueError(f"chat message {edit_message_id} not editable")
+                    if text:
+                        msg.content = text
+                    else:
+                        turn_text = msg.content or ""
+                    msg.status = "running"
+                    message_id = msg.id
+                else:
+                    msg = GoalChatMessage(
+                        firm_id=firm_id, goal_id=target_id, user_id=user_id or target.project.owner_id,
+                        role="user", content=text or "", status="running",
+                    )
+                    db.add(msg)
+                    db.flush()
+                    message_id = msg.id
             elif kind == "director":
                 msg = ProjectDirectorMessage(
                     firm_id=firm_id, project_id=target_id, user_id=user_id or target.owner_id,
@@ -174,7 +189,7 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                 message_id = msg.id
             turn = ChatTurn(
                 firm_id=firm_id, kind=kind, target_id=target_id, user_id=user_id,
-                status="running", user_text=text or "", user_message_id=message_id,
+                status="running", user_text=turn_text, user_message_id=message_id,
                 started_at=utcnow(), last_seq=0,
             )
             db.add(turn)

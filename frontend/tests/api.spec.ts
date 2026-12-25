@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -340,5 +340,50 @@ describe('api client', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     await expect(streamRequest('/projects/chat-drafts/1/messages/stream', { text: 'hi' }, () => {})).rejects.toBeInstanceOf(ApiError)
+  })
+
+  it('getCoordinatorLlmRequests builds messageId / latest / kind query params', async () => {
+    setToken('tok')
+    const result = { requests: [], active: false }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => result,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getCoordinatorLlmRequests(42, { messageId: 7 })).resolves.toEqual(result)
+    const [url1, init1] = fetchMock.mock.calls[0]
+    expect(url1).toBe('/api/v1/goals/42/coordinator/llm-requests?message_id=7')
+    expect(init1.method).toBe('GET')
+    expect(init1.headers.Authorization).toBe('Bearer tok')
+
+    await getCoordinatorLlmRequests(42, { latest: true })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/goals/42/coordinator/llm-requests?latest=1')
+
+    await getCoordinatorLlmRequests(42, { kind: 'goal_brief' })
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/goals/42/coordinator/llm-requests?kind=goal_brief')
+  })
+
+  it('getCoordinatorLlmRequests encodes query values and handles combined/default params', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ requests: [] }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getCoordinatorLlmRequests(9)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/goals/9/coordinator/llm-requests')
+
+    await getCoordinatorLlmRequests(9, { messageId: 3, latest: true, kind: 'a&b c/d' })
+    const url = fetchMock.mock.calls[1][0] as string
+    expect(url.startsWith('/api/v1/goals/9/coordinator/llm-requests?')).toBe(true)
+    expect(url).toContain('message_id=3')
+    expect(url).toContain('latest=1')
+    expect(url).toContain('kind=a%26b+c%2Fd')
+    expect(url).not.toContain(' ')
   })
 })

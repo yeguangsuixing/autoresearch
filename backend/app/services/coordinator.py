@@ -32,6 +32,7 @@ from app.services import (
     coordinator_tools,
     history_compaction,
     history_summary,
+    llm_trace,
     prompts,
     remote_exec,
     remote_tools,
@@ -416,14 +417,15 @@ def _item_segments(item: tuple) -> list[dict]:
 
 
 def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple],
-                run_fields: dict | None, save_user_messages: bool = True) -> None:
+                run_fields: dict | None, save_user_messages: bool = True,
+                turn_id: int | None = None) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
         if not save_user_messages and role == "user":
             continue
         wdb.add(GoalChatMessage(
             firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content,
-            reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
+            reasoning=reasoning, tools=tools or [], segments=_item_segments(item), turn_id=turn_id,
         ))
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
@@ -458,7 +460,8 @@ def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, go
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id: int, user_id: int,
                    items: list[tuple], run_fields: dict | None = None,
-                   pending_tokens: list[int] | None = None, save_user_messages: bool = True) -> None:
+                   pending_tokens: list[int] | None = None, save_user_messages: bool = True,
+                   turn_id: int | None = None) -> None:
     if not save_user_messages:
         # 用户消息在进入轮次/排队时已落库，这里只保存助手回复，避免重复插入
         items = [item for item in items if _item_fields(item)[0] != "user"]
@@ -484,7 +487,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
     if session_factory is None:
         error = None
         try:
-            _save_items(db, firm_id, goal_id, user_id, items, run_fields, save_user_messages)
+            _save_items(db, firm_id, goal_id, user_id, items, run_fields, save_user_messages, turn_id=turn_id)
         except Exception as exc:  # noqa: BLE001 保留待写消息并通知属主
             error = exc
             log.exception("coordinator chat save failed")
@@ -500,7 +503,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
         for _ in range(120):
             try:
                 with session_factory() as wdb:
-                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields, save_user_messages)
+                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields, save_user_messages, turn_id=turn_id)
                 error = None
                 break
             except OperationalError as exc:
@@ -1198,9 +1201,13 @@ def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> N
 
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
                 drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None,
-                user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None):
+                user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None,
+                turn_id: int | None = None, message_id: int | None = None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
-    claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。"""
+    claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。
+
+    turn_id / message_id 用于把本轮助手消息关联到 ChatTurn 与用户消息，并把每次 LLM
+    请求（含重试、多轮工具调用）写入 llm_request_logs。"""
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
     project = goal.project
     owner_id = project.owner_id
@@ -1287,7 +1294,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
             items=[("user", t, []) for t in user_texts]
             + [("assistant", answer, [], "", offline_segments)],
-            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            pending_tokens=pending_tokens, save_user_messages=save_user_messages, turn_id=turn_id,
         )
         yield {
             "type": "done",
@@ -1330,6 +1337,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     ]
     if resume and resume.get("has_output"):
         messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
+    initial_message_count = len(messages)
+    stored_summary = history_compaction.load_summary(db, "coordinator", gid)
+    stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
     tools = CHAT_TOOLS
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
@@ -1377,8 +1387,18 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
+            prompt_segments = llm_trace.build_coordinator_prompt_segments(
+                messages=messages, system_text=system_text, ctx=ctx, tools=tools, history=history,
+                compaction_summary=stored_summary_text, initial_count=initial_message_count,
+            )
+            recorder = llm_trace.RequestRecorder(
+                session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,
+                kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
+                prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
+            )
             for kind, payload in client.chat_stream(
-                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out
+                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
+                observer=recorder.observer,
             ):
                 if kind == "reasoning":
                     round_reasoning += payload
@@ -1490,6 +1510,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
                             },
                             pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+                            turn_id=turn_id,
                         )
                         yield {"type": "question", **pending}
                         yield {
@@ -1550,7 +1571,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                            "tools": tools_used, "rounds": rounds},
                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
             },
-            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            pending_tokens=pending_tokens, save_user_messages=save_user_messages, turn_id=turn_id,
         )
         stopped_msg = {"id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
                        "tools": tools_used, "segments": _copy_segments(stopped_segments),
@@ -1571,6 +1592,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
             items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            turn_id=turn_id,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -1591,6 +1613,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         items=[("user", t, []) for t in user_texts]
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
         run_fields=run_fields, pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+        turn_id=turn_id,
     )
     yield {
         "type": "done",

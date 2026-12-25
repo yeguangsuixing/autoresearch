@@ -15,6 +15,7 @@ vi.mock('../src/api/client', () => ({
   compactCoordinator: vi.fn(),
   compactDirector: vi.fn(),
   getCoordinatorSummary: vi.fn(),
+  getCoordinatorLlmRequests: vi.fn(),
   getDirectorSummary: vi.fn(),
   exportCoordinatorChat: vi.fn(),
   exportDirectorChat: vi.fn(),

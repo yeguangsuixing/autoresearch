@@ -8,6 +8,7 @@ vi.mock('../src/api/client', () => ({
   streamRequest: vi.fn(),
   compactDirector: vi.fn(),
   getCoordinatorSummary: vi.fn(),
+  getCoordinatorLlmRequests: vi.fn(),
   getDirectorSummary: vi.fn(),
   compactCoordinator: vi.fn(),
   getToken: vi.fn(() => ''),

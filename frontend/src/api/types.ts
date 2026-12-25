@@ -1409,3 +1409,46 @@ export interface SystemDatabaseInfo {
   /** 当前连接的库名，如 orbit */
   database: string
 }
+
+/* ---------- 协调者 LLM 请求记录（GET /goals/{id}/coordinator/llm-requests） ---------- */
+
+/** Prompt 分段来源：system_prompt / context / tools / history / user / compaction */
+export interface LlmPromptSegment {
+  key: string
+  label: string
+  source?: string
+  message_index?: number | null
+  text: string
+  empty: boolean
+  note?: string
+}
+
+/** 单次 LLM 请求记录（含请求头/请求体/Prompt 分段/响应/错误与重试序号） */
+export interface LlmRequestLog {
+  id: number
+  kind: string
+  message_id: number | null
+  turn_id: number | null
+  round_no: number
+  attempt_no: number
+  status: 'running' | 'success' | 'error' | string
+  model: string
+  provider: string
+  base_url: string
+  request_url: string
+  request_headers: Record<string, string> | null
+  request_body: any
+  prompt_segments: LlmPromptSegment[] | null
+  response_body: any
+  error: string
+  duration_ms: number
+  created_at: string
+}
+
+/** GET /goals/{id}/coordinator/llm-requests 响应 */
+export interface LlmRequestsResult {
+  requests: LlmRequestLog[]
+  turn_id?: number | null
+  message_id?: number | null
+  active?: boolean
+}

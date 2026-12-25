@@ -5,6 +5,7 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  LlmRequestsResult,
   PendingQuestionsResult,
   Project,
   ProjectContract,
@@ -283,6 +284,26 @@ export function getCoordinatorSummary(goalId: number): Promise<ChatSummaryInfo> 
 /** 获取项目研究总监对话当前的滚动压缩摘要 */
 export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> {
   return api.get<ChatSummaryInfo>(`/projects/${projectId}/director-chat/summary`)
+}
+
+/* ---------- 协调者 LLM 请求记录 API ---------- */
+
+/**
+ * 查询目标协调者的 LLM 请求记录。
+ * - messageId：某条消息对应的全部请求（含多轮/重试）
+ * - latest：最近一轮/进行中的请求（用于流式气泡）
+ * - kind：按请求类型筛选（如 goal_brief 首轮目标简报生成）
+ */
+export function getCoordinatorLlmRequests(
+  goalId: number,
+  params: { messageId?: number; latest?: boolean; kind?: string } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  if (params.kind) qs.set('kind', params.kind)
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
 }
 
 /** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */

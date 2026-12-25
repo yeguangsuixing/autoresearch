@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db, require_firm_admin, require_platform_admin, user_from_token
@@ -21,10 +21,12 @@ from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import (
     AgentConfig,
     AuditLog,
+    ChatTurn,
     ConversationDraft,
     Firm,
     Goal,
     GoalChatMessage,
+    LLMRequestLog,
     Project,
     ProjectDirectorMessage,
     TrainingEnv,
@@ -1503,6 +1505,85 @@ def coordinator_summary(
     return history_compaction.summary_view(db, "coordinator", goal.id)
 
 
+@router.get("/goals/{goal_id}/coordinator/llm-requests")
+def coordinator_llm_requests(
+    goal_id: int,
+    message_id: int | None = None,
+    latest: int = 0,
+    kind: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询协调者对话 / 目标简报的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+
+    - kind 指定时（如 goal_brief）按类型返回该目标全部日志（「首轮请求」目标简报）。
+    - message_id 指定时：用户消息按其 id（或所属轮次）取日志；助手消息按其 turn_id（或上一条
+      用户消息所属轮次）取日志。
+    - 否则返回最新一轮对话（latest / 默认）的请求日志。
+    """
+    from app.services import llm_trace
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    hub_active = chat_runtime.hub.is_active(("coordinator", goal.id))
+    if kind:
+        requests = llm_trace.list_requests(db, scope_type="coordinator", scope_id=goal.id, kind=kind)
+        return {"requests": requests, "turn_id": None, "message_id": None, "active": False}
+    if message_id is not None:
+        msg = db.get(GoalChatMessage, message_id)
+        if msg is None or msg.goal_id != goal.id:
+            raise HTTPException(status_code=404, detail="消息不存在")
+        turn_id = None
+        requests: list[dict] = []
+        if msg.role == "user":
+            requests = llm_trace.list_requests(
+                db, scope_type="coordinator", scope_id=goal.id, kind="chat", message_id=msg.id,
+            )
+            if requests:
+                turn_id = next((r.get("turn_id") for r in requests if r.get("turn_id")), None)
+            else:
+                turn = db.scalar(
+                    select(ChatTurn).where(
+                        ChatTurn.kind == "coordinator", ChatTurn.target_id == goal.id,
+                        ChatTurn.user_message_id == msg.id,
+                    ).order_by(ChatTurn.id.desc()).limit(1)
+                )
+                if turn is not None:
+                    turn_id = turn.id
+                    requests = llm_trace.list_requests(
+                        db, scope_type="coordinator", scope_id=goal.id, kind="chat", turn_id=turn.id,
+                    )
+        else:
+            turn_id = msg.turn_id
+            if turn_id is None:
+                prev_user_id = db.scalar(
+                    select(func.max(GoalChatMessage.id)).where(
+                        GoalChatMessage.goal_id == goal.id, GoalChatMessage.role == "user",
+                        GoalChatMessage.id < msg.id,
+                    )
+                )
+                if prev_user_id is not None:
+                    turn = db.scalar(
+                        select(ChatTurn).where(
+                            ChatTurn.kind == "coordinator", ChatTurn.target_id == goal.id,
+                            ChatTurn.user_message_id == prev_user_id,
+                        ).order_by(ChatTurn.id.desc()).limit(1)
+                    )
+                    turn_id = turn.id if turn is not None else None
+            if turn_id is not None:
+                requests = llm_trace.list_requests(
+                    db, scope_type="coordinator", scope_id=goal.id, kind="chat", turn_id=turn_id,
+                )
+        active = hub_active or any(r.get("status") == "running" for r in requests)
+        return {"requests": requests, "turn_id": turn_id, "message_id": msg.id, "active": active}
+    data = llm_trace.latest_turn_requests(db, scope_type="coordinator", scope_id=goal.id, kind="chat")
+    requests = data.get("requests") or []
+    active = hub_active or any(r.get("status") == "running" for r in requests)
+    return {
+        "requests": requests, "turn_id": data.get("turn_id"),
+        "message_id": data.get("message_id"), "active": active,
+    }
+
+
 @router.get("/goals/{goal_id}/coordinator/messages")
 def coordinator_messages(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import coordinator as coord_svc
@@ -1630,6 +1711,76 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
         ("coordinator", goal.id), chat_runtime.coordinator_turn, ctx,
         lambda: chat_runtime.coordinator_initial_params(goal.id, text),
         enqueue_text=text,
+    )
+    return chat_runtime.sse_response(rt)
+
+
+@router.post("/goals/{goal_id}/coordinator/messages/{message_id}/edit-resend")
+def coordinator_message_edit_resend(
+    goal_id: int, message_id: int, body: MessageBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """编辑最后一条用户消息并重新生成：更新内容、删除其后的助手回复与旧请求日志，再启动新一轮。"""
+    from app.services import agent as agent_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    msg = db.get(GoalChatMessage, message_id)
+    if msg is None or msg.goal_id != goal.id:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    if msg.role != "user":
+        raise HTTPException(status_code=422, detail="仅支持编辑用户消息")
+    active_rt = chat_runtime.hub.get(("coordinator", goal.id))
+    if active_rt is not None and not active_rt.is_closed():
+        raise HTTPException(status_code=409, detail="正在生成中，无法编辑")
+    later_user = db.scalar(
+        select(GoalChatMessage.id).where(
+            GoalChatMessage.goal_id == goal.id, GoalChatMessage.role == "user",
+            GoalChatMessage.id > msg.id,
+        ).limit(1)
+    )
+    if later_user is not None:
+        raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.agent_roles_enabled(settings):
+        cfg = agent_svc._cfg(db, user.id)
+        missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+        if missing:
+            raise HTTPException(status_code=409, detail=missing)
+    msg.content = text
+    msg.status = "running"
+    db.execute(
+        delete(GoalChatMessage).where(
+            GoalChatMessage.goal_id == goal.id, GoalChatMessage.id > msg.id,
+            GoalChatMessage.role != "user",
+        )
+    )
+    turn_ids = list(db.scalars(
+        select(ChatTurn.id).where(
+            ChatTurn.kind == "coordinator", ChatTurn.target_id == goal.id,
+            ChatTurn.user_message_id == msg.id,
+        )
+    ).all())
+    log_filters = [LLMRequestLog.message_id == msg.id]
+    if turn_ids:
+        log_filters.append(LLMRequestLog.turn_id.in_(turn_ids))
+    db.execute(
+        delete(LLMRequestLog).where(
+            LLMRequestLog.scope_type == "coordinator", LLMRequestLog.scope_id == goal.id,
+            LLMRequestLog.kind == "chat", or_(*log_filters),
+        )
+    )
+    db.commit()
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, _action = chat_runtime.hub.submit_or_enqueue(
+        ("coordinator", goal.id), chat_runtime.coordinator_turn, ctx,
+        lambda: {"text": text, "tokens": [], "edit_message_id": msg.id},
     )
     return chat_runtime.sse_response(rt)
 

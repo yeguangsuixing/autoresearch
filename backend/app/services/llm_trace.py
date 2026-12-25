@@ -1,0 +1,580 @@
+"""显式 LLM 请求日志：记录每次模型 HTTP 尝试的请求体、响应、耗时与提示词出处。
+
+- ``RequestRecorder``：作为 ``LLMClient.chat / chat_stream`` 的 ``observer`` 回调，把
+  attempt_start / attempt_end / attempt_error 事件写入 ``llm_request_logs``。每次写入
+  使用独立短事务（优先 ``session_factory()``，否则复用传入的 ``db`` 并提交），遇到
+  SQLite 锁冲突最多重试 3 次；任何异常只记日志，绝不影响模型请求与对话主流程。
+- ``MemoryRecorder``：用于目标简报同步生成路径（写库前目标行尚不存在），把事件缓存在
+  内存，待目标落库后由 ``replay_memory_trace`` 一次写入。
+- ``list_requests`` / ``latest_turn_requests``：按作用域 / 消息 / 轮次读取日志。
+- prompt segment 构造器：解释送入模型的每一部分提示词来自哪里。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+
+from app.db.base import local_str, utcnow
+from app.models import ChatTurn, LLMRequestLog
+from app.providers.llm import redact_headers  # noqa: F401  对外导出，便于测试与调用方脱敏
+
+log = logging.getLogger("orbit")
+
+SEGMENT_TEXT_LIMIT = 4000
+EMPTY_SEGMENT_TEXT = "（空）"
+EMPTY_SEGMENT = "（空）"
+
+_SCOPE_TO_TURN_KIND = {"coordinator": "coordinator", "director": "director"}
+
+
+def _jsonable(value):
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return {}
+
+
+def _clip_text(text: str, limit: int = SEGMENT_TEXT_LIMIT) -> str:
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n…（已截断）"
+
+
+def _is_empty_value(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) == 0
+    return False
+
+
+def _pretty_json(value) -> str:
+    if _is_empty_value(value):
+        return EMPTY_SEGMENT_TEXT
+    if isinstance(value, str):
+        return value
+    try:
+        text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except Exception:  # noqa: BLE001
+        text = str(value)
+    return _clip_text(text)
+
+
+def _segment(key: str, label: str, source: str, message_index, text: str, empty: bool, note: str) -> dict:
+    return {
+        "key": key,
+        "label": label,
+        "source": source,
+        "message_index": message_index,
+        "text": text,
+        "empty": bool(empty),
+        "note": note,
+    }
+
+
+# ---------- 请求记录器 ----------
+class RequestRecorder:
+    """把 LLMClient 的 observer 事件写成 ``LLMRequestLog`` 行。"""
+
+    def __init__(
+        self, session_factory=None, db=None, *, firm_id=None, scope_type: str, scope_id: int | None,
+        kind: str = "chat", message_id: int | None = None, turn_id: int | None = None,
+        round_no: int = 1, prompt_segments=None, model: str = "", provider: str = "",
+        base_url: str = "", commit: bool = True,
+    ):
+        self.session_factory = session_factory
+        self.db = db
+        self.firm_id = firm_id
+        self.scope_type = str(scope_type or "")
+        self.scope_id = scope_id
+        self.kind = str(kind or "chat")
+        self.message_id = message_id
+        self.turn_id = turn_id
+        self.round_no = int(round_no or 1)
+        self.prompt_segments = _jsonable(prompt_segments or [])
+        self.model = str(model or "")[:120]
+        self.provider = str(provider or "")[:60]
+        self.base_url = str(base_url or "")[:300]
+        self.commit = bool(commit)
+        self._rows: dict[int, int] = {}
+        self._lock = threading.Lock()
+
+    # ----- 写入 -----
+    def _write(self, fn):
+        if self.session_factory is None and self.db is None:
+            return None
+        for attempt in range(3):
+            try:
+                if self.session_factory is not None:
+                    with self.session_factory() as db:
+                        result = fn(db)
+                        if self.commit:
+                            db.commit()
+                        else:
+                            db.flush()
+                        return result
+                result = fn(self.db)
+                if self.commit:
+                    self.db.commit()
+                else:
+                    self.db.flush()
+                return result
+            except OperationalError as exc:
+                msg = str(exc).lower()
+                self._safe_rollback()
+                if attempt < 2 and ("locked" in msg or "busy" in msg):
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                log.warning("write llm request log failed (scope %s:%s)", self.scope_type, self.scope_id, exc_info=True)
+                return None
+            except Exception:  # noqa: BLE001 日志写入失败绝不影响主流程
+                self._safe_rollback()
+                log.warning("write llm request log failed (scope %s:%s)", self.scope_type, self.scope_id, exc_info=True)
+                return None
+        return None
+
+    def _safe_rollback(self) -> None:
+        if self.session_factory is not None or self.db is None:
+            return
+        try:
+            self.db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_start(self, data: dict) -> None:
+        if self.scope_id is None:
+            return
+        attempt = int(data.get("attempt") or 1)
+        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+        headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+        now = utcnow()
+
+        def write(db):
+            row = LLMRequestLog(
+                firm_id=self.firm_id,
+                scope_type=self.scope_type[:30],
+                scope_id=int(self.scope_id),
+                kind=self.kind[:30],
+                message_id=self.message_id,
+                turn_id=self.turn_id,
+                round_no=self.round_no,
+                attempt_no=attempt,
+                status="running",
+                model=self.model,
+                provider=self.provider,
+                base_url=self.base_url,
+                request_url=str(data.get("url") or "")[:500],
+                request_headers=redact_headers(_jsonable(headers)),
+                request_body=_jsonable(payload),
+                prompt_segments=self.prompt_segments,
+                response_body=None,
+                error="",
+                duration_ms=0,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(row)
+            db.flush()
+            return row.id
+
+        row_id = self._write(write)
+        if row_id is not None:
+            with self._lock:
+                self._rows[attempt] = int(row_id)
+
+    def _row_id(self, data: dict) -> int | None:
+        attempt = int(data.get("attempt") or 1)
+        with self._lock:
+            return self._rows.get(attempt)
+
+    def _on_end(self, data: dict) -> None:
+        row_id = self._row_id(data)
+        if row_id is None:
+            return
+        response = data.get("response") if data.get("response") is not None else {}
+        duration = int(data.get("duration_ms") or 0)
+
+        def write(db):
+            row = db.get(LLMRequestLog, row_id)
+            if row is None:
+                return None
+            row.status = "success"
+            row.response_body = _jsonable(response)
+            row.duration_ms = duration
+            row.error = ""
+            row.updated_at = utcnow()
+            return True
+
+        self._write(write)
+
+    def _on_error(self, data: dict) -> None:
+        row_id = self._row_id(data)
+        if row_id is None:
+            return
+        duration = int(data.get("duration_ms") or 0)
+        error_text = str(data.get("error") or "")[:4000]
+        response = {"partial": bool(data.get("partial", False)), "status": data.get("status")}
+
+        def write(db):
+            row = db.get(LLMRequestLog, row_id)
+            if row is None:
+                return None
+            row.status = "error"
+            row.error = error_text
+            row.response_body = _jsonable(response)
+            row.duration_ms = duration
+            row.updated_at = utcnow()
+            return True
+
+        self._write(write)
+
+    def observer(self, event: str, data: dict) -> None:
+        """LLMClient 观测回调入口；内部任何异常都不外抛。"""
+        try:
+            if not isinstance(data, dict):
+                return
+            if event == "attempt_start":
+                self._on_start(data)
+            elif event == "attempt_end":
+                self._on_end(data)
+            elif event == "attempt_error":
+                self._on_error(data)
+        except Exception:  # noqa: BLE001
+            log.warning("llm trace observer failed (%s)", event, exc_info=True)
+
+
+class MemoryRecorder:
+    """内存缓冲版观测器：目标尚未落库时暂存事件，稍后由 replay_memory_trace 写入。"""
+
+    def __init__(self, *, prompt_segments=None, model: str = "", provider: str = "", base_url: str = ""):
+        self.prompt_segments = _jsonable(prompt_segments or [])
+        self.model = str(model or "")
+        self.provider = str(provider or "")
+        self.base_url = str(base_url or "")
+        self.events: list[dict] = []
+        self._lock = threading.Lock()
+
+    def observer(self, event: str, data: dict) -> None:
+        try:
+            item = {"event": str(event), "data": _jsonable(data if isinstance(data, dict) else {})}
+            with self._lock:
+                self.events.append(item)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def as_trace(self) -> dict:
+        with self._lock:
+            events = [dict(e) for e in self.events]
+        return {
+            "events": events,
+            "prompt_segments": list(self.prompt_segments or []),
+            "model": self.model,
+            "provider": self.provider,
+            "base_url": self.base_url,
+        }
+
+
+def replay_memory_trace(
+    trace: dict | None, *, session_factory=None, db=None, firm_id=None, scope_type: str,
+    scope_id: int | None, kind: str = "chat", message_id: int | None = None,
+    turn_id: int | None = None, round_no: int = 1, commit: bool = True,
+) -> int:
+    """把 MemoryRecorder 缓存的事件按原顺序写入 ``llm_request_logs``，返回写入的请求数。"""
+    if not isinstance(trace, dict) or not scope_id:
+        return 0
+    rec = RequestRecorder(
+        session_factory, db, firm_id=firm_id, scope_type=scope_type, scope_id=scope_id, kind=kind,
+        message_id=message_id, turn_id=turn_id, round_no=round_no,
+        prompt_segments=trace.get("prompt_segments") or [], model=trace.get("model") or "",
+        provider=trace.get("provider") or "", base_url=trace.get("base_url") or "", commit=commit,
+    )
+    for item in trace.get("events") or []:
+        if isinstance(item, dict):
+            rec.observer(str(item.get("event") or ""), item.get("data") or {})
+    return len(rec._rows)
+
+
+# ---------- 查询 ----------
+def _dto(row: LLMRequestLog) -> dict:
+    return {
+        "id": row.id,
+        "kind": row.kind or "",
+        "message_id": row.message_id,
+        "turn_id": row.turn_id,
+        "round_no": int(row.round_no or 1),
+        "attempt_no": int(row.attempt_no or 1),
+        "status": row.status or "",
+        "model": row.model or "",
+        "provider": row.provider or "",
+        "base_url": row.base_url or "",
+        "request_url": row.request_url or "",
+        "request_headers": row.request_headers if row.request_headers is not None else {},
+        "request_body": row.request_body if row.request_body is not None else {},
+        "prompt_segments": row.prompt_segments if row.prompt_segments is not None else [],
+        "response_body": row.response_body if row.response_body is not None else {},
+        "error": row.error or "",
+        "duration_ms": int(row.duration_ms or 0),
+        "created_at": local_str(row.created_at) or "",
+    }
+
+
+def list_requests(
+    db, *, scope_type: str, scope_id: int, kind: str | None = None,
+    message_id: int | None = None, turn_id: int | None = None,
+) -> list[dict]:
+    """查询某作用域下的请求日志，按 (round_no, attempt_no, id) 排序。"""
+    if db is None or not scope_type or scope_id is None:
+        return []
+    try:
+        stmt = select(LLMRequestLog).where(
+            LLMRequestLog.scope_type == str(scope_type), LLMRequestLog.scope_id == int(scope_id),
+        )
+        if kind:
+            stmt = stmt.where(LLMRequestLog.kind == str(kind))
+        if message_id is not None:
+            stmt = stmt.where(LLMRequestLog.message_id == int(message_id))
+        if turn_id is not None:
+            stmt = stmt.where(LLMRequestLog.turn_id == int(turn_id))
+        stmt = stmt.order_by(LLMRequestLog.round_no, LLMRequestLog.attempt_no, LLMRequestLog.id)
+        rows = db.scalars(stmt).all()
+        return [_dto(r) for r in rows]
+    except Exception:  # noqa: BLE001 日志读取失败按空结果处理
+        log.warning("list llm request logs failed (%s %s)", scope_type, scope_id, exc_info=True)
+        return []
+
+
+def latest_turn_requests(db, *, scope_type: str, scope_id: int, kind: str = "chat") -> dict:
+    """最新一轮对话的请求日志：先找最新 ChatTurn，再按其 turn_id 取日志；不存在时回退到最新日志。"""
+    if db is None or not scope_type or scope_id is None:
+        return {"turn_id": None, "message_id": None, "requests": []}
+    turn_kind = _SCOPE_TO_TURN_KIND.get(str(scope_type))
+    turn = None
+    try:
+        if turn_kind:
+            turn = db.scalar(
+                select(ChatTurn)
+                .where(ChatTurn.kind == turn_kind, ChatTurn.target_id == int(scope_id))
+                .order_by(ChatTurn.id.desc())
+                .limit(1)
+            )
+    except Exception:  # noqa: BLE001
+        turn = None
+    if turn is not None:
+        requests = list_requests(db, scope_type=scope_type, scope_id=scope_id, kind=kind, turn_id=turn.id)
+        return {"turn_id": turn.id, "message_id": turn.user_message_id, "requests": requests}
+    fallback_turn_id = None
+    try:
+        fallback_turn_id = db.scalar(
+            select(LLMRequestLog.turn_id)
+            .where(
+                LLMRequestLog.scope_type == str(scope_type),
+                LLMRequestLog.scope_id == int(scope_id),
+                LLMRequestLog.kind == str(kind),
+                LLMRequestLog.turn_id.isnot(None),
+            )
+            .order_by(LLMRequestLog.id.desc())
+            .limit(1)
+        )
+    except Exception:  # noqa: BLE001
+        fallback_turn_id = None
+    if fallback_turn_id is not None:
+        requests = list_requests(db, scope_type=scope_type, scope_id=scope_id, kind=kind, turn_id=fallback_turn_id)
+        return {"turn_id": fallback_turn_id, "message_id": None, "requests": requests}
+    return {"turn_id": None, "message_id": None, "requests": []}
+
+
+# ---------- 提示词分段出处 ----------
+COORDINATOR_CONTEXT_SECTIONS = [
+    ("goal", "目标信息", "目标", "来自目标的最新状态信息"),
+    ("guidance", "方向指导（人工指导）", None, "来自目标的方向指导"),
+    ("strategy", "研究战略（模型训练专家，只读）", "模型训练专家战略", "项目级模型训练专家生成的研究战略（只读）"),
+    ("plan", "本目标计划（协调者维护）", "本目标计划", "协调者维护的本目标计划"),
+    ("in_progress", "在途实验", "在途实验", "当前正在运行的实验"),
+    ("recent", "最近完成实验", "最近完成", "最近完成实验的明细"),
+    ("history_summary", "全部历史实验总结", "全部历史实验总结", "全部已完成实验的经验总结"),
+    ("knowledge", "知识库（最新）", "知识库（最新）", "最新知识条目"),
+    ("logs", "最新日志", "最新日志", "目标最新日志"),
+    ("environment", "运行环境", "环境", "训练环境与测试环境信息"),
+    ("last_stop", "最近一次用户停止", "最近一次用户停止", "用户最近一次停止本轮的原因"),
+]
+_COORDINATOR_HANDLED_KEYS = {src for _key, _label, src, _note in COORDINATOR_CONTEXT_SECTIONS if src}
+
+
+def _tool_summary_lines(tools) -> list[str]:
+    lines: list[str] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        desc = str(fn.get("description") or "").strip().replace("\n", " ")
+        if len(desc) > 300:
+            desc = desc[:300] + "…"
+        lines.append(f"- {name}: {desc}" if desc else f"- {name}")
+    return lines
+
+
+def build_coordinator_prompt_segments(
+    *, messages: list[dict], system_text: str, ctx: dict | None, tools=None, history=None,
+    compaction_summary: str = "", initial_count: int | None = None,
+) -> list[dict]:
+    """构造协调者本轮提示词各部分的来源说明（与请求体中的实际内容对应）。"""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0, system_text,
+        not system_text.strip(), "来自个人 Agent 设置的系统规则与场景模板",
+    ))
+
+    goal_ctx = ctx.get("目标") if isinstance(ctx.get("目标"), dict) else {}
+    for key, label, src_key, note in COORDINATOR_CONTEXT_SECTIONS:
+        if key == "guidance":
+            value = goal_ctx.get("人工指导") if isinstance(goal_ctx, dict) else ""
+            text = str(value or "").strip()
+            segments.append(_segment(
+                "guidance", label, "context", 1, text if text else EMPTY_SEGMENT_TEXT,
+                not text, note,
+            ))
+            continue
+        if src_key is None:
+            continue
+        if key == "last_stop" and src_key not in ctx:
+            continue
+        value = ctx.get(src_key)
+        empty = _is_empty_value(value)
+        segments.append(_segment(key, label, "context", 1, _pretty_json(value), empty, note))
+
+    remaining = {k: v for k, v in ctx.items() if k not in _COORDINATOR_HANDLED_KEYS}
+    if remaining:
+        segments.append(_segment(
+            "context_other", "其他上下文", "context", 1, _pretty_json(remaining),
+            _is_empty_value(remaining), "上下文中未归类的其余字段",
+        ))
+
+    summary_text = str(compaction_summary or "").strip()
+    segments.append(_segment(
+        "compaction_summary", "历史对话压缩摘要", "compaction", None,
+        summary_text if summary_text else EMPTY_SEGMENT_TEXT, not summary_text,
+        "较早消息已被压缩为摘要",
+    ))
+
+    history_list = [m for m in (history or []) if isinstance(m, dict)]
+    history_lines: list[str] = []
+    for msg in history_list:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        if len(content) > 500:
+            content = content[:500] + "…"
+        history_lines.append(f"{role}: {content}")
+    history_text = _clip_text("\n".join(history_lines)) if history_lines else EMPTY_SEGMENT_TEXT
+    segments.append(_segment(
+        "history", "历史对话", "history", None, history_text, not history_lines,
+        f"共 {len(history_list)} 条历史消息，见请求体 messages",
+    ))
+
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
+    user_index = None
+    user_text = ""
+    for idx in range(len(msg_list) - 1, -1, -1):
+        if str(msg_list[idx].get("role") or "") == "user":
+            user_index = idx
+            user_text = str(msg_list[idx].get("content") or "")
+            break
+    segments.append(_segment(
+        "user_message", "本轮用户消息", "user", user_index, user_text,
+        not user_text.strip(), "用户在界面输入的本轮消息",
+    ))
+
+    tool_lines = _tool_summary_lines(tools)
+    tool_count = len(tool_lines)
+    segments.append(_segment(
+        "tools", "Tool 定义", "tools", None,
+        _clip_text("\n".join(tool_lines)) if tool_lines else EMPTY_SEGMENT_TEXT,
+        not tool_lines, f"共 {tool_count} 个工具，完整 JSON Schema 见请求体 tools",
+    ))
+
+    if initial_count is not None and len(msg_list) > int(initial_count):
+        appended = [
+            m for m in msg_list[int(initial_count):]
+            if str(m.get("role") or "") == "tool"
+        ]
+        if appended:
+            result_lines: list[str] = []
+            for msg in appended:
+                name = str(msg.get("name") or "tool")
+                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                if len(content) > 600:
+                    content = content[:600] + "…"
+                result_lines.append(f"- {name}: {content}")
+            segments.append(_segment(
+                "tool_results", "本轮工具调用与返回", "tool_results", None,
+                _clip_text("\n".join(result_lines)), False,
+                f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
+            ))
+    return segments
+
+
+BRIEF_CONTEXT_LABELS = {
+    "项目": ("project", "项目信息"),
+    "项目档案": ("project_profile", "项目档案"),
+    "目标": ("goal", "目标信息"),
+    "指标": ("metrics", "指标"),
+    "阈值": ("thresholds", "目标阈值"),
+    "当前基线": ("baseline", "当前基线"),
+    "测试": ("tests", "测试集"),
+    "并发": ("concurrency", "并发"),
+    "设备": ("devices", "设备"),
+    "数据版本": ("dataset_version", "数据版本"),
+    "项目类型": ("project_type", "项目类型"),
+    "目标条件": ("conditions", "目标条件"),
+    "测试集类型": ("test_kinds", "测试集类型"),
+    "方向指导": ("guidance", "方向指导（人工指导）"),
+    "人工指导": ("guidance", "方向指导（人工指导）"),
+    "研究战略": ("strategy", "研究战略（模型训练专家，只读）"),
+    "模型训练专家战略": ("strategy", "研究战略（模型训练专家，只读）"),
+    "本计划": ("plan", "本目标计划（协调者维护）"),
+    "本目标计划": ("plan", "本目标计划（协调者维护）"),
+}
+
+
+def build_goal_brief_prompt_segments(
+    *, system_text: str, scene_template: str, ctx: dict | None, instruction: str,
+) -> list[dict]:
+    """构造目标简报（首轮请求）的提示词来源说明。"""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0, system_text,
+        not system_text.strip(), "来自个人 Agent 设置的系统规则与目标定义助手说明",
+    ))
+    template_text = str(scene_template or "")
+    segments.append(_segment(
+        "scene_template", "场景模板：目标简报", "scene_template", 1, template_text,
+        not template_text.strip(), "来自个人 Agent 设置的目标简报场景模板",
+    ))
+    for key, value in ctx.items():
+        mapped = BRIEF_CONTEXT_LABELS.get(str(key))
+        seg_key, label = mapped if mapped else (f"ctx_{key}", str(key))
+        empty = _is_empty_value(value)
+        segments.append(_segment(
+            seg_key, label, "context", 1, _pretty_json(value), empty, "目标简报上下文（仅作数据）",
+        ))
+    instr_text = str(instruction or "")
+    segments.append(_segment(
+        "user_instruction", "输出要求", "user", 1, instr_text,
+        not instr_text.strip(), "要求模型输出的目标简报格式与内容要点",
+    ))
+    return segments

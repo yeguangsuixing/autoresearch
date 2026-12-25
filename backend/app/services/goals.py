@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import inspect
 import logging
 import math
 import threading
@@ -360,8 +361,20 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
         held=[], from_goal_id=(previous.id if previous else None), brief=final_brief,
     )
+    trace = None
+    if isinstance(brief_run, dict):
+        brief_run = dict(brief_run)
+        trace = brief_run.pop("_llm_trace", None)
     db.add(goal)
     db.flush()
+    if trace:
+        from app.services import llm_trace as llm_trace_svc
+
+        # 目标行已落库（flush 得到 goal.id）：把同步简报的 LLM 请求事件写入 llm_request_logs
+        llm_trace_svc.replay_memory_trace(
+            trace, db=db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=goal.id,
+            kind="goal_brief", commit=False,
+        )
     if brief_run is not None:
         db.add(AgentRun(firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id, **brief_run))
     if previous:
@@ -407,6 +420,23 @@ def goal_brief_status(goal_id: int, db: Session | None = None) -> dict:
         "brief": (job.get("brief") or "") or brief,
         "finished": bool(job.get("done")),
     }
+
+
+def _call_generate_goal_brief(fn, db, author, ctx, *, settings, transport, firm_id: int, goal_id: int):
+    """调用 generate_goal_brief；测试替身若仍是旧签名（不接受 firm_id/goal_id）则按旧参数调用。"""
+    kwargs = {"settings": settings, "transport": transport}
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = bool(params) and (
+            "firm_id" in params or "goal_id" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        kwargs["firm_id"] = firm_id
+        kwargs["goal_id"] = goal_id
+    return fn(db, author, ctx, **kwargs)
 
 
 def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, transport=None) -> dict:
@@ -455,7 +485,10 @@ def generate_goal_brief_async(app_state, user: User, goal_id: int, settings, tra
                 author = db2.get(User, user_id)
                 ctx = _goal_brief_ctx(db2, goal)
                 try:
-                    brief, run_fields = agent_svc.generate_goal_brief(db2, author, ctx, settings=settings, transport=transport)
+                    brief, run_fields = _call_generate_goal_brief(
+                        agent_svc.generate_goal_brief, db2, author, ctx, settings=settings,
+                        transport=transport, firm_id=goal.firm_id, goal_id=goal.id,
+                    )
                 except LLMError as exc:
                     error = str(exc.message or exc)
                     _log(goal, f"目标简报生成失败：{error}")

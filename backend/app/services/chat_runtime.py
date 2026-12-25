@@ -449,6 +449,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     goal_id = ctx["goal_id"]
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
+    edit_message_id = params.get("edit_message_id")
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
@@ -456,6 +457,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             turn = chat_turns.start_turn(
                 app_state.session_factory, "coordinator", goal_id, u.id, text,
                 resume_turn_id=params.get("resume_turn_id"),
+                edit_message_id=edit_message_id,
             )
         except Exception as exc:  # noqa: BLE001
             coord_svc._pending_remove(goal_id, tokens)
@@ -501,6 +503,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 save_user_messages=False,
                 exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
                 resume=resume,
+                turn_id=turn.id, message_id=turn.user_message_id,
             ):
                 rec.record(ev)
                 _note_turn_event(app_state, "coordinator", ev, goal_id=goal_id)
