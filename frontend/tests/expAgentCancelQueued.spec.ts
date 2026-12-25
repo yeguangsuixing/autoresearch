@@ -128,13 +128,15 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     )
     const events = userEvents(wrapper)
     expect(events).toHaveLength(3)
+    // 排队中的用户消息统一排在时间线末尾，其余消息保持原顺序
+    expect(events[2].text()).toContain('排队中')
+    expect(events[2].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
+    expect(events[2].find('[data-testid="exp-agent-cancel-queued"]').text()).toBe('撤回')
+    expect(events[2].find('[data-testid="exp-agent-cancel-queued"]').attributes('disabled')).toBeUndefined()
     expect(events[0].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
-    expect(events[1].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
-    expect(events[1].find('[data-testid="exp-agent-cancel-queued"]').text()).toBe('撤回')
-    expect(events[1].find('[data-testid="exp-agent-cancel-queued"]').attributes('disabled')).toBeUndefined()
-    expect(events[2].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+    expect(events[1].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
     // 既有排队标签保持不变
-    expect(events[1].find('[data-testid="exp-agent-queued"]').text()).toBe('排队中 · 下一次模型请求前发送')
+    expect(events[2].find('[data-testid="exp-agent-queued"]').text()).toBe('排队中 · 下一次模型请求前发送')
   })
 
   it('点击撤回以当前实验 id 与事件 seq 调用 cancelExperimentAgentMessage', async () => {
@@ -154,7 +156,7 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     await ev.find('[data-testid="exp-agent-cancel-queued"]').trigger('click')
     await flushPromises()
 
-    const updated = userEvents(wrapper)[1]
+    const updated = userEvents(wrapper).find((w: any) => w.text().includes('先暂停训练，检查日志'))!
     expect(updated.find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
     expect(updated.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
     const chip = updated.find('[data-testid="exp-agent-cancelled"]')
@@ -163,8 +165,12 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     expect(updated.text()).toContain('先暂停训练，检查日志')
     expect(updated.find('[data-testid="exp-agent-cancel-error"]').exists()).toBe(false)
     // 其他用户事件不受影响
-    expect(userEvents(wrapper)[0].find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
-    expect(userEvents(wrapper)[2].find('[data-testid="exp-agent-cancelled"]').exists()).toBe(false)
+    const others = userEvents(wrapper).filter((w: any) => !w.text().includes('先暂停训练，检查日志'))
+    expect(others).toHaveLength(2)
+    others.forEach((w: any) => {
+      expect(w.find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
+      expect(w.find('[data-testid="exp-agent-cancelled"]').exists()).toBe(false)
+    })
   })
 
   it('撤回失败（409 detail）：显示 exp-agent-cancel-error，保留排队标签与按钮并重新启用', async () => {
@@ -174,7 +180,7 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     await ev.find('[data-testid="exp-agent-cancel-queued"]').trigger('click')
     await flushPromises()
 
-    const updated = userEvents(wrapper)[1]
+    const updated = userEvents(wrapper).find((w: any) => w.text().includes('先暂停训练，检查日志'))!
     const err = updated.find('[data-testid="exp-agent-cancel-error"]')
     expect(err.exists()).toBe(true)
     expect(err.text()).toBe('消息已发送，无法撤回')
@@ -349,10 +355,33 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     expect(cancelExperimentAgentMessage).toHaveBeenCalledWith(123, 4)
 
     const after = userEvents(wrapper)
-    expect(after[0].find('[data-testid="exp-agent-queued"]').exists()).toBe(true)
-    expect(after[0].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
-    expect(after[1].find('[data-testid="exp-agent-cancelled"]').exists()).toBe(true)
-    expect(after[1].find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
-    expect(after[1].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+    const kept = after.find((w: any) => w.text().includes('第一条排队'))!
+    const cancelled = after.find((w: any) => w.text().includes('第二条排队'))!
+    expect(kept.find('[data-testid="exp-agent-queued"]').exists()).toBe(true)
+    expect(kept.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
+    expect(cancelled.find('[data-testid="exp-agent-cancelled"]').exists()).toBe(true)
+    expect(cancelled.find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
+    expect(cancelled.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+  })
+
+  it('排队中的用户消息固定显示在时间线末尾，后续 status/助手事件不会把它挤到中间', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        events: [
+          { seq: 1, type: 'user', content: '已发送的消息', status: 'sent' },
+          { seq: 2, type: 'user', content: '排队消息', status: 'queued' },
+          { seq: 3, type: 'status', content: '正在执行第 2 步' },
+          { seq: 4, type: 'assistant', content: '阶段回复' },
+        ],
+      }),
+    )
+    const rows = wrapper.findAll('[data-testid="exp-agent-event"]')
+    expect(rows).toHaveLength(4)
+    expect(rows.slice(0, 3).map((r: any) => r.attributes('data-type'))).toEqual(['user', 'status', 'assistant'])
+    const last = rows[rows.length - 1]
+    expect(last.attributes('data-type')).toBe('user')
+    expect(last.text()).toContain('排队消息')
+    expect(last.find('[data-testid="exp-agent-queued"]').exists()).toBe(true)
+    expect(last.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
   })
 })

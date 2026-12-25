@@ -86,7 +86,7 @@
           <span class="director-system-note-text">{{ msg.content }}</span>
         </div>
         <div
-          v-else
+          v-else-if="!msgQueued(msg)"
           class="msg"
           :class="{
             me: msg.role === 'user',
@@ -252,6 +252,27 @@
           </div>
         </template>
         <div v-if="!streamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
+      </div>
+      <!-- 排队中的用户消息：位于所有历史消息与流式块之后，紧贴输入框上方 -->
+      <div v-if="queuedMessages.length" class="director-chat-queued-list" data-testid="director-chat-queued-list">
+        <div
+          v-for="item in queuedMessages"
+          :key="'queued-' + (item.msg.id ?? 'local-' + item.index)"
+          class="turn-queued"
+          :class="{
+            'chat-search-hit': directorSearchMatchedIndexes.has(item.index),
+            'chat-search-current': directorSearchCurrentMessageIndex === item.index,
+          }"
+          :data-chat-index="item.index"
+          data-testid="director-chat-msg"
+        >
+          <div class="who">
+            我
+            <span class="queued-chip" data-testid="director-chat-queued">排队中</span>
+            <time :datetime="item.msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+          </div>
+          <div v-if="item.msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(item.msg.content)" />
+        </div>
       </div>
     </div>
 
@@ -889,6 +910,35 @@ function msgQueued(m: DirectorMessage): boolean {
 function msgPending(m: DirectorMessage): boolean {
   return !!m.pending || String(m.status || '') === 'running'
 }
+
+/** 将后端时间字符串解析为毫秒时间戳；无法解析时返回 Infinity（排序时放到末尾） */
+function directorTimeMs(value?: string | null): number {
+  const text = String(value ?? '').trim()
+  if (!text) return Number.POSITIVE_INFINITY
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(text)
+  let t = Number.NaN
+  if (m) {
+    const ms = Number(((m[7] || '').padEnd(3, '0').slice(0, 3)) || 0)
+    t = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms).getTime()
+  } else {
+    t = Date.parse(text)
+  }
+  return Number.isNaN(t) ? Number.POSITIVE_INFINITY : t
+}
+
+/** 排队中的用户消息：统一显示在流式块之后（对话最底部），多条按创建时间升序 */
+const queuedMessages = computed<{ msg: DirectorMessage; index: number }[]>(() => {
+  const items = messages.value.map((msg, index) => ({ msg, index })).filter((item) => msgQueued(item.msg))
+  items.sort((a, b) => {
+    const ta = directorTimeMs(a.msg.created_at)
+    const tb = directorTimeMs(b.msg.created_at)
+    if (ta === tb) return a.index - b.index
+    if (ta === Number.POSITIVE_INFINITY) return 1
+    if (tb === Number.POSITIVE_INFINITY) return -1
+    return ta - tb
+  })
+  return items
+})
 
 /** 在专家对话流里插入带日期的本地系统提示（不落库，刷新后由调用方补回） */
 function appendSystemNote(content: string, createdAt?: string) {

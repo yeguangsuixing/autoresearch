@@ -159,9 +159,10 @@ describe('ExperimentAgentDialog 时间线', () => {
     expect(queued[0].text()).toBe('排队中 · 下一次模型请求前发送')
     const userEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="user"]')
     expect(userEvents.length).toBe(2)
-    expect(userEvents[0].text()).toContain('先暂停训练，检查日志')
-    expect(userEvents[0].find('[data-testid="exp-agent-queued"]').exists()).toBe(true)
-    expect(userEvents[1].find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
+    // 排队中的用户消息统一排在末尾
+    expect(userEvents[0].find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
+    expect(userEvents[1].text()).toContain('先暂停训练，检查日志')
+    expect(userEvents[1].find('[data-testid="exp-agent-queued"]').exists()).toBe(true)
   })
 
   it('渲染 compaction / error / status 事件', async () => {
