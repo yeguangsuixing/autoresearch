@@ -1377,8 +1377,9 @@ def delete_goal(db: Session, user: User, goal_id: int) -> dict:
     if db.scalar(select(Experiment.id).where(Experiment.goal_id == goal.id).limit(1)) is not None:
         raise HTTPException(status_code=409, detail="该目标已产生实验，不能删除；请改为归档")
     from app.db.base import utcnow
-    from app.models import GoalChatMessage
+    from app.models import GoalChatMessage, GoalChatSession
     db.query(GoalChatMessage).filter(GoalChatMessage.goal_id == goal.id).delete()
+    db.query(GoalChatSession).filter(GoalChatSession.goal_id == goal.id).delete()
     db.query(AgentRun).filter(AgentRun.goal_id == goal.id).delete()
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="goal.delete",
                     detail={"goal_id": goal.id, "name": goal.name, "at": str(utcnow())}))

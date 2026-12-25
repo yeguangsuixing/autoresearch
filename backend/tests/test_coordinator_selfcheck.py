@@ -96,7 +96,10 @@ def test_busy_coordinator_is_skipped(client, h_admin1, monkeypatch):
     gid = _prepare(client, h_admin1)
     now = utcnow()
     _add_message(client, gid, "hi", now - timedelta(hours=2))
-    monkeypatch.setattr(chat_runtime.hub, "is_active", lambda key: key == ("coordinator", gid))
+    monkeypatch.setattr(
+        chat_runtime.hub, "is_active",
+        lambda key: key[0] == "coordinator" and key[1] == gid,
+    )
     assert coordinator_selfcheck.scan(client.app.state, now=now) == 0
     assert not _selfcheck_rows(client, gid)
 
@@ -210,13 +213,13 @@ def test_restart_recovery_relies_only_on_db(client, h_admin1, monkeypatch):
     # 重启后 scheduler 的 deliver 会投递已持久化的排队自检通知
     jobs = []
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(client.app.state)
     assert len(jobs) == 1
     key, _, params = jobs[0]
-    assert key == ("coordinator", gid)
+    assert key[0] == "coordinator" and key[1] == gid and len(key) == 3
     assert params["text"] == coordinator_selfcheck.SELFCHECK_TEXT
 
 
@@ -228,7 +231,7 @@ def test_single_selfcheck_delivered_verbatim_without_generic_prefix(client, h_ad
     assert coordinator_selfcheck.scan(client.app.state, now=now) == 1
     jobs = []
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(client.app.state)
@@ -254,7 +257,7 @@ def test_mixed_notices_keep_generic_prefix_and_merge(client, h_admin1, monkeypat
         db.commit()
     jobs = []
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(client.app.state)

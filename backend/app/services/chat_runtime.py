@@ -14,7 +14,7 @@ from collections import deque
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import OperationalError
 
 from app.db.base import local_str, utcnow
@@ -22,6 +22,7 @@ from app.models import (
     ConversationDraft,
     Goal,
     GoalChatMessage,
+    GoalChatSession,
     Project,
     ProjectDirectorMessage,
     User,
@@ -217,7 +218,8 @@ class ChatRuntimeHub:
                         self._active.pop(rt.key, None)
                 rt.worker_done.set()
 
-        threading.Thread(target=run, daemon=True, name=f"chat-{rt.key[0]}-{rt.key[1]}").start()
+        tag = "-".join(str(part) for part in rt.key[1:])
+        threading.Thread(target=run, daemon=True, name=f"chat-{rt.key[0]}-{tag}").start()
 
     def _work(self, rt: TurnRuntime, make_turn, ctx: dict, params: dict) -> None:
         while True:
@@ -240,7 +242,38 @@ class ChatRuntimeHub:
                 rt.prepend([text for _msg_id, text in leftovers[1:]])
 
 
-hub = ChatRuntimeHub()
+class _CompatHub(ChatRuntimeHub):
+    """向后兼容的 hub：旧的 ("coordinator", goal_id) 键映射到默认会话键 ("coordinator", goal_id, default_session_id)。"""
+
+    def _norm(self, key):
+        if isinstance(key, tuple) and len(key) == 2 and key[0] == "coordinator":
+            from app.services import coordinator as coord_svc
+
+            return coord_svc.resolve_hub_key(key)
+        return key
+
+    def get(self, key):
+        norm = self._norm(key)
+        rt = super().get(norm)
+        if rt is None and norm != key:
+            rt = super().get(key)
+        if rt is None and isinstance(norm, tuple) and len(norm) == 3 and norm[0] == "coordinator":
+            # 兼容直接以旧键 ("coordinator", goal_id) 注册在 _active 中的路径（仅默认会话）
+            from app.services import coordinator as coord_svc
+
+            cached = coord_svc._LEGACY_HUB_KEYS.get(int(norm[1]))
+            if cached is not None and int(cached[1]) == int(norm[2]):
+                rt = super().get(("coordinator", int(norm[1])))
+        return rt
+
+    def submit_or_enqueue(self, key, make_turn, ctx, make_initial_params, **kwargs):
+        norm = self._norm(key)
+        if "session_id" not in ctx and isinstance(norm, tuple) and len(norm) == 3 and norm[0] == "coordinator":
+            ctx = {**ctx, "session_id": norm[2]}
+        return super().submit_or_enqueue(norm, make_turn, ctx, make_initial_params, **kwargs)
+
+
+hub = _CompatHub()
 
 
 def _notify_dialog_issue(app_state, chain: str, *, kind: str | None = None, error: str = "",
@@ -367,13 +400,20 @@ def _resumed_stream(rt: TurnRuntime | None, replay: list[dict]):
     yield from sse_events(rt, start=len(replay))
 
 
-def reconnect_response(app_state, kind: str, target_id: int) -> StreamingResponse:
-    """GET stream：hub 无存活回合时按数据库轮次状态回放或返回 idle。"""
-    key = (kind, target_id)
+def reconnect_response(app_state, kind: str, target_id: int, *, session_id: int | None = None) -> StreamingResponse:
+    """GET stream：hub 无存活回合时按数据库轮次状态回放或返回 idle。
+
+    协调者多会话：session_id 给出时按 (coordinator, goal_id, session_id) 查 hub 与该会话的最近轮次；
+    缺省沿用旧键 (coordinator, goal_id)（仅旧数据轮次/旧键注册的 hub）。
+    """
+    if kind == "coordinator" and session_id is not None:
+        key: tuple = ("coordinator", target_id, session_id)
+    else:
+        key = (kind, target_id)
     rt = hub.get(key)
     if rt is not None and not rt.is_closed():
         return sse_response(rt)
-    turn = chat_turns.latest_turn(app_state.session_factory, kind, target_id)
+    turn = chat_turns.latest_turn(app_state.session_factory, kind, target_id, session_id=session_id)
     if turn is None or turn.status in ("done", "error", "stopped"):
         return idle_response()
     if turn.status == "interrupted":
@@ -456,11 +496,11 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
         rec.finish()
 
 
-def coordinator_initial_params(goal_id: int, text: str) -> dict:
-    """新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
+def coordinator_initial_params(goal_id: int, text: str, session_id: int | None = None) -> dict:
+    """新回合的初始参数：用户消息先在待写列表中登记（按会话），刷新后立即可见。"""
     from app.services import coordinator as coord_svc
 
-    return {"text": text, "tokens": [coord_svc._pending_add(goal_id, "user", text)]}
+    return {"text": text, "tokens": [coord_svc._pending_add(goal_id, "user", text, session_id=session_id)]}
 
 
 def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
@@ -468,6 +508,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
     app_state = ctx["app_state"]
     goal_id = ctx["goal_id"]
+    session_id = ctx.get("session_id")
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
     edit_message_id = params.get("edit_message_id")
@@ -478,14 +519,14 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             turn = chat_turns.start_turn(
                 app_state.session_factory, "coordinator", goal_id, u.id, text,
                 resume_turn_id=params.get("resume_turn_id"),
-                edit_message_id=edit_message_id,
+                edit_message_id=edit_message_id, session_id=session_id,
             )
         except Exception as exc:  # noqa: BLE001
-            coord_svc._pending_remove(goal_id, tokens)
+            coord_svc._pending_remove(goal_id, tokens, session_id=session_id)
             yield {"type": "error", "error": _turn_error_text(exc)}
             return
         if tokens:
-            coord_svc._pending_remove(goal_id, tokens)
+            coord_svc._pending_remove(goal_id, tokens, session_id=session_id)
             tokens.clear()
         rec = chat_turns.TurnRecorder(app_state.session_factory, turn.id)
         resume = (
@@ -499,6 +540,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             for msg_id, item in pairs:
                 chat_turns.mark_queued_sent(
                     app_state.session_factory, "coordinator", goal_id, u.id, item, msg_id,
+                    session_id=session_id,
                 )
 
         rt.persist_queued = persist_pairs
@@ -524,7 +566,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 save_user_messages=False,
                 exclude_message_ids=[turn.user_message_id] if turn.user_message_id else [],
                 resume=resume,
-                turn_id=turn.id, message_id=turn.user_message_id,
+                turn_id=turn.id, message_id=turn.user_message_id, session_id=session_id,
             ):
                 # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
                 db2.commit()
@@ -533,7 +575,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 yield ev
         except HTTPException as exc:
             db2.rollback()
-            coord_svc._pending_remove(goal_id, tokens)
+            coord_svc._pending_remove(goal_id, tokens, session_id=session_id)
             rec.record({"type": "error", "error": str(exc.detail)})
             rec.finish("error")
             yield {"type": "error", "error": str(exc.detail)}
@@ -542,7 +584,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             # 上下文预算硬校验等可读错误：直接反馈给前端，不包装成「内部错误」
             _notify_dialog_issue(app_state, "coordinator", error=exc.message, goal_id=goal_id)
             db2.rollback()
-            coord_svc._pending_remove(goal_id, tokens)
+            coord_svc._pending_remove(goal_id, tokens, session_id=session_id)
             rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
             rec.finish("error")
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
@@ -550,7 +592,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
         except Exception as exc:  # noqa: BLE001
             _notify_dialog_issue(app_state, "coordinator", error=str(exc), goal_id=goal_id)
             db2.rollback()
-            coord_svc._pending_remove(goal_id, tokens)
+            coord_svc._pending_remove(goal_id, tokens, session_id=session_id)
             rec.record({"type": "error", "error": _turn_error_text(exc)})
             rec.finish("error")
             yield {"type": "error", "error": _turn_error_text(exc)}
@@ -666,6 +708,20 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
 _resume_lock = threading.Lock()
 
 
+def _default_session(db, goal_id: int, firm_id: int) -> GoalChatSession:
+    row = db.scalar(
+        select(GoalChatSession).where(
+            GoalChatSession.goal_id == goal_id, GoalChatSession.is_default.is_(True)
+        ).order_by(GoalChatSession.id).limit(1)
+    )
+    if row is not None:
+        return row
+    row = GoalChatSession(firm_id=firm_id, goal_id=goal_id, title="主会话", is_default=True)
+    db.add(row)
+    db.flush()
+    return row
+
+
 def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
     """按轮次类型重建投递参数；目标已删除/不再可续跑时返回 None。"""
     with app_state.session_factory() as db:
@@ -673,9 +729,17 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
             goal = db.get(Goal, turn.target_id)
             if goal is None or not (turn.user_text or "").strip():
                 return None
+            # 重启续跑按轮次的 session_id 恢复会话；旧轮次 session_id=NULL → 默认会话（惰性创建）
+            session = None
+            if turn.session_id is not None:
+                session = db.get(GoalChatSession, turn.session_id)
+            if session is None or session.goal_id != goal.id:
+                session = _default_session(db, goal.id, goal.firm_id)
+            sid = session.id
+            db.commit()
             ctx = {
                 "app_state": app_state, "user_id": turn.user_id or goal.project.owner_id,
-                "goal_id": goal.id, "settings": app_state.settings,
+                "goal_id": goal.id, "session_id": sid, "settings": app_state.settings,
                 "transport": getattr(app_state, "llm_transport", None),
             }
             params = {
@@ -683,12 +747,13 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
                 "queued": [
                     (row.id, row.content or "") for row in db.scalars(
                         select(GoalChatMessage).where(
-                            GoalChatMessage.goal_id == goal.id, GoalChatMessage.status == "queued"
+                            GoalChatMessage.goal_id == goal.id, GoalChatMessage.status == "queued",
+                            or_(GoalChatMessage.session_id == sid, GoalChatMessage.session_id.is_(None)),
                         ).order_by(GoalChatMessage.id)
                     ).all()
                 ],
             }
-            return ("coordinator", goal.id), ctx, params
+            return ("coordinator", goal.id, sid), ctx, params
         if turn.kind == "director":
             project = db.get(Project, turn.target_id)
             if project is None or not (turn.user_text or "").strip():
@@ -755,6 +820,7 @@ def resume_turn(app_state, turn_id: int) -> TurnRuntime | None:
             chat_turns.start_turn(
                 app_state.session_factory, turn.kind, turn.target_id, turn.user_id or 0, turn.user_text,
                 resume_turn_id=turn.id,
+                session_id=ctx.get("session_id") if turn.kind == "coordinator" else None,
             )
         except Exception:  # noqa: BLE001
             log.exception("mark chat turn %s running failed", turn_id)

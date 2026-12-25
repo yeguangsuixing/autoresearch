@@ -363,14 +363,21 @@ def _export_result(filename: str, content: str, message_count: int) -> dict:
 
 def export_coordinator_chat(
     db: Session, user: User, goal_id: int, *, export_format: str | None = "markdown",
+    session_id: int | None = None,
 ) -> dict:
-    """导出目标协调者对话为 Markdown；仅项目所有者可导出。"""
+    """导出目标协调者对话为 Markdown；仅项目所有者可导出。按会话导出（缺省为默认会话，含旧数据）。"""
+    from app.services import coordinator as coord_svc
+
     fmt = _check_format(export_format)
     goal: Goal = goal_svc.get_owned_goal(db, user, goal_id)
     project = goal.project
+    default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
+    db.commit()
+    session = coord_svc.get_session_or_404(db, goal, session_id)
+    is_default = session.id == default.id
     rows = db.scalars(
         select(GoalChatMessage)
-        .where(GoalChatMessage.goal_id == goal.id)
+        .where(*coord_svc.session_messages_where(goal.id, session.id, default.id))
         .order_by(GoalChatMessage.created_at, GoalChatMessage.id)
     ).all()
     messages = [_message_dict(r) for r in rows]
@@ -379,16 +386,20 @@ def export_coordinator_chat(
     export_time = now.strftime("%Y-%m-%d %H:%M")
     goal_name = _one_line(goal.name) or f"目标 #{goal.id}"
     project_name = _one_line(project.name if project is not None else "")
+    session_title = _one_line(session.title or "")
     title = f"# 目标对话导出 · {goal_name}（{project_name}）" if project_name else f"# 目标对话导出 · {goal_name}"
     meta = [
         f"- 导出时间：{export_time}",
         f"- 消息总数：{len(messages)}",
         f"- 目标状态：{_one_line(goal.state) or '未知'}",
     ]
+    if not is_default and session_title:
+        meta.append(f"- 会话：{session_title}")
     if project_name:
         meta.append(f"- 所属项目：{project_name}")
     content = _render_document(
-        title, meta, _pending_section(goal.pending_question), messages, assistant_label="协调者",
+        title, meta, _pending_section(goal.pending_question) if is_default else "",
+        messages, assistant_label="协调者",
     )
     filename = f"goal-{goal.id}-chat-{stamp}.md"
     return {**_export_result(filename, content, len(messages)), "format": fmt}

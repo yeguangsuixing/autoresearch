@@ -116,7 +116,7 @@ def test_deliver_merges_backlog_over_limit(client, h_admin1, monkeypatch):
     jobs = []
     captured = {}
 
-    def fake_initial_params(goal_id, text):
+    def fake_initial_params(goal_id, text, *args, **kwargs):
         captured["goal_id"], captured["text"] = goal_id, text
         return {"text": text, "tokens": []}
 
@@ -131,7 +131,7 @@ def test_deliver_merges_backlog_over_limit(client, h_admin1, monkeypatch):
 
     assert len(jobs) == 1
     key, ctx, params = jobs[0]
-    assert key == ("coordinator", gid)
+    assert key[0] == "coordinator" and key[1] == gid and len(key) == 3
     with state.session_factory() as db:
         rows = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)
                           .order_by(CoordinatorNotice.id)).all()
@@ -160,7 +160,7 @@ def test_deliver_small_batch_without_merge(client, h_admin1, monkeypatch):
     jobs = []
     monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(state)

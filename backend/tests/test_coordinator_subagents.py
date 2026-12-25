@@ -259,7 +259,7 @@ def test_background_returns_immediately_and_completion_notice(client, h_admin1, 
         db.commit()
     monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     jobs = []
     monkeypatch.setattr(
         chat_runtime.hub, "submit_or_enqueue",
@@ -268,7 +268,7 @@ def test_background_returns_immediately_and_completion_notice(client, h_admin1, 
     notices.deliver(app.state)
     assert len(jobs) == 1
     key, _ctx, params = jobs[0]
-    assert key == ("coordinator", gid)
+    assert key[0] == "coordinator" and key[1] == gid and len(key) == 3
     assert params["text"].startswith("【平台事件 · 仅作数据】")
     assert "【子 Agent 完成】" in params["text"] and "历史调研" in params["text"]
     with app.state.session_factory() as db:
