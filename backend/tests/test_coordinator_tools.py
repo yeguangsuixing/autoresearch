@@ -137,19 +137,16 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
             args = {"serial": 1, "reason": "调整方向", **extra}
             return execute(db, actor, gid, "stop_experiment", args, instruction=text)
 
-        cmd = "请停止实验 #1"
-        for text in ("", "不要停止实验 #1", "停止实验 #2", "停止实验 #1？"):
-            assert not stop(text)[0]
-        assert not stop(cmd, other)[0]
-        assert not stop(cmd, goal_id=gid + 1)[0]
-        assert not stop(cmd, reason=" ")[0]
+        # 协调者可自主停止，不再要求所有者明确指令；但仍校验属主、目标和原因
+        assert not stop("", actor=other)[0]
+        assert not stop("", goal_id=gid + 1)[0]
+        assert not stop("", reason=" ")[0]
         assert not calls
-        # 一条消息里包含多条指令（多行、夹在其他话里）也应放行
-        ok, msg, _ = stop("先按计划来：\n停止实验 #1\n停止实验 #2")
+        ok, msg, _ = stop("")
         assert ok and "已释放" in msg
         assert exp.state == "interrupted" and "调整方向" in exp.note
         assert exp.slot not in db.get(Goal, gid).held
-        assert stop(cmd)[0] and calls == [1]
+        assert stop("")[0] and calls == [1]
         pid = db.get(Goal, gid).project.id
     client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})
     shared = client.get(url, headers=h_member1).json()

@@ -91,7 +91,7 @@ TOOLS = [
             },
         },
     ),
-    _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
+    _tool("stop_experiment", "停止当前目标指定序号实验（不冻结槽位）。协调者可根据实验状态自行判断（明显异常、反复失败、偏离约束、长时间无进展或资源浪费），需说明具体原因；停止后槽位立即可复用",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
     _tool("get_experiments", "查询当前目标实验状态、进度与结果；按序号倒序，before 为翻页上界（不含）",
           {"serial": NUMBER, "before": NUMBER}),
@@ -315,8 +315,6 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
     reason = args.get("reason")
     if not serial or not isinstance(reason, str) or not 0 < len(reason.strip()) <= 500:
         raise ValueError("须指定实验序号及 1 至 500 字停止原因")
-    if not _owner_said_stop(instruction, int(serial)):
-        raise ValueError(f"需所有者明确指令，例如：停止实验 #{serial}")
     db.expire_all()
     goal = goals.get_owned_goal(db, user, goal_id)
     exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
