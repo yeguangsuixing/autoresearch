@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.models import Goal, TrainingEnv
+from app.models import Goal, Project, TrainingEnv
 from tests.conftest import configure_agent, create_goal, create_project
 
 GPU_PROBE = {
@@ -55,6 +55,15 @@ def _gpu_project(client, headers, app, *, slots, max_parallel=6, probe=GPU_PROBE
 def _set_state(app, goal_id, state):
     with app.state.session_factory() as db:
         db.get(Goal, goal_id).state = state
+        db.commit()
+
+
+def _set_env_max_parallel(app, project_id, value):
+    """把项目绑定训练环境的 max_parallel 改成 value（模拟上限被下调）。"""
+    with app.state.session_factory() as db:
+        project = db.get(Project, project_id)
+        env = db.get(TrainingEnv, project.env_id)
+        env.max_parallel = value
         db.commit()
 
 
@@ -230,3 +239,34 @@ def test_gpu_add_in_research_dispatches_new_slot(client, h_admin1):
     for x in body["live"]:
         if x["slot"] <= 2:
             assert x["device"] == ["GPU 0", "GPU 2"][x["slot"] - 1]
+
+
+def test_gpu_remove_allowed_when_env_slot_max_lowered(client, h_admin1, app):
+    """运行环境上限被下调到低于当前槽位数时仍可逐步减少；只有增加才受 slot_max 限制。"""
+    slots = ["GPU 0", "GPU 1", "GPU 0", "GPU 1", "GPU 0", "GPU 1"]
+    project, g = _gpu_project(client, h_admin1, app, slots=slots, max_parallel=6)
+    assert g["n"] == 6 and g["max_concurrency"] == 6
+
+    # 环境上限后来被下调到 4：当前槽位数（6）已超过上限
+    _set_env_max_parallel(app, project["id"], 4)
+    d = _detail(client, h_admin1, g["id"])
+    assert d["n"] == 6 and d["max_concurrency"] == 4
+
+    # 6 → 5 → 4 可逐步完成：减少只看 ≥1 与被移除槽位是否空闲
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 5 and body["slots"] == slots[:5]
+    assert body["log"][0] == "调整槽位 6 → 5（移除 GPU 1）"
+
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 4 and r.json()["slots"] == slots[:4]
+
+    # 降到上限后再增加仍被拦（6 → 7 / 回到 5）
+    for payload in ({"delta": 1}, {"n": 5}):
+        r = _patch(client, h_admin1, g["id"], payload)
+        assert r.status_code == 409, r.text
+        assert "不能超过运行环境上限 4" in r.json()["detail"]
+    d = _detail(client, h_admin1, g["id"])
+    assert d["n"] == 4 and d["slots"] == slots[:4]

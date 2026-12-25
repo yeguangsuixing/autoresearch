@@ -736,7 +736,8 @@ def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
 def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
     """GPU 目标增删槽位（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；返回是否有变化。
 
-    增加：按 `_gpu_append_device` 选卡追加到末尾；减少：只从末尾移除，已有槽位设备与序号不变。
+    增加：按 `_gpu_append_device` 选卡追加到末尾，且不得超过运行环境 slot_max；
+    减少：只从末尾移除，已有槽位设备与序号不变，只校验 ≥1 与被移除槽位无在途/冻结（环境上限后来被下调到低于当前槽位数时，仍可逐步减少）。
     """
     slots = [str(s) for s in (goal.slots or [])]
     cur = len(slots)
@@ -754,14 +755,15 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
         return False
     if new < 1:
         raise HTTPException(status_code=422, detail="GPU 目标至少保留 1 个槽位")
-    opts = _gpu_resource_options(db, goal)
-    slot_max = opts.get("slot_max") or 50
-    if new > slot_max:
-        raise HTTPException(
-            status_code=409,
-            detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {cur} 个，最多可加到 {slot_max} 个）",
-        )
     if new > cur:
+        # 上限只约束「增加」：环境上限被下调到低于当前槽位数时，仍允许逐步减少
+        opts = _gpu_resource_options(db, goal)
+        slot_max = opts.get("slot_max") or 50
+        if new > slot_max:
+            raise HTTPException(
+                status_code=409,
+                detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {cur} 个，最多可加到 {slot_max} 个）",
+            )
         added: list[str] = []
         for _ in range(new - cur):
             device = _gpu_append_device(slots, opts)
