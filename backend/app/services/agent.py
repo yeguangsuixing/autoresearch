@@ -3494,7 +3494,10 @@ def draft_agent_turn(
             ))
             _save()
             dto = _draft_snapshot(draft, db, user)
-            yield _sse_event("done", draft=dto, last_prompt=prompt_text, pending_question=None)
+            yield _sse_event(
+                "done", draft=dto, last_prompt=prompt_text, pending_question=None,
+                truncated=str(final.get("finish_reason") or "").strip().lower() == "length",
+            )
             return
 
         tool_calls = []

@@ -1334,6 +1334,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
+    truncated_output = False
     prompt_text = ""
     started = time.perf_counter()
     content = ""
@@ -1397,6 +1398,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             if not calls:
                 answer = (content or final.get("content") or "").strip()
                 answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
+                truncated_output = str(final.get("finish_reason") or "").strip().lower() == "length"
                 queued_now = _claim_queued()
                 if queued_now:
                     # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
@@ -1408,6 +1410,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                         yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
                     answer = ""
                     answer_reasoning = ""
+                    truncated_output = False
                     continue
                 break
             messages.append({
@@ -1595,4 +1598,5 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         "message": {"id": None, "role": "assistant", "content": answer, "reasoning": answer_reasoning,
                     "tools": tools_used, "segments": final_segments, "created_at": local_str(utcnow())},
         "pending_question": None,
+        "truncated": truncated_output,
     }

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 
@@ -24,6 +25,8 @@ from app.services import projects as proj_svc
 from app.services.context import clip_text, fit_context
 from app.services.metric_schema import condition_text, goal_task_type, task_type_label
 from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
+
+log = logging.getLogger("orbit")
 
 # 连续未刷新最佳的实验数达到该阈值判定为停滞
 STAGNATION_THRESHOLD = 10
@@ -567,6 +570,21 @@ def generate_strategy(
     from app.services import ops
 
     if error:
+        try:
+            from app.services import user_notifications
+
+            user_notifications.emit_to_project(
+                db, project,
+                kind="strategy_failed",
+                title="研究战略生成失败",
+                body=f"{error[:200]}；可在项目页重试生成研究战略。",
+                severity="warning",
+                link_path=f"/projects/{project.id}",
+                dedupe_key=f"strategy_failed:{project.id}",
+                cooldown_seconds=3600,
+            )
+        except Exception:  # noqa: BLE001 通知失败不影响战略记录与报错
+            log.warning("project %s 战略失败通知写入失败", project.id, exc_info=True)
         ops.record_event(
             db, category="strategy", action="strategy.generate", status="error", actor="model_expert",
             firm_id=project.firm_id, project_id=project.id, goal_id=goal.id,
