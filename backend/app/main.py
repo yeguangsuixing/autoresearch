@@ -143,6 +143,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         chat_turns.reconcile_on_startup(session_factory)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of chat turns failed")
+    # 平台事件与排队消息自愈：重启会带走 notice 回合，重置卡住的「处理中」并过期无回合的「排队中」
+    try:
+        with session_factory() as db:
+            reset = notices.reset_stuck(db)
+            expired = chat_turns.expire_stale_queued(db)
+            db.commit()
+        if reset or expired:
+            log.info("startup self-heal: reset %s notice(s), expired %s queued message(s)", reset, expired)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup self-heal of notices and queued messages failed")
     # 子 Agent 对账：只读子 Agent 可安全自动续跑，running 改为 interrupted 后由启动流程重新投递
     try:
         from app.services import subagents

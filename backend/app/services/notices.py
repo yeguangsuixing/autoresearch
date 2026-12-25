@@ -1,11 +1,12 @@
 """目标事件收件箱：与业务变更同一事务；由目标对话运行时串行消费。"""
 import logging
 import re
+from datetime import timedelta
 
 from sqlalchemy import event, inspect, select, update
 from sqlalchemy.orm import Session
 
-from app.db.base import local_str
+from app.db.base import local_str, utcnow
 from app.models import CoordinatorNotice as Notice
 from app.models import Experiment, Goal, Project
 
@@ -14,6 +15,17 @@ log = logging.getLogger(__name__)
 # 单批投递上限；积压超过上限时只逐条投递最新若干条，其余较早事件合并为摘要
 NOTICE_BATCH_LIMIT = 16
 NOTICE_BATCH_KEEP = 12
+FAILED_RESULTS = ("失败", "中断")
+
+
+def _failure_detail(obj) -> str:
+    """失败/中断实验的原因摘要：优先 note，再补 result，截断 200 字。"""
+    parts = []
+    for value in (getattr(obj, "note", None), getattr(obj, "result", None)):
+        text = "" if value is None else str(value).strip()
+        if text and text not in parts:
+            parts.append(text)
+    return "；".join(parts)[:200] or "未提供失败原因"
 
 
 @event.listens_for(Session, "before_flush")
@@ -51,6 +63,8 @@ def collect(db, *_):
             if not g:
                 continue
             msg = f"实验 #{obj.serial} · {obj.state} · 远端状态 {obj.remote_status or '未上报'}"
+            if obj.state == "interrupted" or (obj.result or "") in FAILED_RESULTS:
+                msg += f" · 原因 {_failure_detail(obj)}"
         db.add(Notice(goal_id=g.id, firm_id=g.firm_id, text=msg,
                       state="排队中" if g.state == "研究中" else "仅记录"))
 
@@ -67,10 +81,94 @@ def _merged_summary(rows):
     return f"此前有 {len(rows)} 条较早实验事件已合并{span}，不再逐条重放"
 
 
+def _hub_active(key) -> bool:
+    try:
+        from app.services import chat_runtime as chat
+
+        return bool(chat.hub.is_active(key))
+    except Exception:  # noqa: BLE001 运行时不存在的极端情况下按「无活跃回合」处理
+        log.exception("check active chat runtime failed (%s)", key)
+        return False
+
+
+def _emit_stuck(db, goal_id: int, count: int) -> None:
+    try:
+        from app.services import user_notifications as notify
+
+        goal = db.get(Goal, goal_id)
+        if goal is not None:
+            notify.emit_to_goal(
+                db, goal, kind="notice_stuck", title=f"有 {count} 条平台事件重新排队",
+                body="服务重启或回合异常后，平台事件已自动重新排队，稍后会继续投递。",
+                severity="warning", link_path=f"/goals/{goal_id}",
+                dedupe_key=f"notice_stuck:{goal_id}", cooldown_seconds=3600,
+            )
+    except Exception:  # noqa: BLE001 通知失败不能阻塞投递
+        log.exception("emit notice_stuck notification failed (goal %s)", goal_id)
+
+
+def reset_stuck(db, *, older_than_seconds: int | None = None, is_active=None) -> int:
+    """把没有活跃回合的「处理中」通知重置为「排队中」，返回重置条数。
+
+    notice 回合不创建 ChatTurn，服务重启后不会被续跑；启动对账与 deliver 自愈都走这里，
+    避免通知永久卡在「处理中」并一直抑制 coordinator_selfcheck。
+    """
+    stmt = select(Notice).where(Notice.state == "处理中")
+    if older_than_seconds is not None:
+        try:
+            span = max(0, int(older_than_seconds))
+        except (TypeError, ValueError):
+            span = 600
+        stmt = stmt.where(Notice.created_at < utcnow() - timedelta(seconds=span))
+    rows = list(db.scalars(stmt).all())
+    if not rows:
+        return 0
+    groups: dict[int, list[Notice]] = {}
+    for row in rows:
+        groups.setdefault(row.goal_id, []).append(row)
+    reset = 0
+    for goal_id, items in groups.items():
+        key = ("coordinator", goal_id)
+        active = bool(is_active(key)) if callable(is_active) else _hub_active(key)
+        if active:
+            continue
+        result = db.execute(
+            update(Notice)
+            .where(Notice.id.in_([r.id for r in items]), Notice.state == "处理中")
+            .values(state="排队中")
+        )
+        count = int(result.rowcount or 0)
+        if not count:
+            continue
+        reset += count
+        _emit_stuck(db, goal_id, count)
+    return reset
+
+
+def _emit_agent_unconfigured(db, goal, owner_id: int, count: int) -> None:
+    try:
+        from app.services import user_notifications as notify
+
+        notify.emit(
+            db, firm_id=goal.firm_id, user_id=owner_id, kind="agent_unconfigured",
+            title=f"Agent 未配置，{count} 条平台事件无法处理",
+            body="请到「个人 Agent 设置」配置模型；配置后可重新触发相关实验事件。",
+            severity="critical", target_type="goal", target_id=goal.id,
+            link_path=f"/goals/{goal.id}", dedupe_key=f"agent_unconfigured:{owner_id}",
+            cooldown_seconds=21600,
+        )
+    except Exception:  # noqa: BLE001 通知失败不能阻塞投递
+        log.exception("emit agent_unconfigured notification failed (goal %s)", goal.id)
+
+
 def deliver(state):
     from app.services import agent
     from app.services import chat_runtime as chat
     with state.session_factory() as db:
+        healed = reset_stuck(db, older_than_seconds=600, is_active=chat.hub.is_active)
+        if healed:
+            db.commit()
+            log.warning("reset %s stuck notice(s) back to queued", healed)
         ids = db.scalars(select(Notice.goal_id).where(Notice.state == "排队中").distinct()).all()
     for gid in ids:
         key = ("coordinator", gid)
@@ -85,6 +183,12 @@ def deliver(state):
                 continue
             owner = g.project.owner_id
             if not agent.sim_agent_ready(state.settings, db, owner):
+                pending = db.scalars(select(Notice).filter_by(
+                    goal_id=gid, firm_id=g.firm_id, state="排队中")).all()
+                if pending:
+                    db.execute(update(Notice).where(Notice.id.in_([r.id for r in pending]))
+                               .values(state="仅记录"))
+                    _emit_agent_unconfigured(db, g, owner, len(pending))
                 clear_hold_db(db, gid)
                 db.commit()
                 continue
