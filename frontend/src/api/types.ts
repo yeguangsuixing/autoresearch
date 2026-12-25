@@ -1349,3 +1349,26 @@ export interface NotificationReadResult {
 export interface NotificationDismissResult {
   ok: boolean
 }
+
+/* ---------- Webhook status & test (GET/POST /notify-webhook/*) ---------- */
+
+/** GET /notify-webhook/status */
+export interface NotifyWebhookStatus {
+  enabled: boolean
+  /** info / warning / critical */
+  min_severity: NotificationSeverity | string
+  /** host of the configured URL (no path or query) */
+  url_host: string
+  /** http / https */
+  transport: string
+  /** 'YYYY-MM-DD HH:mm:ss'; null when nothing has been sent successfully */
+  last_sent_at: string | null
+}
+
+/** POST /notify-webhook/test */
+export interface NotifyWebhookTestResult {
+  ok: boolean
+  enabled: boolean
+  sent: number
+  error: string
+}
