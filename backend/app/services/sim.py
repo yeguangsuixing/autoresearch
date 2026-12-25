@@ -1613,10 +1613,10 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
             reasons.append(
                 f"协调者派发失败退避中（约 {seconds} 秒后重试）："
                 f"上次派发失败 {serial_text}（{model_text}）· {error_text}；"
-                "退避结束后下一轮调度会自动重试"
+                "退避结束后下一轮调度会自动重试；显式 start_experiment 可立即重试"
             )
         else:
-            reasons.append(f"协调者派发失败退避中（约 {seconds} 秒后重试）")
+            reasons.append(f"协调者派发失败退避中（约 {seconds} 秒后重试）；显式 start_experiment 可立即重试")
     if not reasons and settings is not None:
         try:
             from app.services import agent as agent_svc
@@ -1635,7 +1635,7 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
 
               raise_on_agent_error: bool = False, respect_hold: bool = True,
-              ignore_wait: bool = False) -> int:
+              ignore_wait: bool = False, seed_idea: dict | None = None) -> int:
     """按并发补齐在途实验。
 
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
@@ -1644,6 +1644,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
 
     计划/研究战略只是候选加速器，不是派发前提：显式派发（ignore_wait=True，如协调者
     start_experiment、界面重派）会让协调者在没有战略/计划时也强制现场给出方向。
+
+    seed_idea 是协调者在 start_experiment 里直接给出的方向：非空时按此派发，不再请求
+    协调者模型（慢模型超时也就不会挡住派发）；此时 agent_run 为 None。
 
     项目绑定 SSH 训练环境（project.env_id 且环境存在）时进入真实模式：工作目录在远端创建，
     工作区 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
@@ -1706,9 +1709,15 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             grp = _open_repeat_group(goal, exps)
             if grp is not None:
                 repeat_leader, repeat_members, _repeat_total = grp
-        if repeat_leader is None and settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
-            # 退避期内不重复调用协调者模型（包括显式 start_experiment，返回阻塞原因即可）
-            if time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
+        if repeat_leader is None and seed_idea:
+            # 协调者已把方向一起给出：直接按此派发，不再请求模型
+            seed_kind = seed_idea.get("kind")
+            model_idea = {**seed_idea, "action": "dispatch", "kind": seed_kind if seed_kind is not None else "model"}
+            agent_run = None
+            _clear_dispatch_backoff(goal.id)
+        elif repeat_leader is None and settings is not None and agent_svc.sim_agent_ready(settings, session, project.owner_id):
+            # 后台自动派发尊重失败退避；显式派发（raise_on_agent_error=True）允许立即重试一次
+            if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
             fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
                            tuple(goal.slots or []), tuple((e.serial, e.state, e.remote_status) for e in live))
@@ -1720,7 +1729,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             model_idea, agent_run = coordinator_dispatch(
                 session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
                 warm_flag=is_warm, settings=settings, transport=transport,
-                force_dispatch=ignore_wait,
+                force_dispatch=ignore_wait, retry_timeout=raise_on_agent_error,
             )
             if agent_run is not None and agent_run.status == "error":
                 err = (agent_run.error or "未知错误")[:200]
