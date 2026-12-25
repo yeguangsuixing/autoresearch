@@ -1,0 +1,236 @@
+"""用户通知中心：面向用户的站内通知收件箱（与目标级 CoordinatorNotice 分离）。
+
+约定：
+- ``emit`` 只 add/flush，不 commit；与业务变更处于同一事务，由调用方提交。
+- 去重：``dedupe_key`` 非空时，同一用户 ``cooldown_seconds`` 内已有同 key 且未被忽略
+  （``state != "dismissed"``）的通知则直接跳过（返回 None）；不刷新旧通知的时间戳，
+  保留事件首次发生时间，列表顺序稳定。冷却窗口按通知 ``created_at`` 判断。
+- ``emit_to_project`` / ``emit_to_goal`` 自动从业务对象取 ``firm_id`` 与属主；
+  直接调用 ``emit`` 时由调用方保证 firm 与 user 一致。
+- 本模块只提供基础设施；``purge_old`` 不自动调度，由调用方（启动或定时任务）按需调用。
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import Session
+
+from app.db.base import local_str, utcnow
+from app.models import Goal, Project, User, UserNotification
+
+DEFAULT_LIMIT = 50
+MAX_LIMIT = 100
+
+SEVERITIES = ("info", "warning", "critical")
+TARGET_TYPES = ("project", "goal", "experiment", "chat", "system")
+
+
+def _clip(value, limit: int) -> str:
+    text = "" if value is None else str(value)
+    return text[:limit]
+
+
+def _clean_severity(value) -> str:
+    text = (value or "").strip()
+    return text if text in SEVERITIES else "info"
+
+
+def _clean_target_type(value) -> str:
+    text = (value or "").strip()
+    return text if text in TARGET_TYPES else "system"
+
+
+def _page_limit(limit) -> int:
+    try:
+        size = int(limit)
+    except (TypeError, ValueError):
+        return DEFAULT_LIMIT
+    return max(1, min(size, MAX_LIMIT))
+
+
+def _dto(row: UserNotification) -> dict:
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "severity": row.severity,
+        "title": row.title,
+        "body": row.body,
+        "target_type": row.target_type,
+        "target_id": row.target_id,
+        "link_path": row.link_path,
+        "state": row.state,
+        "created_at": local_str(row.created_at),
+        "read_at": local_str(row.read_at),
+    }
+
+
+def emit(
+    db: Session,
+    *,
+    firm_id: int,
+    user_id: int,
+    kind: str,
+    title: str,
+    body: str = "",
+    severity: str = "info",
+    target_type: str = "system",
+    target_id: int | None = None,
+    link_path: str = "",
+    dedupe_key: str = "",
+    cooldown_seconds: int = 3600,
+) -> int | None:
+    """写入一条用户通知（不 commit）；命中冷却窗口内的相同 dedupe_key 时返回 None。"""
+    if not firm_id or not user_id:
+        return None
+    key = _clip(dedupe_key, 200)
+    if key:
+        try:
+            cooldown = int(cooldown_seconds)
+        except (TypeError, ValueError):
+            cooldown = 0
+        if cooldown > 0:
+            since = utcnow() - timedelta(seconds=cooldown)
+            existing = db.scalar(
+                select(UserNotification.id)
+                .where(
+                    UserNotification.firm_id == firm_id,
+                    UserNotification.user_id == user_id,
+                    UserNotification.dedupe_key == key,
+                    UserNotification.state != "dismissed",
+                    UserNotification.created_at >= since,
+                )
+                .limit(1)
+            )
+            if existing is not None:
+                return None
+    row = UserNotification(
+        firm_id=firm_id,
+        user_id=user_id,
+        kind=_clip(kind, 32),
+        severity=_clean_severity(severity),
+        title=_clip(title, 200),
+        body="" if body is None else str(body),
+        target_type=_clean_target_type(target_type),
+        target_id=target_id,
+        link_path=_clip(link_path, 300),
+        dedupe_key=key,
+        state="unread",
+    )
+    db.add(row)
+    db.flush()
+    return row.id
+
+
+def _project_of(db: Session, project) -> Project | None:
+    if isinstance(project, Project):
+        return project
+    return db.get(Project, project) if project is not None else None
+
+
+def emit_to_project(db: Session, project, **kwargs) -> int | None:
+    """向项目属主发通知；target_type/target_id 未显式给出时默认指向该项目。"""
+    row = _project_of(db, project)
+    if row is None or not row.owner_id:
+        return None
+    kwargs.setdefault("target_type", "project")
+    if kwargs.get("target_id") is None:
+        kwargs["target_id"] = row.id
+    return emit(db, firm_id=row.firm_id, user_id=row.owner_id, **kwargs)
+
+
+def emit_to_goal(db: Session, goal, **kwargs) -> int | None:
+    """向目标所属项目的属主发通知；target_type/target_id 未显式给出时默认指向该目标。"""
+    row = goal if isinstance(goal, Goal) else (db.get(Goal, goal) if goal is not None else None)
+    if row is None:
+        return None
+    project = row.project or _project_of(db, row.project_id)
+    if project is None or not project.owner_id:
+        return None
+    kwargs.setdefault("target_type", "goal")
+    if kwargs.get("target_id") is None:
+        kwargs["target_id"] = row.id
+    return emit(db, firm_id=row.firm_id, user_id=project.owner_id, **kwargs)
+
+
+def unread_count(db: Session, user: User) -> int:
+    """当前用户未读通知数。"""
+    stmt = select(UserNotification.id).where(
+        UserNotification.user_id == user.id,
+        UserNotification.state == "unread",
+    )
+    if user.firm_id is not None:
+        stmt = stmt.where(UserNotification.firm_id == user.firm_id)
+    return len(db.scalars(stmt).all())
+
+
+def list_for_user(
+    db: Session,
+    user: User,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    before_id: int | None = None,
+    unread_only: bool = False,
+) -> list[dict]:
+    """当前用户的通知 DTO 列表，按 id 倒序；before_id 用于翻页，unread_only 只看未读。"""
+    stmt = select(UserNotification).where(UserNotification.user_id == user.id)
+    if user.firm_id is not None:
+        stmt = stmt.where(UserNotification.firm_id == user.firm_id)
+    if unread_only:
+        stmt = stmt.where(UserNotification.state == "unread")
+    if before_id is not None:
+        stmt = stmt.where(UserNotification.id < before_id)
+    rows = db.scalars(
+        stmt.order_by(UserNotification.id.desc()).limit(_page_limit(limit))
+    ).all()
+    return [_dto(row) for row in rows]
+
+
+def mark_read(db: Session, user: User, *, ids=None, all_: bool = False) -> int:
+    """把当前用户自己的未读通知标记为已读；只统计实际由未读转为已读的条数。"""
+    stmt = update(UserNotification).where(
+        UserNotification.user_id == user.id,
+        UserNotification.state == "unread",
+    )
+    if user.firm_id is not None:
+        stmt = stmt.where(UserNotification.firm_id == user.firm_id)
+    if all_:
+        pass
+    elif ids:
+        wanted = {int(item) for item in ids}
+        if not wanted:
+            return 0
+        stmt = stmt.where(UserNotification.id.in_(wanted))
+    else:
+        return 0
+    result = db.execute(stmt.values(state="read", read_at=utcnow()))
+    return int(result.rowcount or 0)
+
+
+def dismiss(db: Session, user: User, notification_id: int) -> bool:
+    """忽略自己的某条通知；不存在或不属于当前用户时返回 False。"""
+    stmt = update(UserNotification).where(
+        UserNotification.id == notification_id,
+        UserNotification.user_id == user.id,
+    )
+    if user.firm_id is not None:
+        stmt = stmt.where(UserNotification.firm_id == user.firm_id)
+    result = db.execute(stmt.values(state="dismissed"))
+    return bool(result.rowcount)
+
+
+def purge_old(db: Session, days: int = 30) -> int:
+    """删除超过 N 天的已读/已忽略通知（不 commit）；调用方负责调度与提交。"""
+    try:
+        span = max(1, int(days))
+    except (TypeError, ValueError):
+        span = 30
+    cutoff = utcnow() - timedelta(days=span)
+    result = db.execute(
+        delete(UserNotification).where(
+            UserNotification.state.in_(("read", "dismissed")),
+            UserNotification.created_at < cutoff,
+        )
+    )
+    return int(result.rowcount or 0)

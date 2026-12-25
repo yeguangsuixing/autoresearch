@@ -575,6 +575,63 @@ def get_pending_questions(user: User = Depends(get_current_user), db: Session = 
     return pending_svc.pending_questions(db, user)
 
 
+# ---------- user notifications ----------
+class NotificationsReadBody(BaseModel):
+    ids: list[int] | None = None
+    all: bool = False
+
+
+@router.get("/notifications")
+def list_notifications(
+    limit: int = 50,
+    before_id: int | None = None,
+    unread_only: bool = False,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """当前用户的站内通知：按 id 倒序，支持 before_id 翻页与只看未读。"""
+    from app.services import user_notifications as notify_svc
+
+    items = notify_svc.list_for_user(db, user, limit=limit, before_id=before_id, unread_only=unread_only)
+    return {"items": items, "unread": notify_svc.unread_count(db, user)}
+
+
+@router.get("/notifications/unread-count")
+def get_notifications_unread_count(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """顶部铃铛角标：当前用户未读通知数。"""
+    from app.services import user_notifications as notify_svc
+
+    return {"unread": notify_svc.unread_count(db, user)}
+
+
+@router.post("/notifications/read")
+def mark_notifications_read(
+    body: NotificationsReadBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """把指定 id（或全部）的本人未读通知标记为已读。"""
+    from app.services import user_notifications as notify_svc
+
+    updated = notify_svc.mark_read(db, user, ids=body.ids, all_=body.all)
+    db.commit()
+    return {"updated": updated}
+
+
+@router.post("/notifications/{notification_id}/dismiss")
+def dismiss_notification(
+    notification_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """忽略本人的某条通知；不属于当前用户时返回 ok=False。"""
+    from app.services import user_notifications as notify_svc
+
+    ok = notify_svc.dismiss(db, user, notification_id)
+    db.commit()
+    return {"ok": ok}
+
+
 # ---------- projects & drafts ----------
 @router.get("/projects")
 def list_projects(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
