@@ -271,7 +271,6 @@ def test_start_commits_state_before_dispatch_and_reverts_on_failure(client, app,
     monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
 
     from app.services import agent as agent_svc
-    from app.providers.llm import LLMError
 
     # 协调者派发时模型调用失败
     monkeypatch.setattr(agent_svc, "coordinator_dispatch", lambda *a, **k: (None, type("R", (), {
@@ -290,3 +289,31 @@ def test_start_commits_state_before_dispatch_and_reverts_on_failure(client, app,
         goal = db.get(Goal, gid)
         assert goal.state == "待开始"
         assert goal.serial == 0
+
+
+def test_resume_dispatch_failure_returns_to_paused(client, app, h_admin1, monkeypatch):
+    """恢复研究先提交「研究中」再派发：派发失败时退回「已暂停」并记录「恢复派发失败」。"""
+    from app.models import Goal
+    from app.services import agent as agent_svc
+
+    p = create_project(client, h_admin1, name="恢复失败项目")
+    g = create_goal(client, h_admin1, p["id"], name="恢复失败目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        row = db.get(Goal, gid)
+        row.state = "已暂停"
+        db.commit()
+    configure_agent(client, h_admin1)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", lambda *a, **k: (None, type("R", (), {
+        "status": "error", "model": "demo", "error": "coordinator down",
+    })()))
+
+    r = client.post(f"/api/v1/goals/{gid}/resume", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] in ("恢复中", "已暂停")
+    d = _wait_state(client, h_admin1, gid, "已暂停")
+    assert d["live"] == []
+    assert any("恢复派发失败" in line for line in d["log"])
+    with app.state.session_factory() as db:
+        assert db.get(Goal, gid).state == "已暂停"

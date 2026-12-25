@@ -444,11 +444,11 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                 with goal_lock:
                     g = db2.get(Goal, gid)
                     if g is not None and g.state == "已暂停":
+                        # 先把「研究中」状态与通知提交，释放写锁；随后的派发要调协调者模型与远端 SSH，
+                        # 不能把这些慢操作包在同一个 SQLite 写事务里。
                         try:
                             g.state = "研究中"
                             _clear_stop_fallback(g)
-                            fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
-                            _log(g, "恢复派发")
                             try:
                                 from app.services import user_notifications
 
@@ -456,11 +456,24 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                             except Exception:  # noqa: BLE001 通知失败不影响恢复
                                 log.warning("goal %s 恢复通知写入失败", gid, exc_info=True)
                             db2.commit()
+                        except Exception:
+                            db2.rollback()
+                            raise
+                        try:
+                            fill_goal(
+                                db2, g, settings=settings, transport=transport, raise_on_agent_error=True,
+                                respect_hold=False, commit_before_model=True,
+                            )
+                            _log(g, "恢复派发")
+                            db2.commit()
                         except HTTPException as exc:
+                            # 派发失败：回滚未提交的实验，把目标退回「已暂停」并记录失败原因
                             db2.rollback()
                             g = db2.get(Goal, gid)
-                            _log(g, f"恢复派发失败：{exc.detail}")
-                            db2.commit()
+                            if g is not None:
+                                g.state = "已暂停"
+                                _log(g, f"恢复派发失败：{exc.detail}")
+                                db2.commit()
                             error = str(exc.detail)
         except Exception as exc:  # noqa: BLE001
             log.exception("resume goal %s failed", gid)
@@ -496,10 +509,13 @@ def redispatch_experiment(db: Session, user: User, experiment_id: int, *, settin
             status_code=409,
             detail="未派发：" + blocker + "；目标已自动暂停，修复并重新校验训练契约后点击「恢复派发」",
         )
+    # 结束只读事务再派发：fill_goal 会调协调者模型与远端 SSH，不能把这些慢操作包在同一个事务里
+    db.commit()
     with goal_lock:
         added = fill_goal(
             db, goal, settings=settings, transport=transport,
             respect_hold=False, ignore_wait=True, raise_on_agent_error=True,
+            commit_before_model=True,
         )
     if added <= 0:
         from app.services.sim import dispatch_blockers
