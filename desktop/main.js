@@ -913,7 +913,7 @@ function positionTrayPanel() {
   }
   // 面板高度按当前待回答/通知列表估算内容高度（上限 600）
   const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62
-  const height = Math.min(TRAY_PANEL_HEIGHT, 360 + extra)
+  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra)
   const pos = computeTrayPanelPosition(trayBounds, { width: TRAY_PANEL_WIDTH, height }, workArea)
   trayPanelWindow.setBounds({ x: pos.x, y: pos.y, width: TRAY_PANEL_WIDTH, height })
 }
@@ -992,9 +992,26 @@ async function win_trayPanelSmoke() {
       numPending: (document.getElementById('num-pending') || {}).textContent || '',
       numUnread: (document.getElementById('num-unread') || {}).textContent || '',
       hasQuit: Boolean(document.getElementById('btn-quit')),
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      mainScroll: { scrollHeight: (document.querySelector('main') || {}).scrollHeight || 0, clientHeight: (document.querySelector('main') || {}).clientHeight || 0 },
+      footerBottom: Math.round((document.querySelector('footer') || { getBoundingClientRect: () => ({ bottom: 0 }) }).getBoundingClientRect().bottom),
+      navCount: document.querySelectorAll('.nav button').length,
     })`,
   )
   console.log('SMOKE_TRAY_PANEL_RESULT ' + JSON.stringify(info))
+  // 截图留档：便于人工检查面板渲染效果（设置 ORBIT_SMOKE_TRAY_SHOT 为输出 PNG 路径）
+  if (process.env.ORBIT_SMOKE_TRAY_SHOT) {
+    try {
+      await new Promise((r) => setTimeout(r, 300))
+      const img = await w.webContents.capturePage()
+      const size = img.getSize()
+      const out = process.env.ORBIT_SMOKE_TRAY_SHOT
+      fs.writeFileSync(out, img.toPNG())
+      console.log('SMOKE_TRAY_SHOT ' + JSON.stringify({ path: out, width: size.width, height: size.height }))
+    } catch (e) {
+      console.error('SMOKE_TRAY_SHOT_ERROR ' + (e?.message || e))
+    }
+  }
   // 点击第一条待回答问题：应隐藏面板并显示主窗口
   await w.webContents.executeJavaScript(
     `(() => { const it = document.querySelector('[data-testid="tray-pending-item"]'); if (it) it.click(); return Boolean(it) })()`,
