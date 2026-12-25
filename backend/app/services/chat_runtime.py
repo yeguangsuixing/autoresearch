@@ -563,6 +563,73 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
         rec.finish()
 
 
+_precompute_lock = threading.Lock()
+_precompute_running: set[str] = set()
+
+
+def _coordinator_precompute_try(goal_id: int) -> bool:
+    """后台预生成摘要的并发去重（同一目标同时只跑一个）。"""
+    key = f"precompute:coordinator:{goal_id}"
+    with _precompute_lock:
+        if key in _precompute_running:
+            return False
+        _precompute_running.add(key)
+        return True
+
+
+def _coordinator_precompute_release(goal_id: int) -> None:
+    with _precompute_lock:
+        _precompute_running.discard(f"precompute:coordinator:{goal_id}")
+
+
+def coordinator_precompute(goal_id: int, ctx: dict, rt: TurnRuntime) -> bool:
+    """启动协调者后台预生成摘要（不阻塞对话）；同一目标已有预生成在跑时返回 False。
+
+    在后台回合里计算到当前历史的较老消息摘要并写入 ChatHistorySummary，
+    之后自动压缩触发时 compact_rolling 会直接复用（mode=reused），无需等待模型。
+    """
+    if not _coordinator_precompute_try(goal_id):
+        return False
+    hub.submit_or_enqueue(
+        ("coordinator", goal_id), coordinator_compact_then_turn, ctx, lambda: {"bg_compact": True},
+    )
+    return True
+
+
+def _coordinator_precompute(rt: TurnRuntime, ctx: dict) -> None:
+    """后台预生成协调者滚动摘要：不推送用户可见事件；失败静默（下次压缩照常实时生成）。"""
+    import inspect
+
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    app_state = ctx["app_state"]
+    goal_id = ctx["goal_id"]
+    try:
+        with app_state.session_factory() as db2:
+            u = db2.get(User, ctx["user_id"])
+            goal = goal_svc.get_owned_goal(db2, u, goal_id)
+            history = coord_svc.conversation_history(db2, goal)
+            # 只预生成较老消息的摘要（保留最近 8 条原文）；太短的历史无需预生成
+            if len(history) < 16:
+                return
+            older = history[:-8]
+            if len(older) < 4:
+                return
+            kwargs = {
+                "on_delta": lambda delta: rt.publish({"type": "compaction_delta", "delta": delta}),
+                "from_hub": True,
+                "precompute_older": older,
+            }
+            if "precompute_older" not in inspect.signature(coord_svc.compact_chat).parameters:
+                kwargs.pop("precompute_older", None)
+            coord_svc.compact_chat(db2, u, goal.id, ctx.get("settings"), ctx.get("transport"), **kwargs)
+    except Exception:  # noqa: BLE001 预生成失败不影响对话，下次实时压缩照常工作
+        log.debug("coordinator summary precompute failed", exc_info=True)
+    finally:
+        _coordinator_precompute_release(goal_id)
+
+
 def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
     """协调者手动压缩回合：流式推送摘要，压缩完成后处理压缩期间排队的消息。
 
@@ -573,6 +640,10 @@ def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
     """
     if not params.get("compact"):
         yield from coordinator_turn(rt, ctx, params)
+        return
+    # 后台预生成摘要：自动压缩触发前先开始写摘要，到阈值时直接复用（不阻塞对话）
+    if params.get("bg_compact"):
+        yield from _coordinator_precompute(rt, ctx)
         return
     from app.services import coordinator as coord_svc
     from app.services import goals as goal_svc

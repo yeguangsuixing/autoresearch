@@ -745,7 +745,9 @@ def compact_now(
     提问消息（``protect_message_id``）。模型失败直接抛 LLMError，不写库、不覆盖已有摘要。
     """
     total = len(history)
-    keep = max(2, int(keep or 8))
+    raw_keep = int(keep if keep is not None else 8)
+    # keep=0 表示全部折叠（后台预生成摘要场景）；其余情况至少保留 2 条
+    keep = 0 if raw_keep <= 0 else max(2, raw_keep)
     keep_budget = int(keep_tokens) if keep_tokens and int(keep_tokens) > 0 else DEFAULT_KEEP_TOKENS
     kept_count = _kept_recent_count(history, keep, keep_budget)
     fold_end = max(0, total - kept_count)

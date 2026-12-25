@@ -1153,7 +1153,7 @@ def state_note_for(db: Session, goal: Goal) -> str:
 
 
 def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None,
-                 *, on_delta=None, from_hub: bool = False) -> dict:
+                 *, on_delta=None, from_hub: bool = False, precompute_older: list[dict] | None = None) -> dict:
     """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。
 
     on_delta 传入时改用流式摘要调用并逐段回调增量；from_hub 表示已在对话运行时
@@ -1196,6 +1196,27 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         history_budget = history_budget_for(limit, system_text, context_text)
     except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
         history_budget = max(128, limit // 6)
+    if precompute_older is not None:
+        # 后台预生成摘要：只为较老消息生成并持久化，供之后真实压缩直接复用（mode=reused）
+        return history_compaction.compact_now(
+            precompute_older,
+            keep=0,
+            scope_type="coordinator",
+            scope_id=goal.id,
+            db=db,
+            firm_id=goal.firm_id,
+            client=client,
+            cfg=cfg,
+            opts=opts,
+            history_budget=history_budget,
+            status_hint="coordinator",
+            pending_note=pending_note,
+            pending=pending,
+            protect_message_id=protect_id,
+            on_delta=None,
+            keep_tokens=1,
+            state_note=state_note_for(db, goal),
+        )
     return history_compaction.compact_now(
         history,
         keep=keep,
