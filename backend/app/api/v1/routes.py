@@ -1815,6 +1815,37 @@ def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user
     return _fresh_goal_detail(db, user, goal_id)
 
 
+@router.post("/goals/{goal_id}/coordinator/compact/stream")
+def coordinator_compact_stream(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动压缩协调者对话（流式）：SSE 推送 compaction_delta / compaction / compaction_done。
+
+    压缩在后台回合运行时执行；压缩期间新发的消息进入排队，压缩完成后自动请求模型。
+    """
+    from app.services import agent as agent_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    if chat_runtime.hub.is_active(("coordinator", goal.id)):
+        raise HTTPException(status_code=409, detail="协调者对话正在生成中，请稍后再试")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    found = agent_svc.get_agent_client(
+        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+    )
+    if not found:
+        raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id,
+        "settings": settings, "transport": transport,
+    }
+    rt, action = chat_runtime.hub.submit_or_enqueue(
+        ("coordinator", goal.id), chat_runtime.coordinator_compact_then_turn, ctx,
+        lambda: {"compact": True},
+    )
+    if action == "busy":
+        raise HTTPException(status_code=409, detail="协调者对话正在生成中，请稍后再试")
+    return chat_runtime.sse_response(rt)
+
+
 @router.post("/goals/{goal_id}/coordinator/compact")
 def coordinator_compact(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动压缩协调者对话：强制折叠最近保留条数之外的较早消息并持久化滚动摘要。"""

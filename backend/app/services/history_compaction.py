@@ -282,7 +282,7 @@ def _render_lines(messages: list[dict]) -> str:
 
 def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: str,
                      *, history_budget: int, status_hint: str = "", pending_note: str = "",
-                     observer=None) -> str:
+                     observer=None, on_delta=None) -> str:
     """调用关闭思考的同一模型生成滚动摘要；失败抛异常由调用方回退确定性摘录。"""
     from app.services.agent import _compaction_client
 
@@ -337,13 +337,31 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
             ))
         except Exception:  # noqa: BLE001 来源说明构造失败不影响压缩请求
             pass
-    res = compaction_llm.chat(
-        [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
-        temperature=min(float(opts.get("temperature", 0.4)), 0.3),
-        max_tokens=budget,
-        observer=observer,
-    )
-    summary = str(res.get("content") or "").strip()
+    messages = [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}]
+    temperature = min(float(opts.get("temperature", 0.4)), 0.3)
+    if on_delta is None:
+        res = compaction_llm.chat(
+            messages, temperature=temperature, max_tokens=budget, observer=observer,
+        )
+        summary = str(res.get("content") or "").strip()
+    else:
+        # 流式摘要：逐段回调增量用于前端打字机；done 里的完整内容作兜底
+        chunks: list[str] = []
+        done_content = ""
+        for kind, payload in compaction_llm.chat_stream(
+            messages, temperature=temperature, max_tokens=budget, observer=observer,
+        ):
+            if kind == "text":
+                delta = str(payload or "")
+                if delta:
+                    chunks.append(delta)
+                    try:
+                        on_delta(delta)
+                    except Exception:  # noqa: BLE001 前端推送失败不影响摘要生成
+                        pass
+            elif kind == "done" and isinstance(payload, dict):
+                done_content = str(payload.get("content") or "")
+        summary = ("".join(chunks) or done_content).strip()
     if not summary:
         raise LLMError("对话压缩摘要为空")
     return clip_text(summary, budget)[:4000]
@@ -510,6 +528,7 @@ def compact_now(
     pending_note: str = "",
     pending: dict | None = None,
     protect_message_id: int | None = None,
+    on_delta=None,
 ) -> dict:
     """手动压缩：强制把最近 ``keep`` 条之外的有效消息折叠进持久化滚动摘要。
 
@@ -580,6 +599,7 @@ def compact_now(
         summary_body = generate_summary(
             client, opts, new_older, prev_summary,
             history_budget=budget, status_hint=status_hint, pending_note=pending_note,
+            on_delta=on_delta,
         )
         if pending_note:
             # 确定性追加待答问题原文，避免模型摘要改写或遗漏

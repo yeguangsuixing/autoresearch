@@ -373,7 +373,7 @@
                 :data-chat-index="item.index"
                 data-testid="goal-chat-msg"
               >
-                <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">{{ chatCompacting ? '压缩完成后发送' : '下一次模型请求前发送' }}</span>
                   <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
                 </div>
                 <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
@@ -538,7 +538,11 @@
               <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
               <span class="chat-note-text">{{ note.text }}</span>
             </div>
-            <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
+            <div v-if="chatCompactStreamText || chatCompacting" class="turn-stream" data-testid="goal-compact-stream">
+              <div class="who">✂ 上下文压缩中…</div>
+              <div class="bubble streaming" v-html="renderMd(chatCompactStreamText || '正在整理较早的对话…')" />
+            </div>
+            <div v-if="chatSending && !chatCompacting" class="turn-stream" data-testid="goal-chat-streaming">
               <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time>
                 <button
                   type="button"
@@ -604,7 +608,7 @@
                 :data-chat-index="item.index"
                 data-testid="goal-chat-msg"
               >
-                <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">{{ chatCompacting ? '压缩完成后发送' : '下一次模型请求前发送' }}</span>
                   <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
                 </div>
                 <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
@@ -658,7 +662,7 @@
                 {{ chatStopping ? '停止中…' : '停止' }}
               </button>
               <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
-                {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
+                {{ chatSending || chatCompacting ? '排队发送 ↑' : '发送 ↑' }}
               </button>
             </div>
           </div>
@@ -1469,7 +1473,7 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
-import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
+import { api, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
 import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
@@ -2217,6 +2221,8 @@ const chatError = ref('')
 /** 手动压缩协调者上下文的状态与错误提示 */
 const chatCompacting = ref(false)
 const chatCompactError = ref('')
+/** 手动压缩的流式摘要（打字机输出） */
+const chatCompactStreamText = ref('')
 /** 对话导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响消息 */
 const chatExporting = ref(false)
 const chatExportError = ref('')
@@ -3363,30 +3369,87 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
   }
 }
 
-/** 手动压缩协调者对话的较早上下文：成功后刷新上下文用量（不打断正在进行的流式） */
+/** 手动压缩协调者对话的较早上下文（流式）：摘要打字机输出；压缩期间新消息排队，完成后自动请求模型 */
 async function compactCoordinatorContext() {
   const gid = goal.value?.id
-  if (!gid || chatCompacting.value) return
+  if (!gid || chatCompacting.value || chatSending.value) return
+  chatRunSeq += 1
+  const run = chatRunSeq
+  chatActiveRun = run
+  chatReconnectAbort?.abort()
+  chatReconnectAbort = null
+  chatStreamActive = false
   chatCompacting.value = true
   chatCompactError.value = ''
+  chatCompactStreamText.value = ''
+  chatError.value = ''
+  let compacted = false
+  let skipped = false
+  let continued = false
   try {
-    const res = await compactCoordinator(gid)
-    if (goal.value?.id !== gid) return
-    const compression = res?.compression
-    if (compression && compression.compacted === false) {
-      ElMessage.info('没有可压缩的较早对话')
-    } else {
-      ElMessage.success('已压缩较早的上下文')
-    }
-    if (!chatSending.value) {
-      await loadChat({ force: true, silent: true, skipReattach: true })
-    }
-    // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
-    if (chatSummaryOpen.value && goal.value?.id === gid) void loadChatSummary()
+    await streamRequest(`/goals/${gid}/coordinator/compact/stream`, {}, (ev: any) => {
+      if (chatActiveRun !== run) return
+      if (goal.value?.id !== gid) return
+      if (ev.type === 'compaction_delta') {
+        chatCompactStreamText.value += String(ev.delta || '')
+        scrollChat()
+        return
+      }
+      if (ev.type === 'compaction') {
+        if (ev.compacted === false) {
+          skipped = true
+          chatCompactStreamText.value = ''
+        } else {
+          compacted = true
+          // 已流式收到的摘要保持原样（与打字机逐段内容一致）；未收到增量时用事件里的摘要兜底
+          chatCompactStreamText.value = chatCompactStreamText.value || String(ev.summary || '')
+        }
+        scrollChat()
+        return
+      }
+      if (ev.type === 'compaction_done') {
+        chatCompactStreamText.value = ''
+        chatCompacting.value = false
+        if (ev.continuing) {
+          continued = true
+          chatSending.value = true
+          chatStopping.value = false
+          chatStreamSegments.value = []
+          chatStreamStartedAt.value = localChatTime()
+          scrollChat()
+        }
+        return
+      }
+      if (ev.type === 'error') {
+        if (continued || chatSending.value) {
+          const r = handleChatStreamEvent(ev, gid)
+          if (r.error) chatError.value = r.error
+        } else {
+          chatCompactError.value = String(ev.error || '上下文压缩失败')
+        }
+        return
+      }
+      if (ev.type === 'done' && !continued) return
+      handleChatStreamEvent(ev, gid)
+    })
   } catch (e) {
-    if (goal.value?.id === gid) chatCompactError.value = errText(e)
+    if (chatActiveRun === run) chatCompactError.value = errText(e)
   } finally {
-    chatCompacting.value = false
+    if (chatActiveRun === run) {
+      chatActiveRun = 0
+      chatCompacting.value = false
+      chatSending.value = false
+      chatStreamSegments.value = []
+      chatStreamStartedAt.value = ''
+      chatCompactStreamText.value = ''
+      await loadChat({ force: true, silent: true, skipReattach: true, allowWhileSending: true })
+      // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
+      if (chatSummaryOpen.value && goal.value?.id === gid) void loadChatSummary()
+      if (!chatCompactError.value && !chatError.value) {
+        if (skipped) ElMessage.info('没有可压缩的较早对话')
+        else if (compacted) ElMessage.success('已压缩较早的上下文')
+      }
+    }
   }
 }
 
@@ -3521,6 +3584,28 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
       if (typeof ev.output === 'string') t.output = ev.output
       if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
     }
+  } else if (ev.type === 'compaction_delta') {
+    chatCompacting.value = true
+    chatCompactStreamText.value += String(ev.delta || '')
+    scrollChat()
+  } else if (ev.type === 'compaction' && ev.manual) {
+    if (ev.compacted === false) {
+      chatCompactStreamText.value = ''
+    } else {
+      chatCompacting.value = true
+      chatCompactStreamText.value = chatCompactStreamText.value || String(ev.summary || '')
+    }
+    scrollChat()
+  } else if (ev.type === 'compaction_done') {
+    chatCompactStreamText.value = ''
+    chatCompacting.value = false
+    if (ev.continuing) {
+      chatSending.value = true
+      chatStopping.value = false
+      chatStreamSegments.value = []
+      chatStreamStartedAt.value = localChatTime()
+      scrollChat()
+    }
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
     const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
     chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]
@@ -3606,7 +3691,7 @@ async function sendChat() {
   if (!text) return
   // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
   if (chatQuestion.value) clearChatQuestion()
-  if (chatSending.value) {
+  if (chatSending.value || chatCompacting.value) {
     await queueChatMessage(text)
     return
   }
@@ -3983,6 +4068,7 @@ async function init() {
   chatError.value = ''
   chatCompacting.value = false
   chatCompactError.value = ''
+  chatCompactStreamText.value = ''
   chatExporting.value = false
   chatExportError.value = ''
   chatSummaryOpen.value = false

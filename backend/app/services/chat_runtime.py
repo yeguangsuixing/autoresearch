@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.db.base import local_str, utcnow
 from app.models import (
+    AuditLog,
     ConversationDraft,
     Goal,
     GoalChatMessage,
@@ -235,7 +236,10 @@ class ChatRuntimeHub:
                     rt.persist_queued(leftovers)
                 except Exception:  # noqa: BLE001
                     log.exception("persist leftover queued messages failed")
-            params = {"text": leftovers[0][1], "answer": None, "question_id": None}
+            params = {
+                "text": leftovers[0][1], "answer": None, "question_id": None,
+                "reuse_message_id": leftovers[0][0],
+            }
             if leftovers[1:]:
                 rt.prepend([text for _msg_id, text in leftovers[1:]])
 
@@ -467,7 +471,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     goal_id = ctx["goal_id"]
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
-    edit_message_id = params.get("edit_message_id")
+    # reuse_message_id：hub 收尾时从排队的持久化消息中取出的首条，复用它而不是再插一条用户消息
+    edit_message_id = params.get("edit_message_id") or params.get("reuse_message_id")
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
@@ -551,6 +556,85 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": _turn_error_text(exc)}
             return
         rec.finish()
+
+
+def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
+    """协调者手动压缩回合：流式推送摘要，压缩完成后处理压缩期间排队的消息。
+
+    ``compact`` 模式下在 hub 占位，SSE 推送 compaction_delta / compaction /
+    compaction_done；压缩期间用户新发的消息进入 rt 排队，压缩完成后取第一条
+    作为新的协调者回合（其余重新排队），由 coordinator_turn 在请求模型前带上。
+    压缩结束后才排队的消息由 hub 以普通 params 再次调用本函数，转交 coordinator_turn。
+    """
+    if not params.get("compact"):
+        yield from coordinator_turn(rt, ctx, params)
+        return
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    app_state = ctx["app_state"]
+    goal_id = ctx["goal_id"]
+    event: dict = {}
+    with app_state.session_factory() as db2:
+        u = db2.get(User, ctx["user_id"])
+        try:
+            goal = goal_svc.get_owned_goal(db2, u, goal_id)
+            info = coord_svc.compact_chat(
+                db2, u, goal.id, ctx.get("settings"), ctx.get("transport"),
+                on_delta=lambda delta: rt.publish({"type": "compaction_delta", "delta": delta}),
+                from_hub=True,
+            )
+            if info.get("compacted"):
+                db2.add(AuditLog(
+                    firm_id=goal.firm_id, user_id=u.id, action="goal.coordinator.compact",
+                    detail={
+                        "goal_id": goal.id, "dropped_messages": info.get("dropped_messages"),
+                        "kept_messages": info.get("kept_messages"), "covered_id": info.get("covered_id"),
+                        "mode": info.get("mode"),
+                    },
+                ))
+                db2.commit()
+                event = {
+                    "type": "compaction", "manual": True, "compacted": True,
+                    "summary": str(info.get("summary") or ""), "compression": info,
+                }
+            else:
+                event = {
+                    "type": "compaction", "manual": True, "compacted": False, "summary": "",
+                    "message": info.get("message") or "没有可压缩的较早对话", "compression": info,
+                }
+        except HTTPException as exc:
+            db2.rollback()
+            yield {"type": "error", "error": str(exc.detail)}
+            return
+        except LLMError as exc:
+            db2.rollback()
+            yield {"type": "error", "error": f"对话压缩失败：{exc.message}"}
+            return
+        except Exception as exc:  # noqa: BLE001
+            db2.rollback()
+            yield {"type": "error", "error": _turn_error_text(exc)}
+            return
+    yield event
+    if not event.get("compacted"):
+        yield {"type": "compaction_done", "compacted": False, "continuing": False}
+        yield {"type": "done", "compacted": False, "compression": event.get("compression")}
+        return
+    pairs = rt.drain_with_ids()
+    pending = [(mid, str(text).strip()) for mid, text in pairs if str(text).strip()]
+    if not pending:
+        yield {"type": "compaction_done", "compacted": True, "continuing": False}
+        yield {"type": "done", "compacted": True, "compression": event.get("compression")}
+        return
+    first_id, first_text = pending[0]
+    yield {"type": "compaction_done", "compacted": True, "continuing": True}
+    yield {"type": "user_message", "content": first_text}
+    yield from coordinator_turn(rt, ctx, {
+        "text": first_text,
+        "edit_message_id": first_id if isinstance(first_id, int) else None,
+        "queued": pending[1:],
+        "tokens": [],
+    })
 
 
 def director_initial_params(project_id: int, text: str, goal_id: int | None = None) -> dict:

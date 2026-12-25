@@ -1068,12 +1068,16 @@ def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
     return None
 
 
-def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None) -> dict:
-    """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。"""
+def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None,
+                 *, on_delta=None, from_hub: bool = False) -> dict:
+    """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。
+
+    on_delta 传入时改用流式摘要调用并逐段回调增量；from_hub 表示已在对话运行时
+    （压缩回合自身占用 hub）内执行，跳过「对话进行中」检查。"""
     from app.services import agent, chat_runtime
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
-    if chat_runtime.hub.is_active(("coordinator", goal.id)):
+    if not from_hub and chat_runtime.hub.is_active(("coordinator", goal.id)):
         raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
     found = agent.get_agent_client(
         db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
@@ -1113,6 +1117,7 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         pending_note=pending_note,
         pending=pending,
         protect_message_id=protect_id,
+        on_delta=on_delta,
     )
 
 

@@ -51,7 +51,7 @@ vi.mock('vue-router', () => ({
 }))
 
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { ApiError, api, compactCoordinator, compactDirector, getCoordinatorSummary, getDirectorSummary } from '../src/api/client'
+import { ApiError, api, compactDirector, getCoordinatorSummary, getDirectorSummary, streamRequest } from '../src/api/client'
 import ResearchView from '../src/views/ResearchView.vue'
 import DirectorChatPanel from '../src/components/DirectorChatPanel.vue'
 
@@ -447,7 +447,13 @@ describe('ResearchView 协调者滚动摘要', () => {
   it('摘要面板打开时手动压缩成功会刷新摘要', async () => {
     mockResearchApi(() => Promise.resolve(chatHistory({ context: usage(), compression: compression() })))
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
-    vi.mocked(compactCoordinator).mockResolvedValue({ compression: compression({ compacted: true }) } as any)
+    vi.mocked(streamRequest).mockImplementation(((_path: string, _body: any, cb: (ev: any) => void) => {
+      cb({ type: 'compaction_delta', delta: '新摘要' })
+      cb({ type: 'compaction', manual: true, compacted: true, summary: '压缩后的新摘要', compression: compression({ compacted: true }) })
+      cb({ type: 'compaction_done', compacted: true, continuing: false })
+      cb({ type: 'done', compacted: true })
+      return Promise.resolve()
+    }) as any)
     vi.mocked(getCoordinatorSummary)
       .mockResolvedValueOnce(summaryInfo({ summary: '压缩前的旧摘要' }))
       .mockResolvedValueOnce(summaryInfo({ summary: '压缩后的新摘要', summary_tokens: 180 }))
@@ -464,7 +470,8 @@ describe('ResearchView 协调者滚动摘要', () => {
     await flushPromises()
     await flushPromises()
 
-    expect(compactCoordinator).toHaveBeenCalledWith(4)
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/goals/4/coordinator/compact/stream')
     expect(getCoordinatorSummary).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="goal-chat-summary-text"]').text()).toBe('压缩后的新摘要')
     expect(wrapper.find('[data-testid="goal-chat-summary-meta"]').text()).toContain('约 180 tokens')
