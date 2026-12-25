@@ -485,6 +485,19 @@ def _render_agent_tool_result(ev: dict) -> str:
     return "\n".join(lines)
 
 
+COMPACTION_SUMMARY_LIMIT = 4000
+
+
+def _compaction_summary_block(summary: Any) -> str:
+    """压缩摘要的折叠块；为空时返回空串（不渲染空 details）。"""
+    text = str(summary or "").strip()
+    if not text:
+        return ""
+    text = _truncate(text, COMPACTION_SUMMARY_LIMIT)
+    safe = text.replace("</details", "&lt;/details").replace("</summary", "&lt;/summary")
+    return f"<details>\n<summary>压缩摘要</summary>\n\n{safe}\n\n</details>"
+
+
 def _compaction_meta_line(meta: dict) -> str:
     parts: list[str] = []
     before = meta.get("before_tokens")
@@ -525,6 +538,10 @@ def _render_agent_event(ev: dict, result: dict | None = None) -> str:
         if content.strip():
             lines.append(">")
             lines.append(_quote_block("", content.rstrip()))
+        summary_block = _compaction_summary_block(meta.get("summary"))
+        if summary_block:
+            lines.append("")
+            lines.append(summary_block)
         return "\n".join(lines)
     if type_ == "error":
         return _quote_block("错误：", content.strip() or "（未知错误）")

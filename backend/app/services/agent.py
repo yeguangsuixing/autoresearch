@@ -4243,6 +4243,22 @@ def _split_exp_agent_summary(content: str) -> str | None:
     return None
 
 
+COMPACTION_EVENT_SUMMARY_LIMIT = 4000
+
+
+def _compaction_event_summary(messages: list[dict]) -> str:
+    """从压缩后的消息列表提取摘要正文（截断到 4000 字）；messages[2] 不是摘要时返回空串。"""
+    if not isinstance(messages, list) or len(messages) <= 2:
+        return ""
+    item = messages[2]
+    if not isinstance(item, dict):
+        return ""
+    body = _split_exp_agent_summary(str(item.get("content") or ""))
+    if not body:
+        return ""
+    return body[:COMPACTION_EVENT_SUMMARY_LIMIT]
+
+
 def _experiment_compaction_state(db: Session | None, exp, *, goal=None, files_changed=None) -> list[str]:
     """收集实验 Agent 压缩时要保留的关键状态；取不到的项目直接省略，不编造。"""
     lines: list[str] = []
@@ -5074,12 +5090,18 @@ def experiment_workspace_agent(
             compacted += 1
             compactions += 1
             after = _workspace_rough_tokens(messages)
+            event_meta = {
+                "before_tokens": before, "after_tokens": after, "kept": kept, "folded": folded_count,
+            }
+            summary_body = _compaction_event_summary(new_messages)
+            if summary_body:
+                event_meta["summary"] = summary_body
             experiment_trace.append_event(
                 db,
                 exp.id,
                 "compaction",
                 content=f"上下文已自动压缩：约 {before} → {after} tokens，保留最近 {kept} 条",
-                meta={"before_tokens": before, "after_tokens": after, "kept": kept, "folded": folded_count},
+                meta=event_meta,
             )
             _update_ctx(after)
 
