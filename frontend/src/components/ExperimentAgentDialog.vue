@@ -33,14 +33,22 @@
             @click="exportAgent"
           >{{ exporting ? '导出中…' : '导出 Markdown' }}</button>
         </div>
-        <div class="exp-agent-context" data-testid="exp-agent-context">
+        <div class="exp-agent-context" :class="contextWarningClass" data-testid="exp-agent-context">
           <template v-if="contextTotal > 0">
             <span class="exp-agent-context-text">
               已用 {{ contextUsed }}/{{ contextTotal }} tokens（{{ contextPercentText }}%）<template v-if="thinkingTokens > 0"> · 上次思考 {{ thinkingTokens }} tokens（输出）</template> · 触发阈值 {{ compactTrigger }} · 已压缩 {{ compactions }} 次
             </span>
-            <div class="exp-agent-context-bar" role="img" :aria-label="contextAria">
+            <div class="exp-agent-context-bar" :class="contextWarningClass" role="img" :aria-label="contextAria">
               <span :class="{ over: contextOver }" :style="{ width: contextBarWidth + '%' }" />
             </div>
+            <div
+              v-if="contextWarning.warning"
+              class="context-meter-warning"
+              :class="contextWarning.level"
+              data-testid="exp-agent-context-warning"
+              :data-level="contextWarning.level"
+              role="status"
+            >{{ contextWarning.text }}</div>
             <span
               v-if="contextCalcText"
               class="exp-agent-context-calc"
@@ -171,13 +179,44 @@
         <div v-if="trace?.error" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-trace-error">停止原因：{{ trace.error }}</div>
         <div v-if="exportError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-export-error">{{ exportError }}</div>
 
+        <div v-if="timeline.length" class="exp-agent-search chat-search" data-testid="exp-agent-search">
+          <div class="chat-search-bar">
+            <input
+              v-model="searchInput"
+              class="chat-search-input"
+              type="text"
+              data-testid="exp-agent-search-input"
+              placeholder="搜索执行记录"
+              aria-label="搜索执行记录"
+              @keydown.enter.prevent="applySearch(true)"
+            />
+            <span v-if="searchQuery" class="chat-search-count" data-testid="exp-agent-search-count">{{ searchCountText }}</span>
+            <button v-if="searchQuery" type="button" class="small" data-testid="exp-agent-search-prev" :disabled="!searchMatches.length" @click="stepSearch(-1)">↑ 上一条</button>
+            <button v-if="searchQuery" type="button" class="small" data-testid="exp-agent-search-next" :disabled="!searchMatches.length" @click="stepSearch(1)">↓ 下一条</button>
+            <button v-if="searchInput || searchQuery" type="button" class="small" data-testid="exp-agent-search-clear" @click="clearSearch">清除</button>
+          </div>
+          <ul v-if="searchQuery && searchMatches.length" class="chat-search-results" data-testid="exp-agent-search-results">
+            <li v-for="(m, mi) in searchMatches" :key="m.index" :class="{ active: mi === searchCurrentIndex }">
+              <button type="button" class="chat-search-result" :data-testid="'exp-agent-search-result-' + mi" @click="jumpSearch(mi)">
+                <span class="chat-search-result-meta">{{ searchKindLabel(timeline[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+                <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, searchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
         <div v-if="loading && !trace" class="empty">加载执行记录中…</div>
         <div v-else-if="!loadError && !timeline.length" class="empty" data-testid="exp-agent-empty">该实验暂无 Agent 执行记录</div>
         <div v-else-if="timeline.length" ref="threadRef" class="exp-agent-thread" data-testid="exp-agent-thread">
           <div
-            v-for="item in timeline"
+            v-for="(item, i) in timeline"
             :key="item.key"
             class="exp-agent-event"
+            :class="{
+              'exp-search-hit': searchMatchedIndexes.has(i),
+              'exp-search-current': searchCurrentMessageIndex === i,
+            }"
+            :data-exp-index="i"
             data-testid="exp-agent-event"
             :data-type="item.kind"
           >
@@ -300,6 +339,9 @@ import type {
 } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
+import { resolveContextWarning } from '../utils/contextWarning'
+import { splitHighlight } from '../utils/chatSearch'
+import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
@@ -410,6 +452,23 @@ const compactions = computed(() => Math.max(0, Number(context.value?.compactions
 const contextBarWidth = computed(() => Math.min(100, Math.max(0, contextPercent.value)))
 const contextOver = computed(() => compactTrigger.value > 0 && contextUsed.value >= compactTrigger.value)
 const contextAria = computed(() => `上下文已用 ${contextUsed.value}/${contextTotal.value} tokens（${contextPercentText.value}%）`)
+
+// 上下文预警：trace.context 不包含 configured，这里按 total 推导；后端 warning 字段优先，旧响应按 percent 推断
+const contextWarning = computed(() => {
+  const c = context.value
+  if (contextTotal.value <= 0) return resolveContextWarning({ configured: false })
+  return resolveContextWarning({
+    configured: true,
+    percent: contextPercent.value,
+    compact_ratio: c?.compact_ratio,
+    warning: (c as any)?.warning,
+    warning_level: (c as any)?.warning_level,
+    warning_threshold: (c as any)?.warning_threshold,
+  })
+})
+const contextWarningClass = computed(() =>
+  contextTotal.value > 0 && contextWarning.value.warning ? `context-meter-${contextWarning.value.level}` : '',
+)
 
 /* ---------- 时间 / 格式化（无时区后缀按 UTC 解析，展示为本地时区） ---------- */
 
@@ -860,6 +919,94 @@ function renderMd(text: string): string {
   return md.render(text || '')
 }
 
+/* ---------- 时间线内搜索 ---------- */
+
+type TimelineSearchMessage = { content?: string; title?: string; tools?: any[] }
+
+/** 每个时间线条目转成一条可搜索的合成“消息”，保证匹配下标等于时间线下标 */
+function timelineSearchItem(item: TimelineItem): TimelineSearchMessage {
+  if (item.kind === 'tool') {
+    const result = item.result
+    const rawOutput = result ? (result.output ?? (result as any).content) : undefined
+    let output: any = rawOutput
+    if (output !== null && output !== undefined && typeof output === 'object') {
+      try {
+        output = JSON.stringify(output, null, 2)
+      } catch {
+        output = String(output)
+      }
+    }
+    const failed = !!result && result.ok === false
+    return {
+      content: failed ? '执行失败 失败' : '',
+      title: item.name,
+      tools: [{ name: item.name, label: item.name ? toolLabel(item.name) : '', args: item.args, output }],
+    }
+  }
+  return { content: item.ev.content || '' }
+}
+
+const searchItems = computed<TimelineSearchMessage[]>(() => timeline.value.map(timelineSearchItem))
+
+/** 滚动到当前匹配条目；若为工具且输出折叠，顺带展开其 <details> */
+function scrollToSearchMatch(index: number) {
+  const root = threadRef.value
+  if (!root) return
+  let el: Element | null = null
+  try {
+    el = root.querySelector(`[data-exp-index="${Number(index)}"]`)
+  } catch {
+    el = null
+  }
+  if (!el) return
+  const target = el as HTMLElement
+  if (typeof target.scrollIntoView === 'function') {
+    try {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } catch {
+      /* 忽略滚动异常 */
+    }
+  }
+  const details = target.querySelector('details.exp-agent-tool-details') as HTMLDetailsElement | null
+  if (details && !details.open) details.open = true
+}
+
+const {
+  input: searchInput,
+  query: searchQuery,
+  matches: searchMatches,
+  currentIndex: searchCurrentIndex,
+  currentMessageIndex: searchCurrentMessageIndex,
+  matchedIndexes: searchMatchedIndexes,
+  countText: searchCountText,
+  apply: applySearch,
+  step: stepSearch,
+  jump: jumpSearch,
+  clear: clearSearch,
+} = useChatSearch(searchItems, scrollToSearchMatch)
+
+function searchKindLabel(item: TimelineItem | undefined): string {
+  if (!item) return ''
+  switch (item.kind) {
+    case 'user':
+      return '我'
+    case 'assistant':
+      return '实验 Agent'
+    case 'reasoning':
+      return '思考'
+    case 'tool':
+      return `工具·${item.name || '未命名工具'}`
+    case 'compaction':
+      return '压缩'
+    case 'error':
+      return '错误'
+    case 'status':
+      return '状态'
+    default:
+      return ''
+  }
+}
+
 /* ---------- 输入区 ---------- */
 
 const canSend = computed(() => !!trace.value?.active)
@@ -964,6 +1111,8 @@ function resetState() {
   promptCopied.value = false
   exporting.value = false
   exportError.value = ''
+  // 关闭 / 切换实验时清空搜索，避免旧查询带到新实验
+  clearSearch()
   if (copyTimer !== undefined) {
     window.clearTimeout(copyTimer)
     copyTimer = undefined
@@ -1114,6 +1263,119 @@ onBeforeUnmount(() => {
 }
 .exp-agent-context-bar > span.over {
   background: #d9822b;
+}
+.exp-agent-context.context-meter-warn {
+  border-color: #f5d78e;
+  background: #fffdf6;
+}
+.exp-agent-context.context-meter-critical {
+  border-color: #f3b4b4;
+  background: #fffafa;
+}
+.context-meter-warning {
+  margin-top: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.context-meter-warning.warn {
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+.context-meter-warning.critical {
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+/* ---------- 时间线内搜索 ---------- */
+.exp-agent-search {
+  flex: 0 0 auto;
+  margin-bottom: 6px;
+}
+.chat-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chat-search-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 320px;
+  padding: 4px 9px;
+  border: 1px solid #d9e2ee;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12.5px;
+  background: #fff;
+}
+.chat-search-input:focus {
+  outline: none;
+  border-color: #8fb0e6;
+  box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12);
+}
+.chat-search-count {
+  font-size: 12px;
+  color: #52657d;
+  white-space: nowrap;
+}
+.chat-search-results {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid #e2e9f4;
+  border-radius: 10px;
+  background: #fbfdff;
+}
+.chat-search-results li + li {
+  border-top: 1px solid #eef3f9;
+}
+.chat-search-results li.active {
+  background: #f1f6ff;
+}
+.chat-search-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  color: #33475f;
+}
+.chat-search-result-meta {
+  flex: none;
+  color: #6b7c93;
+  font-size: 11.5px;
+}
+.chat-search-snippet {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-search-mark {
+  background: #ffe58f;
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+.exp-agent-event.exp-search-hit {
+  box-shadow: inset 3px 0 0 #f0c040;
+  border-radius: 8px;
+}
+.exp-agent-event.exp-search-current {
+  box-shadow: inset 3px 0 0 #3d6bea;
+  background: #f5f9ff;
+  border-radius: 8px;
 }
 .exp-agent-alert {
   white-space: pre-wrap;

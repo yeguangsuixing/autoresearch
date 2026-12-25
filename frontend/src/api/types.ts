@@ -764,6 +764,10 @@ export interface ExperimentAgentContext {
   compact_ratio?: number
   compact_trigger?: number
   compactions?: number
+  /** 上下文预警（后端提供时优先使用；旧响应缺失时前端按 percent 推断） */
+  warning?: boolean
+  warning_level?: 'ok' | 'warn' | 'critical'
+  warning_threshold?: number
 }
 
 /** 实验 Agent 可用工具（GET /experiments/{id}/agent-trace 的 tools 项） */
