@@ -57,6 +57,7 @@ function computeUiBuild() {
 // 支持通过环境变量指定配置文件（便于多实例/自动化冒烟测试）；默认用户数据目录
 const CONFIG_FILE = process.env.ORBIT_DESKTOP_CONFIG || path.join(app.getPath('userData'), 'config.json')
 const SMOKE_TEST = process.argv.includes('--smoke')
+let mainSmokeDone = false
 
 /** @type {{ serverUrl?: string; closeToTray?: boolean; windowBounds?: {x?:number,y?:number,width?:number,height?:number}; maximized?: boolean }} */
 let config = {}
@@ -770,7 +771,8 @@ function createMainWindow() {
           }
         }
         if (process.env.ORBIT_SMOKE_TRAY_PANEL) {
-          // 由托盘面板冒烟输出并退出
+          // 由托盘面板冒烟输出并退出；先标记主窗口冒烟完成，避免面板提前退出导致渲染帧被销毁
+          mainSmokeDone = true
           return
         }
         if (process.env.ORBIT_SMOKE_REMOTE && info.hasUpdateBanner) {
@@ -1002,10 +1004,11 @@ async function win_trayPanelSmoke() {
     panelVisible: Boolean(trayPanelWindow && !trayPanelWindow.isDestroyed() && trayPanelWindow.isVisible()),
     mainVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
   }))
-  setTimeout(() => {
-    app.isQuitting = true
-    app.exit(0)
-  }, 200)
+  for (let i = 0; i < 30 && !mainSmokeDone; i += 1) {
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  app.isQuitting = true
+  app.exit(0)
 }
 
 function hideTrayPanel() {
