@@ -84,6 +84,7 @@ def _sample_storage_once(app: FastAPI) -> None:
     with app.state.session_factory() as db:
         created = storage_svc.collect_samples(db, app.state.settings)
         pruned = storage_svc.prune_samples(db, app.state.settings)
+        storage_svc.check_disk_alerts(db, app.state.settings)  # 磁盘水位告警（采样顺带判定，失败不影响采样）
         if created or pruned:
             log.debug("storage samples created=%s pruned=%s", created, pruned)
 
@@ -117,11 +118,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with session_factory() as db:
             seed_demo(db)
     # 启动对账：进程重启会带走正在执行的 Agent 调用，把库里仍为 running 的会话收尾为中断
+    restart_stats: dict = {"experiments": {}, "agent_sessions": {}, "chat_turns": []}
     try:
         from app.services import sim as sim_svc
 
         with session_factory() as db:
             stats = sim_svc.reconcile_experiments_on_startup(db, settings=settings)
+        restart_stats["experiments"] = stats
         if any(stats.values()):
             log.info("reconciled experiments on startup: %s", stats)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
@@ -134,15 +137,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if stale:
             log.info("reconciled %s interrupted agent session(s) on startup", stale)
         stats = experiment_trace.resume_interrupted_sessions(session_factory, settings=settings)
+        restart_stats["agent_sessions"] = {"closed": stale, **stats}
         if any(stats.values()):
             log.info("resumed interrupted agent session(s) on startup: %s", stats)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of agent sessions failed")
     # 对话轮次对账：上一进程遗留的 running 轮次改为 interrupted，启动完成后自动续跑
     try:
-        chat_turns.reconcile_on_startup(session_factory)
+        restart_stats["chat_turns"] = chat_turns.reconcile_on_startup(session_factory) or []
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of chat turns failed")
+    # 平台事件与排队消息自愈：重启会带走 notice 回合，重置卡住的「处理中」并过期无回合的「排队中」
+    try:
+        with session_factory() as db:
+            reset = notices.reset_stuck(db)
+            expired = chat_turns.expire_stale_queued(db)
+            db.commit()
+        if reset or expired:
+            log.info("startup self-heal: reset %s notice(s), expired %s queued message(s)", reset, expired)
+    except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
+        log.exception("startup self-heal of notices and queued messages failed")
     # 子 Agent 对账：只读子 Agent 可安全自动续跑，running 改为 interrupted 后由启动流程重新投递
     try:
         from app.services import subagents
@@ -150,6 +164,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         subagents.reconcile_on_startup(session_factory)
     except Exception:  # noqa: BLE001 对账失败不能阻止服务启动
         log.exception("startup reconcile of subagent sessions failed")
+    # 重启影响汇总：受影响的实验 / Agent 会话 / 对话轮次按属主各发一条通知（失败不影响启动）
+    try:
+        from app.services import startup_notices
+
+        startup_notices.summarize_restart(session_factory, restart_stats)
+    except Exception:  # noqa: BLE001 通知失败不能阻止服务启动
+        log.exception("startup restart summary notice failed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
