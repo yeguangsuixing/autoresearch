@@ -15,6 +15,13 @@ os.environ["ORBIT_SIM_AUTOSTART"] = "false"
 os.environ["ORBIT_LLM_AGENTS_ENABLED"] = "false"
 os.environ["ORBIT_WORKSPACE_DIR"] = os.path.join(_IMPORT_TMP, "workspaces")
 os.environ["ORBIT_FRONTEND_DIST"] = os.path.join(_IMPORT_TMP, "no-dist")
+# 测试里若意外走到真实 SSH：用极短超时快速失败（部分后台路径读全局 settings，而不是 app 传入的 settings）
+os.environ["ORBIT_SSH_CONNECT_TIMEOUT_SECONDS"] = "0.2"
+os.environ["ORBIT_SSH_BANNER_TIMEOUT_SECONDS"] = "0.2"
+os.environ["ORBIT_SSH_AUTH_TIMEOUT_SECONDS"] = "0.2"
+os.environ["ORBIT_SSH_COMMAND_TIMEOUT_SECONDS"] = "1.0"
+os.environ["ORBIT_SSH_POLL_INTERVAL_SECONDS"] = "0.05"
+os.environ["ORBIT_REMOTE_LAUNCH_TIMEOUT_SECONDS"] = "5"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,6 +72,14 @@ def settings(tmp_path):
         workspace_dir=str(tmp_path / "workspaces"),
         # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
         llm_agents_enabled=False,
+        # 测试里若意外走到真实 SSH，用极短超时快速失败，避免每个用例白等 8-16 秒；
+        # 需要模拟远端的用例统一使用 fake_remote / fake transport，不受影响
+        ssh_connect_timeout_seconds=0.2,
+        ssh_banner_timeout_seconds=0.2,
+        ssh_auth_timeout_seconds=0.2,
+        ssh_command_timeout_seconds=1.0,
+        ssh_poll_interval_seconds=0.05,
+        remote_launch_timeout_seconds=5.0,
     )
 
 
