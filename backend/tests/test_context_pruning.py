@@ -380,3 +380,121 @@ def test_coordinator_precompute_thread_persists_without_events(app, client, h_ad
     finally:
         app.state.settings.llm_agents_enabled = False
         app.state.llm_transport = None
+
+
+# ---------------------------------------------------------------- 会话序列自恢复
+def test_sanitize_removes_empty_assistant():
+    messages = [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "reasoning": "   ", "content": "", "tool_calls": []},
+        {"role": "assistant", "content": "回答"},
+    ]
+    out, stats = context_pruning.sanitize_messages(messages)
+    roles = [m["role"] for m in out]
+    assert roles == ["user", "assistant"]
+    assert out[-1]["content"] == "回答"
+    assert stats["removed_empty_assistant"] == 2
+
+
+def test_sanitize_fills_missing_tool_results():
+    messages = [
+        {"role": "user", "content": "读文件"},
+        _assistant_call("c1", "read_file", {"path": "a.py"}),
+        # c1 的 tool 结果缺失；直接出现下一个 user 消息
+        {"role": "user", "content": "后续问题"},
+    ]
+    out, stats = context_pruning.sanitize_messages(messages)
+    contents = [(m.get("role"), m.get("content")) for m in out]
+    assert contents == [
+        ("user", "读文件"),
+        ("assistant", ""),
+        ("tool", context_pruning.MISSING_TOOL_RESULT_PLACEHOLDER),
+        ("user", "后续问题"),
+    ]
+    assert stats["filled_missing_tool_results"] == 1
+    # 多个 tool_calls 中只有一个缺失时，只补缺失的那个
+    multi = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant", "content": "",
+            "tool_calls": [
+                {"id": "m1", "type": "function",
+                 "function": {"name": "read_file", "arguments": '{"path":"a"}'}},
+                {"id": "m2", "type": "function",
+                 "function": {"name": "read_file", "arguments": '{"path":"b"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "m1", "content": "结果1"},
+    ]
+    out2, stats2 = context_pruning.sanitize_messages(multi)
+    assert [m["tool_call_id"] for m in out2 if m.get("role") == "tool"] == ["m1", "m2"]
+    assert stats2["filled_missing_tool_results"] == 1
+
+
+def test_sanitize_removes_orphan_tool_result():
+    messages = [
+        {"role": "user", "content": "hi"},
+        _tool("ghost", "孤儿结果"),
+        {"role": "assistant", "content": "回复"},
+    ]
+    out, stats = context_pruning.sanitize_messages(messages)
+    assert [m.get("role") for m in out] == ["user", "assistant"]
+    assert stats["removed_orphan_tool"] == 1
+
+
+def test_sanitize_fixes_reasoning_field():
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "答", "reasoning": ["不是字符串"]},
+    ]
+    out, stats = context_pruning.sanitize_messages(messages)
+    assert out[-1]["reasoning"] == ""
+    assert stats["fixed_reasoning"] == 1
+    # 正常 reasoning 不动
+    ok = [{"role": "assistant", "content": "答", "reasoning": "思考内容"}]
+    out2, stats2 = context_pruning.sanitize_messages(ok)
+    assert out2[-1]["reasoning"] == "思考内容"
+    assert stats2["fixed_reasoning"] == 0
+
+
+# ---------------------------------------------------------------- 白名单
+def test_prune_respects_protected_tools():
+    messages = []
+    messages += _turn(1, "c1", "ask_user", {"questions": [1]}, '{"ok": true}')
+    messages += _turn(2, "c2", "ask_user", {"questions": [1]}, '{"ok": true}')
+    messages += _pad_turn(10)
+    messages += _pad_turn(11)
+    messages += _pad_turn(12)
+    messages += _pad_turn(13)
+    out, stats = context_pruning.prune_tool_context(messages)
+    contents = [m["content"] for m in out if m.get("role") == "tool"]
+    assert all(c != context_pruning.TOOL_PRUNED_DUPLICATE for c in contents)
+    assert stats["deduped"] == 0
+    # 白名单外的同参数调用仍会被去重
+    messages2 = []
+    messages2 += _turn(1, "d1", "run_bash", {"command": "x"}, "out1" * 50)
+    messages2 += _turn(2, "d2", "run_bash", {"command": "x"}, "out2" * 50)
+    messages2 += _pad_turn(10)
+    messages2 += _pad_turn(11)
+    messages2 += _pad_turn(12)
+    messages2 += _pad_turn(13)
+    out2, stats2 = context_pruning.prune_tool_context(messages2)
+    assert stats2["deduped"] == 1
+
+
+def test_prune_protects_ask_user_from_error_purge():
+    messages = [
+        {"role": "user", "content": "问题"},
+        _assistant_call("a1", "ask_user", {"questions": []}),
+        _tool("a1", context_pruning.MISSING_TOOL_RESULT_PLACEHOLDER, name="ask_user"),
+        _pad_turn(20),
+        _pad_turn(21),
+        _pad_turn(22),
+        _pad_turn(23),
+    ]
+    out, stats = context_pruning.prune_tool_context(messages, purge_error_turns=1)
+    tool_msgs = [m for m in out if isinstance(m, dict) and m.get("role") == "tool"]
+    by_id = {m["tool_call_id"]: m for m in tool_msgs}
+    assert by_id["a1"]["content"] != context_pruning.TOOL_PRUNED_ERROR
+    assert stats["purged_errors"] == 0

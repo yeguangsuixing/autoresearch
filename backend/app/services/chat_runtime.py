@@ -305,6 +305,88 @@ def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None
         )
 
 
+# ---------- 压缩后退化监控 ----------
+# 参考 oh-my-opencode preemptive-compaction-degradation-monitor：
+# 压缩后连续多个助手回合没有输出正文（只调工具/只给提问），说明摘要丢关键信息或模型被
+# 截短的上下文搞糊涂了；达到阈值时发通知并自动重跑一次手动压缩恢复。
+POST_COMPACTION_MONITOR_TURNS = 5
+POST_COMPACTION_NO_TEXT_THRESHOLD = 3
+
+_degradation_lock = threading.Lock()
+# goal_id -> {"covered_id": int|None, "turns": int, "no_text": int}
+_degradation_state: dict[int, dict] = {}
+
+
+def note_turn_outcome(app_state, goal_id: int, *, has_text: bool) -> bool:
+    """记录一个助手回合的产出情况，返回 True 表示检测到压缩后退化需要恢复。
+
+    以持久化摘要的 covered_id 变化识别"刚发生过压缩"：covered_id 变化时重置监控窗口；
+    窗口内（最近 ``POST_COMPACTION_MONITOR_TURNS`` 回合）无正文连续达到
+    ``POST_COMPACTION_NO_TEXT_THRESHOLD`` 次即触发。窗口走完或出现正常正文均退出监控。
+    """
+    if goal_id is None:
+        return False
+    covered_id = None
+    try:
+        with app_state.session_factory() as db:
+            persisted = history_compaction.load_summary(db, "coordinator", goal_id)
+            if persisted:
+                covered_id = persisted.get("covered_id")
+    except Exception:  # noqa: BLE001 摘要读取失败不阻塞监控
+        return False
+    goal_key = int(goal_id)
+    with _degradation_lock:
+        state = _degradation_state.get(goal_key)
+        if state is not None and state.get("covered_id") != covered_id:
+            # 摘要边界变化：刚发生过压缩，重置窗口
+            state = None
+        if state is None and covered_id is None:
+            # 从未有持久化摘要：无从谈起"压缩后"，不监控
+            return False
+        if state is None:
+            if covered_id is None:
+                return False
+            # 首次观察到持久化摘要：进入监控窗口
+            state = {"covered_id": covered_id, "turns": 0, "no_text": 0}
+            _degradation_state[goal_key] = state
+        state["turns"] = int(state.get("turns", 0)) + 1
+        if has_text:
+            state["no_text"] = 0
+        else:
+            state["no_text"] = int(state.get("no_text", 0)) + 1
+        if (
+            state["no_text"] >= POST_COMPACTION_NO_TEXT_THRESHOLD
+            and state["turns"] <= POST_COMPACTION_MONITOR_TURNS
+        ):
+            _degradation_state.pop(goal_key, None)
+            return True
+        if state["turns"] > POST_COMPACTION_MONITOR_TURNS:
+            _degradation_state.pop(goal_key, None)
+    return False
+
+
+def notify_degradation(app_state, goal_id: int) -> None:
+    """压缩后退化通知：单独开会话写用户通知，失败只记日志。"""
+    try:
+        for attempt in range(3):
+            try:
+                with app_state.session_factory() as db:
+                    goal = db.get(Goal, goal_id) if goal_id else None
+                    dialog_notices.notify_degradation(
+                        db, goal=goal, user_id=None, firm_id=None,
+                    )
+                    db.commit()
+                    return
+            except OperationalError:
+                if attempt >= 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:  # noqa: BLE001 通知失败不影响对话主流程
+        log.warning("压缩后退化通知写入失败", exc_info=True)
+
+
+
+
 # ---------- SSE ----------
 def _turn_error_text(exc: Exception) -> str:
     """把回合内异常转成给用户看的文案：SQLite 写锁超时给出可操作提示，其余保持「内部错误：…」。"""
@@ -560,6 +642,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             return [item for _msg_id, item in pairs]
 
         try:
+            turn_had_text = False
             for ev in coord_svc.stream_chat(
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=claim,
@@ -575,6 +658,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
                 db2.commit()
                 rec.record(ev)
+                if ev.get("type") == "text" and str(ev.get("text") or "").strip():
+                    turn_had_text = True
                 _note_turn_event(app_state, "coordinator", ev, goal_id=goal_id)
                 yield ev
         except HTTPException as exc:
@@ -602,6 +687,20 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": _turn_error_text(exc)}
             return
         rec.finish()
+        # 压缩后退化监控：压缩后窗口内连续多轮无正文时通知并自动重跑一次压缩恢复
+        try:
+            if note_turn_outcome(app_state, goal_id, has_text=turn_had_text):
+                notify_degradation(app_state, goal_id)
+                with app_state.session_factory() as rdb:
+                    rg = rdb.get(Goal, goal_id)
+                    ru = rdb.get(User, ctx["user_id"])
+                    if rg is not None and ru is not None:
+                        coord_svc.compact_chat(
+                            rdb, ru, goal_id, ctx.get("settings"), ctx.get("transport"), from_hub=True,
+                        )
+                        rdb.commit()
+        except Exception:  # noqa: BLE001 恢复失败不影响本轮结果
+            log.debug("post-compaction degradation recovery failed", exc_info=True)
 
 
 _precompute_lock = threading.Lock()

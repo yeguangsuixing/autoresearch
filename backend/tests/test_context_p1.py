@@ -20,7 +20,16 @@ from app.models import (
     SubagentSession,
     User,
 )
-from app.services import agent, coordinator, history_compaction, remote_ssh, remote_tools, research_director_chat
+from app.services import (
+    agent,
+    chat_runtime,
+    coordinator,
+    history_compaction,
+    remote_ssh,
+    remote_tools,
+    research_director_chat,
+    scheduled_messages,
+)
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
     draft_context_usage,
@@ -1062,6 +1071,96 @@ def test_format_active_state_and_state_note_for_coordinator(app, client, h_admin
     assert "实验 #1：running（槽 1，CPU）" in note
     assert "子 Agent" in note and "子调查" in note
     assert "待回答问题：无" in note
+    assert "进行中的定时提醒" in note and "- 无" in note
+
+
+def test_state_note_includes_pending_scheduled_reminders(app, client, h_admin1):
+    """state_note_for 包含待触发定时消息（编号/剩余秒数/内容），压缩后不丢失提醒。"""
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="定时提醒状态项目")
+    g = create_goal(client, h_admin1, p["id"], name="定时提醒状态目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        scheduled_messages.schedule(db, goal, "检查实验 #3 的进度", delay_seconds=600)
+        scheduled_messages.schedule(db, goal, "回看训练曲线", delay_seconds=1800)
+        db.commit()
+        note = coordinator.state_note_for(db, goal)
+    assert "进行中的定时提醒" in note
+    assert "定时消息 #1" in note and "检查实验 #3 的进度" in note
+    assert "定时消息 #2" in note and "回看训练曲线" in note
+    assert "不要重复设置" in note
+    # 无待触发提醒时输出「无」占位
+    with app.state.session_factory() as db:
+        import sqlalchemy as sa
+
+        from app.models import CoordinatorScheduledMessage as CSM
+        db.execute(sa.delete(CSM).where(CSM.goal_id == gid))
+        db.commit()
+        goal = db.get(Goal, gid)
+        note2 = coordinator.state_note_for(db, goal)
+    assert "进行中的定时提醒" in note2 and "- 无" in note2
+
+
+def test_post_compaction_degradation_monitor(app, client, h_admin1):
+    """压缩后窗口内连续无正文触发退化通知并自动重跑压缩；出现正文或有真实对话可退出。"""
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="退化监控项目")
+    g = create_goal(client, h_admin1, p["id"], name="退化监控目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+
+    # 直接驱动监控状态机：先持久化一份摘要（模拟刚发生压缩），再累计无正文回合
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="初始摘要", covered_id=100, covered_hash="h", model="m",
+        )
+    fired = []
+    for i in range(chat_runtime.POST_COMPACTION_NO_TEXT_THRESHOLD):
+        fired.append(chat_runtime.note_turn_outcome(app.state, gid, has_text=False))
+    assert fired == [False, False, True]
+    # 触发后窗口已清零：下一轮不再触发
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+
+    # 有正文的回合不累计无正文计数，窗口走完后自动退出
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="新摘要", covered_id=200, covered_hash="h2", model="m",
+        )
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=True) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    # 第5个回合达到连续3次无正文 → 退化触发（有正文那次重置计数后重新累计）
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is True
+
+    # covered_id 变化（新一次压缩）：窗口重置
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="再压缩摘要", covered_id=300, covered_hash="h3", model="m",
+        )
+    results = []
+    for _ in range(chat_runtime.POST_COMPACTION_NO_TEXT_THRESHOLD):
+        results.append(chat_runtime.note_turn_outcome(app.state, gid, has_text=False))
+    assert results[-1] is True and results[0] is False
+
+    # 退化通知可写入且带正确 kind
+    from app.models import UserNotification
+    from app.services import dialog_notices
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        nid = dialog_notices.notify_degradation(db, goal=goal)
+        db.commit()
+    assert nid is not None
+    with app.state.session_factory() as db:
+        notif = db.get(UserNotification, nid)
+        assert notif.kind == dialog_notices.KIND_DEGRADED
+        assert "没有正文" in notif.title
 
 
 def test_rolling_compaction_state_block_and_template_retry(app, client, h_admin1):

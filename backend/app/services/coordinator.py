@@ -38,6 +38,7 @@ from app.models import (
 from app.providers.llm import LLMError
 from app.services import (
     chat_turns,
+    context_pruning,
     controls,
     coordinator_tools,
     history_compaction,
@@ -47,6 +48,7 @@ from app.services import (
     remote_exec,
     remote_tools,
     research_director,
+    scheduled_messages,
     training_env,
 )
 from app.services import goals as goal_svc
@@ -1115,7 +1117,7 @@ def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
 
 
 def state_note_for(db: Session, goal: Goal) -> str:
-    """压缩时注入的确定性实时状态块：进行中的实验 serial/状态、活跃子 Agent id、待回答问题消息 id。
+    """压缩时注入的确定性实时状态块：进行中的实验 serial/状态、活跃子 Agent id、待回答问题、定时提醒。
 
     平台直接查询生成，压缩后追加在摘要末尾（不依赖模型摘要原文是否记得写对）；
     探测失败返回空串，不影响压缩本身。
@@ -1131,6 +1133,7 @@ def state_note_for(db: Session, goal: Goal) -> str:
                 SubagentSession.goal_id == goal.id, SubagentSession.status.in_(("running", "interrupted")),
             ).order_by(SubagentSession.id)
         ).all()
+        reminders = scheduled_messages.pending_reminders(db, goal.id)
     except Exception:  # noqa: BLE001 状态查询失败不阻塞压缩
         return ""
     blocks: list[str] = []
@@ -1149,6 +1152,17 @@ def state_note_for(db: Session, goal: Goal) -> str:
         )
     else:
         blocks.append("【待回答的问题（平台实时状态）】\n- 待回答问题：无")
+    if reminders:
+        lines = [
+            f"- 定时消息 #{r['id']}：约 {r['in_seconds']} 秒后触发，内容：{r['message']}"
+            for r in reminders
+        ]
+        blocks.append(
+            "【进行中的定时提醒（平台实时状态，到点平台会自动投递，不要重复设置或自行代替）】\n"
+            + "\n".join(lines)
+        )
+    else:
+        blocks.append("【进行中的定时提醒（平台实时状态）】\n- 无")
     return "\n\n".join(blocks)
 
 
@@ -1497,6 +1511,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             content = ""
             round_reasoning = ""
             final = None
+            # 会话序列自恢复：补齐缺失 tool 结果、删除空/孤立消息，防止上游 API 拒绝
+            messages, _san = context_pruning.sanitize_messages(messages)
             # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先截断最大的工具输出一次，仍超再报错
             _window = int(opts["context_tokens"])
             _reserve = output_reserve(max_out, thinking)
@@ -1599,6 +1615,15 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     int(opts.get("context_tokens") or 0), messages, tools, output_reserve(max_out, thinking),
                 )
                 clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
+                # 上下文焦虑管理（参考 oh-my-opencode context-window-monitor）：
+                # 用量超过预警阈值时在工具结果末尾追加提醒，避免模型在窗口紧张时仓促收尾
+                _window_cfg = int(opts.get("context_tokens") or 0)
+                if remaining is not None and _window_cfg > 0:
+                    _used_pct = (_window_cfg - remaining) / _window_cfg * 100
+                    if _used_pct >= 90:
+                        clipped += "\n\n[平台提醒：上下文占用已达严重级别（≥90%），下一轮将自动压缩历史；请尽快给出阶段性结论，不要开启新的长任务。]"
+                    elif _used_pct >= 70:
+                        clipped += "\n\n[平台提醒：上下文占用已超过 70%，仍有余量；请高效利用后续工具调用，优先完成当前目标。]"
                 detail = clipped[:TOOL_DETAIL_LIMIT]
                 tool_item = {
                     "name": name, "ok": ok, "summary": summary[:160], "purpose": purpose,

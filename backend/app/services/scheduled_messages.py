@@ -4,6 +4,7 @@
 避免协调者在同一轮里空转轮询。新表由 create_all 自动创建，不需要 alembic。
 """
 import logging
+import re
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -74,6 +75,40 @@ def fire_due(db: Session, now=None) -> int:
 DONE_STATES = (FIRED_STATE, CANCELLED_STATE)
 LIST_MESSAGE_PREVIEW_CHARS = 300
 LIST_DONE_LIMIT = 10
+
+
+def pending_reminders(db: Session, goal_id: int, *, limit: int = 6) -> list[dict]:
+    """本目标「待触发」定时提醒的 compact 清单（编号 + 剩余秒数 + 内容）。
+
+    供压缩状态块注入（coordinator.state_note_for）使用；查询失败返回空列表不影响压缩。
+    """
+    try:
+        rows = db.scalars(
+            select(CoordinatorScheduledMessage)
+            .where(
+                CoordinatorScheduledMessage.goal_id == goal_id,
+                CoordinatorScheduledMessage.state == PENDING_STATE,
+            )
+            .order_by(CoordinatorScheduledMessage.due_at, CoordinatorScheduledMessage.id)
+            .limit(max(1, int(limit)))
+        ).all()
+    except Exception:  # noqa: BLE001 查询失败不阻塞压缩
+        return []
+    now = utcnow()
+    items: list[dict] = []
+    for row in rows:
+        text = re.sub(r"\s+", " ", str(row.message or "")).strip()
+        if len(text) > LIST_MESSAGE_PREVIEW_CHARS:
+            text = text[:LIST_MESSAGE_PREVIEW_CHARS] + "…"
+        seconds = 0
+        if row.due_at is not None:
+            seconds = max(0, int((row.due_at - now).total_seconds()))
+        items.append({
+            "id": int(row.id),
+            "in_seconds": seconds,
+            "message": text,
+        })
+    return items
 
 
 def _list_item(row: CoordinatorScheduledMessage, now) -> dict:

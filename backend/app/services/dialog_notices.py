@@ -19,8 +19,9 @@ log = logging.getLogger("orbit")
 KIND_TRUNCATED = "dialog_truncated"
 KIND_CONTEXT_LIMIT = "dialog_context_limit"
 KIND_TOOL_ROUNDS = "dialog_tool_rounds"
+KIND_DEGRADED = "dialog_degraded_after_compaction"
 
-KINDS = (KIND_TRUNCATED, KIND_CONTEXT_LIMIT, KIND_TOOL_ROUNDS)
+KINDS = (KIND_TRUNCATED, KIND_CONTEXT_LIMIT, KIND_TOOL_ROUNDS, KIND_DEGRADED)
 # 同类异常同一目标 30 分钟内不重复提醒
 COOLDOWN_SECONDS = 1800
 
@@ -28,12 +29,14 @@ _TITLES = {
     KIND_TRUNCATED: "回复被截断（达到输出上限）",
     KIND_CONTEXT_LIMIT: "上下文超限，已自动压缩/请精简对话",
     KIND_TOOL_ROUNDS: "工具轮次达到上限",
+    KIND_DEGRADED: "压缩后连续多轮没有正文回复",
 }
 
 _ISSUE_LABELS = {
     KIND_TRUNCATED: "输出被截断（finish_reason=length，已达输出上限）",
     KIND_CONTEXT_LIMIT: "上下文超限",
     KIND_TOOL_ROUNDS: "工具调用达到轮次上限",
+    KIND_DEGRADED: "压缩后连续多轮没有正文回复",
 }
 
 _ACTIONS = {
@@ -42,6 +45,10 @@ _ACTIONS = {
     KIND_TOOL_ROUNDS: (
         "可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调大轮次上限"
         "（设为 0 表示不限制）后重试。"
+    ),
+    KIND_DEGRADED: (
+        "平台已自动重跑一次对话压缩恢复上下文；若仍未恢复，"
+        "可在对话框点击「立即压缩」手动重建摘要，或把关键背景直接发给协调者。"
     ),
 }
 
@@ -82,6 +89,21 @@ def _body(kind: str, chain: str, detail: str) -> str:
         parts.append(f"错误摘要：{text[:200]}")
     parts.append(_ACTIONS[kind])
     return "\n".join(parts)
+
+
+def notify_degradation(
+    db: Session,
+    *,
+    goal=None,
+    user_id: int | None = None,
+    firm_id: int | None = None,
+) -> int | None:
+    """压缩后退化通知（不 commit）：连续多轮没有正文时提醒属主，按 kind + 目标去重。"""
+    return notify_dialog_issue(
+        db, kind=KIND_DEGRADED,
+        goal=goal, user_id=user_id, firm_id=firm_id,
+        detail="压缩后连续多轮只调用工具、没有输出正文。",
+    )
 
 
 def notify_dialog_issue(

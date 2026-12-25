@@ -3524,6 +3524,7 @@ def draft_agent_turn(
         history = history[upto:]
         # 动态上下文裁剪：去重旧工具调用、省略被后续读取/写入覆盖的写入内容参数、清理较早失败输出
         history, _pruned = context_pruning.prune_tool_context(history)
+        history, _san = context_pruning.sanitize_messages(history)
         kept: list[dict] = []
         for m in reversed(history):
             cost = (
@@ -5473,6 +5474,8 @@ def experiment_workspace_agent(
             _compact_if_needed(force=manual)
             # 动态上下文裁剪：只裁剪模型可见的旧工具结果/写入参数，减少 token 占用
             messages, _pruned = context_pruning.prune_tool_context(messages)
+            # 会话序列自恢复：补齐缺失 tool 结果、删空消息，防止上游 API 拒绝
+            messages, _san = context_pruning.sanitize_messages(messages)
             if any(_pruned.values()):
                 _update_ctx()
             # 硬校验：压缩之后仍超窗先截断最大的工具输出一次，仍超再报错、不发起模型请求
