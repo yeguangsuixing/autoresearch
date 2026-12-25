@@ -3921,6 +3921,20 @@ def generate_goal_brief(db: Session, user: User, ctx: dict, *, settings, transpo
 
 
 # ---------- 3) 协调者 → 实验 Agent：为每次派发生成任务方向 ----------
+def _dispatch_timeout_error(exc: LLMError) -> bool:
+    """模型调用是否因超时失败（文案含「请求超时」，或 retryable 且提到 timeout）。"""
+    message = str(getattr(exc, "message", "") or "")
+    return "请求超时" in message or ("timeout" in message.lower() and bool(getattr(exc, "retryable", False)))
+
+
+def _timeout_dispatch_message(exc: LLMError, first: float, second: float) -> str:
+    return (
+        f"协调者方向生成超时（{first:.0f}s，已用 {second:.0f}s 重试仍失败）："
+        "可在个人 Agent 设置调大「后台调度超时」，或换更快的模型"
+        f"（{exc.message[:200]}）"
+    )
+
+
 def coordinator_dispatch(
     db: Session,
     goal: Goal,
@@ -3932,6 +3946,7 @@ def coordinator_dispatch(
     settings,
     transport=None,
     force_dispatch: bool = False,
+    retry_timeout: bool = False,
 ) -> tuple[dict | None, AgentRun | None]:
     """让协调者模型为这一次派发指定唯一实验改动；返回 (idea, run)。
 
@@ -3941,6 +3956,9 @@ def coordinator_dispatch(
     force_dispatch=True 用于所有者显式派发（协调者 start_experiment、界面重派）：提示词禁止 wait，
     模型仍返回 wait 时用更严格的提示重试一次；两次都 wait 记为失败（run[status=error]），
     不返回 wait idea。研究战略/本目标计划只是候选加速器，不是派发前提。
+
+    retry_timeout=True 用于显式派发：模型因超时失败时用翻倍超时（上限 600 秒）重建 client
+    再试一次，仍失败才报错；后台自动派发保持原有短超时、不重试。
     """
     if not agent_roles_enabled(settings):
         return None, None
@@ -4088,6 +4106,9 @@ def coordinator_dispatch(
     started = time.perf_counter()
     prompt_text = response_text = error = ""
     idea: dict | None = None
+    timeout_used = float(getattr(client, "timeout", 0) or 0)
+    timeout_retries = 0
+    timeout_pair: tuple[float, float] | None = None
 
     def _wait_reason(payload) -> str:
         if isinstance(payload, dict) and payload.get("action") == "wait":
@@ -4100,29 +4121,50 @@ def coordinator_dispatch(
             temperature=float(opts["temperature"]), max_tokens=max_tokens,
         )
 
-    try:
-        data, res, messages = _ask()
-        prompt_text = _prompt_text(messages)
-        response_text = res["content"]
-        reason = _wait_reason(data)
-        if reason and force_dispatch:
-            # 显式派发不接受“暂缓”：用更严格的提示再要一次方向（只重试一次）
-            note = f"你上一轮返回了暂缓（原因：{reason}），但本次是显式派发，必须给出方案，不得再次 wait。"
-            data, res, messages = _ask(note)
+    while True:
+        try:
+            data, res, messages = _ask()
             prompt_text = _prompt_text(messages)
             response_text = res["content"]
-            again = _wait_reason(data)
-            if again:
-                error = f"显式派发时协调者仍未给出可执行方向（模型建议暂缓：{again}；首次暂缓：{reason}）"
-                idea = None
+            reason = _wait_reason(data)
+            if reason and force_dispatch:
+                # 显式派发不接受“暂缓”：用更严格的提示再要一次方向（只重试一次）
+                note = f"你上一轮返回了暂缓（原因：{reason}），但本次是显式派发，必须给出方案，不得再次 wait。"
+                data, res, messages = _ask(note)
+                prompt_text = _prompt_text(messages)
+                response_text = res["content"]
+                again = _wait_reason(data)
+                if again:
+                    error = f"显式派发时协调者仍未给出可执行方向（模型建议暂缓：{again}；首次暂缓：{reason}）"
+                    idea = None
+                else:
+                    idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
+            elif reason:
+                idea = {"action": "wait", "reason": reason}
             else:
                 idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
-        elif reason:
-            idea = {"action": "wait", "reason": reason}
-        else:
-            idea = normalize_plan({"ideas": [data]}, domain)["ideas"][0]
-    except LLMError as exc:
-        error = exc.message[:400]
+            break
+        except LLMError as exc:
+            if retry_timeout and timeout_retries == 0 and _dispatch_timeout_error(exc):
+                # 显式派发遇到慢模型超时：翻倍超时（上限 600 秒）再试一次，仍失败才报错
+                timeout_retries = 1
+                retry_seconds = min(600.0, max(1.0, timeout_used) * 2)
+                timeout_pair = (max(1.0, timeout_used), retry_seconds)
+                try:
+                    client = _build_client(settings, cfg, opts, transport, timeout=retry_seconds, max_retries=0)
+                except Exception:  # noqa: BLE001 重建 client 失败时按原始超时报错
+                    error = f"{exc.message[:300]}；可在个人 Agent 设置调大「后台调度超时」，或换更快的模型"
+                    break
+                timeout_used = retry_seconds
+                idea = None
+                continue
+            if timeout_pair is not None and _dispatch_timeout_error(exc):
+                error = _timeout_dispatch_message(exc, timeout_pair[0], timeout_pair[1])
+            elif timeout_pair is not None:
+                error = f"协调者方向生成失败（已用 {timeout_pair[1]:.0f}s 超时重试仍失败）：{exc.message[:300]}"
+            else:
+                error = exc.message[:400]
+            break
     latency_ms = int((time.perf_counter() - started) * 1000)
     run = _tool_run(
         db,
