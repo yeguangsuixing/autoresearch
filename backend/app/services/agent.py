@@ -2965,6 +2965,24 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
     return input_tokens_estimate(messages, DRAFT_TOOLS) + 64
 
 
+def _disable_thinking_body(extra_body: dict | None) -> dict:
+    """构造“关闭深度思考”的请求体扩展字段。
+
+    同时写顶层 enable_thinking 与嵌套 chat_template_kwargs.enable_thinking：
+    部分 OpenAI 兼容网关只识别 chat_template_kwargs 里的开关，会忽略顶层字段，
+    只发顶层时模型仍开启深度思考，思考内容挤占输出会导致压缩摘要为空/失败。
+    已有的 chat_template_kwargs 其它模板变量（如 thinking 等）原样保留；
+    不修改传入字典及其嵌套对象。
+    """
+    body = dict(extra_body or {})
+    body["enable_thinking"] = False
+    raw_ctk = body.get("chat_template_kwargs")
+    ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+    ctk["enable_thinking"] = False
+    body["chat_template_kwargs"] = ctk
+    return body
+
+
 def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMClient:
     """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。
 
@@ -2975,8 +2993,7 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         # 测试替身或自定义客户端：无法重建时保持原对象（真实请求仍由调用方保证关闭思考）
         return llm
     model = str(compact_model or "").strip() or llm.model
-    extra = dict(getattr(llm, "extra_body", {}) or {})
-    extra["enable_thinking"] = False
+    extra = _disable_thinking_body(getattr(llm, "extra_body", {}))
     return LLMClient(
         llm.base_url, llm.api_key, model,
         timeout=llm.timeout,
