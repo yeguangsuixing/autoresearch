@@ -223,6 +223,7 @@ class GoalUpdateBody(BaseModel):
 class ConcurrencyBody(BaseModel):
     n: int | None = None
     delta: int | None = None
+    device: str | None = None
 
 
 class SelfcheckBody(BaseModel):
@@ -1780,6 +1781,8 @@ def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: Use
         payload["delta"] = body.delta
     else:
         raise HTTPException(status_code=422, detail="需提供 n 或 delta")
+    if body.device is not None:
+        payload["device"] = body.device
     goal_svc.adjust_concurrency(
         db, user, goal_id, payload,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),

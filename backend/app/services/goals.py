@@ -690,6 +690,45 @@ def _gpu_resource_options(db: Session, goal: Goal) -> dict:
     return training_env.resource_options(env)
 
 
+def _slot_options(goal: Goal, opts: dict) -> list[dict]:
+    """目标详情页加槽位菜单：优先探测到的 GPU 全量（含未使用），否则回退到当前 slots 去重。"""
+    if not goal.slots:
+        return []
+    slots = [str(s) for s in goal.slots]
+    counts: dict[str, int] = {}
+    for label in slots:
+        counts[label] = counts.get(label, 0) + 1
+    probed = [
+        g for g in (opts.get("gpus") or [])
+        if isinstance(g, dict) and isinstance(g.get("index"), int)
+    ]
+    if probed:
+        return [
+            {
+                "device": f"GPU {g['index']}",
+                "index": g["index"],
+                "name": str(g.get("name") or ""),
+                "label": str(g.get("label") or f"GPU {g['index']}"),
+                "slots": counts.get(f"GPU {g['index']}", 0),
+            }
+            for g in probed
+        ]
+    out: list[dict] = []
+    seen: set[str] = set()
+    for label in slots:
+        if label in seen:
+            continue
+        seen.add(label)
+        out.append({
+            "device": label,
+            "index": _gpu_slot_index(label),
+            "name": "",
+            "label": label,
+            "slots": counts.get(label, 0),
+        })
+    return out
+
+
 def _gpu_append_device(slots: list[str], opts: dict) -> str:
     """追加槽位时选卡：优先未占用的已探测 GPU（index 升序），其次补最少使用的已有 GPU。"""
     used = [i for i in (_gpu_slot_index(s) for s in slots) if i is not None]
@@ -733,11 +772,35 @@ def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
         )
 
 
+def _normalize_gpu_device(value) -> str:
+    """校验指定 GPU：必须是字符串且 strip 后形如「GPU <非负整数>」；返回规范化标签。"""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="GPU 设备必须是字符串，形如「GPU 0」")
+    text = value.strip()
+    index = _gpu_slot_index(text)
+    if index is None:
+        raise HTTPException(status_code=422, detail="GPU 设备格式不正确，应为「GPU <序号>」")
+    return f"GPU {index}"
+
+
+def _ensure_gpu_device_available(slots: list[str], opts: dict, device: str) -> None:
+    """校验指定 GPU 在可选范围内：已探测时须在探测列表内，模拟模式须是目标已有设备。"""
+    probed = [
+        g["index"] for g in (opts.get("gpus") or [])
+        if isinstance(g, dict) and isinstance(g.get("index"), int)
+    ]
+    if probed:
+        if _gpu_slot_index(device) not in probed:
+            raise HTTPException(status_code=422, detail="所选 GPU 不在运行环境可用 GPU 范围内")
+    elif device not in slots:
+        raise HTTPException(status_code=422, detail="模拟模式下只能选择目标已有的 GPU 设备")
+
+
 def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
     """GPU 目标增删槽位（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；返回是否有变化。
 
-    增加：按 `_gpu_append_device` 选卡追加到末尾，且不得超过运行环境 slot_max；
-    减少：只从末尾移除，已有槽位设备与序号不变，只校验 ≥1 与被移除槽位无在途/冻结（环境上限后来被下调到低于当前槽位数时，仍可逐步减少）。
+    增加：未指定 device 时按 `_gpu_append_device` 选卡，指定时只允许加一个槽位并直接追加该卡；
+    不得超过运行环境 slot_max；减少：只从末尾移除，已有槽位设备与序号不变，只校验 ≥1 与被移除槽位无在途/冻结。
     """
     slots = [str(s) for s in (goal.slots or [])]
     cur = len(slots)
@@ -751,6 +814,11 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
             new = cur + int(payload.get("delta", 0))
         except Exception:
             raise HTTPException(status_code=422, detail="槽位变化量必须是整数")
+    device = None
+    if payload.get("device") is not None:
+        device = _normalize_gpu_device(payload["device"])
+        if new != cur + 1:
+            raise HTTPException(status_code=422, detail="指定 GPU 时一次只能增加一个槽位")
     if new == cur:
         return False
     if new < 1:
@@ -764,11 +832,16 @@ def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
                 status_code=409,
                 detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {cur} 个，最多可加到 {slot_max} 个）",
             )
-        added: list[str] = []
-        for _ in range(new - cur):
-            device = _gpu_append_device(slots, opts)
+        if device is not None:
+            _ensure_gpu_device_available(slots, opts, device)
             slots.append(device)
-            added.append(device)
+            added = [device]
+        else:
+            added = []
+            for _ in range(new - cur):
+                picked = _gpu_append_device(slots, opts)
+                slots.append(picked)
+                added.append(picked)
         goal.slots = slots
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
     else:
@@ -811,6 +884,8 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     gpu = bool(goal.slots)
     if goal.state not in ("待开始", "研究中", "已暂停"):
         raise _transition_error(goal, "调整槽位" if gpu else "调整并发")
+    if not gpu and payload.get("device") is not None:
+        raise HTTPException(status_code=422, detail="CPU 目标不能指定 GPU，请直接调整并发")
     changed = _adjust_gpu_slots(db, goal, payload) if gpu else _adjust_cpu_concurrency(goal, payload)
     if not changed:
         return goal
@@ -1131,6 +1206,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         env = None
     opts = training_env.resource_options(env)
     max_concurrency = opts["slot_max"] if goal.slots else opts["cpu_max"]
+    slot_options = _slot_options(goal, opts)
     from app.services.agent import latest_ok_plan, recent_runs, run_dto
     from app.services.notices import timeline
 
@@ -1170,7 +1246,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "config_version_id": goal.config_version_id,
         "owner_name": project.owner.name if project.owner else "", "mine": owner, "share": project.share,
         "live_count": len(live), "hist_count": len(hist), "refresh_count": len([e for e in hist if e.result == "刷新最佳"]),
-        "max_concurrency": max_concurrency, "device_usage": list(devices.values()),
+        "max_concurrency": max_concurrency, "slot_options": slot_options,
+        "device_usage": list(devices.values()),
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "coordinator_events": (timeline(db, goal) if owner else []) + coordinator_events(exps),
         "slot_history": [
