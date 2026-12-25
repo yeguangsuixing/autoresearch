@@ -12,6 +12,32 @@
 
     <div class="chat-layout" style="margin-top: 12px">
       <section class="chat-box">
+        <div v-if="draft.messages && draft.messages.length" class="chat-search" data-testid="chat-search">
+          <div class="chat-search-bar">
+            <input
+              v-model="searchInput"
+              class="chat-search-input"
+              type="text"
+              data-testid="chat-search-input"
+              placeholder="搜索对话记录"
+              aria-label="搜索对话记录"
+              @keydown.enter.prevent="applySearch(true)"
+            />
+            <span v-if="searchQuery" class="chat-search-count" data-testid="chat-search-count">{{ searchCountText }}</span>
+            <button v-if="searchQuery" type="button" class="small" data-testid="chat-search-prev" :disabled="!searchMatches.length" @click="stepSearch(-1)">↑ 上一条</button>
+            <button v-if="searchQuery" type="button" class="small" data-testid="chat-search-next" :disabled="!searchMatches.length" @click="stepSearch(1)">↓ 下一条</button>
+            <button v-if="searchInput || searchQuery" type="button" class="small" data-testid="chat-search-clear" @click="clearSearch">清除</button>
+          </div>
+          <ul v-if="searchQuery && searchMatches.length" class="chat-search-results" data-testid="chat-search-results">
+            <li v-for="(m, mi) in searchMatches" :key="m.index" :class="{ active: mi === searchCurrentIndex }">
+              <button type="button" class="chat-search-result" :data-testid="'chat-search-result-' + mi" @click="jumpSearch(mi)">
+                <span class="chat-search-result-meta">{{ searchKindLabel(draft.messages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+                <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, searchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
         <div ref="threadRef" class="thread" data-testid="chat-thread">
           <div v-if="draft.context_summary" class="msg" data-testid="chat-compact-note">
             <div class="who">✂ 上下文压缩</div>
@@ -22,15 +48,41 @@
           </div>
 
           <template v-for="(m, i) in draft.messages" :key="i">
-            <div v-if="m.role === 'user'" class="msg me">
+            <div
+              v-if="m.role === 'user'"
+              class="msg me"
+              :class="{
+                'chat-search-hit': searchMatchedIndexes.has(i),
+                'chat-search-current': searchCurrentMessageIndex === i,
+              }"
+              :data-chat-index="i"
+            >
               <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <div class="bubble" v-html="renderMd(m.content)" />
             </div>
-            <div v-else-if="m.role === 'system' || m.role === 'feedback'" class="chat-system-note" :class="{ pending: m.pending }" data-testid="chat-system-note">
+            <div
+              v-else-if="m.role === 'system' || m.role === 'feedback'"
+              class="chat-system-note"
+              :class="{
+                pending: m.pending,
+                'chat-search-hit': searchMatchedIndexes.has(i),
+                'chat-search-current': searchCurrentMessageIndex === i,
+              }"
+              :data-chat-index="i"
+              data-testid="chat-system-note"
+            >
               <time :datetime="m.created_at || undefined" data-testid="chat-system-note-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
               <span class="chat-system-note-text">{{ m.content }}</span>
             </div>
-            <div v-else-if="m.role === 'tool'" class="tool-row">
+            <div
+              v-else-if="m.role === 'tool'"
+              class="tool-row"
+              :class="{
+                'chat-search-hit': searchMatchedIndexes.has(i),
+                'chat-search-current': searchCurrentMessageIndex === i,
+              }"
+              :data-chat-index="i"
+            >
               <div class="ask-block">
                 <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
                   <span class="tool-ico">{{ m.name === 'ask_user' ? '❝' : '⚙' }}</span>
@@ -55,7 +107,15 @@
                 />
               </div>
             </div>
-            <div v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning || m.segments?.length)" class="msg">
+            <div
+              v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning || m.segments?.length)"
+              class="msg"
+              :class="{
+                'chat-search-hit': searchMatchedIndexes.has(i),
+                'chat-search-current': searchCurrentMessageIndex === i,
+              }"
+              :data-chat-index="i"
+            >
               <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}<time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <template v-if="m.segments && m.segments.length">
                 <template v-for="(seg, si) in m.segments" :key="'seg-' + si">
@@ -571,6 +631,8 @@ import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/en
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
+import { splitHighlight } from '../utils/chatSearch'
+import { useChatSearch } from '../utils/useChatSearch'
 
 const route = useRoute()
 const router = useRouter()
@@ -1082,6 +1144,139 @@ function toolArgsSummary(tc: any) {
   } catch {
     return tc.arguments || ''
   }
+}
+
+/* ---------- 对话内搜索 ---------- */
+
+type ChatSearchItem = {
+  content?: string
+  reasoning?: string
+  title?: string
+  segments?: unknown
+  tools?: any[]
+}
+
+/** 把 assistant 的 tool_call 转成可搜索的工具条目：名称、参数与提问内容，解析失败静默降级 */
+function toolCallSearchItem(tc: any): Record<string, any> {
+  const name = typeof tc?.name === 'string' ? tc.name : ''
+  let args: any
+  if (tc?.arguments && typeof tc.arguments === 'object' && !Array.isArray(tc.arguments)) {
+    args = tc.arguments
+  } else if (typeof tc?.arguments === 'string' && tc.arguments.trim()) {
+    try {
+      args = JSON.parse(tc.arguments)
+    } catch {
+      args = undefined
+    }
+  }
+  let questions: any[] = []
+  try {
+    const parsed = parseAskPayload(args ?? tc?.arguments)
+    questions = Array.isArray(parsed.questions) ? parsed.questions : []
+  } catch {
+    questions = []
+  }
+  const out: Record<string, any> = {}
+  if (name) {
+    out.name = name
+    try {
+      out.label = toolName(name, args)
+    } catch {
+      /* 忽略标签映射异常 */
+    }
+  }
+  if (args !== undefined && args !== null) out.args = args
+  if (tc?.arguments !== undefined && tc?.arguments !== null) out.arguments = tc.arguments
+  if (questions.length) out.questions = questions
+  return out
+}
+
+/** 每条草稿消息转成一条可搜索的合成「消息」，保证匹配下标等于消息下标 */
+function messageSearchItem(m: any): ChatSearchItem {
+  if (!m || typeof m !== 'object') return { content: '' }
+  const role = String(m.role || '')
+  if (role === 'tool') {
+    return {
+      content: typeof m.content === 'string' ? m.content : '',
+      title: m.ui?.label,
+      tools: [
+        {
+          name: m.name,
+          label: m.ui?.label,
+          purpose: m.ui?.purpose,
+          summary: m.ui?.summary,
+        },
+      ],
+    }
+  }
+  if (role === 'assistant') {
+    const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
+    return {
+      content: typeof m.content === 'string' ? m.content : '',
+      reasoning: typeof m.reasoning === 'string' ? m.reasoning : '',
+      segments: m.segments,
+      tools: calls.map(toolCallSearchItem),
+    }
+  }
+  return { content: typeof m.content === 'string' ? m.content : '' }
+}
+
+const searchItems = computed<ChatSearchItem[]>(() => {
+  const msgs = Array.isArray(draft.value?.messages) ? draft.value.messages : []
+  return msgs.map(messageSearchItem)
+})
+
+/** 滚动到当前匹配消息；若消息内有折叠的 <details>（例如工具参数与输出），顺带展开 */
+function scrollToSearchMatch(index: number) {
+  const root = threadRef.value
+  if (!root) return
+  let el: Element | null = null
+  try {
+    el = root.querySelector(`[data-chat-index="${Number(index)}"]`)
+  } catch {
+    el = null
+  }
+  if (!el) return
+  const target = el as HTMLElement
+  if (typeof target.scrollIntoView === 'function') {
+    try {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } catch {
+      /* 忽略滚动异常 */
+    }
+  }
+  try {
+    const detailsList = Array.from(target.querySelectorAll('details.tool-details')) as HTMLDetailsElement[]
+    for (const details of detailsList) {
+      if (!details.open) details.open = true
+    }
+  } catch {
+    /* 忽略展开异常 */
+  }
+}
+
+const {
+  input: searchInput,
+  query: searchQuery,
+  matches: searchMatches,
+  currentIndex: searchCurrentIndex,
+  currentMessageIndex: searchCurrentMessageIndex,
+  matchedIndexes: searchMatchedIndexes,
+  countText: searchCountText,
+  apply: applySearch,
+  step: stepSearch,
+  jump: jumpSearch,
+  clear: clearSearch,
+} = useChatSearch(searchItems, scrollToSearchMatch)
+
+function searchKindLabel(m: any): string {
+  if (!m || typeof m !== 'object') return '消息'
+  const role = String(m.role || '')
+  if (role === 'user') return '我'
+  if (role === 'assistant') return 'Agent'
+  if (role === 'system' || role === 'feedback') return '系统'
+  if (role === 'tool') return `工具·${m.name || '未命名工具'}`
+  return '消息'
 }
 
 function describeToolArgs(ev: any): string {
@@ -1905,6 +2100,22 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/* ---------- 对话内搜索 ---------- */
+.chat-search { margin-bottom: 6px; flex: 0 0 auto; }
+.chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chat-search-input { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 12.5px; background: #fff; }
+.chat-search-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
+.chat-search-count { font-size: 12px; color: #52657d; white-space: nowrap; }
+.chat-search-results { list-style: none; margin: 6px 0 0; padding: 0; max-height: 150px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
+.chat-search-results li + li { border-top: 1px solid #eef3f9; }
+.chat-search-results li.active { background: #f1f6ff; }
+.chat-search-result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; width: 100%; padding: 5px 9px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: #33475f; }
+.chat-search-result-meta { flex: none; color: #6b7c93; font-size: 11.5px; }
+.chat-search-snippet { min-width: 0; overflow-wrap: anywhere; }
+.chat-search-mark { background: #ffe58f; color: inherit; padding: 0 1px; border-radius: 2px; }
+.msg.chat-search-hit, .chat-system-note.chat-search-hit, .tool-row.chat-search-hit { box-shadow: inset 3px 0 0 #f0c040; border-radius: 8px; }
+.msg.chat-search-current, .chat-system-note.chat-search-current, .tool-row.chat-search-current { box-shadow: inset 3px 0 0 #3d6bea; background: #f5f9ff; border-radius: 8px; }
+
 .chat-system-note {
   display: flex;
   align-items: baseline;
