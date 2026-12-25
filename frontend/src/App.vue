@@ -379,8 +379,10 @@ async function onUnauthorized() {
 const PENDING_POLL_MS = 30000
 const PENDING_EVENT_DEBOUNCE_MS = 500
 
-// 未登录、公开页、平台管理员（firm_id 为 null）不显示入口
-const pendingVisible = computed(() => !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null))
+// 未登录、公开页、平台管理员（firm_id 为 null）不显示入口；没有待回答的问题时也不显示，避免顶栏长期挂一个 0
+const pendingVisible = computed(() =>
+  !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null) && pendingTotal.value > 0,
+)
 
 const pendingOpen = ref(false)
 const pendingItems = ref<PendingQuestionItem[]>([])
@@ -475,6 +477,11 @@ function togglePending() {
 function closePending() {
   pendingOpen.value = false
 }
+
+// 数量归零（已全部回答）时收起面板并隐藏入口，有新问题再出现
+watch(pendingTotal, (n) => {
+  if (n <= 0) pendingOpen.value = false
+})
 
 async function openPendingItem(item: PendingQuestionItem) {
   pendingOpen.value = false
