@@ -1105,12 +1105,13 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         env = None
     opts = training_env.resource_options(env)
     max_concurrency = opts["slot_max"] if goal.slots else opts["cpu_max"]
-    from app.services.agent import recent_runs, run_dto
+    from app.services.agent import latest_ok_plan, recent_runs, run_dto
     from app.services.notices import timeline
 
     runs = recent_runs(db, goal.id, 5)
     agent_runs = [run_dto(r, owner) for r in runs]
-    latest_plan = next((run_dto(r, owner) for r in runs if r.status == "ok"), None)
+    plan_run = latest_ok_plan(db, goal.id)
+    latest_plan = run_dto(plan_run, owner) if plan_run is not None else None
     state = controls.apply_pending(goal.state, pending)
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,

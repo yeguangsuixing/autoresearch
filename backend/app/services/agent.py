@@ -4982,6 +4982,7 @@ def experiment_workspace_agent(
         + rule
         + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
     )
+    system_text += prompts.guide_hard_block(goal.guide)
     if remote_mode:
         user_tail = (
             "请按「唯一改动」在工作目录中修改代码或配置，并在实验工作目录根下创建/更新 orbit_metrics.py（按系统说明输出指标 JSON），"

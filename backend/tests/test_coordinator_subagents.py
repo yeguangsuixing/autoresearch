@@ -121,12 +121,12 @@ def test_wait_mode_returns_summary_and_coordinator_tool_loop(client, h_admin1, a
         body = json.loads(request.content)
         if _is_subagent_request(body):
             names = [t["function"]["name"] for t in body.get("tools", [])]
-            assert "read_guidance" in names and "get_experiments" in names
+            assert "read_plan" in names and "get_experiments" in names
             assert "run_bash" not in names and "write_guidance" not in names
             assert "spawn_subagent" not in names and "ask_user" not in names
             state["sub"] += 1
             if state["sub"] == 1:
-                return _sse_response(*_sse_tool("read_guidance", {"purpose": "读取指导"}, call_id="sg1"))
+                return _sse_response(*_sse_tool("read_plan", {"purpose": "读取计划"}, call_id="sg1"))
             return _sse_response(*_sse_text(SUMMARY_TEXT))
         state["coord"] += 1
         if state["coord"] == 1:
@@ -171,7 +171,7 @@ def test_wait_mode_returns_summary_and_coordinator_tool_loop(client, h_admin1, a
     types = _event_types(events_resp["items"])
     assert "user" in types and "tool_call" in types and "tool_result" in types and "status" in types
     tr = next(e for e in events_resp["items"] if e["type"] == "tool_result")
-    assert tr["data"]["name"] == "read_guidance" and tr["data"]["ok"] is True
+    assert tr["data"]["name"] == "read_plan" and tr["data"]["ok"] is True
 
 
 def test_wait_timeout_reports_still_running(client, h_admin1, app, monkeypatch):

@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
 
 vi.mock('../src/api/client', () => ({
+  interveneGoal: vi.fn(),
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportExperimentAgent: vi.fn(),
   exportSubagent: vi.fn(),

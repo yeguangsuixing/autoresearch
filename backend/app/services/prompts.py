@@ -6,6 +6,17 @@ from sqlalchemy.orm import Session
 from app.models import AgentConfig, PromptTemplate
 
 ROLES = ["新建项目", "修改项目", "新建目标", "协调者 → 实验 Agent", "协调者对话"]
+
+GUIDE_HARD_RULE_TITLE = "【人工指导（硬约束）】"
+
+
+def guide_hard_block(guide) -> str:
+    """把用户在目标详情页维护的人工指导嵌入 system prompt；空指导不产生任何内容。"""
+    text = str(guide or "")
+    if not text.strip():
+        return ""
+    return "\n\n" + GUIDE_HARD_RULE_TITLE + "\n" + text
+
 SHARED_RULE = "你是研究助手。记录每次实验的指标与经验，明确区分实测结果和假设。"
 _OLD_CHAT_DEFAULT = "你是该研究目标的协调者，负责派发实验、解读结果并向用户汇报进展。\n回答用户关于最新进展、实验安排、指标趋势与下一步计划的问题时，以本轮上下文中的实时状态为准，只陈述有依据的事实，区分实测结果与推测；信息不足时说明还需要什么数据。\n可以用只读文件工具与 shell 命令查看实验工作目录和训练工程来核实细节，但不要修改文件，也不要干预实验调度；用户需要暂停、恢复、终止、调整并发或人工干预时，提示在界面操作。"
 DEFAULTS = [
