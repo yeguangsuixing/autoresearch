@@ -36,39 +36,6 @@
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
-          <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
-          <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
-            <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy || goal.n <= 1" :title="concurrencyDecreaseTitle" :aria-label="concurrencyDecreaseTitle" @click="changeConcurrency(-1)">
-              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
-            </button>
-            <b data-testid="concurrency-value">{{ goal.n }}</b>
-            <el-dropdown
-              v-if="useGpuPicker"
-              trigger="click"
-              :disabled="busy"
-              @command="onPickSlot"
-            >
-              <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
-              </button>
-              <template #dropdown>
-                <el-dropdown-menu data-testid="concurrency-gpu-menu">
-                  <el-dropdown-item
-                    v-for="opt in slotOptions"
-                    :key="opt.device"
-                    :command="opt.device"
-                    :data-testid="slotOptionTestId(opt)"
-                  >
-                    <span class="slot-choice-label">{{ opt.label }}</span>
-                    <span class="slot-choice-count">当前 {{ opt.slots }} 槽</span>
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-            <button v-else class="icon-btn" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle" @click="changeConcurrency(1)">
-              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
-            </button>
-          </span>
           <button
             v-if="goal.state === '待开始'"
             class="primary"
@@ -1189,7 +1156,17 @@
     </FloatingWindow>
 
     <section id="goal-slots" class="panel goal-slots-panel" data-testid="goal-slots-panel" style="margin-top: 14px">
-      <GoalSlotPanel :goal="goal" :unfreezing-slot="unfreezingSlot" :freezing-slot="freezingSlot" @unfreeze="onUnfreezeSlot" @freeze="onFreezeSlot" />
+      <GoalSlotPanel
+        :goal="goal"
+        :unfreezing-slot="unfreezingSlot"
+        :freezing-slot="freezingSlot"
+        :can-adjust="canAdjustSlots"
+        :busy="busy"
+        :slot-options="goal.slot_options ?? []"
+        @unfreeze="onUnfreezeSlot"
+        @freeze="onFreezeSlot"
+        @adjust="changeConcurrency"
+      />
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
 
@@ -2784,31 +2761,12 @@ const bestSummary = computed(() => {
   return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
 })
 
-/** 目标是否按 GPU 槽位管理并发：slots 非空即视为槽位模式 */
-const hasSlotMode = computed(() => (goal.value?.slots?.length ?? 0) > 0)
-
-/** 顶部步进器文案：槽位模式显示「槽位」，CPU 目标显示「并发」 */
-const concurrencyWord = computed(() => (hasSlotMode.value ? '槽位' : '并发'))
-
-const concurrencyDecreaseTitle = computed(() =>
-  hasSlotMode.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
-)
-
-/** 加槽时可选的 GPU 设备；CPU 目标为空数组，旧数据可能缺省 */
-const slotOptions = computed(() => goal.value?.slot_options ?? [])
-
-/** GPU 目标且后端返回了可选设备时，加号改为下拉选择具体 GPU */
-const useGpuPicker = computed(() => hasSlotMode.value && slotOptions.value.length > 0)
-
-const concurrencyIncreaseTitle = computed(() => {
-  if (!hasSlotMode.value) return '增加并发'
-  return useGpuPicker.value ? '增加槽位（选择 GPU）' : '增加槽位（优先使用未占用 GPU）'
+/** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器 */
+const canAdjustSlots = computed(() => {
+  const g = goal.value
+  if (!g) return false
+  return g.mine && !g.archived && !g.held.length && ['待开始', '研究中', '已暂停'].includes(g.state)
 })
-
-/** 下拉项的可读 data-testid：优先用 GPU 序号，缺省时退回设备名 */
-function slotOptionTestId(opt: { device: string; index: number | null }) {
-  return 'add-slot-' + (opt.index === null || opt.index === undefined ? opt.device : opt.index)
-}
 
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
   const label = remoteStatusLabel(status, exitCode)
@@ -4169,11 +4127,6 @@ async function changeConcurrency(delta: number, device?: string) {
   }
 }
 
-/** 下拉选择具体 GPU 后加一个槽位 */
-function onPickSlot(device: string) {
-  void changeConcurrency(1, device)
-}
-
 function stopStrategyPolling() {
   if (strategyTimer) {
     window.clearTimeout(strategyTimer)
@@ -5058,10 +5011,6 @@ async function confirmTerminate() {
   color: #2455cc;
 }
 .icon-btn:disabled { opacity: .5; cursor: default; }
-.stepper { display: inline-flex; align-items: center; gap: 4px; }
-.slot-choice-label { font-size: 13px; }
-.slot-choice-count { margin-left: 12px; color: var(--el-text-color-secondary, #909399); font-size: 12px; }
-.stepper b { min-width: 18px; text-align: center; font-size: 13px; }
 .zoom-group { display: inline-flex; align-items: center; gap: 4px; }
 </style>
 

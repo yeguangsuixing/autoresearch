@@ -46,7 +46,6 @@ const stubs = {
   ReportDrawer: true,
   ReviewDialog: true,
   TargetDialog: true,
-  GoalSlotPanel: true,
   SlotTimeline: true,
   TrendChart: true,
   GoalEditDialog: true,
@@ -120,13 +119,42 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('目标详情页并发/槽位步进器', () => {
-  it('CPU 目标显示「并发」，点击加号提交 {delta:1} 并用返回值更新界面', async () => {
+const panel = '[data-testid="goal-slot-panel"]'
+
+/** 步进器应位于槽位面板内（#goal-slots），而非顶部操作区 */
+function expectStepperInSlotPanel(wrapper: ReturnType<typeof mountView>) {
+  const slots = wrapper.find('#goal-slots')
+  expect(slots.exists()).toBe(true)
+  expect(slots.find('[data-testid="goal-slot-panel"]').exists()).toBe(true)
+  expect(slots.find('[data-testid="concurrency-minus"]').exists()).toBe(true)
+  expect(slots.find('[data-testid="concurrency-plus"]').exists()).toBe(true)
+  expect(slots.find('[data-testid="concurrency-value"]').exists()).toBe(true)
+  expect(slots.find('[data-testid="concurrency-label"]').exists()).toBe(true)
+}
+
+/** 顶部操作区（暂停/终止按钮所在 row）不再包含并发/槽位步进器，且原按钮仍在同一行 */
+function expectNoStepperInTopRow(wrapper: ReturnType<typeof mountView>) {
+  const topActions = wrapper
+    .findAll('.between > .row')
+    .find(row => row.find('[data-testid="btn-terminate"]').exists())
+  expect(topActions).toBeTruthy()
+  const row = topActions!
+  expect(row.find('[data-testid="btn-terminate"]').exists()).toBe(true)
+  expect(row.find('[data-testid="goal-guide-open"]').exists()).toBe(true)
+  expect(row.find('[data-testid="concurrency-minus"]').exists()).toBe(false)
+  expect(row.find('[data-testid="concurrency-plus"]').exists()).toBe(false)
+  expect(row.find('[data-testid="concurrency-value"]').exists()).toBe(false)
+  expect(row.find('[data-testid="concurrency-label"]').exists()).toBe(false)
+}
+
+describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示「并发」，点击加号提交 {delta:1} 并用返回值更新界面', async () => {
     vi.mocked(api.patch).mockResolvedValue(goalDetail({ n: 3, slots: null }))
     const wrapper = mountView(goalDetail({ n: 2, slots: null }))
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('并发')
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
+    expect(wrapper.find(panel + ' [data-testid="concurrency-label"]').text()).toBe('并发')
     expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('2')
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
@@ -148,7 +176,9 @@ describe('目标详情页并发/槽位步进器', () => {
     const wrapper = mountView(goalDetail({ n: 1, slots: ['GPU 0'] }))
     await flushPromises()
 
-    expect(wrapper.find('.stepper').exists()).toBe(true)
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
+    expect(wrapper.find(panel + ' .stepper').exists()).toBe(true)
     expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
     expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('1')
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
@@ -170,6 +200,8 @@ describe('目标详情页并发/槽位步进器', () => {
     const wrapper = mountView(goalDetail({ n: 1, slots: null }))
     await flushPromises()
 
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
     expect(wrapper.find('[data-testid="concurrency-minus"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
@@ -187,6 +219,8 @@ describe('目标详情页并发/槽位步进器', () => {
     }))
     await flushPromises()
 
+    expectStepperInSlotPanel(wrapper)
+    expectNoStepperInTopRow(wrapper)
     expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
     expect(plus.attributes('aria-label')).toBe('增加槽位（选择 GPU）')
@@ -211,5 +245,23 @@ describe('目标详情页并发/槽位步进器', () => {
     expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1, device: 'GPU 2' })
     expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('2')
     wrapper.unmount()
+  })
+
+  it('不属于当前用户或已归档/冻结/已结束的目标不显示步进器', async () => {
+    for (const overrides of [
+      { mine: false },
+      { archived: true },
+      { held: [1] },
+      { state: '已完成' },
+    ]) {
+      const wrapper = mountView(goalDetail({ n: 2, slots: null, ...overrides }))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="concurrency-minus"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="concurrency-plus"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="concurrency-value"]').exists()).toBe(false)
+      // 顶部操作区同样不再渲染（归档/冻结/已结束等不可调整状态）
+      expect(wrapper.find('[data-testid="btn-terminate"]').exists()).toBe(false)
+      wrapper.unmount()
+    }
   })
 })
