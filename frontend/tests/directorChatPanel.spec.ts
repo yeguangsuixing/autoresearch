@@ -10,6 +10,7 @@ vi.mock('../src/api/client', () => ({
   getCoordinatorSummary: vi.fn(),
   getCoordinatorLlmRequests: vi.fn(),
   getDirectorSummary: vi.fn(),
+  getDirectorLlmRequests: vi.fn(),
   compactCoordinator: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),

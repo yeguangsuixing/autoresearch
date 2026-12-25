@@ -315,6 +315,26 @@ export function getCoordinatorLlmRequests(
   return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
 }
 
+/* ---------- 研究总监 LLM 请求记录 API ---------- */
+
+/**
+ * 查询项目研究总监（模型训练专家）对话的 LLM 请求记录。
+ * - messageId：某条消息对应的全部请求（用户消息按该轮；助手消息按 turn_id）
+ * - latest：最近一轮/进行中的请求（用于流式气泡）
+ * - kind：按请求类型筛选（如 chat / compaction）
+ */
+export function getDirectorLlmRequests(
+  projectId: number,
+  params: { messageId?: number; latest?: boolean; kind?: string } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  if (params.kind) qs.set('kind', params.kind)
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(`/projects/${projectId}/director/llm-requests${query ? '?' + query : ''}`)
+}
+
 /* ---------- 实验 Agent LLM 请求记录 API ---------- */
 
 /**

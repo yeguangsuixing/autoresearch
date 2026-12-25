@@ -160,12 +160,70 @@
               </div>
             </template>
           </template>
-          <div v-else-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+          <template v-else>
+            <div v-if="isEditingDirectorMsg(msg)" class="msg-edit" data-testid="director-chat-edit-editor">
+              <textarea
+                v-model="editText"
+                class="msg-edit-input"
+                data-testid="director-chat-edit-input"
+                rows="3"
+                placeholder="修改后保存并重新发送…"
+                :disabled="editSaving"
+                aria-label="编辑消息内容"
+              />
+              <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="director-chat-edit-error">{{ editError }}</p>
+              <div class="msg-edit-actions">
+                <button
+                  type="button"
+                  class="small primary"
+                  data-testid="director-chat-edit-save"
+                  :disabled="!editText.trim() || editSaving"
+                  @click="saveEditDirector"
+                >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
+                <button
+                  type="button"
+                  class="small"
+                  data-testid="director-chat-edit-cancel"
+                  :disabled="editSaving"
+                  @click="cancelEditDirector"
+                >取消</button>
+              </div>
+            </div>
+            <div v-else-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+          </template>
+          <div class="msg-actions">
+            <button
+              type="button"
+              class="msg-action-btn"
+              data-testid="director-chat-llm-info"
+              aria-label="查看 LLM 请求"
+              title="查看这条消息对应的 LLM 请求"
+              @click="openMessageLlmRequests(msg)"
+            >ℹ</button>
+            <button
+              v-if="canEditDirectorMsg(msg)"
+              type="button"
+              class="msg-action-btn msg-edit-btn"
+              data-testid="director-chat-edit"
+              aria-label="编辑并重新发送"
+              title="编辑这条消息并重新发送"
+              @click="startEditDirectorMsg(msg)"
+            >✎</button>
+          </div>
         </div>
       </template>
 
       <div v-if="streaming" class="turn-stream" data-testid="director-chat-streaming">
-        <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="director-chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time></div>
+        <div class="who">◈ 模型训练专家 · {{ streamMode === 'reconnect' ? '重连中' : '实时生成中' }}…<time v-if="streamStartedAt" :datetime="streamStartedAt" data-testid="director-chat-streaming-time">{{ fmtDateTime(streamStartedAt) }}</time>
+          <button
+            type="button"
+            class="msg-action-btn streaming-llm-info"
+            data-testid="director-chat-streaming-llm-info"
+            aria-label="查看本次请求的 LLM 请求"
+            title="查看本次请求的 LLM 请求"
+            @click="openStreamingLlmRequests"
+          >ℹ 查看本次请求</button>
+        </div>
         <template v-for="(seg, si) in streamSegments" :key="streamSegKey(seg, si)">
           <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
           <div v-else-if="seg.type === 'text'" class="bubble-wrap">
@@ -235,6 +293,7 @@
     <div v-if="error" class="failure-box" role="alert" data-testid="director-chat-error">{{ error }}</div>
     <div v-if="compactError" class="failure-box" role="alert" data-testid="director-compact-error">{{ compactError }}</div>
     <div v-if="exportError" class="failure-box" role="alert" data-testid="director-chat-export-error">{{ exportError }}</div>
+    <div v-if="editError && !editSaving && editingMsgId === null" class="failure-box" role="alert" data-testid="director-chat-edit-error">{{ editError }}</div>
 
     <div
       v-if="summaryOpen"
@@ -287,15 +346,26 @@
     <p v-if="!canSend" class="muted director-readonly" data-testid="director-chat-readonly">
       仅项目创建者可以与模型训练专家对话，当前为只读共享视图。
     </p>
+
+    <LlmRequestDialog
+      v-model="llmDialogOpen"
+      :title="llmDialogTitle"
+      :loading="llmDialogLoading"
+      :error="llmDialogError"
+      :requests="llmDialogRequests"
+      :live="llmDialogLive"
+      :empty-text="llmDialogEmptyText"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, compactDirector, exportDirectorChat, getDirectorSummary, streamGet, streamRequest } from '../api/client'
-import type { ChatSegment, ChatSummaryInfo, ContextUsage } from '../api/types'
+import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, streamGet, streamRequest } from '../api/client'
+import type { ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
+import LlmRequestDialog from './LlmRequestDialog.vue'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
@@ -444,6 +514,206 @@ function toggleSummary() {
 function retrySummary() {
   void loadSummary()
 }
+
+/* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
+
+interface DirectorLlmQuery {
+  messageId?: number
+  latest?: boolean
+}
+
+const LLM_POLL_MS = 1500
+const llmDialogOpen = ref(false)
+const llmDialogTitle = ref('LLM 请求')
+const llmDialogLoading = ref(false)
+const llmDialogError = ref('')
+const llmDialogRequests = ref<LlmRequestLog[]>([])
+const llmDialogLive = ref(false)
+const llmDialogEmptyText = ref('')
+let llmPollTimer: number | undefined
+let llmDialogToken = 0
+let llmQuery: DirectorLlmQuery | null = null
+let llmDialogPid: number | null = null
+
+function clearLlmPollTimer() {
+  if (llmPollTimer !== undefined) {
+    window.clearTimeout(llmPollTimer)
+    llmPollTimer = undefined
+  }
+}
+
+function llmRequestsRunning(list: LlmRequestLog[]): boolean {
+  return list.some((r) => !!r && String(r.status || '') === 'running')
+}
+
+/** 当前是否处于生成中（流式气泡或后台仍在生成） */
+function directorTurnActive(): boolean {
+  return streaming.value || generating.value
+}
+
+/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
+function openLlmDialog(title: string, pid: number, query: DirectorLlmQuery | null, emptyText = '') {
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  const token = llmDialogToken
+  llmDialogOpen.value = true
+  llmDialogTitle.value = title
+  llmDialogError.value = ''
+  llmDialogRequests.value = []
+  llmDialogEmptyText.value = emptyText
+  llmQuery = query
+  llmDialogPid = query ? pid : null
+  if (!query || !pid) {
+    llmDialogLoading.value = false
+    llmDialogLive.value = false
+    return
+  }
+  llmDialogLoading.value = true
+  llmDialogLive.value = !!query.latest && directorTurnActive()
+  void fetchLlmRequests(token, false)
+}
+
+function llmDialogShouldBeLive(resActive: boolean, running: boolean): boolean {
+  return resActive || running || directorTurnActive()
+}
+
+/** 仍在生成/有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
+function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
+  clearLlmPollTimer()
+  if (!llmDialogOpen.value || token !== llmDialogToken || !llmQuery) return
+  if (!(resActive || running || directorTurnActive())) {
+    llmDialogLive.value = false
+    return
+  }
+  llmPollTimer = window.setTimeout(() => {
+    llmPollTimer = undefined
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    void fetchLlmRequests(token, true)
+  }, LLM_POLL_MS)
+}
+
+async function fetchLlmRequests(token: number, isPoll: boolean) {
+  const query = llmQuery
+  const pid = llmDialogPid
+  if (!query || !pid) return
+  if (!isPoll) {
+    llmDialogLoading.value = true
+    llmDialogError.value = ''
+  }
+  try {
+    const res = await getDirectorLlmRequests(pid, query)
+    if (token !== llmDialogToken || !llmDialogOpen.value || props.projectId !== pid) return
+    const list = Array.isArray(res?.requests) ? res.requests : []
+    llmDialogRequests.value = list
+    llmDialogError.value = ''
+    llmDialogLoading.value = false
+    const running = llmRequestsRunning(list)
+    const resActive = !!res?.active
+    llmDialogLive.value = llmDialogShouldBeLive(resActive, running)
+    scheduleLlmPoll(token, resActive, running)
+  } catch (e) {
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    if (!isPoll) {
+      llmDialogError.value = errText(e)
+      llmDialogLoading.value = false
+      llmDialogLive.value = false
+      return
+    }
+    // 轮询失败：保留已有记录；仍在生成中则继续重试，否则停止
+    if (llmDialogLive.value && (directorTurnActive() || llmRequestsRunning(llmDialogRequests.value))) {
+      scheduleLlmPoll(token, false, true)
+    } else {
+      llmDialogLive.value = false
+    }
+  }
+}
+
+/** 打开某条消息对应的 LLM 请求：已落库按 messageId 查询；未落库时生成中查最近一轮，否则空态 */
+function openMessageLlmRequests(msg: DirectorMessage) {
+  const pid = props.projectId
+  if (!pid) return
+  if (msg.id === null || msg.id === undefined) {
+    if (directorTurnActive()) openLlmDialog('本轮 LLM 请求', pid, { latest: true })
+    else openLlmDialog('研究总监 · 查看 LLM 请求', pid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    return
+  }
+  openLlmDialog('研究总监 · 查看 LLM 请求', pid, { messageId: msg.id })
+}
+
+/** 流式气泡上的“查看本次请求”：查询最近一轮 / 进行中的请求 */
+function openStreamingLlmRequests() {
+  const pid = props.projectId
+  if (!pid) return
+  openLlmDialog('本轮 LLM 请求', pid, { latest: true })
+}
+
+// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
+watch(llmDialogOpen, (open) => {
+  if (open) return
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmQuery = null
+  llmDialogPid = null
+})
+
+/* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
+
+const editingMsgId = ref<number | null>(null)
+const editText = ref('')
+const editError = ref('')
+const editSaving = ref(false)
+
+/** 当前对话中最后一条已落库用户消息的 id（仅最后一条可编辑） */
+const lastUserMessageId = computed<number | null>(() => {
+  const list = messages.value
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]
+    if (m && m.role === 'user' && m.id !== null && m.id !== undefined) return m.id
+  }
+  return null
+})
+
+/** 是否存在排队中/待保存的用户消息（存在时不允许编辑重发） */
+const hasQueuedDirectorUser = computed(() =>
+  messages.value.some((m) => m.role === 'user' && (msgQueued(m) || msgPending(m))),
+)
+
+function isEditingDirectorMsg(m: DirectorMessage): boolean {
+  return editingMsgId.value !== null && m.id !== null && m.id !== undefined && m.role === 'user' && m.id === editingMsgId.value
+}
+
+function canEditDirectorMsg(m: DirectorMessage): boolean {
+  return (
+    m.role === 'user' &&
+    m.id !== null &&
+    m.id !== undefined &&
+    m.id === lastUserMessageId.value &&
+    canSend.value &&
+    !directorTurnActive() &&
+    !msgQueued(m) &&
+    !msgPending(m) &&
+    !hasQueuedDirectorUser.value &&
+    !editSaving.value &&
+    editingMsgId.value === null
+  )
+}
+
+function startEditDirectorMsg(m: DirectorMessage) {
+  if (!canEditDirectorMsg(m)) return
+  editingMsgId.value = m.id
+  editText.value = String(m.content || '')
+  editError.value = ''
+}
+
+function cancelEditDirector() {
+  if (editSaving.value) return
+  editingMsgId.value = null
+  editText.value = ''
+  editError.value = ''
+}
+
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const follow = ref(true)
@@ -879,6 +1149,20 @@ function resetState() {
   summaryError.value = ''
   summary.value = null
   summarySeq += 1
+  editingMsgId.value = null
+  editText.value = ''
+  editError.value = ''
+  editSaving.value = false
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogOpen.value = false
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmDialogError.value = ''
+  llmDialogRequests.value = []
+  llmDialogEmptyText.value = ''
+  llmQuery = null
+  llmDialogPid = null
   queueBusy.value = false
   pendingQueued = ''
   follow.value = true
@@ -1001,9 +1285,24 @@ async function finishTurn(pid: number, failed: string, doneMsg: any, doneContext
   }
 }
 
-async function submitStream(text: string) {
-  const pid = props.projectId
-  if (!pid || streaming.value) return
+interface DirectorStreamOutcome {
+  failed: string
+  doneMsg: any
+  interrupted: boolean
+  eofNoDone: boolean
+}
+
+/**
+ * 研究总监对话的 POST SSE 流共享执行器（发送新消息 / 编辑最后一条用户消息后重发）：
+ * 统一处理流式事件、生成态、错误回填与结束后刷新历史。
+ */
+async function runDirectorStream(
+  pid: number,
+  path: string,
+  body: any,
+  opts: { prepare?: () => void; appendUserText?: string; onTransportError?: () => void } = {},
+): Promise<DirectorStreamOutcome | null> {
+  if (!pid || streaming.value) return null
   const run = ++runSeq
   activeRun = run
   reconnectAbort?.abort()
@@ -1016,22 +1315,23 @@ async function submitStream(text: string) {
   error.value = ''
   streamSegments.value = []
   streamStartedAt.value = localTime()
-  input.value = ''
-  messages.value = [
-    ...messages.value,
-    { id: null, created_at: localTime(), role: 'user', content: text, tools: [], optimistic: true },
-  ]
+  opts.prepare?.()
+  if (opts.appendUserText !== undefined) {
+    messages.value = [
+      ...messages.value,
+      { id: null, created_at: localTime(), role: 'user', content: opts.appendUserText, tools: [], optimistic: true },
+    ]
+  }
   scrollToBottom()
   let failed = ''
   let doneMsg: any = null
   let doneContext: any = null
   let doneCompression: any = null
   let interrupted = false
-  const goalId = currentGoalId()
   try {
     await streamRequest(
-      `/projects/${pid}/director/messages/stream`,
-      goalId != null ? { text, goal_id: goalId } : { text },
+      path,
+      body,
       (ev: any) => {
         if (activeRun !== run || props.projectId !== pid) return
         const r = handleStreamEvent(ev, pid)
@@ -1048,28 +1348,88 @@ async function submitStream(text: string) {
   } catch (e) {
     if (activeRun === run && !ctrl.signal.aborted) {
       failed = errText(e)
-      input.value = text
+      opts.onTransportError?.()
     }
   }
   if (postAbort === ctrl) postAbort = null
-  if (activeRun !== run) return
+  if (activeRun !== run) return null
   activeRun = 0
   streaming.value = false
   streamMode.value = ''
   generating.value = false
-  if (props.projectId !== pid) return
+  if (props.projectId !== pid) return null
   // SSE 在服务重启时可能直接 EOF：没有 done 且仍在生成态视为连接中断
   const eofNoDone = !failed && !doneMsg && !interrupted
   const fallbackText = streamTextContent()
   streamSegments.value = []
   streamStartedAt.value = ''
-  if (ctrl.signal.aborted) return
+  if (ctrl.signal.aborted) return null
   if (failed) {
     error.value = failed
     clearQueuedFlags()
   }
   await finishTurn(pid, failed, doneMsg, doneContext, doneCompression, fallbackText)
   if (eofNoDone && props.projectId === pid) appendSystemNote('连接中断，已刷新历史', localTime())
+  return { failed, doneMsg, interrupted, eofNoDone }
+}
+
+async function submitStream(text: string) {
+  const pid = props.projectId
+  if (!pid || streaming.value) return
+  const goalId = currentGoalId()
+  await runDirectorStream(
+    pid,
+    `/projects/${pid}/director/messages/stream`,
+    goalId != null ? { text, goal_id: goalId } : { text },
+    {
+      prepare: () => {
+        input.value = ''
+      },
+      appendUserText: text,
+      onTransportError: () => {
+        input.value = text
+      },
+    },
+  )
+}
+
+/** 保存最后一条用户消息的编辑并重新发送：乐观替换正文、移除旧回复，再走同一套 SSE 流 */
+async function saveEditDirector() {
+  const pid = props.projectId
+  const targetId = editingMsgId.value
+  const text = editText.value.trim()
+  if (!pid || targetId === null || !text || editSaving.value) return
+  if (streaming.value || !canSend.value) return
+  const idx = messages.value.findIndex((m) => m.id === targetId && m.role === 'user')
+  if (idx < 0) {
+    editError.value = '找不到要编辑的用户消息'
+    return
+  }
+  editSaving.value = true
+  editError.value = ''
+  // 乐观更新：替换该消息正文，并移除其后旧的助手/系统/反馈回复
+  const next: DirectorMessage[] = []
+  messages.value.forEach((m, i) => {
+    if (i < idx) next.push(m)
+    else if (i === idx) next.push({ ...m, content: text })
+    else if (!['assistant', 'system', 'feedback'].includes(String(m.role || ''))) next.push(m)
+  })
+  messages.value = next
+  editingMsgId.value = null
+  editText.value = ''
+  scrollToBottom()
+  const goalId = currentGoalId()
+  const body = goalId != null ? { text, goal_id: goalId } : { text }
+  const outcome = await runDirectorStream(pid, `/projects/${pid}/director/messages/${targetId}/edit-resend`, body)
+  editSaving.value = false
+  if (!outcome || !outcome.failed) return
+  if (props.projectId !== pid) return
+  editError.value = outcome.failed
+  // 失败时恢复编辑态并保留用户输入，便于修改/重试（消息仍在时显示在气泡位置）
+  if (messages.value.some((m) => m.id === targetId && m.role === 'user')) {
+    editingMsgId.value = targetId
+    editText.value = text
+  }
 }
 
 function tailUserIndex(base: DirectorMessage[], content: string, claimed?: Set<number>) {
@@ -1171,6 +1531,8 @@ onBeforeUnmount(() => {
   postAbort = null
   reconnectAbort?.abort()
   reconnectAbort = null
+  clearLlmPollTimer()
+  llmDialogToken += 1
 })
 </script>
 
@@ -1201,6 +1563,17 @@ onBeforeUnmount(() => {
 .director-system-note.pending { background: #fff8e8; border: 1px solid #f0d49a; color: #8a5a00; }
 .director-system-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
 .director-system-note-text { min-width: 0; overflow-wrap: anywhere; }
+.msg-actions { display: flex; align-items: center; gap: 4px; margin-top: 3px; min-height: 20px; }
+.msg.me .msg-actions { justify-content: flex-end; }
+.msg-action-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 1px 5px; border: none; border-radius: 6px; background: transparent; color: #9aa7b8; font-size: 12px; line-height: 1.6; cursor: pointer; transition: color .15s, background .15s; }
+.msg-action-btn:hover:not(:disabled) { color: #2455cc; background: #eef4ff; }
+.msg-action-btn:disabled { opacity: .5; cursor: default; }
+.streaming-llm-info { margin-inline-start: 8px; font-size: 11.5px; color: #32588c; background: #f3f7ff; }
+.msg-edit { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.msg-edit-input { width: 100%; min-height: 64px; resize: vertical; padding: 6px 9px; border: 1px solid #b9cdf0; border-radius: 9px; font: inherit; font-size: 13px; line-height: 1.55; color: #1c2f4a; background: #fff; box-sizing: border-box; }
+.msg-edit-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
+.msg-edit-error { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-edit-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 .who { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .who time { font-weight: 400; font-size: 12px; white-space: nowrap; }
 .bubble-wrap { display: flex; flex-direction: column; gap: 3px; }

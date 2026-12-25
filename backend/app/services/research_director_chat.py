@@ -24,7 +24,7 @@ from app.core.events import bus
 from app.db.base import local_str, utcnow
 from app.models import Experiment, Goal, Project, ProjectDirectorMessage, User
 from app.providers.llm import LLMError
-from app.services import agent, chat_turns, history_compaction, prompts, research_director
+from app.services import agent, chat_turns, history_compaction, llm_trace, prompts, research_director
 from app.services import projects as proj_svc
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
@@ -32,6 +32,7 @@ from app.services.agent import (
     _tool_purpose,
     agent_roles_enabled,
     display_budget,
+    provider_name,
     require_agent_client,
 )
 from app.services.context import (
@@ -492,7 +493,7 @@ def _history_cost(history: list[dict]) -> int:
 def _compact_history(
     history: list[dict], budget: int, *, scope_type: str = "director", scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
-    allow_llm: bool = False, status_hint: str = "director",
+    allow_llm: bool = False, status_hint: str = "director", observer=None,
 ) -> tuple[dict | None, list[dict], dict]:
     """按历史预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
@@ -512,6 +513,7 @@ def _compact_history(
         opts=opts,
         allow_llm=allow_llm,
         status_hint=status_hint,
+        observer=observer,
     )
     if not info.get("compacted"):
         return None, messages, info
@@ -699,7 +701,8 @@ def _item_segments(item: tuple) -> list[dict]:
 
 
 def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
-                items: list[tuple], save_user_messages: bool = True) -> None:
+                items: list[tuple], save_user_messages: bool = True,
+                turn_id: int | None = None) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
         if not save_user_messages and role == "user":
@@ -707,6 +710,7 @@ def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
         wdb.add(ProjectDirectorMessage(
             firm_id=firm_id, project_id=project_id, user_id=user_id, role=role,
             content=content, reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
+            turn_id=turn_id,
         ))
     wdb.commit()
 
@@ -739,7 +743,7 @@ def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, pr
 
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project_id: int, user_id: int,
                    items: list[tuple], pending_tokens: list[int] | None = None,
-                   save_user_messages: bool = True) -> None:
+                   save_user_messages: bool = True, turn_id: int | None = None) -> None:
     if not save_user_messages:
         # 用户消息在进入轮次/排队时已落库，这里只保存助手回复，避免重复插入
         items = [item for item in items if _item_fields(item)[0] != "user"]
@@ -765,7 +769,7 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
     if session_factory is None:
         error = None
         try:
-            _save_items(db, firm_id, project_id, user_id, items, save_user_messages)
+            _save_items(db, firm_id, project_id, user_id, items, save_user_messages, turn_id=turn_id)
         except Exception as exc:  # noqa: BLE001 保留待写消息并通知属主
             error = exc
             log.exception("director chat save failed")
@@ -781,7 +785,9 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
         for _ in range(120):
             try:
                 with session_factory() as wdb:
-                    _save_items(wdb, firm_id, project_id, user_id, items, save_user_messages)
+                    _save_items(
+                        wdb, firm_id, project_id, user_id, items, save_user_messages, turn_id=turn_id,
+                    )
                 error = None
                 break
             except OperationalError as exc:
@@ -898,8 +904,12 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
 def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings, transport=None,
                 session_factory=None, drain=None, claim_done=None, pending_tokens=None,
                 pending_snapshot=None, current_goal_id: int | None = None,
-                save_user_messages: bool = True, exclude_message_ids=None, resume=None):
-    """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。"""
+                save_user_messages: bool = True, exclude_message_ids=None, resume=None,
+                turn_id: int | None = None, message_id: int | None = None):
+    """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。
+
+    turn_id / message_id 用于把本轮助手消息关联到 ChatTurn 与用户消息，并把每次 LLM
+    请求（含重试、多轮工具调用与对话滚动摘要压缩）写入 llm_request_logs。"""
     project = proj_svc.get_project_or_404(db, user, project_id)
     if project.owner_id != user.id:
         raise HTTPException(status_code=403, detail="仅项目创建者可以与模型训练专家对话")
@@ -938,6 +948,9 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
 
     raw_history = [{"role": m["role"], "content": m["content"]} for m in history]
     client, cfg, opts = found
+    provider = provider_name(cfg.base_url) if cfg is not None else ""
+    base_url = cfg.base_url if cfg is not None else ""
+    model = cfg.model if cfg is not None else ""
     max_out = int(opts["max_output_tokens"])
     thinking = thinking_tokens_of(
         [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
@@ -951,11 +964,18 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         db, project, settings=settings, transport=transport, limit=limit, current_goal_id=current_goal_id,
     )
     ctx_text = _fit_director_context(ctx, max(200, int(limit * 0.5)))
+    compaction_recorder = llm_trace.RequestRecorder(
+        session_factory, db, firm_id=firm_id, scope_type="director", scope_id=pid,
+        kind="compaction", message_id=message_id, turn_id=turn_id, round_no=1,
+        model=model, provider=provider, base_url=base_url,
+    )
     summary_msg, recent_history, _ = _compact_history(
         history, max(128, limit // 6),
         scope_type="director", scope_id=project.id, db=db, firm_id=project.firm_id,
         client=client, cfg=cfg, opts=opts, allow_llm=True, status_hint="director",
+        observer=compaction_recorder.observer,
     )
+    compaction_summary_text = str((summary_msg or {}).get("content") or "") if summary_msg else ""
     model_history = ([summary_msg] if summary_msg else []) + recent_history
     system_text = _system_text(system_prompt, limit)
     messages: list[dict] = [
@@ -973,6 +993,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     ]
     if resume and resume.get("has_output"):
         messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
+    initial_message_count = len(messages)
     # 结束只读事务，模型调用期间不占用数据库快照
     db.commit()
 
@@ -1028,8 +1049,19 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
+            prompt_segments = llm_trace.build_director_prompt_segments(
+                messages=messages, system_text=system_text, ctx=ctx, tools=tools,
+                history=recent_history, compaction_summary=compaction_summary_text,
+                initial_count=initial_message_count,
+            )
+            recorder = llm_trace.RequestRecorder(
+                session_factory, db, firm_id=firm_id, scope_type="director", scope_id=pid,
+                kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
+                prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
+            )
             for kind, payload in client.chat_stream(
-                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out
+                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
+                observer=recorder.observer,
             ):
                 if kind == "reasoning":
                     round_reasoning += payload
@@ -1124,6 +1156,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         _schedule_save(
             session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
             items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            turn_id=turn_id,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -1139,6 +1172,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         items=[("user", t, []) for t in user_texts]
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
         pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+        turn_id=turn_id,
     )
     resulting = (
         list(raw_history)
