@@ -439,3 +439,120 @@ def test_coordinator_rule_mentions_slot_change_event():
     rule = coordinator.COORDINATOR_TOOL_RULE
     assert "【槽位调整】" in rule
     assert "start_experiment" in rule and "direction" in rule
+
+# ---------------------------------------------------------------- 混合槽位模型 + 不补位语义整合
+def test_research_mixed_slots_add_gpu_and_cpu_without_fill_goal(client, h_admin1, app, monkeypatch):
+    """合并后：研究中目标可混合追加 GPU / CPU 槽位（每卡可多槽位），
+    短事务保存、不调用 fill_goal / 不建后台线程，写一条【槽位调整】排队通知并发布 goal.slots.changed。"""
+    import asyncio
+
+    from app.core.events import bus
+
+    calls: list[int] = []
+    monkeypatch.setattr(sim, "fill_goal", lambda *a, **k: calls.append(1))
+    configure_agent(client, h_admin1)
+    _, g = _gpu_goal(client, h_admin1, app, slots=["GPU 0"], name="混合整合目标", contract_ok=True)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.slots = ["CPU", "GPU 0", "GPU 0"]
+        goal.n = 3
+        goal.state = "研究中"
+        db.commit()
+        firm_id = goal.firm_id
+    mark = _max_id(app, g["id"])
+
+    before_threads = {t.ident for t in threading.enumerate()}
+    # 指定设备追加 CPU（每设备多槽位、混合列表）
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "CPU"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "CPU"] and body["n"] == 4
+    assert body["live"] == [] and body["live_count"] == 0
+    # 自动选卡：已占用 GPU 0 / 未占用 GPU 1 → 选 GPU 1
+    r = _patch(client, h_admin1, g["id"], {"delta": 1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["CPU", "GPU 0", "GPU 0", "CPU", "GPU 1"] and body["n"] == 5
+    assert body["device_usage"] == [
+        {"device": "CPU", "slots": 2, "running": 0},
+        {"device": "GPU 0", "slots": 2, "running": 0},
+        {"device": "GPU 1", "slots": 1, "running": 0},
+    ]
+    # slot_options 始终含 CPU 项（含 kind）与探测到的 GPU
+    detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+    opts = detail["slot_options"]
+    assert opts[0]["device"] == "CPU" and opts[0]["kind"] == "cpu" and opts[0]["slots"] == 2
+    assert {o["device"] for o in opts} >= {"CPU", "GPU 0", "GPU 1", "GPU 2"}
+
+    rows = _slot_notices(app, g["id"])
+    assert len(rows) == 2, [n.text for n in _notices(app, g["id"])]
+    assert rows[0].text == (
+        "【槽位调整】所有者新增槽位：共 4 个槽位（CPU×2、GPU 0×2），3 → 4；新增 CPU。"
+        "如需利用新槽位请按方向派发实验"
+    )
+    assert rows[1].text == (
+        "【槽位调整】所有者新增槽位：共 5 个槽位（CPU×2、GPU 0×2、GPU 1×1），4 → 5；新增 GPU 1。"
+        "如需利用新槽位请按方向派发实验"
+    )
+    assert all(n.state == "排队中" for n in rows)
+    assert not _state_notices(app, g["id"], mark)
+
+    time.sleep(0.2)
+    assert calls == []
+    assert {t.ident for t in threading.enumerate()} - before_threads == set()
+    with app.state.session_factory() as db:
+        assert db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).all() == []
+
+    # 再调整一次并核对 SSE：同时发布 goal.updated 与 goal.slots.changed（带混合槽位载荷）
+    async def run_and_wait():
+        q = bus.subscribe(firm_id)
+        try:
+            r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 1"})
+            assert r.status_code == 200, r.text
+            events = []
+            while not any(e.get("type") == "goal.slots.changed" for e in events):
+                events.append(await asyncio.wait_for(q.get(), timeout=1))
+            return events
+        finally:
+            bus.unsubscribe(firm_id, q)
+
+    events = asyncio.run(run_and_wait())
+    types = [e["type"] for e in events]
+    assert "goal.updated" in types and "goal.slots.changed" in types
+    ev = next(e for e in events if e["type"] == "goal.slots.changed")
+    assert ev["goal_id"] == g["id"]
+    assert ev["delta"] == 1 and ev["n"] == 6 and ev["old_n"] == 5
+    assert ev["device"] == "GPU 1" and ev["added"] == ["GPU 1"] and ev["removed"] == []
+    assert ev["devices"] == "CPU×2、GPU 0×2、GPU 1×2"
+    assert ev["slots"] == ["CPU", "GPU 0", "GPU 0", "CPU", "GPU 1", "GPU 1"]
+
+
+def test_legacy_cpu_goal_adds_gpu_in_probed_env_without_fill_goal(client, h_admin1, app, monkeypatch):
+    """旧纯 CPU 目标（slots=None）在带 GPU 的运行环境下加 GPU：成为混合槽位，通知带 CPU×N、GPU×M。"""
+    calls: list[int] = []
+    monkeypatch.setattr(sim, "fill_goal", lambda *a, **k: calls.append(1))
+    p = create_project(client, h_admin1, name="旧 CPU 加卡项目")
+    env_id = _make_env(client, h_admin1, app, max_parallel=6)
+    r = client.put(f"/api/v1/projects/{p['id']}/training-env", headers=h_admin1, json={"env_id": env_id})
+    assert r.status_code == 200, r.text
+    with app.state.session_factory() as db:
+        mark_contract_ok(db.get(Project, p["id"]), env_id)
+        db.commit()
+    g = create_goal(client, h_admin1, p["id"], name="旧 CPU 加卡目标", concurrency=2)
+    _set_state(app, g["id"], "研究中")
+    mark = _max_id(app, g["id"])
+
+    r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slots"] == ["CPU", "CPU", "GPU 0"] and body["n"] == 3
+    assert body["live"] == []
+    rows = _slot_notices(app, g["id"])
+    assert len(rows) == 1, [n.text for n in _notices(app, g["id"])]
+    assert rows[0].text == (
+        "【槽位调整】所有者新增槽位：共 3 个槽位（CPU×2、GPU 0×1），2 → 3；新增 GPU 0。"
+        "如需利用新槽位请按方向派发实验"
+    )
+    assert rows[0].state == "排队中"
+    assert not _state_notices(app, g["id"], mark)
+    assert calls == []
