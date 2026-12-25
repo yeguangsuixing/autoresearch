@@ -8,11 +8,38 @@ from app.db.base import Base
 log = logging.getLogger("orbit")
 
 
+def normalize_database_url(database_url: str) -> str:
+    """规范化数据库 URL：PostgreSQL 统一使用 psycopg 3 驱动。
+
+    Heroku 风格 ``postgres://`` 与 SQLAlchemy 旧写法 ``postgresql://`` 都会改写成
+    ``postgresql+psycopg://``，避免 SQLAlchemy 默认寻找未安装的 psycopg2。其它 URL 原样返回。
+    """
+    url = str(database_url or "")
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
 def make_engine(database_url: str):
-    # SQLite：模型调用期间其他请求的写操作最多等待 30 秒而不是 5 秒后报 database is locked
-    connect_args = {"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite") else {}
-    engine = create_engine(database_url, connect_args=connect_args, future=True)
-    if database_url.startswith("sqlite"):
+    """按数据库类型创建 Engine。
+
+    - SQLite：保留 check_same_thread / timeout 与 WAL、外键 PRAGMA（测试与本地回退）。
+    - PostgreSQL：启用 pool_pre_ping 与有界连接池，避免长连接被服务端断开后报错。
+    - 其它方言：保持原有 create_engine 行为。
+    """
+    url = normalize_database_url(database_url)
+    is_sqlite = url.startswith("sqlite")
+    is_postgres = url.startswith("postgresql")
+    # SQLite：模型调用期间其它请求的写操作最多等待 30 秒，而不是 5 秒后报 database is locked
+    connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+    kwargs = {"connect_args": connect_args, "future": True}
+    if is_postgres:
+        # 生产库：连接失效自动探活；限制连接池并定期回收，防止长连接被中间件/数据库断开
+        kwargs.update(pool_pre_ping=True, pool_size=10, max_overflow=20, pool_recycle=1800)
+    engine = create_engine(url, **kwargs)
+    if is_sqlite:
         from sqlalchemy import event
 
         @event.listens_for(engine, "connect")
@@ -61,6 +88,7 @@ def _add_missing_columns(engine):
 
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
+    preparer = engine.dialect.identifier_preparer
     with engine.begin() as conn:
         for table in Base.metadata.sorted_tables:
             if table.name not in existing_tables:
@@ -72,12 +100,15 @@ def _add_missing_columns(engine):
                 if col.default is not None and not col.default.is_scalar:
                     continue
                 col_type = col.type.compile(engine.dialect)
+                table_name = preparer.quote(table.name)
+                column_name = preparer.quote(col.name)
                 if not col.nullable:
                     # 非空列必须带常量默认值才能给已有表补列（如 reasoning TEXT NOT NULL DEFAULT ''）
                     if col.default is None or callable(col.default.arg):
                         continue
                     default = col.default.arg
                     if isinstance(default, bool):
+                        # PostgreSQL 的布尔列不能写 0/1；TRUE/FALSE 在 SQLite 3.23+ 同样可用
                         literal = "TRUE" if default else "FALSE"
                     elif isinstance(default, (int, float)):
                         literal = str(default)
@@ -86,10 +117,10 @@ def _add_missing_columns(engine):
                     else:
                         continue
                     conn.execute(text(
-                        f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type} DEFAULT {literal} NOT NULL'
+                        f"ALTER TABLE {table_name} ADD COLUMN {column_name} {col_type} DEFAULT {literal} NOT NULL"
                     ))
                     continue
-                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}'))
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {col_type}"))
 
 
 def _backfill_version_metric_names(engine) -> None:

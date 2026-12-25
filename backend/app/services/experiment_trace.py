@@ -53,7 +53,7 @@ def _independent(db: Session) -> Session:
 
 
 def _with_retry(work, attempts: int = 8, delay: float = 0.05):
-    """SQLite 并发写入（seq 冲突 / database is locked）时短暂重试。"""
+    """SQLite / PostgreSQL 并发写入（seq 唯一冲突 / database is locked）时短暂重试。"""
     for i in range(attempts):
         try:
             return work()

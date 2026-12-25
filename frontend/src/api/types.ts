@@ -1380,3 +1380,17 @@ export interface NotifyWebhookTestResult {
   sent: number
   error: string
 }
+
+/* ---------- Database status (GET /system/database) ---------- */
+
+/** GET /system/database；需登录 */
+export interface SystemDatabaseInfo {
+  /** postgresql / sqlite */
+  dialect: string
+  /** SQLAlchemy 驱动名，如 psycopg、sqlite3 */
+  driver: string
+  /** 如 'PostgreSQL 18.0'；服务端读取失败时为 null */
+  version: string | null
+  /** 当前连接的库名，如 orbit */
+  database: string
+}
