@@ -874,9 +874,46 @@ def _adjust_cpu_concurrency(goal: Goal, payload: dict) -> bool:
     return True
 
 
-@with_goal_lock
+def _slot_devices_summary(slots) -> str:
+    """按 slots 计数展示设备占用：GPU 0×2、GPU 1×1（顺序按首次出现）。"""
+    counts: dict[str, int] = {}
+    for label in slots or []:
+        key = str(label)
+        counts[key] = counts.get(key, 0) + 1
+    return "、".join(f"{k}×{v}" for k, v in counts.items()) or "无"
+
+
+def _slot_change_text(gpu: bool, old: int, new: int, slots: list, added: list, removed: list) -> str:
+    """所有者增减槽位 / 调整并发后发给协调者对话的【槽位调整】事件正文。"""
+    from app.services.notices import SLOT_CHANGE_PREFIX
+
+    if gpu:
+        detail = _slot_devices_summary(slots)
+        if new > old:
+            return (f"{SLOT_CHANGE_PREFIX}所有者新增槽位：共 {new} 个槽位（{detail}），"
+                    f"{old} → {new}；新增 {'、'.join(added) or '无'}。"
+                    "如需利用新槽位请按方向派发实验")
+        return (f"{SLOT_CHANGE_PREFIX}所有者减少槽位：共 {new} 个槽位（{detail}），"
+                f"{old} → {new}；已移除 {'、'.join(removed) or '无'}；"
+                "被移除槽位上的运行中实验已停止或本来空闲")
+    verb = "增加" if new > old else "减少"
+    return f"{SLOT_CHANGE_PREFIX}所有者{verb}并发：{old} → {new}（当前共 {new} 个并发槽位）"
+
+
 def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
-    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。"""
+    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。
+
+    请求路径只做短事务写入：不获取全局 goal_lock，也不调用 fill_goal（请求内与后台都不补位派发，
+    不调用协调者模型 / SSH）；真正发生变化时给协调者写一条【槽位调整】事件
+    （研究中「排队中」，否则「仅记录」），由协调者按新并发与方向自行决定是否派发实验，
+    并发布 goal.updated 供前端刷新；notices.collect 不再为同一变化补通用通知。
+
+    并发权衡：去掉 goal_lock 后本接口与调度 tick 之间可能存在极小的派发窗口（tick 已读到旧
+    n/slots 时本接口提交）；SQLite 写事务串行保证不丢更新，tick 下一轮会按最新 n/slots 校正。
+    保留 settings / transport 参数仅为兼容现有路由调用，本接口不再使用它们。
+    """
+    # 重新读取最新 goal 后再校验并写入短事务，避免在旧快照上改动槽位 / 并发
+    db.expire_all()
     goal = get_owned_goal(db, user, goal_id)
     _ensure_no_pending(goal)
     if goal.held:
@@ -886,12 +923,36 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
         raise _transition_error(goal, "调整槽位" if gpu else "调整并发")
     if not gpu and payload.get("device") is not None:
         raise HTTPException(status_code=422, detail="CPU 目标不能指定 GPU，请直接调整并发")
-    changed = _adjust_gpu_slots(db, goal, payload) if gpu else _adjust_cpu_concurrency(goal, payload)
-    if not changed:
-        return goal
-    if goal.state == "研究中":
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
-    db.commit()
+    from app.services import notices as notices_svc
+
+    old_slots = [str(s) for s in (goal.slots or [])]
+    old_n = goal.n
+    if gpu:
+        if not _adjust_gpu_slots(db, goal, payload):
+            return goal
+        new_slots = [str(s) for s in (goal.slots or [])]
+        old, new = len(old_slots), len(new_slots)
+        added = new_slots[old:] if new > old else []
+        removed = old_slots[new:] if new < old else []
+    else:
+        if not _adjust_cpu_concurrency(goal, payload):
+            return goal
+        old, new = old_n, goal.n
+        new_slots = old_slots
+        added, removed = [], []
+    db.add(CoordinatorNotice(
+        goal_id=goal.id,
+        firm_id=goal.firm_id,
+        state="排队中" if goal.state == "研究中" else "仅记录",
+        text=_slot_change_text(gpu, old, new, new_slots, added, removed),
+    ))
+    # 同一提交内标记本次槽位 / 并发变化已由专用【槽位调整】通知覆盖：
+    # notices.collect 据此跳过通用的「目标状态 …，并发 …，冻结 …」通知（state/held 变化仍照常写）
+    db.info[notices_svc.SLOT_NOTICE_MARK] = goal.id
+    try:
+        db.commit()
+    finally:
+        db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
 

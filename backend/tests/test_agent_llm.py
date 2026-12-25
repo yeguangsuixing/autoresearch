@@ -447,7 +447,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert any(x["action"] == "agent.test" for x in logs)
 
 
-def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_admin2, install_llm):
+def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_admin2, app, install_llm):
     p = create_project(client, h_admin1, name="Agent规划项目")
     g = create_goal(client, h_admin1, p["id"], name="规划目标", target=[99.9, None, None], concurrency=1)
 
@@ -490,10 +490,17 @@ def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_a
     assert detail["agent_runs"][0]["status"] == "ok"
     assert "Agent 规划（deepseek-ai/DeepSeek-V3）" in detail["log"][0]
 
-    # 增加并发后，新派发的实验采用规划里的方向并写入任务 Prompt
+    # 增加并发后：接口只改并发并通知协调者，不在请求内补派实验
     r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
     assert r.status_code == 200, r.text
     detail = r.json()
+    assert detail["n"] == 2 and len(detail["live"]) == 1
+    # 后台 tick 补位派发时，新实验采用规划里的方向并写入任务 Prompt
+    from app.services.goals import run_tick
+
+    with app.state.session_factory() as db:
+        run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
+    detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
     live = sorted(detail["live"], key=lambda x: x["serial"])
     assert len(live) == 2
     second = live[1]
@@ -519,7 +526,7 @@ def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_a
     assert owner_runs["owner"] is True and owner_runs["runs"][0]["prompt"]
 
 
-def test_agent_plan_failure_is_logged_and_keeps_simulation(client, h_admin1, install_llm):
+def test_agent_plan_failure_is_logged_and_keeps_simulation(client, h_admin1, app, install_llm):
     configure_agent(client, h_admin1, model="deepseek-chat")
     p = create_project(client, h_admin1, name="规划失败项目")
     g = create_goal(client, h_admin1, p["id"], name="失败目标", target=[99.9, None, None], concurrency=1)
@@ -539,10 +546,17 @@ def test_agent_plan_failure_is_logged_and_keeps_simulation(client, h_admin1, ins
     assert detail["latest_plan"] is None
     assert "Agent 规划失败" in detail["log"][0]
 
-    # 失败后仍按内置轮换派发（不阻塞模拟）
+    # 规划失败后：增加并发只改并发并通知协调者（不补派、不调用模型），后台 tick 仍按内置轮换派发（不阻塞模拟）
+    from app.services.goals import run_tick
+
     r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
-    detail = r.json()
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 2 and len(r.json()["live"]) == 1
+    with app.state.session_factory() as db:
+        run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
+    detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
     live = sorted(detail["live"], key=lambda x: x["serial"])
+    assert len(live) == 2
     assert live[1]["kind"] == (2 + 0) % 6
     assert "Agent 规划" not in live[1]["prompt_snapshot"]
 
@@ -1295,24 +1309,22 @@ def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, ins
             ws_run = db.scalars(select(AgentRun).where(AgentRun.kind == "workspace").order_by(AgentRun.id.desc())).first()
             assert ws_run is not None and ws_run.status == "ok" and ws_run.result["serial"] == 1
 
-        # 上游失败 → 接口直接 502 报错（带具体错误），不回退内置轮换或 Agent 规划
+        # 上游失败：PATCH 并发只改并发并通知协调者，不调用协调者模型 → 200（不再 502、不补派实验）
         install_llm(lambda request: httpx.Response(500, json={"error": {"message": "coordinator down"}}))
+        calls_before = len(seen)
         r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
-        assert r.status_code == 502
-        assert "Agent 调用失败" in r.json()["detail"] and "coordinator down" in r.json()["detail"]
-        detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
-        assert detail["n"] == 1 and len(detail["live"]) == 1  # 失败请求未提交
+        assert r.status_code == 200, r.text
+        assert len(seen) == calls_before  # 请求内没有任何模型调用
+        detail = r.json()
+        assert detail["n"] == 2 and len(detail["live"]) == 1 and detail["serial"] == 1
+        assert "调整并发 1 → 2" == detail["log"][0]
         assert not any("协调者派发失败" in line for line in detail["log"])
 
-        # 后台 tick 路径：记录错误日志并跳过派发（不降级），5 秒内不重复请求
-        from app.models import Goal as GoalModel
+        # 后台 tick 路径：按新并发补位，记录错误日志并跳过派发（不降级），5 秒内不重复请求
         from app.services import sim as sim_svc
         from app.services.goals import run_tick
 
-        with app.state.session_factory() as db:  # 让目标有空闲并发位，模拟后台 tick 需要补位派发
-            row = db.get(GoalModel, g["id"])
-            row.n = 2
-            db.commit()
+        assert client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()["n"] == 2
         sim_svc._DISPATCH_BACKOFF.pop(g["id"], None)
         with app.state.session_factory() as db:
             run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)
@@ -1395,7 +1407,15 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             return _json_reply(DISPATCH_IDEA)
 
         install_llm(flaky)
-        client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
+        r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"n": 2})
+        assert r.status_code == 200 and r.json()["n"] == 2 and r.json()["live"] == []  # 不补派
+        assert state["report"] is False  # PATCH 不调用任何模型
+        # 实验完成后的自动补位会暂停到通知回合结束；本用例直接清掉窗口，让后台 tick 按新并发补位
+        with app.state.session_factory() as db:
+            from app.models import Goal as GoalModel
+
+            db.get(GoalModel, g["id"]).dispatch_hold_until = None
+            db.commit()
         with app.state.session_factory() as db:
             for _ in range(80):
                 run_tick(db, settings=app.state.settings, transport=app.state.llm_transport)

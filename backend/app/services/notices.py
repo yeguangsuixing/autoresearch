@@ -17,6 +17,12 @@ NOTICE_BATCH_LIMIT = 16
 NOTICE_BATCH_KEEP = 12
 FAILED_RESULTS = ("失败", "中断")
 
+# 所有者增减槽位 / 调整并发后给协调者的专用事件：单条时原样投递（与定时消息 / 平台自检 / 提问超时一致）
+SLOT_CHANGE_PREFIX = "【槽位调整】"
+# goals.adjust_concurrency 写入 db.info 的标记（值为 goal.id）：本次 flush 的槽位/并发变化已由专用事件通知，
+# collect 不再为同一变化补写通用的「目标状态 …，并发 …，冻结 …」通知
+SLOT_NOTICE_MARK = "orbit_slot_notice_goal"
+
 
 def _failure_detail(obj) -> str:
     """失败/中断实验的原因摘要：优先 note，再补 result，截断 200 字。"""
@@ -55,6 +61,12 @@ def collect(db, *_):
             g = obj
             if not g.id or obj in db.new or not any(attrs[k].history.has_changes() for k in ("state","slots","n","held")):
                 continue
+            # 槽位/并发变化已由 adjust_concurrency 写入专用【槽位调整】通知（db.info 标记指向本目标）：
+            # 跳过通用的「目标状态 …，并发 …，冻结 …」通知；若 state/held 同时变化，仍照常写通用通知
+            if db.info.get(SLOT_NOTICE_MARK) == g.id:
+                db.info.pop(SLOT_NOTICE_MARK, None)
+                if not attrs.state.history.has_changes() and not attrs.held.history.has_changes():
+                    continue
             msg = f"目标状态 {g.state}，并发 {g.n}，冻结 {g.held or []}"
         else:
             if not obj.goal_id or not (obj in db.new or attrs.state.history.has_changes() or attrs.remote_status.history.has_changes()):
@@ -204,9 +216,9 @@ def deliver(state):
             from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
             from app.services.scheduled_messages import MESSAGE_PREFIX
             if len(rows) == 1 and not merged and (rows[0].text or "").startswith(
-                (SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX, MESSAGE_PREFIX)
+                (SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX, MESSAGE_PREFIX, SLOT_CHANGE_PREFIX)
             ):
-                # 单条平台自检 / 提问超时 / 协调者定时消息：原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
+                # 单条平台自检 / 提问超时 / 协调者定时消息 / 槽位调整：原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
                 text = rows[0].text
             else:
                 text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
