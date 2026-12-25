@@ -74,13 +74,44 @@
 
           <div v-if="errorText" class="failure-box subagent-alert" role="alert" data-testid="subagent-error">错误：{{ errorText }}</div>
 
+          <div v-if="timeline.length" class="subagent-search chat-search" data-testid="subagent-search">
+            <div class="chat-search-bar">
+              <input
+                v-model="searchInput"
+                class="chat-search-input"
+                type="text"
+                data-testid="subagent-search-input"
+                placeholder="搜索子 Agent 执行记录"
+                aria-label="搜索子 Agent 执行记录"
+                @keydown.enter.prevent="applySearch(true)"
+              />
+              <span v-if="searchQuery" class="chat-search-count" data-testid="subagent-search-count">{{ searchCountText }}</span>
+              <button v-if="searchQuery" type="button" class="small" data-testid="subagent-search-prev" :disabled="!searchMatches.length" @click="stepSearch(-1)">↑ 上一条</button>
+              <button v-if="searchQuery" type="button" class="small" data-testid="subagent-search-next" :disabled="!searchMatches.length" @click="stepSearch(1)">↓ 下一条</button>
+              <button v-if="searchInput || searchQuery" type="button" class="small" data-testid="subagent-search-clear" @click="clearSearch">清除</button>
+            </div>
+            <ul v-if="searchQuery && searchMatches.length" class="chat-search-results" data-testid="subagent-search-results">
+              <li v-for="(m, mi) in searchMatches" :key="m.index" :class="{ active: mi === searchCurrentIndex }">
+                <button type="button" class="chat-search-result" :data-testid="'subagent-search-result-' + mi" @click="jumpSearch(mi)">
+                  <span class="chat-search-result-meta">{{ searchKindLabel(timeline[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+                  <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, searchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+                </button>
+              </li>
+            </ul>
+          </div>
+
           <div class="subagent-timeline-wrap">
             <div v-if="!timeline.length" class="empty" data-testid="subagent-empty">该子 Agent 暂无事件记录</div>
-            <div v-else class="subagent-timeline" data-testid="subagent-timeline">
+            <div v-else ref="timelineRef" class="subagent-timeline" data-testid="subagent-timeline">
               <div
-                v-for="item in timeline"
+                v-for="(item, i) in timeline"
                 :key="item.key"
                 class="subagent-event"
+                :class="{
+                  'subagent-search-hit': searchMatchedIndexes.has(i),
+                  'subagent-search-current': searchCurrentMessageIndex === i,
+                }"
+                :data-subagent-index="i"
                 data-testid="subagent-event"
                 :data-type="item.kind"
               >
@@ -167,6 +198,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import { api, exportSubagent } from '../api/client'
 import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
+import { splitHighlight } from '../utils/chatSearch'
+import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime } from '../utils/format'
 import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
@@ -205,6 +238,7 @@ const stopError = ref('')
 const exporting = ref(false)
 const exportError = ref('')
 const outputOpenMap = ref<Record<string, boolean>>({})
+const timelineRef = ref<HTMLElement | null>(null)
 
 let pollTimer: number | undefined
 let loadSeq = 0
@@ -547,6 +581,117 @@ const currentStep = computed(() => {
 
 const progressText = computed(() => `已产生 ${events.value.length} 条事件 · 当前步骤：${currentStep.value}`)
 
+/* ---------- 时间线内搜索 ---------- */
+
+type TimelineSearchMessage = { content?: string; title?: string; tools?: any[] }
+
+function safeToolLabel(name: string): string {
+  if (!name) return ''
+  try {
+    return toolLabel(name) || name
+  } catch {
+    return name
+  }
+}
+
+/** 每个时间线条目转成一条可搜索的合成“消息”，保证匹配下标等于时间线下标 */
+function timelineSearchItem(item: TimelineItem): TimelineSearchMessage {
+  if (!item || typeof item !== 'object') return { content: '' }
+  if (item.kind === 'tool') {
+    let output: any = item.output ?? ''
+    if (output !== null && output !== undefined && typeof output === 'object') {
+      try {
+        output = JSON.stringify(output, null, 2)
+      } catch {
+        output = String(output)
+      }
+    }
+    const failed = !!item.failed
+    return {
+      content: failed ? '执行失败 失败' : '',
+      title: item.name || '',
+      tools: [
+        {
+          name: item.name || '',
+          label: safeToolLabel(item.name || ''),
+          args: item.args && typeof item.args === 'object' ? item.args : {},
+          output,
+        },
+      ],
+    }
+  }
+  const text = typeof (item as any).text === 'string' ? (item as any).text : ''
+  // 兼容可能携带压缩摘要的时间线条目
+  const extra = typeof (item as any).summary === 'string' ? (item as any).summary : ''
+  return { content: [text, extra].filter(Boolean).join('\n') }
+}
+
+const searchItems = computed<TimelineSearchMessage[]>(() => timeline.value.map(timelineSearchItem))
+
+/** 滚动到当前匹配条目；若条目内有折叠的 <details>，顺带展开 */
+function scrollToSearchMatch(index: number) {
+  const root = timelineRef.value
+  if (!root) return
+  let el: Element | null = null
+  try {
+    el = root.querySelector(`[data-subagent-index="${Number(index)}"]`)
+  } catch {
+    el = null
+  }
+  if (!el) return
+  const target = el as HTMLElement
+  if (typeof target.scrollIntoView === 'function') {
+    try {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } catch {
+      /* 忽略滚动异常 */
+    }
+  }
+  try {
+    const detailsList = target.querySelectorAll('details')
+    detailsList.forEach((d) => {
+      const details = d as HTMLDetailsElement
+      if (!details.open) details.open = true
+    })
+  } catch {
+    /* 忽略展开异常 */
+  }
+}
+
+const {
+  input: searchInput,
+  query: searchQuery,
+  matches: searchMatches,
+  currentIndex: searchCurrentIndex,
+  currentMessageIndex: searchCurrentMessageIndex,
+  matchedIndexes: searchMatchedIndexes,
+  countText: searchCountText,
+  apply: applySearch,
+  step: stepSearch,
+  jump: jumpSearch,
+  clear: clearSearch,
+} = useChatSearch(searchItems, scrollToSearchMatch)
+
+function searchKindLabel(item: TimelineItem | undefined): string {
+  if (!item) return ''
+  switch (item.kind) {
+    case 'user':
+      return '我'
+    case 'text':
+      return '子 Agent'
+    case 'reasoning':
+      return '思考'
+    case 'tool':
+      return `工具·${item.name || '未命名工具'}`
+    case 'error':
+      return '错误'
+    case 'status':
+      return '状态'
+    default:
+      return ''
+  }
+}
+
 /* ---------- 加载 / 轮询 / 竞态保护 ---------- */
 
 function stopPolling() {
@@ -596,6 +741,8 @@ function resetState() {
   exporting.value = false
   exportError.value = ''
   outputOpenMap.value = {}
+  // 关闭 / 切换子 Agent 时清空搜索，避免旧查询带到新子 Agent
+  clearSearch()
   lastSeq = 0
 }
 
@@ -1008,5 +1155,96 @@ onBeforeUnmount(() => {
 .subagent-event .msg .bubble {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+/* ---------- 时间线内搜索 ---------- */
+.subagent-search {
+  flex: 0 0 auto;
+  margin-bottom: 6px;
+}
+.chat-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chat-search-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 320px;
+  padding: 4px 9px;
+  border: 1px solid #d9e2ee;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12.5px;
+  background: #fff;
+}
+.chat-search-input:focus {
+  outline: none;
+  border-color: #8fb0e6;
+  box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12);
+}
+.chat-search-count {
+  font-size: 12px;
+  color: #52657d;
+  white-space: nowrap;
+}
+.chat-search-results {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid #e2e9f4;
+  border-radius: 10px;
+  background: #fbfdff;
+}
+.chat-search-results li + li {
+  border-top: 1px solid #eef3f9;
+}
+.chat-search-results li.active {
+  background: #f1f6ff;
+}
+.chat-search-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  color: #33475f;
+}
+.chat-search-result-meta {
+  flex: none;
+  color: #6b7c93;
+  font-size: 11.5px;
+}
+.chat-search-snippet {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-search-mark {
+  background: #ffe58f;
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+.subagent-event.subagent-search-hit {
+  box-shadow: inset 3px 0 0 #f0c040;
+  border-radius: 8px;
+  outline: 1px solid rgba(240, 192, 64, 0.35);
+  outline-offset: 2px;
+}
+.subagent-event.subagent-search-current {
+  box-shadow: inset 3px 0 0 #3d6bea;
+  outline: 1px solid rgba(61, 107, 234, 0.45);
+  outline-offset: 2px;
+  background: #f5f9ff;
+  border-radius: 8px;
 }
 </style>
