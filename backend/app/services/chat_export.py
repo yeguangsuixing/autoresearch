@@ -73,6 +73,7 @@ TOOL_LABELS = {
 ROLE_LABELS = {
     "user": "用户",
     "developer": "开发者反馈",
+    "feedback": "反馈",
     "system": "系统",
     "tool": "工具",
 }
@@ -845,3 +846,211 @@ def export_subagent_markdown(
     content = "\n".join(lines).rstrip() + "\n"
     filename = f"goal-{goal.id}-subagent-{sess.id}-{stamp}.md"
     return {**_export_result(filename, content, len(events)), "format": fmt}
+
+
+# ---------- 项目草稿对话导出 ----------
+
+DRAFT_KIND_LABELS = {
+    "new": "新建项目",
+    "modify": "修改项目",
+}
+
+DRAFT_STATUS_LABELS = {
+    "draft": "草稿",
+    "confirming": "确认中",
+    "confirmed": "已确认",
+}
+
+
+def _draft_time_text(value: Any) -> str:
+    """草稿消息里的 created_at 多数是本地时间字符串，兼容 datetime。"""
+    if hasattr(value, "year"):
+        return local_str(value) or ""
+    return str(value or "")
+
+
+def _draft_segments(value: Any) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [dict(s) for s in value if isinstance(s, dict)]
+
+
+def _draft_tool_call(call: Any) -> dict | None:
+    """把 assistant.tool_calls 的一项转换为 _render_tool 可识别的工具 dict。"""
+    if not isinstance(call, dict):
+        return None
+    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(call.get("name") or fn.get("name") or call.get("tool") or "").strip()
+    raw_args = call.get("arguments")
+    if raw_args is None:
+        raw_args = fn.get("arguments")
+    if raw_args is None:
+        raw_args = call.get("args")
+    if raw_args is None:
+        args: Any = {}
+    elif isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args)
+        except (TypeError, ValueError):
+            args = raw_args
+    else:
+        args = raw_args
+    if not name and args in (None, "", {}, []):
+        return None
+    return {
+        "name": name,
+        "args": args,
+        "label": TOOL_LABELS.get(name),
+        "ok": None,
+    }
+
+
+def _draft_assistant_message(msg: dict) -> dict:
+    """把草稿中的 assistant 消息归一化为 _render_message 需要的结构。"""
+    segments = _draft_segments(msg.get("segments"))
+    raw_tools = msg.get("tools") if isinstance(msg.get("tools"), list) else []
+    tools = [
+        t for t in _extract_tools({"tools": raw_tools, "segments": segments}) if isinstance(t, dict)
+    ]
+    raw_calls = msg.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for call in raw_calls:
+            converted = _draft_tool_call(call)
+            if converted is not None:
+                tools.append(converted)
+    return {
+        "role": "assistant",
+        "content": msg.get("content") if isinstance(msg.get("content"), str) else str(msg.get("content") or ""),
+        "reasoning": msg.get("reasoning") if isinstance(msg.get("reasoning"), str) else str(msg.get("reasoning") or ""),
+        "segments": segments,
+        "tools": tools,
+        "created_at": _draft_time_text(msg.get("created_at")),
+    }
+
+
+def _draft_plain_message(msg: dict) -> dict:
+    return {
+        "role": str(msg.get("role") or ""),
+        "content": msg.get("content") if isinstance(msg.get("content"), str) else str(msg.get("content") or ""),
+        "reasoning": msg.get("reasoning") if isinstance(msg.get("reasoning"), str) else str(msg.get("reasoning") or ""),
+        "segments": _draft_segments(msg.get("segments")),
+        "created_at": _draft_time_text(msg.get("created_at")),
+    }
+
+
+def _render_draft_tool_message(msg: dict, index: int) -> str:
+    ui = msg.get("ui") if isinstance(msg.get("ui"), dict) else {}
+    name = str(msg.get("name") or ui.get("name") or "").strip()
+    raw_ok = ui.get("ok")
+    ok = raw_ok if isinstance(raw_ok, bool) else None
+    content = msg.get("content")
+    summary = str(ui.get("summary") or "").strip()
+    output = content if (isinstance(content, str) and content.strip()) else (summary or content)
+    tool = {
+        "name": name,
+        "label": str(ui.get("label") or "").strip(),
+        "purpose": str(ui.get("purpose") or "").strip(),
+        "summary": summary,
+        "ok": ok,
+        "output": output,
+    }
+    created = _minute(_draft_time_text(msg.get("created_at")))
+    header = f"### {index}. 工具 · {created}"
+    return "\n".join([header, "", _render_tool(tool, 1)]).rstrip()
+
+
+def _render_draft_unknown_message(msg: dict, index: int) -> str:
+    role = _one_line(msg.get("role")) or "未知角色"
+    created = _minute(_draft_time_text(msg.get("created_at")))
+    content = msg.get("content") if isinstance(msg.get("content"), str) else str(msg.get("content") or "")
+    body = content.rstrip() or "（无正文）"
+    return f"### {index}. {role} · {created}\n\n{body}"
+
+
+def render_draft_messages(messages: list[Any]) -> list[str]:
+    """按原顺序渲染草稿消息块，兼容缺失或异常字段。"""
+    blocks: list[str] = []
+    for i, raw in enumerate(messages, 1):
+        msg = raw if isinstance(raw, dict) else {"role": "", "content": str(raw or "")}
+        role = str(msg.get("role") or "").strip()
+        if role == "assistant":
+            block = _render_message(_draft_assistant_message(msg), i, assistant_label="Agent")
+        elif role in ("user", "system", "feedback"):
+            block = _render_message(_draft_plain_message(msg), i, assistant_label="Agent")
+        elif role == "tool":
+            block = _render_draft_tool_message(msg, i)
+        else:
+            block = _render_draft_unknown_message(msg, i)
+        blocks.append(block)
+    return blocks
+
+
+def _draft_summary_section(draft: Any) -> str:
+    summary = str(getattr(draft, "context_summary", "") or "").strip()
+    if not summary:
+        return ""
+    try:
+        upto = int(getattr(draft, "summary_upto", 0) or 0)
+    except (TypeError, ValueError):
+        upto = 0
+    lines = ["## 上下文压缩摘要", ""]
+    if upto > 0:
+        lines.append(f"- 已覆盖较早消息：前 {upto} 条")
+        lines.append("")
+    block = _compaction_summary_block(summary)
+    if block:
+        lines.append(block)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def export_draft_chat(
+    db: Session, user: User, draft_id: int, *, export_format: str | None = "markdown",
+) -> dict:
+    """导出项目草稿对话为 Markdown；仅草稿所有者可导出。"""
+    fmt = _check_format(export_format)
+    d = proj_svc.get_draft_for_user(db, user, draft_id)
+    raw_messages = d.messages if isinstance(d.messages, list) else []
+    values = d.values if isinstance(d.values, list) else []
+    draft_name = _one_line(values[0] if values else "") or f"草稿 #{d.id}"
+    kind = str(d.kind or "").strip() or "new"
+    kind_label = DRAFT_KIND_LABELS.get(kind, kind)
+    if kind == "modify":
+        title_name = f"修改项目 · {draft_name}"
+    else:
+        title_name = draft_name
+    title = f"# 草稿对话导出 · {title_name}"
+
+    status = str(d.status or "").strip() or "draft"
+    status_label = DRAFT_STATUS_LABELS.get(status, status)
+    now = to_local(utcnow())
+    stamp = now.strftime("%Y%m%d-%H%M")
+    export_time = now.strftime("%Y-%m-%d %H:%M")
+    meta = [
+        f"- 导出时间：{export_time}",
+        f"- 消息总数：{len(raw_messages)}",
+        f"- 草稿类型：{kind_label}",
+        f"- 草稿状态：{status_label}",
+    ]
+    summary_section = _draft_summary_section(d)
+    pending_section = _pending_section(d.pending_question)
+
+    lines = [title, ""]
+    lines.extend(meta)
+    lines.append("")
+    if summary_section:
+        lines.append(summary_section.rstrip())
+        lines.append("")
+    if pending_section:
+        lines.append(pending_section.rstrip())
+        lines.append("")
+    lines.append("## 消息")
+    lines.append("")
+    if not raw_messages:
+        lines.append("暂无消息。")
+    else:
+        blocks = render_draft_messages(raw_messages)
+        lines.append("\n\n---\n\n".join(blocks))
+    content = "\n".join(lines).rstrip() + "\n"
+    filename = f"draft-{d.id}-chat-{stamp}.md"
+    return {**_export_result(filename, content, len(raw_messages)), "format": fmt}

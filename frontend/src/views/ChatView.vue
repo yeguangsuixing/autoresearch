@@ -5,10 +5,21 @@
         ◈ Orbit　/　{{ draft.kind === 'modify' ? `修改项目 · ${draft.values[0] || '项目'}` : '新建项目 · 筹备对话' }}
       </h2>
       <div class="row">
+        <button
+          class="small"
+          data-testid="chat-export"
+          :disabled="exporting || !draft"
+          :title="exporting ? '正在导出草稿对话…' : '导出草稿对话为 Markdown'"
+          @click="exportDraft"
+        >
+          {{ exporting ? '导出中…' : '导出 Markdown' }}
+        </button>
         <button class="small danger" data-testid="chat-delete" :disabled="deleting || pageLocked" @click="deleteOpen = true">删除草稿</button>
         <button class="link" data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
       </div>
     </div>
+
+    <p v-if="exportError" class="failure-box" role="alert" data-testid="chat-export-error" style="margin-top: 8px">{{ exportError }}</p>
 
     <div class="chat-layout" style="margin-top: 12px">
       <section class="chat-box">
@@ -619,7 +630,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import MarkdownIt from 'markdown-it'
-import { api, bindDraftBreedEnvs, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
+import { api, bindDraftBreedEnvs, exportDraftChat, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
 import type { ChatSegment, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import ContextMeter from '../components/ContextMeter.vue'
@@ -629,6 +640,7 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
+import { downloadTextFile } from '../utils/download'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
@@ -756,6 +768,9 @@ const testError = ref('')
 const testBusy = ref(false)
 const deleting = ref(false)
 const deleteOpen = ref(false)
+const exporting = ref(false)
+const exportError = ref('')
+let exportSeq = 0
 const threadRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
 
@@ -1893,6 +1908,38 @@ async function removeDraft() {
   }
 }
 
+/** 作废进行中的导出请求，并清空导出错误（离开页面时调用） */
+function invalidateExport() {
+  exportSeq += 1
+  exporting.value = false
+  exportError.value = ''
+}
+
+/** 导出草稿对话为 Markdown：只读操作，不受提交中锁定影响，不修改草稿内容 */
+async function exportDraft() {
+  if (exporting.value || !draft.value) return
+  const draftId = draft.value.id
+  if (draftId === null || draftId === undefined) return
+  const seq = ++exportSeq
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const res = await exportDraftChat(draftId)
+    if (seq !== exportSeq || !draft.value || draft.value.id !== draftId) return
+    if (!res || typeof res.content !== 'string') {
+      exportError.value = '导出结果为空'
+      return
+    }
+    downloadTextFile(res.filename || 'draft-chat.md', res.content)
+    ElMessage.success('已导出对话')
+  } catch (e) {
+    if (seq !== exportSeq || !draft.value || draft.value.id !== draftId) return
+    exportError.value = errText(e)
+  } finally {
+    if (seq === exportSeq) exporting.value = false
+  }
+}
+
 function pickField(i: number) {
   if (pageLocked.value) return
   input.value = `${fields[i]}：`
@@ -2090,6 +2137,7 @@ onMounted(() => {
   void loadEnvs()
 })
 onBeforeUnmount(() => {
+  invalidateExport()
   stopConfirmPolling()
   stopThinkingTimer()
   streamRunSeq += 1

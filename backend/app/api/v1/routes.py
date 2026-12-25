@@ -744,6 +744,17 @@ def get_draft(draft_id: int, request: Request, user: User = Depends(get_current_
     return _draft_response(db, user, d, request.app.state.settings)
 
 
+@router.get("/projects/chat-drafts/{draft_id}/export")
+def draft_chat_export(
+    draft_id: int, format: str = "markdown",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """导出项目草稿对话为 Markdown（仅草稿所有者可导出）。"""
+    from app.services import chat_export
+
+    return chat_export.export_draft_chat(db, user, draft_id, export_format=format)
+
+
 @router.post("/projects/chat-drafts/{draft_id}/contract/validate")
 def validate_draft_contract(draft_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """按草稿绑定的训练 / 测试环境校验训练契约，结果落库到 draft.contract 并返回逐项结果。"""

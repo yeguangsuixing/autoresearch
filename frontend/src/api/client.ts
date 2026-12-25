@@ -2,6 +2,7 @@ import type {
   ChatExportResult,
   ChatSummaryInfo,
   CompactResult,
+  DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
   PendingQuestionsResult,
@@ -292,6 +293,11 @@ export function exportExperimentAgent(expId: number, format = 'markdown'): Promi
 /** 导出实验报告为 Markdown（默认 markdown 格式） */
 export function exportExperimentReport(expId: number, format = 'markdown'): Promise<ReportExportResult> {
   return api.get<ReportExportResult>(`/experiments/${expId}/report/export?format=${encodeURIComponent(format)}`)
+}
+
+/** 导出项目草稿对话为 Markdown（默认 markdown 格式） */
+export function exportDraftChat(draftId: number, format = 'markdown'): Promise<DraftChatExportResult> {
+  return api.get<DraftChatExportResult>(`/projects/chat-drafts/${draftId}/export?format=${encodeURIComponent(format)}`)
 }
 
 /** 撤回仍在排队中的实验 Agent 补充消息（下一次模型请求前发送的消息） */

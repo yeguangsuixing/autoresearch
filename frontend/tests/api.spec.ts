@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -201,6 +201,29 @@ describe('api client', () => {
     await exportSubagent(4, 9, 'json v2')
     const [url2, init2] = fetchMock.mock.calls[1]
     expect(url2).toBe('/api/v1/goals/4/subagents/9/export?format=json%20v2')
+    expect(init2.method).toBe('GET')
+  })
+
+  it('exportDraftChat requests GET chat-draft export with default and encoded format', async () => {
+    setToken('tok')
+    const exportResult = { filename: 'draft-7-chat.md', content: '# 草稿对话', format: 'markdown', message_count: 4 }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => exportResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(exportDraftChat(7)).resolves.toEqual(exportResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/projects/chat-drafts/7/export?format=markdown')
+    expect(init.method).toBe('GET')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+
+    await exportDraftChat(8, 'json v2')
+    const [url2, init2] = fetchMock.mock.calls[1]
+    expect(url2).toBe('/api/v1/projects/chat-drafts/8/export?format=json%20v2')
     expect(init2.method).toBe('GET')
   })
 

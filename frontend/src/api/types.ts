@@ -940,6 +940,14 @@ export interface ReportExportResult {
   section_count: number
 }
 
+/** GET /projects/chat-drafts/{draft_id}/export 响应 */
+export interface DraftChatExportResult {
+  filename: string
+  content: string
+  format: string
+  message_count: number
+}
+
 /** GET /goals/{id}/coordinator/summary 与 /projects/{id}/director-chat/summary 响应（当前滚动压缩摘要） */
 export interface ChatSummaryInfo {
   has_summary: boolean
