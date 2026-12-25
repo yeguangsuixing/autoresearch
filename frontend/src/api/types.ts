@@ -895,6 +895,15 @@ export interface ChatCompression {
   summary_tokens: number
   total_messages: number
   summary?: string | null
+  /** 后端补充的压缩模式与摘要来源（旧响应可能缺省） */
+  mode?: string | null
+  summary_source?: string | null
+  [key: string]: any
+}
+
+/** POST /goals/{id}/coordinator/compact 与 /projects/{id}/director-chat/compact 响应 */
+export interface CompactResult {
+  compression: ChatCompression
 }
 
 export interface CoordinatorHistory {

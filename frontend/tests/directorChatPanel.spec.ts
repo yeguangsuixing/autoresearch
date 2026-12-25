@@ -6,6 +6,8 @@ vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  compactDirector: vi.fn(),
+  compactCoordinator: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
 }))
@@ -660,7 +662,7 @@ describe('DirectorChatPanel 上下文与压缩指标', () => {
     summary: '',
   }
 
-  it('渲染上下文用量条、分项、剩余百分比与未压缩提示，且不显示手动压缩按钮', async () => {
+  it('渲染上下文用量条、分项、剩余百分比与未压缩提示，属主且可发送时显示立即压缩按钮', async () => {
     vi.mocked(api.get).mockResolvedValue(history({ context: ctxUsage(), compression: uncompressed }))
     const wrapper = mountPanel(7)
     await flushPromises()
@@ -671,6 +673,9 @@ describe('DirectorChatPanel 上下文与压缩指标', () => {
     expect(wrapper.find('[data-testid="chat-context-legend-system"]').text()).toContain('System Prompt 20%')
     expect(wrapper.find('[data-testid="chat-context-legend-messages"]').text()).toContain('对话消息 10%')
     expect(wrapper.find('[data-testid="chat-context-legend-free"]').text()).toContain('剩余 50%')
+    const compactBtn = wrapper.find('[data-testid="context-compact-btn"]')
+    expect(compactBtn.exists()).toBe(true)
+    expect(compactBtn.text()).toBe('立即压缩')
     expect(wrapper.find('[data-testid="chat-compact-btn"]').exists()).toBe(false)
 
     const status = wrapper.find('[data-testid="director-compression-status"]')

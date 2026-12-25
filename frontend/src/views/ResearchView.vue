@@ -366,8 +366,16 @@
           </button>
         </div>
         <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
+        <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
         <div v-if="chatContext || chatCompression" class="coord-metrics" data-testid="goal-chat-metrics">
-          <ContextMeter v-if="chatContext" :usage="chatContext" :show-compact="false" />
+          <ContextMeter
+            v-if="chatContext"
+            :usage="chatContext"
+            :compacting="chatCompacting"
+            confirm-compact
+            compact-test-id="context-compact-btn"
+            @compact="compactCoordinatorContext"
+          />
           <div v-if="chatCompression" class="coord-compression" data-testid="goal-chat-compression">
             <div class="coord-compression-head">
               <b>压缩情况</b>
@@ -1070,7 +1078,7 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
-import { api, streamGet, streamRequest } from '../api/client'
+import { api, compactCoordinator, streamGet, streamRequest } from '../api/client'
 import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
@@ -1602,6 +1610,9 @@ const chatStreamSegments = ref<StreamChatSegment[]>([])
 const chatStreamStartedAt = ref('')
 const chatExpanded = ref(false)
 const chatError = ref('')
+/** 手动压缩协调者上下文的状态与错误提示 */
+const chatCompacting = ref(false)
+const chatCompactError = ref('')
 /** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
 const chatLoading = ref(true)
 /** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
@@ -2188,6 +2199,31 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
   }
 }
 
+/** 手动压缩协调者对话的较早上下文：成功后刷新上下文用量（不打断正在进行的流式） */
+async function compactCoordinatorContext() {
+  const gid = goal.value?.id
+  if (!gid || chatCompacting.value) return
+  chatCompacting.value = true
+  chatCompactError.value = ''
+  try {
+    const res = await compactCoordinator(gid)
+    if (goal.value?.id !== gid) return
+    const compression = res?.compression
+    if (compression && compression.compacted === false) {
+      ElMessage.info('没有可压缩的较早对话')
+    } else {
+      ElMessage.success('已压缩较早的上下文')
+    }
+    if (!chatSending.value) {
+      await loadChat({ force: true, silent: true, skipReattach: true })
+    }
+  } catch (e) {
+    if (goal.value?.id === gid) chatCompactError.value = errText(e)
+  } finally {
+    chatCompacting.value = false
+  }
+}
+
 /** 对话加载失败后的“重新加载”：强制发起请求，绕过节流/在飞跳过 */
 function reloadChat() {
   void loadChat({ force: true })
@@ -2677,6 +2713,8 @@ async function init() {
   auditError.value = ''
   auditSeq += 1
   chatError.value = ''
+  chatCompacting.value = false
+  chatCompactError.value = ''
   chatLoading.value = true
   chatLoadError.value = ''
   chatInput.value = ''

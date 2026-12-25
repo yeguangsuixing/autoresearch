@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -413,3 +414,144 @@ def compact_rolling(
         summary_text=digest, mode="digest", source="digest",
     )
     return [{"role": "user", "content": digest}, *[_public_msg(m) for m in recent]], info
+
+
+# ---------- 手动压缩 ----------
+_manual_locks_guard = threading.Lock()
+_manual_locks: dict[tuple[str, int], threading.Lock] = {}
+
+
+def _manual_lock(scope_type: str, scope_id: int | None) -> threading.Lock:
+    key = (str(scope_type), int(scope_id or 0))
+    with _manual_locks_guard:
+        lock = _manual_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _manual_locks[key] = lock
+        return lock
+
+
+def _uncompacted_message(total: int, keep: int) -> dict:
+    """无可折叠消息时的返回：保留 uncompacted_info 原有键，并附带只读提示（不改变已有键语义）。"""
+    info = uncompacted_info(total)
+    info.update({
+        "mode": "none",
+        "summary_source": "",
+        "covered_id": None,
+        "kept_messages": total,
+        "message": f"暂无可压缩的较早消息（至少保留最近 {keep} 条）",
+    })
+    return info
+
+
+def compact_now(
+    history: list[dict],
+    *,
+    keep: int = 8,
+    scope_type: str,
+    scope_id: int | None = None,
+    db: Session | None = None,
+    firm_id: int = 0,
+    client=None,
+    cfg=None,
+    opts: dict | None = None,
+    history_budget: int | None = None,
+    status_hint: str = "",
+    pending_note: str = "",
+    pending: dict | None = None,
+    protect_message_id: int | None = None,
+) -> dict:
+    """手动压缩：强制把最近 ``keep`` 条之外的有效消息折叠进持久化滚动摘要。
+
+    与自动压缩共用同一套客户端 / compact_model 解析、结构化 prompt、pending_note 保护、
+    持久化边界（covered_id + covered_hash）与摘要写入函数，因此后续自动 / 请求压缩会直接
+    复用本摘要（mode=reused）。切点遵守 P0 的待回答问题保护边界：不越过未回答的
+    ask_user 工具调用（``pending`` + ``_pending_question_boundary``）或调用方指定的待答
+    提问消息（``protect_message_id``）。模型失败直接抛 LLMError，不写库、不覆盖已有摘要。
+    """
+    total = len(history)
+    keep = max(2, int(keep or 8))
+    fold_end = max(0, total - keep)
+
+    # 未回答的 ask_user 提问必须留在保留区，不得被折叠进摘要
+    if isinstance(pending, dict):
+        from app.services.agent import _pending_question_boundary
+
+        protect_at = _pending_question_boundary(history, pending)
+        if protect_at is not None:
+            fold_end = min(fold_end, int(protect_at))
+    if protect_message_id is not None:
+        for i, msg in enumerate(history):
+            if msg.get("id") == protect_message_id:
+                fold_end = min(fold_end, i)
+                break
+
+    if fold_end <= 0:
+        return _uncompacted_message(total, keep)
+
+    lock = _manual_lock(scope_type, scope_id)
+    with lock:
+        persisted = load_summary(db, scope_type, scope_id)
+        valid_kind, boundary_idx = ("invalid", -1)
+        if persisted:
+            valid_kind, boundary_idx = resolve_boundary(
+                history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
+            )
+
+        # 已有摘要已覆盖到（或超过）本次折叠点：直接复用，不调用模型
+        if persisted and valid_kind == "covered" and boundary_idx + 1 >= fold_end:
+            summary_body = str(persisted["summary"])
+            kept_count = total - (boundary_idx + 1)
+            info = _compacted_info(
+                total=total, dropped=boundary_idx + 1, kept=kept_count,
+                summary_text=summary_message(summary_body)["content"],
+                mode="reused", source="persisted",
+            )
+            info["covered_id"] = persisted.get("covered_id")
+            return info
+
+        if persisted and valid_kind == "covered":
+            new_older = history[boundary_idx + 1:fold_end]
+            prev_summary = str(persisted["summary"])
+        elif persisted and valid_kind == "before":
+            new_older = history[:fold_end]
+            prev_summary = str(persisted["summary"])
+        else:
+            new_older = history[:fold_end]
+            prev_summary = ""
+
+        if not new_older:
+            return _uncompacted_message(total, keep)
+        if client is None:
+            raise LLMError("未配置可用的模型，无法压缩对话上下文")
+
+        budget = int(history_budget) if history_budget and int(history_budget) > 0 else 2400
+        _end_read_txn(db)
+        summary_body = generate_summary(
+            client, opts, new_older, prev_summary,
+            history_budget=budget, status_hint=status_hint, pending_note=pending_note,
+        )
+        if pending_note:
+            # 确定性追加待答问题原文，避免模型摘要改写或遗漏
+            pend = clip_text(pending_note, max(64, int(summary_budget_tokens(budget) * 0.5)))
+            body_budget = max(32, summary_budget_tokens(budget) - estimate_tokens(pend))
+            summary_body = clip_text(summary_body, body_budget) + "\n\n" + pend
+
+        boundary = boundary_message_before(history, fold_end)
+        if boundary is None:
+            raise LLMError("没有可记录摘要边界的有效消息")
+        model_name = str(getattr(cfg, "model", "") or "")
+        saved = save_summary(
+            db, firm_id=firm_id, scope_type=scope_type, scope_id=scope_id,
+            summary=summary_body, covered_id=boundary["id"],
+            covered_hash=_message_hash(boundary), model=model_name,
+        )
+        if not saved:
+            raise RuntimeError("保存对话滚动摘要失败")
+        info = _compacted_info(
+            total=total, dropped=fold_end, kept=total - fold_end,
+            summary_text=summary_message(summary_body)["content"],
+            mode="llm", source="llm",
+        )
+        info["covered_id"] = boundary["id"]
+        return info

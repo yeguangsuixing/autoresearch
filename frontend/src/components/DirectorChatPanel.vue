@@ -135,7 +135,15 @@
     </div>
 
     <div v-if="context || compression" class="director-metrics" data-testid="director-metrics">
-      <ContextMeter v-if="context" :usage="context" :show-compact="false" />
+      <ContextMeter
+        v-if="context"
+        :usage="context"
+        :show-compact="canSend"
+        :compacting="compacting"
+        confirm-compact
+        compact-test-id="context-compact-btn"
+        @compact="compactContext"
+      />
       <div v-if="compression" class="director-compression" data-testid="director-compression">
         <div class="director-compression-head">
           <b>压缩情况</b>
@@ -162,6 +170,7 @@
     </div>
 
     <div v-if="error" class="failure-box" role="alert" data-testid="director-chat-error">{{ error }}</div>
+    <div v-if="compactError" class="failure-box" role="alert" data-testid="director-compact-error">{{ compactError }}</div>
 
     <div class="composer director-composer">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
@@ -196,7 +205,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, streamGet, streamRequest } from '../api/client'
+import { api, compactDirector, streamGet, streamRequest } from '../api/client'
 import type { ChatSegment, ContextUsage } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
@@ -277,6 +286,8 @@ const streamSegments = ref<StreamSegment[]>([])
 const streamStartedAt = ref('')
 const input = ref('')
 const error = ref('')
+const compacting = ref(false)
+const compactError = ref('')
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const follow = ref(true)
@@ -588,6 +599,31 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
   }
 }
 
+/** 手动压缩研究总监对话的较早上下文：成功后刷新上下文用量（保留对话消息） */
+async function compactContext() {
+  const pid = props.projectId
+  if (!pid || !canSend.value || compacting.value) return
+  compacting.value = true
+  compactError.value = ''
+  try {
+    const res = await compactDirector(pid)
+    if (props.projectId !== pid) return
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    if (res?.compression && res.compression.compacted === false) {
+      ElMessage.info('没有可压缩的较早对话')
+    } else {
+      ElMessage.success('已压缩较早的上下文')
+    }
+    if (!streaming.value) {
+      await loadMessages({ force: true, silent: true, skipReattach: true, preserveError: true })
+    }
+  } catch (e) {
+    if (props.projectId === pid) compactError.value = errText(e)
+  } finally {
+    compacting.value = false
+  }
+}
+
 function resetState() {
   loadSeq += 1
   runSeq += 1
@@ -611,6 +647,8 @@ function resetState() {
   streamStartedAt.value = ''
   input.value = ''
   error.value = ''
+  compacting.value = false
+  compactError.value = ''
   queueBusy.value = false
   pendingQueued = ''
   follow.value = true

@@ -17,12 +17,12 @@
           v-if="showCompact"
           type="button"
           class="small context-meter-btn"
-          data-testid="chat-compact-btn"
+          :data-testid="compactTestId"
           :disabled="compactDisabled"
           :title="configured ? '把较早的消息压缩为摘要，保留最近若干条原文' : '请先在个人 Agent 设置中配置模型与上下文窗口'"
           @click="onCompact"
         >
-          {{ compacting ? '压缩中…' : '手动压缩' }}
+          {{ compacting ? '压缩中…' : confirmCompact ? '立即压缩' : '手动压缩' }}
         </button>
       </div>
       <div
@@ -104,9 +104,13 @@ const props = withDefaults(defineProps<{
   usage?: any
   compacting?: boolean
   disabled?: boolean
-  /** 是否显示「手动压缩」按钮；模型训练专家等只读展示场景可关闭（默认显示，保持 ChatView 行为不变） */
+  /** 是否显示压缩按钮；只读或不可操作场景可关闭（默认显示，保持 ChatView 行为不变） */
   showCompact?: boolean
-}>(), { showCompact: true })
+  /** 点击后先弹出确认框（文案「立即压缩」）；默认 false 保持 ChatView 直接触发 compact 事件 */
+  confirmCompact?: boolean
+  /** 压缩按钮 data-testid，协调者 / 研究总监可传入独立标识；默认沿用 chat-compact-btn */
+  compactTestId?: string
+}>(), { showCompact: true, confirmCompact: false, compactTestId: 'chat-compact-btn' })
 
 const emit = defineEmits<{ (e: 'compact'): void }>()
 
@@ -219,7 +223,23 @@ const freeTitle = computed(() => {
   return `剩余: ${Math.max(0, total.value - used.value)} tokens (${freePercent.value}%)`
 })
 
-function onCompact() {
+async function onCompact() {
+  if (compactDisabled.value) return
+  if (!props.confirmCompact) {
+    emit('compact')
+    return
+  }
+  try {
+    const { ElMessageBox } = await import('element-plus/es/components/message-box/index')
+    await ElMessageBox.confirm(
+      '将把较早对话压缩为摘要，原文仍保留在历史记录中。',
+      '立即压缩',
+      { confirmButtonText: '立即压缩', cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    // 用户取消确认
+    return
+  }
   if (compactDisabled.value) return
   emit('compact')
 }

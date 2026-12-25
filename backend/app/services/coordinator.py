@@ -981,6 +981,96 @@ def compact_history(history: list[dict], budget: int) -> list[dict]:
     return compact_history_info(history, budget)[0]
 
 
+def _history_message(row: GoalChatMessage) -> dict:
+    """把 GoalChatMessage 转成交给压缩/模型的对话消息（与 stream_chat 的取历史规则一致）。"""
+    if row.role == "developer":
+        return {"id": row.id, "role": "user", "content": "开发者反馈：" + (row.content or "")}
+    return {"id": row.id, "role": row.role, "content": row.content or ""}
+
+
+def conversation_history(db: Session, goal: Goal, *, limit: int | None = None) -> list[dict]:
+    """读取可参与对话的有效历史消息（user/assistant/developer，排除空内容）。
+
+    与自动压缩使用同一角色过滤与 developer 转换规则；``limit`` 为 None 时读取完整历史。
+    """
+    query = (
+        select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id)
+        .order_by(GoalChatMessage.id.desc())
+    )
+    if limit is not None and int(limit) > 0:
+        query = query.limit(int(limit))
+    rows = db.scalars(query).all()
+    return [
+        _history_message(r) for r in reversed(rows)
+        if r.role in ("user", "assistant", "developer") and (r.content or "").strip()
+    ]
+
+
+def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
+    """最近一次调用 ask_user 的助手消息 id（存在未回答的 pending_question 时即该提问所在消息）。"""
+    rows = db.scalars(
+        select(GoalChatMessage)
+        .where(GoalChatMessage.goal_id == goal_id, GoalChatMessage.role == "assistant")
+        .order_by(GoalChatMessage.id.desc())
+    ).all()
+    for row in rows:
+        for seg in (row.segments or []):
+            if isinstance(seg, dict) and seg.get("type") == "tool" and seg.get("name") == "ask_user":
+                return row.id
+        for item in (row.tools or []):
+            if isinstance(item, dict) and item.get("name") == "ask_user":
+                return row.id
+    return None
+
+
+def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None) -> dict:
+    """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。"""
+    from app.services import agent, chat_runtime
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    if chat_runtime.hub.is_active(("coordinator", goal.id)):
+        raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
+    found = agent.get_agent_client(
+        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+    )
+    if not found:
+        raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
+    client, cfg, opts = found
+    keep = max(2, int(opts.get("compact_keep_messages") or 8))
+    history = conversation_history(db, goal)
+    pending = goal.pending_question if isinstance(goal.pending_question, dict) else None
+    pending_note = history_compaction.format_pending_note(pending) if pending else ""
+    protect_id = _pending_ask_message_id(db, goal.id) if pending else None
+    if protect_id is not None:
+        # 复用 P0 边界：把待答提问所在助手消息标成 ask_user 工具调用，切点不得越过它
+        for msg in history:
+            if msg.get("id") == protect_id:
+                msg["tool_calls"] = [
+                    {"id": f"ask_user_{protect_id}", "name": "ask_user", "arguments": "{}"},
+                ]
+    max_out = int(opts.get("max_output_tokens") or 0)
+    budget, _budget_error = display_budget(
+        int(opts.get("context_tokens") or 0), PROTOCOL_OVERHEAD + output_reserve(max_out, 0),
+    )
+    limit = budget if budget > 0 else 8000
+    return history_compaction.compact_now(
+        history,
+        keep=keep,
+        scope_type="coordinator",
+        scope_id=goal.id,
+        db=db,
+        firm_id=goal.firm_id,
+        client=client,
+        cfg=cfg,
+        opts=opts,
+        history_budget=max(128, limit // 6),
+        status_hint="coordinator",
+        pending_note=pending_note,
+        pending=pending,
+        protect_message_id=protect_id,
+    )
+
+
 class TurnStopped(Exception):
     """用户主动停止本轮对话时，从模型/工具循环中抛出。"""
 

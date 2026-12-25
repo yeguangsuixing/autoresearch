@@ -1,4 +1,5 @@
 import type {
+  CompactResult,
   Project,
   ProjectContract,
   ProjectTestsCheck,
@@ -239,6 +240,18 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   const res = await fetch('/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
+}
+
+/* ---------- 手动压缩 API（协调者 / 研究总监） ---------- */
+
+/** 手动压缩目标协调者对话的较早上下文（仅目标属主） */
+export function compactCoordinator(goalId: number): Promise<CompactResult> {
+  return api.post<CompactResult>(`/goals/${goalId}/coordinator/compact`, {})
+}
+
+/** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
+export function compactDirector(projectId: number): Promise<CompactResult> {
+  return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
 }
 
 /* ---------- 协调者子 Agent API ---------- */

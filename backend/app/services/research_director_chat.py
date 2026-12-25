@@ -518,6 +518,58 @@ def _compact_history(
     return messages[0], messages[1:], info
 
 
+def conversation_history(db: Session, project_id: int, *, limit: int | None = None) -> list[dict]:
+    """读取可参与对话的有效历史消息（user/assistant，排除 developer/空内容），与自动压缩同一过滤规则。"""
+    query = (
+        select(ProjectDirectorMessage).where(ProjectDirectorMessage.project_id == project_id)
+        .order_by(ProjectDirectorMessage.id.desc())
+    )
+    if limit is not None and int(limit) > 0:
+        query = query.limit(int(limit))
+    rows = db.scalars(query).all()
+    return [
+        {"id": r.id, "role": r.role, "content": r.content or ""}
+        for r in reversed(rows)
+        if r.role in ("user", "assistant") and (r.content or "").strip()
+    ]
+
+
+def compact_chat(db: Session, user: User, project_id: int, settings, transport=None) -> dict:
+    """手动压缩模型训练专家对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。"""
+    from app.services import chat_runtime
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    if chat_runtime.hub.is_active(("director", project.id)):
+        raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
+    found = agent.get_agent_client(
+        db, project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+    )
+    if not found:
+        raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
+    client, cfg, opts = found
+    keep = max(2, int(opts.get("compact_keep_messages") or 8))
+    history = conversation_history(db, project.id)
+    opts_resolved, total, _configured = _owner_config(db, project, settings)
+    max_out = int(opts_resolved.get("max_output_tokens") or opts.get("max_output_tokens") or 0)
+    budget, _budget_error = display_budget(
+        total, PROTOCOL_OVERHEAD + output_reserve(max_out, 0),
+    )
+    limit = budget if budget > 0 else 8000
+    return history_compaction.compact_now(
+        history,
+        keep=keep,
+        scope_type="director",
+        scope_id=project.id,
+        db=db,
+        firm_id=project.firm_id,
+        client=client,
+        cfg=cfg,
+        opts=opts,
+        history_budget=max(128, limit // 6),
+        status_hint="director",
+    )
+
+
 def _owner_config(db: Session, project: Project, settings) -> tuple[dict, int, bool]:
     cfg = agent._cfg(db, project.owner_id)
     opts = agent.resolve_options(cfg, settings)

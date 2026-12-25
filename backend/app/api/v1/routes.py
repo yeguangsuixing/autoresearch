@@ -866,6 +866,35 @@ def director_messages(
     return res
 
 
+@router.post("/projects/{project_id}/director-chat/compact")
+def director_compact(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动压缩模型训练专家对话：强制折叠最近保留条数之外的较早消息并持久化滚动摘要。"""
+    from app.providers.llm import LLMError
+    from app.services import research_director_chat as director_chat
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    try:
+        compression = director_chat.compact_chat(
+            db, user, project.id, request.app.state.settings,
+            getattr(request.app.state, "llm_transport", None),
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=f"对话压缩失败：{exc.message}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if compression.get("compacted"):
+        db.add(AuditLog(
+            firm_id=project.firm_id, user_id=user.id, action="project.director_chat.compact",
+            detail={
+                "project_id": project.id, "dropped_messages": compression.get("dropped_messages"),
+                "kept_messages": compression.get("kept_messages"), "covered_id": compression.get("covered_id"),
+                "mode": compression.get("mode"),
+            },
+        ))
+        db.commit()
+    return {"compression": compression}
+
+
 @router.post("/projects/{project_id}/director/messages/queue")
 def director_message_queue(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false。"""
@@ -1244,6 +1273,35 @@ def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user
     """手动解冻单个槽位（只释放冻结，不停止实验）。"""
     goal_svc.unfreeze_slot(db, user, goal_id, slot)
     return _fresh_goal_detail(db, user, goal_id)
+
+
+@router.post("/goals/{goal_id}/coordinator/compact")
+def coordinator_compact(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动压缩协调者对话：强制折叠最近保留条数之外的较早消息并持久化滚动摘要。"""
+    from app.providers.llm import LLMError
+    from app.services import coordinator as coord_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    try:
+        compression = coord_svc.compact_chat(
+            db, user, goal.id, request.app.state.settings,
+            getattr(request.app.state, "llm_transport", None),
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=502, detail=f"对话压缩失败：{exc.message}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if compression.get("compacted"):
+        db.add(AuditLog(
+            firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.compact",
+            detail={
+                "goal_id": goal.id, "dropped_messages": compression.get("dropped_messages"),
+                "kept_messages": compression.get("kept_messages"), "covered_id": compression.get("covered_id"),
+                "mode": compression.get("mode"),
+            },
+        ))
+        db.commit()
+    return {"compression": compression}
 
 
 @router.get("/goals/{goal_id}/coordinator/messages")
