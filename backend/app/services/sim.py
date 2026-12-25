@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -1024,6 +1025,10 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     exp.prev = prev
     exp.result = status
     exp.state = "completed"
+    if real and status == "失败" and exp.remote_started_at is not None:
+        # 真实训练失败 / 指标缺失 / 进程消失：仅对已真正启动的远端实验发通知，
+        # 工作目录创建 / 任务提交失败由派发分支单独发 dispatch_failed，避免重复。
+        _notify_train_failed(session, goal, exp, note)
     if in_group:
         idx = (exp.repeat_index if exp.repeat_index is not None else 0) + 1
         total = max(repeat_total(goal), idx)
@@ -1216,6 +1221,12 @@ _DISPATCH_ERROR_LIMIT = 200
 # 真实模式远端工作目录创建 / 任务提交失败后的短暂退避（秒），避免每个 tick 反复 SSH
 _REMOTE_DISPATCH_BACKOFF: dict[int, float] = {}
 _REMOTE_DISPATCH_BACKOFF_SECONDS = 5.0
+# 用户通知：同一目标连续派发失败的升级统计（goal.id -> 失败时刻 monotonic 列表）
+_DISPATCH_FAIL_TIMES: dict[int, list[float]] = {}
+_DISPATCH_FAIL_WINDOW_SECONDS = 1800.0
+_DISPATCH_FAIL_ESCALATE_AT = 3
+_DISPATCH_FAIL_ESCALATE_COOLDOWN = 6 * 3600
+_USER_NOTIFY_BODY_LIMIT = 300
 
 
 def _record_dispatch_failure(goal_id: int, *, serial: int, model=None, error=None) -> None:
@@ -1230,6 +1241,7 @@ def _record_dispatch_failure(goal_id: int, *, serial: int, model=None, error=Non
 def _clear_dispatch_backoff(goal_id: int) -> None:
     _DISPATCH_BACKOFF.pop(goal_id, None)
     _DISPATCH_FAILURE.pop(goal_id, None)
+    _DISPATCH_FAIL_TIMES.pop(goal_id, None)
 
 
 def dispatch_backoff_state(goal_id: int) -> dict | None:
@@ -1247,6 +1259,116 @@ def dispatch_backoff_state(goal_id: int) -> dict | None:
             "error": failure.get("error"),
         }
     return state
+
+
+def _notify_goal(
+    session: Session,
+    goal: Goal,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    severity: str,
+    dedupe_key: str,
+    cooldown_seconds: int,
+    detached: bool = False,
+) -> None:
+    """向目标属主写一条用户通知（铃铛）；任何异常只记日志，绝不影响派发 / 暂停主流程。
+
+    ``detached=True`` 时改用独立会话提交：显式派发失败会让调用方回滚当前事务，
+    通知若写在当前会话里会一起丢掉（与 ``ops.record_event_detached`` 同一处理方式）。
+    """
+    kwargs = dict(
+        kind=kind,
+        title=title,
+        body=body,
+        severity=severity,
+        link_path=f"/goals/{goal.id}",
+        dedupe_key=dedupe_key,
+        cooldown_seconds=cooldown_seconds,
+    )
+    try:
+        from app.services import user_notifications
+
+        if detached:
+            from sqlalchemy.orm import Session as OrmSession
+
+            with OrmSession(bind=session.get_bind(), autoflush=False, expire_on_commit=False) as db2:
+                user_notifications.emit_to_goal(db2, goal, **kwargs)
+                db2.commit()
+        else:
+            user_notifications.emit_to_goal(session, goal, **kwargs)
+    except Exception:  # noqa: BLE001 通知失败不影响业务事务
+        log.warning("目标 %s 用户通知写入失败（%s）", getattr(goal, "id", None), kind, exc_info=True)
+
+
+def _note_dispatch_failure_streak(goal: Goal) -> int:
+    """记录一次派发失败并返回最近 30 分钟内的失败次数（窗口外的记录丢弃）。"""
+    now = time.monotonic()
+    times = [t for t in _DISPATCH_FAIL_TIMES.get(goal.id, []) if now - t <= _DISPATCH_FAIL_WINDOW_SECONDS]
+    times.append(now)
+    _DISPATCH_FAIL_TIMES[goal.id] = times
+    return len(times)
+
+
+def _notify_dispatch_failed(
+    session: Session,
+    goal: Goal,
+    *,
+    title: str,
+    body: str,
+    dedupe_key: str,
+    severity: str = "warning",
+    cooldown_seconds: int = 1800,
+    detached: bool = False,
+) -> None:
+    """派发失败通知 + 连续失败升级（同一目标 30 分钟内 ≥3 次）。"""
+    _notify_goal(
+        session, goal, kind="dispatch_failed", title=title, body=body, severity=severity,
+        dedupe_key=dedupe_key, cooldown_seconds=cooldown_seconds, detached=detached,
+    )
+    if _note_dispatch_failure_streak(goal) < _DISPATCH_FAIL_ESCALATE_AT:
+        return
+    _notify_goal(
+        session, goal,
+        kind="dispatch_failed",
+        title="派发连续失败，请检查训练环境",
+        body=(
+            f"最近 30 分钟内派发失败 {_DISPATCH_FAIL_ESCALATE_AT} 次及以上，"
+            "请检查协调者模型配置、SSH 训练环境与远端工作目录。"
+        ),
+        severity="critical",
+        dedupe_key=f"dispatch_failed_streak:{goal.id}:{utcnow():%Y-%m-%d}",
+        cooldown_seconds=_DISPATCH_FAIL_ESCALATE_COOLDOWN,
+        detached=detached,
+    )
+
+
+def _train_failure_body(exp: Experiment, note: str | None) -> str:
+    """训练失败通知正文：退出码 + 失败原因 + 远端日志尾部（总长截断）。"""
+    parts: list[str] = []
+    if exp.remote_exit is not None:
+        parts.append(f"退出码 {exp.remote_exit}")
+    reason = str(note or exp.note or "远端训练失败，未产生有效指标。").strip()
+    if reason:
+        parts.append(reason)
+    tail = str(exp.remote_log or "").strip()
+    if tail:
+        parts.append(f"日志尾部：{tail[-300:]}")
+    return "；".join(parts)[:_USER_NOTIFY_BODY_LIMIT]
+
+
+def _notify_train_failed(session: Session, goal: Goal, exp: Experiment, note: str | None) -> None:
+    """真实训练失败 / 指标缺失 / 进程消失：按目标 + 实验序号去重通知（24 小时冷却）。"""
+    _notify_goal(
+        session, goal,
+        kind="train_failed",
+        title=f"实验 #{exp.serial} 训练失败",
+        body=_train_failure_body(exp, note),
+        severity="critical",
+        dedupe_key=f"train_failed:{goal.id}:{exp.serial}",
+        cooldown_seconds=86400,
+    )
 
 
 def _goal_log_insert(goal: Goal, line: str, *, dedupe: bool = False) -> None:
@@ -1274,6 +1396,27 @@ def pause_for_contract(session: Session, goal: Goal, blocker: str) -> bool:
         bus.publish(goal.firm_id, {"type": "goal.updated", "goal_id": goal.id})
     except Exception:  # noqa: BLE001 事件推送失败不影响暂停写库
         log.exception("goal %s 自动暂停事件推送失败", goal.id)
+    # 用户通知：项目属主与目标属主（同一人时同 dedupe_key 只落一条）
+    blocker_hash = hashlib.sha1(blocker.encode("utf-8")).hexdigest()[:12]
+    notice_kwargs = dict(
+        kind="contract_blocked",
+        title="训练契约未通过，目标已暂停派发",
+        body=f"训练契约校验未通过，已自动暂停目标派发：{str(blocker)[:300]}"
+             "；修复后在项目编辑页重新校验训练契约，再点击「恢复派发」。",
+        severity="critical",
+        link_path=f"/goals/{goal.id}",
+        dedupe_key=f"contract_blocked:{goal.id}:{blocker_hash}",
+        cooldown_seconds=86400,
+    )
+    try:
+        from app.services import user_notifications
+
+        project = goal.project
+        if project is not None:
+            user_notifications.emit_to_project(session, project, **notice_kwargs)
+        user_notifications.emit_to_goal(session, goal, **notice_kwargs)
+    except Exception:  # noqa: BLE001 通知失败不影响暂停
+        log.warning("goal %s 契约暂停通知写入失败", goal.id, exc_info=True)
     return True
 
 
@@ -1540,6 +1683,18 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 err = (agent_run.error or "未知错误")[:200]
                 _DISPATCH_BACKOFF[goal.id] = time.monotonic() + _DISPATCH_BACKOFF_SECONDS
                 _record_dispatch_failure(goal.id, serial=serial, model=agent_run.model, error=err)
+                _notify_dispatch_failed(
+                    session, goal,
+                    title="目标派发失败，已进入退避",
+                    body=(
+                        f"实验 #{serial} 协调者派发失败：{err[:200]}；"
+                        f"约 {int(_DISPATCH_BACKOFF_SECONDS)} 秒后自动重试"
+                    ),
+                    dedupe_key=f"dispatch_failed:{goal.id}",
+                    severity="warning",
+                    cooldown_seconds=1800,
+                    detached=raise_on_agent_error,
+                )
                 from app.services import ops as ops_svc
 
                 event_kwargs = dict(
@@ -1644,6 +1799,18 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if real and ws_error is not None:
             # 真实模式工作目录创建失败：直接按失败完成并停止本轮派发（短暂退避，避免远端不可用时连续失败刷屏）
             _REMOTE_DISPATCH_BACKOFF[goal.id] = time.monotonic() + _REMOTE_DISPATCH_BACKOFF_SECONDS
+            _notify_dispatch_failed(
+                session, goal,
+                title="远端工作目录创建失败，已进入退避",
+                body=(
+                    f"实验 #{serial}：{str(ws_error)[:200]}；"
+                    f"约 {int(_REMOTE_DISPATCH_BACKOFF_SECONDS)} 秒后自动重试"
+                ),
+                dedupe_key=f"dispatch_failed:{goal.id}:env{real_env.id}:workspace",
+                severity="critical",
+                cooldown_seconds=1800,
+                detached=raise_on_agent_error,
+            )
             finish_experiment(
                 session, goal, exp, exps, settings=settings, transport=transport,
                 metrics=None, real=True, note=f"远端工作目录创建失败：{str(ws_error)[:200]}",
@@ -1693,13 +1860,28 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             from app.services import remote_exec
 
             launched = False
+            submit_error = ""
             try:
                 launched = remote_exec.submit_remote_job(session, settings, project, goal, exp, real_env)
             except Exception as exc:  # noqa: BLE001 提交异常按失败处理
                 exp.remote_status = "error"
+                submit_error = str(exc)
                 log.warning("远端任务提交异常 #%s：%s", serial, exc)
             if not launched:
                 _REMOTE_DISPATCH_BACKOFF[goal.id] = time.monotonic() + _REMOTE_DISPATCH_BACKOFF_SECONDS
+                submit_detail = submit_error or f"远端状态：{exp.remote_status or 'error'}"
+                _notify_dispatch_failed(
+                    session, goal,
+                    title="远端训练任务提交失败，已进入退避",
+                    body=(
+                        f"实验 #{serial}：{submit_detail[:200]}；"
+                        f"约 {int(_REMOTE_DISPATCH_BACKOFF_SECONDS)} 秒后自动重试"
+                    ),
+                    dedupe_key=f"dispatch_failed:{goal.id}:env{real_env.id}:submit",
+                    severity="critical",
+                    cooldown_seconds=1800,
+                    detached=raise_on_agent_error,
+                )
                 _goal_log_insert(
                     goal, f"远端训练提交失败 #{serial}（远端状态：{exp.remote_status or 'error'}）", dedupe=True
                 )
