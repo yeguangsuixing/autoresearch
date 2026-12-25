@@ -241,6 +241,10 @@ def test_coordinator_todos_route(app, client, h_admin1, h_member1):
     assert [t["content"] for t in body["todos"]] == ["待办三"]
     assert body["pending_count"] == 1 and body["done_count"] == 1
 
+    # status=all 也能取到 done/cancelled 的完整历史
+    r_all2 = client.get(url + "?status=all", headers=h_admin1).json()
+    assert [t["status"] for t in r_all2["todos"]] == ["done", "cancelled", "pending"]
+
     # 同企业但非项目所有者且项目未共享：不可见（404）
     r = client.get(url, headers=h_member1)
     assert r.status_code == 404, r.text

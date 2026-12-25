@@ -158,16 +158,20 @@
       <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
     </section>
 
-    <section class="panel goal-plan-panel" data-testid="goal-todo-card">
-      <div class="row" style="justify-content: space-between; align-items: baseline; gap: 8px">
+    <details class="panel goal-plan-panel" data-testid="goal-todo-card" open>
+      <summary class="goal-todo-summary" data-testid="goal-todo-summary">
         <b>◈ 协调者待办</b>
-        <small v-if="coordinatorTodos.length" class="muted" data-testid="goal-todo-meta">{{ coordinatorTodos.length }} 条待完成</small>
-      </div>
-      <ul v-if="coordinatorTodos.length" class="goal-plan-ideas" data-testid="goal-todo-list">
-        <li v-for="t in coordinatorTodos" :key="t.id" data-testid="goal-todo-item">{{ t.content }}</li>
+        <small class="muted" data-testid="goal-todo-progress">{{ todoProgressText }}</small>
+      </summary>
+      <ul v-if="coordinatorTodos.length" class="goal-todo-list" data-testid="goal-todo-list">
+        <li v-for="t in coordinatorTodos" :key="t.id" :data-testid="'goal-todo-item-' + t.id" class="goal-todo-item" :class="'is-' + t.status">
+          <span class="goal-todo-mark" aria-hidden="true">{{ t.status === 'done' ? '[✓]' : t.status === 'cancelled' ? '[×]' : '[ ]' }}</span>
+          <span class="goal-todo-content">{{ t.content }}</span>
+          <time class="goal-todo-time muted">{{ t.updated_at }}</time>
+        </li>
       </ul>
       <p v-else class="muted" data-testid="goal-todo-empty">协调者暂无待办事项</p>
-    </section>
+    </details>
 
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div class="goal-chat-entry" data-testid="goal-chat-entry">
@@ -1855,16 +1859,27 @@ interface CoordinatorTodoItem {
 const coordinatorTodos = ref<CoordinatorTodoItem[]>([])
 let todoReqInFlight = false
 
+/** opencode 风格进度摘要：待办 N · 完成 K/M */
+const todoProgressText = computed(() => {
+  const total = coordinatorTodos.value.length
+  const done = coordinatorTodos.value.filter((t) => t.status === 'done').length
+  const pending = coordinatorTodos.value.filter((t) => t.status === 'pending').length
+  if (!total) return '暂无待办'
+  return `待办 ${pending} · 完成 ${done}/${total}`
+})
+
 async function loadCoordinatorTodos() {
   const gid = goal.value?.id
   if (!gid || todoReqInFlight) return
   todoReqInFlight = true
   try {
     const res = await api.get<{ todos: CoordinatorTodoItem[]; pending_count: number; done_count: number }>(
-      `/goals/${gid}/coordinator/todos`,
+      `/goals/${gid}/coordinator/todos?status=all`,
     )
     if (goal.value?.id !== gid) return
-    coordinatorTodos.value = res?.todos || []
+    coordinatorTodos.value = [...(res?.todos || [])].sort((a, b) =>
+      a.status === b.status ? 0 : a.status === 'pending' ? -1 : b.status === 'pending' ? 1 : 0,
+    )
   } catch {
     /* 加载失败不打断主流程，面板保持空态 */
   } finally {
@@ -3500,6 +3515,44 @@ async function confirmTerminate() {
   gap: 6px;
   justify-content: flex-end;
 }
+</style>
+
+<style scoped>
+/* 协调者待办面板：opencode 风格 [✓]/[•]/[ ] 行式清单 */
+.goal-todo-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-todo-summary::-webkit-details-marker { display: none; }
+.goal-todo-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.goal-todo-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  min-width: 0;
+}
+.goal-todo-mark { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.goal-todo-item.is-pending .goal-todo-mark,
+.goal-todo-item.is-pending .goal-todo-content { color: #33475f; }
+.goal-todo-item.is-done .goal-todo-mark { color: #0b7a58; }
+.goal-todo-item.is-done .goal-todo-content { color: #8a97a8; text-decoration: line-through; }
+.goal-todo-item.is-cancelled .goal-todo-mark { color: #d89a96; }
+.goal-todo-item.is-cancelled .goal-todo-content { color: #8a97a8; }
+.goal-todo-content { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; }
+.goal-todo-time { flex: none; margin-inline-start: auto; font-size: 11.5px; }
 </style>
 
 <style scoped>

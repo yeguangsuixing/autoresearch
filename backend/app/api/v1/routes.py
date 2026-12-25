@@ -1885,19 +1885,26 @@ def coordinator_summary(
 
 
 @router.get("/goals/{goal_id}/coordinator/todos")
-def coordinator_todos(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """目标协调者维护的待办清单（仅 pending，按 sort_id 排序）；需登录且目标可见。"""
+def coordinator_todos(
+    goal_id: int,
+    status: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """目标协调者维护的待办清单（默认仅 pending；status 过滤/all 返回全部）；需登录且目标可见。"""
     from sqlalchemy import func as sa_func
 
     from app.db.base import local_str
     from app.models import CoordinatorTodo
 
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
-    rows = db.scalars(
-        select(CoordinatorTodo)
-        .where(CoordinatorTodo.goal_id == goal.id, CoordinatorTodo.status == "pending")
-        .order_by(CoordinatorTodo.sort_id, CoordinatorTodo.id)
-    ).all()
+    if status is not None and status not in ("pending", "done", "cancelled", "all"):
+        raise HTTPException(status_code=422, detail="status 仅支持 pending/done/cancelled/all")
+    query = select(CoordinatorTodo).where(CoordinatorTodo.goal_id == goal.id)
+    # 缺省仅返回 pending（与旧行为一致）；status=all 返回全部状态的待办
+    if status != "all":
+        query = query.where(CoordinatorTodo.status == (status or "pending"))
+    rows = db.scalars(query.order_by(CoordinatorTodo.sort_id, CoordinatorTodo.id)).all()
     todos = [
         {
             "id": t.id,
