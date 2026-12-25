@@ -126,6 +126,9 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
     assert "exampleSecret" not in coordinator._public_prompt("api_key=exampleSecret")
     calls = []
     monkeypatch.setattr(goals, "_kill_remote_experiment", lambda *a: calls.append(a[2].serial))
+    def _no_refill(*args, **kwargs):
+        raise AssertionError("coordinator stop must not refill via dispatch model")
+    monkeypatch.setattr(goals, "fill_goal", _no_refill)
     with app.state.session_factory() as db:
         user = db.get(User, _me(client, h_admin1)["id"])
         other = db.get(User, _me(client, h_admin2)["id"])
@@ -135,7 +138,7 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
 
         def stop(text, actor=user, **extra):
             args = {"serial": 1, "reason": "调整方向", **extra}
-            return execute(db, actor, gid, "stop_experiment", args, instruction=text)
+            return execute(db, actor, gid, "stop_experiment", args, instruction=text, settings=app.state.settings)
 
         # 协调者可自主停止，不再要求所有者明确指令；但仍校验属主、目标和原因
         assert not stop("", actor=other)[0]
@@ -146,6 +149,7 @@ def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch
         assert ok and "已释放" in msg
         assert exp.state == "interrupted" and "调整方向" in exp.note
         assert exp.slot not in db.get(Goal, gid).held
+        assert db.get(Goal, gid).dispatch_hold_until is not None
         assert stop("")[0] and calls == [1]
         pid = db.get(Goal, gid).project.id
     client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True})

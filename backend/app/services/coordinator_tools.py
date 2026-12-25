@@ -324,6 +324,9 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
         return exp.state == "interrupted", f"实验 #{serial} 状态为 {exp.state}，未再次停止", ""
     goals.intervene(db, user, goal_id, {
         "action": "halt_selected", "experiment_ids": [exp.id], "reason": reason.strip(), "freeze": False,
+        # 停止动作只负责停实验并释放槽位；补位交给后续调度 tick，
+        # 避免协调者停止实验时被补位模型的超时/失败误判为停止失败。
+        "refill": False,
     }, settings=settings, transport=transport)
     db.refresh(exp)
     summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已释放（不冻结，可由后续实验复用）"

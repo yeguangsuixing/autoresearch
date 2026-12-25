@@ -458,6 +458,7 @@ def build_coordinator_prompt_segments(
     """构造协调者本轮提示词各部分的来源说明（与请求体中的实际内容对应）。"""
     ctx = ctx if isinstance(ctx, dict) else {}
     segments: list[dict] = []
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
     system_text = str(system_text or "")
     segments.append(_segment(
         "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0, system_text,
@@ -510,7 +511,6 @@ def build_coordinator_prompt_segments(
         f"共 {len(history_list)} 条历史消息，见请求体 messages",
     ))
 
-    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
     user_index = None
     user_text = ""
     for idx in range(len(msg_list) - 1, -1, -1):
@@ -988,7 +988,6 @@ def build_draft_prompt_segments(
     """
     ctx = ctx if isinstance(ctx, dict) else {}
     segments: list[dict] = []
-    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
 
     system_text = str(system_text or "")
     segments.append(_segment(
