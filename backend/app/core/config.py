@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     llm_agents_enabled: bool = True
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
+    # 网络搜索与网页抓取（对话 Agent 内置 web_search / web_fetch 工具）：
+    # search_provider 可选 ""（关闭）/ "searxng" / "tavily" / "brave"；
+    # SearXNG 需要 search_base_url（如 https://searx.example.com），Tavily / Brave 需要 search_api_key。
+    search_provider: str = ""
+    search_api_key: str = ""
+    search_base_url: str = ""
+    search_timeout_seconds: float = 15.0
+    # web_fetch 默认禁止访问本机 / 内网 / 保留地址；仅测试或内网部署时显式开启
+    web_fetch_allow_private: bool = False
     # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录
     workspace_dir: str = "./workspaces"
     # 可选 Webhook 外发：为空表示关闭；只外发严重度不低于 notify_webhook_min_severity 的用户通知

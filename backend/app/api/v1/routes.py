@@ -393,7 +393,11 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
     dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
     dto["context"] = agent_svc.draft_context_usage(db, draft.user_id, draft, settings)
     dto["system_prompt"] = agent_svc.draft_system_prompt(db, draft.user_id, draft)
-    dto["available_tools"] = experiment_trace.tool_manifest(agent_svc.DRAFT_TOOLS)
+    dto["available_tools"] = experiment_trace.tool_manifest(
+        agent_svc._draft_tools_for(
+            db, draft.user_id, getattr(settings, "fernet_secret", None), settings=settings,
+        )
+    )
     dto["compression"] = agent_svc.draft_compression(draft)
     return dto
 
@@ -588,6 +592,14 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
         "context_ready": bool(cfg.context_tokens and cfg.context_tokens >= 1024),
         "usage_ready": not missing, **option_fields,
     }
+
+
+@router.get("/me/web-tools")
+def get_web_tools(request: Request, user: User = Depends(get_current_user)):
+    """当前部署的网络搜索 / 网页抓取工具状态（不返回任何 API Key）。"""
+    from app.services import web_search as web_search_svc
+
+    return web_search_svc.get_web_tools_config(request.app.state.settings)
 
 
 @router.put("/me/agent-config")

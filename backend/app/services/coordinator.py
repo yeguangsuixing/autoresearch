@@ -50,6 +50,7 @@ from app.services import (
     research_director,
     training_env,
     uploads,
+    web_search,
 )
 from app.services import goals as goal_svc
 from app.services.agent import (
@@ -567,12 +568,15 @@ CHAT_TOOLS = [
 ]
 
 
-def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None) -> list[dict]:
-    """协调者本轮可用工具：内置 CHAT_TOOLS + 项目属主启用的 MCP 工具（不可达服务器自动跳过）。
+def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
+    """协调者本轮可用工具：内置 CHAT_TOOLS + 项目属主启用的 MCP 工具 + 已配置的网络搜索工具。
 
     对话回合与平台事件触发的通知回合都走 stream_chat，使用同一份动态工具清单。
     """
-    extra = mcp.mcp_tools_for_user(db, owner_id, secret=secret) if db is not None else []
+    extra: list[dict] = []
+    if db is not None:
+        extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
+    extra.extend(web_search.web_tools_for(settings))
     return [*CHAT_TOOLS, *extra] if extra else CHAT_TOOLS
 
 
@@ -756,7 +760,9 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
             prompt = _system_text(prompts.system_rule(db, user.id), prompts.get_templates(db, user.id),
                                   goal.last_stop_at, limit, goal.guide)
             result["system_prompt"] = _public_prompt(prompt)
-            chat_tools = _chat_tools_for(db, goal.project.owner_id, getattr(settings, "fernet_secret", None))
+            chat_tools = _chat_tools_for(
+                db, goal.project.owner_id, getattr(settings, "fernet_secret", None), settings=settings,
+            )
             result["available_tools"] = [
                 {k: t["function"][k] for k in ("name", "description")} for t in chat_tools
             ]
@@ -1860,7 +1866,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     stored_summary = history_compaction.load_summary(db, "coordinator", gid)
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
     mcp_secret = getattr(settings, "fernet_secret", None)
-    tools = _chat_tools_for(db, owner_id, mcp_secret)
+    tools = _chat_tools_for(db, owner_id, mcp_secret, settings=settings)
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -1977,7 +1983,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
                        "purpose": purpose, "created_at": call_ts}
                 _raise_if_stopped()
-                if mcp.is_mcp_tool(name):
+                if web_search.is_web_tool(name):
+                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
+                    ok, summary, body = web_search.dispatch(name, args, settings)
+                elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, summary, body = mcp.dispatch(db, owner_id, name, args, secret=mcp_secret)
                 elif name in coordinator_tools.FIELDS:

@@ -58,6 +58,7 @@ from app.services import (
     remote_ssh,
     remote_tools,
     training_env,
+    web_search,
 )
 from app.services.context import (
     PROTOCOL_OVERHEAD,
@@ -602,9 +603,12 @@ DRAFT_TOOLS = [
 ]
 
 
-def _draft_tools_for(db: Session, user_id: int, secret: str | None = None) -> list[dict]:
-    """草稿对话本轮可用工具：内置 DRAFT_TOOLS + 用户启用的 MCP 工具（不可达服务器自动跳过）。"""
-    extra = mcp.mcp_tools_for_user(db, user_id, secret=secret) if db is not None else []
+def _draft_tools_for(db: Session, user_id: int, secret: str | None = None, settings=None) -> list[dict]:
+    """草稿对话本轮可用工具：内置 DRAFT_TOOLS + 用户启用的 MCP 工具 + 已配置的网络搜索工具。"""
+    extra: list[dict] = []
+    if db is not None:
+        extra.extend(mcp.mcp_tools_for_user(db, user_id, secret=secret))
+    extra.extend(web_search.web_tools_for(settings))
     return [*DRAFT_TOOLS, *extra] if extra else DRAFT_TOOLS
 
 
@@ -700,9 +704,12 @@ WORKSPACE_TOOLS = [
 ]
 
 
-def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None) -> list[dict]:
-    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具。"""
-    extra = mcp.mcp_tools_for_user(db, owner_id, secret=secret) if db is not None else []
+def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
+    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具。"""
+    extra: list[dict] = []
+    if db is not None:
+        extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
+    extra.extend(web_search.web_tools_for(settings))
     return [*WORKSPACE_TOOLS, *extra] if extra else WORKSPACE_TOOLS
 
 
@@ -2949,7 +2956,8 @@ def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict
     raw_parts = [
         ("system", "System Prompt", estimate_tokens(_draft_system_text(db, user_id, draft)) + 64),
         ("tools", "工具定义", estimate_tokens(json.dumps(
-            _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None)), ensure_ascii=False,
+            _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None), settings=settings),
+            ensure_ascii=False,
         ))),
         ("context", "项目档案上下文", estimate_tokens(json.dumps(_draft_context(db, draft), ensure_ascii=False, default=str))),
         ("summary", "压缩摘要", summary_tokens),
@@ -3005,7 +3013,8 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict, settings=N
     )
     messages = [{"role": "system", "content": system_text}, *history[upto:]]
     return input_tokens_estimate(
-        messages, _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None)),
+        messages,
+        _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None), settings=settings),
     ) + 64
 
 
@@ -3382,7 +3391,7 @@ def draft_agent_turn(
     context_tokens = int(opts["context_tokens"])
     # 动态工具清单：内置草稿工具 + 草稿属主启用的 MCP 工具（单台 MCP 不可达时自动跳过）
     mcp_secret = getattr(settings, "fernet_secret", None)
-    tools = _draft_tools_for(db, int(draft.user_id), mcp_secret)
+    tools = _draft_tools_for(db, int(draft.user_id), mcp_secret, settings=settings)
     text = (text or "").strip()
     msgs = list(draft.messages or [])
     started = time.perf_counter()
@@ -3856,7 +3865,21 @@ def draft_agent_turn(
                 args = _parse_tool_args(tc["arguments"])
                 purpose = _tool_purpose(args)
                 tools_used.append(name)
-                if mcp.is_mcp_tool(name):
+                if web_search.is_web_tool(name):
+                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
+                    yield _tool_call_event(tc, name, args, purpose)
+                    ok, summary, data = web_search.dispatch(name, args, settings)
+                    content = (summary + "\n\n" + data) if ok and data else (data or summary)
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": content[:MAX_TOOL_OUTPUT],
+                        "ui": {"name": name, "label": web_search.tool_label(name), "ok": ok,
+                               "summary": summary[:160], "purpose": purpose},
+                    })
+                    yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
+                elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用用户配置的 MCP 服务器（不经过远端 SSH）
                     yield _tool_call_event(tc, name, args, purpose)
                     ok, summary, data = mcp.dispatch(db, int(draft.user_id), name, args, secret=mcp_secret)
@@ -5150,7 +5173,7 @@ def experiment_workspace_agent(
     log_session_factory = llm_trace.session_factory_for(db)
     # 动态工具清单：内置工作区工具 + 项目属主启用的 MCP 工具（单台 MCP 不可达时自动跳过）
     mcp_secret = getattr(settings, "fernet_secret", None)
-    tools = _workspace_tools_for(db, user_id, mcp_secret)
+    tools = _workspace_tools_for(db, user_id, mcp_secret, settings=settings)
     from app.services import workspace as workspace_svc
     from app.services.sim import IDEAS, metric_names
 
@@ -5866,7 +5889,10 @@ def experiment_workspace_agent(
                     ctx_total, messages, tools, _ctx_reserve(),
                 )
                 output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
-                if mcp.is_mcp_tool(name):
+                if web_search.is_web_tool(name):
+                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
+                    ok, note, body = web_search.dispatch(name, args, settings)
+                elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, note, body = mcp.dispatch(db, user_id, name, args, secret=mcp_secret)
                 elif name in ("submit_training", "abort_preparation"):
