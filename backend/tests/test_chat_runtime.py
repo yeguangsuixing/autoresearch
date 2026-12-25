@@ -731,3 +731,26 @@ def test_coordinator_post_stream_while_active_enqueues(client, h_admin1, app):
         msgs = _wait_coord_messages(client, h_admin1, gid, 3)
         assert [m["role"] for m in msgs] == ["user", "user", "assistant"]
         assert [m["content"] for m in msgs] == ["原始", "中途补充", "第二段"]
+
+
+# ---------- SQLite 写锁：busy_timeout 与可读错误 ----------
+def test_sqlite_engine_sets_long_busy_timeout(tmp_path):
+    from sqlalchemy import text
+
+    from app.db.session import make_engine
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'lock.db'}")
+    with engine.connect() as conn:
+        assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 30000
+        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "wal"
+    engine.dispose()
+
+
+def test_locked_error_message_is_actionable():
+    from app.services import chat_runtime
+
+    exc = Exception("(sqlite3.OperationalError) database is locked [SQL: UPDATE chat_turns SET last_seq = last_seq WHERE id = -1]")
+    msg = chat_runtime._turn_error_text(exc)
+    assert "数据库繁忙" in msg and "稍后重试" in msg and "PostgreSQL" in msg
+    assert "内部错误" not in msg
+    assert chat_runtime._turn_error_text(Exception("boom")).startswith("内部错误：boom")

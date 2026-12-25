@@ -126,12 +126,7 @@ def _with_retry(fn, *, attempts: int = 12):
 
 
 def _begin_write(db) -> None:
-    """先取写锁，避免 SQLite 上先读后写升级锁时互相等待。"""
-    try:
-        if db.get_bind().dialect.name == "sqlite":
-            db.connection().exec_driver_sql("PRAGMA busy_timeout=1500")
-    except Exception:  # noqa: BLE001
-        pass
+    """先取写锁，避免 SQLite 上先读后写升级锁时互相等待；等待时长沿用连接级 busy timeout。"""
     db.execute(text("UPDATE subagent_sessions SET updated_at = updated_at WHERE id = -1"))
 
 
