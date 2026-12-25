@@ -352,7 +352,27 @@ def start_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
         raise HTTPException(status_code=409, detail=blocker)
     goal.state = "研究中"
     _log(goal, "开始研究")
-    add_file = fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+    # 先把「研究中」状态落库并提交，释放写锁；随后的派发要调用协调者模型与远端 SSH，
+    # 不能把这些慢操作包在同一个 SQLite 写事务里。
+    db.commit()
+    try:
+        add_file = fill_goal(
+            db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False,
+            commit_before_model=True,
+        )
+    except HTTPException as exc:
+        # 派发失败：回滚未提交的实验，把目标退回「待开始」并记录失败原因（与原先整事务回滚语义一致）
+        db.rollback()
+        goal = get_owned_goal(db, user, goal_id)
+        goal.state = "待开始"
+        _log(goal, f"开始研究失败：{exc.detail}")
+        db.add(AuditLog(
+            firm_id=goal.firm_id, user_id=user.id, action="goal.start.failed",
+            detail={"goal_id": goal.id, "error": str(exc.detail)[:300]},
+        ))
+        db.commit()
+        _publish(goal.firm_id, "goal.updated", goal.id)
+        raise
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.start", detail={"goal_id": goal.id, "dispatched": add_file}))
     db.commit()
     db.refresh(goal)

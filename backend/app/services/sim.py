@@ -1636,7 +1636,8 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
 
               raise_on_agent_error: bool = False, respect_hold: bool = True,
-              ignore_wait: bool = False, seed_idea: dict | None = None) -> int:
+              ignore_wait: bool = False, seed_idea: dict | None = None,
+              commit_before_model: bool = False) -> int:
     """按并发补齐在途实验。
 
     Agent 角色开启且已配置时由协调者模型指派方向；调用失败不降级为规划/轮换：
@@ -1731,6 +1732,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
                 warm_flag=is_warm, settings=settings, transport=transport,
                 force_dispatch=ignore_wait, retry_timeout=raise_on_agent_error,
+                commit_before_model=commit_before_model,
             )
             if agent_run is not None and agent_run.status == "error":
                 err = (agent_run.error or "未知错误")[:200]
@@ -1912,6 +1914,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if real:
             from app.services import remote_exec
 
+            # 提交远端任务要 SSH：先把实验行/工作区改动提交，避免带着写事务等 SSH
+            session.commit()
             launched = False
             submit_error = ""
             try:
