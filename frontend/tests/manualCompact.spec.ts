@@ -332,6 +332,47 @@ describe('ResearchView 协调者手动压缩', () => {
     wrapper.unmount()
   })
 
+  it('compaction 事件的最终摘要覆盖打字机草稿（模板重试/平台状态块）', async () => {
+    mockCoordinatorApi(() =>
+      Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
+    )
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
+    await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'compaction_delta', delta: '缺小节的草稿' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-compact-stream"]').text()).toContain('缺小节的草稿')
+
+    onEvent!({
+      type: 'compaction', manual: true, compacted: true,
+      summary: '1. 未解决的用户请求：无\n3. 已完成工作：最终摘要\n【待回答的问题（平台实时状态）】',
+      compression: compression(),
+    })
+    await flushPromises()
+    const text = wrapper.find('[data-testid="goal-compact-stream"]').text()
+    expect(text).toContain('最终摘要')
+    expect(text).toContain('【待回答的问题（平台实时状态）】')
+    expect(text).not.toContain('缺小节的草稿')
+
+    onEvent!({ type: 'compaction_done', compacted: true, continuing: false })
+    onEvent!({ type: 'done', compacted: true })
+    stream.resolve()
+    await flushPromises()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
   it('取消确认时不调用压缩接口', async () => {
     mockCoordinatorApi(() =>
       Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),

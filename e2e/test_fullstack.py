@@ -223,7 +223,7 @@ def test_agent_settings_and_prompts(session, base_url):
     # 上下文窗口由配置界面设定（演示配置填 32000），高级参数有默认值且可调整
     assert session.page.locator("#context-tokens").input_value() == "32000"
     assert session.page.locator("#opt-temperature").input_value() == "0.4"
-    assert session.page.locator("#opt-compact-ratio").input_value() == "0.75"
+    assert session.page.locator("#opt-compact-ratio").input_value() == "0.8"
     assert session.page.locator("#opt-thinking").input_value() == "default"
     assert session.page.locator("#opt-tool-rounds").input_value() == "0"
     # 个人设置不再提供「训练工程目录（workspace_root）」输入

@@ -41,6 +41,62 @@ DEFAULT_KEEP_TOKENS = 12000
 HISTORY_RESERVE_TOKENS = 2000
 # 手动压缩至少保留的最新消息条数（即使单条超过 keep 预算）
 KEEP_FLOOR_MESSAGES = 2
+# 滚动摘要模板校验：缺失小节时补一次提醒重试（与 oh-my-opencode/OpenCode 的 template check 对齐）
+SUMMARY_SECTION_HEADINGS = (
+    "未解决的用户请求", "最终目标", "已完成工作", "剩余任务与阻塞", "显式约束", "关键状态",
+)
+SUMMARY_TEMPLATE_NUDGE = (
+    "上一次回复没有使用要求的 6 个编号小节（1. 未解决的用户请求 … 6. 关键状态）。"
+    "请只输出摘要正文，严格按 1–6 编号小节给出，不要调用工具、不要附加解释。"
+)
+
+
+def summary_template_ok(text: str) -> bool:
+    """摘要是否包含模板要求的全部 6 个编号小节（宽松匹配：正文或标题行中出现小节名即可）。"""
+    body = str(text or "")
+    return all(name in body for name in SUMMARY_SECTION_HEADINGS)
+
+
+def summary_template_missing(text: str) -> list[str]:
+    body = str(text or "")
+    return [name for name in SUMMARY_SECTION_HEADINGS if name not in body]
+
+
+def format_active_state(
+    experiments: list[dict] | None = None, subagents: list[dict] | None = None,
+) -> str:
+    """把「进行中的实验 serial / 状态」与「活跃子 Agent id / 状态」整理成确定性状态块。
+
+    与待答问题一样，这块由平台直接注入摘要末尾（不交给模型自由改写），
+    保证压缩后协调者仍能按真实 id 续接，不会因摘要遗漏而重复派发。
+    """
+    lines: list[str] = []
+    for item in experiments or []:
+        if not isinstance(item, dict):
+            continue
+        serial = item.get("serial")
+        if serial is None:
+            continue
+        state = str(item.get("state") or "").strip() or "进行中"
+        extra = []
+        if item.get("slot"):
+            extra.append(f"槽 {item['slot']}")
+        if item.get("device"):
+            extra.append(str(item["device"]))
+        tail = ("（" + "，".join(extra) + "）") if extra else ""
+        lines.append(f"- 实验 #{serial}：{state}{tail}")
+    for item in subagents or []:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id")
+        if sid is None:
+            continue
+        title = str(item.get("title") or "").strip()
+        status = str(item.get("status") or "running").strip()
+        lines.append(f"- 子 Agent {sid}：{status}" + (f"（{title[:80]}）" if title else ""))
+    if not lines:
+        return ""
+    return "【进行中的实验与活跃子 Agent（平台实时状态，直接沿用，不要重复派发）】\n" + "\n".join(lines)
 
 STATUS_HINTS = {
     "coordinator": "当前目标状态、实验序号与状态要点",
@@ -89,6 +145,16 @@ def summary_message(summary: str) -> dict:
     return {"role": "user", "content": SUMMARY_PREFIX + body + SUMMARY_SUFFIX}
 
 
+def summary_body_of(summary_text: str) -> str:
+    """把 summary_message 包裹后的摘要还原为正文（去掉固定前缀/后缀），供事件/展示使用。"""
+    text = str(summary_text or "")
+    if text.startswith(SUMMARY_PREFIX):
+        text = text[len(SUMMARY_PREFIX):]
+    if text.endswith(SUMMARY_SUFFIX):
+        text = text[:-len(SUMMARY_SUFFIX)]
+    return text.strip()
+
+
 def digest_text(older: list[dict], budget: int) -> str:
     digest = "\n".join(
         f"{m.get('role') or 'user'}: {clip_text(str(m.get('content') or ''), 90)}" for m in older
@@ -98,6 +164,23 @@ def digest_text(older: list[dict], budget: int) -> str:
 
 def summary_budget_tokens(history_budget: int) -> int:
     return max(64, min(SUMMARY_MAX_TOKENS, max(64, int(history_budget) // 3)))
+
+
+def _append_deterministic_suffix(
+    summary_body: str, *, budget: int, pending_note: str = "", state_note: str = "",
+) -> str:
+    """把待答问题原文与实时状态块确定性地追加到摘要末尾（不交给模型改写）。"""
+    cap = max(64, int(budget * 0.5))
+    extras: list[str] = []
+    if pending_note:
+        extras.append(clip_text(pending_note, cap))
+    if state_note:
+        extras.append(clip_text(state_note, cap))
+    if not extras:
+        return summary_body
+    suffix = "\n\n".join(extras)
+    body_budget = max(32, int(budget) - estimate_tokens(suffix))
+    return clip_text(summary_body, body_budget) + "\n\n" + suffix
 
 
 def keep_tokens_limit(opts: dict | None = None) -> int:
@@ -335,7 +418,7 @@ def _render_lines(messages: list[dict]) -> str:
 
 def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: str,
                      *, history_budget: int, status_hint: str = "", pending_note: str = "",
-                     observer=None, on_delta=None) -> str:
+                     observer=None, on_delta=None, state_note: str = "") -> str:
     """调用关闭思考的同一模型生成滚动摘要；失败抛异常由调用方回退确定性摘录。"""
     from app.services.agent import _compaction_client
 
@@ -383,10 +466,17 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
             "【当前待用户回答的问题（必须原样保留在摘要中，不得丢失或编造）】\n"
             + clip_text(pending_note, max(64, int(budget * 0.5))) + "\n\n"
         )
+    state_block = ""
+    if state_note:
+        state_block = (
+            "【平台实时状态（原文保留，不得改写或遗漏；与摘要冲突时以这里为准）】\n"
+            + clip_text(state_note, max(64, int(budget * 0.5))) + "\n\n"
+        )
     room = max(32, available - estimate_tokens(head) - estimate_tokens(update_block)
-               - estimate_tokens(pending_block) - estimate_tokens(prev_block) - 24)
+               - estimate_tokens(pending_block) - estimate_tokens(prev_block)
+               - estimate_tokens(state_block) - 24)
     piece = clip_text(_render_lines(older), room, keep_tail=True)
-    prompt = head + update_block + pending_block + prev_block + "【需要压缩的对话】\n" + piece
+    prompt = head + update_block + pending_block + state_block + prev_block + "【需要压缩的对话】\n" + piece
     compaction_llm = _compaction_client(llm, opts.get("compact_model"))
     observer_owner = getattr(observer, "__self__", None) if observer is not None else None
     if observer_owner is not None and hasattr(observer_owner, "set_prompt_segments"):
@@ -399,15 +489,15 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
             ))
         except Exception:  # noqa: BLE001 来源说明构造失败不影响压缩请求
             pass
-    messages = [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}]
     temperature = min(float(opts.get("temperature", 0.4)), 0.3)
-    if on_delta is None:
-        res = compaction_llm.chat(
-            messages, temperature=temperature, max_tokens=budget, observer=observer,
-        )
-        finish_reason = str(res.get("finish_reason") or "").strip().lower()
-        summary = str(res.get("content") or "").strip()
-    else:
+
+    def _run(messages, *, record) -> tuple[str, str]:
+        """执行一次摘要调用，返回 (summary, finish_reason)；record=True 时把增量回调给打字机。"""
+        if on_delta is None:
+            res = compaction_llm.chat(
+                messages, temperature=temperature, max_tokens=budget, observer=observer,
+            )
+            return str(res.get("content") or "").strip(), str(res.get("finish_reason") or "").strip().lower()
         # 流式摘要：逐段回调增量用于前端打字机；done 里的完整内容作兜底
         chunks: list[str] = []
         done_content = ""
@@ -419,20 +509,37 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
                 delta = str(payload or "")
                 if delta:
                     chunks.append(delta)
-                    try:
-                        on_delta(delta)
-                    except Exception:  # noqa: BLE001 前端推送失败不影响摘要生成
-                        pass
+                    if record:
+                        try:
+                            on_delta(delta)
+                        except Exception:  # noqa: BLE001 前端推送失败不影响摘要生成
+                            pass
             elif kind == "done" and isinstance(payload, dict):
                 done_content = str(payload.get("content") or "")
                 finish_reason = str(payload.get("finish_reason") or "").strip().lower()
-        summary = ("".join(chunks) or done_content).strip()
+        return ("".join(chunks) or done_content).strip(), finish_reason
+
+    messages = [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}]
+    summary, finish_reason = _run(messages, record=True)
     if finish_reason == "length":
         raise LLMError(
             f"对话压缩摘要被截断（finish_reason=length，已达摘要输出上限 {budget} tokens），未保存不完整摘要"
         )
     if not summary:
         raise LLMError("对话压缩摘要为空")
+    # 模板校验：缺少小节时补一次提醒重试；重试不重复流向打字机，调用方用最终摘要覆盖。
+    # 重试后仍缺少小节则抛错（自动压缩回退确定性摘录，手动压缩保持原有失败语义）。
+    if not summary_template_ok(summary):
+        retry_messages = [*messages, {"role": "assistant", "content": summary}, {"role": "user", "content": SUMMARY_TEMPLATE_NUDGE}]
+        retry_summary, retry_finish = _run(retry_messages, record=False)
+        if retry_finish == "length":
+            raise LLMError(
+                f"对话压缩摘要被截断（finish_reason=length，已达摘要输出上限 {budget} tokens），未保存不完整摘要"
+            )
+        if not retry_summary or not summary_template_ok(retry_summary):
+            missing = summary_template_missing(retry_summary or summary)
+            raise LLMError(f"对话压缩摘要未按模板输出（缺少小节：{'、'.join(missing)}）")
+        summary = retry_summary
     return clip_text(summary, budget)[:4000]
 
 
@@ -454,6 +561,7 @@ def compact_rolling(
     pending_note: str = "",
     observer=None,
     keep_tokens: int | None = None,
+    state_note: str = "",
 ) -> tuple[list[dict], dict]:
     """按预算折叠较早对话：优先复用持久化摘要，有新增 older 消息时 LLM 滚动合并。
 
@@ -489,10 +597,9 @@ def compact_rolling(
         if cost_fn([msg, *recent]) > recent_limit:
             break
         recent.insert(0, msg)
-    # token 预算吃光导致只保留极少数消息时，仍保证保留最近 min(history_limit, 4) 条原文
-    floor_keep = min(history_limit, 4)
-    if len(recent) < floor_keep and total > floor_keep:
-        recent = list(history[-floor_keep:])
+    # 至少保留 1 条最新原文：历史总量超过预算/条数上限时保证一定发生折叠
+    if not recent and history:
+        recent = [history[-1]]
     fold_end = total - len(recent)
     if fold_end <= 0:
         return [_public_msg(m) for m in history], uncompacted_info(total)
@@ -535,13 +642,13 @@ def compact_rolling(
             summary_body = generate_summary(
                 client, opts, new_older, prev_summary,
                 history_budget=budget, status_hint=status_hint, pending_note=pending_note,
-                observer=observer,
+                observer=observer, state_note=state_note,
             )
-            if pending_note:
-                # 确定性追加待答问题原文，避免模型摘要改写或遗漏
-                pend = clip_text(pending_note, max(64, int(summary_budget_tokens(budget) * 0.5)))
-                body_budget = max(32, summary_budget_tokens(budget) - estimate_tokens(pend))
-                summary_body = clip_text(summary_body, body_budget) + "\n\n" + pend
+            # 确定性追加待答问题原文与实时状态块，避免模型摘要改写或遗漏
+            summary_body = _append_deterministic_suffix(
+                summary_body, budget=summary_budget_tokens(budget),
+                pending_note=pending_note, state_note=state_note,
+            )
             mode, source = "llm", "llm"
             boundary = boundary_message_before(history, fold_end)
             if boundary is not None:
@@ -566,9 +673,9 @@ def compact_rolling(
 
     # 确定性摘录回退（与原有 compact_history / _compact_history 完全一致）
     digest = digest_text(history[:fold_end], budget)
-    if pending_note:
-        pend = clip_text(pending_note, max(64, int(budget * 0.25)))
-        digest = digest + "\n\n" + pend
+    digest = _append_deterministic_suffix(
+        digest, budget=max(128, int(budget * 0.5)), pending_note=pending_note, state_note=state_note,
+    )
     info = _compacted_info(
         total=total, dropped=fold_end, kept=len(recent),
         summary_text=digest, mode="digest", source="digest",
@@ -624,6 +731,7 @@ def compact_now(
     protect_message_id: int | None = None,
     on_delta=None,
     keep_tokens: int | None = None,
+    state_note: str = "",
 ) -> dict:
     """手动压缩：强制把最近保留区之外的有效消息折叠进持久化滚动摘要。
 
@@ -699,13 +807,13 @@ def compact_now(
         summary_body = generate_summary(
             client, opts, new_older, prev_summary,
             history_budget=budget, status_hint=status_hint, pending_note=pending_note,
-            on_delta=on_delta,
+            on_delta=on_delta, state_note=state_note,
         )
-        if pending_note:
-            # 确定性追加待答问题原文，避免模型摘要改写或遗漏
-            pend = clip_text(pending_note, max(64, int(summary_budget_tokens(budget) * 0.5)))
-            body_budget = max(32, summary_budget_tokens(budget) - estimate_tokens(pend))
-            summary_body = clip_text(summary_body, body_budget) + "\n\n" + pend
+        # 确定性追加待答问题原文与实时状态块，避免模型摘要改写或遗漏
+        summary_body = _append_deterministic_suffix(
+            summary_body, budget=summary_budget_tokens(budget),
+            pending_note=pending_note, state_note=state_note,
+        )
 
         boundary = boundary_message_before(history, fold_end)
         if boundary is None:

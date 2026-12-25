@@ -3466,8 +3466,8 @@ async function compactCoordinatorContext() {
           chatCompactStreamText.value = ''
         } else {
           compacted = true
-          // 已流式收到的摘要保持原样（与打字机逐段内容一致）；未收到增量时用事件里的摘要兜底
-          chatCompactStreamText.value = chatCompactStreamText.value || String(ev.summary || '')
+          // 最终摘要（模板重试后的结果 + 平台确定性追加的实时状态块）覆盖打字机草稿
+          chatCompactStreamText.value = String(ev.summary || chatCompactStreamText.value || '')
         }
         scrollChat()
         return
@@ -3658,7 +3658,7 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
       chatCompactStreamText.value = ''
     } else {
       chatCompacting.value = true
-      chatCompactStreamText.value = chatCompactStreamText.value || String(ev.summary || '')
+      chatCompactStreamText.value = String(ev.summary || chatCompactStreamText.value || '')
     }
     scrollChat()
   } else if (ev.type === 'compaction_done') {

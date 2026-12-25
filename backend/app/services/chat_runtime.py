@@ -28,7 +28,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMError
-from app.services import chat_turns, dialog_notices
+from app.services import chat_turns, dialog_notices, history_compaction
 
 log = logging.getLogger("orbit")
 
@@ -601,7 +601,9 @@ def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 db2.commit()
                 event = {
                     "type": "compaction", "manual": True, "compacted": True,
-                    "summary": str(info.get("summary") or ""), "compression": info,
+                    # 正文去掉「历史对话摘要（仅供参考…）」固定前后缀：打字机与摘要面板展示一致
+                    "summary": history_compaction.summary_body_of(str(info.get("summary") or "")),
+                    "compression": info,
                 }
             else:
                 event = {

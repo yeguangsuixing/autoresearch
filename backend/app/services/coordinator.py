@@ -24,7 +24,17 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.db.base import local_str, utcnow
-from app.models import AgentRun, CoordinatorNotice, Goal, GoalChatMessage, KnowledgeEntry, TrainingEnv, User
+from app.models import (
+    AgentRun,
+    CoordinatorNotice,
+    Experiment,
+    Goal,
+    GoalChatMessage,
+    KnowledgeEntry,
+    SubagentSession,
+    TrainingEnv,
+    User,
+)
 from app.providers.llm import LLMError
 from app.services import (
     chat_turns,
@@ -1029,7 +1039,7 @@ def compact_history_info(
     history: list[dict], budget: int, *, scope_type: str | None = None, scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
     allow_llm: bool = False, status_hint: str = "coordinator", pending_note: str = "",
-    keep_tokens: int | None = None,
+    keep_tokens: int | None = None, state_note: str = "",
 ) -> tuple[list[dict], dict]:
     """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
@@ -1054,6 +1064,7 @@ def compact_history_info(
         status_hint=status_hint,
         pending_note=pending_note,
         keep_tokens=keep_tokens,
+        state_note=state_note,
     )
 
 
@@ -1101,6 +1112,44 @@ def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
             if isinstance(item, dict) and item.get("name") == "ask_user":
                 return row.id
     return None
+
+
+def state_note_for(db: Session, goal: Goal) -> str:
+    """压缩时注入的确定性实时状态块：进行中的实验 serial/状态、活跃子 Agent id、待回答问题消息 id。
+
+    平台直接查询生成，压缩后追加在摘要末尾（不依赖模型摘要原文是否记得写对）；
+    探测失败返回空串，不影响压缩本身。
+    """
+    try:
+        exps = db.scalars(
+            select(Experiment).where(
+                Experiment.goal_id == goal.id, Experiment.state.in_(("running", "interrupted")),
+            ).order_by(Experiment.serial)
+        ).all()
+        subs = db.scalars(
+            select(SubagentSession).where(
+                SubagentSession.goal_id == goal.id, SubagentSession.status.in_(("running", "interrupted")),
+            ).order_by(SubagentSession.id)
+        ).all()
+    except Exception:  # noqa: BLE001 状态查询失败不阻塞压缩
+        return ""
+    blocks: list[str] = []
+    exp_items = [
+        {"serial": e.serial, "state": e.state, "slot": e.slot, "device": e.device} for e in exps
+    ]
+    sub_items = [{"id": s.id, "status": s.status, "title": s.title or s.objective or ""} for s in subs]
+    active = history_compaction.format_active_state(exp_items, sub_items)
+    if active:
+        blocks.append(active)
+    if isinstance(goal.pending_question, dict):
+        ask_id = _pending_ask_message_id(db, goal.id)
+        blocks.append(
+            "【待回答的问题（平台实时状态）】\n- 待回答问题：有"
+            + (f"，提问消息 #{ask_id}" if ask_id else "，提问消息 id 未知")
+        )
+    else:
+        blocks.append("【待回答的问题（平台实时状态）】\n- 待回答问题：无")
+    return "\n\n".join(blocks)
 
 
 def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None,
@@ -1164,6 +1213,7 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         protect_message_id=protect_id,
         on_delta=on_delta,
         keep_tokens=history_compaction.keep_tokens_limit(opts),
+        state_note=state_note_for(db, goal),
     )
 
 
@@ -1370,11 +1420,12 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     )
     ctx_share = 0.55 if ctx_view.get("全部历史实验总结") else 0.35
     ctx_text = fit_context(ctx_view, max(200, int(limit * ctx_share)))
+    state_note = state_note_for(db, goal)
     history, _coord_compression = compact_history_info(
         history, history_budget_for(limit, system_text, ctx_text),
         scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
         client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
-        pending_note=pending_note,
+        pending_note=pending_note, state_note=state_note,
     )
     messages: list[dict] = [
         {"role": "system", "content": system_text},

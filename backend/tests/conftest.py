@@ -135,6 +135,18 @@ def h_platform(client):
     return login(client, "platform@test.local")
 
 
+def template_summary(body: str) -> str:
+    """构造符合滚动摘要模板（6 个编号小节）的摘要文本，供测试 mock 压缩响应使用。"""
+    return (
+        "1. 未解决的用户请求：无\n"
+        "2. 最终目标：见摘要正文\n"
+        f"3. 已完成工作：{body}\n"
+        "4. 剩余任务与阻塞：无\n"
+        "5. 显式约束：无\n"
+        "6. 关键状态：无"
+    )
+
+
 def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试公共规则。", templates=None, context_tokens=32000, **options):
     payload = {
         "base_url": "https://api.example.invalid/v1",

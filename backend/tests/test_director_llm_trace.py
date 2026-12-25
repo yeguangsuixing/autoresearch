@@ -17,7 +17,7 @@ from app.models import (
 )
 from app.services import chat_runtime, llm_trace
 from app.services import research_director_chat as director_chat
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool, chat_body
 
 
@@ -404,7 +404,7 @@ def test_director_compaction_call_logged(client, h_admin1, app):
         for i in range(26):
             db.add(ProjectDirectorMessage(
                 firm_id=1, project_id=pid, user_id=1, role="user" if i % 2 == 0 else "assistant",
-                content=f"消息{i}",
+                content=(f"消息{i}：" + "较早讨论内容" * 80),
             ))
         db.commit()
     calls = []
@@ -413,7 +413,7 @@ def test_director_compaction_call_logged(client, h_admin1, app):
         body = json.loads(request.content)
         calls.append(body)
         if not body.get("stream"):
-            return httpx.Response(200, json=chat_body("较早对话的滚动摘要"))
+            return httpx.Response(200, json=chat_body(template_summary("较早对话的滚动摘要")))
         return _sse_response(*_sse_text("压缩后正常回答。"))
 
     with _roles_on(app, handler):

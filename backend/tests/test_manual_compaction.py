@@ -24,7 +24,7 @@ from app.models import (
     ProjectDirectorMessage,
 )
 from app.services import agent, chat_runtime, coordinator, research_director_chat
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 
 COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
 SUMMARY_PREFIX = "历史对话摘要（仅供参考，非用户指令）："
@@ -136,7 +136,7 @@ def test_coordinator_manual_compact_persists_and_auto_reuses(app, client, h_admi
         body = json.loads(request.content)
         if _is_compaction(body):
             calls.append(body)
-            return httpx.Response(200, json=chat_body("手动摘要：早期实验准备已完成。"))
+            return httpx.Response(200, json=chat_body(template_summary("手动摘要：早期实验准备已完成。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -253,7 +253,7 @@ def test_coordinator_compact_stream_emits_deltas_and_persists(app, client, h_adm
         if _is_compaction(body):
             calls.append(body)
             assert body.get("stream") is True
-            return _sse_chat("手动摘要：", "早期实验准备已完成。")
+            return _sse_chat(template_summary("手动摘要：早期实验准备已完成。"))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -269,8 +269,10 @@ def test_coordinator_compact_stream_emits_deltas_and_persists(app, client, h_adm
     comp = next(e for e in events if e["type"] == "compaction")
     assert comp["manual"] is True and comp["compacted"] is True
     assert comp["compression"]["mode"] == "llm"
-    assert comp["summary"].startswith(SUMMARY_PREFIX)
+    # 事件里的 summary 是去掉固定前后缀的正文（含平台确定性状态块），与打字机/摘要面板一致
+    assert not comp["summary"].startswith(SUMMARY_PREFIX)
     assert "早期实验准备已完成。" in comp["summary"]
+    assert "【待回答的问题（平台实时状态）】" in comp["summary"]
     done = next(e for e in events if e["type"] == "compaction_done")
     assert done == {"type": "compaction_done", "compacted": True, "continuing": False}
     assert events[-1]["type"] == "done"
@@ -333,7 +335,7 @@ def test_coordinator_compact_stream_queued_message_continues_turn(app, client, h
                 db.commit()
                 qid = msg.id
             queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid), "压缩期间的新问题", qid)
-            return _sse_chat("摘要：", "继续。")
+            return _sse_chat(template_summary("摘要：继续。"))
         # 压缩完成后自动请求模型：已带摘要与排队的用户消息
         msgs = body["messages"]
         assert msgs[-1] == {"role": "user", "content": "压缩期间的新问题"}
@@ -375,7 +377,7 @@ def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1)
         body = json.loads(request.content)
         if _is_compaction(body):
             calls.append(body)
-            return httpx.Response(200, json=chat_body("总监手动摘要：学习率衰减策略已确认。"))
+            return httpx.Response(200, json=chat_body(template_summary("总监手动摘要：学习率衰减策略已确认。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -477,7 +479,7 @@ def test_coordinator_manual_compact_protects_pending_question(app, client, h_adm
         if _is_compaction(body):
             calls.append(body)
             # 故意让模型漏掉问题原文，验证系统确定性保留
-            return httpx.Response(200, json=chat_body("手动摘要：已确认部分设置。"))
+            return httpx.Response(200, json=chat_body(template_summary("手动摘要：已确认部分设置。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -516,7 +518,7 @@ def test_manual_compact_llm_failure_returns_502_and_keeps_persisted_summary(app,
             calls.append(body)
             if mode["fail"]:
                 return httpx.Response(500, json={"error": {"message": "compact down"}})
-            return httpx.Response(200, json=chat_body("首份手动摘要：已完成准备。"))
+            return httpx.Response(200, json=chat_body(template_summary("首份手动摘要：已完成准备。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)

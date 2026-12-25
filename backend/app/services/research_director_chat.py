@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.db.base import local_str, utcnow
-from app.models import Experiment, Goal, Project, ProjectDirectorMessage, User
+from app.models import Experiment, Goal, Project, ProjectDirectorMessage, SubagentSession, User
 from app.providers.llm import LLMError
 from app.services import agent, chat_turns, history_compaction, llm_trace, prompts, research_director
 from app.services import projects as proj_svc
@@ -522,11 +522,62 @@ def history_budget_for_project(
     return history_budget_for(limit, system_text, ctx_text)
 
 
+def state_note_for(db: Session, project: Project) -> str:
+    """压缩时注入的确定性实时状态块：项目内进行中的实验（目标 + serial + 状态）与待回答问题的目标。
+
+    平台直接查询生成，压缩后追加在摘要末尾；探测失败返回空串，不影响压缩本身。
+    """
+    try:
+        exp_rows = db.execute(
+            select(Goal.name, Experiment.serial, Experiment.state, Experiment.slot, Experiment.device)
+            .join(Experiment, Experiment.goal_id == Goal.id)
+            .where(Goal.project_id == project.id, Experiment.state.in_(("running", "interrupted")))
+            .order_by(Experiment.serial)
+        ).all()
+        pending_goals = [
+            g for g in db.scalars(select(Goal).where(Goal.project_id == project.id)).all()
+            if isinstance(g.pending_question, dict)
+        ]
+        sub_rows = db.execute(
+            select(Goal.name, SubagentSession.id, SubagentSession.status, SubagentSession.title)
+            .join(Goal, Goal.id == SubagentSession.goal_id)
+            .where(Goal.project_id == project.id, SubagentSession.status.in_(("running", "interrupted")))
+            .order_by(SubagentSession.id)
+        ).all()
+    except Exception:  # noqa: BLE001 状态查询失败不阻塞压缩
+        return ""
+    blocks: list[str] = []
+    if exp_rows:
+        lines = [
+            f"- 目标「{name}」实验 #{serial}：{state}（槽 {slot}，{device}）"
+            for name, serial, state, slot, device in exp_rows
+        ]
+        blocks.append("【进行中的实验（平台实时状态，直接沿用，不要重复派发）】\n" + "\n".join(lines))
+    else:
+        blocks.append("【进行中的实验（平台实时状态，直接沿用，不要重复派发）】\n- 无")
+    if sub_rows:
+        lines = [
+            f"- 目标「{name}」子 Agent {sid}：{status}" + (f"（{str(title or '')[:80]}）" if title else "")
+            for name, sid, status, title in sub_rows
+        ]
+        blocks.append("【活跃子 Agent（平台实时状态）】\n" + "\n".join(lines))
+    else:
+        blocks.append("【活跃子 Agent（平台实时状态）】\n- 无")
+    if pending_goals:
+        blocks.append(
+            "【待回答的问题（平台实时状态）】\n"
+            + "\n".join(f"- 目标「{g.name}」有待回答问题" for g in pending_goals)
+        )
+    else:
+        blocks.append("【待回答的问题（平台实时状态）】\n- 无")
+    return "\n\n".join(blocks)
+
+
 def _compact_history(
     history: list[dict], budget: int, *, scope_type: str = "director", scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
     allow_llm: bool = False, status_hint: str = "director", observer=None,
-    keep_tokens: int | None = None,
+    keep_tokens: int | None = None, state_note: str = "",
 ) -> tuple[dict | None, list[dict], dict]:
     """按历史预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
@@ -550,6 +601,7 @@ def _compact_history(
         status_hint=status_hint,
         observer=observer,
         keep_tokens=keep_tokens,
+        state_note=state_note,
     )
     if not info.get("compacted"):
         return None, messages, info
@@ -614,6 +666,7 @@ def compact_chat(db: Session, user: User, project_id: int, settings, transport=N
         history_budget=history_budget,
         status_hint="director",
         keep_tokens=history_compaction.keep_tokens_limit(opts),
+        state_note=state_note_for(db, project),
     )
 
 
@@ -720,7 +773,7 @@ def context_snapshot(
         summary_msg, recent, compression = _compact_history(
             history, history_budget_for(limit, system_text, ctx_text),
             scope_type="director", scope_id=project.id, db=db, firm_id=project.firm_id,
-            allow_llm=False, status_hint="director", opts=opts,
+            allow_llm=False, status_hint="director", opts=opts, state_note=state_note_for(db, project),
         )
     else:
         summary_msg, recent = None, list(history)
@@ -1019,7 +1072,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         history, history_budget_for(limit, system_text, ctx_text),
         scope_type="director", scope_id=project.id, db=db, firm_id=project.firm_id,
         client=client, cfg=cfg, opts=opts, allow_llm=True, status_hint="director",
-        observer=compaction_recorder.observer,
+        observer=compaction_recorder.observer, state_note=state_note_for(db, project),
     )
     compaction_summary_text = str((summary_msg or {}).get("content") or "") if summary_msg else ""
     model_history = ([summary_msg] if summary_msg else []) + recent_history
