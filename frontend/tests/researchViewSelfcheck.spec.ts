@@ -7,6 +7,7 @@ import { defineComponent, h } from 'vue'
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportExperimentAgent: vi.fn(),
+  exportExperimentReport: vi.fn(),
   cancelExperimentAgentMessage: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),

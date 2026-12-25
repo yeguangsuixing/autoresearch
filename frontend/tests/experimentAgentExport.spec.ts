@@ -6,6 +6,7 @@ import type { ExperimentAgentTrace } from '../src/api/types'
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportExperimentAgent: vi.fn(),
+  exportExperimentReport: vi.fn(),
   cancelExperimentAgentMessage: vi.fn(),
   ApiError: class ApiError extends Error {
     status: number

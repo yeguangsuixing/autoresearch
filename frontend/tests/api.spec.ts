@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -156,6 +156,29 @@ describe('api client', () => {
     await exportExperimentAgent(456, 'json v2')
     const [url2] = fetchMock.mock.calls[1]
     expect(url2).toBe('/api/v1/experiments/456/agent-export?format=json%20v2')
+  })
+
+  it('exportExperimentReport requests GET report export with default and encoded format', async () => {
+    setToken('tok')
+    const exportResult = { filename: 'experiment-123-report.md', content: '# 实验报告', format: 'markdown', section_count: 4 }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => exportResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(exportExperimentReport(123)).resolves.toEqual(exportResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/experiments/123/report/export?format=markdown')
+    expect(init.method).toBe('GET')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+
+    await exportExperimentReport(456, 'json v2')
+    const [url2, init2] = fetchMock.mock.calls[1]
+    expect(url2).toBe('/api/v1/experiments/456/report/export?format=json%20v2')
+    expect(init2.method).toBe('GET')
   })
 
   it('cancelExperimentAgentMessage posts to agent-messages seq cancel endpoint', async () => {
