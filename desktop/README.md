@@ -100,6 +100,40 @@ node scripts/test-version-policy.js
 - **窗口菜单**：「窗口」菜单提供「关闭窗口时最小化到托盘」与「开机自动启动」开关（开机自启在打包后的安装版生效）；窗口缩放比例会记忆到配置。
 - **首次隐藏提示**：首次点关闭隐藏到托盘时发一条静默系统通知，说明应用仍在后台运行。
 
+## 托盘快捷面板
+
+左键单击托盘图标（或右键菜单「打开快捷面板」）弹出一个无边框、置顶、不占任务栏的快捷面板（`tray-panel.html`，宽 380px，高度随列表内容在 360~600px 之间），点击面板外部或按 Esc 自动隐藏；再次点击托盘图标收起。
+
+面板内容：
+
+- 顶部：连接服务器 `host:port` 及健康状态圆点（每 30 秒用 `/healthz` 探测一次，不可达变红）、刷新、隐藏；
+- 统计：待回答问题数 / 未读通知数 / 生成中对话数；
+- **待回答问题**：标题 + 问题原文 + 可选选项，点击打开主窗口对应页面（目标页/草稿页）并自动弹出回答框；
+- **未读通知**：最近 6 条未读通知（标题、正文、严重度、时间），点击打开对应页面并标记已读；
+- 快捷入口：首页、项目中心、运行环境、存储管理、运维平台、接入文档；
+- 底部：刷新状态、显示主窗口、检查更新、退出 Orbit。
+
+实现要点：
+
+- 面板窗口为单例（`trayPanelWindow`），启动时预创建并隐藏，`blur` 隐藏、关闭拦截为隐藏，复用不重建；
+- 定位使用纯函数 `computeTrayPanelPosition(trayBounds, panelSize, workArea)`（`desktop/tray-layout.js`）：按托盘图标位置与显示器工作区计算，底部任务栏时向上展开、顶部任务栏时向下展开，水平居中并夹在工作区内，多显示器场景下使用托盘所在屏幕的工作区；托盘边界无效时贴右下角；
+- 托盘左键单击经过 220ms 防抖区分单击/双击：单击开合快捷面板，双击直接显示主窗口；右键弹出托盘菜单（新增「打开快捷面板」）；
+- 状态数据由主进程 `trayPanelState()` 汇总：`badge`（待回答/未读/生成中）、`pending`（来自 `orbit:sync-pending`）、`notifications`（前端通过 `orbitDesktop.setUnread(count, items)` 同步最近未读）、`serverOk`；
+- 面板按钮通过 `orbitDesktop.trayAction(action, payload)` 调主进程：`open-pending` / `open-notification` / `open-path` / `show-main` / `check-update` / `hide` / `quit` / `refresh`。
+
+纯函数单测与面板冒烟：
+
+```powershell
+node scripts/test-tray-layout.js            # 定位计算单测
+
+$env:ORBIT_DESKTOP_CONFIG="$env:TEMP\orbit-smoke-tray.json"
+[System.IO.File]::WriteAllText($env:ORBIT_DESKTOP_CONFIG, '{"serverUrl":"http://127.0.0.1:8000"}')
+$env:ORBIT_SMOKE_TRAY_PANEL = "1"
+node_modules\electron\dist\electron.exe . --smoke
+```
+
+输出 `SMOKE_TRAY_PANEL_RESULT`（面板标题、`trayAction` 可用、待回答/未读条目数）与 `SMOKE_TRAY_ACTION_RESULT`（点击第一条待回答后面板隐藏、主窗口显示）即通过。
+
 桌面端专项冒烟（验证角标、待回答同步、防休眠与托盘状态）：
 
 ```powershell

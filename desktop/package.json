@@ -1,7 +1,7 @@
-﻿{
+{
   "name": "orbit-desktop",
   "version": "0.3.0",
-  "description": "Orbit 鑷富鐮旂┒骞冲彴妗岄潰绔紙鏈湴鐣岄潰 + 杩炴帴杩滅▼鏈嶅姟鍣級",
+  "description": "Orbit 自主研究平台桌面端（本地界面 + 连接远程服务器）",
   "main": "main.js",
   "private": true,
   "author": "Orbit",
@@ -31,6 +31,8 @@
       "main.js",
       "preload.js",
       "setup.html",
+      "tray-panel.html",
+      "tray-layout.js",
       "assets/**/*",
       "ui/**/*",
       "package.json"
