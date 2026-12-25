@@ -1326,6 +1326,16 @@ def _notify_dispatch_failed(
     detached: bool = False,
 ) -> None:
     """派发失败通知 + 连续失败升级（同一目标 30 分钟内 ≥3 次）。"""
+    try:
+        from app.services import quality as quality_svc
+        quality_svc.record_event(
+            session, kind="dispatch_failed", firm_id=goal.firm_id,
+            goal_id=goal.id, project_id=goal.project_id,
+            target_type="goal", target_id=goal.id,
+            detail={"title": title, "body": body, "dedupe_key": dedupe_key},
+        )
+    except Exception:  # noqa: BLE001
+        pass
     _notify_goal(
         session, goal, kind="dispatch_failed", title=title, body=body, severity=severity,
         dedupe_key=dedupe_key, cooldown_seconds=cooldown_seconds, detached=detached,
@@ -1363,6 +1373,17 @@ def _train_failure_body(exp: Experiment, note: str | None) -> str:
 
 def _notify_train_failed(session: Session, goal: Goal, exp: Experiment, note: str | None) -> None:
     """真实训练失败 / 指标缺失 / 进程消失：按目标 + 实验序号去重通知（24 小时冷却）。"""
+    try:
+        from app.services import quality as quality_svc
+        quality_svc.record_event(
+            session, kind="dispatch_failed", firm_id=goal.firm_id,
+            goal_id=goal.id, project_id=goal.project_id,
+            target_type="experiment", target_id=exp.id,
+            detail={"title": f"实验 #{exp.serial} 训练失败", "serial": exp.serial,
+                    "note": (note or "")[:300]},
+        )
+    except Exception:  # noqa: BLE001
+        pass
     _notify_goal(
         session, goal,
         kind="train_failed",
