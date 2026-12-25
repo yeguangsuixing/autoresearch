@@ -210,7 +210,6 @@ def test_auth_tenant_and_identity_switch(session, base_url):
     session.switch_identity("平台 / 平台管理员")
     assert session.tid("nav-storage").count() == 0
     assert session.tid("nav-admin").count() == 1
-    assert session.tid("new-project").count() == 0
 
 
 def test_agent_settings_and_prompts(session, base_url):
@@ -268,7 +267,9 @@ def test_agent_settings_and_prompts(session, base_url):
 def test_create_project_via_chat_and_modify(session, base_url):
     session.login_demo(1)
     session.wait_overview()
-    session.tid("new-project").click()
+    # 顶栏不再提供「新建项目」：统一从项目中心进入对话创建项目
+    session.page.goto(base_url + "/projects")
+    session.wait_for(session.tid("projects-new")).click()
     session.page.wait_for_url("**/chat/*")
     session.wait_for(session.tid("chat-thread"))
 
