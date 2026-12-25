@@ -294,6 +294,8 @@ class Goal(Base):
     pending_question = Column(JSON, nullable=True)
     # 协调者 30 分钟自动自检开关，NULL 视为开启
     selfcheck_enabled = Column(Boolean, nullable=True)
+    # 协调者提问（ask_user）超时自动继续的分钟数；NULL 视为默认 10，0 表示关闭
+    ask_timeout_minutes = Column(Integer, nullable=True)
     # 协调者子 Agent 并发上限（1–10），NULL 表示默认 3
     subagent_max_parallel = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)

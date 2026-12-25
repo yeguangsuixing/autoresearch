@@ -959,6 +959,40 @@
       <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
     </section>
 
+    <section v-if="goal.mine" class="panel goal-ask-timeout-panel" data-testid="goal-ask-timeout-panel" style="margin-top: 14px">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div>
+          <strong>◈ 提问超时自动继续</strong>
+          <div class="muted" style="margin-top: 4px">
+            协调者通过提问工具提问后，超过设定时间无人回答，平台会告知协调者「提问超时」并让它按自己的思路自助继续，避免阻塞实验；设为 0 表示关闭（一直等待人工回答）。当前生效：<b data-testid="goal-ask-timeout-effective">{{ askTimeoutText }}</b>
+          </div>
+        </div>
+        <div class="row" style="gap: 8px; align-items: center">
+          <input
+            v-model="askTimeoutInput"
+            type="number"
+            min="0"
+            max="1440"
+            step="1"
+            inputmode="numeric"
+            style="width: 96px"
+            data-testid="goal-ask-timeout-input"
+            :disabled="askTimeoutSaving"
+            @keyup.enter="saveAskTimeout"
+          />
+          <small class="muted">分钟</small>
+          <button
+            type="button"
+            class="small primary"
+            data-testid="goal-ask-timeout-save"
+            :disabled="askTimeoutSaving"
+            @click="saveAskTimeout"
+          >{{ askTimeoutSaving ? '保存中…' : '保存' }}</button>
+        </div>
+      </div>
+      <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
+    </section>
+
     <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
       <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
         <div>
@@ -1249,6 +1283,64 @@ async function toggleSelfcheck() {
     selfcheckError.value = errText(e)
   } finally {
     selfcheckSaving.value = false
+  }
+}
+
+/* ---------- 提问超时自动继续 ---------- */
+
+const ASK_TIMEOUT_DEFAULT = 10
+const ASK_TIMEOUT_MAX = 1440
+const askTimeoutInput = ref(String(ASK_TIMEOUT_DEFAULT))
+const askTimeoutSaving = ref(false)
+const askTimeoutError = ref('')
+
+function normalizeAskTimeout(value: any): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return ASK_TIMEOUT_DEFAULT
+  const i = Math.trunc(n)
+  return i >= 0 && i <= ASK_TIMEOUT_MAX ? i : ASK_TIMEOUT_DEFAULT
+}
+
+const askTimeoutEffective = computed(() => normalizeAskTimeout(goal.value?.ask_timeout_minutes))
+const askTimeoutText = computed(() => (askTimeoutEffective.value > 0 ? `${askTimeoutEffective.value} 分钟` : '已关闭'))
+
+watch(
+  () => goal.value?.ask_timeout_minutes,
+  (val) => {
+    askTimeoutInput.value = String(normalizeAskTimeout(val))
+  },
+  { immediate: true },
+)
+watch(
+  () => goal.value?.id,
+  (id, prev) => {
+    if (id === prev) return
+    askTimeoutError.value = ''
+    askTimeoutInput.value = String(normalizeAskTimeout(goal.value?.ask_timeout_minutes))
+  },
+)
+
+async function saveAskTimeout() {
+  const g = goal.value
+  if (!g || askTimeoutSaving.value) return
+  const raw = String(askTimeoutInput.value ?? '').trim()
+  const n = Number(raw)
+  if (!raw || !Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > ASK_TIMEOUT_MAX) {
+    askTimeoutError.value = `超时时间需为 0–${ASK_TIMEOUT_MAX} 之间的整数分钟（0 表示关闭）`
+    return
+  }
+  askTimeoutError.value = ''
+  askTimeoutSaving.value = true
+  try {
+    const res = await api.put<GoalDetail>(`/goals/${g.id}/ask-timeout`, { minutes: n })
+    const saved = normalizeAskTimeout(res && typeof res === 'object' && 'ask_timeout_minutes' in res ? res.ask_timeout_minutes : n)
+    askTimeoutInput.value = String(saved)
+    if (goal.value?.id === g.id) goal.value.ask_timeout_minutes = saved
+    ElMessage.success(saved > 0 ? `提问超时已设为 ${saved} 分钟` : '提问超时已关闭')
+  } catch (e) {
+    askTimeoutError.value = errText(e)
+  } finally {
+    askTimeoutSaving.value = false
   }
 }
 
