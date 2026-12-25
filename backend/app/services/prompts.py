@@ -7,11 +7,11 @@ from app.models import AgentConfig, PromptTemplate
 
 ROLES = ["新建项目", "修改项目", "新建目标", "协调者 → 实验 Agent", "协调者对话"]
 
-GUIDE_HARD_RULE_TITLE = "【人工指导（硬约束）】"
+GUIDE_HARD_RULE_TITLE = "【约束限制（硬约束）】"
 
 
 def guide_hard_block(guide) -> str:
-    """把用户在目标详情页维护的人工指导嵌入 system prompt；空指导不产生任何内容。"""
+    """把用户在目标详情页维护的约束限制嵌入 system prompt；空内容不产生任何内容。"""
     text = str(guide or "")
     if not text.strip():
         return ""

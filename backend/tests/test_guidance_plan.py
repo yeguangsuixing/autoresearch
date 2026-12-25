@@ -59,7 +59,7 @@ def test_coordinator_prompt_and_preview_embed_guide(client, h_admin1, app):
     _enable(app, handler)
     try:
         data = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
-        assert "【人工指导（硬约束）】" in data["system_prompt"]
+        assert "【约束限制（硬约束）】" in data["system_prompt"]
         assert GUIDE in data["system_prompt"]
         assert not any(t["name"] in ("read_guidance", "write_guidance") for t in data["available_tools"])
 
@@ -70,19 +70,19 @@ def test_coordinator_prompt_and_preview_embed_guide(client, h_admin1, app):
         assert r.status_code == 200, r.text
         assert captured
         system_text = captured[0]["messages"][0]["content"]
-        assert "【人工指导（硬约束）】" in system_text and GUIDE in system_text
+        assert "【约束限制（硬约束）】" in system_text and GUIDE in system_text
 
         # 清空指导：预览与真实请求都不应再出现硬约束块
         _set_guide(app, gid, "")
         preview = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
-        assert "【人工指导（硬约束）】" not in preview["system_prompt"]
+        assert "【约束限制（硬约束）】" not in preview["system_prompt"]
         captured.clear()
         r = client.post(
             f"/api/v1/goals/{gid}/coordinator/messages/stream", headers=h_admin1,
             json={"text": "继续"},
         )
         assert r.status_code == 200, r.text
-        assert captured and "【人工指导（硬约束）】" not in captured[0]["messages"][0]["content"]
+        assert captured and "【约束限制（硬约束）】" not in captured[0]["messages"][0]["content"]
     finally:
         _disable(app)
 
@@ -120,16 +120,16 @@ def test_experiment_agent_prompt_embeds_guide(client, h_admin1, app):
             assert result is not None and run is not None and run.status == "ok"
         assert captured
         system_text = captured[0]["messages"][0]["content"]
-        assert "【人工指导（硬约束）】" in system_text and GUIDE in system_text
+        assert "【约束限制（硬约束）】" in system_text and GUIDE in system_text
     finally:
         _disable(app)
 
 
 def test_subagent_system_prompt_embeds_guide():
     with_guide = subagents._subagent_system_text("基础规则", 100000, GUIDE)
-    assert "【人工指导（硬约束）】" in with_guide and GUIDE in with_guide
+    assert "【约束限制（硬约束）】" in with_guide and GUIDE in with_guide
     without = subagents._subagent_system_text("基础规则", 100000)
-    assert "【人工指导（硬约束）】" not in without
+    assert "【约束限制（硬约束）】" not in without
 
 
 def test_write_plan_publishes_goal_plan_and_detail_reads_latest_ok_plan(client, h_admin1, app):

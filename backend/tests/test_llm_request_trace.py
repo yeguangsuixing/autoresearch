@@ -430,7 +430,7 @@ def test_build_coordinator_prompt_segments_basic():
         assert key in by_key, key
         assert by_key[key]["source"] == "context" and by_key[key]["message_index"] == 1
     assert "last_stop" not in by_key
-    assert by_key["guidance"]["label"] == "方向指导（人工指导）"
+    assert by_key["guidance"]["label"] == "约束限制"
     assert by_key["guidance"]["empty"] is True and by_key["guidance"]["text"] == "（空）"
     assert by_key["strategy"]["empty"] is True and by_key["strategy"]["label"] == "研究战略（模型训练专家，只读）"
     assert by_key["plan"]["empty"] is True and by_key["plan"]["label"] == "本目标计划（协调者维护）"

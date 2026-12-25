@@ -35,7 +35,7 @@
         <small v-else class="muted" data-testid="overview-no-best">当前最佳：尚无基线实验</small>
         <small v-if="g.held.length" class="side-warn">冻结 {{ g.held.length }} 槽</small>
       </div>
-      <div v-if="g.guide" class="draft-banner" style="margin-top: 8px">方向指导：{{ g.guide }}</div>
+      <div v-if="g.guide" class="draft-banner" style="margin-top: 8px">约束限制：{{ g.guide }}</div>
 
       <template v-if="expanded.has(g.id)">
         <hr />

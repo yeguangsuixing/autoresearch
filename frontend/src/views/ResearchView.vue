@@ -108,7 +108,7 @@
 
     <details v-if="goal.guide" class="draft-banner guide-md goal-guide" data-testid="goal-guide">
       <summary class="goal-guide-summary">
-        <b>方向指导</b>
+        <b>约束限制</b>
         <span class="goal-guide-preview" data-testid="goal-guide-preview">{{ guidePreview }}</span>
         <span class="goal-guide-more"><span class="when-closed">展开全文 ▾</span><span class="when-open">收起 ▴</span></span>
         <button
@@ -119,12 +119,13 @@
           @click.prevent.stop="openGuideDialog"
         >编辑</button>
       </summary>
+      <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。</div>
       <div class="guide-md-body" data-testid="goal-guide-body" v-html="renderMarkdown(goal.guide)" />
     </details>
     <div v-else class="draft-banner goal-guide-empty" data-testid="goal-guide-empty">
       <div class="row" style="justify-content: space-between; align-items: center; gap: 8px">
-        <span><b>方向指导</b>　<small class="muted">尚未设置方向指导；设置后会作为硬约束进入协调者与实验 Agent 的 system prompt。</small></span>
-        <button v-if="goal.mine" type="button" class="small" data-testid="goal-guide-edit" @click="openGuideDialog">设置方向指导</button>
+        <span><b>约束限制</b>　<small class="muted">尚未设置约束限制；设置后会作为硬性要求直接进入协调者与实验 Agent 的 system prompt，冲突的实验方向不会派发。</small></span>
+        <button v-if="goal.mine" type="button" class="small" data-testid="goal-guide-edit" @click="openGuideDialog">设置约束限制</button>
       </div>
     </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
@@ -1266,12 +1267,12 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="guideOpen" title="编辑方向指导" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
+    <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
       <p class="muted" style="margin-top: 0">
-        人工指导是硬约束，会直接进入协调者与实验 Agent 的 system prompt，并影响实验派发。
+        约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。
       </p>
       <label>
-        方向指导（1–2000 字）
+        约束限制（1–2000 字）
         <textarea
           v-model="guideDraft"
           rows="8"
@@ -2519,7 +2520,7 @@ async function saveGuide() {
   if (!goal.value || guideSaving.value) return
   const text = guideDraft.value.trim()
   if (!text || text.length > 2000) {
-    guideError.value = '方向指导需为 1–2000 字'
+    guideError.value = '约束限制需为 1–2000 字'
     return
   }
   guideSaving.value = true
@@ -2528,7 +2529,7 @@ async function saveGuide() {
     const res = await interveneGoal(goal.value.id, { action: 'guidance', guide: text })
     if (goal.value?.id === res.id) goal.value = res
     guideOpen.value = false
-    ElMessage.success('方向指导已更新，将作为硬约束生效')
+    ElMessage.success('约束限制已更新，将作为硬约束生效')
   } catch (e) {
     guideError.value = errText(e)
     ElMessage.error(guideError.value)
@@ -4201,6 +4202,7 @@ async function confirmTerminate() {
 .goal-plan-next { margin-top: 8px; }
 
 .goal-guide { display: block; padding: 9px 13px; }
+.goal-guide-hint { margin: 5px 0 7px; font-size: 12px; color: #6b7c93; line-height: 1.55; }
 .goal-guide > summary {
   display: flex;
   align-items: center;
