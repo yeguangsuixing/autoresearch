@@ -120,6 +120,12 @@ def emit(
     )
     db.add(row)
     db.flush()
+    try:
+        from app.services import notification_webhook
+
+        notification_webhook.enqueue(row.id, severity=row.severity)
+    except Exception:  # noqa: BLE001 Webhook 入队失败不能影响业务通知事务
+        pass
     return row.id
 
 
