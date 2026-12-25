@@ -939,6 +939,16 @@ def _note_poll_failure(goal: Goal, key: tuple[int, int], exc: Exception, interva
         _backoff[key] = time.monotonic() + max(POLL_BACKOFF_SECONDS, interval)
     message = str(exc).strip() or exc.__class__.__name__
     log.warning("goal %s 远端状态轮询失败：%s", getattr(goal, "id", None), message)
+    try:
+        from sqlalchemy.orm import object_session
+
+        from app.services import ops_notifications
+
+        db = object_session(goal)
+        if db is not None:
+            ops_notifications.note_env_failure_by_id(db, int(key[0] or 0), message)
+    except Exception:  # noqa: BLE001 通知失败不影响轮询
+        pass
     return _goal_log(goal, f"远端状态轮询失败：{message[:200]}", dedupe=True)
 
 
@@ -981,6 +991,16 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
         result = remote_ssh.run(target, script, timeout=_command_timeout(eff_settings))
     except Exception as exc:  # noqa: BLE001 远端执行 / 连接失败
         return _note_poll_failure(goal, key, exc, interval)
+    try:
+        from sqlalchemy.orm import object_session
+
+        from app.services import ops_notifications
+
+        db = object_session(goal)
+        if db is not None:
+            ops_notifications.note_env_success(db, env)
+    except Exception:  # noqa: BLE001 通知失败不影响轮询
+        pass
     status = _parse_poll_output(result.stdout)
     if result.exit_code != 0 and not status:
         detail = (result.stderr or result.stdout or "").strip()[:200] or f"退出码 {result.exit_code}"

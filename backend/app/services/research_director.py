@@ -30,6 +30,8 @@ log = logging.getLogger("orbit")
 
 # 连续未刷新最佳的实验数达到该阈值判定为停滞
 STAGNATION_THRESHOLD = 10
+# 已发过停滞通知的（goal_id -> 当时最近一次刷新最佳的 serial），同一停滞周期只提醒一次
+_STAGNATION_SENT: dict[int, int] = {}
 # 单个目标最多注入多少条最近实验 / 最近知识
 RECENT_EXPERIMENTS = 5
 RECENT_KNOWLEDGE = 8
@@ -127,7 +129,7 @@ def stagnation_stats(db: Session, goal: Goal) -> dict:
             streak += 1
     recent = hist[-STAGNATION_THRESHOLD:]
     directions = {direction_name(goal, e, db) or "未指定方向" for e in recent}
-    return {
+    stats = {
         "streak": streak,
         "threshold": STAGNATION_THRESHOLD,
         "stagnant": streak >= STAGNATION_THRESHOLD,
@@ -135,6 +137,70 @@ def stagnation_stats(db: Session, goal: Goal) -> dict:
         "last_best_serial": last_best_serial,
         "distinct_directions_recent": len(directions),
     }
+    _maybe_notify_stagnation(db, goal, stats, hist)
+    return stats
+
+
+def _stagnation_body(goal: Goal, hist: list[Experiment], stats: dict) -> str:
+    """停滞通知正文：当前最佳值与最近 5 次结果摘要。"""
+    best_text = fmt_metrics(goal, goal.best) if goal.best else "—"
+    lines = [
+        f"目标：{goal.name}",
+        f"连续 {stats['streak']} 次未刷新最佳（阈值 {stats['threshold']}）",
+        f"当前最佳：{best_text}",
+    ]
+    parts = []
+    for exp in hist[-5:]:
+        metrics_text = fmt_metrics(goal, exp.metrics) if exp.metrics else ""
+        label = exp.result or exp.state or ""
+        parts.append(f"#{exp.serial} {label}" + (f"（{metrics_text}）" if metrics_text else ""))
+    if parts:
+        lines.append("最近结果：" + "；".join(parts))
+    return "\n".join(lines)[:300]
+
+
+def _maybe_notify_stagnation(db: Session, goal: Goal, stats: dict, hist: list[Experiment]) -> None:
+    """跨过停滞阈值时向目标属主发一次通知；刷新最佳后按新的 best serial 重置。"""
+    goal_id = getattr(goal, "id", None)
+    if goal_id is None:
+        return
+    streak = int(stats.get("streak") or 0)
+    threshold = int(stats.get("threshold") or STAGNATION_THRESHOLD)
+    if streak < threshold:
+        _STAGNATION_SENT.pop(goal_id, None)
+        return
+    if streak != threshold:
+        return
+    episode = int(stats.get("last_best_serial") or 0)
+    if _STAGNATION_SENT.get(goal_id) == episode:
+        return
+    try:
+        from sqlalchemy.orm import Session as OrmSession
+
+        from app.services import user_notifications
+
+        with OrmSession(bind=db.get_bind(), autoflush=False, expire_on_commit=False) as ndb:
+            user_notifications.emit_to_goal(
+                ndb,
+                goal,
+                kind="stagnant",
+                title=f"目标已连续 {streak} 次未刷新最佳",
+                body=_stagnation_body(goal, hist, stats),
+                severity="warning",
+                target_type="goal",
+                target_id=goal_id,
+                link_path=f"/goals/{goal_id}",
+                dedupe_key=f"stagnant:{goal_id}:{streak}",
+                cooldown_seconds=0,
+            )
+            ndb.commit()
+    except Exception:  # noqa: BLE001 通知失败不影响停滞统计
+        import logging
+
+        logging.getLogger("orbit").warning("停滞通知写入失败 goal=%s", goal_id, exc_info=True)
+        return
+    _STAGNATION_SENT[goal_id] = episode
+
 
 def _project_goals(db: Session, project: Project) -> list[Goal]:
     return list(
