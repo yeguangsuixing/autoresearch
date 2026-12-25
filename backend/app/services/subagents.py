@@ -70,6 +70,7 @@ READONLY_COORDINATOR_TOOLS = (
     "read_plan",
     "read_project_config",
     "list_data_breeding",
+    "list_hypotheses",
 )
 ENV_READ_TOOLS = ("list_files", "read_file", "search_files")
 SUBAGENT_TOOL_NAMES = READONLY_COORDINATOR_TOOLS + ENV_READ_TOOLS
