@@ -65,6 +65,7 @@ def test_schedule_message_persists_and_validates(client, h_admin1, app):
         assert (row.due_at - before).total_seconds() == pytest.approx(600, abs=5)
         assert payload["due_at"] == local_str(row.due_at)
         assert payload["due_at"] in msg
+        assert f"#{row.id}" in msg and "cancel_scheduled_message" in msg
 
         for extra, hint in [
             ({"delay_seconds": 29, "message": "太短"}, "30 至 604800"),
@@ -152,3 +153,138 @@ def test_deliver_scheduled_message_verbatim(client, h_admin1, app, monkeypatch):
     key, _ctx, params = jobs[0]
     assert key == ("coordinator", gid)
     assert params["text"] == "【定时消息】回来看看训练曲线"
+
+
+def test_list_and_cancel_tools_registered():
+    tools = {t["function"]["name"]: t["function"] for t in coordinator_tools.TOOLS}
+    list_fn = tools["list_scheduled_messages"]
+    assert set(list_fn["parameters"]["required"]) == {"purpose"}
+    assert list_fn["parameters"]["properties"]["include_done"]["type"] == "boolean"
+    cancel_fn = tools["cancel_scheduled_message"]
+    assert set(cancel_fn["parameters"]["required"]) == {"purpose", "message_id"}
+    message_id = cancel_fn["parameters"]["properties"]["message_id"]
+    assert message_id["type"] == "integer" and message_id["minimum"] == 1
+    for name in ("list_scheduled_messages", "cancel_scheduled_message"):
+        assert name in coordinator_tools.FIELDS
+        assert name in coordinator.COORDINATOR_TOOL_RULE
+        assert any(t["function"]["name"] == name for t in coordinator.CHAT_TOOLS)
+    assert "include_done" in list_fn["description"]
+    assert "message_id" in cancel_fn["description"]
+
+
+def test_list_messages_pending_order(client, h_admin1, app):
+    gid = _goal(client, h_admin1, "定时列表")
+    with app.state.session_factory() as db:
+        user = _user(client, h_admin1)
+        ok, msg, body = coordinator_tools.execute(db, user, gid, "list_scheduled_messages", {"purpose": "看列表"})
+        assert ok, msg
+        empty = json.loads(body)
+        assert empty["pending"] == [] and empty["pending_count"] == 0
+        assert "done" not in empty and empty["now"]
+        goal = db.get(Goal, gid)
+        late = scheduled_messages.schedule(db, goal, "长" * 400, 3600)
+        early = scheduled_messages.schedule(db, goal, "先回来的提醒", 1800)
+        db.commit()
+        ok, msg, body = coordinator_tools.execute(db, user, gid, "list_scheduled_messages", {"purpose": "看列表"})
+        assert ok and msg == "定时消息列表"
+        data = json.loads(body)
+        assert data["pending_count"] == 2
+        assert [i["id"] for i in data["pending"]] == [early.id, late.id]
+        first, second = data["pending"]
+        assert first["state"] == "待触发"
+        assert 1700 <= first["in_seconds"] <= 1800
+        assert 3500 <= second["in_seconds"] <= 3600
+        assert first["due_at"] == local_str(early.due_at)
+        assert first["message"] == "先回来的提醒"
+        assert len(second["message"]) == 301 and second["message"].endswith("…")
+        assert "done" not in data
+
+
+def test_list_messages_include_done(client, h_admin1, app):
+    gid = _goal(client, h_admin1, "定时列表已完成")
+    with app.state.session_factory() as db:
+        user = _user(client, h_admin1)
+        goal = db.get(Goal, gid)
+        fired = scheduled_messages.schedule(db, goal, "已触发的那条", 1800)
+        cancelled = scheduled_messages.schedule(db, goal, "被取消的那条", 3600)
+        pending = scheduled_messages.schedule(db, goal, "还在等的那条", 5400)
+        db.commit()
+        assert scheduled_messages.fire_due(db, now=fired.due_at) == 1
+        db.commit()
+        assert scheduled_messages.cancel(db, gid, cancelled.id).state == "已取消"
+        db.commit()
+
+        ok, _msg, body = coordinator_tools.execute(db, user, gid, "list_scheduled_messages", {"purpose": "只看待触发"})
+        data = json.loads(body)
+        assert [i["id"] for i in data["pending"]] == [pending.id]
+        assert "done" not in data
+
+        ok, _msg, body = coordinator_tools.execute(
+            db, user, gid, "list_scheduled_messages", {"purpose": "含历史", "include_done": True})
+        data = json.loads(body)
+        assert [i["id"] for i in data["pending"]] == [pending.id]
+        done = data["done"]
+        assert [i["id"] for i in done] == [cancelled.id, fired.id]
+        assert [i["state"] for i in done] == ["已取消", "已触发"]
+        assert done[0]["notice_id"] is None
+        assert done[1]["notice_id"] is not None
+        assert done[1]["message"] == "已触发的那条"
+        # in_seconds 统一按「相对当前时间」计算（>=0）：本用例的触发是合成时刻，原定时间仍在未来
+        assert 3500 <= done[0]["in_seconds"] <= 3600
+        assert 1700 <= done[1]["in_seconds"] <= 1800
+
+
+def test_cancel_message_success(client, h_admin1, app):
+    gid = _goal(client, h_admin1, "取消定时")
+    with app.state.session_factory() as db:
+        user = _user(client, h_admin1)
+        row = scheduled_messages.schedule(db, db.get(Goal, gid), "这条会被取消", 600)
+        db.commit()
+        ok, msg, _ = coordinator_tools.execute(
+            db, user, gid, "cancel_scheduled_message", {"purpose": "不需要了", "message_id": row.id})
+        assert ok, msg
+        assert msg.startswith(f"已取消定时消息 #{row.id}（原定 ")
+        db.refresh(row)
+        assert row.state == "已取消"
+        data = json.loads(coordinator_tools.execute(
+            db, user, gid, "list_scheduled_messages", {"purpose": "确认"})[2])
+        assert data["pending"] == [] and data["pending_count"] == 0
+        # 已取消的到期不再触发，也不生成通知
+        assert scheduled_messages.fire_due(db, now=row.due_at + timedelta(seconds=1)) == 0
+        assert db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all() == []
+
+
+def test_cancel_message_errors(client, h_admin1, app):
+    gid = _goal(client, h_admin1, "取消错误")
+    other = _goal(client, h_admin1, "另一个目标")
+    with app.state.session_factory() as db:
+        user = _user(client, h_admin1)
+        goal = db.get(Goal, gid)
+        pending = scheduled_messages.schedule(db, goal, "待触发", 5400)
+        fired = scheduled_messages.schedule(db, goal, "会触发", 1200)
+        cancelled = scheduled_messages.schedule(db, goal, "会取消", 1800)
+        foreign = scheduled_messages.schedule(db, db.get(Goal, other), "别人的提醒", 60)
+        db.commit()
+        scheduled_messages.fire_due(db, now=fired.due_at)
+        db.commit()
+        scheduled_messages.cancel(db, gid, cancelled.id)
+        db.commit()
+
+        def cancel(args):
+            return coordinator_tools.execute(db, user, gid, "cancel_scheduled_message", {"purpose": "取消", **args})
+
+        ok, err, _ = cancel({"message_id": 999999})
+        assert not ok and "未找到该目标的定时消息 #999999" in err
+        ok, err, _ = cancel({"message_id": foreign.id})
+        assert not ok and "未找到该目标的定时消息" in err
+        ok, err, _ = cancel({"message_id": fired.id})
+        assert not ok and f"定时消息 #{fired.id} 当前状态为「已触发」，不能再取消" in err
+        ok, err, _ = cancel({"message_id": cancelled.id})
+        assert not ok and f"定时消息 #{cancelled.id} 当前状态为「已取消」，不能再取消" in err
+        for bad in (0, -1, True, 1.5, "3"):
+            ok, err, _ = cancel({"message_id": bad})
+            assert not ok and "message_id 必须为正整数" in err, (bad, err)
+        ok, err, _ = coordinator_tools.execute(db, user, gid, "cancel_scheduled_message", {"purpose": "缺参"})
+        assert not ok and "message_id 必须为正整数" in err
+        db.refresh(pending)
+        assert pending.state == "待触发"

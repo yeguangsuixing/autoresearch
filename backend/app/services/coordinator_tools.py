@@ -76,13 +76,27 @@ TOOLS = [
         "schedule_message",
         "设置一条定时消息（协调者给自己设的提醒）：调用后立即返回、不会等待；到点平台会在本目标协调者对话里发一条以"
         "「【定时消息】」开头的消息，内容就是 message。适合需要等一段时间再回来决策的场景（观察训练进展、等冷却期结束），"
-        "不要用它做高频轮询（看实验进度用 get_experiments 或等平台事件）。只能设置未来提醒，不能取消；"
+        "不要用它做高频轮询（看实验进度用 get_experiments 或等平台事件）。只能设置未来提醒；"
+        "设置后可用 list_scheduled_messages 查看、cancel_scheduled_message 按编号取消。"
         "目标当前不是「研究中」（已结束）时会被拒绝。",
         {
             "delay_seconds": {"type": "integer", "minimum": 30, "maximum": 604800},
             "message": {"type": "string", "minLength": 1, "maxLength": 2000},
         },
         ["delay_seconds", "message"],
+    ),
+    _tool(
+        "list_scheduled_messages",
+        "查看本目标的定时消息：默认只列「待触发」的（按到点时间升序），返回编号 id、到点时间（东八区）、"
+        "剩余秒数 in_seconds 与内容 message；include_done=true 时额外返回最近 10 条已触发/已取消的记录（含 notice_id）。",
+        {"include_done": {"type": "boolean"}},
+    ),
+    _tool(
+        "cancel_scheduled_message",
+        "按编号取消本目标一条仍未触发的定时消息；message_id 来自 schedule_message 的返回值或 list_scheduled_messages 的 id。"
+        "不能取消其他目标的定时消息，已触发或已取消的会直接报错。",
+        {"message_id": NUMBER},
+        ["message_id"],
     ),
     _tool(
         "start_experiment",
@@ -416,9 +430,30 @@ def _schedule_message(db, goal, args):
     minutes = max(1, int(round(delay / 60)))
     return (
         True,
-        f"已设置定时消息：{due_at}（约 {minutes} 分钟后）",
+        f"已设置定时消息：{due_at}（约 {minutes} 分钟后），编号 #{row.id}；可用 cancel_scheduled_message 取消",
         json.dumps({"id": row.id, "due_at": due_at, "delay_seconds": delay}, ensure_ascii=False),
     )
+
+
+def _list_scheduled_messages(db, goal_id, args):
+    include_done = args.get("include_done")
+    if include_done is None:
+        include_done = False
+    if not isinstance(include_done, bool):
+        raise ValueError("include_done 必须是布尔值")
+    data = scheduled_messages.list_messages(db, goal_id, include_done)
+    db.commit()
+    return True, "定时消息列表", json.dumps(data, ensure_ascii=False)
+
+
+def _cancel_scheduled_message(db, goal_id, args):
+    message_id = args.get("message_id")
+    if type(message_id) is not int or message_id < 1:
+        raise ValueError("message_id 必须为正整数")
+    row = scheduled_messages.cancel(db, goal_id, message_id)
+    db.commit()
+    due_at = local_str(row.due_at) or ""
+    return True, f"已取消定时消息 #{row.id}（原定 {due_at}）", ""
 
 
 @with_goal_lock
@@ -735,6 +770,10 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             return _release_slot(db, user, goal_id, args, instruction)
         if name == "schedule_message":
             return _schedule_message(db, goal, args)
+        if name == "list_scheduled_messages":
+            return _list_scheduled_messages(db, goal_id, args)
+        if name == "cancel_scheduled_message":
+            return _cancel_scheduled_message(db, goal_id, args)
         if name == "write_plan":
             from app.services import agent as agent_svc
 
