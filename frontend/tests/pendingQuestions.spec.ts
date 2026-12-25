@@ -167,30 +167,39 @@ describe('App 待回答问题提醒', () => {
     wrapper.unmount()
   })
 
-  it('面板显示加载中，完成后展示列表', async () => {
+  it('首次加载完成前不显示按钮，加载出待回答后显示数量并可展开', async () => {
     let resolve!: (v: any) => void
     pendingHandler = () => new Promise((r) => (resolve = r))
     const { wrapper } = await mountApp()
-    expect(wrapper.find('[data-testid="pending-questions-count"]').text()).toBe('0')
-    await wrapper.find('[data-testid="pending-questions-btn"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="pending-questions-loading"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="pending-questions-btn"]').exists()).toBe(false)
     resolve(pendingResult())
     await flushPromises()
-    expect(wrapper.find('[data-testid="pending-questions-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pending-questions-count"]').text()).toBe('2')
+    await wrapper.find('[data-testid="pending-questions-btn"]').trigger('click')
+    await flushPromises()
     expect(wrapper.findAll('[data-testid="pending-question-item"]').length).toBe(2)
     wrapper.unmount()
   })
 
-  it('加载失败显示错误与重试，重试成功后展示列表', async () => {
-    let fail = true
+  it('加载失败且无数据时不显示入口', async () => {
+    pendingHandler = () => Promise.reject(new Error('网络异常'))
+    const { wrapper } = await mountApp()
+    expect(wrapper.find('[data-testid="pending-questions-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pending-questions-panel"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('已有待回答时刷新失败显示错误与重试', async () => {
+    let fail = false
     pendingHandler = () => (fail ? Promise.reject(new Error('网络异常')) : Promise.resolve(pendingResult()))
     const { wrapper } = await mountApp()
+    fail = true
     await wrapper.find('[data-testid="pending-questions-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="pending-questions-refresh"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="pending-questions-error"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="pending-questions-error"]').text()).toContain('网络异常')
-    expect(wrapper.findAll('[data-testid="pending-question-item"]').length).toBe(0)
 
     fail = false
     await wrapper.find('[data-testid="pending-questions-reload"]').trigger('click')
@@ -201,18 +210,12 @@ describe('App 待回答问题提醒', () => {
     wrapper.unmount()
   })
 
-  it('total=0 时徽标弱化且面板显示空状态', async () => {
+  it('total=0 时不显示按钮与徽标', async () => {
     pendingHandler = () => ({ items: [], total: 0 })
     const { wrapper } = await mountApp()
-    const badge = wrapper.find('[data-testid="pending-questions-count"]')
-    expect(badge.text()).toBe('0')
-    expect(badge.classes()).toContain('zero')
-    expect(wrapper.find('[data-testid="pending-questions-btn"]').classes()).not.toContain('has-pending')
-
-    await wrapper.find('[data-testid="pending-questions-btn"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="pending-questions-empty"]').text()).toBe('当前没有待回答的问题')
-    expect(wrapper.findAll('[data-testid="pending-question-item"]').length).toBe(0)
+    expect(wrapper.find('[data-testid="pending-questions-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pending-questions-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pending-questions-panel"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -380,7 +383,15 @@ describe('App 待回答问题提醒', () => {
     window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'goal.chat', goal_id: 7 } }))
     await vi.advanceTimersByTimeAsync(500)
     await flushPromises()
-    expect(wrapper.find('[data-testid="pending-questions-count"]').text()).toBe('0')
+    // 全部回答后入口隐藏
+    expect(wrapper.find('[data-testid="pending-questions-btn"]').exists()).toBe(false)
+
+    // 又出现新问题时入口重新显示
+    answered = false
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'goal.chat', goal_id: 7 } }))
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pending-questions-count"]').text()).toBe('2')
     wrapper.unmount()
   })
 
