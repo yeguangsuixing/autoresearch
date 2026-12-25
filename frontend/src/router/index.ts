@@ -11,6 +11,7 @@ const routes = [
   { path: '/goals/:id', name: 'goal', component: () => import('../views/ResearchView.vue'), meta: { title: '研究详情' } },
   { path: '/storage', name: 'storage', component: () => import('../views/StorageView.vue'), meta: { title: '存储管理' } },
   { path: '/ops', name: 'ops', component: () => import('../views/OpsView.vue'), meta: { title: '运维平台' } },
+  { path: '/wiki', name: 'wiki', component: () => import('../views/WikiView.vue'), meta: { title: '接入文档' } },
   { path: '/admin', name: 'admin', component: () => import('../views/AdminView.vue'), meta: { title: '账号管理' } },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
