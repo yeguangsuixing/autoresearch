@@ -25,6 +25,19 @@ import type {
 
 const TOKEN_KEY = 'orbit_token'
 
+/**
+ * API 基地址（默认空 = 同源相对路径，网页版/E2E 行为不变）。
+ * - 桌面端（Electron）加载远程服务器页面时由主进程注入 `window.__ORBIT_API_BASE__`
+ * - 也可在构建时用 `VITE_API_BASE` 覆盖
+ */
+export function getApiBase(): string {
+  const injected = (window as any).__ORBIT_API_BASE__
+  if (typeof injected === 'string' && injected) return injected.replace(/\/+$/, '')
+  const env = (import.meta as any).env?.VITE_API_BASE
+  if (typeof env === 'string' && env) return env.replace(/\/+$/, '')
+  return ''
+}
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
 }
@@ -50,7 +63,7 @@ export async function request<T = any>(method: string, path: string, body?: any,
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const token = getToken()
   if (opts.auth !== false && token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, {
+  const res = await fetch(getApiBase() + '/api/v1' + path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -233,7 +246,7 @@ export async function streamRequest(path: string, body: any, onEvent: (ev: any) 
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
@@ -246,7 +259,7 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
@@ -469,7 +482,7 @@ export function connectEvents(token: string, onEvent: (ev: any) => void, onState
   let reconnectTimer: number | undefined
   const open = () => {
     if (stopped) return
-    es = new EventSource(`/api/v1/events/stream?token=${encodeURIComponent(token)}`)
+    es = new EventSource(`${getApiBase()}/api/v1/events/stream?token=${encodeURIComponent(token)}`)
     es.onopen = () => onState?.(true)
     es.onmessage = (e) => {
       try {

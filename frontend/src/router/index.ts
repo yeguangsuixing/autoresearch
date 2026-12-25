@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import { getToken } from '../api/client'
 
 const routes = [
@@ -16,8 +16,13 @@ const routes = [
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
+// 桌面端（Electron 加载 file:// 或自定义协议）必须用 hash 路由；网页版保持 history 模式
+const useHashHistory =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'file:' || Boolean((window as any).__ORBIT_DESKTOP__))
+
 const router = createRouter({
-  history: createWebHistory(),
+  history: useHashHistory ? createWebHashHistory() : createWebHistory(),
   routes,
   scrollBehavior() {
     return { top: 0 }

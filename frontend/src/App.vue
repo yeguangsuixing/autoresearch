@@ -245,7 +245,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api, connectEvents } from './api/client'
+import { api, connectEvents, getApiBase } from './api/client'
 import type {
   NotificationListResult,
   NotificationReadResult,
@@ -710,7 +710,31 @@ function onNotifEvent() {
   notifDebounceTimer = window.setTimeout(() => {
     notifDebounceTimer = undefined
     void loadNotifUnread()
+    // 桌面端：新通知带 severity 时弹系统通知
+    void desktopNotifyNew().catch(() => {})
   }, NOTIF_EVENT_DEBOUNCE_MS)
+}
+
+/** 桌面端系统通知：轮询到新的未读通知时调用 window.orbitDesktop.notify（网页版无此对象，跳过） */
+let lastNotifIdSeen = 0
+async function desktopNotifyNew() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.notify !== 'function') return
+  const res = await api.get<NotificationListResult>(`/notifications?limit=5`)
+  const items = Array.isArray(res?.items) ? res.items : []
+  const fresh = items.filter((n) => n.id > lastNotifIdSeen && n.state === 'unread')
+  if (lastNotifIdSeen === 0) {
+    lastNotifIdSeen = items.reduce((m, n) => Math.max(m, n.id), 0)
+    return
+  }
+  for (const n of fresh.slice(0, 3)) {
+    try {
+      desk.notify(n.title || 'Orbit 通知', n.body || '', n.link_path || '')
+    } catch {
+      /* ignore */
+    }
+  }
+  if (items.length) lastNotifIdSeen = Math.max(lastNotifIdSeen, items.reduce((m, n) => Math.max(m, n.id), 0))
 }
 
 const updateAvailable = ref(false)
@@ -719,7 +743,7 @@ let buildTimer: number | undefined
 
 async function checkBuild() {
   try {
-    const res = await fetch('/api/v1/meta/build', { cache: 'no-store' })
+    const res = await fetch(getApiBase() + '/api/v1/meta/build', { cache: 'no-store' })
     if (!res.ok) return
     const data = await res.json()
     const id = String(data.build || '')
@@ -770,6 +794,13 @@ onMounted(async () => {
   void checkBuild()
   buildTimer = window.setInterval(checkBuild, 30000)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  // 桌面端：点击系统通知后主进程通知页面跳转
+  const deskNav = (window as any).orbitDesktop
+  if (deskNav && typeof deskNav.onNavigate === 'function') {
+    deskNav.onNavigate((path: string) => {
+      if (path && route.path !== path) void router.push(path)
+    })
+  }
   await auth.restore()
   if (auth.token) {
     await auth.loadAccounts()

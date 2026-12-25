@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit · 连接服务器</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; padding: 28px 32px; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        color: #1c2f4a; background: #f5f8fd; min-height: 100vh;
+      }
+      h1 { font-size: 20px; margin: 0 0 6px; }
+      p.lead { color: #52657d; font-size: 13px; margin: 0 0 18px; line-height: 1.6; }
+      label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+      input {
+        width: 100%; padding: 9px 12px; border: 1px solid #c9d6e8; border-radius: 8px;
+        font-size: 14px; font-family: inherit; background: #fff; outline: none;
+      }
+      input:focus { border-color: #4f7fe0; box-shadow: 0 0 0 2px #4f7fe033; }
+      small.hint { display: block; color: #6b7c93; font-size: 12px; margin-top: 6px; }
+      .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+      button {
+        padding: 8px 16px; border-radius: 8px; font-size: 13px; cursor: pointer;
+        border: 1px solid #c9d6e8; background: #fff; color: #1c2f4a;
+      }
+      button.primary { background: #2f6fe4; border-color: #2f6fe4; color: #fff; }
+      button:disabled { opacity: 0.55; cursor: default; }
+      .status { margin-top: 14px; font-size: 13px; min-height: 20px; color: #52657d; }
+      .status.ok { color: #1c7c54; }
+      .status.err { color: #b23b32; }
+    </style>
+  </head>
+  <body>
+    <h1>连接 Orbit 服务器</h1>
+    <p class="lead">
+      桌面端界面在本机运行，数据与 Agent 都连接远程服务器。请输入 Orbit 服务器地址
+      （例如 <code>http://192.168.1.10:8000</code> 或 <code>https://orbit.example.com</code>）。
+    </p>
+    <label for="server-url">服务器地址</label>
+    <input id="server-url" type="url" placeholder="http://127.0.0.1:8000" spellcheck="false" />
+    <small class="hint">地址需能在本机浏览器中正常打开 Orbit 页面；保存后会自动测试连通性。</small>
+    <div class="actions">
+      <button id="btn-test" type="button">测试连接</button>
+      <button id="btn-save" class="primary" type="button">保存并进入</button>
+    </div>
+    <div id="status" class="status"></div>
+    <script>
+      const input = document.getElementById('server-url')
+      const statusEl = document.getElementById('status')
+      const btnTest = document.getElementById('btn-test')
+      const btnSave = document.getElementById('btn-save')
+      const api = window.orbitDesktop
+
+      function setStatus(text, cls) {
+        statusEl.textContent = text
+        statusEl.className = 'status' + (cls ? ' ' + cls : '')
+      }
+
+      function normalize() {
+        let v = (input.value || '').trim()
+        if (v && !/^[a-z]+:\/\//i.test(v)) v = 'http://' + v
+        return v.replace(/\/+$/, '')
+      }
+
+      async function doTest() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnTest.disabled = true
+        setStatus('正在测试连接…')
+        try {
+          const res = await api.testServer(url)
+          if (res && res.ok) {
+            input.value = res.url || url
+            setStatus('连接成功：已找到 Orbit 服务器', 'ok')
+          } else {
+            setStatus((res && res.error) || '连接失败', 'err')
+          }
+        } catch (e) {
+          setStatus('测试失败：' + (e?.message || e), 'err')
+        } finally {
+          btnTest.disabled = false
+        }
+      }
+
+      async function doSave() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnSave.disabled = true
+        setStatus('正在保存…')
+        try {
+          const res = await api.saveServer(url)
+          if (!res || !res.ok) {
+            setStatus((res && res.error) || '保存失败', 'err')
+            btnSave.disabled = false
+          }
+        } catch (e) {
+          setStatus('保存失败：' + (e?.message || e), 'err')
+          btnSave.disabled = false
+        }
+      }
+
+      btnTest.addEventListener('click', doTest)
+      btnSave.addEventListener('click', doSave)
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') doSave()
+      })
+
+      ;(async () => {
+        try {
+          const cfg = api && typeof api.getConfig === 'function' ? api.getConfig() : {}
+          if (cfg && cfg.serverUrl) {
+            input.value = cfg.serverUrl
+            input.select()
+          }
+        } catch {
+          /* ignore */
+        }
+        input.focus()
+      })()
+    </script>
+  </body>
+</html>

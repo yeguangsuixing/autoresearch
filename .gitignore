@@ -8,6 +8,9 @@ backend/*.db
 backend/*.db-*
 backend/workspaces/
 frontend/node_modules/
+desktop/node_modules/
+desktop/ui/
+desktop/release/
 e2e/test-results/
 e2e/playwright-report/
 *.log
