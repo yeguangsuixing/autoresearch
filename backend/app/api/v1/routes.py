@@ -719,7 +719,20 @@ def update_mcp_server(server_id: int, body: MCPServerUpdateBody, request: Reques
             server.timeout_seconds = mcp_svc.validate_timeout(body.timeout_seconds)
         # headers: None/省略 保留原值；[] 清空；新数组替换
         if body.headers is not None:
-            headers = mcp_svc.validate_headers(_mcp_headers(body.headers))
+            incoming = _mcp_headers(body.headers)
+            # 编辑时前端把未改动的旧 header 以空值回传：同名且值为空的项保留原值，避免误清空凭据。
+            existing = mcp_svc.decrypt_headers(server.headers_enc, settings.fernet_secret)
+            old_by_name = {
+                str(h.get("name") or "").strip().lower(): str(h.get("value") or "")
+                for h in existing if isinstance(h, dict)
+            }
+            merged = []
+            for h in incoming:
+                item = dict(h)
+                if (item.get("value") is None or item.get("value") == "") and item["name"].strip().lower() in old_by_name:
+                    item["value"] = old_by_name[item["name"].strip().lower()]
+                merged.append(item)
+            headers = mcp_svc.validate_headers(merged)
             server.headers_enc = mcp_svc.encrypt_headers(headers, settings.fernet_secret)
     except ValueError as exc:
         db.rollback()

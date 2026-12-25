@@ -273,6 +273,32 @@ def _mcp_names_in(body: dict) -> list[str]:
 
 
 # ================================================================ 1) 加密 / 脱敏 / CRUD
+def test_mcp_update_blank_header_value_keeps_existing(client, h_admin1, app):
+    r = client.post(
+        "/api/v1/me/mcp-servers", headers=h_admin1,
+        json={"name": "KeepHeader", "url": "https://mcp.example.com/mcp",
+              "headers": [{"name": "Authorization", "value": "Bearer secret-token"}]},
+    )
+    assert r.status_code == 200, r.text
+    sid = r.json()["id"]
+    # 编辑时前端把未改动的旧 header 以空值回传，并新增一个 header
+    r = client.put(
+        f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1,
+        json={"name": "KeepHeader", "headers": [
+            {"name": "Authorization", "value": ""},
+            {"name": "X-New", "value": "v2"},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    assert set(r.json()["header_names"]) == {"Authorization", "X-New"}
+    with app.state.session_factory() as db:
+        row = db.get(__import__("app.models", fromlist=["MCPServer"]).MCPServer, sid)
+        decrypted = {h["name"]: h["value"] for h in mcp.decrypt_headers(row.headers_enc, app.state.settings.fernet_secret)}
+        assert decrypted == {"Authorization": "Bearer secret-token", "X-New": "v2"}
+    # 空数组清空
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"headers": []})
+    assert r.status_code == 200 and r.json()["header_names"] == []
+
 def test_mcp_server_headers_encrypted_and_redacted(client, h_admin1, app):
     r = client.post(
         "/api/v1/me/mcp-servers", headers=h_admin1,
