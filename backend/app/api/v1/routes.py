@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db, require_firm_admin, require_platform_admin, user_from_token
@@ -374,6 +374,33 @@ def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
 @router.get("/auth/me")
 def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _user_dto(db, user)
+
+
+# ---------- system ----------
+@router.get("/system/database")
+def system_database(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """接入文档：当前后端数据库类型、驱动、版本与库名（登录用户均可读取）。"""
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    dialect = bind.dialect.name
+    database = engine.url.database or ""
+    if dialect == "sqlite":
+        # SQLite 的 database 是文件路径，只返回文件名（内存库保留 :memory:）
+        database = database.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    version = None
+    try:
+        if dialect == "postgresql":
+            version = db.execute(text("SELECT version()")).scalar()
+        elif dialect == "sqlite":
+            version = db.execute(text("SELECT sqlite_version()")).scalar()
+    except Exception:  # noqa: BLE001  版本查询失败不阻断接口，返回 null
+        version = None
+    return {
+        "dialect": dialect,
+        "driver": bind.dialect.driver,
+        "version": version,
+        "database": database,
+    }
 
 
 @router.put("/auth/password")
