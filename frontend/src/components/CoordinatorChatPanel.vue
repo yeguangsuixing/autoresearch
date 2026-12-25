@@ -522,22 +522,28 @@
         <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
         <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
       </div>
-      <div v-if="goalMine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
-        <textarea
-          v-model="chatInput"
-          data-testid="goal-chat-input"
-          rows="2"
-          placeholder="向协调者询问最新进展，例如：现在进展如何？（生成中可继续发送，消息会在下一次模型请求前带上；Enter 发送 / Shift+Enter 换行）"
-          @keydown="onChatKeydown"
-        />
-        <div class="between" style="margin-top: 6px">
-          <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
-          <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
-            {{ chatStopping ? '停止中…' : '停止' }}
-          </button>
-          <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
-            {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
-          </button>
+      <div v-if="goalMine" class="composer composer-with-send" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
+        <div class="composer-input-wrap">
+          <textarea
+            v-model="chatInput"
+            data-testid="goal-chat-input"
+            rows="2"
+            placeholder="向协调者询问最新进展，例如：现在进展如何？（每轮都会读取目标最新状态；生成中可继续发送，消息会在下一次模型请求前带上；Enter 发送 / Shift+Enter 换行）"
+            @keydown="onChatKeydown"
+          />
+          <div class="composer-actions">
+            <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
+              {{ chatStopping ? '停止中…' : '停止' }}
+            </button>
+            <button
+              class="small"
+              data-testid="goal-chat-send"
+              :disabled="!chatInput.trim()"
+              @click="sendChat"
+            >
+              {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
+            </button>
+          </div>
         </div>
       </div>
       <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
@@ -2429,6 +2435,10 @@ function openSubagent(id: number | null | undefined) {
 .chat-note-text { min-width: 0; overflow-wrap: anywhere; }
 .conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .conversation .composer { flex: none; }
+.composer-input-wrap { position: relative; }
+.composer-input-wrap textarea { display: block; width: 100%; padding-right: 152px; box-sizing: border-box; }
+.composer-actions { position: absolute; right: 8px; bottom: 8px; display: flex; align-items: center; gap: 6px; }
+
 .goal-chat-thread { flex: 1; min-height: 0; margin-top: 10px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
 /* 离屏消息跳过布局与绘制：长对话只为可见区域付渲染成本 */
 .goal-chat-thread .msg.chat-cv,

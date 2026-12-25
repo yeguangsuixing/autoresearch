@@ -346,22 +346,19 @@
       </template>
     </div>
 
-    <div class="composer director-composer">
+    <div class="composer director-composer composer-with-send">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
-      <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
-      <textarea
-        v-model="input"
-        data-testid="director-chat-input"
-        rows="2"
-        :disabled="!canSend"
-        placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？"
-        style="margin-top: 6px"
-        @keydown="onKeydown"
-      />
-      <div class="between" style="margin-top: 6px">
-        <small class="muted">每个项目共享一份总监对话记录；总监会读取项目战略、目标摘要与方向台账。</small>
+      <div class="composer-input-wrap">
+        <textarea
+          v-model="input"
+          data-testid="director-chat-input"
+          rows="2"
+          :disabled="!canSend"
+          placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？（每个项目共享一份总监对话记录；生成中可继续发送；Markdown · Enter 发送 / Shift+Enter 换行）"
+          @keydown="onKeydown"
+        />
         <button
-          class="small"
+          class="small composer-send-btn"
           data-testid="director-chat-send"
           :disabled="!canSend || !input.trim() || queueBusy"
           @click="send"
@@ -1683,6 +1680,9 @@ onBeforeUnmount(() => {
 .tool-detail-block small { display: block; color: #6b7c93; margin-bottom: 2px; }
 .tool-detail-block pre { margin: 0; max-height: 220px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .director-composer { margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px; }
+.director-composer .composer-input-wrap { position: relative; }
+.director-composer .composer-input-wrap textarea { display: block; width: 100%; padding-right: 96px; box-sizing: border-box; }
+.director-composer .composer-send-btn { position: absolute; right: 8px; bottom: 8px; }
 .director-composer textarea:disabled { background: #f1f4f9; color: #8a97a8; cursor: not-allowed; }
 .director-composer button:disabled { opacity: .55; cursor: not-allowed; }
 .director-readonly { margin: 8px 2px 0; }
