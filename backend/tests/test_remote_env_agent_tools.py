@@ -908,8 +908,14 @@ def test_workspace_tools_remote_descriptions_and_rules():
     from app.services import agent as agent_svc
 
     by_name = {t["function"]["name"]: t["function"] for t in WORKSPACE_TOOLS}
-    assert set(by_name) == {"list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"}
+    # 提交 / 放弃决定工具不是远端文件工具，不带 env 参数
+    decision_tools = {"submit_training", "abort_preparation"}
+    assert set(by_name) == {
+        "list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash",
+    } | decision_tools
     for name, fn in by_name.items():
+        if name in decision_tools:
+            continue
         desc = fn["description"]
         assert "平台后端主机" not in desc and "PowerShell" not in desc, name
         assert "SSH" in desc and "env" in desc, name

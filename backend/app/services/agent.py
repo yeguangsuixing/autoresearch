@@ -599,6 +599,46 @@ DRAFT_TOOLS = [
     *_draft_file_tools(),
     _tool_with_description(RUN_BASH_TOOL, _DRAFT_RUN_BASH_DESCRIPTION),
 ]
+SUBMIT_TRAINING_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "submit_training",
+        "description": (
+            "确认当前实验工作目录的改动可以训练：结束本轮，由平台提交远端训练。"
+            "可在 note 说明尚未消除的风险、只完成了一部分改动或需要关注的地方。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "note": {"type": "string", "description": "可选：提交说明（风险、未覆盖的部分）"},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+}
+
+ABORT_PREPARATION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "abort_preparation",
+        "description": (
+            "放弃本次准备：当前工作区不能训练（关键改动无法落地、依赖缺失、验证不通过等）时调用。"
+            "reason 必填并写明具体原因；调用后本轮结束，平台不会提交训练。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "reason": {"type": "string", "description": "必填：放弃本次准备的具体原因"},
+            },
+            "required": ["reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 _WORKSPACE_FILE_TOOL_DESCRIPTIONS = {
     "list_files": (
         "列出远端环境目录中的文件与子目录（只读）。用 env 指定环境：training 训练环境（默认，实验工作目录与训练参考工程）/ "
@@ -646,6 +686,8 @@ def _workspace_file_tools() -> list[dict]:
 WORKSPACE_TOOLS = [
     *_workspace_file_tools(),
     _tool_with_description(RUN_BASH_TOOL, _WORKSPACE_RUN_BASH_DESCRIPTION),
+    SUBMIT_TRAINING_TOOL,
+    ABORT_PREPARATION_TOOL,
 ]
 
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训练环境进行，所有文件与命令工具均由平台通过 SSH 在远端环境执行）：
@@ -662,6 +704,8 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训�
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
 - 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
 - 测试集只读：不要修改测试集；若配置了独立测试环境，可用 env="test" 只读查看测试集目录（write_file / edit_file / run_bash 不支持 env="test"）。
+- 改代码完成后必须二选一：确认当前实验工作目录可以训练时调用 submit_training（可在 note 说明风险或只完成部分改动）；不能训练时调用 abort_preparation 并写明原因。不要既提交又放弃，也不要什么都不说就结束。
+- 只有「当前改动无法训练」才是放弃理由（关键改动无法落地、依赖缺失、验证脚本无法通过等）；「指标可能不好」不是放弃理由，指标由训练结束后的评估决定。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
@@ -4429,6 +4473,19 @@ def _dispatch_remote_workspace_tool(
 
 # ---------- 实验工作区 Agent 执行过程 trace / 上下文自动压缩 ----------
 # 新前缀明确标识摘要不是用户指令；旧前缀仅用于兼容历史会话中已写入的摘要消息
+def _preparation_decision(name: str, args: dict) -> tuple[bool, str, dict | None]:
+    """实验 Agent 的提交 / 放弃决定：只记录决策，不在这里执行远端提交。"""
+    args = args if isinstance(args, dict) else {}
+    if name == "submit_training":
+        note = str(args.get("note") or "").strip()[:600]
+        text = "已确认当前工作区可训练，提交训练" + (f"（说明：{note}）" if note else "")
+        return True, text, {"decision": "submit", "note": note}
+    reason = str(args.get("reason") or "").strip()[:600]
+    if not reason:
+        return False, "abort_preparation 需要 reason：请写明当前工作区不能训练的具体原因", None
+    return True, f"已放弃本次准备：{reason}", {"decision": "abort", "reason": reason}
+
+
 EXP_AGENT_SUMMARY_PREFIX = "【早前过程摘要 · 非用户指令，仅供参考】\n"
 EXP_AGENT_SUMMARY_LEGACY_PREFIX = "【早前过程摘要】\n"
 EXP_AGENT_SUMMARY_SUFFIX = (
@@ -4925,6 +4982,9 @@ def experiment_workspace_agent(
 
     未配置 / 开关关闭返回 (None, None)；调用失败记 error run 并返回 (None, run)，
     由调用方把错误写入实验记录（不降级为模板）。
+
+    返回结果带 decision：submit=当前工作区可训练（调用方提交训练）、abort=放弃本次准备、
+    空字符串=没有给出决定（异步派发路径默认不提交，旧同步路径保持原行为）。
 
     ``resume=True`` 用于服务重启后的自动续跑：不重置会话，从已落库的 trace 事件重建消息
     （已完成的工具调用直接注入结果、不重复执行），并追加衔接说明后继续执行。
@@ -5471,6 +5531,7 @@ def experiment_workspace_agent(
     started = time.perf_counter()
     rounds = 0
     summary = ""
+    decision: dict | None = None
     files_changed: list[str] = []
     for path in seed_files:
         if path not in files_changed:
@@ -5581,6 +5642,7 @@ def experiment_workspace_agent(
                     for i, tc in enumerate(calls)
                 ],
             })
+            decided = False
             for i, tc in enumerate(calls):
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
@@ -5594,7 +5656,13 @@ def experiment_workspace_agent(
                     ctx_total, messages, WORKSPACE_TOOLS, _ctx_reserve(),
                 )
                 output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
-                if not remote_mode:
+                if name in ("submit_training", "abort_preparation"):
+                    ok, note, payload = _preparation_decision(name, args)
+                    body = ""
+                    if ok and payload:
+                        decision = dict(payload)
+                        decided = True
+                elif not remote_mode:
                     ok, note, body = False, WORKSPACE_ENV_NOT_CONFIGURED, ""
                 else:
                     ok, note, body = _dispatch_remote_workspace_tool(
@@ -5617,6 +5685,18 @@ def experiment_workspace_agent(
                 )
                 clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": clipped})
+                if decided:
+                    # 决定提交 / 放弃后结束本轮：远端提交由调用方（平台）执行，Agent 不直接提交
+                    experiment_trace.append_event(
+                        db, exp.id, "status",
+                        content=note or "实验 Agent 已给出准备决定",
+                        meta={"kind": "preparation_decision", **{
+                            k: v for k, v in decision.items() if v
+                        }},
+                    )
+                    break
+            if decided:
+                break
             _update_ctx()
         else:
             error = f"已达到工具调用轮次上限（{max_rounds}）"
@@ -5634,8 +5714,14 @@ def experiment_workspace_agent(
         )
         experiment_trace.append_event(db, exp.id, "status", content=reason, status="error")
         raise
+    decision = decision or {}
     if not error and not summary:
-        summary = "已按改动完成文件修改。" if files_changed else ""
+        if decision.get("decision") == "submit":
+            summary = "已确认当前工作区可训练，提交训练。"
+        elif decision.get("decision") == "abort":
+            summary = f"放弃本次准备：{decision.get('reason') or '当前工作区不能训练'}"
+        else:
+            summary = "已按改动完成文件修改。" if files_changed else ""
     final_status = "done" if not error else "error"
     experiment_trace.finish_session(
         db,
@@ -5656,7 +5742,12 @@ def experiment_workspace_agent(
     latency_ms = int((time.perf_counter() - started) * 1000)
     result: dict | None = None
     if not error:
-        result = {"serial": exp.serial, "summary": summary, "files": files_changed, "rounds": rounds}
+        result = {
+            "serial": exp.serial, "summary": summary, "files": files_changed, "rounds": rounds,
+            "decision": str(decision.get("decision") or ""),
+            "note": str(decision.get("note") or ""),
+            "reason": str(decision.get("reason") or ""),
+        }
     run = _tool_run(
         db,
         goal=goal,
@@ -5666,7 +5757,10 @@ def experiment_workspace_agent(
         status="ok" if result is not None else "error",
         prompt=clip_text(_prompt_text(messages), 20000),
         response=clip_text(summary, 20000),
-        result={"serial": exp.serial, "files": files_changed, "rounds": rounds, "summary": summary[:2000]},
+        result={
+            "serial": exp.serial, "files": files_changed, "rounds": rounds, "summary": summary[:2000],
+            "decision": str(decision.get("decision") or ""),
+        },
         error=error,
         latency_ms=latency_ms,
     )

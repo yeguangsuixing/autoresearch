@@ -1525,17 +1525,17 @@ def _direction_hint(session: Session, goal: Goal) -> str:
         if plan_valid:
             return (
                 f"本目标计划有 {len(plan_valid)} 条候选，但本轮未取到方向；"
-                "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新本目标计划"
+                "请重试 start_experiment 并直接给出 direction（title 与 change 必填），或用 write_plan 更新本目标计划"
             )
         if has_plan:
             return (
                 "本目标计划没有可用候选思路（这不影响派发，项目还没有研究战略）："
-                "请重试 start_experiment（显式派发会强制协调者现场给出方向），"
+                "请重试 start_experiment 并直接给出 direction（title 与 change 必填），"
                 "或用 write_plan 更新本目标计划"
             )
         return (
             "项目还没有研究战略，本目标也还没有计划；这不影响派发："
-            "请重试 start_experiment（显式派发会强制协调者现场给出方向），"
+            "请重试 start_experiment 并直接给出 direction（title 与 change 必填），"
             "或让协调者用 write_plan 写入本目标计划"
         )
     version = strategy.get("version")
@@ -1548,26 +1548,26 @@ def _direction_hint(session: Session, goal: Goal) -> str:
         )
         if plan_valid:
             return hint + f"本目标计划有 {len(plan_valid)} 条候选，请重试 start_experiment 或用 write_plan 更新计划"
-        return hint + "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 写入本目标计划"
+        return hint + "请重试 start_experiment 并直接给出 direction（title 与 change 必填），或用 write_plan 写入本目标计划"
     valid = _valid(entry.get("ideas"))
     if not valid:
         if plan_valid:
             return (
                 f"研究战略 {ver} 中本目标没有可用候选思路，但本目标计划有 {len(plan_valid)} 条候选；"
-                "这不影响派发：请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新计划"
+                "这不影响派发：请重试 start_experiment 并直接给出 direction（title 与 change 必填），或用 write_plan 更新计划"
             )
         return (
             f"研究战略 {ver} 中本目标没有可用候选思路；这不影响派发："
-            "请重试 start_experiment（显式派发会强制协调者现场给出方向），或用 write_plan 更新本目标计划"
+            "请重试 start_experiment 并直接给出 direction（title 与 change 必填），或用 write_plan 更新本目标计划"
         )
     if plan_valid:
         return (
             f"研究战略 {ver} 中本目标有 {len(valid)} 条候选、本目标计划也有 {len(plan_valid)} 条，"
-            "但本轮未取到方向；请重试 start_experiment（显式派发会强制协调者现场给出方向）"
+            "但本轮未取到方向；请重试 start_experiment 并直接给出 direction（title 与 change 必填）"
         )
     return (
         f"研究战略 {ver} 中本目标有 {len(valid)} 条候选，但本轮未取到方向；"
-        "请重试 start_experiment（显式派发会强制协调者现场给出方向）"
+        "请重试 start_experiment 并直接给出 direction（title 与 change 必填）"
     )
 
 
@@ -1632,6 +1632,89 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     return reasons
 
 
+def dispatch_limit(goal: Goal, real: bool, real_env) -> int:
+    """本次可同时在途的实验数：目标并发，真实模式再受远端环境 max_parallel 限制。"""
+    limit = goal.n
+    if real and isinstance(getattr(real_env, "max_parallel", None), int) and real_env.max_parallel > 0:
+        limit = min(limit, real_env.max_parallel)
+    return limit
+
+
+def dispatch_slot(goal: Goal, live: list[Experiment]) -> int | None:
+    """按现有在途实验与冻结槽位选下一个空闲槽位；没有空闲槽位时返回 None。"""
+    used = {e.slot for e in live} | set(goal.held or [])
+    slot = 1
+    while slot in used and slot <= max(goal.n, 50):
+        slot += 1
+    return slot if slot <= goal.n else None
+
+
+def create_experiment_row(session: Session, goal: Goal, project: Project | None = None, *, idea,
+                          slot: int, serial: int | None = None, real: bool = False, real_env=None,
+                          exps: list[Experiment] | None = None, repeat_leader=None,
+                          repeat_members=None) -> Experiment:
+    """创建一条「准备中」实验行（launch_state=preparing）：只落库，不建工作区、不跑 Agent、不提交。
+
+    同步派发（fill_goal）与异步派发（dispatch_jobs）共用：槽位 / 序号 / 设备 / 父实验 / 重复组 /
+    方向 kind 的规则只在这里维护，避免两条路径出现差异。
+    """
+    project = project or goal.project
+    exps = list(exps or [])
+    serial = int(serial or (goal.serial + 1))
+    device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+    parent = next((e for e in exps if e.serial == goal.top), None)
+    # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
+    is_warm = False if real else bool(
+        goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None
+    )
+    goal.serial = serial
+    if repeat_leader is not None:
+        kind = repeat_leader.kind  # 组内沿用组长 kind，忽略方向里的整型占位
+    else:
+        idea_kind = idea.get("kind") if isinstance(idea, dict) else None
+        if isinstance(idea_kind, int) and not isinstance(idea_kind, bool) and 0 <= idea_kind < len(IDEAS[project.domain]):
+            kind = idea_kind
+        elif real:
+            # 真实方向来自 dispatch idea / 任务书，kind 仅作整型内部占位（用户可见方向名不取模板）
+            kind = 0
+        else:
+            kind = (serial + goal.top) % 6
+    length = 23 + (serial * 17) % 41
+    exp = Experiment(
+        firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
+        refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
+        tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
+        state="running", t=0, length=(100 if real else length),
+        env_id=(real_env.id if real and real_env is not None else None), launch_state="preparing",
+    )
+    if repeat_total(goal) > 1:
+        if repeat_leader is not None:
+            exp.group_serial = int(repeat_leader.group_serial or repeat_leader.serial)
+            exp.repeat_index = len(repeat_members or [])
+        else:
+            exp.group_serial = serial
+            exp.repeat_index = 0
+    exp.idea = dict(idea) if isinstance(idea, dict) else None
+    session.add(exp)
+    exp.goal = goal
+    return exp
+
+
+def abort_preparation(session: Session, goal: Goal, exp: Experiment, reason: str) -> None:
+    """准备阶段放弃 / 失败：不提交训练，实验收口为「中断」，可在报告里重派。"""
+    reason = str(reason or "").strip()[:200] or "准备阶段未完成"
+    exp.state = "interrupted"
+    exp.result = "中断"
+    exp.note = f"准备阶段放弃：{reason}"
+    exp.launch_state = "aborted"
+    exp.metrics = None
+    exp.test_metrics = None
+    exp.finished_at = utcnow()
+    if getattr(exp, "env_id", None) and exp.remote_finished_at is None:
+        exp.remote_finished_at = exp.finished_at
+    _goal_log_insert(goal, f"#{exp.serial} 准备阶段放弃 · {reason}")
+
+
 def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, settings=None, transport=None,
 
               raise_on_agent_error: bool = False, respect_hold: bool = True,
@@ -1678,9 +1761,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             # 交互式入口已各自前置检查；这里不抛异常，避免事务回滚丢掉暂停状态。
             pause_for_contract(session, goal, contract_blocker)
             return 0
-    limit = goal.n
-    if real and isinstance(real_env.max_parallel, int) and real_env.max_parallel > 0:
-        limit = min(limit, real_env.max_parallel)
+    limit = dispatch_limit(goal, real, real_env)
     if real and time.monotonic() < _REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0):
         return 0
     added = 0
@@ -1689,11 +1770,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         and len(live) < limit
         and controls.pending_action(goal.id) not in ("pause", "terminate")
     ):
-        slot = 1
-        used = {e.slot for e in live} | set(goal.held or [])
-        while slot in used and slot <= max(goal.n, 50):
-            slot += 1
-        if slot > goal.n:
+        slot = dispatch_slot(goal, live)
+        if slot is None:
             break
         serial = goal.serial + 1
         device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
@@ -1802,37 +1880,11 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             break
         if goal.state != "研究中" or slot in (goal.held or []) or controls.pending_action(goal.id) in ("pause", "terminate"):
             break
-        goal.serial = serial
-        if repeat_leader is not None:
-            kind = repeat_leader.kind
-        idea_kind = idea.get("kind") if idea else None
-        if repeat_leader is not None:
-            pass  # 组内沿用组长 kind，忽略方向里的整型占位
-        elif isinstance(idea_kind, int) and not isinstance(idea_kind, bool) and 0 <= idea_kind < len(IDEAS[project.domain]):
-            kind = idea_kind
-        elif real:
-            # 真实方向来自 dispatch idea / 任务书，kind 仅作整型内部占位（用户可见方向名不取模板）
-            kind = 0
-        else:
-            kind = (serial + goal.top) % 6
-        length = 23 + (serial * 17) % 41
-        exp = Experiment(
-            firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
-            refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
-            tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
-            state="running", t=0, length=(100 if real else length),
-            env_id=(real_env.id if real else None), launch_state="preparing",
+        exp = create_experiment_row(
+            session, goal, project, idea=idea, slot=slot, serial=serial, real=real,
+            real_env=real_env, exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
         )
-        if repeat_total(goal) > 1:
-            if repeat_leader is not None:
-                exp.group_serial = int(repeat_leader.group_serial or repeat_leader.serial)
-                exp.repeat_index = len(repeat_members)
-            else:
-                exp.group_serial = serial
-                exp.repeat_index = 0
-        exp.idea = dict(idea) if isinstance(idea, dict) else None
-        session.add(exp)
-        exp.goal = goal
+        kind = exp.kind
         # 每个实验一个独立工作目录：平台创建并初始化（从训练工程目录复制轻量代码/配置；
         # 真实模式在远端训练环境创建并从参考工程复制）
         from app.services import workspace as workspace_svc
@@ -1891,6 +1943,14 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                     _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
                 elif ws_result is not None:
                     exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
+                    if str(ws_result.get("decision") or "") == "abort":
+                        # 实验 Agent 明确放弃：不提交训练，按准备失败收口并停止本轮派发
+                        reason = str(ws_result.get("reason") or "").strip() or "实验 Agent 放弃本次准备"
+                        abort_preparation(session, goal, exp, reason)
+                        session.commit()
+                        exps.append(exp)
+                        added += 1
+                        break
         if not real:
             exp.launch_state = "sim"
         ctx = task_prompt_context(
@@ -3368,6 +3428,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "warm": bool(exp.warm) if real else warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
         "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         "prompt_snapshot": exp.prompt_snapshot, "created_at": local_str(exp.created_at), "finished_at": local_str(exp.finished_at),
-        "mode": "real" if real else "sim", "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
+        "mode": "real" if real else "sim", "launch_state": exp.launch_state,
+        "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
         "remote_dir": exp.remote_dir,
     }

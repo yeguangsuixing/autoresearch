@@ -963,6 +963,8 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
         e for e in exps
         if e.state == "running" and e.env_id
         and (env_id is None or int(e.env_id) == int(env_id))
+        # 准备中的实验还没提交远端训练，远端目录尚未就绪，不参与轮询
+        and (e.launch_state or "") != "preparing"
     ]
     if not active:
         return False
