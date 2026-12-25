@@ -195,6 +195,37 @@ class AgentTestBody(BaseModel):
     thinking_mode: str | None = None
 
 
+class MCPHeaderBody(BaseModel):
+    name: str
+    value: str | None = ""
+
+
+class MCPServerBody(BaseModel):
+    # 校验放在服务层（mcp.validate_*），这里放宽类型以便统一返回可读的 422 提示
+    name: str | None = None
+    url: str | None = None
+    transport: str | None = "http"
+    headers: list[MCPHeaderBody] | None = None
+    enabled: bool | None = True
+    timeout_seconds: float | None = None
+
+
+class MCPServerUpdateBody(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    transport: str | None = None
+    # None / 省略 = 保留原值；[] = 清空；新数组 = 替换
+    headers: list[MCPHeaderBody] | None = None
+    enabled: bool | None = None
+    timeout_seconds: float | None = None
+
+
+class MCPProbeBody(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    headers: list[MCPHeaderBody] | None = None
+    timeout_seconds: float | None = None
+
 class PromptsBody(BaseModel):
     templates: list[str] | None = None
     role: int | None = None
@@ -612,6 +643,135 @@ def preview_prompt(body: PreviewBody, user: User = Depends(get_current_user), db
     if body.role < 0 or body.role >= len(prompts.ROLES):
         raise HTTPException(status_code=422, detail="场景编号不合法")
     return prompts.preview_prompt(db, user.id, body.role, body.system_prompt, body.template)
+
+
+# ---------- personal MCP servers（个人 Agent 设置 → MCP 接入） ----------
+def _mcp_headers(raw) -> list[dict] | None:
+    if raw is None:
+        return None
+    return [{"name": h.name, "value": h.value or ""} for h in raw]
+
+
+def _mcp_get_or_404(db: Session, user: User, server_id: int):
+    from app.models import MCPServer
+
+    server = db.get(MCPServer, server_id)
+    if server is None or server.user_id != user.id:
+        raise HTTPException(status_code=404, detail="MCP 服务器不存在")
+    return server
+
+
+@router.get("/me/mcp-servers")
+def list_mcp_servers(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """列出当前用户的 MCP 服务器（不返回任何 header 值，只返回 header_names）。"""
+    from app.models import MCPServer
+    from app.services import mcp as mcp_svc
+
+    secret = request.app.state.settings.fernet_secret
+    rows = db.scalars(select(MCPServer).where(MCPServer.user_id == user.id).order_by(MCPServer.id)).all()
+    return {"servers": [mcp_svc.server_dto(row, secret) for row in rows]}
+
+
+@router.post("/me/mcp-servers")
+def create_mcp_server(body: MCPServerBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.models import MCPServer
+    from app.services import mcp as mcp_svc
+
+    settings = request.app.state.settings
+    try:
+        name = mcp_svc.validate_name(body.name)
+        url = mcp_svc.validate_url(body.url)
+        transport = mcp_svc.validate_transport(body.transport)
+        headers = mcp_svc.validate_headers(_mcp_headers(body.headers))
+        timeout_seconds = mcp_svc.validate_timeout(body.timeout_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    server = MCPServer(
+        user_id=user.id, name=name, transport=transport, url=url,
+        headers_enc=mcp_svc.encrypt_headers(headers, settings.fernet_secret),
+        enabled=bool(body.enabled) if body.enabled is not None else True,
+        timeout_seconds=timeout_seconds,
+    )
+    db.add(server)
+    db.flush()
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="mcp.server.create",
+                    detail={"server_id": server.id, "name": name, "url": url, "header_names": [h["name"] for h in headers]}))
+    db.commit()
+    mcp_svc.invalidate(server_id=server.id)
+    return mcp_svc.server_dto(server, settings.fernet_secret)
+
+
+@router.put("/me/mcp-servers/{server_id}")
+def update_mcp_server(server_id: int, body: MCPServerUpdateBody, request: Request,
+                      user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import mcp as mcp_svc
+
+    settings = request.app.state.settings
+    server = _mcp_get_or_404(db, user, server_id)
+    try:
+        if body.name is not None:
+            server.name = mcp_svc.validate_name(body.name)
+        if body.url is not None:
+            server.url = mcp_svc.validate_url(body.url)
+        if body.transport is not None:
+            server.transport = mcp_svc.validate_transport(body.transport)
+        if body.timeout_seconds is not None:
+            server.timeout_seconds = mcp_svc.validate_timeout(body.timeout_seconds)
+        # headers: None/省略 保留原值；[] 清空；新数组替换
+        if body.headers is not None:
+            headers = mcp_svc.validate_headers(_mcp_headers(body.headers))
+            server.headers_enc = mcp_svc.encrypt_headers(headers, settings.fernet_secret)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+    if body.enabled is not None:
+        server.enabled = bool(body.enabled)
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="mcp.server.update",
+                    detail={"server_id": server.id, "name": server.name, "enabled": bool(server.enabled),
+                            "header_names": mcp_svc.header_names_of(server, settings.fernet_secret)}))
+    db.commit()
+    mcp_svc.invalidate(server_id=server.id)
+    return mcp_svc.server_dto(server, settings.fernet_secret)
+
+
+@router.delete("/me/mcp-servers/{server_id}")
+def delete_mcp_server(server_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import mcp as mcp_svc
+
+    server = _mcp_get_or_404(db, user, server_id)
+    sid = server.id
+    db.delete(server)
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="mcp.server.delete",
+                    detail={"server_id": sid, "name": server.name}))
+    db.commit()
+    mcp_svc.invalidate(server_id=sid)
+    return {"ok": True}
+
+
+@router.post("/me/mcp-servers/{server_id}/test")
+def test_mcp_server(server_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """用已保存配置执行 initialize + tools/list；连接失败也返回 200 + ok=False，方便前端展示。"""
+    from app.services import mcp as mcp_svc
+
+    server = _mcp_get_or_404(db, user, server_id)
+    result = mcp_svc.test_server(
+        server, request.app.state.settings.fernet_secret,
+        transport=getattr(request.app.state, "mcp_transport", None),
+    )
+    mcp_svc.invalidate(server_id=server.id)
+    return result
+
+
+@router.post("/me/mcp-servers/probe")
+def probe_mcp_server(body: MCPProbeBody, request: Request, user: User = Depends(get_current_user)):
+    """用临时（未保存）配置测试连接：initialize + tools/list。"""
+    from app.services import mcp as mcp_svc
+
+    return mcp_svc.probe(
+        body.name or "probe", body.url or "", headers=_mcp_headers(body.headers),
+        timeout_seconds=body.timeout_seconds, secret=request.app.state.settings.fernet_secret,
+        transport=getattr(request.app.state, "mcp_transport", None),
+    )
 
 
 # ---------- pending questions ----------

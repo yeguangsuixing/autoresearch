@@ -43,6 +43,7 @@ from app.services import (
     history_compaction,
     history_summary,
     llm_trace,
+    mcp,
     prompts,
     remote_exec,
     remote_tools,
@@ -558,6 +559,15 @@ CHAT_TOOLS = [
 ]
 
 
+def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None) -> list[dict]:
+    """协调者本轮可用工具：内置 CHAT_TOOLS + 项目属主启用的 MCP 工具（不可达服务器自动跳过）。
+
+    对话回合与平台事件触发的通知回合都走 stream_chat，使用同一份动态工具清单。
+    """
+    extra = mcp.mcp_tools_for_user(db, owner_id, secret=secret) if db is not None else []
+    return [*CHAT_TOOLS, *extra] if extra else CHAT_TOOLS
+
+
 @dataclass
 class CoordinatorEnvScopes:
     """协调者本轮可用的远端环境上下文（只含安全元信息，不含任何凭据）。"""
@@ -730,8 +740,9 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
             prompt = _system_text(prompts.system_rule(db, user.id), prompts.get_templates(db, user.id),
                                   goal.last_stop_at, limit, goal.guide)
             result["system_prompt"] = _public_prompt(prompt)
+            chat_tools = _chat_tools_for(db, goal.project.owner_id, getattr(settings, "fernet_secret", None))
             result["available_tools"] = [
-                {k: t["function"][k] for k in ("name", "description")} for t in CHAT_TOOLS
+                {k: t["function"][k] for k in ("name", "description")} for t in chat_tools
             ]
             # 上下文占用与压缩情况（与协调者本轮实际送入模型的内容同口径）
             plain = [
@@ -763,6 +774,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
                 thinking_tokens=thinking,
                 max_output=max_out,
                 budget_error=budget_error,
+                tools=chat_tools,
             )
     return result
 
@@ -1326,10 +1338,11 @@ def _context_usage(
     thinking_tokens: int = 0,
     max_output: int = 0,
     budget_error: str = "",
+    tools: list[dict] | None = None,
 ) -> dict:
     raw = {
         "system": estimate_tokens(system_text) + 64,
-        "tools": estimate_tokens(json.dumps(CHAT_TOOLS, ensure_ascii=False)),
+        "tools": estimate_tokens(json.dumps(CHAT_TOOLS if tools is None else tools, ensure_ascii=False)),
         "context": estimate_tokens(context_text),
         "summary": estimate_tokens(summary_text) if summary_text else 0,
         "messages": max(0, int(message_tokens)),
@@ -1743,7 +1756,8 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     initial_message_count = len(messages)
     stored_summary = history_compaction.load_summary(db, "coordinator", gid)
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
-    tools = CHAT_TOOLS
+    mcp_secret = getattr(settings, "fernet_secret", None)
+    tools = _chat_tools_for(db, owner_id, mcp_secret)
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -1860,7 +1874,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
                        "purpose": purpose, "created_at": call_ts}
                 _raise_if_stopped()
-                if name in coordinator_tools.FIELDS:
+                if mcp.is_mcp_tool(name):
+                    # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
+                    ok, summary, body = mcp.dispatch(db, owner_id, name, args, secret=mcp_secret)
+                elif name in coordinator_tools.FIELDS:
                     ok, summary, body = coordinator_tools.execute(
                         db, user, gid, name, args, instruction="" if pending_snapshot and pending_snapshot() else user_texts[-1],
                         settings=settings, transport=transport, stop_requested=stop_requested,

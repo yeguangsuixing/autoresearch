@@ -869,3 +869,22 @@ class LLMRequestLog(Base):
     duration_ms = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+class MCPServer(Base):
+    """用户配置的 MCP 服务器（Streamable HTTP，JSON-RPC 2.0 over HTTP POST）。
+
+    headers_enc 存 Fernet 加密后的 JSON 数组 ``[{"name": ..., "value": ...}]``，只存密文；
+    任何 DTO / 日志都不返回或记录 header 值，只返回 header_names。新表由 create_all 自动创建。
+    """
+
+    __tablename__ = "mcp_servers"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    transport = Column(String(20), nullable=False, default="http")
+    url = Column(String(1000), nullable=False)
+    headers_enc = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    timeout_seconds = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

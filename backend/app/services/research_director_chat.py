@@ -24,7 +24,7 @@ from app.core.events import bus
 from app.db.base import local_str, utcnow
 from app.models import Experiment, Goal, Project, ProjectDirectorMessage, User
 from app.providers.llm import LLMError
-from app.services import agent, chat_turns, history_compaction, llm_trace, prompts, research_director
+from app.services import agent, chat_turns, history_compaction, llm_trace, mcp, prompts, research_director
 from app.services import projects as proj_svc
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
@@ -572,6 +572,12 @@ def compact_chat(db: Session, user: User, project_id: int, settings, transport=N
     )
 
 
+def _director_tools(db: Session, owner_id: int, secret: str | None = None) -> list[dict]:
+    """研究总监本轮可用工具：内置 TOOLS + 项目属主启用的 MCP 工具（不可达的 MCP 服务器自动跳过）。"""
+    extra = mcp.mcp_tools_for_user(db, owner_id, secret=secret) if db is not None else []
+    return [*TOOLS, *extra] if extra else TOOLS
+
+
 def _owner_config(db: Session, project: Project, settings) -> tuple[dict, int, bool]:
     cfg = agent._cfg(db, project.owner_id)
     opts = agent.resolve_options(cfg, settings)
@@ -592,6 +598,7 @@ def _context_usage(
     total: int,
     configured: bool,
     thinking_tokens: int = 0,
+    tools: list[dict] | None = None,
 ) -> dict:
     max_out = int(opts.get("max_output_tokens") or 0)
     if total > 0:
@@ -603,7 +610,7 @@ def _context_usage(
     ratio = float(opts.get("compact_ratio") or 0)
     raw = {
         "system": estimate_tokens(system_text) + 64,
-        "tools": estimate_tokens(json.dumps(TOOLS, ensure_ascii=False)),
+        "tools": estimate_tokens(json.dumps(TOOLS if tools is None else tools, ensure_ascii=False)),
         "context": estimate_tokens(ctx_text),
         "summary": estimate_tokens(str(summary_msg.get("content") or "")) if summary_msg else 0,
         "messages": sum(_message_tokens(m) for m in recent),
@@ -683,6 +690,7 @@ def context_snapshot(
     usage = _context_usage(
         system_text, ctx_text, summary_msg, recent, opts=opts, total=total, configured=configured,
         thinking_tokens=thinking_tokens,
+        tools=_director_tools(db, project.owner_id, getattr(settings, "fernet_secret", None)),
     )
     return {"context": usage, "compression": compression}
 
@@ -884,7 +892,8 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
             prompt = _system_text(prompts.system_rule(db, user.id), limit)
             result["system_prompt"] = _public_prompt(prompt)
             result["available_tools"] = [
-                {k: t["function"][k] for k in ("name", "description")} for t in TOOLS
+                {k: t["function"][k] for k in ("name", "description")}
+                for t in _director_tools(db, user.id, getattr(settings, "fernet_secret", None))
             ]
     conversation = [
         {"id": m.get("id"), "role": m["role"], "content": m["content"]}
@@ -1007,7 +1016,8 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             return []
         return [str(x).strip() for x in (claim_done() or []) if str(x).strip()]
 
-    tools = TOOLS
+    mcp_secret = getattr(settings, "fernet_secret", None)
+    tools = _director_tools(db, owner_id, mcp_secret)
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -1115,7 +1125,10 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 call_ts = local_str(utcnow())
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
                        "purpose": purpose, "created_at": call_ts}
-                if name in FIELDS:
+                if mcp.is_mcp_tool(name):
+                    # MCP 工具：平台本机经 Streamable HTTP 调用用户配置的 MCP 服务器（不经过远端 SSH）
+                    ok, summary, body = mcp.dispatch(db, owner_id, name, args, secret=mcp_secret)
+                elif name in FIELDS:
                     ok, summary, body = execute(
                         db, user, project, name, args, current_goal_id=current_goal_id,
                     )

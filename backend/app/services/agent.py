@@ -52,6 +52,7 @@ from app.services import (
     experiment_trace,
     history_summary,
     llm_trace,
+    mcp,
     prompts,
     remote_exec,
     remote_ssh,
@@ -599,6 +600,14 @@ DRAFT_TOOLS = [
     *_draft_file_tools(),
     _tool_with_description(RUN_BASH_TOOL, _DRAFT_RUN_BASH_DESCRIPTION),
 ]
+
+
+def _draft_tools_for(db: Session, user_id: int, secret: str | None = None) -> list[dict]:
+    """草稿对话本轮可用工具：内置 DRAFT_TOOLS + 用户启用的 MCP 工具（不可达服务器自动跳过）。"""
+    extra = mcp.mcp_tools_for_user(db, user_id, secret=secret) if db is not None else []
+    return [*DRAFT_TOOLS, *extra] if extra else DRAFT_TOOLS
+
+
 SUBMIT_TRAINING_TOOL = {
     "type": "function",
     "function": {
@@ -689,6 +698,13 @@ WORKSPACE_TOOLS = [
     SUBMIT_TRAINING_TOOL,
     ABORT_PREPARATION_TOOL,
 ]
+
+
+def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None) -> list[dict]:
+    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具。"""
+    extra = mcp.mcp_tools_for_user(db, owner_id, secret=secret) if db is not None else []
+    return [*WORKSPACE_TOOLS, *extra] if extra else WORKSPACE_TOOLS
+
 
 WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训练环境进行，所有文件与命令工具均由平台通过 SSH 在远端环境执行）：
 - 实验工作目录（唯一可写）：{workspace}
@@ -2908,7 +2924,9 @@ def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict
     )
     raw_parts = [
         ("system", "System Prompt", estimate_tokens(_draft_system_text(db, user_id, draft)) + 64),
-        ("tools", "工具定义", estimate_tokens(json.dumps(DRAFT_TOOLS, ensure_ascii=False))),
+        ("tools", "工具定义", estimate_tokens(json.dumps(
+            _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None)), ensure_ascii=False,
+        ))),
         ("context", "项目档案上下文", estimate_tokens(json.dumps(_draft_context(db, draft), ensure_ascii=False, default=str))),
         ("summary", "压缩摘要", summary_tokens),
         ("messages", "对话消息", message_tokens),
@@ -2950,7 +2968,7 @@ def draft_context_usage(db: Session, user_id: int, draft, settings=None) -> dict
     }
 
 
-def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
+def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict, settings=None) -> int:
     """粗估一次对话请求的输入 token（未做任何裁剪），用于判断是否触发自动压缩。
 
     口径与真正发出去的请求一致：system + 项目档案上下文 + 全部历史 + 工具定义；
@@ -2962,7 +2980,9 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict) -> int:
         _draft_context(db, draft), ensure_ascii=False, default=str
     )
     messages = [{"role": "system", "content": system_text}, *history[upto:]]
-    return input_tokens_estimate(messages, DRAFT_TOOLS) + 64
+    return input_tokens_estimate(
+        messages, _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None)),
+    ) + 64
 
 
 def _disable_thinking_body(extra_body: dict | None) -> dict:
@@ -3268,6 +3288,9 @@ def draft_agent_turn(
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置（含上下文窗口）")
     client, cfg, opts = found
     context_tokens = int(opts["context_tokens"])
+    # 动态工具清单：内置草稿工具 + 草稿属主启用的 MCP 工具（单台 MCP 不可达时自动跳过）
+    mcp_secret = getattr(settings, "fernet_secret", None)
+    tools = _draft_tools_for(db, int(draft.user_id), mcp_secret)
     text = (text or "").strip()
     msgs = list(draft.messages or [])
     started = time.perf_counter()
@@ -3483,7 +3506,7 @@ def draft_agent_turn(
         )
         return rec.observer
 
-    while _draft_rough_tokens(db, user.id, draft, opts) > trigger and compacted_rounds < 3:
+    while _draft_rough_tokens(db, user.id, draft, opts, settings) > trigger and compacted_rounds < 3:
         _end_read_tx()
         try:
             folded = _compact_draft_history(
@@ -3505,7 +3528,7 @@ def draft_agent_turn(
     # ---- 3) 组装请求消息（按上下文预算裁剪历史） ----
     limit = context_budget(context_tokens, 900 + reserve)
     # 工具定义同样占用上下文：先扣掉它，再把剩余预算分配给 system / 档案上下文 / 历史
-    tools_tokens = estimate_tokens(json.dumps(DRAFT_TOOLS, ensure_ascii=False))
+    tools_tokens = estimate_tokens(json.dumps(tools, ensure_ascii=False))
     prompt_budget = max(256, limit - tools_tokens)
     system_text = clip_text(_draft_system_text(db, user.id, draft), max(256, int(prompt_budget * 0.55)))
     draft_ctx_raw = _draft_context(db, draft)
@@ -3576,22 +3599,22 @@ def draft_agent_turn(
             prompt_text = _prompt_text(messages)
             # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先尝试截断最大的工具输出一次，仍超再报错
             overflow = context_overflow_message(
-                context_tokens, input_tokens_estimate(messages, DRAFT_TOOLS), reserve,
+                context_tokens, input_tokens_estimate(messages, tools), reserve,
             )
             if overflow:
                 messages, _truncated = _recover_overflow_messages(
-                    messages, window=context_tokens, tools=DRAFT_TOOLS, output_reserve=reserve,
+                    messages, window=context_tokens, tools=tools, output_reserve=reserve,
                     log_label="草稿对话",
                 )
                 overflow = context_overflow_message(
-                    context_tokens, input_tokens_estimate(messages, DRAFT_TOOLS), reserve,
+                    context_tokens, input_tokens_estimate(messages, tools), reserve,
                 )
             if overflow:
                 raise LLMError(overflow)
             if initial_message_count is None:
                 initial_message_count = len(messages)
             prompt_segments = llm_trace.build_draft_prompt_segments(
-                messages=messages, system_text=system_text, ctx=draft_ctx_raw, tools=DRAFT_TOOLS,
+                messages=messages, system_text=system_text, ctx=draft_ctx_raw, tools=tools,
                 compaction_summary=str(draft.context_summary or ""),
                 pending_question=draft.pending_question,
                 draft_kind=str(getattr(draft, "kind", "") or ""),
@@ -3610,7 +3633,7 @@ def draft_agent_turn(
             stream_reasoning_seen = False
             try:
                 for kind, payload in client.chat_stream(
-                    messages, tools=DRAFT_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_out,
+                    messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
                     observer=recorder.observer,
                 ):
                     if kind == "reasoning":
@@ -3729,7 +3752,20 @@ def draft_agent_turn(
             args = _parse_tool_args(tc["arguments"])
             purpose = _tool_purpose(args)
             tools_used.append(name)
-            if name == "update_profile":
+            if mcp.is_mcp_tool(name):
+                # MCP 工具：平台本机经 Streamable HTTP 调用用户配置的 MCP 服务器（不经过远端 SSH）
+                yield _tool_call_event(tc, name, args, purpose)
+                ok, summary, data = mcp.dispatch(db, int(draft.user_id), name, args, secret=mcp_secret)
+                content = (summary + "\n\n" + data) if ok and data else (data or summary)
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": name,
+                    "content": content[:MAX_TOOL_OUTPUT],
+                    "ui": {"name": name, "label": "MCP 工具", "ok": ok, "summary": summary[:160], "purpose": purpose},
+                })
+                yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
+            elif name == "update_profile":
                 yield _tool_call_event(tc, name, args, purpose)
                 updates: dict = {}
                 valid_fields = set(PROFILE_FIELD_MAP.values())
@@ -4510,9 +4546,9 @@ STREAM_FLUSH_INTERVAL = 0.8
 STREAM_FLUSH_CHARS = 200
 
 
-def _workspace_rough_tokens(messages: list[dict]) -> int:
+def _workspace_rough_tokens(messages: list[dict], tools: list[dict] | None = None) -> int:
     """估算一次工作区 Agent 请求的输入 token：工具定义 JSON + 每条消息 content/tool_calls +8。"""
-    total = estimate_tokens(json.dumps(WORKSPACE_TOOLS, ensure_ascii=False))
+    total = estimate_tokens(json.dumps(WORKSPACE_TOOLS if tools is None else tools, ensure_ascii=False))
     for m in messages:
         total += estimate_tokens(str(m.get("content") or ""))
         total += estimate_tokens(json.dumps(m.get("tool_calls") or [], ensure_ascii=False))
@@ -4929,6 +4965,9 @@ def experiment_workspace_agent(
     log_base_url = str(cfg.base_url or "")
     log_provider = provider_name(log_base_url)
     log_session_factory = llm_trace.session_factory_for(db)
+    # 动态工具清单：内置工作区工具 + 项目属主启用的 MCP 工具（单台 MCP 不可达时自动跳过）
+    mcp_secret = getattr(settings, "fernet_secret", None)
+    tools = _workspace_tools_for(db, user_id, mcp_secret)
     from app.services import workspace as workspace_svc
     from app.services.sim import IDEAS, metric_names
 
@@ -5134,7 +5173,7 @@ def experiment_workspace_agent(
     base_limit, _base_error = (
         display_budget(ctx_total, PROTOCOL_OVERHEAD + max_tokens) if ctx_total > 0 else (0, "")
     )
-    tools_tokens = estimate_tokens(json.dumps(WORKSPACE_TOOLS, ensure_ascii=False))
+    tools_tokens = estimate_tokens(json.dumps(tools, ensure_ascii=False))
     prompt_room = base_limit - tools_tokens - 64 if base_limit > 0 else 0
     system_cap = min(8000, max(400, int(prompt_room * 0.6))) if prompt_room > 0 else 8000
     ctx_cap = min(4000, max(300, int(prompt_room * 0.3))) if prompt_room > 0 else 4000
@@ -5181,7 +5220,7 @@ def experiment_workspace_agent(
         }
 
     def _update_ctx(used: int | None = None) -> int:
-        u = _workspace_rough_tokens(messages) if used is None else int(used)
+        u = _workspace_rough_tokens(messages, tools) if used is None else int(used)
         experiment_trace.update_session(db, exp.id, context=_ctx_payload(u))
         return u
 
@@ -5238,7 +5277,7 @@ def experiment_workspace_agent(
             experiment_trace.update_session(
                 db,
                 exp.id,
-                context=_ctx_payload(_workspace_rough_tokens(messages)),
+                context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
                 runtime=runtime,
             )
         experiment_trace.append_event(
@@ -5291,10 +5330,10 @@ def experiment_workspace_agent(
             goal_id=goal.id,
             experiment_id=exp.id,
             model=cfg.model,
-            context=_ctx_payload(_workspace_rough_tokens(messages)),
+            context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
             system_prompt=system_text,
             user_prompt=str(messages[1]["content"]) if len(messages) > 1 else "",
-            tools=experiment_trace.tool_manifest(WORKSPACE_TOOLS),
+            tools=experiment_trace.tool_manifest(tools),
             params={
                 "temperature": opts.get("temperature"),
                 "max_output_tokens": max_tokens,
@@ -5374,10 +5413,10 @@ def experiment_workspace_agent(
             return
         force_active = force
         while _should_run_compaction(
-            ctx_total=ctx_total, trigger=trigger, rough_tokens=_workspace_rough_tokens(messages),
+            ctx_total=ctx_total, trigger=trigger, rough_tokens=_workspace_rough_tokens(messages, tools),
             compacted=compacted, force=force_active,
         ):
-            before = _workspace_rough_tokens(messages)
+            before = _workspace_rough_tokens(messages, tools)
             try:
                 state_lines = _experiment_compaction_state(
                     db, exp, goal=goal, files_changed=files_changed,
@@ -5410,7 +5449,7 @@ def experiment_workspace_agent(
             messages = new_messages
             compacted += 1
             compactions += 1
-            after = _workspace_rough_tokens(messages)
+            after = _workspace_rough_tokens(messages, tools)
             event_meta = {
                 "before_tokens": before, "after_tokens": after, "kept": kept, "folded": folded_count,
             }
@@ -5471,11 +5510,11 @@ def experiment_workspace_agent(
             # 硬校验：压缩之后仍超窗先截断最大的工具输出一次，仍超再报错、不发起模型请求
             if ctx_total > 0:
                 overflow = context_overflow_message(
-                    ctx_total, input_tokens_estimate(messages, WORKSPACE_TOOLS), _ctx_reserve(),
+                    ctx_total, input_tokens_estimate(messages, tools), _ctx_reserve(),
                 )
                 if overflow:
                     messages, truncated_count, overflow = fit_tool_messages_to_window(
-                        messages, window=ctx_total, tools=WORKSPACE_TOOLS, output_reserve=_ctx_reserve(),
+                        messages, window=ctx_total, tools=tools, output_reserve=_ctx_reserve(),
                     )
                     if truncated_count:
                         log.warning(
@@ -5502,7 +5541,7 @@ def experiment_workspace_agent(
                 task_book=str(getattr(exp, "prompt_snapshot", "") or ""),
                 history=run_history,
                 user_message=current_instruction,
-                tools=WORKSPACE_TOOLS,
+                tools=tools,
                 compaction_summary=_compaction_event_summary(messages),
                 initial_count=initial_message_count,
             )
@@ -5512,7 +5551,7 @@ def experiment_workspace_agent(
                 prompt_segments=prompt_segments, model=log_model, provider=log_provider, base_url=log_base_url,
             )
             for kind, payload in client.chat_stream(
-                messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
+                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry, observer=recorder.observer,
             ):
                 if kind == "reasoning":
@@ -5574,10 +5613,13 @@ def experiment_workspace_agent(
                     db, exp.id, "tool_call", call_id=call_id, name=name, args=trace_args, meta=trace_meta
                 )
                 remaining = remaining_context_tokens(
-                    ctx_total, messages, WORKSPACE_TOOLS, _ctx_reserve(),
+                    ctx_total, messages, tools, _ctx_reserve(),
                 )
                 output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
-                if name in ("submit_training", "abort_preparation"):
+                if mcp.is_mcp_tool(name):
+                    # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
+                    ok, note, body = mcp.dispatch(db, user_id, name, args, secret=mcp_secret)
+                elif name in ("submit_training", "abort_preparation"):
                     ok, note, payload = _preparation_decision(name, args)
                     body = ""
                     if ok and payload:
@@ -5631,7 +5673,7 @@ def experiment_workspace_agent(
             status="error",
             summary=summary,
             error=reason,
-            context=_ctx_payload(_workspace_rough_tokens(messages)),
+            context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
         )
         experiment_trace.append_event(db, exp.id, "status", content=reason, status="error")
         raise
@@ -5650,7 +5692,7 @@ def experiment_workspace_agent(
         status=final_status,
         summary=summary,
         error=error,
-        context=_ctx_payload(_workspace_rough_tokens(messages)),
+        context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
     )
     experiment_trace.append_event(
         db,
