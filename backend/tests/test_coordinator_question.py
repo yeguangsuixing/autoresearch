@@ -1,4 +1,4 @@
-"""协调者 Question Tool：ask_user 保存待回答问题、结束本轮，用户回答/新消息后清空。"""
+﻿"""协调者 Question Tool：ask_user 保存待回答问题、结束本轮，用户回答/新消息后清空。"""
 import json
 
 import httpx
@@ -76,7 +76,7 @@ def test_ask_user_saves_pending_and_ends_turn(app, client, h_admin1):
         requests.append(json.loads(request.content.decode("utf-8")))
         if len(requests) == 1:
             return _sse_response(*_sse_tools(
-                ("call_1", "read_guidance", {"purpose": "确认方向"}),
+                ("call_1", "read_plan", {"purpose": "确认计划"}),
                 ("call_2", "ask_user", ASK_ARGS),
                 text="我需要先确认两点：",
             ))
@@ -91,7 +91,7 @@ def test_ask_user_saves_pending_and_ends_turn(app, client, h_admin1):
         # 提问后不再请求模型：整轮只调用一次
         assert len(requests) == 1
         # 普通工具先执行，ask_user 放最后
-        assert [e["name"] for e in events if e["type"] == "tool_call"] == ["read_guidance", "ask_user"]
+        assert [e["name"] for e in events if e["type"] == "tool_call"] == ["read_plan", "ask_user"]
         question_ev = next(e for e in events if e["type"] == "question")
         assert [q["question"] for q in question_ev["questions"]] == ["本轮以哪个测试集为准？", "最多跑几轮？"]
         assert question_ev["purpose"] == "确认评估口径"
@@ -99,7 +99,7 @@ def test_ask_user_saves_pending_and_ends_turn(app, client, h_admin1):
         assert [q["id"] for q in done["pending_question"]["questions"]] == ["q1", "q2"]
         assert done["pending_question"]["created_at"]
         assert done["message"]["content"] == "我需要先确认两点："
-        assert [t["name"] for t in done["message"]["tools"]] == ["read_guidance", "ask_user"]
+        assert [t["name"] for t in done["message"]["tools"]] == ["read_plan", "ask_user"]
 
         with app.state.session_factory() as db:
             goal = db.get(Goal, gid)
@@ -113,7 +113,7 @@ def test_ask_user_saves_pending_and_ends_turn(app, client, h_admin1):
             ).all()
             assert [m.role for m in msgs] == ["user", "assistant"]
             assert msgs[-1].content == "我需要先确认两点："
-            assert [t["name"] for t in msgs[-1].tools] == ["read_guidance", "ask_user"]
+            assert [t["name"] for t in msgs[-1].tools] == ["read_plan", "ask_user"]
             run = db.scalar(
                 select(AgentRun).where(AgentRun.goal_id == gid, AgentRun.kind == "chat").order_by(AgentRun.id.desc())
             )
@@ -136,7 +136,7 @@ def test_tools_after_ask_user_not_executed(app, client, h_admin1):
             # ask_user 写在最前，后面还有普通工具与第二个 ask_user：后两者都不应执行
             return _sse_response(*_sse_tools(
                 ("call_1", "ask_user", ASK_ARGS),
-                ("call_2", "write_guidance", {"purpose": "改为新方向", "guide": "改用强增强"}),
+                ("call_2", "read_plan", {"purpose": "读取当前计划"}),
                 ("call_3", "ask_user", {"purpose": "再问一次", "questions": [{"question": "还有吗？"}]}),
             ))
         return _sse_response(*_sse_text("不该走到这里"))
@@ -145,11 +145,11 @@ def test_tools_after_ask_user_not_executed(app, client, h_admin1):
     try:
         events, _owner = _stream(app, gid)
         assert len(requests) == 1
-        assert [e["name"] for e in events if e["type"] == "tool_call"] == ["write_guidance", "ask_user"]
+        assert [e["name"] for e in events if e["type"] == "tool_call"] == ["read_plan", "ask_user"]
         assert [e["type"] for e in events].count("question") == 1
         with app.state.session_factory() as db:
             goal = db.get(Goal, gid)
-            assert goal.guide == "改用强增强"
+            assert goal.guide in (None, "")
             assert goal.pending_question["purpose"] == "确认评估口径"
     finally:
         app.state.llm_agents_enabled = False

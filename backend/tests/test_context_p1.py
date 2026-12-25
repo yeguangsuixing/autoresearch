@@ -1,4 +1,4 @@
-"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
+﻿"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
 
 from __future__ import annotations
 
@@ -607,7 +607,7 @@ def test_coordinator_tool_output_dynamically_clipped(app, client, h_admin1, monk
         main_calls.append(body)
         build_plan["n"] += 1
         if build_plan["n"] == 1:
-            return _sse_response(*_sse_tools(("c1", "read_guidance", {"purpose": "读取指导"})))
+            return _sse_response(*_sse_tools(("c1", "read_plan", {"purpose": "读取指导"})))
         return _sse_response(*_sse_text("已读取。"))
 
     app.state.settings.llm_agents_enabled = True

@@ -5,6 +5,7 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  GoalDetail,
   LlmRequestsResult,
   PendingQuestionsResult,
   Project,
@@ -262,6 +263,14 @@ export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
 }
 
+/** 人工干预目标：当前用于用户在目标详情页编辑人工指导（guidance），返回最新目标详情 */
+export function interveneGoal(
+  goalId: number,
+  payload: { action: string; guide?: string; experiment_ids?: number[]; reason?: string; freeze?: boolean },
+): Promise<GoalDetail> {
+  return api.post<GoalDetail>(`/goals/${goalId}/interventions`, payload)
+}
+
 /* ---------- 对话导出 Markdown API（协调者 / 研究总监） ---------- */
 
 /** 导出目标协调者对话为 Markdown（仅目标属主 / 有权限者） */
@@ -304,6 +313,26 @@ export function getCoordinatorLlmRequests(
   if (params.kind) qs.set('kind', params.kind)
   const query = qs.toString()
   return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
+}
+
+/* ---------- 研究总监 LLM 请求记录 API ---------- */
+
+/**
+ * 查询项目研究总监（模型训练专家）对话的 LLM 请求记录。
+ * - messageId：某条消息对应的全部请求（用户消息按该轮；助手消息按 turn_id）
+ * - latest：最近一轮/进行中的请求（用于流式气泡）
+ * - kind：按请求类型筛选（如 chat / compaction）
+ */
+export function getDirectorLlmRequests(
+  projectId: number,
+  params: { messageId?: number; latest?: boolean; kind?: string } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  if (params.kind) qs.set('kind', params.kind)
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(`/projects/${projectId}/director/llm-requests${query ? '?' + query : ''}`)
 }
 
 /* ---------- 实验 Agent LLM 请求记录 API ---------- */

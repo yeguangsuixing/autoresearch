@@ -450,7 +450,7 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
         b for s in report["sections"] if s["key"] == "hypothesis" for b in s["blocks"] if b["type"] == "md"
     ]
     titles = {b.get("title") for b in md_blocks}
-    assert {"人工指导"} <= titles, md_blocks
+    assert {"约束限制"} <= titles, md_blocks
     # 本轮假设同样按 Markdown 渲染（保留原文，不在块内拼前缀）
     assert "本轮假设（协调者派发记录）" in titles, md_blocks
     hyp_md = next(b for b in md_blocks if b.get("title") == "本轮假设（协调者派发记录）")
@@ -496,7 +496,7 @@ def _snapshot_with_context(ctx: dict) -> str:
 def _guide_md_block(report: dict) -> dict:
     return next(
         b for s in report["sections"] if s["key"] == "hypothesis"
-        for b in s["blocks"] if b["type"] == "md" and b.get("title") == "人工指导"
+        for b in s["blocks"] if b["type"] == "md" and b.get("title") == "约束限制"
     )
 
 
@@ -505,9 +505,9 @@ def _direction_guide_kv(report: dict) -> str:
         for b in s["blocks"]:
             if b["type"] == "kv":
                 for row in b.get("rows", []):
-                    if row and row[0] == "方向指导":
+                    if row and row[0] == "约束限制":
                         return row[1]
-    raise AssertionError("复核结论缺少方向指导")
+    raise AssertionError("复核结论缺少约束限制")
 
 
 def test_real_report_guide_uses_dispatch_snapshot_not_current_goal(client, h_admin1, app):

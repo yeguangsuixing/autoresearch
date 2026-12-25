@@ -108,12 +108,26 @@
 
     <details v-if="goal.guide" class="draft-banner guide-md goal-guide" data-testid="goal-guide">
       <summary class="goal-guide-summary">
-        <b>方向指导</b>
+        <b>约束限制</b>
         <span class="goal-guide-preview" data-testid="goal-guide-preview">{{ guidePreview }}</span>
         <span class="goal-guide-more"><span class="when-closed">展开全文 ▾</span><span class="when-open">收起 ▴</span></span>
+        <button
+          v-if="goal.mine"
+          type="button"
+          class="small goal-guide-edit"
+          data-testid="goal-guide-edit"
+          @click.prevent.stop="openGuideDialog"
+        >编辑</button>
       </summary>
+      <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。</div>
       <div class="guide-md-body" data-testid="goal-guide-body" v-html="renderMarkdown(goal.guide)" />
     </details>
+    <div v-else class="draft-banner goal-guide-empty" data-testid="goal-guide-empty">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 8px">
+        <span><b>约束限制</b>　<small class="muted">尚未设置约束限制；设置后会作为硬性要求直接进入协调者与实验 Agent 的 system prompt，冲突的实验方向不会派发。</small></span>
+        <button v-if="goal.mine" type="button" class="small" data-testid="goal-guide-edit" @click="openGuideDialog">设置约束限制</button>
+      </div>
+    </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
     <div id="goal-overview" class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
@@ -125,6 +139,29 @@
       <div><small>正在运行</small><b data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</b></div>
       <div><small>刷新最佳</small><b>{{ goal.refresh_count }}</b></div>
     </div>
+
+    <section class="panel goal-plan-panel" data-testid="goal-plan-card">
+      <div class="row" style="justify-content: space-between; align-items: baseline; gap: 8px">
+        <b>◈ 协调者计划</b>
+        <small v-if="latestPlan" class="muted" data-testid="goal-plan-meta">{{ planMeta }}</small>
+      </div>
+      <template v-if="latestPlan">
+        <p class="goal-plan-summary" data-testid="goal-plan-summary">{{ planSummary || '（协调者未填写计划摘要）' }}</p>
+        <details v-if="planIdeas.length" class="goal-plan-ideas" data-testid="goal-plan-ideas">
+          <summary>候选方向（{{ planIdeas.length }}）</summary>
+          <ul>
+            <li v-for="(idea, i) in planIdeas" :key="i" data-testid="goal-plan-idea">
+              <b>{{ idea.title }}</b><span v-if="idea.change && idea.change !== idea.title">：{{ idea.change }}</span>
+            </li>
+          </ul>
+        </details>
+        <div v-if="planNextSteps.length" class="goal-plan-next" data-testid="goal-plan-next">
+          <small class="muted">下一步</small>
+          <ol><li v-for="(step, i) in planNextSteps" :key="i">{{ step }}</li></ol>
+        </div>
+      </template>
+      <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
+    </section>
 
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
@@ -1230,6 +1267,33 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
+      <p class="muted" style="margin-top: 0">
+        约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。
+      </p>
+      <label>
+        约束限制（1–2000 字）
+        <textarea
+          v-model="guideDraft"
+          rows="8"
+          maxlength="2000"
+          data-testid="goal-guide-input"
+          placeholder="例如：优先验证数据增强；不要修改测试集；学习率不超过 1e-3。"
+        />
+      </label>
+      <div class="row" style="justify-content: space-between; align-items: center">
+        <small class="muted" data-testid="goal-guide-count">{{ guideDraft.trim().length }}/2000</small>
+        <small v-if="!goalGuideValid" class="muted">请填写 1–2000 字</small>
+      </div>
+      <p v-if="guideError" class="failure-box" role="alert" data-testid="goal-guide-error">{{ guideError }}</p>
+      <div class="row" style="justify-content: flex-end">
+        <button type="button" class="small" data-testid="goal-guide-cancel" @click="guideOpen = false">取消</button>
+        <button type="button" class="primary" data-testid="goal-guide-save" :disabled="guideSaving || !goalGuideValid" @click="saveGuide">
+          {{ guideSaving ? '保存中…' : '保存' }}
+        </button>
+      </div>
+    </el-dialog>
+
     <LlmRequestDialog
       v-model="llmDialogOpen"
       :title="llmDialogTitle"
@@ -1289,8 +1353,8 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
-import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
+import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
@@ -2435,6 +2499,45 @@ const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
 const baselineOpen = ref(false)
+
+/* ---------- 方向指导编辑（仅目标属主；后端不接受空指导） ---------- */
+const guideOpen = ref(false)
+const guideDraft = ref('')
+const guideSaving = ref(false)
+const guideError = ref('')
+const goalGuideValid = computed(() => {
+  const n = guideDraft.value.trim().length
+  return n >= 1 && n <= 2000
+})
+
+function openGuideDialog() {
+  guideDraft.value = String(goal.value?.guide || '')
+  guideError.value = ''
+  guideOpen.value = true
+}
+
+async function saveGuide() {
+  if (!goal.value || guideSaving.value) return
+  const text = guideDraft.value.trim()
+  if (!text || text.length > 2000) {
+    guideError.value = '约束限制需为 1–2000 字'
+    return
+  }
+  guideSaving.value = true
+  guideError.value = ''
+  try {
+    const res = await interveneGoal(goal.value.id, { action: 'guidance', guide: text })
+    if (goal.value?.id === res.id) goal.value = res
+    guideOpen.value = false
+    ElMessage.success('约束限制已更新，将作为硬约束生效')
+  } catch (e) {
+    guideError.value = errText(e)
+    ElMessage.error(guideError.value)
+  } finally {
+    guideSaving.value = false
+  }
+}
+
 /** 项目详情（用于目标修订回填真实字段：resource_options / metric_defs / task_type 等） */
 const projectDetail = ref<Project | null>(null)
 let timer: number | undefined
@@ -2676,6 +2779,19 @@ const guidePreview = computed(() => {
     .replace(/\s+/g, ' ')
     .trim()
   return text.length > 80 ? text.slice(0, 80) + '…' : text
+})
+
+/* ---------- 协调者计划（只读；write_plan 通过 goal.plan 事件触发刷新） ---------- */
+const latestPlan = computed(() => goal.value?.latest_plan || null)
+const planResult = computed(() => (latestPlan.value?.result || {}) as Partial<AgentPlan>)
+const planSummary = computed(() => String(planResult.value.summary || ''))
+const planIdeas = computed(() => (Array.isArray(planResult.value.ideas) ? planResult.value.ideas : []))
+const planNextSteps = computed(() => (Array.isArray(planResult.value.next_steps) ? planResult.value.next_steps : []))
+const planMeta = computed(() => {
+  const p = latestPlan.value
+  if (!p) return ''
+  const at = p.created_at ? fmtDateTime(p.created_at) : ''
+  return [at ? `更新于 ${at}` : '', p.model ? `模型 ${p.model}` : ''].filter(Boolean).join(' · ')
 })
 
 /* ---------- 协调事件：筛选与按实验分组 ---------- */
@@ -3850,7 +3966,7 @@ function onEvent(ev: Event) {
 onMounted(() => {
   init()
   timer = window.setInterval(() => {
-    if (!document.hidden && !reportOpen.value && !agentOpen.value && !subagentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value) {
+    if (!document.hidden && !reportOpen.value && !agentOpen.value && !subagentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value && !guideOpen.value) {
       loadGoal()
       loadGraph()
     }
@@ -4075,8 +4191,18 @@ async function confirmTerminate() {
 .director-entry b { font-size: 14px; }
 [id^="goal-"] { scroll-margin-top: 70px; }
 
-/* 方向指导折叠 */
+/* 方向指导折叠与编辑 */
+.goal-guide-edit { flex: 0 0 auto; }
+.goal-guide-empty { display: block; padding: 9px 13px; }
+.goal-plan-panel { margin-top: 10px; }
+.goal-plan-summary { margin: 8px 0 6px; color: #2c4a70; white-space: pre-wrap; }
+.goal-plan-ideas > summary { cursor: pointer; color: #32588c; font-size: 12.5px; }
+.goal-plan-ideas ul, .goal-plan-next ol { margin: 6px 0 0; padding-left: 20px; color: #395576; }
+.goal-plan-ideas li, .goal-plan-next li { margin: 3px 0; }
+.goal-plan-next { margin-top: 8px; }
+
 .goal-guide { display: block; padding: 9px 13px; }
+.goal-guide-hint { margin: 5px 0 7px; font-size: 12px; color: #6b7c93; line-height: 1.55; }
 .goal-guide > summary {
   display: flex;
   align-items: center;

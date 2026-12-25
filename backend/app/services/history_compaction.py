@@ -281,7 +281,8 @@ def _render_lines(messages: list[dict]) -> str:
 
 
 def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: str,
-                     *, history_budget: int, status_hint: str = "", pending_note: str = "") -> str:
+                     *, history_budget: int, status_hint: str = "", pending_note: str = "",
+                     observer=None) -> str:
     """调用关闭思考的同一模型生成滚动摘要；失败抛异常由调用方回退确定性摘录。"""
     from app.services.agent import _compaction_client
 
@@ -325,10 +326,22 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
     piece = clip_text(_render_lines(older), room, keep_tail=True)
     prompt = head + pending_block + prev_block + "【需要压缩的对话】\n" + piece
     compaction_llm = _compaction_client(llm, opts.get("compact_model"))
+    observer_owner = getattr(observer, "__self__", None) if observer is not None else None
+    if observer_owner is not None and hasattr(observer_owner, "set_prompt_segments"):
+        try:
+            from app.services import llm_trace
+
+            observer_owner.set_prompt_segments(llm_trace.build_rolling_compaction_prompt_segments(
+                system_text=COMPACT_SYSTEM, prompt=prompt, prev_summary=prev_summary,
+                older_text=_render_lines(older),
+            ))
+        except Exception:  # noqa: BLE001 来源说明构造失败不影响压缩请求
+            pass
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
         max_tokens=budget,
+        observer=observer,
     )
     summary = str(res.get("content") or "").strip()
     if not summary:
@@ -352,6 +365,7 @@ def compact_rolling(
     allow_llm: bool = True,
     status_hint: str = "",
     pending_note: str = "",
+    observer=None,
 ) -> tuple[list[dict], dict]:
     """按预算折叠较早对话：优先复用持久化摘要，有新增 older 消息时 LLM 滚动合并。
 
@@ -411,6 +425,7 @@ def compact_rolling(
             summary_body = generate_summary(
                 client, opts, new_older, prev_summary,
                 history_budget=budget, status_hint=status_hint, pending_note=pending_note,
+                observer=observer,
             )
             if pending_note:
                 # 确定性追加待答问题原文，避免模型摘要改写或遗漏

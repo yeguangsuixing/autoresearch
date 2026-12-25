@@ -1,4 +1,4 @@
-"""对话持久化与重启续跑测试：事件日志、崩溃对账、自动续跑、排队状态。"""
+﻿"""对话持久化与重启续跑测试：事件日志、崩溃对账、自动续跑、排队状态。"""
 
 import json
 import time
@@ -126,7 +126,7 @@ def test_coordinator_turn_events_replay_reasoning_text_tool_order(client, h_admi
             return _sse_response(
                 _sse_reasoning("先读指导。"),
                 *_sse_text("正在查看。", pieces=1),
-                *_sse_tool("read_guidance", {"purpose": "读取人工指导"}, call_id="ev1"),
+                *_sse_tool("read_plan", {"purpose": "读取人工指导"}, call_id="ev1"),
             )
         return _sse_response(*_sse_text("查看完成。"))
 
@@ -147,7 +147,7 @@ def test_coordinator_turn_events_replay_reasoning_text_tool_order(client, h_admi
     reasoning = next(e for e in replayed if e["type"] == "reasoning")
     assert reasoning["delta"] == "先读指导。"
     tool_call = next(e for e in replayed if e["type"] == "tool_call")
-    assert tool_call["name"] == "read_guidance" and tool_call["id"] == "ev1"
+    assert tool_call["name"] == "read_plan" and tool_call["id"] == "ev1"
     tool_result = next(e for e in replayed if e["type"] == "tool_result")
     assert tool_result["ok"] is True
 
@@ -163,7 +163,7 @@ def test_crash_turn_reconcile_keeps_user_message_and_events(app, client, h_admin
             "type": "text", "text": "已经想了一半", "created_at": local_str(utcnow()),
         })
         chat_turns.append_event(app.state.session_factory, turn.id, {
-            "type": "tool_call", "id": "crash1", "name": "read_guidance",
+            "type": "tool_call", "id": "crash1", "name": "read_plan",
             "arguments": {"purpose": "读取"}, "created_at": local_str(utcnow()),
         })
     interrupted = chat_turns.reconcile_on_startup(app.state.session_factory)
@@ -194,11 +194,11 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
             "type": "reasoning", "text": "先看指导", "created_at": local_str(utcnow()),
         })
         chat_turns.append_event(app.state.session_factory, turn.id, {
-            "type": "tool_call", "id": "prev1", "name": "read_guidance",
+            "type": "tool_call", "id": "prev1", "name": "read_plan",
             "arguments": {"purpose": "读取人工指导"}, "created_at": local_str(utcnow()),
         })
         chat_turns.append_event(app.state.session_factory, turn.id, {
-            "type": "tool_result", "id": "prev1", "name": "read_guidance", "ok": True,
+            "type": "tool_result", "id": "prev1", "name": "read_plan", "ok": True,
             "summary": "已读取指导", "purpose": "读取人工指导", "args": {"purpose": "读取人工指导"},
             "output": "人工指导内容", "created_at": local_str(utcnow()),
         })
@@ -211,7 +211,7 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
         msgs = body["messages"]
         assistant = next(m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls"))
         assert assistant["tool_calls"][0]["id"] == "prev1"
-        assert assistant["tool_calls"][0]["function"]["name"] == "read_guidance"
+        assert assistant["tool_calls"][0]["function"]["name"] == "read_plan"
         tool = next(m for m in msgs if m.get("role") == "tool" and m.get("tool_call_id") == "prev1")
         assert "人工指导内容" in tool["content"]
         assert sum(1 for m in msgs if m.get("role") == "user" and m.get("content") == "继续完成分析") == 1
@@ -235,7 +235,7 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
         ).all())
         assert [m.content for m in users] == ["继续完成分析"]
         assert [m.content for m in assistants] == ["续跑完成。"]
-        assert assistants[0].tools and assistants[0].tools[0]["name"] == "read_guidance"
+        assert assistants[0].tools and assistants[0].tools[0]["name"] == "read_plan"
 
 
 def test_reconnect_after_restart_replays_resumed_and_events(client, h_admin1, app):

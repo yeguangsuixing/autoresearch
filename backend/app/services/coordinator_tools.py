@@ -97,8 +97,6 @@ TOOLS = [
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
-    _tool("read_guidance", "只读读取当前目标的方向指导（人工指导原文），不修改指导", {}),
-    _tool("write_guidance", "更新当前目标的方向指导，不停止实验", {"guide": TEXT}, ["guide"]),
     _tool("read_strategy", "只读读取项目模型训练专家最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
     _tool("read_plan", "读取当前目标的研究计划（协调者自己维护；与只读的研究战略分开）", {}),
     _tool(
@@ -637,25 +635,6 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             return _stop(db, user, goal_id, args, instruction, settings, transport)
         if name == "release_slot":
             return _release_slot(db, user, goal_id, args, instruction)
-        if name == "read_guidance":
-            guide = goal.guide or ""
-            summary = f"已读取方向指导（{len(guide)} 字）" if guide else "当前目标尚未设置方向指导"
-            return True, summary, json.dumps({"guide": guide}, ensure_ascii=False)
-        if name == "write_guidance":
-            guide = args.get("guide")
-            if not isinstance(guide, str) or not 0 < len(guide.strip()) <= 2000:
-                raise ValueError("指导须为 1 至 2000 字")
-            goals.intervene(db, user, goal_id, {"action": "guidance", "guide": guide})
-            from app.services import ops as ops_svc
-
-            ops_svc.record_event(
-                db, category="dispatch", action="coordinator.write_guidance", status="ok", actor="coordinator",
-                firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-                summary=f"协调者更新方向指导（{len(guide.strip())} 字）",
-                detail={"goal_id": goal.id, "chars": len(guide.strip())},
-            )
-            db.commit()
-            return True, "已更新方向指导", ""
         if name == "write_plan":
             from app.services import agent as agent_svc
 
@@ -706,7 +685,9 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 summary=f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）",
                 detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"])},
             )
+            firm_id = goal.firm_id
             db.commit()
+            goals._publish(firm_id, "goal.plan", goal.id)
             return (
                 True,
                 f"计划已更新（{len(plan['ideas'])} 条候选方向）",

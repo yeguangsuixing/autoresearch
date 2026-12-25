@@ -35,7 +35,18 @@ KINDS = ("draft", "coordinator", "director")
 TERMINAL_STATUSES = ("done", "error", "stopped")
 STREAM_FLUSH_SECONDS = 0.8
 STREAM_FLUSH_CHARS = 200
-RESUME_HINT = "服务重启导致上一轮中断，请基于已完成的工具结果继续完成任务，不要重复已执行的操作。"
+DISPATCH_TOOLS = frozenset({"start_experiment"})
+INTERRUPTED_TOOL_OUTPUT = "（服务重启导致该工具执行中断，未得到结果；如仍需要请重新调用）"
+DISPATCH_INTERRUPTED_TOOL_OUTPUT = (
+    "（服务重启导致该工具执行中断，平台无法确认是否已经派发；"
+    "请先调用 get_experiments 核实当前在途实验与序号，确认没有派发后再重试 start_experiment，"
+    "不要盲目重复派发）"
+)
+RESUME_HINT = (
+    "服务重启导致上一轮中断，请基于已完成的工具结果继续完成任务，不要重复已执行的操作。"
+    "若中断的是派发类工具（如 start_experiment），平台无法确认是否已经派发，"
+    "请先核实（例如调用 get_experiments）再决定是否重试，不要盲目重复派发。"
+)
 
 _seq_lock = threading.RLock()
 
@@ -128,9 +139,10 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
     同一目标只允许一个 running 轮次：发现遗留的 running 轮次先标记为 interrupted，
     避免进程崩溃后旧状态永久阻塞新消息。
 
-    edit_message_id（coordinator / draft）：编辑最后一条用户消息并重跑——不插入新用户消息，
+    edit_message_id（coordinator / director / draft）：编辑最后一条用户消息并重跑——不插入新用户消息，
     复用该消息并以它的 id 作为本轮 user_message_id。
     - coordinator：GoalChatMessage 主键 id，更新内容与状态；
+    - director：ProjectDirectorMessage 主键 id，更新内容与状态；
     - draft：``ConversationDraft.messages`` JSON 列表中的 0 基下标（仅 role=user 的消息可编辑），
       更新该消息的 content 并去掉旧的 status 标记。普通（非编辑）草稿回合不在此插入消息，
       user_message_id 由 draft_agent_turn 追加用户消息后回填（``set_turn_message_id``）。
@@ -184,13 +196,24 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                     db.flush()
                     message_id = msg.id
             elif kind == "director":
-                msg = ProjectDirectorMessage(
-                    firm_id=firm_id, project_id=target_id, user_id=user_id or target.owner_id,
-                    role="user", content=text or "", status="running",
-                )
-                db.add(msg)
-                db.flush()
-                message_id = msg.id
+                if edit_message_id is not None:
+                    msg = db.get(ProjectDirectorMessage, edit_message_id)
+                    if msg is None or msg.project_id != target_id or msg.role != "user":
+                        raise ValueError(f"chat message {edit_message_id} not editable")
+                    if text:
+                        msg.content = text
+                    else:
+                        turn_text = msg.content or ""
+                    msg.status = "running"
+                    message_id = msg.id
+                else:
+                    msg = ProjectDirectorMessage(
+                        firm_id=firm_id, project_id=target_id, user_id=user_id or target.owner_id,
+                        role="user", content=text or "", status="running",
+                    )
+                    db.add(msg)
+                    db.flush()
+                    message_id = msg.id
             elif kind == "draft":
                 if edit_message_id is not None:
                     msgs = list(target.messages or [])
@@ -776,7 +799,9 @@ def _resume_blocks(events: list[dict]) -> tuple[list[dict], list[dict]]:
 def _tool_output(block: dict, call: dict) -> str:
     result = (block.get("results") or {}).get(call["id"])
     if result is None:
-        return "（服务重启导致该工具执行中断，未得到结果；如仍需要请重新调用）"
+        if call.get("name") in DISPATCH_TOOLS:
+            return DISPATCH_INTERRUPTED_TOOL_OUTPUT
+        return INTERRUPTED_TOOL_OUTPUT
     output = str(result.get("output") or "")
     summary = str(result.get("summary") or "")
     return (summary + "\n\n" + output) if output else (summary or "（工具没有返回内容）")

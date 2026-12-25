@@ -256,6 +256,13 @@ class RequestRecorder:
 
         self._write(write)
 
+    def set_prompt_segments(self, prompt_segments) -> None:
+        """在请求真正发出前补充/更新提示词分段（如压缩请求在构造摘要提示词后才可知）。"""
+        try:
+            self.prompt_segments = _jsonable(prompt_segments or [])
+        except Exception:  # noqa: BLE001
+            pass
+
     def observer(self, event: str, data: dict) -> None:
         """LLMClient 观测回调入口；内部任何异常都不外抛。"""
         try:
@@ -414,7 +421,7 @@ def latest_turn_requests(db, *, scope_type: str, scope_id: int, kind: str = "cha
 # ---------- 提示词分段出处 ----------
 COORDINATOR_CONTEXT_SECTIONS = [
     ("goal", "目标信息", "目标", "来自目标的最新状态信息"),
-    ("guidance", "方向指导（人工指导）", None, "来自目标的方向指导"),
+    ("guidance", "约束限制", None, "来自目标的约束限制"),
     ("strategy", "研究战略（模型训练专家，只读）", "模型训练专家战略", "项目级模型训练专家生成的研究战略（只读）"),
     ("plan", "本目标计划（协调者维护）", "本目标计划", "协调者维护的本目标计划"),
     ("in_progress", "在途实验", "在途实验", "当前正在运行的实验"),
@@ -559,8 +566,8 @@ BRIEF_CONTEXT_LABELS = {
     "项目类型": ("project_type", "项目类型"),
     "目标条件": ("conditions", "目标条件"),
     "测试集类型": ("test_kinds", "测试集类型"),
-    "方向指导": ("guidance", "方向指导（人工指导）"),
-    "人工指导": ("guidance", "方向指导（人工指导）"),
+    "约束限制": ("guidance", "约束限制"),
+    "人工指导": ("guidance", "约束限制"),
     "研究战略": ("strategy", "研究战略（模型训练专家，只读）"),
     "模型训练专家战略": ("strategy", "研究战略（模型训练专家，只读）"),
     "本计划": ("plan", "本目标计划（协调者维护）"),
@@ -755,6 +762,156 @@ def build_experiment_agent_compaction_segments(
         "history", "待压缩的执行过程", "history", None,
         _clip_text("\n".join(folded)) if folded else EMPTY_SEGMENT_TEXT, not folded,
         f"共 {len(folded)} 条被折叠的较早消息",
+    ))
+    return segments
+
+
+# ---------- 项目研究总监（project director）对话 ----------
+DIRECTOR_CONTEXT_SECTIONS = [
+    ("project", "项目信息", "项目", "项目名称"),
+    ("research_task", "研究任务", "研究任务", "项目的研究任务描述"),
+    ("domain", "研究领域", "领域", "项目所属领域"),
+    ("directions", "可选方向", "可选方向", "该领域可选的实验方向"),
+    ("project_profile", "项目档案", "项目档案", "项目档案信息"),
+    ("goal_count", "目标数", "目标数", "项目包含的研究目标数量"),
+    ("goals", "目标详情（含历史总结/方向台账/停滞统计）", "目标", "项目全部目标的详情与最新状态"),
+    ("prev_strategy_digest", "上一版战略摘要", "上一版战略摘要", "当前查看目标上一版研究战略摘要"),
+    ("goal_summaries", "目标摘要", "目标摘要", "项目全部目标的简要摘要（状态、指标、停滞统计等）"),
+    ("goal_stagnation", "目标停滞统计", "目标停滞统计", "各目标的停滞统计数据"),
+    ("current_goal", "当前查看目标", "当前查看目标", "用户当前在目标详情页查看的目标（未查看时为空）"),
+    ("latest_strategy", "最新研究战略", "最新研究战略", "当前查看目标的最新研究战略（未查看目标时为空）"),
+    ("director_dialogue_note", "模型训练专家对话说明", "模型训练专家对话说明", "对话场景说明（项目级共享、当前目标与工具使用约定）"),
+]
+_DIRECTOR_HANDLED_KEYS = {src for _key, _label, src, _note in DIRECTOR_CONTEXT_SECTIONS}
+
+
+def build_director_prompt_segments(
+    *, messages: list[dict], system_text: str, ctx: dict | None, tools=None, history=None,
+    compaction_summary: str = "", initial_count: int | None = None,
+) -> list[dict]:
+    """构造项目研究总监（模型训练专家）本轮提示词各部分的来源说明。
+
+    - ``system_prompt``：个人 Agent 系统规则 + 研究总监角色规则。
+    - ``context``：项目级状态快照（项目信息、全部目标详情/摘要/停滞统计、当前查看目标、最新研究战略等）。
+    - ``compaction_summary``：滚动压缩摘要（较早对话被折叠后的摘要消息，未压缩时为空）。
+    - ``history``：本轮之前保留的历史对话消息（见请求体 messages）。
+    - ``user_message``：用户在界面输入的本轮消息。
+    - ``tools``：研究总监可调用的工具定义清单。
+    - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
+    """
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
+        _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
+        not system_text.strip(), "来自个人 Agent 设置的系统规则与项目研究总监角色说明",
+    ))
+
+    for key, label, src_key, note in DIRECTOR_CONTEXT_SECTIONS:
+        value = ctx.get(src_key)
+        empty = _is_empty_value(value)
+        segments.append(_segment(
+            key, label, "context", 1, _clip_text(_pretty_json(value)), empty, note,
+        ))
+
+    remaining = {k: v for k, v in ctx.items() if k not in _DIRECTOR_HANDLED_KEYS}
+    if remaining:
+        segments.append(_segment(
+            "context_other", "其他上下文", "context", 1,
+            _clip_text(_pretty_json(remaining)),
+            _is_empty_value(remaining), "上下文中未归类的其余字段",
+        ))
+
+    summary_text = str(compaction_summary or "").strip()
+    segments.append(_segment(
+        "compaction_summary", "历史对话压缩摘要", "compaction", None,
+        _clip_text(summary_text) if summary_text else EMPTY_SEGMENT_TEXT, not summary_text,
+        "较早对话已被压缩为摘要（见请求体 messages 中的摘要消息）",
+    ))
+
+    history_list = [m for m in (history or []) if isinstance(m, dict)]
+    history_lines: list[str] = []
+    for msg in history_list:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        if len(content) > 500:
+            content = content[:500] + "…"
+        history_lines.append(f"{role}: {content}")
+    segments.append(_segment(
+        "history", "历史对话", "history", None,
+        _clip_text("\n".join(history_lines)) if history_lines else EMPTY_SEGMENT_TEXT,
+        not history_lines, f"共 {len(history_list)} 条历史消息，见请求体 messages",
+    ))
+
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
+    user_index = None
+    user_text = ""
+    for idx in range(len(msg_list) - 1, -1, -1):
+        if str(msg_list[idx].get("role") or "") == "user":
+            user_index = idx
+            user_text = str(msg_list[idx].get("content") or "")
+            break
+    segments.append(_segment(
+        "user_message", "本轮用户消息", "user", user_index, user_text,
+        not user_text.strip(), "用户在界面输入的本轮消息",
+    ))
+
+    tool_lines = _tool_summary_lines(tools)
+    segments.append(_segment(
+        "tools", "Tool 定义", "tools", None,
+        _clip_text("\n".join(tool_lines)) if tool_lines else EMPTY_SEGMENT_TEXT,
+        not tool_lines, f"共 {len(tool_lines)} 个工具，完整 JSON Schema 见请求体 tools",
+    ))
+
+    if initial_count is not None and len(msg_list) > int(initial_count):
+        appended = [
+            m for m in msg_list[int(initial_count):] if str(m.get("role") or "") == "tool"
+        ]
+        if appended:
+            result_lines: list[str] = []
+            for msg in appended:
+                name = str(msg.get("name") or "tool")
+                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                if len(content) > 600:
+                    content = content[:600] + "…"
+                result_lines.append(f"- {name}: {content}")
+            segments.append(_segment(
+                "tool_results", "本轮工具调用与返回", "tool_results", None,
+                _clip_text("\n".join(result_lines)), False,
+                f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
+            ))
+    return segments
+
+
+def build_rolling_compaction_prompt_segments(
+    *, system_text: str, prompt: str, prev_summary: str = "", older_text: str = "",
+) -> list[dict]:
+    """构造对话滚动摘要（compaction）请求的提示词来源说明。"""
+    segments: list[dict] = []
+    sys_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（压缩摘要）", "system_prompt", 0,
+        _clip_text(sys_text) if sys_text.strip() else EMPTY_SEGMENT_TEXT,
+        not sys_text.strip(), "对话滚动摘要专用系统提示词",
+    ))
+    prompt_text = str(prompt or "")
+    segments.append(_segment(
+        "compaction", "压缩请求内容", "compaction", 1,
+        _clip_text(prompt_text) if prompt_text.strip() else EMPTY_SEGMENT_TEXT,
+        not prompt_text.strip(), "要求模型把较早对话压缩为中文摘要的完整提示词",
+    ))
+    prev_text = str(prev_summary or "").strip()
+    segments.append(_segment(
+        "compaction_previous", "已有摘要", "compaction", None,
+        _clip_text(prev_text) if prev_text else EMPTY_SEGMENT_TEXT, not prev_text,
+        "上一次压缩生成的摘要（随本次压缩继续保留）",
+    ))
+    older_text = str(older_text or "").strip()
+    segments.append(_segment(
+        "history", "待压缩的历史对话", "history", None,
+        _clip_text(older_text) if older_text else EMPTY_SEGMENT_TEXT, not older_text,
+        "本轮被折叠进摘要的较早历史消息",
     ))
     return segments
 
