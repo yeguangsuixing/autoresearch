@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import shutil
@@ -21,7 +22,11 @@ from app.models import (
     StorageSample,
     TrainingEnv,
     User,
+    UserNotification,
 )
+from app.services import user_notifications
+
+log = logging.getLogger("orbit")
 
 # 真实磁盘采集口径：
 # - capacity_gb / used_gb / free_gb：WORKSPACE_DIR 所在分区的真实容量与占用（本机磁盘）；
@@ -403,6 +408,254 @@ def prune_samples(db: Session, settings=None) -> int:
     if stale:
         db.commit()
     return len(stale)
+
+
+# ---------- 磁盘水位告警 ----------
+# 采样时判定：本机工作区磁盘或任一远端训练环境的 remote_root 所在磁盘已用 ≥85%（或剩余 ≤15%）
+# 发 disk_low；回落到 ≤70% 已用发 disk_recovered。按环境维度去重（dedupe_key=disk_low:{env_id|local}），
+# 冷却一天；只发通知、不改业务状态，异常只记日志，绝不影响采样。
+DISK_LOW_PERCENT = 85.0
+DISK_RECOVER_PERCENT = 70.0
+DISK_ALERT_COOLDOWN_SECONDS = 86400
+DISK_RECOVER_LOOKBACK_DAYS = 7
+# 进程内最近一次水位状态（low / ok）：重启后仍以库里的 disk_low 通知为准
+_DISK_ALERT_STATE: dict[str, str] = {}
+
+
+def _disk_percent(part, total) -> float | None:
+    """部分量占总量百分比；数据缺失或总量为 0 时返回 None。"""
+    try:
+        total = float(total or 0)
+        part = float(part or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return round(max(0.0, min(100.0, part / total * 100.0)), 1)
+
+
+def _gb_text(value) -> str:
+    try:
+        return f"{float(value):.1f} GB"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _pct_text(value) -> str:
+    return f"{int(round(float(value)))}%"
+
+
+def _project_uses_env(project: Project, env_id: int) -> bool:
+    if project.env_id == env_id or project.test_env_id == env_id:
+        return True
+    breed = project.breed_env_ids if isinstance(project.breed_env_ids, list) else []
+    for item in breed:
+        try:
+            if int(item) == env_id:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _firm_admin_ids(db: Session, firm_id: int) -> list[int]:
+    rows = db.scalars(
+        select(User.id).where(User.firm_id == firm_id, User.role == "firm_admin", User.is_active.is_(True))
+    ).all()
+    return [int(uid) for uid in rows]
+
+
+def _local_alert_targets(db: Session) -> list[tuple[int, int]]:
+    """本机磁盘告警对象：企业管理员 + 所有项目属主（本机工作区由所有企业共享）。"""
+    pairs: set[tuple[int, int]] = set()
+    for uid, firm_id in db.execute(
+        select(User.id, User.firm_id).where(User.role == "firm_admin", User.is_active.is_(True))
+    ).all():
+        if firm_id:
+            pairs.add((int(firm_id), int(uid)))
+    for owner_id, firm_id in db.execute(select(Project.owner_id, Project.firm_id).distinct()).all():
+        if owner_id and firm_id:
+            pairs.add((int(firm_id), int(owner_id)))
+    return sorted(pairs)
+
+
+def _env_alert_targets(db: Session, env: TrainingEnv) -> list[tuple[int, int]]:
+    """训练环境告警对象：绑定该环境的项目属主 + 相关企业的管理员。"""
+    pairs: set[tuple[int, int]] = set()
+    firms: set[int] = set()
+    for project in db.scalars(select(Project)).all():
+        if not _project_uses_env(project, env.id):
+            continue
+        firms.add(int(project.firm_id))
+        if project.owner_id:
+            pairs.add((int(project.firm_id), int(project.owner_id)))
+    owner = db.get(User, env.owner_id) if env.owner_id else None
+    if owner is not None and owner.firm_id:
+        firms.add(int(owner.firm_id))
+    for firm_id in firms:
+        for uid in _firm_admin_ids(db, firm_id):
+            pairs.add((firm_id, uid))
+    if not pairs and owner is not None and owner.firm_id:
+        pairs.add((int(owner.firm_id), int(owner.id)))
+    return sorted(pairs)
+
+
+def _disk_low_title(name: str, free_percent: float) -> str:
+    return f"{name}磁盘余量不足（剩余 {_pct_text(free_percent)}）"
+
+
+def _disk_recovered_title(name: str, used_percent: float) -> str:
+    return f"{name}磁盘余量已恢复（已用 {_pct_text(used_percent)}）"
+
+
+def _disk_body(name: str, root: str, info: dict, used_percent: float, free_percent: float) -> str:
+    return "\n".join([
+        f"环境：{name}",
+        f"路径：{root or '-'}",
+        f"已用 {_gb_text(info.get('used_gb'))} / 共 {_gb_text(info.get('capacity_gb'))}"
+        f"（{_pct_text(used_percent)}），剩余 {_pct_text(free_percent)}",
+        "建议：清理过期的 checkpoints / models 与实验工作目录，或把数据迁移到更大的磁盘。",
+    ])
+
+
+def _disk_recovered_body(name: str, root: str, info: dict, used_percent: float) -> str:
+    return "\n".join([
+        f"环境：{name}",
+        f"路径：{root or '-'}",
+        f"当前已用 {_gb_text(info.get('used_gb'))} / 共 {_gb_text(info.get('capacity_gb'))}"
+        f"（{_pct_text(used_percent)}），已低于 {_pct_text(DISK_RECOVER_PERCENT)} 告警线。",
+    ])
+
+
+def _recent_disk_low(db: Session, dedupe_key: str) -> bool:
+    """该环境最近是否发过未忽略的 disk_low（重启后也能据此补发恢复通知）。"""
+    since = utcnow() - timedelta(days=DISK_RECOVER_LOOKBACK_DAYS)
+    found = db.scalar(
+        select(UserNotification.id)
+        .where(
+            UserNotification.kind == "disk_low",
+            UserNotification.dedupe_key == dedupe_key,
+            UserNotification.state != "dismissed",
+            UserNotification.created_at >= since,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+def _emit_disk_notice(
+    db: Session,
+    *,
+    kind: str,
+    dedupe_key: str,
+    severity: str,
+    title: str,
+    body: str,
+    recipients: list[tuple[int, int]],
+) -> int:
+    """给一批收件人写同一类磁盘通知；单条失败只记日志，返回实际写入条数。"""
+    sent = 0
+    for firm_id, user_id in recipients:
+        try:
+            nid = user_notifications.emit(
+                db,
+                firm_id=firm_id,
+                user_id=user_id,
+                kind=kind,
+                title=title,
+                body=body,
+                severity=severity,
+                target_type="system",
+                link_path="/storage",
+                dedupe_key=dedupe_key,
+                cooldown_seconds=DISK_ALERT_COOLDOWN_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 单条通知失败不影响其余收件人与采样
+            log.exception("emit %s notification failed (firm=%s user=%s)", kind, firm_id, user_id)
+            continue
+        if nid:
+            sent += 1
+    if sent:
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001 提交失败只回滚本批通知，不影响采样结果
+            log.exception("commit %s notifications failed", kind)
+            db.rollback()
+            return 0
+    return sent
+
+
+def check_disk_alerts(db: Session, settings=None) -> dict:
+    """采样后判定磁盘水位并发通知（由 storage sampler 调用），返回本次判定摘要。
+
+    远端磁盘复用 ``_remote_disk`` 的 60 秒缓存，不额外 SSH；只在采样循环里执行，不加快采集频率。
+    任何异常都只记日志，绝不阻断采样。
+    """
+    summary = {"checked": 0, "low": [], "recovered": [], "notified": 0}
+    targets: list[tuple[str, TrainingEnv | None, dict, str, str]] = []
+    try:
+        info = _disk_info(settings)
+        root = _workspace_root(settings)
+        targets.append(("local", None, info, "本机工作区", str(root or info.get("disk_path") or "")))
+    except Exception:  # noqa: BLE001 本机磁盘探测失败只跳过本机
+        log.exception("local disk probe for alerts failed")
+    try:
+        envs = db.scalars(select(TrainingEnv)).all()
+    except Exception:  # noqa: BLE001 环境列表读取失败不阻断本机告警
+        log.exception("list training environments for disk alerts failed")
+        envs = []
+    for env in envs:
+        try:
+            targets.append((
+                str(env.id),
+                env,
+                _remote_disk(env, settings),
+                env.name or f"训练环境 #{env.id}",
+                str(env.remote_root or ""),
+            ))
+        except Exception:  # noqa: BLE001 单个远端不可达只跳过该环境
+            log.exception("remote disk probe for alerts failed (env=%s)", env.id)
+    for key, env, info, name, root in targets:
+        try:
+            summary["checked"] += 1
+            used_percent = _disk_percent(info.get("used_gb"), info.get("capacity_gb"))
+            if used_percent is None:
+                continue
+            free_percent = _disk_percent(info.get("free_gb"), info.get("capacity_gb"))
+            if free_percent is None:
+                free_percent = round(100.0 - used_percent, 1)
+            low_key = f"disk_low:{key}"
+            if used_percent >= DISK_LOW_PERCENT or free_percent <= 100.0 - DISK_LOW_PERCENT:
+                summary["low"].append({"key": key, "name": name, "used_percent": used_percent})
+                _DISK_ALERT_STATE[key] = "low"
+                recipients = _local_alert_targets(db) if env is None else _env_alert_targets(db, env)
+                summary["notified"] += _emit_disk_notice(
+                    db,
+                    kind="disk_low",
+                    dedupe_key=low_key,
+                    severity="warning",
+                    title=_disk_low_title(name, free_percent),
+                    body=_disk_body(name, root, info, used_percent, free_percent),
+                    recipients=recipients,
+                )
+            elif used_percent <= DISK_RECOVER_PERCENT:
+                if _DISK_ALERT_STATE.get(key) != "low" and not _recent_disk_low(db, low_key):
+                    continue
+                summary["recovered"].append({"key": key, "name": name, "used_percent": used_percent})
+                _DISK_ALERT_STATE[key] = "ok"
+                recipients = _local_alert_targets(db) if env is None else _env_alert_targets(db, env)
+                summary["notified"] += _emit_disk_notice(
+                    db,
+                    kind="disk_recovered",
+                    dedupe_key=f"disk_recovered:{key}",
+                    severity="info",
+                    title=_disk_recovered_title(name, used_percent),
+                    body=_disk_recovered_body(name, root, info, used_percent),
+                    recipients=recipients,
+                )
+        except Exception:  # noqa: BLE001 单个环境判定失败不影响其余环境与采样
+            log.exception("disk alert check failed (key=%s)", key)
+    return summary
 
 
 def storage_history(db: Session, user: User, env_id: int = 0, hours: int = 24) -> dict:
