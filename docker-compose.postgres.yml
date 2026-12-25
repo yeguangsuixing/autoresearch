@@ -1,3 +1,4 @@
+name: orbit
 # PostgreSQL 服务（生产/联调）；SQLite 仍保留为测试与本地回退。
 #
 # 启动：
@@ -31,3 +32,4 @@ services:
 
 volumes:
   orbit_pg_data:
+    name: orbit_pg_data
