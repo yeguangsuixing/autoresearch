@@ -1245,3 +1245,29 @@ export interface SubagentSettings {
 export interface SubagentSettingsResult {
   max_parallel: number
 }
+
+/* ---------- 待回答问题全局提醒（GET /pending-questions） ---------- */
+
+/** 待回答的单个问题（来自 Question Tool 等） */
+export interface PendingQuestion {
+  text: string
+  options?: string[]
+  purpose?: string | null
+}
+
+/** 待回答问题条目：草稿或目标 */
+export interface PendingQuestionItem {
+  kind: 'draft' | 'goal'
+  target_id: number
+  title: string
+  questions: PendingQuestion[]
+  purpose?: string | null
+  created_at: string | null
+  status_label?: string
+}
+
+/** GET /pending-questions 响应（items 可能被截断，total 为真实总数） */
+export interface PendingQuestionsResult {
+  items: PendingQuestionItem[]
+  total: number
+}

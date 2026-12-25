@@ -392,3 +392,35 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 
 /* 目标页专家对话弹窗：标题由弹窗承担，隐藏面板内部重复标题 */
 .goal-director-dialog .director-head { display: none; }
+
+/* 顶部栏：待回答问题全局提醒 */
+.pending-wrap{position:relative;display:inline-flex}
+.pending-btn{display:inline-flex;align-items:center;gap:6px}
+.pending-btn.has-pending{border-color:#f3b27a;background:#fff6ec;color:#a34a06;font-weight:600}
+.pending-btn.has-pending:hover{background:#ffeddc;border-color:#eb9b56;color:#8a3c02}
+.pending-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:11px;font-weight:700;line-height:1;background:#e2542c;color:#fff;box-shadow:0 2px 6px -2px rgba(226,84,44,.6)}
+.pending-badge.zero{background:#e6ecf5;color:#8a98ab;font-weight:500;box-shadow:none}
+.pending-panel{position:absolute;top:calc(100% + 8px);right:0;width:min(420px,calc(100vw - 32px));max-height:460px;display:flex;flex-direction:column;gap:8px;background:#fff;border:1px solid #dbe4f0;border-radius:14px;padding:12px;box-shadow:0 18px 40px -18px rgba(9,24,48,.45);z-index:2000;text-align:left;overflow:hidden}
+.pending-panel-head{display:flex;align-items:center;gap:8px}
+.pending-panel-head b{font-size:14px}
+.pending-panel-head .muted{margin-right:auto}
+.pending-error{display:flex;align-items:center;gap:8px;justify-content:space-between;background:#ffeceb;color:#b0322c;border:1px solid #f3c2bf;border-radius:9px;padding:7px 10px;font-size:12.5px;overflow-wrap:anywhere}
+.pending-hint{padding:16px 8px;text-align:center;color:#6f8199;font-size:13px}
+.pending-list{list-style:none;margin:0;padding:0;overflow:auto;display:flex;flex-direction:column;gap:8px;min-height:0}
+.pending-item{border:1px solid #e3eaf4;border-radius:11px;padding:9px 11px;cursor:pointer;transition:background .15s,border-color .15s;min-width:0}
+.pending-item:hover{background:#f5f8ff;border-color:#c5d6f7}
+.pending-item-head{display:flex;align-items:center;gap:7px;min-width:0}
+.pending-kind{flex:none;font-size:11px;border-radius:6px;padding:1px 6px;font-weight:600}
+.pending-kind.kind-draft{background:#e8f0ff;color:#2455cc}
+.pending-kind.kind-goal{background:#e7f6ef;color:#0b7a58}
+.pending-title{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pending-status{flex:none;margin-left:auto;font-size:11px;border-radius:6px;padding:1px 6px;background:#f0f3f8;color:#52657d}
+.pending-meta{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;margin-top:4px}
+.pending-purpose{color:#5b6f88;overflow-wrap:anywhere}
+.pending-qs{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:150px;overflow:auto}
+.pending-q{font-size:12.5px;color:#1f3047;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center}
+.pending-q-text{overflow-wrap:anywhere}
+.pending-q-purpose{font-size:11.5px}
+.pending-options{display:flex;flex-wrap:wrap;gap:4px;width:100%}
+.pending-option{font-size:11.5px;background:#f1f5fb;border:1px solid #dfe7f2;border-radius:999px;padding:0 8px;color:#415570}
+.pending-more{font-size:11.5px;text-align:center;flex:none}

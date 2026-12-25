@@ -566,6 +566,15 @@ def preview_prompt(body: PreviewBody, user: User = Depends(get_current_user), db
     return prompts.preview_prompt(db, user.id, body.role, body.system_prompt, body.template)
 
 
+# ---------- pending questions ----------
+@router.get("/pending-questions")
+def get_pending_questions(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """当前用户的待回答问题全局提醒：草稿待答 + 目标协调者待答，按提问时间倒序（最多 50 条）。"""
+    from app.services import pending_questions as pending_svc
+
+    return pending_svc.pending_questions(db, user)
+
+
 # ---------- projects & drafts ----------
 @router.get("/projects")
 def list_projects(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):

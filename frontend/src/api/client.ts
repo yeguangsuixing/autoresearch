@@ -1,5 +1,6 @@
 import type {
   CompactResult,
+  PendingQuestionsResult,
   Project,
   ProjectContract,
   ProjectTestsCheck,
@@ -252,6 +253,13 @@ export function compactCoordinator(goalId: number): Promise<CompactResult> {
 /** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
 export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
+}
+
+/* ---------- 待回答问题全局提醒 API ---------- */
+
+/** 列出当前登录用户权限内等待回答的问题（草稿与目标；需登录） */
+export function listPendingQuestions(): Promise<PendingQuestionsResult> {
+  return api.get<PendingQuestionsResult>('/pending-questions')
 }
 
 /* ---------- 协调者子 Agent API ---------- */

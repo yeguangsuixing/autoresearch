@@ -30,6 +30,88 @@
       <header class="topbar">
         <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
         <div class="top-actions">
+          <div v-if="pendingVisible" ref="pendingWrap" class="pending-wrap">
+            <button
+              class="soft pending-btn"
+              :class="{ 'has-pending': pendingTotal > 0, on: pendingOpen }"
+              data-testid="pending-questions-btn"
+              :aria-expanded="pendingOpen"
+              @click="togglePending"
+            >
+              待回答
+              <span
+                class="pending-badge"
+                :class="{ zero: pendingTotal <= 0 }"
+                data-testid="pending-questions-count"
+              >{{ pendingTotal }}</span>
+            </button>
+            <div v-if="pendingOpen" class="pending-panel" data-testid="pending-questions-panel">
+              <div class="pending-panel-head">
+                <b>待回答问题</b>
+                <span class="muted">共 {{ pendingTotal }} 条</span>
+                <button
+                  class="link small"
+                  data-testid="pending-questions-refresh"
+                  :disabled="pendingLoading"
+                  @click="loadPendingQuestions()"
+                >刷新</button>
+              </div>
+              <div v-if="pendingError" class="pending-error" data-testid="pending-questions-error">
+                <span>{{ pendingError }}</span>
+                <button class="small" data-testid="pending-questions-reload" @click="loadPendingQuestions()">重试</button>
+              </div>
+              <div v-if="pendingLoading && !pendingLoaded" class="pending-hint" data-testid="pending-questions-loading">
+                加载中…
+              </div>
+              <div v-else-if="pendingLoaded && !pendingItems.length && !pendingError" class="pending-hint" data-testid="pending-questions-empty">
+                当前没有待回答的问题
+              </div>
+              <ul v-else-if="pendingItems.length" class="pending-list">
+                <li
+                  v-for="(item, idx) in pendingItems"
+                  :key="item.kind + '-' + item.target_id + '-' + idx"
+                  class="pending-item"
+                  data-testid="pending-question-item"
+                  @click="openPendingItem(item)"
+                >
+                  <div class="pending-item-head">
+                    <span class="pending-kind" :class="'kind-' + item.kind" data-testid="pending-question-kind">
+                      {{ item.kind === 'goal' ? '目标' : '草稿' }}
+                    </span>
+                    <b class="pending-title">{{ item.title || (item.kind === 'goal' ? '未命名目标' : '未命名草稿') }}</b>
+                    <span v-if="item.status_label" class="pending-status" data-testid="pending-question-status">
+                      {{ item.status_label }}
+                    </span>
+                  </div>
+                  <div v-if="item.purpose || item.created_at" class="pending-meta">
+                    <span v-if="item.purpose" class="pending-purpose" data-testid="pending-question-purpose">
+                      {{ item.purpose }}
+                    </span>
+                    <span v-if="item.created_at" class="muted" data-testid="pending-question-time">
+                      {{ fmtDateTime(item.created_at, { short: true }) }}
+                    </span>
+                  </div>
+                  <ul v-if="pendingQuestionsOf(item).length" class="pending-qs">
+                    <li
+                      v-for="(q, qi) in pendingQuestionsOf(item)"
+                      :key="qi"
+                      class="pending-q"
+                      data-testid="pending-question-text"
+                    >
+                      <span class="pending-q-text">{{ q.text }}</span>
+                      <span v-if="q.purpose" class="muted pending-q-purpose">{{ q.purpose }}</span>
+                      <span v-if="q.options?.length" class="pending-options" data-testid="pending-question-options">
+                        <span v-for="(opt, oi) in q.options" :key="oi" class="pending-option">{{ opt }}</span>
+                      </span>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+              <div v-if="pendingTotal > pendingItems.length" class="pending-more muted" data-testid="pending-questions-more">
+                共 {{ pendingTotal }} 条，仅显示前 {{ pendingItems.length }} 条
+              </div>
+            </div>
+          </div>
           <small class="muted">演示身份</small>
           <el-select
             :model-value="auth.user?.id"
@@ -69,13 +151,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, connectEvents } from './api/client'
+import type { PendingQuestion, PendingQuestionItem, PendingQuestionsResult } from './api/types'
 import AgentSettings from './components/AgentSettings.vue'
 import ChangePasswordDialog from './components/ChangePasswordDialog.vue'
 import { useAuthStore } from './stores/auth'
 import { useSettingsStore } from './stores/settings'
 import { useUiStore } from './stores/ui'
 import { identityAccounts as identityAccountsOf } from './utils/identity'
-import { errText } from './utils/format'
+import { errText, fmtDateTime } from './utils/format'
 
 const pwdOpen = ref(false)
 const route = useRoute()
@@ -135,6 +218,143 @@ async function onUnauthorized() {
   if (route.path !== '/login') await router.push('/login')
 }
 
+/* ---------- 待回答问题全局提醒 ---------- */
+
+const PENDING_POLL_MS = 30000
+const PENDING_EVENT_DEBOUNCE_MS = 500
+
+// 未登录、公开页、平台管理员（firm_id 为 null）不显示入口
+const pendingVisible = computed(() => !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null))
+
+const pendingOpen = ref(false)
+const pendingItems = ref<PendingQuestionItem[]>([])
+const pendingTotal = ref(0)
+const pendingLoading = ref(false)
+const pendingLoaded = ref(false)
+const pendingError = ref('')
+const pendingWrap = ref<HTMLElement | null>(null)
+let pendingSeq = 0
+let pendingKey = ''
+let pendingTimer: number | undefined
+let pendingDebounceTimer: number | undefined
+
+/** 与 SSE 条件一致：公开页、未登录或平台管理员（firm_id 为 null）不请求 */
+function pendingEligibleKey(): string {
+  if (isPublic.value) return ''
+  if (!auth.token || !auth.user || auth.user.firm_id === null) return ''
+  return `${auth.token}|${auth.user.id}`
+}
+
+function pendingQuestionsOf(item: PendingQuestionItem): PendingQuestion[] {
+  return Array.isArray(item?.questions) ? item.questions : []
+}
+
+function pendingTargetPath(item: PendingQuestionItem): string {
+  return item.kind === 'goal' ? `/goals/${item.target_id}` : `/chat/${item.target_id}`
+}
+
+function stopPendingPolling() {
+  if (pendingTimer) {
+    window.clearInterval(pendingTimer)
+    pendingTimer = undefined
+  }
+  if (pendingDebounceTimer) {
+    window.clearTimeout(pendingDebounceTimer)
+    pendingDebounceTimer = undefined
+  }
+}
+
+async function loadPendingQuestions(opts: { silent?: boolean } = {}) {
+  const key = pendingEligibleKey()
+  if (!key || key !== pendingKey) return
+  const seq = ++pendingSeq
+  const silent = Boolean(opts.silent)
+  if (!silent) pendingLoading.value = true
+  try {
+    // 后端契约：GET /pending-questions → { items, total }
+    const res = await api.get<PendingQuestionsResult>('/pending-questions')
+    if (seq !== pendingSeq) return
+    const items = Array.isArray(res?.items) ? res.items : []
+    const total = Number(res?.total)
+    pendingItems.value = items
+    pendingTotal.value = Number.isFinite(total) ? Math.max(0, total) : items.length
+    pendingLoaded.value = true
+    pendingError.value = ''
+  } catch (e: any) {
+    if (seq !== pendingSeq) return
+    // 401 由 request 统一触发 orbit:unauthorized 登出；其余错误在已有数据时静默保留
+    if (e?.status === 401) return
+    if (!silent || !pendingLoaded.value) pendingError.value = errText(e) || '加载失败'
+  } finally {
+    if (seq === pendingSeq) pendingLoading.value = false
+  }
+}
+
+function syncPending() {
+  const key = pendingEligibleKey()
+  if (key === pendingKey) return
+  pendingKey = key
+  stopPendingPolling()
+  pendingSeq++
+  pendingOpen.value = false
+  pendingItems.value = []
+  pendingTotal.value = 0
+  pendingLoading.value = false
+  pendingLoaded.value = false
+  pendingError.value = ''
+  if (!key) return
+  void loadPendingQuestions()
+  pendingTimer = window.setInterval(() => {
+    void loadPendingQuestions({ silent: true })
+  }, PENDING_POLL_MS)
+}
+
+function togglePending() {
+  pendingOpen.value = !pendingOpen.value
+  if (pendingOpen.value) {
+    void loadPendingQuestions({ silent: pendingLoaded.value })
+  }
+}
+
+function closePending() {
+  pendingOpen.value = false
+}
+
+async function openPendingItem(item: PendingQuestionItem) {
+  pendingOpen.value = false
+  await router.push(pendingTargetPath(item))
+}
+
+function isPendingRelevant(detail: any): boolean {
+  const type = String(detail?.type || detail?.event || '')
+  if (!type) return false
+  if (/chat|question|ask/i.test(type)) return true
+  if (type === 'goal.updated' || type === 'project.updated') return true
+  return /draft/i.test(type)
+}
+
+function onOrbitEvent(ev: Event) {
+  if (!pendingKey) return
+  const detail = (ev as CustomEvent).detail
+  if (!isPendingRelevant(detail)) return
+  if (pendingDebounceTimer) window.clearTimeout(pendingDebounceTimer)
+  pendingDebounceTimer = window.setTimeout(() => {
+    pendingDebounceTimer = undefined
+    void loadPendingQuestions({ silent: true })
+  }, PENDING_EVENT_DEBOUNCE_MS)
+}
+
+function onPendingDocClick(ev: Event) {
+  if (!pendingOpen.value) return
+  const target = ev.target as Node | null
+  if (target && pendingWrap.value?.contains(target)) return
+  pendingOpen.value = false
+}
+
+function onPendingDocKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && pendingOpen.value) pendingOpen.value = false
+}
+
 const updateAvailable = ref(false)
 let currentBuild = ''
 let buildTimer: number | undefined
@@ -166,6 +386,9 @@ function onVisibilityChange() {
 
 onMounted(async () => {
   window.addEventListener('orbit:unauthorized', onUnauthorized)
+  window.addEventListener('orbit:event', onOrbitEvent)
+  document.addEventListener('mousedown', onPendingDocClick)
+  window.addEventListener('keydown', onPendingDocKeydown)
   void checkBuild()
   buildTimer = window.setInterval(checkBuild, 30000)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -175,7 +398,14 @@ onMounted(async () => {
     await settings.load()
     startSse()
   }
+  syncPending()
 })
+
+// 登录 / 退出 / 恢复会话 / 切换身份 / 进入或离开公开页时重新同步提醒状态
+watch(
+  () => [auth.token, auth.user?.id ?? null, auth.user?.firm_id ?? null, isPublic.value] as const,
+  () => syncPending(),
+)
 
 watch(
   () => auth.token,
@@ -197,6 +427,12 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
   window.removeEventListener('orbit:unauthorized', onUnauthorized)
+  window.removeEventListener('orbit:event', onOrbitEvent)
+  document.removeEventListener('mousedown', onPendingDocClick)
+  window.removeEventListener('keydown', onPendingDocKeydown)
+  stopPendingPolling()
+  pendingKey = ''
+  pendingSeq++
 })
 
 async function switchIdentity(id: number) {
@@ -205,6 +441,7 @@ async function switchIdentity(id: number) {
   try {
     await auth.loginDemo(acc)
     await settings.load(true)
+    syncPending()
     ui.lastGoalId = null
     ElMessage.success(`已切换为 ${acc.firm_name} / ${acc.name}`)
     if (route.path !== '/') await router.push('/')
