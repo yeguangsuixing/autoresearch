@@ -7,6 +7,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="ORBIT_", extra="ignore")
 
     app_name: str = "Orbit"
+    # 数据库连接串：默认 SQLite，便于本地开发与测试，测试与本地不强制依赖 PostgreSQL。
+    # 生产环境建议 PostgreSQL（驱动 psycopg 3，与仓库根目录 docker-compose.postgres.yml 对齐）：
+    #   ORBIT_DATABASE_URL=postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit
+    # 也兼容 postgres://（Heroku 风格）与 postgresql://，make_engine 会统一改写为 psycopg 驱动。
     database_url: str = "sqlite:///./orbit.db"
     jwt_secret: str = "orbit-dev-secret-change-me-please-0123456789"
     jwt_algorithm: str = "HS256"

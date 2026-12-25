@@ -1,0 +1,33 @@
+# PostgreSQL 服务（生产/联调）；SQLite 仍保留为测试与本地回退。
+#
+# 启动：
+#   docker compose -f docker-compose.postgres.yml up -d
+# 应用连接串：
+#   ORBIT_DATABASE_URL=postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit
+#
+# 首次从 SQLite 迁移数据（在 backend 目录）：
+#   python -m scripts.migrate_sqlite_to_pg --sqlite ./orbit.db \
+#       --pg postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: orbit-postgres
+    environment:
+      POSTGRES_USER: orbit
+      POSTGRES_PASSWORD: orbit
+      POSTGRES_DB: orbit
+      TZ: Asia/Shanghai
+    ports:
+      - "15433:5432"
+    volumes:
+      # PostgreSQL 18 官方镜像以 /var/lib/postgresql 为数据卷根目录
+      - orbit_pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orbit -d orbit"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  orbit_pg_data:

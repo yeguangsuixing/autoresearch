@@ -16,7 +16,7 @@ import time
 from datetime import timedelta
 
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.db.base import local_str, utcnow
 from app.models import (
@@ -53,12 +53,30 @@ def _is_locked(exc: Exception) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _is_unique_violation(exc: IntegrityError) -> bool:
+    """判断是否为唯一约束冲突（SQLite UNIQUE / PostgreSQL 23505）。"""
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if code == "23505":
+        return True
+    msg = str(exc).lower()
+    return "unique constraint" in msg or "duplicate key" in msg
+
+
 def _with_retry(fn, *, attempts: int = 12):
-    """SQLite 写锁可能被模拟 tick / 其它保存线程短暂占用，短事务失败时重试。"""
+    """SQLite 写锁 / PostgreSQL seq 唯一冲突时短暂重试。
+
+    每次失败后由调用方的 Session 上下文回滚并关闭连接，重试会重新读取最新 last_seq。
+    """
     delay = 0.05
     for index in range(attempts):
         try:
             return fn()
+        except IntegrityError as exc:
+            if not _is_unique_violation(exc) or index == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(0.5, delay * 1.5)
         except OperationalError as exc:
             if not _is_locked(exc) or index == attempts - 1:
                 raise
