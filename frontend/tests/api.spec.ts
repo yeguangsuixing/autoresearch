@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, exportExperimentAgent, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, exportExperimentAgent, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -156,6 +156,37 @@ describe('api client', () => {
     await exportExperimentAgent(456, 'json v2')
     const [url2] = fetchMock.mock.calls[1]
     expect(url2).toBe('/api/v1/experiments/456/agent-export?format=json%20v2')
+  })
+
+  it('getCoordinatorSummary / getDirectorSummary request the summary GET endpoints', async () => {
+    setToken('tok')
+    const summary = {
+      has_summary: true,
+      summary: '较早对话摘要',
+      covered_id: 2,
+      model: 'gpt-4o-mini',
+      updated_at: '2026-12-23 10:05:00',
+      summary_tokens: 120,
+    }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => summary,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getCoordinatorSummary(42)).resolves.toEqual(summary)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/goals/42/coordinator/summary')
+    expect(init.method).toBe('GET')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+
+    await expect(getDirectorSummary(7)).resolves.toEqual(summary)
+    const [url2, init2] = fetchMock.mock.calls[1]
+    expect(url2).toBe('/api/v1/projects/7/director-chat/summary')
+    expect(init2.method).toBe('GET')
+    expect(init2.headers.Authorization).toBe('Bearer tok')
   })
 
   it('streamRequest throws ApiError with backend detail', async () => {

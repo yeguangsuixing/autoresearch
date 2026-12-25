@@ -1,4 +1,4 @@
-import type { GoalCondition, MetricDef, TestItem, TestKind, TestKindOption } from '../api/types'
+import type { ChatSummaryInfo, GoalCondition, MetricDef, TestItem, TestKind, TestKindOption } from '../api/types'
 
 /**
  * 统一时间展示：后端 DTO 输出东八区时间（形如 2026-12-23 17:20:26，可能用 T 分隔或带毫秒）。
@@ -93,6 +93,21 @@ export function remoteStatusLabel(status?: string | null, exitCode?: number | nu
     return '远端已退出'
   }
   return status
+}
+
+/** 对话滚动摘要的元信息行：模型 / 更新时间 / 覆盖消息 / 摘要 token 数（缺省项省略） */
+export function summaryMetaText(
+  info?: Pick<ChatSummaryInfo, 'model' | 'updated_at' | 'covered_id' | 'summary_tokens'> | null,
+): string {
+  if (!info) return ''
+  const parts: string[] = []
+  const model = String(info.model ?? '').trim()
+  if (model) parts.push(`模型 ${model}`)
+  const updated = String(info.updated_at ?? '').trim()
+  if (updated) parts.push(`更新于 ${updated}`)
+  if (info.covered_id !== null && info.covered_id !== undefined) parts.push(`覆盖消息 #${info.covered_id}`)
+  parts.push(`约 ${Number(info.summary_tokens) || 0} tokens`)
+  return parts.join(' · ')
 }
 
 export function errText(e: any): string {

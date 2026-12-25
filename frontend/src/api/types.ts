@@ -918,6 +918,16 @@ export interface ChatExportResult {
   message_count?: number
 }
 
+/** GET /goals/{id}/coordinator/summary 与 /projects/{id}/director-chat/summary 响应（当前滚动压缩摘要） */
+export interface ChatSummaryInfo {
+  has_summary: boolean
+  summary: string
+  covered_id: number | null
+  model: string
+  updated_at: string | null
+  summary_tokens: number
+}
+
 export interface CoordinatorHistory {
   messages?: ChatMessage[] | null
   generating?: boolean

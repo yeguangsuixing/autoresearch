@@ -18,7 +18,7 @@ import threading
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.base import utcnow
+from app.db.base import local_str, utcnow
 from app.models import ChatHistorySummary
 from app.providers.llm import LLMError
 from app.services.context import PROTOCOL_OVERHEAD, clip_text, estimate_tokens
@@ -137,6 +137,41 @@ def load_summary(db: Session | None, scope_type: str, scope_id: int | None) -> d
         "covered_id": covered,
         "covered_hash": str(row.covered_hash or ""),
         "model": str(row.model or ""),
+    }
+
+
+def empty_summary_view() -> dict:
+    """未持久化摘要时的只读视图形状（键始终存在）。"""
+    return {
+        "has_summary": False,
+        "summary": "",
+        "covered_id": None,
+        "model": "",
+        "updated_at": None,
+        "summary_tokens": 0,
+    }
+
+
+def summary_view(db: Session | None, scope_type: str, scope_id: int | None) -> dict:
+    """读取当前持久化的滚动摘要视图；摘要不存在或读取失败时返回空摘要形状。
+
+    summary 只返回存储的正文（不含 SUMMARY_PREFIX 包裹）；updated_at 与其它 DTO 一致按东八区格式化。
+    """
+    loaded = load_summary(db, scope_type, scope_id)
+    if not loaded:
+        return empty_summary_view()
+    try:
+        updated = db.scalar(select(ChatHistorySummary.updated_at).where(*_scope_where(scope_type, scope_id)))
+    except Exception:  # noqa: BLE001 摘要表读取失败不影响只读接口
+        return empty_summary_view()
+    summary = str(loaded.get("summary") or "")
+    return {
+        "has_summary": True,
+        "summary": summary,
+        "covered_id": loaded.get("covered_id"),
+        "model": str(loaded.get("model") or ""),
+        "updated_at": local_str(updated),
+        "summary_tokens": estimate_tokens(summary),
     }
 
 

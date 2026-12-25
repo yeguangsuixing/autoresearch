@@ -152,6 +152,14 @@
             <button
               type="button"
               class="small"
+              data-testid="goal-chat-summary-btn"
+              :aria-expanded="chatSummaryOpen"
+              :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
+              @click="toggleChatSummary"
+            >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
+            <button
+              type="button"
+              class="small"
               data-testid="goal-chat-export"
               :disabled="!canExportChat"
               :title="chatExportTitle"
@@ -159,6 +167,29 @@
             >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
             <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
           </span>
+        </div>
+        <div
+          v-if="chatSummaryOpen"
+          class="chat-summary-panel"
+          data-testid="goal-chat-summary-panel"
+          style="margin-top: 8px; border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 10px; background: #f8fafd"
+        >
+          <div v-if="chatSummaryLoading" class="muted" data-testid="goal-chat-summary-loading">加载摘要中…</div>
+          <div v-else-if="chatSummaryError" class="failure-box" role="alert" data-testid="goal-chat-summary-error">
+            <span>摘要加载失败：{{ chatSummaryError }}</span>
+            <button class="small" type="button" data-testid="goal-chat-summary-retry" :disabled="chatSummaryLoading" @click="retryChatSummary">重试</button>
+          </div>
+          <template v-else-if="chatSummary">
+            <div v-if="!chatSummary.has_summary" class="muted" data-testid="goal-chat-summary-empty">暂无压缩摘要（对话尚未压缩）</div>
+            <template v-else>
+              <pre
+                class="chat-summary-text"
+                data-testid="goal-chat-summary-text"
+                style="margin: 0 0 6px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto"
+              >{{ chatSummary.summary }}</pre>
+              <small class="muted chat-summary-meta" data-testid="goal-chat-summary-meta">{{ chatSummaryMeta }}</small>
+            </template>
+          </template>
         </div>
         <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
           <div class="chat-search-bar">
@@ -1174,8 +1205,8 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
-import { api, compactCoordinator, exportCoordinatorChat, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorSummary, streamGet, streamRequest } from '../api/client'
+import type { ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
@@ -1193,7 +1224,7 @@ import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
-import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
+import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass, summaryMetaText } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
@@ -1805,6 +1836,56 @@ const chatExportTitle = computed(() => {
   if (chatLoading.value) return '对话加载中…'
   return '导出对话为 Markdown 文件'
 })
+/** 当前滚动压缩摘要的查看状态：每次打开重新拉取，失败可重试，切换目标时重置 */
+const chatSummaryOpen = ref(false)
+const chatSummaryLoading = ref(false)
+const chatSummaryError = ref('')
+const chatSummary = ref<ChatSummaryInfo | null>(null)
+const chatSummaryMeta = computed(() => summaryMetaText(chatSummary.value))
+let chatSummarySeq = 0
+
+/** 拉取当前目标的协调者滚动摘要；seq/目标校验确保过期响应被忽略 */
+async function loadChatSummary() {
+  const gid = goal.value?.id
+  const seq = ++chatSummarySeq
+  if (!gid) {
+    chatSummaryLoading.value = false
+    chatSummaryError.value = ''
+    chatSummary.value = null
+    return
+  }
+  chatSummaryLoading.value = true
+  chatSummaryError.value = ''
+  try {
+    const res = await getCoordinatorSummary(gid)
+    if (seq !== chatSummarySeq || goal.value?.id !== gid) return
+    chatSummary.value = res && typeof res === 'object' ? res : null
+  } catch (e) {
+    if (seq !== chatSummarySeq || goal.value?.id !== gid) return
+    chatSummaryError.value = errText(e)
+  } finally {
+    if (seq === chatSummarySeq) chatSummaryLoading.value = false
+  }
+}
+
+/** 打开时拉取摘要；收起时使在飞请求失效，下次打开重新拉取 */
+function toggleChatSummary() {
+  if (chatSummaryOpen.value) {
+    chatSummaryOpen.value = false
+    chatSummarySeq += 1
+    chatSummaryLoading.value = false
+    chatSummaryError.value = ''
+    return
+  }
+  chatSummaryOpen.value = true
+  chatSummary.value = null
+  chatSummaryError.value = ''
+  void loadChatSummary()
+}
+
+function retryChatSummary() {
+  void loadChatSummary()
+}
 /** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
 const chatLoading = ref(true)
 /** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
@@ -2444,6 +2525,8 @@ async function compactCoordinatorContext() {
     if (!chatSending.value) {
       await loadChat({ force: true, silent: true, skipReattach: true })
     }
+    // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
+    if (chatSummaryOpen.value && goal.value?.id === gid) void loadChatSummary()
   } catch (e) {
     if (goal.value?.id === gid) chatCompactError.value = errText(e)
   } finally {
@@ -2965,6 +3048,11 @@ async function init() {
   chatCompactError.value = ''
   chatExporting.value = false
   chatExportError.value = ''
+  chatSummaryOpen.value = false
+  chatSummaryLoading.value = false
+  chatSummaryError.value = ''
+  chatSummary.value = null
+  chatSummarySeq += 1
   chatLoading.value = true
   chatLoadError.value = ''
   chatInput.value = ''

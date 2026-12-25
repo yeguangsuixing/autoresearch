@@ -972,6 +972,18 @@ def director_compact(project_id: int, request: Request, user: User = Depends(get
     return {"compression": compression}
 
 
+@router.get("/projects/{project_id}/director-chat/summary")
+def director_chat_summary(
+    project_id: int,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """查看项目研究总监对话当前持久化的滚动摘要（仅项目所有者可查看）。"""
+    from app.services import history_compaction
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    return history_compaction.summary_view(db, "director", project.id)
+
+
 @router.post("/projects/{project_id}/director/messages/queue")
 def director_message_queue(project_id: int, body: MessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """回合进行中排队一条用户消息；没有进行中的回合时不排队并返回 active=false。"""
@@ -1379,6 +1391,18 @@ def coordinator_compact(goal_id: int, request: Request, user: User = Depends(get
         ))
         db.commit()
     return {"compression": compression}
+
+
+@router.get("/goals/{goal_id}/coordinator/summary")
+def coordinator_summary(
+    goal_id: int,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """查看目标协调者对话当前持久化的滚动摘要（仅项目所有者可查看）。"""
+    from app.services import history_compaction
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    return history_compaction.summary_view(db, "coordinator", goal.id)
 
 
 @router.get("/goals/{goal_id}/coordinator/messages")

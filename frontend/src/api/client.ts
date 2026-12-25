@@ -1,5 +1,6 @@
 import type {
   ChatExportResult,
+  ChatSummaryInfo,
   CompactResult,
   PendingQuestionsResult,
   Project,
@@ -266,6 +267,18 @@ export function exportCoordinatorChat(goalId: number): Promise<ChatExportResult>
 /** 导出项目研究总监对话为 Markdown（仅项目属主 / 有权限者） */
 export function exportDirectorChat(projectId: number): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/projects/${projectId}/director-chat/export`)
+}
+
+/* ---------- 对话滚动摘要查询 API（协调者 / 研究总监） ---------- */
+
+/** 获取目标协调者对话当前的滚动压缩摘要 */
+export function getCoordinatorSummary(goalId: number): Promise<ChatSummaryInfo> {
+  return api.get<ChatSummaryInfo>(`/goals/${goalId}/coordinator/summary`)
+}
+
+/** 获取项目研究总监对话当前的滚动压缩摘要 */
+export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> {
+  return api.get<ChatSummaryInfo>(`/projects/${projectId}/director-chat/summary`)
 }
 
 /** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */

@@ -6,6 +6,15 @@
       <button
         type="button"
         class="small"
+        data-testid="director-chat-summary-btn"
+        :disabled="!projectId"
+        :aria-expanded="summaryOpen"
+        :title="summaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
+        @click="toggleSummary"
+      >{{ summaryOpen ? '收起摘要' : '查看摘要' }}</button>
+      <button
+        type="button"
+        class="small"
         data-testid="director-chat-export"
         :disabled="!canExportDirector"
         :title="directorExportTitle"
@@ -227,6 +236,30 @@
     <div v-if="compactError" class="failure-box" role="alert" data-testid="director-compact-error">{{ compactError }}</div>
     <div v-if="exportError" class="failure-box" role="alert" data-testid="director-chat-export-error">{{ exportError }}</div>
 
+    <div
+      v-if="summaryOpen"
+      class="chat-summary-panel"
+      data-testid="director-chat-summary-panel"
+      style="margin-top: 8px; border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 10px; background: #f8fafd"
+    >
+      <div v-if="summaryLoading" class="muted" data-testid="director-chat-summary-loading">加载摘要中…</div>
+      <div v-else-if="summaryError" class="failure-box" role="alert" data-testid="director-chat-summary-error">
+        <span>摘要加载失败：{{ summaryError }}</span>
+        <button class="small" type="button" data-testid="director-chat-summary-retry" :disabled="summaryLoading" @click="retrySummary">重试</button>
+      </div>
+      <template v-else-if="summary">
+        <div v-if="!summary.has_summary" class="muted" data-testid="director-chat-summary-empty">暂无压缩摘要（对话尚未压缩）</div>
+        <template v-else>
+          <pre
+            class="chat-summary-text"
+            data-testid="director-chat-summary-text"
+            style="margin: 0 0 6px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto"
+          >{{ summary.summary }}</pre>
+          <small class="muted chat-summary-meta" data-testid="director-chat-summary-meta">{{ summaryMeta }}</small>
+        </template>
+      </template>
+    </div>
+
     <div class="composer director-composer">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
       <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
@@ -260,11 +293,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, compactDirector, exportDirectorChat, streamGet, streamRequest } from '../api/client'
-import type { ChatSegment, ContextUsage } from '../api/types'
+import { api, compactDirector, exportDirectorChat, getDirectorSummary, streamGet, streamRequest } from '../api/client'
+import type { ChatSegment, ChatSummaryInfo, ContextUsage } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import { useUiStore } from '../stores/ui'
-import { errText, fmtDateTime } from '../utils/format'
+import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
 import { toolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
@@ -360,6 +393,57 @@ const directorExportTitle = computed(() => {
   if (loading.value) return '对话加载中…'
   return '导出对话为 Markdown 文件'
 })
+/** 当前滚动压缩摘要的查看状态：每次打开重新拉取，失败可重试，切换项目时重置 */
+const summaryOpen = ref(false)
+const summaryLoading = ref(false)
+const summaryError = ref('')
+const summary = ref<ChatSummaryInfo | null>(null)
+const summaryMeta = computed(() => summaryMetaText(summary.value))
+let summarySeq = 0
+
+/** 拉取当前项目的总监滚动摘要；seq/项目校验确保过期响应被忽略 */
+async function loadSummary() {
+  const pid = props.projectId
+  const seq = ++summarySeq
+  if (!pid) {
+    summaryLoading.value = false
+    summaryError.value = ''
+    summary.value = null
+    return
+  }
+  summaryLoading.value = true
+  summaryError.value = ''
+  try {
+    const res = await getDirectorSummary(pid)
+    if (seq !== summarySeq || props.projectId !== pid) return
+    summary.value = res && typeof res === 'object' ? res : null
+  } catch (e) {
+    if (seq !== summarySeq || props.projectId !== pid) return
+    summaryError.value = errText(e)
+  } finally {
+    if (seq === summarySeq) summaryLoading.value = false
+  }
+}
+
+/** 打开时拉取摘要；收起时使在飞请求失效，下次打开重新拉取 */
+function toggleSummary() {
+  if (!props.projectId) return
+  if (summaryOpen.value) {
+    summaryOpen.value = false
+    summarySeq += 1
+    summaryLoading.value = false
+    summaryError.value = ''
+    return
+  }
+  summaryOpen.value = true
+  summary.value = null
+  summaryError.value = ''
+  void loadSummary()
+}
+
+function retrySummary() {
+  void loadSummary()
+}
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const follow = ref(true)
@@ -733,6 +817,8 @@ async function compactContext() {
     if (!streaming.value) {
       await loadMessages({ force: true, silent: true, skipReattach: true, preserveError: true })
     }
+    // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
+    if (summaryOpen.value && props.projectId === pid) void loadSummary()
   } catch (e) {
     if (props.projectId === pid) compactError.value = errText(e)
   } finally {
@@ -788,6 +874,11 @@ function resetState() {
   compactError.value = ''
   exporting.value = false
   exportError.value = ''
+  summaryOpen.value = false
+  summaryLoading.value = false
+  summaryError.value = ''
+  summary.value = null
+  summarySeq += 1
   queueBusy.value = false
   pendingQueued = ''
   follow.value = true
