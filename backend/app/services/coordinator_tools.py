@@ -4,11 +4,11 @@ import re
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.base import local_str
-from app.models import AgentRun, AuditLog, Experiment, ExperimentAgentEvent
+from app.models import AgentRun, AuditLog, CoordinatorTodo, Experiment, ExperimentAgentEvent
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director, scheduled_messages
 from app.services.contract import project_contract_blocker
@@ -185,6 +185,25 @@ TOOLS = [
         {"subagent_id": NUMBER, "reason": TEXT},
         ["subagent_id"],
     ),
+    _tool(
+        "add_todo",
+        "向当前目标的待办清单添加一条待办（一次一条）：适合记录「待某实验完成后复盘」「提醒用户确认测试集」这类跨轮次的行动项。"
+        "content 必填，用一句话简明描述要做什么；清单归属本目标、跨会话共享，任何会话写入后其余会话均可查看。",
+        {"content": TEXT},
+        ["content"],
+    ),
+    _tool(
+        "list_todos",
+        "查看当前目标的待办清单及各条状态：缺省返回全部（按加入顺序排列），可用 status 过滤 pending/done/cancelled。",
+        {"status": TEXT},
+    ),
+    _tool(
+        "update_todo",
+        "更新待办事项：可标记完成（done）、取消（cancelled）或重新打开（pending），也可改写内容；"
+        "todo_id 来自 add_todo 的返回值或 list_todos 列表。待办完成或不再适用时，应及时用本工具更新状态。",
+        {"todo_id": NUMBER, "status": {"type": "string", "enum": ["pending", "done", "cancelled"]}, "content": TEXT},
+        ["todo_id"],
+    ),
 ]
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
 
@@ -212,11 +231,44 @@ def _plan_payload(db, goal):
     }
 
 
+def _todo_dto(todo: CoordinatorTodo) -> dict:
+    return {
+        "id": todo.id,
+        "content": todo.content,
+        "status": todo.status,
+        "created_at": local_str(todo.created_at) or "",
+        "updated_at": local_str(todo.updated_at) or "",
+    }
+
+
+def _todos_overview(db, goal) -> dict:
+    """本目标全部待办（按 sort_id、id 排序）及计数。"""
+    todos = db.scalars(
+        select(CoordinatorTodo)
+        .where(CoordinatorTodo.goal_id == goal.id)
+        .order_by(CoordinatorTodo.sort_id, CoordinatorTodo.id)
+    ).all()
+    dtos = [_todo_dto(t) for t in todos]
+    return {
+        "todos": dtos,
+        "pending_count": sum(1 for t in todos if t.status == "pending"),
+        "done_count": sum(1 for t in todos if t.status == "done"),
+    }
+
+
 def _query(db, goal, name, args):
     if name == "read_strategy":
         return research_director.strategy_for_goal(db, goal.id)
     if name == "read_plan":
         return _plan_payload(db, goal)
+    if name == "list_todos":
+        status = args.get("status")
+        if status is not None and status not in ("pending", "done", "cancelled"):
+            raise ValueError("status 只能是 pending、done 或 cancelled")
+        data = _todos_overview(db, goal)
+        if status:
+            data["todos"] = [t for t in data["todos"] if t["status"] == status]
+        return data
     query = select(Experiment).where(Experiment.goal_id == goal.id)
     if "serial" in args:
         query = query.where(Experiment.serial == args["serial"])
@@ -454,6 +506,102 @@ def _cancel_scheduled_message(db, goal_id, args):
     db.commit()
     due_at = local_str(row.due_at) or ""
     return True, f"已取消定时消息 #{row.id}（原定 {due_at}）", ""
+
+
+TODO_MAX_CHARS = 2000
+
+
+def _record_todo_event(db, goal, action, summary, detail):
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="chat", action=action, status="ok", actor="coordinator",
+        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=summary, detail=detail,
+    )
+
+
+@with_goal_lock
+def _add_todo(db, user, goal_id, args):
+    """向目标待办清单添加一条待办（goal 级共享，跨会话可见）。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    content = args.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("content 不能为空：请用一句话简明描述要做什么")
+    content = content.strip()[:TODO_MAX_CHARS]
+    max_sort = db.scalar(
+        select(func.max(CoordinatorTodo.sort_id)).where(CoordinatorTodo.goal_id == goal.id)
+    )
+    todo = CoordinatorTodo(
+        firm_id=goal.firm_id,
+        goal_id=goal.id,
+        user_id=user.id,
+        content=content,
+        status="pending",
+        sort_id=(max_sort or 0) + 1,
+    )
+    db.add(todo)
+    db.flush()
+    total_pending = db.scalar(
+        select(func.count()).select_from(CoordinatorTodo).where(
+            CoordinatorTodo.goal_id == goal.id, CoordinatorTodo.status == "pending"
+        )
+    ) or 0
+    _record_todo_event(
+        db, goal, "coordinator.todo.add",
+        f"协调者添加待办：{content[:120]}",
+        {"goal_id": goal.id, "todo_id": todo.id, "content": content[:200]},
+    )
+    db.commit()
+    return (
+        True,
+        f"已添加待办 #{todo.id}（当前待完成 {total_pending} 条）",
+        json.dumps({"ok": True, "todo": _todo_dto(todo), "total_pending": int(total_pending)}, ensure_ascii=False),
+    )
+
+
+@with_goal_lock
+def _update_todo(db, user, goal_id, args):
+    """更新待办状态/内容：todo_id 必须存在于本目标，否则报错（跨目标 todo_id 一律拒绝）。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    todo_id = args.get("todo_id")
+    if type(todo_id) is not int or todo_id < 1:
+        raise ValueError("todo_id 必须为正整数")
+    todo = db.scalar(
+        select(CoordinatorTodo).where(
+            CoordinatorTodo.id == todo_id, CoordinatorTodo.goal_id == goal.id
+        )
+    )
+    if todo is None:
+        raise ValueError(f"待办不存在：本目标清单中没有 #{todo_id}")
+    status = args.get("status")
+    content = args.get("content")
+    if status is None and content is None:
+        raise ValueError("status 与 content 至少提供一个")
+    if status is not None and status not in ("pending", "done", "cancelled"):
+        raise ValueError("status 只能是 pending、done 或 cancelled")
+    updates = []
+    if status is not None:
+        todo.status = status
+        updates.append(f"状态改为 {status}")
+    if content is not None:
+        if not content.strip():
+            raise ValueError("content 不能为空：如需移除待办请改用 cancelled 状态")
+        todo.content = content.strip()[:TODO_MAX_CHARS]
+        updates.append("内容已改写")
+    _record_todo_event(
+        db, goal, "coordinator.todo.update",
+        f"协调者更新待办 #{todo.id}：{'、'.join(updates) or '无变更'}",
+        {"goal_id": goal.id, "todo_id": todo.id, "status": todo.status},
+    )
+    db.commit()
+    return (
+        True,
+        f"已更新待办 #{todo.id}：{'、'.join(updates) or '无变更'}",
+        json.dumps({"ok": True, "todo": _todo_dto(todo)}, ensure_ascii=False),
+    )
 
 
 @with_goal_lock
@@ -774,6 +922,10 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             return _list_scheduled_messages(db, goal_id, args)
         if name == "cancel_scheduled_message":
             return _cancel_scheduled_message(db, goal_id, args)
+        if name == "add_todo":
+            return _add_todo(db, user, goal_id, args)
+        if name == "update_todo":
+            return _update_todo(db, user, goal_id, args)
         if name == "write_plan":
             from app.services import agent as agent_svc
 

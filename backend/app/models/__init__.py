@@ -471,6 +471,26 @@ class CoordinatorScheduledMessage(Base):
     notice_id = Column(Integer, nullable=True)
 
 
+class CoordinatorTodo(Base):
+    """协调者维护的目标级待办清单（跨会话/跨平台事件共享，同一份清单）。
+
+    status：pending（待办）| done（已完成）| cancelled（已取消）。
+    sort_id 按目标内加入顺序递增，用于稳定排序。
+    新表由 create_all 自动创建，不需要 alembic。
+    """
+
+    __tablename__ = "coordinator_todos"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False, index=True)
+    user_id = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    sort_id = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class GoalChatSession(Base):
     """目标协调者对话的多会话：同一目标下可同时开多个会话，各自独立消息历史、摘要与后台回合。
 

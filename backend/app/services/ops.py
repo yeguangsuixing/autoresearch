@@ -29,6 +29,7 @@ EVENT_CATEGORIES = [
     {"key": "experiment", "label": "实验执行"},
     {"key": "evaluation", "label": "评估与总结"},
     {"key": "breeding", "label": "数据繁衍"},
+    {"key": "chat", "label": "对话与待办"},
     {"key": "system", "label": "系统与存储"},
 ]
 EVENT_STATUSES = [
