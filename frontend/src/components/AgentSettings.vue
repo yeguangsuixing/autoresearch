@@ -3,6 +3,7 @@
     <div class="row" style="margin-bottom: 10px">
       <button :class="{ on: tab === 'config' }" data-testid="settings-tab-config" @click="tab = 'config'">Agent 配置</button>
       <button :class="{ on: tab === 'prompts' }" data-testid="settings-tab-prompts" @click="tab = 'prompts'">场景 Prompt</button>
+      <button :class="{ on: tab === 'mcp' }" data-testid="settings-tab-mcp" @click="switchTab('mcp')">MCP 接入</button>
       <small class="muted">仅本次登录账号有效；API Key 加密保存、脱敏返回，不会回显。推荐官方 API 或正规聚合平台（如硅基流动、OpenRouter），不要使用来源不明的转售 Key。</small>
     </div>
 
@@ -144,7 +145,7 @@
       </form>
     </div>
 
-    <div v-else>
+    <div v-else-if="tab === 'prompts'">
       <section class="card" style="background: #f4f7ff">
         <h3>场景 Prompt</h3>
         <small class="muted">公共规则 + 当前场景 + 任务上下文。保存场景模板无需先配置 API。</small>
@@ -178,6 +179,125 @@
         <button type="button" class="link small" @click="tab = 'config'">← 返回 Agent 配置</button>
       </div>
     </div>
+    <div v-else data-testid="mcp-panel">
+      <section class="card" style="background: #f4f7ff">
+        <div class="between" style="gap: 8px; flex-wrap: wrap">
+          <h3 style="margin: 0">MCP 服务器</h3>
+          <button type="button" class="small primary" data-testid="mcp-add" @click="openMcpDialog(null)">添加 MCP 服务器</button>
+        </div>
+        <small class="muted" data-testid="mcp-intro">
+          MCP 工具会自动注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent；工具输出视为外部数据；凭据只保存不显示。
+        </small>
+      </section>
+      <div v-if="mcpLoading" class="empty" data-testid="mcp-loading">加载中…</div>
+      <div v-else-if="!mcpServers.length" class="empty" data-testid="mcp-empty">尚未配置 MCP 服务器</div>
+      <div v-else>
+        <div v-for="srv in mcpServers" :key="srv.id" class="mcp-row" :data-testid="'mcp-row-' + srv.id">
+          <div class="mcp-row-head">
+            <strong :data-testid="'mcp-name-' + srv.id">{{ srv.name }}</strong>
+            <span :class="['tag', srv.enabled ? 'run' : 'idle']" :data-testid="'mcp-status-' + srv.id">{{ srv.enabled ? '启用' : '停用' }}</span>
+            <label class="mcp-toggle">
+              <input
+                type="checkbox"
+                :checked="srv.enabled"
+                :disabled="mcpBusyId === srv.id"
+                :data-testid="'mcp-toggle-' + srv.id"
+                :aria-label="(srv.enabled ? '停用 ' : '启用 ') + srv.name"
+                @change="toggleMcp(srv, ($event.target as HTMLInputElement).checked)"
+              />
+              {{ srv.enabled ? '启用' : '停用' }}
+            </label>
+            <div class="mcp-row-actions actions-right">
+              <button type="button" class="small" :disabled="mcpTestingId === srv.id" :data-testid="'mcp-test-' + srv.id" @click="testMcpRow(srv)">{{ mcpTestingId === srv.id ? '测试中…' : '测试连接' }}</button>
+              <button type="button" class="small" :data-testid="'mcp-edit-' + srv.id" @click="openMcpDialog(srv)">编辑</button>
+              <button type="button" class="small danger" :disabled="mcpBusyId === srv.id" :data-testid="'mcp-delete-' + srv.id" @click="confirmDeleteMcp(srv)">删除</button>
+            </div>
+          </div>
+          <div class="mcp-meta">
+            <span class="mcp-url">{{ srv.url }}</span>
+            <span>超时 {{ srv.timeout_seconds ?? 30 }} 秒</span>
+            <span :data-testid="'mcp-headers-' + srv.id">
+              {{ srv.header_names?.length ? '请求头：' + srv.header_names.join('、') + '（值已加密保存，不显示）' : '未配置请求头' }}
+            </span>
+          </div>
+          <div v-if="mcpRowResults[srv.id]" :class="mcpRowResults[srv.id].ok ? 'ok-text' : 'error-text'" role="status" :data-testid="'mcp-result-' + srv.id">
+            <template v-if="mcpRowResults[srv.id].ok">连接成功：发现 {{ mcpRowResults[srv.id].tools?.length || 0 }} 个工具<template v-if="mcpRowResults[srv.id].message"> · {{ mcpRowResults[srv.id].message }}</template></template>
+            <template v-else>连接失败：{{ mcpRowResults[srv.id].message || '无法连接该 MCP 服务器' }}</template>
+            <ul v-if="mcpRowResults[srv.id].ok && mcpRowResults[srv.id].tools?.length" class="mcp-tools" :data-testid="'mcp-result-tools-' + srv.id">
+              <li v-for="(t, i) in mcpRowResults[srv.id].tools.slice(0, 20)" :key="i">
+                <code>{{ t.name }}</code><span v-if="t.description"> — {{ truncate(t.description, 80) }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="between prompt-footnote">
+        <small>MCP 工具会在对话与实验 Agent 运行时按服务器启用状态加载。凭据只保存不显示。</small>
+        <button type="button" class="link small" @click="switchTab('config')">← 返回 Agent 配置</button>
+      </div>
+
+      <el-dialog v-model="mcpDialogOpen" :title="mcpEditingId === null ? '添加 MCP 服务器' : '编辑 MCP 服务器'" width="min(620px, 94vw)" append-to-body>
+        <form autocomplete="off" novalidate data-testid="mcp-form" @submit.prevent="saveMcp">
+          <label>
+            名称
+            <input v-model.trim="mcpForm.name" data-testid="mcp-name" type="text" required maxlength="100" placeholder="例如：知识库检索" />
+          </label>
+          <label>
+            URL（Streamable HTTP）
+            <input v-model.trim="mcpForm.url" data-testid="mcp-url" type="url" required placeholder="https://example.com/mcp" />
+          </label>
+          <h4 class="group-title">请求头 Headers</h4>
+          <div v-for="(h, i) in mcpForm.headers" :key="h.uid" class="mcp-header-edit">
+            <input v-model.trim="h.name" :data-testid="'mcp-header-name-' + i" type="text" placeholder="Header 名称，如 Authorization" />
+            <input
+              v-model="h.value"
+              :data-testid="'mcp-header-value-' + i"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="h.existing ? '留空表示不修改' : 'Header 值'"
+            />
+            <button type="button" class="small danger" :data-testid="'mcp-header-remove-' + i" @click="removeMcpHeader(i)">移除</button>
+          </div>
+          <div class="field-action">
+            <small v-if="mcpEditingId !== null" class="muted" data-testid="mcp-header-hint">已有 header 只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+            <small v-else class="muted">凭据只保存不显示；Header 值加密保存。</small>
+            <button type="button" class="small" data-testid="mcp-header-add" @click="addMcpHeader()">添加 Header</button>
+          </div>
+          <div class="form-grid">
+            <label>
+              启用
+              <span class="mcp-enabled-edit">
+                <input v-model="mcpForm.enabled" data-testid="mcp-enabled" type="checkbox" />
+                {{ mcpForm.enabled ? '启用（保存后注入 Agent）' : '停用（暂不注入）' }}
+              </span>
+            </label>
+            <label>
+              超时（秒）
+              <input v-model.number="mcpForm.timeout_seconds" data-testid="mcp-timeout" type="number" min="5" max="120" step="1" />
+              <small class="muted">单次 MCP 请求超时，5–120 秒，默认 30 秒</small>
+            </label>
+          </div>
+          <div class="dialog-actions">
+            <button type="button" class="small" data-testid="mcp-probe" :disabled="mcpProbing || mcpSaving" @click="probeMcp">{{ mcpProbing ? '测试中…' : '测试连接' }}</button>
+            <div class="actions-right">
+              <button type="button" class="small" data-testid="mcp-dialog-cancel" :disabled="mcpSaving" @click="mcpDialogOpen = false">取消</button>
+              <button type="submit" class="primary" data-testid="mcp-save" :disabled="mcpSaving || mcpProbing">{{ mcpSaving ? '保存中…' : '保存' }}</button>
+            </div>
+          </div>
+          <p v-if="mcpDialogError" class="error-text" role="alert" data-testid="mcp-dialog-error">{{ mcpDialogError }}</p>
+          <div v-if="mcpDialogResult" :class="mcpDialogResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="mcp-dialog-result">
+            <template v-if="mcpDialogResult.ok">连接成功：发现 {{ mcpDialogResult.tools?.length || 0 }} 个工具<template v-if="mcpDialogResult.message"> · {{ mcpDialogResult.message }}</template></template>
+            <template v-else>连接失败：{{ mcpDialogResult.message || '无法连接该 MCP 服务器' }}</template>
+            <ul v-if="mcpDialogResult.ok && mcpDialogResult.tools?.length" class="mcp-tools" data-testid="mcp-dialog-tools">
+              <li v-for="(t, i) in mcpDialogResult.tools.slice(0, 20)" :key="i">
+                <code>{{ t.name }}</code><span v-if="t.description"> — {{ truncate(t.description, 80) }}</span>
+              </li>
+            </ul>
+            <small v-if="mcpDialogResult.ok && (mcpDialogResult.tools?.length || 0) > 20" class="muted">仅展示前 20 个工具</small>
+          </div>
+        </form>
+      </el-dialog>
+    </div>
   </el-dialog>
 </template>
 
@@ -185,7 +305,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import type { AgentPreset, AgentTestResult } from '../api/types'
+import { createMcpServer, deleteMcpServer, listMcpServers, probeMcpServer, testMcpServer, updateMcpServer, type MCPServerPayload } from '../api/client'
+import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
@@ -195,7 +316,7 @@ const emit = defineEmits<{ (e: 'saved'): void }>()
 const settings = useSettingsStore()
 const ui = useUiStore()
 
-const tab = ref<'config' | 'prompts'>('config')
+const tab = ref<'config' | 'prompts' | 'mcp'>('config')
 const loading = ref(false)
 const saving = ref(false)
 const testing = ref(false)
@@ -248,10 +369,14 @@ function applyPreset() {
 watch(visible, async (open) => {
   if (!open) return
   tab.value = ui.settingsTab
+  if (tab.value === 'mcp' && !mcpLoaded.value) void loadMcpServers()
   error.value = ''
   notice.value = ''
   previewText.value = ''
   testResult.value = null
+  mcpDialogOpen.value = false
+  mcpLoaded.value = false
+  Object.keys(mcpRowResults).forEach((k) => delete mcpRowResults[k])
   loading.value = true
   try {
     await settings.loadPresets().catch(() => [])
@@ -452,6 +577,273 @@ async function doPreview() {
     notice.value = errText(e)
   }
 }
+/* ---------- MCP 服务器管理 ---------- */
+const mcpServers = ref<MCPServer[]>([])
+const mcpLoading = ref(false)
+const mcpLoaded = ref(false)
+const mcpBusyId = ref<number | string | null>(null)
+const mcpTestingId = ref<number | string | null>(null)
+const mcpRowResults = reactive<Record<string, MCPTestResult>>({})
+const mcpDialogOpen = ref(false)
+const mcpEditingId = ref<number | string | null>(null)
+const mcpProbing = ref(false)
+const mcpSaving = ref(false)
+const mcpDialogError = ref('')
+const mcpDialogResult = ref<MCPTestResult | null>(null)
+let mcpHeaderUid = 0
+interface McpHeaderEdit { uid: number; name: string; value: string; existing: boolean }
+const mcpForm = reactive({
+  name: '',
+  url: '',
+  headers: [] as McpHeaderEdit[],
+  enabled: true,
+  timeout_seconds: 30,
+})
+
+function switchTab(next: 'config' | 'prompts' | 'mcp') {
+  tab.value = next
+  if (next === 'mcp') {
+    ui.settingsTab = next
+    if (!mcpLoaded.value) void loadMcpServers()
+  }
+}
+
+function normalizeMcpServers(res: any): MCPServer[] {
+  const list = Array.isArray(res) ? res : Array.isArray(res?.servers) ? res.servers : []
+  return list.map((s: any) => ({
+    id: s.id,
+    name: String(s.name ?? ''),
+    transport: s.transport || 'http',
+    url: String(s.url ?? ''),
+    enabled: s.enabled !== false,
+    timeout_seconds: Number(s.timeout_seconds ?? 30),
+    header_names: Array.isArray(s.header_names) ? s.header_names.map(String) : [],
+    created_at: s.created_at ?? null,
+  }))
+}
+
+async function loadMcpServers() {
+  mcpLoading.value = true
+  try {
+    mcpServers.value = normalizeMcpServers(await listMcpServers())
+    mcpLoaded.value = true
+  } catch (e) {
+    ElMessage.error(`加载 MCP 服务器失败：${errText(e)}`)
+  } finally {
+    mcpLoading.value = false
+  }
+}
+
+function truncate(text: string, max = 80) {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return t.length > max ? t.slice(0, max - 1) + '…' : t
+}
+
+function addMcpHeader() {
+  mcpForm.headers.push({ uid: ++mcpHeaderUid, name: '', value: '', existing: false })
+}
+
+function removeMcpHeader(index: number) {
+  mcpForm.headers.splice(index, 1)
+}
+
+function openMcpDialog(srv: MCPServer | null) {
+  mcpDialogError.value = ''
+  mcpDialogResult.value = null
+  mcpProbing.value = false
+  mcpSaving.value = false
+  mcpForm.headers = []
+  if (srv) {
+    mcpEditingId.value = srv.id
+    mcpForm.name = srv.name
+    mcpForm.url = srv.url
+    mcpForm.enabled = srv.enabled !== false
+    mcpForm.timeout_seconds = Number(srv.timeout_seconds ?? 30)
+    for (const hn of srv.header_names || []) {
+      mcpForm.headers.push({ uid: ++mcpHeaderUid, name: hn, value: '', existing: true })
+    }
+  } else {
+    mcpEditingId.value = null
+    mcpForm.name = ''
+    mcpForm.url = ''
+    mcpForm.enabled = true
+    mcpForm.timeout_seconds = 30
+  }
+  mcpDialogOpen.value = true
+}
+
+function validateMcpForm(): string {
+  if (!mcpForm.name.trim()) return '请填写 MCP 服务器名称。'
+  const url = mcpForm.url.trim()
+  if (!url) return '请填写 MCP 服务器 URL。'
+  if (!/^https?:\/\//i.test(url)) return 'MCP 服务器 URL 需以 http:// 或 https:// 开头。'
+  const timeout = Number(mcpForm.timeout_seconds)
+  if (!Number.isFinite(timeout) || timeout < 5 || timeout > 120) return '超时时间需在 5–120 秒之间。'
+  return ''
+}
+
+/**
+ * 组装请求体。
+ * - 新增：始终发送 headers 数组（可为空）。
+ * - 编辑：已有 header 只显示名称，值留空且名称未变视作「不修改」；若全部原有 header 均未修改且无新增，
+ *   则省略 headers 字段（后端保留原值）；有新增/覆盖/移除/改名时发送完整 headers 数组
+ *   （未填值的保留项发送空值，由后端视作保留原值）；全部移除且无新增时发送 [] 清空。
+ */
+function buildMcpPayload(): { payload?: MCPServerPayload; error?: string } {
+  const payload: MCPServerPayload = {
+    name: mcpForm.name.trim(),
+    url: mcpForm.url.trim(),
+    transport: 'http',
+    enabled: !!mcpForm.enabled,
+    timeout_seconds: Math.round(Number(mcpForm.timeout_seconds)),
+  }
+  const headers: { name: string; value: string }[] = []
+  let changed = false
+  for (const h of mcpForm.headers) {
+    const name = h.name.trim()
+    const value = h.value
+    if (h.existing) {
+      if (!name) return { error: '已有 Header 名称不能为空；如需删除请点击「移除」。' }
+      if (value) {
+        headers.push({ name, value })
+        changed = true
+      } else {
+        headers.push({ name, value: '' })
+      }
+    } else {
+      if (!name && !value) continue
+      if (!name) return { error: '存在未填写名称的 Header，请补全名称或移除该行。' }
+      if (!value) return { error: `Header「${name}」缺少值。` }
+      headers.push({ name, value })
+      changed = true
+    }
+  }
+  const original = mcpServers.value.find((s) => s.id === mcpEditingId.value)?.header_names || []
+  const existingList = mcpForm.headers.filter((h) => h.existing)
+  const renamed = existingList.some((h) => !original.includes(h.name.trim()))
+  if (renamed) {
+    if (existingList.some((h) => !h.value)) return { error: 'Header 名称已修改，请填写对应的新值。' }
+    changed = true
+  }
+  const presentNames = new Set(existingList.map((h) => h.name.trim()))
+  const removed = original.some((n) => !presentNames.has(n))
+  if (mcpEditingId.value === null) {
+    payload.headers = headers
+  } else if (changed || removed) {
+    payload.headers = headers
+  }
+  return { payload }
+}
+
+async function probeMcp() {
+  mcpDialogError.value = ''
+  mcpDialogResult.value = null
+  const msg = validateMcpForm()
+  if (msg) {
+    mcpDialogError.value = msg
+    return
+  }
+  const { payload, error: perr } = buildMcpPayload()
+  if (!payload) {
+    mcpDialogError.value = perr || '请检查 Header 配置。'
+    return
+  }
+  mcpProbing.value = true
+  try {
+    mcpDialogResult.value = await probeMcpServer(payload)
+  } catch (e) {
+    mcpDialogError.value = errText(e)
+  } finally {
+    mcpProbing.value = false
+  }
+}
+
+async function saveMcp() {
+  mcpDialogError.value = ''
+  const msg = validateMcpForm()
+  if (msg) {
+    mcpDialogError.value = msg
+    return
+  }
+  const { payload, error: perr } = buildMcpPayload()
+  if (!payload) {
+    mcpDialogError.value = perr || '请检查 Header 配置。'
+    return
+  }
+  mcpSaving.value = true
+  try {
+    if (mcpEditingId.value === null) {
+      await createMcpServer(payload)
+      ElMessage.success('MCP 服务器已添加')
+    } else {
+      await updateMcpServer(mcpEditingId.value, payload)
+      ElMessage.success('MCP 服务器已更新')
+    }
+    mcpDialogOpen.value = false
+    await loadMcpServers()
+  } catch (e) {
+    mcpDialogError.value = errText(e)
+  } finally {
+    mcpSaving.value = false
+  }
+}
+
+async function testMcpRow(srv: MCPServer) {
+  mcpTestingId.value = srv.id
+  delete mcpRowResults[srv.id]
+  try {
+    mcpRowResults[srv.id] = await testMcpServer(srv.id)
+  } catch (e) {
+    mcpRowResults[srv.id] = { ok: false, message: errText(e), tools: [] }
+  } finally {
+    mcpTestingId.value = null
+  }
+}
+
+async function toggleMcp(srv: MCPServer, enabled: boolean) {
+  const prev = srv.enabled
+  mcpBusyId.value = srv.id
+  srv.enabled = enabled
+  try {
+    await updateMcpServer(srv.id, {
+      name: srv.name,
+      url: srv.url,
+      transport: 'http',
+      enabled,
+      timeout_seconds: srv.timeout_seconds,
+    })
+    ElMessage.success(enabled ? 'MCP 服务器已启用' : 'MCP 服务器已停用')
+    await loadMcpServers()
+  } catch (e) {
+    srv.enabled = prev
+    ElMessage.error(`切换启用状态失败：${errText(e)}`)
+  } finally {
+    mcpBusyId.value = null
+  }
+}
+
+async function confirmDeleteMcp(srv: MCPServer) {
+  try {
+    await ElMessageBox.confirm(`确定删除 MCP 服务器「${srv.name}」？其已保存的请求头凭据也会一并删除，且无法恢复。`, '删除 MCP 服务器', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  mcpBusyId.value = srv.id
+  try {
+    await deleteMcpServer(srv.id)
+    delete mcpRowResults[srv.id]
+    ElMessage.success('MCP 服务器已删除')
+    await loadMcpServers()
+  } catch (e) {
+    ElMessage.error(`删除失败：${errText(e)}`)
+  } finally {
+    mcpBusyId.value = null
+  }
+}
 </script>
 
 <style scoped>
@@ -476,4 +868,14 @@ async function doPreview() {
 .more-list { position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 150px; padding: 6px; background: #fff; border: 1px solid #dde6f2; border-radius: 10px; box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35); }
 .more-list button { text-align: left; white-space: nowrap; }
 .prompt-footnote { margin-top: 10px; }
-</style>
+.mcp-row { border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 12px; margin-top: 8px; background: #fff; }
+.mcp-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-row-actions { gap: 6px; }
+.mcp-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; font-size: 12px; color: #667890; }
+.mcp-url { word-break: break-all; }
+.mcp-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #667890; }
+.mcp-tools { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: #33475f; }
+.mcp-tools li { margin: 2px 0; word-break: break-word; }
+.mcp-header-edit { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.mcp-header-edit input { flex: 1; min-width: 0; }
+.mcp-enabled-edit { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #33475f; margin-top: 4px; }</style>
