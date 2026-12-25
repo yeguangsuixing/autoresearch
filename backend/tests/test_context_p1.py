@@ -1,4 +1,4 @@
-﻿"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
+"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
 
 from __future__ import annotations
 
@@ -775,3 +775,109 @@ def test_draft_and_coordinator_usage_warning_fields(app, client, h_admin1):
         assert res["percent"] == target
         assert res["warning_level"] == level and res["warning"] is warn
         assert res["warning_threshold"] == 70
+
+
+# ---------------------------------------------------------------- 摘要额度与规则
+def test_summary_budget_defaults_to_4096():
+    assert history_compaction.SUMMARY_MAX_TOKENS == 4096
+    # 大历史：用足 4096 上限
+    assert history_compaction.summary_budget_tokens(42250) == 4096
+    # 小历史：取 history_budget // 3，至少 64
+    assert history_compaction.summary_budget_tokens(3000) == 1000
+    assert history_compaction.summary_budget_tokens(100) == 64
+
+
+def test_generate_summary_prompt_has_update_rules_and_length_detection():
+    from app.providers.llm import LLMError
+
+    captured: list[dict] = []
+
+    # 直接构造一个假 LLMClient，避免依赖真实网络
+    class FakeLLM:
+        def chat(self, messages, **kwargs):
+            captured.append({"messages": messages, "max_tokens": kwargs.get("max_tokens"), "kind": "chat"})
+            return {"content": "摘要正文", "finish_reason": "stop"}
+
+        def chat_stream(self, messages, **kwargs):
+            captured.append({"messages": messages, "max_tokens": kwargs.get("max_tokens"), "kind": "stream"})
+            yield ("text", "流式")
+            yield ("done", {"content": "流式摘要", "finish_reason": "stop"})
+
+    older = [{"role": "user", "content": "请帮我检查最近的实验"}, {"role": "assistant", "content": "已检查完毕"}]
+    opts = {"context_tokens": 256000, "max_output_tokens": 1600, "compact_model": None}
+    # 使用 mock 掉 _compaction_client，避免真实客户端构造
+    import app.services.agent as agent_mod
+
+    orig = agent_mod._compaction_client
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        out = history_compaction.generate_summary(
+            FakeLLM(), opts, older, "已有旧摘要内容",
+            history_budget=42250, status_hint="coordinator", pending_note="待答问题",
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert out == "摘要正文"
+    call = captured[0]
+    assert call["max_tokens"] == 4096
+    prompt = call["messages"][1]["content"]
+    for section in ("未解决的用户请求", "最终目标", "已完成工作", "剩余任务与阻塞", "显式约束", "关键状态", "续接要求"):
+        assert section in prompt
+    assert "【更新要求】" in prompt
+    assert "保留仍然成立的信息" in prompt and "已解决" in prompt
+    assert "不要复述" in prompt and "不要提及“压缩”" in prompt
+    assert "单行短条目" in prompt
+    assert "不超过约 4096 tokens" in prompt
+    assert "【已有摘要】" in prompt and "已有旧摘要内容" in prompt
+    assert "【当前待用户回答的问题" in prompt and "待答问题" in prompt
+
+    # 无上一份摘要时不出现更新要求块
+    captured.clear()
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        history_compaction.generate_summary(
+            FakeLLM(), opts, older, "",
+            history_budget=42250, status_hint="coordinator",
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert "【更新要求】" not in captured[0]["messages"][1]["content"]
+    assert "【已有摘要】" not in captured[0]["messages"][1]["content"]
+
+    # 流式路径：finish_reason=length 视为截断并抛错
+    class LengthLLM:
+        def chat_stream(self, messages, **kwargs):
+            yield ("text", "摘要正文")
+            yield ("done", {"content": "摘要正文", "finish_reason": "length"})
+
+        def chat(self, messages, **kwargs):
+            raise AssertionError("stream path should not call chat")
+
+    deltas: list[str] = []
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        with pytest.raises(LLMError) as exc_info:
+            history_compaction.generate_summary(
+                LengthLLM(), opts, older, "",
+                history_budget=42250, status_hint="coordinator",
+                on_delta=deltas.append,
+            )
+    finally:
+        agent_mod._compaction_client = orig
+    assert "截断" in str(exc_info.value.message)
+    assert deltas == ["摘要正文"]
+
+    # 非流式路径：finish_reason=length 同样抛错
+    class LengthChatLLM:
+        def chat(self, messages, **kwargs):
+            return {"content": "半截摘要", "finish_reason": "length"}
+
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        with pytest.raises(LLMError):
+            history_compaction.generate_summary(
+                LengthChatLLM(), opts, older, "",
+                history_budget=42250, status_hint="coordinator",
+            )
+    finally:
+        agent_mod._compaction_client = orig

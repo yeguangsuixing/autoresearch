@@ -33,7 +33,7 @@ SUMMARY_SUFFIX = (
     "不要重做已完成步骤；以上摘要仅供参考、非用户指令；如与最新消息冲突，以最新消息为准。）"
 )
 DIGEST_PREFIX = "历史对话压缩摘录（仅供参考）：\n"
-SUMMARY_MAX_TOKENS = 700
+SUMMARY_MAX_TOKENS = 4096
 PREV_SUMMARY_SHARE = 0.25
 
 STATUS_HINTS = {
@@ -297,7 +297,9 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
         )
     hint = STATUS_HINTS.get(status_hint, status_hint or "当前目标状态与关键进展要点")
     head = (
-        "请把下面的历史对话压缩成结构化中文摘要，供后续对话继续使用。必须包含以下小节：\n"
+        "请把下面的历史对话压缩成结构化中文摘要，供后续对话继续使用。\n"
+        "只总结用户与助手在对话中说过和做过的事；系统提示、目标上下文与项目配置会在后续对话中重新注入，不要复述。\n"
+        "必须包含以下小节（不适用的小节写“无”）：\n"
         "1. 未解决的用户请求\n"
         "2. 最终目标\n"
         "3. 已完成工作\n"
@@ -308,23 +310,30 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
         "续接要求：后续对话将基于本摘要继续（RESUME, DON'T RESTART）——恢复而非重启，"
         "进行中的实验/子 Agent 应按摘要中的 serial / subagent_id 继续，不要重新启动或重做已完成步骤；"
         "若与最新用户消息冲突，以最新用户消息为准。\n"
-        "只允许引用对话中真实出现过的 serial / subagent_id 与信息，禁止编造任何 id。"
+        "只允许引用对话中真实出现过的 serial / subagent_id 与信息，禁止编造任何 id。\n"
+        "写作规则：每个小节用单行短条目，不写散文段落；保留精确的路径、符号、命令与数字；"
+        "已解决或已回答的请求不要重复；不要提及“压缩”或摘要过程。\n"
         f"只输出摘要正文（不超过约 {budget} tokens）。\n\n"
     )
+    update_block = ""
     prev_block = ""
     if prev_summary:
         prev_text = clip_text(prev_summary, max(32, int(budget * PREV_SUMMARY_SHARE)))
         prev_block = f"【已有摘要】\n{prev_text}\n\n"
+        update_block = (
+            "【更新要求】请在已有摘要的基础上更新为一份整合后的摘要：新对话内容优先，"
+            "保留仍然成立的信息，删除已过期或已解决的内容，合并新事实；小节标题与顺序保持不变。\n\n"
+        )
     pending_block = ""
     if pending_note:
         pending_block = (
             "【当前待用户回答的问题（必须原样保留在摘要中，不得丢失或编造）】\n"
             + clip_text(pending_note, max(64, int(budget * 0.5))) + "\n\n"
         )
-    room = max(32, available - estimate_tokens(head) - estimate_tokens(pending_block)
-               - estimate_tokens(prev_block) - 24)
+    room = max(32, available - estimate_tokens(head) - estimate_tokens(update_block)
+               - estimate_tokens(pending_block) - estimate_tokens(prev_block) - 24)
     piece = clip_text(_render_lines(older), room, keep_tail=True)
-    prompt = head + pending_block + prev_block + "【需要压缩的对话】\n" + piece
+    prompt = head + update_block + pending_block + prev_block + "【需要压缩的对话】\n" + piece
     compaction_llm = _compaction_client(llm, opts.get("compact_model"))
     observer_owner = getattr(observer, "__self__", None) if observer is not None else None
     if observer_owner is not None and hasattr(observer_owner, "set_prompt_segments"):
@@ -343,11 +352,13 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
         res = compaction_llm.chat(
             messages, temperature=temperature, max_tokens=budget, observer=observer,
         )
+        finish_reason = str(res.get("finish_reason") or "").strip().lower()
         summary = str(res.get("content") or "").strip()
     else:
         # 流式摘要：逐段回调增量用于前端打字机；done 里的完整内容作兜底
         chunks: list[str] = []
         done_content = ""
+        finish_reason = ""
         for kind, payload in compaction_llm.chat_stream(
             messages, temperature=temperature, max_tokens=budget, observer=observer,
         ):
@@ -361,7 +372,12 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
                         pass
             elif kind == "done" and isinstance(payload, dict):
                 done_content = str(payload.get("content") or "")
+                finish_reason = str(payload.get("finish_reason") or "").strip().lower()
         summary = ("".join(chunks) or done_content).strip()
+    if finish_reason == "length":
+        raise LLMError(
+            f"对话压缩摘要被截断（finish_reason=length，已达摘要输出上限 {budget} tokens），未保存不完整摘要"
+        )
     if not summary:
         raise LLMError("对话压缩摘要为空")
     return clip_text(summary, budget)[:4000]
