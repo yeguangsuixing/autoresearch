@@ -841,6 +841,13 @@ export interface ExperimentAgentCancelResult {
   status: string
 }
 
+/** POST /experiments/{id}/agent-compact 响应 */
+export interface ExperimentAgentCompactResult {
+  ok: boolean
+  queued: boolean
+  seq: number
+}
+
 /* ---------- 目标协调者对话（GET /goals/{id}/coordinator/messages） ---------- */
 
 /** 协调者对话中的单条平台事件（该目标最近的平台事件记录） */

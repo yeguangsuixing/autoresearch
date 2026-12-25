@@ -1770,6 +1770,20 @@ def cancel_experiment_agent_message(
     raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无需撤回")
 
 
+@router.post("/experiments/{exp_id}/agent-compact")
+def request_experiment_agent_compact(
+    exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """手动请求压缩运行中实验 Agent 的上下文（下一轮模型请求前执行）。"""
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    seq = experiment_trace.request_compact(db, exp.id)
+    if seq is None:
+        raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无法手动压缩")
+    return {"ok": True, "queued": True, "seq": seq}
+
+
 @router.post("/experiments/{exp_id}/redispatch")
 def redispatch_experiment(exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """重派未启动 / 服务重启中断的实验（按目标当前配置补一个实验）。"""

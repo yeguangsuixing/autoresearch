@@ -8,6 +8,7 @@ vi.mock('../src/api/client', () => ({
   exportExperimentAgent: vi.fn(),
   exportExperimentReport: vi.fn(),
   cancelExperimentAgentMessage: vi.fn(),
+  requestExperimentAgentCompact: vi.fn(),
   listTrainingEnvs: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -214,6 +214,42 @@ describe('api client', () => {
     })
     const [url2, init2] = conflictMock.mock.calls[0]
     expect(url2).toBe('/api/v1/experiments/123/agent-messages/8/cancel')
+    expect(init2.method).toBe('POST')
+  })
+
+  it('requestExperimentAgentCompact posts to agent-compact endpoint', async () => {
+    setToken('tok')
+    const compactResult = { ok: true, queued: true, seq: 9 }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => compactResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(requestExperimentAgentCompact(123)).resolves.toEqual(compactResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/experiments/123/agent-compact')
+    expect(init.method).toBe('POST')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+    expect(JSON.parse(init.body)).toEqual({})
+
+    // 409 时透传后端 detail
+    const conflictMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      statusText: 'Conflict',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: 'Agent 未在运行，无法压缩' }),
+    })
+    vi.stubGlobal('fetch', conflictMock)
+    await expect(requestExperimentAgentCompact(456)).rejects.toMatchObject({
+      status: 409,
+      detail: 'Agent 未在运行，无法压缩',
+    })
+    const [url2, init2] = conflictMock.mock.calls[0]
+    expect(url2).toBe('/api/v1/experiments/456/agent-compact')
     expect(init2.method).toBe('POST')
   })
 

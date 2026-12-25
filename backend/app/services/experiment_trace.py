@@ -270,6 +270,7 @@ def _finalize_session(
     db.commit()
     append_event(db, row.experiment_id, "status", content=note, status=status, meta={"kind": kind})
     expired = expire_queued_messages(db, row.experiment_id, reason=note[:200])
+    expire_compact_requests(db, row.experiment_id, reason=note[:200])
     if expired:
         append_event(
             db,
@@ -541,6 +542,107 @@ def expire_queued_messages(db: Session, experiment_id: int, *, reason: str = "")
             for r in rows:
                 data = dict(r.data or {})
                 if str(data.get("status") or "") == "queued":
+                    data["status"] = "expired"
+                    if reason:
+                        data["expire_reason"] = reason
+                    r.data = data
+                    count += 1
+            if count:
+                s.commit()
+            return count
+
+    return int(_with_retry(work) or 0)
+
+
+def request_compact(db: Session, experiment_id: int) -> int | None:
+    """手动请求压缩上下文：会话开启时插入（或复用已有的）queued compact_request 状态事件。"""
+
+    def work() -> int | None:
+        with _independent(db) as s:
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None or row.status not in SESSION_OPEN_STATUSES:
+                return None
+            existing = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.type == "status",
+                )
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            for ev in existing:
+                data = ev.data if isinstance(ev.data, dict) else {}
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") == "compact_request" and str(data.get("status") or "") == "queued":
+                    return int(ev.seq)
+            seq = _next_seq(s, experiment_id)
+            s.add(
+                ExperimentAgentEvent(
+                    experiment_id=experiment_id,
+                    seq=seq,
+                    type="status",
+                    data={
+                        "content": "已请求手动压缩上下文，将在下一轮模型请求前执行",
+                        "status": "queued",
+                        "meta": {"kind": "compact_request"},
+                    },
+                    created_at=utcnow(),
+                )
+            )
+            s.commit()
+            return seq
+
+    return _with_retry(work)
+
+
+def claim_compact_request(db: Session, experiment_id: int) -> bool:
+    """领取 queued 的手动压缩请求（按 seq 升序置为 claimed）；不触碰排队用户消息。"""
+
+    def work() -> bool:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.type == "status",
+                )
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            claimed = 0
+            for r in rows:
+                data = dict(r.data or {})
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") == "compact_request" and str(data.get("status") or "") == "queued":
+                    data["status"] = "claimed"
+                    r.data = data
+                    claimed += 1
+            if claimed:
+                s.commit()
+            return claimed > 0
+
+    return bool(_with_retry(work))
+
+
+def expire_compact_requests(db: Session, experiment_id: int, *, reason: str = "") -> int:
+    """把遗留的 queued 手动压缩请求标记为 expired，返回处理条数。"""
+
+    def work() -> int:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.type == "status",
+                )
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            count = 0
+            for r in rows:
+                data = dict(r.data or {})
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") == "compact_request" and str(data.get("status") or "") == "queued":
                     data["status"] = "expired"
                     if reason:
                         data["expire_reason"] = reason

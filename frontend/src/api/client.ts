@@ -3,6 +3,7 @@ import type {
   ChatSummaryInfo,
   CompactResult,
   ExperimentAgentCancelResult,
+  ExperimentAgentCompactResult,
   PendingQuestionsResult,
   Project,
   ProjectContract,
@@ -296,6 +297,11 @@ export function exportExperimentReport(expId: number, format = 'markdown'): Prom
 /** 撤回仍在排队中的实验 Agent 补充消息（下一次模型请求前发送的消息） */
 export function cancelExperimentAgentMessage(expId: number, seq: number): Promise<ExperimentAgentCancelResult> {
   return api.post<ExperimentAgentCancelResult>(`/experiments/${expId}/agent-messages/${seq}/cancel`, {})
+}
+
+/** 请求手动压缩运行中实验 Agent 的上下文（下一轮模型请求前执行） */
+export function requestExperimentAgentCompact(expId: number): Promise<ExperimentAgentCompactResult> {
+  return api.post<ExperimentAgentCompactResult>(`/experiments/${expId}/agent-compact`, {})
 }
 
 /* ---------- 待回答问题全局提醒 API ---------- */

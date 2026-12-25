@@ -32,6 +32,15 @@
             :title="exportTitle"
             @click="exportAgent"
           >{{ exporting ? '导出中…' : '导出 Markdown' }}</button>
+          <button
+            v-if="canCompact"
+            type="button"
+            class="exp-agent-compact-btn"
+            data-testid="exp-agent-compact-btn"
+            :disabled="compacting"
+            :title="compactTitle"
+            @click="compactAgent"
+          >{{ compacting ? '请求中…' : '压缩上下文' }}</button>
         </div>
         <div class="exp-agent-context" :class="contextWarningClass" data-testid="exp-agent-context">
           <template v-if="contextTotal > 0">
@@ -178,6 +187,8 @@
         <div v-if="loadError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-load-error">{{ loadError }}</div>
         <div v-if="trace?.error" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-trace-error">停止原因：{{ trace.error }}</div>
         <div v-if="exportError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-export-error">{{ exportError }}</div>
+        <div v-if="compactHint" class="exp-agent-compact-hint" role="status" data-testid="exp-agent-compact-hint">{{ compactHint }}</div>
+        <div v-if="compactError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-compact-error">{{ compactError }}</div>
 
         <div v-if="timeline.length" class="exp-agent-search chat-search" data-testid="exp-agent-search">
           <div class="chat-search-bar">
@@ -353,7 +364,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, cancelExperimentAgentMessage, exportExperimentAgent } from '../api/client'
+import { api, cancelExperimentAgentMessage, exportExperimentAgent, requestExperimentAgentCompact } from '../api/client'
 import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
@@ -400,6 +411,10 @@ const promptCopied = ref(false)
 /** 导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响时间线 */
 const exporting = ref(false)
 const exportError = ref('')
+/** 手动压缩上下文：请求中禁用按钮防重复点击，成功显示提示，失败显示错误条 */
+const compacting = ref(false)
+const compactError = ref('')
+const compactHint = ref('')
 /** 撤回排队消息：按事件 seq 记录进行中状态与错误信息 */
 const cancelling = ref<Record<number, boolean>>({})
 const cancelErrors = ref<Record<number, string>>({})
@@ -410,6 +425,8 @@ let loadSeq = 0
 let sendSeq = 0
 /** 重置/切换实验时递增，用于忽略过期的撤回结果 */
 let cancelEpoch = 0
+/** 重置/切换实验时递增，用于忽略过期的手动压缩结果 */
+let compactEpoch = 0
 
 const title = computed(() =>
   props.serial !== null && props.serial !== undefined ? `实验 Agent · EXP-${props.serial}` : '实验 Agent',
@@ -809,6 +826,41 @@ async function exportAgent() {
   }
 }
 
+/* ---------- 手动压缩上下文 ---------- */
+
+const canCompact = computed(() => !!trace.value && !!trace.value.active)
+const compactTitle = computed(() => (compacting.value ? '正在请求压缩上下文…' : '请求在下一次模型请求前压缩上下文'))
+
+function compactErrText(e: any): string {
+  const detail = e && typeof e === 'object' ? e.detail : null
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  const text = errText(e)
+  return text && text !== '[object Object]' ? text : '请求压缩失败，请稍后重试'
+}
+
+/** 请求手动压缩运行中实验 Agent 的上下文：成功后显示提示，可再次请求 */
+async function compactAgent() {
+  const id = props.experimentId
+  if (!id || compacting.value) return
+  const epoch = compactEpoch
+  compacting.value = true
+  compactError.value = ''
+  compactHint.value = ''
+  try {
+    const res = await requestExperimentAgentCompact(id)
+    if (epoch !== compactEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    if (res && res.ok === false) throw new Error('请求压缩失败，请稍后重试')
+    compactHint.value = '已请求压缩上下文，将在下一轮模型请求前执行'
+  } catch (e) {
+    if (epoch !== compactEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    compactError.value = compactErrText(e)
+  } finally {
+    if (epoch === compactEpoch) compacting.value = false
+  }
+}
+
 /* ---------- 撤回排队中的消息 ---------- */
 
 function isCancelling(seq: number): boolean {
@@ -1196,6 +1248,10 @@ function resetState() {
   promptCopied.value = false
   exporting.value = false
   exportError.value = ''
+  compactEpoch += 1
+  compacting.value = false
+  compactError.value = ''
+  compactHint.value = ''
   cancelEpoch += 1
   cancelling.value = {}
   cancelErrors.value = {}
@@ -1256,6 +1312,7 @@ onBeforeUnmount(() => {
   loadSeq += 1
   sendSeq += 1
   cancelEpoch += 1
+  compactEpoch += 1
 })
 </script>
 

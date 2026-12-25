@@ -4246,6 +4246,15 @@ def _split_exp_agent_summary(content: str) -> str | None:
 COMPACTION_EVENT_SUMMARY_LIMIT = 4000
 
 
+def _should_run_compaction(
+    *, ctx_total: int, trigger: int, rough_tokens: int, compacted: int, force: bool
+) -> bool:
+    """判断是否执行一轮上下文压缩：force 首轮无视阈值，之后按阈值/次数上限收敛。"""
+    if ctx_total <= 0 or trigger <= 0 or compacted >= 3:
+        return False
+    return bool(force) or rough_tokens > trigger
+
+
 def _compaction_event_summary(messages: list[dict]) -> str:
     """从压缩后的消息列表提取摘要正文（截断到 4000 字）；messages[2] 不是摘要时返回空串。"""
     if not isinstance(messages, list) or len(messages) <= 2:
@@ -5058,11 +5067,22 @@ def experiment_workspace_agent(
             _update_ctx()
         return len(claimed)
 
-    def _compact_if_needed() -> None:
+    def _compact_if_needed(force: bool = False) -> None:
         nonlocal messages, compactions
         compacted = 0
         trigger = _ctx_trigger()
-        while ctx_total > 0 and trigger > 0 and _workspace_rough_tokens(messages) > trigger and compacted < 3:
+        if force and (ctx_total <= 0 or trigger <= 0):
+            experiment_trace.append_event(
+                db, exp.id, "status",
+                content="未配置上下文窗口或压缩阈值，无法手动压缩",
+                meta={"kind": "compact_unavailable"},
+            )
+            return
+        force_active = force
+        while _should_run_compaction(
+            ctx_total=ctx_total, trigger=trigger, rough_tokens=_workspace_rough_tokens(messages),
+            compacted=compacted, force=force_active,
+        ):
             before = _workspace_rough_tokens(messages)
             try:
                 state_lines = _experiment_compaction_state(
@@ -5083,6 +5103,12 @@ def experiment_workspace_agent(
                 )
                 break
             if folded is None:
+                if force_active:
+                    experiment_trace.append_event(
+                        db, exp.id, "status",
+                        content=f"当前没有可压缩的较早消息（至少保留最近 {ctx_keep} 条）",
+                        meta={"kind": "compact_noop"},
+                    )
                 break
             new_messages, folded_count, _start, fold_end = folded
             kept = len(messages) - fold_end
@@ -5096,14 +5122,16 @@ def experiment_workspace_agent(
             summary_body = _compaction_event_summary(new_messages)
             if summary_body:
                 event_meta["summary"] = summary_body
+            label = "手动" if force_active else "自动"
             experiment_trace.append_event(
                 db,
                 exp.id,
                 "compaction",
-                content=f"上下文已自动压缩：约 {before} → {after} tokens，保留最近 {kept} 条",
+                content=f"上下文已{label}压缩：约 {before} → {after} tokens，保留最近 {kept} 条",
                 meta=event_meta,
             )
             _update_ctx(after)
+            force_active = False
 
     # 结束外层 Session 的只读事务：事件写入走独立连接，避免 SQLite WAL 下读事务升级写冲突
     if not (db.new or db.dirty or db.deleted):
@@ -5142,7 +5170,8 @@ def experiment_workspace_agent(
             rounds += 1
             # 每次模型请求前：先注入运行中用户消息，再按需自动压缩上下文
             _inject_queued()
-            _compact_if_needed()
+            manual = experiment_trace.claim_compact_request(db, exp.id)
+            _compact_if_needed(force=manual)
             # 硬校验：压缩之后仍超窗先截断最大的工具输出一次，仍超再报错、不发起模型请求
             if ctx_total > 0:
                 overflow = context_overflow_message(
