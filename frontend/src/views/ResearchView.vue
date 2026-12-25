@@ -906,28 +906,6 @@
         <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
           尚未生成本目标研究战略。模型训练专家会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
         </p>
-        <div
-          v-if="goal.mine && briefState !== 'idle'"
-          class="brief-status"
-          :class="{ error: briefState === 'error' }"
-          data-testid="goal-brief-status"
-          aria-live="polite"
-        >
-          <template v-if="briefState === 'running'">
-            <span class="dot-pulse" />
-            <span>目标简报生成中… {{ briefElapsed }}s</span>
-          </template>
-          <template v-else>
-            <span role="alert">目标简报生成失败：{{ briefError || '未知错误' }}</span>
-            <button class="small" data-testid="goal-brief-retry" :disabled="briefRetrying" @click="retryBrief">
-              {{ briefRetrying ? '提交中…' : '重试生成简报' }}
-            </button>
-          </template>
-        </div>
-        <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
-          <summary>目标 Prompt 快照</summary>
-          <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
-        </details>
     </section>
 
     <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
@@ -1049,6 +1027,40 @@
         >{{ selfcheckOn ? '已开启' : '已关闭' }}</button>
       </div>
       <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
+    </section>
+
+    <section v-if="goal.mine" class="panel goal-ask-timeout-panel" data-testid="goal-ask-timeout-panel" style="margin-top: 14px">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div>
+          <strong>◈ 提问超时自动继续</strong>
+          <div class="muted" style="margin-top: 4px">
+            协调者通过提问工具提问后，超过设定时间无人回答，平台会告知协调者「提问超时」并让它按自己的思路自助继续，避免阻塞实验；设为 0 表示关闭（一直等待人工回答）。当前生效：<b data-testid="goal-ask-timeout-effective">{{ askTimeoutText }}</b>
+          </div>
+        </div>
+        <div class="row" style="gap: 8px; align-items: center">
+          <input
+            v-model="askTimeoutInput"
+            type="number"
+            min="0"
+            max="1440"
+            step="1"
+            inputmode="numeric"
+            style="width: 96px"
+            data-testid="goal-ask-timeout-input"
+            :disabled="askTimeoutSaving"
+            @keyup.enter="saveAskTimeout"
+          />
+          <small class="muted">分钟</small>
+          <button
+            type="button"
+            class="small primary"
+            data-testid="goal-ask-timeout-save"
+            :disabled="askTimeoutSaving"
+            @click="saveAskTimeout"
+          >{{ askTimeoutSaving ? '保存中…' : '保存' }}</button>
+        </div>
+      </div>
+      <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
     </section>
 
     <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
@@ -1352,6 +1364,64 @@ async function toggleSelfcheck() {
     selfcheckError.value = errText(e)
   } finally {
     selfcheckSaving.value = false
+  }
+}
+
+/* ---------- 提问超时自动继续 ---------- */
+
+const ASK_TIMEOUT_DEFAULT = 10
+const ASK_TIMEOUT_MAX = 1440
+const askTimeoutInput = ref(String(ASK_TIMEOUT_DEFAULT))
+const askTimeoutSaving = ref(false)
+const askTimeoutError = ref('')
+
+function normalizeAskTimeout(value: any): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return ASK_TIMEOUT_DEFAULT
+  const i = Math.trunc(n)
+  return i >= 0 && i <= ASK_TIMEOUT_MAX ? i : ASK_TIMEOUT_DEFAULT
+}
+
+const askTimeoutEffective = computed(() => normalizeAskTimeout(goal.value?.ask_timeout_minutes))
+const askTimeoutText = computed(() => (askTimeoutEffective.value > 0 ? `${askTimeoutEffective.value} 分钟` : '已关闭'))
+
+watch(
+  () => goal.value?.ask_timeout_minutes,
+  (val) => {
+    askTimeoutInput.value = String(normalizeAskTimeout(val))
+  },
+  { immediate: true },
+)
+watch(
+  () => goal.value?.id,
+  (id, prev) => {
+    if (id === prev) return
+    askTimeoutError.value = ''
+    askTimeoutInput.value = String(normalizeAskTimeout(goal.value?.ask_timeout_minutes))
+  },
+)
+
+async function saveAskTimeout() {
+  const g = goal.value
+  if (!g || askTimeoutSaving.value) return
+  const raw = String(askTimeoutInput.value ?? '').trim()
+  const n = Number(raw)
+  if (!raw || !Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > ASK_TIMEOUT_MAX) {
+    askTimeoutError.value = `超时时间需为 0–${ASK_TIMEOUT_MAX} 之间的整数分钟（0 表示关闭）`
+    return
+  }
+  askTimeoutError.value = ''
+  askTimeoutSaving.value = true
+  try {
+    const res = await api.put<GoalDetail>(`/goals/${g.id}/ask-timeout`, { minutes: n })
+    const saved = normalizeAskTimeout(res && typeof res === 'object' && 'ask_timeout_minutes' in res ? res.ask_timeout_minutes : n)
+    askTimeoutInput.value = String(saved)
+    if (goal.value?.id === g.id) goal.value.ask_timeout_minutes = saved
+    ElMessage.success(saved > 0 ? `提问超时已设为 ${saved} 分钟` : '提问超时已关闭')
+  } catch (e) {
+    askTimeoutError.value = errText(e)
+  } finally {
+    askTimeoutSaving.value = false
   }
 }
 
@@ -2305,14 +2375,6 @@ let strategyReqSeq = 0
 let strategyReqInFlightKey = ''
 /** 战略任务状态轮询在飞保护：慢响应时跳过下一次定时查询 */
 let strategyPollInFlight = false
-/* 目标简报后台生成状态：idle 不显示 / running 生成中 / error 失败可重试 */
-const BRIEF_POLL_MS = 3000
-const briefState = ref<'idle' | 'running' | 'error'>('idle')
-const briefElapsed = ref(0)
-const briefError = ref('')
-const briefRetrying = ref(false)
-let briefTimer: number | undefined
-let briefPollFailures = 0
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
 const selectedNode = ref<GraphNode | null>(null)
@@ -3339,11 +3401,6 @@ async function init() {
   strategyReqSeq += 1
   strategyReqInFlightKey = ''
   stopStrategyPolling()
-  briefState.value = 'idle'
-  briefError.value = ''
-  briefElapsed.value = 0
-  briefPollFailures = 0
-  stopBriefPolling()
   projectDetail.value = null
   projectBaseMetrics.value = null
   chatReconnectAbort?.abort()
@@ -3417,7 +3474,6 @@ async function init() {
   }
   void loadStrategy()
   void loadChat({ force: true })
-  void checkBriefStatus(true)
   await loadGraph()
   void loadProjectMode()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
@@ -3559,93 +3615,6 @@ async function pollStrategyStatus() {
   }
 }
 
-/* ---------- 目标简报后台生成：初始查询 + 3 秒轮询 + 失败重试 ---------- */
-
-function stopBriefPolling() {
-  if (briefTimer) {
-    window.clearTimeout(briefTimer)
-    briefTimer = undefined
-  }
-}
-
-function applyBriefStatus(st: GoalBriefStatus) {
-  briefPollFailures = 0
-  if (st && st.running) {
-    briefState.value = 'running'
-    briefError.value = ''
-    briefElapsed.value = Math.max(0, Math.round(Number(st.elapsed_seconds) || 0))
-    return
-  }
-  if (st && st.error) {
-    briefState.value = 'error'
-    briefError.value = String(st.error)
-    return
-  }
-  briefState.value = 'idle'
-  briefError.value = ''
-}
-
-/** running 时每 3 秒轮询；完成后刷新目标，让 prompt_snapshot 中的简报内容出现 */
-async function checkBriefStatus(initial = false) {
-  const g = goal.value
-  if (!g || !g.mine) return
-  const gid = g.id
-  stopBriefPolling()
-  try {
-    const st = await api.get<GoalBriefStatus>(`/goals/${gid}/brief/status`)
-    if (goal.value?.id !== gid) return
-    const wasRunning = briefState.value === 'running'
-    applyBriefStatus(st)
-    if (st && st.running) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    if (st && !st.error && !initial && wasRunning) {
-      await loadGoal()
-      ElMessage.success('目标简报已生成')
-    }
-  } catch (e) {
-    if (goal.value?.id !== gid) return
-    // 首次查询失败视为没有简报任务，不打扰用户；轮询偶发失败先重试，连续 3 次再提示
-    if (initial || briefState.value !== 'running') return
-    briefPollFailures += 1
-    if (briefPollFailures < 3) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    briefState.value = 'error'
-    briefError.value = errText(e)
-  }
-}
-
-async function retryBrief() {
-  const g = goal.value
-  if (!g || briefRetrying.value) return
-  const gid = g.id
-  briefRetrying.value = true
-  briefError.value = ''
-  briefPollFailures = 0
-  stopBriefPolling()
-  briefState.value = 'running'
-  briefElapsed.value = 0
-  try {
-    const st = await api.post<GoalBriefStatus>(`/goals/${gid}/brief/generate`, {})
-    if (goal.value?.id !== gid) return
-    applyBriefStatus(st)
-    if (st && st.running) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    await loadGoal()
-    if (!st || !st.error) ElMessage.success('目标简报已生成')
-  } catch (e) {
-    if (goal.value?.id !== gid) return
-    briefState.value = 'error'
-    briefError.value = errText(e)
-  } finally {
-    briefRetrying.value = false
-  }
-}
 
 function isStrategyConfigError(e: any): boolean {
   if (!e) return false
@@ -3877,7 +3846,6 @@ onBeforeUnmount(() => {
   stopSubagentListTimer()
   subagentListSeq += 1
   stopStrategyPolling()
-  stopBriefPolling()
   clearLlmPollTimer()
   llmDialogToken += 1
   llmDialogOpen.value = false
@@ -4249,24 +4217,6 @@ async function confirmTerminate() {
     padding: 6px 6px;
     font-size: 12px;
   }
-}
-.brief-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 6px 0;
-  padding: 6px 10px;
-  border: 1px solid #d9e5f4;
-  border-radius: 9px;
-  background: #f7fbff;
-  font-size: 12px;
-  color: #1c4fb8;
-}
-.brief-status.error {
-  border-color: #f3c9c4;
-  background: #fff4f3;
-  color: #b0322c;
 }
 .chip-actions {
   margin-top: 4px;

@@ -163,3 +163,47 @@ describe('目标详情页协调者自动自检开关', () => {
     wrapper.unmount()
   })
 })
+
+describe('目标详情页提问超时自动继续配置', () => {
+  it('默认按 10 分钟展示，保存后调用接口并更新生效值', async () => {
+    mockGet(goalDetail())
+    vi.mocked(api.put).mockResolvedValue({ ...goalDetail(), ask_timeout_minutes: 25 })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="goal-ask-timeout-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('10 分钟')
+    const input = panel.find('[data-testid="goal-ask-timeout-input"]')
+    expect((input.element as HTMLInputElement).value).toBe('10')
+
+    await input.setValue('25')
+    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/goals/4/ask-timeout', { minutes: 25 })
+    expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('25 分钟')
+    wrapper.unmount()
+  })
+
+  it('设为 0 表示关闭；非法值不提交并提示', async () => {
+    mockGet(goalDetail({ ask_timeout_minutes: 15 }))
+    vi.mocked(api.put).mockResolvedValue({ ...goalDetail(), ask_timeout_minutes: 0 })
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="goal-ask-timeout-panel"]')
+    const input = panel.find('[data-testid="goal-ask-timeout-input"]')
+    await input.setValue('99999')
+    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(panel.find('[data-testid="goal-ask-timeout-error"]').text()).toContain('0–1440')
+
+    await input.setValue('0')
+    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/goals/4/ask-timeout', { minutes: 0 })
+    expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('已关闭')
+    wrapper.unmount()
+  })
+})

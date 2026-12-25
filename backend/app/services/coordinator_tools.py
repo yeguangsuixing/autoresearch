@@ -72,8 +72,25 @@ TOOLS = [
           {"serial": NUMBER, "slot": NUMBER, "reason": TEXT}),
     _tool("release_slot", "解冻指定实验所在槽位（不影响正在运行的实验），解冻后恢复自动派发。用户表达「解冻槽位 2」「这个槽位可以继续派了」这类意图时直接执行，不必再要求确认；serial 用于定位实验，reason 记录原因",
           {"serial": NUMBER, "reason": TEXT}, ["serial"]),
-    _tool("start_experiment", "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个；项目训练契约未校验或未通过时不会派发，并自动暂停目标、返回具体原因",
-          {"reason": TEXT}),
+    _tool(
+        "start_experiment",
+        "立即按当前空闲槽位与并发补位派发实验（幂等，可跳过总结窗口）；用于总结完上一个实验后马上开下一个；"
+        "项目训练契约未校验或未通过时不会派发，并自动暂停目标、返回具体原因。"
+        "协调者已经想清楚改什么时，务必带上 direction（至少 title 与 change）：平台直接按此派发，"
+        "不再额外请求模型生成方向；未提供 direction 时平台才调用模型生成方向",
+        {
+            "reason": TEXT,
+            "direction": {
+                "type": "object",
+                "properties": {
+                    "title": TEXT, "change": TEXT, "hypothesis": TEXT,
+                    "rationale": TEXT, "risk": TEXT,
+                },
+                "required": ["title", "change"],
+                "additionalProperties": False,
+            },
+        },
+    ),
     _tool("stop_experiment", "仅按所有者明确指令停止当前目标指定序号实验（不冻结槽位），并说明原因；需所有者明确指令，例如：停止实验 #3",
           {"serial": NUMBER, "reason": TEXT}, ["serial", "reason"]),
     _tool("get_experiments", "查询当前目标实验状态、进度与结果；按序号倒序，before 为翻页上界（不含）",
@@ -397,6 +414,33 @@ def _freeze_slot(db, user, goal_id, args, instruction):
     return True, f"已冻结槽位 {slot}，该槽位不再自动派发；正在运行的实验不受影响", ""
 
 
+SEED_DIRECTION_LIMITS = {"title": 120, "change": 2000, "hypothesis": 600, "rationale": 600, "risk": 400}
+
+
+def _seed_direction(raw) -> dict | None:
+    """协调者直接携带的实验方向：title 与 change 均非空才生效，其余字段可选并截断。
+
+    direction 传了但缺字段时明确报错（而不是再调一次模型），让协调者补齐后立即重试。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("direction 必须是对象（含 title 与 change）")
+    title = str(raw.get("title") or "").strip()[:SEED_DIRECTION_LIMITS["title"]]
+    change = str(raw.get("change") or "").strip()[:SEED_DIRECTION_LIMITS["change"]]
+    if not title or not change:
+        raise ValueError("direction 需要同时提供非空 title 与 change：平台将按此直接派发，不再请求模型")
+    idea = {"title": title, "change": change}
+    for key in ("hypothesis", "rationale", "risk"):
+        text = str(raw.get(key) or "").strip()
+        if text:
+            idea[key] = text[:SEED_DIRECTION_LIMITS[key]]
+    kind = raw.get("kind")
+    if isinstance(kind, int) and not isinstance(kind, bool):
+        idea["kind"] = kind
+    return idea
+
+
 @with_goal_lock
 def _start_experiment(db, user, goal_id, args, settings, transport):
     db.expire_all()
@@ -416,11 +460,14 @@ def _start_experiment(db, user, goal_id, args, settings, transport):
             json.dumps({"added": 0, "blockers": [blocker], "paused": paused}, ensure_ascii=False),
         )
     before = goal.serial
-    # 显式派发：强制协调者现场给出方向；模型报错/两次都 wait 时 fill_goal 抛 502，
-    # 由 execute 汇总真实原因，不再落到“没有战略”的提示。
+    seed_idea = _seed_direction(args.get("direction"))
+    # 显式派发：带 direction 时直接按协调者给的方向派发，不再请求模型；未提供时才强制
+    # 协调者现场给出方向。模型报错/两次都 wait 时 fill_goal 抛 502，由 execute 汇总真实原因，
+    # 不再落到“没有战略”的提示。
     added = fill_goal(
         db, goal, settings=settings, transport=transport,
         respect_hold=False, ignore_wait=True, raise_on_agent_error=True,
+        seed_idea=seed_idea,
     )
     db.commit()
     if added <= 0:

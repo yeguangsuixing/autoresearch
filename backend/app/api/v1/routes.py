@@ -1360,10 +1360,20 @@ def archive_goal(goal_id: int, user: User = Depends(get_current_user), db: Sessi
     return goal_svc.archive_goal(db, user, goal_id)
 
 
+class AskTimeoutBody(BaseModel):
+    minutes: int | None = None
+
+
 @router.put("/goals/{goal_id}/selfcheck")
 def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """开启/关闭目标的协调者 30 分钟自动自检。"""
     return goal_svc.set_selfcheck(db, user, goal_id, body.enabled)
+
+
+@router.put("/goals/{goal_id}/ask-timeout")
+def set_goal_ask_timeout(goal_id: int, body: AskTimeoutBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """设置协调者提问（ask_user）超时自动继续的分钟数：0 关闭，null 恢复默认 10。"""
+    return goal_svc.set_ask_timeout(db, user, goal_id, body.minutes)
 
 
 @router.get("/goals/{goal_id}/subagent-settings")

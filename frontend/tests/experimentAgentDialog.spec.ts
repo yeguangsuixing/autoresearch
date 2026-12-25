@@ -960,3 +960,121 @@ describe('ExperimentAgentDialog 完整时间与原始顺序', () => {
     }
   })
 })
+
+describe('ExperimentAgentDialog 任务书快照', () => {
+  const longGuide = 'A'.repeat(300)
+  const ctx = {
+    项目: '视觉项目',
+    目标: '提升 mAP',
+    方向: '增强数据增广',
+    实验: 3,
+    优化策略: '优先小改动',
+    人工指导: longGuide,
+  }
+  const ctxText = JSON.stringify(ctx, null, 2)
+  const snapshotSections = [
+    {
+      key: 'system',
+      label: 'System Prompt',
+      note: '个人 Agent 设置中的全局系统规则',
+      text: '你是研究助手。',
+    },
+    {
+      key: 'role',
+      label: '角色模板',
+      note: '「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改',
+      text: '你是协调者指定的实验执行者。',
+    },
+    {
+      key: 'context',
+      label: '上下文（仅作数据）',
+      note: '派发时冻结的目标、项目与实验上下文',
+      text: ctxText,
+      context: ctx,
+    },
+  ]
+
+  it('按三段展示并标注含义，上下文逐项给出中文说明与原文折叠', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        prompt_snapshot: '原始任务书',
+        prompt_sections: snapshotSections,
+        system_prompt: 'SYS-RUNTIME',
+        user_prompt: 'USER-FIRST-ROUND',
+      }),
+    )
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+    const snapshot = panel.find('[data-testid="exp-agent-info-prompt-snapshot"]')
+    expect(snapshot.exists()).toBe(true)
+    expect(snapshot.text()).toContain('派发时固化；以下按任务书结构分段标注')
+
+    const systemSec = snapshot.find('[data-testid="exp-agent-prompt-sec-system"]')
+    const roleSec = snapshot.find('[data-testid="exp-agent-prompt-sec-role"]')
+    const ctxSec = snapshot.find('[data-testid="exp-agent-prompt-sec-context"]')
+    expect(systemSec.exists()).toBe(true)
+    expect(roleSec.exists()).toBe(true)
+    expect(ctxSec.exists()).toBe(true)
+    expect(systemSec.text()).toContain('System Prompt')
+    expect(systemSec.text()).toContain('个人 Agent 设置中的全局系统规则')
+    expect(roleSec.text()).toContain('角色模板')
+    expect(roleSec.text()).toContain('「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改')
+    expect(ctxSec.text()).toContain('上下文（仅作数据）')
+    expect(ctxSec.text()).toContain('派发时冻结的目标、项目与实验上下文')
+    expect(systemSec.find('[data-testid="exp-agent-prompt-system"]').text()).toBe('你是研究助手。')
+
+    // 上下文关键字段：中文 key + 说明 + 长文本截断
+    const fields = ctxSec.find('[data-testid="exp-agent-prompt-context-fields"]')
+    expect(fields.exists()).toBe(true)
+    expect(fields.text()).toContain('研究项目名称')
+    expect(fields.text()).toContain('本次研究目标名称')
+    expect(fields.text()).toContain('本次实验尝试的改动方向')
+    expect(fields.text()).toContain('协调者给出的优化策略提示')
+    expect(fields.text()).toContain('研究者补充的人工指导')
+    expect(fields.text()).toContain('A'.repeat(240) + '…')
+    expect(fields.find('details').exists()).toBe(true)
+    // 原始 JSON 折叠保留
+    expect(ctxSec.find('[data-testid="exp-agent-prompt-context-json"]').exists()).toBe(true)
+
+    // 任务书快照排在 System Prompt 之前，并说明 System/User 的定位
+    const html = panel.html()
+    expect(html.indexOf('exp-agent-info-prompt-snapshot')).toBeLessThan(html.indexOf('exp-agent-info-system-prompt'))
+    expect(panel.text()).toContain('本次实验实际使用的 system 规则')
+    expect(panel.text()).toContain('首轮 user 消息（上下文 + 任务尾部），不等于完整任务书')
+    expect(panel.find('[data-testid="exp-agent-system-prompt"]').text()).toBe('SYS-RUNTIME')
+    expect(panel.find('[data-testid="exp-agent-user-prompt"]').text()).toBe('USER-FIRST-ROUND')
+  })
+
+  it('旧后端仅返回 prompt_snapshot 时回退为一段任务书原文', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({ prompt_snapshot: '旧任务书原文\n上下文（仅作数据）\n{}', prompt_sections: [] }),
+    )
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const snapshot = wrapper.find('[data-testid="exp-agent-info-prompt-snapshot"]')
+    expect(snapshot.exists()).toBe(true)
+    const raw = snapshot.find('[data-testid="exp-agent-prompt-sec-raw"]')
+    expect(raw.exists()).toBe(true)
+    expect(raw.text()).toContain('任务书原文')
+    expect(raw.find('[data-testid="exp-agent-prompt-raw"]').text()).toContain('旧任务书原文')
+  })
+
+  it('快照为空时隐藏区块，无其他运行信息时仍显示兜底文案', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        model: '',
+        started_at: null,
+        finished_at: null,
+        runtime: null,
+        params: null,
+        tools: [],
+        events: [],
+        prompt_snapshot: '',
+        prompt_sections: [],
+      }),
+    )
+    await wrapper.find('[data-testid="exp-agent-info-toggle"]').trigger('click')
+    const panel = wrapper.find('[data-testid="exp-agent-info"]')
+    expect(panel.find('[data-testid="exp-agent-info-prompt-snapshot"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="exp-agent-info-empty"]').exists()).toBe(true)
+  })
+})

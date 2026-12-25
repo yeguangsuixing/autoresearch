@@ -200,9 +200,10 @@ def deliver(state):
             rows = pending[len(merged):]
             batch = [r.id for r in rows]
             merged_ids = [r.id for r in merged]
+            from app.services.ask_timeout import ASK_TIMEOUT_PREFIX
             from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
-            if len(rows) == 1 and not merged and (rows[0].text or "").startswith(SELFCHECK_PREFIX):
-                # 单条平台自检：原样投递，不加通用平台事件前缀，保持消息以「【平台自检】」开头
+            if len(rows) == 1 and not merged and (rows[0].text or "").startswith((SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX)):
+                # 单条平台自检 / 提问超时：原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
                 text = rows[0].text
             else:
                 text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)

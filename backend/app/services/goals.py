@@ -1127,6 +1127,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
         "from_goal_id": goal.from_goal_id, "brief": goal.brief if owner else "",
         "selfcheck_enabled": goal.selfcheck_enabled is not False,
+        "ask_timeout_minutes": _ask_timeout_effective(goal),
         "subagent_max_parallel": (
             int(goal.subagent_max_parallel)
             if goal.subagent_max_parallel is not None else 3
@@ -1456,6 +1457,50 @@ def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.selfcheck",
         detail={"goal_id": goal.id, "enabled": bool(enabled)},
+    ))
+    db.commit()
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal_detail(db, user, goal.id)
+
+
+def _ask_timeout_effective(goal: Goal) -> int:
+    """目标生效的提问超时分钟数（NULL → 默认 10，0 表示关闭）。"""
+    from app.services.ask_timeout import effective_minutes
+
+    return effective_minutes(goal)
+
+
+def set_ask_timeout(db: Session, user: User, goal_id: int, minutes) -> dict:
+    """设置协调者提问（ask_user）超时自动继续的分钟数：0 关闭，null 恢复默认 10。"""
+    from app.services.ask_timeout import (
+        ASK_TIMEOUT_DEFAULT_MINUTES,
+        ASK_TIMEOUT_MAX_MINUTES,
+        ASK_TIMEOUT_PREFIX,
+    )
+
+    goal = get_owned_goal(db, user, goal_id)
+    value = None
+    if minutes is not None:
+        try:
+            value = int(minutes)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="超时时间必须是整数分钟")
+        if value < 0 or value > ASK_TIMEOUT_MAX_MINUTES:
+            raise HTTPException(status_code=422, detail=f"超时时间需在 0–{ASK_TIMEOUT_MAX_MINUTES} 分钟之间（0 表示关闭）")
+    goal.ask_timeout_minutes = value
+    if value == 0:
+        db.execute(
+            update(CoordinatorNotice)
+            .where(
+                CoordinatorNotice.goal_id == goal.id,
+                CoordinatorNotice.state == "排队中",
+                CoordinatorNotice.text.startswith(ASK_TIMEOUT_PREFIX),
+            )
+            .values(state="仅记录")
+        )
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.ask_timeout",
+        detail={"goal_id": goal.id, "minutes": value if value is not None else ASK_TIMEOUT_DEFAULT_MINUTES},
     ))
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)

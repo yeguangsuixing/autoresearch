@@ -475,7 +475,7 @@ def test_dispatch_blockers_backoff_without_failure_keeps_original_text(client, h
         _clear_dispatch_state(goal["id"])
 
 
-def test_start_tool_in_backoff_reports_last_failure_without_model_call(client, h_admin1, app, monkeypatch):
+def test_background_in_backoff_reports_last_failure_without_model_call(client, h_admin1, app, monkeypatch):
     from app.services import agent as agent_svc
 
     goal = _goal(client, h_admin1, "退避期内派发项目")
@@ -486,33 +486,30 @@ def test_start_tool_in_backoff_reports_last_failure_without_model_call(client, h
 
     def fail_if_called(db, g, **kwargs):
         calls.append(g.id)
-        raise AssertionError("退避期内不应再次调用协调者模型")
+        raise AssertionError("后台自动派发在退避期内不应再次调用协调者模型")
 
     monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *args, **kwargs: True)
     monkeypatch.setattr(agent_svc, "coordinator_dispatch", fail_if_called)
     try:
         with app.state.session_factory() as db:
-            user = db.get(User, _me(client, h_admin1)["id"])
+            g = db.get(Goal, goal["id"])
             sim._DISPATCH_BACKOFF[goal["id"]] = time.monotonic() + 4.0
             sim._record_dispatch_failure(
                 goal["id"], serial=16, model="orbit-demo", error="上游网关超时（20s）"
             )
-            ok, msg, body = execute(
-                db, user, goal["id"], "start_experiment", {"reason": "立即开始"}, settings=app.state.settings
-            )
-        assert ok and "未派发" in msg
-        payload = json.loads(body)
-        assert payload["added"] == 0
-        blockers = payload["blockers"]
+            assert sim.fill_goal(db, g, settings=app.state.settings) == 0
+            blockers = sim.dispatch_blockers(db, g, app.state.settings)
+            state = sim.dispatch_backoff_state(goal["id"])
         assert any(
             "#16" in b and "orbit-demo" in b and "上游网关超时（20s）" in b and "退避结束后下一轮调度会自动重试" in b
             for b in blockers
         ), blockers
-        assert "上游网关超时（20s）" in msg
-        assert payload["last_failure"] == {
+        # 退避原因补上可操作提示；显式派发会立即重试，见 tests/test_dispatch_fast.py
+        assert any("显式 start_experiment 可立即重试" in b for b in blockers), blockers
+        assert state["last_failure"] == {
             "serial": 16, "model": "orbit-demo", "error": "上游网关超时（20s）"
         }
-        assert isinstance(payload["retry_in_seconds"], int) and 1 <= payload["retry_in_seconds"] <= 5
+        assert isinstance(state["retry_in_seconds"], int) and 1 <= state["retry_in_seconds"] <= 5
         assert calls == []
     finally:
         app.state.settings.llm_agents_enabled = False

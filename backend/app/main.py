@@ -15,7 +15,7 @@ from app.core.config import Settings, get_settings
 from app.db.base import to_local, utcnow
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
+from app.services import ask_timeout, chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 
@@ -63,6 +63,21 @@ def _selfcheck_once(app: FastAPI) -> None:
         log.info("coordinator self-check queued %s notice(s)", created)
 
 
+ASK_TIMEOUT_POLL_INTERVAL_SECONDS = 15.0
+
+
+def _ask_timeout_once(app: FastAPI) -> None:
+    """节流扫描协调者待答提问是否超时，超时则告知协调者按自己的思路继续。"""
+    now = time.monotonic()
+    last = getattr(app.state, "ask_timeout_last_scan", 0.0)
+    if last and (now - last) < ASK_TIMEOUT_POLL_INTERVAL_SECONDS:
+        return
+    app.state.ask_timeout_last_scan = now
+    handled = ask_timeout.scan(app.state)
+    if handled:
+        log.info("ask timeout auto-continue queued %s goal(s)", handled)
+
+
 async def _scheduler(app: FastAPI) -> None:
     interval = max(0.05, float(app.state.settings.sim_tick_seconds))
     while True:
@@ -77,6 +92,10 @@ async def _scheduler(app: FastAPI) -> None:
             await asyncio.to_thread(_selfcheck_once, app)
         except Exception:
             log.exception("coordinator self-check scan failed")
+        try:
+            await asyncio.to_thread(_ask_timeout_once, app)
+        except Exception:
+            log.exception("ask timeout scan failed")
         try:
             await asyncio.to_thread(_breeding_poll_once, app)
         except Exception:
