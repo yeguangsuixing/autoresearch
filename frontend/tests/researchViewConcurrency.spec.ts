@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { reactive } from 'vue'
+import { nextTick, reactive } from 'vue'
 import { defineComponent, h } from 'vue'
 
 vi.mock('../src/api/client', () => ({
@@ -98,6 +98,16 @@ function mountView(goal: any) {
   return mount(ResearchView, { global: { stubs } })
 }
 
+/** 去掉 dropdown stub，让 Element Plus 下拉真实渲染（用于选择 GPU 的交互测试） */
+const pickerStubs = Object.fromEntries(
+  Object.entries(stubs).filter(([k]) => !k.startsWith('el-dropdown') && k !== 'teleport'),
+)
+
+function mountViewWithRealDropdown(goal: any) {
+  mockGet(goal)
+  return mount(ResearchView, { attachTo: document.body, global: { stubs: pickerStubs } })
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   route.params.id = '4'
@@ -162,6 +172,44 @@ describe('目标详情页并发/槽位步进器', () => {
 
     expect(wrapper.find('[data-testid="concurrency-minus"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('GPU 目标带 slot_options 时，加号下拉选择具体 GPU 并携带 device 提交', async () => {
+    vi.mocked(api.patch).mockResolvedValue(goalDetail({ n: 2, slots: ['GPU 0', 'GPU 2'] }))
+    const wrapper = mountViewWithRealDropdown(goalDetail({
+      n: 1,
+      slots: ['GPU 0'],
+      slot_options: [
+        { device: 'GPU 0', index: 0, name: 'RTX 4090', label: 'GPU 0 · RTX 4090', slots: 1 },
+        { device: 'GPU 2', index: 2, name: 'RTX 4090', label: 'GPU 2 · RTX 4090', slots: 0 },
+      ],
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('aria-label')).toBe('增加槽位（选择 GPU）')
+    expect(plus.attributes('title')).toBe('增加槽位（选择 GPU）')
+
+    await plus.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const menu = document.querySelector('[data-testid="concurrency-gpu-menu"]')
+    expect(menu).toBeTruthy()
+    const items = document.querySelectorAll('[data-testid^="add-slot-"]')
+    expect(items).toHaveLength(2)
+    const target = document.querySelector('[data-testid="add-slot-2"]') as HTMLElement
+    expect(target).toBeTruthy()
+    expect(target.textContent).toContain('GPU 2 · RTX 4090')
+    expect(target.textContent).toContain('当前 0 槽')
+
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1, device: 'GPU 2' })
+    expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('2')
     wrapper.unmount()
   })
 })
