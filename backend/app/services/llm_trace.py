@@ -106,11 +106,13 @@ class RequestRecorder:
         kind: str = "chat", message_id: int | None = None, turn_id: int | None = None,
         round_no: int = 1, prompt_segments=None, model: str = "", provider: str = "",
         base_url: str = "", commit: bool = True, attempt_base: int = 0, user_id: int | None = None,
+        tool_name: str | None = None,
     ):
         self.session_factory = session_factory
         self.db = db
         self.firm_id = firm_id
         self.user_id = user_id
+        self.tool_name = (str(tool_name)[:120] if tool_name else None)
         self.scope_type = str(scope_type or "")
         self.scope_id = scope_id
         self.kind = str(kind or "chat")
@@ -264,6 +266,7 @@ class RequestRecorder:
                             scope_type=self.scope_type, scope_id=self.scope_id,
                             kind=self.kind, model=(response.get("model") if isinstance(response, dict) else "") or self.model,
                             provider=self.provider, base_url=self.base_url,
+                            tool_name=self.tool_name,
                             message_id=self.message_id, turn_id=self.turn_id,
                             attempt_no=int(data.get("attempt") or 1) + self.attempt_base,
                             status="success", usage=usage, duration_ms=duration,
@@ -276,6 +279,7 @@ class RequestRecorder:
                         scope_type=self.scope_type, scope_id=self.scope_id,
                         kind=self.kind, model=(response.get("model") if isinstance(response, dict) else "") or self.model,
                         provider=self.provider, base_url=self.base_url,
+                        tool_name=self.tool_name,
                         message_id=self.message_id, turn_id=self.turn_id,
                         attempt_no=int(data.get("attempt") or 1) + self.attempt_base,
                         status="success", usage=usage, duration_ms=duration,

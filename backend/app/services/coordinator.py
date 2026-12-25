@@ -1511,6 +1511,18 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             content = ""
             round_reasoning = ""
             final = None
+            # 工具归因：本轮请求若由上一轮某个工具结果触发（尾部为 tool 消息），
+            # 用该工具名作为本次请求账本的 tool_name；用户消息触发的请求为 None
+            request_tool_name = None
+            for _m in reversed(messages):
+                if not isinstance(_m, dict):
+                    continue
+                _r = _m.get("role")
+                if _r == "tool":
+                    request_tool_name = str(_m.get("name") or "") or None
+                    break
+                if _r in ("user", "assistant"):
+                    break
             # 会话序列自恢复：补齐缺失 tool 结果、删除空/孤立消息，防止上游 API 拒绝
             messages, _san = context_pruning.sanitize_messages(messages)
             # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先截断最大的工具输出一次，仍超再报错
@@ -1536,7 +1548,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,
                 kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
                 prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
-                user_id=owner_id,
+                user_id=owner_id, tool_name=request_tool_name,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,

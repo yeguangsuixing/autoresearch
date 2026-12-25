@@ -3480,7 +3480,7 @@ def draft_agent_turn(
             scope_id=draft.id, kind="compaction", message_id=current_message_id, turn_id=turn_id,
             round_no=compacted_rounds + 1, prompt_segments=segs, user_id=user.id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
-            provider=provider_name(c_base), base_url=c_base,
+            provider=provider_name(c_base), base_url=c_base, tool_name="compact",
         )
         return rec.observer
 
@@ -5361,7 +5361,7 @@ def experiment_workspace_agent(
             scope_id=exp.id, kind="compaction", message_id=current_message_id, turn_id=None,
             round_no=rounds, prompt_segments=segs, user_id=goal.project.owner_id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
-            provider=provider_name(c_base), base_url=c_base,
+            provider=provider_name(c_base), base_url=c_base, tool_name="compact",
         )
         return rec.observer
 

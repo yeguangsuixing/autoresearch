@@ -1067,6 +1067,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         session_factory, db, firm_id=firm_id, scope_type="director", scope_id=pid,
         kind="compaction", message_id=message_id, turn_id=turn_id, round_no=1,
         model=model, provider=provider, base_url=base_url, user_id=owner_id,
+        tool_name="compact",
     )
     summary_msg, recent_history, _ = _compact_history(
         history, history_budget_for(limit, system_text, ctx_text),
