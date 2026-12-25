@@ -249,8 +249,13 @@ def test_gpu_adjust_rejected_after_goal_finished(client, h_admin1, app):
     assert d["slots"] == ["GPU 0", "GPU 1"] and d["n"] == 2
 
 
-# ---------------------------------------------------------------- 研究中扩容：新槽位立即补位
-def test_gpu_add_in_research_dispatches_new_slot(client, h_admin1):
+# ---------------------------------------------------------------- 研究中扩容：不补位派发，只通知协调者
+def test_gpu_add_in_research_only_notifies_coordinator(client, h_admin1, app):
+    """请求内不跑 fill_goal：新槽位先空闲并写一条【槽位调整】排队通知，由协调者决定是否派发。"""
+    from sqlalchemy import select
+
+    from app.models import CoordinatorNotice
+
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="GPU 扩容项目")
     g = create_goal(client, h_admin1, p["id"], name="GPU 扩容目标", slots=["GPU 0", "GPU 2"])
@@ -260,13 +265,25 @@ def test_gpu_add_in_research_dispatches_new_slot(client, h_admin1):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["slots"] == ["GPU 0", "GPU 2", "GPU 0"] and body["n"] == 3
-    # 研究中扩容后 fill_goal 会紧接着派发并插入自己的日志，本轮日志不保证在 [0]
-    assert "调整槽位 2 → 3（新增 GPU 0）" in body["log"]
-    assert body["state"] == "研究中" and body["live_count"] == 3
-    assert next(x for x in body["live"] if x["slot"] == 3)["device"] == "GPU 0"
+    assert body["log"][0] == "调整槽位 2 → 3（新增 GPU 0）"
+    # 研究中进行中：不补派实验，新槽位（GPU 0）仍为空闲，已有槽位设备映射不变
+    assert body["state"] == "研究中" and body["live_count"] == 2
+    assert len([x for x in body["live"] if x["device"] == "GPU 0"]) == 1
+    assert max(x["serial"] for x in body["live"]) == 2
     for x in body["live"]:
-        if x["slot"] <= 2:
-            assert x["device"] == ["GPU 0", "GPU 2"][x["slot"] - 1]
+        assert x["device"] == ["GPU 0", "GPU 2"][x["slot"] - 1]
+    with app.state.session_factory() as db:
+        rows = db.scalars(
+            select(CoordinatorNotice).where(CoordinatorNotice.goal_id == g["id"]).order_by(CoordinatorNotice.id)
+        ).all()
+    slot_rows = [n for n in rows if n.text.startswith("【槽位调整】")]
+    assert len(slot_rows) == 1 and slot_rows[0].state == "排队中"
+    assert slot_rows[0].text == (
+        "【槽位调整】所有者新增槽位：共 3 个槽位（GPU 0×2、GPU 2×1），2 → 3；新增 GPU 0。"
+        "如需利用新槽位请按方向派发实验"
+    )
+    # 同一变化不再补写通用的「目标状态 …，并发 …」通知
+    assert [n.text for n in rows if n.text.startswith("目标状态 研究中，并发 3")] == []
 
 
 def test_gpu_remove_allowed_when_env_slot_max_lowered(client, h_admin1, app):
