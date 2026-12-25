@@ -30,6 +30,15 @@
             </div>
             <div class="report-actions">
               <button class="small" data-testid="open-exp-agent" @click="agentOpen = true">Agent 过程</button>
+              <button
+                class="small"
+                data-testid="report-export"
+                :disabled="exporting || !report"
+                :title="exporting ? '正在导出报告' : '导出报告为 Markdown'"
+                @click="exportReport"
+              >
+                {{ exporting ? '导出中…' : '导出报告' }}
+              </button>
               <details class="more-menu" data-testid="report-more-actions">
                 <summary class="more-trigger" title="更多报告操作" aria-label="更多报告操作">更多 ⋯</summary>
                 <div class="more-list" @click="closeMore">
@@ -56,6 +65,10 @@
             <small v-else>
               实验报告 · {{ report.header.time }} · {{ report.header.live ? '已运行 ' : '耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
             </small>
+          </div>
+
+          <div v-if="exportError" class="failure-box" role="alert" data-testid="report-export-error" style="margin-top: 8px">
+            {{ exportError }}
           </div>
 
           <div v-if="report.header.unstarted" class="failure-box" role="alert" data-testid="report-unstarted-note" style="margin-top: 8px">
@@ -373,7 +386,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { api } from '../api/client'
+import { api, exportExperimentReport } from '../api/client'
+import { downloadTextFile } from '../utils/download'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'
@@ -402,6 +416,9 @@ const redispatching = ref(false)
 
 const report = ref<ReportData | null>(null)
 const loading = ref(false)
+const exporting = ref(false)
+const exportError = ref('')
+let exportSeq = 0
 
 // 指标定义：优先使用外部传入（目标/项目），其次报告 DTO 自带；都没有时按 legacy 格式显示
 const metricDefs = computed<any[]>(() => {
@@ -534,12 +551,16 @@ watch(
 watch(
   () => props.modelValue,
   (open) => {
-    if (!open) agentOpen.value = false
+    if (!open) {
+      agentOpen.value = false
+      invalidateExport()
+    }
   },
 )
 
 async function load() {
   if (!currentId.value) return
+  invalidateExport()
   loading.value = true
   error.value = ''
   try {
@@ -553,6 +574,38 @@ async function load() {
     error.value = errText(e)
   } finally {
     loading.value = false
+  }
+}
+
+/** 作废进行中的导出请求，并清空导出错误（切换实验 / 重新加载 / 关闭抽屉时调用） */
+function invalidateExport() {
+  exportSeq++
+  exporting.value = false
+  exportError.value = ''
+}
+
+async function exportReport() {
+  if (exporting.value) return
+  const id = Number(currentId.value)
+  if (!report.value || !Number.isFinite(id) || id <= 0) return
+  const seq = ++exportSeq
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const res = await exportExperimentReport(id)
+    if (seq !== exportSeq || !props.modelValue || Number(currentId.value) !== id) return
+    const content = res?.content
+    if (typeof content !== 'string' || !content.trim()) {
+      exportError.value = '导出结果为空'
+      return
+    }
+    downloadTextFile(res.filename || 'experiment-report.md', content)
+    ElMessage.success('已导出报告')
+  } catch (e) {
+    if (seq !== exportSeq || !props.modelValue || Number(currentId.value) !== id) return
+    exportError.value = errText(e)
+  } finally {
+    if (seq === exportSeq) exporting.value = false
   }
 }
 
@@ -589,6 +642,7 @@ function closeMore(e: MouseEvent) {
 }
 
 function close() {
+  invalidateExport()
   emit('update:modelValue', false)
 }
 

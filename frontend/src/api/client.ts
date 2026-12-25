@@ -7,6 +7,7 @@ import type {
   Project,
   ProjectContract,
   ProjectTestsCheck,
+  ReportExportResult,
   Subagent,
   SubagentEventsResult,
   SubagentListResult,
@@ -285,6 +286,11 @@ export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> 
 /** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */
 export function exportExperimentAgent(expId: number, format = 'markdown'): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/experiments/${expId}/agent-export?format=${encodeURIComponent(format)}`)
+}
+
+/** 导出实验报告为 Markdown（默认 markdown 格式） */
+export function exportExperimentReport(expId: number, format = 'markdown'): Promise<ReportExportResult> {
+  return api.get<ReportExportResult>(`/experiments/${expId}/report/export?format=${encodeURIComponent(format)}`)
 }
 
 /** 撤回仍在排队中的实验 Agent 补充消息（下一次模型请求前发送的消息） */

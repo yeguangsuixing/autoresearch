@@ -925,6 +925,14 @@ export interface ChatExportResult {
   message_count?: number
 }
 
+/** GET /experiments/{exp_id}/report/export 响应 */
+export interface ReportExportResult {
+  filename: string
+  content: string
+  format: string
+  section_count: number
+}
+
 /** GET /goals/{id}/coordinator/summary 与 /projects/{id}/director-chat/summary 响应（当前滚动压缩摘要） */
 export interface ChatSummaryInfo {
   has_summary: boolean

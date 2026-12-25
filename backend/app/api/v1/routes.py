@@ -39,7 +39,7 @@ from app.services import subagents as subagent_svc
 from app.services import training_env as training_env_svc
 from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
-from app.services.sim import build_report, desc, experiment_to_dto, metric_names, report_experiments
+from app.services.sim import desc, experiment_to_dto, metric_names
 
 router = APIRouter()
 
@@ -1781,33 +1781,24 @@ def redispatch_experiment(exp_id: int, request: Request, user: User = Depends(ge
 
 @router.get("/experiments/{exp_id}/report")
 def get_report(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    from app.services import agent as agent_svc
+    from app.services import report_export
 
     goal, exp = _get_exp(db, user, exp_id)
-    report = build_report(goal, exp, report_experiments(db, goal.id), db=db)
-    agent_report = agent_svc.latest_experiment_report(db, goal.id, exp.serial)
-    report["agent_report"] = agent_report
-    if agent_report:
-        # 追加到报告末尾，由报告抽屉按普通 section 渲染（模型生成内容，与确定性模拟章节区分）
-        report["sections"].append(
-            {
-                "key": "agent-report",
-                "title": "实验 Agent 回报（模型生成）",
-                "author": "executor",
-                "blocks": [
-                    {
-                        "type": "agent_report",
-                        "text": agent_report["report"],
-                        "lesson": agent_report["lesson"],
-                        "next_step": agent_report["next_step"],
-                        "model": agent_report["model"],
-                        "latency_ms": agent_report["latency_ms"],
-                        "created_at": agent_report["created_at"],
-                    }
-                ],
-            }
-        )
-    return report
+    return report_export.build_report_payload(db, goal, exp)
+
+
+@router.get("/experiments/{exp_id}/report/export")
+def export_report(
+    exp_id: int, request: Request, format: str = "markdown",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """导出实验报告为 Markdown（权限口径与 GET /experiments/{exp_id}/report 一致）。"""
+    from app.services import report_export
+
+    goal, exp = _get_exp(db, user, exp_id)
+    return report_export.export_experiment_report(
+        db, goal, exp, getattr(request.app.state, "settings", None), export_format=format,
+    )
 
 
 @router.get("/experiments/{exp_id}/review")
