@@ -1035,7 +1035,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.state = "干预中"
         slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(sorted({e.slot for e in targets}))
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
-        if payload.get("refill", True):
+        if payload.get("refill", False):
             fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
