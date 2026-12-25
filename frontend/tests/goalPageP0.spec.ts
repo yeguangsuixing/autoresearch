@@ -96,6 +96,7 @@ function mockApi(goal: any) {
     if (url === '/goals/4') return Promise.resolve(goal)
     if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
     if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+    if (url.startsWith('/goals/4/audit')) return Promise.resolve({ items: [], total: 0, limit: 20, offset: 0 })
     if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
     return Promise.reject(new Error('unexpected ' + url))
   })
@@ -112,6 +113,11 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
 })
+
+function shown(target: any): boolean {
+  // jsdom 的 getComputedStyle 会缓存首次结果，直接读 v-show 写入的行内 display 更可靠
+  return (target.element as HTMLElement).style.display !== 'none'
+}
 
 describe('目标详情页 P0 信息密度优化', () => {
   it('方向指导默认折叠，摘要一行，正文仍渲染 Markdown', async () => {
@@ -182,7 +188,7 @@ describe('目标详情页 P0 信息密度优化', () => {
 
     const events = wrapper.find('[data-testid="goal-events-panel"]')
     expect(events.exists()).toBe(true)
-    expect(events.text()).toContain('协调时间线与事件通知')
+    expect(events.text()).toContain('协调时间线与活动审计')
     expect(events.find('[data-testid="event-filters"]').exists()).toBe(true)
     expect(chat.find('[data-testid="goal-events-panel"]').exists()).toBe(false)
 
@@ -223,9 +229,21 @@ describe('目标详情页 P0 信息密度优化', () => {
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
 
-    expect(auditCalls[0]).toContain('/goals/4/audit?limit=20&offset=0')
+    // 默认时间线视图，审计不预加载
+    expect(auditCalls).toHaveLength(0)
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
     const panel = wrapper.find('[data-testid="goal-audit-panel"]')
     expect(panel.exists()).toBe(true)
+    expect(shown(panel)).toBe(false)
+
+    // 切到运维审计才请求，并展示搜索与表格
+    await wrapper.find('[data-testid="goal-events-view-audit"]').trigger('click')
+    await flushPromises()
+    expect(auditCalls[0]).toContain('/goals/4/audit?limit=20&offset=0')
+    expect(shown(panel)).toBe(true)
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(false)
+    expect(panel.find('[data-testid="goal-audit-search"]').exists()).toBe(true)
+    expect(panel.find('[data-testid="goal-audit-table"]').exists()).toBe(true)
     expect(panel.text()).toContain('派发实验 #3')
     expect(panel.text()).toContain('派发失败：契约未通过')
 
@@ -298,6 +316,93 @@ describe('协调记录并入事件时间线', () => {
     const filtered = wrapper.find('[data-testid="event-list"]').text()
     expect(filtered).toContain('目标派发失败 #12：请求超时')
     expect(filtered).not.toContain('实验 #12 运行中')
+    wrapper.unmount()
+  })
+})
+
+describe('时间线与运维审计双视图', () => {
+  function mockMerged(mine: boolean, auditCalls: string[]) {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail({ mine }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve({ goal_id: 4, mode: 'focus', nodes: [], edges: [], node_count: 0, hidden_count: 0, hist_count: 0, live_count: 0, ghost_count: 0 })
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url.startsWith('/goals/4/audit')) {
+        auditCalls.push(url)
+        return Promise.resolve({
+          items: [{ id: 1, created_at: '2026-12-25 10:00:00', category: 'dispatch', category_label: '派发', action: 'experiment.dispatch', status: 'ok', status_label: '成功', summary: '派发实验 #3', detail: {} }],
+          total: 25,
+          limit: 20,
+          offset: 0,
+        })
+      }
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+  }
+
+  it('默认显示时间线，切到运维审计才加载，切回后隐藏且不重复请求', async () => {
+    const auditCalls: string[] = []
+    mockMerged(true, auditCalls)
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="goal-events-view-timeline"]').attributes('aria-selected')).toBe('true')
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
+    expect(shown(wrapper.find('[data-testid="goal-audit-panel"]'))).toBe(false)
+    expect(auditCalls).toHaveLength(0)
+
+    await wrapper.find('[data-testid="goal-events-view-audit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-events-view-audit"]').attributes('aria-selected')).toBe('true')
+    expect(shown(wrapper.find('[data-testid="goal-audit-panel"]'))).toBe(true)
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(false)
+    expect(auditCalls).toHaveLength(1)
+    expect(wrapper.find('[data-testid="goal-audit-next"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="goal-events-view-timeline"]').trigger('click')
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
+    expect(shown(wrapper.find('[data-testid="goal-audit-panel"]'))).toBe(false)
+    expect(auditCalls).toHaveLength(1)
+
+    await wrapper.find('[data-testid="goal-events-view-audit"]').trigger('click')
+    await flushPromises()
+    expect(auditCalls).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('非本人目标不显示运维审计视图，也不请求审计接口', async () => {
+    const auditCalls: string[] = []
+    mockMerged(false, auditCalls)
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
+    expect(wrapper.find('[data-testid="goal-events-view-audit"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-audit-panel"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="goal-nav-goal-audit"]').trigger('click')
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
+    expect(auditCalls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('页内导航「审计」切到运维审计视图，「事件」切回时间线', async () => {
+    const auditCalls: string[] = []
+    mockMerged(true, auditCalls)
+    const wrapper = mount(ResearchView, { global: { stubs }, attachTo: document.body })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="goal-nav-goal-audit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-events-view-audit"]').attributes('aria-selected')).toBe('true')
+    expect(shown(wrapper.find('[data-testid="goal-audit-panel"]'))).toBe(true)
+    expect(auditCalls).toHaveLength(1)
+    expect((Element.prototype as any).scrollIntoView).toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="goal-nav-goal-events"]').trigger('click')
+    expect(wrapper.find('[data-testid="goal-events-view-timeline"]').attributes('aria-selected')).toBe('true')
+    expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
+    expect(shown(wrapper.find('[data-testid="goal-audit-panel"]'))).toBe(false)
     wrapper.unmount()
   })
 })

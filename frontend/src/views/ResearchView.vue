@@ -1011,97 +1011,127 @@
 
     <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
       <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</h3>
-        <small class="muted">平台事件与协调动作；可按类型筛选，同一实验的连续事件会折叠成一组</small>
+        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与活动审计 · {{ goalEventsView === 'audit' ? auditTotal : (goal.coordinator_events?.length || 0) }}</h3>
+        <small class="muted">时间线看研究过程，审计看后台动作与错误</small>
       </div>
-          <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
-            <button
-              v-for="f in EVENT_FILTERS"
-              :key="f.key"
-              type="button"
-              class="event-filter"
-              :class="{ on: eventFilter === f.key }"
-              :data-testid="'event-filter-' + f.key"
-              @click="eventFilter = f.key"
-            >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
-          </div>
-          <ol v-if="eventGroups.length" data-testid="event-list">
-            <li v-for="g in eventGroups" :key="g.key" class="event-item">
-              <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
-                <summary>
-                  <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
-                  <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
-                </summary>
-                <ul>
-                  <li v-for="event in g.events" :key="event.id">
-                    <small v-if="event.created_at" class="muted">{{ event.created_at }}</small>
-                    <div>{{ eventText(event) }}</div>
-                  </li>
-                </ul>
-              </details>
-              <template v-else-if="g.events[0]">
-                <small v-if="g.events[0].created_at || g.events[0].serial != null" class="muted">
-                  <template v-if="g.events[0].created_at">{{ g.events[0].created_at }}</template>
-                  <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b>
-                </small>
-                <div>{{ eventText(g.events[0]) }}</div>
-              </template>
-            </li>
-          </ol>
-          <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
-    </section>
-
-    <section v-if="goal.mine" id="goal-audit" class="panel goal-audit-panel" data-testid="goal-audit-panel" style="margin-top: 14px">
-      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台活动审计 · {{ auditTotal }} 条</h3>
-        <small class="muted">仅本目标的后台动作：派发、训练契约、数据繁衍、对话回合与失败退避等</small>
+      <div class="goal-events-views" role="tablist" aria-label="时间线与运维审计" data-testid="goal-events-views">
+        <button
+          type="button"
+          class="small goal-events-view"
+          role="tab"
+          :aria-selected="goalEventsView === 'timeline'"
+          :class="{ on: goalEventsView === 'timeline' }"
+          data-testid="goal-events-view-timeline"
+          @click="showGoalEventsView('timeline')"
+        >时间线</button>
+        <button
+          v-if="goal.mine"
+          type="button"
+          class="small goal-events-view"
+          role="tab"
+          :aria-selected="goalEventsView === 'audit'"
+          :class="{ on: goalEventsView === 'audit' }"
+          data-testid="goal-events-view-audit"
+          @click="showGoalEventsView('audit')"
+        >运维审计</button>
       </div>
-      <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
-        <input
-          v-model="auditQuery"
-          type="text"
-          placeholder="搜索动作或摘要"
-          data-testid="goal-audit-search"
-          style="flex: 1; min-width: 200px"
-          @keyup.enter="loadAudit(true)"
-        />
-        <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
-        <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
-        <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
-        <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
-        <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
-          {{ auditLoading ? '加载中…' : '刷新' }}
-        </button>
+      <div v-show="goalEventsView === 'timeline'" class="goal-events-timeline" role="tabpanel" data-testid="goal-events-timeline">
+        <small class="muted" style="display: block; margin-top: 8px">实验生命周期、平台通知与协调动作</small>
+        <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
+          <button
+            v-for="f in EVENT_FILTERS"
+            :key="f.key"
+            type="button"
+            class="event-filter"
+            :class="{ on: eventFilter === f.key }"
+            :data-testid="'event-filter-' + f.key"
+            @click="eventFilter = f.key"
+          >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
+        </div>
+        <ol v-if="eventGroups.length" data-testid="event-list">
+          <li v-for="g in eventGroups" :key="g.key" class="event-item">
+            <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
+              <summary>
+                <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
+                <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
+              </summary>
+              <ul>
+                <li v-for="event in g.events" :key="event.id">
+                  <small v-if="event.created_at" class="muted">{{ event.created_at }}</small>
+                  <div>{{ eventText(event) }}</div>
+                </li>
+              </ul>
+            </details>
+            <template v-else-if="g.events[0]">
+              <small v-if="g.events[0].created_at || g.events[0].serial != null" class="muted">
+                <template v-if="g.events[0].created_at">{{ g.events[0].created_at }}</template>
+                <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b>
+              </small>
+              <div>{{ eventText(g.events[0]) }}</div>
+            </template>
+          </li>
+        </ol>
+        <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
       </div>
-      <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
-      <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
-      <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
-        {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
-      </p>
-      <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
-        <table data-testid="goal-audit-table">
-          <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
-          <tbody>
-            <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
-              <td class="audit-nowrap">{{ a.created_at }}</td>
-              <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
-              <td class="audit-nowrap">{{ a.action }}</td>
-              <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
-              <td class="audit-summary">
-                <div>{{ a.summary }}</div>
-                <details v-if="auditDetailText(a)" class="audit-detail">
-                  <summary>详情</summary>
-                  <pre>{{ auditDetailText(a) }}</pre>
-                </details>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
-        <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
-        <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
-        <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
+      <div
+        v-if="goal.mine"
+        v-show="goalEventsView === 'audit'"
+        id="goal-audit"
+        class="goal-audit-panel"
+        role="tabpanel"
+        data-testid="goal-audit-panel"
+      >
+        <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 8px">
+          <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台动作与错误 · {{ auditTotal }} 条</h3>
+          <small class="muted">含状态、耗时与错误详情，可搜索</small>
+        </div>
+        <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
+          <input
+            v-model="auditQuery"
+            type="text"
+            placeholder="搜索动作或摘要"
+            data-testid="goal-audit-search"
+            style="flex: 1; min-width: 200px"
+            @keyup.enter="loadAudit(true)"
+          />
+          <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
+          <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
+          <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
+          <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
+          <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
+            {{ auditLoading ? '加载中…' : '刷新' }}
+          </button>
+        </div>
+        <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
+        <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
+        <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
+          {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
+        </p>
+        <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
+          <table data-testid="goal-audit-table">
+            <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
+            <tbody>
+              <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
+                <td class="audit-nowrap">{{ a.created_at }}</td>
+                <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
+                <td class="audit-nowrap">{{ a.action }}</td>
+                <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
+                <td class="audit-summary">
+                  <div>{{ a.summary }}</div>
+                  <details v-if="auditDetailText(a)" class="audit-detail">
+                    <summary>详情</summary>
+                    <pre>{{ auditDetailText(a) }}</pre>
+                  </details>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
+          <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
+          <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
+          <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
+        </div>
       </div>
     </section>
 
@@ -1988,6 +2018,19 @@ const auditQuery = ref('')
 const auditLoading = ref(false)
 const auditError = ref('')
 let auditSeq = 0
+type GoalEventsView = 'timeline' | 'audit'
+const goalEventsView = ref<GoalEventsView>('timeline')
+let auditLoaded = false
+
+function showGoalEventsView(view: GoalEventsView) {
+  if (view === 'audit' && !goal.value?.mine) return
+  goalEventsView.value = view
+  // 审计视图按需加载：只有第一次切入时才请求
+  if (view === 'audit' && !auditLoaded) {
+    auditLoaded = true
+    void loadAudit(true)
+  }
+}
 
 function setAuditStatus(status: string) {
   auditStatus.value = status
@@ -2886,7 +2929,10 @@ function jumpTo(id: string) {
     openDirectorWindow()
     return
   }
-  const el = document.getElementById(id)
+  if (id === 'goal-audit') showGoalEventsView('audit')
+  else if (id === 'goal-events') showGoalEventsView('timeline')
+  const anchorId = id === 'goal-audit' || id === 'goal-events' ? 'goal-events' : id
+  const el = document.getElementById(anchorId)
   if (el && typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
@@ -3926,6 +3972,8 @@ async function init() {
   auditQuery.value = ''
   auditError.value = ''
   auditSeq += 1
+  goalEventsView.value = 'timeline'
+  auditLoaded = false
   chatError.value = ''
   chatCompacting.value = false
   chatCompactError.value = ''
@@ -3978,7 +4026,6 @@ async function init() {
   if (goal.value) syncGoalChatWindow()
   if (goal.value) syncDirectorWindow()
   if (goal.value?.mine) {
-    void loadAudit(true)
     void loadSubagentList()
   }
   void loadStrategy()
@@ -4520,6 +4567,8 @@ async function confirmTerminate() {
   transition: border-color .15s, color .15s, background .15s;
 }
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
+.goal-events-views { display: flex; gap: 6px; margin-top: 8px; }
+.goal-events-view.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
 /* 锚点跳转时给顶栏与页内导航留出空间 */
 #goal-overview, #goal-workbench, #goal-events, #goal-audit, #goal-slots {
   scroll-margin-top: calc(var(--topbar-h, 56px) + 52px);
