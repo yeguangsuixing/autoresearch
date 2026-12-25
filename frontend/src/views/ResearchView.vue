@@ -158,6 +158,83 @@
       <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
     </section>
 
+    <details class="panel goal-plan-panel goal-hypotheses-panel" data-testid="goal-hypotheses-card" open>
+      <summary class="goal-hypo-summary" data-testid="goal-hypotheses-summary">
+        <b>◈ 假设账本</b>
+        <small class="muted" data-testid="goal-hypotheses-counts">{{ hypothesisCountsText }}</small>
+      </summary>
+      <button
+        v-if="hypothesesError"
+        type="button"
+        class="link goal-hypo-retry"
+        data-testid="goal-hypotheses-retry"
+        :title="hypothesesError"
+        @click="loadGoalHypotheses(true)"
+      >假设账本加载失败 · 重试</button>
+      <template v-else>
+        <ul v-if="visibleHypotheses.length" class="goal-hypo-list" data-testid="goal-hypotheses-list">
+          <li
+            v-for="h in visibleHypotheses"
+            :key="h.id"
+            :data-testid="'goal-hypothesis-item-' + h.id"
+            class="goal-hypo-item"
+            :class="'is-' + h.status"
+          >
+            <div class="goal-hypo-head">
+              <span class="goal-hypo-code" :data-testid="'goal-hypothesis-code-' + h.id">{{ h.code }}</span>
+              <span
+                class="hypo-badge"
+                :class="hypothesisStatusClass(h.status)"
+                :data-testid="'goal-hypothesis-status-' + h.id"
+              >{{ hypothesisStatusLabel(h.status) }}</span>
+              <span class="goal-hypo-statement" :data-testid="'goal-hypothesis-statement-' + h.id">{{ h.statement }}</span>
+              <button
+                v-if="goal.mine && isHypothesisActive(h.status)"
+                type="button"
+                class="small goal-hypo-conclude-btn"
+                :data-testid="'goal-hypothesis-conclude-' + h.id"
+                :aria-label="'裁断假设 ' + h.code"
+                @click="openConcludeDialog(h)"
+              >裁断</button>
+            </div>
+            <p
+              v-if="hypothesisPredictedText(h)"
+              class="goal-hypo-predicted"
+              :data-testid="'goal-hypothesis-predicted-' + h.id"
+            >{{ hypothesisPredictedText(h) }}</p>
+            <div v-if="h.experiments && h.experiments.length" class="goal-hypo-experiments">
+              <button
+                v-for="ex in h.experiments"
+                :key="ex.serial + '-' + ex.relation"
+                type="button"
+                class="goal-hypo-exp-chip"
+                :data-testid="`goal-hypothesis-exp-${h.id}-${ex.serial}-${ex.relation}`"
+                :title="`查看 EXP-${ex.serial} 实验报告`"
+                @click="openReportBySerial(ex.serial)"
+              >EXP-{{ ex.serial }} ×{{ ex.relation }}</button>
+            </div>
+            <p
+              v-if="h.conclusion"
+              class="goal-hypo-conclusion"
+              :data-testid="'goal-hypothesis-conclusion-' + h.id"
+            >
+              结论：{{ h.conclusion }}
+              <time v-if="h.concluded_at" class="muted" :data-testid="'goal-hypothesis-concluded-at-' + h.id">{{ fmtDateTime(h.concluded_at) }}</time>
+            </p>
+          </li>
+        </ul>
+        <p v-else class="muted" data-testid="goal-hypotheses-empty">{{ hypothesesLoading ? '加载中…' : '尚无假设' }}</p>
+        <button
+          v-if="concludedHypotheses.length"
+          type="button"
+          class="link goal-hypo-toggle"
+          data-testid="goal-hypotheses-toggle"
+          :aria-expanded="hypothesesExpanded ? 'true' : 'false'"
+          @click="hypothesesExpanded = !hypothesesExpanded"
+        >{{ hypothesesExpanded ? '收起已结论' : `展开全部（${concludedHypotheses.length} 条已结论）` }}</button>
+      </template>
+    </details>
+
     <details class="panel goal-plan-panel" data-testid="goal-todo-card" open>
       <summary class="goal-todo-summary" data-testid="goal-todo-summary">
         <b>◈ 协调者待办</b>
@@ -1030,19 +1107,72 @@
     </el-dialog>
 
   <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
-      <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
-      <p v-if="!hasBaseline" class="muted" data-testid="goal-no-baseline">尚无基线实验</p>
-      <table v-else>
-        <thead><tr><th>指标</th><th>基线值</th><th>目标要求</th></tr></thead>
-        <tbody>
-          <tr v-for="(n, i) in goal.metric_names" :key="i">
-            <td>{{ n }}</td>
-            <td>{{ metricValue(i, baseMetric(i)) }}</td>
-            <td>{{ targetText(i) }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </el-dialog>
+    <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
+    <p v-if="!hasBaseline" class="muted" data-testid="goal-no-baseline">尚无基线实验</p>
+    <table v-else>
+      <thead><tr><th>指标</th><th>基线值</th><th>目标要求</th></tr></thead>
+      <tbody>
+        <tr v-for="(n, i) in goal.metric_names" :key="i">
+          <td>{{ n }}</td>
+          <td>{{ metricValue(i, baseMetric(i)) }}</td>
+          <td>{{ targetText(i) }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </el-dialog>
+
+  <el-dialog
+    v-model="concludeOpen"
+    :title="concludeTarget ? `裁断假设 ${concludeTarget.code}` : '裁断假设'"
+    width="min(520px, 96vw)"
+    data-testid="hypothesis-conclude-dialog"
+    @closed="resetConcludeForm"
+  >
+    <div v-if="concludeTarget" class="goal-hypo-conclude-body">
+      <p class="goal-hypo-conclude-statement" data-testid="hypothesis-conclude-statement">{{ concludeTarget.statement }}</p>
+      <fieldset class="goal-hypo-conclude-status" data-testid="hypothesis-conclude-status">
+        <legend>裁断状态</legend>
+        <label v-for="opt in CONCLUDE_STATUS_OPTIONS" :key="opt.value">
+          <input
+            v-model="concludeStatus"
+            type="radio"
+            name="hypothesis-conclude-status"
+            :value="opt.value"
+            :data-testid="'hypothesis-conclude-status-' + opt.value"
+            :disabled="concludeSaving"
+          />
+          <span>{{ opt.label }}</span>
+        </label>
+      </fieldset>
+      <label class="goal-hypo-conclude-reason">
+        <span>结论依据（必填，最多 {{ HYPOTHESIS_CONCLUSION_MAX }} 字）</span>
+        <textarea
+          v-model="concludeConclusion"
+          rows="4"
+          :maxlength="HYPOTHESIS_CONCLUSION_MAX"
+          data-testid="hypothesis-conclude-input"
+          :disabled="concludeSaving"
+          placeholder="说明支持或否定该假设的实验证据与理由"
+        />
+      </label>
+      <div class="row" style="justify-content: flex-end">
+        <small class="muted" data-testid="hypothesis-conclude-count">{{ concludeConclusion.trim().length }}/{{ HYPOTHESIS_CONCLUSION_MAX }}</small>
+      </div>
+      <p v-if="concludeError" class="failure-box" role="alert" data-testid="hypothesis-conclude-error">{{ concludeError }}</p>
+      <div class="row" style="justify-content: flex-end">
+        <button type="button" class="small" data-testid="hypothesis-conclude-cancel" :disabled="concludeSaving" @click="concludeOpen = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary"
+          data-testid="hypothesis-conclude-save"
+          :disabled="!canSaveConclude"
+          @click="saveConclude"
+        >{{ concludeSaving ? '保存中…' : '保存' }}</button>
+      </div>
+    </div>
+  </el-dialog>
   </div>
   <div v-else class="empty">{{ loading ? '加载研究中…' : error || '目标不存在或不可见' }}</div>
 </template>
@@ -1058,8 +1188,8 @@ import 'element-plus/theme-chalk/el-dropdown-menu.css'
 import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, interveneGoal } from '../api/client'
-import type { AgentPlan, ChatMessage, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
+import { api, concludeGoalHypothesis, getGoalHypotheses, interveneGoal } from '../api/client'
+import type { AgentPlan, ChatMessage, GoalDetail, GoalHypothesis, GoalHypothesesResponse, GraphData, GraphNode, HypothesisCounts, HypothesisStatus, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import FloatingWindow from '../components/FloatingWindow.vue'
@@ -1923,6 +2053,306 @@ async function loadCoordinatorTodos() {
   }
 }
 
+/* ---------- 研究假设账本（只读卡片 + owner 人工裁断；数据来自 /goals/{id}/hypotheses） ---------- */
+
+interface HypothesisStatusMeta {
+  label: string
+  cls: string
+}
+
+const HYPOTHESIS_STATUS_META: Record<HypothesisStatus, HypothesisStatusMeta> = {
+  open: { label: '待验证', cls: 'hypo-badge-muted' },
+  testing: { label: '验证中', cls: 'hypo-badge-blue' },
+  supported: { label: '已证实', cls: 'hypo-badge-ok' },
+  refuted: { label: '已证伪', cls: 'hypo-badge-fail' },
+  inconclusive: { label: '暂不确定', cls: 'hypo-badge-warn' },
+  dropped: { label: '已放弃', cls: 'hypo-badge-dropped' },
+}
+
+const CONCLUDE_STATUS_OPTIONS: { value: HypothesisStatus; label: string }[] = [
+  { value: 'supported', label: '已证实' },
+  { value: 'refuted', label: '已证伪' },
+  { value: 'inconclusive', label: '暂不确定' },
+  { value: 'dropped', label: '已放弃' },
+]
+
+const HYPOTHESIS_CONCLUSION_MAX = 500
+const HYPOTHESIS_COLLAPSED_CONCLUDED = 3
+
+const hypotheses = ref<GoalHypothesis[]>([])
+const hypothesisCounts = ref<HypothesisCounts>(emptyHypothesisCounts())
+const hypothesesLoading = ref(false)
+const hypothesesError = ref('')
+const hypothesesExpanded = ref(false)
+let hypothesisReqSeq = 0
+let hypothesisReqInFlightGid = 0
+
+function emptyHypothesisCounts(): HypothesisCounts {
+  return { total: 0, open: 0, testing: 0, supported: 0, refuted: 0, inconclusive: 0, dropped: 0 }
+}
+
+function computeHypothesisCounts(list: GoalHypothesis[]): HypothesisCounts {
+  const c = emptyHypothesisCounts()
+  for (const h of list || []) {
+    if (!h) continue
+    c.total += 1
+    const s = h.status
+    if (s === 'open' || s === 'testing' || s === 'supported' || s === 'refuted' || s === 'inconclusive' || s === 'dropped') {
+      c[s] += 1
+    }
+  }
+  return c
+}
+
+/** 后端 counts 优先；缺失或与列表明显不一致（total=0 但列表非空）时按列表重算 */
+function normalizeHypothesisCounts(raw: any, list: GoalHypothesis[]): HypothesisCounts {
+  const c = computeHypothesisCounts(list)
+  if (!raw || typeof raw !== 'object') return c
+  const rawTotal = Number(raw.total)
+  if (Number.isFinite(rawTotal) && rawTotal >= 0 && !(rawTotal === 0 && c.total > 0)) c.total = rawTotal
+  for (const k of ['open', 'testing', 'supported', 'refuted', 'inconclusive', 'dropped'] as const) {
+    const n = Number(raw[k])
+    if (Number.isFinite(n) && n >= 0) c[k] = n
+  }
+  return c
+}
+
+function isHypothesisActive(status: string | null | undefined): boolean {
+  return status === 'open' || status === 'testing'
+}
+
+function hypothesisStatusLabel(status: string): string {
+  return HYPOTHESIS_STATUS_META[status as HypothesisStatus]?.label || status || '未知'
+}
+
+function hypothesisStatusClass(status: string): string {
+  return HYPOTHESIS_STATUS_META[status as HypothesisStatus]?.cls || 'hypo-badge-muted'
+}
+
+function hypothesisCodeNum(h: GoalHypothesis): number {
+  const m = /(\d+)/.exec(String(h?.code || ''))
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER
+}
+
+function hypothesisTimeValue(h: GoalHypothesis): number {
+  const raw = h?.concluded_at || h?.updated_at || h?.created_at || ''
+  const t = Date.parse(String(raw))
+  return Number.isFinite(t) ? t : 0
+}
+
+/** 列表排序：按 H 编号自然序；无编号的排在最后并按 id 兜底 */
+const sortedHypotheses = computed(() =>
+  [...hypotheses.value].sort((a, b) => {
+    const na = hypothesisCodeNum(a)
+    const nb = hypothesisCodeNum(b)
+    if (na !== nb) return na - nb
+    return Number(a.id) - Number(b.id)
+  }),
+)
+
+const concludedHypotheses = computed(() => sortedHypotheses.value.filter((h) => !isHypothesisActive(h.status)))
+
+/** 默认显示 open/testing + 最近 3 条已结论；展开后显示全部 */
+const visibleHypotheses = computed(() => {
+  if (hypothesesExpanded.value) return sortedHypotheses.value
+  const recent = [...concludedHypotheses.value]
+    .sort((a, b) => hypothesisTimeValue(b) - hypothesisTimeValue(a))
+    .slice(0, HYPOTHESIS_COLLAPSED_CONCLUDED)
+  const recentIds = new Set(recent.map((h) => h.id))
+  return sortedHypotheses.value.filter((h) => isHypothesisActive(h.status) || recentIds.has(h.id))
+})
+
+/** 头部统计：验证中 · 已证实 · 已证伪 · 待验证等非零项 + 总数；空账本显示「尚无假设」 */
+const hypothesisCountsText = computed(() => {
+  const c = hypothesisCounts.value || emptyHypothesisCounts()
+  const total = Math.max(Number(c.total) || 0, hypotheses.value.length)
+  if (!total) return '尚无假设'
+  const parts: string[] = []
+  const add = (n: any, label: string) => {
+    const v = Number(n) || 0
+    if (v > 0) parts.push(`${label} ${v}`)
+  }
+  add(c.testing, '验证中')
+  add(c.supported, '已证实')
+  add(c.refuted, '已证伪')
+  add(c.inconclusive, '暂不确定')
+  add(c.dropped, '已放弃')
+  add(c.open, '待验证')
+  parts.push(`共 ${total} 条`)
+  return parts.join(' · ')
+})
+
+/** 预测条件展示：预测：指标 op 阈值 @测试集 */
+function hypothesisPredictedText(h: GoalHypothesis): string {
+  const p = h?.predicted
+  if (!p) return ''
+  const def = metricDefByKey(metricDefs.value, p.metric)
+  const metric = String(def?.label || def?.name || p.metric || '').trim()
+  const rawOp = String(p.op ?? '').trim()
+  const opMap: Record<string, string> = { ge: '≥', gte: '≥', '>=': '≥', le: '≤', lte: '≤', '<=': '≤', gt: '>', lt: '<', eq: '=', '==': '=' }
+  const op = opMap[rawOp.toLowerCase()] || rawOp
+  let target = ''
+  if (p.target !== null && p.target !== undefined && String(p.target) !== '') {
+    target = def ? formatMetricValue(def, Number(p.target)) : String(p.target)
+  }
+  const testSet = String(p.test_set ?? '').trim()
+  const head = [metric, op, target].filter((x) => String(x).length > 0).join(' ')
+  return `预测：${head}${testSet ? ' @' + testSet : ''}`.trim()
+}
+
+/** 实验关联 chip：按 serial 找到实验 id 后打开报告；当前视图未包含时补查一次图谱 */
+function findExperimentIdBySerial(serial: number): number | null {
+  const live = Array.isArray(goal.value?.live) ? goal.value!.live : []
+  for (const x of live as any[]) {
+    if (x && Number(x.serial) === serial && Number(x.id) > 0) return Number(x.id)
+  }
+  const nodes = Array.isArray(graph.value?.nodes) ? graph.value!.nodes : []
+  for (const n of nodes as any[]) {
+    if (n && Number(n.serial) === serial && Number(n.exp_id) > 0) return Number(n.exp_id)
+  }
+  const expEvents = Array.isArray(goal.value?.coordinator_events) ? goal.value!.coordinator_events : []
+  for (const ev of expEvents as any[]) {
+    if (ev && Number(ev.serial) === serial && Number(ev.exp_id) > 0) return Number(ev.exp_id)
+  }
+  return null
+}
+
+async function openReportBySerial(serial: number | null | undefined) {
+  const s = Number(serial)
+  if (!Number.isInteger(s) || s <= 0) return
+  const gid = goal.value?.id
+  if (!gid) return
+  const id = findExperimentIdBySerial(s)
+  if (id) {
+    openReport(id)
+    return
+  }
+  try {
+    const res = await api.get<GraphData>(`/goals/${gid}/graph?mode=recent`)
+    if (goal.value?.id !== gid) return
+    const node = (res?.nodes || []).find((n: any) => n && Number(n.serial) === s && Number(n.exp_id) > 0)
+    if (node && node.exp_id) {
+      openReport(Number(node.exp_id))
+      return
+    }
+  } catch {
+    /* 补查失败按未找到处理 */
+  }
+  ElMessage.error(`未找到 EXP-${s} 对应的实验报告`)
+}
+
+async function loadGoalHypotheses(force = false) {
+  const gid = Number(route.params.id)
+  if (!gid) return
+  // 同一目标的请求已有在飞时跳过（轮询场景不堆积）；force（初始化/切换目标/重试）允许强制刷新
+  if (!force && hypothesisReqInFlightGid === gid) return
+  const seq = ++hypothesisReqSeq
+  hypothesisReqInFlightGid = gid
+  hypothesesLoading.value = true
+  try {
+    const res = (await getGoalHypotheses(gid)) as GoalHypothesesResponse | null | undefined
+    if (seq !== hypothesisReqSeq) return
+    if (Number(route.params.id) !== gid) return
+    if (goal.value && goal.value.id !== gid) return
+    const list: GoalHypothesis[] = Array.isArray(res?.hypotheses) ? (res!.hypotheses as GoalHypothesis[]) : []
+    hypotheses.value = list
+    hypothesisCounts.value = normalizeHypothesisCounts(res?.counts, list)
+    hypothesesError.value = ''
+  } catch (e) {
+    if (seq !== hypothesisReqSeq) return
+    if (Number(route.params.id) !== gid) return
+    // 假设账本失败不阻断目标详情，仅在卡片内提示重试
+    hypothesesError.value = errText(e)
+  } finally {
+    if (seq === hypothesisReqSeq) {
+      hypothesisReqInFlightGid = 0
+      hypothesesLoading.value = false
+    }
+  }
+}
+
+function resetGoalHypothesesState() {
+  hypothesisReqSeq += 1
+  hypothesisReqInFlightGid = 0
+  hypotheses.value = []
+  hypothesisCounts.value = emptyHypothesisCounts()
+  hypothesesLoading.value = false
+  hypothesesError.value = ''
+  hypothesesExpanded.value = false
+  concludeOpen.value = false
+  concludeTarget.value = null
+  concludeStatus.value = ''
+  concludeConclusion.value = ''
+  concludeSaving.value = false
+  concludeError.value = ''
+}
+
+/** 裁断成功后用返回 DTO 更新对应条目并重算 counts */
+function applyHypothesisUpdate(updated: GoalHypothesis | null | undefined, target: GoalHypothesis) {
+  const next = hypotheses.value.slice()
+  const idx = next.findIndex((x) => x && x.id === target.id)
+  const merged: GoalHypothesis = updated && typeof updated === 'object' ? { ...target, ...updated } : target
+  if (idx >= 0) next[idx] = merged
+  else next.push(merged)
+  hypotheses.value = next
+  hypothesisCounts.value = computeHypothesisCounts(next)
+}
+
+const concludeOpen = ref(false)
+const concludeTarget = ref<GoalHypothesis | null>(null)
+const concludeStatus = ref<HypothesisStatus | ''>('')
+const concludeConclusion = ref('')
+const concludeSaving = ref(false)
+const concludeError = ref('')
+
+const canSaveConclude = computed(
+  () =>
+    !concludeSaving.value &&
+    !!concludeStatus.value &&
+    concludeConclusion.value.trim().length > 0 &&
+    concludeConclusion.value.trim().length <= HYPOTHESIS_CONCLUSION_MAX,
+)
+
+function openConcludeDialog(h: GoalHypothesis) {
+  if (!goal.value?.mine) return
+  concludeTarget.value = h
+  concludeStatus.value = ''
+  concludeConclusion.value = ''
+  concludeError.value = ''
+  concludeSaving.value = false
+  concludeOpen.value = true
+}
+
+function resetConcludeForm() {
+  if (concludeSaving.value) return
+  concludeTarget.value = null
+  concludeStatus.value = ''
+  concludeConclusion.value = ''
+  concludeError.value = ''
+}
+
+async function saveConclude() {
+  const g = goal.value
+  const h = concludeTarget.value
+  if (!g || !h || !canSaveConclude.value) return
+  const gid = g.id
+  const status = concludeStatus.value as HypothesisStatus
+  const conclusion = concludeConclusion.value.trim()
+  concludeSaving.value = true
+  concludeError.value = ''
+  try {
+    const updated = await concludeGoalHypothesis(gid, h.id, { status, conclusion })
+    if (goal.value?.id !== gid) return
+    applyHypothesisUpdate(updated, h)
+    concludeOpen.value = false
+    ElMessage.success('已记录假设裁断')
+  } catch (e) {
+    concludeError.value = errText(e)
+  } finally {
+    concludeSaving.value = false
+  }
+}
+
 /* ---------- 协调事件：筛选与按实验分组 ---------- */
 type EventItem = NonNullable<GoalDetail['coordinator_events']>[number]
 type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'log' | 'warn'
@@ -2615,6 +3045,8 @@ async function loadGoal(initial = false) {
   const seq = ++goalReqSeq
   goalReqInFlightSeq = seq
   goalReqInFlightGid = gid
+  // 与目标详情并行拉取假设账本；其失败独立处理（卡片内重试），不阻断目标详情
+  void loadGoalHypotheses(initial)
   try {
     const res = await api.get<GoalDetail>(`/goals/${gid}`)
     if (seq !== goalReqSeq) return
@@ -2708,6 +3140,8 @@ async function init() {
   resetSubagentListState()
   subagentOpen.value = false
   subagentId.value = null
+  // 切换目标：清空旧目标的假设账本，避免串目标
+  resetGoalHypothesesState()
   await loadGoal(true)
   if (goal.value) void setupGoalChatSessions(goal.value.id)
   if (goal.value) syncDirectorWindow()
@@ -3083,6 +3517,8 @@ onBeforeUnmount(() => {
   subagentListUnmounted = true
   stopSubagentListTimer()
   subagentListSeq += 1
+  hypothesisReqSeq += 1
+  hypothesisReqInFlightGid = 0
   stopStrategyPolling()
   if (timer) window.clearInterval(timer)
   window.removeEventListener('orbit:event', onEvent)
@@ -3589,6 +4025,135 @@ async function confirmTerminate() {
 .goal-todo-item.is-cancelled .goal-todo-content { color: #8a97a8; }
 .goal-todo-content { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; }
 .goal-todo-time { flex: none; margin-inline-start: auto; font-size: 11.5px; }
+
+/* 假设账本面板：与待办面板一致的浅色卡片；条目默认折叠已结论项 */
+.goal-hypo-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  list-style: none;
+}
+.goal-hypo-summary::-webkit-details-marker { display: none; }
+.goal-hypo-retry { margin-top: 6px; font-size: 12px; color: #b64a4a; }
+.goal-hypo-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.goal-hypo-item {
+  border: 1px solid #e6edf7;
+  border-radius: 8px;
+  background: #fbfdff;
+  padding: 7px 10px;
+  min-width: 0;
+}
+.goal-hypo-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.goal-hypo-code {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #24456f;
+}
+.goal-hypo-statement {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #2b3d56;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-conclude-btn { flex: none; margin-inline-start: auto; }
+.goal-hypo-predicted {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #506684;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-experiments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.goal-hypo-exp-chip {
+  border: 1px solid #dbe6f7;
+  background: #f3f7fe;
+  color: #2e5a9e;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.goal-hypo-exp-chip:hover { border-color: #b9d2f5; background: #e8f1ff; }
+.goal-hypo-conclusion {
+  margin: 5px 0 0;
+  font-size: 12.5px;
+  color: #3d4f66;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-conclusion time { margin-left: 6px; font-size: 11.5px; }
+.goal-hypo-toggle { margin-top: 6px; font-size: 12px; }
+
+.hypo-badge {
+  flex: none;
+  display: inline-block;
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.hypo-badge-muted { background: #eef2f7; color: #5b6b80; border-color: #dfe6ef; }
+.hypo-badge-blue { background: #e8f1ff; color: #1d4f9e; border-color: #bcd6ff; }
+.hypo-badge-ok { background: #e6f6ee; color: #0b7a58; border-color: #b5e2cd; }
+.hypo-badge-fail { background: #fdecec; color: #b42323; border-color: #f3c2c2; }
+.hypo-badge-warn { background: #fff4dd; color: #9a5b06; border-color: #f0c27a; }
+.hypo-badge-dropped { background: #eef2f7; color: #8a97a8; border-color: #dfe6ef; text-decoration: line-through; }
+
+.goal-hypo-conclude-body { display: flex; flex-direction: column; gap: 8px; }
+.goal-hypo-conclude-statement { margin: 0; font-size: 13px; color: #2b3d56; line-height: 1.55; }
+.goal-hypo-conclude-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+}
+.goal-hypo-conclude-status legend { font-size: 12px; color: #6b7c93; padding: 0 4px; }
+.goal-hypo-conclude-status label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer; }
+.goal-hypo-conclude-reason { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #506684; }
+.goal-hypo-conclude-reason textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 8px;
+  border: 1px solid #d5dfee;
+  border-radius: 6px;
+}
+@media (max-width: 640px) {
+  .goal-hypo-summary { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .goal-hypo-statement { flex-basis: 100%; }
+  .goal-hypo-conclude-btn { margin-inline-start: 0; }
+}
 </style>
 
 <style scoped>

@@ -2842,6 +2842,68 @@ def goal_logs(goal_id: int, user: User = Depends(get_current_user), db: Session 
     return {"logs": (g.log or [])[:200]}
 
 
+class HypothesisConcludeBody(BaseModel):
+    """人工裁断假设：status 为 supported / refuted / inconclusive / dropped，conclusion 必填。"""
+
+    status: str
+    conclusion: str = ""
+
+
+@router.get("/goals/{goal_id}/hypotheses")
+def goal_hypotheses(
+    goal_id: int,
+    status: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """目标研究假设账本列表（含关联实验与顶层 counts）；仅目标所有者可读写。"""
+    from app.services import coordinator_tools
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    if status is not None and status not in coordinator_tools.HYPOTHESIS_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail="status 仅支持 open/testing/supported/refuted/inconclusive/dropped",
+        )
+    try:
+        data = coordinator_tools.hypotheses_overview(db, goal, status=status)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return {"hypotheses": data["hypotheses"], "counts": data["counts"]}
+
+
+@router.post("/goals/{goal_id}/hypotheses/{hypothesis_id}/conclude")
+def goal_hypothesis_conclude(
+    goal_id: int,
+    hypothesis_id: int,
+    body: HypothesisConcludeBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """人工裁断一条假设（写 AuditLog goal.hypothesis.conclude 与 goal.log，concluded_by=user:<id>）。"""
+    from app.models import Hypothesis
+    from app.services import coordinator_tools
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    exists = db.scalar(
+        select(Hypothesis.id).where(Hypothesis.id == hypothesis_id, Hypothesis.goal_id == goal.id)
+    )
+    if exists is None:
+        raise HTTPException(status_code=404, detail="假设不存在")
+    try:
+        hyp = coordinator_tools.conclude_hypothesis_by_user(
+            db, goal, hypothesis_id, body.status, body.conclusion, user,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    goal_svc._publish(goal.firm_id, "goal.updated", goal.id)
+    linked = coordinator_tools._hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, [])
+    return coordinator_tools._hypothesis_dto(hyp, linked)
+
+
 @router.post("/goals/{goal_id}/agent-plan")
 def goal_agent_plan(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import agent as agent_svc
