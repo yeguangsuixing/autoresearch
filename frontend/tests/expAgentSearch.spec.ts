@@ -6,6 +6,7 @@ import type { ExperimentAgentEvent, ExperimentAgentTrace } from '../src/api/type
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportExperimentAgent: vi.fn(),
+  cancelExperimentAgentMessage: vi.fn(),
 }))
 
 import { api } from '../src/api/client'

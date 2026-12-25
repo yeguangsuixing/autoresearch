@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, exportExperimentAgent, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, getCoordinatorSummary, getDirectorSummary, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -156,6 +156,42 @@ describe('api client', () => {
     await exportExperimentAgent(456, 'json v2')
     const [url2] = fetchMock.mock.calls[1]
     expect(url2).toBe('/api/v1/experiments/456/agent-export?format=json%20v2')
+  })
+
+  it('cancelExperimentAgentMessage posts to agent-messages seq cancel endpoint', async () => {
+    setToken('tok')
+    const cancelResult = { ok: true, seq: 7, status: 'cancelled' }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => cancelResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(cancelExperimentAgentMessage(123, 7)).resolves.toEqual(cancelResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/experiments/123/agent-messages/7/cancel')
+    expect(init.method).toBe('POST')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+    expect(JSON.parse(init.body)).toEqual({})
+
+    // 失败时透传后端 detail
+    const conflictMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      statusText: 'Conflict',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: '消息已发送，无法撤回' }),
+    })
+    vi.stubGlobal('fetch', conflictMock)
+    await expect(cancelExperimentAgentMessage(123, 8)).rejects.toMatchObject({
+      status: 409,
+      detail: '消息已发送，无法撤回',
+    })
+    const [url2, init2] = conflictMock.mock.calls[0]
+    expect(url2).toBe('/api/v1/experiments/123/agent-messages/8/cancel')
+    expect(init2.method).toBe('POST')
   })
 
   it('getCoordinatorSummary / getDirectorSummary request the summary GET endpoints', async () => {

@@ -1671,6 +1671,29 @@ def post_experiment_agent_message(
     return experiment_trace.post_message(db, exp.id, text)
 
 
+@router.post("/experiments/{exp_id}/agent-messages/{seq}/cancel")
+def cancel_experiment_agent_message(
+    exp_id: int, seq: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """撤回一条尚在排队的补充消息（仅 status=queued 可撤回，由 _get_exp 做权限口径）。"""
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    result = experiment_trace.cancel_queued_message(db, exp.id, seq)
+    if result.get("ok"):
+        return {"ok": True, "seq": result["seq"], "status": "cancelled"}
+    reason = result.get("reason")
+    if reason == "not_found":
+        raise HTTPException(status_code=404, detail="消息不存在或已失效")
+    if reason == "not_queued":
+        status = str(result.get("status") or "")
+        detail = "消息已发送或已结束，无法撤回"
+        if status:
+            detail = f"{detail}（当前状态：{status}）"
+        raise HTTPException(status_code=409, detail=detail)
+    raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无需撤回")
+
+
 @router.post("/experiments/{exp_id}/redispatch")
 def redispatch_experiment(exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """重派未启动 / 服务重启中断的实验（按目标当前配置补一个实验）。"""

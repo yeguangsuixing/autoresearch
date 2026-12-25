@@ -743,7 +743,7 @@ export interface ExperimentAgentEvent {
   ok?: boolean
   /** tool_result 输出（可能较长） */
   output?: string
-  /** user 事件："queued"（排队中，尚未注入）或 "sent" */
+  /** user 事件："queued"（排队中，尚未注入）、"sent"（已发送）或 "cancelled"（排队期间已撤回） */
   status?: string
   meta?: Record<string, any>
 }
@@ -832,6 +832,13 @@ export interface ExperimentAgentMessageResult {
   ok: boolean
   queued?: boolean
   seq?: number
+}
+
+/** POST /experiments/{id}/agent-messages/{seq}/cancel 响应 */
+export interface ExperimentAgentCancelResult {
+  ok: boolean
+  seq: number
+  status: string
 }
 
 /* ---------- 目标协调者对话（GET /goals/{id}/coordinator/messages） ---------- */

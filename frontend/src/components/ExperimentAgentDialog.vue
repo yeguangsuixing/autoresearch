@@ -224,9 +224,25 @@
               <div class="msg me">
                 <div class="who">
                   我
-                  <span v-if="item.ev.status === 'queued'" class="queued-chip" data-testid="exp-agent-queued">排队中 · 下一次模型请求前发送</span>
+                  <template v-if="item.ev.status === 'queued'">
+                    <span class="queued-chip" data-testid="exp-agent-queued">排队中 · 下一次模型请求前发送</span>
+                    <button
+                      type="button"
+                      class="exp-agent-cancel-queued"
+                      data-testid="exp-agent-cancel-queued"
+                      :disabled="isCancelling(item.ev.seq)"
+                      @click="cancelQueued(item.ev)"
+                    >{{ isCancelling(item.ev.seq) ? '撤回中…' : '撤回' }}</button>
+                  </template>
+                  <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">已撤回</span>
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
+                <div
+                  v-if="cancelErrorFor(item.ev.seq)"
+                  class="failure-box exp-agent-alert exp-agent-cancel-error"
+                  role="alert"
+                  data-testid="exp-agent-cancel-error"
+                >{{ cancelErrorFor(item.ev.seq) }}</div>
                 <div class="bubble" v-html="renderMd(item.ev.content || '')" />
               </div>
             </template>
@@ -329,7 +345,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, exportExperimentAgent } from '../api/client'
+import { api, cancelExperimentAgentMessage, exportExperimentAgent } from '../api/client'
 import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
@@ -376,11 +392,16 @@ const promptCopied = ref(false)
 /** 导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响时间线 */
 const exporting = ref(false)
 const exportError = ref('')
+/** 撤回排队消息：按事件 seq 记录进行中状态与错误信息 */
+const cancelling = ref<Record<number, boolean>>({})
+const cancelErrors = ref<Record<number, string>>({})
 
 let pollTimer: number | undefined
 let copyTimer: number | undefined
 let loadSeq = 0
 let sendSeq = 0
+/** 重置/切换实验时递增，用于忽略过期的撤回结果 */
+let cancelEpoch = 0
 
 const title = computed(() =>
   props.serial !== null && props.serial !== undefined ? `实验 Agent · EXP-${props.serial}` : '实验 Agent',
@@ -780,6 +801,53 @@ async function exportAgent() {
   }
 }
 
+/* ---------- 撤回排队中的消息 ---------- */
+
+function isCancelling(seq: number): boolean {
+  return !!cancelling.value[seq]
+}
+
+function cancelErrorFor(seq: number): string {
+  return cancelErrors.value[seq] || ''
+}
+
+function cancelErrText(e: any): string {
+  const detail = e && typeof e === 'object' ? e.detail : null
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  const text = errText(e)
+  return text && text !== '[object Object]' ? text : '撤回失败，请稍后重试'
+}
+
+/** 撤回仍处于 queued 的补充用户消息：成功后就地把事件状态改为 cancelled */
+async function cancelQueued(ev: ExperimentAgentEvent) {
+  const id = props.experimentId
+  const seq = Number(ev?.seq)
+  if (!id || !Number.isFinite(seq) || isCancelling(seq)) return
+  const epoch = cancelEpoch
+  cancelling.value = { ...cancelling.value, [seq]: true }
+  const nextErrors = { ...cancelErrors.value }
+  delete nextErrors[seq]
+  cancelErrors.value = nextErrors
+  try {
+    const res = await cancelExperimentAgentMessage(id, seq)
+    if (epoch !== cancelEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    if (!res || res.ok === false) throw new Error('撤回失败，请稍后重试')
+    const target = (trace.value?.events || []).find((e) => Number(e.seq) === seq && e.type === 'user')
+    if (target) target.status = 'cancelled'
+  } catch (e) {
+    if (epoch !== cancelEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    cancelErrors.value = { ...cancelErrors.value, [seq]: cancelErrText(e) }
+  } finally {
+    if (epoch === cancelEpoch) {
+      const next = { ...cancelling.value }
+      delete next[seq]
+      cancelling.value = next
+    }
+  }
+}
+
 /* ---------- 时间线（tool_call + tool_result 按 call_id 合并） ---------- */
 
 type TimelineItem =
@@ -1111,6 +1179,9 @@ function resetState() {
   promptCopied.value = false
   exporting.value = false
   exportError.value = ''
+  cancelEpoch += 1
+  cancelling.value = {}
+  cancelErrors.value = {}
   // 关闭 / 切换实验时清空搜索，避免旧查询带到新实验
   clearSearch()
   if (copyTimer !== undefined) {
@@ -1167,6 +1238,7 @@ onBeforeUnmount(() => {
   if (copyTimer !== undefined) window.clearTimeout(copyTimer)
   loadSeq += 1
   sendSeq += 1
+  cancelEpoch += 1
 })
 </script>
 
@@ -1381,6 +1453,34 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.exp-agent-cancel-queued {
+  border: 1px solid #e3c98f;
+  background: #fffaf0;
+  color: #8a5a00;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.exp-agent-cancel-queued:hover:not(:disabled) {
+  background: #fff1d6;
+}
+.exp-agent-cancel-queued:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.queued-chip.cancelled {
+  background: #f1f3f6;
+  border-color: #d9dfe8;
+  color: #6b7c93;
+}
+.exp-agent-cancel-error {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #b0322c;
 }
 .exp-agent-thread {
   flex: 1 1 auto;

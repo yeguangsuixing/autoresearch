@@ -553,6 +553,48 @@ def expire_queued_messages(db: Session, experiment_id: int, *, reason: str = "")
     return int(_with_retry(work) or 0)
 
 
+def cancel_queued_message(db: Session, experiment_id: int, seq: int) -> dict:
+    """撤回一条尚在排队（status=queued）的用户消息，标记为 cancelled。
+
+    仅允许在会话仍处于开启状态（``SESSION_OPEN_STATUSES``）时撤回：
+    会话结束/不存在时排队消息已无意义（会被 ``expire_queued_messages`` 清理或永不被领取），
+    返回 ``not_running`` 让前端提示无需撤回。返回结构化结果，不抛异常：
+
+    - ``{"ok": True, "seq": seq, "status": "cancelled"}``
+    - ``{"ok": False, "reason": "not_found"}``：该 seq 不存在或不是用户消息
+    - ``{"ok": False, "reason": "not_queued", "status": 当前状态}``：已发送 / 已过期 / 已撤回
+    - ``{"ok": False, "reason": "not_running"}``：会话不存在或已不在运行
+    """
+
+    def work() -> dict:
+        with _independent(db) as s:
+            ev = s.scalar(
+                select(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.seq == int(seq),
+                    ExperimentAgentEvent.type == "user",
+                )
+            )
+            if ev is None:
+                return {"ok": False, "reason": "not_found"}
+            data = dict(ev.data or {})
+            current = str(data.get("status") or "")
+            if current != "queued":
+                return {"ok": False, "reason": "not_queued", "status": current}
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None or row.status not in SESSION_OPEN_STATUSES:
+                return {"ok": False, "reason": "not_running"}
+            data["status"] = "cancelled"
+            data["cancelled_at"] = local_str(utcnow())
+            ev.data = data
+            s.commit()
+            return {"ok": True, "seq": int(ev.seq), "status": "cancelled"}
+
+    return dict(_with_retry(work) or {"ok": False, "reason": "not_found"})
+
+
 def tool_manifest(tools) -> list[dict]:
     """把 OpenAI 工具 schema 归一化成前端可展示的清单（名称 / 描述 / 参数 schema）。"""
     out: list[dict] = []
