@@ -65,10 +65,16 @@ def make_session_factory(engine):
 
 
 def init_schema(engine):
+    from sqlalchemy import inspect
+
     import app.models  # noqa: F401
 
+    # 全新库：create_all 已建出当前完整结构，跳过一次逐表补齐列的反射检查
+    # （测试每个用例都是新库，这一步在 1000+ 用例上累计可观）
+    fresh = not inspect(engine).get_table_names()
     Base.metadata.create_all(bind=engine)
-    _add_missing_columns(engine)
+    if not fresh:
+        _add_missing_columns(engine)
     _add_missing_indexes(engine)
     _backfill_version_metric_names(engine)
 
