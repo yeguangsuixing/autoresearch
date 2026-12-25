@@ -19,6 +19,7 @@ import time
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app.db.base import local_str, utcnow
 from app.models import ChatTurn, LLMRequestLog
@@ -31,6 +32,19 @@ EMPTY_SEGMENT_TEXT = "（空）"
 EMPTY_SEGMENT = "（空）"
 
 _SCOPE_TO_TURN_KIND = {"coordinator": "coordinator", "director": "director"}
+EXPERIMENT_AGENT_SCOPE = "experiment_agent"
+
+
+def session_factory_for(db):
+    """基于现有 Session 的 engine 构造独立 Session 工厂（请求日志用独立短事务写入）。"""
+    if db is None:
+        return None
+    try:
+        bind = db.get_bind()
+        engine = getattr(bind, "engine", bind)
+        return lambda: Session(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _jsonable(value):
@@ -576,5 +590,165 @@ def build_goal_brief_prompt_segments(
     segments.append(_segment(
         "user_instruction", "输出要求", "user", 1, instr_text,
         not instr_text.strip(), "要求模型输出的目标简报格式与内容要点",
+    ))
+    return segments
+
+
+def build_experiment_agent_prompt_segments(
+    *,
+    messages: list[dict],
+    system_text: str,
+    ctx: dict | None = None,
+    task_book: str = "",
+    history=None,
+    user_message: str = "",
+    tools=None,
+    compaction_summary: str = "",
+    initial_count: int | None = None,
+) -> list[dict]:
+    """构造实验工作区 Agent 本轮提示词各部分的来源说明（与请求体中的实际内容对应）。
+
+    - ``system_prompt``：实验 Agent 系统规则、工作区规则与角色模板（messages[0]）。
+    - ``task_book``：派发实验时生成的实验任务书（``exp.prompt_snapshot``）。
+    - ``experiment_info``：注入首轮用户消息「上下文（仅作数据）」的实验 / 目标 / 工作区信息。
+    - ``compaction``：上下文压缩摘要（较早的执行过程被折叠后的摘要消息）。
+    - ``history``：本轮指令之前的历史对话（上一轮或多轮的消息）。
+    - ``user_message``：本轮指令（首轮为任务要求，运行中补充消息来自用户排队消息）。
+    - ``tools``：实验 Agent 可调用的工具定义清单。
+    - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
+    """
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
+
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
+        _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
+        not system_text.strip(), "实验 Agent 系统规则、工作区规则与角色模板",
+    ))
+
+    book_text = str(task_book or "").strip()
+    segments.append(_segment(
+        "task_book", "实验任务书", "context", 1,
+        _clip_text(book_text) if book_text else EMPTY_SEGMENT_TEXT, not book_text,
+        "派发实验时生成的实验任务书（prompt_snapshot）",
+    ))
+
+    segments.append(_segment(
+        "experiment_info", "实验与目标信息（上下文）", "context", 1, _pretty_json(ctx),
+        _is_empty_value(ctx), "注入首轮用户消息「上下文（仅作数据）」中的实验、目标、工作区与运行环境信息",
+    ))
+
+    summary_text = str(compaction_summary or "").strip()
+    segments.append(_segment(
+        "compaction", "上下文压缩摘要", "compaction", None,
+        _clip_text(summary_text) if summary_text else EMPTY_SEGMENT_TEXT, not summary_text,
+        "较早的执行过程已被压缩为摘要（见请求体 messages 中的摘要消息）",
+    ))
+
+    history_list = [m for m in (history or []) if isinstance(m, dict)]
+    history_lines: list[str] = []
+    for msg in history_list:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        if len(content) > 500:
+            content = content[:500] + "…"
+        if content:
+            history_lines.append(f"{role}: {content}")
+    segments.append(_segment(
+        "history", "历史对话", "history", None,
+        _clip_text("\n".join(history_lines)) if history_lines else EMPTY_SEGMENT_TEXT,
+        not history_lines, f"共 {len(history_list)} 条历史消息，见请求体 messages",
+    ))
+
+    user_text = str(user_message or "")
+    user_index = 1
+    for idx in range(len(msg_list) - 1, -1, -1):
+        if str(msg_list[idx].get("role") or "") != "user":
+            continue
+        content = str(msg_list[idx].get("content") or "")
+        if not user_text or content == user_text or content.endswith(user_text):
+            user_index = idx
+            break
+    segments.append(_segment(
+        "user_message", "本轮用户指令", "user", user_index,
+        _clip_text(user_text) if user_text.strip() else EMPTY_SEGMENT_TEXT,
+        not user_text.strip(), "用户本轮指令（首轮为任务要求，运行中补充消息来自用户排队消息）",
+    ))
+
+    tool_lines = _tool_summary_lines(tools)
+    segments.append(_segment(
+        "tools", "Tool 定义", "tools", None,
+        _clip_text("\n".join(tool_lines)) if tool_lines else EMPTY_SEGMENT_TEXT,
+        not tool_lines, f"共 {len(tool_lines)} 个工具，完整 JSON Schema 见请求体 tools",
+    ))
+
+    if initial_count is not None and len(msg_list) > int(initial_count):
+        appended = [
+            m for m in msg_list[int(initial_count):] if str(m.get("role") or "") == "tool"
+        ]
+        if appended:
+            result_lines: list[str] = []
+            for msg in appended:
+                name = str(msg.get("name") or "tool")
+                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                if len(content) > 600:
+                    content = content[:600] + "…"
+                result_lines.append(f"- {name}: {content}")
+            segments.append(_segment(
+                "tool_results", "本轮工具调用与返回", "tool_results", None,
+                _clip_text("\n".join(result_lines)), False,
+                f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
+            ))
+    return segments
+
+
+def build_experiment_agent_compaction_segments(
+    *,
+    prompt: str,
+    system_text: str,
+    prev_summary: str = "",
+    state_lines=None,
+    pending_lines=None,
+    folded_lines=None,
+) -> list[dict]:
+    """构造实验 Agent 上下文压缩请求的提示词来源说明。"""
+    segments: list[dict] = []
+    sys_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（压缩摘要）", "system_prompt", 0,
+        _clip_text(sys_text) if sys_text.strip() else EMPTY_SEGMENT_TEXT,
+        not sys_text.strip(), "上下文压缩专用系统提示词",
+    ))
+    prompt_text = str(prompt or "")
+    segments.append(_segment(
+        "compaction", "压缩请求内容", "compaction", 1,
+        _clip_text(prompt_text) if prompt_text.strip() else EMPTY_SEGMENT_TEXT,
+        not prompt_text.strip(), "要求模型把较早的执行过程压缩为中文摘要的完整提示词",
+    ))
+    prev_text = str(prev_summary or "").strip()
+    segments.append(_segment(
+        "compaction_previous", "已有摘要", "compaction", None,
+        _clip_text(prev_text) if prev_text else EMPTY_SEGMENT_TEXT, not prev_text,
+        "上一次压缩生成的摘要（随本次压缩继续保留）",
+    ))
+    state = [str(x) for x in (state_lines or []) if str(x).strip()]
+    segments.append(_segment(
+        "compaction_state", "实验关键状态", "compaction", None,
+        _clip_text("\n".join(state)) if state else EMPTY_SEGMENT_TEXT, not state,
+        "代码侧提取的实验关键状态（确定性写入摘要）",
+    ))
+    pending = [str(x) for x in (pending_lines or []) if str(x).strip()]
+    segments.append(_segment(
+        "compaction_pending", "未返回结果的工具调用", "compaction", None,
+        _clip_text("\n".join(pending)) if pending else EMPTY_SEGMENT_TEXT, not pending,
+        "尾部尚未返回结果的工具调用，必须原样保留在摘要中",
+    ))
+    folded = [str(x) for x in (folded_lines or []) if str(x).strip()]
+    segments.append(_segment(
+        "history", "待压缩的执行过程", "history", None,
+        _clip_text("\n".join(folded)) if folded else EMPTY_SEGMENT_TEXT, not folded,
+        f"共 {len(folded)} 条被折叠的较早消息",
     ))
     return segments

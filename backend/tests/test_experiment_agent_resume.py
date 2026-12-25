@@ -100,7 +100,7 @@ def _session(app, exp_id: int) -> ExperimentAgentSession:
 
 def _fake_stream(monkeypatch, handler):
     """把 LLMClient.chat_stream 替换成 handler(messages) 返回的 (kind, payload) 生成器。"""
-    def stream(self, messages, *, tools=None, temperature=0.4, max_tokens=1200, on_empty_retry=None):
+    def stream(self, messages, *, tools=None, temperature=0.4, max_tokens=1200, on_empty_retry=None, observer=None):
         return handler(messages)
     monkeypatch.setattr(LLMClient, "chat_stream", stream)
 

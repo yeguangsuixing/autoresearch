@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getExperimentAgentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -385,5 +385,42 @@ describe('api client', () => {
     expect(url).toContain('latest=1')
     expect(url).toContain('kind=a%26b+c%2Fd')
     expect(url).not.toContain(' ')
+  })
+
+  it('getExperimentAgentLlmRequests builds messageId / latest query params', async () => {
+    setToken('tok')
+    const result = { requests: [], message_id: null, active: false }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => result,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getExperimentAgentLlmRequests(123, { messageId: 7 })).resolves.toEqual(result)
+    const [url1, init1] = fetchMock.mock.calls[0]
+    expect(url1).toBe('/api/v1/experiments/123/agent-llm-requests?message_id=7')
+    expect(init1.method).toBe('GET')
+    expect(init1.headers.Authorization).toBe('Bearer tok')
+
+    await getExperimentAgentLlmRequests(123, { latest: true })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/experiments/123/agent-llm-requests?latest=1')
+  })
+
+  it('getExperimentAgentLlmRequests handles default params and combined query', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ requests: [] }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getExperimentAgentLlmRequests(9)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/experiments/9/agent-llm-requests')
+
+    await getExperimentAgentLlmRequests(9, { messageId: 3, latest: true })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/experiments/9/agent-llm-requests?message_id=3&latest=1')
   })
 })

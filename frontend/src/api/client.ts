@@ -306,6 +306,24 @@ export function getCoordinatorLlmRequests(
   return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
 }
 
+/* ---------- 实验 Agent LLM 请求记录 API ---------- */
+
+/**
+ * 查询实验 Agent 的 LLM 请求记录。
+ * - messageId：某条事件对应的请求（用户事件 seq 取该轮；助手/工具事件取之前最近一条用户事件的轮次）
+ * - latest：最近一轮 / 运行中的请求
+ */
+export function getExperimentAgentLlmRequests(
+  experimentId: number,
+  params: { messageId?: number; latest?: boolean } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(`/experiments/${experimentId}/agent-llm-requests${query ? '?' + query : ''}`)
+}
+
 /** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */
 export function exportExperimentAgent(expId: number, format = 'markdown'): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/experiments/${expId}/agent-export?format=${encodeURIComponent(format)}`)

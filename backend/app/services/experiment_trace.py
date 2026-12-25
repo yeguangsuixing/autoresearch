@@ -12,12 +12,19 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.db.base import local_str, utcnow
-from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, Project
+from app.models import (
+    Experiment,
+    ExperimentAgentEvent,
+    ExperimentAgentSession,
+    Goal,
+    LLMRequestLog,
+    Project,
+)
 
 EVENT_TYPES = ("user", "assistant", "reasoning", "tool_call", "tool_result", "compaction", "error", "status")
 
@@ -1049,3 +1056,268 @@ def post_message(db: Session, experiment_id: int, text: str) -> dict:
     if seq is None:
         raise HTTPException(status_code=409, detail="实验 Agent 当前未在运行，无法发送消息")
     return {"ok": True, "queued": True, "seq": seq}
+
+
+# ---------- LLM 请求日志查询 / 编辑重发 ----------
+LLM_SCOPE = "experiment_agent"
+
+
+def _session_open(db: Session, experiment_id: int) -> bool:
+    row = db.scalar(
+        select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+    )
+    return row is not None and str(row.status or "") in SESSION_OPEN_STATUSES
+
+
+def _latest_user_seq(db: Session, experiment_id: int, *, before_seq: int | None = None) -> int | None:
+    stmt = select(ExperimentAgentEvent.seq).where(
+        ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user",
+    )
+    if before_seq is not None:
+        stmt = stmt.where(ExperimentAgentEvent.seq < int(before_seq))
+    value = db.scalar(stmt.order_by(ExperimentAgentEvent.seq.desc()).limit(1))
+    return int(value) if value is not None else None
+
+
+def agent_llm_requests(
+    db: Session, experiment_id: int, *, message_id: int | None = None, kind: str | None = None, latest: int = 0,
+) -> dict:
+    """查询实验 Agent 的 LLM 请求日志。
+
+    - ``kind`` 指定时按类型返回该实验全部日志（如 compaction），active 仅看这些日志里是否有 running；
+    - ``message_id`` 指定时（事件 seq）：用户事件取 message_id == seq 的日志；其他事件（助手 /
+      工具 / 状态等）取它之前最近一条用户事件的日志；
+    - 否则返回最近一条有日志的用户消息（或当前运行中的最新用户消息）的日志。
+    返回 ``{"requests": [...], "message_id": <用户事件 seq 或 None>, "active": bool}``。
+    """
+    from app.services import llm_trace
+
+    session_active = _session_open(db, experiment_id)
+    if kind:
+        requests = llm_trace.list_requests(
+            db, scope_type=LLM_SCOPE, scope_id=experiment_id, kind=kind,
+        )
+        return {
+            "requests": requests,
+            "message_id": None,
+            "active": any(r.get("status") == "running" for r in requests),
+        }
+    if message_id is not None:
+        ev = db.scalar(
+            select(ExperimentAgentEvent).where(
+                ExperimentAgentEvent.experiment_id == experiment_id,
+                ExperimentAgentEvent.seq == int(message_id),
+            )
+        )
+        if ev is None:
+            raise HTTPException(status_code=404, detail="消息不存在")
+        if str(ev.type or "") == "user":
+            user_seq: int | None = int(ev.seq)
+        else:
+            user_seq = _latest_user_seq(db, experiment_id, before_seq=int(ev.seq))
+        if user_seq is None:
+            return {"requests": [], "message_id": None, "active": session_active}
+        requests = llm_trace.list_requests(
+            db, scope_type=LLM_SCOPE, scope_id=experiment_id, message_id=user_seq,
+        )
+        active = session_active or any(r.get("status") == "running" for r in requests)
+        return {"requests": requests, "message_id": user_seq, "active": active}
+
+    target_seq: int | None = None
+    if session_active:
+        target_seq = _latest_user_seq(db, experiment_id)
+    if target_seq is None:
+        latest_log_msg = db.scalar(
+            select(LLMRequestLog.message_id)
+            .where(
+                LLMRequestLog.scope_type == LLM_SCOPE,
+                LLMRequestLog.scope_id == experiment_id,
+                LLMRequestLog.message_id.isnot(None),
+            )
+            .order_by(LLMRequestLog.id.desc())
+            .limit(1)
+        )
+        if latest_log_msg is not None:
+            target_seq = int(latest_log_msg)
+    if target_seq is None:
+        return {"requests": [], "message_id": None, "active": session_active}
+    requests = llm_trace.list_requests(
+        db, scope_type=LLM_SCOPE, scope_id=experiment_id, message_id=target_seq,
+    )
+    active = session_active or any(r.get("status") == "running" for r in requests)
+    return {"requests": requests, "message_id": int(target_seq), "active": active}
+
+
+def edit_resend_message(
+    db: Session, experiment_id: int, seq: int, text: str, *,
+    firm_id: int | None = None, goal_id: int | None = None,
+) -> dict:
+    """重写最后一条用户消息：更新内容、删除其后的旧事件与旧请求日志，并把会话标回 running。
+
+    返回结构化结果，不抛业务异常：
+    - ``{"ok": True, "seq": seq}``
+    - ``{"ok": False, "reason": "not_found"}``：seq 不存在
+    - ``{"ok": False, "reason": "not_user"}``：不是用户消息
+    - ``{"ok": False, "reason": "running"}``：Agent 正在运行
+    - ``{"ok": False, "reason": "not_last"}``：后面还有更新的用户消息
+    """
+
+    def work() -> dict:
+        with _independent(db) as s:
+            ev = s.scalar(
+                select(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.seq == int(seq),
+                )
+            )
+            if ev is None:
+                return {"ok": False, "reason": "not_found"}
+            if str(ev.type or "") != "user":
+                return {"ok": False, "reason": "not_user"}
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is not None and str(row.status or "") in SESSION_OPEN_STATUSES:
+                return {"ok": False, "reason": "running"}
+            later = s.scalar(
+                select(ExperimentAgentEvent.seq).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.type == "user",
+                    ExperimentAgentEvent.seq > int(seq),
+                ).limit(1)
+            )
+            if later is not None:
+                return {"ok": False, "reason": "not_last"}
+            first_user_seq = s.scalar(
+                select(ExperimentAgentEvent.seq).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.type == "user",
+                ).order_by(ExperimentAgentEvent.seq).limit(1)
+            )
+            s.execute(
+                delete(LLMRequestLog).where(
+                    LLMRequestLog.scope_type == LLM_SCOPE,
+                    LLMRequestLog.scope_id == experiment_id,
+                    LLMRequestLog.message_id == int(seq),
+                )
+            )
+            if first_user_seq is not None and int(first_user_seq) == int(seq):
+                # 首条用户消息的轮次同时清理无 message_id 的遗留日志（kickoff 等）
+                s.execute(
+                    delete(LLMRequestLog).where(
+                        LLMRequestLog.scope_type == LLM_SCOPE,
+                        LLMRequestLog.scope_id == experiment_id,
+                        LLMRequestLog.message_id.is_(None),
+                    )
+                )
+            s.execute(
+                delete(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.seq > int(seq),
+                )
+            )
+            data = dict(ev.data or {})
+            data["content"] = text
+            data["status"] = "sent"
+            ev.data = data
+            if row is None and firm_id is not None and goal_id is not None:
+                row = ExperimentAgentSession(
+                    experiment_id=experiment_id, firm_id=firm_id, goal_id=goal_id,
+                    status="running", model="", context={}, summary="", error="",
+                    started_at=utcnow(),
+                )
+                s.add(row)
+            elif row is not None:
+                row.status = "running"
+                row.finished_at = None
+                row.error = ""
+            s.commit()
+            return {"ok": True, "seq": int(seq)}
+
+    return dict(_with_retry(work) or {"ok": False, "reason": "not_found"})
+
+
+def _edit_resend_worker(session_factory, experiment_id: int, seq: int, settings, transport) -> None:
+    """在独立会话里按已编辑的用户消息重新执行实验 Agent 一轮。"""
+    try:
+        with session_factory() as db:
+            row = db.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            exp = db.get(Experiment, experiment_id)
+            goal_id = exp.goal_id if exp is not None else (row.goal_id if row is not None else None)
+            goal = db.get(Goal, goal_id) if goal_id else None
+            if exp is None or goal is None:
+                if row is not None:
+                    _finalize_session(
+                        db, row, status="error", note="编辑重发失败：实验或目标记录不存在",
+                        kind="edit_resend_failed",
+                    )
+                return
+            from app.services import agent as agent_svc
+
+            idea = dict(exp.idea) if isinstance(exp.idea, dict) else None
+            agent_svc.experiment_workspace_agent(
+                db, goal, exp, idea=idea, settings=settings, transport=transport,
+                replay_from_seq=int(seq),
+            )
+    except Exception as exc:  # noqa: BLE001 重发异常统一收尾，不影响服务
+        log.exception("experiment agent edit-resend failed #%s", experiment_id)
+        try:
+            with session_factory() as db:
+                row = db.scalar(
+                    select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+                )
+                if row is not None and str(row.status or "") in SESSION_OPEN_STATUSES:
+                    _finalize_session(
+                        db, row, status="error",
+                        note=f"编辑重发执行失败：{(str(exc) or '未知错误')[:300]}",
+                        kind="edit_resend_failed",
+                    )
+        except Exception:  # noqa: BLE001
+            log.exception("finalize edit-resend session #%s failed", experiment_id)
+
+
+def edit_resend(
+    db: Session, goal, exp, seq: int, text: str, *, settings, transport=None,
+) -> dict:
+    """编辑最后一条用户消息并重新运行实验 Agent（后台线程执行，返回与 agent-messages 相同的键）。"""
+    from app.services import agent as agent_svc
+    from app.services import llm_trace
+
+    if not agent_svc.agent_roles_enabled(settings):
+        raise HTTPException(status_code=409, detail="实验 Agent 未启用")
+    owner_id = goal.project.owner_id if goal.project is not None else None
+    cfg = agent_svc._cfg(db, owner_id) if owner_id else None
+    missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+    if missing:
+        raise HTTPException(status_code=409, detail=missing)
+    result = edit_resend_message(
+        db, exp.id, int(seq), text, firm_id=getattr(goal, "firm_id", None), goal_id=getattr(goal, "id", None),
+    )
+    if not result.get("ok"):
+        reason = result.get("reason")
+        if reason == "not_found":
+            raise HTTPException(status_code=404, detail="消息不存在")
+        if reason == "not_user":
+            raise HTTPException(status_code=422, detail="仅支持编辑用户消息")
+        if reason == "running":
+            raise HTTPException(status_code=409, detail="实验 Agent 正在运行中，无法编辑")
+        if reason == "not_last":
+            raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
+        raise HTTPException(status_code=409, detail="消息无法编辑")
+    session_factory = llm_trace.session_factory_for(db)
+    if session_factory is None:
+        # 极端兜底：无法构造独立会话工厂时同步执行
+        agent_svc.experiment_workspace_agent(
+            db, goal, exp, idea=dict(exp.idea) if isinstance(exp.idea, dict) else None,
+            settings=settings, transport=transport, replay_from_seq=int(seq),
+        )
+    else:
+        threading.Thread(
+            target=_edit_resend_worker,
+            args=(session_factory, exp.id, int(seq), settings, transport),
+            name=f"exp-agent-edit-{exp.id}",
+            daemon=True,
+        ).start()
+    return {"ok": True, "queued": False, "seq": int(seq)}
