@@ -1532,3 +1532,53 @@ export interface WebToolsStatus {
   /** 未启用时的说明文案 */
   message?: string
 }
+
+/** 研究假设状态：待验证 / 验证中 / 已证实 / 已证伪 / 暂不确定 / 已放弃 */
+export type HypothesisStatus = 'open' | 'testing' | 'supported' | 'refuted' | 'inconclusive' | 'dropped'
+
+/** 假设的预测条件：指标 op 阈值 @ 测试集 */
+export interface HypothesisPrediction {
+  metric: string
+  op: string
+  target: number | string
+  test_set: string
+}
+
+/** 假设关联实验的引用（serial 为实验序号，relation 为关联方式） */
+export interface HypothesisExperimentRef {
+  serial: number
+  relation: 'tests' | 'control' | 'ablation'
+}
+
+/** 研究假设账本条目 DTO */
+export interface GoalHypothesis {
+  id: number
+  code: string
+  statement: string
+  rationale: string
+  predicted: HypothesisPrediction | null
+  status: HypothesisStatus
+  conclusion: string
+  concluded_by: string
+  concluded_at: string
+  experiments: HypothesisExperimentRef[]
+  created_at: string
+  updated_at: string
+}
+
+/** GET /goals/{goal_id}/hypotheses 的按状态计数汇总 */
+export interface HypothesisCounts {
+  total: number
+  open: number
+  testing: number
+  supported: number
+  refuted: number
+  inconclusive: number
+  dropped: number
+}
+
+/** GET /goals/{goal_id}/hypotheses 响应 */
+export interface GoalHypothesesResponse {
+  hypotheses: GoalHypothesis[]
+  counts: HypothesisCounts
+}
