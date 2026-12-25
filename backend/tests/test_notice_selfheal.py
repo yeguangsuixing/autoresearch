@@ -65,7 +65,9 @@ def test_reset_stuck_requeues_and_notifies(client, h_admin1):
 
     with factory() as db:
         # 有活跃回合时不动
-        assert notices.reset_stuck(db, is_active=lambda key: key == ("coordinator", gid)) == 0
+        assert notices.reset_stuck(
+            db, is_active=lambda key: key[0] == "coordinator" and key[1] == gid,
+        ) == 0
         db.rollback()
         # 无活跃回合时全部重置，并发一条 notice_stuck
         assert notices.reset_stuck(db) == 2

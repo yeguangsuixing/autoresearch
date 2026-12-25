@@ -15,7 +15,7 @@ import threading
 import time
 from datetime import timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.db.base import local_str, utcnow
@@ -127,7 +127,8 @@ def _user_message_target(db, kind: str, target_id: int):
 
 
 def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, text: str, *,
-               resume_turn_id: int | None = None, edit_message_id: int | None = None) -> ChatTurn:
+               resume_turn_id: int | None = None, edit_message_id: int | None = None,
+               session_id: int | None = None) -> ChatTurn:
     """开始（或恢复）一个轮次，并立即把本轮用户消息落库。
 
     同一目标只允许一个 running 轮次：发现遗留的 running 轮次先标记为 interrupted，
@@ -156,11 +157,17 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                     turn.started_at = utcnow()
                 db.commit()
                 return turn
-            stale = db.scalars(
-                select(ChatTurn).where(
-                    ChatTurn.kind == kind, ChatTurn.target_id == target_id, ChatTurn.status == "running"
-                )
-            ).all()
+            stale_q = select(ChatTurn).where(
+                ChatTurn.kind == kind, ChatTurn.target_id == target_id, ChatTurn.status == "running"
+            )
+            if kind == "coordinator":
+                # 协调者按会话单飞：同目标其它会话（或旧数据）的运行中轮次不受影响；
+                # 旧数据（NULL）与默认会话（session_id 缺省）属于同一会话范围
+                if session_id is not None:
+                    stale_q = stale_q.where(or_(ChatTurn.session_id == session_id, ChatTurn.session_id.is_(None)))
+                else:
+                    stale_q = stale_q.where(ChatTurn.session_id.is_(None))
+            stale = db.scalars(stale_q).all()
             for old in stale:
                 old.status = "interrupted"
                 old.finished_at = utcnow()
@@ -180,11 +187,13 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                     else:
                         turn_text = msg.content or ""
                     msg.status = "running"
+                    if session_id is not None and msg.session_id is None:
+                        msg.session_id = session_id
                     message_id = msg.id
                 else:
                     msg = GoalChatMessage(
                         firm_id=firm_id, goal_id=target_id, user_id=user_id or target.project.owner_id,
-                        role="user", content=text or "", status="running",
+                        role="user", content=text or "", status="running", session_id=session_id,
                     )
                     db.add(msg)
                     db.flush()
@@ -229,6 +238,7 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                 firm_id=firm_id, kind=kind, target_id=target_id, user_id=user_id,
                 status="running", user_text=turn_text, user_message_id=message_id,
                 started_at=utcnow(), last_seq=0,
+                session_id=session_id if kind == "coordinator" else None,
             )
             db.add(turn)
             db.commit()
@@ -325,12 +335,32 @@ def expire_stale_queued(db, older_than_seconds: int = 600) -> int:
         ("coordinator", GoalChatMessage, "goal_id"),
         ("director", ProjectDirectorMessage, "project_id"),
     ):
+        stmt = select(model).where(model.status == "queued", model.created_at < cutoff)
+        if kind == "coordinator":
+            # 协调者按会话判断是否有活跃轮次：其它会话在跑不代表本会话的排队消息仍有效
+            active_scopes = set(db.execute(
+                select(ChatTurn.target_id, ChatTurn.session_id).where(
+                    ChatTurn.kind == kind, ChatTurn.status == "running"
+                )
+            ).all())
+            active_goal_ids = {g for g, sid in active_scopes if sid is None}
+            active_pairs = {(g, sid) for g, sid in active_scopes if sid is not None}
+            for row in db.scalars(stmt).all():
+                if row.goal_id in active_goal_ids:
+                    continue
+                if row.session_id is not None and (row.goal_id, row.session_id) in active_pairs:
+                    continue
+                if row.session_id is None and (row.goal_id, None) in active_pairs:
+                    continue
+                row.status = "expired"
+                total += 1
+                _emit_queued_expired(db, kind, row)
+            continue
         active_targets = set(db.scalars(
             select(ChatTurn.target_id).where(
                 ChatTurn.kind == kind, ChatTurn.status == "running"
             )
         ).all())
-        stmt = select(model).where(model.status == "queued", model.created_at < cutoff)
         if active_targets:
             stmt = stmt.where(getattr(model, target_attr).notin_(active_targets))
         for row in db.scalars(stmt).all():
@@ -386,7 +416,7 @@ def set_turn_message_id(session_factory, turn_id: int | None, message_id: int | 
 
 
 def mark_queued_sent(session_factory, kind: str, target_id: int, user_id: int | None, text: str,
-                     message_id: int | None = None) -> int:
+                     message_id: int | None = None, *, session_id: int | None = None) -> int:
     """把 worker 取用的排队消息标记为 sent；没有对应行时补插一行。"""
     model = _message_model(kind)
     if model is None:
@@ -407,7 +437,7 @@ def mark_queued_sent(session_factory, kind: str, target_id: int, user_id: int | 
             if kind == "coordinator":
                 msg = GoalChatMessage(
                     firm_id=firm_id, goal_id=target_id, user_id=user_id or target.project.owner_id,
-                    role="user", content=text or "", status="sent",
+                    role="user", content=text or "", status="sent", session_id=session_id,
                 )
             else:
                 msg = ProjectDirectorMessage(
@@ -425,15 +455,20 @@ def mark_queued_sent(session_factory, kind: str, target_id: int, user_id: int | 
         return 0
 
 
-def latest_turn(session_factory, kind: str, target_id: int):
+def latest_turn(session_factory, kind: str, target_id: int, *, session_id: int | None = None,
+                all_sessions: bool = False):
+    """最近一轮对话。协调者多会话：默认只取缺省会话（旧数据 session_id IS NULL）；
+    指定 session_id 时取该会话（旧数据 NULL 归入默认会话）；all_sessions=True 时取目标全部会话。"""
+
     def work():
         with session_factory() as db:
-            return db.scalar(
-                select(ChatTurn)
-                .where(ChatTurn.kind == kind, ChatTurn.target_id == target_id)
-                .order_by(ChatTurn.id.desc())
-                .limit(1)
-            )
+            stmt = select(ChatTurn).where(ChatTurn.kind == kind, ChatTurn.target_id == target_id)
+            if kind == "coordinator" and not all_sessions:
+                if session_id is not None:
+                    stmt = stmt.where(or_(ChatTurn.session_id == session_id, ChatTurn.session_id.is_(None)))
+                else:
+                    stmt = stmt.where(ChatTurn.session_id.is_(None))
+            return db.scalar(stmt.order_by(ChatTurn.id.desc()).limit(1))
 
     try:
         return _with_retry(work)
@@ -686,7 +721,7 @@ def reconcile_on_startup(session_factory) -> list[dict]:
                 {
                     "id": t.id, "firm_id": t.firm_id, "kind": t.kind, "target_id": t.target_id,
                     "user_id": t.user_id, "user_text": t.user_text or "",
-                    "user_message_id": t.user_message_id,
+                    "user_message_id": t.user_message_id, "session_id": t.session_id,
                 }
                 for t in rows
             ]
@@ -870,25 +905,33 @@ def resume_payload(session_factory, turn_id: int, *, style: str = "openai") -> d
     return build_resume(load_events(session_factory, turn_id), style=style)
 
 
-def partial_assistant(db, kind: str, target_id: int) -> dict | None:
-    """重启后从事件日志还原最后一个已落库的助手片段（仅 interrupted 轮次）。"""
-    turn = db.scalar(
-        select(ChatTurn)
-        .where(ChatTurn.kind == kind, ChatTurn.target_id == target_id)
-        .order_by(ChatTurn.id.desc())
-        .limit(1)
-    )
+def partial_assistant(db, kind: str, target_id: int, *, session_id: int | None = None) -> dict | None:
+    """重启后从事件日志还原最后一个已落库的助手片段（仅 interrupted 轮次）。
+
+    协调者按会话取最近轮次：session_id 缺省时只看旧数据（NULL）；给出 session_id 时同时匹配旧数据（归入默认会话）。
+    """
+    stmt = select(ChatTurn).where(ChatTurn.kind == kind, ChatTurn.target_id == target_id)
+    if kind == "coordinator":
+        if session_id is not None:
+            stmt = stmt.where(or_(ChatTurn.session_id == session_id, ChatTurn.session_id.is_(None)))
+        else:
+            stmt = stmt.where(ChatTurn.session_id.is_(None))
+    turn = db.scalar(stmt.order_by(ChatTurn.id.desc()).limit(1))
     if turn is None or turn.status != "interrupted":
         return None
     if turn.user_message_id:
         model = _message_model(kind)
         if model is not None:
-            exists = db.scalar(
-                select(model.id).where(
-                    model.id > turn.user_message_id, model.role == "assistant",
-                    *([model.goal_id == target_id] if kind == "coordinator" else [model.project_id == target_id]),
-                ).limit(1)
-            )
+            exists_where = [model.id > turn.user_message_id, model.role == "assistant"]
+            if kind == "coordinator":
+                exists_where.append(model.goal_id == target_id)
+                if session_id is not None:
+                    exists_where.append(or_(model.session_id == session_id, model.session_id.is_(None)))
+                else:
+                    exists_where.append(model.session_id.is_(None))
+            else:
+                exists_where.append(model.project_id == target_id)
+            exists = db.scalar(select(model.id).where(*exists_where).limit(1))
             if exists:
                 return None
     rows = db.scalars(

@@ -138,9 +138,12 @@ def reset_stuck(db, *, older_than_seconds: int | None = None, is_active=None) ->
     groups: dict[int, list[Notice]] = {}
     for row in rows:
         groups.setdefault(row.goal_id, []).append(row)
+    from app.services import coordinator as coord_svc
+
     reset = 0
     for goal_id, items in groups.items():
-        key = ("coordinator", goal_id)
+        default = coord_svc.ensure_default_session(db, goal_id, items[0].firm_id)
+        key = ("coordinator", goal_id, default.id)
         active = bool(is_active(key)) if callable(is_active) else _hub_active(key)
         if active:
             continue
@@ -182,8 +185,19 @@ def deliver(state):
             db.commit()
             log.warning("reset %s stuck notice(s) back to queued", healed)
         ids = db.scalars(select(Notice.goal_id).where(Notice.state == "排队中").distinct()).all()
+    from app.services import coordinator as coord_svc
+
     for gid in ids:
-        key = ("coordinator", gid)
+        # 平台事件只投递到目标默认会话
+        with state.session_factory() as db:
+            g0 = db.get(Goal, gid)
+            if g0 is None:
+                sid = None
+            else:
+                default = coord_svc.ensure_default_session(db, gid, g0.firm_id)
+                sid = default.id
+                db.commit()
+        key = ("coordinator", gid, sid)
         if chat.hub.is_active(key):
             continue
         with state.session_factory() as db:
@@ -224,7 +238,8 @@ def deliver(state):
                 text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)
                 if merged:
                     text = _merged_summary(merged) + "\n" + text
-            ctx = dict(app_state=state, user_id=owner, goal_id=gid, settings=state.settings,
+            ctx = dict(app_state=state, user_id=owner, goal_id=gid, session_id=sid,
+                       settings=state.settings,
                        transport=getattr(state, "llm_transport", None), notice_ids=batch)
             if merged_ids:
                 db.execute(update(Notice).where(Notice.id.in_(merged_ids), Notice.state == "排队中")
@@ -234,7 +249,9 @@ def deliver(state):
                 db.rollback()
                 continue
             db.commit()
-        _, action = chat.hub.submit_or_enqueue(key, notice_turn, ctx, lambda: chat.coordinator_initial_params(gid, text))
+        _, action = chat.hub.submit_or_enqueue(
+            key, notice_turn, ctx, lambda: chat.coordinator_initial_params(gid, text, sid)
+        )
         if action == "busy":
             mark(ctx, "排队中")
 

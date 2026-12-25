@@ -145,13 +145,13 @@ def test_deliver_scheduled_message_verbatim(client, h_admin1, app, monkeypatch):
     jobs = []
     monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(state)
     assert len(jobs) == 1
     key, _ctx, params = jobs[0]
-    assert key == ("coordinator", gid)
+    assert key[0] == "coordinator" and key[1] == gid and len(key) == 3
     assert params["text"] == "【定时消息】回来看看训练曲线"
 
 

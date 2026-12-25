@@ -60,8 +60,19 @@ def make_engine(database_url: str):
     return engine
 
 
+_latest_session_factory = None
+
+
+def get_latest_session_factory():
+    """最近创建的 Session 工厂（进程内只有一个数据库；供少量无 db 会话的兼容路径使用）。"""
+    return _latest_session_factory
+
+
 def make_session_factory(engine):
-    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    global _latest_session_factory
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    _latest_session_factory = factory
+    return factory
 
 
 def init_schema(engine):

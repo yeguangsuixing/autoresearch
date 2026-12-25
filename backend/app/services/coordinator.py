@@ -18,13 +18,23 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.db.base import local_str, utcnow
-from app.models import AgentRun, CoordinatorNotice, Goal, GoalChatMessage, KnowledgeEntry, TrainingEnv, User
+from app.models import (
+    AgentRun,
+    ChatHistorySummary,
+    CoordinatorNotice,
+    Goal,
+    GoalChatMessage,
+    GoalChatSession,
+    KnowledgeEntry,
+    TrainingEnv,
+    User,
+)
 from app.providers.llm import LLMError
 from app.services import (
     chat_turns,
@@ -112,8 +122,11 @@ HISTORY_SUMMARY_CHAT_RULE = (
 
 _save_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="coord-save")
 _pending_lock = threading.Lock()
+# 待写消息按会话隔离：键为 session_id（goal_id 仅为向后兼容保留：_pending_* 传入 goal_id 时归一化为默认会话 id）
 _pending_turns: dict[int, list[dict]] = {}
 _token_seq = itertools.count(1)
+_pending_turns_goal: dict[int, int] = {}  # session_id -> goal_id（按目标查询待写消息用）
+_pending_turns_by_goal: dict[int, int] = {}  # goal_id -> 当前绑定的默认会话 id（旧调用方以 goal_id 为键时迁移）
 
 
 # ---------- 待写消息（保存前立即可见） ----------
@@ -133,32 +146,83 @@ def _seg_append(segments: list[dict], kind: str, text: str, created_at: str | No
     return ts
 
 
+def _legacy_pending_key(goal_id: int) -> int:
+    """旧调用方只传 goal_id 时的待写键：内存中按目标记录默认会话 id（读取时懒解析）。"""
+    with _pending_lock:
+        return int(_pending_turns_by_goal.get(int(goal_id)) or int(goal_id))
+
+
+def _pending_key(goal_id: int, session_id: int | None) -> int:
+    """待写消息字典键：具体会话用 session_id；未指定会话（旧调用方）按目标默认会话归一化。"""
+    if session_id is not None:
+        return int(session_id)
+    return _legacy_pending_key(goal_id)
+
+
+def _pending_goal_of(key: int) -> int | None:
+    """待写键对应的目标：会话键查 _pending_turns_goal，旧 goal_id 键即其本身。"""
+    with _pending_lock:
+        return _pending_turns_goal.get(int(key))
+
+
+def _bind_legacy_goal(goal_id: int, session_id: int) -> None:
+    """把以 goal_id 为键登记的待写消息迁移到默认会话键下（读时懒解析）。"""
+    goal_id, session_id = int(goal_id), int(session_id)
+    with _pending_lock:
+        if _pending_turns_by_goal.get(goal_id) == session_id:
+            return
+        _pending_turns_by_goal[goal_id] = session_id
+        items = _pending_turns.pop(goal_id, None)
+        if items:
+            _pending_turns.setdefault(session_id, []).extend(items)
+            _pending_turns_goal[session_id] = goal_id
+
+
 def _pending_add(goal_id: int, role: str, content: str, tools: list | None = None, reasoning: str = "",
-                 segments: list | None = None) -> int:
+                 segments: list | None = None, *, session_id: int | None = None) -> int:
+    key = int(session_id) if session_id is not None else _legacy_pending_key(goal_id)
     token = next(_token_seq)
     with _pending_lock:
-        _pending_turns.setdefault(goal_id, []).append(
+        if session_id is not None:
+            _pending_turns_goal[int(session_id)] = int(goal_id)
+        _pending_turns.setdefault(key, []).append(
             {"created_at": local_str(utcnow()), "token": token, "role": role, "content": content,
              "tools": tools or [], "reasoning": reasoning or "", "segments": _copy_segments(segments)}
         )
     return token
 
 
-def _pending_remove(goal_id: int, tokens: list[int]) -> None:
+def _pending_remove(goal_id: int, tokens: list[int], *, session_id: int | None = None) -> None:
+    key = _pending_key(goal_id, session_id)
     with _pending_lock:
-        items = _pending_turns.get(goal_id)
+        items = _pending_turns.get(key)
         if not items:
             return
         remaining = [x for x in items if x["token"] not in tokens]
         if remaining:
-            _pending_turns[goal_id] = remaining
+            _pending_turns[key] = remaining
         else:
-            _pending_turns.pop(goal_id, None)
+            _pending_turns.pop(key, None)
 
 
-def _pending_list(goal_id: int) -> list[dict]:
+def _pending_list(goal_id: int, *, session_id: int | None = None) -> list[dict]:
+    key = int(session_id) if session_id is not None else _legacy_pending_key(goal_id)
     with _pending_lock:
-        return [dict(x) for x in _pending_turns.get(goal_id, [])]
+        return [dict(x) for x in _pending_turns.get(key, [])]
+
+
+def has_pending(goal: Goal, session_id: int | None = None) -> bool:
+    """目标（或指定会话）是否有尚未落库的待写消息（旧调用方以 goal_id 为键登记的也计入）。"""
+    gid = int(goal.id)
+    if session_id is not None:
+        return bool(_pending_list(gid, session_id=session_id))
+    with _pending_lock:
+        if _pending_turns.get(gid):
+            return True
+        bound = _pending_turns_by_goal.get(gid)
+        if bound is not None and _pending_turns.get(int(bound)):
+            return True
+        return any(_pending_turns_goal.get(k) == gid and v for k, v in _pending_turns.items())
 
 
 def _message_dto(r: GoalChatMessage) -> dict:
@@ -168,6 +232,287 @@ def _message_dto(r: GoalChatMessage) -> dict:
         "status": r.status or "", "pending": (r.status or "") in ("queued", "running"),
         "created_at": local_str(r.created_at) or "",
     }
+
+
+# ---------- 多会话 ----------
+DEFAULT_SESSION_TITLE = "主会话"
+SESSION_TITLE_LIMIT = 120
+SESSION_PREVIEW_LIMIT = 80
+
+
+def _hub_key(goal_id: int, session_id: int) -> tuple:
+    """协调者后台运行时 hub 键：按 (目标, 会话) 隔离。"""
+    return ("coordinator", int(goal_id), int(session_id))
+
+
+def _session_messages_where(goal_id: int, session_id: int, default_session_id: int | None = None):
+    """某会话消息的过滤条件：默认会话同时包含旧数据（session_id IS NULL）。"""
+    base = GoalChatMessage.goal_id == int(goal_id)
+    if default_session_id is not None and int(session_id) == int(default_session_id):
+        return (base, or_(GoalChatMessage.session_id == int(session_id), GoalChatMessage.session_id.is_(None)))
+    return (base, GoalChatMessage.session_id == int(session_id))
+
+
+def _coordinator_summary_scope(goal_id: int, session_id: int, default_session_id: int | None) -> tuple[str, int]:
+    """摘要 scope：默认会话沿用旧 scope（coordinator, goal_id）以命中旧摘要，其它会话用 coordinator:<session_id>。"""
+    if default_session_id is not None and int(session_id) == int(default_session_id):
+        return "coordinator", int(goal_id)
+    return f"coordinator:{int(session_id)}", int(goal_id)
+
+
+# 旧调用方（未传 session_id 的测试 / 服务）仍用旧键 ("coordinator", goal_id)：映射到默认会话键。
+# 映射按数据库引擎隔离（测试里每个用例一个库），避免跨库复用 id。
+_LEGACY_HUB_KEYS: dict[int, tuple[int, int]] = {}
+
+
+def _engine_tag(db: Session | None = None) -> int:
+    try:
+        if db is not None:
+            bind = db.get_bind()
+            engine = getattr(bind, "engine", bind)
+            return id(engine)
+        from app.db import session as db_session
+
+        factory = db_session.get_latest_session_factory()
+        if factory is None:
+            return 0
+        bind = getattr(factory, "kw", {}).get("bind")
+        engine = getattr(bind, "engine", bind)
+        return id(engine) if engine is not None else id(factory)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _register_legacy_hub(goal_id: int, default_id: int) -> None:
+    _LEGACY_HUB_KEYS[int(goal_id)] = (_engine_tag(), int(default_id))
+
+
+def legacy_hub_key(goal_id: int, default_id: int) -> tuple:
+    _register_legacy_hub(goal_id, default_id)
+    return ("coordinator", int(goal_id))
+
+
+def get_hub_key(goal_id: int, session: GoalChatSession) -> tuple:
+    return _hub_key(goal_id, session.id)
+
+
+def resolve_hub_key(key: tuple, db: Session | None = None) -> tuple:
+    """把旧键 ("coordinator", goal_id) 归一化为 ("coordinator", goal_id, default_session_id)。"""
+    if isinstance(key, tuple) and len(key) == 2 and key[0] == "coordinator":
+        goal_id = int(key[1])
+        tag = _engine_tag(db)
+        cached = _LEGACY_HUB_KEYS.get(goal_id)
+        sid = cached[1] if cached is not None and cached[0] == tag else None
+        if sid is None:
+            try:
+                from app.db import session as db_session
+
+                if db is not None:
+                    goal = db.get(Goal, goal_id)
+                    if goal is not None:
+                        sid = ensure_default_session(db, goal.id, goal.firm_id).id
+                        _LEGACY_HUB_KEYS[goal_id] = (_engine_tag(db), sid)
+                else:
+                    factory = db_session.get_latest_session_factory()
+                    if factory is not None:
+                        with factory() as own:
+                            goal = own.get(Goal, goal_id)
+                            if goal is not None:
+                                sid = ensure_default_session(own, goal.id, goal.firm_id).id
+                                _LEGACY_HUB_KEYS[goal_id] = (_engine_tag(own), sid)
+                                own.commit()
+            except Exception:  # noqa: BLE001 兼容路径失败时保持旧键
+                sid = None
+        if sid is not None:
+            return _hub_key(goal_id, sid)
+    return key
+
+
+def ensure_default_session(db: Session, goal_id: int, firm_id: int) -> GoalChatSession:
+    """惰性获取目标的默认会话；不存在则创建（标题「主会话」）并 flush。"""
+    row = db.scalar(
+        select(GoalChatSession).where(
+            GoalChatSession.goal_id == goal_id, GoalChatSession.is_default.is_(True)
+        ).order_by(GoalChatSession.id).limit(1)
+    )
+    if row is not None:
+        _register_legacy_hub(goal_id, row.id)
+        return row
+    now = utcnow()
+    row = GoalChatSession(
+        firm_id=firm_id, goal_id=goal_id, title=DEFAULT_SESSION_TITLE, is_default=True,
+        created_at=now, updated_at=now,
+    )
+    db.add(row)
+    db.flush()
+    _register_legacy_hub(goal_id, row.id)
+    return row
+
+
+def get_session_or_404(db: Session, goal: Goal, session_id: int | None) -> GoalChatSession:
+    """按 session_id 取会话（缺省为默认会话）；不存在或不属于该目标时 404。"""
+    if session_id is None:
+        return ensure_default_session(db, goal.id, goal.firm_id)
+    row = db.get(GoalChatSession, int(session_id))
+    if row is None or row.goal_id != goal.id:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return row
+
+
+def resolve_session_id(db: Session, goal: Goal, session_id: int | None) -> int:
+    return get_session_or_404(db, goal, session_id).id
+
+
+def session_messages_where(goal_id: int, session_id: int, default_session_id: int | None = None):
+    """对外：某会话消息的过滤条件（默认会话含旧数据 session_id IS NULL）。"""
+    return _session_messages_where(goal_id, session_id, default_session_id)
+
+
+def session_generating(goal_id: int, session_id: int) -> bool:
+    from app.services import chat_runtime
+
+    return chat_runtime.hub.is_active(_hub_key(goal_id, session_id))
+
+
+def _next_session_title(db: Session, goal_id: int) -> str:
+    count = db.scalar(select(func.count()).select_from(GoalChatSession).where(GoalChatSession.goal_id == goal_id)) or 0
+    number = int(count) + 1
+    while True:
+        title = f"会话 {number}"
+        exists = db.scalar(
+            select(GoalChatSession.id).where(GoalChatSession.goal_id == goal_id, GoalChatSession.title == title)
+            .limit(1)
+        )
+        if exists is None:
+            return title
+        number += 1
+
+
+def _session_dto(db: Session, goal: Goal, row: GoalChatSession, default_session_id: int | None = None) -> dict:
+    """会话摘要 DTO：消息数、最后消息时间与预览、是否生成中（全部按本会话口径）。"""
+    where = _session_messages_where(goal.id, row.id, default_session_id)
+    count = db.scalar(select(func.count()).select_from(GoalChatMessage).where(*where)) or 0
+    last = db.scalar(
+        select(GoalChatMessage).where(*where).order_by(GoalChatMessage.id.desc()).limit(1)
+    )
+    last_at = last.created_at if last is not None else row.updated_at
+    preview = re.sub(r"\s+", " ", str((last.content if last is not None else "") or "")).strip()
+    if len(preview) > SESSION_PREVIEW_LIMIT:
+        preview = preview[:SESSION_PREVIEW_LIMIT] + "…"
+    return {
+        "id": row.id,
+        "title": row.title or "",
+        "is_default": bool(row.is_default),
+        "created_at": local_str(row.created_at) or "",
+        "updated_at": local_str(row.updated_at) or "",
+        "message_count": int(count),
+        "last_message_at": local_str(last_at) or "",
+        "last_message_preview": preview,
+        "generating": session_generating(goal.id, row.id),
+    }
+
+
+def list_sessions(db: Session, user: User, goal_id: int) -> dict:
+    goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    default = ensure_default_session(db, goal.id, goal.firm_id)
+    db.commit()
+    rows = db.scalars(
+        select(GoalChatSession).where(GoalChatSession.goal_id == goal.id)
+        .order_by(GoalChatSession.is_default.desc(), GoalChatSession.updated_at.desc(), GoalChatSession.id.desc())
+    ).all()
+    sessions = [_session_dto(db, goal, r, default.id) for r in rows]
+    return {
+        "sessions": sessions,
+        "active": {str(item["id"]): bool(item["generating"]) for item in sessions},
+    }
+
+
+def create_session(db: Session, user: User, goal_id: int, title: str | None = None) -> dict:
+    goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    if goal.project.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="仅项目创建者可以管理协调者会话")
+    ensure_default_session(db, goal.id, goal.firm_id)
+    text = " ".join(str(title or "").split()).strip()
+    if len(text) > SESSION_TITLE_LIMIT:
+        raise HTTPException(status_code=422, detail=f"会话标题不能超过 {SESSION_TITLE_LIMIT} 个字符")
+    if not text:
+        text = _next_session_title(db, goal.id)
+    now = utcnow()
+    row = GoalChatSession(
+        firm_id=goal.firm_id, goal_id=goal.id, title=text, is_default=False,
+        created_at=now, updated_at=now,
+    )
+    db.add(row)
+    db.flush()
+    dto = _session_dto(db, goal, row)
+    db.commit()
+    return {"session": dto}
+
+
+def update_session(db: Session, user: User, goal_id: int, session_id: int, title: str | None) -> dict:
+    goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    if goal.project.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="仅项目创建者可以管理协调者会话")
+    text = " ".join(str(title or "").split()).strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="会话标题不能为空")
+    if len(text) > SESSION_TITLE_LIMIT:
+        raise HTTPException(status_code=422, detail=f"会话标题不能超过 {SESSION_TITLE_LIMIT} 个字符")
+    row = db.scalar(
+        select(GoalChatSession).where(GoalChatSession.goal_id == goal.id, GoalChatSession.id == session_id)
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    row.title = text
+    row.updated_at = utcnow()
+    db.commit()
+    return {"session": _session_dto(db, goal, row)}
+
+
+def _delete_session_summary(db: Session, session_id: int) -> None:
+    db.execute(
+        delete(ChatHistorySummary).where(
+            ChatHistorySummary.scope_type == f"coordinator:{int(session_id)}"
+        )
+    )
+
+
+def delete_session(db: Session, user: User, goal_id: int, session_id: int) -> dict:
+    """删除非默认会话：连同其消息、轮次（事件）与滚动摘要一起删除；运行中或默认会话返回 409。"""
+    from app.services import chat_turns
+
+    goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    if goal.project.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="仅项目创建者可以管理协调者会话")
+    row = db.scalar(
+        select(GoalChatSession).where(GoalChatSession.goal_id == goal.id, GoalChatSession.id == session_id)
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if row.is_default:
+        raise HTTPException(status_code=409, detail="默认会话不可删除")
+    if session_generating(goal.id, row.id):
+        raise HTTPException(status_code=409, detail="会话正在生成中，请先停止后再删除")
+    cascade = False
+    db.execute(delete(GoalChatMessage).where(
+        GoalChatMessage.goal_id == goal.id, GoalChatMessage.session_id == row.id
+    ))
+    cascade = True
+    turn_ids = list(db.scalars(
+        select(chat_turns.ChatTurn.id).where(
+            chat_turns.ChatTurn.kind == "coordinator", chat_turns.ChatTurn.target_id == goal.id,
+            chat_turns.ChatTurn.session_id == row.id,
+        )
+    ).all())
+    if turn_ids:
+        db.execute(delete(chat_turns.ChatTurnEvent).where(chat_turns.ChatTurnEvent.turn_id.in_(turn_ids)))
+        db.execute(delete(chat_turns.ChatTurn).where(chat_turns.ChatTurn.id.in_(turn_ids)))
+    _delete_session_summary(db, row.id)
+    with _pending_lock:
+        _pending_turns.pop(row.id, None)
+    db.delete(row)
+    db.commit()
+    return {"ok": True, "cascade": cascade}
 
 
 def _env_tool_with_description(tool: dict, description: str) -> dict:
@@ -295,19 +640,24 @@ def _public_prompt(value):
     return re.sub(r"(?i)(?:bearer\s+|sk-|https?://[^/\s]*:)[^\s]+", "[已脱敏]", value)
 
 
-def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> dict:
+def list_messages(db: Session, user: User, goal_id: int, *, settings=None, session_id: int | None = None) -> dict:
     from app.services import chat_runtime
 
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
+    default = ensure_default_session(db, goal.id, goal.firm_id)
+    session = get_session_or_404(db, goal, session_id)
+    sid = session.id
+    if sid == default.id:
+        _bind_legacy_goal(goal.id, sid)
     rows = db.scalars(
-        select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id).order_by(GoalChatMessage.id)
+        select(GoalChatMessage).where(*_session_messages_where(goal.id, sid, default.id)).order_by(GoalChatMessage.id)
     ).all()
     msgs = [_message_dto(r) for r in rows[-200:]]
     db_pending: dict[str, int] = {}
     for m in msgs:
         if m.get("role") == "user" and m.get("status") in ("queued", "running"):
             db_pending[m.get("content") or ""] = db_pending.get(m.get("content") or "", 0) + 1
-    for p in _pending_list(goal.id):
+    for p in _pending_list(sid):
         if p["role"] == "user" and db_pending.get(p["content"] or "", 0) > 0:
             db_pending[p["content"] or ""] -= 1
             continue
@@ -318,7 +668,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
             "created_at": p["created_at"], "pending": True,
         })
     # 已排队但尚未取走的下一条用户消息（进行中的后台回合）
-    rt = chat_runtime.hub.get(("coordinator", goal.id))
+    rt = chat_runtime.hub.get(_hub_key(goal.id, sid))
     if rt is not None:
         for text in rt.pending_snapshot():
             if db_pending.get(text or "", 0) > 0:
@@ -331,10 +681,12 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
     # 进程重启导致中断、又没有写入最终助手消息时，用事件日志还原最后一个已落库片段
     from app.services import chat_turns
 
-    partial = chat_turns.partial_assistant(db, "coordinator", goal.id)
+    partial = chat_turns.partial_assistant(db, "coordinator", goal.id, session_id=sid)
     if partial is not None:
         msgs.append(partial)
-    notice_rows = db.scalars(
+    # 平台事件（CoordinatorNotice）只属于默认会话；其它会话不展示事件收件箱与待回答问题
+    is_default = sid == default.id
+    notice_rows = [] if not is_default else db.scalars(
         select(CoordinatorNotice).filter_by(goal_id=goal.id, firm_id=goal.firm_id)
         .order_by(CoordinatorNotice.id.desc()).limit(100)
     ).all()
@@ -343,12 +695,19 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
         for r in reversed(notice_rows)
     ]
     notice_scope = (CoordinatorNotice.goal_id == goal.id, CoordinatorNotice.firm_id == goal.firm_id)
-    notice_pending = db.scalar(
-        select(func.count()).select_from(CoordinatorNotice).where(*notice_scope, CoordinatorNotice.state == "排队中")
-    ) or 0
-    notice_processing = db.scalar(
-        select(func.count()).select_from(CoordinatorNotice).where(*notice_scope, CoordinatorNotice.state == "处理中")
-    ) or 0
+    if is_default:
+        notice_pending = db.scalar(
+            select(func.count()).select_from(CoordinatorNotice).where(
+                *notice_scope, CoordinatorNotice.state == "排队中"
+            )
+        ) or 0
+        notice_processing = db.scalar(
+            select(func.count()).select_from(CoordinatorNotice).where(
+                *notice_scope, CoordinatorNotice.state == "处理中"
+            )
+        ) or 0
+    else:
+        notice_pending = notice_processing = 0
     from app.services import agent
 
     agent_ready = bool(agent.sim_agent_ready(settings, db, goal.project.owner_id)) if settings is not None else False
@@ -356,7 +715,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
               "notices": notice_items, "notice_pending": notice_pending,
               "notice_processing": notice_processing, "agent_ready": agent_ready,
               "pending_question": goal.pending_question if isinstance(goal.pending_question, dict) else None,
-              "context": None, "compression": None}
+              "context": None, "compression": None, "session_id": sid}
     if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
         opts = agent.resolve_options(cfg, settings)
@@ -380,9 +739,10 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None) -> di
                 for m in msgs
                 if m.get("role") in ("user", "assistant", "developer") and str(m.get("content") or "").strip()
             ]
+            scope_type, scope_id = _coordinator_summary_scope(goal.id, sid, default.id)
             compacted, compression = compact_history_info(
                 plain, max(128, limit // 6),
-                scope_type="coordinator", scope_id=goal.id, db=db, firm_id=goal.firm_id,
+                scope_type=scope_type, scope_id=scope_id, db=db, firm_id=goal.firm_id,
                 allow_llm=False, status_hint="coordinator",
             )
             summary_text = str(compression.get("summary") or "")
@@ -421,7 +781,7 @@ def _item_segments(item: tuple) -> list[dict]:
 
 def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: list[tuple],
                 run_fields: dict | None, save_user_messages: bool = True,
-                turn_id: int | None = None) -> None:
+                turn_id: int | None = None, session_id: int | None = None) -> None:
     for item in items:
         role, content, tools, reasoning = _item_fields(item)
         if not save_user_messages and role == "user":
@@ -429,6 +789,7 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
         wdb.add(GoalChatMessage(
             firm_id=firm_id, goal_id=goal_id, user_id=user_id, role=role, content=content,
             reasoning=reasoning, tools=tools or [], segments=_item_segments(item), turn_id=turn_id,
+            session_id=session_id,
         ))
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
@@ -464,13 +825,14 @@ def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, go
 def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id: int, user_id: int,
                    items: list[tuple], run_fields: dict | None = None,
                    pending_tokens: list[int] | None = None, save_user_messages: bool = True,
-                   turn_id: int | None = None) -> None:
+                   turn_id: int | None = None, session_id: int | None = None) -> None:
     if not save_user_messages:
         # 用户消息在进入轮次/排队时已落库，这里只保存助手回复，避免重复插入
         items = [item for item in items if _item_fields(item)[0] != "user"]
     if pending_tokens is None:
         tokens = [
-            _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item)) for item in items
+            _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item), session_id=session_id)
+            for item in items
         ]
     else:
         # 用户消息已提前登记待写（刷新立即可见），这里只补充尚未待写的条目（如助手回复）
@@ -478,19 +840,29 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
         extra = len(items) - len(tokens)
         if extra > 0:
             tokens += [
-                _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item))
+                _pending_add(goal_id, *_item_fields(item), segments=_item_segments(item), session_id=session_id)
                 for item in items[len(tokens):]
             ]
 
     def finish(keep_pending: bool = False) -> None:
         if not keep_pending:
-            _pending_remove(goal_id, tokens)
-        bus.publish(firm_id, {"type": "goal.chat", "goal_id": goal_id})
+            _pending_remove(goal_id, tokens, session_id=session_id)
+        bus.publish(firm_id, {"type": "goal.chat", "goal_id": goal_id, "session_id": session_id})
 
+    if session_id is None and db is not None:
+        # 旧调用方未传会话：落到目标默认会话
+        try:
+            goal = db.get(Goal, goal_id)
+            if goal is not None:
+                session_id = ensure_default_session(db, goal.id, goal.firm_id).id
+                db.commit()
+        except Exception:  # noqa: BLE001 取不到默认会话时按旧行为写入（session_id=NULL，归入默认会话）
+            log.warning("resolve default session for goal %s failed", goal_id, exc_info=True)
     if session_factory is None:
         error = None
         try:
-            _save_items(db, firm_id, goal_id, user_id, items, run_fields, save_user_messages, turn_id=turn_id)
+            _save_items(db, firm_id, goal_id, user_id, items, run_fields, save_user_messages, turn_id=turn_id,
+                        session_id=session_id)
         except Exception as exc:  # noqa: BLE001 保留待写消息并通知属主
             error = exc
             log.exception("coordinator chat save failed")
@@ -506,7 +878,8 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
         for _ in range(120):
             try:
                 with session_factory() as wdb:
-                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields, save_user_messages, turn_id=turn_id)
+                    _save_items(wdb, firm_id, goal_id, user_id, items, run_fields, save_user_messages,
+                                turn_id=turn_id, session_id=session_id)
                 error = None
                 break
             except OperationalError as exc:
@@ -992,8 +1365,12 @@ def developer_feedback(db: Session, user: User, goal_id: int, content: str) -> N
     goal = goal_svc.get_owned_goal(db, user, goal_id)
     if not content.strip():
         raise HTTPException(422, "反馈不能为空")
-    _save_items(db, goal.firm_id, goal.id, user.id, [("developer", content.strip(), [])], None)
-    bus.publish(goal.firm_id, {"type": "goal.chat", "goal_id": goal.id})
+    default = ensure_default_session(db, goal.id, goal.firm_id)
+    db.commit()
+    _save_items(db, goal.firm_id, goal.id, user.id, [("developer", content.strip(), [])], None,
+                session_id=default.id)
+    db.commit()
+    bus.publish(goal.firm_id, {"type": "goal.chat", "goal_id": goal.id, "session_id": default.id})
 
 
 def compact_history_info(
@@ -1034,13 +1411,17 @@ def _history_message(row: GoalChatMessage) -> dict:
     return {"id": row.id, "role": row.role, "content": row.content or ""}
 
 
-def conversation_history(db: Session, goal: Goal, *, limit: int | None = None) -> list[dict]:
+def conversation_history(db: Session, goal: Goal, *, limit: int | None = None,
+                         session_id: int | None = None) -> list[dict]:
     """读取可参与对话的有效历史消息（user/assistant/developer，排除空内容）。
 
     与自动压缩使用同一角色过滤与 developer 转换规则；``limit`` 为 None 时读取完整历史。
+    按会话隔离：默认会话（含 session_id 缺省）同时包含旧数据（session_id IS NULL）。
     """
+    default = ensure_default_session(db, goal.id, goal.firm_id)
+    sid = default.id if session_id is None else int(session_id)
     query = (
-        select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id)
+        select(GoalChatMessage).where(*_session_messages_where(goal.id, sid, default.id))
         .order_by(GoalChatMessage.id.desc())
     )
     if limit is not None and int(limit) > 0:
@@ -1052,11 +1433,16 @@ def conversation_history(db: Session, goal: Goal, *, limit: int | None = None) -
     ]
 
 
-def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
+def _pending_ask_message_id(db: Session, goal_id: int, session_id: int | None = None,
+                            default_session_id: int | None = None) -> int | None:
     """最近一次调用 ask_user 的助手消息 id（存在未回答的 pending_question 时即该提问所在消息）。"""
+    if session_id is None:
+        where = (GoalChatMessage.goal_id == goal_id,)
+    else:
+        where = _session_messages_where(goal_id, session_id, default_session_id)
     rows = db.scalars(
         select(GoalChatMessage)
-        .where(GoalChatMessage.goal_id == goal_id, GoalChatMessage.role == "assistant")
+        .where(*where, GoalChatMessage.role == "assistant")
         .order_by(GoalChatMessage.id.desc())
     ).all()
     for row in rows:
@@ -1069,12 +1455,17 @@ def _pending_ask_message_id(db: Session, goal_id: int) -> int | None:
     return None
 
 
-def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None) -> dict:
+def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None,
+                 session_id: int | None = None) -> dict:
     """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。"""
     from app.services import agent, chat_runtime
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
-    if chat_runtime.hub.is_active(("coordinator", goal.id)):
+    default = ensure_default_session(db, goal.id, goal.firm_id)
+    db.commit()
+    session = get_session_or_404(db, goal, session_id)
+    sid = session.id
+    if chat_runtime.hub.is_active(_hub_key(goal.id, sid)):
         raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
     found = agent.get_agent_client(
         db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
@@ -1083,10 +1474,11 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
     client, cfg, opts = found
     keep = max(2, int(opts.get("compact_keep_messages") or 8))
-    history = conversation_history(db, goal)
-    pending = goal.pending_question if isinstance(goal.pending_question, dict) else None
+    history = conversation_history(db, goal, session_id=sid)
+    is_default = sid == default.id
+    pending = goal.pending_question if is_default and isinstance(goal.pending_question, dict) else None
     pending_note = history_compaction.format_pending_note(pending) if pending else ""
-    protect_id = _pending_ask_message_id(db, goal.id) if pending else None
+    protect_id = _pending_ask_message_id(db, goal.id, sid, default.id) if pending else None
     if protect_id is not None:
         # 复用 P0 边界：把待答提问所在助手消息标成 ask_user 工具调用，切点不得越过它
         for msg in history:
@@ -1099,11 +1491,12 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         int(opts.get("context_tokens") or 0), PROTOCOL_OVERHEAD + output_reserve(max_out, 0),
     )
     limit = budget if budget > 0 else 8000
+    scope_type, scope_id = _coordinator_summary_scope(goal.id, sid, default.id)
     return history_compaction.compact_now(
         history,
         keep=keep,
-        scope_type="coordinator",
-        scope_id=goal.id,
+        scope_type=scope_type,
+        scope_id=scope_id,
         db=db,
         firm_id=goal.firm_id,
         client=client,
@@ -1205,7 +1598,7 @@ def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> N
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
                 drain=None, claim_done=None, stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None,
                 user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None,
-                turn_id: int | None = None, message_id: int | None = None):
+                turn_id: int | None = None, message_id: int | None = None, session_id: int | None = None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
     claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。
 
@@ -1220,19 +1613,24 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
     firm_id, gid = goal.firm_id, goal.id
-    if user_message and goal.pending_question is not None:
+    default = ensure_default_session(db, gid, firm_id)
+    db.commit()
+    session = get_session_or_404(db, goal, session_id)
+    sid = session.id
+    is_default = sid == default.id
+    if is_default and user_message and goal.pending_question is not None:
         # 新一轮用户消息：上一轮的待回答问题作废（回答或直接发了新消息），问题本身已随历史进入上下文
         goal.pending_question = None
     # 仍有未回答的 ask_user 提问（例如自动回合）：压缩历史时不得折叠丢失，写入摘要提示与保留内容
     pending_note = (
         history_compaction.format_pending_note(goal.pending_question)
-        if isinstance(goal.pending_question, dict) else ""
+        if is_default and isinstance(goal.pending_question, dict) else ""
     )
     user_texts: list[str] = [text]
     ctx, scopes = _build_context(db, goal, owner_id, settings=settings, transport=transport)
     # 上下文已捕获停止原因，本轮之后不再重复提示
     consume_stop_reason(db, goal)
-    hist_query = select(GoalChatMessage).where(GoalChatMessage.goal_id == goal.id)
+    hist_query = select(GoalChatMessage).where(*_session_messages_where(gid, sid, default.id))
     excluded = [int(x) for x in (exclude_message_ids or []) if isinstance(x, int) or str(x).isdigit()]
     if excluded:
         hist_query = hist_query.where(GoalChatMessage.id.notin_(excluded))
@@ -1249,7 +1647,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         for r in reversed(history_rows)
         if r.role in ("user", "assistant", "developer") and (r.content or "").strip()
     ]
-    for p in _pending_list(goal.id):
+    for p in _pending_list(gid, session_id=sid):
         if p.get("token") in own_tokens:
             continue
         if p["role"] in ("user", "assistant") and (p["content"] or "").strip():
@@ -1298,6 +1696,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             items=[("user", t, []) for t in user_texts]
             + [("assistant", answer, [], "", offline_segments)],
             pending_tokens=pending_tokens, save_user_messages=save_user_messages, turn_id=turn_id,
+            session_id=sid,
         )
         yield {
             "type": "done",
@@ -1313,9 +1712,10 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
     )
     limit = context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, thinking))
+    scope_type, scope_id = _coordinator_summary_scope(gid, sid, default.id)
     history, _coord_compression = compact_history_info(
         history, max(128, limit // 6),
-        scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
+        scope_type=scope_type, scope_id=scope_id, db=db, firm_id=firm_id,
         client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
         pending_note=pending_note,
     )
@@ -1498,8 +1898,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 if name == "ask_user" and ok:
                     pending = ask_question_pending(body, purpose)
                     if pending is not None:
-                        # 提问即结束本轮：保存问题等待回答，不再继续后续工具与模型调用
-                        store_pending_question(db, gid, pending)
+                        # 提问即结束本轮：保存问题等待回答，不再继续后续工具与模型调用（仅默认会话；其它会话只随本会话历史保存）
+                        if is_default:
+                            store_pending_question(db, gid, pending)
                         answer = (content or "").strip()
                         answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
                         _schedule_save(
@@ -1513,7 +1914,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
                             },
                             pending_tokens=pending_tokens, save_user_messages=save_user_messages,
-                            turn_id=turn_id,
+                            turn_id=turn_id, session_id=sid,
                         )
                         yield {"type": "question", **pending}
                         yield {
@@ -1575,6 +1976,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 "error": "", "latency_ms": int((time.perf_counter() - started) * 1000),
             },
             pending_tokens=pending_tokens, save_user_messages=save_user_messages, turn_id=turn_id,
+            session_id=sid,
         )
         stopped_msg = {"id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
                        "tools": tools_used, "segments": _copy_segments(stopped_segments),
@@ -1595,7 +1997,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         _schedule_save(
             session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
             items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
-            turn_id=turn_id,
+            turn_id=turn_id, session_id=sid,
         )
         yield {
             "type": "error", "error": exc.message,
@@ -1616,7 +2018,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         items=[("user", t, []) for t in user_texts]
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
         run_fields=run_fields, pending_tokens=pending_tokens, save_user_messages=save_user_messages,
-        turn_id=turn_id,
+        turn_id=turn_id, session_id=sid,
     )
     yield {
         "type": "done",

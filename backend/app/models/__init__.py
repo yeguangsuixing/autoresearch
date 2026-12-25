@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import relationship
 
@@ -470,13 +471,39 @@ class CoordinatorScheduledMessage(Base):
     notice_id = Column(Integer, nullable=True)
 
 
+class GoalChatSession(Base):
+    """目标协调者对话的多会话：同一目标下可同时开多个会话，各自独立消息历史、摘要与后台回合。
+
+    is_default=True 的默认会话每个目标至多一个（惰性创建，标题「主会话」）；
+    平台事件（CoordinatorNotice）只投递到默认会话。旧数据（GoalChatMessage.session_id 为 NULL）归入默认会话。
+    """
+
+    __tablename__ = "goal_chat_sessions"
+    __table_args__ = (
+        # 每个目标至多一个默认会话（SQLite / PostgreSQL 部分唯一索引）
+        Index(
+            "uq_goal_chat_sessions_default", "goal_id", unique=True,
+            sqlite_where=text("is_default = TRUE"), postgresql_where=text("is_default = TRUE"),
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False, index=True)
+    title = Column(String(120), nullable=False, default="")
+    is_default = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class GoalChatMessage(Base):
-    """用户与目标协调者的对话记录（按目标保存，可随时询问最新进展）。"""
+    """用户与目标协调者的对话记录（按目标+会话保存，可随时询问最新进展）。"""
 
     __tablename__ = "goal_chat_messages"
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    # 所属会话（goal_chat_sessions.id）；NULL 为旧数据，归入默认会话
+    session_id = Column(Integer, ForeignKey("goal_chat_sessions.id"), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     role = Column(String(20), nullable=False)  # user | assistant
     content = Column(Text, nullable=False, default="")
@@ -710,6 +737,8 @@ class ChatTurn(Base):
     firm_id = Column(Integer, nullable=False)
     kind = Column(String(20), nullable=False)  # draft | coordinator | director
     target_id = Column(Integer, nullable=False)  # 草稿 id / 目标 id / 项目 id
+    # 协调者多会话：所属会话（goal_chat_sessions.id）；NULL 为旧数据，归入默认会话
+    session_id = Column(Integer, nullable=True, index=True)
     user_id = Column(Integer, nullable=True)
     status = Column(String(20), nullable=False, default="running")  # running | done | error | stopped | interrupted
     user_text = Column(Text, nullable=False, default="")

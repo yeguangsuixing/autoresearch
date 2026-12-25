@@ -54,12 +54,14 @@ def scan(app_state, *, now=None, idle_seconds=SELFCHECK_IDLE_SECONDS) -> int:
             if goal.selfcheck_enabled is False:
                 continue
             gid = goal.id
-            if chat_runtime.hub.is_active(("coordinator", gid)):
+            # 平台自检走默认会话：只看默认会话是否在生成；任何会话有未落库待写消息同样视为活跃
+            default_id = coordinator_svc.ensure_default_session(db, goal.id, goal.firm_id).id
+            if chat_runtime.hub.is_active(coordinator_svc._hub_key(gid, default_id)):
                 continue
             if not agent.sim_agent_ready(app_state.settings, db, owner_id):
                 continue
             # 有尚未落库的待写消息，视为刚刚活跃
-            if coordinator_svc._pending_list(gid):
+            if coordinator_svc.has_pending(goal):
                 continue
             last = _last_activity(db, goal)
             if last is None:
