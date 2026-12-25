@@ -23,6 +23,15 @@
           >
             运行信息 <span class="exp-agent-caret" aria-hidden="true">{{ infoOpen ? '▴' : '▾' }}</span>
           </button>
+          <button
+            v-if="trace"
+            type="button"
+            class="exp-agent-export"
+            data-testid="exp-agent-export"
+            :disabled="exporting"
+            :title="exportTitle"
+            @click="exportAgent"
+          >{{ exporting ? '导出中…' : '导出 Markdown' }}</button>
         </div>
         <div class="exp-agent-context" data-testid="exp-agent-context">
           <template v-if="contextTotal > 0">
@@ -160,6 +169,7 @@
       <div class="exp-agent-body">
         <div v-if="loadError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-load-error">{{ loadError }}</div>
         <div v-if="trace?.error" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-trace-error">停止原因：{{ trace.error }}</div>
+        <div v-if="exportError" class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-export-error">{{ exportError }}</div>
 
         <div v-if="loading && !trace" class="empty">加载执行记录中…</div>
         <div v-else-if="!loadError && !timeline.length" class="empty" data-testid="exp-agent-empty">该实验暂无 Agent 执行记录</div>
@@ -280,7 +290,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api } from '../api/client'
+import { api, exportExperimentAgent } from '../api/client'
 import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
@@ -290,6 +300,7 @@ import type {
 } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
+import { downloadTextFile } from '../utils/download'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 
@@ -320,6 +331,9 @@ const infoOpen = ref(false)
 // 工具清单默认收起：标题只显示数量，按钮展开后才列出全部工具
 const toolsOpen = ref(false)
 const promptCopied = ref(false)
+/** 导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响时间线 */
+const exporting = ref(false)
+const exportError = ref('')
 
 let pollTimer: number | undefined
 let copyTimer: number | undefined
@@ -683,6 +697,30 @@ async function copySystemPrompt() {
   }
 }
 
+/* ---------- 导出 Markdown ---------- */
+
+const exportTitle = computed(() => (exporting.value ? '正在导出实验 Agent 记录…' : '导出实验 Agent 记录为 Markdown'))
+
+/** 导出实验 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/输入/运行信息状态 */
+async function exportAgent() {
+  const id = props.experimentId
+  if (!id || exporting.value) return
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const res = await exportExperimentAgent(id)
+    if (props.experimentId !== id) return
+    if (!res || typeof res.content !== 'string') throw new Error('导出结果为空')
+    downloadTextFile(res.filename || `experiment-${id}-agent-export.md`, res.content)
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.success('已导出对话')
+  } catch (e) {
+    if (props.experimentId === id) exportError.value = errText(e)
+  } finally {
+    exporting.value = false
+  }
+}
+
 /* ---------- 时间线（tool_call + tool_result 按 call_id 合并） ---------- */
 
 type TimelineItem =
@@ -924,6 +962,8 @@ function resetState() {
   infoOpen.value = false
   toolsOpen.value = false
   promptCopied.value = false
+  exporting.value = false
+  exportError.value = ''
   if (copyTimer !== undefined) {
     window.clearTimeout(copyTimer)
     copyTimer = undefined

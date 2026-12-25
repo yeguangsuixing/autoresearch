@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  exportExperimentAgent: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
   compactCoordinator: vi.fn(),

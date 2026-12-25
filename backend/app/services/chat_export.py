@@ -16,7 +16,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.base import local_str, to_local, utcnow
-from app.models import Goal, GoalChatMessage, ProjectDirectorMessage, User
+from app.models import Experiment, Goal, GoalChatMessage, ProjectDirectorMessage, User
+from app.services import experiment_trace
 from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 
@@ -419,3 +420,197 @@ def export_director_chat(
     )
     filename = f"project-{project.id}-director-chat-{stamp}.md"
     return {**_export_result(filename, content, len(messages)), "format": fmt}
+
+
+# ---------- 实验工作区 Agent 执行记录导出 ----------
+
+AGENT_ARG_LIMIT = 300
+AGENT_OUTPUT_LIMIT = 500
+
+
+def _quote_block(prefix: str, text: str) -> str:
+    """引用块：首行带前缀，其余行以 ``> `` 续行以保留多行内容。"""
+    rows = (text or "").splitlines() or [""]
+    lines = [f"> {prefix}{rows[0]}".rstrip()]
+    lines.extend(f"> {row}".rstrip() if row else ">" for row in rows[1:])
+    return "\n".join(lines)
+
+
+def _agent_args_text(ev: dict) -> str:
+    args = ev.get("args")
+    if not isinstance(args, dict):
+        args = {}
+    try:
+        text = json.dumps(args, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):
+        text = str(args)
+    return _truncate(text, AGENT_ARG_LIMIT)
+
+
+def _agent_output_text(raw: Any) -> str:
+    text = str(raw or "")
+    if not text.strip():
+        return "（无输出）"
+    return _truncate(text, AGENT_OUTPUT_LIMIT)
+
+
+def _render_agent_tool_call(ev: dict, result: dict | None) -> str:
+    name = str(ev.get("name") or "").strip() or "（未知工具）"
+    args_text = _agent_args_text(ev)
+    fence = _code_fence(args_text)
+    lines = [f"### 工具调用：{name}", ""]
+    if result is None:
+        lines.append("- 状态：未返回结果")
+    else:
+        lines.append(f"- 状态：{'成功' if bool(result.get('ok', False)) else '失败'}")
+    lines.extend(["- 参数：", "", f"{fence}json", args_text, fence, ""])
+    if result is not None:
+        output = _agent_output_text(result.get("output"))
+        ofence = _code_fence(output)
+        label = "输出（失败）" if not bool(result.get("ok", False)) else "输出"
+        lines.extend([f"- {label}：", "", f"{ofence}text", output, ofence, ""])
+    return "\n".join(lines).rstrip()
+
+
+def _render_agent_tool_result(ev: dict) -> str:
+    name = str(ev.get("name") or "").strip() or "（未知工具）"
+    ok = bool(ev.get("ok", False))
+    output = _agent_output_text(ev.get("output"))
+    fence = _code_fence(output)
+    lines = [f"### 工具结果：{name}（{'成功' if ok else '失败'}）", ""]
+    call_id = str(ev.get("call_id") or "").strip()
+    if call_id:
+        lines.append(f"- 调用 ID：{_inline_code(call_id)}")
+    lines.extend(["- 输出：", "", f"{fence}text", output, fence])
+    return "\n".join(lines)
+
+
+def _compaction_meta_line(meta: dict) -> str:
+    parts: list[str] = []
+    before = meta.get("before_tokens")
+    after = meta.get("after_tokens")
+    if before is not None:
+        parts.append(f"压缩前 tokens：{before}")
+    if after is not None:
+        parts.append(f"压缩后 tokens：{after}")
+    kept = meta.get("kept")
+    if kept is not None:
+        parts.append(f"保留条数：{kept}")
+    return " · ".join(parts)
+
+
+def _render_agent_event(ev: dict, result: dict | None = None) -> str:
+    type_ = str(ev.get("type") or "")
+    content = str(ev.get("content") or "")
+    if type_ == "user":
+        body = content.rstrip() or "（无正文）"
+        return f"### 用户\n\n{body}"
+    if type_ == "assistant":
+        body = content.rstrip() or "（无正文）"
+        return f"### 助手\n\n{body}"
+    if type_ == "reasoning":
+        if not content.strip():
+            return ""
+        return _details_block(content.rstrip())
+    if type_ == "tool_call":
+        return _render_agent_tool_call(ev, result)
+    if type_ == "tool_result":
+        return _render_agent_tool_result(ev)
+    if type_ == "compaction":
+        lines = [_quote_block("上下文压缩", "")]
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        meta_line = _compaction_meta_line(meta)
+        if meta_line:
+            lines.append(f"> {meta_line}")
+        if content.strip():
+            lines.append(">")
+            lines.append(_quote_block("", content.rstrip()))
+        return "\n".join(lines)
+    if type_ == "error":
+        return _quote_block("错误：", content.strip() or "（未知错误）")
+    if type_ == "status":
+        return _quote_block("状态：", content.strip() or "（无说明）")
+    body = content.strip() or "（无内容）"
+    label = type_ or "事件"
+    return f"### {label}\n\n{body}"
+
+
+def render_agent_events(events: list[dict]) -> list[str]:
+    """按 seq 顺序渲染事件块；tool_result 通过 call_id 挂到对应 tool_call 下，未匹配的单独展示。"""
+    calls = {str(ev.get("call_id") or "") for ev in events if ev.get("type") == "tool_call"}
+    calls.discard("")
+    results_by_call: dict[str, dict] = {}
+    for ev in events:
+        if ev.get("type") != "tool_result":
+            continue
+        cid = str(ev.get("call_id") or "")
+        if cid and cid in calls and cid not in results_by_call:
+            results_by_call[cid] = ev
+    blocks: list[str] = []
+    for ev in events:
+        type_ = str(ev.get("type") or "")
+        if type_ == "tool_call":
+            cid = str(ev.get("call_id") or "")
+            block = _render_agent_event(ev, results_by_call.get(cid) if cid else None)
+        elif type_ == "tool_result":
+            cid = str(ev.get("call_id") or "")
+            if cid and cid in results_by_call and results_by_call[cid] is ev:
+                continue
+            block = _render_agent_event(ev)
+        else:
+            block = _render_agent_event(ev)
+        if block:
+            blocks.append(block)
+    return blocks
+
+
+def export_experiment_agent_markdown(
+    db: Session, goal: Goal, exp: Experiment, settings=None, *,
+    export_format: str | None = "markdown",
+) -> dict:
+    """导出实验工作区 Agent 执行记录（trace）为 Markdown；权限由调用方校验。"""
+    fmt = _check_format(export_format)
+    trace = experiment_trace.trace_dto(db, goal, exp, settings)
+    events = [ev for ev in (trace.get("events") or []) if isinstance(ev, dict)]
+    now = to_local(utcnow())
+    stamp = now.strftime("%Y%m%d-%H%M")
+    export_time = now.strftime("%Y-%m-%d %H:%M")
+
+    serial = getattr(exp, "serial", None)
+    serial_text = str(serial) if serial is not None else str(trace.get("serial") or "?")
+    goal_name = _one_line(goal.name) or f"目标 #{goal.id}"
+    project = getattr(goal, "project", None)
+    project_name = _one_line(project.name if project is not None else "")
+    if project_name:
+        title = f"# 实验 #{serial_text} · 工作区 Agent 执行记录 · {goal_name}（{project_name}）"
+    else:
+        title = f"# 实验 #{serial_text} · 工作区 Agent 执行记录 · {goal_name}"
+
+    status = _one_line(trace.get("status")) or "unknown"
+    model = _one_line(trace.get("model"))
+    summary = str(trace.get("summary") or "").strip()
+    error = str(trace.get("error") or "").strip()
+    meta = [
+        f"- 导出时间：{export_time}",
+        f"- 状态：{status}",
+        f"- 模型：{model or '未记录'}",
+        f"- 开始时间：{_minute(trace.get('started_at'))}",
+        f"- 结束时间：{_minute(trace.get('finished_at'))}",
+        f"- 事件总数：{len(events)}",
+    ]
+    if summary:
+        meta.append(f"- 摘要：{_one_line(summary)}")
+    if error:
+        meta.append(f"- 错误：{_one_line(error)}")
+
+    lines = [title, ""]
+    lines.extend(meta)
+    lines.extend(["", "## 执行事件", ""])
+    blocks = render_agent_events(events)
+    if not blocks:
+        lines.append("暂无执行记录。")
+    else:
+        lines.append("\n\n---\n\n".join(blocks))
+    content = "\n".join(lines).rstrip() + "\n"
+    filename = f"goal-{goal.id}-exp-{serial_text}-agent-{stamp}.md"
+    return {**_export_result(filename, content, len(events)), "format": fmt}
