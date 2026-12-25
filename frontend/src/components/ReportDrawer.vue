@@ -2,7 +2,7 @@
   <teleport to="body">
     <div v-if="modelValue" class="report-overlay-wrap" data-testid="report-drawer">
       <div class="report-backdrop" @click="close" />
-      <aside ref="panelRef" class="report-panel">
+      <aside ref="panelRef" class="report-panel" @click="copyCodeFromClick">
         <div class="between" style="padding: 12px 20px; border-bottom: 1px solid #e6edf5; position: sticky; top: 0; background: #fff; z-index: 4">
           <div class="row">
             <small class="muted">实验研究报告 · 协调者 + 实验 Agent 联合生成</small>
@@ -388,6 +388,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, exportExperimentReport } from '../api/client'
 import { downloadTextFile } from '../utils/download'
+import { copyCodeFromClick } from '../utils/clipboard'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'

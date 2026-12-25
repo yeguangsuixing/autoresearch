@@ -264,7 +264,7 @@
 
         <div v-if="loading && !trace" class="empty">加载执行记录中…</div>
         <div v-else-if="!loadError && !timeline.length" class="empty" data-testid="exp-agent-empty">该实验暂无 Agent 执行记录</div>
-        <div v-else-if="timeline.length" ref="threadRef" class="exp-agent-thread" data-testid="exp-agent-thread">
+        <div v-else-if="timeline.length" ref="threadRef" class="exp-agent-thread" data-testid="exp-agent-thread" @click="copyCodeFromClick">
           <div
             v-for="(item, i) in timeline"
             :key="item.key"
@@ -331,6 +331,15 @@
                 <div v-else class="bubble" v-html="renderMd(item.ev.content || '')" />
                 <div class="msg-actions">
                   <button
+                    v-if="item.ev.content && String(item.ev.content).trim()"
+                    type="button"
+                    class="msg-action-btn msg-copy-btn"
+                    data-testid="exp-agent-copy"
+                    aria-label="复制"
+                    title="复制"
+                    @click="copyMessage(item.key, String(item.ev.content || ''))"
+                  >{{ copyLabel(item.key) }}</button>
+                  <button
                     type="button"
                     class="msg-action-btn"
                     data-testid="exp-agent-llm-info"
@@ -357,8 +366,17 @@
                   ◉ 实验 Agent
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
-                <div class="bubble" v-html="renderMd(item.ev.content || '')" />
+                <MessageBubble :html="renderMd(item.ev.content || '')" />
                 <div class="msg-actions">
+                  <button
+                    v-if="item.ev.content && String(item.ev.content).trim()"
+                    type="button"
+                    class="msg-action-btn msg-copy-btn"
+                    data-testid="exp-agent-copy"
+                    aria-label="复制"
+                    title="复制"
+                    @click="copyMessage(item.key, String(item.ev.content || ''))"
+                  >{{ copyLabel(item.key) }}</button>
                   <button
                     type="button"
                     class="msg-action-btn"
@@ -499,7 +517,6 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
 import {
   api,
   cancelExperimentAgentMessage,
@@ -523,9 +540,13 @@ import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
+import { copyCodeFromClick } from '../utils/clipboard'
+import { renderMarkdown } from '../utils/markdown'
+import { useMessageCopy } from '../utils/useMessageCopy'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
+import MessageBubble from './MessageBubble.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -543,7 +564,7 @@ const visible = computed({
 const POLL_MS = 1000
 /** LLM 请求弹窗的实时刷新间隔（与协调者对话一致） */
 const LLM_POLL_MS = 1500
-const md = MarkdownIt({ html: false, breaks: true })
+const { copyMessage, copyLabel } = useMessageCopy()
 
 const trace = ref<ExperimentAgentTrace | null>(null)
 const loading = ref(false)
@@ -1569,7 +1590,7 @@ function compactionSummary(ev: ExperimentAgentEvent): string {
 }
 
 function renderMd(text: string): string {
-  return md.render(text || '')
+  return renderMarkdown(text || '')
 }
 
 /* ---------- 时间线内搜索 ---------- */

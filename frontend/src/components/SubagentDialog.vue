@@ -112,7 +112,7 @@
 
           <div class="subagent-timeline-wrap">
             <div v-if="!timeline.length" class="empty" data-testid="subagent-empty">该子 Agent 暂无事件记录</div>
-            <div v-else ref="timelineRef" class="subagent-timeline" data-testid="subagent-timeline">
+            <div v-else ref="timelineRef" class="subagent-timeline" data-testid="subagent-timeline" @click="copyCodeFromClick">
               <div
                 v-for="(item, i) in timeline"
                 :key="item.key"
@@ -134,6 +134,15 @@
                     <div class="bubble" data-testid="subagent-user-text">{{ item.text }}</div>
                     <div class="msg-actions">
                       <button
+                        v-if="String(item.text || '').trim()"
+                        type="button"
+                        class="msg-action-btn msg-copy-btn"
+                        data-testid="subagent-copy"
+                        aria-label="复制"
+                        title="复制"
+                        @click="copyMessage(item.key, item.text)"
+                      >{{ copyLabel(item.key) }}</button>
+                      <button
                         type="button"
                         class="msg-action-btn"
                         data-testid="subagent-llm-info"
@@ -151,8 +160,17 @@
                       ◉ 子 Agent
                       <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
                     </div>
-                    <div class="bubble" data-testid="subagent-text" v-html="renderMd(item.text)" />
+                    <MessageBubble :html="renderMd(item.text)" data-testid="subagent-text" />
                     <div class="msg-actions">
+                      <button
+                        v-if="String(item.text || '').trim()"
+                        type="button"
+                        class="msg-action-btn msg-copy-btn"
+                        data-testid="subagent-copy"
+                        aria-label="复制"
+                        title="复制"
+                        @click="copyMessage(item.key, item.text)"
+                      >{{ copyLabel(item.key) }}</button>
                       <button
                         type="button"
                         class="msg-action-btn"
@@ -263,17 +281,20 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
 import { api, exportSubagent, getSubagentLlmRequests } from '../api/client'
 import type { LlmRequestLog, LlmRequestsResult, Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
+import { copyCodeFromClick } from '../utils/clipboard'
+import { renderMarkdown } from '../utils/markdown'
+import { useMessageCopy } from '../utils/useMessageCopy'
 import { errText, fmtDateTime } from '../utils/format'
 import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
+import MessageBubble from './MessageBubble.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -296,7 +317,7 @@ const visible = computed({
 const POLL_MS = 2000
 const LLM_POLL_MS = 1500
 const OUTPUT_CLIP = 240
-const md = MarkdownIt({ html: false, breaks: true })
+const { copyMessage, copyLabel } = useMessageCopy()
 
 const subagent = ref<Subagent | null>(null)
 const events = ref<SubagentEvent[]>([])
@@ -638,7 +659,7 @@ function toggleOutput(item: { key: string; failed: boolean; output: string }) {
 }
 
 function renderMd(text: string): string {
-  return md.render(text || '')
+  return renderMarkdown(text || '')
 }
 
 function lastEventLabel(type: string): string {
@@ -1386,7 +1407,7 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.subagent-event .msg .bubble {
+.subagent-event .msg :deep(.bubble) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

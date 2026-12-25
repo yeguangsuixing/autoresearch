@@ -108,7 +108,7 @@
         >编辑</button>
       </summary>
       <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。</div>
-      <div class="guide-md-body" data-testid="goal-guide-body" v-html="renderMarkdown(goal.guide)" />
+      <div class="guide-md-body" data-testid="goal-guide-body" @click="copyCodeFromClick" v-html="renderMarkdown(goal.guide)" />
     </details>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
@@ -1049,6 +1049,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { renderMarkdown } from '../utils/markdown'
+import { copyCodeFromClick } from '../utils/clipboard'
 import { useRoute, useRouter } from 'vue-router'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'

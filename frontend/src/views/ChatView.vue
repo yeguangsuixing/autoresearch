@@ -49,7 +49,7 @@
           </ul>
         </div>
 
-        <div ref="threadRef" class="thread" data-testid="chat-thread">
+        <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick">
           <div v-if="draft.context_summary" class="msg" data-testid="chat-compact-note">
             <div class="who">✂ 上下文压缩</div>
             <div class="bubble">
@@ -99,6 +99,15 @@
               </div>
               <div v-else class="bubble" v-html="renderMd(m.content)" />
               <div class="msg-actions">
+                <button
+                  v-if="messageCopyText(m)"
+                  type="button"
+                  class="msg-action-btn msg-copy-btn"
+                  data-testid="draft-chat-copy"
+                  aria-label="复制"
+                  title="复制"
+                  @click="copyMessage('msg-' + i, messageCopyText(m))"
+                >{{ copyLabel('msg-' + i) }}</button>
                 <button
                   type="button"
                   class="msg-action-btn"
@@ -180,7 +189,7 @@
                   <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || m.created_at" />
                   <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
                     <time class="seg-time" :datetime="seg.created_at || m.created_at || undefined" data-testid="chat-content-time">{{ fmtDateTime(seg.created_at || m.created_at) || '时间未知' }}</time>
-                    <div class="bubble" v-html="renderMd(seg.text)" />
+                    <MessageBubble :html="renderMd(seg.text)" />
                   </div>
                   <div v-else-if="seg.type === 'tool'" class="tool-row">
                     <div class="ask-block">
@@ -235,10 +244,19 @@
                 </div>
                 <div v-if="m.content" class="bubble-wrap">
                   <time class="seg-time" :datetime="m.created_at || undefined" data-testid="chat-content-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
-                  <div class="bubble" v-html="renderMd(m.content)" />
+                  <MessageBubble :html="renderMd(m.content)" />
                 </div>
               </template>
               <div class="msg-actions">
+                <button
+                  v-if="messageCopyText(m)"
+                  type="button"
+                  class="msg-action-btn msg-copy-btn"
+                  data-testid="draft-chat-copy"
+                  aria-label="复制"
+                  title="复制"
+                  @click="copyMessage('msg-' + i, messageCopyText(m))"
+                >{{ copyLabel('msg-' + i) }}</button>
                 <button
                   type="button"
                   class="msg-action-btn"
@@ -707,7 +725,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import MarkdownIt from 'markdown-it'
 import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
 import type { ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
@@ -715,11 +732,15 @@ import LlmRequestDialog from '../components/LlmRequestDialog.vue'
 import ContextMeter from '../components/ContextMeter.vue'
 import ToolList from '../components/ToolList.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
+import MessageBubble from '../components/MessageBubble.vue'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
 import { downloadTextFile } from '../utils/download'
+import { copyCodeFromClick } from '../utils/clipboard'
+import { renderMarkdown } from '../utils/markdown'
+import { useMessageCopy } from '../utils/useMessageCopy'
 import { parseAskPayload, type AskQuestion } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
@@ -727,7 +748,6 @@ import { useChatSearch } from '../utils/useChatSearch'
 
 const route = useRoute()
 const router = useRouter()
-const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
 const ROW_SOURCES = ['本地目录', 'Agent 生成', '公网下载']
 
@@ -1002,7 +1022,20 @@ const allAnswered = computed(() => {
 const pendingNotice = computed(() => (sending.value || question.value ? null : draft.value?.pending_question || null))
 
 function renderMd(text: string) {
-  return md.render(text || '')
+  return renderMarkdown(text || '')
+}
+const { copyMessage, copyLabel } = useMessageCopy()
+
+/** 整条消息复制的纯文本正文：仅取正文文本段，不包含推理与工具调用 */
+function messageCopyText(msg: any): string {
+  if (!msg) return ''
+  if (msg.role === 'assistant' && Array.isArray(msg.segments) && msg.segments.length) {
+    return msg.segments
+      .filter((seg: any) => seg && seg.type === 'text' && String(seg.text || '').trim())
+      .map((seg: any) => String(seg.text || ''))
+      .join('\n\n')
+  }
+  return String(msg.content || '')
 }
 
 function localChatTime() {

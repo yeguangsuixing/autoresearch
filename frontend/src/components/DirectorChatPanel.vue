@@ -64,7 +64,7 @@
       <button class="small" type="button" data-testid="director-chat-open-settings" @click="openAgentSettings">去 Agent 设置</button>
     </div>
 
-    <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @scroll="trackScroll">
+    <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @scroll="trackScroll" @click="copyCodeFromClick">
       <div v-if="loading && !messages.length && !streaming" class="empty" data-testid="director-chat-loading">正在加载对话…</div>
       <div v-else-if="!messages.length && !streaming" class="empty" data-testid="director-chat-empty">
         还没有对话。可以问：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？
@@ -112,7 +112,7 @@
                 <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || msg.created_at" />
                 <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
                   <time class="seg-time" :datetime="seg.created_at || msg.created_at || undefined" data-testid="director-chat-content-time">{{ fmtDateTime(seg.created_at || msg.created_at) || '时间未知' }}</time>
-                  <div class="bubble" data-testid="director-chat-bubble" v-html="renderMd(seg.text)" />
+                  <MessageBubble :html="renderMd(seg.text)" data-testid="director-chat-bubble" />
                 </div>
                 <div v-else-if="seg.type === 'tool'" class="tool-row">
                   <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="director-chat-tool">
@@ -160,7 +160,7 @@
               </div>
               <div v-if="msg.content" class="bubble-wrap">
                 <time class="seg-time" :datetime="msg.created_at || undefined" data-testid="director-chat-content-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
-                <div class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+                <MessageBubble :html="renderMd(msg.content)" data-testid="director-chat-bubble" />
               </div>
             </template>
           </template>
@@ -196,6 +196,15 @@
             <div v-else-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
           </template>
           <div class="msg-actions">
+            <button
+              v-if="messageCopyText(msg)"
+              type="button"
+              class="msg-action-btn msg-copy-btn"
+              data-testid="director-chat-copy"
+              aria-label="复制"
+              title="复制"
+              @click="copyMessage(messageCopyKey(msg, i), messageCopyText(msg))"
+            >{{ copyLabel(messageCopyKey(msg, i)) }}</button>
             <button
               type="button"
               class="msg-action-btn"
@@ -385,7 +394,6 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
 import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, streamGet, streamRequest } from '../api/client'
 import type { ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
@@ -396,6 +404,10 @@ import { toolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
+import MessageBubble from './MessageBubble.vue'
+import { copyCodeFromClick } from '../utils/clipboard'
+import { renderMarkdown } from '../utils/markdown'
+import { useMessageCopy } from '../utils/useMessageCopy'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
@@ -453,8 +465,6 @@ const props = defineProps<{
   projectId: number
   goalId?: number
 }>()
-
-const md = MarkdownIt({ html: false, breaks: true })
 
 const messages = ref<DirectorMessage[]>([])
 const tools = ref<{ name: string; description?: string | null }[]>([])
@@ -840,7 +850,24 @@ let reconnectAbort: AbortController | null = null
 let pendingQueued = ''
 
 function renderMd(text: string) {
-  return md.render(text || '')
+  return renderMarkdown(text || '')
+}
+const { copyMessage, copyLabel } = useMessageCopy()
+
+/** 整条消息复制的纯文本正文：仅取正文文本段，不包含推理与工具调用 */
+function messageCopyText(msg: DirectorMessage | null | undefined): string {
+  if (!msg) return ''
+  if (msg.role === 'assistant' && Array.isArray(msg.segments) && msg.segments.length) {
+    return msg.segments
+      .filter((seg) => seg && seg.type === 'text' && String(seg.text || '').trim())
+      .map((seg) => String(seg.text || ''))
+      .join('\n\n')
+  }
+  return String(msg.content || '')
+}
+
+function messageCopyKey(msg: DirectorMessage, index: number): string {
+  return 'dmsg-' + (msg.id ?? 'local-' + index)
 }
 
 function toolArgsJson(t: { args?: any; argsText?: string }): string {

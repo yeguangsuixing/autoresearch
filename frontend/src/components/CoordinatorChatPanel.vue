@@ -207,7 +207,7 @@
           <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
         </details>
       </div>
-      <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
+      <div ref="chatThreadRef" @scroll="trackChatScroll" @click="copyCodeFromClick" class="thread goal-chat-thread" data-testid="goal-chat-thread">
         <div v-if="chatHiddenCount" class="chat-load-earlier">
           <button type="button" class="small" data-testid="goal-chat-load-earlier" @click="loadEarlierChat">加载更早 {{ chatLoadEarlierStep }} 条</button>
         </div>
@@ -259,7 +259,7 @@
                 <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
                 <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
                   <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
-                  <div class="bubble" v-html="renderMd(seg.text)" />
+                  <MessageBubble :html="renderMd(seg.text)" />
                 </div>
                 <div v-else-if="seg.type === 'tool'" class="tool-row">
                   <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
@@ -349,7 +349,7 @@
               </div>
               <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
                 <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-                <div class="bubble" v-html="renderMd(item.msg.content)" />
+                <MessageBubble :html="renderMd(item.msg.content)" />
               </div>
               <template v-else-if="item.msg.role !== 'assistant'">
                 <div v-if="isEditingMessage(item.msg)" class="msg-edit">
@@ -384,6 +384,15 @@
               </template>
             </template>
             <div class="msg-actions">
+              <button
+                v-if="messageCopyText(item.msg)"
+                type="button"
+                class="msg-action-btn msg-copy-btn"
+                data-testid="goal-chat-copy"
+                aria-label="复制"
+                title="复制"
+                @click="copyMessage(item.key, messageCopyText(item.msg))"
+              >{{ copyLabel(item.key) }}</button>
               <button
                 type="button"
                 class="msg-action-btn"
@@ -635,13 +644,16 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import MarkdownIt from 'markdown-it'
 import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, streamGet, streamRequest } from '../api/client'
 import type { ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
+import MessageBubble from './MessageBubble.vue'
 import ToolList from './ToolList.vue'
+import { copyCodeFromClick } from '../utils/clipboard'
+import { renderMarkdown } from '../utils/markdown'
+import { useMessageCopy } from '../utils/useMessageCopy'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
@@ -795,10 +807,22 @@ interface StreamChatSegment extends ChatSegment {
   status?: 'running' | 'ok' | 'warn'
 }
 
-const md = MarkdownIt({ html: false, breaks: true })
-/** 协调者对话消息的 Markdown 渲染（原始 HTML 不执行，单换行视为换行） */
+/** 协调者对话消息的 Markdown 渲染（原始 HTML 不执行，单换行视为换行；围栏代码块带高亮与复制） */
 function renderMd(text: string) {
-  return md.render(text || '')
+  return renderMarkdown(text || '')
+}
+const { copyMessage, copyLabel } = useMessageCopy()
+
+/** 整条消息复制的纯文本正文：仅取正文文本段，不包含推理与工具调用 */
+function messageCopyText(msg: ChatMessage | null | undefined): string {
+  if (!msg) return ''
+  if (msg.role === 'assistant' && Array.isArray(msg.segments) && msg.segments.length) {
+    return msg.segments
+      .filter((seg) => seg && seg.type === 'text' && String(seg.text || '').trim())
+      .map((seg) => String(seg.text || ''))
+      .join('\n\n')
+  }
+  return String(msg.content || '')
 }
 const chatPrompt = ref('')
 const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
