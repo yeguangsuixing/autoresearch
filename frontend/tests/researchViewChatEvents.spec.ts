@@ -718,3 +718,116 @@ describe('ResearchView 协调者片段顺序与每段时间', () => {
     wrapper.unmount()
   })
 })
+
+describe('ResearchView 排队消息固定显示在对话框最底部', () => {
+  it('历史里的排队消息排在助手回复与平台事件之后，多条按创建时间排列并保留时间与排队徽标', async () => {
+    mockBaseApi(() =>
+      Promise.resolve({
+        messages: [
+          { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
+          { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:05:00' },
+          { id: 4, role: 'user', content: '晚到的排队乙', tools: [], status: 'queued', created_at: '2026-12-23 10:04:30' },
+          { id: 3, role: 'user', content: '早到的排队甲', tools: [], status: 'queued', created_at: '2026-12-23 10:04:00' },
+        ],
+        notices: [{ id: 101, text: '平台事件', state: '处理中', created_at: '2026-12-23 10:02:00' }],
+        agent_ready: true,
+      }),
+    )
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
+    expect(msgs.map((m) => m.text())).toHaveLength(4)
+    expect(msgs[0].text()).toContain('第一问')
+    expect(msgs[1].text()).toContain('协调者回答')
+
+    // 排队区在所有历史消息与平台事件之后（列表容器先于其子项出现）
+    const thread = wrapper.find('[data-testid="goal-chat-thread"]')
+    const order = Array.from(
+      thread.element.querySelectorAll(
+        '[data-testid="goal-chat-msg"], [data-testid="goal-chat-event"], [data-testid="goal-chat-queued-list"]',
+      ),
+    ).map((el) => el.getAttribute('data-testid'))
+    expect(order).toEqual([
+      'goal-chat-msg',
+      'goal-chat-event',
+      'goal-chat-msg',
+      'goal-chat-queued-list',
+      'goal-chat-msg',
+      'goal-chat-msg',
+    ])
+
+    const queuedList = wrapper.find('[data-testid="goal-chat-queued-list"]')
+    expect(queuedList.exists()).toBe(true)
+    const queued = queuedList.findAll('[data-testid="goal-chat-msg"]')
+    expect(queued).toHaveLength(2)
+    expect(queued[0].text()).toContain('早到的排队甲')
+    expect(queued[1].text()).toContain('晚到的排队乙')
+    expect(queued[0].find('.who').text()).toContain('我 · 排队中')
+    expect(queued[0].find('[data-testid="goal-chat-queued"]').text()).toBe('下一次模型请求前发送')
+    expect(queued[0].find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:04:00')
+    expect(queued[1].find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:04:30')
+    wrapper.unmount()
+  })
+
+  it('生成中排队的消息显示在流式生成块之后，而不是夹在历史消息中间', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/messages')
+        return Promise.resolve({
+          messages: [
+            { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
+            { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:05:00' },
+          ],
+          notices: [],
+          agent_ready: true,
+        })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('第三问')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('排队问')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+
+    const thread = wrapper.find('[data-testid="goal-chat-thread"]')
+    const order = Array.from(
+      thread.element.querySelectorAll(
+        '[data-testid="goal-chat-msg"], [data-testid="goal-chat-streaming"], [data-testid="goal-chat-queued-list"]',
+      ),
+    ).map((el) => el.getAttribute('data-testid'))
+    expect(order).toEqual([
+      'goal-chat-msg',
+      'goal-chat-msg',
+      'goal-chat-msg',
+      'goal-chat-streaming',
+      'goal-chat-queued-list',
+      'goal-chat-msg',
+    ])
+    const queuedList = wrapper.find('[data-testid="goal-chat-queued-list"]')
+    expect(queuedList.text()).toContain('排队问')
+    expect(queuedList.find('[data-testid="goal-chat-queued"]').exists()).toBe(true)
+
+    onEvent!({ type: 'done', message: { id: 9, role: 'assistant', content: '结束', tools: [], created_at: '2026-12-23 11:00:07' } })
+    stream.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
+})

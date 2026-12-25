@@ -226,7 +226,7 @@ class ChatRuntimeHub:
                     rt.publish(ev)
             except Exception as exc:  # noqa: BLE001
                 log.exception("chat turn %s failed", rt.key)
-                rt.publish({"type": "error", "error": f"内部错误：{exc}"})
+                rt.publish({"type": "error", "error": _turn_error_text(exc)})
             leftovers = rt.claim_done_with_ids()
             if not leftovers:
                 return
@@ -302,6 +302,18 @@ def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None
 
 
 # ---------- SSE ----------
+def _turn_error_text(exc: Exception) -> str:
+    """把回合内异常转成给用户看的文案：SQLite 写锁超时给出可操作提示，其余保持「内部错误：…」。"""
+    msg = str(exc)
+    low = msg.lower()
+    if "database is locked" in low or "database is busy" in low:
+        return (
+            "数据库繁忙（SQLite 写锁等待超时），本次操作未完成，请稍后重试；"
+            "如果多人同时使用或写入频繁，建议改用 PostgreSQL（设置 ORBIT_DATABASE_URL）。"
+        )
+    return f"内部错误：{msg}"
+
+
 def sse_format(ev: dict) -> str:
     return "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
 
@@ -401,7 +413,7 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
             edit_message_id=edit_message_id,
         )
     except Exception as exc:  # noqa: BLE001
-        yield {"type": "error", "error": f"内部错误：{exc}"}
+        yield {"type": "error", "error": _turn_error_text(exc)}
         return
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
@@ -433,9 +445,9 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
         except Exception as exc:  # noqa: BLE001
             _notify_dialog_issue(app_state, "draft", error=str(exc), draft_id=ctx["draft_id"])
             db2.rollback()
-            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.record({"type": "error", "error": _turn_error_text(exc)})
             rec.finish("error")
-            yield {"type": "error", "error": f"内部错误：{exc}"}
+            yield {"type": "error", "error": _turn_error_text(exc)}
             return
         db2.commit()
         rec.finish()
@@ -467,7 +479,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             )
         except Exception as exc:  # noqa: BLE001
             coord_svc._pending_remove(goal_id, tokens)
-            yield {"type": "error", "error": f"内部错误：{exc}"}
+            yield {"type": "error", "error": _turn_error_text(exc)}
             return
         if tokens:
             coord_svc._pending_remove(goal_id, tokens)
@@ -534,9 +546,9 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             _notify_dialog_issue(app_state, "coordinator", error=str(exc), goal_id=goal_id)
             db2.rollback()
             coord_svc._pending_remove(goal_id, tokens)
-            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.record({"type": "error", "error": _turn_error_text(exc)})
             rec.finish("error")
-            yield {"type": "error", "error": f"内部错误：{exc}"}
+            yield {"type": "error", "error": _turn_error_text(exc)}
             return
         rec.finish()
 
@@ -571,7 +583,7 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             )
         except Exception as exc:  # noqa: BLE001
             director_chat._pending_remove(project_id, tokens)
-            yield {"type": "error", "error": f"内部错误：{exc}"}
+            yield {"type": "error", "error": _turn_error_text(exc)}
             return
         if tokens:
             director_chat._pending_remove(project_id, tokens)
@@ -636,9 +648,9 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             _notify_dialog_issue(app_state, "director", error=str(exc), project_id=project_id)
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
-            rec.record({"type": "error", "error": f"内部错误：{exc}"})
+            rec.record({"type": "error", "error": _turn_error_text(exc)})
             rec.finish("error")
-            yield {"type": "error", "error": f"内部错误：{exc}"}
+            yield {"type": "error", "error": _turn_error_text(exc)}
             return
         rec.finish()
 

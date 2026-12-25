@@ -1035,7 +1035,8 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             goal.state = "干预中"
         slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(sorted({e.slot for e in targets}))
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
-        fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+        if payload.get("refill", False):
+            fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
         if guide:
@@ -1053,6 +1054,13 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
         goal.held = sorted(held)
         goal.state = "干预中"
         _log(goal, f"人工干预 · 全部停止并锁定 {len(running)} 个实验 · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
+    if settings is not None and goal.state == "研究中":
+        # 停止实验也进入协调者总结窗口：先禁止自动补位，等协调者处理中断通知、总结完再恢复。
+        try:
+            from app.services import sim as sim_svc
+            sim_svc.arm_dispatch_hold(db, goal, settings)
+        except Exception:  # noqa: BLE001 总结窗口失败不能影响停止本身
+            log.warning("arm dispatch hold after intervene %s failed", action, exc_info=True)
     db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action=f"goal.intervene.{action}", detail={"goal_id": goal.id, "held": goal.held, "guide": goal.guide}))
     db.commit()
     if action == "halt_all":

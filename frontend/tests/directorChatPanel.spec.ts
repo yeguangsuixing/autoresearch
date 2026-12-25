@@ -1010,4 +1010,85 @@ describe('DirectorChatPanel 片段顺序与每段时间', () => {
     expect(msg.find('[data-testid="director-chat-content-time"]').text()).toBe('2026-12-23 12:34:56')
     wrapper.unmount()
   })
+
+  it('历史里的排队消息显示在助手回复之后、流式块之后，且按创建时间排列', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      history({
+        messages: [
+          { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
+          { id: 2, role: 'assistant', content: '专家回复', tools: [], created_at: '2026-12-23 10:05:00' },
+          { id: 4, role: 'user', content: '晚到的排队乙', tools: [], status: 'queued', created_at: '2026-12-23 10:04:30' },
+          { id: 3, role: 'user', content: '早到的排队甲', tools: [], status: 'queued', created_at: '2026-12-23 10:04:00' },
+        ],
+      }),
+    )
+    const wrapper = mountPanel(7)
+    await flushPromises()
+
+    const thread = wrapper.find('[data-testid="director-chat-thread"]')
+    const order = Array.from(
+      thread.element.querySelectorAll('[data-testid="director-chat-msg"], [data-testid="director-chat-queued-list"]'),
+    ).map((el) => el.getAttribute('data-testid'))
+    expect(order).toEqual([
+      'director-chat-msg',
+      'director-chat-msg',
+      'director-chat-queued-list',
+      'director-chat-msg',
+      'director-chat-msg',
+    ])
+
+    const queuedList = wrapper.find('[data-testid="director-chat-queued-list"]')
+    expect(queuedList.exists()).toBe(true)
+    const queued = queuedList.findAll('[data-testid="director-chat-msg"]')
+    expect(queued).toHaveLength(2)
+    expect(queued[0].text()).toContain('早到的排队甲')
+    expect(queued[1].text()).toContain('晚到的排队乙')
+    expect(queued[0].find('[data-testid="director-chat-queued"]').text()).toBe('排队中')
+    expect(queued[0].find('[data-testid="director-chat-msg-time"]').text()).toBe('2026-12-23 10:04:00')
+
+    // 时间线里只保留非排队消息，顺序不变
+    const plain = wrapper.findAll('[data-testid="director-chat-msg"]')
+    expect(plain[0].text()).toContain('第一问')
+    expect(plain[1].text()).toContain('专家回复')
+    wrapper.unmount()
+  })
+
+  it('生成中排队的消息显示在流式生成块之后', async () => {
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(api.get).mockResolvedValue(history({ messages: [] }))
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+
+    const wrapper = mountPanel(7)
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('第一问')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="director-chat-input"]').setValue('第二问（排队）')
+    await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
+    await flushPromises()
+
+    const thread = wrapper.find('[data-testid="director-chat-thread"]')
+    const order = Array.from(
+      thread.element.querySelectorAll(
+        '[data-testid="director-chat-msg"], [data-testid="director-chat-streaming"], [data-testid="director-chat-queued-list"]',
+      ),
+    ).map((el) => el.getAttribute('data-testid'))
+    expect(order).toEqual([
+      'director-chat-msg',
+      'director-chat-streaming',
+      'director-chat-queued-list',
+      'director-chat-msg',
+    ])
+    expect(wrapper.find('[data-testid="director-chat-queued-list"]').text()).toContain('第二问（排队）')
+
+    onEvent!({ type: 'done', message: { id: 31, role: 'assistant', content: '已处理', tools: [], created_at: '2026-12-23 10:31:00' } })
+    stream.resolve()
+    await flushPromises()
+    wrapper.unmount()
+  })
 })

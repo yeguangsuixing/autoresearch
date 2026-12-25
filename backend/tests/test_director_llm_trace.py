@@ -15,8 +15,7 @@ from app.models import (
     ProjectStrategy,
     User,
 )
-from app.services import chat_runtime
-from app.services import llm_trace
+from app.services import chat_runtime, llm_trace
 from app.services import research_director_chat as director_chat
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool, chat_body

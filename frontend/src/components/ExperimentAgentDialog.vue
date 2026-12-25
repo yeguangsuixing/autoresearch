@@ -1490,6 +1490,12 @@ const timeline = computed<TimelineItem[]>(() => {
       out.push({ kind: ev.type, key: `ev-${baseKey}`, ev })
     }
   })
+  // 尚未发送的排队用户消息固定排在时间线末尾（对话最底部），避免被后续 status/工具事件挤到中间
+  const queuedUsers = out.filter((item) => item.kind === 'user' && item.ev.status === 'queued')
+  if (queuedUsers.length) {
+    const rest = out.filter((item) => !(item.kind === 'user' && item.ev.status === 'queued'))
+    return [...rest, ...queuedUsers]
+  }
   return out
 })
 

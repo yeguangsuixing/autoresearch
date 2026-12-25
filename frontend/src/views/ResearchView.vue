@@ -517,6 +517,25 @@
             </template>
             <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
           </div>
+          <!-- 排队中的用户消息：始终位于所有历史消息与流式块之后，紧贴输入框上方的对话最底部 -->
+          <div v-if="chatQueuedMessages.length" class="goal-chat-queued-list" data-testid="goal-chat-queued-list">
+            <div
+              v-for="item in chatQueuedMessages"
+              :key="item.key"
+              class="turn-queued"
+              :class="{
+                'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
+                'chat-search-current': chatSearchCurrentMessageIndex === item.index,
+              }"
+              :data-chat-index="item.index"
+              data-testid="goal-chat-msg"
+            >
+              <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+                <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
+              </div>
+              <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
+            </div>
+          </div>
         </div>
         <button v-if="!followChat" class="small" @click="followChat = true; scrollChat()">回到最新消息 ↓</button>
         <div
@@ -1988,10 +2007,12 @@ type ChatTimelineEntry =
   | { kind: 'msg'; key: string; ts: number; msg: ChatMessage; index: number }
   | { kind: 'event'; key: string; ts: number; event: CoordinatorNotice }
 
-/** 对话消息与平台事件按时间升序合并展示；无法解析时间的条目排在末尾，同时间保持原有相对顺序 */
+/** 对话消息与平台事件按时间升序合并展示；无法解析时间的条目排在末尾，同时间保持原有相对顺序。排队中的用户消息不进入时间线，统一放在底部排队区 */
 const chatTimeline = computed<ChatTimelineEntry[]>(() => {
   const items: { entry: ChatTimelineEntry; idx: number }[] = []
   chatMessages.value.forEach((m, i) => {
+    // 尚未发送的排队消息固定显示在对话框最底部（流式块之后），不参与历史时间排序
+    if (msgQueued(m)) return
     items.push({
       entry: { kind: 'msg', key: 'msg-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m, index: i },
       idx: items.length,
@@ -2001,6 +2022,27 @@ const chatTimeline = computed<ChatTimelineEntry[]>(() => {
     items.push({
       entry: { kind: 'event', key: 'event-' + (e.id ?? 'local-' + i), ts: chatTimeMs(e.created_at), event: e },
       idx: items.length,
+    })
+  })
+  items.sort((a, b) => {
+    if (a.entry.ts === b.entry.ts) return a.idx - b.idx
+    if (a.entry.ts === Number.POSITIVE_INFINITY) return 1
+    if (b.entry.ts === Number.POSITIVE_INFINITY) return -1
+    return a.entry.ts - b.entry.ts
+  })
+  return items.map((x) => x.entry)
+})
+
+type ChatMsgTimelineEntry = Extract<ChatTimelineEntry, { kind: 'msg' }>
+
+/** 排队中的用户消息：统一显示在对话最底部（所有历史消息与流式块之后），多条按创建时间升序 */
+const chatQueuedMessages = computed<ChatMsgTimelineEntry[]>(() => {
+  const items: { entry: ChatMsgTimelineEntry; idx: number }[] = []
+  chatMessages.value.forEach((m, i) => {
+    if (!msgQueued(m)) return
+    items.push({
+      entry: { kind: 'msg', key: 'queued-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m, index: i },
+      idx: i,
     })
   })
   items.sort((a, b) => {
