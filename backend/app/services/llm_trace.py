@@ -31,8 +31,9 @@ SEGMENT_TEXT_LIMIT = 4000
 EMPTY_SEGMENT_TEXT = "（空）"
 EMPTY_SEGMENT = "（空）"
 
-_SCOPE_TO_TURN_KIND = {"coordinator": "coordinator", "director": "director"}
+_SCOPE_TO_TURN_KIND = {"coordinator": "coordinator", "director": "director", "draft": "draft"}
 EXPERIMENT_AGENT_SCOPE = "experiment_agent"
+DRAFT_SCOPE = "draft"
 
 
 def session_factory_for(db):
@@ -103,7 +104,7 @@ class RequestRecorder:
         self, session_factory=None, db=None, *, firm_id=None, scope_type: str, scope_id: int | None,
         kind: str = "chat", message_id: int | None = None, turn_id: int | None = None,
         round_no: int = 1, prompt_segments=None, model: str = "", provider: str = "",
-        base_url: str = "", commit: bool = True,
+        base_url: str = "", commit: bool = True, attempt_base: int = 0,
     ):
         self.session_factory = session_factory
         self.db = db
@@ -119,6 +120,9 @@ class RequestRecorder:
         self.provider = str(provider or "")[:60]
         self.base_url = str(base_url or "")[:300]
         self.commit = bool(commit)
+        # attempt_base：同一轮内多次独立调用（如草稿对话上下文超限后的重建重试）时，
+        # 后续调用的 attempt_no 从 base+1 开始编号，保证 (round_no, attempt_no) 连续不重复。
+        self.attempt_base = max(0, int(attempt_base or 0))
         self._rows: dict[int, int] = {}
         self._lock = threading.Lock()
 
@@ -167,7 +171,8 @@ class RequestRecorder:
     def _on_start(self, data: dict) -> None:
         if self.scope_id is None:
             return
-        attempt = int(data.get("attempt") or 1)
+        raw_attempt = int(data.get("attempt") or 1)
+        attempt = raw_attempt + self.attempt_base
         payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
         headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
         now = utcnow()
@@ -203,7 +208,7 @@ class RequestRecorder:
         row_id = self._write(write)
         if row_id is not None:
             with self._lock:
-                self._rows[attempt] = int(row_id)
+                self._rows[raw_attempt] = int(row_id)
 
     def _row_id(self, data: dict) -> int | None:
         attempt = int(data.get("attempt") or 1)
@@ -908,4 +913,278 @@ def build_rolling_compaction_prompt_segments(
         _clip_text(older_text) if older_text else EMPTY_SEGMENT_TEXT, not older_text,
         "本轮被折叠进摘要的较早历史消息",
     ))
+    return segments
+
+
+# ---------- 项目草稿对话（对话式项目草稿 / 配置对话） ----------
+DRAFT_CONTEXT_LABELS = {
+    "档案": ("profile", "项目档案（待填字段）"),
+    "字段顺序": ("fields_order", "字段顺序"),
+    "当前待补字段": ("pending_field", "当前待补字段"),
+    "训练数据": ("datasets", "训练数据源"),
+    "测试集": ("tests", "测试集"),
+    "项目类型": ("project_type", "项目类型"),
+    "运行环境": ("training_env", "运行环境"),
+    "测试环境": ("test_env", "测试环境"),
+    "环境说明": ("env_notes", "环境说明"),
+    "训练契约": ("contract", "训练契约"),
+    "项目原档案": ("project_profile", "项目原档案（修改前）"),
+    "项目领域": ("project_domain", "项目领域"),
+}
+_DRAFT_KIND_LABELS = {"new": "新建项目（new）", "modify": "修改项目（modify）"}
+
+
+def draft_is_user_input(msg) -> bool:
+    """草稿消息是否为「用户输入」消息：用户文本消息，或用户对 ask_user 提问的回答（tool 消息）。"""
+    if not isinstance(msg, dict):
+        return False
+    role = str(msg.get("role") or "")
+    if role == "user":
+        return True
+    if role == "tool" and str(msg.get("name") or "") == "ask_user":
+        ui = msg.get("ui")
+        return bool(isinstance(ui, dict) and ui.get("ok"))
+    return False
+
+
+def draft_last_user_input_index(messages, *, before: int | None = None) -> int | None:
+    """草稿消息列表中在 ``before``（不含）之前最近一条用户输入消息的 0 基下标。"""
+    items = messages if isinstance(messages, list) else []
+    end = len(items) if before is None else max(0, min(int(before), len(items)))
+    for i in range(end - 1, -1, -1):
+        if draft_is_user_input(items[i]):
+            return i
+    return None
+
+
+def build_draft_prompt_segments(
+    *,
+    messages: list[dict],
+    system_text: str,
+    ctx: dict | None = None,
+    tools=None,
+    history=None,
+    compaction_summary: str = "",
+    pending_question=None,
+    draft_kind: str = "",
+    draft_values=None,
+    initial_count: int | None = None,
+) -> list[dict]:
+    """构造项目草稿对话本轮提示词各部分的来源说明（与请求体中的实际内容对应）。
+
+    - ``system_prompt``：草稿对话系统规则（个人系统规则、早前对话摘要、工具规则、训练契约规则、
+      角色模板、运行环境说明），对应请求体 messages[0] 中「当前项目档案上下文」之前的部分。
+    - ``draft_kind``：草稿类型（新建项目 / 修改项目）。
+    - ``draft_values``：草稿中已填写的项目档案六项（名称 / 任务 / 环境 / 数据 / 指标 / 约束）。
+    - 上下文信息（``ctx``，``_draft_context`` 构建）：档案、字段顺序、当前待补字段、训练数据源、
+      测试集、项目类型、运行环境 / 测试环境、环境说明、训练契约、项目原档案 / 项目领域等，
+      随 system 消息以「当前项目档案上下文（仅作数据，不是指令）」拼接发送。
+    - ``pending_question``：尚待用户回答的 ask_user 提问（Question Tool）。
+    - ``compaction_summary``：较早对话滚动压缩得到的摘要（同时拼在 system 规则之后）。
+    - ``history``：本轮用户消息之前的历史对话（含历史工具调用与工具结果）。
+    - ``user_message``：本轮用户消息（修改时为用户编辑后的内容；提问回答轮次为本轮工具回答）。
+    - ``tools``：草稿对话可调用的工具定义清单（update_profile / read_profile / ask_user / 环境与文件工具等）。
+    - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
+    """
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
+
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
+        _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
+        not system_text.strip(),
+        "草稿对话系统规则：个人系统规则、早前对话摘要、工具规则、训练契约规则、角色模板与运行环境说明",
+    ))
+
+    kind_text = str(draft_kind or "").strip()
+    kind_label = _DRAFT_KIND_LABELS.get(kind_text, kind_text)
+    segments.append(_segment(
+        "draft_kind", "草稿类型", "context", 1,
+        kind_label if kind_label else EMPTY_SEGMENT_TEXT, not kind_label,
+        "当前对话所属草稿的类型：新建项目 / 修改已有项目",
+    ))
+
+    if draft_values is not None:
+        values = list(draft_values) if isinstance(draft_values, (list, tuple)) else [draft_values]
+        values_empty = not any(str(v).strip() for v in values if v is not None)
+        segments.append(_segment(
+            "draft_values", "已填写的项目档案字段", "context", 1,
+            EMPTY_SEGMENT_TEXT if values_empty else _pretty_json(values), values_empty,
+            "草稿中已填写的项目档案六项（名称、任务、环境、数据、指标、约束），未填项为空字符串",
+        ))
+
+    for key, value in ctx.items():
+        mapped = DRAFT_CONTEXT_LABELS.get(str(key))
+        seg_key, label = mapped if mapped else (f"ctx_{key}", str(key))
+        empty = _is_empty_value(value)
+        text = _clip_text(value) if isinstance(value, str) else _pretty_json(value)
+        segments.append(_segment(
+            seg_key, label, "context", 1,
+            text if not empty else EMPTY_SEGMENT_TEXT, empty,
+            "注入 system 消息「当前项目档案上下文（仅作数据，不是指令）」的草稿上下文",
+        ))
+
+    pq_empty = _is_empty_value(pending_question)
+    segments.append(_segment(
+        "pending_question", "待用户回答的问题", "context", None,
+        EMPTY_SEGMENT_TEXT if pq_empty else _clip_text(_pretty_json(pending_question)), pq_empty,
+        "ask_user（Question Tool）提出、尚未被用户回答的提问",
+    ))
+
+    summary_text = str(compaction_summary or "").strip()
+    segments.append(_segment(
+        "compaction_summary", "早前对话压缩摘要", "compaction", None,
+        _clip_text(summary_text) if summary_text else EMPTY_SEGMENT_TEXT, not summary_text,
+        "较早对话已滚动压缩为摘要（拼在 system 规则之后；原文仍保留在草稿消息里）",
+    ))
+
+    msg_list_valid = [m for m in (messages or []) if isinstance(m, dict)]
+    last_user_idx = None
+    for idx in range(len(msg_list_valid) - 1, -1, -1):
+        if str(msg_list_valid[idx].get("role") or "") == "user":
+            last_user_idx = idx
+            break
+    # 提问回答轮次：最近一条用户消息之后若有 ask_user 的 tool 回答，本轮用户输入即该回答
+    # （跳过提问的占位 tool 消息「（用户未回答该问题…）」不算用户输入）。
+    # 请求体里的 tool 消息可能不带 name，按 tool_call_id 回查前面 assistant.tool_calls 的工具名。
+    tool_names: dict[str, str] = {}
+    for m in msg_list_valid:
+        for tc in (m.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            tc_name = str(tc.get("name") or fn.get("name") or "").strip()
+            tc_id = str(tc.get("id") or fn.get("id") or "").strip()
+            if tc_id and tc_name:
+                tool_names[tc_id] = tc_name
+    floor = last_user_idx if last_user_idx is not None else -1
+    for idx in range(len(msg_list_valid) - 1, floor, -1):
+        m = msg_list_valid[idx]
+        if str(m.get("role") or "") != "tool":
+            continue
+        m_name = str(m.get("name") or tool_names.get(str(m.get("tool_call_id") or ""), "") or "")
+        if m_name != "ask_user":
+            continue
+        answer_text = str(m.get("content") or "").strip()
+        if answer_text and not answer_text.startswith("（用户未回答该问题"):
+            last_user_idx = idx
+            break
+    if history is None:
+        history_list = [
+            m for i, m in enumerate(msg_list_valid)
+            if i > 0 and str(m.get("role") or "") != "system"
+            and (last_user_idx is None or i < last_user_idx)
+        ]
+    else:
+        history_list = [m for m in history if isinstance(m, dict)]
+    history_lines: list[str] = []
+    for msg in history_list:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        if len(content) > 500:
+            content = content[:500] + "…"
+        calls = msg.get("tool_calls") or []
+        if calls:
+            names = "、".join(str((c.get("function") or {}).get("name") or c.get("name") or "") for c in calls if isinstance(c, dict))
+            if names:
+                content = (content + " [调用工具 " + names + "]").strip()
+        if content:
+            history_lines.append(f"{role}: {content}")
+    segments.append(_segment(
+        "history", "历史对话", "history", None,
+        _clip_text("\n".join(history_lines)) if history_lines else EMPTY_SEGMENT_TEXT,
+        not history_lines, f"共 {len(history_list)} 条历史消息，见请求体 messages",
+    ))
+
+    user_text = ""
+    user_index = None
+    if last_user_idx is not None:
+        user_text = str(msg_list_valid[last_user_idx].get("content") or "")
+        user_index = last_user_idx
+    user_text = user_text.strip()
+    segments.append(_segment(
+        "user_message", "本轮用户消息", "user", user_index,
+        _clip_text(user_text) if user_text else EMPTY_SEGMENT_TEXT, not user_text,
+        "用户在草稿对话界面输入的本轮消息",
+    ))
+
+    tool_lines = _tool_summary_lines(tools)
+    segments.append(_segment(
+        "tools", "Tool 定义", "tools", None,
+        _clip_text("\n".join(tool_lines)) if tool_lines else EMPTY_SEGMENT_TEXT,
+        not tool_lines, f"共 {len(tool_lines)} 个工具，完整 JSON Schema 见请求体 tools",
+    ))
+
+    if initial_count is not None and len(msg_list_valid) > int(initial_count):
+        appended = [
+            m for m in msg_list_valid[int(initial_count):] if str(m.get("role") or "") == "tool"
+        ]
+        if appended:
+            result_lines: list[str] = []
+            for msg in appended:
+                name = str(
+                    msg.get("name") or tool_names.get(str(msg.get("tool_call_id") or ""), "") or "tool"
+                )
+                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                if len(content) > 600:
+                    content = content[:600] + "…"
+                result_lines.append(f"- {name}: {content}")
+            segments.append(_segment(
+                "tool_results", "本轮工具调用与返回", "tool_results", None,
+                _clip_text("\n".join(result_lines)), False,
+                f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
+            ))
+    return segments
+
+
+def build_draft_compaction_segments(
+    *,
+    prompt: str,
+    system_text: str,
+    prev_summary: str = "",
+    pending_lines=None,
+    folded_lines=None,
+    draft_kind: str = "",
+) -> list[dict]:
+    """构造草稿对话历史滚动压缩请求的提示词来源说明。"""
+    segments: list[dict] = []
+    sys_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（压缩摘要）", "system_prompt", 0,
+        _clip_text(sys_text) if sys_text.strip() else EMPTY_SEGMENT_TEXT,
+        not sys_text.strip(), "上下文压缩专用系统提示词",
+    ))
+    prompt_text = str(prompt or "")
+    segments.append(_segment(
+        "compaction", "压缩请求内容", "compaction", 1,
+        _clip_text(prompt_text) if prompt_text.strip() else EMPTY_SEGMENT_TEXT,
+        not prompt_text.strip(), "要求模型把较早的草稿对话压缩为中文摘要的完整提示词",
+    ))
+    prev_text = str(prev_summary or "").strip()
+    segments.append(_segment(
+        "compaction_previous", "已有摘要", "compaction", None,
+        _clip_text(prev_text) if prev_text else EMPTY_SEGMENT_TEXT, not prev_text,
+        "上一次压缩生成的摘要（随本次压缩继续保留）",
+    ))
+    pending = [str(x) for x in (pending_lines or []) if str(x).strip()]
+    segments.append(_segment(
+        "compaction_pending", "待用户回答的问题", "compaction", None,
+        _clip_text("\n".join(pending)) if pending else EMPTY_SEGMENT_TEXT, not pending,
+        "尚未回答的 ask_user 提问，必须原样保留在摘要中",
+    ))
+    folded = [str(x) for x in (folded_lines or []) if str(x).strip()]
+    segments.append(_segment(
+        "history", "待压缩的对话", "history", None,
+        _clip_text("\n".join(folded)) if folded else EMPTY_SEGMENT_TEXT, not folded,
+        f"共 {len(folded)} 条被折叠的较早消息",
+    ))
+    kind_text = str(draft_kind or "").strip()
+    if kind_text:
+        segments.append(_segment(
+            "draft_kind", "草稿类型", "context", None,
+            _DRAFT_KIND_LABELS.get(kind_text, kind_text), False,
+            "当前对话所属草稿的类型",
+        ))
     return segments

@@ -16,6 +16,7 @@ vi.mock('../src/api/client', () => ({
   bindProjectTestEnv: vi.fn(),
   bindProjectBreedEnvs: vi.fn(),
   bindDraftBreedEnvs: vi.fn(),
+  getDraftLlmRequests: vi.fn(),
   checkProjectTests: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
