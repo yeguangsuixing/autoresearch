@@ -236,7 +236,6 @@ describe('ReportDrawer 章节 Markdown 与右侧目录', () => {
         author: 'coordinator',
         blocks: [
           { type: 'md', title: '人工指导', text: '**优先**保证误唤醒不超标，参考 `config.yaml`' },
-          { type: 'md', title: '目标说明（brief）', text: '- 目标一\n- 目标二' },
         ],
       },
       { key: 'plan', title: '四、实验方案与具体改动', author: 'executor', blocks: [{ type: 'p', text: '方案' }] },
@@ -262,13 +261,12 @@ describe('ReportDrawer 章节 Markdown 与右侧目录', () => {
     vi.mocked(api.del).mockReset()
   })
 
-  it('人工指导与 brief 按 Markdown 渲染', async () => {
+  it('人工指导按 Markdown 渲染', async () => {
     const wrapper = mountRich()
     await flushPromises()
     const html = wrapper.html()
     expect(html).toContain('<strong>优先</strong>')
     expect(html).toContain('<code>config.yaml</code>')
-    expect(html).toContain('<li>目标一</li>')
     expect(wrapper.text()).not.toContain('**优先**')
   })
 

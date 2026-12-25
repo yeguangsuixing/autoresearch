@@ -446,12 +446,11 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
     assert "误唤醒测试集B 误唤醒次数 ≤ 5" in sec3
     assert "唤醒测试集A（唤醒测试集）" in sec3 and "误唤醒测试集B（误唤醒测试集）" in sec3
     assert "优先保证误唤醒不超标" in sec3
-    assert "目标 brief：在保持误唤醒受控的前提下提高唤醒率" in sec3
     md_blocks = [
         b for s in report["sections"] if s["key"] == "hypothesis" for b in s["blocks"] if b["type"] == "md"
     ]
     titles = {b.get("title") for b in md_blocks}
-    assert {"人工指导", "目标说明（brief）"} <= titles, md_blocks
+    assert {"人工指导"} <= titles, md_blocks
     # 本轮假设同样按 Markdown 渲染（保留原文，不在块内拼前缀）
     assert "本轮假设（协调者派发记录）" in titles, md_blocks
     hyp_md = next(b for b in md_blocks if b.get("title") == "本轮假设（协调者派发记录）")

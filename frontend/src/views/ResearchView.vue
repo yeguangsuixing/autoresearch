@@ -836,28 +836,6 @@
         <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
           尚未生成本目标研究战略。模型训练专家会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
         </p>
-        <div
-          v-if="goal.mine && briefState !== 'idle'"
-          class="brief-status"
-          :class="{ error: briefState === 'error' }"
-          data-testid="goal-brief-status"
-          aria-live="polite"
-        >
-          <template v-if="briefState === 'running'">
-            <span class="dot-pulse" />
-            <span>目标简报生成中… {{ briefElapsed }}s</span>
-          </template>
-          <template v-else>
-            <span role="alert">目标简报生成失败：{{ briefError || '未知错误' }}</span>
-            <button class="small" data-testid="goal-brief-retry" :disabled="briefRetrying" @click="retryBrief">
-              {{ briefRetrying ? '提交中…' : '重试生成简报' }}
-            </button>
-          </template>
-        </div>
-        <details v-if="goal.prompt_snapshot && goal.mine" style="margin-top: 6px">
-          <summary>目标 Prompt 快照</summary>
-          <pre class="plain" data-testid="goal-prompt">{{ goal.prompt_snapshot }}</pre>
-        </details>
     </section>
 
     <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
@@ -1190,7 +1168,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorSummary, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import type { ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
@@ -2026,14 +2004,6 @@ let strategyReqSeq = 0
 let strategyReqInFlightKey = ''
 /** 战略任务状态轮询在飞保护：慢响应时跳过下一次定时查询 */
 let strategyPollInFlight = false
-/* 目标简报后台生成状态：idle 不显示 / running 生成中 / error 失败可重试 */
-const BRIEF_POLL_MS = 3000
-const briefState = ref<'idle' | 'running' | 'error'>('idle')
-const briefElapsed = ref(0)
-const briefError = ref('')
-const briefRetrying = ref(false)
-let briefTimer: number | undefined
-let briefPollFailures = 0
 const experience = ref<any | null>(null)
 const graphRef = ref<InstanceType<typeof GraphView> | null>(null)
 const selectedNode = ref<GraphNode | null>(null)
@@ -2992,11 +2962,6 @@ async function init() {
   strategyReqSeq += 1
   strategyReqInFlightKey = ''
   stopStrategyPolling()
-  briefState.value = 'idle'
-  briefError.value = ''
-  briefElapsed.value = 0
-  briefPollFailures = 0
-  stopBriefPolling()
   projectDetail.value = null
   projectBaseMetrics.value = null
   chatReconnectAbort?.abort()
@@ -3056,7 +3021,6 @@ async function init() {
   }
   void loadStrategy()
   void loadChat({ force: true })
-  void checkBriefStatus(true)
   await loadGraph()
   void loadProjectMode()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
@@ -3198,93 +3162,6 @@ async function pollStrategyStatus() {
   }
 }
 
-/* ---------- 目标简报后台生成：初始查询 + 3 秒轮询 + 失败重试 ---------- */
-
-function stopBriefPolling() {
-  if (briefTimer) {
-    window.clearTimeout(briefTimer)
-    briefTimer = undefined
-  }
-}
-
-function applyBriefStatus(st: GoalBriefStatus) {
-  briefPollFailures = 0
-  if (st && st.running) {
-    briefState.value = 'running'
-    briefError.value = ''
-    briefElapsed.value = Math.max(0, Math.round(Number(st.elapsed_seconds) || 0))
-    return
-  }
-  if (st && st.error) {
-    briefState.value = 'error'
-    briefError.value = String(st.error)
-    return
-  }
-  briefState.value = 'idle'
-  briefError.value = ''
-}
-
-/** running 时每 3 秒轮询；完成后刷新目标，让 prompt_snapshot 中的简报内容出现 */
-async function checkBriefStatus(initial = false) {
-  const g = goal.value
-  if (!g || !g.mine) return
-  const gid = g.id
-  stopBriefPolling()
-  try {
-    const st = await api.get<GoalBriefStatus>(`/goals/${gid}/brief/status`)
-    if (goal.value?.id !== gid) return
-    const wasRunning = briefState.value === 'running'
-    applyBriefStatus(st)
-    if (st && st.running) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    if (st && !st.error && !initial && wasRunning) {
-      await loadGoal()
-      ElMessage.success('目标简报已生成')
-    }
-  } catch (e) {
-    if (goal.value?.id !== gid) return
-    // 首次查询失败视为没有简报任务，不打扰用户；轮询偶发失败先重试，连续 3 次再提示
-    if (initial || briefState.value !== 'running') return
-    briefPollFailures += 1
-    if (briefPollFailures < 3) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    briefState.value = 'error'
-    briefError.value = errText(e)
-  }
-}
-
-async function retryBrief() {
-  const g = goal.value
-  if (!g || briefRetrying.value) return
-  const gid = g.id
-  briefRetrying.value = true
-  briefError.value = ''
-  briefPollFailures = 0
-  stopBriefPolling()
-  briefState.value = 'running'
-  briefElapsed.value = 0
-  try {
-    const st = await api.post<GoalBriefStatus>(`/goals/${gid}/brief/generate`, {})
-    if (goal.value?.id !== gid) return
-    applyBriefStatus(st)
-    if (st && st.running) {
-      briefTimer = window.setTimeout(() => void checkBriefStatus(), BRIEF_POLL_MS)
-      return
-    }
-    await loadGoal()
-    if (!st || !st.error) ElMessage.success('目标简报已生成')
-  } catch (e) {
-    if (goal.value?.id !== gid) return
-    briefState.value = 'error'
-    briefError.value = errText(e)
-  } finally {
-    briefRetrying.value = false
-  }
-}
 
 function isStrategyConfigError(e: any): boolean {
   if (!e) return false
@@ -3516,7 +3393,6 @@ onBeforeUnmount(() => {
   stopSubagentListTimer()
   subagentListSeq += 1
   stopStrategyPolling()
-  stopBriefPolling()
   if (timer) window.clearInterval(timer)
   if (chatTimer) window.clearInterval(chatTimer)
   if (chatRefreshTimer) window.clearInterval(chatRefreshTimer)
@@ -3885,24 +3761,6 @@ async function confirmTerminate() {
     padding: 6px 6px;
     font-size: 12px;
   }
-}
-.brief-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 6px 0;
-  padding: 6px 10px;
-  border: 1px solid #d9e5f4;
-  border-radius: 9px;
-  background: #f7fbff;
-  font-size: 12px;
-  color: #1c4fb8;
-}
-.brief-status.error {
-  border-color: #f3c9c4;
-  background: #fff4f3;
-  color: #b0322c;
 }
 .chip-actions {
   margin-top: 4px;
