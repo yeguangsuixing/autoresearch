@@ -2308,7 +2308,7 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
 
 
 def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
-    """有 trace 时报告第四部分：只给改动概况与审阅入口，具体文件与 diff 在变更审阅里看。"""
+    """有 trace 时报告第四部分：只给改动概况与审阅入口；命令明细在实验 Agent 记录中查看，不重复列在报告里。"""
     blocks: list[dict] = [{
         "type": "p",
         "text": (
@@ -2324,17 +2324,12 @@ def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
         parts.append(f"{len(failed)} 项失败")
     if commands:
         parts.append(f"执行 {len(commands)} 条命令")
+    hint = "，命令明细见实验 Agent 记录" if commands else ""
     blocks.append({
         "type": "p",
-        "text": "；".join(parts) + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
+        "text": "；".join(parts) + hint + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
     })
     blocks.append({"type": "review", "text": "逐文件改动、diff 与审阅入口"})
-    if commands:
-        cmd_lines = [
-            f"$ {c.get('command') or ''}" + ("" if c.get("ok") else "（失败）")
-            for c in commands
-        ]
-        blocks.append({"type": "log", "title": "执行过的命令（run_bash）", "lines": cmd_lines})
     return blocks
 
 

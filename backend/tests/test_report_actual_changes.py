@@ -103,11 +103,12 @@ def test_report_plan_uses_actual_tool_changes(client, h_admin1, app):
     assert "逐文件改动" in review["text"]
     # 变更明细不再出现在报告区块里（Prompt 快照本身不含 diff 行）
     assert not any("lr: 0.001" in str(b.get("lines") or []) for b in blocks)
-    # 真实命令（失败标记）
-    log = next(b for b in blocks if b["type"] == "log")
-    assert log["title"] == "执行过的命令（run_bash）"
-    assert "$ python -m py_compile orbit_metrics.py" in log["lines"]
-    assert "$ ls missing_dir（失败）" in log["lines"]
+    # 命令列表不再出现在报告里（避免与实验 Agent 记录重复），只保留数量与去向提示
+    assert not any(b["type"] == "log" for b in blocks)
+    assert "执行 2 条命令" in summary_p["text"]
+    assert "命令明细见实验 Agent 记录" in summary_p["text"]
+    assert "python -m py_compile" not in text
+    assert "ls missing_dir" not in text
     # workspace_note / 会话总结仍以 prompt block 出现
     prompt = next(b for b in blocks if b["type"] == "prompt" and b["title"] == SUMMARY_TITLE)
     assert prompt["text"] == "已修改 config.yaml 并新建 orbit_metrics.py。"
