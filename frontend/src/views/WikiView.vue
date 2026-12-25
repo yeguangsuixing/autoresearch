@@ -5,6 +5,7 @@
         <h1>接入文档</h1>
         <p class="muted">
           把 Orbit 的通知接到你的 IM、工单系统或自动化平台。站内铃铛始终可用，Webhook 是可选的外发通道。
+          页面末尾还包含数据库（PostgreSQL）的切换、迁移与回退说明。
         </p>
       </div>
       <nav class="wiki-toc" aria-label="本页目录">
@@ -13,6 +14,7 @@
         <a href="#status">状态与测试</a>
         <a href="#troubleshooting">排错</a>
         <a href="#notifications-api">站内通知 API</a>
+        <a href="#database">数据库（PostgreSQL）</a>
       </nav>
     </div>
 
@@ -356,13 +358,166 @@
         <code>created_at</code>、<code>read_at</code>。
       </p>
     </section>
+
+    <section id="database" class="panel">
+      <div class="between">
+        <h2 style="margin: 0">数据库（PostgreSQL）</h2>
+        <button
+          class="small"
+          type="button"
+          data-testid="db-status-refresh"
+          :disabled="dbLoading"
+          @click="loadDatabase"
+        >
+          {{ dbLoading ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
+      <p class="muted">
+        默认继续使用内置 SQLite（<code>orbit.db</code>），无需任何配置。需要多实例并发、更大数据量或集中备份时，
+        可切换到 PostgreSQL。切换只影响服务端存储，页面与接口保持不变。
+      </p>
+
+      <div class="wiki-db-card" data-testid="db-status">
+        <div v-if="dbLoading && !db && !dbError" class="muted wiki-status-loading">
+          正在读取当前数据库…
+        </div>
+
+        <div v-if="dbError" class="wiki-status-error" data-testid="db-status-error">
+          <span>数据库信息读取失败：{{ dbError }}</span>
+          <button class="small" type="button" data-testid="db-status-retry" @click="loadDatabase">重试</button>
+        </div>
+
+        <template v-if="db">
+          <div class="wiki-status-grid">
+            <div>
+              <span class="muted">数据库类型</span>
+              <b>
+                <span
+                  class="tag"
+                  :class="dbDialect === 'postgresql' ? 'run' : 'gray'"
+                  data-testid="db-dialect"
+                >{{ dbDialectLabel }}</span>
+              </b>
+            </div>
+            <div>
+              <span class="muted">驱动</span>
+              <b data-testid="db-driver">{{ db.driver || '未知' }}</b>
+            </div>
+            <div>
+              <span class="muted">版本</span>
+              <b data-testid="db-version">{{ db.version || '未知' }}</b>
+            </div>
+            <div>
+              <span class="muted">当前库名</span>
+              <b data-testid="db-name">{{ db.database || '未知' }}</b>
+            </div>
+          </div>
+
+          <p v-if="dbDialect === 'sqlite'" class="wiki-config-hint" data-testid="db-sqlite-hint">
+            当前为默认 SQLite 存储，数据在本地 <code>orbit.db</code>。要切换到 PostgreSQL，请先按下方步骤完成备份与
+            迁移演练，再设置 <code>ORBIT_DATABASE_URL</code> 并重启服务；确认迁移成功前不要删除 SQLite 文件。
+          </p>
+          <p v-else-if="dbDialect === 'postgresql'" class="muted wiki-status-note">
+            当前已连接 PostgreSQL。迁移或回退后点「刷新」即可确认结果；版本显示「未知」表示服务端未能读取版本信息，
+            不影响连接与读写。
+          </p>
+          <p v-else class="muted wiki-status-note">
+            未能识别数据库类型，请检查服务端 <code>ORBIT_DATABASE_URL</code> 配置与后端日志。
+          </p>
+        </template>
+      </div>
+
+      <h3>1. 切换到 PostgreSQL</h3>
+      <p>
+        <b>默认仍是 SQLite</b>：不设置 <code>ORBIT_DATABASE_URL</code> 时，Orbit 继续使用
+        <code>sqlite:///./orbit.db</code>，已有部署无需改动。确认切换后，先停止 Orbit 服务并备份
+        <code>orbit.db</code>，再设置环境变量并重启。
+      </p>
+      <CodeBlock label="环境变量" :code="dbEnvExample" />
+      <p>
+        仓库根目录提供了 <code>docker-compose.postgres.yml</code>（PostgreSQL 18，映射端口 <code>15433</code>）：
+      </p>
+      <CodeBlock label="docker compose" :code="dbComposeExample" />
+      <ul class="wiki-list">
+        <li>
+          <b>先备份</b>：停服后复制 <code>orbit.db</code> 及同目录的 <code>orbit.db-wal</code> /
+          <code>orbit.db-shm</code>，确认备份可读再继续。
+        </li>
+        <li>
+          <b>健康检查</b>：<code>ps</code> 中数据库服务显示 <code>healthy</code>（或日志出现
+          <code>database system is ready to accept connections</code>）后再启动 Orbit；首次初始化数据目录
+          可能需要几十秒。
+        </li>
+        <li>
+          <b>端口冲突</b>：<code>15433</code> 被占用时修改 compose 的端口映射，并同步修改
+          <code>ORBIT_DATABASE_URL</code> 中的端口。
+        </li>
+      </ul>
+
+      <h3>2. 数据迁移</h3>
+      <p>
+        迁移脚本按表读取 SQLite、写入 PostgreSQL，并逐表打印行数。先用 <code>--dry-run</code> 演练，
+        确认表清单与行数无误，再执行正式迁移；<code>--truncate</code> 会先清空目标库同名表，
+        适合首次切换或重复演练。
+      </p>
+      <CodeBlock label="迁移脚本" :code="dbMigrateExample" />
+      <ul class="wiki-list">
+        <li><b>先演练</b>：<code>--dry-run</code> 只读 SQLite 并输出逐表行数，不会写入 PostgreSQL。</li>
+        <li><b>清空目标</b>：<code>--truncate</code> 在写入前清空目标表，避免主键冲突；目标库有真实数据时不要加。</li>
+        <li><b>逐表行数</b>：脚本对每张表输出 <code>source</code> / <code>target</code> 行数，两者一致才算完成。</li>
+        <li>
+          <b>序列重置</b>：迁移后脚本按各表最大 <code>id</code> 重置 PostgreSQL 自增序列，避免新写入撞上已有主键；
+          可查 <code>pg_sequences</code> 抽查 <code>last_value</code>。
+        </li>
+      </ul>
+      <p>迁移完成后重启 Orbit（<code>ORBIT_DATABASE_URL</code> 指向同一个 PostgreSQL），再按下面步骤验证：</p>
+      <CodeBlock label="迁移后验证" :code="dbVerifyExample" />
+
+      <h3>3. 回退到 SQLite</h3>
+      <p>
+        回退只需把 <code>ORBIT_DATABASE_URL</code> 改回 <code>sqlite:///./orbit.db</code>
+        （或直接删除该变量，默认值相同）并重启服务。切换期间 SQLite 文件不会被改写，回退后看到的是切换前的数据；
+        切换后在 PostgreSQL 里新增的数据不会自动回灌，需要保留时请先导出。
+      </p>
+      <CodeBlock label="回退" :code="dbRollbackExample" />
+
+      <h3>4. 注意事项</h3>
+      <ul class="wiki-list">
+        <li>
+          <b>先备份再操作</b>：SQLite 停服后复制文件；PostgreSQL 用 <code>pg_dump</code> 定期备份，
+          并在迁移前额外打一份快照。
+        </li>
+        <li>
+          <b>停服迁移</b>：迁移期间停止 Orbit，避免切换过程中新写入只落在 SQLite 而丢失；
+          迁移完成、验证行数后再用 PostgreSQL 启动。
+        </li>
+        <li>
+          <b>连接池</b>：PostgreSQL 建议开启 <code>pool_pre_ping</code>，数据库重启或空闲连接被回收后自动重连；
+          <code>pool_size</code> / <code>max_overflow</code> / <code>pool_recycle</code> 按并发与数据库连接上限调整。
+        </li>
+        <li>
+          <b>长事务与锁</b>：<code>--truncate</code> 会对目标表加锁，迁移期间不要有其他写入；应用侧避免长事务，
+          必要时设置 <code>statement_timeout</code> 与 <code>idle_in_transaction_session_timeout</code>。
+        </li>
+        <li>
+          <b>备份策略</b>：至少每日一次全量备份并保留多份，定期做恢复演练；备份文件与数据库不要放在同一块磁盘。
+        </li>
+      </ul>
+      <CodeBlock label="备份与恢复" :code="dbBackupExample" />
+
+      <p class="muted">
+        当前数据库信息由需登录的 <code>GET /system/database</code> 提供，返回
+        <code>{ dialect, driver, version, database }</code>；<code>version</code> 获取失败时为
+        <code>null</code>，页面显示「未知」。
+      </p>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api/client'
-import type { NotifyWebhookStatus, NotifyWebhookTestResult } from '../api/types'
+import type { NotifyWebhookStatus, NotifyWebhookTestResult, SystemDatabaseInfo } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
 import CodeBlock from '../components/CodeBlock.vue'
 
@@ -442,7 +597,48 @@ async function sendTest() {
   }
 }
 
-onMounted(loadStatus)
+const db = ref<SystemDatabaseInfo | null>(null)
+const dbLoading = ref(false)
+const dbError = ref('')
+let dbSeq = 0
+
+const dbDialect = computed(() => String(db.value?.dialect || '').toLowerCase())
+
+const dbDialectLabel = computed(() => {
+  if (dbDialect.value === 'postgresql' || dbDialect.value === 'postgres') return 'PostgreSQL'
+  if (dbDialect.value === 'sqlite') return 'SQLite'
+  return db.value?.dialect ? String(db.value.dialect) : '未知'
+})
+
+function normalizeDatabase(raw: any): SystemDatabaseInfo {
+  return {
+    dialect: String(raw?.dialect || ''),
+    driver: String(raw?.driver || ''),
+    version: raw?.version ? String(raw.version) : null,
+    database: String(raw?.database || ''),
+  }
+}
+
+async function loadDatabase() {
+  const seq = ++dbSeq
+  dbLoading.value = true
+  dbError.value = ''
+  try {
+    const raw = await api.get<SystemDatabaseInfo>('/system/database')
+    if (seq !== dbSeq) return
+    db.value = normalizeDatabase(raw)
+  } catch (e: any) {
+    if (seq !== dbSeq) return
+    dbError.value = errText(e) || '读取数据库信息失败'
+  } finally {
+    if (seq === dbSeq) dbLoading.value = false
+  }
+}
+
+onMounted(() => {
+  loadStatus()
+  loadDatabase()
+})
 
 const criticalEvents = [
   'train_failed',
@@ -578,6 +774,71 @@ curl -X POST -H "Authorization: Bearer $ORBIT_TOKEN" \\
 curl -X POST -H "Authorization: Bearer $ORBIT_TOKEN" \\
   -H 'Content-Type: application/json' -d '{"all":true}' \\
   http://127.0.0.1:8000/api/v1/notifications/read`
+
+const dbEnvExample = `# 切换到 PostgreSQL（示例：本机 docker compose，端口 15433）
+export ORBIT_DATABASE_URL="postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit"
+
+# 修改环境变量后重启 Orbit 服务
+# 回退时改回默认 SQLite：
+# export ORBIT_DATABASE_URL="sqlite:///./orbit.db"`
+
+const dbComposeExample = `# 在仓库根目录启动 PostgreSQL（端口 15433）
+docker compose -f docker-compose.postgres.yml up -d
+
+# 查看服务与健康状态（数据库显示 healthy 后再启动 Orbit）
+docker compose -f docker-compose.postgres.yml ps
+
+# 容器内探测数据库是否可连接（<service> 为 compose 中的服务名）
+docker compose -f docker-compose.postgres.yml exec <service> pg_isready -U orbit -d orbit
+
+# 查看日志；stop 不会删除数据卷
+docker compose -f docker-compose.postgres.yml logs -f
+docker compose -f docker-compose.postgres.yml stop`
+
+const dbMigrateExample = `# 1) 演练：只读 SQLite，逐表打印行数，不写 PostgreSQL
+python -m scripts.migrate_sqlite_to_pg \\
+  --sqlite ./orbit.db \\
+  --pg "postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit" \\
+  --dry-run
+
+# 2) 正式迁移：--truncate 先清空目标表，适合首次切换或重复演练
+python -m scripts.migrate_sqlite_to_pg \\
+  --sqlite ./orbit.db \\
+  --pg "postgresql+psycopg://orbit:orbit@127.0.0.1:15433/orbit" \\
+  --truncate
+
+# 3) 迁移完成后重启 Orbit，环境变量指向同一个 PostgreSQL`
+
+const dbVerifyExample = `# 表清单：SQLite 与 PostgreSQL 应一致
+sqlite3 ./orbit.db "select name from sqlite_master where type='table' order by name;"
+psql "postgresql://orbit:orbit@127.0.0.1:15433/orbit" -c "\\dt"
+
+# 逐表对比行数（<表名> 换成实际表名）
+sqlite3 ./orbit.db "select count(*) from <表名>;"
+psql "postgresql://orbit:orbit@127.0.0.1:15433/orbit" -c "select count(*) from <表名>;"
+
+# 抽查自增序列是否已按最大 id 重置
+psql "postgresql://orbit:orbit@127.0.0.1:15433/orbit" \\
+  -c "select sequencename, last_value from pg_sequences order by sequencename;"`
+
+const dbRollbackExample = `# 回退：改回默认 SQLite 并重启 Orbit
+export ORBIT_DATABASE_URL="sqlite:///./orbit.db"
+
+# 或者直接移除该变量（默认值就是 sqlite:///./orbit.db）
+unset ORBIT_DATABASE_URL
+
+# SQLite 文件仍保留切换前的数据；需要 PostgreSQL 中的新数据时先导出再回退`
+
+const dbBackupExample = `# 停服后备份 SQLite（含 WAL / SHM）
+cp -a orbit.db "orbit.db.bak-$(date +%Y%m%d%H%M%S)"
+
+# PostgreSQL 全量备份（custom 格式，便于 pg_restore）
+pg_dump -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
+  -Fc -f "orbit-$(date +%Y%m%d).dump"
+
+# 恢复示例
+pg_restore -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
+  --clean --if-exists "orbit-20261225.dump"`
 </script>
 
 <style scoped>
@@ -628,6 +889,9 @@ curl -X POST -H "Authorization: Bearer $ORBIT_TOKEN" \\
 }
 .wiki-status-loading {
   padding: 8px 0;
+}
+.wiki-db-card {
+  margin: 8px 0 4px;
 }
 .wiki-status-error {
   display: flex;
