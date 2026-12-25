@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     desktop_latest_version: str = ""
     desktop_min_version: str = ""
     desktop_download_url: str = ""
+    # 桌面端静默自动更新源（electron-updater generic provider）：
+    # - update_url：显式更新源地址（目录下应有 latest.yml 与安装包）；为空时优先由 download_url 所在目录推导
+    # - update_dir：服务器本地存放 latest.yml/安装包的目录；配置后由后端在 /desktop-updates/ 下只读托管，
+    #   未显式配置 update_url 时自动推导为 <public_url>/desktop-updates/
+    desktop_update_url: str = ""
+    desktop_update_dir: str = ""
     llm_timeout_seconds: float = 45.0
     llm_max_retries: int = 1
     llm_retry_backoff_seconds: float = 0.5

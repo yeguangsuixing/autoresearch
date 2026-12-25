@@ -2444,7 +2444,7 @@ def meta_build(request: Request):
 
     settings = getattr(request.app.state, "settings", None)
     dist = getattr(settings, "frontend_dist", "") or None
-    return meta_payload(dist, settings)
+    return meta_payload(dist, settings, base_url=str(request.base_url))
 
 
 @router.post("/sim/tick")

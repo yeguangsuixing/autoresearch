@@ -317,6 +317,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def root_health():
         return {"ok": True}
 
+    # 桌面端自动更新包目录（latest.yml + 安装包 + blockmap）：配置 ORBIT_DESKTOP_UPDATE_DIR 后只读托管
+    desktop_update_dir = str(getattr(settings, "desktop_update_dir", "") or "").strip()
+    if desktop_update_dir and Path(desktop_update_dir).is_dir():
+        app.mount("/desktop-updates", StaticFiles(directory=desktop_update_dir), name="desktop-updates")
+
     dist = _resolve_dist(settings)
     index_file = dist / "index.html"
     if index_file.exists():

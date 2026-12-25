@@ -55,6 +55,17 @@ const api = {
   trayAction: (action, payload) => ipcRenderer.invoke('orbit:tray-action', action, payload),
   getTrayState: () => ipcRenderer.invoke('orbit:tray-state'),
   onTrayState: (fn) => addListener('orbit:tray-state', fn),
+  // 静默自动更新
+  getUpdaterState: () => {
+    try {
+      return ipcRenderer.sendSync('orbit:get-updater-state-sync') || {}
+    } catch {
+      return {}
+    }
+  },
+  checkUpdates: () => ipcRenderer.invoke('orbit:check-updates'),
+  installUpdate: () => ipcRenderer.invoke('orbit:install-update'),
+  onUpdaterState: (fn) => addListener('orbit:updater-state', fn),
   quit: () => ipcRenderer.send('orbit:quit'),
   checkUpdate: () => ipcRenderer.invoke('orbit:check-update'),
   pollUpdate: (silent) => ipcRenderer.invoke('orbit:poll-update', Boolean(silent)),

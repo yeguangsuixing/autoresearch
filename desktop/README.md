@@ -164,7 +164,41 @@ ORBIT_DESKTOP_DOWNLOAD_URL=https://orbit.example.com/desktop/Orbit-Setup-0.2.0.e
 
 发版流程：构建并发布新版桌面端后，把安装包上传到 `ORBIT_DESKTOP_DOWNLOAD_URL`，并更新 `LATEST_VERSION`（如有不兼容 API 变更再提高到 `MIN_VERSION`）；服务端其余升级不需要改动桌面端策略。`0.1.0` 及更早版本没有版本握手逻辑，需要手动升级一次到带握手的版本，之后即可享受自动提示与界面回退。
 
-> 说明：当前采用「服务端下发版本策略 + 远程界面回退」，不依赖外部更新服务器，也无需代码签名；后续若需要静默自动下载安装，可再接入 `electron-updater`（generic provider 指向服务器上的安装包目录）。
+## 静默自动下载与安装
+
+桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：
+
+- **更新源**：服务端 `GET /api/v1/meta/build` 的 `desktop.update_url`（generic provider 根地址，需可访问 `latest.yml` 与安装包）。优先级：环境变量 `ORBIT_DESKTOP_UPDATE_URL` > 本地配置 `updateUrl` > 服务端 `desktop.update_url` > `desktop.download_url` 所在目录。服务端配置 `ORBIT_DESKTOP_UPDATE_DIR` 后会自动在 `/desktop-updates/` 只读托管该目录下的 `latest.yml`、安装包与 blockmap，并按请求的 Host 自动推导 `update_url` 与最新安装包的 `download_url`。
+- **检查时机**：应用启动后延迟 15 秒检查一次；之后每 30 分钟最多检查一次（服务器策略每 5 分钟刷新时顺带触发）；菜单「文件 → 检查更新」「帮助 → 检查桌面端更新」、托盘菜单「检查更新」、托盘快捷面板「检查更新」都会立即检查。开发模式默认跳过，可设 `ORBIT_AUTO_UPDATE_FORCE=1` 强制测试；设置 `ORBIT_DISABLE_AUTO_UPDATE=1` 或关闭「窗口 → 自动检查并下载桌面端更新」可禁用。
+- **静默下载**：`autoDownload = true`，下载进度通过 `orbit:updater-state` 推送到前端横幅与托盘快捷面板（「正在后台静默下载桌面端新版本 x.y.z（45%）」）；完成后发系统通知「Orbit 新版本已就绪」（点击通知可立即重启安装）。
+- **静默安装**：
+  - 默认开启「新版本下载后自动重启安装」（`config.silentAutoInstall !== false`）：下载完成后等 8 秒，若当前没有生成中的对话（`badgeState.running === 0`）则自动 `quitAndInstall(false, true)` 重启并静默安装；若正在生成对话则等对话结束后再自动安装；
+  - 关闭该开关时：退出应用（托盘退出 / 菜单退出 / 快捷键退出）时自动静默安装（`autoInstallOnAppQuit` + 退出入口调用 `quitAndInstall`），也可点击横幅/通知/托盘面板上的「立即重启安装」。
+- **状态展示**：前端横幅显示下载进度/已下载待重启并提供「立即重启安装」按钮；托盘菜单显示「正在下载更新 x%…」或「重启并安装 x.y.z」，退出项变为「退出并安装 x.y.z」；托盘快捷面板顶部显示更新横幅与「重启安装」按钮；窗口「帮助 → 检查桌面端更新」可手动检查并弹出结果。
+- **打包配置**：`desktop/resources/app-update.yml` 作为占位配置（`provider: generic, url: ''`）随 `extraResources` 打进安装包 `resources/app-update.yml`，实际更新源运行时由 `setFeedURL` 覆盖；`npm run dist:win` 打包后自动执行 `scripts/write-app-update.js` 补写解包目录的 `app-update.yml`。
+- **生成更新源目录**：`npm run gen-update-feed -- --src "release/Orbit Setup 0.4.0.exe" --out release/desktop-updates` 会生成 `latest.yml`（version / files[].url / sha512 / size / path / releaseDate），并复制安装包与 `.blockmap`。把整个目录放到服务端 `ORBIT_DESKTOP_UPDATE_DIR` 指向的位置（或任意静态服务器）即可。
+
+服务端示例配置：
+
+```powershell
+ORBIT_DESKTOP_UPDATE_DIR=E:\projects\autoresearch\desktop-updates
+ORBIT_DESKTOP_LATEST_VERSION=0.4.0
+```
+
+发版流程：`npm run dist:win` → `npm run gen-update-feed` → 将 `release/desktop-updates/` 复制到服务端更新目录 → 更新 `ORBIT_DESKTOP_LATEST_VERSION` 并重启服务端；已安装 0.4.0+ 的桌面端会在下次检查时自动后台下载并在空闲/退出时静默安装，无需用户操作。
+
+自动更新冒烟（本地静态更新源 + 打包后的 `Orbit.exe`）：
+
+```powershell
+# 1) 用任意静态服务器托管 latest.yml（version 高于当前版本）+ 安装包
+# 2) 运行打包后的 exe，指定更新源与期望状态 downloaded
+$env:ORBIT_DESKTOP_UPDATE_URL = "http://127.0.0.1:18097/"
+$env:ORBIT_SMOKE_UPDATER = "downloaded"
+# 可选：$env:ORBIT_SMOKE_UPDATER_SHOT = "release\updater-banner-smoke.png" 保留横幅截图
+.\release\win-unpacked\Orbit.exe --smoke
+```
+
+输出 `SMOKE_UPDATER_RESULT`（`status: "downloaded"`、`version: "0.4.1"`、`currentVersion: "0.4.0"`）、`SMOKE_UPDATER_BANNER`（横幅文案含「已下载完成」「立即重启安装」且 `hasInstall: true`）即通过；纯函数解析/节流单测为 `node scripts/test-update-feed.js`。
 
 ## 与网页版的关系
 

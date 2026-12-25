@@ -32,6 +32,15 @@ const fs = require('node:fs')
 const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const { computeTrayPanelPosition } = require('./tray-layout.js')
+const { resolveUpdateFeed, shouldAutoCheck } = require('./update-feed.js')
+
+// 静默自动更新（electron-updater）：仅打包后的安装版启用；开发环境可用 ORBIT_AUTO_UPDATE_FORCE=1 强制测试
+let autoUpdater = null
+try {
+  autoUpdater = require('electron-updater').autoUpdater
+} catch (e) {
+  console.warn('[orbit] electron-updater unavailable', e)
+}
 
 const APP_NAME = 'Orbit'
 const UI_DIR = path.join(__dirname, 'ui')
@@ -54,10 +63,21 @@ function computeUiBuild() {
     return 'unknown'
   }
 }
+// 自动化冒烟可指定独立 userData 目录，避免污染真实配置与更新缓存
+if (process.env.ORBIT_DESKTOP_USER_DATA) {
+  try { app.setPath('userData', process.env.ORBIT_DESKTOP_USER_DATA) } catch { /* ignore */ }
+}
 // 支持通过环境变量指定配置文件（便于多实例/自动化冒烟测试）；默认用户数据目录
 const CONFIG_FILE = process.env.ORBIT_DESKTOP_CONFIG || path.join(app.getPath('userData'), 'config.json')
 const SMOKE_TEST = process.argv.includes('--smoke')
 let mainSmokeDone = false
+// 自动更新状态（主进程 → 渲染进程横幅 / 托盘菜单与面板 / 菜单）
+const AUTO_UPDATE_CHECK_MS = 30 * 60 * 1000
+const updaterState = { status: 'idle', version: '', percent: 0, message: '', checkedAt: '' }
+let lastAutoUpdateCheck = 0
+let updaterInitialized = false
+let updateReadyNotified = false
+let autoInstallTimer = null
 
 /** @type {{ serverUrl?: string; closeToTray?: boolean; windowBounds?: {x?:number,y?:number,width?:number,height?:number}; maximized?: boolean }} */
 let config = {}
@@ -237,15 +257,197 @@ async function pollServerUpdate(options = {}) {
   const result = await checkServerUpdate()
   if (options.onResult) options.onResult(result)
   const state = result.state
+  // 服务器策略更新后顺带触发静默自动更新检查（有更新源时，30 分钟内不重复检查）
+  if (config.autoUpdate !== false && autoUpdateFeed()) {
+    void runAutoUpdateCheck({ manual: false })
+  }
   if (state === 'ok' || state === 'unknown') return result
   // 同一状态（含远程 build / 目标版本）只弹一次，避免每 5 分钟骚扰
   const key = `${state}:${result.remoteBuild || ''}:${result.latest_version || ''}:${result.min_version || ''}`
+  // 服务器版本高于当前：交由静默自动更新处理（下载安装后横幅/菜单显示「重启安装」），此处不弹更新对话框；
+  // 仍记录 pendingUpdate 供前端横幅与菜单使用
+  if (state === 'desktop-outdated' || state === 'unsupported') {
+    if (config.autoUpdate !== false && autoUpdateFeed()) {
+      if (config.notifiedUpdateKey !== key) saveConfig({ notifiedUpdateKey: key, pendingUpdate: result })
+      return result
+    }
+  }
   if (config.notifiedUpdateKey === key) return result
   saveConfig({ notifiedUpdateKey: key, pendingUpdate: result })
   if (mainWindow && !mainWindow.isDestroyed() && !options.silent && !SMOKE_TEST) {
     showUpdateDialogOnce(result)
   }
   return result
+}
+
+// ---------- 静默自动更新（electron-updater generic provider） ----------
+function autoUpdateEnabled() {
+  if (config.autoUpdate === false) return false
+  if (process.env.ORBIT_DISABLE_AUTO_UPDATE && process.env.ORBIT_DISABLE_AUTO_UPDATE !== '0') return false
+  if (SMOKE_TEST && !process.env.ORBIT_AUTO_UPDATE_FORCE && !process.env.ORBIT_SMOKE_UPDATER) return false
+  if (!app.isPackaged && !process.env.ORBIT_AUTO_UPDATE_FORCE && !process.env.ORBIT_SMOKE_UPDATER) return false
+  if (!autoUpdater) return false
+  return true
+}
+
+function autoUpdateFeed() {
+  const serverPolicyForFeed = { ...serverPolicy }
+  if (!serverPolicyForFeed.update_url && !serverPolicyForFeed.download_url) {
+    // 服务器策略还没拉到：用配置项兜底
+  }
+  return resolveUpdateFeed({
+    envUrl: process.env.ORBIT_DESKTOP_UPDATE_URL || '',
+    configUrl: config.updateUrl || '',
+    serverPolicy: serverPolicyForFeed,
+    serverOrigin: serverOrigin(),
+  })
+}
+
+function updaterSnapshot() {
+  return {
+    enabled: autoUpdateEnabled(),
+    status: updaterState.status,
+    version: updaterState.version || '',
+    percent: updaterState.percent || 0,
+    message: updaterState.message || '',
+    checkedAt: updaterState.checkedAt || '',
+    feed: autoUpdateFeed(),
+    currentVersion: app.getVersion(),
+  }
+}
+
+function setUpdaterState(patch) {
+  Object.assign(updaterState, patch || {})
+  pushUpdaterState()
+  buildTrayMenu()
+  pushTrayPanelState()
+}
+
+function pushUpdaterState() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.webContents.send('orbit:updater-state', updaterSnapshot()) } catch { /* ignore */ }
+  }
+}
+
+function initAutoUpdater() {
+  if (updaterInitialized || !autoUpdater) return
+  updaterInitialized = true
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.allowPrerelease = false
+  autoUpdater.logger = null
+  autoUpdater.on('checking-for-update', () => {
+    lastAutoUpdateCheck = Date.now()
+    setUpdaterState({ status: 'checking', message: '', checkedAt: new Date().toISOString() })
+  })
+  autoUpdater.on('update-not-available', () => {
+    setUpdaterState({ status: 'idle', version: '', percent: 0, message: '已是最新版本' })
+  })
+  autoUpdater.on('update-available', (info) => {
+    setUpdaterState({ status: 'downloading', version: String(info?.version || ''), percent: 0, message: '' })
+  })
+  autoUpdater.on('download-progress', (p) => {
+    setUpdaterState({ status: 'downloading', percent: Math.round(Number(p?.percent) || 0) })
+  })
+  autoUpdater.on('update-downloaded', (info) => {
+    const version = String(info?.version || '')
+    setUpdaterState({ status: 'downloaded', version, percent: 100, message: '' })
+    notifyUpdateDownloaded(version)
+  })
+  autoUpdater.on('error', (err) => {
+    setUpdaterState({ status: 'error', message: String(err?.message || err).slice(0, 300) })
+  })
+}
+
+/** 下载完成后：弹系统通知 + 若「静默自动安装」开启且当前空闲（无生成中对话）则自动重启安装 */
+function notifyUpdateDownloaded(version) {
+  if (updateReadyNotified) return
+  updateReadyNotified = true
+  const silentInstall = config.silentAutoInstall !== false
+  const lines = [
+    `新版本 ${version || ''} 已下载完成。`,
+    silentInstall ? '对话空闲时将自动重启并安装；点击本通知可立即重启安装。' : '退出应用时自动安装；点击本通知可立即重启安装。',
+  ]
+  flashAndNotify('Orbit 新版本已就绪', lines.join('\n'), '', {
+    urgency: 'normal',
+    onClick: () => {
+      void quitAndInstallNow('点击通知')
+    },
+  })
+  if (silentInstall) scheduleAutoInstall(version)
+}
+
+function scheduleAutoInstall(version) {
+  if (autoInstallTimer) clearTimeout(autoInstallTimer)
+  autoInstallTimer = setTimeout(() => {
+    autoInstallTimer = null
+    if (updaterState.status !== 'downloaded') return
+    if (badgeState.running > 0) {
+      // 正在生成对话：等对话结束后再静默重启安装
+      saveConfig({ autoInstallPendingVersion: version || '' })
+      return
+    }
+    saveConfig({ autoInstallPendingVersion: '' })
+    void quitAndInstallNow('空闲自动安装')
+  }, 8000)
+}
+
+async function quitAndInstallNow(reason) {
+  try {
+    if (reason) console.log('[orbit] quitAndInstall: ' + reason)
+    app.isQuitting = true
+    setImmediate(() => {
+      try {
+        autoUpdater.quitAndInstall(false, true)
+      } catch (e) {
+        console.warn('[orbit] quitAndInstall failed', e)
+        app.quit()
+      }
+    })
+  } catch (e) {
+    console.warn('[orbit] quitAndInstall failed', e)
+    app.isQuitting = true
+    app.quit()
+  }
+}
+
+/** 统一退出入口：有已下载的更新时自动静默安装，否则直接退出 */
+function quitApplication() {
+  if (updaterState.status === 'downloaded' && autoUpdater && !SMOKE_TEST) {
+    void quitAndInstallNow('退出时安装')
+    return
+  }
+  app.isQuitting = true
+  app.quit()
+}
+
+async function runAutoUpdateCheck(options = {}) {
+  if (!autoUpdateEnabled()) return updaterSnapshot()
+  const feed = autoUpdateFeed()
+  if (!feed) return updaterSnapshot()
+  if (updaterState.status === 'checking' || updaterState.status === 'downloading' || updaterState.status === 'downloaded') {
+    return updaterSnapshot()
+  }
+  initAutoUpdater()
+  if (!options.manual && !shouldAutoCheck({
+    enabled: true,
+    feed,
+    status: updaterState.status,
+    now: Date.now(),
+    lastCheckAt: lastAutoUpdateCheck,
+    intervalMs: AUTO_UPDATE_CHECK_MS,
+  })) {
+    return updaterSnapshot()
+  }
+  try {
+    autoUpdater.setFeedURL({ provider: 'generic', url: feed })
+    lastAutoUpdateCheck = Date.now()
+    setUpdaterState({ status: 'checking', message: '', checkedAt: new Date().toISOString() })
+    await autoUpdater.checkForUpdates()
+  } catch (e) {
+    setUpdaterState({ status: 'error', message: String(e?.message || e).slice(0, 300) })
+  }
+  return updaterSnapshot()
 }
 
 let showingUpdateDialog = false
@@ -411,6 +613,10 @@ function setRunningCount(count) {
   }
   updateBadge()
   pushTrayPanelState()
+  // 对话空闲后：若自动更新已下载完成且有挂起的静默安装，重新安排重启安装
+  if (n === 0 && updaterState.status === 'downloaded' && config.silentAutoInstall !== false) {
+    scheduleAutoInstall(updaterState.version || config.autoInstallPendingVersion || '')
+  }
   return n
 }
 
@@ -450,6 +656,7 @@ function flashAndNotify(title, body, linkPath, opts = {}) {
       urgency: opts.urgency || 'normal',
     })
     n.on('click', () => {
+      try { if (typeof opts.onClick === 'function') opts.onClick() } catch { /* ignore */ }
       showMainWindow()
       if (linkPath && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('orbit:navigate', linkPath)
@@ -770,8 +977,8 @@ function createMainWindow() {
             console.error('SMOKE_BADGE_ERROR ' + (e?.message || e))
           }
         }
-        if (process.env.ORBIT_SMOKE_TRAY_PANEL) {
-          // 由托盘面板冒烟输出并退出；先标记主窗口冒烟完成，避免面板提前退出导致渲染帧被销毁
+        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER) {
+          // 由托盘面板 / 自动更新冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
           mainSmokeDone = true
           return
         }
@@ -869,6 +1076,7 @@ function trayPanelState() {
     serverHost: serverHostOf(config.serverUrl || ''),
     serverOk: lastServerOk,
     badge: { ...badgeState },
+    updater: updaterSnapshot(),
     pending: pendingItemsForTray.map((it) => ({
       key: it.key,
       kind: it.kind || '',
@@ -1090,13 +1298,51 @@ function createTray() {
   }
 }
 
+/** 托盘/菜单共用的「检查更新」项：已下载待安装、下载中、检查中显示不同文案 */
+function updateMenuEntry() {
+  if (updaterState.status === 'downloaded') {
+    return {
+      label: `重启并安装 ${updaterState.version || '新版本'}`.replace(/\s+/g, ' '),
+      click: () => { void quitAndInstallNow('菜单') },
+    }
+  }
+  if (updaterState.status === 'downloading') {
+    return { label: `正在下载更新 ${updaterState.percent || 0}%…`, enabled: false }
+  }
+  if (updaterState.status === 'checking') {
+    return { label: '正在检查更新…', enabled: false }
+  }
+  return { label: '检查更新', click: () => { void manualCheckUpdates() } }
+}
+
+/** 手动检查更新：拉取服务器版本策略 + 静默自动更新源检查，并给出结果反馈 */
+async function manualCheckUpdates() {
+  await pollServerUpdate({ silent: false, manual: true })
+  const snap = await runAutoUpdateCheck({ manual: true })
+  if (snap.status === 'downloaded') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      dialog.showMessageBox(mainWindow, {
+        type: 'info', title: '更新已就绪', message: `新版本 ${snap.version} 已下载完成。`,
+        detail: '重启应用即可完成安装；若开启了静默自动安装，对话空闲时会自动重启。',
+        buttons: ['立即重启安装', '稍后'], defaultId: 0, cancelId: 1,
+      }).then(({ response }) => { if (response === 0) void quitAndInstallNow('对话框') })
+    }
+    return
+  }
+  if (snap.status === 'idle' && snap.message === '已是最新版本' && mainWindow && !mainWindow.isDestroyed()) {
+    flashAndNotify('Orbit 已是最新版本', `当前版本 ${app.getVersion()}`, '', { flash: false })
+  } else if (snap.status === 'error' && snap.feed) {
+    console.warn('[orbit] manual update check failed: ' + snap.message)
+  }
+}
+
 /** 托盘右键菜单：显示待回答的问题（点击直达目标/草稿）与未读/生成中状态 */
 function buildTrayMenu() {
   const template = [
     { label: '打开快捷面板', click: () => showTrayPanel() },
     { label: '显示主窗口', click: () => showMainWindow() },
     { label: '重新加载', click: () => mainWindow && mainWindow.webContents.reload() },
-    { label: '检查更新', click: () => { void pollServerUpdate({ silent: false }) } },
+    updateMenuEntry(),
     { label: '切换服务器…', click: () => createSetupWindow() },
     { type: 'separator' },
   ]
@@ -1116,11 +1362,8 @@ function buildTrayMenu() {
     template.push({ type: 'separator' })
   }
   template.push({
-    label: '退出',
-    click: () => {
-      app.isQuitting = true
-      app.quit()
-    },
+    label: updaterState.status === 'downloaded' ? `退出并安装 ${updaterState.version || '新版本'}` : '退出',
+    click: () => quitApplication(),
   })
   if (!tray || tray.isDestroyed()) return Menu.buildFromTemplate(template)
   const menu = Menu.buildFromTemplate(template)
@@ -1134,10 +1377,10 @@ function buildAppMenu() {
       label: '文件',
       submenu: [
         { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => mainWindow && mainWindow.webContents.reload() },
-        { label: '检查更新', click: () => { void pollServerUpdate({ silent: false }) } },
+        { label: '检查更新', click: () => { void manualCheckUpdates() } },
         { label: '切换服务器…', click: () => createSetupWindow() },
         { type: 'separator' },
-        { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => { app.isQuitting = true; app.quit() } },
+        { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => quitApplication() },
       ],
     },
     {
@@ -1184,12 +1427,34 @@ function buildAppMenu() {
             buildAppMenu()
           },
         },
+        { type: 'separator' },
+        {
+          label: '自动检查并下载桌面端更新',
+          type: 'checkbox',
+          checked: config.autoUpdate !== false,
+          click: (item) => {
+            saveConfig({ autoUpdate: item.checked })
+            buildAppMenu()
+            if (item.checked) void runAutoUpdateCheck({ manual: true })
+          },
+        },
+        {
+          label: '新版本下载后自动重启安装',
+          type: 'checkbox',
+          checked: config.silentAutoInstall !== false,
+          click: (item) => {
+            saveConfig({ silentAutoInstall: item.checked })
+            buildAppMenu()
+          },
+        },
       ],
     },
     {
       label: '帮助',
       submenu: [
-        { label: '关于 Orbit', click: () => {
+        { label: '检查桌面端更新', click: () => { void manualCheckUpdates() } },
+        {
+          label: '关于 Orbit', click: () => {
           dialog.showMessageBox(mainWindow || undefined, {
             type: 'info', title: '关于 Orbit',
             message: `${APP_NAME} 桌面端`,
@@ -1213,6 +1478,7 @@ ipcMain.on('orbit:get-config', (event) => {
     localUiBuild: LOCAL_UI_BUILD,
     remoteUi: usingRemoteUi,
     serverPolicy,
+    updater: updaterSnapshot(),
     badge: { ...badgeState },
     pendingCount: pendingItemsForTray.length,
   }
@@ -1220,6 +1486,10 @@ ipcMain.on('orbit:get-config', (event) => {
 
 ipcMain.handle('orbit:check-update', async () => checkServerUpdate())
 ipcMain.handle('orbit:poll-update', async (_event, silent) => pollServerUpdate({ silent: Boolean(silent) }))
+ipcMain.handle('orbit:updater-state', async () => updaterSnapshot())
+ipcMain.handle('orbit:check-updates', async () => { await manualCheckUpdates(); return updaterSnapshot() })
+ipcMain.handle('orbit:install-update', async () => { await quitAndInstallNow('渲染进程按钮'); return true })
+ipcMain.on('orbit:get-updater-state-sync', (event) => { event.returnValue = updaterSnapshot() })
 ipcMain.handle('orbit:open-external', async (_event, url) => {
   if (/^https?:\/\//i.test(String(url || ''))) {
     await shell.openExternal(String(url))
@@ -1354,7 +1624,12 @@ ipcMain.handle('orbit:tray-action', async (_event, action, payload) => {
   }
   if (act === 'check-update') {
     hideTrayPanel()
-    void pollServerUpdate({ silent: false })
+    void manualCheckUpdates()
+    return true
+  }
+  if (act === 'install-update') {
+    hideTrayPanel()
+    void quitAndInstallNow('托盘面板')
     return true
   }
   if (act === 'hide') {
@@ -1363,8 +1638,7 @@ ipcMain.handle('orbit:tray-action', async (_event, action, payload) => {
   }
   if (act === 'quit') {
     hideTrayPanel()
-    app.isQuitting = true
-    app.quit()
+    quitApplication()
     return true
   }
   if (act === 'refresh') {
@@ -1387,8 +1661,7 @@ ipcMain.handle('orbit:jump-next-pending', async () => {
 })
 
 ipcMain.on('orbit:quit', () => {
-  app.isQuitting = true
-  app.quit()
+  quitApplication()
 })
 
 ipcMain.handle('orbit:pick-directory', async () => {
@@ -1412,6 +1685,14 @@ app.whenReady().then(async () => {
   }
   if (process.env.ORBIT_DESKTOP_DEBUG) {
     console.log('[orbit] ready, config=' + JSON.stringify(config) + ' uiDir=' + UI_DIR)
+  }
+  // 静默自动更新：初始化 updater 并在启动后延迟检查（不阻塞首屏）
+  if (autoUpdateEnabled()) {
+    initAutoUpdater()
+    if (!process.env.ORBIT_SMOKE_UPDATER) {
+      const delay = Number(process.env.ORBIT_AUTO_UPDATE_DELAY_MS)
+      setTimeout(() => { void runAutoUpdateCheck({ manual: false }) }, Number.isFinite(delay) && delay >= 0 ? delay : 15000)
+    }
   }
   if (config.serverUrl) {
     createMainWindow()
@@ -1437,6 +1718,71 @@ app.whenReady().then(async () => {
   startTrayHealthWatcher()
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_TRAY_PANEL) showTrayPanel()
   if (config.serverUrl) void refreshTrayServerHealth().then(() => pushTrayPanelState())
+  // 静默自动更新冒烟：等待 updater 状态到达期望值后输出结果并退出
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_UPDATER) {
+    const want = process.env.ORBIT_SMOKE_UPDATER
+    if (autoUpdateEnabled()) {
+      initAutoUpdater()
+      setTimeout(() => { void runAutoUpdateCheck({ manual: true }) }, 300)
+    }
+    let waited = 0
+    const poll = () => {
+      const snap = updaterSnapshot()
+      const hit = (want === 'any' && ['idle', 'error', 'downloaded'].includes(snap.status)) ||
+        snap.status === want || (want === 'error' && snap.status === 'error')
+      if (!hit && waited < 25000) {
+        waited += 250
+        setTimeout(poll, 250)
+        return
+      }
+      console.log('SMOKE_UPDATER_RESULT ' + JSON.stringify({
+        ...snap,
+        bannerText: mainWindow ? undefined : undefined,
+      }))
+      if (want === 'downloaded') {
+        // 等待前端横幅渲染（最多 2.5 秒）再截图/输出
+        ;(async () => {
+          try {
+            for (let i = 0; i < 25; i += 1) {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                const ok = await mainWindow.webContents.executeJavaScript(
+                  `Boolean(document.querySelector('[data-testid="update-banner"]'))`,
+                )
+                if (ok) break
+              }
+              await new Promise((r) => setTimeout(r, 100))
+            }
+            const info = await mainWindow.webContents.executeJavaScript(
+              `(() => { const b = document.querySelector('[data-testid="update-banner"]'); return {
+                hasBanner: Boolean(b),
+                text: b ? b.innerText.replace(/\\s+/g, ' ').trim() : '',
+                hasInstall: Boolean(document.querySelector('[data-testid="update-install"]')),
+              } })()`,
+            )
+            console.log('SMOKE_UPDATER_BANNER ' + JSON.stringify(info))
+            if (process.env.ORBIT_SMOKE_UPDATER_SHOT) {
+              try {
+                await new Promise((r) => setTimeout(r, 400))
+                const img = await mainWindow.webContents.capturePage()
+                fs.writeFileSync(process.env.ORBIT_SMOKE_UPDATER_SHOT, img.toPNG())
+                console.log('SMOKE_UPDATER_SHOT ' + img.getSize().width + 'x' + img.getSize().height)
+              } catch (e) {
+                console.error('SMOKE_UPDATER_SHOT_ERROR ' + (e?.message || e))
+              }
+            }
+          } catch (e) {
+            console.error('SMOKE_UPDATER_BANNER_ERROR ' + (e?.message || e))
+          }
+          app.isQuitting = true
+          app.exit(0)
+        })()
+        return
+      }
+      app.isQuitting = true
+      app.exit(0)
+    }
+    setTimeout(poll, 250)
+  }
   app.on('activate', () => showMainWindow())
 })
 
@@ -1448,6 +1794,8 @@ app.on('window-all-closed', () => {
 app.on('will-quit', () => {
   if (trayHealthTimer) clearInterval(trayHealthTimer)
   trayHealthTimer = null
+  if (autoInstallTimer) clearTimeout(autoInstallTimer)
+  autoInstallTimer = null
   if (trayPanelWindow && !trayPanelWindow.isDestroyed()) {
     try { trayPanelWindow.destroy() } catch { /* ignore */ }
   }

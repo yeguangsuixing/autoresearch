@@ -37,9 +37,10 @@ def test_meta_build_returns_ui_build_and_desktop_policy(tmp_path):
     app = create_app(_settings(
         tmp_path,
         frontend_dist=dist,
-        desktop_latest_version="0.3.0",
+        desktop_latest_version="0.4.0",
         desktop_min_version="0.2.0",
-        desktop_download_url="https://orbit.example.com/desktop/Orbit-Setup-0.3.0.exe",
+        desktop_download_url="https://orbit.example.com/desktop/Orbit-Setup-0.4.0.exe",
+        desktop_update_url="https://orbit.example.com/desktop",
     ))
     client = TestClient(app)
     res = client.get("/api/v1/meta/build")
@@ -49,11 +50,48 @@ def test_meta_build_returns_ui_build_and_desktop_policy(tmp_path):
     assert data["generated_at"]
     assert data["api_version"] == "1"
     assert data["desktop"] == {
-        "latest_version": "0.3.0",
+        "latest_version": "0.4.0",
         "min_version": "0.2.0",
-        "download_url": "https://orbit.example.com/desktop/Orbit-Setup-0.3.0.exe",
+        "download_url": "https://orbit.example.com/desktop/Orbit-Setup-0.4.0.exe",
+        "update_url": "https://orbit.example.com/desktop/",
         "remote_ui": True,
     }
+
+
+def test_meta_build_update_url_derived_from_download_url(tmp_path):
+    _write_dist(tmp_path)
+    app = create_app(_settings(
+        tmp_path,
+        desktop_download_url="https://orbit.example.com/desktop/Orbit-Setup-0.4.0.exe",
+    ))
+    desktop = TestClient(app).get("/api/v1/meta/build").json()["desktop"]
+    assert desktop["update_url"] == "https://orbit.example.com/desktop/"
+
+
+def test_meta_build_update_url_derived_from_hosted_update_dir(tmp_path):
+    _write_dist(tmp_path)
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    (updates / "latest.yml").write_text("version: 0.4.0\n", encoding="utf-8")
+    app = create_app(_settings(tmp_path, desktop_update_dir=str(updates)))
+    client = TestClient(app)
+    desktop = client.get("/api/v1/meta/build").json()["desktop"]
+    assert desktop["update_url"] == "http://testserver/desktop-updates/"
+    res = client.get("/desktop-updates/latest.yml")
+    assert res.status_code == 200
+    assert "version: 0.4.0" in res.text
+
+
+def test_meta_build_hosted_update_dir_derives_download_and_update_urls(tmp_path):
+    _write_dist(tmp_path)
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    (updates / "latest.yml").write_text("version: 0.4.0\n", encoding="utf-8")
+    (updates / "Orbit Setup 0.4.0.exe").write_bytes(b"exe")
+    app = create_app(_settings(tmp_path, desktop_update_dir=str(updates)))
+    desktop = TestClient(app).get("/api/v1/meta/build").json()["desktop"]
+    assert desktop["download_url"] == "http://testserver/desktop-updates/Orbit%20Setup%200.4.0.exe"
+    assert desktop["update_url"] == "http://testserver/desktop-updates/"
 
 
 def test_meta_build_desktop_policy_defaults_empty(tmp_path):
@@ -63,6 +101,7 @@ def test_meta_build_desktop_policy_defaults_empty(tmp_path):
     assert data["desktop"]["latest_version"] == ""
     assert data["desktop"]["min_version"] == ""
     assert data["desktop"]["download_url"] == ""
+    assert data["desktop"]["update_url"] == ""
     assert data["desktop"]["remote_ui"] is True
 
 

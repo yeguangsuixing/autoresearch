@@ -1,6 +1,6 @@
 <template>
   <!-- 更新提示放在最外层：登录页等公开页面同样可见（网页版 / 桌面端均适用） -->
-  <div v-if="updateAvailable" class="update-banner" data-testid="update-banner">
+  <div v-if="showUpdateBanner" class="update-banner" data-testid="update-banner">
     <span>{{ updateBannerText }}</span>
     <button
       v-if="!isDesktopUpdate || desktopUpdate?.state === 'ui-stale'"
@@ -9,13 +9,19 @@
       @click="reloadForUpdate"
     >{{ updateReloadLabel }}</button>
     <button
-      v-if="isDesktopUpdate && updateDownloadUrl"
+      v-if="updaterDownloaded"
+      class="primary"
+      data-testid="update-install"
+      @click="installUpdateNow"
+    >立即重启安装</button>
+    <button
+      v-if="isDesktopUpdate && !updaterDownloaded && updaterState.status !== 'downloading' && updateDownloadUrl"
       class="primary"
       data-testid="update-download"
       @click="openUpdateDownload"
     >下载新版桌面端</button>
     <button
-      v-if="isDesktopUpdate"
+      v-if="showDismissUpdate"
       data-testid="update-dismiss"
       @click="dismissUpdate"
     >稍后</button>
@@ -852,15 +858,52 @@ const desktopUpdate = ref<{
 } | null>(null)
 let currentBuild = ''
 let buildTimer: number | undefined
+/** 静默自动更新状态（由主进程 electron-updater 推送）：status: checking / downloading / downloaded / idle / error */
+const updaterState = ref<{
+  enabled?: boolean
+  status?: string
+  version?: string
+  percent?: number
+  message?: string
+  feed?: string
+  currentVersion?: string
+}>({})
 
 /** 运行模式：桌面端内置界面（app://）显示桌面端更新横幅；服务器托管页面（网页版 / 远程回退界面）显示刷新横幅 */
 const isDesktopBundle = computed(
   () => Boolean((window as any).__ORBIT_DESKTOP__) && window.location.protocol === 'app:',
 )
+const updaterDownloaded = computed(
+  () => isDesktopBundle.value && updaterState.value?.status === 'downloaded',
+)
+const updaterDownloading = computed(
+  () => isDesktopBundle.value && updaterState.value?.status === 'downloading',
+)
+const updaterBanner = computed(() => updaterDownloaded.value || updaterDownloading.value)
 const isDesktopUpdate = computed(
-  () => isDesktopBundle.value && Boolean(desktopUpdate.value) && updateAvailable.value,
+  () =>
+    isDesktopBundle.value &&
+    ((Boolean(desktopUpdate.value) && updateAvailable.value) || updaterBanner.value),
+)
+/** 是否显示更新横幅：桌面端有自动更新进度/已下载时优先显示；否则沿用服务器版本策略提示 */
+const showUpdateBanner = computed(() => {
+  if (!isDesktopBundle.value) return updateAvailable.value
+  const u = updaterState.value || {}
+  if (u.status === 'downloaded') return updateDismissedKey !== `updater:${u.version || ''}`
+  if (u.status === 'downloading') return true
+  return Boolean(updateAvailable.value && desktopUpdate.value)
+})
+const showDismissUpdate = computed(
+  () => updaterDownloaded.value || (isDesktopUpdate.value && Boolean(desktopUpdate.value)),
 )
 const updateBannerText = computed(() => {
+  const u = updaterState.value || {}
+  if (isDesktopBundle.value && u.status === 'downloaded') {
+    return `桌面端新版本 ${u.version || ''} 已下载完成（当前 ${u.currentVersion || ''}），退出时自动静默安装`
+  }
+  if (isDesktopBundle.value && u.status === 'downloading') {
+    return `正在后台静默下载桌面端新版本 ${u.version || ''}（${Math.round(Number(u.percent) || 0)}%）`
+  }
   const d = desktopUpdate.value
   if (!isDesktopBundle.value || !d) return '系统已更新'
   if (d.state === 'unsupported') {
@@ -883,6 +926,7 @@ function applyDesktopPolicy(data: any) {
   if (!isDesktopBundle.value) return
   const deskApi = (window as any).orbitDesktop
   const cfg = deskApi && typeof deskApi.getConfig === 'function' ? deskApi.getConfig() || {} : {}
+  if (cfg && cfg.updater) updaterState.value = cfg.updater
   const localBuild = String(cfg.localUiBuild || cfg.uiBuild || (window as any).__ORBIT_UI_BUILD__ || '')
   const remoteBuild = String(data?.build || '')
   const policy = data?.desktop && typeof data.desktop === 'object' ? data.desktop : {}
@@ -960,8 +1004,23 @@ function openUpdateDownload() {
   else window.open(url, '_blank', 'noopener')
 }
 
+/** 桌面端：立即重启并静默安装已下载的新版本 */
+function installUpdateNow() {
+  const deskApi = (window as any).orbitDesktop
+  if (deskApi && typeof deskApi.installUpdate === 'function') {
+    void deskApi.installUpdate()
+    return
+  }
+  openUpdateDownload()
+}
+
 function dismissUpdate() {
   // 「稍后」：本轮提示不再出现；服务器构建 / 版本要求变化后会重新提示
+  if (updaterDownloaded.value) {
+    updateDismissedKey = `updater:${updaterState.value?.version || ''}`
+    updateAvailable.value = false
+    return
+  }
   updateDismissedKey = desktopUpdate.value ? updateKeyOf(desktopUpdate.value) : ''
   updateAvailable.value = false
 }
@@ -1031,6 +1090,19 @@ onMounted(async () => {
     deskNav.onPendingRefresh(() => {
       void loadPendingQuestions({ silent: true })
     })
+  }
+  // 桌面端静默自动更新状态：下载进度 / 下载完成待重启安装
+  if (deskNav && typeof deskNav.onUpdaterState === 'function') {
+    deskNav.onUpdaterState((s: any) => {
+      updaterState.value = s || {}
+    })
+  }
+  if (deskNav && typeof deskNav.getUpdaterState === 'function') {
+    try {
+      updaterState.value = deskNav.getUpdaterState() || {}
+    } catch {
+      /* ignore */
+    }
   }
   await auth.restore()
   if (auth.token) {
