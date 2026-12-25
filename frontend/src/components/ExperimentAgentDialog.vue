@@ -295,6 +295,14 @@
                 <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 <span>✂ 上下文已自动压缩：{{ item.ev.content || '较早过程已压缩为摘要' }}</span>
                 <small v-if="compactionDetail(item.ev)">{{ compactionDetail(item.ev) }}</small>
+                <details
+                  v-if="compactionSummary(item.ev)"
+                  class="exp-agent-compaction-details"
+                  data-testid="exp-agent-compaction-summary-details"
+                >
+                  <summary>查看压缩摘要</summary>
+                  <pre class="exp-agent-compaction-pre" data-testid="exp-agent-compaction-summary">{{ compactionSummary(item.ev) }}</pre>
+                </details>
               </div>
             </template>
 
@@ -983,6 +991,12 @@ function compactionDetail(ev: ExperimentAgentEvent): string {
   return parts.join(' · ')
 }
 
+function compactionSummary(ev: ExperimentAgentEvent): string {
+  const raw = ev.meta?.summary
+  if (typeof raw !== 'string') return ''
+  return raw.trim() ? raw : ''
+}
+
 function renderMd(text: string): string {
   return md.render(text || '')
 }
@@ -1010,6 +1024,9 @@ function timelineSearchItem(item: TimelineItem): TimelineSearchMessage {
       title: item.name,
       tools: [{ name: item.name, label: item.name ? toolLabel(item.name) : '', args: item.args, output }],
     }
+  }
+  if (item.kind === 'compaction') {
+    return { content: [item.ev.content, compactionSummary(item.ev)].filter(Boolean).join('\n') }
   }
   return { content: item.ev.content || '' }
 }
@@ -1588,6 +1605,31 @@ onBeforeUnmount(() => {
 .exp-agent-compaction small {
   color: #93a3b8;
   font-size: 11.5px;
+}
+.exp-agent-compaction-details {
+  margin-top: 4px;
+  max-width: 100%;
+}
+.exp-agent-compaction-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #4b6384;
+  user-select: none;
+}
+.exp-agent-compaction-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  background: #fff;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: left;
 }
 .exp-agent-status-line {
   margin: 8px 0 14px;
