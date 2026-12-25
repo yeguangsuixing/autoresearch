@@ -455,6 +455,7 @@ async function loadPendingQuestions(opts: { silent?: boolean } = {}) {
     pendingTotal.value = Number.isFinite(total) ? Math.max(0, total) : items.length
     pendingLoaded.value = true
     pendingError.value = ''
+    syncPendingToDesktop()
   } catch (e: any) {
     if (seq !== pendingSeq) return
     // 401 由 request 统一触发 orbit:unauthorized 登出；其余错误在已有数据时静默保留
@@ -464,6 +465,36 @@ async function loadPendingQuestions(opts: { silent?: boolean } = {}) {
     if (seq === pendingSeq) pendingLoading.value = false
   }
 }
+
+/**
+ * 桌面端：把当前待回答问题同步给主进程（托盘菜单、任务栏角标、新问题系统通知）。
+ * 网页版无 orbitDesktop.syncPending，直接跳过。
+ */
+function syncPendingToDesktop() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.syncPending !== 'function') return
+  const items = pendingItems.value.map((item) => {
+    const qs = pendingQuestionsOf(item)
+    const first = qs[0] || { text: '' }
+    const key = `${item.kind}:${item.target_id}:${item.created_at || ''}:${qs.map((q) => q.text).join('|').slice(0, 120)}`
+    const opts = Array.isArray(first.options) ? first.options.map((o: any) => (typeof o === 'string' ? o : o?.label || o?.text || '')).filter(Boolean) : []
+    return {
+      key,
+      kind: item.kind,
+      targetId: item.target_id,
+      title: item.title || '',
+      question: first.text || '',
+      options: opts,
+      path: pendingTargetPath(item),
+    }
+  })
+  void desk.syncPending(items).catch(() => {})
+}
+
+// 待回答问题数量变化时同步桌面端角标/托盘/系统通知
+watch(pendingTotal, () => syncPendingToDesktop())
+
+watch(pendingItems, () => syncPendingToDesktop())
 
 function syncPending() {
   const key = pendingEligibleKey()
@@ -601,6 +632,28 @@ function stopNotifPolling() {
   }
 }
 
+/** 桌面端：把未读通知数 + 最近未读通知（托盘快捷面板展示）同步给主进程 */
+function syncNotifUnreadToDesktop() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.setUnread !== 'function') return
+  const items = notifItems.value
+    .filter((n) => n.state === 'unread')
+    .slice(0, 6)
+    .map((n) => ({
+      id: n.id,
+      title: n.title,
+      body: n.body,
+      severity: n.severity,
+      created_at: n.created_at,
+      link_path: n.link_path || notificationTargetPath(n),
+    }))
+  try {
+    desk.setUnread(notifUnread.value, items)
+  } catch {
+    /* ignore */
+  }
+}
+
 async function loadNotifUnread() {
   const key = notifEligibleKey()
   if (!key || key !== notifKey) return
@@ -608,6 +661,7 @@ async function loadNotifUnread() {
     const res = await api.get<NotificationUnreadResult>('/notifications/unread-count')
     const unread = Number(res?.unread)
     notifUnread.value = Number.isFinite(unread) ? Math.max(0, Math.floor(unread)) : 0
+    syncNotifUnreadToDesktop()
   } catch (e: any) {
     // 401 由 request 统一触发 orbit:unauthorized 登出；轮询失败静默保留旧值
     if (e?.status === 401) return
@@ -626,7 +680,10 @@ async function loadNotifications(opts: { silent?: boolean } = {}) {
     if (seq !== notifSeq) return
     notifItems.value = Array.isArray(res?.items) ? res.items : []
     const unread = Number(res?.unread)
-    if (Number.isFinite(unread)) notifUnread.value = Math.max(0, Math.floor(unread))
+    if (Number.isFinite(unread)) {
+      notifUnread.value = Math.max(0, Math.floor(unread))
+      syncNotifUnreadToDesktop()
+    }
     notifLoaded.value = true
     notifError.value = ''
   } catch (e: any) {
@@ -647,10 +704,12 @@ function syncNotifications() {
   notifOpen.value = false
   notifItems.value = []
   notifUnread.value = 0
+  syncNotifUnreadToDesktop()
   notifLoading.value = false
   notifLoaded.value = false
   notifError.value = ''
   notifReadingAll.value = false
+  lastNotifIdSeen = 0
   if (!key) return
   void loadNotifUnread()
   void loadNotifications()
@@ -681,6 +740,7 @@ async function markNotificationsRead(ids: number[]): Promise<boolean> {
     const updated = Number(res?.updated)
     const dec = Number.isFinite(updated) ? Math.max(0, Math.floor(updated)) : ids.length
     notifUnread.value = Math.max(0, notifUnread.value - dec)
+    syncNotifUnreadToDesktop()
     return true
   } catch (e: any) {
     if (e?.status !== 401) notifError.value = errText(e) || '标记已读失败'
@@ -702,6 +762,7 @@ async function readAllNotifications() {
     await api.post<NotificationReadResult>('/notifications/read', { all: true })
     notifItems.value = notifItems.value.map((n) => (n.state === 'unread' ? { ...n, state: 'read' as const } : n))
     notifUnread.value = 0
+    syncNotifUnreadToDesktop()
     await Promise.all([loadNotifUnread(), loadNotifications({ silent: true })])
   } catch (e: any) {
     if (e?.status !== 401) notifError.value = errText(e) || '标记已读失败'
@@ -732,7 +793,11 @@ function onNotifEvent() {
   }, NOTIF_EVENT_DEBOUNCE_MS)
 }
 
-/** 桌面端系统通知：轮询到新的未读通知时调用 window.orbitDesktop.notify（网页版无此对象，跳过） */
+/**
+ * 桌面端系统通知：收到新通知事件 / 轮询发现新的未读通知时调用 window.orbitDesktop.notify。
+ * 网页版无 orbitDesktop，直接跳过。传入 notificationId 与 severity：点击通知后主进程回传
+ * { path, notificationId }，前端把该条标记已读并跳转；critical 级别由主进程按高优先级展示。
+ */
 let lastNotifIdSeen = 0
 async function desktopNotifyNew() {
   const desk = (window as any).orbitDesktop
@@ -746,13 +811,33 @@ async function desktopNotifyNew() {
   }
   for (const n of fresh.slice(0, 3)) {
     try {
-      desk.notify(n.title || 'Orbit 通知', n.body || '', n.link_path || '')
+      desk.notify(n.title || 'Orbit 通知', n.body || '', n.link_path || notificationTargetPath(n), {
+        notificationId: n.id,
+        severity: n.severity || 'info',
+      })
     } catch {
       /* ignore */
     }
   }
   if (items.length) lastNotifIdSeen = Math.max(lastNotifIdSeen, items.reduce((m, n) => Math.max(m, n.id), 0))
 }
+
+/** 桌面端：点击系统通知后主进程回传路径（或 { path, notificationId }），跳转并标记该通知已读 */
+async function onDesktopNavigate(payload: any) {
+  const path = typeof payload === 'string' ? payload : String(payload?.path || '')
+  const nid = payload && typeof payload === 'object' ? Number(payload.notificationId || 0) : 0
+  if (nid > 0) {
+    const local = notifItems.value.find((n) => n.id === nid)
+    if (!local || local.state === 'unread') await markNotificationsRead([nid])
+  }
+  if (path && route.path !== path) await router.push(path)
+}
+
+// 桌面端：未读通知列表变化时同步给主进程（托盘快捷面板展示最近未读）
+watch(
+  () => notifItems.value.filter((n) => n.state === 'unread').map((n) => n.id).join(','),
+  () => syncNotifUnreadToDesktop(),
+)
 
 const updateAvailable = ref(false)
 /** 桌面端专用：服务器界面 / 桌面端版本提示的状态（非桌面端始终为 null） */
@@ -881,11 +966,32 @@ function dismissUpdate() {
   updateAvailable.value = false
 }
 
+// 桌面端运行状态：生成中的对话数量同步给主进程（阻止系统睡眠 / 托盘提示）
+watch(
+  () => (auth.token && !isPublic.value ? ui.runningTotal : 0),
+  (n) => {
+    const desk = (window as any).orbitDesktop
+    if (desk && typeof desk.setRunning === 'function') {
+      try { desk.setRunning(n) } catch { /* ignore */ }
+    }
+  },
+  { immediate: true },
+)
+
 function onVisibilityChange() {
-  if (document.hidden) return
+  if (document.hidden) {
+    // 切到后台/最小化时，桌面端主动刷新一次未读与待回答，避免依赖后台轮询
+    if (isDesktopBundle.value) {
+      void loadNotifUnread()
+      void loadPendingQuestions({ silent: true })
+      void desktopNotifyNew().catch(() => {})
+    }
+    return
+  }
   void checkBuild()
   void loadNotifUnread()
   if (notifOpen.value) void loadNotifications({ silent: true })
+  if (isDesktopBundle.value) void loadPendingQuestions({ silent: true })
 }
 
 function syncTopbarHeight() {
@@ -916,8 +1022,14 @@ onMounted(async () => {
   // 桌面端：点击系统通知后主进程通知页面跳转
   const deskNav = (window as any).orbitDesktop
   if (deskNav && typeof deskNav.onNavigate === 'function') {
-    deskNav.onNavigate((path: string) => {
-      if (path && route.path !== path) void router.push(path)
+    deskNav.onNavigate((payload: any) => {
+      void onDesktopNavigate(payload)
+    })
+  }
+  // 桌面端发现新的工具提问时通知页面立刻刷新待回答列表
+  if (deskNav && typeof deskNav.onPendingRefresh === 'function') {
+    deskNav.onPendingRefresh(() => {
+      void loadPendingQuestions({ silent: true })
     })
   }
   await auth.restore()

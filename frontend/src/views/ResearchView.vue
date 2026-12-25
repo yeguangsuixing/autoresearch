@@ -2230,6 +2230,9 @@ const chatAgentMissingText = computed(() =>
 
 const chatInput = ref('')
 const chatSending = ref(false)
+// 桌面端：协调者对话生成中向主进程上报（阻止系统睡眠 / 托盘显示生成状态）
+const runningKey = computed(() => `goal:${String(route.params.id || 'current')}`)
+watch(chatSending, (v) => ui.setRunningChat(runningKey.value, v), { immediate: true })
 const chatStopping = ref(false)
 const stopOpen = ref(false)
 const stopCode = ref('direction')
@@ -4562,6 +4565,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  ui.setRunningChat(runningKey.value, false)
   subagentListUnmounted = true
   stopSubagentListTimer()
   subagentListSeq += 1

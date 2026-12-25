@@ -445,6 +445,11 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
     wdb.commit()
+    # 提交后广播：对话消息（含待回答问题）已落库，前端可立即刷新
+    try:
+        bus.publish(firm_id, {"type": "goal.chat", "goal_id": goal_id})
+    except Exception:  # noqa: BLE001 广播失败不影响落库
+        pass
 
 
 def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, goal_id: int,

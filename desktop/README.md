@@ -85,6 +85,30 @@ node scripts/test-version-policy.js
 2. 输入服务器地址（如 `http://192.168.1.10:8000` 或 `https://orbit.example.com`），点「测试连接」；
 3. 点「保存并进入」，之后每次启动直接进主界面；需换服务器时用菜单「文件 → 切换服务器…」或托盘菜单。
 
+## 通知、工具提问与桌面端体验
+
+- **通知实时推送**：后端用户通知在事务提交后经 SSE 广播 `notification` 事件（`user_notifications._queue_notify_event` + Session `after_commit`），前端收到后立即弹系统通知，不再等 30 秒轮询；窗口不在前台时任务栏闪烁（`flashFrame`）。点击系统通知会聚焦主窗口、跳转到通知对应页面，并把该条通知标记已读（主进程回传 `{ path, notificationId }`）。`critical` 级别以高优先级展示。
+- **工具提问（`ask_user`）提醒**：前端全局待回答问题（草稿 + 协调者）通过 `orbitDesktop.syncPending(items)` 同步到主进程：
+  - 新问题到达时弹系统通知，内容为「目标/草稿标题 + 问题 + 可选选项」，点击通知打开对应页面并自动弹出回答框；
+  - 任务栏叠加红点（Windows `setOverlayIcon`）、托盘图标切换为带红点版本、托盘菜单列出「待回答的问题（N）」并可点击直达；
+  - 同一问题只提醒一次（按 `kind:target_id:created_at:问题文本` 去重，记录在 `config.notifiedPendingKeys`），重启应用不会重复提醒，应用关闭期间新到的问题下次启动会提醒一次；
+  - 后端在 `ask_user` 产生待回答问题时广播 `chat.question` / `goal.chat` SSE 事件，正在运行的桌面端可立即刷新，不必等 30 秒轮询。
+- **托盘与角标**：托盘提示实时显示「N 个待回答 · M 条未读 · K 个对话生成中」；非 Windows 平台同时设置 Dock/任务栏数字角标（`app.setBadgeCount`）。
+- **后台不掉线**：主窗口设置 `backgroundThrottling: false`，最小化/隐藏到托盘时仍保持 SSE 连接、通知与待回答轮询；切到后台时前端还会主动刷新一次未读与待回答。首次关闭窗口隐藏到托盘时提示一次「仍在后台运行」。
+- **对话生成中阻止睡眠**：草稿对话、目标协调者对话、项目总监对话生成期间向主进程上报 `setRunning`，主进程用 `powerSaveBlocker('prevent-app-suspension')` 阻止系统进入睡眠，全部结束后自动恢复。
+- **全局快捷键**：`Ctrl+Shift+O`（macOS 为 `Cmd+Shift+O`）在任意应用中呼出/隐藏 Orbit 主窗口。
+- **窗口菜单**：「窗口」菜单提供「关闭窗口时最小化到托盘」与「开机自动启动」开关（开机自启在打包后的安装版生效）；窗口缩放比例会记忆到配置。
+- **首次隐藏提示**：首次点关闭隐藏到托盘时发一条静默系统通知，说明应用仍在后台运行。
+
+桌面端专项冒烟（验证角标、待回答同步、防休眠与托盘状态）：
+
+```powershell
+$env:ORBIT_SMOKE_BADGE = "1"
+node_modules\electron\dist\electron.exe . --smoke
+```
+
+输出 `SMOKE_BADGE_RESULT`（应看到 `badge.pending=2`、`badge.unread=2`、`badge.running=1`、`trayAlert=true`、`powerBlocker=true`）与 `SMOKE_BADGE_CLEAR`（清理后 `pending=0`、`running=0`、`powerBlocker=false`）即通过。
+
 ## 服务端升级与客户端版本兼容
 
 服务端升级后，旧桌面端可能还在用安装包内置的旧界面（`desktop/ui`）。处理机制如下：

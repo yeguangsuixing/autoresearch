@@ -290,8 +290,42 @@ def _notify_dialog_issue(app_state, chain: str, *, kind: str | None = None, erro
 
 
 def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None, draft_id=None) -> None:
-    """从流式事件识别对话异常：error 事件按文案分类，done 事件带 truncated 标记时补发截断通知。"""
+    """从流式事件识别对话异常与待回答问题。
+
+    - error 事件按文案分类发通知；
+    - done 事件带 truncated 标记时补发截断通知；
+    - question 事件（Agent 调用 ask_user 结束本轮）广播 chat.question，让前端/桌面端立即刷新待回答提醒。
+    """
     if not isinstance(ev, dict):
+        return
+    if ev.get("type") == "question":
+        try:
+            from app.core.events import bus
+
+            firm_id = None
+            try:
+                if goal_id is not None:
+                    from app.models import Goal
+
+                    with app_state.session_factory() as db:
+                        goal = db.get(Goal, goal_id)
+                        firm_id = goal.firm_id if goal is not None else None
+                elif draft_id is not None:
+                    from app.models import ConversationDraft
+
+                    with app_state.session_factory() as db:
+                        draft = db.get(ConversationDraft, draft_id)
+                        firm_id = draft.firm_id if draft is not None else None
+            except Exception:  # noqa: BLE001 查不到企业就不广播
+                firm_id = None
+            if firm_id is not None:
+                bus.publish(firm_id, {
+                    "type": "chat.question", "kind": chain,
+                    "goal_id": goal_id, "draft_id": draft_id,
+                    "questions": len(ev.get("questions") or []),
+                })
+        except Exception:  # noqa: BLE001 广播失败不影响对话主流程
+            pass
         return
     if ev.get("type") == "error":
         _notify_dialog_issue(
