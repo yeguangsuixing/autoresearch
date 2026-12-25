@@ -404,13 +404,17 @@ def build_context(
     ctx["目标停滞统计"] = {str(g.id): research_director.stagnation_stats(db, g) for g in goals}
     if current_goal is None:
         ctx["当前查看目标"] = None
+        ctx["假设账本"] = None
         latest = None
     else:
         ctx["当前查看目标"] = {
             **_goal_summary(db, current_goal),
             "说明": "用户当前正在目标详情页查看此目标；用户说「这个目标/当前目标」时默认指它。",
         }
-        # 只展示当前查看目标自己的研究战略；无当前目标则不展示任何目标的战略
+        # 只展示当前查看目标自己的研究战略与假设账本；无当前目标则不展示对应内容
+        from app.services import coordinator_tools
+
+        ctx["假设账本"] = coordinator_tools.compact_hypotheses_text(db, current_goal)
         row = research_director.latest_ok_strategy(db, project.id, current_goal.id)
         latest = research_director.strategy_dto(row) if row is not None else None
     if latest is None:
@@ -460,6 +464,8 @@ def build_context(
         "用户明确要求更新研究战略时，可调用 write_strategy 写入新版本"
         "（未传的字段或目标沿用最新版本，仅在用户明确要求或同意时调用）。"
         "也可提示用户在目标详情页点击「模型训练专家生成战略」。"
+        "上下文「假设账本」是当前查看目标的研究假设账本（open/testing 全列，已结论的只列最近 10 条并附已证伪摘要），"
+        "提出新方向前先对照它，不要重复提出已证伪或已结论的假设。"
     )
     return ctx
 

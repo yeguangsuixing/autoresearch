@@ -491,6 +491,53 @@ class CoordinatorTodo(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class Hypothesis(Base):
+    """目标级研究假设账本：协调者登记假设、挂实验、下结论；用户可人工裁断。
+
+    status：open（待验证）| testing（验证中）| supported（证实）| refuted（证伪）|
+    inconclusive（不确定）| dropped（放弃）。code 在目标内唯一（H1、H2…）。
+    predicted：可选的量化预期 {"metric", "op"(".>="|"<="|">"|"<"), "target"(number), "test_set"}。
+    新表由 create_all 自动创建（旧库启动时补建），不需要 alembic。
+    """
+
+    __tablename__ = "hypotheses"
+    __table_args__ = (
+        UniqueConstraint("goal_id", "code", name="uq_hypothesis_goal_code"),
+        Index("ix_hypotheses_goal_status", "goal_id", "status"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
+    code = Column(String(16), nullable=False)
+    statement = Column(Text, nullable=False)
+    rationale = Column(Text, nullable=False, default="")
+    predicted = Column(JSON, nullable=True)
+    status = Column(String(20), nullable=False, default="open")
+    conclusion = Column(Text, nullable=False, default="")
+    concluded_by = Column(String(60), nullable=False, default="")
+    concluded_at = Column(DateTime, nullable=True)
+    created_by = Column(String(60), nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class HypothesisExperiment(Base):
+    """假设与实验的关联：relation 为 tests（验证）/ control（对照）/ ablation（消融）。
+
+    同一条假设与同一实验只保留一条关联；关系只在本表表达，Experiment 上不加列。
+    """
+
+    __tablename__ = "hypothesis_experiments"
+    __table_args__ = (
+        UniqueConstraint("hypothesis_id", "experiment_id", name="uq_hypothesis_experiment"),
+    )
+    id = Column(Integer, primary_key=True)
+    hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=False, index=True)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
+    relation = Column(String(20), nullable=False, default="tests")  # tests | control | ablation
+    created_at = Column(DateTime, default=utcnow)
+
+
 class GoalChatSession(Base):
     """目标协调者对话的多会话：同一目标下可同时开多个会话，各自独立消息历史、摘要与后台回合。
 

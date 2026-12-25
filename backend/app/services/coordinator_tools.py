@@ -7,8 +7,16 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.db.base import local_str
-from app.models import AgentRun, AuditLog, CoordinatorTodo, Experiment, ExperimentAgentEvent
+from app.db.base import local_str, utcnow
+from app.models import (
+    AgentRun,
+    AuditLog,
+    CoordinatorTodo,
+    Experiment,
+    ExperimentAgentEvent,
+    Hypothesis,
+    HypothesisExperiment,
+)
 from app.providers.llm import LLMError
 from app.services import controls, goals, research_director, scheduled_messages
 from app.services.contract import project_contract_blocker
@@ -117,6 +125,10 @@ TOOLS = [
                 "required": ["title", "change"],
                 "additionalProperties": False,
             },
+            "hypothesis_code": {
+                "type": "string",
+                "description": "可选：本实验验证的假设编号（如 H2）；派发成功后自动挂到该假设下（relation=tests）",
+            },
         },
         ["direction"],
     ),
@@ -131,7 +143,8 @@ TOOLS = [
     _tool(
         "write_plan",
         "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目模型训练专家、协调者只读，不能用本工具修改；"
-        "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，其余可选），"
+        "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，"
+        "hypothesis 可填已有假设 code 如 H2 或空字符串表示新想法，其余可选），"
         "hypotheses 为可检验假设，next_steps 为后续动作",
         {
             "summary": TEXT,
@@ -204,6 +217,87 @@ TOOLS = [
         {"todo_id": NUMBER, "status": {"type": "string", "enum": ["pending", "done", "cancelled"]}, "content": TEXT},
         ["todo_id"],
     ),
+    _tool(
+        "add_hypothesis",
+        "向当前目标的研究假设账本登记一条可检验假设（一次一条）：statement 为一句话可检验假设（≤300 字），"
+        "rationale 为登记依据（引用已有实验号/观察/文献，≥1 字）；可选 predicted 写量化预期"
+        "（metric/op/target/test_set），可选 code 指定编号（缺省自动生成 H1、H2…）。"
+        "与已有假设措辞高度相似（规范化后完全相同）时不会新建，直接返回已有假设 id 并提示重复。"
+        "每目标未结论（open/testing）假设上限 30 条、全部假设上限 100 条。",
+        {
+            "statement": TEXT,
+            "rationale": TEXT,
+            "predicted": {
+                "type": "object",
+                "properties": {
+                    "metric": TEXT,
+                    "op": {"type": "string", "enum": [">=", "<=", ">", "<"]},
+                    "target": {"type": "number"},
+                    "test_set": TEXT,
+                },
+                "required": ["metric", "op", "target"],
+                "additionalProperties": False,
+            },
+            "code": TEXT,
+        },
+        ["statement", "rationale"],
+    ),
+    _tool(
+        "link_experiment",
+        "把当前目标的一条实验挂到某条假设下，建立「实验验证了哪条假设」的关联：hypothesis_id 来自 add_hypothesis/list_hypotheses，"
+        "serial 为当前目标内的实验序号；relation 为 tests（验证，默认）/ control（对照）/ ablation（消融）。"
+        "假设处于 open 时自动置为 testing；重复关联同一条实验幂等。",
+        {
+            "hypothesis_id": NUMBER,
+            "serial": NUMBER,
+            "relation": {"type": "string", "enum": ["tests", "control", "ablation"]},
+        },
+        ["hypothesis_id", "serial"],
+    ),
+    _tool(
+        "conclude_hypothesis",
+        "给一条假设下结论：status 为 supported（证实）/ refuted（证伪）/ inconclusive（不确定）/ dropped（放弃），"
+        "conclusion 必填（一句话说明依据）。证据不足时请用 inconclusive：status 为 supported/refuted 时若关联实验少于 2 个"
+        "或缺少 relation=control 的对照，仍会按所给状态记录，但返回 warning 提示证据不足、由人复核。"
+        "可选 next_hypothesis：证伪后派生的新假设陈述（一句话），会新建一条 open 假设并返回其 code。"
+        "证伪的假设保留在账本中，不要重复提出同一方向。",
+        {
+            "hypothesis_id": NUMBER,
+            "status": {"type": "string", "enum": ["supported", "refuted", "inconclusive", "dropped"]},
+            "conclusion": TEXT,
+            "next_hypothesis": TEXT,
+        },
+        ["hypothesis_id", "status", "conclusion"],
+    ),
+    _tool(
+        "list_hypotheses",
+        "查看当前目标的研究假设账本：可选 status 过滤（open/testing/supported/refuted/inconclusive/dropped）。"
+        "返回每条假设的 id、code、statement、rationale、predicted、status、conclusion 与关联实验"
+        "（serial/relation/result/metrics），以及顶层统计 total/open/testing/supported/refuted/inconclusive/dropped。",
+        {"status": TEXT},
+    ),
+    _tool(
+        "update_hypothesis",
+        "修订尚未验证的假设内容：仅当假设 status 为 open 或 testing 且尚未关联任何实验时，可改写 statement/rationale/predicted；"
+        "已结论或已挂实验的假设不可修改（请另建新假设）。",
+        {
+            "hypothesis_id": NUMBER,
+            "statement": TEXT,
+            "rationale": TEXT,
+            "predicted": {
+                "type": "object",
+                "properties": {
+                    "metric": TEXT,
+                    "op": {"type": "string", "enum": [">=", "<=", ">", "<"]},
+                    "target": {"type": "number"},
+                    "test_set": TEXT,
+                },
+                "required": ["metric", "op", "target"],
+                "additionalProperties": False,
+            },
+        },
+        ["hypothesis_id"],
+    ),
 ]
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
 
@@ -269,6 +363,8 @@ def _query(db, goal, name, args):
         if status:
             data["todos"] = [t for t in data["todos"] if t["status"] == status]
         return data
+    if name == "list_hypotheses":
+        return hypotheses_overview(db, goal, status=args.get("status"))
     query = select(Experiment).where(Experiment.goal_id == goal.id)
     if "serial" in args:
         query = query.where(Experiment.serial == args["serial"])
@@ -604,6 +700,640 @@ def _update_todo(db, user, goal_id, args):
     )
 
 
+# ---------- 研究假设账本 ----------
+HYPOTHESIS_STATUSES = ("open", "testing", "supported", "refuted", "inconclusive", "dropped")
+HYPOTHESIS_CONCLUDE_STATUSES = ("supported", "refuted", "inconclusive", "dropped")
+HYPOTHESIS_RELATIONS = ("tests", "control", "ablation")
+HYPOTHESIS_STATEMENT_MAX = 300
+HYPOTHESIS_RATIONALE_MAX = 2000
+HYPOTHESIS_CONCLUSION_MAX = 1000
+HYPOTHESIS_CODE_MAX = 16
+PREDICTED_OPS = (">=", "<=", ">", "<")
+# 每目标未结论（open/testing）假设上限 30 条；全部状态合计上限 100 条
+HYPOTHESIS_MAX_ACTIVE = 30
+HYPOTHESIS_MAX_TOTAL = 100
+# 上下文里的紧凑账本上限（字符数）
+HYPOTHESIS_LEDGER_MAX_CHARS = 1500
+HYPOTHESIS_LEDGER_CONCLUDED_LIMIT = 10
+HYPOTHESIS_LEDGER_REFUTED_LIMIT = 5
+
+
+def _statement_key(text: str) -> str:
+    """statement 去重用的简单规范化：去掉全部空白并转小写。"""
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _normalize_predicted(raw) -> dict | None:
+    """校验并规范化 predicted：{metric, op, target, test_set}；None 表示不设预期。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("predicted 必须是对象（metric/op/target/test_set）")
+    metric = raw.get("metric")
+    if not isinstance(metric, str) or not metric.strip():
+        raise ValueError("predicted.metric 不能为空")
+    op = raw.get("op")
+    if op not in PREDICTED_OPS:
+        raise ValueError("predicted.op 只能是 >=、<=、> 或 <")
+    target = raw.get("target")
+    if isinstance(target, bool) or not isinstance(target, (int, float)):
+        raise ValueError("predicted.target 必须是数值")
+    test_set = raw.get("test_set")
+    if test_set is None:
+        test_set = ""
+    if not isinstance(test_set, str):
+        raise ValueError("predicted.test_set 必须是字符串")
+    return {
+        "metric": metric.strip()[:120],
+        "op": op,
+        "target": target,
+        "test_set": test_set.strip()[:120],
+    }
+
+
+def _normalize_hypothesis_code(raw, goal_id: int, db) -> str:
+    """校验用户指定的 code：非空、≤16 字符、目标内唯一。"""
+    code = str(raw or "").strip()
+    if not code or len(code) > HYPOTHESIS_CODE_MAX:
+        raise ValueError(f"code 须为 1 至 {HYPOTHESIS_CODE_MAX} 个字符")
+    exists = db.scalar(
+        select(Hypothesis.id).where(Hypothesis.goal_id == goal_id, Hypothesis.code == code)
+    )
+    if exists is not None:
+        raise ValueError(f"假设编号 {code} 已存在，请换一个编号或留空自动生成")
+    return code
+
+
+def _next_hypothesis_code(db, goal_id: int) -> str:
+    """生成下一个 H{n} 编号：取已有 H 数字编号最大值 +1，并避开已占用的编号。"""
+    used = set(db.scalars(select(Hypothesis.code).where(Hypothesis.goal_id == goal_id)).all())
+    max_n = 0
+    for code in used:
+        m = re.fullmatch(r"H(\d+)", str(code or ""))
+        if m:
+            max_n = max(max_n, int(m.group(1)))
+    n = max_n + 1
+    while f"H{n}" in used:
+        n += 1
+    return f"H{n}"
+
+
+def _hypothesis_experiment_rows(db, goal, hypothesis_ids: list[int]) -> dict[int, list[dict]]:
+    """批量取假设关联的实验（按实验序号升序）：{hypothesis_id: [{serial, relation, result, metrics}]}。"""
+    out: dict[int, list[dict]] = {hid: [] for hid in hypothesis_ids}
+    if not hypothesis_ids:
+        return out
+    names = metric_names(goal)
+    rows = db.execute(
+        select(HypothesisExperiment, Experiment)
+        .join(Experiment, Experiment.id == HypothesisExperiment.experiment_id)
+        .where(
+            HypothesisExperiment.hypothesis_id.in_(hypothesis_ids),
+            Experiment.goal_id == goal.id,
+        )
+        .order_by(Experiment.serial, HypothesisExperiment.id)
+    ).all()
+    for link, exp in rows:
+        metrics: dict = {}
+        if exp.metrics:
+            metrics = {
+                names[i]: exp.metrics[i] for i in range(min(len(names), len(exp.metrics)))
+            }
+        out.setdefault(link.hypothesis_id, []).append({
+            "serial": exp.serial,
+            "relation": link.relation,
+            "result": exp.result or "",
+            "metrics": metrics,
+        })
+    return out
+
+
+def _hypothesis_dto(hyp: Hypothesis, experiments: list[dict]) -> dict:
+    """假设 DTO（字段名与前端约定一致）。"""
+    return {
+        "id": hyp.id,
+        "code": hyp.code,
+        "statement": hyp.statement,
+        "rationale": hyp.rationale or "",
+        "predicted": hyp.predicted,
+        "status": hyp.status,
+        "conclusion": hyp.conclusion or "",
+        "concluded_by": hyp.concluded_by or "",
+        "concluded_at": local_str(hyp.concluded_at) or "",
+        "experiments": experiments,
+        "created_at": local_str(hyp.created_at) or "",
+        "updated_at": local_str(hyp.updated_at) or "",
+    }
+
+
+def _hypothesis_counts(rows: list[Hypothesis]) -> dict:
+    counts = {s: 0 for s in HYPOTHESIS_STATUSES}
+    for h in rows:
+        if h.status in counts:
+            counts[h.status] += 1
+    return {"total": len(rows), **counts}
+
+
+def hypotheses_overview(db, goal, *, status: str | None = None) -> dict:
+    """本目标假设账本（按 id 升序）及计数；status 可选过滤列表，counts 始终统计全量。"""
+    if status is not None and status not in HYPOTHESIS_STATUSES:
+        raise ValueError(
+            "status 只能是 open、testing、supported、refuted、inconclusive 或 dropped"
+        )
+    rows = db.scalars(
+        select(Hypothesis).where(Hypothesis.goal_id == goal.id).order_by(Hypothesis.id)
+    ).all()
+    counts = _hypothesis_counts(rows)
+    selected = [h for h in rows if status is None or h.status == status]
+    linked = _hypothesis_experiment_rows(db, goal, [h.id for h in selected])
+    items = [_hypothesis_dto(h, linked.get(h.id, [])) for h in selected]
+    # 顶层同时给出 counts 与各状态计数，兼容工具侧「顶层统计」的读取方式
+    return {"hypotheses": items, "counts": counts, **counts}
+
+
+def _clip_chars(text: str, limit: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
+
+
+def compact_hypotheses_text(db, goal) -> str:
+    """协调者/总监上下文用的紧凑假设账本（≤1500 字）。
+
+    open/testing 全列；已结论的只列最近 10 条；另列最近若干已证伪 statement 摘要，避免重复提出。
+    """
+    rows = db.scalars(
+        select(Hypothesis).where(Hypothesis.goal_id == goal.id).order_by(Hypothesis.id)
+    ).all()
+    counts = _hypothesis_counts(rows)
+    header = (
+        f"【假设账本】共 {counts['total']} 条：open {counts['open']} · testing {counts['testing']} · "
+        f"supported {counts['supported']} · refuted {counts['refuted']} · "
+        f"inconclusive {counts['inconclusive']} · dropped {counts['dropped']}"
+    )
+    if not rows:
+        return header + "\n尚无假设；可用 add_hypothesis 登记可检验假设。"
+    active = [h for h in rows if h.status in ("open", "testing")]
+    concluded = [h for h in rows if h.status not in ("open", "testing")]
+    concluded.sort(key=lambda h: (h.concluded_at or h.updated_at or h.created_at), reverse=True)
+
+    linked = _hypothesis_experiment_rows(db, goal, [h.id for h in rows])
+
+    def exp_text(hyp: Hypothesis) -> str:
+        items = linked.get(hyp.id, [])
+        if not items:
+            return "未关联实验"
+        return "、".join(f"#{e['serial']} {e['relation']}" for e in items[:8]) + (
+            f" 等 {len(items)} 个" if len(items) > 8 else ""
+        )
+
+    def predicted_text(hyp: Hypothesis) -> str:
+        p = hyp.predicted
+        if not isinstance(p, dict) or not p.get("metric"):
+            return ""
+        tail = f" @ {p.get('test_set')}" if p.get("test_set") else ""
+        return f"｜预测：{p.get('metric')} {p.get('op')} {p.get('target')}{tail}"
+
+    lines: list[str] = [header]
+    omitted = 0
+    if active:
+        lines.append("进行中/待验证（open/testing）：")
+        for h in active:
+            line = (
+                f"- {h.code} [{h.status}] {_clip_chars(h.statement, 90)}"
+                f"{predicted_text(h)}｜实验：{exp_text(h)}"
+            )
+            if h.rationale:
+                line += f"｜依据：{_clip_chars(h.rationale, 40)}"
+            lines.append(line)
+    if concluded:
+        lines.append(f"最近结论（最多 {HYPOTHESIS_LEDGER_CONCLUDED_LIMIT} 条）：")
+        for h in concluded[:HYPOTHESIS_LEDGER_CONCLUDED_LIMIT]:
+            line = (
+                f"- {h.code} [{h.status}] {_clip_chars(h.statement, 70)}"
+                f" → {_clip_chars(h.conclusion or '未填写结论', 60)}｜实验：{exp_text(h)}"
+            )
+            lines.append(line)
+    refuted = [h for h in concluded if h.status == "refuted"]
+    if refuted:
+        lines.append("已证伪（避免重复提出同一方向）：")
+        for h in refuted[:HYPOTHESIS_LEDGER_REFUTED_LIMIT]:
+            lines.append(f"- {h.code} {_clip_chars(h.statement, 70)}")
+
+    # 逐行拼装并控制总长度（≤1500 字）；超出时保留前面的行并给出省略说明
+    out: list[str] = []
+    total = 0
+    for idx, line in enumerate(lines):
+        # 为可能的省略说明预留空间
+        reserve = 24 if idx < len(lines) - 1 else 0
+        if total + len(line) + 1 + reserve > HYPOTHESIS_LEDGER_MAX_CHARS:
+            omitted = len(lines) - idx
+            break
+        out.append(line)
+        total += len(line) + 1
+    if omitted:
+        note = f"…（其余 {omitted} 行已省略，详见 list_hypotheses）"
+        if total + len(note) > HYPOTHESIS_LEDGER_MAX_CHARS:
+            note = _clip_chars(note, max(1, HYPOTHESIS_LEDGER_MAX_CHARS - total))
+        out.append(note)
+    text = "\n".join(out)
+    if len(text) > HYPOTHESIS_LEDGER_MAX_CHARS:
+        text = text[: HYPOTHESIS_LEDGER_MAX_CHARS - 1] + "…"
+    return text
+
+
+def _record_hypothesis_event(db, goal, action, summary, detail, *, actor="coordinator"):
+    """运维事件（goal.audit 可见）：假设类事件归入「对话与待办」类别。"""
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="chat", action=action, status="ok", actor=actor,
+        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=summary, detail=detail,
+    )
+
+
+def _create_hypothesis(
+    db, goal, *, statement: str, rationale: str, predicted: dict | None, code: str | None,
+    created_by: str, check_active: bool = True,
+) -> tuple[Hypothesis, bool]:
+    """新建假设（不提交）：返回 (hypothesis, duplicate)。重复 statement 时返回已存在的那条。"""
+    key = _statement_key(statement)
+    existing_rows = db.scalars(
+        select(Hypothesis).where(Hypothesis.goal_id == goal.id).order_by(Hypothesis.id)
+    ).all()
+    for h in existing_rows:
+        if _statement_key(h.statement) == key:
+            return h, True
+    if len(existing_rows) >= HYPOTHESIS_MAX_TOTAL:
+        raise ValueError(f"假设数量已达上限（每目标最多 {HYPOTHESIS_MAX_TOTAL} 条）")
+    active_count = sum(1 for h in existing_rows if h.status in ("open", "testing"))
+    if check_active and active_count >= HYPOTHESIS_MAX_ACTIVE:
+        raise ValueError(
+            f"未结论假设数量已达上限（每目标最多 {HYPOTHESIS_MAX_ACTIVE} 条 open/testing，"
+            "请先给已有假设下结论）"
+        )
+    if code:
+        hyp_code = _normalize_hypothesis_code(code, goal.id, db)
+    else:
+        hyp_code = _next_hypothesis_code(db, goal.id)
+    hyp = Hypothesis(
+        firm_id=goal.firm_id,
+        goal_id=goal.id,
+        code=hyp_code,
+        statement=statement,
+        rationale=rationale,
+        predicted=predicted,
+        status="open",
+        conclusion="",
+        concluded_by="",
+        concluded_at=None,
+        created_by=created_by,
+    )
+    db.add(hyp)
+    db.flush()
+    return hyp, False
+
+
+@with_goal_lock
+def _add_hypothesis(db, user, goal_id, args):
+    """向目标假设账本登记一条假设；规范化后 statement 重复时返回已有 id。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    statement = args.get("statement")
+    if not isinstance(statement, str) or not statement.strip():
+        raise ValueError("statement 不能为空：请用一句话写清可检验假设")
+    statement = statement.strip()
+    if len(statement) > HYPOTHESIS_STATEMENT_MAX:
+        raise ValueError(f"statement 不能超过 {HYPOTHESIS_STATEMENT_MAX} 字")
+    rationale = args.get("rationale")
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ValueError("rationale 不能为空：请写明依据（已有实验号/观察/文献）")
+    rationale = rationale.strip()
+    if len(rationale) > HYPOTHESIS_RATIONALE_MAX:
+        raise ValueError(f"rationale 不能超过 {HYPOTHESIS_RATIONALE_MAX} 字")
+    predicted = _normalize_predicted(args.get("predicted"))
+    raw_code = args.get("code")
+    if raw_code is not None and not isinstance(raw_code, str):
+        raise ValueError("code 必须是字符串")
+    hyp, duplicate = _create_hypothesis(
+        db, goal, statement=statement, rationale=rationale, predicted=predicted,
+        code=raw_code, created_by="coordinator",
+    )
+    if not duplicate:
+        goals._log(goal, f"协调者登记假设 {hyp.code}：{_clip_chars(hyp.statement, 80)}")
+        _record_hypothesis_event(
+            db, goal, "coordinator.hypothesis.add",
+            f"协调者登记假设 {hyp.code}：{_clip_chars(hyp.statement, 120)}",
+            {"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code},
+        )
+        db.commit()
+        goals._publish(goal.firm_id, "goal.updated", goal.id)
+        dto = _hypothesis_dto(hyp, [])
+        return (
+            True,
+            f"已登记假设 {hyp.code}（当前共 {len(_hypothesis_rows(db, goal))} 条）",
+            json.dumps(
+                {"ok": True, "id": dto["id"], "code": dto["code"], "hypothesis": dto, "duplicate": False},
+                ensure_ascii=False,
+            ),
+        )
+    dto = _hypothesis_dto(hyp, _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, []))
+    db.commit()
+    return (
+        True,
+        f"假设已存在（{hyp.code}），未重复登记；如需调整请用 update_hypothesis",
+        json.dumps(
+            {"ok": True, "id": dto["id"], "code": dto["code"], "hypothesis": dto, "duplicate": True},
+            ensure_ascii=False,
+        ),
+    )
+
+
+def _hypothesis_rows(db, goal) -> list[Hypothesis]:
+    return db.scalars(
+        select(Hypothesis).where(Hypothesis.goal_id == goal.id).order_by(Hypothesis.id)
+    ).all()
+
+
+def _get_hypothesis(db, goal, raw_id) -> Hypothesis:
+    if type(raw_id) is not int or raw_id < 1:
+        raise ValueError("hypothesis_id 必须为正整数")
+    hyp = db.scalar(
+        select(Hypothesis).where(Hypothesis.id == raw_id, Hypothesis.goal_id == goal.id)
+    )
+    if hyp is None:
+        raise ValueError(f"假设不存在：本目标账本中没有 #{raw_id}")
+    return hyp
+
+
+@with_goal_lock
+def _update_hypothesis(db, user, goal_id, args):
+    """修订假设内容：仅 status∈{open, testing} 且尚未关联任何实验时允许。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    hyp = _get_hypothesis(db, goal, args.get("hypothesis_id"))
+    if hyp.status not in ("open", "testing"):
+        raise ValueError(f"假设 {hyp.code} 已结论（status={hyp.status}），不可修改；如需新方向请用 add_hypothesis")
+    link_count = db.scalar(
+        select(func.count()).select_from(HypothesisExperiment).where(
+            HypothesisExperiment.hypothesis_id == hyp.id
+        )
+    ) or 0
+    if link_count:
+        raise ValueError(f"假设 {hyp.code} 已关联 {int(link_count)} 个实验，不可修改；如需调整请另建新假设")
+    has_statement = "statement" in args
+    has_rationale = "rationale" in args
+    has_predicted = "predicted" in args
+    if not (has_statement or has_rationale or has_predicted):
+        raise ValueError("至少提供 statement、rationale、predicted 之一")
+    updates: list[str] = []
+    if has_statement:
+        statement = args.get("statement")
+        if not isinstance(statement, str) or not statement.strip():
+            raise ValueError("statement 不能为空")
+        statement = statement.strip()
+        if len(statement) > HYPOTHESIS_STATEMENT_MAX:
+            raise ValueError(f"statement 不能超过 {HYPOTHESIS_STATEMENT_MAX} 字")
+        key = _statement_key(statement)
+        others = db.scalars(
+            select(Hypothesis).where(Hypothesis.goal_id == goal.id, Hypothesis.id != hyp.id)
+        ).all()
+        for other in others:
+            if _statement_key(other.statement) == key:
+                raise ValueError(f"与已有假设 {other.code} 重复，未修改 statement")
+        hyp.statement = statement
+        updates.append("statement")
+    if has_rationale:
+        rationale = args.get("rationale")
+        if not isinstance(rationale, str) or not rationale.strip():
+            raise ValueError("rationale 不能为空")
+        rationale = rationale.strip()
+        if len(rationale) > HYPOTHESIS_RATIONALE_MAX:
+            raise ValueError(f"rationale 不能超过 {HYPOTHESIS_RATIONALE_MAX} 字")
+        hyp.rationale = rationale
+        updates.append("rationale")
+    if has_predicted:
+        hyp.predicted = _normalize_predicted(args.get("predicted"))
+        updates.append("predicted")
+    hyp.updated_at = utcnow()
+    goals._log(goal, f"协调者修订假设 {hyp.code}：{'、'.join(updates)}")
+    _record_hypothesis_event(
+        db, goal, "coordinator.hypothesis.update",
+        f"协调者修订假设 {hyp.code}：{'、'.join(updates)}",
+        {"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code, "fields": updates},
+    )
+    db.commit()
+    goals._publish(goal.firm_id, "goal.updated", goal.id)
+    dto = _hypothesis_dto(hyp, _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, []))
+    return (
+        True,
+        f"已修订假设 {hyp.code}：{'、'.join(updates)}",
+        json.dumps({"ok": True, "hypothesis": dto}, ensure_ascii=False),
+    )
+
+
+@with_goal_lock
+def _link_experiment(db, user, goal_id, args):
+    """把本目标的一条实验挂到假设下；假设 open → testing。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    hyp = _get_hypothesis(db, goal, args.get("hypothesis_id"))
+    if hyp.status not in ("open", "testing"):
+        raise ValueError(f"假设 {hyp.code} 已结论（status={hyp.status}），不能再关联新实验；请改用 add_hypothesis 派生的新假设")
+    serial = args.get("serial")
+    if type(serial) is not int or serial < 1:
+        raise ValueError("serial 必须为正整数")
+    relation = args.get("relation")
+    if relation is None:
+        relation = "tests"
+    if relation not in HYPOTHESIS_RELATIONS:
+        raise ValueError("relation 只能是 tests、control 或 ablation")
+    exp = db.scalar(select(Experiment).where(Experiment.goal_id == goal.id, Experiment.serial == serial))
+    if exp is None:
+        raise ValueError(f"当前目标中未找到实验 #{serial}")
+    link = db.scalar(
+        select(HypothesisExperiment).where(
+            HypothesisExperiment.hypothesis_id == hyp.id,
+            HypothesisExperiment.experiment_id == exp.id,
+        )
+    )
+    created = False
+    relation_changed = False
+    if link is None:
+        link = HypothesisExperiment(
+            hypothesis_id=hyp.id, experiment_id=exp.id, relation=relation, created_at=utcnow(),
+        )
+        db.add(link)
+        db.flush()
+        created = True
+    elif link.relation != relation:
+        link.relation = relation
+        relation_changed = True
+    previous_status = hyp.status
+    if hyp.status == "open":
+        hyp.status = "testing"
+    if created or relation_changed or previous_status != hyp.status:
+        hyp.updated_at = utcnow()
+        goals._log(
+            goal,
+            f"假设 {hyp.code} 关联实验 #{serial}（{relation}）"
+            + ("，状态 open→testing" if previous_status != hyp.status else ""),
+        )
+        _record_hypothesis_event(
+            db, goal, "coordinator.hypothesis.link",
+            f"假设 {hyp.code} 关联实验 #{serial}（{relation}）",
+            {"goal_id": goal.id, "hypothesis_id": hyp.id, "serial": serial, "relation": relation,
+             "created": created},
+        )
+    db.commit()
+    goals._publish(goal.firm_id, "goal.updated", goal.id)
+    dto = _hypothesis_dto(hyp, _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, []))
+    action = "已关联" if created else "已存在关联"
+    summary = (
+        f"假设 {hyp.code} {action}实验 #{serial}（{relation}）"
+        + ("，状态改为 testing" if previous_status != hyp.status else "")
+    )
+    return (
+        True,
+        summary,
+        json.dumps(
+            {"ok": True, "hypothesis": dto, "serial": serial, "relation": relation, "created": created,
+             "status": hyp.status},
+            ensure_ascii=False,
+        ),
+    )
+
+
+def _conclude_hypothesis_row(
+    db, goal, hyp: Hypothesis, *, status: str, conclusion: str, concluded_by: str,
+    next_hypothesis: str | None = None,
+) -> tuple[Hypothesis, str, str, Hypothesis | None, bool]:
+    """给假设写入结论（不提交）；返回 (hyp, warning, evidence_count, 派生假设, 派生是否重复)。"""
+    links = _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, [])
+    evidence_count = len(links)
+    control_count = sum(1 for e in links if e["relation"] == "control")
+    warning = ""
+    if status in ("supported", "refuted"):
+        if evidence_count < 2 and control_count == 0:
+            warning = (
+                f"仅 {evidence_count} 个实验/缺少对照，结论证据不足，建议继续验证或改为 inconclusive"
+            )
+        elif evidence_count < 2:
+            warning = (
+                f"仅 {evidence_count} 个实验，结论证据不足，建议继续验证或改为 inconclusive"
+            )
+        elif control_count == 0:
+            warning = "缺少对照，结论证据不足，建议继续验证或改为 inconclusive"
+    hyp.status = status
+    hyp.conclusion = conclusion
+    hyp.concluded_by = concluded_by
+    hyp.concluded_at = utcnow()
+    hyp.updated_at = utcnow()
+    derived: Hypothesis | None = None
+    derived_duplicate = False
+    if next_hypothesis:
+        derived, derived_duplicate = _create_hypothesis(
+            db, goal, statement=next_hypothesis,
+            rationale=f"由假设 {hyp.code}（{status}）派生：{conclusion}",
+            predicted=None, code=None, created_by=concluded_by, check_active=False,
+        )
+    return hyp, warning, str(evidence_count), derived, derived_duplicate
+
+
+@with_goal_lock
+def _conclude_hypothesis(db, user, goal_id, args):
+    """给假设下结论；证据不足仍按模型状态记录但返回 warning；可派生新假设。"""
+    db.expire_all()
+    goal = goals.get_owned_goal(db, user, goal_id)
+    hyp = _get_hypothesis(db, goal, args.get("hypothesis_id"))
+    status = args.get("status")
+    if status not in HYPOTHESIS_CONCLUDE_STATUSES:
+        raise ValueError("status 只能是 supported、refuted、inconclusive 或 dropped")
+    conclusion = args.get("conclusion")
+    if not isinstance(conclusion, str) or not conclusion.strip():
+        raise ValueError("conclusion 不能为空：请用一句话说明依据")
+    conclusion = conclusion.strip()
+    if len(conclusion) > HYPOTHESIS_CONCLUSION_MAX:
+        raise ValueError(f"conclusion 不能超过 {HYPOTHESIS_CONCLUSION_MAX} 字")
+    raw_next = args.get("next_hypothesis")
+    next_statement = ""
+    if raw_next is not None:
+        if not isinstance(raw_next, str):
+            raise ValueError("next_hypothesis 必须是字符串")
+        next_statement = raw_next.strip()
+        if len(next_statement) > HYPOTHESIS_STATEMENT_MAX:
+            raise ValueError(f"next_hypothesis 不能超过 {HYPOTHESIS_STATEMENT_MAX} 字")
+    hyp, warning, evidence_count, derived, derived_duplicate = _conclude_hypothesis_row(
+        db, goal, hyp, status=status, conclusion=conclusion, concluded_by="coordinator",
+        next_hypothesis=next_statement or None,
+    )
+    goals._log(
+        goal,
+        f"协调者结论假设 {hyp.code}：{status} · {_clip_chars(conclusion, 80)}"
+        + (f" · 派生 {derived.code}" if derived is not None else ""),
+    )
+    _record_hypothesis_event(
+        db, goal, "coordinator.hypothesis.conclude",
+        f"协调者结论假设 {hyp.code}：{status} · {_clip_chars(conclusion, 100)}",
+        {"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code, "status": status,
+         "evidence_count": int(evidence_count), "warning": warning,
+         "next_hypothesis_code": derived.code if derived is not None else ""},
+    )
+    db.commit()
+    goals._publish(goal.firm_id, "goal.updated", goal.id)
+    dto = _hypothesis_dto(hyp, _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, []))
+    payload: dict = {
+        "ok": True, "hypothesis": dto, "evidence_count": int(evidence_count),
+        "warning": warning, "status": hyp.status, "conclusion": hyp.conclusion,
+    }
+    if derived is not None:
+        payload["next_hypothesis"] = _hypothesis_dto(
+            derived, _hypothesis_experiment_rows(db, goal, [derived.id]).get(derived.id, [])
+        )
+        payload["next_code"] = derived.code
+        payload["next_hypothesis_code"] = derived.code
+        payload["next_duplicate"] = derived_duplicate
+    summary = f"已结论假设 {hyp.code}：{status}"
+    if warning:
+        summary += f"（{warning}）"
+    if derived is not None:
+        summary += f"；已派生新假设 {derived.code}" + ("（已存在）" if derived_duplicate else "")
+    return True, summary, json.dumps(payload, ensure_ascii=False)
+
+
+def conclude_hypothesis_by_user(db, goal, hypothesis_id, status: str, conclusion: str, user):
+    """人工裁断（REST）：写 Hypothesis、goal.log、AuditLog 与运维事件；调用方负责提交/发布。"""
+    hyp = _get_hypothesis(db, goal, hypothesis_id)
+    if status not in HYPOTHESIS_CONCLUDE_STATUSES:
+        raise ValueError("status 只能是 supported、refuted、inconclusive 或 dropped")
+    if not isinstance(conclusion, str) or not conclusion.strip():
+        raise ValueError("conclusion 不能为空：请用一句话说明裁断依据")
+    conclusion = conclusion.strip()
+    if len(conclusion) > HYPOTHESIS_CONCLUSION_MAX:
+        raise ValueError(f"conclusion 不能超过 {HYPOTHESIS_CONCLUSION_MAX} 字")
+    hyp, _warning, evidence_count, _derived, _dup = _conclude_hypothesis_row(
+        db, goal, hyp, status=status, conclusion=conclusion,
+        concluded_by=f"user:{user.id}",
+    )
+    goals._log(
+        goal,
+        f"用户裁断假设 {hyp.code}：{status} · {_clip_chars(conclusion, 80)}",
+    )
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.hypothesis.conclude",
+        detail={"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code,
+                "status": status, "conclusion": _clip_chars(conclusion, 300)},
+    ))
+    _record_hypothesis_event(
+        db, goal, "goal.hypothesis.conclude",
+        f"用户裁断假设 {hyp.code}：{status} · {_clip_chars(conclusion, 100)}",
+        {"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code, "status": status,
+         "evidence_count": int(evidence_count), "user_id": user.id},
+        actor="user",
+    )
+    return hyp
+
+
 @with_goal_lock
 def _freeze_slot(db, user, goal_id, args, instruction):
     serial = args.get("serial")
@@ -695,6 +1425,23 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
             ) from exc
         if not seed_idea:
             raise ValueError("未派发：start_experiment 需要 direction（title 与 change 必填），请先决定方向再派发")
+        # 可选：指向本目标已有假设编号（H1…），派发成功后自动建立 tests 关联
+        link_hypothesis = None
+        raw_hyp_code = args.get("hypothesis_code")
+        if raw_hyp_code is not None:
+            if not isinstance(raw_hyp_code, str) or not raw_hyp_code.strip():
+                raise ValueError("未派发：hypothesis_code 必须是假设编号字符串（如 H2），或省略")
+            hyp_code = raw_hyp_code.strip()
+            link_hypothesis = db.scalar(
+                select(Hypothesis).where(Hypothesis.goal_id == goal.id, Hypothesis.code == hyp_code)
+            )
+            if link_hypothesis is None:
+                raise ValueError(f"未派发：本目标假设账本中没有 {hyp_code}，请先用 add_hypothesis 登记或省略 hypothesis_code")
+            if link_hypothesis.status not in ("open", "testing"):
+                raise ValueError(
+                    f"未派发：假设 {hyp_code} 已结论（status={link_hypothesis.status}），不能再关联新实验；"
+                    "请用 add_hypothesis 登记新假设"
+                )
         factory = session_factory or llm_trace.session_factory_for(db)
         if factory is None:
             raise ValueError("缺少数据库会话工厂，无法后台准备实验")
@@ -751,22 +1498,42 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
         db.flush()
         exp_id = int(exp.id)
         firm_id = goal.firm_id
+        if link_hypothesis is not None:
+            existing_link = db.scalar(
+                select(HypothesisExperiment).where(
+                    HypothesisExperiment.hypothesis_id == link_hypothesis.id,
+                    HypothesisExperiment.experiment_id == exp.id,
+                )
+            )
+            if existing_link is None:
+                db.add(HypothesisExperiment(
+                    hypothesis_id=link_hypothesis.id, experiment_id=exp.id,
+                    relation="tests", created_at=utcnow(),
+                ))
+            if link_hypothesis.status == "open":
+                link_hypothesis.status = "testing"
+            link_hypothesis.updated_at = utcnow()
         title = str(idea.get("title") or "").strip()
         sim._goal_log_insert(
             goal,
             f"开始准备 #{serial} → Agent {slot}"
             + (f" · 协调者指派「{title}」" if title else "")
-            + (" · 沿用重复组方向" if repeat_leader is not None else ""),
+            + (" · 沿用重复组方向" if repeat_leader is not None else "")
+            + (f" · 关联假设 {link_hypothesis.code}" if link_hypothesis is not None else ""),
         )
+        linked_code = link_hypothesis.code if link_hypothesis is not None else ""
         db.commit()
 
     # 锁外提交后台准备：工作区、实验 Agent 与远端提交都不在 goal_lock 内执行
     dispatch_jobs.start_preparation(None, factory, exp_id, idea, settings, transport=transport)
     goals._publish(firm_id, "goal.updated", goal_id)
+    payload = {"added": 1, "serials": [serial], "state": "preparing"}
+    if linked_code:
+        payload["hypothesis_code"] = linked_code
     return (
         True,
-        f"已开始准备实验 #{serial}（准备中）",
-        json.dumps({"added": 1, "serials": [serial], "state": "preparing"}, ensure_ascii=False),
+        f"已开始准备实验 #{serial}（准备中）" + (f"，已关联假设 {linked_code}" if linked_code else ""),
+        json.dumps(payload, ensure_ascii=False),
     )
 
 
@@ -926,6 +1693,14 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             return _add_todo(db, user, goal_id, args)
         if name == "update_todo":
             return _update_todo(db, user, goal_id, args)
+        if name == "add_hypothesis":
+            return _add_hypothesis(db, user, goal_id, args)
+        if name == "link_experiment":
+            return _link_experiment(db, user, goal_id, args)
+        if name == "conclude_hypothesis":
+            return _conclude_hypothesis(db, user, goal_id, args)
+        if name == "update_hypothesis":
+            return _update_hypothesis(db, user, goal_id, args)
         if name == "write_plan":
             from app.services import agent as agent_svc
 

@@ -13,6 +13,12 @@ const TOOL_LABELS: Record<string, string> = {
   // 计划与战略
   read_plan: '读取本目标计划',
   write_plan: '更新研究计划',
+  // 研究假设账本
+  add_hypothesis: '登记假设',
+  list_hypotheses: '查看假设账本',
+  update_hypothesis: '修改假设',
+  link_experiment: '关联实验到假设',
+  conclude_hypothesis: '裁定假设结论',
   read_strategy: '读取研究战略',
   write_strategy: '写入研究战略',
   // 子 Agent
@@ -65,6 +71,10 @@ export function toolIcon(name?: string | null): string {
   if (key === 'validate_training_contract') return '✓'
   if (key === 'ask_user') return '❝'
   if (key === 'bind_training_env' || key === 'configure_training_env') return '⚙'
+  if (key === 'add_hypothesis') return '❓'
+  if (key === 'list_hypotheses') return '☰'
+  if (key === 'link_experiment') return '🔗'
+  if (key === 'conclude_hypothesis') return '⚖'
   if (key.startsWith('write_') || key.startsWith('update_') || key === 'edit_file') return '✎'
   if (key.startsWith('read_') || key === 'list_goals') return '☰'
   if (key.startsWith('get_') || key === 'search_files') return '⌕'

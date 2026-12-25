@@ -8,6 +8,9 @@ import type {
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
   GoalDetail,
+  GoalHypothesis,
+  GoalHypothesesResponse,
+  HypothesisStatus,
   LlmRequestsResult,
   MCPServer,
   MCPServerListResult,
@@ -326,6 +329,28 @@ export function interveneGoal(
   payload: { action: string; guide?: string; experiment_ids?: number[]; reason?: string; freeze?: boolean },
 ): Promise<GoalDetail> {
   return api.post<GoalDetail>(`/goals/${goalId}/interventions`, payload)
+}
+
+/* ---------- 研究假设账本 API ---------- */
+
+/** 列出目标的研究假设与按状态计数（可选按状态筛选） */
+export function getGoalHypotheses(goalId: number, status?: HypothesisStatus | ''): Promise<GoalHypothesesResponse> {
+  const qs = new URLSearchParams()
+  if (status) qs.set('status', status)
+  const q = qs.toString()
+  return api.get<GoalHypothesesResponse>(`/goals/${goalId}/hypotheses${q ? '?' + q : ''}`)
+}
+
+/** 人工裁断假设（仅目标 owner）：提交结论状态与依据，返回更新后的假设 DTO */
+export function concludeGoalHypothesis(
+  goalId: number,
+  hypothesisId: number,
+  payload: { status: HypothesisStatus; conclusion: string },
+): Promise<GoalHypothesis> {
+  return api.post<GoalHypothesis>(`/goals/${goalId}/hypotheses/${hypothesisId}/conclude`, {
+    status: payload.status,
+    conclusion: String(payload.conclusion ?? '').trim(),
+  })
 }
 
 /* ---------- 协调者对话多会话 API ---------- */
