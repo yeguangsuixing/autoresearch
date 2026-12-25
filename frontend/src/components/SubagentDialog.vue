@@ -159,6 +159,7 @@ import MarkdownIt from 'markdown-it'
 import { api } from '../api/client'
 import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
+import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
 import ReasoningBlock from './ReasoningBlock.vue'
 
@@ -202,32 +203,11 @@ const statusRaw = computed(() => String(subagent.value?.status || '').trim())
 const isActive = computed(() => statusRaw.value === 'running' || statusRaw.value === 'interrupted')
 const canStop = computed(() => !!subagent.value && isActive.value)
 
-const STATUS_LABELS: Record<string, string> = {
-  running: '运行中',
-  interrupted: '已中断',
-  done: '已完成',
-  failed: '失败',
-  stopped: '已停止',
-}
+const statusLabel = computed(() => subagentStatusLabel(statusRaw.value))
 
-const statusLabel = computed(() => STATUS_LABELS[statusRaw.value] || statusRaw.value || '未知')
+const statusClass = computed(() => subagentStatusClass(statusRaw.value))
 
-const statusClass = computed(() => {
-  const s = statusRaw.value
-  if (s === 'running') return 'subagent-status-running'
-  if (s === 'interrupted') return 'subagent-status-interrupted'
-  if (s === 'done') return 'subagent-status-done'
-  if (s === 'failed') return 'subagent-status-failed'
-  if (s === 'stopped') return 'subagent-status-stopped'
-  return 'subagent-status-unknown'
-})
-
-const modeText = computed(() => {
-  const m = String(subagent.value?.mode || '').trim()
-  if (m === 'wait') return '等待'
-  if (m === 'background') return '后台'
-  return m
-})
+const modeText = computed(() => subagentModeLabel(subagent.value?.mode))
 
 const headTitle = computed(() => {
   const t = String(subagent.value?.title || props.title || '').trim()

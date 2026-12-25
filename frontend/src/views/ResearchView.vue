@@ -953,6 +953,56 @@
       <p v-if="subagentLimitError" class="failure-box" role="alert" data-testid="goal-subagent-limit-error" style="margin-top: 8px">{{ subagentLimitError }}</p>
     </section>
 
+    <section v-if="goal.mine" class="panel goal-subagents-panel" data-testid="goal-subagents-panel" style="margin-top: 14px">
+      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div>
+          <strong>◈ 子 Agent</strong>
+          <div class="muted" style="margin-top: 4px" data-testid="goal-subagents-summary">{{ subagentListSummary }}</div>
+        </div>
+        <button
+          type="button"
+          class="small"
+          data-testid="goal-subagents-refresh"
+          :disabled="subagentListLoading"
+          @click="loadSubagentList()"
+        >{{ subagentListLoading ? '刷新中…' : '刷新' }}</button>
+      </div>
+
+      <div v-if="subagentListError" class="failure-box subagent-list-alert" role="alert" data-testid="goal-subagents-error" style="margin-top: 8px">
+        <span>加载失败：{{ subagentListError }}</span>
+        <button type="button" class="small" data-testid="goal-subagents-reload" :disabled="subagentListLoading" @click="loadSubagentList()">
+          {{ subagentListLoading ? '加载中…' : '重试' }}
+        </button>
+      </div>
+
+      <div v-if="subagentListLoading && !subagentList.length" class="empty" data-testid="goal-subagents-loading" style="margin-top: 8px">加载子 Agent 中…</div>
+      <div v-else-if="!subagentListError && !subagentList.length" class="empty" data-testid="goal-subagents-empty" style="margin-top: 8px">还没有子 Agent</div>
+      <div v-else-if="subagentList.length" class="subagent-list" data-testid="goal-subagents-list" style="margin-top: 8px">
+        <div
+          v-for="s in subagentList"
+          :key="s.id"
+          class="subagent-list-item"
+          :class="{ active: isSubagentActive(s) }"
+          data-testid="goal-subagent-item"
+          :data-id="s.id"
+          :data-status="s.status"
+        >
+          <button type="button" class="subagent-list-open" data-testid="goal-subagent-open" @click="openSubagent(s.id)">
+            <span class="subagent-list-head">
+              <b class="subagent-list-id">#{{ s.id }}</b>
+              <span class="subagent-list-title" data-testid="goal-subagent-title">{{ subagentDisplayTitle(s) }}</span>
+              <span v-if="subagentModeLabel(s.mode)" class="subagent-list-tag subagent-list-mode" data-testid="goal-subagent-mode">{{ subagentModeLabel(s.mode) }}</span>
+              <span class="subagent-list-tag" :class="subagentStatusClass(s.status)" data-testid="goal-subagent-status">{{ subagentStatusLabel(s.status) }}</span>
+            </span>
+            <span class="subagent-list-meta">
+              <small v-if="subagentListTime(s)" class="muted" data-testid="goal-subagent-time">{{ subagentListTime(s) }}</small>
+              <small v-if="isSubagentActive(s) && s.events_count !== undefined && s.events_count !== null" class="muted" data-testid="goal-subagent-events">{{ s.events_count }} 条事件</small>
+            </span>
+          </button>
+        </div>
+      </div>
+    </section>
+
     <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
       <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
       <div class="row goal-danger-actions" data-testid="goal-danger-actions">
@@ -1079,7 +1129,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, compactCoordinator, streamGet, streamRequest } from '../api/client'
-import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation } from '../api/types'
+import type { ChatCompression, ChatMessage, ChatSegment, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
@@ -1101,6 +1151,14 @@ import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } 
 import { toolLabel } from '../utils/toolLabels'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
+import {
+  isSubagentActive,
+  sortSubagents,
+  subagentDisplayTitle,
+  subagentModeLabel,
+  subagentStatusClass,
+  subagentStatusLabel,
+} from '../utils/subagent'
 import ContextMeter from '../components/ContextMeter.vue'
 import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
@@ -1233,13 +1291,85 @@ function openSubagent(id: number | null | undefined) {
 }
 
 function subagentStatusText(status?: string | null): string {
-  const s = String(status || '').trim()
-  if (s === 'running') return '运行中'
-  if (s === 'interrupted') return '已中断'
-  if (s === 'done') return '已完成'
-  if (s === 'failed') return '失败'
-  if (s === 'stopped') return '已停止'
-  return s
+  return subagentStatusLabel(status, '')
+}
+
+/* ---------- 目标详情页：子 Agent 列表面板 ---------- */
+
+const SUBAGENT_LIST_LIMIT = 20
+const SUBAGENT_LIST_POLL_MS = 5000
+const subagentList = ref<Subagent[]>([])
+const subagentListLoading = ref(false)
+const subagentListError = ref('')
+let subagentListTimer: number | undefined
+let subagentListSeq = 0
+let subagentListInFlightGid = 0
+let subagentListUnmounted = false
+
+const subagentListRunningCount = computed(() => subagentList.value.filter((s) => String(s.status || '').trim() === 'running').length)
+const subagentListSummary = computed(() => `运行中 ${subagentListRunningCount.value} · 最近 ${subagentList.value.length} 个`)
+
+function subagentListTime(s: Subagent): string {
+  const t = fmtDateTime(s.last_event_at || s.updated_at || s.created_at)
+  return t ? `最近 ${t}` : ''
+}
+
+function stopSubagentListTimer() {
+  if (subagentListTimer !== undefined) {
+    window.clearTimeout(subagentListTimer)
+    subagentListTimer = undefined
+  }
+}
+
+function resetSubagentListState() {
+  stopSubagentListTimer()
+  subagentListSeq += 1
+  subagentListInFlightGid = 0
+  subagentList.value = []
+  subagentListLoading.value = false
+  subagentListError.value = ''
+}
+
+function scheduleSubagentListPoll() {
+  stopSubagentListTimer()
+  if (subagentListUnmounted) return
+  const g = goal.value
+  if (!g || !g.mine) return
+  if (!subagentList.value.some((s) => isSubagentActive(s))) return
+  const gid = g.id
+  subagentListTimer = window.setTimeout(() => {
+    subagentListTimer = undefined
+    if (subagentListUnmounted || goal.value?.id !== gid || !goal.value.mine) return
+    void loadSubagentList(true)
+  }, SUBAGENT_LIST_POLL_MS)
+}
+
+async function loadSubagentList(silent = false) {
+  const g = goal.value
+  if (!g || !g.mine || !g.id) return
+  const gid = g.id
+  if (Number(route.params.id) !== gid) return
+  if (subagentListInFlightGid === gid) return
+  const seq = ++subagentListSeq
+  subagentListInFlightGid = gid
+  if (!silent || !subagentList.value.length) subagentListLoading.value = true
+  try {
+    const res = await api.get<SubagentListResult>(`/goals/${gid}/subagents?limit=${SUBAGENT_LIST_LIMIT}`)
+    if (seq !== subagentListSeq || goal.value?.id !== gid || !goal.value.mine) return
+    const raw = Array.isArray(res?.items) ? res.items : []
+    subagentList.value = sortSubagents(raw as Subagent[])
+    subagentListError.value = ''
+  } catch (e) {
+    if (seq !== subagentListSeq || goal.value?.id !== gid) return
+    // 保留上次已有列表，仅展示错误条
+    subagentListError.value = errText(e)
+  } finally {
+    if (subagentListInFlightGid === gid) subagentListInFlightGid = 0
+    if (seq === subagentListSeq) {
+      subagentListLoading.value = false
+      if (goal.value?.id === gid && goal.value.mine) scheduleSubagentListPoll()
+    }
+  }
 }
 
 function posIntId(value: any): number | null {
@@ -2588,6 +2718,7 @@ async function attachChatStream(gid: number) {
     clearChatQueuedFlags()
   }
   await loadChat({ force: true, skipReattach: true })
+  if (goal.value?.mine) void loadSubagentList(true)
   if (!failed) {
     const content = doneMsg?.content || ''
     if (content && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === content)) {
@@ -2729,8 +2860,14 @@ async function init() {
   chatNotes.value = []
   tab.value = 'graph'
   mode.value = 'focus'
+  resetSubagentListState()
+  subagentOpen.value = false
+  subagentId.value = null
   await loadGoal(true)
-  if (goal.value?.mine) void loadAudit(true)
+  if (goal.value?.mine) {
+    void loadAudit(true)
+    void loadSubagentList()
+  }
   void loadStrategy()
   void loadChat({ force: true })
   void checkBriefStatus(true)
@@ -3180,7 +3317,18 @@ watch(
   },
 )
 
+watch(
+  () => subagentOpen.value,
+  (open, prev) => {
+    // 子 Agent 弹窗关闭后刷新一次列表（可能刚停止/完成）
+    if (prev && !open && goal.value?.mine) void loadSubagentList(true)
+  },
+)
+
 onBeforeUnmount(() => {
+  subagentListUnmounted = true
+  stopSubagentListTimer()
+  subagentListSeq += 1
   stopStrategyPolling()
   stopBriefPolling()
   if (timer) window.clearInterval(timer)
@@ -3266,6 +3414,23 @@ async function confirmTerminate() {
 .tool-card .subagent-open-btn { flex: none; }
 .subagent-tool-list { flex-basis: 100%; width: 100%; margin: 4px 0 0; padding: 0 0 0 4px; list-style: none; display: flex; flex-direction: column; gap: 3px; }
 .subagent-tool-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+.goal-subagents-panel .subagent-list-alert { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.subagent-list { display: flex; flex-direction: column; gap: 6px; }
+.subagent-list-item { border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
+.subagent-list-item.active { border-color: #c9dcff; background: #f4f8ff; }
+.subagent-list-open { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; width: 100%; padding: 7px 10px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; color: #33475f; }
+.subagent-list-open:hover { background: #eef4ff; border-radius: 10px; }
+.subagent-list-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.subagent-list-id { color: #52657d; font-size: 12px; }
+.subagent-list-title { color: #1c2f4a; font-size: 13px; overflow-wrap: anywhere; }
+.subagent-list-tag { display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; white-space: nowrap; }
+.subagent-list-mode { border-color: #d6c9fb; background: #f1ecff; color: #5738b8; }
+.subagent-list-tag.subagent-status-running { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
+.subagent-list-tag.subagent-status-interrupted { border-color: #f0d49a; background: #fff3d6; color: #8a5a00; }
+.subagent-list-tag.subagent-status-done { border-color: #bfe8d8; background: #e3f6ec; color: #0b7a58; }
+.subagent-list-tag.subagent-status-failed { border-color: #f3c9c4; background: #ffe9e7; color: #b0322c; }
+.subagent-list-tag.subagent-status-stopped { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
+.subagent-list-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
 .tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
 .tool-detail-block { margin-top: 6px; }
