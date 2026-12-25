@@ -88,16 +88,17 @@ def _latest_turn(app, kind, target_id):
         return turn, events
 
 
-def _wait_until(check, timeout=8.0, message="condition not met"):
-    """轮询等待异步落库结果满足条件；返回最后一次 check() 的真值结果。"""
+def _wait_scalars(app, stmt_factory, predicate, timeout=8.0):
+    """等待后台异步落库线程把消息写入数据库。"""
     deadline = time.time() + timeout
-    last = None
+    rows = []
     while time.time() < deadline:
-        last = check()
-        if last:
-            return last
+        with app.state.session_factory() as db:
+            rows = list(db.scalars(stmt_factory()).all())
+        if predicate(rows):
+            return rows
         time.sleep(0.03)
-    raise AssertionError(f"{message}: {last}")
+    return rows
 
 
 def _wait_messages(client, headers, url, count, timeout=8.0):
@@ -187,7 +188,7 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
     _, g = _goal(client, h_admin1, "协调续跑项目")
     gid = g["id"]
     user_id = _me(client, h_admin1)["id"]
-    with app.state.session_factory():
+    with app.state.session_factory() as db:
         turn = chat_turns.start_turn(app.state.session_factory, "coordinator", gid, user_id, "继续完成分析")
         chat_turns.append_event(app.state.session_factory, turn.id, {
             "type": "reasoning", "text": "先看指导", "created_at": local_str(utcnow()),
@@ -221,35 +222,20 @@ def test_coordinator_resume_injects_tool_history_without_reexecution(client, h_a
         assert chat_runtime.resume_interrupted(app.state) == 1
         _wait_idle()
     assert len(calls) == 1
-
-    def _saved_resume():
-        with app.state.session_factory() as db:
-            saved = db.get(ChatTurn, turn.id)
-            users = list(db.scalars(
-                select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "user")
-            ).all())
-            assistants = list(db.scalars(
-                select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "assistant")
-            ).all())
-            return (
-                saved.status if saved is not None else None,
-                [m.content for m in users],
-                [m.content for m in assistants],
-                [t.get("name") for t in (assistants[0].tools or [])] if assistants else [],
-            )
-
-    # 回合助手回复经后台线程池异步落库，轮询等待而不是立即断言
-    status, user_contents, assistant_contents, tool_names = _wait_until(
-        lambda: (lambda v: v if (
-            v[0] == "done" and v[1] == ["继续完成分析"] and v[2] == ["续跑完成。"]
-            and v[3] and v[3][0] == "read_guidance"
-        ) else None)(_saved_resume()),
-        message="coordinator resume messages not persisted",
+    assistants = _wait_scalars(
+        app,
+        lambda: select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "assistant"),
+        lambda rows: len(rows) == 1,
     )
-    assert status == "done"
-    assert user_contents == ["继续完成分析"]
-    assert assistant_contents == ["续跑完成。"]
-    assert tool_names and tool_names[0] == "read_guidance"
+    with app.state.session_factory() as db:
+        saved = db.get(ChatTurn, turn.id)
+        assert saved.status == "done"
+        users = list(db.scalars(
+            select(GoalChatMessage).where(GoalChatMessage.goal_id == gid, GoalChatMessage.role == "user")
+        ).all())
+        assert [m.content for m in users] == ["继续完成分析"]
+        assert [m.content for m in assistants] == ["续跑完成。"]
+        assert assistants[0].tools and assistants[0].tools[0]["name"] == "read_guidance"
 
 
 def test_reconnect_after_restart_replays_resumed_and_events(client, h_admin1, app):
@@ -325,7 +311,7 @@ def test_director_resume_continues_without_duplicate_user_message(client, h_admi
     p = create_project(client, h_admin1, name="专家续跑项目")
     pid = p["id"]
     user_id = _me(client, h_admin1)["id"]
-    with app.state.session_factory():
+    with app.state.session_factory() as db:
         turn = chat_turns.start_turn(app.state.session_factory, "director", pid, user_id, "继续专家分析")
         chat_turns.append_event(app.state.session_factory, turn.id, {
             "type": "text", "text": "重启前专家的部分回复", "created_at": local_str(utcnow()),
@@ -346,36 +332,23 @@ def test_director_resume_continues_without_duplicate_user_message(client, h_admi
         assert chat_runtime.resume_interrupted(app.state) == 1
         _wait_idle()
     assert len(calls) == 1
-
-    def _saved_resume():
-        with app.state.session_factory() as db:
-            saved = db.get(ChatTurn, turn.id)
-            users = list(db.scalars(
-                select(ProjectDirectorMessage).where(
-                    ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "user"
-                )
-            ).all())
-            assistants = list(db.scalars(
-                select(ProjectDirectorMessage).where(
-                    ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "assistant"
-                )
-            ).all())
-            return (
-                saved.status if saved is not None else None,
-                [m.content for m in users],
-                [m.content for m in assistants],
-            )
-
-    # 回合助手回复经后台线程池异步落库，轮询等待而不是立即断言
-    status, user_contents, assistant_contents = _wait_until(
-        lambda: (lambda v: v if (
-            v[0] == "done" and v[1] == ["继续专家分析"] and v[2] == ["专家续跑完成。"]
-        ) else None)(_saved_resume()),
-        message="director resume messages not persisted",
+    assistants = _wait_scalars(
+        app,
+        lambda: select(ProjectDirectorMessage).where(
+            ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "assistant"
+        ),
+        lambda rows: len(rows) == 1,
     )
-    assert status == "done"
-    assert user_contents == ["继续专家分析"]
-    assert assistant_contents == ["专家续跑完成。"]
+    with app.state.session_factory() as db:
+        saved = db.get(ChatTurn, turn.id)
+        assert saved.status == "done"
+        users = list(db.scalars(
+            select(ProjectDirectorMessage).where(
+                ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "user"
+            )
+        ).all())
+        assert [m.content for m in users] == ["继续专家分析"]
+        assert [m.content for m in assistants] == ["专家续跑完成。"]
 
 
 def test_coordinator_queued_message_persisted_and_marked_sent(client, h_admin1, app):
