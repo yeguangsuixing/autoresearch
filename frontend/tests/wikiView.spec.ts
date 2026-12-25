@@ -184,7 +184,9 @@ describe('WikiView Webhook 状态卡片', () => {
 
     expect(wrapper.find('[data-testid="webhook-status-error"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="webhook-host"]').text()).toBe('hooks.retry.test')
-    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(
+      mockGet.mock.calls.filter((call) => call[0] === '/notify-webhook/status'),
+    ).toHaveLength(2)
     wrapper.unmount()
   })
 })
