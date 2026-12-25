@@ -178,3 +178,24 @@ def test_write_plan_publishes_goal_plan_and_detail_reads_latest_ok_plan(client, 
     assert plan["result"]["summary"] == "先做几何增强，再调学习率"
     assert [i["title"] for i in plan["result"]["ideas"]] == ["几何增强", "学习率衰减"]
     assert plan["result"]["next_steps"] == ["完成 #3 后复核验证集"]
+
+def test_guidance_save_bypasses_goal_lock_and_dispatch(client, h_admin1, app, monkeypatch):
+    from app.services import goals as goals_svc
+
+    p = create_project(client, h_admin1, name="约束快速保存")
+    g = create_goal(client, h_admin1, p["id"], name="约束快速保存目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+
+    def boom(*args, **kwargs):
+        raise AssertionError("guidance save must not take goal_lock or dispatch")
+
+    monkeypatch.setattr(goals_svc, "_intervene_sync", boom)
+    monkeypatch.setattr(goals_svc, "fill_goal", boom)
+
+    r = client.post(
+        f"/api/v1/goals/{gid}/interventions",
+        headers=h_admin1,
+        json={"action": "guidance", "guide": GUIDE},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["guide"] == GUIDE

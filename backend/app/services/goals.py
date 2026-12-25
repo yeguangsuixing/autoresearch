@@ -919,6 +919,10 @@ def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=
     _ensure_no_pending(goal)
     if action == "resume":
         return _intervene_resume(db, user, goal, settings=settings, transport=transport, runtime=runtime)
+    if action == "guidance":
+        # 约束保存不需要与调度 tick 串行：tick 可能正持有 goal_lock 调用模型，
+        # 这里只做短事务写入并发布事件，避免用户等待一次派发模型调用结束。
+        return _set_guidance(db, user, goal_id, payload)
     return _intervene_sync(db, user, goal_id, payload, settings=settings, transport=transport)
 
 
@@ -972,6 +976,26 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
     return goal
 
 
+def _set_guidance(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
+    """快速保存约束限制：不获取 goal_lock，避免被调度线程的模型调用阻塞。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.state in ("已终止", "已修订", "已达成"):
+        raise _transition_error(goal, "人工干预")
+    guide = str(payload.get("guide", "") or "").strip()
+    if not guide:
+        raise HTTPException(status_code=422, detail="请填写约束限制")
+    goal.guide = guide
+    _log(goal, f"人工干预 · 更新约束限制 · {guide}")
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.intervene.guidance",
+        detail={"goal_id": goal.id, "guide": goal.guide},
+    ))
+    db.commit()
+    db.refresh(goal)
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal
+
+
 @with_goal_lock
 def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
     from app.db.base import utcnow
@@ -982,13 +1006,8 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
         raise _transition_error(goal, "人工干预")
     exps = _exps(db, goal)
     running = [e for e in exps if e.state == "running"]
-    if action == "guidance":
-        guide = str(payload.get("guide", "") or "").strip()
-        if not guide:
-            raise HTTPException(status_code=422, detail="请填写方向指导")
-        goal.guide = guide
-        _log(goal, f"人工干预 · 更新指导 · {guide}")
-    elif action == "halt_selected":
+
+    if action == "halt_selected":
         ids = payload.get("experiment_ids") or []
         if not isinstance(ids, list):
             raise HTTPException(status_code=422, detail="experiment_ids 格式错误")
