@@ -46,6 +46,37 @@ def _public_msg(msg: dict) -> dict:
     return {k: v for k, v in msg.items() if k not in ("id", "_id")}
 
 
+def format_pending_note(pending) -> str:
+    """把待用户回答的问题（goal.pending_question 等结构）整理成摘要保留块；只引用已有字段。"""
+    if not isinstance(pending, dict):
+        return ""
+    lines: list[str] = []
+    purpose = str(pending.get("purpose") or "").strip()
+    if purpose:
+        lines.append(f"提问目的：{purpose}")
+    questions = pending.get("questions")
+    if not isinstance(questions, list) or not questions:
+        questions = [{"question": pending.get("question"), "options": pending.get("options") or []}]
+    for i, q in enumerate(questions, 1):
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("question") or "").strip()
+        if not text:
+            continue
+        labels = [
+            str(o.get("label") or "").strip()
+            for o in (q.get("options") or [])
+            if isinstance(o, dict) and str(o.get("label") or "").strip()
+        ]
+        line = f"{i}. {text}"
+        if labels:
+            line += "（选项：" + " / ".join(labels) + "）"
+        lines.append(line)
+    if not lines:
+        return ""
+    return "【当前待用户回答的问题（原文，不得改写或丢失）】\n" + "\n".join(lines)
+
+
 def summary_message(summary: str) -> dict:
     body = str(summary or "").strip()
     return {"role": "user", "content": SUMMARY_PREFIX + body + SUMMARY_SUFFIX}
@@ -214,7 +245,7 @@ def _render_lines(messages: list[dict]) -> str:
 
 
 def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: str,
-                     *, history_budget: int, status_hint: str = "") -> str:
+                     *, history_budget: int, status_hint: str = "", pending_note: str = "") -> str:
     """调用关闭思考的同一模型生成滚动摘要；失败抛异常由调用方回退确定性摘录。"""
     from app.services.agent import _compaction_client
 
@@ -247,9 +278,16 @@ def generate_summary(llm, opts: dict | None, older: list[dict], prev_summary: st
     if prev_summary:
         prev_text = clip_text(prev_summary, max(32, int(budget * PREV_SUMMARY_SHARE)))
         prev_block = f"【已有摘要】\n{prev_text}\n\n"
-    room = max(32, available - estimate_tokens(head) - estimate_tokens(prev_block) - 24)
+    pending_block = ""
+    if pending_note:
+        pending_block = (
+            "【当前待用户回答的问题（必须原样保留在摘要中，不得丢失或编造）】\n"
+            + clip_text(pending_note, max(64, int(budget * 0.5))) + "\n\n"
+        )
+    room = max(32, available - estimate_tokens(head) - estimate_tokens(pending_block)
+               - estimate_tokens(prev_block) - 24)
     piece = clip_text(_render_lines(older), room, keep_tail=True)
-    prompt = head + prev_block + "【需要压缩的对话】\n" + piece
+    prompt = head + pending_block + prev_block + "【需要压缩的对话】\n" + piece
     compaction_llm = _compaction_client(llm, opts.get("compact_model"))
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
@@ -277,6 +315,7 @@ def compact_rolling(
     opts: dict | None = None,
     allow_llm: bool = True,
     status_hint: str = "",
+    pending_note: str = "",
 ) -> tuple[list[dict], dict]:
     """按预算折叠较早对话：优先复用持久化摘要，有新增 older 消息时 LLM 滚动合并。
 
@@ -335,8 +374,13 @@ def compact_rolling(
             _end_read_txn(db)
             summary_body = generate_summary(
                 client, opts, new_older, prev_summary,
-                history_budget=budget, status_hint=status_hint,
+                history_budget=budget, status_hint=status_hint, pending_note=pending_note,
             )
+            if pending_note:
+                # 确定性追加待答问题原文，避免模型摘要改写或遗漏
+                pend = clip_text(pending_note, max(64, int(summary_budget_tokens(budget) * 0.5)))
+                body_budget = max(32, summary_budget_tokens(budget) - estimate_tokens(pend))
+                summary_body = clip_text(summary_body, body_budget) + "\n\n" + pend
             mode, source = "llm", "llm"
             boundary = boundary_message_before(history, fold_end)
             if boundary is not None:
@@ -361,6 +405,9 @@ def compact_rolling(
 
     # 确定性摘录回退（与原有 compact_history / _compact_history 完全一致）
     digest = digest_text(history[:fold_end], budget)
+    if pending_note:
+        pend = clip_text(pending_note, max(64, int(budget * 0.25)))
+        digest = digest + "\n\n" + pend
     info = _compacted_info(
         total=total, dropped=fold_end, kept=len(recent),
         summary_text=digest, mode="digest", source="digest",

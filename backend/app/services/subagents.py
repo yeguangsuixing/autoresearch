@@ -38,6 +38,7 @@ from app.services.context import (
     clip_tool_output,
     context_overflow_message,
     fit_context,
+    fit_tool_messages_to_window,
     input_tokens_estimate,
     output_reserve,
     remaining_context_tokens,
@@ -759,10 +760,18 @@ def subagent_turn(rt, ctx: dict, params: dict):
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
             _check_stop(rt, session_factory, sid)
+            _window = int(opts["context_tokens"])
             overflow = context_overflow_message(
-                int(opts["context_tokens"]), input_tokens_estimate(messages, tools),
+                _window, input_tokens_estimate(messages, tools),
                 output_reserve(max_out, 0),
             )
+            if overflow:
+                messages, _count, _overflow = fit_tool_messages_to_window(
+                    messages, window=_window, tools=tools, output_reserve=output_reserve(max_out, 0),
+                )
+                if _count:
+                    log.warning("子 Agent #%s 上下文超窗，已截断 %d 条工具输出后重试本请求", sid, _count)
+                overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
             content = ""

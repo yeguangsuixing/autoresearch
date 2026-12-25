@@ -85,6 +85,90 @@ def context_overflow_message(window: int, input_tokens: int, output_reserve: int
     )
 
 
+# 超窗恢复时单条工具输出可被截断到的最小 token 数（下限，避免截成空壳）
+TRUNCATED_TOOL_MIN_TOKENS = 80
+
+
+def truncate_largest_tool_messages(
+    messages: list[dict],
+    *,
+    window: int,
+    tools: list[dict] | None = None,
+    output_reserve: int = 0,
+    min_tokens: int = TRUNCATED_TOOL_MIN_TOKENS,
+) -> tuple[list[dict], int]:
+    """请求即将超窗时的兜底恢复：反复把最大的 role=tool 消息 content 截半（保留前部+截断标记）。
+
+    只改 role=tool 消息的 content（不改 system / user / assistant，不删消息、不破坏
+    assistant tool_calls 与 tool 结果的配对）；不改动入参列表本身。
+    满足 input_tokens_estimate(messages, tools) + PROTOCOL_OVERHEAD + output_reserve <= window
+    或没有可截断的 tool 消息（单条已 <= min_tokens 或截断不再减小估算）时停止。
+    返回 (新消息列表, 被截断的消息条数)。
+    """
+    window = int(window or 0)
+    if window <= 0:
+        return list(messages or []), 0
+    result = [dict(m) if isinstance(m, dict) else m for m in (messages or [])]
+    min_tokens = max(1, int(min_tokens or TRUNCATED_TOOL_MIN_TOKENS))
+    truncated_indices: set[int] = set()
+    exhausted: set[int] = set()
+    reserve = int(output_reserve or 0)
+
+    def _over() -> bool:
+        total = input_tokens_estimate(result, tools) + PROTOCOL_OVERHEAD + reserve
+        return total > window
+
+    # 每次最多截断一条消息，条数上限防止异常输入导致死循环
+    for _ in range(500):
+        if not _over():
+            break
+        best_idx = -1
+        best_tokens = 0
+        for i, msg in enumerate(result):
+            if not isinstance(msg, dict) or (msg.get("role") or "") != "tool" or i in exhausted:
+                continue
+            cur = estimate_tokens(str(msg.get("content") or ""))
+            if cur > best_tokens:
+                best_tokens, best_idx = cur, i
+        if best_idx < 0 or best_tokens <= min_tokens:
+            break
+        msg = result[best_idx]
+        old_text = str(msg.get("content") or "")
+        half = max(min_tokens, best_tokens // 2)
+        new_text = clip_text(old_text, half)
+        if not new_text or new_text == old_text or estimate_tokens(new_text) >= best_tokens:
+            exhausted.add(best_idx)
+            continue
+        updated = dict(msg)
+        updated["content"] = new_text
+        result[best_idx] = updated
+        truncated_indices.add(best_idx)
+    return result, len(truncated_indices)
+
+
+def fit_tool_messages_to_window(
+    messages: list[dict],
+    *,
+    window: int,
+    tools: list[dict] | None = None,
+    output_reserve: int = 0,
+    min_tokens: int = TRUNCATED_TOOL_MIN_TOKENS,
+) -> tuple[list[dict], int, str]:
+    """一次性的超窗恢复：调用 truncate_largest_tool_messages 后重算硬校验。
+
+    返回 (消息列表, 截断条数, context_overflow_message 结果)。未超窗时不截断、原样返回。
+    调用方只在 overflow 分支调用一次即可（内部循环只做消息截断，不重复发起请求）。
+    """
+    overflow = context_overflow_message(window, input_tokens_estimate(messages, tools), output_reserve)
+    if not overflow:
+        return list(messages or []), 0, ""
+    truncated, count = truncate_largest_tool_messages(
+        messages, window=window, tools=tools, output_reserve=output_reserve, min_tokens=min_tokens,
+    )
+    overflow = context_overflow_message(window, input_tokens_estimate(truncated, tools), output_reserve)
+    return (truncated if count else list(messages or [])), count, overflow
+
+
 def context_calc(
     window: int, thinking: int, max_output: int, budget: int, ratio: float,
 ) -> dict | None:

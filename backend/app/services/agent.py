@@ -66,6 +66,7 @@ from app.services.context import (
     dynamic_tool_budget,
     estimate_tokens,
     fit_context,
+    fit_tool_messages_to_window,
     input_tokens_estimate,
     output_reserve,
     remaining_context_tokens,
@@ -2937,6 +2938,86 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
     )
 
 
+def _recover_overflow_messages(
+    messages: list[dict], *, window: int, tools: list[dict] | None = None,
+    output_reserve: int = 0, log_label: str = "对话",
+) -> tuple[list[dict], int]:
+    """请求前硬校验超窗时的一次性恢复：截断最大的工具输出，返回 (消息列表, 截断条数)。"""
+    truncated, count, _overflow = fit_tool_messages_to_window(
+        messages, window=window, tools=tools, output_reserve=output_reserve,
+    )
+    if count:
+        log.warning("%s上下文超窗，已截断 %d 条工具输出后重试本请求", log_label, count)
+    return truncated, count
+
+
+def _pending_question_lines(pending: dict | None) -> list[str]:
+    """把待用户回答的问题整理成原文行（只引用已有字段，不编造）。"""
+    if not isinstance(pending, dict):
+        return []
+    out: list[str] = []
+    purpose = str(pending.get("purpose") or "").strip()
+    if purpose:
+        out.append(f"提问目的：{purpose}")
+    questions = pending.get("questions")
+    if not isinstance(questions, list) or not questions:
+        questions = [{"question": pending.get("question"), "options": pending.get("options") or []}]
+    for i, q in enumerate(questions, 1):
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("question") or "").strip()
+        if not text:
+            continue
+        labels = [
+            str(o.get("label") or "").strip()
+            for o in (q.get("options") or [])
+            if isinstance(o, dict) and str(o.get("label") or "").strip()
+        ]
+        line = f"{i}. {text}"
+        if labels:
+            line += "（选项：" + " / ".join(labels) + "）"
+        out.append(line)
+    return out
+
+
+def _tool_call_name(tc: dict) -> str:
+    if not isinstance(tc, dict):
+        return ""
+    fn = tc.get("function")
+    if isinstance(fn, dict) and fn.get("name"):
+        return str(fn.get("name") or "")
+    return str(tc.get("name") or "")
+
+
+def _pending_question_boundary(msgs: list[dict], pending: dict | None) -> int | None:
+    """返回不得被折叠进摘要的未回答 ask_user 提问（assistant 消息下标）。
+
+    匹配条件：tool_call_id 与 pending_question 一致，或存在尚未有 tool 结果的 ask_user 调用。
+    找不到返回 None。
+    """
+    target_ids: set[str] = set()
+    if isinstance(pending, dict) and pending.get("tool_call_id"):
+        target_ids.add(str(pending.get("tool_call_id")))
+    result_ids = {
+        str(m.get("tool_call_id") or "")
+        for m in msgs
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+    found: int | None = None
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for tc in (m.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or "")
+            if tc_id in target_ids:
+                found = i if found is None else min(found, i)
+            elif _tool_call_name(tc) == "ask_user" and tc_id not in result_ids:
+                found = i if found is None else min(found, i)
+    return found
+
+
 def _compact_draft_history(
     db: Session,
     user: User,
@@ -2952,10 +3033,20 @@ def _compact_draft_history(
 
     摘要由同一模型生成；调用失败直接抛 LLMError（不再降级为确定性拼接）。
     这一次压缩会覆盖 messages[summary_upto:fold_end]，完整原文仍保留在 draft.messages 里供页面回溯。
+    折叠切点不拆散 assistant tool_calls 与其 tool 结果，且不越过未回答的 ask_user 提问；
+    有待答问题时在摘要 prompt 与摘要中显式保留问题原文。
     """
     msgs = list(draft.messages or [])
+    pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
     upto = max(0, min(int(draft.summary_upto or 0), len(msgs)))
     fold_end = len(msgs) - max(2, int(keep_recent))
+    # 切点落在 tool 结果上：前移到对应 assistant，避免拆散 tool_calls 与结果
+    while 0 < fold_end < len(msgs) and isinstance(msgs[fold_end], dict) and msgs[fold_end].get("role") == "tool":
+        fold_end -= 1
+    # 未回答的 ask_user 提问必须留在保留区，不得被折叠/摘要吞掉
+    protect_at = _pending_question_boundary(msgs, pending)
+    if protect_at is not None:
+        fold_end = min(fold_end, protect_at)
     if fold_end <= upto:
         return None
     lines = []
@@ -2993,13 +3084,23 @@ def _compact_draft_history(
         "请把下面的对话压缩成简洁的中文摘要，供后续对话继续使用。保留：用户已确认的项目档案字段与取值、"
         "约束与偏好、未解决的问题；不要编造。只输出摘要正文（不超过 400 字）。\n\n"
     )
+    pending_lines = _pending_question_lines(pending) if pending else []
+    pending_block = ""
+    pending_tail = ""
+    if pending_lines:
+        pending_block = (
+            "【当前待用户回答的问题（必须原样保留在摘要中，不得丢失、合并或编造）】\n"
+            + "\n".join(pending_lines) + "\n\n"
+        )
+        pending_tail = "\n\n【当前待用户回答的问题】\n" + "\n".join(pending_lines)
     prev_block = ""
     if prev_summary:
         prev_text = clip_text(prev_summary, max(64, int(available * 0.25)))
         prev_block = f"【已有摘要】\n{prev_text}\n\n"
-    room = max(64, available - estimate_tokens(head) - estimate_tokens(prev_block) - 24)
+    room = max(64, available - estimate_tokens(head) - estimate_tokens(pending_block)
+               - estimate_tokens(prev_block) - 24)
     piece = clip_text("\n".join(lines), room, keep_tail=True)
-    prompt = head + prev_block + "【需要压缩的对话】\n" + piece
+    prompt = head + pending_block + prev_block + "【需要压缩的对话】\n" + piece
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
@@ -3008,6 +3109,10 @@ def _compact_draft_history(
     summary = (res.get("content") or "").strip()
     if not summary:
         raise LLMError("对话压缩摘要为空")
+    if pending_tail:
+        # 确定性追加待答问题原文，避免模型摘要把问题改写或丢掉
+        body_budget = max(64, max_summary_tokens - estimate_tokens(pending_tail))
+        summary = clip_text(summary, body_budget) + pending_tail
     draft.context_summary = clip_text(summary, max_summary_tokens)[:4000]
     draft.summary_upto = fold_end
     return draft.context_summary
@@ -3299,10 +3404,18 @@ def draft_agent_turn(
             stream_try += 1
             messages = build_messages()
             prompt_text = _prompt_text(messages)
-            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口，超了直接报错、不发请求
+            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先尝试截断最大的工具输出一次，仍超再报错
             overflow = context_overflow_message(
                 context_tokens, input_tokens_estimate(messages, DRAFT_TOOLS), reserve,
             )
+            if overflow:
+                messages, _truncated = _recover_overflow_messages(
+                    messages, window=context_tokens, tools=DRAFT_TOOLS, output_reserve=reserve,
+                    log_label="草稿对话",
+                )
+                overflow = context_overflow_message(
+                    context_tokens, input_tokens_estimate(messages, DRAFT_TOOLS), reserve,
+                )
             if overflow:
                 raise LLMError(overflow)
             content = ""
@@ -4208,6 +4321,40 @@ def _clip_trace_output(text: str, limit: int = 4000) -> str:
     return text[:limit] + "\n…（内容过长，已截断）"
 
 
+EXP_AGENT_PENDING_HEADER = "【当前等待用户确认 / 尚未返回的工具调用（来自执行记录）】\n"
+
+
+def _workspace_pending_tool_state(messages: list[dict]) -> tuple[int | None, list[str]]:
+    """找出尾部尚未返回结果的 assistant tool_call（现实数据结构中表示等待执行/确认的调用）。
+
+    返回 (该 assistant 消息下标或 None, 说明行)。取不到时返回 (None, [])，不编造。
+    """
+    result_ids = {
+        str(m.get("tool_call_id") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls") or []
+        if not calls:
+            continue
+        lines: list[str] = []
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            cid = str(tc.get("id") or "")
+            if name and cid not in result_ids:
+                args = str(fn.get("arguments") or "").strip()
+                lines.append(f"未返回结果的工具调用：{name}（{clip_text(args, 80)}）")
+        return (idx, lines) if lines else (None, [])
+    return None, []
+
+
 def _compact_workspace_messages(
     llm,
     opts: dict,
@@ -4216,11 +4363,13 @@ def _compact_workspace_messages(
     keep_recent: int,
     max_summary_tokens: int = 700,
     state_lines: list[str] | None = None,
+    pending_lines: list[str] | None = None,
 ) -> tuple[list[dict], int, int, int] | None:
     """把较早消息折叠成一条中文摘要（始终保留 system、初始任务与最近 keep_recent 条原文）。
 
     返回 (新消息列表, 被折叠条数, 折叠起点, 折叠终点)；没有可折叠内容时返回 None。
-    切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整）。
+    切分点不拆散 assistant 的 tool_calls 与其 tool 结果（保留段首条若是 tool 则向前调整），
+    且不折叠尾部尚未返回结果的工具调用（等待用户确认/执行的现场）。
     ``state_lines`` 为代码侧提取的实验关键状态，会确定性地写入摘要消息（不依赖模型是否保留）。
     """
     keep = max(2, int(keep_recent))
@@ -4235,8 +4384,16 @@ def _compact_workspace_messages(
     fold_end = len(messages) - keep
     while fold_end > start and messages[fold_end].get("role") == "tool":
         fold_end -= 1
+    pending_idx, detected_pending = _workspace_pending_tool_state(messages)
+    if pending_idx is not None:
+        fold_end = min(fold_end, pending_idx)
     if fold_end <= start:
         return None
+    pending_all: list[str] = []
+    for line in list(pending_lines or []) + detected_pending:
+        text = str(line or "").strip()
+        if text and text not in pending_all:
+            pending_all.append(text)
     lines: list[str] = []
     for m in messages[start:fold_end]:
         role = m.get("role")
@@ -4273,16 +4430,25 @@ def _compact_workspace_messages(
     state_block = ""
     if state_lines:
         state_block = EXP_AGENT_STATE_HEADER + "\n".join(str(x) for x in state_lines if str(x).strip()) + "\n\n"
+    pending_block = ""
+    pending_tail = ""
+    if pending_all:
+        pending_block = (
+            "【当前等待用户确认 / 尚未返回的工具调用（必须原样保留在摘要中，不得编造）】\n"
+            + "\n".join(pending_all) + "\n\n"
+        )
+        pending_tail = "\n\n" + EXP_AGENT_PENDING_HEADER + "\n".join(pending_all)
     room = max(
         64,
         available
         - estimate_tokens(EXP_AGENT_COMPACT_PROMPT)
         - estimate_tokens(prev_block)
         - estimate_tokens(state_block)
+        - estimate_tokens(pending_block)
         - 24,
     )
     piece = clip_text("\n".join(lines), room, keep_tail=True)
-    prompt = EXP_AGENT_COMPACT_PROMPT + state_block + prev_block + "【需要压缩的执行过程】\n" + piece
+    prompt = EXP_AGENT_COMPACT_PROMPT + state_block + pending_block + prev_block + "【需要压缩的执行过程】\n" + piece
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
         temperature=min(float(opts.get("temperature", 0.4)), 0.3),
@@ -4291,10 +4457,15 @@ def _compact_workspace_messages(
     summary = (res.get("content") or "").strip()
     if not summary:
         raise LLMError("实验 Agent 上下文压缩摘要为空")
+    if pending_tail:
+        body_budget = max(64, max_summary_tokens - estimate_tokens(pending_tail))
+        summary = clip_text(summary, body_budget) + pending_tail
     summary = clip_text(summary, max_summary_tokens)[:4000]
     content = EXP_AGENT_SUMMARY_PREFIX + summary + EXP_AGENT_SUMMARY_SUFFIX
     if state_block:
         content += "\n\n" + state_block.rstrip()
+    if pending_tail:
+        content += pending_tail
     folded = fold_end - start
     new_messages = (
         list(messages[:2])
@@ -4947,11 +5118,26 @@ def experiment_workspace_agent(
             # 每次模型请求前：先注入运行中用户消息，再按需自动压缩上下文
             _inject_queued()
             _compact_if_needed()
-            # 硬校验：压缩之后仍超窗就直接报错，不发起模型请求
+            # 硬校验：压缩之后仍超窗先截断最大的工具输出一次，仍超再报错、不发起模型请求
             if ctx_total > 0:
                 overflow = context_overflow_message(
                     ctx_total, input_tokens_estimate(messages, WORKSPACE_TOOLS), _ctx_reserve(),
                 )
+                if overflow:
+                    messages, truncated_count, overflow = fit_tool_messages_to_window(
+                        messages, window=ctx_total, tools=WORKSPACE_TOOLS, output_reserve=_ctx_reserve(),
+                    )
+                    if truncated_count:
+                        log.warning(
+                            "实验 Agent（实验 #%s）上下文超窗，已截断 %d 条工具输出后重试本请求",
+                            getattr(exp, "serial", None), truncated_count,
+                        )
+                        experiment_trace.append_event(
+                            db, exp.id, "status",
+                            content=f"上下文超窗，已截断 {truncated_count} 条较早的工具输出后继续本请求",
+                            meta={"kind": "overflow_truncate", "truncated": truncated_count},
+                        )
+                        _update_ctx()
                 if overflow:
                     raise LLMError(overflow)
             final: dict | None = None

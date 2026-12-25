@@ -62,6 +62,7 @@ from app.services.context import (
     context_warning_fields,
     estimate_tokens,
     fit_context,
+    fit_tool_messages_to_window,
     input_tokens_estimate,
     messages_tokens,
     output_reserve,
@@ -952,7 +953,7 @@ def developer_feedback(db: Session, user: User, goal_id: int, content: str) -> N
 def compact_history_info(
     history: list[dict], budget: int, *, scope_type: str | None = None, scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
-    allow_llm: bool = False, status_hint: str = "coordinator",
+    allow_llm: bool = False, status_hint: str = "coordinator", pending_note: str = "",
 ) -> tuple[list[dict], dict]:
     """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
@@ -972,6 +973,7 @@ def compact_history_info(
         opts=opts,
         allow_llm=allow_llm,
         status_hint=status_hint,
+        pending_note=pending_note,
     )
 
 
@@ -1081,6 +1083,11 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     if user_message and goal.pending_question is not None:
         # 新一轮用户消息：上一轮的待回答问题作废（回答或直接发了新消息），问题本身已随历史进入上下文
         goal.pending_question = None
+    # 仍有未回答的 ask_user 提问（例如自动回合）：压缩历史时不得折叠丢失，写入摘要提示与保留内容
+    pending_note = (
+        history_compaction.format_pending_note(goal.pending_question)
+        if isinstance(goal.pending_question, dict) else ""
+    )
     user_texts: list[str] = [text]
     ctx, scopes = _build_context(db, goal, owner_id, settings=settings, transport=transport)
     # 上下文已捕获停止原因，本轮之后不再重复提示
@@ -1170,6 +1177,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         history, max(128, limit // 6),
         scope_type="coordinator", scope_id=gid, db=db, firm_id=firm_id,
         client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
+        pending_note=pending_note,
     )
     system_text = _system_text(system_prompt, templates, ctx.get("最近一次用户停止"), limit)
     ctx_view = dict(ctx)
@@ -1223,11 +1231,19 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             content = ""
             round_reasoning = ""
             final = None
-            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口，超了直接报错、不发请求
+            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先截断最大的工具输出一次，仍超再报错
+            _window = int(opts["context_tokens"])
+            _reserve = output_reserve(max_out, thinking)
             overflow = context_overflow_message(
-                int(opts["context_tokens"]), input_tokens_estimate(messages, tools),
-                output_reserve(max_out, thinking),
+                _window, input_tokens_estimate(messages, tools), _reserve,
             )
+            if overflow:
+                messages, _count, _overflow = fit_tool_messages_to_window(
+                    messages, window=_window, tools=tools, output_reserve=_reserve,
+                )
+                if _count:
+                    log.warning("协调者对话上下文超窗，已截断 %d 条工具输出后重试本请求", _count)
+                overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
             for kind, payload in client.chat_stream(

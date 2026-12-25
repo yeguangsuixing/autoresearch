@@ -43,6 +43,7 @@ from app.services.context import (
     context_warning_fields,
     estimate_tokens,
     fit_context,
+    fit_tool_messages_to_window,
     input_tokens_estimate,
     output_reserve,
     remaining_context_tokens,
@@ -919,11 +920,19 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             content = ""
             round_reasoning = ""
             final = None
-            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口，超了直接报错、不发请求
+            # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先截断最大的工具输出一次，仍超再报错
+            _window = int(opts["context_tokens"])
+            _reserve = output_reserve(max_out, thinking)
             overflow = context_overflow_message(
-                int(opts["context_tokens"]), input_tokens_estimate(messages, tools),
-                output_reserve(max_out, thinking),
+                _window, input_tokens_estimate(messages, tools), _reserve,
             )
+            if overflow:
+                messages, _count, _overflow = fit_tool_messages_to_window(
+                    messages, window=_window, tools=tools, output_reserve=_reserve,
+                )
+                if _count:
+                    log.warning("训练专家对话上下文超窗，已截断 %d 条工具输出后重试本请求", _count)
+                overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
             for kind, payload in client.chat_stream(
