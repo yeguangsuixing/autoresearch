@@ -3,11 +3,12 @@ import asyncio
 import json
 
 import httpx
+from sqlalchemy import select
 
 from app.core.events import bus
-from app.models import AgentRun, Experiment, Goal, User
+from app.models import AgentRun, AuditLog, Experiment, Goal, User
 from app.services import agent as agent_svc
-from app.services import subagents
+from app.services import prompts, subagents
 from app.services.coordinator_tools import FIELDS, execute
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _sse_response, _sse_text
@@ -199,3 +200,147 @@ def test_guidance_save_bypasses_goal_lock_and_dispatch(client, h_admin1, app, mo
     )
     assert r.status_code == 200, r.text
     assert r.json()["guide"] == GUIDE
+
+
+# ---------------------------------------------------------------- 约束限制允许留空（清除）
+GUIDE_MAX_LEN = 2000
+HARD_TITLE = "【约束限制（硬约束）】"
+
+
+def _post_guidance(client, headers, gid, text):
+    return client.post(
+        f"/api/v1/goals/{gid}/interventions", headers=headers,
+        json={"action": "guidance", "guide": text},
+    )
+
+
+def _goal_with_guide(client, headers, name, text=GUIDE):
+    """建一个已设置约束限制的目标，返回目标 id。"""
+    p = create_project(client, headers, name=name)
+    g = create_goal(client, headers, p["id"], name=name + "目标", target=[99.9, None, None], concurrency=1)
+    r = _post_guidance(client, headers, g["id"], text)
+    assert r.status_code == 200, r.text
+    assert r.json()["guide"] == text.strip()
+    return g["id"]
+
+
+def test_guidance_clear_with_empty_and_blank(client, h_admin1):
+    gid = _goal_with_guide(client, h_admin1, "约束清空")
+    r = _post_guidance(client, h_admin1, gid, "")
+    assert r.status_code == 200, r.text
+    assert r.json()["guide"] == ""
+    assert client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["guide"] == ""
+
+    # 重新设置后再用纯空白清除，同样视为「未设置」
+    assert _post_guidance(client, h_admin1, gid, GUIDE).json()["guide"] == GUIDE
+    r = _post_guidance(client, h_admin1, gid, "   \n \t ")
+    assert r.status_code == 200, r.text
+    assert r.json()["guide"] == ""
+    assert client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["guide"] == ""
+
+
+def test_guidance_clear_logs_and_audit_without_old_text(client, h_admin1, app):
+    gid = _goal_with_guide(client, h_admin1, "约束清空留痕")
+    r = _post_guidance(client, h_admin1, gid, "")
+    assert r.status_code == 200, r.text
+
+    log = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["log"]
+    assert log[0] == "人工干预 · 清除约束限制"
+    assert GUIDE not in log[0]
+
+    with app.state.session_factory() as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "goal.intervene.guidance").order_by(AuditLog.id.desc())
+        ).all()
+        mine = [x for x in rows if (x.detail or {}).get("goal_id") == gid]
+        assert mine and mine[0].detail["guide"] == ""
+
+
+def test_guidance_clear_removes_hard_block_from_prompts(client, h_admin1, app):
+    assert prompts.guide_hard_block("") == ""
+    configure_agent(client, h_admin1)
+    gid = _goal_with_guide(client, h_admin1, "约束清空提示词")
+
+    captured: list[dict] = []
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return _sse_response(*_sse_text("已按人工指导修改。"))
+
+    _enable(app, handler)
+    try:
+        before = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
+        assert HARD_TITLE in before["system_prompt"] and GUIDE in before["system_prompt"]
+
+        assert _post_guidance(client, h_admin1, gid, "  ").status_code == 200
+        after = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
+        assert HARD_TITLE not in after["system_prompt"] and GUIDE not in after["system_prompt"]
+    finally:
+        _disable(app)
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        assert goal.guide == ""
+        assert prompts.guide_hard_block(goal.guide) == ""
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=0, device="GPU 0",
+            dataset={}, tests=[], prompt_snapshot="任务书", state="running", workspace="",
+        )
+        db.add(exp)
+        db.commit()
+        exp_id = exp.id
+
+    _enable(app, handler)
+    try:
+        with app.state.session_factory() as db:
+            result, run = agent_svc.experiment_workspace_agent(
+                db, db.get(Goal, gid), db.get(Experiment, exp_id),
+                idea={"change": "调整学习率"}, settings=app.state.settings,
+                transport=app.state.llm_transport,
+            )
+            db.commit()
+            assert result is not None and run is not None and run.status == "ok"
+        assert captured
+        assert HARD_TITLE not in captured[0]["messages"][0]["content"]
+        assert HARD_TITLE not in subagents._subagent_system_text("基础规则", 100000, "")
+    finally:
+        _disable(app)
+
+
+def test_guidance_clear_by_non_owner_forbidden(client, h_admin1, h_member1):
+    gid = _goal_with_guide(client, h_admin1, "约束清空权限")
+    pid = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["project_id"]
+    assert client.patch(f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True}).status_code == 200
+    r = _post_guidance(client, h_member1, gid, "")
+    assert r.status_code == 403, r.text
+    assert client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["guide"] == GUIDE
+
+
+def test_guidance_length_limit_and_regression(client, h_admin1):
+    gid = _goal_with_guide(client, h_admin1, "约束长度上限")
+    too_long = "长" * (GUIDE_MAX_LEN + 1)
+    r = _post_guidance(client, h_admin1, gid, too_long)
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "约束限制不能超过 2000 字"
+    detail = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()
+    assert detail["guide"] == GUIDE
+    assert detail["log"][0] == f"人工干预 · 更新约束限制 · {GUIDE}"
+
+    # 正好 2000 字可保存（非空保存回归），之后仍可清空
+    at_limit = "限" * GUIDE_MAX_LEN
+    r = _post_guidance(client, h_admin1, gid, at_limit)
+    assert r.status_code == 200, r.text
+    assert r.json()["guide"] == at_limit
+    r = _post_guidance(client, h_admin1, gid, "")
+    assert r.status_code == 200 and r.json()["guide"] == ""
+
+
+def test_guidance_clear_rejected_on_finished_goal(client, h_admin1, app):
+    gid = _goal_with_guide(client, h_admin1, "约束清空终态")
+    with app.state.session_factory() as db:
+        db.get(Goal, gid).state = "已终止"
+        db.commit()
+    r = _post_guidance(client, h_admin1, gid, "")
+    assert r.status_code == 409, r.text
+    assert "不能执行「人工干预」" in r.json()["detail"]
+    assert client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()["guide"] == GUIDE

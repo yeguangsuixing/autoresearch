@@ -101,10 +101,10 @@ function graphFixture() {
   }
 }
 
-function mockApi(goal: any) {
+function mockApi(goal: any, graph: any = graphFixture()) {
   vi.mocked(api.get).mockImplementation((url: string) => {
     if (url === '/goals/4') return Promise.resolve(goal)
-    if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphFixture())
+    if (url.startsWith('/goals/4/graph')) return Promise.resolve(graph)
     if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
     if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
     return Promise.reject(new Error('unexpected ' + url))
@@ -139,11 +139,12 @@ describe('训练图谱两栏布局', () => {
     wrapper.unmount()
   })
 
-  it('图谱与统计在左栏，条件概览与条件详情在右栏', async () => {
+  it('图谱与统计在左栏，条件概览 chips 在右栏，条件详情面板独立在整行（不在两栏内）', async () => {
     mockApi(goalDetail())
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
 
+    const layout = wrapper.find('.graph-layout')
     const main = wrapper.find('.graph-main')
     const side = wrapper.find('.graph-side')
 
@@ -158,16 +159,79 @@ describe('训练图谱两栏布局', () => {
     expect(main.find('[data-testid="graph-condition-overview"]').exists()).toBe(false)
     expect(main.find('[data-testid="graph-condition-chip-0"]').exists()).toBe(false)
 
-    // 条件详情面板及内部各表都在右栏
-    const detail = side.find('[data-testid="condition-detail-panel"]')
+    // 条件详情面板已从窄右栏移出：不在右栏、不在左栏，作为整行块紧跟 .graph-layout 之后
+    const detail = wrapper.find('[data-testid="condition-detail-panel"]')
     expect(detail.exists()).toBe(true)
+    expect(side.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
+    expect(main.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
+    expect(layout.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
+    // DOM 顺序：.graph-layout → cond-detail-panel
+    expect(layout.element.compareDocumentPosition(detail.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 两者同为图谱标签页容器的直接子节点
+    expect(detail.element.parentElement).toBe(layout.element.parentElement)
+
+    // 面板内部两张表仍在
     expect(detail.find('[data-testid="condition-results-table"]').exists()).toBe(true)
     expect(detail.find('[data-testid="test-metrics-table"]').exists()).toBe(true)
-    expect(main.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
+    expect(detail.text()).toContain('目标条件核对')
+    expect(detail.text()).toContain('当前最佳实验 EXP-1')
 
-    // 右栏不承载图谱
+    // 右栏只保留条件概览与运行中 chips，不承载图谱
     expect(side.find('graph-view-stub').exists()).toBe(false)
     expect(side.find('[data-testid="graph-stats"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('条件详情面板是图谱标签页容器的直接子节点（不是右栏的子节点）', async () => {
+    mockApi(goalDetail())
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const detail = wrapper.find('[data-testid="condition-detail-panel"]')
+    const parent = detail.element.parentElement as HTMLElement
+    // 父容器直接承载 .graph-layout，说明面板位于图谱 tab 根节点下
+    const children = Array.from(parent.children)
+    expect(children.some((c) => c.classList.contains('graph-layout'))).toBe(true)
+    expect(children.some((c) => c === detail.element)).toBe(true)
+    expect(children.some((c) => c.classList.contains('graph-side'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('既无条件也无测试集指标时不渲染条件详情面板，右栏仍显示条件概览', async () => {
+    mockApi(
+      goalDetail({ condition_results: [], conditions: [], best_test_metrics: {} }),
+      { ...graphFixture(), condition_overview: [] },
+    )
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
+    const side = wrapper.find('.graph-side')
+    expect(side.find('[data-testid="graph-condition-overview"]').exists()).toBe(true)
+    expect(side.text()).toContain('本目标未设置按测试集条件')
+    wrapper.unmount()
+  })
+
+  it('选中带条件的节点时，已选节点条件核对仍渲染在详情面板内', async () => {
+    mockApi(goalDetail())
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const graphView = wrapper.findComponent({ name: 'GraphView' })
+    expect(graphView.exists()).toBe(true)
+    graphView.vm.$emit('select', {
+      key: 'exp-2', type: 'exp', serial: 2, label: '2', status: 'same', status_text: '未超越',
+      kind_name: '唤醒词优化', primary_value: '95.00%', exp_id: null, title: 'e2',
+      conditions: [{ text: '唤醒测试集A 唤醒率 ≥ 95%', actual: 95, op: 'ge', value: 95, unit: '%', satisfied: true, missing: false }],
+    })
+    await flushPromises()
+
+    const detail = wrapper.find('[data-testid="condition-detail-panel"]')
+    const selected = detail.find('[data-testid="selected-node-conditions"]')
+    expect(selected.exists()).toBe(true)
+    expect(selected.text()).toContain('已选节点 EXP-2 条件核对')
+    expect(selected.text()).toContain('唤醒测试集A 唤醒率 ≥ 95%')
+    expect(wrapper.find('.graph-side [data-testid="selected-node-conditions"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

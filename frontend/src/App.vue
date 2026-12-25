@@ -228,9 +228,6 @@
           <button class="soft" data-testid="open-settings" @click="ui.openSettings('config')">
             Agent 设置 · {{ settings.data?.model || '未配置' }}
           </button>
-          <button v-if="!auth.user?.is_platform_admin" class="primary" data-testid="new-project" @click="startNewProject">
-            ＋ 新建项目
-          </button>
           <button class="soft" data-testid="change-password" @click="pwdOpen = true">修改密码</button>
           <button class="soft" data-testid="logout" @click="logout">退出</button>
         </div>
@@ -382,8 +379,10 @@ async function onUnauthorized() {
 const PENDING_POLL_MS = 30000
 const PENDING_EVENT_DEBOUNCE_MS = 500
 
-// 未登录、公开页、平台管理员（firm_id 为 null）不显示入口
-const pendingVisible = computed(() => !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null))
+// 未登录、公开页、平台管理员（firm_id 为 null）不显示入口；没有待回答的问题时也不显示，避免顶栏长期挂一个 0
+const pendingVisible = computed(() =>
+  !isPublic.value && Boolean(auth.token && auth.user && auth.user.firm_id !== null) && pendingTotal.value > 0,
+)
 
 const pendingOpen = ref(false)
 const pendingItems = ref<PendingQuestionItem[]>([])
@@ -478,6 +477,11 @@ function togglePending() {
 function closePending() {
   pendingOpen.value = false
 }
+
+// 数量归零（已全部回答）时收起面板并隐藏入口，有新问题再出现
+watch(pendingTotal, (n) => {
+  if (n <= 0) pendingOpen.value = false
+})
 
 async function openPendingItem(item: PendingQuestionItem) {
   pendingOpen.value = false
@@ -855,15 +859,6 @@ async function goMenu(key: string) {
   else if (key === 'ops') await router.push('/ops')
   else if (key === 'wiki') await router.push('/wiki')
   else if (key === 'admin') await router.push('/admin')
-}
-
-async function startNewProject() {
-  try {
-    const draft = await api.post('/projects/chat-drafts', { kind: 'new' })
-    await router.push(`/chat/${draft.id}`)
-  } catch (e) {
-    ElMessage.error(errText(e))
-  }
 }
 
 async function logout() {

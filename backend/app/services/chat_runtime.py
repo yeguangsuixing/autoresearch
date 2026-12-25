@@ -437,6 +437,9 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 session_factory=app_state.session_factory, turn_id=turn.id,
                 message_id=turn.user_message_id, edit_message_id=edit_message_id,
             ):
+                # 先提交本轮会话中尚未落库的改动：事件记录使用独立会话，
+                # 若本会话仍持有未提交写事务，SQLite 下会与事件写入互相等待（自锁）。
+                db2.commit()
                 rec.record(ev)
                 _note_turn_event(app_state, "draft", ev, draft_id=ctx["draft_id"])
                 yield ev
@@ -528,6 +531,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id,
             ):
+                # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
+                db2.commit()
                 rec.record(ev)
                 _note_turn_event(app_state, "coordinator", ev, goal_id=goal_id)
                 yield ev
@@ -709,6 +714,8 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id,
             ):
+                # 同上：先结束写事务再记录事件，避免与事件写入互相等待
+                db2.commit()
                 rec.record(ev)
                 _note_turn_event(app_state, "director", ev, project_id=project_id)
                 yield ev

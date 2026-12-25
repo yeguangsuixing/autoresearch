@@ -223,6 +223,7 @@ class GoalUpdateBody(BaseModel):
 class ConcurrencyBody(BaseModel):
     n: int | None = None
     delta: int | None = None
+    device: str | None = None
 
 
 class SelfcheckBody(BaseModel):
@@ -334,9 +335,15 @@ def healthz():
 
 @router.get("/auth/demo-accounts")
 def demo_accounts(request: Request, db: Session = Depends(get_db)):
-    """仅返回显式演示账号（严格白名单）；未开启 seed_demo 或非演示账号一律不返回。"""
+    """仅返回显式演示账号（严格白名单）。
+
+    开关：``seed_demo`` 或 ``demo_login_enabled`` 任一开启即可；后者不会写入演示数据。
+    只返回密码仍为演示密码的账号，避免把改过密码的真实账号当成快捷登录入口。
+    """
     settings = getattr(request.app.state, "settings", None)
-    if settings is None or not getattr(settings, "seed_demo", False):
+    if settings is None:
+        return []
+    if not (getattr(settings, "seed_demo", False) or getattr(settings, "demo_login_enabled", False)):
         return []
     users = db.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
     firms = {f.id: f.name for f in db.scalars(select(Firm)).all()}
@@ -353,6 +360,10 @@ def demo_accounts(request: Request, db: Session = Depends(get_db)):
             if u.role != meta["role"] or firms.get(u.firm_id) != meta["firm"]:
                 continue
             firm_name = firms.get(u.firm_id, "")
+        from app.core.security import verify_password as _verify
+
+        if not _verify(DEMO_PASSWORD, u.password_hash):
+            continue
         out.append({
             "id": u.id, "name": u.name, "email": u.email, "role": u.role,
             "firm_id": u.firm_id, "firm_name": firm_name,
@@ -1780,6 +1791,8 @@ def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: Use
         payload["delta"] = body.delta
     else:
         raise HTTPException(status_code=422, detail="需提供 n 或 delta")
+    if body.device is not None:
+        payload["device"] = body.device
     goal_svc.adjust_concurrency(
         db, user, goal_id, payload,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),

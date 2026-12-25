@@ -125,8 +125,10 @@ describe('方向指导界面编辑', () => {
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="goal-guide-empty"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="goal-guide-edit"]').trigger('click')
+    expect(wrapper.find('[data-testid="goal-guide-empty"]').exists()).toBe(false)
+    const openBtn = wrapper.find('[data-testid="goal-guide-open"]')
+    expect(openBtn.exists()).toBe(true)
+    await openBtn.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-guide-dialog"]').exists()).toBe(true)
 
@@ -137,7 +139,8 @@ describe('方向指导界面编辑', () => {
     expect(interveneGoal).toHaveBeenCalledWith(4, { action: 'guidance', guide: '只允许调整学习率' })
     expect(wrapper.find('[data-testid="goal-guide"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-guide-preview"]').text()).toContain('只允许调整学习率')
-    expect(wrapper.find('[data-testid="goal-guide-empty"]').exists()).toBe(false)
+    // 已设置后头部不再提供「约束限制」入口，改由横幅上的编辑按钮修改
+    expect(wrapper.find('[data-testid="goal-guide-open"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

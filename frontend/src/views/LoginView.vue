@@ -12,7 +12,7 @@
     </div>
     <div class="login-box">
       <h2 style="font-size: 22px">登录</h2>
-      <small class="muted">演示账号密码均为 orbit123，可直接点击下方身份快捷登录。</small>
+      <small v-if="auth.accounts.length" class="muted">演示账号密码均为 orbit123，可直接点击下方身份快捷登录。</small>
       <form @submit.prevent="submit">
         <label>
           邮箱
@@ -27,21 +27,23 @@
           {{ busy ? '登录中…' : '登录' }}
         </button>
       </form>
-      <hr />
-      <div class="muted" style="font-size: 12px">演示身份快捷登录</div>
-      <div class="demo-list">
-        <button
-          v-for="a in auth.accounts"
-          :key="a.id"
-          type="button"
-          :data-testid="'demo-account-' + a.id"
-          :disabled="busy"
-          @click="quickLogin(a)"
-        >
-          <span>{{ a.firm_name }} / {{ a.name }}</span>
-          <span class="tag gray">{{ a.role_name }}</span>
-        </button>
-      </div>
+      <template v-if="auth.accounts.length">
+        <hr />
+        <div class="muted" style="font-size: 12px">演示身份快捷登录</div>
+        <div class="demo-list">
+          <button
+            v-for="a in auth.accounts"
+            :key="a.id"
+            type="button"
+            :data-testid="'demo-account-' + a.id"
+            :disabled="busy"
+            @click="quickLogin(a)"
+          >
+            <span>{{ a.firm_name }} / {{ a.name }}</span>
+            <span class="tag gray">{{ a.role_name }}</span>
+          </button>
+        </div>
+      </template>
     </div>
   </div>
 </template>

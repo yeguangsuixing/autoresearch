@@ -36,18 +36,39 @@
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
-          <template v-if="!goal.slots">
-            <span class="muted">并发</span>
-            <span class="stepper" role="group" aria-label="并发控制">
-              <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy" title="减少并发" aria-label="减少并发" @click="changeConcurrency(-1)">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
-              </button>
-              <b data-testid="concurrency-value">{{ goal.n }}</b>
-              <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" title="增加并发" aria-label="增加并发" @click="changeConcurrency(1)">
+          <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
+          <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
+            <button class="icon-btn" data-testid="concurrency-minus" :disabled="busy || goal.n <= 1" :title="concurrencyDecreaseTitle" :aria-label="concurrencyDecreaseTitle" @click="changeConcurrency(-1)">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+            </button>
+            <b data-testid="concurrency-value">{{ goal.n }}</b>
+            <el-dropdown
+              v-if="useGpuPicker"
+              trigger="click"
+              :disabled="busy"
+              @command="onPickSlot"
+            >
+              <button class="icon-btn" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle">
                 <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
               </button>
-            </span>
-          </template>
+              <template #dropdown>
+                <el-dropdown-menu data-testid="concurrency-gpu-menu">
+                  <el-dropdown-item
+                    v-for="opt in slotOptions"
+                    :key="opt.device"
+                    :command="opt.device"
+                    :data-testid="slotOptionTestId(opt)"
+                  >
+                    <span class="slot-choice-label">{{ opt.label }}</span>
+                    <span class="slot-choice-count">当前 {{ opt.slots }} 槽</span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <button v-else class="icon-btn" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle" @click="changeConcurrency(1)">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+            </button>
+          </span>
           <button
             v-if="goal.state === '待开始'"
             class="primary"
@@ -75,6 +96,7 @@
           >
             恢复
           </button>
+          <button v-if="!goal.guide" class="small" data-testid="goal-guide-open" title="设置约束限制（可留空）" @click="openGuideDialog">约束限制</button>
           <button class="danger small" data-testid="btn-terminate" :disabled="busy" @click="confirmTerminate">终止</button>
         </template>
         <template v-else-if="goal.held.length && !['暂停中', '恢复中', '终止中'].includes(goal.state)">
@@ -122,22 +144,29 @@
       <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。</div>
       <div class="guide-md-body" data-testid="goal-guide-body" v-html="renderMarkdown(goal.guide)" />
     </details>
-    <div v-else class="draft-banner goal-guide-empty" data-testid="goal-guide-empty">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 8px">
-        <span><b>约束限制</b>　<small class="muted">尚未设置约束限制；设置后会作为硬性要求直接进入协调者与实验 Agent 的 system prompt，冲突的实验方向不会派发。</small></span>
-        <button v-if="goal.mine" type="button" class="small" data-testid="goal-guide-edit" @click="openGuideDialog">设置约束限制</button>
-      </div>
-    </div>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
-    <div id="goal-overview" class="stats" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr))">
-      <div v-for="(m, i) in goal.metric_names" :key="i">
-        <small>{{ m }} · 目标 {{ defAt(i) ? targetText(i) : (goal.target[i] ?? '—') }}</small>
-        <b>{{ metricValue(i, goal.best[i]) }}</b>
+    <div id="goal-overview" class="cond-overview goal-cond-overview" data-testid="goal-cond-overview">
+      <div class="row cond-overview-head">
+        <b>◈ 目标条件达成概览</b>
+        <small class="muted" data-testid="goal-cond-overview-summary">{{ condOverviewSummary }}</small>
       </div>
-      <div><small>累计实验</small><b data-testid="goal-hist-count">{{ goal.hist_count }}</b></div>
-      <div><small>正在运行</small><b data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</b></div>
-      <div><small>刷新最佳</small><b>{{ goal.refresh_count }}</b></div>
+      <div v-if="conditionRows.length" class="cond-overview-list">
+        <div
+          v-for="(r, i) in conditionRows"
+          :key="r.id || i"
+          class="cond-chip"
+          :class="conditionChipClass(r)"
+          :data-testid="`goal-cond-chip-${i}`"
+          :title="condText(r)"
+        >
+          <b>{{ condText(r) }}</b>
+          <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
+          <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
+          <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
+        </div>
+      </div>
+      <small v-else class="muted" data-testid="goal-cond-overview-empty">本目标未设置按测试集条件</small>
     </div>
 
     <section class="panel goal-plan-panel" data-testid="goal-plan-card">
@@ -759,61 +788,6 @@
               </div>
               <small v-else class="muted">本目标未设置按测试集条件</small>
             </div>
-            <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
-              <h3>目标条件核对（{{ hasBest ? '当前最佳实验 EXP-' + goal.top : '尚无基线实验' }}）</h3>
-              <div v-if="conditionRows.length" class="cond-table-wrap">
-                <table class="cond-table" data-testid="condition-results-table">
-                  <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
-                  <tbody>
-                    <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
-                      <td>{{ conditionName(r, metricDefs) }}</td>
-                      <td>{{ conditionRequirement(r, metricDefs) }}</td>
-                      <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
-                      <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <small v-else class="muted">本目标未设置按测试集条件。</small>
-
-              <div v-if="selectedNodeConditions.length" class="selected-node-block" data-testid="selected-node-conditions">
-                <h4>已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
-                <div class="cond-table-wrap">
-                  <table class="cond-table">
-                    <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
-                    <tbody>
-                      <tr v-for="(c, i) in selectedNodeConditions" :key="i">
-                        <td>{{ c.text || conditionSummary(c) }}</td>
-                        <td>{{ c.missing || c.actual === null || c.actual === undefined ? '—' : `${c.actual}${c.unit || ''}` }}</td>
-                        <td>{{ c.op }} {{ c.value }}{{ c.unit || '' }}</td>
-                        <td><span class="cond-state" :class="conditionStateClass(c)">{{ conditionIcon(c) }}</span></td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <h4 class="test-metrics-title">最佳实验各测试集指标</h4>
-              <div class="scroll">
-                <table data-testid="test-metrics-table">
-                  <thead>
-                    <tr>
-                      <th>测试集</th>
-                      <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-if="!testMetricRows.length">
-                      <td :colspan="testMetricColumns.length + 1" class="empty">暂无测试集指标</td>
-                    </tr>
-                    <tr v-for="row in testMetricRows" :key="row.test" :data-testid="`test-metrics-row-${row.test}`">
-                      <td>{{ row.test }}</td>
-                      <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
             <div v-if="goal.live.length" class="livechips graph-side-live">
               <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
                 <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
@@ -833,6 +807,62 @@
               </div>
             </div>
           </aside>
+        </div>
+        <!-- 条件核对面板需要整行宽度（min-width:1000px）：不再放在窄右栏内，作为图谱标签页的直接子节点 -->
+        <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
+          <h3>目标条件核对（{{ hasBest ? '当前最佳实验 EXP-' + goal.top : '尚无基线实验' }}）</h3>
+          <div v-if="conditionRows.length" class="cond-table-wrap">
+            <table class="cond-table" data-testid="condition-results-table">
+              <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
+                  <td>{{ conditionName(r, metricDefs) }}</td>
+                  <td>{{ conditionRequirement(r, metricDefs) }}</td>
+                  <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
+                  <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <small v-else class="muted">本目标未设置按测试集条件。</small>
+
+          <div v-if="selectedNodeConditions.length" class="selected-node-block" data-testid="selected-node-conditions">
+            <h4>已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
+            <div class="cond-table-wrap">
+              <table class="cond-table">
+                <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
+                <tbody>
+                  <tr v-for="(c, i) in selectedNodeConditions" :key="i">
+                    <td>{{ c.text || conditionSummary(c) }}</td>
+                    <td>{{ c.missing || c.actual === null || c.actual === undefined ? '—' : `${c.actual}${c.unit || ''}` }}</td>
+                    <td>{{ c.op }} {{ c.value }}{{ c.unit || '' }}</td>
+                    <td><span class="cond-state" :class="conditionStateClass(c)">{{ conditionIcon(c) }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <h4 class="test-metrics-title">最佳实验各测试集指标</h4>
+          <div class="scroll">
+            <table data-testid="test-metrics-table">
+              <thead>
+                <tr>
+                  <th>测试集</th>
+                  <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!testMetricRows.length">
+                  <td :colspan="testMetricColumns.length + 1" class="empty">暂无测试集指标</td>
+                </tr>
+                <tr v-for="row in testMetricRows" :key="row.test" :data-testid="`test-metrics-row-${row.test}`">
+                  <td>{{ row.test }}</td>
+                  <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -878,7 +908,7 @@
       </div>
 
       <div v-else-if="tab === 'report'" data-testid="goal-report-tab">
-        <h3>{{ goal.state }} · {{ goal.hist_count }} 份实验总结</h3>
+        <h3>{{ goal.state }} · <span data-testid="goal-hist-count">{{ goal.hist_count }}</span> 份实验总结</h3>
         <p v-if="!hasBaseline" class="muted" data-testid="report-no-baseline">尚无基线实验</p>
         <div class="scroll">
           <table>
@@ -938,7 +968,7 @@
         <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
       </section>
       <section>
-        <h3 style="margin-bottom: 6px">◈ 协调者 · {{ goal.live_count }}/{{ goal.n }} 并发</h3>
+        <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</span> 并发</h3>
         <p class="muted" style="margin: 2px 0 4px; font-size: 12px">最近一次派发决定</p>
         <p style="margin: 4px 0" data-testid="coordinator-latest-log">{{ goal.log[0] || '尚未派发任务' }}</p>
         <small class="muted" style="display: block; margin-top: 6px">每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
@@ -1389,21 +1419,21 @@
 
     <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
       <p class="muted" style="margin-top: 0">
-        约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。
+        约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。留空保存即清除约束限制（表示不设置）。
       </p>
       <label>
-        约束限制（1–2000 字）
+        约束限制（0–2000 字，留空表示不设置）
         <textarea
           v-model="guideDraft"
           rows="8"
           maxlength="2000"
           data-testid="goal-guide-input"
-          placeholder="例如：优先验证数据增强；不要修改测试集；学习率不超过 1e-3。"
+          placeholder="可留空（留空保存即清除约束限制）；例如：优先验证数据增强；不要修改测试集；学习率不超过 1e-3。"
         />
       </label>
       <div class="row" style="justify-content: space-between; align-items: center">
         <small class="muted" data-testid="goal-guide-count">{{ guideDraft.trim().length }}/2000</small>
-        <small v-if="!goalGuideValid" class="muted">请填写 1–2000 字</small>
+        <small v-if="!goalGuideValid" class="muted">约束限制不能超过 2000 字</small>
       </div>
       <p v-if="guideError" class="failure-box" role="alert" data-testid="goal-guide-error">{{ guideError }}</p>
       <div class="row" style="justify-content: flex-end">
@@ -2679,14 +2709,14 @@ const reviseOpen = ref(false)
 const editOpen = ref(false)
 const baselineOpen = ref(false)
 
-/* ---------- 方向指导编辑（仅目标属主；后端不接受空指导） ---------- */
+/* ---------- 约束限制编辑（仅目标属主；可留空，留空保存即清除） ---------- */
 const guideOpen = ref(false)
 const guideDraft = ref('')
 const guideSaving = ref(false)
 const guideError = ref('')
 const goalGuideValid = computed(() => {
   const n = guideDraft.value.trim().length
-  return n >= 1 && n <= 2000
+  return n <= 2000
 })
 
 function openGuideDialog() {
@@ -2698,8 +2728,8 @@ function openGuideDialog() {
 async function saveGuide() {
   if (!goal.value || guideSaving.value) return
   const text = guideDraft.value.trim()
-  if (!text || text.length > 2000) {
-    guideError.value = '约束限制需为 1–2000 字'
+  if (text.length > 2000) {
+    guideError.value = '约束限制不能超过 2000 字'
     return
   }
   guideSaving.value = true
@@ -2708,7 +2738,7 @@ async function saveGuide() {
     const res = await interveneGoal(goal.value.id, { action: 'guidance', guide: text })
     if (goal.value?.id === res.id) goal.value = res
     guideOpen.value = false
-    ElMessage.success('约束限制已更新，将作为硬约束生效')
+    ElMessage.success(text ? '约束限制已更新，将作为硬约束生效' : '已清除约束限制')
   } catch (e) {
     guideError.value = errText(e)
     ElMessage.error(guideError.value)
@@ -2759,6 +2789,32 @@ const bestSummary = computed(() => {
   if (!hasBest.value) return '尚无基线实验'
   return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
 })
+
+/** 目标是否按 GPU 槽位管理并发：slots 非空即视为槽位模式 */
+const hasSlotMode = computed(() => (goal.value?.slots?.length ?? 0) > 0)
+
+/** 顶部步进器文案：槽位模式显示「槽位」，CPU 目标显示「并发」 */
+const concurrencyWord = computed(() => (hasSlotMode.value ? '槽位' : '并发'))
+
+const concurrencyDecreaseTitle = computed(() =>
+  hasSlotMode.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
+)
+
+/** 加槽时可选的 GPU 设备；CPU 目标为空数组，旧数据可能缺省 */
+const slotOptions = computed(() => goal.value?.slot_options ?? [])
+
+/** GPU 目标且后端返回了可选设备时，加号改为下拉选择具体 GPU */
+const useGpuPicker = computed(() => hasSlotMode.value && slotOptions.value.length > 0)
+
+const concurrencyIncreaseTitle = computed(() => {
+  if (!hasSlotMode.value) return '增加并发'
+  return useGpuPicker.value ? '增加槽位（选择 GPU）' : '增加槽位（优先使用未占用 GPU）'
+})
+
+/** 下拉项的可读 data-testid：优先用 GPU 序号，缺省时退回设备名 */
+function slotOptionTestId(opt: { device: string; index: number | null }) {
+  return 'add-slot-' + (opt.index === null || opt.index === undefined ? opt.device : opt.index)
+}
 
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
   const label = remoteStatusLabel(status, exitCode)
@@ -2862,6 +2918,15 @@ function condText(c: any): string {
   const def = metricDefByKey(metricDefs.value, c.metric)
   return conditionSummary({ ...c, metric_label: c.metric_label || def?.label || def?.name || c.metric })
 }
+
+/** 顶部「目标条件达成概览」右侧汇总：已满足条件数 + 基线实验 */
+const satisfiedConditionCount = computed(() => conditionRows.value.filter((r: any) => conditionStateClass(r) === 'cond-ok').length)
+const condOverviewSummary = computed(() => {
+  const rows = conditionRows.value
+  const baseline = hasBest.value ? `当前最佳实验 EXP-${goal.value?.top}` : '尚无基线实验'
+  if (!rows.length) return baseline
+  return `已满足 ${satisfiedConditionCount.value}/${rows.length} 条件 · ${baseline}`
+})
 
 /** 图谱 tab 的目标条件概览：优先使用图谱接口的 condition_overview，缺省时回退目标条件核对结果 */
 const graphConditionRows = computed<any[]>(() => {
@@ -4175,17 +4240,24 @@ async function startResearch() {
   }
 }
 
-async function changeConcurrency(delta: number) {
+async function changeConcurrency(delta: number, device?: string) {
   if (!goal.value || busy.value) return
   busy.value = true
   try {
-    goal.value = await api.patch<GoalDetail>(`/goals/${goal.value.id}/concurrency`, { delta })
+    const payload: { delta: number; device?: string } = { delta }
+    if (device) payload.device = device
+    goal.value = await api.patch<GoalDetail>(`/goals/${goal.value.id}/concurrency`, payload)
     await loadGraph()
   } catch (e) {
     error.value = errText(e)
   } finally {
     busy.value = false
   }
+}
+
+/** 下拉选择具体 GPU 后加一个槽位 */
+function onPickSlot(device: string) {
+  void changeConcurrency(1, device)
 }
 
 function stopStrategyPolling() {
@@ -4676,23 +4748,6 @@ async function confirmTerminate() {
 }
 .graph-side .cond-chip b { flex: 1 1 auto; min-width: 0; }
 .graph-side .cond-chip .cond-state { margin-left: auto; }
-.graph-side .cond-detail-panel {
-  margin-top: 0;
-  padding: 10px;
-}
-.graph-side .cond-detail-panel h3 {
-  margin: 0 0 8px;
-  font-size: 14px;
-}
-.graph-side .cond-detail-panel h4 {
-  margin: 10px 0 4px;
-  font-size: 12.5px;
-}
-.graph-side .selected-node-block { margin-top: 10px; }
-.graph-side .cond-table { font-size: 11.5px; }
-.graph-side .cond-table th,
-.graph-side .cond-table td { padding: 5px 6px; }
-.graph-side .test-metrics-title { margin-top: 10px; }
 .graph-side .graph-side-live {
   flex-direction: column;
   margin: 0;
@@ -4755,7 +4810,6 @@ async function confirmTerminate() {
 
 /* 方向指导折叠与编辑 */
 .goal-guide-edit { flex: 0 0 auto; }
-.goal-guide-empty { display: block; padding: 9px 13px; }
 .goal-plan-panel { margin-top: 10px; }
 .goal-plan-summary { margin: 8px 0 6px; color: #2c4a70; white-space: pre-wrap; }
 .goal-plan-ideas > summary { cursor: pointer; color: #32588c; font-size: 12.5px; }
@@ -4899,6 +4953,35 @@ async function confirmTerminate() {
   background: #f6f8fb;
   color: #7a8aa0;
 }
+/* 目标详情页顶部区块：比图谱侧栏需要更大留白、全宽展示，chips 允许换行不产生横向溢出 */
+.goal-cond-overview {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.goal-cond-overview .cond-overview-head {
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.goal-cond-overview .cond-overview-head small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.goal-cond-overview .cond-overview-list {
+  gap: 8px;
+}
+.goal-cond-overview .cond-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  .goal-cond-overview .cond-chip {
+    width: 100%;
+  }
+}
 .cond-state {
   font-weight: 700;
 }
@@ -4913,10 +4996,19 @@ async function confirmTerminate() {
 }
 .cond-detail-panel {
   margin-top: 12px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid #e0e7f1;
   border-radius: 12px;
   background: #fff;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 1000px;
+}
+/* 窄屏兜底（与 .graph-layout 的 1100px 断点对齐）：取消 1000px 最小宽度，避免横向滚动条 */
+@media (max-width: 1100px) {
+  .cond-detail-panel {
+    min-width: 0;
+  }
 }
 /* 目标条件核对表 / 已选节点条件核对表：铺满宽度并换行，不出现横向滚动条 */
 .cond-table-wrap {
@@ -4929,9 +5021,11 @@ async function confirmTerminate() {
   max-width: 100%;
   table-layout: fixed;
   white-space: normal;
+  font-size: 12.5px;
 }
 .cond-table th,
 .cond-table td {
+  padding: 7px 8px;
   white-space: normal;
   word-break: break-word;
   overflow-wrap: anywhere;
@@ -5051,6 +5145,8 @@ async function confirmTerminate() {
 }
 .icon-btn:disabled { opacity: .5; cursor: default; }
 .stepper { display: inline-flex; align-items: center; gap: 4px; }
+.slot-choice-label { font-size: 13px; }
+.slot-choice-count { margin-left: 12px; color: var(--el-text-color-secondary, #909399); font-size: 12px; }
 .stepper b { min-width: 18px; text-align: center; font-size: 13px; }
 .zoom-group { display: inline-flex; align-items: center; gap: 4px; }
 </style>

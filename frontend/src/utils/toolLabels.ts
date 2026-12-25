@@ -5,6 +5,9 @@ const TOOL_LABELS: Record<string, string> = {
   stop_experiment: '停止实验',
   freeze_slot: '冻结槽位',
   release_slot: '解冻槽位',
+  schedule_message: '设置定时消息',
+  list_scheduled_messages: '查看定时消息',
+  cancel_scheduled_message: '取消定时消息',
   get_experiments: '查询实验',
   get_agent_messages: '查看 Agent 消息',
   // 计划与战略
@@ -57,6 +60,8 @@ export function toolIcon(name?: string | null): string {
   if (key === 'stop_experiment') return '⏹'
   if (key === 'start_experiment' || key === 'start_data_breeding') return '▶'
   if (key === 'list_data_breeding') return '🌱'
+  if (key === 'schedule_message' || key === 'list_scheduled_messages') return '⏰'
+  if (key === 'cancel_scheduled_message') return '✕'
   if (key === 'validate_training_contract') return '✓'
   if (key === 'ask_user') return '❝'
   if (key === 'bind_training_env' || key === 'configure_training_env') return '⚙'
