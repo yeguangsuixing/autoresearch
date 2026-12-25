@@ -1907,6 +1907,30 @@ def get_experiment_agent_trace(
     return experiment_trace.trace_dto(db, goal, exp, getattr(request.app.state, "settings", None))
 
 
+@router.get("/experiments/{exp_id}/agent-llm-requests")
+def get_experiment_agent_llm_requests(
+    exp_id: int,
+    message_id: int | None = None,
+    latest: int = 0,
+    kind: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询实验 Agent 的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+
+    权限口径与 GET /experiments/{exp_id}/agent-trace 一致（他人实验返回 404）。
+    - kind 指定时按类型返回该实验全部日志（如 compaction）；
+    - message_id 指定时：用户事件 seq 取该轮日志；助手/工具等事件取它之前最近一条用户事件的日志；
+    - 否则返回最近一条有日志的用户消息（或当前运行中的最新用户消息）的日志。
+    """
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    return experiment_trace.agent_llm_requests(
+        db, exp.id, message_id=message_id, kind=kind, latest=latest,
+    )
+
+
 @router.get("/experiments/{exp_id}/agent-export")
 def get_experiment_agent_export(
     exp_id: int, request: Request, format: str = "markdown",
@@ -1965,6 +1989,25 @@ def cancel_experiment_agent_message(
             detail = f"{detail}（当前状态：{status}）"
         raise HTTPException(status_code=409, detail=detail)
     raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无需撤回")
+
+
+@router.post("/experiments/{exp_id}/agent-messages/{seq}/edit-resend")
+def edit_resend_experiment_agent_message(
+    exp_id: int, seq: int, body: ExperimentAgentMessageBody, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """编辑最后一条用户消息并重新运行实验 Agent：更新内容、删除其后的旧事件与旧日志后重发。"""
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    return experiment_trace.edit_resend(
+        db, goal, exp, seq, text,
+        settings=getattr(request.app.state, "settings", None),
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
 
 
 @router.post("/experiments/{exp_id}/agent-compact")

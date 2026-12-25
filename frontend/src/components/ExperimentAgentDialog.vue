@@ -300,7 +300,54 @@
                   role="alert"
                   data-testid="exp-agent-cancel-error"
                 >{{ cancelErrorFor(item.ev.seq) }}</div>
-                <div class="bubble" v-html="renderMd(item.ev.content || '')" />
+                <div v-if="isEditingUser(item.ev)" class="msg-edit" data-testid="exp-agent-edit-editor">
+                  <textarea
+                    v-model="editText"
+                    class="msg-edit-input"
+                    data-testid="exp-agent-edit-input"
+                    rows="3"
+                    placeholder="修改后保存并重新发送…"
+                    :disabled="editSaving"
+                    aria-label="编辑消息内容"
+                  />
+                  <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="exp-agent-edit-error">{{ editError }}</p>
+                  <div class="msg-edit-actions">
+                    <button
+                      type="button"
+                      class="small primary"
+                      data-testid="exp-agent-edit-save"
+                      :disabled="!editText.trim() || editSaving"
+                      @click="saveEditUser"
+                    >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
+                    <button
+                      type="button"
+                      class="small"
+                      data-testid="exp-agent-edit-cancel"
+                      :disabled="editSaving"
+                      @click="cancelEditUser"
+                    >取消</button>
+                  </div>
+                </div>
+                <div v-else class="bubble" v-html="renderMd(item.ev.content || '')" />
+                <div class="msg-actions">
+                  <button
+                    type="button"
+                    class="msg-action-btn"
+                    data-testid="exp-agent-llm-info"
+                    aria-label="查看 LLM 请求"
+                    title="查看这条消息对应的 LLM 请求"
+                    @click="openMessageLlmRequests(item.ev)"
+                  >ℹ</button>
+                  <button
+                    v-if="canEditUser(item.ev)"
+                    type="button"
+                    class="msg-action-btn msg-edit-btn"
+                    data-testid="exp-agent-edit"
+                    aria-label="编辑并重新发送"
+                    title="编辑这条消息并重新发送"
+                    @click="startEditUser(item.ev)"
+                  >✎</button>
+                </div>
               </div>
             </template>
 
@@ -311,6 +358,16 @@
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <div class="bubble" v-html="renderMd(item.ev.content || '')" />
+                <div class="msg-actions">
+                  <button
+                    type="button"
+                    class="msg-action-btn"
+                    data-testid="exp-agent-llm-info"
+                    aria-label="查看 LLM 请求"
+                    title="查看这条消息对应的 LLM 请求"
+                    @click="openMessageLlmRequests(item.ev)"
+                  >ℹ</button>
+                </div>
               </div>
             </template>
 
@@ -367,6 +424,16 @@
               <div class="exp-agent-line">
                 <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 <div class="failure-box exp-agent-alert" role="alert" data-testid="exp-agent-error">{{ item.ev.content || '执行失败' }}</div>
+                <div v-if="hasSeq(item.ev)" class="msg-actions exp-agent-line-actions">
+                  <button
+                    type="button"
+                    class="msg-action-btn"
+                    data-testid="exp-agent-llm-info"
+                    aria-label="查看 LLM 请求"
+                    title="查看这条消息对应的 LLM 请求"
+                    @click="openMessageLlmRequests(item.ev)"
+                  >ℹ</button>
+                </div>
               </div>
             </template>
 
@@ -376,6 +443,19 @@
                 <div class="exp-agent-status-line" data-testid="exp-agent-status-event">{{ item.ev.content }}</div>
               </div>
             </template>
+          </div>
+        </div>
+        <div v-if="agentRunning" class="turn-stream exp-agent-running" data-testid="exp-agent-running">
+          <div class="who">
+            ◉ 实验 Agent · 运行中…
+            <button
+              type="button"
+              class="msg-action-btn streaming-llm-info"
+              data-testid="exp-agent-running-llm-info"
+              aria-label="查看本次请求的 LLM 请求"
+              title="查看本次请求的 LLM 请求"
+              @click="openLatestLlmRequests"
+            >ℹ 查看本次请求</button>
           </div>
         </div>
       </div>
@@ -404,13 +484,29 @@
         <p v-if="sendError" class="exp-agent-send-error" role="alert" data-testid="exp-agent-send-error">{{ sendError }}</p>
       </div>
     </div>
+
+    <LlmRequestDialog
+      v-model="llmDialogOpen"
+      :title="llmDialogTitle"
+      :loading="llmDialogLoading"
+      :error="llmDialogError"
+      :requests="llmDialogRequests"
+      :live="llmDialogLive"
+      :empty-text="llmDialogEmptyText"
+    />
   </el-dialog>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, cancelExperimentAgentMessage, exportExperimentAgent, requestExperimentAgentCompact } from '../api/client'
+import {
+  api,
+  cancelExperimentAgentMessage,
+  exportExperimentAgent,
+  getExperimentAgentLlmRequests,
+  requestExperimentAgentCompact,
+} from '../api/client'
 import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
@@ -418,6 +514,8 @@ import type {
   ExperimentAgentPromptSection,
   ExperimentAgentTool,
   ExperimentAgentTrace,
+  LlmRequestLog,
+  LlmRequestsResult,
 } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
 import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
@@ -427,6 +525,7 @@ import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
+import LlmRequestDialog from './LlmRequestDialog.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -442,6 +541,8 @@ const visible = computed({
 })
 
 const POLL_MS = 1000
+/** LLM 请求弹窗的实时刷新间隔（与协调者对话一致） */
+const LLM_POLL_MS = 1500
 const md = MarkdownIt({ html: false, breaks: true })
 
 const trace = ref<ExperimentAgentTrace | null>(null)
@@ -466,6 +567,19 @@ const compactHint = ref('')
 /** 撤回排队消息：按事件 seq 记录进行中状态与错误信息 */
 const cancelling = ref<Record<number, boolean>>({})
 const cancelErrors = ref<Record<number, string>>({})
+/** LLM 请求弹窗状态（复用 LlmRequestDialog） */
+const llmDialogOpen = ref(false)
+const llmDialogTitle = ref('LLM 请求')
+const llmDialogLoading = ref(false)
+const llmDialogError = ref('')
+const llmDialogRequests = ref<LlmRequestLog[]>([])
+const llmDialogLive = ref(false)
+const llmDialogEmptyText = ref('')
+/** 最后一条用户消息的原地编辑与重新发送 */
+const editingSeq = ref<number | null>(null)
+const editText = ref('')
+const editError = ref('')
+const editSaving = ref(false)
 
 let pollTimer: number | undefined
 let copyTimer: number | undefined
@@ -476,6 +590,13 @@ let sendSeq = 0
 let cancelEpoch = 0
 /** 重置/切换实验时递增，用于忽略过期的手动压缩结果 */
 let compactEpoch = 0
+/** 重置/切换实验时递增，用于忽略过期的编辑重发结果 */
+let editEpoch = 0
+let llmPollTimer: number | undefined
+let llmDialogToken = 0
+/** 当前弹窗的请求函数（已绑定打开时的实验与查询参数），null 表示空态 */
+let llmQuery: (() => Promise<LlmRequestsResult>) | null = null
+let llmDialogExpId: number | null = null
 
 const title = computed(() =>
   props.serial !== null && props.serial !== undefined ? `实验 Agent · EXP-${props.serial}` : '实验 Agent',
@@ -498,6 +619,12 @@ const statusTagClass = computed(() => {
   if (s === 'done') return 'tag best'
   if (s === 'error') return 'tag fail'
   return 'tag gray'
+})
+
+/** Agent 是否在运行（trace.active 或 status=running）：驱动运行中提示、编辑按钮显隐与 LLM 弹窗实时轮询 */
+const agentRunning = computed(() => {
+  const t = trace.value
+  return !!t && (!!t.active || t.status === 'running')
 })
 
 const context = computed<ExperimentAgentContext | null>(() => trace.value?.context || null)
@@ -1079,6 +1206,221 @@ async function cancelQueued(ev: ExperimentAgentEvent) {
   }
 }
 
+/* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
+
+function clearLlmPollTimer() {
+  if (llmPollTimer !== undefined) {
+    window.clearTimeout(llmPollTimer)
+    llmPollTimer = undefined
+  }
+}
+
+function llmRequestsRunning(list: LlmRequestLog[]): boolean {
+  return list.some((r) => !!r && String(r.status || '') === 'running')
+}
+
+/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
+function openLlmDialog(title: string, query: { messageId?: number; latest?: boolean } | null, emptyText = '') {
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  const token = llmDialogToken
+  const id = props.experimentId
+  llmDialogOpen.value = true
+  llmDialogTitle.value = title
+  llmDialogError.value = ''
+  llmDialogRequests.value = []
+  llmDialogEmptyText.value = emptyText
+  if (!id || !query) {
+    llmQuery = null
+    llmDialogExpId = null
+    llmDialogLoading.value = false
+    llmDialogLive.value = false
+    return
+  }
+  llmDialogExpId = id
+  llmQuery = () => getExperimentAgentLlmRequests(id, query)
+  llmDialogLoading.value = true
+  llmDialogLive.value = agentRunning.value
+  void fetchLlmRequests(token, false)
+}
+
+/** 仍在运行 / 有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
+function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
+  clearLlmPollTimer()
+  if (!llmDialogOpen.value || token !== llmDialogToken || !llmQuery) return
+  if (!(resActive || running || agentRunning.value)) {
+    llmDialogLive.value = false
+    return
+  }
+  llmPollTimer = window.setTimeout(() => {
+    llmPollTimer = undefined
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    void fetchLlmRequests(token, true)
+  }, LLM_POLL_MS)
+}
+
+async function fetchLlmRequests(token: number, isPoll: boolean) {
+  const query = llmQuery
+  const id = llmDialogExpId
+  if (!query || !id) return
+  if (!isPoll) {
+    llmDialogLoading.value = true
+    llmDialogError.value = ''
+  }
+  try {
+    const res = await query()
+    if (token !== llmDialogToken || !llmDialogOpen.value || props.experimentId !== id) return
+    const list = Array.isArray(res?.requests) ? res.requests : []
+    llmDialogRequests.value = list
+    llmDialogError.value = ''
+    llmDialogLoading.value = false
+    const running = llmRequestsRunning(list)
+    const resActive = !!res?.active
+    llmDialogLive.value = resActive || running || agentRunning.value
+    scheduleLlmPoll(token, resActive, running)
+  } catch (e) {
+    if (token !== llmDialogToken || !llmDialogOpen.value) return
+    if (!isPoll) {
+      llmDialogError.value = errText(e)
+      llmDialogLoading.value = false
+      llmDialogLive.value = false
+      return
+    }
+    // 轮询失败：保留已有记录；仍在运行中则继续重试，否则停止
+    if (llmDialogLive.value && (agentRunning.value || llmRequestsRunning(llmDialogRequests.value))) {
+      scheduleLlmPoll(token, false, true)
+    } else {
+      llmDialogLive.value = false
+    }
+  }
+}
+
+function hasSeq(ev?: ExperimentAgentEvent | null): boolean {
+  if (!ev) return false
+  const seq = Number(ev.seq)
+  return Number.isFinite(seq) && seq > 0
+}
+
+/** 打开某条消息对应的 LLM 请求：已落库按 seq 查询；未落库时运行中查最近一轮，否则空态 */
+function openMessageLlmRequests(ev: ExperimentAgentEvent) {
+  if (!props.experimentId) return
+  if (!hasSeq(ev)) {
+    const title = '实验 Agent · 当前请求的 LLM 请求'
+    if (agentRunning.value) openLlmDialog(title, { latest: true })
+    else openLlmDialog(title, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    return
+  }
+  const seq = Number(ev.seq)
+  openLlmDialog(`实验 Agent · 第 ${seq} 条消息的 LLM 请求`, { messageId: seq })
+}
+
+/** 运行中提示条上的“查看本次请求”：查询最近一轮 / 运行中的请求 */
+function openLatestLlmRequests() {
+  if (!props.experimentId) return
+  openLlmDialog('实验 Agent · 本轮 LLM 请求', { latest: true })
+}
+
+// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
+watch(llmDialogOpen, (open) => {
+  if (open) return
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmQuery = null
+  llmDialogExpId = null
+})
+
+/* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
+
+/** 对话中最后一条已落库用户消息的 seq（仅最后一条可编辑） */
+const lastUserSeq = computed<number | null>(() => {
+  let max: number | null = null
+  for (const ev of trace.value?.events || []) {
+    if (ev.type !== 'user') continue
+    const seq = Number(ev.seq)
+    if (!Number.isFinite(seq)) continue
+    if (max === null || seq > max) max = seq
+  }
+  return max
+})
+
+/** 是否有排队中的用户消息（尚未注入）：存在时不允许编辑重发 */
+const hasQueuedUser = computed(() =>
+  (trace.value?.events || []).some((ev) => ev.type === 'user' && ev.status === 'queued'),
+)
+
+function isEditingUser(ev?: ExperimentAgentEvent | null): boolean {
+  return editingSeq.value !== null && !!ev && ev.type === 'user' && Number(ev.seq) === editingSeq.value
+}
+
+function canEditUser(ev?: ExperimentAgentEvent | null): boolean {
+  if (!ev || ev.type !== 'user') return false
+  if (!hasSeq(ev)) return false
+  if (ev.status === 'queued') return false
+  if (Number(ev.seq) !== lastUserSeq.value) return false
+  if (agentRunning.value || sending.value) return false
+  if (hasQueuedUser.value) return false
+  if (editSaving.value || editingSeq.value !== null) return false
+  return true
+}
+
+function startEditUser(ev: ExperimentAgentEvent) {
+  if (!canEditUser(ev)) return
+  editingSeq.value = Number(ev.seq)
+  editText.value = String(ev.content || '')
+  editError.value = ''
+}
+
+function cancelEditUser() {
+  if (editSaving.value) return
+  editingSeq.value = null
+  editText.value = ''
+  editError.value = ''
+}
+
+function editErrText(e: any): string {
+  const detail = e && typeof e === 'object' ? e.detail : null
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  const text = errText(e)
+  return text && text !== '[object Object]' ? text : '保存失败，请稍后重试'
+}
+
+async function saveEditUser() {
+  const id = props.experimentId
+  const seq = editingSeq.value
+  const text = editText.value.trim()
+  if (!id || seq === null || !text || editSaving.value) return
+  if (agentRunning.value) return
+  const epoch = editEpoch
+  editSaving.value = true
+  editError.value = ''
+  try {
+    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages/${seq}/edit-resend`, { text })
+    if (epoch !== editEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    // 乐观更新：替换该用户消息正文并丢弃其后的旧事件，再把会话标记为运行中以立即恢复轮询
+    const cur = trace.value
+    if (cur) {
+      const events = (cur.events || [])
+        .filter((ev) => Number(ev.seq) <= seq)
+        .map((ev) => (Number(ev.seq) === seq ? { ...ev, content: text, status: 'sent' } : ev))
+      trace.value = { ...cur, active: true, status: 'running', error: '', events }
+    }
+    editingSeq.value = null
+    editText.value = ''
+    editError.value = ''
+    schedulePoll()
+    void load()
+  } catch (e) {
+    if (epoch !== editEpoch) return
+    if (!props.modelValue || props.experimentId !== id) return
+    editError.value = editErrText(e)
+  } finally {
+    if (epoch === editEpoch) editSaving.value = false
+  }
+}
+
 /* ---------- 时间线（tool_call + tool_result 按 call_id 合并） ---------- */
 
 type TimelineItem =
@@ -1431,6 +1773,21 @@ function resetState() {
   cancelEpoch += 1
   cancelling.value = {}
   cancelErrors.value = {}
+  // 关闭 / 切换实验时关闭 LLM 请求弹窗并重置编辑态
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogOpen.value = false
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmDialogRequests.value = []
+  llmDialogError.value = ''
+  llmQuery = null
+  llmDialogExpId = null
+  editEpoch += 1
+  editingSeq.value = null
+  editText.value = ''
+  editError.value = ''
+  editSaving.value = false
   // 关闭 / 切换实验时清空搜索，避免旧查询带到新实验
   clearSearch()
   if (copyTimer !== undefined) {
@@ -1488,12 +1845,15 @@ watch(
 
 onBeforeUnmount(() => {
   stopPolling()
+  clearLlmPollTimer()
+  llmDialogToken += 1
   if (copyTimer !== undefined) window.clearTimeout(copyTimer)
   if (sectionCopyTimer !== undefined) window.clearTimeout(sectionCopyTimer)
   loadSeq += 1
   sendSeq += 1
   cancelEpoch += 1
   compactEpoch += 1
+  editEpoch += 1
 })
 </script>
 
@@ -2178,5 +2538,106 @@ onBeforeUnmount(() => {
 .exp-agent-line > .exp-agent-time {
   padding-top: 8px;
   flex: 0 0 auto;
+}
+
+/* ---------- 消息操作（查看 LLM 请求 / 编辑重发） ---------- */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  min-height: 20px;
+}
+.msg.me .msg-actions {
+  justify-content: flex-end;
+}
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9aa7b8;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+.msg-action-btn:hover:not(:disabled) {
+  color: #2455cc;
+  background: #eef4ff;
+}
+.msg-action-btn:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.exp-agent-line-actions {
+  flex: 0 0 auto;
+  margin-top: 0;
+  min-height: 0;
+}
+.streaming-llm-info {
+  margin-inline-start: 8px;
+  font-size: 11.5px;
+  color: #32588c;
+  background: #f3f7ff;
+}
+.exp-agent-running {
+  flex: 0 0 auto;
+  margin: 6px 0 0;
+  padding: 4px 10px;
+  border: 1px solid #d8e4fb;
+  border-radius: 10px;
+  background: #f3f7ff;
+  font-size: 12px;
+  color: #2c4670;
+}
+.exp-agent-running .who {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: #2c4670;
+}
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+  width: min(560px, 100%);
+}
+.msg-edit-input {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  padding: 6px 9px;
+  border: 1px solid #b9cdf0;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #1c2f4a;
+  background: #fff;
+  box-sizing: border-box;
+}
+.msg-edit-input:focus {
+  outline: none;
+  border-color: #8fb0e6;
+  box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12);
+}
+.msg-edit-error {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
 }
 </style>

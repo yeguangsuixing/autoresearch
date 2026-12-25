@@ -35,7 +35,18 @@ KINDS = ("draft", "coordinator", "director")
 TERMINAL_STATUSES = ("done", "error", "stopped")
 STREAM_FLUSH_SECONDS = 0.8
 STREAM_FLUSH_CHARS = 200
-RESUME_HINT = "服务重启导致上一轮中断，请基于已完成的工具结果继续完成任务，不要重复已执行的操作。"
+DISPATCH_TOOLS = frozenset({"start_experiment"})
+INTERRUPTED_TOOL_OUTPUT = "（服务重启导致该工具执行中断，未得到结果；如仍需要请重新调用）"
+DISPATCH_INTERRUPTED_TOOL_OUTPUT = (
+    "（服务重启导致该工具执行中断，平台无法确认是否已经派发；"
+    "请先调用 get_experiments 核实当前在途实验与序号，确认没有派发后再重试 start_experiment，"
+    "不要盲目重复派发）"
+)
+RESUME_HINT = (
+    "服务重启导致上一轮中断，请基于已完成的工具结果继续完成任务，不要重复已执行的操作。"
+    "若中断的是派发类工具（如 start_experiment），平台无法确认是否已经派发，"
+    "请先核实（例如调用 get_experiments）再决定是否重试，不要盲目重复派发。"
+)
 
 _seq_lock = threading.RLock()
 
@@ -730,7 +741,9 @@ def _resume_blocks(events: list[dict]) -> tuple[list[dict], list[dict]]:
 def _tool_output(block: dict, call: dict) -> str:
     result = (block.get("results") or {}).get(call["id"])
     if result is None:
-        return "（服务重启导致该工具执行中断，未得到结果；如仍需要请重新调用）"
+        if call.get("name") in DISPATCH_TOOLS:
+            return DISPATCH_INTERRUPTED_TOOL_OUTPUT
+        return INTERRUPTED_TOOL_OUTPUT
     output = str(result.get("output") or "")
     summary = str(result.get("summary") or "")
     return (summary + "\n\n" + output) if output else (summary or "（工具没有返回内容）")

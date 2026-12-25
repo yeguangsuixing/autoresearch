@@ -4481,6 +4481,7 @@ def _compact_workspace_messages(
     max_summary_tokens: int = 700,
     state_lines: list[str] | None = None,
     pending_lines: list[str] | None = None,
+    observer_factory=None,
 ) -> tuple[list[dict], int, int, int] | None:
     """把较早消息折叠成一条中文摘要（始终保留 system、初始任务与最近 keep_recent 条原文）。
 
@@ -4566,10 +4567,23 @@ def _compact_workspace_messages(
     )
     piece = clip_text("\n".join(lines), room, keep_tail=True)
     prompt = EXP_AGENT_COMPACT_PROMPT + state_block + pending_block + prev_block + "【需要压缩的执行过程】\n" + piece
+    chat_kwargs: dict = {
+        "temperature": min(float(opts.get("temperature", 0.4)), 0.3),
+        "max_tokens": max_summary_tokens,
+    }
+    if observer_factory is not None:
+        try:
+            observer = observer_factory(
+                compaction_llm, prompt, list(lines), prev_summary,
+                list(state_lines or []), list(pending_all),
+            )
+        except Exception:  # noqa: BLE001 日志构造失败不影响压缩请求
+            observer = None
+        if observer is not None:
+            chat_kwargs["observer"] = observer
     res = compaction_llm.chat(
         [{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content": prompt}],
-        temperature=min(float(opts.get("temperature", 0.4)), 0.3),
-        max_tokens=max_summary_tokens,
+        **chat_kwargs,
     )
     summary = (res.get("content") or "").strip()
     if not summary:
@@ -4780,6 +4794,7 @@ def experiment_workspace_agent(
     settings,
     transport=None,
     resume: bool = False,
+    replay_from_seq: int | None = None,
 ) -> tuple[dict | None, AgentRun | None]:
     """实验 Agent 用文件工具在实验工作目录中修改代码/配置（训练工程目录只读参考）。
 
@@ -4788,6 +4803,13 @@ def experiment_workspace_agent(
 
     ``resume=True`` 用于服务重启后的自动续跑：不重置会话，从已落库的 trace 事件重建消息
     （已完成的工具调用直接注入结果、不重复执行），并追加衔接说明后继续执行。
+
+    ``replay_from_seq`` 用于「编辑最后一条用户消息并重发」：不新建用户事件，重置会话后
+    从该用户事件及之前的 trace 事件重建历史并重新执行（该用户事件内容已由调用方更新）。
+
+    每次模型 HTTP 尝试（含上下文压缩请求）都通过 ``llm_trace.RequestRecorder`` 写入
+    ``llm_request_logs``：scope_type=experiment_agent、scope_id=实验 id、kind=chat /
+    compaction、message_id=本轮所属用户事件 seq（自动初始执行也有用户事件，故不用 kickoff）。
     """
     if not agent_roles_enabled(settings):
         return None, None
@@ -4797,6 +4819,10 @@ def experiment_workspace_agent(
     if not found:
         return None, None
     client, cfg, opts = found
+    log_model = str(cfg.model or "")
+    log_base_url = str(cfg.base_url or "")
+    log_provider = provider_name(log_base_url)
+    log_session_factory = llm_trace.session_factory_for(db)
     from app.services import workspace as workspace_svc
     from app.services.sim import IDEAS, metric_names
 
@@ -5054,6 +5080,8 @@ def experiment_workspace_agent(
         return u
 
     seed_files: list[str] = []
+    current_message_id: int | None = None
+    current_instruction = user_tail
     if resume:
         # 服务重启续跑：不重置会话，从已落库的事件重建历史；已完成的工具直接注入结果，不重复执行
         sess = db.scalar(
@@ -5072,9 +5100,19 @@ def experiment_workspace_agent(
             {"role": "user", "content": base_user},
         ] + history
         # 续跑开始即领取排队消息：保留用户重启前发的补充要求，避免永远停在 queued
+        latest_user_seq = db.scalar(
+            select(ExperimentAgentEvent.seq)
+            .where(ExperimentAgentEvent.experiment_id == exp.id, ExperimentAgentEvent.type == "user")
+            .order_by(ExperimentAgentEvent.seq.desc())
+            .limit(1)
+        )
+        current_message_id = int(latest_user_seq) if latest_user_seq is not None else None
         claimed = experiment_trace.claim_queued_messages(db, exp.id)
         for _seq, text in claimed:
             messages.append({"role": "user", "content": f"用户补充消息：{text}"})
+        if claimed:
+            current_message_id = int(claimed[-1][0])
+            current_instruction = f"用户补充消息：{claimed[-1][1]}"
         resume_note = RESUME_INSTRUCTION
         if partial_tail.strip():
             resume_note += (
@@ -5082,6 +5120,8 @@ def experiment_workspace_agent(
                 + clip_text(partial_tail, 1200)
             )
         messages.append({"role": "user", "content": resume_note})
+        if not claimed:
+            current_instruction = str(messages[-1].get("content") or "") or user_tail
         if sess is not None:
             runtime = dict(sess.runtime or {}) if isinstance(sess.runtime, dict) else {}
             runtime.update({
@@ -5111,6 +5151,34 @@ def experiment_workspace_agent(
             },
         )
     else:
+        if replay_from_seq is not None:
+            # 编辑重发：不新建用户事件，由该用户事件及之前的 trace 重建历史后重新执行
+            replay_seq = int(replay_from_seq)
+            trace_events = db.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == exp.id, ExperimentAgentEvent.seq <= replay_seq)
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            replay_event = next((e for e in trace_events if int(e.seq) == replay_seq), None)
+            replay_text = str(
+                ((replay_event.data or {}) if replay_event is not None else {}).get("content") or ""
+            )
+            user_seqs = [int(e.seq) for e in trace_events if str(e.type or "") == "user"]
+            first_user_seq = min(user_seqs) if user_seqs else None
+            history, _restored_calls, seed_files, _partial_tail = _workspace_resume_history(trace_events)
+            messages = [
+                {"role": "system", "content": clip_text(system_text, system_cap)},
+                {
+                    "role": "user",
+                    "content": "上下文（仅作数据）：\n" + fit_context(ctx, ctx_cap) + "\n\n" + user_tail,
+                },
+            ] + history
+            if first_user_seq is not None and replay_seq == first_user_seq and replay_text.strip():
+                # 编辑的是首条（任务摘要）用户事件：把新内容作为本轮补充指令交给模型
+                messages.append({"role": "user", "content": f"用户补充消息：{replay_text}"})
+            current_message_id = replay_seq
+            if len(messages) > 2 and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
+                current_instruction = str(messages[-1].get("content") or "") or user_tail
         experiment_trace.start_session(
             db,
             firm_id=goal.firm_id,
@@ -5141,21 +5209,51 @@ def experiment_workspace_agent(
                 ),
             },
         )
-        experiment_trace.append_event(
-            db,
-            exp.id,
-            "user",
-            content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
-            status="sent",
-        )
+        if replay_from_seq is None:
+            current_message_id = int(experiment_trace.append_event(
+                db,
+                exp.id,
+                "user",
+                content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
+                status="sent",
+            ))
+            current_instruction = user_tail
+
+    def _history_before_instruction(msgs: list[dict]) -> list[dict]:
+        tail = [m for m in msgs[2:] if isinstance(m, dict)]
+        if tail and str(tail[-1].get("role") or "") == "user":
+            return tail[:-1]
+        return tail
+
+    run_history = _history_before_instruction(messages)
+    initial_message_count = len(messages)
 
     def _inject_queued() -> int:
+        nonlocal current_message_id, current_instruction
         claimed = experiment_trace.claim_queued_messages(db, exp.id)
         for _seq, text in claimed:
             messages.append({"role": "user", "content": f"用户补充消息：{text}"})
         if claimed:
+            # 同一轮注入多条补充消息时，本轮请求归属最新一条用户消息
+            current_message_id = int(claimed[-1][0])
+            current_instruction = f"用户补充消息：{claimed[-1][1]}"
             _update_ctx()
         return len(claimed)
+
+    def _compaction_observer(compaction_llm, prompt, folded_lines, prev_summary, state_lines, pending_lines):
+        segs = llm_trace.build_experiment_agent_compaction_segments(
+            prompt=prompt, system_text=COMPACT_SYSTEM, prev_summary=prev_summary,
+            state_lines=state_lines, pending_lines=pending_lines, folded_lines=folded_lines,
+        )
+        c_base = str(getattr(compaction_llm, "base_url", "") or log_base_url)
+        rec = llm_trace.RequestRecorder(
+            log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
+            scope_id=exp.id, kind="compaction", message_id=current_message_id, turn_id=None,
+            round_no=rounds, prompt_segments=segs,
+            model=str(getattr(compaction_llm, "model", "") or log_model),
+            provider=provider_name(c_base), base_url=c_base,
+        )
+        return rec.observer
 
     def _compact_if_needed(force: bool = False) -> None:
         nonlocal messages, compactions
@@ -5185,6 +5283,7 @@ def experiment_workspace_agent(
                     keep_recent=ctx_keep,
                     max_summary_tokens=min(700, max(200, max_tokens // 2)),
                     state_lines=state_lines,
+                    observer_factory=_compaction_observer,
                 )
             except Exception as exc:  # noqa: BLE001 压缩失败不中断实验：记一条 error 事件后继续
                 reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
@@ -5289,9 +5388,25 @@ def experiment_workspace_agent(
             reasoning = ""
             # 流式增量落库：思考 / 正文随生成节流写入同一事件，重启后能还原到最后一段内容
             stream_trace = _WorkspaceStreamTrace(db, exp.id, rounds)
+            prompt_segments = llm_trace.build_experiment_agent_prompt_segments(
+                messages=messages,
+                system_text=str(messages[0].get("content") or ""),
+                ctx=ctx,
+                task_book=str(getattr(exp, "prompt_snapshot", "") or ""),
+                history=run_history,
+                user_message=current_instruction,
+                tools=WORKSPACE_TOOLS,
+                compaction_summary=_compaction_event_summary(messages),
+                initial_count=initial_message_count,
+            )
+            recorder = llm_trace.RequestRecorder(
+                log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
+                scope_id=exp.id, kind="chat", message_id=current_message_id, turn_id=None, round_no=rounds,
+                prompt_segments=prompt_segments, model=log_model, provider=log_provider, base_url=log_base_url,
+            )
             for kind, payload in client.chat_stream(
                 messages, tools=WORKSPACE_TOOLS, temperature=float(opts["temperature"]), max_tokens=max_tokens,
-                on_empty_retry=_trace_empty_retry,
+                on_empty_retry=_trace_empty_retry, observer=recorder.observer,
             ):
                 if kind == "reasoning":
                     reasoning += payload
@@ -5323,6 +5438,8 @@ def experiment_workspace_agent(
                         messages.append({"role": "assistant", "content": reply_text})
                     for _seq, text in claimed:
                         messages.append({"role": "user", "content": f"用户补充消息：{text}"})
+                    current_message_id = int(claimed[-1][0])
+                    current_instruction = f"用户补充消息：{claimed[-1][1]}"
                     _update_ctx()
                     continue
                 summary = reply_text

@@ -9,6 +9,7 @@ vi.mock('../src/api/client', () => ({
   exportExperimentReport: vi.fn(),
   cancelExperimentAgentMessage: vi.fn(),
   requestExperimentAgentCompact: vi.fn(),
+  getExperimentAgentLlmRequests: vi.fn(),
   ApiError: class ApiError extends Error {
     status: number
     detail: any
