@@ -4018,6 +4018,7 @@ def coordinator_dispatch(
     transport=None,
     force_dispatch: bool = False,
     retry_timeout: bool = False,
+    commit_before_model: bool = False,
 ) -> tuple[dict | None, AgentRun | None]:
     """让协调者模型为这一次派发指定唯一实验改动；返回 (idea, run)。
 
@@ -4192,6 +4193,10 @@ def coordinator_dispatch(
             temperature=float(opts["temperature"]), max_tokens=max_tokens,
         )
 
+    if commit_before_model:
+        # 显式「开始研究」路径：提示词已构建完毕，先提交（含历史总结缓存等）再调模型，
+        # 避免模型调用期间持有 SQLite 写锁；其它调用方（如改并发失败需整事务回滚）保持原语义。
+        db.commit()
     while True:
         try:
             data, res, messages = _ask()

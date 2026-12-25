@@ -258,3 +258,35 @@ def test_tick_and_halt_all_do_not_interleave(client, h_admin1, app):
     assert sorted(body["held"]) == [1, 2, 3]
     exps = client.get(f"/api/v1/goals/{g['id']}/experiments?page_size=100", headers=h_admin1).json()
     assert all(x["result"] == "中断" for x in exps["items"])
+
+
+def test_start_commits_state_before_dispatch_and_reverts_on_failure(client, app, h_admin1, monkeypatch):
+    """「开始研究」先提交状态再派发：模型失败时目标退回待开始并记录失败，不残留「研究中」。"""
+    from app.models import Goal
+
+    p = create_project(client, h_admin1, name="开始失败项目")
+    g = create_goal(client, h_admin1, p["id"], name="开始失败目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    configure_agent(client, h_admin1)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+
+    from app.services import agent as agent_svc
+    from app.providers.llm import LLMError
+
+    # 协调者派发时模型调用失败
+    monkeypatch.setattr(agent_svc, "coordinator_dispatch", lambda *a, **k: (None, type("R", (), {
+        "status": "error", "model": "demo", "error": "coordinator down",
+    })()))
+
+    r = client.post(f"/api/v1/goals/{gid}/start", headers=h_admin1)
+    assert r.status_code == 502, r.text
+    assert "coordinator down" in r.json()["detail"]
+
+    detail = _detail(client, h_admin1, gid)
+    assert detail["state"] == "待开始"
+    assert detail["live"] == []
+    assert any("开始研究失败" in line for line in detail["log"])
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        assert goal.state == "待开始"
+        assert goal.serial == 0
