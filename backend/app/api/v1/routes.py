@@ -2,7 +2,8 @@ import asyncio
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.orm import Session
@@ -39,6 +40,7 @@ from app.services import goals as goal_svc
 from app.services import projects as proj_svc
 from app.services import subagents as subagent_svc
 from app.services import training_env as training_env_svc
+from app.services import uploads as uploads_svc
 from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
 from app.services.sim import desc, experiment_to_dto, metric_names
@@ -60,6 +62,8 @@ class DraftCreateBody(BaseModel):
 class MessageBody(BaseModel):
     text: str
     goal_id: int | None = None
+    # 可选：消息附件（先用 POST /api/v1/uploads 上传得到的附件 id）
+    attachments: list[int] | None = None
 
 
 class StrategyGenerateBody(BaseModel):
@@ -75,19 +79,32 @@ class SessionTitleBody(BaseModel):
 
 
 class StopBody(BaseModel):
-    reason_code: str = "other"
-    reason_label: str = "用户主动停止"
-    note: str = ""
+    # 兼容最简 body {"reason": "..."}：reason 未给出时沿用 reason_code / reason_label / note
+    reason: str | None = None
+    reason_code: str | None = None
+    reason_label: str | None = None
+    note: str | None = None
+
+
+class SimpleStopBody(BaseModel):
+    """草稿 / 总监 / 实验 Agent 的停止请求：可选原因，空 body 也可调用。"""
+
+    reason: str | None = None
+    reason_code: str | None = None
+    reason_label: str | None = None
+    note: str | None = None
 
 
 class ExperimentAgentMessageBody(BaseModel):
     text: str = ""
+    attachments: list[int] | None = None
 
 
 class StreamMessageBody(BaseModel):
     text: str | None = None
     answer: str | None = None
     question_id: str | None = None
+    attachments: list[int] | None = None
 
 
 class BreedingConfigBody(BaseModel):
@@ -364,6 +381,14 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
     domain = project.domain if project else proj_svc.detect_domain((draft.values[1] if len(draft.values) > 1 else "") or "")
     dto = proj_svc.draft_dto(draft, project.info if project else None, domain, project, db=db)
     dto["generating"] = chat_runtime.hub.is_active(("draft", draft.id))
+    dto["queued_messages"] = [
+        {
+            "index": idx, "content": m.get("content") or "",
+            "attachments": m.get("attachments") or [],
+        }
+        for idx, m in enumerate(draft.messages or [])
+        if isinstance(m, dict) and m.get("role") == "user" and m.get("status") == "queued"
+    ]
     dto["env"] = training_env_svc.env_summary(_draft_env(db, draft, project))
     dto["test_env"] = training_env_svc.env_summary(_draft_test_env(db, draft, project))
     dto["context"] = agent_svc.draft_context_usage(db, draft.user_id, draft, settings)
@@ -375,6 +400,56 @@ def _draft_response(db: Session, user: User, draft, settings=None) -> dict:
 
 def _get_draft(db: Session, user: User, draft_id: int):
     return proj_svc.get_draft_for_user(db, user, draft_id)
+
+
+def _stop_info(body) -> dict:
+    """规范化停止原因（兼容最小 body {"reason": "..."} 与协调者 reason_code/reason_label/note）。"""
+    reason_code = str(getattr(body, "reason_code", None) or "other").strip()[:40] or "other"
+    reason_label = str(getattr(body, "reason_label", None) or "").strip()[:80] or "用户主动停止"
+    note = str(getattr(body, "note", None) or "").strip()
+    reason = str(getattr(body, "reason", None) or "").strip()
+    if not note and reason:
+        note = reason
+    return {"reason_code": reason_code, "reason_label": reason_label, "note": note[:500]}
+
+
+def _resolve_attachments(db: Session, user: User, ids) -> list[dict]:
+    return uploads_svc.resolve_attachment_descriptors(db, user, ids)
+
+
+# ---------- 对话附件上传 / 下载 ----------
+@router.post("/uploads", status_code=201)
+def upload_chat_file(
+    request: Request, file: UploadFile = File(...),
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """上传对话附件（图片 png/jpeg/webp/gif 或文本 / 代码文件，默认上限 10 MB）。
+
+    返回 ``{id, filename, mime, size, url, kind}``；url 为 ``/api/v1/uploads/{id}``，下载需登录。
+    """
+    row = uploads_svc.save_upload(db, user, file, request.app.state.settings)
+    db.commit()
+    return uploads_svc.file_dto(row)
+
+
+@router.get("/uploads/{upload_id}")
+def download_chat_file(
+    upload_id: int, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """下载附件流：仅上传者或同 firm 用户可见；图片 inline、文本 attachment，私有缓存不落共享缓存。"""
+    row = uploads_svc.get_accessible_upload(db, user, upload_id)
+    path = uploads_svc.row_path(request.app.state.settings, row)
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404, detail="附件不存在或不可用")
+    kind = uploads_svc.file_kind(row.mime)
+    return FileResponse(
+        path,
+        media_type=row.mime or "application/octet-stream",
+        filename=row.filename or path.name,
+        content_disposition_type="inline" if kind == "image" else "attachment",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 # ---------- auth ----------
@@ -1181,9 +1256,12 @@ def compact_draft(draft_id: int, request: Request, user: User = Depends(get_curr
 
 @router.post("/projects/chat-drafts/{draft_id}/messages")
 def draft_message(draft_id: int, body: MessageBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    d = _get_draft(db, user, draft_id)
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     res = proj_svc.send_message(
-        db, user, draft_id, body.text,
+        db, user, d.id, body.text,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
+        attachments=attachments,
     )
     db.commit()
     return res
@@ -1204,12 +1282,28 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
     question_id = body.question_id
     if answer is None and not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
+    if attachments and answer is not None:
+        raise HTTPException(status_code=422, detail="回答提问时不能附带附件")
     key = ("draft", d.id)
     existing = chat_runtime.hub.get(key)
     if existing is not None and not existing.is_closed():
         if text:
-            chat_turns.queue_message(request.app.state.session_factory, "draft", d.id, text)
-            ok, _queued = existing.enqueue(text)
+            try:
+                # 先在草稿消息里登记「排队中」占位（刷新后可见，可撤回），再放入内存队列
+                msgs = list(d.messages or [])
+                placeholder: dict = {"role": "user", "content": text, "status": "queued"}
+                if attachments:
+                    placeholder["attachments"] = attachments
+                msgs.append(placeholder)
+                d.messages = msgs
+                db.commit()
+            except Exception:  # noqa: BLE001 占位登记失败不阻断排队，内存队列仍生效
+                db.rollback()
+            chat_turns.queue_message(
+                request.app.state.session_factory, "draft", d.id, text, attachments=attachments or None,
+            )
+            ok, _queued = existing.enqueue(text, attachments=attachments or None)
             if ok:
                 return chat_runtime.sse_response(existing)
         else:
@@ -1228,12 +1322,71 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
     }
     rt, action = chat_runtime.hub.submit_or_enqueue(
         key, chat_runtime.draft_turn, ctx,
-        lambda: {"text": text, "answer": answer, "question_id": question_id},
+        lambda: {"text": text, "answer": answer, "question_id": question_id,
+                 "attachments": attachments or None},
         enqueue_text=text if text else None,
     )
     if action == "busy":
         raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
     return chat_runtime.sse_response(rt)
+
+
+@router.post("/projects/chat-drafts/{draft_id}/stop")
+def draft_stop(
+    draft_id: int, request: Request, body: SimpleStopBody | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """停止进行中的草稿对话回合（幂等：无进行中回合返回 200 + active=false）。
+
+    与协调者 stop 同构：记录停止原因并写审计；回合收尾时落 ``ChatTurn.status=stopped``、
+    SSE 发 ``stopped`` 事件。停止时队列里尚未取用的消息被保留（不自动继续，用户可撤回或重新发送）。
+    """
+    d = _get_draft(db, user, draft_id)
+    db.commit()
+    info = _stop_info(body)
+    active = chat_runtime.hub.request_stop(("draft", d.id), info)
+    if active:
+        db.add(AuditLog(
+            firm_id=user.firm_id, user_id=user.id, action="draft.chat.stop",
+            detail={"draft_id": d.id, **info},
+        ))
+        db.commit()
+    return {"ok": True, "active": bool(active), "stopping": bool(active), **info}
+
+
+@router.delete("/projects/chat-drafts/{draft_id}/messages/{message_id}/queue")
+def draft_message_queue_cancel(
+    draft_id: int, message_id: int, request: Request,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """撤回尚在内存队列里的草稿排队消息。message_id 为草稿消息下标（0 基）。
+
+    仅当该消息仍在队列中（未被 drain 进当前 LLM 请求）时可撤回：从队列与 draft.messages 移除并返回
+    ``{"cancelled": true}``；已被消费返回 409，消息不存在返回 404。
+    """
+    d = _get_draft(db, user, draft_id)
+    rt = chat_runtime.hub.get(("draft", d.id))
+    msgs = d.messages if isinstance(d.messages, list) else []
+    if message_id < 0 or message_id >= len(msgs) or not isinstance(msgs[message_id], dict):
+        raise HTTPException(status_code=404, detail="消息不存在")
+    msg = msgs[message_id]
+    if str(msg.get("role") or "") != "user":
+        raise HTTPException(status_code=422, detail="仅支持撤回用户消息")
+    text = str(msg.get("content") or "")
+    if rt is None or rt.is_closed():
+        raise HTTPException(status_code=409, detail="消息已进入本轮请求，无法撤回")
+    if not rt.cancel_queued(text=text):
+        # 再确认一次该消息是否仍在内存队列里（已 drain 进当前请求 / 已发送）
+        if any(str(e.get("text") or "").strip() == text.strip() for e in rt.pending_entries_snapshot()):
+            raise HTTPException(status_code=409, detail="消息已进入本轮请求，无法撤回")
+        raise HTTPException(status_code=409, detail="消息已进入本轮请求，无法撤回")
+    # 落库状态置为 cancelled（保留记录便于前端回显「已撤回」），并从 draft.messages 移除未发送占位
+    msgs = list(msgs)
+    msgs.pop(message_id)
+    d.messages = msgs
+    chat_turns.cancel_queued_event(request.app.state.session_factory, "draft", d.id, text)
+    db.commit()
+    return {"ok": True, "cancelled": True, "id": message_id, "status": "cancelled"}
 
 
 @router.post("/projects/chat-drafts/{draft_id}/messages/{message_id}/edit-resend")
@@ -1272,9 +1425,15 @@ def draft_message_edit_resend(
         missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
         if missing:
             raise HTTPException(status_code=409, detail=missing)
+    edit_attachments = _resolve_attachments(db, user, body.attachments) if body.attachments is not None else None
     edited = dict(msg)
     edited["content"] = text
     edited.pop("status", None)
+    if edit_attachments is not None:
+        if edit_attachments:
+            edited["attachments"] = edit_attachments
+        else:
+            edited.pop("attachments", None)
     # 更新该用户消息内容，删除其后的助手回复 / 工具调用与结果，并清掉基于旧回复的待回答问题
     d.messages = [dict(m) if isinstance(m, dict) else m for m in msgs[:message_id]] + [edited]
     d.pending_question = None
@@ -1300,7 +1459,10 @@ def draft_message_edit_resend(
     }
     rt, action = chat_runtime.hub.submit_or_enqueue(
         ("draft", d.id), chat_runtime.draft_turn, ctx,
-        lambda: {"text": text, "answer": None, "question_id": None, "edit_message_id": message_id},
+        lambda: {
+            "text": text, "answer": None, "question_id": None, "edit_message_id": message_id,
+            "edit_attachments": edit_attachments,
+        },
     )
     if action == "busy":
         raise HTTPException(status_code=409, detail="正在生成中，请稍候再回答")
@@ -1317,14 +1479,30 @@ def draft_message_queue(draft_id: int, body: MessageBody, request: Request,
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     rt = chat_runtime.hub.get(("draft", d.id))
     if rt is None or rt.is_closed():
         return {"ok": True, "active": False, "queued": 0}
-    queued_turn_id = chat_turns.queue_message(request.app.state.session_factory, "draft", d.id, text)
-    active, queued = rt.enqueue(text)
-    if not active and queued_turn_id:
-        # 回合刚好结束：排队事件不会被取用，保留为中断轮次的可恢复排队消息
-        pass
+    # 先在草稿消息里登记「排队中」占位（刷新后可见，可撤回），再放入内存队列
+    msgs = list(d.messages or [])
+    placeholder: dict = {"role": "user", "content": text, "status": "queued"}
+    if attachments:
+        placeholder["attachments"] = attachments
+    msgs.append(placeholder)
+    d.messages = msgs
+    db.commit()
+    index = len(msgs) - 1
+    chat_turns.queue_message(
+        request.app.state.session_factory, "draft", d.id, text, attachments=attachments or None,
+    )
+    active, queued = rt.enqueue(text, attachments=attachments or None)
+    if not active:
+        # 回合刚好结束：撤掉未发送占位；排队事件保留为中断轮次的可恢复排队消息
+        msgs = list(d.messages or [])
+        if index < len(msgs) and isinstance(msgs[index], dict) and msgs[index].get("status") == "queued":
+            msgs.pop(index)
+            d.messages = msgs
+            db.commit()
     return {"ok": True, "active": active, "queued": queued}
 
 
@@ -1516,20 +1694,63 @@ def director_message_queue(project_id: int, body: MessageBody, user: User = Depe
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     rt = chat_runtime.hub.get(("director", project.id))
     if rt is None or rt.is_closed():
         return {"ok": True, "active": False, "queued": 0}
     msg = ProjectDirectorMessage(
         firm_id=project.firm_id, project_id=project.id, user_id=user.id,
-        role="user", content=text, status="queued",
+        role="user", content=text, status="queued", attachments=attachments or None,
     )
     db.add(msg)
     db.commit()
-    active, queued = rt.enqueue(text, msg.id)
+    active, queued = rt.enqueue(text, msg.id, attachments=attachments or None)
     if not active:
         msg.status = ""
         db.commit()
     return {"ok": True, "active": active, "queued": queued}
+
+
+@router.post("/projects/{project_id}/director-chat/stop")
+def director_chat_stop(
+    project_id: int, request: Request, body: SimpleStopBody | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """停止进行中的项目级模型训练专家回合（幂等：无进行中回合返回 200 + active=false）。"""
+    project = proj_svc.get_owned_project(db, user, project_id)
+    db.commit()
+    info = _stop_info(body)
+    active = chat_runtime.hub.request_stop(("director", project.id), info)
+    if active:
+        db.add(AuditLog(
+            firm_id=project.firm_id, user_id=user.id, action="project.director_chat.stop",
+            detail={"project_id": project.id, **info},
+        ))
+        db.commit()
+    return {"ok": True, "active": bool(active), "stopping": bool(active), **info}
+
+
+@router.delete("/projects/{project_id}/director/messages/{message_id}/queue")
+def director_message_queue_cancel(
+    project_id: int, message_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """撤回尚在内存队列里的总监对话排队消息（仅 status=queued 且未被取用的消息可撤回）。"""
+    project = proj_svc.get_owned_project(db, user, project_id)
+    msg = db.get(ProjectDirectorMessage, message_id)
+    if msg is None or msg.project_id != project.id:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    if msg.role != "user":
+        raise HTTPException(status_code=422, detail="仅支持撤回用户消息")
+    current = str(msg.status or "")
+    if current != "queued":
+        status = f"（当前状态：{current}）" if current else ""
+        raise HTTPException(status_code=409, detail=f"消息已进入本轮请求，无法撤回{status}")
+    rt = chat_runtime.hub.get(("director", project.id))
+    if rt is None or rt.is_closed() or not rt.cancel_queued(msg_id=msg.id):
+        raise HTTPException(status_code=409, detail="消息已进入本轮请求，无法撤回")
+    msg.status = "cancelled"
+    db.commit()
+    return {"ok": True, "cancelled": True, "id": msg.id, "status": "cancelled"}
 
 
 @router.get("/projects/{project_id}/director/stream")
@@ -1558,6 +1779,7 @@ def director_message_stream(project_id: int, body: MessageBody, request: Request
     missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
     if missing:
         raise HTTPException(status_code=409, detail=missing)
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     ctx = {
         "app_state": request.app.state, "user_id": user.id, "project_id": project.id,
         "goal_id": body.goal_id, "settings": settings, "transport": transport,
@@ -1566,16 +1788,16 @@ def director_message_stream(project_id: int, body: MessageBody, request: Request
     if active_rt is not None and not active_rt.is_closed():
         msg = ProjectDirectorMessage(
             firm_id=project.firm_id, project_id=project.id, user_id=user.id,
-            role="user", content=text, status="queued",
+            role="user", content=text, status="queued", attachments=attachments or None,
         )
         db.add(msg)
         db.commit()
-        ok, _queued = active_rt.enqueue(text, msg.id)
+        ok, _queued = active_rt.enqueue(text, msg.id, attachments=attachments or None)
         if ok:
             return chat_runtime.sse_response(active_rt)
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         ("director", project.id), chat_runtime.director_turn, ctx,
-        lambda: chat_runtime.director_initial_params(project.id, text, body.goal_id),
+        lambda: chat_runtime.director_initial_params(project.id, text, body.goal_id, attachments=attachments or None),
         enqueue_text=text,
     )
     return chat_runtime.sse_response(rt)
@@ -1621,8 +1843,12 @@ def director_message_edit_resend(
     missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
     if missing:
         raise HTTPException(status_code=409, detail=missing)
+    edit_attachments = _resolve_attachments(db, user, body.attachments) if body.attachments is not None else None
     msg.content = text
     msg.status = "running"
+    if edit_attachments is not None:
+        msg.attachments = edit_attachments or None
+    effective_attachments = list(msg.attachments or []) or None
     db.execute(
         delete(ProjectDirectorMessage).where(
             ProjectDirectorMessage.project_id == project.id, ProjectDirectorMessage.id > msg.id,
@@ -1651,7 +1877,10 @@ def director_message_edit_resend(
     }
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         ("director", project.id), chat_runtime.director_turn, ctx,
-        lambda: {"text": text, "tokens": [], "edit_message_id": msg.id, "goal_id": body.goal_id},
+        lambda: {
+            "text": text, "tokens": [], "edit_message_id": msg.id, "goal_id": body.goal_id,
+            "attachments": effective_attachments,
+        },
     )
     return chat_runtime.sse_response(rt)
 
@@ -2352,20 +2581,52 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, session_id: int |
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     rt = chat_runtime.hub.get(coord_svc.get_hub_key(goal.id, session))
     if rt is None or rt.is_closed():
         return {"ok": True, "active": False, "queued": 0}
     msg = GoalChatMessage(
         firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id,
-        role="user", content=text, status="queued", session_id=session.id,
+        role="user", content=text, status="queued", session_id=session.id, attachments=attachments or None,
     )
     db.add(msg)
     db.commit()
-    active, queued = rt.enqueue(text, msg.id)
+    active, queued = rt.enqueue(text, msg.id, attachments=attachments or None)
     if not active:
         msg.status = ""
         db.commit()
     return {"ok": True, "active": active, "queued": queued}
+
+
+@router.delete("/goals/{goal_id}/coordinator/messages/{message_id}/queue")
+def coordinator_message_queue_cancel(
+    goal_id: int, message_id: int, session_id: int | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """撤回尚在内存队列里的协调者排队消息（仅 status=queued 且未被取用的消息可撤回）。"""
+    from app.services import coordinator as coord_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
+    session = coord_svc.get_session_or_404(db, goal, session_id)
+    msg = db.get(GoalChatMessage, message_id)
+    if msg is None or msg.goal_id != goal.id:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    null_ok = session.id == default.id and msg.session_id is None
+    if msg.session_id != session.id and not null_ok:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    if msg.role != "user":
+        raise HTTPException(status_code=422, detail="仅支持撤回用户消息")
+    current = str(msg.status or "")
+    if current != "queued":
+        status = f"（当前状态：{current}）" if current else ""
+        raise HTTPException(status_code=409, detail=f"消息已进入本轮请求，无法撤回{status}")
+    rt = chat_runtime.hub.get(coord_svc.get_hub_key(goal.id, session))
+    if rt is None or rt.is_closed() or not rt.cancel_queued(msg_id=msg.id):
+        raise HTTPException(status_code=409, detail="消息已进入本轮请求，无法撤回")
+    msg.status = "cancelled"
+    db.commit()
+    return {"ok": True, "cancelled": True, "id": msg.id, "status": "cancelled"}
 
 
 @router.post("/goals/{goal_id}/coordinator/stop")
@@ -2382,11 +2643,7 @@ def coordinator_stop(goal_id: int, body: StopBody, session_id: int | None = None
     session = coord_svc.get_session_or_404(db, goal, session_id)
     # 先结束请求事务：子 Agent 级联停止会经独立连接写库，不能与本次 flush 的写锁互等
     db.commit()
-    info = {
-        "reason_code": (body.reason_code or "other").strip()[:40] or "other",
-        "reason_label": (body.reason_label or "").strip()[:80] or "用户主动停止",
-        "note": (body.note or "").strip()[:500],
-    }
+    info = _stop_info(body)
     active = chat_runtime.hub.request_stop(coord_svc.get_hub_key(goal.id, session), info)
     if active:
         db.add(AuditLog(firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.stop",
@@ -2436,6 +2693,8 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
             raise HTTPException(status_code=409, detail=missing)
     # 先结束请求事务（释放 SQLite 读锁），后台线程的写入才不会被本请求阻塞
     db.commit()
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
+    db.commit()
     ctx = {
         "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id, "session_id": sid,
         "settings": settings, "transport": transport,
@@ -2444,16 +2703,16 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
     if active_rt is not None and not active_rt.is_closed():
         msg = GoalChatMessage(
             firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id,
-            role="user", content=text, status="queued", session_id=sid,
+            role="user", content=text, status="queued", session_id=sid, attachments=attachments or None,
         )
         db.add(msg)
         db.commit()
-        ok, _queued = active_rt.enqueue(text, msg.id)
+        ok, _queued = active_rt.enqueue(text, msg.id, attachments=attachments or None)
         if ok:
             return chat_runtime.sse_response(active_rt)
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         key, chat_runtime.coordinator_turn, ctx,
-        lambda: chat_runtime.coordinator_initial_params(goal.id, text, sid),
+        lambda: chat_runtime.coordinator_initial_params(goal.id, text, sid, attachments=attachments or None),
         enqueue_text=text,
     )
     return chat_runtime.sse_response(rt)
@@ -2505,8 +2764,12 @@ def coordinator_message_edit_resend(
         missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
         if missing:
             raise HTTPException(status_code=409, detail=missing)
+    edit_attachments = _resolve_attachments(db, user, body.attachments) if body.attachments is not None else None
     msg.content = text
     msg.status = "running"
+    if edit_attachments is not None:
+        msg.attachments = edit_attachments or None
+    effective_attachments = list(msg.attachments or []) or None
     if msg.session_id is None:
         msg.session_id = sid
     db.execute(
@@ -2538,7 +2801,7 @@ def coordinator_message_edit_resend(
     }
     rt, _action = chat_runtime.hub.submit_or_enqueue(
         key, chat_runtime.coordinator_turn, ctx,
-        lambda: {"text": text, "tokens": [], "edit_message_id": msg.id},
+        lambda: {"text": text, "tokens": [], "edit_message_id": msg.id, "attachments": effective_attachments},
     )
     return chat_runtime.sse_response(rt)
 
@@ -2697,9 +2960,38 @@ def post_experiment_agent_message(
 
     goal, exp = _get_exp(db, user, exp_id)
     text = (body.text or "").strip()
-    if not text:
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
+    if not text and not attachments:
         raise HTTPException(status_code=422, detail="消息不能为空")
-    return experiment_trace.post_message(db, exp.id, text)
+    return experiment_trace.post_message(db, exp.id, text, attachments=attachments or None)
+
+
+@router.post("/experiments/{exp_id}/agent-stop")
+def stop_experiment_agent(
+    exp_id: int, body: SimpleStopBody | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """请求停止运行中的实验 Agent（协作式：在当前流式片段 / 工具轮次之间检查取消标记）。
+
+    幂等：会话未运行时返回 200 + active=false。停止后落 ``status=stopped`` 状态事件与会话状态，
+    已产生的正文 / 工具结果保留；队列里尚未发送的补充消息标记为 expired（不再自动继续）。
+    """
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    db.commit()
+    info = _stop_info(body)
+    res = experiment_trace.request_stop(
+        db, exp.id, reason_code=info["reason_code"], reason_label=info["reason_label"], note=info["note"],
+    )
+    active = bool(res.get("requested"))
+    if active:
+        db.add(AuditLog(
+            firm_id=goal.firm_id, user_id=user.id, action="experiment.agent.stop",
+            detail={"goal_id": goal.id, "experiment_id": exp.id, **info},
+        ))
+        db.commit()
+    return {"ok": True, "active": active, "stopping": active, "stopped": False, "seq": res.get("seq"), **info}
 
 
 @router.post("/experiments/{exp_id}/agent-messages/{seq}/cancel")
@@ -2737,10 +3029,12 @@ def edit_resend_experiment_agent_message(
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     return experiment_trace.edit_resend(
         db, goal, exp, seq, text,
         settings=getattr(request.app.state, "settings", None),
         transport=getattr(request.app.state, "llm_transport", None),
+        attachments=attachments or None,
     )
 
 

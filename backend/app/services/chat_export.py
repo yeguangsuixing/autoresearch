@@ -99,7 +99,7 @@ def _minute(value: str | None) -> str:
 
 def _message_dict(row: Any) -> dict:
     segments = row.segments if isinstance(row.segments, list) else []
-    return {
+    item = {
         "role": row.role or "",
         "content": row.content or "",
         "reasoning": row.reasoning or "",
@@ -107,6 +107,27 @@ def _message_dict(row: Any) -> dict:
         "segments": [dict(s) for s in segments if isinstance(s, dict)],
         "created_at": local_str(row.created_at) or "",
     }
+    atts = getattr(row, "attachments", None)
+    if atts:
+        item["attachments"] = [dict(a) for a in atts if isinstance(a, dict)]
+    return item
+
+
+def _attachments_note(attachments: Any) -> str:
+    """导出时列出附件文件名：[附件：a.png（图片）、notes.md（文本）]。"""
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    labels: list[str] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        name = _one_line(item.get("filename") or f"附件#{item.get('id')}")
+        kind = str(item.get("kind") or "")
+        suffix = "（图片）" if kind == "image" else ("（文本）" if kind == "text" else "")
+        labels.append(name + suffix)
+    if not labels:
+        return ""
+    return "附件：" + "、".join(labels)
 
 
 def _segments_text(segments: list, kind: str) -> str:
@@ -255,6 +276,10 @@ def _render_message(msg: dict, index: int, *, assistant_label: str) -> str:
         parts.append("")
     parts.append(body.rstrip())
     parts.append("")
+    att_note = _attachments_note(msg.get("attachments"))
+    if att_note:
+        parts.append(att_note)
+        parts.append("")
     tools = _extract_tools(msg)
     if tools:
         parts.append("")
@@ -529,6 +554,9 @@ def _render_agent_event(ev: dict, result: dict | None = None) -> str:
     content = str(ev.get("content") or "")
     if type_ == "user":
         body = content.rstrip() or "（无正文）"
+        att_note = _attachments_note(ev.get("attachments"))
+        if att_note:
+            return f"### 用户\n\n{body}\n\n{att_note}"
         return f"### 用户\n\n{body}"
     if type_ == "assistant":
         body = content.rstrip() or "（无正文）"
@@ -940,13 +968,17 @@ def _draft_assistant_message(msg: dict) -> dict:
 
 
 def _draft_plain_message(msg: dict) -> dict:
-    return {
+    item = {
         "role": str(msg.get("role") or ""),
         "content": msg.get("content") if isinstance(msg.get("content"), str) else str(msg.get("content") or ""),
         "reasoning": msg.get("reasoning") if isinstance(msg.get("reasoning"), str) else str(msg.get("reasoning") or ""),
         "segments": _draft_segments(msg.get("segments")),
         "created_at": _draft_time_text(msg.get("created_at")),
     }
+    atts = msg.get("attachments")
+    if isinstance(atts, list) and atts:
+        item["attachments"] = [a for a in atts if isinstance(a, dict)]
+    return item
 
 
 def _render_draft_tool_message(msg: dict, index: int) -> str:

@@ -270,11 +270,13 @@ def boundary_message_before(history: list[dict], fold_end: int) -> dict | None:
 
 # ---------- 模型摘要 ----------
 def _render_lines(messages: list[dict]) -> str:
+    from app.providers.llm import content_text
+
     lines: list[str] = []
     for msg in messages:
         role = str(msg.get("role") or "user")
         who = {"user": "用户", "assistant": "助手"}.get(role, role)
-        text = re.sub(r"\s+", " ", str(msg.get("content") or "")).strip()
+        text = re.sub(r"\s+", " ", content_text(msg.get("content"))).strip()
         if text:
             lines.append(f"{who}：{text[:400]}")
     return "\n".join(lines)

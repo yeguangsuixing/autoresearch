@@ -70,6 +70,7 @@ def settings(tmp_path):
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path / "no-dist"),
         workspace_dir=str(tmp_path / "workspaces"),
+        upload_dir=str(tmp_path / "uploads"),
         # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
         llm_agents_enabled=False,
         # 测试里若意外走到真实 SSH，用极短超时快速失败，避免每个用例白等 8-16 秒；

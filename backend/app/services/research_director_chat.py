@@ -24,7 +24,7 @@ from app.core.events import bus
 from app.db.base import local_str, utcnow
 from app.models import Experiment, Goal, Project, ProjectDirectorMessage, User
 from app.providers.llm import LLMError
-from app.services import agent, chat_turns, history_compaction, llm_trace, mcp, prompts, research_director
+from app.services import agent, chat_turns, history_compaction, llm_trace, mcp, prompts, research_director, uploads
 from app.services import projects as proj_svc
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
@@ -195,14 +195,15 @@ def _seg_append(segments: list[dict], kind: str, text: str, created_at: str | No
 
 
 def _pending_add(project_id: int, role: str, content: str, tools: list | None = None, reasoning: str = "",
-                 segments: list | None = None) -> int:
+                 segments: list | None = None, *, attachments: list | None = None) -> int:
     token = next(_token_seq)
     with _pending_lock:
-        _pending_turns.setdefault(project_id, []).append(
-            {"created_at": local_str(utcnow()), "token": token, "role": role,
-             "content": content, "tools": tools or [], "reasoning": reasoning or "",
-             "segments": _copy_segments(segments)}
-        )
+        item = {"created_at": local_str(utcnow()), "token": token, "role": role,
+                "content": content, "tools": tools or [], "reasoning": reasoning or "",
+                "segments": _copy_segments(segments)}
+        if attachments:
+            item["attachments"] = list(attachments)
+        _pending_turns.setdefault(project_id, []).append(item)
     return token
 
 
@@ -224,12 +225,16 @@ def _pending_list(project_id: int) -> list[dict]:
 
 
 def _message_dto(r: ProjectDirectorMessage) -> dict:
-    return {
+    dto = {
         "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
         "tools": r.tools or [], "segments": _copy_segments(r.segments),
         "status": r.status or "", "pending": (r.status or "") in ("queued", "running"),
         "created_at": local_str(r.created_at) or "",
     }
+    atts = getattr(r, "attachments", None)
+    if atts:
+        dto["attachments"] = uploads.normalize_descriptors(atts)
+    return dto
 
 
 def _system_text(system_prompt: str, limit: int) -> str:
@@ -479,8 +484,10 @@ CONTEXT_PART_LABELS = [
 
 def _message_tokens(msg: dict) -> int:
     """与草稿对话一致的粗略估算口径：正文 + tool_calls + 每条消息固定开销。"""
+    from app.providers.llm import content_text
+
     return (
-        estimate_tokens(str(msg.get("content") or ""))
+        estimate_tokens(content_text(msg.get("content")))
         + estimate_tokens(json.dumps(msg.get("tool_calls") or [], ensure_ascii=False))
         + MESSAGE_OVERHEAD_TOKENS
     )
@@ -704,8 +711,13 @@ def _item_fields(item: tuple) -> tuple[str, str, list, str]:
 
 
 def _item_segments(item: tuple) -> list[dict]:
-    """兼容旧 3/4 元组与带有序片段的 5 元组 (role, content, tools, reasoning, segments)。"""
+    """兼容旧 3/4 元组、带有序片段的 5 元组与带附件的 6 元组 (role, content, tools, reasoning, segments, attachments)。"""
     return _copy_segments(item[4]) if len(item) > 4 else []
+
+
+def _item_attachments(item: tuple) -> list | None:
+    atts = item[5] if len(item) > 5 else None
+    return list(atts) if atts else None
 
 
 def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
@@ -718,7 +730,7 @@ def _save_items(wdb: Session, firm_id: int, project_id: int, user_id: int,
         wdb.add(ProjectDirectorMessage(
             firm_id=firm_id, project_id=project_id, user_id=user_id, role=role,
             content=content, reasoning=reasoning, tools=tools or [], segments=_item_segments(item),
-            turn_id=turn_id,
+            turn_id=turn_id, attachments=_item_attachments(item),
         ))
     wdb.commit()
 
@@ -757,7 +769,8 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
         items = [item for item in items if _item_fields(item)[0] != "user"]
     if pending_tokens is None:
         tokens = [
-            _pending_add(project_id, *_item_fields(item), segments=_item_segments(item)) for item in items
+            _pending_add(project_id, *_item_fields(item), segments=_item_segments(item),
+                         attachments=_item_attachments(item)) for item in items
         ]
     else:
         # 用户消息已提前登记待写（刷新立即可见），这里只补充尚未待写的条目（如助手回复）
@@ -765,7 +778,8 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, project
         extra = len(items) - len(tokens)
         if extra > 0:
             tokens += [
-                _pending_add(project_id, *_item_fields(item), segments=_item_segments(item))
+                _pending_add(project_id, *_item_fields(item), segments=_item_segments(item),
+                             attachments=_item_attachments(item))
                 for item in items[len(tokens):]
             ]
 
@@ -848,23 +862,31 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
         if p["role"] == "user" and db_pending.get(p["content"] or "", 0) > 0:
             db_pending[p["content"] or ""] -= 1
             continue
-        msgs.append({
+        pending_msg = {
             "id": None, "role": p["role"], "content": p["content"],
             "reasoning": p.get("reasoning") or "", "tools": p["tools"],
             "segments": _copy_segments(p.get("segments")),
             "created_at": p["created_at"], "pending": True,
-        })
+        }
+        if p.get("attachments"):
+            pending_msg["attachments"] = uploads.normalize_descriptors(p.get("attachments"))
+        msgs.append(pending_msg)
     # 已排队但尚未取走的下一批用户消息（进行中的后台回合）
     rt = chat_runtime.hub.get(("director", project.id))
     if rt is not None and not rt.is_closed():
-        for text in rt.pending_snapshot():
-            if db_pending.get(text or "", 0) > 0:
+        for entry in rt.pending_entries_snapshot():
+            text = entry.get("text") or ""
+            atts = uploads.normalize_descriptors(entry.get("attachments"))
+            if not atts and db_pending.get(text or "", 0) > 0:
                 db_pending[text or ""] -= 1
                 continue
-            msgs.append({
+            queued_msg = {
                 "id": None, "role": "user", "content": text, "tools": [], "segments": [],
                 "created_at": local_str(utcnow()), "pending": True,
-            })
+            }
+            if atts:
+                queued_msg["attachments"] = atts
+            msgs.append(queued_msg)
     from app.services import chat_turns
 
     partial = chat_turns.partial_assistant(db, "director", project.id)
@@ -910,11 +932,21 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
 
 
 # ---------- 流式对话 ----------
+class DirectorTurnStopped(Exception):
+    """项目模型训练专家回合被用户主动停止：从模型/工具循环中抛出。"""
+
+    def __init__(self, info: dict | None = None):
+        self.info = dict(info or {})
+        super().__init__("director turn stopped")
+
+
 def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings, transport=None,
-                session_factory=None, drain=None, claim_done=None, pending_tokens=None,
+                session_factory=None, drain=None, claim_done=None, drain_entries=None, claim_done_entries=None,
+                stop_requested=None, stop_info=None, pending_tokens=None,
                 pending_snapshot=None, current_goal_id: int | None = None,
                 save_user_messages: bool = True, exclude_message_ids=None, resume=None,
-                turn_id: int | None = None, message_id: int | None = None):
+                turn_id: int | None = None, message_id: int | None = None,
+                attachments=None, app_state=None):
     """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。
 
     turn_id / message_id 用于把本轮助手消息关联到 ChatTurn 与用户消息，并把每次 LLM
@@ -933,7 +965,17 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
 
     firm_id, pid = project.firm_id, project.id
     owner_id = project.owner_id
-    user_texts: list[str] = [text]
+    user_items: list[dict] = [{"text": text, "attachments": uploads.normalize_descriptors(attachments) or None}]
+
+    def _append_user_entry(entry: dict) -> None:
+        user_items.append({"text": entry.get("text") or "", "attachments": entry.get("attachments") or None})
+
+    def _user_entry_item(entry: dict) -> tuple:
+        return ("user", entry.get("text") or "", [], "", [], entry.get("attachments") or None)
+
+    def _user_entries_items() -> list[tuple]:
+        return [_user_entry_item(e) for e in user_items]
+
     hist_query = select(ProjectDirectorMessage).where(ProjectDirectorMessage.project_id == project.id)
     excluded = [int(x) for x in (exclude_message_ids or []) if isinstance(x, int) or str(x).isdigit()]
     if excluded:
@@ -943,9 +985,34 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     history_rows = db.scalars(
         hist_query.order_by(ProjectDirectorMessage.id.desc()).limit(HISTORY_LIMIT * 5)
     ).all()
+    if attachments:
+        # 本轮用户消息行由 start_turn 预先创建（不含附件）：把解析后的附件描述补写到该行
+        changed = False
+        if message_id:
+            row = db.get(ProjectDirectorMessage, message_id)
+            if row is not None and not getattr(row, "attachments", None):
+                row.attachments = list(attachments)
+                changed = True
+        for r in history_rows:
+            if (
+                r.role == "user" and (r.status or "") in ("running", "queued")
+                and (r.content or "").strip() == text and not getattr(r, "attachments", None)
+            ):
+                r.attachments = list(attachments)
+                changed = True
+        if changed:
+            db.flush()
+
+    def _history_item(r) -> dict:
+        item = {"id": r.id, "role": r.role, "content": r.content}
+        atts = getattr(r, "attachments", None)
+        if atts:
+            item["attachments"] = uploads.normalize_descriptors(atts)
+        return item
+
     own_tokens = set(pending_tokens or [])
     history = [
-        {"id": r.id, "role": r.role, "content": r.content}
+        _history_item(r)
         for r in reversed(history_rows)
         if r.role in ("user", "assistant") and (r.content or "").strip()
     ]
@@ -953,7 +1020,10 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
         if p.get("token") in own_tokens:
             continue
         if p["role"] in ("user", "assistant") and (p["content"] or "").strip():
-            history.append({"id": None, "role": p["role"], "content": p["content"]})
+            pending_item = {"id": None, "role": p["role"], "content": p["content"]}
+            if p.get("attachments"):
+                pending_item["attachments"] = uploads.normalize_descriptors(p.get("attachments"))
+            history.append(pending_item)
 
     raw_history = [{"role": m["role"], "content": m["content"]} for m in history]
     client, cfg, opts = found
@@ -987,6 +1057,25 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     compaction_summary_text = str((summary_msg or {}).get("content") or "") if summary_msg else ""
     model_history = ([summary_msg] if summary_msg else []) + recent_history
     system_text = _system_text(system_prompt, limit)
+
+    def _user_content(text_val: str, atts) -> object:
+        if atts:
+            return uploads.build_user_content(db, text_val, atts, settings)
+        return text_val
+
+    def _model_history(items: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        for m in items:
+            atts = m.get("attachments") if isinstance(m, dict) else None
+            if atts and m.get("role") == "user":
+                out.append({"role": "user", "content": _user_content(str(m.get("content") or ""), atts)})
+            else:
+                item = {"role": m.get("role"), "content": m.get("content")}
+                if isinstance(m, dict) and m.get("id") is not None:
+                    item["id"] = m.get("id")
+                out.append(item)
+        return out
+
     messages: list[dict] = [
         {"role": "system", "content": system_text},
         {
@@ -996,9 +1085,9 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             + "\n\n以上是该项目全部目标与最新研究战略的状态快照。请据此与用户讨论研究策略，"
             "明确区分事实与推测；不要编造上下文中没有的数据。",
         },
-        *model_history,
+        *_model_history(model_history),
         *[dict(m) for m in ((resume or {}).get("messages") or [])],
-        {"role": "user", "content": text},
+        {"role": "user", "content": _user_content(text, user_items[0].get("attachments"))},
     ]
     if resume and resume.get("has_output"):
         messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
@@ -1006,15 +1095,48 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     # 结束只读事务，模型调用期间不占用数据库快照
     db.commit()
 
-    def _drain_queued() -> list[str]:
-        if drain is None:
-            return []
-        return [str(x).strip() for x in (drain() or []) if str(x).strip()]
+    def _norm_queued(raw) -> list[dict]:
+        out: list[dict] = []
+        for item in raw or []:
+            if isinstance(item, dict):
+                t = str(item.get("text") or "").strip()
+                a = uploads.normalize_descriptors(item.get("attachments"))
+            else:
+                t = str(item or "").strip()
+                a = []
+            if t or a:
+                out.append({"text": t, "attachments": a})
+        return out
 
-    def _claim_queued() -> list[str]:
-        if claim_done is None:
-            return []
-        return [str(x).strip() for x in (claim_done() or []) if str(x).strip()]
+    def _drain_entries() -> list[dict]:
+        if drain_entries is not None:
+            return _norm_queued(drain_entries())
+        if drain is not None:
+            return _norm_queued(drain())
+        return []
+
+    def _claim_entries() -> list[dict]:
+        if claim_done_entries is not None:
+            return _norm_queued(claim_done_entries())
+        if claim_done is not None:
+            return _norm_queued(claim_done())
+        return []
+
+    def _current_stop_info() -> dict:
+        try:
+            return dict((stop_info() if stop_info is not None else {}) or {})
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _raise_if_stopped() -> None:
+        if stop_requested is not None and stop_requested():
+            raise DirectorTurnStopped(_current_stop_info())
+
+    def _user_message_event(entry: dict) -> dict:
+        ev = {"type": "user_message", "content": entry.get("text") or "", "created_at": local_str(utcnow())}
+        if entry.get("attachments"):
+            ev["attachments"] = list(entry["attachments"])
+        return ev
 
     mcp_secret = getattr(settings, "fernet_secret", None)
     tools = _director_tools(db, owner_id, mcp_secret)
@@ -1031,16 +1153,22 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     tools_used: list[dict] = [
         dict(t) for t in ((resume or {}).get("tools") or []) if isinstance(t, dict)
     ]
+    def _user_content(text_val: str, atts) -> object:
+        if atts:
+            return uploads.build_user_content(db, text_val, atts, settings)
+        return text_val
+
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
-            queued_in = _drain_queued()
+            _raise_if_stopped()
+            queued_in = _drain_entries()
             if queued_in:
-                for qt in queued_in:
-                    messages.append({"role": "user", "content": qt})
-                    user_texts.append(qt)
-                for qt in queued_in:
-                    yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
+                for entry in queued_in:
+                    messages.append({"role": "user", "content": _user_content(entry["text"], entry.get("attachments"))})
+                    _append_user_entry(entry)
+                for entry in queued_in:
+                    yield _user_message_event(entry)
             content = ""
             round_reasoning = ""
             final = None
@@ -1077,10 +1205,12 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                     round_reasoning += payload
                     seg_ts = _seg_append(segments, "reasoning", payload)
                     yield {"type": "reasoning", "delta": payload, "created_at": seg_ts}
+                    _raise_if_stopped()
                 elif kind == "text":
                     content += payload
                     seg_ts = _seg_append(segments, "text", payload)
                     yield {"type": "text", "text": payload, "created_at": seg_ts}
+                    _raise_if_stopped()
                 elif kind == "done":
                     final = payload
             if final is None:
@@ -1090,15 +1220,15 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 answer = (content or final.get("content") or "").strip()
                 answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
                 truncated_output = str(final.get("finish_reason") or "").strip().lower() == "length"
-                queued_now = _claim_queued()
+                queued_now = _claim_entries()
                 if queued_now:
                     # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
                     messages.append({"role": "assistant", "content": answer})
-                    for qt in queued_now:
-                        messages.append({"role": "user", "content": qt})
-                        user_texts.append(qt)
-                    for qt in queued_now:
-                        yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
+                    for entry in queued_now:
+                        messages.append({"role": "user", "content": _user_content(entry["text"], entry.get("attachments"))})
+                        _append_user_entry(entry)
+                    for entry in queued_now:
+                        yield _user_message_event(entry)
                     answer = ""
                     answer_reasoning = ""
                     truncated_output = False
@@ -1118,6 +1248,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 ],
             })
             for i, tc in enumerate(calls):
+                _raise_if_stopped()
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
@@ -1160,15 +1291,53 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
             )
-    except LLMError as exc:
-        # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入（不编造失败时的回复）
-        queued_err = _drain_queued()
-        for qt in queued_err:
-            user_texts.append(qt)
-            yield {"type": "user_message", "content": qt, "created_at": local_str(utcnow())}
+    except DirectorTurnStopped as exc:
+        # 用户主动停止：保留已产生的部分回复与工具结果，落 stopped 说明并发出 stopped + done
+        from app.services.coordinator import describe_stop, stop_notice
+
+        info = exc.info or (_current_stop_info() if stop_info is not None else {})
+        code, label, note = describe_stop(info)
+        notice = stop_notice(info)
+        partial = (content or "").strip()
+        answer = (partial + "\n\n---\n" + notice) if partial else notice
+        for entry in _drain_entries():
+            _append_user_entry(entry)
+            yield _user_message_event(entry)
+        stopped_reasoning = round_reasoning or ""
+        stopped_segments = _copy_segments(segments)
         _schedule_save(
             session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
-            items=[("user", t, []) for t in user_texts], pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            items=_user_entries_items()
+            + [("assistant", answer, tools_used, stopped_reasoning, stopped_segments)],
+            pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            turn_id=turn_id,
+        )
+        stopped_msg = {
+            "id": None, "role": "assistant", "content": answer, "reasoning": stopped_reasoning,
+            "tools": tools_used, "segments": _copy_segments(stopped_segments),
+            "created_at": local_str(utcnow()),
+        }
+        yield {
+            "type": "stopped", "reason_code": code, "reason_label": label, "note": note,
+            "message": stopped_msg,
+        }
+        yield {
+            "type": "done",
+            "user_message": {"id": None, "role": "user", "content": text, "tools": [],
+                             "created_at": local_str(utcnow())},
+            "message": stopped_msg,
+            "stopped": True, "reason_code": code,
+        }
+        return
+    except LLMError as exc:
+        # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入（不编造失败时的回复）
+        queued_err = _drain_entries()
+        for entry in queued_err:
+            _append_user_entry(entry)
+            yield _user_message_event(entry)
+        _schedule_save(
+            session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
+            items=_user_entries_items(), pending_tokens=pending_tokens, save_user_messages=save_user_messages,
             turn_id=turn_id,
         )
         yield {
@@ -1182,14 +1351,14 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
     final_segments = _copy_segments(segments)
     _schedule_save(
         session_factory, db, firm_id=firm_id, project_id=pid, user_id=owner_id,
-        items=[("user", t, []) for t in user_texts]
+        items=_user_entries_items()
         + [("assistant", answer, tools_used, answer_reasoning, final_segments)],
         pending_tokens=pending_tokens, save_user_messages=save_user_messages,
         turn_id=turn_id,
     )
     resulting = (
         list(raw_history)
-        + [{"role": "user", "content": t} for t in user_texts]
+        + [{"role": "user", "content": it.get("text") or ""} for it in user_items]
         + [{"role": "assistant", "content": answer}]
     )
     snapshot = context_snapshot(

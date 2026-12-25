@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     dispatch_hold_seconds: float = 120.0
     # 停止实验后的兜底提醒（秒）：期间没有新派发且槽位/目标状态未变化时，提醒协调者总结并决定下一步
     stop_fallback_seconds: float = 600.0
+    # 对话附件上传：单文件大小上限（字节，默认 10 MB）；存储根目录留空时使用 backend/uploads/
+    upload_max_bytes: int = 10 * 1024 * 1024
+    upload_dir: str = ""
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 

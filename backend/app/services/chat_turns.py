@@ -477,25 +477,59 @@ def latest_turn(session_factory, kind: str, target_id: int, *, session_id: int |
         return None
 
 
-def queue_message(session_factory, kind: str, target_id: int, text: str) -> int:
+def queue_message(session_factory, kind: str, target_id: int, text: str,
+                  attachments: list | None = None) -> int:
     """把尚未取用的排队消息写入当前 running 轮次的事件日志（草稿用）。"""
     turn = latest_turn(session_factory, kind, target_id)
     if turn is None or turn.status != "running":
         return 0
     try:
-        append_event(session_factory, turn.id, {"type": "user_queue", "text": text})
+        data = {"type": "user_queue", "text": text}
+        if attachments:
+            data["attachments"] = attachments
+        append_event(session_factory, turn.id, data)
         return turn.id
     except Exception:  # noqa: BLE001
         log.exception("persist queued chat event failed (%s %s)", kind, target_id)
         return 0
 
 
+def cancel_queued_event(session_factory, kind: str, target_id: int, text: str) -> bool:
+    """草稿内存队列无消息主键：按文本在事件日志里登记撤回（供重启续跑时不再恢复）。"""
+    turn = latest_turn(session_factory, kind, target_id)
+    if turn is None or turn.status != "running":
+        return False
+    try:
+        append_event(session_factory, turn.id, {"type": "user_queue_cancel", "text": text})
+        return True
+    except Exception:  # noqa: BLE001
+        log.exception("persist queued cancel event failed (%s %s)", kind, target_id)
+        return False
+
+
+def _queued_event_entries(events: list[dict]) -> list[dict]:
+    entries: list[dict] = []
+    for row in events:
+        kind = str(row.get("type") or "")
+        data = row.get("data") or {}
+        text = str(data.get("text") or "")
+        if kind == "user_queue":
+            entries.append({"text": text, "attachments": data.get("attachments") or None})
+        elif kind == "user_queue_cancel":
+            for i in range(len(entries) - 1, -1, -1):
+                if str(entries[i].get("text") or "").strip() == text.strip():
+                    entries.pop(i)
+                    break
+    return entries
+
+
 def queued_events(session_factory, turn_id: int) -> list[str]:
-    return [
-        str((row.get("data") or {}).get("text") or "")
-        for row in load_events(session_factory, turn_id)
-        if row.get("type") == "user_queue"
-    ]
+    return [str(e.get("text") or "") for e in queued_event_entries(session_factory, turn_id)]
+
+
+def queued_event_entries(session_factory, turn_id: int) -> list[dict]:
+    """尚未被取用的排队消息（含附件描述）；已撤回的不再返回。"""
+    return _queued_event_entries(load_events(session_factory, turn_id))
 
 
 def get_turn(session_factory, turn_id: int):
@@ -611,6 +645,7 @@ class TurnRecorder:
         self.last_flush = 0.0
         self.terminal: str | None = None
         self.error = ""
+        self.saw_stopped = False
 
     def record(self, ev: dict) -> None:
         try:
@@ -646,7 +681,14 @@ class TurnRecorder:
         self._flush()
         self._append(ev)
         if kind in ("done", "error", "stopped"):
-            self.terminal = kind
+            if kind == "stopped":
+                # 用户主动停止：即使随后还有 done（收尾事件），轮次最终状态也应为 stopped
+                self.saw_stopped = True
+                self.terminal = "stopped"
+            elif kind == "done" and self.saw_stopped:
+                self.terminal = "stopped"
+            else:
+                self.terminal = kind
             if kind == "error":
                 self.error = str(ev.get("error") or "")
         # 工具/终端事件是片段边界：之后的正文或思考另起一条事件，保证回放顺序
