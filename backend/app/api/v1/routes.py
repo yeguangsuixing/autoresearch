@@ -206,6 +206,9 @@ class MCPServerBody(BaseModel):
     url: str | None = None
     transport: str | None = "http"
     headers: list[MCPHeaderBody] | None = None
+    command: str | None = None
+    args: list[Any] | None = None
+    env: list[MCPHeaderBody] | None = None
     enabled: bool | None = True
     timeout_seconds: float | None = None
 
@@ -216,6 +219,10 @@ class MCPServerUpdateBody(BaseModel):
     transport: str | None = None
     # None / 省略 = 保留原值；[] = 清空；新数组 = 替换
     headers: list[MCPHeaderBody] | None = None
+    command: str | None = None
+    args: list[Any] | None = None
+    # env 契约同 headers：None / 省略 = 保留原值；[] = 清空；新数组 = 替换（同名空值保留旧值）
+    env: list[MCPHeaderBody] | None = None
     enabled: bool | None = None
     timeout_seconds: float | None = None
 
@@ -223,7 +230,11 @@ class MCPServerUpdateBody(BaseModel):
 class MCPProbeBody(BaseModel):
     name: str | None = None
     url: str | None = None
+    transport: str | None = "http"
     headers: list[MCPHeaderBody] | None = None
+    command: str | None = None
+    args: list[Any] | None = None
+    env: list[MCPHeaderBody] | None = None
     timeout_seconds: float | None = None
 
 class PromptsBody(BaseModel):
@@ -652,6 +663,29 @@ def _mcp_headers(raw) -> list[dict] | None:
     return [{"name": h.name, "value": h.value or ""} for h in raw]
 
 
+def _mcp_env(raw) -> list[dict] | None:
+    if raw is None:
+        return None
+    return [{"name": e.name, "value": "" if e.value is None else e.value} for e in raw]
+
+
+def _mcp_merge_secret_items(incoming: list[dict], existing: list[dict], case_insensitive_names: bool) -> list[dict]:
+    """编辑时前端把未改动的旧项以空值回传：同名且值为空的项保留原值，避免误清空凭据。"""
+    def _key(name: str) -> str:
+        text = str(name or "").strip()
+        return text.lower() if case_insensitive_names else text
+
+    old_by_name = {_key(h.get("name")): str(h.get("value") or "") for h in existing if isinstance(h, dict)}
+    merged: list[dict] = []
+    for item in incoming:
+        entry = dict(item)
+        key = _key(entry.get("name"))
+        if (entry.get("value") is None or entry.get("value") == "") and key in old_by_name:
+            entry["value"] = old_by_name[key]
+        merged.append(entry)
+    return merged
+
+
 def _mcp_get_or_404(db: Session, user: User, server_id: int):
     from app.models import MCPServer
 
@@ -663,7 +697,7 @@ def _mcp_get_or_404(db: Session, user: User, server_id: int):
 
 @router.get("/me/mcp-servers")
 def list_mcp_servers(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """列出当前用户的 MCP 服务器（不返回任何 header 值，只返回 header_names）。"""
+    """列出当前用户的 MCP 服务器（不返回任何 header / env 值，只返回 header_names 与 env_names）。"""
     from app.models import MCPServer
     from app.services import mcp as mcp_svc
 
@@ -680,22 +714,30 @@ def create_mcp_server(body: MCPServerBody, request: Request, user: User = Depend
     settings = request.app.state.settings
     try:
         name = mcp_svc.validate_name(body.name)
-        url = mcp_svc.validate_url(body.url)
-        transport = mcp_svc.validate_transport(body.transport)
-        headers = mcp_svc.validate_headers(_mcp_headers(body.headers))
+        config = mcp_svc.validate_server_config(
+            body.transport, body.url, _mcp_headers(body.headers), body.command, body.args, _mcp_env(body.env),
+        )
         timeout_seconds = mcp_svc.validate_timeout(body.timeout_seconds)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    transport = config["transport"]
     server = MCPServer(
-        user_id=user.id, name=name, transport=transport, url=url,
-        headers_enc=mcp_svc.encrypt_headers(headers, settings.fernet_secret),
+        user_id=user.id, name=name, transport=transport, url=config["url"],
+        headers_enc=mcp_svc.encrypt_headers(config["headers"], settings.fernet_secret),
+        command=config["command"],
+        args=config["args"] if transport == "stdio" else None,
+        env_enc=mcp_svc.encrypt_env(config["env"], settings.fernet_secret),
         enabled=bool(body.enabled) if body.enabled is not None else True,
         timeout_seconds=timeout_seconds,
     )
     db.add(server)
     db.flush()
+    # 审计只记录名称 / transport / URL / command / 凭据名称，不记录 args 与 env / header 值
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="mcp.server.create",
-                    detail={"server_id": server.id, "name": name, "url": url, "header_names": [h["name"] for h in headers]}))
+                    detail={"server_id": server.id, "name": name, "transport": transport,
+                            "url": config["url"], "command": config["command"],
+                            "header_names": [h["name"] for h in config["headers"]],
+                            "env_names": [e["name"] for e in config["env"]]}))
     db.commit()
     mcp_svc.invalidate(server_id=server.id)
     return mcp_svc.server_dto(server, settings.fernet_secret)
@@ -711,37 +753,64 @@ def update_mcp_server(server_id: int, body: MCPServerUpdateBody, request: Reques
     try:
         if body.name is not None:
             server.name = mcp_svc.validate_name(body.name)
-        if body.url is not None:
-            server.url = mcp_svc.validate_url(body.url)
-        if body.transport is not None:
-            server.transport = mcp_svc.validate_transport(body.transport)
         if body.timeout_seconds is not None:
             server.timeout_seconds = mcp_svc.validate_timeout(body.timeout_seconds)
-        # headers: None/省略 保留原值；[] 清空；新数组替换
-        if body.headers is not None:
-            incoming = _mcp_headers(body.headers)
-            # 编辑时前端把未改动的旧 header 以空值回传：同名且值为空的项保留原值，避免误清空凭据。
-            existing = mcp_svc.decrypt_headers(server.headers_enc, settings.fernet_secret)
-            old_by_name = {
-                str(h.get("name") or "").strip().lower(): str(h.get("value") or "")
-                for h in existing if isinstance(h, dict)
-            }
-            merged = []
-            for h in incoming:
-                item = dict(h)
-                if (item.get("value") is None or item.get("value") == "") and item["name"].strip().lower() in old_by_name:
-                    item["value"] = old_by_name[item["name"].strip().lower()]
-                merged.append(item)
-            headers = mcp_svc.validate_headers(merged)
-            server.headers_enc = mcp_svc.encrypt_headers(headers, settings.fernet_secret)
+        old_transport = server.transport or "http"
+        new_transport = mcp_svc.validate_transport(body.transport) if body.transport is not None else old_transport
+        # 切换传输类型时清空另一类传输的凭据与配置：
+        #   http/sse → stdio：清空 headers_enc、url 置空；stdio → http/sse：清空 env_enc / command / args。
+        switched = new_transport != old_transport
+        if new_transport == "stdio":
+            # headers 在 stdio 下始终清空（切换时直接丢弃旧值）
+            merged_headers = None
+            merged_url = ""
+            # stdio 字段：None/省略 保留原值；新值替换
+            merged_command = body.command if body.command is not None else (None if switched else server.command)
+            incoming_args = None if switched else list(server.args or [])
+            merged_args = body.args if body.args is not None else incoming_args
+            existing_env = [] if switched else mcp_svc.decrypt_env(server.env_enc, settings.fernet_secret)
+            if body.env is not None:
+                merged_env_src = _mcp_merge_secret_items(
+                    _mcp_env(body.env) or [], existing_env, case_insensitive_names=False,
+                )
+            else:
+                merged_env_src = existing_env
+        else:
+            # http / sse：必须有 URL；从 stdio 切过来时旧 url 是空串，本次必须提供 url
+            merged_url = body.url if body.url is not None else ("" if switched else server.url)
+            # http ↔ sse 共用 headers，切换时保留；仅从 stdio 切回来时清空
+            existing_headers = (
+                [] if old_transport == "stdio"
+                else mcp_svc.decrypt_headers(server.headers_enc, settings.fernet_secret)
+            )
+            if body.headers is not None:
+                merged_headers = _mcp_merge_secret_items(
+                    _mcp_headers(body.headers) or [], existing_headers, case_insensitive_names=True,
+                )
+            else:
+                merged_headers = existing_headers
+            merged_command = None
+            merged_args = []
+            merged_env_src = []
+        config = mcp_svc.validate_server_config(
+            new_transport, merged_url, merged_headers, merged_command, merged_args, merged_env_src,
+        )
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(exc))
+    server.transport = config["transport"]
+    server.url = config["url"]
+    server.headers_enc = mcp_svc.encrypt_headers(config["headers"], settings.fernet_secret)
+    server.command = config["command"]
+    server.args = config["args"] if config["transport"] == "stdio" else None
+    server.env_enc = mcp_svc.encrypt_env(config["env"], settings.fernet_secret)
     if body.enabled is not None:
         server.enabled = bool(body.enabled)
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="mcp.server.update",
                     detail={"server_id": server.id, "name": server.name, "enabled": bool(server.enabled),
-                            "header_names": mcp_svc.header_names_of(server, settings.fernet_secret)}))
+                            "transport": server.transport, "url": server.url, "command": server.command,
+                            "header_names": mcp_svc.header_names_of(server, settings.fernet_secret),
+                            "env_names": mcp_svc.env_names_of(server, settings.fernet_secret)}))
     db.commit()
     mcp_svc.invalidate(server_id=server.id)
     return mcp_svc.server_dto(server, settings.fernet_secret)
@@ -763,7 +832,8 @@ def delete_mcp_server(server_id: int, user: User = Depends(get_current_user), db
 
 @router.post("/me/mcp-servers/{server_id}/test")
 def test_mcp_server(server_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """用已保存配置执行 initialize + tools/list；连接失败也返回 200 + ok=False，方便前端展示。"""
+    """用已保存配置（按 transport 选择 http / sse / stdio 客户端）执行 initialize + tools/list；
+    连接失败也返回 200 + ok=False，方便前端展示。"""
     from app.services import mcp as mcp_svc
 
     server = _mcp_get_or_404(db, user, server_id)
@@ -777,13 +847,13 @@ def test_mcp_server(server_id: int, request: Request, user: User = Depends(get_c
 
 @router.post("/me/mcp-servers/probe")
 def probe_mcp_server(body: MCPProbeBody, request: Request, user: User = Depends(get_current_user)):
-    """用临时（未保存）配置测试连接：initialize + tools/list。"""
+    """用临时（未保存）配置测试连接：按 transport（默认 http）校验并执行 initialize + tools/list。"""
     from app.services import mcp as mcp_svc
 
     return mcp_svc.probe(
         body.name or "probe", body.url or "", headers=_mcp_headers(body.headers),
         timeout_seconds=body.timeout_seconds, secret=request.app.state.settings.fernet_secret,
-        transport=getattr(request.app.state, "mcp_transport", None),
+        transport=body.transport or "http", command=body.command, args=body.args, env=_mcp_env(body.env),
     )
 
 

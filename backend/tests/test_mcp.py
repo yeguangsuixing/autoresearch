@@ -1,14 +1,21 @@
-"""MCP 接入测试：数据模型/加密脱敏、CRUD API、Streamable HTTP 客户端协议、四类 Agent 集成。
+"""MCP 接入测试：数据模型/加密脱敏、CRUD API、HTTP / SSE / stdio 客户端协议、四类 Agent 集成。
 
-全部使用 httpx.MockTransport 模拟 LLM 与 MCP 服务器，不访问外网。
+HTTP 部分使用 httpx.MockTransport 模拟 LLM 与 MCP 服务器；SSE 使用本机环回端口的
+``http.server.ThreadingHTTPServer``；stdio 使用临时 Python 脚本作为子进程。均不访问外网。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
+import sys
+import threading
 import time
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpx
 import pytest
@@ -374,7 +381,7 @@ def test_mcp_server_headers_encrypted_and_redacted(client, h_admin1, app):
     ({"name": "x", "url": "not-a-url"}, "http"),
     ({"name": "x", "url": "https://x.example/mcp", "timeout_seconds": 4}, "超时"),
     ({"name": "x", "url": "https://x.example/mcp", "timeout_seconds": 121}, "超时"),
-    ({"name": "x", "url": "https://x.example/mcp", "transport": "stdio"}, "transport"),
+    ({"name": "x", "url": "https://x.example/mcp", "transport": "websocket"}, "transport"),
     ({"name": "x", "url": "https://x.example/mcp", "headers": [{"name": "Bad Header", "value": "1"}]}, "header"),
     ({"name": "x", "url": "https://x.example/mcp", "headers": [{"name": "", "value": "1"}]}, "header"),
     ({"name": "x", "url": "https://x.example/mcp", "headers": [{"name": "X-A", "value": "a\nb"}]}, "换行"),
@@ -966,3 +973,923 @@ def test_mcp_token_estimates_include_mcp_tools(client, h_admin1, app):
     tools_part = {p["key"]: p["tokens"] for p in usage["parts"]}["tools"]
     base_tools_part = {p["key"]: p["tokens"] for p in base_usage["parts"]}["tools"]
     assert tools_part > base_tools_part and rough > base_rough
+
+
+# ================================================================ 5) stdio 传输
+FAKE_STDIO_SERVER = r'''
+import json
+import os
+import sys
+import time
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+raw_args = sys.argv[1:]
+state_path = None
+if len(raw_args) >= 2 and raw_args[0] == "--state":
+    state_path = raw_args[1]
+    raw_args = raw_args[2:]
+mode = raw_args[0] if raw_args else "ok"
+
+pid = os.getpid()
+if state_path:
+    with open(state_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"start": pid}) + "\n")
+
+# 启动时立即写一条非 JSON 日志行：客户端应忽略它，而不是当成 JSON-RPC 响应
+sys.stdout.write("starting fake stdio server pid=%d\n" % pid)
+sys.stdout.flush()
+sys.stderr.write("fake stderr line\n")
+sys.stderr.flush()
+
+calls = 0
+list_calls = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method is None:
+        # 客户端回给服务端请求的响应（如 roots/list 的 error）：忽略
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fake-stdio", "version": "1.0"}}})
+        # 初始化后夹带一条通知与一条服务端请求：客户端应忽略通知、对请求回 error 且不阻塞
+        send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info"}})
+        send({"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list", "params": {}})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        list_calls += 1
+        if mode == "hang":
+            time.sleep(30)
+        tools = [
+            {"name": "echo", "description": "回显输入", "inputSchema": {
+                "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+            {"name": "fail_tool", "description": "总是失败", "inputSchema": None},
+        ]
+        cursor = (msg.get("params") or {}).get("cursor")
+        if mode == "page":
+            start = int(cursor) if cursor else 0
+            result = {"tools": tools[start:start + 1]}
+            if start + 1 < len(tools):
+                result["nextCursor"] = str(start + 1)
+        else:
+            result = {"tools": tools}
+        send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+    elif method == "tools/call":
+        calls += 1
+        params = msg.get("params") or {}
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        if name == "missing_tool":
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "unknown tool"}})
+        elif name == "fail_tool":
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {
+                "content": [{"type": "text", "text": "工具内部报错"}], "isError": True}})
+        elif name == "echo":
+            text = arguments.get("text", "")
+            if text == "hang":
+                time.sleep(30)
+            elif text == "die":
+                os._exit(3)
+            env_echo = {k: v for k, v in os.environ.items() if k.startswith("ORBIT_FAKE_")}
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": json.dumps({
+                "text": text, "pid": pid, "calls": calls, "list_calls": list_calls, "env": env_echo,
+            }, ensure_ascii=False)}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "unknown"}})
+    else:
+        if msg_id is not None:
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}})
+'''
+
+
+def _stdio_script(tmp_path: Path) -> str:
+    path = tmp_path / "fake_mcp_stdio.py"
+    path.write_text(FAKE_STDIO_SERVER, encoding="utf-8")
+    return str(path)
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import subprocess
+
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"], capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+        return str(int(pid)) in out
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    return True
+
+
+def _wait_gone(pid: int, timeout: float = 8.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while _pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _read_starts(path: Path, timeout: float = 10.0) -> list[int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if rows:
+                return [int(r["start"]) for r in rows]
+        time.sleep(0.05)
+    raise AssertionError(f"等待 {path} 写入超时")
+
+
+def _stdio_rows(client, h, *, name: str, script: str, state_path: Path | None = None,
+                mode: str | None = None, env: list[dict] | None = None,
+                timeout_seconds: float | None = None) -> dict:
+    args = [script]
+    if state_path is not None:
+        args += ["--state", str(state_path)]
+    if mode:
+        args.append(mode)
+    extra: dict = {}
+    if env is not None:
+        extra["env"] = env
+    if timeout_seconds is not None:
+        extra["timeout_seconds"] = timeout_seconds
+    return _add_server_via_api(client, h, name=name, transport="stdio", command=sys.executable, args=args, **extra)
+
+
+def _call_echo(app, sid: int, text: str):
+    uid = _user_id(app)
+    tool = f"mcp__stdio_srv__echo_{sid}"
+    with app.state.session_factory() as db:
+        return mcp.dispatch(db, uid, tool, {"text": text}, secret=app.state.settings.fernet_secret)
+
+
+def _echo_payload(content: str) -> dict:
+    start = content.find("{")
+    if start < 0:
+        return {}
+    try:
+        return json.loads(content[start:])
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def test_stdio_probe_and_tools(tmp_path):
+    script = _stdio_script(tmp_path)
+    secret = "test-fernet-secret-0123456789"
+    env = [{"name": "ORBIT_FAKE_TOKEN", "value": "stdio-secret-value"}]
+    res = mcp.probe("stdio 探测", transport="stdio", command=sys.executable, args=[script], env=env,
+                    timeout_seconds=10, secret=secret)
+    assert res["ok"] is True, res
+    assert "2 个工具" in res["message"]
+    assert [t["name"] for t in res["tools"]] == ["echo", "fail_tool"]
+    assert res["tools"][0]["description"] == "回显输入"
+    assert "stdio-secret-value" not in json.dumps(res, ensure_ascii=False)
+
+    # 分页（nextCursor）
+    res = mcp.probe("分页", transport="stdio", command=sys.executable, args=[script, "page"],
+                    timeout_seconds=10, secret=secret)
+    assert res["ok"] is True, res
+    assert [t["name"] for t in res["tools"]] == ["echo", "fail_tool"]
+
+    # 直接驱动 StdioMCPClient：env 传给子进程、isError、JSON-RPC error、进程内状态/进程复用
+    with mcp.StdioMCPClient(sys.executable, [script], env, timeout=10.0) as client:
+        init = client.initialize()
+        assert init["serverInfo"]["name"] == "fake-stdio"
+        tools = client.list_tools()
+        assert [t["name"] for t in tools] == ["echo", "fail_tool"]
+        assert tools[1]["inputSchema"] == {"type": "object", "properties": {}, "required": []}
+        ok, text = client.call_tool("echo", {"text": "你好"})
+        assert ok is True
+        payload = json.loads(text)
+        assert payload["text"] == "你好" and payload["env"] == {"ORBIT_FAKE_TOKEN": "stdio-secret-value"}
+        ok, text = client.call_tool("fail_tool", {})
+        assert ok is False and text == "工具内部报错"
+        with pytest.raises(mcp.MCPError) as ei:
+            client.call_tool("missing_tool", {})
+        assert "unknown tool" in str(ei.value)
+        ok, text = client.call_tool("echo", {"text": "第二次"})
+        assert ok is True
+        second = json.loads(text)
+        # 期间还调用了 fail_tool 与 missing_tool，各计一次 calls
+        assert second["pid"] == payload["pid"] and second["calls"] == payload["calls"] + 3
+        pid = payload["pid"]
+    assert _wait_gone(pid)
+
+
+def test_stdio_probe_invalid_and_missing_command(tmp_path):
+    secret = "test-fernet-secret-0123456789"
+    # 命令不存在：probe 返回 ok=False，不抛异常，中文消息可读
+    res = mcp.probe("bad", transport="stdio", command="definitely-not-a-real-command-orbit-xyz_123",
+                    timeout_seconds=10, secret=secret)
+    assert res["ok"] is False and res["tools"] == []
+    assert "连接失败" in res["message"] and ("启动" in res["message"] or "找不到" in res["message"])
+    # 配置校验
+    res = mcp.probe("x", transport="stdio", command="", secret=secret)
+    assert res["ok"] is False and "command" in res["message"]
+    res = mcp.probe("x", transport="stdio", command="python\nfoo", secret=secret)
+    assert res["ok"] is False and "command" in res["message"]
+    res = mcp.probe("x", transport="stdio", command=sys.executable, args=["a" * 1001], secret=secret)
+    assert res["ok"] is False and "args" in res["message"]
+    res = mcp.probe("x", transport="stdio", command=sys.executable, env=[{"name": "1BAD", "value": "v"}],
+                    secret=secret)
+    assert res["ok"] is False and "环境变量" in res["message"]
+    res = mcp.probe("x", transport="stdio", command=sys.executable, env=[{"name": "A", "value": "a\nb"}],
+                    secret=secret)
+    assert res["ok"] is False and "换行" in res["message"]
+    # 不存在的命令直接驱动 client：MCPError 且消息不含 env 值
+    with mcp.StdioMCPClient(
+        "definitely-not-a-real-command-orbit-xyz_123", [],
+        [{"name": "ORBIT_FAKE_TOKEN", "value": "should-not-leak"}], timeout=10.0,
+    ) as client:
+        with pytest.raises(mcp.MCPError) as ei:
+            client.initialize()
+        assert "启动" in str(ei.value) and "should-not-leak" not in str(ei.value)
+    # 进程启动后立即退出（无响应）：MCPError
+    quitting = tmp_path / "quit.py"
+    quitting.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+    with mcp.StdioMCPClient(sys.executable, [str(quitting)], [], timeout=10.0) as client:
+        with pytest.raises(mcp.MCPError):
+            client.initialize()
+
+
+def test_stdio_timeout_kills_process(tmp_path):
+    script = _stdio_script(tmp_path)
+    state = tmp_path / "state.jsonl"
+    started = time.monotonic()
+    with pytest.raises(mcp.MCPError) as ei:
+        mcp.fetch_server_tools(
+            MCPServer(name="慢", transport="stdio", url="", command=sys.executable,
+                      args=[script, "--state", str(state), "hang"], timeout_seconds=5),
+        )
+    elapsed = time.monotonic() - started
+    assert "超时" in str(ei.value)
+    assert elapsed < 25, elapsed
+    for pid in _read_starts(state):
+        assert _wait_gone(pid), f"超时后进程 {pid} 仍在运行"
+    # probe 同样返回 ok=False（5 秒超时）
+    res = mcp.probe("慢", transport="stdio", command=sys.executable, args=[script, "hang"], timeout_seconds=5,
+                    secret="test-fernet-secret-0123456789")
+    assert res["ok"] is False and "超时" in res["message"]
+
+
+def test_stdio_crud_storage_and_redaction(client, h_admin1, app):
+    r = client.post(
+        "/api/v1/me/mcp-servers", headers=h_admin1,
+        json={
+            "name": "Stdio Server", "transport": "stdio", "command": sys.executable,
+            "args": ["server.py", "--flag", "值"], "url": "https://ignored.example/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer should-drop"}],
+            "env": [
+                {"name": "ORBIT_FAKE_TOKEN", "value": "stdio-top-secret"},
+                {"name": "ORBIT_FAKE_MODE", "value": "demo mode"},
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    created = r.json()
+    assert "stdio-top-secret" not in r.text and "should-drop" not in r.text and "demo mode" not in r.text
+    assert created["transport"] == "stdio" and created["url"] == ""
+    assert created["command"] == sys.executable and created["args"] == ["server.py", "--flag", "值"]
+    assert created["env_names"] == ["ORBIT_FAKE_TOKEN", "ORBIT_FAKE_MODE"]
+    assert created["header_names"] == []
+    sid = created["id"]
+
+    with app.state.session_factory() as db:
+        row = db.get(MCPServer, sid)
+        assert row.url == "" and row.headers_enc is None
+        assert row.command == sys.executable and row.args == ["server.py", "--flag", "值"]
+        assert row.env_enc and "stdio-top-secret" not in row.env_enc and "ORBIT_FAKE_TOKEN" not in row.env_enc
+        assert mcp.decrypt_env(row.env_enc, app.state.settings.fernet_secret) == [
+            {"name": "ORBIT_FAKE_TOKEN", "value": "stdio-top-secret"},
+            {"name": "ORBIT_FAKE_MODE", "value": "demo mode"},
+        ]
+
+    # GET 只回 env_names / args / command，不含 env 字段与值
+    r = client.get("/api/v1/me/mcp-servers", headers=h_admin1)
+    assert r.status_code == 200
+    assert "stdio-top-secret" not in r.text and "demo mode" not in r.text
+    dto = r.json()["servers"][0]
+    assert "env" not in dto
+    assert dto["env_names"] == ["ORBIT_FAKE_TOKEN", "ORBIT_FAKE_MODE"]
+    assert dto["args"] == ["server.py", "--flag", "值"] and dto["command"] == sys.executable
+
+    # PUT 省略 env / args / command → 保留原值
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"name": "Stdio 改名"})
+    assert r.status_code == 200, r.text
+    assert r.json()["env_names"] == ["ORBIT_FAKE_TOKEN", "ORBIT_FAKE_MODE"]
+    assert r.json()["args"] == ["server.py", "--flag", "值"] and r.json()["command"] == sys.executable
+
+    # PUT env：同名空值保留旧值，新名称新增，改值生效
+    r = client.put(
+        f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1,
+        json={"env": [
+            {"name": "ORBIT_FAKE_TOKEN", "value": ""},
+            {"name": "ORBIT_FAKE_MODE", "value": "new mode"},
+            {"name": "ORBIT_FAKE_NEW", "value": "v3"},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    assert "stdio-top-secret" not in r.text and "new mode" not in r.text
+    assert r.json()["env_names"] == ["ORBIT_FAKE_TOKEN", "ORBIT_FAKE_MODE", "ORBIT_FAKE_NEW"]
+    with app.state.session_factory() as db:
+        row = db.get(MCPServer, sid)
+        assert mcp.decrypt_env(row.env_enc, app.state.settings.fernet_secret) == [
+            {"name": "ORBIT_FAKE_TOKEN", "value": "stdio-top-secret"},
+            {"name": "ORBIT_FAKE_MODE", "value": "new mode"},
+            {"name": "ORBIT_FAKE_NEW", "value": "v3"},
+        ]
+
+    # PUT args：None 保留、列表替换；command 更新
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"args": ["a.py"]})
+    assert r.status_code == 200 and r.json()["args"] == ["a.py"]
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"args": None, "command": "/usr/bin/env"})
+    assert r.status_code == 200 and r.json()["args"] == ["a.py"] and r.json()["command"] == "/usr/bin/env"
+
+    # PUT env [] → 清空，env_enc 置 NULL
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"env": []})
+    assert r.status_code == 200 and r.json()["env_names"] == []
+    with app.state.session_factory() as db:
+        assert db.get(MCPServer, sid).env_enc is None
+
+    # 审计日志只记录名称 / transport / url / command / 凭据名称，不记录 args 与 env 值
+    from app.models import AuditLog
+
+    r = client.put(
+        f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1,
+        json={"args": ["--token=audit-arg-secret"], "env": [{"name": "ORBIT_FAKE_X", "value": "audit-env-secret"}]},
+    )
+    assert r.status_code == 200, r.text
+    # DTO 会把 args 返回给所有者编辑（提醒用户敏感值放 env）；env 值永不返回
+    assert "audit-env-secret" not in r.text
+    with app.state.session_factory() as db:
+        logs = db.scalars(select(AuditLog).where(
+            AuditLog.action.in_(["mcp.server.create", "mcp.server.update"]))).all()
+        blob = json.dumps([row.detail for row in logs], ensure_ascii=False)
+        assert "audit-arg-secret" not in blob and "audit-env-secret" not in blob
+        assert "stdio-top-secret" not in blob
+        assert "ORBIT_FAKE_X" in blob and "stdio" in blob
+
+    # 删除
+    r = client.delete(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1)
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+
+@pytest.mark.parametrize("payload,needle", [
+    ({"name": "x", "transport": "stdio"}, "command"),
+    ({"name": "x", "transport": "stdio", "command": "   "}, "command"),
+    ({"name": "x", "transport": "stdio", "command": "python\n-rf"}, "command"),
+    ({"name": "x", "transport": "stdio", "command": "c" * 1001}, "command"),
+    ({"name": "x", "transport": "stdio", "command": "python", "args": "not-a-list"}, "args"),
+    ({"name": "x", "transport": "stdio", "command": "python", "args": ["x" * 1001]}, "args"),
+    ({"name": "x", "transport": "stdio", "command": "python", "args": [1, 2]}, "args"),
+    ({"name": "x", "transport": "stdio", "command": "python", "args": ["a"] * 51}, "args"),
+    ({"name": "x", "transport": "stdio", "command": "python", "env": [{"name": "1BAD", "value": "v"}]}, "环境变量"),
+    ({"name": "x", "transport": "stdio", "command": "python", "env": [{"name": "A-B", "value": "v"}]}, "环境变量"),
+    ({"name": "x", "transport": "stdio", "command": "python", "env": [{"name": "", "value": "v"}]}, "环境变量"),
+    ({"name": "x", "transport": "stdio", "command": "python", "env": [{"name": "A", "value": "a\nb"}]}, "换行"),
+    ({"name": "x", "transport": "stdio", "command": "python", "env": [{"name": "A", "value": "1"}] * 51}, "env"),
+    ({"name": "x", "transport": "stdio", "command": "python",
+      "env": [{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]}, "重复"),
+    ({"name": "x", "transport": "sse", "url": ""}, "URL"),
+    ({"name": "x", "transport": "sse", "url": "ftp://x.example/sse"}, "http"),
+])
+def test_mcp_create_stdio_and_sse_validation(client, h_admin1, payload, needle):
+    r = client.post("/api/v1/me/mcp-servers", headers=h_admin1, json=payload)
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    text = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+    assert needle in text
+
+
+def test_mcp_http_ignores_stdio_fields(client, h_admin1):
+    r = client.post("/api/v1/me/mcp-servers", headers=h_admin1, json={
+        "name": "HTTP 忽略", "url": "https://x.example/mcp", "command": "python", "args": ["a"],
+        "env": [{"name": "ORBIT_FAKE_SHOULD_DROP", "value": "secret"}],
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["transport"] == "http" and data["command"] is None and data["args"] == []
+    assert data["env_names"] == [] and "secret" not in r.text
+
+
+def test_mcp_transport_switch(client, h_admin1, app):
+    # 先建 http（带 headers），切到 stdio：必须提供 command，headers 被清空、url 置空
+    server = _add_server_via_api(client, h_admin1, name="切换",
+                                 headers=[{"name": "Authorization", "value": "Bearer http-secret"}])
+    sid = server["id"]
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"transport": "stdio"})
+    assert r.status_code == 422 and "command" in r.json()["detail"]
+    # 失败的 PUT 不改动原记录
+    assert client.get("/api/v1/me/mcp-servers", headers=h_admin1).json()["servers"][0]["transport"] == "http"
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={
+        "transport": "stdio", "command": sys.executable, "args": ["srv.py"],
+        "env": [{"name": "ORBIT_FAKE_K", "value": "stdio-env-secret"}],
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["transport"] == "stdio" and data["url"] == ""
+    assert data["header_names"] == [] and data["env_names"] == ["ORBIT_FAKE_K"]
+    assert data["command"] == sys.executable and data["args"] == ["srv.py"]
+    with app.state.session_factory() as db:
+        row = db.get(MCPServer, sid)
+        assert row.headers_enc is None
+        assert mcp.decrypt_env(row.env_enc, app.state.settings.fernet_secret) == [
+            {"name": "ORBIT_FAKE_K", "value": "stdio-env-secret"}]
+    # stdio 下 PUT 带 url/headers 仍被忽略并清空，其它字段保留
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={
+        "url": "https://ignored.example/mcp", "headers": [{"name": "X-A", "value": "1"}]})
+    assert r.status_code == 200 and r.json()["url"] == "" and r.json()["header_names"] == []
+    assert r.json()["env_names"] == ["ORBIT_FAKE_K"]
+
+    # 切回 http：必须提供 url；env/command/args 被清空
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={"transport": "http"})
+    assert r.status_code == 422 and "URL" in r.json()["detail"]
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1, json={
+        "transport": "http", "url": "https://back.example.invalid/mcp",
+        "headers": [{"name": "X-Api-Key", "value": "k-1"}]})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["transport"] == "http" and data["url"] == "https://back.example.invalid/mcp"
+    assert data["env_names"] == [] and data["command"] is None and data["args"] == []
+    assert data["header_names"] == ["X-Api-Key"]
+    with app.state.session_factory() as db:
+        row = db.get(MCPServer, sid)
+        assert row.env_enc is None and row.command is None and row.args is None
+    # http → sse：url 更新，headers 保留
+    r = client.put(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1,
+                   json={"transport": "sse", "url": "https://back.example.invalid/sse"})
+    assert r.status_code == 200 and r.json()["transport"] == "sse"
+    assert r.json()["header_names"] == ["X-Api-Key"]
+    with app.state.session_factory() as db:
+        row = db.get(MCPServer, sid)
+        assert mcp.decrypt_headers(row.headers_enc, app.state.settings.fernet_secret) == [
+            {"name": "X-Api-Key", "value": "k-1"}]
+
+
+def test_stdio_dispatch_reuses_process_and_invalidate(client, h_admin1, app, tmp_path):
+    script = _stdio_script(tmp_path)
+    state = tmp_path / "state.jsonl"
+    server = _stdio_rows(client, h_admin1, name="Stdio Srv", script=script, state_path=state,
+                         env=[{"name": "ORBIT_FAKE_TOKEN", "value": "reuse-secret"}], timeout_seconds=15)
+    sid = server["id"]
+    uid = _user_id(app)
+    # 工具清单：通过 mcp_tools_for_user 发现并缓存（stdio 经常驻进程）
+    with app.state.session_factory() as db:
+        tools = mcp.mcp_tools_for_user(db, uid, secret=app.state.settings.fernet_secret)
+    assert _tool_names(tools) == [f"mcp__stdio_srv__echo_{sid}", f"mcp__stdio_srv__fail_tool_{sid}"]
+    assert all(mcp.EXTERNAL_DATA_HINT in t["function"]["description"] for t in tools)
+    assert tools[0]["function"]["parameters"]["required"] == ["text"]
+
+    ok, summary, content = _call_echo(app, sid, "first")
+    assert ok is True and "调用成功" in summary
+    first = _echo_payload(content)
+    assert first["text"] == "first" and first["env"] == {"ORBIT_FAKE_TOKEN": "reuse-secret"}
+    ok, _summary, content = _call_echo(app, sid, "second")
+    assert ok is True
+    second = _echo_payload(content)
+    # 进程复用：同一 pid，调用计数延续，tools/list 不再重复调用
+    assert second["pid"] == first["pid"] and second["calls"] == first["calls"] + 1
+    assert second["list_calls"] == first["list_calls"]
+    assert _read_starts(state) == [first["pid"]]
+
+    # isError → ok=False；JSON-RPC error → ok=False 且不抛
+    with app.state.session_factory() as db:
+        ok, summary, content = mcp.dispatch(db, uid, f"mcp__stdio_srv__fail_tool_{sid}", {},
+                                            secret=app.state.settings.fernet_secret)
+        assert ok is False and summary == "MCP 工具调用失败" and "工具内部报错" in content
+        ok, summary, content = mcp.dispatch(db, uid, f"mcp__stdio_srv__missing_tool_{sid}", {},
+                                            secret=app.state.settings.fernet_secret)
+        assert ok is False and "unknown tool" in content
+
+    # 进程崩溃后下一次调用自动重启一次
+    started = time.monotonic()
+    ok, summary, _content = _call_echo(app, sid, "die")
+    assert ok is False and summary == "MCP 工具调用失败"
+    assert time.monotonic() - started < 8
+    ok, _summary, content = _call_echo(app, sid, "after-crash")
+    assert ok is True, content
+    revived = _echo_payload(content)
+    assert revived["pid"] != first["pid"]
+    assert _read_starts(state) == [first["pid"], revived["pid"]]
+
+    # 空闲超过 120 秒：回收逻辑关闭进程（模拟时间前进）
+    mcp._reap_stdio_idle(time.monotonic() + 121.0)
+    assert _wait_gone(revived["pid"])
+
+    # invalidate 后进程退出
+    ok, _summary, content = _call_echo(app, sid, "third")
+    assert ok is True
+    third = _echo_payload(content)
+    assert third["pid"] != revived["pid"] and _pid_alive(third["pid"])
+    mcp.invalidate(server_id=sid)
+    assert _wait_gone(third["pid"])
+    # 之后再调用会重新启动
+    ok, _summary, content = _call_echo(app, sid, "fourth")
+    assert ok is True
+    fourth = _echo_payload(content)
+    assert fourth["pid"] != third["pid"]
+    # 删除服务器 → 关闭进程
+    assert client.delete(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1).status_code == 200
+    assert _wait_gone(fourth["pid"])
+
+
+def test_stdio_test_endpoint_and_unavailable_skip(client, h_admin1, app, tmp_path, caplog):
+    script = _stdio_script(tmp_path)
+    bad = _add_server_via_api(client, h_admin1, name="坏Stdio", transport="stdio",
+                              command="definitely-not-a-real-command-orbit-xyz_123")
+    good = _stdio_rows(client, h_admin1, name="StdioOK", script=script, timeout_seconds=15)
+    # test 端点：坏的返回 ok=False，好的返回 ok=True + 工具
+    r = client.post(f"/api/v1/me/mcp-servers/{bad['id']}/test", headers=h_admin1)
+    assert r.status_code == 200
+    assert r.json()["ok"] is False and "连接失败" in r.json()["message"]
+    r = client.post(f"/api/v1/me/mcp-servers/{good['id']}/test", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True and "2 个工具" in r.json()["message"]
+    assert [t["name"] for t in r.json()["tools"]] == ["echo", "fail_tool"]
+    # mcp_tools_for_user：坏服务器跳过并记录 warning，好服务器照常注入
+    uid = _user_id(app)
+    with caplog.at_level(logging.WARNING, logger="orbit.mcp"):
+        with app.state.session_factory() as db:
+            tools = mcp.mcp_tools_for_user(db, uid, secret=app.state.settings.fernet_secret)
+    assert _tool_names(tools) == [f"mcp__stdiook__echo_{good['id']}", f"mcp__stdiook__fail_tool_{good['id']}"]
+    assert any("不可用，已跳过" in rec.message for rec in caplog.records)
+    # 停用后不再返回（缓存与常驻会话随 invalidate 清理）
+    client.put(f"/api/v1/me/mcp-servers/{good['id']}", headers=h_admin1, json={"enabled": False})
+    with app.state.session_factory() as db:
+        assert mcp.mcp_tools_for_user(db, uid, secret=app.state.settings.fernet_secret) == []
+
+
+# ================================================================ 6) 旧版 SSE 传输
+class FakeSSEMCPServer:
+    """旧版 HTTP+SSE MCP 服务端：GET /{token}/sse 推 endpoint，POST /{token}/messages 收 JSON-RPC。"""
+
+    def __init__(self, *, expect_header: tuple[str, str] | None = None, page_size: int = 0,
+                 tool_result: dict | None = None, close_after_endpoint: bool = False,
+                 close_on_post: bool = False, status: int = 200):
+        self.expect_header = expect_header
+        self.page_size = page_size
+        self.tool_result = tool_result or {
+            "content": [{"type": "text", "text": "SSE 结果"}], "isError": False}
+        self.close_after_endpoint = close_after_endpoint
+        self.close_on_post = close_on_post
+        self.status = status
+        self.lock = threading.Lock()
+        self.queues: dict[str, list[dict]] = {}
+        self.token = f"tok{id(self)}"
+        self.requests: list[dict] = []
+        self.headers_seen: list[tuple[str, dict]] = []
+        self.stream_headers: list[dict] = []
+        self.stream_connections = 0
+        self.notifications: list[dict] = []
+        self.tool_calls: list[dict] = []
+        self.stopping = threading.Event()
+        self.server: ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+
+    def url(self, path: str = "sse") -> str:
+        assert self.server is not None
+        return f"http://127.0.0.1:{self.server.server_address[1]}/{self.token}/{path}"
+
+    def start(self):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                return
+
+            def _plain(self, code: int, body: bytes = b"", ctype: str = "text/plain") -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _header_ok(self) -> bool:
+                if not outer.expect_header:
+                    return True
+                name, value = outer.expect_header
+                return self.headers.get(name) == value
+
+            def do_GET(self):  # noqa: N802
+                outer.stream_connections += 1
+                outer.stream_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if outer.status >= 400:
+                    self._plain(outer.status, b"denied")
+                    return
+                if not self._header_ok():
+                    self._plain(401, b"unauthorized")
+                    return
+                if self.path.endswith("/sse-drop-once") and outer.stream_connections == 1:
+                    # 首次连接：发 endpoint 后立刻断开（模拟服务端重启）
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    try:
+                        self.wfile.write(f"event: endpoint\ndata: /{outer.token}/messages\n\n".encode())
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                if self.path not in (f"/{outer.token}/sse", f"/{outer.token}/sse-drop-once"):
+                    self._plain(404, b"not found")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                q: list[dict] = []
+                with outer.lock:
+                    outer.queues[outer.token] = q
+                try:
+                    self.wfile.write(f"event: endpoint\ndata: /{outer.token}/messages\n\n".encode())
+                    self.wfile.flush()
+                    # 夹带一条注释行与服务端通知：客户端应忽略
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.write(
+                        b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n')
+                    self.wfile.flush()
+                    if outer.close_after_endpoint:
+                        return
+                    while not outer.stopping.is_set():
+                        with outer.lock:
+                            items = q[:]
+                            q.clear()
+                        for obj in items:
+                            payload = "event: message\ndata: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+                            self.wfile.write(payload.encode("utf-8"))
+                            self.wfile.flush()
+                        outer.stopping.wait(0.01)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    self._plain(400, b"bad json")
+                    return
+                with outer.lock:
+                    outer.requests.append(body)
+                    outer.headers_seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                if outer.close_on_post:
+                    self._plain(500, b"boom")
+                    return
+                if not self._header_ok():
+                    self._plain(401, b"unauthorized")
+                    return
+                if self.path != f"/{outer.token}/messages":
+                    self._plain(404, b"not found")
+                    return
+                method = body.get("method")
+                if method == "notifications/initialized":
+                    outer.notifications.append(body)
+                    self._plain(202, b"")
+                    return
+                if "id" not in body:
+                    self._plain(202, b"")
+                    return
+                if method == "initialize":
+                    reply = {"jsonrpc": "2.0", "id": body["id"], "result": {
+                        "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake-sse", "version": "1.0"}}}
+                elif method == "tools/list":
+                    cursor = (body.get("params") or {}).get("cursor")
+                    start = int(cursor) if cursor else 0
+                    if outer.page_size:
+                        result: dict = {"tools": TOOLS[start:start + outer.page_size]}
+                        if start + outer.page_size < len(TOOLS):
+                            result["nextCursor"] = str(start + outer.page_size)
+                    else:
+                        result = {"tools": TOOLS}
+                    reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+                elif method == "tools/call":
+                    params = body.get("params") or {}
+                    outer.tool_calls.append(params)
+                    if params.get("name") == "missing_tool":
+                        reply = {"jsonrpc": "2.0", "id": body["id"],
+                                 "error": {"code": -32602, "message": "unknown tool"}}
+                    else:
+                        reply = {"jsonrpc": "2.0", "id": body["id"], "result": outer.tool_result}
+                else:
+                    reply = {"jsonrpc": "2.0", "id": body["id"],
+                             "error": {"code": -32601, "message": "method not found"}}
+                with outer.lock:
+                    outer.queues.setdefault(outer.token, []).append(reply)
+                self._plain(202, b"")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.stopping.set()
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+
+
+@contextmanager
+def _sse_server(**kwargs):
+    srv = FakeSSEMCPServer(**kwargs).start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+def test_sse_client_initialize_list_call_and_headers():
+    started = time.monotonic()
+    with _sse_server(expect_header=("Authorization", "Bearer sse-token")) as srv:
+        with mcp.SseMCPClient(srv.url(), [{"name": "Authorization", "value": "Bearer sse-token"}],
+                              timeout=8.0) as client:
+            init = client.initialize()
+            assert init["serverInfo"]["name"] == "fake-sse"
+            tools = client.list_tools()
+            assert [t["name"] for t in tools] == ["search_docs", "create_issue"]
+            ok, text = client.call_tool("search_docs", {"query": "sse"})
+            assert ok is True and text == "SSE 结果"
+            with pytest.raises(mcp.MCPError) as ei:
+                client.call_tool("missing_tool", {})
+            assert "unknown tool" in str(ei.value)
+        assert time.monotonic() - started < 8
+        assert srv.stream_headers and srv.stream_headers[0].get("accept") == "text/event-stream"
+        assert srv.stream_headers[0].get("authorization") == "Bearer sse-token"
+        assert {p for p, _ in srv.headers_seen} == {f"/{srv.token}/messages"}
+        assert all(h.get("authorization") == "Bearer sse-token" for _, h in srv.headers_seen)
+        assert all(h.get("content-type") == "application/json" for _, h in srv.headers_seen)
+        assert [r["method"] for r in srv.requests] == [
+            "initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call"]
+        assert srv.notifications == [{"jsonrpc": "2.0", "method": "notifications/initialized"}]
+        assert srv.tool_calls[0] == {"name": "search_docs", "arguments": {"query": "sse"}}
+        # 会话保持：同一连接完成 initialize → notifications → list → call（只建一次 SSE 流）
+        assert srv.stream_connections == 1
+
+
+def test_sse_client_pagination_and_structured_is_error():
+    started = time.monotonic()
+    with _sse_server(page_size=1, tool_result={
+        "content": [{"type": "text", "text": "第一行"}, {"type": "text", "text": "第二行"}],
+        "structuredContent": {"count": 2},
+    }) as srv:
+        with mcp.SseMCPClient(srv.url(), timeout=8.0) as client:
+            client.initialize()
+            tools = client.list_tools()
+            assert [t["name"] for t in tools] == ["search_docs", "create_issue"]
+            ok, text = client.call_tool("search_docs", {})
+            assert ok is True and text.startswith("第一行\n第二行\n\n")
+            assert json.loads(text.split("\n\n", 1)[1]) == {"count": 2}
+        list_reqs = [r for r in srv.requests if r.get("method") == "tools/list"]
+        assert [r.get("params") for r in list_reqs] == [{}, {"cursor": "1"}]
+    with _sse_server(tool_result={"content": [{"type": "text", "text": "权限不足"}], "isError": True}) as srv:
+        with mcp.SseMCPClient(srv.url(), timeout=8.0) as client:
+            client.initialize()
+            ok, text = client.call_tool("search_docs", {})
+            assert ok is False and text == "权限不足"
+    assert time.monotonic() - started < 12
+
+
+def test_sse_client_errors_do_not_hang():
+    # 1) HTTP 错误状态码
+    with _sse_server(status=403) as srv:
+        started = time.monotonic()
+        with mcp.SseMCPClient(srv.url(), timeout=5.0) as client:
+            with pytest.raises(mcp.MCPError) as ei:
+                client.initialize()
+        assert "403" in str(ei.value)
+        assert time.monotonic() - started < 5
+    # 2) 连接在 endpoint 事件后立刻关闭：报错不挂死（受 timeout 限制）
+    with _sse_server(close_after_endpoint=True) as srv:
+        started = time.monotonic()
+        with mcp.SseMCPClient(srv.url(), timeout=5.0) as client:
+            with pytest.raises(mcp.MCPError):
+                client.initialize()
+        assert time.monotonic() - started < 5
+    # 3) POST 返回 5xx：MCPError 且不含 header 值
+    with _sse_server(close_on_post=True, expect_header=("Authorization", "Bearer xyz-secret")) as srv:
+        started = time.monotonic()
+        client = mcp.SseMCPClient(srv.url(), [{"name": "Authorization", "value": "Bearer xyz-secret"}], timeout=5.0)
+        try:
+            with pytest.raises(mcp.MCPError) as ei:
+                client.initialize()
+            assert "500" in str(ei.value) and "xyz-secret" not in str(ei.value)
+        finally:
+            client.close()
+        assert time.monotonic() - started < 5
+    # 4) 端口不可达：MCPError「不可达」
+    probe_sock = socket.socket()
+    probe_sock.bind(("127.0.0.1", 0))
+    dead_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+    started = time.monotonic()
+    with mcp.SseMCPClient(f"http://127.0.0.1:{dead_port}/sse", timeout=5.0) as client:
+        with pytest.raises(mcp.MCPError) as ei:
+            client.initialize()
+    assert "不可达" in str(ei.value)
+    assert time.monotonic() - started < 5
+
+
+def test_sse_client_reconnects_once_on_drop():
+    """连接中途断开：后台自动重连一次（重新 initialize），旧请求立即失败而不是挂死。"""
+    started = time.monotonic()
+    with _sse_server() as srv:
+        with mcp.SseMCPClient(srv.url("sse-drop-once"), timeout=5.0) as client:
+            with pytest.raises(mcp.MCPError):
+                client.initialize()
+            # 重连后（第二次 GET）可以正常完成 initialize + tools/list
+            deadline = time.monotonic() + 5
+            tools = None
+            while time.monotonic() < deadline:
+                try:
+                    init = client.initialize()
+                    assert init["serverInfo"]["name"] == "fake-sse"
+                    tools = client.list_tools()
+                    break
+                except mcp.MCPError:
+                    time.sleep(0.05)
+            assert tools is not None and [t["name"] for t in tools] == ["search_docs", "create_issue"]
+        assert srv.stream_connections == 2
+    assert time.monotonic() - started < 8
+
+
+def test_sse_probe_and_dispatch_cached(client, h_admin1, app):
+    started = time.monotonic()
+    with _sse_server(expect_header=("Authorization", "Bearer sse-probe")) as srv:
+        # probe（未保存配置）
+        res = mcp.probe("sse", transport="sse", url=srv.url(),
+                        headers=[{"name": "Authorization", "value": "Bearer sse-probe"}],
+                        timeout_seconds=8, secret=app.state.settings.fernet_secret)
+        assert res["ok"] is True, res
+        assert [t["name"] for t in res["tools"]] == ["search_docs", "create_issue"]
+        assert "sse-probe" not in json.dumps(res, ensure_ascii=False)
+        assert srv.stream_connections == 1
+
+        server = _add_server_via_api(client, h_admin1, name="SSE Srv", transport="sse", url=srv.url(),
+                                     headers=[{"name": "Authorization", "value": "Bearer sse-probe"}],
+                                     timeout_seconds=8)
+        sid = server["id"]
+        assert server["transport"] == "sse" and server["env_names"] == [] and server["command"] is None
+        # /test 使用一次性连接
+        r = client.post(f"/api/v1/me/mcp-servers/{sid}/test", headers=h_admin1)
+        assert r.status_code == 200 and r.json()["ok"] is True, r.text
+        assert "2 个工具" in r.json()["message"]
+        # mcp_tools_for_user 与 dispatch 复用常驻 SSE 会话
+        uid = _user_id(app)
+        with app.state.session_factory() as db:
+            tools = mcp.mcp_tools_for_user(db, uid, secret=app.state.settings.fernet_secret)
+        assert _tool_names(tools) == [f"mcp__sse_srv__search_docs_{sid}", f"mcp__sse_srv__create_issue_{sid}"]
+        with app.state.session_factory() as db:
+            ok, summary, content = mcp.dispatch(db, uid, f"mcp__sse_srv__search_docs_{sid}", {"query": "q1"},
+                                                secret=app.state.settings.fernet_secret)
+            assert ok is True and "调用成功" in summary and content == "SSE 结果"
+            ok, _summary, _content = mcp.dispatch(db, uid, f"mcp__sse_srv__search_docs_{sid}", {"query": "q2"},
+                                                  secret=app.state.settings.fernet_secret)
+            assert ok is True
+        # probe = 1，/test = 1，常驻会话 = 1（list 与两次 call 复用同一条流）
+        assert srv.stream_connections == 3
+        assert srv.tool_calls[-1] == {"name": "search_docs", "arguments": {"query": "q2"}}
+        assert client.delete(f"/api/v1/me/mcp-servers/{sid}", headers=h_admin1).status_code == 200
+
+    # SSE 服务器挂掉（连接被关闭）后调用：ok=False，不挂死
+    with _sse_server() as srv2:
+        server = _add_server_via_api(client, h_admin1, name="SSE 崩", transport="sse", url=srv2.url(),
+                                     timeout_seconds=5)
+        sid2 = server["id"]
+        uid = _user_id(app)
+        with app.state.session_factory() as db:
+            ok, _summary, _content = mcp.dispatch(db, uid, f"mcp__sse__search_docs_{sid2}", {"query": "x"},
+                                                  secret=app.state.settings.fernet_secret)
+        assert ok is True
+        srv2.stop()
+        down_started = time.monotonic()
+        with app.state.session_factory() as db:
+            ok, summary, _content = mcp.dispatch(db, uid, f"mcp__sse__search_docs_{sid2}", {"query": "y"},
+                                                  secret=app.state.settings.fernet_secret)
+        assert ok is False and summary == "MCP 工具调用失败"
+        assert time.monotonic() - down_started < 10
+    assert time.monotonic() - started < 30

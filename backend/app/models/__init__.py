@@ -891,10 +891,13 @@ class LLMRequestLog(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 class MCPServer(Base):
-    """用户配置的 MCP 服务器（Streamable HTTP，JSON-RPC 2.0 over HTTP POST）。
+    """用户配置的 MCP 服务器（transport: http = Streamable HTTP，sse = 旧版 HTTP+SSE，stdio = 本地进程）。
 
     headers_enc 存 Fernet 加密后的 JSON 数组 ``[{"name": ..., "value": ...}]``，只存密文；
     任何 DTO / 日志都不返回或记录 header 值，只返回 header_names。新表由 create_all 自动创建。
+    stdio：command 为启动命令，args 为字符串数组（JSON），env_enc 存加密后的环境变量
+    ``[{"name": ..., "value": ...}]``（DTO 只返回 env_names）；此时 url 存空字符串。
+    command / args / env_enc 为后加的可空列，旧库由 db/session.py 的 _add_missing_columns 自动补列。
     """
 
     __tablename__ = "mcp_servers"
@@ -904,6 +907,9 @@ class MCPServer(Base):
     transport = Column(String(20), nullable=False, default="http")
     url = Column(String(1000), nullable=False)
     headers_enc = Column(Text, nullable=True)
+    command = Column(String(1000), nullable=True)
+    args = Column(JSON, nullable=True)
+    env_enc = Column(Text, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True)
     timeout_seconds = Column(Float, nullable=True)
     created_at = Column(DateTime, default=utcnow)
