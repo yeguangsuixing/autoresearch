@@ -2,6 +2,8 @@ import type {
   ChatExportResult,
   ChatSummaryInfo,
   CompactResult,
+  CoordinatorSession,
+  CoordinatorSessionsResult,
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
@@ -253,9 +255,18 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
 
 /* ---------- 手动压缩 API（协调者 / 研究总监） ---------- */
 
+/** 协调者对话接口的可选 session_id 查询串（默认会话可不带） */
+function sessionQuery(sessionId?: number | null): string {
+  const n = Number(sessionId)
+  return sessionId !== undefined && sessionId !== null && Number.isFinite(n) && n > 0
+    ? `session_id=${encodeURIComponent(String(Math.trunc(n)))}`
+    : ''
+}
+
 /** 手动压缩目标协调者对话的较早上下文（仅目标属主） */
-export function compactCoordinator(goalId: number): Promise<CompactResult> {
-  return api.post<CompactResult>(`/goals/${goalId}/coordinator/compact`, {})
+export function compactCoordinator(goalId: number, sessionId?: number | null): Promise<CompactResult> {
+  const q = sessionQuery(sessionId)
+  return api.post<CompactResult>(`/goals/${goalId}/coordinator/compact${q ? '?' + q : ''}`, {})
 }
 
 /** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
@@ -271,11 +282,38 @@ export function interveneGoal(
   return api.post<GoalDetail>(`/goals/${goalId}/interventions`, payload)
 }
 
+/* ---------- 协调者对话多会话 API ---------- */
+
+/** 列出目标协调者对话的全部会话（含默认会话） */
+export function listCoordinatorSessions(goalId: number): Promise<CoordinatorSessionsResult> {
+  return api.get<CoordinatorSessionsResult>(`/goals/${goalId}/coordinator/sessions`)
+}
+
+/** 新建协调者对话会话（不传标题时由服务端自动命名） */
+export function createCoordinatorSession(goalId: number, title?: string): Promise<{ session: CoordinatorSession }> {
+  const body: { title?: string } = {}
+  if (title !== undefined && title !== null && String(title).trim()) body.title = String(title).trim().slice(0, 120)
+  return api.post<{ session: CoordinatorSession }>(`/goals/${goalId}/coordinator/sessions`, body)
+}
+
+/** 重命名协调者对话会话（标题最多 120 字） */
+export function renameCoordinatorSession(goalId: number, sessionId: number, title: string): Promise<{ session: CoordinatorSession }> {
+  return api.patch<{ session: CoordinatorSession }>(`/goals/${goalId}/coordinator/sessions/${sessionId}`, {
+    title: String(title || '').trim().slice(0, 120),
+  })
+}
+
+/** 删除协调者对话会话（默认会话 / 运行中会话后端返回 409） */
+export function deleteCoordinatorSession(goalId: number, sessionId: number): Promise<{ ok: boolean }> {
+  return api.del<{ ok: boolean }>(`/goals/${goalId}/coordinator/sessions/${sessionId}`)
+}
+
 /* ---------- 对话导出 Markdown API（协调者 / 研究总监） ---------- */
 
 /** 导出目标协调者对话为 Markdown（仅目标属主 / 有权限者） */
-export function exportCoordinatorChat(goalId: number): Promise<ChatExportResult> {
-  return api.get<ChatExportResult>(`/goals/${goalId}/coordinator/export`)
+export function exportCoordinatorChat(goalId: number, sessionId?: number | null): Promise<ChatExportResult> {
+  const q = sessionQuery(sessionId)
+  return api.get<ChatExportResult>(`/goals/${goalId}/coordinator/export${q ? '?' + q : ''}`)
 }
 
 /** 导出项目研究总监对话为 Markdown（仅项目属主 / 有权限者） */
@@ -286,8 +324,9 @@ export function exportDirectorChat(projectId: number): Promise<ChatExportResult>
 /* ---------- 对话滚动摘要查询 API（协调者 / 研究总监） ---------- */
 
 /** 获取目标协调者对话当前的滚动压缩摘要 */
-export function getCoordinatorSummary(goalId: number): Promise<ChatSummaryInfo> {
-  return api.get<ChatSummaryInfo>(`/goals/${goalId}/coordinator/summary`)
+export function getCoordinatorSummary(goalId: number, sessionId?: number | null): Promise<ChatSummaryInfo> {
+  const q = sessionQuery(sessionId)
+  return api.get<ChatSummaryInfo>(`/goals/${goalId}/coordinator/summary${q ? '?' + q : ''}`)
 }
 
 /** 获取项目研究总监对话当前的滚动压缩摘要 */
@@ -306,11 +345,15 @@ export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> 
 export function getCoordinatorLlmRequests(
   goalId: number,
   params: { messageId?: number; latest?: boolean; kind?: string } = {},
+  sessionId?: number | null,
 ): Promise<LlmRequestsResult> {
   const qs = new URLSearchParams()
   if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
   if (params.latest) qs.set('latest', '1')
   if (params.kind) qs.set('kind', params.kind)
+  if (sessionId !== undefined && sessionId !== null && Number.isFinite(Number(sessionId)) && Number(sessionId) > 0) {
+    qs.set('session_id', String(Math.trunc(Number(sessionId))))
+  }
   const query = qs.toString()
   return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
 }

@@ -8,7 +8,6 @@
       </div>
     </div>
 
-
     <div class="between" style="margin-top: 12px; align-items: flex-start">
       <div>
         <h1 style="margin: 0 0 4px" data-testid="goal-title">
@@ -163,504 +162,152 @@
       <div class="goal-chat-entry" data-testid="goal-chat-entry">
         <div class="goal-chat-entry-text">
           <b>◉ 与协调者对话</b>
-          <small class="muted">在浮动窗口中询问进展、反馈实验结果或调整下一步方向；窗口可拖动、缩放，最小化后从顶栏恢复。</small>
+          <small class="muted">在浮动窗口中询问进展、反馈实验结果或调整下一步方向；每次会话独立成窗，可拖动、缩放，最小化后从顶栏恢复。</small>
         </div>
-        <button type="button" class="small primary" data-testid="goal-chat-open-window" @click="openChatWindow">与协调者对话</button>
+        <div class="goal-chat-entry-actions">
+          <button type="button" class="small primary" data-testid="goal-chat-open-window" @click="openChatWindow()">与协调者对话</button>
+          <button
+            type="button"
+            class="small"
+            data-testid="goal-chat-new-session"
+            :disabled="chatNewSessionBusy"
+            @click="createChatSession()"
+          >{{ chatNewSessionBusy ? '新建中…' : '新建会话' }}</button>
+        </div>
       </div>
-      <FloatingWindow
-        id="goal-coordinator"
-        title="与协调者对话"
-        icon="◉"
-        :min-width="520"
-        :min-height="420"
-      >
-        <template #header-actions>
-          <div class="chat-header-actions">
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-summary-btn"
-              :aria-expanded="chatSummaryOpen"
-              :title="chatSummaryOpen ? '收起当前滚动摘要' : '查看当前滚动压缩摘要'"
-              @click="toggleChatSummary"
-            >{{ chatSummaryOpen ? '收起摘要' : '查看摘要' }}</button>
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-search-toggle"
-              :aria-expanded="chatSearchOpen"
-              :title="chatSearchOpen ? '收起对话搜索' : '搜索对话内容'"
-              @click="toggleChatPanel('search')"
-            >搜索</button>
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-tools-toggle"
-              :aria-expanded="chatToolsOpen"
-              :disabled="!chatTools.length"
-              :title="chatTools.length ? (chatToolsOpen ? '收起工具清单' : '查看可用工具清单') : '暂无可用工具'"
-              @click="toggleChatPanel('tools')"
-            >工具</button>
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-prompt-toggle"
-              :aria-expanded="chatPromptOpen"
-              :disabled="!chatPrompt.trim()"
-              :title="chatPrompt.trim() ? (chatPromptOpen ? '收起系统提示词' : '查看系统提示词') : '暂无系统提示词'"
-              @click="toggleChatPanel('prompt')"
-            >提示词</button>
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-compression-toggle"
-              :aria-expanded="chatCompressionOpen"
-              :disabled="!chatCompression && !chatContext"
-              :title="!chatCompression && !chatContext ? '暂无压缩信息' : (chatCompressionOpen ? '收起压缩情况' : '查看压缩情况')"
-              @click="toggleChatPanel('compression')"
-            >压缩</button>
-            <button
-              type="button"
-              class="small chat-header-btn"
-              data-testid="goal-chat-export"
-              :disabled="!canExportChat"
-              :title="chatExportTitle"
-              @click="exportChat"
-            >{{ chatExporting ? '导出中…' : '导出对话' }}</button>
-          </div>
-        </template>
-        <div id="goal-conversation" class="conversation" data-testid="goal-chat-tab">
-          <div
-            v-if="chatSummaryOpen"
-            class="chat-summary-panel"
-            data-testid="goal-chat-summary-panel"
-            style="margin-top: 8px; border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 10px; background: #f8fafd"
-          >
-            <div v-if="chatSummaryLoading" class="muted" data-testid="goal-chat-summary-loading">加载摘要中…</div>
-            <div v-else-if="chatSummaryError" class="failure-box" role="alert" data-testid="goal-chat-summary-error">
-              <span>摘要加载失败：{{ chatSummaryError }}</span>
-              <button class="small" type="button" data-testid="goal-chat-summary-retry" :disabled="chatSummaryLoading" @click="retryChatSummary">重试</button>
-            </div>
-            <template v-else-if="chatSummary">
-              <div v-if="!chatSummary.has_summary" class="muted" data-testid="goal-chat-summary-empty">暂无压缩摘要（对话尚未压缩）</div>
-              <template v-else>
-                <pre
-                  class="chat-summary-text"
-                  data-testid="goal-chat-summary-text"
-                  style="margin: 0 0 6px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto"
-                >{{ chatSummary.summary }}</pre>
-                <small class="muted chat-summary-meta" data-testid="goal-chat-summary-meta">{{ chatSummaryMeta }}</small>
-              </template>
-            </template>
-          </div>
-          <div v-if="chatMessages.length && chatSearchOpen" class="chat-search" data-testid="goal-chat-search">
-            <div class="chat-search-bar">
+      <div v-if="chatSessionsError && chatSessionsLoaded" class="failure-box" role="alert" data-testid="goal-chat-sessions-error" style="margin-bottom: 10px">
+        <span>会话列表加载失败：{{ chatSessionsError }}</span>
+        <button type="button" class="small" data-testid="goal-chat-sessions-reload" :disabled="chatSessionsLoading" @click="loadChatSessions({ force: true })">
+          {{ chatSessionsLoading ? '加载中…' : '重新加载' }}
+        </button>
+      </div>
+      <div v-if="chatSessions.length" class="goal-session-list" data-testid="goal-chat-sessions" role="list" aria-label="协调者对话会话">
+        <div
+          v-for="s in chatSessions"
+          :key="s.id"
+          class="goal-session-item"
+          :class="{ active: chatOpenWindowIds.includes(chatWindowId(s)) }"
+          role="listitem"
+          data-testid="goal-chat-session"
+          :data-session-id="s.id"
+          :data-default="isDefaultSession(s) ? '1' : '0'"
+        >
+          <template v-if="chatRenamingSessionId === s.id">
+            <div class="goal-session-rename">
               <input
-                v-model="chatSearchInput"
-                class="chat-search-input"
+                v-model="chatRenameDraft"
+                class="goal-session-rename-input"
                 type="text"
-                data-testid="goal-chat-search-input"
-                placeholder="搜索对话内容"
-                aria-label="搜索对话内容"
-                @keydown.enter.prevent="applyChatSearch(true)"
+                data-testid="goal-chat-session-title-input"
+                :maxlength="SESSION_TITLE_MAX"
+                placeholder="输入会话标题（最多 120 字）"
+                aria-label="会话标题"
+                :disabled="chatRenameSaving"
+                @keydown.enter.prevent="saveRenameSession(s)"
+                @keydown.esc.prevent="cancelRenameSession"
               />
-              <span v-if="chatSearchQuery" class="chat-search-count" data-testid="goal-chat-search-count">{{ chatSearchCountText }}</span>
-              <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-prev" :disabled="!chatSearchMatches.length" @click="stepChatSearch(-1)">↑ 上一条</button>
-              <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-next" :disabled="!chatSearchMatches.length" @click="stepChatSearch(1)">↓ 下一条</button>
-              <button v-if="chatSearchInput || chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-clear" @click="clearChatSearch">清除</button>
+              <small class="muted" data-testid="goal-chat-session-title-count">{{ chatRenameDraft.trim().length }}/120</small>
+              <button type="button" class="small primary" data-testid="goal-chat-session-title-save" :disabled="chatRenameSaving || !chatRenameDraft.trim() || chatRenameDraft.trim().length > SESSION_TITLE_MAX" @click="saveRenameSession(s)">
+                {{ chatRenameSaving ? '保存中…' : '保存' }}
+              </button>
+              <button type="button" class="small" data-testid="goal-chat-session-title-cancel" :disabled="chatRenameSaving" @click="cancelRenameSession">取消</button>
+              <span v-if="chatRenameError" class="failure-box goal-session-rename-error" role="alert" data-testid="goal-chat-session-rename-error">{{ chatRenameError }}</span>
             </div>
-            <ul v-if="chatSearchQuery && chatSearchMatches.length" class="chat-search-results" data-testid="goal-chat-search-results">
-              <li v-for="(m, mi) in chatSearchMatches" :key="m.index" :class="{ active: mi === chatSearchCurrentIndex }">
-                <button type="button" class="chat-search-result" :data-testid="'goal-chat-search-result-' + mi" @click="jumpChatSearch(mi)">
-                  <span class="chat-search-result-meta">{{ chatWho(chatMessages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
-                  <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, chatSearchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
-                </button>
-              </li>
-            </ul>
-          </div>
-          <div v-if="chatToolsOpen && chatTools.length" class="chat-info chat-info-panel" data-testid="goal-chat-tools">
-            <div class="chat-info-head">
-              <span>可用工具（{{ chatTools.length }}） · 工具清单</span>
-              <button type="button" class="small" title="收起工具清单" @click="toggleChatPanel('tools')">收起</button>
-            </div>
-            <ToolList :tools="chatTools" />
-          </div>
-          <div v-if="chatPromptOpen && chatPrompt.trim()" :key="goal?.id" class="chat-info chat-info-panel" data-testid="goal-chat-system-prompt">
-            <div class="chat-info-head">
-              <span>系统提示词</span>
-              <button type="button" class="small" title="收起系统提示词" @click="toggleChatPanel('prompt')">收起</button>
-            </div>
-            <pre>{{ chatPrompt }}</pre>
-          </div>
-          <div v-if="chatCompressionOpen && (chatCompression || chatContext)" class="coord-compression chat-info-panel" data-testid="goal-chat-compression">
-            <div class="coord-compression-head">
-              <b>压缩情况</b>
-              <span
-                v-if="chatCompression"
-                class="coord-compression-status"
-                :class="[
-                  { compacted: chatCompression.compacted },
-                  'context-level-' + chatContextWarning.level,
-                ]"
-                :title="chatContextWarning.text || undefined"
-                data-testid="goal-chat-compression-status"
-              >{{ chatCompressionText }}</span>
-              <span v-else class="muted" data-testid="goal-chat-compression-status">暂无压缩信息</span>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="goal-session-main"
+              data-testid="goal-chat-session-open"
+              :title="'打开会话：' + sessionDisplayTitle(s)"
+              @click="openChatWindow(s)"
+              @dblclick="startRenameSession(s)"
+            >
+              <span class="goal-session-head">
+                <span class="goal-session-title" data-testid="goal-chat-session-title" @dblclick.stop="startRenameSession(s)">{{ sessionDisplayTitle(s) }}</span>
+                <span v-if="isDefaultSession(s)" class="goal-session-tag" data-testid="goal-chat-session-default">主会话</span>
+                <span v-if="sessionGenerating(s)" class="goal-session-tag goal-session-generating" data-testid="goal-chat-session-generating">生成中</span>
+              </span>
+              <span class="goal-session-meta">
+                <small class="muted" data-testid="goal-chat-session-count">{{ sessionMessageCount(s) }} 条消息</small>
+                <small v-if="sessionLastTime(s)" class="muted" data-testid="goal-chat-session-time">{{ sessionLastTime(s) }}</small>
+              </span>
+              <span v-if="sessionPreview(s)" class="goal-session-preview" data-testid="goal-chat-session-preview">{{ sessionPreview(s) }}</span>
+            </button>
+            <div class="goal-session-actions">
               <button
                 type="button"
                 class="small"
-                data-testid="goal-chat-compact-btn"
-                :disabled="chatCompacting || !chatContext"
-                title="把较早的消息压缩为摘要，保留最近若干条原文"
-                @click="confirmCompactCoordinatorContext"
-              >{{ chatCompacting ? '压缩中…' : '立即压缩' }}</button>
+                data-testid="goal-chat-rename-session"
+                :title="'重命名会话'"
+                @click="startRenameSession(s)"
+              >改名</button>
+              <button
+                v-if="!isDefaultSession(s)"
+                type="button"
+                class="small danger"
+                data-testid="goal-chat-delete-session"
+                :title="'删除会话'"
+                :disabled="chatDeletingSessionIds.includes(s.id)"
+                @click="deleteChatSession(s)"
+              >删除</button>
             </div>
-            <details
-              v-if="chatCompression && (chatCompression.compacted || chatCompressionSummary)"
-              class="coord-compression-details"
-              data-testid="goal-chat-compression-summary"
-            >
-              <summary>查看压缩摘要</summary>
-              <pre v-if="chatCompressionSummary" data-testid="goal-chat-compression-summary-text">{{ chatCompressionSummary }}</pre>
-              <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
-            </details>
-          </div>
-          <div ref="chatThreadRef" @scroll="trackChatScroll" class="thread goal-chat-thread" data-testid="goal-chat-thread">
-            <div v-if="chatHiddenCount" class="chat-load-earlier">
-              <button type="button" class="small" data-testid="goal-chat-load-earlier" @click="loadEarlierChat">加载更早 {{ chatLoadEarlierStep }} 条</button>
-            </div>
-            <div
-              v-if="chatLoading && !chatMessages.length && !chatNotices.length && !chatSending"
-              class="empty"
-              data-testid="goal-chat-loading"
-            >
-              加载中…
-            </div>
-            <div
-              v-else-if="chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
-              class="empty chat-load-error"
-              role="alert"
-              data-testid="goal-chat-load-error"
-            >
-              <span>加载失败：{{ chatLoadError }}</span>
-              <button class="small" data-testid="goal-chat-reload" :disabled="chatLoading" @click="reloadChat">
-                {{ chatLoading ? '加载中…' : '重新加载' }}
-              </button>
-            </div>
-            <div
-              v-else-if="!chatLoading && !chatLoadError && !chatMessages.length && !chatNotices.length && !chatSending"
-              class="empty"
-              data-testid="goal-chat-empty"
-            >
-              还没有对话。可以问：「现在进展如何？」「下一步准备做什么？」「为什么选择这个方向？」
-            </div>
-            <div v-if="chatAgentReady === false" class="agent-missing" data-testid="goal-chat-agent-missing">
-              {{ chatAgentMissingText }}
-            </div>
-            <template v-for="item in chatTimelineVisible" :key="item.key">
-              <div
-                v-if="item.kind === 'msg' && item.msg"
-                class="msg chat-cv"
-                :class="{
-                  me: item.msg.role === 'user',
-                  'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
-                  'chat-search-current': chatSearchCurrentMessageIndex === item.index,
-                }"
-                :data-chat-index="item.index"
-                data-testid="goal-chat-msg"
-              >
-                <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                  <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-                </div>
-                <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
-                  <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
-                    <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
-                    <div v-else-if="seg.type === 'text' && seg.text" class="bubble-wrap">
-                      <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
-                      <div class="bubble" v-html="renderMd(seg.text)" />
-                    </div>
-                    <div v-else-if="seg.type === 'tool'" class="tool-row">
-                      <div class="tool-card" :class="{ warn: seg.ok === false }" data-testid="goal-chat-tool">
-                        <span class="tool-ico">⚙</span>
-                        <b>{{ chatToolName(seg.name || '') }}</b>
-                        <time class="seg-time" :datetime="seg.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(seg.created_at || item.msg.created_at) || '时间未知' }}</time>
-                        <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ seg.purpose }}</span>
-                        <span class="tool-summary">{{ seg.summary }}</span>
-                        <ul v-if="seg.name === 'ask_user' && askQuestions(seg).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                          <li v-for="(q, qi) in askQuestions(seg)" :key="qi">
-                            <b>{{ q.question }}</b>
-                            <span v-if="q.options && q.options.length" class="muted">
-                              （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
-                            </span>
-                          </li>
-                        </ul>
-                        <button
-                          v-if="toolSubagentId(seg) !== null"
-                          type="button"
-                          class="small subagent-open-btn"
-                          data-testid="goal-chat-subagent-open"
-                          @click="openSubagent(toolSubagentId(seg))"
-                        >查看子 Agent #{{ toolSubagentId(seg) }}</button>
-                        <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                          <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
-                            <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
-                            <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
-                          </li>
-                        </ul>
-                        <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
-                          <summary>参数与输出</summary>
-                          <div v-if="toolArgsJson(seg)" class="tool-detail-block">
-                            <small>参数</small>
-                            <pre>{{ toolArgsJson(seg) }}</pre>
-                          </div>
-                          <div v-if="seg.output" class="tool-detail-block">
-                            <small>输出</small>
-                            <pre>{{ seg.output }}</pre>
-                          </div>
-                        </details>
-                      </div>
-                    </div>
-                  </template>
-                </template>
-                <template v-else>
-                  <ReasoningBlock v-if="item.msg.role === 'assistant' && item.msg.reasoning" :text="item.msg.reasoning" :time="item.msg.created_at" />
-                  <div v-for="(t, ti) in item.msg.tools || []" :key="ti" class="tool-row">
-                    <div class="tool-card" :class="{ warn: t.ok === false }" data-testid="goal-chat-tool">
-                      <span class="tool-ico">⚙</span>
-                      <b>{{ chatToolName(t.name) }}</b>
-                      <time class="seg-time" :datetime="t.created_at || item.msg.created_at || undefined" data-testid="goal-chat-tool-time">{{ fmtDateTime(t.created_at || item.msg.created_at) || '时间未知' }}</time>
-                      <span v-if="t.purpose" class="tool-purpose" data-testid="goal-chat-tool-purpose">{{ t.purpose }}</span>
-                      <span class="tool-summary">{{ t.summary }}</span>
-                      <ul v-if="t.name === 'ask_user' && askQuestions(t).length" class="chat-ask-questions" data-testid="goal-chat-ask-questions">
-                        <li v-for="(q, qi) in askQuestions(t)" :key="qi">
-                          <b>{{ q.question }}</b>
-                          <span v-if="q.options && q.options.length" class="muted">
-                            （可选：{{ q.options.map((o: any) => typeof o === 'string' ? o : o.label).join(' / ') }}）
-                          </span>
-                        </li>
-                      </ul>
-                      <button
-                        v-if="toolSubagentId(t) !== null"
-                        type="button"
-                        class="small subagent-open-btn"
-                        data-testid="goal-chat-subagent-open"
-                        @click="openSubagent(toolSubagentId(t))"
-                      >查看子 Agent #{{ toolSubagentId(t) }}</button>
-                      <ul v-if="subagentItemsOfTool(t).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                        <li v-for="s in subagentItemsOfTool(t)" :key="s.id">
-                          <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
-                          <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
-                        </li>
-                      </ul>
-                      <details v-if="toolArgsJson(t) || t.output" class="tool-details" data-testid="goal-chat-tool-details">
-                        <summary>参数与输出</summary>
-                        <div v-if="toolArgsJson(t)" class="tool-detail-block">
-                          <small>参数</small>
-                          <pre>{{ toolArgsJson(t) }}</pre>
-                        </div>
-                        <div v-if="t.output" class="tool-detail-block">
-                          <small>输出</small>
-                          <pre>{{ t.output }}</pre>
-                        </div>
-                      </details>
-                    </div>
-                  </div>
-                  <div v-if="item.msg.role === 'assistant' && item.msg.content" class="bubble-wrap">
-                    <time class="seg-time" :datetime="item.msg.created_at || undefined" data-testid="goal-chat-content-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-                    <div class="bubble" v-html="renderMd(item.msg.content)" />
-                  </div>
-                  <template v-else-if="item.msg.role !== 'assistant'">
-                    <div v-if="isEditingMessage(item.msg)" class="msg-edit">
-                      <textarea
-                        v-model="editText"
-                        class="msg-edit-input"
-                        data-testid="goal-chat-edit-input"
-                        rows="3"
-                        placeholder="修改后保存并重新发送…"
-                        :disabled="editSaving"
-                        aria-label="编辑消息内容"
-                      />
-                      <p v-if="editError" class="failure-box msg-edit-error" role="alert" data-testid="goal-chat-edit-error">{{ editError }}</p>
-                      <div class="msg-edit-actions">
-                        <button
-                          type="button"
-                          class="small primary"
-                          data-testid="goal-chat-edit-save"
-                          :disabled="!editText.trim() || editSaving"
-                          @click="saveEditMessage"
-                        >{{ editSaving ? '发送中…' : '保存并重新发送' }}</button>
-                        <button
-                          type="button"
-                          class="small"
-                          data-testid="goal-chat-edit-cancel"
-                          :disabled="editSaving"
-                          @click="cancelEditMessage"
-                        >取消</button>
-                      </div>
-                    </div>
-                    <div v-else-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
-                  </template>
-                </template>
-                <div class="msg-actions">
-                  <button
-                    type="button"
-                    class="msg-action-btn"
-                    data-testid="goal-chat-llm-info"
-                    aria-label="查看 LLM 请求"
-                    title="查看这条消息对应的 LLM 请求"
-                    @click="openMessageLlmRequests(item.msg)"
-                  >ℹ</button>
-                  <button
-                    v-if="canEditMessage(item.msg)"
-                    type="button"
-                    class="msg-action-btn msg-edit-btn"
-                    data-testid="goal-chat-edit"
-                    aria-label="编辑并重新发送"
-                    title="编辑这条消息并重新发送"
-                    @click="startEditMessage(item.msg)"
-                  >✎</button>
-                </div>
-              </div>
-              <div v-else-if="item.kind === 'event' && item.event" class="chat-event chat-cv" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
-                <div class="chat-event-head">
-                  <span class="chat-event-tag">平台事件</span>
-                  <span class="chat-event-status" data-testid="goal-chat-event-status">{{ item.event.state || '未知' }}</span>
-                  <time v-if="item.event.created_at" :datetime="item.event.created_at">{{ fmtDateTime(item.event.created_at) }}</time>
-                </div>
-                <div class="chat-event-text">{{ item.event.text }}</div>
-              </div>
-            </template>
-            <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
-              <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
-              <span class="chat-note-text">{{ note.text }}</span>
-            </div>
-            <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
-              <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time>
-                <button
-                  type="button"
-                  class="msg-action-btn streaming-llm-info"
-                  data-testid="goal-chat-streaming-llm-info"
-                  aria-label="查看本次请求的 LLM 请求"
-                  title="查看本次请求的 LLM 请求"
-                  @click="openStreamingLlmRequests"
-                >ℹ 查看本次请求</button>
-              </div>
-              <template v-for="(seg, si) in chatStreamSegments" :key="streamSegKey(seg, si)">
-                <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
-                <div v-else-if="seg.type === 'text'" class="bubble-wrap">
-                  <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-                  <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
-                </div>
-                <div v-else-if="seg.type === 'tool'" class="tool-row">
-                  <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
-                    <span class="tool-ico">⚙</span>
-                    <b>{{ chatToolName(seg.name || '') }}</b>
-                    <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-tool-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-                    <span v-if="seg.purpose" class="tool-purpose" data-testid="goal-chat-stream-tool-purpose">{{ seg.purpose }}</span>
-                    <span class="tool-summary">{{ seg.summary || seg.argsText || '调用中…' }}</span>
-                    <button
-                      v-if="toolSubagentId(seg) !== null"
-                      type="button"
-                      class="small subagent-open-btn"
-                      data-testid="goal-chat-subagent-open"
-                      @click="openSubagent(toolSubagentId(seg))"
-                    >查看子 Agent #{{ toolSubagentId(seg) }}</button>
-                    <ul v-if="subagentItemsOfTool(seg).length" class="subagent-tool-list" data-testid="goal-chat-subagent-list">
-                      <li v-for="s in subagentItemsOfTool(seg)" :key="s.id">
-                        <button type="button" class="link small" data-testid="goal-chat-subagent-link" @click="openSubagent(s.id)">#{{ s.id }} {{ s.title || '子 Agent' }}</button>
-                        <span v-if="s.status" class="muted">（{{ subagentStatusText(s.status) }}）</span>
-                      </li>
-                    </ul>
-                    <details v-if="toolArgsJson(seg) || seg.output" class="tool-details" data-testid="goal-chat-tool-details">
-                      <summary>参数与输出</summary>
-                      <div v-if="toolArgsJson(seg)" class="tool-detail-block">
-                        <small>参数</small>
-                        <pre>{{ toolArgsJson(seg) }}</pre>
-                      </div>
-                      <div v-if="seg.output" class="tool-detail-block">
-                        <small>输出</small>
-                        <pre>{{ seg.output }}</pre>
-                      </div>
-                    </details>
-                  </div>
-                </div>
-              </template>
-              <div v-if="!chatStreamSegments.length" class="bubble streaming thinking"><span class="dot-pulse" />正在思考…</div>
-            </div>
-            <!-- 排队中的用户消息：始终位于所有历史消息与流式块之后，紧贴输入框上方的对话最底部 -->
-            <div v-if="chatQueuedMessages.length" class="goal-chat-queued-list" data-testid="goal-chat-queued-list">
-              <div
-                v-for="item in chatQueuedMessages"
-                :key="item.key"
-                class="turn-queued"
-                :class="{
-                  'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
-                  'chat-search-current': chatSearchCurrentMessageIndex === item.index,
-                }"
-                :data-chat-index="item.index"
-                data-testid="goal-chat-msg"
-              >
-                <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
-                  <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
-                </div>
-                <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
-              </div>
-            </div>
-          </div>
-          <button v-if="!followChat" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
-          <div
-            v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
-            class="failure-box chat-refresh-error"
-            role="alert"
-            data-testid="goal-chat-refresh-error"
-            style="margin-top: 8px"
-          >
-            <span>对话刷新失败：{{ chatLoadError }}</span>
-            <button class="small" data-testid="goal-chat-refresh-reload" :disabled="chatLoading" @click="reloadChat">
-              {{ chatLoading ? '加载中…' : '重新加载' }}
-            </button>
-          </div>
-          <div v-if="chatError" class="failure-box" role="alert" data-testid="goal-chat-error" style="margin-top: 8px">{{ chatError }}</div>
-          <div v-if="editError && editSaving === false && editingMsgId === null" class="failure-box" role="alert" data-testid="goal-chat-edit-error" style="margin-top: 8px">{{ editError }}</div>
-          <div v-if="chatCompactError" class="failure-box" role="alert" data-testid="goal-compact-error" style="margin-top: 8px">{{ chatCompactError }}</div>
-          <div v-if="chatExportError" class="failure-box" role="alert" data-testid="goal-chat-export-error" style="margin-top: 8px">{{ chatExportError }}</div>
-          <div v-if="chatContext" class="coord-metrics" data-testid="goal-chat-metrics">
-            <ContextMeter
-              :usage="chatContext"
-              :collapsed="!chatContextOpen"
-              :compacting="chatCompacting"
-              confirm-compact
-              compact-test-id="context-compact-btn"
-              @compact="compactCoordinatorContext"
-              @toggle="chatContextOpen = !chatContextOpen"
-            />
-          </div>
-          <div v-if="goal.mine && chatQuestion && !chatQuestionOpen" class="pending-q-banner" data-testid="goal-chat-pending-question">
-            <span v-if="chatQuestion.questions.length > 1">❝ 协调者有 {{ chatQuestion.questions.length }} 个待回答的问题：{{ chatQuestion.questions[0].question }} 等</span>
-            <span v-else>❝ 协调者有一个待回答的问题：{{ chatQuestion.questions[0].question }}</span>
-            <button class="small" data-testid="goal-chat-question-reopen" @click="chatQuestionOpen = true">回答</button>
-          </div>
-          <div v-if="goal.mine" class="composer" style="margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px">
-            <textarea
-              v-model="chatInput"
-              data-testid="goal-chat-input"
-              rows="2"
-              placeholder="向协调者询问最新进展，例如：现在进展如何？（生成中可继续发送，消息会在下一次模型请求前带上；Enter 发送 / Shift+Enter 换行）"
-              @keydown="onChatKeydown"
-            />
-            <div class="between" style="margin-top: 6px">
-              <small class="muted">每轮都会读取目标最新状态；对话记录按目标保存。</small>
-              <button v-if="chatSending" class="danger small" data-testid="goal-chat-stop" :disabled="chatStopping" @click="openStopDialog">
-                {{ chatStopping ? '停止中…' : '停止' }}
-              </button>
-              <button class="small" data-testid="goal-chat-send" :disabled="!chatInput.trim()" @click="sendChat">
-                {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
-              </button>
-            </div>
-          </div>
-          <p v-else class="muted" style="margin-top: 8px">仅项目创建者可以与协调者对话。</p>
+          </template>
         </div>
-      </FloatingWindow>
+      </div>
+      <template v-for="w in chatWindows" :key="w.key">
+        <FloatingWindow
+          :id="w.id"
+          :title="w.title"
+          icon="◉"
+          :min-width="520"
+          :min-height="420"
+        >
+          <template #header-actions>
+            <div class="chat-header-actions">
+              <button
+                v-if="!w.isDefault"
+                type="button"
+                class="small chat-header-btn"
+                data-testid="goal-chat-header-rename"
+                title="重命名当前会话"
+                @click="startRenameSession(w.session)"
+              >改名</button>
+              <button
+                v-if="!w.isDefault"
+                type="button"
+                class="small chat-header-btn chat-header-danger"
+                data-testid="goal-chat-header-delete"
+                :disabled="chatDeletingSessionIds.includes(w.session.id)"
+                title="删除当前会话"
+                @click="deleteChatSession(w.session)"
+              >删除</button>
+              <div :id="chatHeaderTargetId(w.id)" class="goal-chat-header-slot" />
+            </div>
+          </template>
+          <CoordinatorChatPanel
+            v-if="chatPanelKey(w.id)"
+            :key="w.key"
+            :ref="(el) => setChatPanelRef(w.id, el)"
+            :data-session-id="w.session.id"
+            :goal-id="goal.id"
+            :session-id="w.isDefault ? 0 : w.session.id"
+            :project-id="goal.project_id"
+            :session-title="w.title"
+            :is-default="w.isDefault"
+            :goal-mine="goal.mine"
+            :header-target-id="chatHeaderTargetId(w.id)"
+            :win-key="w.id + '@' + goal.id"
+            :restore-seq="chatRestoreSeq(w.id)"
+            :refresh-seq="chatRefreshSeq(w.id)"
+            @open-subagent="openSubagent"
+            @refresh-subagents="onChatRefreshSubagents"
+            @question-open="onChatQuestionOpen(w.id)"
+            @activity="onChatActivity"
+            @generating="(gen) => onChatGenerating(w.id, gen)"
+          />
+        </FloatingWindow>
+      </template>
       <div class="research-content">
       <div class="row tabs">
         <button
@@ -1339,57 +986,6 @@
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
     <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
 
-    <!-- Question Tool 弹窗：协调者调用 ask_user 时结束本轮并等待用户回答 -->
-    <el-dialog
-      v-model="chatQuestionOpen"
-      title="协调者提问（Question Tool）"
-      class="q-dialog"
-      width="min(480px, 94vw)"
-      :close-on-click-modal="false"
-      :show-close="false"
-      data-testid="goal-chat-question-dialog"
-    >
-      <template v-if="chatQuestion">
-        <p v-if="chatQuestion.purpose" class="q-purpose" data-testid="goal-chat-question-purpose">提问目的：{{ chatQuestion.purpose }}</p>
-        <div v-for="(item, qi) in chatQuestion.questions" :key="qi" class="q-item" :data-testid="'goal-chat-question-item-' + qi">
-          <p class="q-text" :data-testid="qi === 0 ? 'goal-chat-question-text' : 'goal-chat-question-text-' + qi">
-            <span v-if="chatQuestion.questions.length > 1" class="q-index">{{ qi + 1 }}.</span>{{ item.question }}
-          </p>
-          <div v-if="item.options.length" class="q-options">
-            <button
-              v-for="(o, oi) in item.options"
-              :key="oi"
-              type="button"
-              class="q-option"
-              :class="{ selected: chatQuestionAnswers[qi] === o.label }"
-              :data-testid="`goal-chat-question-option-${qi}-${oi}`"
-              :disabled="chatQuestionSubmitting"
-              @click="pickChatQuestionOption(qi, o.label)"
-            >
-              <b>{{ o.label }}</b>
-              <small v-if="o.description">{{ o.description }}</small>
-            </button>
-          </div>
-          <label style="margin-top: 6px">
-            {{ item.options.length ? '或者直接输入回答' : '你的回答' }}
-            <textarea
-              v-model="chatQuestionAnswers[qi]"
-              rows="2"
-              :data-testid="qi === 0 ? 'goal-chat-question-answer' : `goal-chat-question-answer-${qi}`"
-              placeholder="输入你的回答…（Ctrl+Enter 提交）"
-              :disabled="chatQuestionSubmitting"
-              @keydown.ctrl.enter.prevent="submitChatQuestion()"
-            />
-          </label>
-        </div>
-        <small v-if="chatQuestion.questions.length > 1" class="muted" data-testid="goal-chat-question-hint">共 {{ chatQuestion.questions.length }} 个问题，全部回答后一起提交给协调者。</small>
-        <div class="between">
-          <button type="button" class="small" data-testid="goal-chat-question-later" @click="chatQuestionOpen = false">稍后回答</button>
-          <button type="button" class="small" data-testid="goal-chat-question-submit" :disabled="chatQuestionSubmitting || !chatQuestionAllAnswered" @click="submitChatQuestion()">提交回答</button>
-        </div>
-      </template>
-    </el-dialog>
-
     <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
       <p class="muted" style="margin-top: 0">
         约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。留空保存即清除约束限制（表示不设置）。
@@ -1417,36 +1013,6 @@
       </div>
     </el-dialog>
 
-    <LlmRequestDialog
-      v-model="llmDialogOpen"
-      :title="llmDialogTitle"
-      :loading="llmDialogLoading"
-      :error="llmDialogError"
-      :requests="llmDialogRequests"
-      :live="llmDialogLive"
-      :empty-text="llmDialogEmptyText"
-    />
-
-    <el-dialog v-model="stopOpen" title="停止协调者本轮执行" width="min(520px, 96vw)">
-    <p class="muted">
-      停止后本轮不再继续调用模型或工具；原因会记录下来，协调者下一轮回复时会据此判断是否需要重新派活。
-    </p>
-    <label>
-      停止原因
-      <select v-model="stopCode" data-testid="stop-reason-select">
-        <option v-for="r in STOP_REASONS" :key="r.code" :value="r.code">{{ r.label }}</option>
-      </select>
-    </label>
-    <label style="margin-top: 8px">
-      {{ stopCode === 'other' ? '请填写停止原因（必填）' : '补充说明（选填）' }}
-      <textarea v-model="stopNote" rows="3" data-testid="stop-reason-note" placeholder="例如：先停一下，我要核对训练数据" />
-    </label>
-    <p v-if="stopError" class="failure-box" role="alert" data-testid="stop-error">{{ stopError }}</p>
-    <div class="row" style="justify-content: flex-end">
-      <button type="button" class="small" data-testid="stop-cancel" @click="stopOpen = false">取消</button>
-      <button type="button" class="danger" data-testid="stop-confirm" :disabled="stopBusy" @click="confirmStop">确认停止</button>
-    </div>
-  </el-dialog>
   <el-dialog v-model="baselineOpen" :title="'项目基线 · ' + goal.project_name" width="min(520px, 96vw)">
       <p class="report-lead">项目基线是实验关系图谱的根节点，代表尚未做任何优化时的初始方案。</p>
       <p v-if="!hasBaseline" class="muted" data-testid="goal-no-baseline">尚无基线实验</p>
@@ -1475,9 +1041,8 @@ import 'element-plus/theme-chalk/el-dropdown-menu.css'
 import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import MarkdownIt from 'markdown-it'
-import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import { api, interveneGoal } from '../api/client'
+import type { AgentPlan, ChatMessage, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import FloatingWindow from '../components/FloatingWindow.vue'
@@ -1485,7 +1050,6 @@ import SubagentDialog from '../components/SubagentDialog.vue'
 import GoalEditDialog from '../components/GoalEditDialog.vue'
 import GraphView from '../components/GraphView.vue'
 import DirectorChatPanel from '../components/DirectorChatPanel.vue'
-import LlmRequestDialog from '../components/LlmRequestDialog.vue'
 
 import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
@@ -1498,13 +1062,7 @@ import { useWindowsStore } from '../stores/windows'
 import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
-import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass, summaryMetaText } from '../utils/format'
-import { toolLabel } from '../utils/toolLabels'
-import { parseAskPayload, parseAskQuestions } from '../utils/question'
-import { resolveContextWarning } from '../utils/contextWarning'
-import { splitHighlight } from '../utils/chatSearch'
-import { useChatSearch } from '../utils/useChatSearch'
-import { downloadTextFile } from '../utils/download'
+import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
 import {
   isSubagentActive,
   sortSubagents,
@@ -1513,9 +1071,8 @@ import {
   subagentStatusClass,
   subagentStatusLabel,
 } from '../utils/subagent'
-import ContextMeter from '../components/ContextMeter.vue'
-import ReasoningBlock from '../components/ReasoningBlock.vue'
 import ToolList from '../components/ToolList.vue'
+import CoordinatorChatPanel from '../components/CoordinatorChatPanel.vue'
 import {
   conditionActualFromMetrics,
   conditionChipClass,
@@ -1737,10 +1294,6 @@ function openSubagent(id: number | null | undefined) {
   subagentOpen.value = true
 }
 
-function subagentStatusText(status?: string | null): string {
-  return subagentStatusLabel(status, '')
-}
-
 /* ---------- 目标详情页：子 Agent 列表面板 ---------- */
 
 const SUBAGENT_LIST_LIMIT = 20
@@ -1819,131 +1372,6 @@ async function loadSubagentList(silent = false) {
   }
 }
 
-function posIntId(value: any): number | null {
-  const n = Number(value)
-  return Number.isInteger(n) && n > 0 ? n : null
-}
-
-function tryParseJsonText(text: string): any {
-  const s = String(text || '').trim()
-  if (!s) return null
-  try {
-    return JSON.parse(s)
-  } catch {
-    /* 尝试截取其中一段 JSON 对象 */
-  }
-  const start = s.indexOf('{')
-  const end = s.lastIndexOf('}')
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(s.slice(start, end + 1))
-    } catch {
-      return null
-    }
-  }
-  return null
-}
-
-function extractSubagentId(obj: any): number | null {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
-  const direct = [
-    obj.subagent_id,
-    obj.subagentId,
-    obj?.subagent?.id,
-    obj?.result?.subagent_id,
-    obj?.result?.id,
-    obj?.data?.subagent_id,
-    obj?.data?.id,
-  ]
-  for (const v of direct) {
-    const n = posIntId(v)
-    if (n !== null) return n
-  }
-  // 形如 { id, title, status } 的子 Agent 对象
-  if (obj.id !== undefined && ('title' in obj || 'objective' in obj || 'mode' in obj || 'status' in obj)) {
-    const n = posIntId(obj.id)
-    if (n !== null) return n
-  }
-  return null
-}
-
-/** 从工具结果文本 / JSON 中解析 subagent_id（兼容 "subagent_id": N 与 "id": N） */
-function parseSubagentIdFromText(text: any): number | null {
-  if (text === null || text === undefined) return null
-  const s = typeof text === 'string' ? text : (() => {
-    try {
-      return JSON.stringify(text)
-    } catch {
-      return String(text)
-    }
-  })()
-  if (!s || !s.trim()) return null
-  const parsed = tryParseJsonText(s)
-  const fromObj = extractSubagentId(parsed)
-  if (fromObj !== null) return fromObj
-  const m1 = s.match(/"subagent_id"\s*:\s*"?(\d+)"?/i)
-  if (m1) return posIntId(m1[1])
-  const m2 = s.match(/(?:^|[\s,{])"id"\s*:\s*"?(\d+)"?/)
-  if (m2) return posIntId(m2[1])
-  const m3 = s.match(/subagent[_\s-]*id\s*[:=#]\s*(\d+)/i)
-  if (m3) return posIntId(m3[1])
-  return null
-}
-
-function parseSubagentIdFromArgs(tool: any): number | null {
-  const args = tool?.args
-  if (args && typeof args === 'object') {
-    for (const v of [args.subagent_id, args.subagentId, args.id]) {
-      const n = posIntId(v)
-      if (n !== null) return n
-    }
-  }
-  if (typeof tool?.argsText === 'string' && tool.argsText.trim()) {
-    const parsed = tryParseJsonText(tool.argsText)
-    if (parsed && typeof parsed === 'object') {
-      for (const v of [parsed.subagent_id, parsed.subagentId, parsed.id]) {
-        const n = posIntId(v)
-        if (n !== null) return n
-      }
-    }
-    return parseSubagentIdFromText(tool.argsText)
-  }
-  return null
-}
-
-/** spawn_subagent / get_subagent 工具卡片对应的子 Agent id；解析不到返回 null（不显示入口） */
-function toolSubagentId(tool: any): number | null {
-  const name = String(tool?.name || '')
-  if (name !== 'spawn_subagent' && name !== 'get_subagent') return null
-  return (
-    parseSubagentIdFromText(tool?.output) ??
-    parseSubagentIdFromText(tool?.summary) ??
-    parseSubagentIdFromArgs(tool)
-  )
-}
-
-interface SubagentLinkItem {
-  id: number
-  title: string
-  status: string
-}
-
-/** list_subagents 工具结果中的子 Agent 列表（结果 JSON 含 items 时渲染可点击入口） */
-function subagentItemsOfTool(tool: any): SubagentLinkItem[] {
-  if (String(tool?.name || '') !== 'list_subagents') return []
-  const raw = tool?.output ?? tool?.summary ?? ''
-  const parsed = typeof raw === 'string' ? tryParseJsonText(raw) : raw
-  const list = Array.isArray(parsed?.items) ? parsed.items : Array.isArray(parsed) ? parsed : []
-  const out: SubagentLinkItem[] = []
-  for (const it of list) {
-    if (!it || typeof it !== 'object') continue
-    const id = posIntId(it.id ?? it.subagent_id)
-    if (id === null) continue
-    out.push({ id, title: String(it.title || ''), status: String(it.status || '') })
-  }
-  return out
-}
-
 const canArchive = computed(() => {
   const g = goal.value
   return !!g && !g.archived && ['已终止', '已达成', '受阻'].includes(g.state)
@@ -2003,25 +1431,6 @@ const tabs = [
   { key: 'report', label: '研究报告' },
 ]
 
-interface ChatTool {
-  id: string
-  name: string
-  argsText: string
-  status: 'running' | 'ok' | 'warn'
-  summary: string
-  purpose?: string
-  args?: any
-  output?: string
-  created_at?: string | null
-}
-
-interface StreamChatSegment extends ChatSegment {
-  argsText?: string
-  status?: 'running' | 'ok' | 'warn'
-}
-const md = MarkdownIt({ html: false, breaks: true })
-const chatPrompt = ref('')
-const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
 const AUDIT_PAGE = 20
 const auditEvents = ref<any[]>([])
 const auditTotal = ref(0)
@@ -2083,571 +1492,6 @@ async function loadAudit(reset = false, delta = 0) {
     if (seq === auditSeq) auditLoading.value = false
   }
 }
-const chatContext = ref<ContextUsage | null>(null)
-const chatCompression = ref<ChatCompression | null>(null)
-const chatCompressionSummary = computed(() => String(chatCompression.value?.summary || '').trim())
-const chatCompressionText = computed(() => {
-  const c = chatCompression.value
-  if (!c) return ''
-  const kept = Number(c.kept_messages || 0)
-  const total = Number(c.total_messages || 0)
-  if (c.compacted) {
-    const dropped = Number(c.dropped_messages || 0)
-    const summaryTokens = Number(c.summary_tokens || 0)
-    return `已压缩：精简 ${dropped} 条，保留 ${kept} 条，摘要 ${summaryTokens} tokens（共 ${total} 条）`
-  }
-  return `未压缩：保留全部 ${kept} 条消息（共 ${total} 条）`
-})
-// 与 ContextMeter 同源：接近/达到阈值时给「压缩情况」状态同样风格的配色，不重复堆叠提示文案
-const chatContextWarning = computed(() => resolveContextWarning(chatContext.value))
-const chatMessages = ref<ChatMessage[]>([])
-/** 协调者对话中展示的平台事件、排队/处理中计数与 Agent 可用状态（由 coordinator/messages 返回） */
-const chatNotices = ref<CoordinatorNotice[]>([])
-const chatNoticePending = ref(0)
-const chatNoticeProcessing = ref(0)
-const chatAgentReady = ref<boolean | null>(null)
-
-/** 将后端时间字符串解析为毫秒时间戳；无法解析时返回 Infinity（排序时放到末尾） */
-function chatTimeMs(value?: string | null): number {
-  const text = String(value ?? '').trim()
-  if (!text) return Number.POSITIVE_INFINITY
-  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(text)
-  let t = Number.NaN
-  if (m) {
-    const ms = Number(((m[7] || '').padEnd(3, '0').slice(0, 3)) || 0)
-    t = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0), ms).getTime()
-  } else {
-    t = Date.parse(text)
-  }
-  return Number.isNaN(t) ? Number.POSITIVE_INFINITY : t
-}
-
-type ChatTimelineEntry =
-  | { kind: 'msg'; key: string; ts: number; msg: ChatMessage; index: number }
-  | { kind: 'event'; key: string; ts: number; event: CoordinatorNotice }
-
-/** 对话消息与平台事件按时间升序合并展示；无法解析时间的条目排在末尾，同时间保持原有相对顺序。排队中的用户消息不进入时间线，统一放在底部排队区 */
-const chatTimeline = computed<ChatTimelineEntry[]>(() => {
-  const items: { entry: ChatTimelineEntry; idx: number }[] = []
-  chatMessages.value.forEach((m, i) => {
-    // 尚未发送的排队消息固定显示在对话框最底部（流式块之后），不参与历史时间排序
-    if (msgQueued(m)) return
-    items.push({
-      entry: { kind: 'msg', key: 'msg-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m, index: i },
-      idx: items.length,
-    })
-  })
-  chatNotices.value.forEach((e, i) => {
-    items.push({
-      entry: { kind: 'event', key: 'event-' + (e.id ?? 'local-' + i), ts: chatTimeMs(e.created_at), event: e },
-      idx: items.length,
-    })
-  })
-  items.sort((a, b) => {
-    if (a.entry.ts === b.entry.ts) return a.idx - b.idx
-    if (a.entry.ts === Number.POSITIVE_INFINITY) return 1
-    if (b.entry.ts === Number.POSITIVE_INFINITY) return -1
-    return a.entry.ts - b.entry.ts
-  })
-  return items.map((x) => x.entry)
-})
-
-type ChatMsgTimelineEntry = Extract<ChatTimelineEntry, { kind: 'msg' }>
-
-/** 排队中的用户消息：统一显示在对话最底部（所有历史消息与流式块之后），多条按创建时间升序 */
-const chatQueuedMessages = computed<ChatMsgTimelineEntry[]>(() => {
-  const items: { entry: ChatMsgTimelineEntry; idx: number }[] = []
-  chatMessages.value.forEach((m, i) => {
-    if (!msgQueued(m)) return
-    items.push({
-      entry: { kind: 'msg', key: 'queued-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m, index: i },
-      idx: i,
-    })
-  })
-  items.sort((a, b) => {
-    if (a.entry.ts === b.entry.ts) return a.idx - b.idx
-    if (a.entry.ts === Number.POSITIVE_INFINITY) return 1
-    if (b.entry.ts === Number.POSITIVE_INFINITY) return -1
-    return a.entry.ts - b.entry.ts
-  })
-  return items.map((x) => x.entry)
-})
-
-/** 协调者对话消息的角色标签；平台定时自检以 user 角色落库，单独显示为「平台自检」 */
-function chatWho(msg: ChatMessage): string {
-  if (msg.role === 'user') {
-    return String(msg.content || '').includes('【平台自检】') ? '平台自检' : '我'
-  }
-  if (msg.role === 'compaction') return '上下文压缩'
-  if (msg.role === 'feedback') return '实验反馈'
-  return '◉ 协调者'
-}
-
-/** 平台事件状态对应的样式类（排队中/处理中/已回复/已合并/仅记录/未完成用颜色区分） */
-function noticeStateClass(state?: string | null): string {
-  const s = String(state || '')
-  if (s === '排队中') return 'event-queued'
-  if (s === '处理中') return 'event-processing'
-  if (s === '已回复') return 'event-replied'
-  if (s === '已合并') return 'event-merged'
-  if (s === '仅记录') return 'event-recorded'
-  if (s === '未完成') return 'event-unfinished'
-  return 'event-other'
-}
-
-const chatAgentMissingText = computed(() =>
-  chatNoticePending.value > 0
-    ? `当前账号未配置 Agent 模型，平台事件已排队（${chatNoticePending.value} 条），协调者暂无法处理。`
-    : '当前账号未配置 Agent 模型，协调者暂无法回复。',
-)
-
-const chatInput = ref('')
-const chatSending = ref(false)
-const chatStopping = ref(false)
-const stopOpen = ref(false)
-const stopCode = ref('direction')
-const stopNote = ref('')
-const stopError = ref('')
-const stopBusy = ref(false)
-const STOP_REASONS = [
-  { code: 'direction', label: '方向需要调整，先停下来' },
-  { code: 'offtrack', label: '当前思路跑偏了' },
-  { code: 'manual', label: '我要先自己检查代码 / 数据' },
-  { code: 'resource', label: '训练机或 GPU 资源冲突' },
-  { code: 'config', label: '正在改配置或数据，先别继续' },
-  { code: 'just_ask', label: '只是提问，不需要派发实验' },
-  { code: 'other', label: '其他原因（自定义）' },
-]
-const chatStreamSegments = ref<StreamChatSegment[]>([])
-const chatStreamStartedAt = ref('')
-const chatError = ref('')
-/** 手动压缩协调者上下文的状态与错误提示 */
-const chatCompacting = ref(false)
-const chatCompactError = ref('')
-/** 对话导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响消息 */
-const chatExporting = ref(false)
-const chatExportError = ref('')
-const canExportChat = computed(
-  () => !!goal.value?.id && chatMessages.value.length > 0 && !chatLoading.value && !chatSending.value && !chatExporting.value,
-)
-const chatExportTitle = computed(() => {
-  if (chatExporting.value) return '正在导出对话…'
-  if (!chatMessages.value.length) return '暂无可导出的对话'
-  if (chatSending.value) return '生成中暂不能导出，请稍后再试'
-  if (chatLoading.value) return '对话加载中…'
-  return '导出对话为 Markdown 文件'
-})
-/** 当前滚动压缩摘要的查看状态：每次打开重新拉取，失败可重试，切换目标时重置 */
-const chatSummaryOpen = ref(false)
-const chatSummaryLoading = ref(false)
-const chatSummaryError = ref('')
-const chatSummary = ref<ChatSummaryInfo | null>(null)
-const chatSummaryMeta = computed(() => summaryMetaText(chatSummary.value))
-let chatSummarySeq = 0
-
-/** 拉取当前目标的协调者滚动摘要；seq/目标校验确保过期响应被忽略 */
-async function loadChatSummary() {
-  const gid = goal.value?.id
-  const seq = ++chatSummarySeq
-  if (!gid) {
-    chatSummaryLoading.value = false
-    chatSummaryError.value = ''
-    chatSummary.value = null
-    return
-  }
-  chatSummaryLoading.value = true
-  chatSummaryError.value = ''
-  try {
-    const res = await getCoordinatorSummary(gid)
-    if (seq !== chatSummarySeq || goal.value?.id !== gid) return
-    chatSummary.value = res && typeof res === 'object' ? res : null
-  } catch (e) {
-    if (seq !== chatSummarySeq || goal.value?.id !== gid) return
-    chatSummaryError.value = errText(e)
-  } finally {
-    if (seq === chatSummarySeq) chatSummaryLoading.value = false
-  }
-}
-
-/** 打开时拉取摘要；收起时使在飞请求失效，下次打开重新拉取 */
-function toggleChatSummary() {
-  if (chatSummaryOpen.value) {
-    chatSummaryOpen.value = false
-    chatSummarySeq += 1
-    chatSummaryLoading.value = false
-    chatSummaryError.value = ''
-    return
-  }
-  chatSummaryOpen.value = true
-  chatSummary.value = null
-  chatSummaryError.value = ''
-  void loadChatSummary()
-}
-
-function retryChatSummary() {
-  void loadChatSummary()
-}
-
-/* ---------- 消息 / 流式气泡对应的 LLM 请求记录弹窗 ---------- */
-
-interface LlmRequestsQuery {
-  messageId?: number
-  latest?: boolean
-  kind?: string
-}
-
-const llmDialogOpen = ref(false)
-const llmDialogTitle = ref('LLM 请求')
-const llmDialogLoading = ref(false)
-const llmDialogError = ref('')
-const llmDialogRequests = ref<LlmRequestLog[]>([])
-const llmDialogLive = ref(false)
-const llmDialogEmptyText = ref('')
-let llmPollTimer: number | undefined
-let llmDialogToken = 0
-let llmDialogQuery: LlmRequestsQuery | null = null
-let llmDialogGid: number | null = null
-
-function clearLlmPollTimer() {
-  if (llmPollTimer !== undefined) {
-    window.clearTimeout(llmPollTimer)
-    llmPollTimer = undefined
-  }
-}
-
-function llmRequestsRunning(list: LlmRequestLog[]): boolean {
-  return list.some((r) => !!r && String(r.status || '') === 'running')
-}
-
-/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
-function openLlmDialog(title: string, gid: number, query: LlmRequestsQuery | null, emptyText = '') {
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  const token = llmDialogToken
-  llmDialogOpen.value = true
-  llmDialogTitle.value = title
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = emptyText
-  llmDialogQuery = query
-  llmDialogGid = query ? gid : null
-  if (!query) {
-    llmDialogLoading.value = false
-    llmDialogLive.value = false
-    return
-  }
-  llmDialogLoading.value = true
-  llmDialogLive.value = !query.kind && (!!query.latest && chatSending.value)
-  void fetchLlmRequests(token, false)
-}
-
-function llmDialogShouldBeLive(query: LlmRequestsQuery, resActive: boolean, running: boolean): boolean {
-  // 按 kind 筛选的查询不做实时提示
-  if (query.kind) return false
-  return resActive || running || chatSending.value
-}
-
-/** 仍在生成/有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
-function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
-  clearLlmPollTimer()
-  const query = llmDialogQuery
-  if (!llmDialogOpen.value || token !== llmDialogToken || !query) return
-  const sendingDrives = !query.kind && chatSending.value
-  if (!(resActive || running || sendingDrives)) {
-    llmDialogLive.value = false
-    return
-  }
-  llmPollTimer = window.setTimeout(() => {
-    llmPollTimer = undefined
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    void fetchLlmRequests(token, true)
-  }, 1500)
-}
-
-async function fetchLlmRequests(token: number, isPoll: boolean) {
-  const query = llmDialogQuery
-  const gid = llmDialogGid
-  if (!query || !gid) return
-  if (!isPoll) {
-    llmDialogLoading.value = true
-    llmDialogError.value = ''
-  }
-  try {
-    const res = await getCoordinatorLlmRequests(gid, query)
-    if (token !== llmDialogToken || !llmDialogOpen.value || goal.value?.id !== gid) return
-    const list = Array.isArray(res?.requests) ? res.requests : []
-    llmDialogRequests.value = list
-    llmDialogError.value = ''
-    llmDialogLoading.value = false
-    const running = llmRequestsRunning(list)
-    const resActive = !!res?.active
-    llmDialogLive.value = llmDialogShouldBeLive(query, resActive, running)
-    scheduleLlmPoll(token, resActive, running)
-  } catch (e) {
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    if (!isPoll) {
-      llmDialogError.value = errText(e)
-      llmDialogLoading.value = false
-      llmDialogLive.value = false
-      return
-    }
-    // 轮询失败：保留已有记录；仍在生成中则继续重试，否则停止
-    if (llmDialogLive.value && (chatSending.value || llmRequestsRunning(llmDialogRequests.value))) {
-      scheduleLlmPoll(token, false, true)
-    } else {
-      llmDialogLive.value = false
-    }
-  }
-}
-
-function openMessageLlmRequests(msg: ChatMessage) {
-  const gid = goal.value?.id
-  if (!gid) return
-  const title = `消息 LLM 请求 · ${chatWho(msg)}`
-  if (msg.id === null || msg.id === undefined) {
-    // 乐观/待保存消息：生成中查最近一轮，否则直接空态
-    if (chatSending.value) openLlmDialog(title, gid, { latest: true })
-    else openLlmDialog(title, gid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
-    return
-  }
-  openLlmDialog(title, gid, { messageId: msg.id })
-}
-
-function openStreamingLlmRequests() {
-  const gid = goal.value?.id
-  if (!gid) return
-  openLlmDialog('本轮 LLM 请求', gid, { latest: true })
-}
-
-// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
-watch(llmDialogOpen, (open) => {
-  if (open) return
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmDialogQuery = null
-  llmDialogGid = null
-})
-
-/* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
-
-const editingMsgId = ref<number | null>(null)
-const editText = ref('')
-const editError = ref('')
-const editSaving = ref(false)
-
-/** 当前对话中最后一条已落库用户消息的 id（仅最后一条可编辑） */
-const lastUserMessageId = computed<number | null>(() => {
-  const list = chatMessages.value
-  for (let i = list.length - 1; i >= 0; i--) {
-    const m = list[i]
-    if (m && m.role === 'user' && m.id !== null && m.id !== undefined) return m.id
-  }
-  return null
-})
-
-function isEditingMessage(m: ChatMessage): boolean {
-  return editingMsgId.value !== null && m.id !== null && m.id !== undefined && m.role === 'user' && m.id === editingMsgId.value
-}
-
-function canEditMessage(m: ChatMessage): boolean {
-  return (
-    m.role === 'user' &&
-    m.id !== null &&
-    m.id !== undefined &&
-    m.id === lastUserMessageId.value &&
-    !chatSending.value &&
-    !msgQueued(m) &&
-    !msgPending(m) &&
-    !editSaving.value &&
-    editingMsgId.value === null
-  )
-}
-
-function startEditMessage(m: ChatMessage) {
-  if (!canEditMessage(m)) return
-  editingMsgId.value = m.id
-  editText.value = String(m.content || '')
-  editError.value = ''
-}
-
-function cancelEditMessage() {
-  if (editSaving.value) return
-  editingMsgId.value = null
-  editText.value = ''
-  editError.value = ''
-}
-
-/** 协调者对话首次加载/重新加载状态：加载中且尚无数据时显示加载提示，而不是空态 */
-const chatLoading = ref(true)
-/** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
-const chatLoadError = ref('')
-const chatThreadRef = ref<HTMLElement | null>(null)
-
-/** 滚动到对话内搜索的当前匹配消息（测试环境可能没有 scrollIntoView） */
-function scrollToChatSearchMatch(index: number) {
-  const root = chatThreadRef.value
-  if (!root) return
-  let el: Element | null = null
-  try {
-    el = root.querySelector(`[data-chat-index="${Number(index)}"]`)
-  } catch {
-    el = null
-  }
-  if (!el) return
-  const target = el as HTMLElement
-  if (typeof target.scrollIntoView === 'function') {
-    try {
-      target.scrollIntoView({ block: 'center' })
-    } catch {
-      /* 忽略滚动异常 */
-    }
-  }
-}
-
-const {
-  input: chatSearchInput,
-  query: chatSearchQuery,
-  matches: chatSearchMatches,
-  currentIndex: chatSearchCurrentIndex,
-  currentMessageIndex: chatSearchCurrentMessageIndex,
-  matchedIndexes: chatSearchMatchedIndexes,
-  countText: chatSearchCountText,
-  apply: applyChatSearch,
-  step: stepChatSearch,
-  jump: jumpChatSearch,
-  clear: clearChatSearch,
-} = useChatSearch(chatMessages, scrollToChatSearchMatch)
-
-/** 顶部按钮收纳的对话面板：默认全部收起，把空间留给对话内容 */
-const chatSearchOpen = ref(false)
-const chatToolsOpen = ref(false)
-const chatPromptOpen = ref(false)
-const chatCompressionOpen = ref(false)
-/** 底部上下文默认只显示颜色条，点击后展开完整明细 */
-const chatContextOpen = ref(false)
-
-type ChatPanelKey = 'search' | 'tools' | 'prompt' | 'compression'
-
-/** 顶部面板互斥展开：打开一个时收起其他，避免面板叠加侵占对话空间 */
-function toggleChatPanel(key: ChatPanelKey) {
-  const panels = {
-    search: chatSearchOpen,
-    tools: chatToolsOpen,
-    prompt: chatPromptOpen,
-    compression: chatCompressionOpen,
-  }
-  const target = panels[key]
-  const next = !target.value
-  for (const panel of Object.values(panels)) panel.value = false
-  if (key === 'search') chatSearchQuery.value = ''
-  target.value = next
-  // 收起搜索时保留输入，重新打开后按原输入恢复匹配结果
-  if (key === 'search' && next && chatSearchInput.value.trim()) applyChatSearch()
-}
-
-/** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
-interface ChatQuestionOption { label: string; description: string }
-interface ChatQuestionItem { question: string; options: ChatQuestionOption[] }
-interface ChatQuestionState { questions: ChatQuestionItem[]; purpose: string }
-
-const chatQuestion = ref<ChatQuestionState | null>(null)
-const chatQuestionAnswers = ref<string[]>([])
-const chatQuestionOpen = ref(false)
-const chatQuestionSubmitting = ref(false)
-const chatQuestionAllAnswered = computed(
-  () => !!chatQuestion.value && chatQuestion.value.questions.every((_, i) => !!(chatQuestionAnswers.value[i] || '').trim()),
-)
-
-/** 从 pending_question（或历史里最后一条 assistant 的 ask_user 工具调用）解析出待回答问题 */
-function normalizeChatQuestion(pending: any): ChatQuestionState | null {
-  if (!pending || typeof pending !== 'object') return null
-  const questions = parseAskQuestions(pending)
-  if (!questions.length) return null
-  return { questions, purpose: parseAskPayload(pending).purpose }
-}
-
-function clearChatQuestion() {
-  chatQuestion.value = null
-  chatQuestionAnswers.value = []
-  chatQuestionOpen.value = false
-}
-
-/** 设置待回答问题：问题内容变化时重置答案并自动弹窗；同一组问题刷新时保持用户当前选择与开合状态 */
-function setChatQuestion(pending: any, opts: { open?: boolean } = {}) {
-  const q = normalizeChatQuestion(pending)
-  if (!q) {
-    clearChatQuestion()
-    return
-  }
-  let sig = ''
-  try {
-    sig = JSON.stringify(q.questions)
-  } catch {
-    sig = ''
-  }
-  const changed = sig !== (chatQuestion.value ? JSON.stringify(chatQuestion.value.questions) : '')
-  const empty = !chatQuestion.value
-  chatQuestion.value = q
-  if (changed || empty) {
-    chatQuestionAnswers.value = q.questions.map(() => '')
-    // 只有目标所有者能回答：共享查看者不自动弹窗，工具卡片里仍能看到问题
-    if (opts.open !== false && goal.value?.mine) chatQuestionOpen.value = true
-  }
-}
-
-/** 兼容旧数据/刷新恢复：历史最后一条 assistant 的 ask_user 工具调用视为待回答 */
-function pendingQuestionFromHistory(messages: ChatMessage[]): any | null {
-  const last = messages[messages.length - 1]
-  if (!last || last.role !== 'assistant') return null
-  for (const t of (last.tools || []) as any[]) {
-    if (!t || t.name !== 'ask_user') continue
-    const questions = askQuestions(t)
-    if (questions.length) return { questions, purpose: String(t.purpose || '').trim() }
-  }
-  return null
-}
-
-function pickChatQuestionOption(qi: number, label: string) {
-  if (chatQuestionSubmitting.value) return
-  chatQuestionAnswers.value = chatQuestionAnswers.value.map((v, i) => (i === qi ? label : v))
-}
-
-function chatQuestionAnswerText(): string {
-  const q = chatQuestion.value
-  if (!q) return ''
-  return q.questions
-    .map((item, i) => ({ question: item.question, answer: (chatQuestionAnswers.value[i] || '').trim() }))
-    .filter((x) => !!x.answer)
-    .map((x, i) => `问题${i + 1}：${x.question}\n回答：${x.answer}`)
-    .join('\n')
-}
-
-async function submitChatQuestion() {
-  if (!goal.value?.mine || chatQuestionSubmitting.value) return
-  const text = chatQuestionAnswerText()
-  if (!text) return
-  chatQuestionSubmitting.value = true
-  clearChatQuestion()
-  try {
-    if (chatSending.value) await queueChatMessage(text)
-    else await submitChat(text)
-  } finally {
-    chatQuestionSubmitting.value = false
-  }
-}
-
-let chatTimer: number | undefined
-/** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
-const CHAT_REFRESH_MS = 5000
-let chatRefreshTimer: number | undefined
-let chatReqSeq = 0
-let chatReqInFlight = false
-let chatRunSeq = 0
-let chatActiveRun = 0
-let chatStreamActive = false
-let chatReconnectAbort: AbortController | null = null
 const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
@@ -2938,10 +1782,6 @@ function liveCond(x: any): { passed: number; total: number; all: boolean } | nul
   return { passed, total, all: passed >= total }
 }
 
-function renderMd(text: string) {
-  return md.render(text || '')
-}
-
 /* ---------- 页内导航 ---------- */
 const GOAL_NAV = [
   { id: 'goal-overview', label: '概览' },
@@ -3057,120 +1897,534 @@ const eventGroups = computed<{ key: string; serial: number | null; events: Event
   return out
 })
 
-function toolArgsJson(t: { args?: any; argsText?: string }): string {
-  if (t.args && typeof t.args === 'object' && Object.keys(t.args).length) {
-    try {
-      return JSON.stringify(t.args, null, 2).slice(0, 4000)
-    } catch {
-      return ''
-    }
-  }
-  return String(t.argsText || '').slice(0, 4000)
-}
 
-function chatToolName(name: string) {
-  return toolLabel(name)
-}
+/* ---------- 协调者对话：多会话窗口 ---------- */
 
-/** ask_user 工具调用里的问题列表（用于在工具卡片里直接展示问题与选项） */
-function askQuestions(t: any): { question: string; options: any[] }[] {
-  let raw = t?.args?.questions
-  if (!Array.isArray(raw)) {
-    try {
-      const parsed = JSON.parse(String(t?.argsText || '{}'))
-      raw = parsed?.questions
-    } catch {
-      raw = null
-    }
-  }
-  if (!Array.isArray(raw)) return []
-  return raw
-    .filter((q: any) => q && typeof q === 'object' && String(q.question || '').trim())
-    .map((q: any) => ({
-      question: String(q.question),
-      options: Array.isArray(q.options) ? q.options : [],
-    }))
-}
-
-function describeChatToolArgs(ev: any): string {
-  const args = ev.arguments || {}
-  if (ev.name === 'list_files') return args.path || '.'
-  if (ev.name === 'read_file') return args.path || ''
-  if (ev.name === 'search_files') return `「${args.query || ''}」${args.path ? ' · ' + args.path : ''}`
-  if (ev.name === 'run_bash') {
-    const cmd = String(args.command || '')
-    return cmd.length > 120 ? cmd.slice(0, 120) + '…' : cmd
-  }
-  if (ev.name === 'spawn_subagent') {
-    const t = String(args.title || args.objective || '')
-    return t.length > 120 ? t.slice(0, 120) + '…' : t
-  }
-  if (ev.name === 'get_subagent' || ev.name === 'stop_subagent') {
-    const id = args.subagent_id ?? args.id
-    return id !== undefined && id !== null && id !== '' ? `#${id}` : ''
-  }
-  return ''
-}
-
-/* ---------- 协调者对话浮动窗口 ---------- */
-
-/** 目标详情页协调者对话在 windows store 中的窗口 id，App 顶栏据此显示最小化图标 */
+/** 默认会话窗口在 windows store 中的 id（保留旧行为与顶部最小化图标）；其他会话为 goal-coordinator-<sessionId> */
 const GOAL_CHAT_WINDOW_ID = 'goal-coordinator'
+const CHAT_WINDOW_PREFIX = 'goal-coordinator-'
+const CHAT_WINDOW_ICON = '◉'
+const CHAT_WINDOW_WIDTH = 760
+const CHAT_WINDOW_HEIGHT = 640
+const SESSION_TITLE_MAX = 120
+/** 会话列表（标题 / 生成中 / 最近消息）的周期刷新：10 秒一次，只更新列表数据、不触发消息重算 */
+const CHAT_SESSIONS_POLL_MS = 10000
+const DEFAULT_CHAT_SESSION_TITLE = '与协调者对话'
 
+/** 会话 id 对应的窗口 id：默认会话沿用 goal-coordinator，其余按会话 id 区分 */
+function chatWindowId(session: Pick<CoordinatorSession, 'id' | 'is_default'>): string {
+  return isDefaultSession(session) ? GOAL_CHAT_WINDOW_ID : `${CHAT_WINDOW_PREFIX}${session.id}`
+}
+
+const chatSessions = ref<CoordinatorSession[]>([])
+const chatSessionsActive = ref<Record<string, boolean>>({})
+const chatSessionsLoading = ref(false)
+const chatSessionsLoaded = ref(false)
+const chatSessionsError = ref('')
+const chatNewSessionBusy = ref(false)
+const chatDeletingSessionIds = ref<number[]>([])
+/** 已打开（且未最小化）的会话窗口 id：会话列表的选中态、逐窗口刷新/恢复通知共用 */
+const chatOpenWindowIds = ref<string[]>([])
+/** 各对话面板上报的「生成中」状态，键为 `目标:窗口id` */
+const chatGeneratingMap = ref<Record<string, boolean>>({})
+/** 面板实例引用（按 `目标:窗口id` 记录），切换目标时用于清理在飞请求 */
+const chatPanelRefs = new Map<string, { resetChatState?: () => void; bindContext?: () => void }>()
+/** 会话列表请求序号与在飞键：切换目标 / 卸载后丢弃过期响应 */
+let chatSessionsSeq = 0
+let chatSessionsInFlightKey = ''
+let chatSessionsTimer: number | undefined
+/** 当前会话窗口归属的目标 id（用于隔离不同目标的窗口 key 与在飞状态） */
+let chatWindowTargetId: number | null = null
+// 窗口恢复 / 页面级刷新（orbit:event goal.chat）的序号：按窗口 id 分别递增，只通知对应窗口的对话面板
+const chatRestoreSeqs = ref<Record<string, number>>({})
+const chatRefreshTick = ref(0)
+const chatRefreshSeqs = ref<Record<string, number>>({})
+/** 会话重命名内联编辑状态 */
+const chatRenamingSessionId = ref<number | null>(null)
+const chatRenameDraft = ref('')
+const chatRenameSaving = ref(false)
+const chatRenameError = ref('')
+
+/** 窗口标题栏中放置对话工具按钮（摘要/搜索/工具/提示词/压缩/导出）的容器 id */
+function chatHeaderTargetId(winId: string): string {
+  return `goal-chat-header-${winId}`
+}
+
+function chatSessionKeyPrefix(): string {
+  return `${chatWindowTargetId ?? ''}:`
+}
+
+function chatWindowKey(winId: string): string {
+  return chatSessionKeyPrefix() + winId
+}
+
+/** 当前目标下各会话对应的窗口（默认会话在前）：注册过的会话窗口才渲染，关闭/最小化时面板卸载，恢复时重新挂载 */
+const chatWindows = computed(() => {
+  const out: { id: string; key: string; title: string; isDefault: boolean; session: CoordinatorSession }[] = []
+  for (const s of chatSessions.value) {
+    const id = chatWindowId(s)
+    if (!windows.items[id]) continue
+    out.push({
+      id,
+      key: `${id}:${s.id}:${goal.value?.id ?? ''}`,
+      title: sessionWindowTitle(s),
+      isDefault: isDefaultSession(s),
+      session: s,
+    })
+  }
+  out.sort((a, b) => (a.isDefault !== b.isDefault ? (a.isDefault ? -1 : 1) : a.session.id - b.session.id))
+  return out
+})
+
+watch(chatRefreshTick, () => {
+  const next: Record<string, number> = { ...chatRefreshSeqs.value }
+  for (const id of chatOpenWindowIds.value) next[chatWindowKey(id)] = (next[chatWindowKey(id)] || 0) + 1
+  chatRefreshSeqs.value = next
+})
+
+/** 当前目标下已打开且未最小化的窗口才渲染对话面板 */
+function chatPanelKey(winId: string): boolean {
+  const item = windows.items[winId]
+  return Boolean(item && item.open && !item.minimized)
+}
+
+function chatRestoreSeq(winId: string): number {
+  return chatRestoreSeqs.value[chatWindowKey(winId)] || 0
+}
+
+function chatRefreshSeq(winId: string): number {
+  return chatRefreshSeqs.value[chatWindowKey(winId)] || 0
+}
+
+/** 面板模板 ref 回调：记录 / 清理面板实例引用 */
+function setChatPanelRef(winId: string, el: any) {
+  const key = chatWindowKey(winId)
+  if (el) chatPanelRefs.set(key, el)
+  else chatPanelRefs.delete(key)
+}
+
+/** 是否默认会话（主会话） */
+function isDefaultSession(s: Pick<CoordinatorSession, 'is_default'>): boolean {
+  return !!s.is_default
+}
+
+/** 会话在入口列表中的展示标题：默认会话「与协调者对话」或后端标题，其他为会话标题或「与协调者对话 · 会话 N」 */
+function sessionDisplayTitle(s: CoordinatorSession): string {
+  const title = String(s.title || '').trim()
+  if (isDefaultSession(s)) return title || DEFAULT_CHAT_SESSION_TITLE
+  if (title) return title
+  const idx = chatSessions.value.findIndex((x) => x.id === s.id)
+  return `${DEFAULT_CHAT_SESSION_TITLE} · 会话 ${idx >= 0 ? idx + 1 : s.id}`
+}
+
+/** 窗口标题：默认会话「与协调者对话」；其他会话为会话名（无标题时「与协调者对话 · 会话 N」） */
+function sessionWindowTitle(s: CoordinatorSession): string {
+  if (isDefaultSession(s)) return goalChatWindowTitle()
+  const title = String(s.title || '').trim()
+  if (title) return title
+  const idx = chatSessions.value.findIndex((x) => x.id === s.id)
+  return `${DEFAULT_CHAT_SESSION_TITLE} · 会话 ${idx >= 0 ? idx + 1 : s.id}`
+}
+
+/** 接口错误文案：优先取 ApiError / { detail } 里的可读说明 */
+function chatSessionErrorText(e: any): string {
+  if (e && typeof e === 'object') {
+    const d = e.detail
+    if (typeof d === 'string' && d.trim()) return d
+    if (d && typeof d === 'object') {
+      if (typeof d.message === 'string' && d.message.trim()) return d.message
+      if (typeof d.detail === 'string' && d.detail.trim()) return d.detail
+    }
+  }
+  return errText(e)
+}
+
+/** 会话列表刷新后同步已注册窗口的标题，并关闭服务端已删除会话对应的窗口 */
+function reconcileChatWindows(list: CoordinatorSession[], previous: CoordinatorSession[]) {
+  const gid = goal.value?.id
+  for (const s of list) {
+    const winId = chatWindowId(s)
+    if (windows.items[winId]) windows.updateMeta(winId, { title: sessionWindowTitle(s), path: goalChatWindowPath() })
+  }
+  for (const s of previous) {
+    if (s.is_default || list.some((x) => x.id === s.id)) continue
+    const winId = chatWindowId(s)
+    if (!windows.items[winId]) continue
+    const key = chatWindowKey(winId)
+    chatPanelRefs.get(key)?.resetChatState?.()
+    chatPanelRefs.delete(key)
+    windows.unregister(winId)
+    if (chatGeneratingMap.value[key]) {
+      const next = { ...chatGeneratingMap.value }
+      delete next[key]
+      chatGeneratingMap.value = next
+    }
+  }
+  void gid
+}
+
+function sessionGenerating(s: Pick<CoordinatorSession, 'id' | 'is_default' | 'generating'>): boolean {
+  const key = chatWindowKey(chatWindowId(s))
+  if (chatGeneratingMap.value[key]) return true
+  return !!s.generating || !!chatSessionsActive.value[String(s.id)]
+}
+
+function sessionMessageCount(s: CoordinatorSession): number {
+  return Math.max(0, Number(s.message_count) || 0)
+}
+
+function sessionLastTime(s: CoordinatorSession): string {
+  return fmtDateTime(s.last_message_at || '') || ''
+}
+
+function sessionPreview(s: CoordinatorSession): string {
+  const text = String(s.last_message_preview || '').trim()
+  return text.length > 80 ? text.slice(0, 80) + '…' : text
+}
+
+/** 注册（或更新）会话窗口：默认打开，bounds 由 FloatingWindow 自己维护 */
+function registerChatWindow(s: CoordinatorSession, open = true) {
+  const gid = goal.value?.id
+  if (!gid) return
+  const winId = chatWindowId(s)
+  windows.register(winId, {
+    title: sessionWindowTitle(s),
+    icon: CHAT_WINDOW_ICON,
+    path: `/goals/${gid}`,
+    width: CHAT_WINDOW_WIDTH,
+    height: CHAT_WINDOW_HEIGHT,
+  })
+  if (open) windows.setOpen(winId, true)
+}
+
+/** 入口按钮 / 会话列表 / 顶栏图标：打开或从最小化恢复，并置于最前 */
+function openChatWindow(session?: CoordinatorSession) {
+  const target = session || chatSessions.value.find(isDefaultSession) || chatSessions.value[0]
+  if (!target || !goal.value) return
+  registerChatWindow(target, true)
+  const winId = chatWindowId(target)
+  const item = windows.items[winId]
+  if (item?.minimized) windows.restore(winId)
+  else if (item) windows.setOpen(winId, true)
+  windows.bringToFront(winId)
+}
+
+/** 注销全部协调者对话窗口（切换目标 / 离开页面）：先让面板作废在飞请求，再从 store 注销 */
+function unregisterGoalChatWindows() {
+  for (const panel of chatPanelRefs.values()) panel.resetChatState?.()
+  chatPanelRefs.clear()
+  for (const id of Object.keys(windows.items)) {
+    if (id === GOAL_CHAT_WINDOW_ID || id.startsWith(CHAT_WINDOW_PREFIX)) windows.unregister(id)
+  }
+  chatOpenWindowIds.value = []
+  chatGeneratingMap.value = {}
+  chatRestoreSeqs.value = {}
+  chatRefreshSeqs.value = {}
+}
+
+/** 切换目标 / 离开页面：注销旧目标的窗口、清理会话状态 */
+function teardownGoalChatWindows() {
+  chatSessionsSeq += 1
+  chatSessionsInFlightKey = ''
+  stopChatSessionsPolling()
+  unregisterGoalChatWindows()
+  chatWindowTargetId = null
+  chatSessions.value = []
+  chatSessionsActive.value = {}
+  chatSessionsLoaded.value = false
+  chatSessionsError.value = ''
+  chatSessionsLoading.value = false
+  chatNewSessionBusy.value = false
+  chatDeletingSessionIds.value = []
+  chatRenamingSessionId.value = null
+  chatRenameDraft.value = ''
+  chatRenameSaving.value = false
+  chatRenameError.value = ''
+}
+
+function stopChatSessionsPolling() {
+  if (chatSessionsTimer !== undefined) {
+    window.clearInterval(chatSessionsTimer)
+    chatSessionsTimer = undefined
+  }
+}
+
+function startChatSessionsPolling() {
+  stopChatSessionsPolling()
+  chatSessionsTimer = window.setInterval(() => {
+    if (document.hidden) return
+    void loadChatSessions({ silent: true })
+  }, CHAT_SESSIONS_POLL_MS)
+}
+
+function fallbackDefaultSession(): CoordinatorSession {
+  return {
+    id: 0,
+    title: DEFAULT_CHAT_SESSION_TITLE,
+    is_default: true,
+    created_at: '',
+    updated_at: '',
+    message_count: 0,
+    last_message_at: null,
+    last_message_preview: '',
+    generating: false,
+  }
+}
+
+/**
+ * 拉取目标协调者会话列表：只更新会话列表数据（标题 / 生成中 / 最近消息），不触碰任何对话面板的消息。
+ * force=true 用于首次加载、新建/改名/删除后的强制刷新（允许覆盖在飞请求）；silent=true 为周期刷新（已有请求在飞时跳过）。
+ */
+async function loadChatSessions(opts: { force?: boolean; silent?: boolean } = {}): Promise<CoordinatorSession[] | null> {
+  const gid = goal.value?.id
+  if (!gid) return null
+  const key = `${gid}:${chatWindowTargetId ?? ''}`
+  if (!opts.force && chatSessionsInFlightKey === key) return null
+  const seq = ++chatSessionsSeq
+  chatSessionsInFlightKey = key
+  if (!opts.silent || !chatSessions.value.length) chatSessionsLoading.value = true
+  try {
+    const res = await api.get<CoordinatorSessionsResult>(`/goals/${gid}/coordinator/sessions`)
+    if (seq !== chatSessionsSeq || goal.value?.id !== gid) return null
+    const list = Array.isArray(res?.sessions) ? res.sessions.slice() : []
+    if (!list.some(isDefaultSession)) {
+      // 默认会话始终存在：旧响应未返回默认会话时补一个占位默认会话，保证入口与默认窗口可用
+      list.unshift(fallbackDefaultSession())
+    }
+    const previous = chatSessions.value
+    chatSessions.value = list
+    chatSessionsActive.value = res?.active && typeof res.active === 'object' ? { ...res.active } : {}
+    reconcileChatWindows(list, previous)
+    chatSessionsLoaded.value = true
+    chatSessionsError.value = ''
+    return list
+  } catch (e) {
+    if (seq !== chatSessionsSeq || goal.value?.id !== gid) return null
+    if (!opts.silent) chatSessionsError.value = errText(e)
+    // 会话接口不可用（旧后端 / 网络错误）：仍保证默认会话可用，避免入口与默认窗口消失
+    if (!chatSessions.value.length) chatSessions.value = [fallbackDefaultSession()]
+    return null
+  } finally {
+    if (seq === chatSessionsSeq) {
+      chatSessionsInFlightKey = ''
+      chatSessionsLoading.value = false
+    }
+  }
+}
+
+/** 初始化当前目标的协调者会话：先 GET sessions，再打开默认会话窗口（面板挂载后按需加载其消息） */
+async function setupGoalChatSessions(gid: number) {
+  teardownGoalChatWindows()
+  chatWindowTargetId = gid
+  const list = await loadChatSessions({ force: true })
+  if (goal.value?.id !== gid || chatWindowTargetId !== gid) return
+  const all = list || chatSessions.value
+  const def = all.find(isDefaultSession) || all[0]
+  if (def) registerChatWindow(def, true)
+  startChatSessionsPolling()
+}
+
+/** 新建会话：POST 创建（不传标题由服务端自动命名）后打开该会话窗口 */
+async function createChatSession() {
+  const gid = goal.value?.id
+  if (!gid || chatNewSessionBusy.value) return
+  chatNewSessionBusy.value = true
+  try {
+    const res = await api.post<{ session: CoordinatorSession }>(`/goals/${gid}/coordinator/sessions`, {})
+    if (goal.value?.id !== gid) return
+    const created = res?.session
+    if (!created || !created.id) return
+    const session: CoordinatorSession = { ...created, is_default: !!created.is_default }
+    chatSessions.value = [...chatSessions.value.filter((s) => s.id !== session.id), session]
+    registerChatWindow(session, true)
+    windows.bringToFront(chatWindowId(session))
+    chatSessionsLoaded.value = true
+    void loadChatSessions({ force: true, silent: true })
+  } catch (e) {
+    ElMessage.error(chatSessionErrorText(e))
+  } finally {
+    if (goal.value?.id === gid) chatNewSessionBusy.value = false
+  }
+}
+
+/** 进入改名编辑态（会话列表项上的「改名」按钮 / 双击 / 窗口标题栏按钮共用） */
+function startRenameSession(s: CoordinatorSession) {
+  chatRenamingSessionId.value = s.id
+  chatRenameDraft.value = sessionDisplayTitle(s)
+  chatRenameError.value = ''
+  const el = typeof document !== 'undefined' ? document.querySelector('[data-testid="goal-chat-sessions"]') : null
+  if (el && typeof (el as HTMLElement).scrollIntoView === 'function') {
+    try {
+      ;(el as HTMLElement).scrollIntoView({ block: 'nearest' })
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function cancelRenameSession() {
+  if (chatRenameSaving.value) return
+  chatRenamingSessionId.value = null
+  chatRenameDraft.value = ''
+  chatRenameError.value = ''
+}
+
+/** 保存改名：PATCH 会话标题（1–120 字），成功后更新列表与已注册窗口的标题 */
+async function saveRenameSession(s: CoordinatorSession) {
+  const gid = goal.value?.id
+  if (!gid || chatRenameSaving.value) return
+  const text = String(chatRenameDraft.value || '').trim()
+  if (!text) {
+    chatRenameError.value = '会话标题不能为空'
+    return
+  }
+  if (text.length > SESSION_TITLE_MAX) {
+    chatRenameError.value = `会话标题不能超过 ${SESSION_TITLE_MAX} 字`
+    return
+  }
+  chatRenameSaving.value = true
+  chatRenameError.value = ''
+  try {
+    const res = await api.patch<{ session: CoordinatorSession }>(`/goals/${gid}/coordinator/sessions/${s.id}`, { title: text })
+    if (goal.value?.id !== gid) return
+    const updated: CoordinatorSession = res?.session ? { ...s, ...res.session, is_default: s.is_default } : { ...s, title: text }
+    chatSessions.value = chatSessions.value.map((x) => (x.id === updated.id ? updated : x))
+    const winId = chatWindowId(updated)
+    if (windows.items[winId]) windows.updateMeta(winId, { title: sessionWindowTitle(updated) })
+    chatRenamingSessionId.value = null
+    chatRenameDraft.value = ''
+    ElMessage.success('会话已重命名')
+  } catch (e) {
+    if (goal.value?.id === gid) chatRenameError.value = chatSessionErrorText(e)
+  } finally {
+    chatRenameSaving.value = false
+  }
+}
+
+/** 删除会话：默认会话不提供删除入口；运行中 / 默认会话返回 409 时提示；成功后注销窗口并刷新列表 */
+async function deleteChatSession(s: CoordinatorSession) {
+  const gid = goal.value?.id
+  if (!gid || isDefaultSession(s)) return
+  if (chatDeletingSessionIds.value.includes(s.id)) return
+  try {
+    await ElMessageBox.confirm(`确定删除会话「${sessionDisplayTitle(s)}」？删除后不可恢复。`, '删除会话', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  chatDeletingSessionIds.value = [...chatDeletingSessionIds.value, s.id]
+  try {
+    await api.del<{ ok: boolean }>(`/goals/${gid}/coordinator/sessions/${s.id}`)
+    if (goal.value?.id !== gid) return
+    const winId = chatWindowId(s)
+    const key = chatWindowKey(winId)
+    chatPanelRefs.get(key)?.resetChatState?.()
+    chatPanelRefs.delete(key)
+    const nextGen = { ...chatGeneratingMap.value }
+    delete nextGen[key]
+    chatGeneratingMap.value = nextGen
+    windows.unregister(winId)
+    chatSessions.value = chatSessions.value.filter((x) => x.id !== s.id)
+    if (chatRenamingSessionId.value === s.id) cancelRenameSession()
+    ElMessage.success('会话已删除')
+    void loadChatSessions({ force: true, silent: true })
+  } catch (e: any) {
+    if (goal.value?.id === gid) {
+      const msg = chatSessionErrorText(e)
+      if (Number(e?.status) === 409) {
+        ElMessage.warning(msg || '会话正在生成中或为默认会话，暂不能删除')
+        // 同步列表中的生成中标记
+        void loadChatSessions({ force: true, silent: true })
+      } else {
+        ElMessage.error(msg)
+      }
+    }
+  } finally {
+    chatDeletingSessionIds.value = chatDeletingSessionIds.value.filter((x) => x !== s.id)
+  }
+}
+
+function onChatRefreshSubagents() {
+  if (goal.value?.mine) void loadSubagentList(true)
+}
+
+function onChatQuestionOpen(winId: string) {
+  const item = windows.items[winId]
+  if (item && item.open && !item.minimized) windows.bringToFront(winId)
+}
+
+/** 用户在本会话有新动作（发送 / 排队）：尽早刷新会话列表里的预览与更新时间 */
+function onChatActivity() {
+  if (chatSessionsLoaded.value && !chatSessionsInFlightKey) void loadChatSessions({ silent: true })
+}
+
+function onChatGenerating(winId: string, gen: boolean) {
+  const key = chatWindowKey(winId)
+  if (gen) chatGeneratingMap.value = { ...chatGeneratingMap.value, [key]: true }
+  else if (chatGeneratingMap.value[key]) {
+    const next = { ...chatGeneratingMap.value }
+    delete next[key]
+    chatGeneratingMap.value = next
+  }
+}
+
+/** 窗口打开/最小化状态变化 → 同步「已打开窗口」集合（会话列表选中态、按窗口刷新/恢复通知） */
+watch(
+  () => Object.values(windows.items).map((x) => `${x.id}:${x.open ? 1 : 0}:${x.minimized ? 1 : 0}`).join('|'),
+  () => {
+    const open: string[] = []
+    for (const id of Object.keys(windows.items)) {
+      if (id !== GOAL_CHAT_WINDOW_ID && !id.startsWith(CHAT_WINDOW_PREFIX)) continue
+      const item = windows.items[id]
+      if (item.open && !item.minimized) open.push(id)
+    }
+    const same = open.length === chatOpenWindowIds.value.length && open.every((id, i) => id === chatOpenWindowIds.value[i])
+    if (!same) chatOpenWindowIds.value = open
+  },
+  { immediate: true },
+)
+
+// 顶栏最小化图标点击（restoreSeq 自增）：只通知当前目标里已展开窗口的对话面板
+watch(
+  () => windows.restoreSeq,
+  () => {
+    for (const id of chatOpenWindowIds.value) {
+      const item = windows.items[id]
+      if (!item || !item.open || item.minimized) continue
+      // 顶栏图标可能属于别的目标页，只处理当前目标的窗口
+      if (item.path && item.path !== goalChatWindowPath()) continue
+      const key = chatWindowKey(id)
+      chatRestoreSeqs.value = { ...chatRestoreSeqs.value, [key]: (chatRestoreSeqs.value[key] || 0) + 1 }
+    }
+  },
+)
+
+// 目标切换 / 目标名称变化：同步已注册窗口的标题与 path（不监听 bounds —— 拖拽/缩放不触发消息重新计算）
+watch(
+  () => [goal.value?.id, goal.value?.name] as const,
+  () => {
+    const g = goal.value
+    if (!g) return
+    for (const s of chatSessions.value) {
+      const winId = chatWindowId(s)
+      if (windows.items[winId]) windows.updateMeta(winId, { title: sessionWindowTitle(s), path: goalChatWindowPath() })
+    }
+  },
+)
+
+/** 默认会话窗口标题：恒为「与协调者对话」（缺省 session_id 即默认会话） */
 function goalChatWindowTitle(): string {
-  const name = String(goal.value?.name || '').trim()
-  return name ? `与协调者对话 · ${name}` : '与协调者对话'
+  return DEFAULT_CHAT_SESSION_TITLE
 }
 
 function goalChatWindowPath(): string | undefined {
   const id = goal.value?.id
   return id ? `/goals/${id}` : undefined
 }
-
-/** 注册（或更新）当前目标的对话窗口：默认打开，bounds 由 FloatingWindow 自己维护 */
-function syncGoalChatWindow() {
-  windows.register(GOAL_CHAT_WINDOW_ID, {
-    title: goalChatWindowTitle(),
-    icon: '◉',
-    path: goalChatWindowPath(),
-    width: 760,
-    height: 640,
-  })
-  windows.setOpen(GOAL_CHAT_WINDOW_ID, true)
-}
-
-/** 入口按钮 / 顶栏图标：打开或从最小化恢复，并置于最前 */
-function openChatWindow() {
-  const item = windows.items[GOAL_CHAT_WINDOW_ID]
-  if (item?.minimized) windows.restore(GOAL_CHAT_WINDOW_ID)
-  else windows.setOpen(GOAL_CHAT_WINDOW_ID, true)
-  windows.bringToFront(GOAL_CHAT_WINDOW_ID)
-}
-
-/** 对话是否至少成功加载过一次：最小化/关闭会卸载内容，恢复时按需补拉 */
-const chatLoadedOnce = ref(false)
-
-// 顶栏最小化图标点击（restoreSeq 自增）：窗口展开后若内容尚未加载过则补一次拉取
-watch(
-  () => windows.restoreSeq,
-  () => {
-    const item = windows.items[GOAL_CHAT_WINDOW_ID]
-    if (!item || !item.open || item.minimized) return
-    // 顶栏图标可能属于别的目标页，只处理当前目标的窗口
-    if (item.path && item.path !== goalChatWindowPath()) return
-    if (!chatLoadedOnce.value && !chatLoading.value) void loadChat({ force: true })
-    else scrollChat()
-  },
-)
-
-// 标题随目标名称变化；刻意不监听 bounds —— 拖拽/缩放不触发消息重新计算
-watch(
-  () => [goal.value?.id, goal.value?.name] as const,
-  () => {
-    if (!goal.value) return
-    windows.updateMeta(GOAL_CHAT_WINDOW_ID, { title: goalChatWindowTitle(), path: goalChatWindowPath() })
-  },
-)
 
 /* ---------- 模型训练专家对话浮动窗口 ---------- */
 
@@ -3255,639 +2509,6 @@ watch(
     if (targetChanged) windows.setOpen(GOAL_DIRECTOR_WINDOW_ID, false)
   },
 )
-
-/* ---------- 长对话渲染窗口：默认只渲染最近 60 条，每次向前补 40 条 ---------- */
-
-const CHAT_INITIAL_VISIBLE = 60
-const CHAT_LOAD_STEP = 40
-/** 已渲染的时间线条数（从最新往前数）；窗口下的计算只依赖它，与窗口 bounds 无关 */
-const chatVisibleCount = ref(CHAT_INITIAL_VISIBLE)
-/** 搜索时直接渲染全部消息，避免只搜到已渲染的部分 */
-const chatTimelineVisible = computed<ChatTimelineEntry[]>(() => {
-  const list = chatTimeline.value
-  if (chatSearchQuery.value) return list
-  const n = chatVisibleCount.value
-  if (!Number.isFinite(n) || n >= list.length) return list
-  return list.slice(list.length - n)
-})
-const chatHiddenCount = computed(() => Math.max(0, chatTimeline.value.length - chatTimelineVisible.value.length))
-const chatLoadEarlierStep = computed(() => Math.min(CHAT_LOAD_STEP, chatHiddenCount.value))
-
-/** 向前补渲染更早的消息，并保持当前阅读位置不跳动 */
-function loadEarlierChat() {
-  if (!chatHiddenCount.value) return
-  const el = chatThreadRef.value
-  const prevHeight = el ? el.scrollHeight : 0
-  const prevTop = el ? el.scrollTop : 0
-  chatVisibleCount.value = Math.min(chatTimeline.value.length, chatVisibleCount.value + CHAT_LOAD_STEP)
-  nextTick(() => {
-    const node = chatThreadRef.value
-    if (!node) return
-    node.scrollTop = node.scrollHeight - prevHeight + prevTop
-  })
-}
-
-const followChat = ref(true)
-interface ChatNote { text: string; created_at: string }
-const chatNotes = ref<ChatNote[]>([])
-function trackChatScroll() {
-  const el = chatThreadRef.value
-  // 距底 < 80px 视为仍在跟随最新消息，否则放开跟随并显示「回到最新」
-  if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-}
-
-function scrollChat() {
-  if (!followChat.value) return
-  nextTick(() => {
-    if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
-  })
-}
-
-/** 从"回到最新"按钮恢复跟随：滚到底部后继续自动跟随新消息 */
-function followToLatestChat() {
-  followChat.value = true
-  scrollChat()
-}
-
-function localChatTime() {
-  const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
-}
-
-function streamSegKey(seg: StreamChatSegment, i: number) {
-  return `${seg.type}-${seg.id || i}-${i}`
-}
-
-/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
-function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
-  if (!delta) return
-  const list = chatStreamSegments.value
-  const last = list[list.length - 1]
-  if (last && last.type === type) {
-    last.text = String(last.text || '') + delta
-    if (!last.created_at) last.created_at = createdAt || localChatTime()
-  } else {
-    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
-  }
-}
-
-async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; allowWhileSending?: boolean } = {}) {
-  if (!goal.value) {
-    // 目标尚未加载（或加载失败）：对话没有可请求的对象，结束加载态避免一直显示“加载中”
-    chatLoading.value = false
-    return
-  }
-  if (chatSending.value && !opts.force) return
-  // 周期刷新等非强制请求：已有请求在飞时直接跳过；强制刷新（发送结束/切换目标）允许立即发出并由序号丢弃旧响应
-  if (!opts.force && chatReqInFlight) return
-  const gid = goal.value.id
-  const seq = ++chatReqSeq
-  chatReqInFlight = true
-  // 非静默加载（首次进入/切换目标/用户重试）：进入加载态并清除旧错误；静默轮询不打断当前显示
-  if (!opts.silent) {
-    chatLoading.value = true
-    chatLoadError.value = ''
-  }
-  try {
-    const res = await api.get<CoordinatorHistory>(`/goals/${gid}/coordinator/messages`)
-    if (seq !== chatReqSeq) return
-    if (goal.value?.id !== gid) return
-    if (chatSending.value && !opts.allowWhileSending) return
-    chatLoadError.value = ''
-    chatLoadedOnce.value = true
-    chatMessages.value = res.messages || []
-    chatNotices.value = Array.isArray(res.notices) ? res.notices : []
-    chatAgentReady.value = typeof res.agent_ready === 'boolean' ? res.agent_ready : null
-    chatNoticePending.value = Math.max(0, Number(res.notice_pending) || 0)
-    chatNoticeProcessing.value = Math.max(0, Number(res.notice_processing) || 0)
-    chatPrompt.value = res.system_prompt ?? ''
-    chatTools.value = res.available_tools ?? []
-    chatContext.value = res.context ?? null
-    chatCompression.value = res.compression ?? null
-    // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
-    setChatQuestion(res.pending_question ?? pendingQuestionFromHistory(chatMessages.value))
-    scrollChat()
-    if (res.generating && !opts.skipReattach && !chatStreamActive) {
-      // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
-      void attachChatStream(gid)
-    }
-  } catch (e) {
-    if (seq !== chatReqSeq) return
-    if (goal.value?.id !== gid) return
-    const msg = errText(e)
-    // 失败记录为加载错误，不能当成“没有对话”；静默轮询失败也记录，便于恢复后清除
-    chatLoadError.value = msg
-    if (!opts.silent) chatError.value = msg
-  } finally {
-    if (seq === chatReqSeq) {
-      chatReqInFlight = false
-      chatLoading.value = false
-    }
-  }
-}
-
-/** 手动压缩协调者对话的较早上下文：成功后刷新上下文用量（不打断正在进行的流式） */
-async function compactCoordinatorContext() {
-  const gid = goal.value?.id
-  if (!gid || chatCompacting.value) return
-  chatCompacting.value = true
-  chatCompactError.value = ''
-  try {
-    const res = await compactCoordinator(gid)
-    if (goal.value?.id !== gid) return
-    const compression = res?.compression
-    if (compression && compression.compacted === false) {
-      ElMessage.info('没有可压缩的较早对话')
-    } else {
-      ElMessage.success('已压缩较早的上下文')
-    }
-    if (!chatSending.value) {
-      await loadChat({ force: true, silent: true, skipReattach: true })
-    }
-    // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
-    if (chatSummaryOpen.value && goal.value?.id === gid) void loadChatSummary()
-  } catch (e) {
-    if (goal.value?.id === gid) chatCompactError.value = errText(e)
-  } finally {
-    chatCompacting.value = false
-  }
-}
-
-/** 顶部压缩面板的「立即压缩」：与 ContextMeter 一样先确认，再复用同一压缩流程 */
-async function confirmCompactCoordinatorContext() {
-  if (chatCompacting.value || !chatContext.value) return
-  try {
-    await ElMessageBox.confirm(
-      '将把较早对话压缩为摘要，原文仍保留在历史记录中。',
-      '立即压缩',
-      { confirmButtonText: '立即压缩', cancelButtonText: '取消', type: 'info' },
-    )
-  } catch {
-    // 用户取消确认
-    return
-  }
-  await compactCoordinatorContext()
-}
-
-/** 导出协调者对话为 Markdown：下载文件并提示，不修改消息/搜索/流式状态 */
-async function exportChat() {
-  const gid = goal.value?.id
-  if (!gid || chatExporting.value || !canExportChat.value) return
-  chatExporting.value = true
-  chatExportError.value = ''
-  try {
-    const res = await exportCoordinatorChat(gid)
-    if (goal.value?.id !== gid) return
-    if (!res || typeof res.content !== 'string') throw new Error('导出结果为空')
-    downloadTextFile(res.filename || `goal-${gid}-coordinator-chat.md`, res.content)
-    ElMessage.success('已导出对话')
-  } catch (e) {
-    if (goal.value?.id === gid) chatExportError.value = errText(e)
-  } finally {
-    chatExporting.value = false
-  }
-}
-
-/** 对话加载失败后的“重新加载”：强制发起请求，绕过节流/在飞跳过 */
-function reloadChat() {
-  void loadChat({ force: true })
-}
-
-/** 周期刷新对话与平台事件：文档隐藏或正在发送/已有请求在飞时跳过，失败不打断当前对话 */
-function refreshChatSilently() {
-  if (!goal.value || document.hidden || chatSending.value) return
-  void loadChat({ silent: true })
-}
-
-function onChatKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    sendChat()
-  }
-}
-
-function clearChatQueuedFlags() {
-  chatMessages.value = chatMessages.value.map((m) =>
-    m.queued || m.pending || m.status === 'queued' || m.status === 'running'
-      ? { ...m, pending: false, queued: false, status: m.status === 'queued' || m.status === 'running' ? 'sent' : m.status }
-      : m,
-  )
-}
-
-/** 历史 DTO 的 status：兼容 queued/running，同时避免与 queued/pending 标记重复显示 */
-function msgQueued(m: ChatMessage): boolean {
-  return !!m.queued || String(m.status || '') === 'queued'
-}
-
-function msgPending(m: ChatMessage): boolean {
-  return !!m.pending || String(m.status || '') === 'running'
-}
-
-function markChatUserDelivered(content: string) {
-  const idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
-  if (idx >= 0) {
-    const item = chatMessages.value[idx]
-    chatMessages.value.splice(idx, 1, { ...item, pending: false, queued: false, status: 'sent' })
-    return
-  }
-  if (content) chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content, tools: [] }]
-}
-
-/** 追加带日期的对话提示（重启续跑 / 中断 / 压缩 / 反馈共用） */
-function appendChatNote(text: string, createdAt?: string) {
-  chatNotes.value = [...chatNotes.value.slice(-9), { text, created_at: createdAt || localChatTime() }]
-  scrollChat()
-}
-
-/** 服务重启中断：先刷新已落库历史，再清空流式状态，避免停在半截或永久生成中 */
-async function finishChatInterrupted(gid: number, content: string, createdAt?: string) {
-  if (goal.value?.id !== gid) return
-  appendChatNote(content, createdAt)
-  // 本轮流作废：后续事件与发送收尾不再重复处理
-  chatActiveRun = 0
-  await loadChat({ force: true, skipReattach: true, silent: true, allowWhileSending: true })
-  if (goal.value?.id !== gid) return
-  chatStreamSegments.value = []
-  chatStreamStartedAt.value = ''
-  chatSending.value = false
-  chatStopping.value = false
-  scrollChat()
-}
-
-// POST 流与刷新后的重连 GET 流共用同一套事件处理逻辑
-function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?: any; error?: string; idle?: boolean; interrupted?: boolean } {
-  if (goal.value?.id !== gid) return {}
-  const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
-  if (ev.type === 'reasoning') {
-    appendChatStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
-    scrollChat()
-  } else if (ev.type === 'text') {
-    appendChatStreamDelta('text', String(ev.text ?? ev.delta ?? ''), evTime)
-    scrollChat()
-  } else if (ev.type === 'tool_call') {
-    const id = String(ev.id ?? `tool-${chatStreamSegments.value.length}`)
-    chatStreamSegments.value.push({
-      type: 'tool', id, name: String(ev.name || 'tool'), argsText: describeChatToolArgs(ev), status: 'running', summary: '',
-      purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
-      args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
-      created_at: evTime || localChatTime(),
-    })
-    scrollChat()
-  } else if (ev.type === 'tool_result') {
-    const id = String(ev.id ?? '')
-    const t = [...chatStreamSegments.value].reverse().find((x) => x.type === 'tool' && String(x.id || '') === id)
-    if (t) {
-      t.status = ev.ok === false ? 'warn' : 'ok'
-      t.ok = ev.ok !== false
-      t.summary = ev.summary || ''
-      if (ev.args && typeof ev.args === 'object') t.args = ev.args
-      if (typeof ev.output === 'string') t.output = ev.output
-      if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
-    }
-  } else if (ev.type === 'compaction' || ev.type === 'feedback') {
-    const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
-    chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]
-    scrollChat()
-  } else if (ev.type === 'user_message') {
-    markChatUserDelivered(String(ev.content || ''))
-    scrollChat()
-  } else if (ev.type === 'stopped') {
-    chatStopping.value = false
-    scrollChat()
-  } else if (ev.type === 'question') {
-    // 协调者调用 ask_user：本轮已结束，等待用户回答
-    setChatQuestion(ev)
-    scrollChat()
-  } else if (ev.type === 'done') {
-    chatStopping.value = false
-    clearChatQueuedFlags()
-    if (ev.pending_question) setChatQuestion(ev.pending_question)
-    return { done: true, doneMsg: ev.message }
-  } else if (ev.type === 'error') {
-    chatStopping.value = false
-    return { error: ev.error || '对话失败' }
-  } else if (ev.type === 'resumed') {
-    // 服务重启后已自动续跑：显示提示并保持生成态，继续接收后续 text / tool_* 事件
-    appendChatNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
-    if (!chatSending.value) {
-      chatSending.value = true
-      chatStreamStartedAt.value = chatStreamStartedAt.value || localChatTime()
-    }
-  } else if (ev.type === 'interrupted') {
-    // 服务重启导致本轮中断：刷新已落库内容后再结束生成态
-    void finishChatInterrupted(gid, String(ev.text || '服务重启，本轮已中断'), evTime)
-    return { interrupted: true }
-  } else if (ev.type === 'idle') {
-    return { idle: true }
-  }
-  return {}
-}
-
-function openStopDialog() {
-  stopCode.value = 'direction'
-  stopNote.value = ''
-  stopError.value = ''
-  stopBusy.value = false
-  stopOpen.value = true
-}
-
-async function confirmStop() {
-  if (!goal.value) return
-  const gid = goal.value.id
-  const note = stopNote.value.trim()
-  if (stopCode.value === 'other' && !note) {
-    stopError.value = '请填写停止原因'
-    return
-  }
-  const label = STOP_REASONS.find((r) => r.code === stopCode.value)?.label || '用户主动停止'
-  stopBusy.value = true
-  stopError.value = ''
-  try {
-    const res = await api.post<{ ok: boolean; active: boolean }>(`/goals/${gid}/coordinator/stop`, {
-      reason_code: stopCode.value,
-      reason_label: label,
-      note,
-    })
-    if (goal.value?.id !== gid) return
-    stopOpen.value = false
-    if (res?.active) {
-      chatStopping.value = true
-      ElMessage.success('已请求停止，本轮会在当前步骤结束后停止')
-    } else {
-      ElMessage.info('本轮已经结束，无需停止')
-    }
-  } catch (e) {
-    stopError.value = errText(e)
-  } finally {
-    stopBusy.value = false
-  }
-}
-
-async function sendChat() {
-  if (!goal.value) return
-  const text = chatInput.value.trim()
-  if (!text) return
-  // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
-  if (chatQuestion.value) clearChatQuestion()
-  if (chatSending.value) {
-    await queueChatMessage(text)
-    return
-  }
-  await submitChat(text)
-}
-
-async function queueChatMessage(text: string) {
-  if (!goal.value) return
-  const gid = goal.value.id
-  chatError.value = ''
-  try {
-    const res = await api.post<{ ok: boolean; active: boolean; queued: number }>(
-      `/goals/${gid}/coordinator/messages/queue`,
-      { text },
-    )
-    if (goal.value?.id !== gid) return
-    if (res?.active) {
-      chatInput.value = ''
-      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: text, tools: [], pending: true, queued: true }]
-      scrollChat()
-      return
-    }
-    // 当前没有进行中的轮次：回退为普通流式发送
-    chatInput.value = ''
-    await submitChat(text)
-  } catch (e) {
-    const msg = errText(e)
-    chatError.value = msg
-    if (msg.includes('AGENT_NOT_CONFIGURED')) {
-      ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
-      ui.openSettings('config')
-    }
-  }
-}
-
-interface ChatStreamOutcome {
-  failed: string
-  doneMsg: any
-  interrupted: boolean
-  eofNoDone: boolean
-}
-
-/**
- * 协调者对话的 POST SSE 流共享执行器（发送新消息 / 编辑最后一条用户消息后重发）：
- * 统一处理流式事件、生成态、错误回填与结束后刷新历史。
- */
-async function runChatStream(
-  gid: number,
-  path: string,
-  body: any,
-  opts: { prepare?: () => void; appendUserText?: string; onTransportError?: () => void } = {},
-): Promise<ChatStreamOutcome | null> {
-  if (!goal.value) return null
-  chatRunSeq += 1
-  const run = chatRunSeq
-  chatActiveRun = run
-  chatReconnectAbort?.abort()
-  chatReconnectAbort = null
-  chatStreamActive = false
-  chatSending.value = true
-  chatStopping.value = false
-  chatError.value = ''
-  chatStreamSegments.value = []
-  chatStreamStartedAt.value = localChatTime()
-  opts.prepare?.()
-  if (opts.appendUserText !== undefined) {
-    chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'user', content: opts.appendUserText, tools: [] }]
-  }
-  scrollChat()
-  let failed = ''
-  let doneMsg: any = null
-  let interrupted = false
-  try {
-    await streamRequest(path, body, (ev) => {
-      if (chatActiveRun !== run) return
-      const r = handleChatStreamEvent(ev, gid)
-      if (r.done) doneMsg = r.doneMsg
-      if (r.error) failed = r.error
-      if (r.interrupted) interrupted = true
-    })
-  } catch (e) {
-    if (chatActiveRun !== run) return null
-    failed = errText(e)
-    opts.onTransportError?.()
-    if (failed.includes('AGENT_NOT_CONFIGURED')) {
-      ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
-      ui.openSettings('config')
-    }
-  }
-  if (chatActiveRun !== run) return null
-  chatActiveRun = 0
-  const eofNoDone = !failed && !doneMsg && !interrupted
-  if (goal.value?.id === gid) {
-    chatSending.value = false
-    chatStreamSegments.value = []
-    chatStreamStartedAt.value = ''
-    if (failed) {
-      chatError.value = failed
-      clearChatQueuedFlags()
-    }
-    await loadChat({ force: true, skipReattach: true })
-    if (!failed && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === (doneMsg?.content || ''))) {
-      // 后台保存尚未反映到列表时，先保留本地助手回复
-      const content = doneMsg?.content || ''
-      if (content) {
-        chatMessages.value = [...chatMessages.value, {
-          id: null,
-          created_at: doneMsg?.created_at || localChatTime(),
-          role: 'assistant',
-          content,
-          reasoning: doneMsg?.reasoning || '',
-          tools: doneMsg?.tools || [],
-          segments: Array.isArray(doneMsg?.segments) ? doneMsg.segments : undefined,
-          pending: true,
-        }]
-      }
-    }
-    // SSE 在服务重启时可能直接 EOF（无 done）：历史已刷新，明确提示避免静默
-    if (eofNoDone) appendChatNote('连接中断，已刷新历史', localChatTime())
-  } else {
-    chatSending.value = false
-    chatStreamStartedAt.value = ''
-  }
-  return { failed, doneMsg, interrupted, eofNoDone }
-}
-
-async function submitChat(text: string) {
-  if (!goal.value) return
-  const gid = goal.value.id
-  chatInput.value = ''
-  await runChatStream(gid, `/goals/${gid}/coordinator/messages/stream`, { text }, {
-    appendUserText: text,
-    onTransportError: () => {
-      chatInput.value = text
-    },
-  })
-}
-
-/** 保存最后一条用户消息的编辑并重新发送：乐观替换正文、移除旧回复，再走同一套 SSE 流 */
-async function saveEditMessage() {
-  if (!goal.value || editSaving.value) return
-  const text = editText.value.trim()
-  const targetId = editingMsgId.value
-  if (!text || targetId === null) return
-  if (chatSending.value) return
-  const gid = goal.value.id
-  const idx = chatMessages.value.findIndex((m) => m.id === targetId)
-  if (idx < 0 || chatMessages.value[idx].role !== 'user') {
-    editError.value = '找不到要编辑的用户消息'
-    return
-  }
-  editSaving.value = true
-  editError.value = ''
-  // 乐观更新：替换该消息正文，并移除其后旧的助手/系统/反馈回复
-  const next: ChatMessage[] = []
-  chatMessages.value.forEach((m, i) => {
-    if (i < idx) next.push(m)
-    else if (i === idx) next.push({ ...m, content: text })
-    else if (!['assistant', 'system', 'feedback'].includes(String(m.role || ''))) next.push(m)
-  })
-  chatMessages.value = next
-  editingMsgId.value = null
-  editText.value = ''
-  scrollChat()
-  const outcome = await runChatStream(gid, `/goals/${gid}/coordinator/messages/${targetId}/edit-resend`, { text })
-  editSaving.value = false
-  if (!outcome || !outcome.failed) return
-  if (goal.value?.id !== gid) return
-  editError.value = outcome.failed
-  // 失败时恢复编辑态并保留用户输入，便于修改/重试（消息仍在时显示在气泡位置）
-  if (chatMessages.value.some((m) => m.id === targetId && m.role === 'user')) {
-    editingMsgId.value = targetId
-    editText.value = text
-  }
-}
-
-// 页面刷新后后台仍在生成：GET 重连流会从头重放事件并继续实时推送，直到 done
-async function attachChatStream(gid: number) {
-  if (!goal.value || goal.value.id !== gid || chatStreamActive || chatSending.value) return
-  chatRunSeq += 1
-  const run = chatRunSeq
-  chatActiveRun = run
-  chatStreamActive = true
-  chatSending.value = true
-  chatStopping.value = false
-  chatStreamSegments.value = []
-  chatStreamStartedAt.value = localChatTime()
-  const ctrl = new AbortController()
-  chatReconnectAbort = ctrl
-  let failed = ''
-  let doneMsg: any = null
-  // 若排队消息已被后台持久化在最后一条助手消息之后，重放 user_message 时不再重复追加
-  const baseMessages = chatMessages.value.slice()
-  const claimedTail = new Set<number>()
-  const existingTailUser = (content: string) => {
-    if (!content) return false
-    let lastAssistant = -1
-    for (let i = baseMessages.length - 1; i >= 0; i--) {
-      if (baseMessages[i]?.role === 'assistant') {
-        lastAssistant = i
-        break
-      }
-    }
-    for (let i = baseMessages.length - 1; i > lastAssistant; i--) {
-      const m = baseMessages[i]
-      if (!claimedTail.has(i) && m?.role === 'user' && String(m.content || '') === content) {
-        claimedTail.add(i)
-        return true
-      }
-    }
-    return false
-  }
-  try {
-    await streamGet(
-      `/goals/${gid}/coordinator/stream`,
-      (ev: any) => {
-        if (chatActiveRun !== run) return
-        if (goal.value?.id !== gid) return
-        if (ev.type === 'user_message' && existingTailUser(String(ev.content || ''))) {
-          scrollChat()
-          return
-        }
-        const r = handleChatStreamEvent(ev, gid)
-        if (r.done) doneMsg = r.doneMsg
-        if (r.error) failed = r.error
-      },
-      { signal: ctrl.signal },
-    )
-  } catch (e) {
-    if (chatActiveRun === run && !ctrl.signal.aborted) failed = errText(e)
-  }
-  if (chatReconnectAbort === ctrl) chatReconnectAbort = null
-  if (chatActiveRun !== run) return
-  chatActiveRun = 0
-  chatStreamActive = false
-  if (ctrl.signal.aborted) return
-  if (goal.value?.id !== gid) {
-    chatSending.value = false
-    chatStreamSegments.value = []
-    chatStreamStartedAt.value = ''
-    return
-  }
-  chatSending.value = false
-  chatStreamSegments.value = []
-  chatStreamStartedAt.value = ''
-  if (failed) {
-    chatError.value = failed
-    clearChatQueuedFlags()
-  }
-  await loadChat({ force: true, skipReattach: true })
-  if (goal.value?.mine) void loadSubagentList(true)
-  if (!failed) {
-    const content = doneMsg?.content || ''
-    if (content && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === content)) {
-      chatMessages.value = [...chatMessages.value, { id: null, created_at: localChatTime(), role: 'assistant', content, reasoning: doneMsg?.reasoning || '', tools: doneMsg?.tools || [], pending: true }]
-    }
-  }
-}
 
 function notifyStateChange(prev: string, next: string) {
   if (prev === next) return
@@ -3978,22 +2599,8 @@ async function init() {
   stopStrategyPolling()
   projectDetail.value = null
   projectBaseMetrics.value = null
-  chatReconnectAbort?.abort()
-  chatReconnectAbort = null
-  chatRunSeq += 1
-  chatActiveRun = 0
-  chatStreamActive = false
-  chatSending.value = false
-  chatMessages.value = []
-  clearChatSearch()
-  chatNotices.value = []
-  chatNoticePending.value = 0
-  chatNoticeProcessing.value = 0
-  chatAgentReady.value = null
-  chatPrompt.value = ''
-  chatTools.value = []
-  chatContext.value = null
-  chatCompression.value = null
+  // 切换目标 / 重新初始化：注销旧目标的协调者会话窗口并清理在飞请求（随后由 setupGoalChatSessions 重建）
+  teardownGoalChatWindows()
   auditEvents.value = []
   auditTotal.value = 0
   auditOffset.value = 0
@@ -4003,62 +2610,21 @@ async function init() {
   auditSeq += 1
   goalEventsView.value = 'timeline'
   auditLoaded = false
-  chatError.value = ''
-  chatCompacting.value = false
-  chatCompactError.value = ''
-  chatExporting.value = false
-  chatExportError.value = ''
-  chatSummaryOpen.value = false
-  chatSearchOpen.value = false
-  chatToolsOpen.value = false
-  chatPromptOpen.value = false
-  chatCompressionOpen.value = false
-  chatContextOpen.value = false
-  chatSummaryLoading.value = false
-  chatSummaryError.value = ''
-  chatSummary.value = null
-  chatSummarySeq += 1
-  clearLlmPollTimer()
-  llmDialogOpen.value = false
-  llmDialogToken += 1
-  llmDialogQuery = null
-  llmDialogGid = null
-  llmDialogLoading.value = false
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogLive.value = false
-  llmDialogEmptyText.value = ''
-  editingMsgId.value = null
-  editText.value = ''
-  editError.value = ''
-  editSaving.value = false
-  chatLoading.value = true
-  chatLoadError.value = ''
-  chatInput.value = ''
-  chatStreamSegments.value = []
-  chatStreamStartedAt.value = ''
-  clearChatQuestion()
-  chatQuestionSubmitting.value = false
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
-  followChat.value = true
-  chatVisibleCount.value = CHAT_INITIAL_VISIBLE
-  chatLoadedOnce.value = false
-  chatNotes.value = []
   tab.value = 'graph'
   mode.value = 'focus'
   resetSubagentListState()
   subagentOpen.value = false
   subagentId.value = null
   await loadGoal(true)
-  if (goal.value) syncGoalChatWindow()
+  if (goal.value) void setupGoalChatSessions(goal.value.id)
   if (goal.value) syncDirectorWindow()
   if (goal.value?.mine) {
     void loadSubagentList()
   }
   void loadStrategy()
-  void loadChat({ force: true })
   await loadGraph()
   void loadProjectMode()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
@@ -4201,7 +2767,6 @@ async function pollStrategyStatus() {
     strategyPollInFlight = false
   }
 }
-
 
 function isStrategyConfigError(e: any): boolean {
   if (!e) return false
@@ -4389,7 +2954,7 @@ function onEvent(ev: Event) {
   }
   loadGoal()
   loadGraph()
-  if (detail?.type === 'goal.chat') loadChat()
+  if (detail?.type === 'goal.chat') chatRefreshTick.value += 1
 }
 
 onMounted(() => {
@@ -4400,12 +2965,6 @@ onMounted(() => {
       loadGraph()
     }
   }, 2200)
-  chatTimer = window.setInterval(() => {
-    if (!document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
-  }, 1500)
-  chatRefreshTimer = window.setInterval(() => {
-    refreshChatSilently()
-  }, CHAT_REFRESH_MS)
   window.addEventListener('orbit:event', onEvent)
 })
 
@@ -4433,18 +2992,9 @@ onBeforeUnmount(() => {
   stopSubagentListTimer()
   subagentListSeq += 1
   stopStrategyPolling()
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogOpen.value = false
   if (timer) window.clearInterval(timer)
-  if (chatTimer) window.clearInterval(chatTimer)
-  if (chatRefreshTimer) window.clearInterval(chatRefreshTimer)
-  chatRunSeq += 1
-  chatActiveRun = 0
-  chatReconnectAbort?.abort()
-  chatReconnectAbort = null
   window.removeEventListener('orbit:event', onEvent)
-  windows.unregister(GOAL_CHAT_WINDOW_ID)
+  teardownGoalChatWindows()
   windows.unregister(GOAL_DIRECTOR_WINDOW_ID)
 })
 async function confirmTerminate() {
@@ -4463,113 +3013,34 @@ async function confirmTerminate() {
 </script>
 
 <style scoped>
-.chat-header-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 62vw; overflow-x: auto; padding-bottom: 1px; scrollbar-width: thin; }
-.chat-header-actions::-webkit-scrollbar { height: 4px; }
-.chat-header-btn { flex: 0 0 auto; white-space: nowrap; padding: 1px 6px; font-size: 11.5px; line-height: 1.6; }
-.chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
-.chat-info-panel { margin-top: 8px; }
-.chat-info-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #32588c; }
-.chat-info-head .small { flex: 0 0 auto; }
-.chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
-.chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; }
-.coord-metrics { margin-top: 10px; min-width: 0; }
-.chat-ask-questions { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; color: #1c2f4a; }
-.chat-ask-questions li { margin: 2px 0; }
-.chat-ask-questions b { font-weight: 600; }
-.coord-compression { margin-top: 6px; padding: 7px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; font-size: 12px; color: #42546c; }
-.coord-compression-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.coord-compression-head b { font-size: 12px; color: #1c2f4a; }
-.coord-compression-status { color: #52657d; overflow-wrap: anywhere; }
-.coord-compression-status.compacted { color: #8a5a00; background: #fff6e0; border: 1px solid #f0d49a; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; line-height: 1.6; }
-.coord-compression-status.context-level-warn { color: #92400e; }
-.coord-compression-status.context-level-critical { color: #b91c1c; }
-.coord-compression-details { margin-top: 5px; }
-.coord-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
-.coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
-.chat-info pre { white-space: pre-wrap; font: inherit; }
-.who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
-.bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
-.seg-time { align-self: flex-start; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
-.tool-card .seg-time { margin-inline-start: auto; flex: none; }
-.chat-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; line-height: 1.6; }
-.chat-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
-.chat-note-text { min-width: 0; overflow-wrap: anywhere; }
-.conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.conversation .composer { flex: none; }
-.goal-chat-thread { flex: 1; min-height: 0; margin-top: 10px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
-/* 离屏消息跳过布局与绘制：长对话只为可见区域付渲染成本 */
-.goal-chat-thread .msg.chat-cv,
-.goal-chat-thread .chat-event.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
-.chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
-.chat-back-latest { flex: none; margin-top: 6px; }
+.goal-chat-entry-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.goal-session-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.goal-session-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
+.goal-session-item.active { border-color: #c9dcff; background: #f4f8ff; }
+.goal-session-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 2px 4px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; color: #33475f; }
+.goal-session-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.goal-session-title { color: #1c2f4a; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.goal-session-tag { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; white-space: nowrap; }
+.goal-session-generating { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
+.goal-session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.goal-session-preview { font-size: 12px; color: #6b7c93; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.goal-session-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
+.goal-session-rename { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.goal-session-rename-input { flex: 1 1 160px; min-width: 0; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 13px; }
+.goal-session-rename-error { margin: 0; flex-basis: 100%; }
+.goal-chat-header-slot { display: contents; }
 .goal-chat-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; padding: 11px 14px; border: 1px solid #e2e9f4; border-radius: 12px; background: #fbfdff; }
 .goal-chat-entry-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .goal-chat-entry-text b { color: #1c2f4a; }
 @media (max-width: 767px) { .goal-chat-entry { align-items: flex-start; } }
-.chat-search { margin-top: 8px; }
-.chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.chat-search-input { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 12.5px; background: #fff; }
-.chat-search-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
-.chat-search-count { font-size: 12px; color: #52657d; white-space: nowrap; }
-.chat-search-results { list-style: none; margin: 6px 0 0; padding: 0; max-height: 150px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
-.chat-search-results li + li { border-top: 1px solid #eef3f9; }
-.chat-search-results li.active { background: #f1f6ff; }
-.chat-search-result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; width: 100%; padding: 5px 9px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: #33475f; }
-.chat-search-result-meta { flex: none; color: #6b7c93; font-size: 11.5px; }
-.chat-search-snippet { min-width: 0; overflow-wrap: anywhere; }
-.chat-search-mark { background: #ffe58f; color: inherit; padding: 0 1px; border-radius: 2px; }
-.msg.chat-search-hit, .chat-event.chat-search-hit { box-shadow: inset 3px 0 0 #f0c040; }
-.msg.chat-search-current { box-shadow: inset 3px 0 0 #3d6bea; background: #f5f9ff; border-radius: 8px; }
-.agent-missing { margin: 8px 2px 12px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; }
-.chat-event { margin: 0 0 12px; padding: 7px 11px; border: 1px dashed #d5dff0; border-left: 3px solid #8a9bb5; border-radius: 10px; background: #f7f9fc; color: #33475f; font-size: 12.5px; }
-.chat-event-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
-.chat-event-tag { font-size: 11px; font-weight: 600; color: #52657d; letter-spacing: .3px; }
-.chat-event-status { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; }
-.chat-event-head time { margin-left: auto; font-size: 11px; color: #7e8ea3; white-space: nowrap; }
-.chat-event-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
-.chat-event.event-queued { border-left-color: #d99a1f; background: #fffaf0; }
-.chat-event.event-queued .chat-event-status { border-color: #f0d49a; background: #fff3d6; color: #8a5a00; }
-.chat-event.event-processing { border-left-color: #3d6bea; background: #f3f7ff; }
-.chat-event.event-processing .chat-event-status { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
-.chat-event.event-replied { border-left-color: #1f9d6b; background: #f1fbf6; }
-.chat-event.event-replied .chat-event-status { border-color: #bfe8d8; background: #e3f6ec; color: #0b7a58; }
-.chat-event.event-merged { border-left-color: #7a5bd6; background: #f7f4ff; }
-.chat-event.event-merged .chat-event-status { border-color: #d6c9fb; background: #eee8ff; color: #5738b8; }
-.chat-event.event-recorded { border-left-color: #93a3b8; background: #f7f9fc; }
-.chat-event.event-recorded .chat-event-status { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
-.chat-event.event-unfinished { border-left-color: #b0322c; background: #fff5f4; }
-.chat-event.event-unfinished .chat-event-status { border-color: #f3c9c4; background: #ffe9e7; color: #b0322c; }
-.tool-card .subagent-open-btn { flex: none; }
-.subagent-tool-list { flex-basis: 100%; width: 100%; margin: 4px 0 0; padding: 0 0 0 4px; list-style: none; display: flex; flex-direction: column; gap: 3px; }
-.subagent-tool-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; }
-.goal-subagents-panel .subagent-list-alert { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.subagent-list { display: flex; flex-direction: column; gap: 6px; }
-.subagent-list-item { border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
-.subagent-list-item.active { border-color: #c9dcff; background: #f4f8ff; }
-.subagent-list-open { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; width: 100%; padding: 7px 10px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; color: #33475f; }
-.subagent-list-open:hover { background: #eef4ff; border-radius: 10px; }
-.subagent-list-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.subagent-list-id { color: #52657d; font-size: 12px; }
-.subagent-list-title { color: #1c2f4a; font-size: 13px; overflow-wrap: anywhere; }
-.subagent-list-tag { display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; white-space: nowrap; }
-.subagent-list-mode { border-color: #d6c9fb; background: #f1ecff; color: #5738b8; }
-.subagent-list-tag.subagent-status-running { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
-.subagent-list-tag.subagent-status-interrupted { border-color: #f0d49a; background: #fff3d6; color: #8a5a00; }
-.subagent-list-tag.subagent-status-done { border-color: #bfe8d8; background: #e3f6ec; color: #0b7a58; }
-.subagent-list-tag.subagent-status-failed { border-color: #f3c9c4; background: #ffe9e7; color: #b0322c; }
-.subagent-list-tag.subagent-status-stopped { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
-.subagent-list-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
-.tool-card .tool-details { flex-basis: 100%; width: 100%; border-top: 1px dashed #d8e4fb; padding-top: 6px; margin-top: 2px; }
-.tool-card .tool-details summary { cursor: pointer; color: #32588c; font-size: 11px; }
-.tool-detail-block { margin-top: 6px; }
-.tool-detail-block small { display: block; color: #6b7c93; margin-bottom: 2px; }
-.tool-detail-block pre { margin: 0; max-height: 220px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.chat-header-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 62vw; overflow-x: auto; padding-bottom: 1px; scrollbar-width: thin; }
+.chat-header-actions::-webkit-scrollbar { height: 4px; }
+.chat-header-btn { flex: 0 0 auto; white-space: nowrap; padding: 1px 6px; font-size: 11.5px; line-height: 1.6; }
+.chat-header-danger { color: #b0322c; }
 .workbench {
   display: block;
 }
 .workbench > div { min-width: 0; overflow-wrap: anywhere; }
-.conversation .between { flex-wrap: wrap; gap: 6px; }
-.conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
 .graph-toolbar select { min-width: 0; max-width: 100%; }
 /* 训练图谱：左侧限宽图谱 + 右侧条件信息栏 */
@@ -5040,3 +3511,4 @@ async function confirmTerminate() {
   color: #51627c;
 }
 </style>
+

@@ -989,6 +989,26 @@ export interface CoordinatorHistory {
   } | null
 }
 
+/** 协调者对话的单个会话（GET /goals/{id}/coordinator/sessions） */
+export interface CoordinatorSession {
+  id: number
+  title: string
+  is_default: boolean
+  created_at: string
+  updated_at: string
+  message_count: number
+  last_message_at: string | null
+  last_message_preview: string
+  generating: boolean
+}
+
+/** GET /goals/{id}/coordinator/sessions 响应 */
+export interface CoordinatorSessionsResult {
+  sessions: CoordinatorSession[]
+  /** 各会话是否有正在进行的生成（键为会话 id 字符串） */
+  active?: Record<string, boolean>
+}
+
 /* ---------- 模型训练专家战略（按目标，GET /projects/{project_id}/strategy?goal_id=） ---------- */
 
 export interface StrategyIdea {
