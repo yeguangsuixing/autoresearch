@@ -964,6 +964,7 @@ class MCPServer(Base):
     enabled = Column(Boolean, nullable=False, default=True)
     timeout_seconds = Column(Float, nullable=True)
     created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class UploadedFile(Base):
