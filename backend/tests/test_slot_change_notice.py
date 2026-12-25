@@ -228,13 +228,14 @@ def test_deliver_single_slot_notice_verbatim(client, h_admin1, app, monkeypatch)
     jobs = []
     monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
     monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text: {"text": text, "tokens": []})
+                        lambda goal_id, text, session_id=None: {"text": text, "tokens": [], "session_id": session_id})
     monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
                         lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
     notices.deliver(app.state)
     assert len(jobs) == 1
     key, _ctx, params = jobs[0]
-    assert key == ("coordinator", g["id"])
+    # 多会话：平台事件投递到默认会话（键带 session_id）
+    assert key[0] == "coordinator" and key[1] == g["id"] and len(key) == 3
     assert params["text"] == expected
     assert "【平台事件" not in params["text"]
 
