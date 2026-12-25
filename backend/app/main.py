@@ -131,6 +131,11 @@ def _sample_storage_once(app: FastAPI) -> None:
 
 async def _storage_sampler(app: FastAPI) -> None:
     """每 storage_sample_seconds（默认 15 分钟）记录一次各运行环境的存储快照。"""
+    import os
+
+    # 测试环境不需要后台采样：它会与对话事件的高频写入争抢 SQLite 写锁，且断言不依赖采样
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ORBIT_DISABLE_STORAGE_SAMPLER"):
+        return
     interval = max(60, int(getattr(app.state.settings, "storage_sample_seconds", 900) or 900))
     await asyncio.sleep(5)  # 启动后先采一次，页面立刻有基线
     while True:

@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.db.base import utcnow
@@ -387,13 +387,23 @@ def _sample_rows(db: Session, firm_id: int, settings) -> list[dict]:
 
 
 def collect_samples(db: Session, settings=None) -> int:
-    """为所有企业落一条采样（后台任务每 storage_sample_seconds 调用一次）。"""
+    """为所有企业落一条采样（后台任务每 storage_sample_seconds 调用一次）。
+
+    先完成只读采集并显式结束只读事务，再用纯写事务落库：避免「先读后写」在 SQLite 上
+    与对话事件的高频写入互相等待（写锁升级死锁）。
+    """
     firms = db.scalars(select(Firm)).all()
+    firm_ids = [f.id for f in firms]
+    rows_by_firm: list[tuple[int, list[dict]]] = []
+    for firm_id in firm_ids:
+        rows_by_firm.append((firm_id, _sample_rows(db, firm_id, settings)))
+    # 结束只读事务：后续 INSERT 作为写事务的第一条语句，直接获取写锁
+    db.rollback()
     created = 0
     now = utcnow()
-    for firm in firms:
-        for row in _sample_rows(db, firm.id, settings):
-            db.add(StorageSample(firm_id=firm.id, sampled_at=now, **row))
+    for firm_id, rows in rows_by_firm:
+        for row in rows:
+            db.add(StorageSample(firm_id=firm_id, sampled_at=now, **row))
             created += 1
     db.commit()
     return created
@@ -402,12 +412,10 @@ def collect_samples(db: Session, settings=None) -> int:
 def prune_samples(db: Session, settings=None) -> int:
     days = int(getattr(settings, "storage_sample_days", 30) or 30)
     cutoff = utcnow() - timedelta(days=days)
-    stale = db.scalars(select(StorageSample).where(StorageSample.sampled_at < cutoff)).all()
-    for row in stale:
-        db.delete(row)
-    if stale:
-        db.commit()
-    return len(stale)
+    # 直接用 DELETE 作为事务的第一条语句（写优先），避免先 SELECT 再逐行删除的写锁升级
+    result = db.execute(delete(StorageSample).where(StorageSample.sampled_at < cutoff))
+    db.commit()
+    return int(result.rowcount or 0)
 
 
 # ---------- 磁盘水位告警 ----------
@@ -592,6 +600,12 @@ def check_disk_alerts(db: Session, settings=None) -> dict:
     任何异常都只记日志，绝不阻断采样。
     """
     summary = {"checked": 0, "low": [], "recovered": [], "notified": 0}
+    # SQLite：先用一条无副作用的写语句开启事务，避免「先读环境列表、后写通知」的写锁升级
+    try:
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(text("UPDATE user_notifications SET id = id WHERE id = -1"))
+    except Exception:  # noqa: BLE001 开写事务失败时继续，后续写入会走既有异常处理
+        log.debug("disk alert write guard failed", exc_info=True)
     targets: list[tuple[str, TrainingEnv | None, dict, str, str]] = []
     try:
         info = _disk_info(settings)
