@@ -1271,3 +1271,52 @@ export interface PendingQuestionsResult {
   items: PendingQuestionItem[]
   total: number
 }
+
+/* ---------- 顶栏通知中心（GET /notifications） ---------- */
+
+/** 通知严重度：info 蓝 / warning 橙 / critical 红 */
+export type NotificationSeverity = 'info' | 'warning' | 'critical'
+
+/** 通知目标类型；link_path 缺失时用于推导站内跳转路径 */
+export type NotificationTargetType = 'project' | 'goal' | 'experiment' | 'chat' | 'system'
+
+export type NotificationState = 'unread' | 'read' | 'dismissed'
+
+/** 当前用户的一条站内通知 */
+export interface UserNotification {
+  id: number
+  /** dispatch_failed / experiment_failed / question / restart_resumed ... */
+  kind: string
+  severity: NotificationSeverity
+  title: string
+  body: string
+  target_type: NotificationTargetType
+  target_id: number | null
+  /** 站内路径，可直接 router.push */
+  link_path: string
+  state: NotificationState
+  /** 'YYYY-MM-DD HH:mm:ss' */
+  created_at: string
+  read_at?: string | null
+}
+
+/** GET /notifications 响应；unread 为当前用户未读总数 */
+export interface NotificationListResult {
+  items: UserNotification[]
+  unread: number
+}
+
+/** GET /notifications/unread-count 响应 */
+export interface NotificationUnreadResult {
+  unread: number
+}
+
+/** POST /notifications/read 响应 */
+export interface NotificationReadResult {
+  updated: number
+}
+
+/** POST /notifications/{id}/dismiss 响应 */
+export interface NotificationDismissResult {
+  ok: boolean
+}
