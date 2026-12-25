@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     llm_sim_timeout_seconds: float = 20.0
     # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录
     workspace_dir: str = "./workspaces"
+    # 可选 Webhook 外发：为空表示关闭；只外发严重度不低于 notify_webhook_min_severity 的用户通知
+    notify_webhook_url: str = ""
+    notify_webhook_min_severity: str = "critical"
     # 存储采样间隔（秒）：默认 15 分钟记录一次容量与占用，供历史趋势使用
     storage_sample_seconds: int = 900
     # 存储采样保留天数

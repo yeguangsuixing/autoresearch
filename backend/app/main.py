@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
+from app.db.base import to_local, utcnow
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
 from app.services import chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
@@ -121,6 +122,49 @@ async def _storage_sampler(app: FastAPI) -> None:
         await asyncio.sleep(interval)
 
 
+NOTICE_WORKER_INTERVAL_SECONDS = 30.0
+DAILY_DIGEST_HOUR = 9
+
+
+def _notice_worker_once(app: FastAPI) -> None:
+    """外发 Webhook 队列；每天本地 09:00 后第一次触发时生成摘要并清理过期通知。"""
+    try:
+        from app.services import notification_webhook
+
+        sent = notification_webhook.dispatch_pending(session_factory=app.state.session_factory)
+        if sent:
+            log.info("dispatched %s user notification(s) to webhook", sent)
+    except Exception:  # noqa: BLE001 外发失败不影响其余定时任务
+        log.exception("notification webhook dispatch failed")
+    if not getattr(app.state.settings, "sim_autostart", False):
+        # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
+        return
+    try:
+        local_now = to_local(utcnow())
+        if local_now.hour < DAILY_DIGEST_HOUR:
+            return
+        day = local_now.date().isoformat()
+        if getattr(app.state, "daily_maintenance_day", "") == day:
+            return
+        app.state.daily_maintenance_day = day
+        from app.services import daily_digest
+
+        stats = daily_digest.run_daily_maintenance(app.state.session_factory)
+        log.info("daily maintenance: %s", stats)
+    except Exception:  # noqa: BLE001 摘要 / 清理失败不影响调度器
+        log.exception("daily maintenance failed")
+
+
+async def _notice_worker(app: FastAPI) -> None:
+    """每 30 秒处理一次通知外发与每日维护，独立协程，不阻塞 tick。"""
+    while True:
+        await asyncio.sleep(NOTICE_WORKER_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(_notice_worker_once, app)
+        except Exception:  # noqa: BLE001
+            log.exception("notification worker failed")
+
+
 def _resolve_dist(settings: Settings) -> Path:
     if settings.frontend_dist:
         return Path(settings.frontend_dist)
@@ -208,6 +252,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tasks.append(asyncio.create_task(_scheduler(app)))
             tasks.append(asyncio.create_task(_scheduler_guard(app)))
         tasks.append(asyncio.create_task(_storage_sampler(app)))
+        tasks.append(asyncio.create_task(_notice_worker(app)))
         yield
         for task in tasks:
             task.cancel()
