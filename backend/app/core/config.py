@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     llm_retry_backoff_seconds: float = 0.5
     # 真实 Agent 角色调用：新建/修改项目对话、新建目标、协调者派发、实验 Agent 回报
     llm_agents_enabled: bool = True
+    # 协调者摘要后台预生成：对话接近压缩阈值时先写摘要，下一次自动压缩直接复用（不阻塞对话）
+    compact_precompute: bool = True
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
     # 实验工作目录的根目录：每个实验在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 下拥有独立工作目录

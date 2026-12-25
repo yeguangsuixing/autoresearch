@@ -72,6 +72,8 @@ def settings(tmp_path):
         workspace_dir=str(tmp_path / "workspaces"),
         # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
         llm_agents_enabled=False,
+        # 后台预生成摘要会起线程并额外调用压缩模型：默认关闭，避免测试断言受后台线程干扰
+        compact_precompute=False,
         # 测试里若意外走到真实 SSH，用极短超时快速失败，避免每个用例白等 8-16 秒；
         # 需要模拟远端的用例统一使用 fake_remote / fake transport，不受影响
         ssh_connect_timeout_seconds=0.2,

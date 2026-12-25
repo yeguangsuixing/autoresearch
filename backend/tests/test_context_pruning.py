@@ -228,3 +228,155 @@ def test_coordinator_precompute_persists_and_is_reused(app, client, h_admin1):
     finally:
         app.state.settings.llm_agents_enabled = False
         app.state.llm_transport = None
+
+
+def test_coordinator_turn_schedules_background_precompute(app, client, h_admin1):
+    """接近压缩阈值的普通协调者回合会自动启动后台预生成摘要（不阻塞本轮，写库后下次复用）。"""
+    import time
+
+    from app.services import chat_runtime
+
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="自动预生成项目")
+    g = create_goal(client, h_admin1, p["id"], name="自动预生成目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        for i in range(32):
+            db.add(GoalChatMessage(
+                firm_id=goal.firm_id, goal_id=gid, user_id=goal.project.owner_id,
+                role="user" if i % 2 == 0 else "assistant",
+                content=f"旧背景{i}：" + "甲乙丙丁" * 20,
+            ))
+        db.commit()
+
+    calls: list[dict] = []
+
+    def chat_body(content: str) -> dict:
+        return {
+            "id": "chatcmpl-test", "object": "chat.completion", "model": "mock-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                         "finish_reason": "stop"}],
+        }
+
+    def sse(text: str) -> httpx.Response:
+        obj = {"choices": [{"delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+        raw = "data: " + json.dumps(obj, ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=raw.encode("utf-8"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if str((body.get("messages") or [{}])[0].get("content") or "") == "你是对话压缩助手，只输出摘要正文。":
+            calls.append(body)
+            return httpx.Response(200, json=chat_body(template_summary("自动预生成摘要")))
+        return sse("好的。")
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.settings.compact_precompute = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        r = client.post(
+            f"/api/v1/goals/{gid}/coordinator/messages/stream", headers=h_admin1, json={"text": "请继续"},
+        )
+        assert r.status_code == 200, r.text
+        deadline = time.time() + 8.0
+        row = None
+        while time.time() < deadline:
+            with app.state.session_factory() as db:
+                row = db.scalar(select(ChatHistorySummary).where(
+                    ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+                ))
+            if row is not None:
+                break
+            time.sleep(0.05)
+        assert row is not None and "自动预生成摘要" in row.summary
+        assert len(calls) == 1
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with chat_runtime._precompute_lock:
+                if f"precompute:coordinator:{gid}" not in chat_runtime._precompute_running:
+                    break
+            time.sleep(0.02)
+        with chat_runtime._precompute_lock:
+            assert f"precompute:coordinator:{gid}" not in chat_runtime._precompute_running
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.settings.compact_precompute = False
+        app.state.llm_transport = None
+
+
+def test_coordinator_precompute_thread_persists_without_events(app, client, h_admin1):
+    """coordinator_precompute 独立线程：不占用对话 hub、写入持久化摘要、并发去重。"""
+    import time
+
+    from app.services import chat_runtime
+
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="后台线程项目")
+    g = create_goal(client, h_admin1, p["id"], name="后台线程目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        for i in range(40):
+            db.add(GoalChatMessage(
+                firm_id=goal.firm_id, goal_id=gid, user_id=goal.project.owner_id,
+                role="user" if i % 2 == 0 else "assistant",
+                content=f"旧背景{i}：" + "甲乙丙丁" * 20,
+            ))
+        db.commit()
+
+    calls: list[dict] = []
+
+    def chat_body(content: str) -> dict:
+        return {
+            "id": "chatcmpl-test", "object": "chat.completion", "model": "mock-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                         "finish_reason": "stop"}],
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if str((body.get("messages") or [{}])[0].get("content") or "") == "你是对话压缩助手，只输出摘要正文。":
+            calls.append(body)
+            return httpx.Response(200, json=chat_body(template_summary("后台线程摘要")))
+        return httpx.Response(200, json=chat_body("不应调用主对话"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, gid)
+            user = db.get(User, goal.project.owner_id)
+            ctx = {
+                "app_state": app.state, "user_id": user.id, "goal_id": gid,
+                "settings": app.state.settings, "transport": app.state.llm_transport,
+            }
+        assert chat_runtime.coordinator_precompute(app.state, gid, ctx) is True
+        # 并发去重：同一目标正在预生成时再次启动返回 False
+        assert chat_runtime.coordinator_precompute(app.state, gid, ctx) is False
+        # 不占用正常对话 hub
+        assert chat_runtime.hub.is_active(("coordinator", gid)) is False
+        deadline = time.time() + 8.0
+        row = None
+        while time.time() < deadline:
+            with app.state.session_factory() as db:
+                row = db.scalar(select(ChatHistorySummary).where(
+                    ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+                ))
+            if row is not None:
+                break
+            time.sleep(0.05)
+        assert row is not None and "后台线程摘要" in row.summary
+        assert len(calls) == 1
+        # 等线程收尾释放去重标记（可再次启动）
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with chat_runtime._precompute_lock:
+                if f"precompute:coordinator:{gid}" not in chat_runtime._precompute_running:
+                    break
+            time.sleep(0.02)
+        with chat_runtime._precompute_lock:
+            assert f"precompute:coordinator:{gid}" not in chat_runtime._precompute_running
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None

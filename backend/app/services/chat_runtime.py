@@ -467,6 +467,46 @@ def coordinator_initial_params(goal_id: int, text: str) -> dict:
     return {"text": text, "tokens": [coord_svc._pending_add(goal_id, "user", text)]}
 
 
+def _maybe_schedule_precompute(app_state, db, goal_id: int, user, ctx: dict) -> None:
+    """回合前判断是否需要后台预生成摘要：历史接近条数阈值且尚无有效摘要时启动。"""
+    settings = ctx.get("settings")
+    if settings is None or not bool(getattr(settings, "compact_precompute", False)):
+        return
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    try:
+        goal = goal_svc.get_owned_goal(db, user, goal_id)
+        found = coord_svc.require_agent_client(db, goal.project.owner_id, settings, ctx.get("transport"))
+        if found is None:
+            return
+        opts = found[2]
+        limit = coord_svc.context_budget(
+            int(opts["context_tokens"]),
+            900 + coord_svc.output_reserve(int(opts.get("max_output_tokens") or 0), 0),
+        )
+        history = coord_svc.conversation_history(db, goal)
+        # 只在接近条数上限但还没超时预生成；超限/超预算时本轮压缩会实时处理
+        if len(history) < max(12, coord_svc.HISTORY_LIMIT - 8) or len(history) > coord_svc.HISTORY_LIMIT:
+            return
+        budget = coord_svc.history_budget_for_goal(db, goal, goal.project.owner_id, limit, settings=settings)
+        if coord_svc.messages_tokens(history) > budget:
+            return
+        persisted = history_compaction.load_summary(db, "coordinator", goal.id)
+        if persisted:
+            valid_kind, boundary_idx = history_compaction.resolve_boundary(
+                history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
+            )
+            # 已有有效摘要（预生成或手动压缩）时不再重复预生成
+            if valid_kind == "covered" and boundary_idx >= 0:
+                return
+        coordinator_precompute(app_state, goal.id, {
+            "user_id": user.id, "goal_id": goal.id, "settings": settings, "transport": ctx.get("transport"),
+        })
+    except Exception:  # noqa: BLE001 预生成判定失败不影响本轮
+        return
+
+
 def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     from app.services import coordinator as coord_svc
 
@@ -507,6 +547,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 )
 
         rt.persist_queued = persist_pairs
+        _maybe_schedule_precompute(app_state, db2, goal_id, u, ctx)
 
         def drain() -> list[str]:
             pairs = rt.drain_with_ids()
@@ -582,52 +623,45 @@ def _coordinator_precompute_release(goal_id: int) -> None:
         _precompute_running.discard(f"precompute:coordinator:{goal_id}")
 
 
-def coordinator_precompute(goal_id: int, ctx: dict, rt: TurnRuntime) -> bool:
-    """启动协调者后台预生成摘要（不阻塞对话）；同一目标已有预生成在跑时返回 False。
+def coordinator_precompute(app_state, goal_id: int, ctx: dict) -> bool:
+    """启动协调者后台预生成摘要（独立守护线程，不占用正常对话的 hub，不阻塞本轮）。
 
-    在后台回合里计算到当前历史的较老消息摘要并写入 ChatHistorySummary，
-    之后自动压缩触发时 compact_rolling 会直接复用（mode=reused），无需等待模型。
+    同一目标已有预生成在跑时返回 False；失败静默（下次自动压缩照常实时生成）。
     """
     if not _coordinator_precompute_try(goal_id):
         return False
-    hub.submit_or_enqueue(
-        ("coordinator", goal_id), coordinator_compact_then_turn, ctx, lambda: {"bg_compact": True},
-    )
+
+    def run() -> None:
+        try:
+            _coordinator_precompute(app_state, goal_id, ctx)
+        except Exception:  # noqa: BLE001 预生成失败不影响对话
+            log.debug("coordinator summary precompute failed", exc_info=True)
+        finally:
+            _coordinator_precompute_release(goal_id)
+
+    threading.Thread(target=run, daemon=True, name=f"precompute-coordinator-{goal_id}").start()
     return True
 
 
-def _coordinator_precompute(rt: TurnRuntime, ctx: dict) -> None:
+def _coordinator_precompute(app_state, goal_id: int, ctx: dict) -> None:
     """后台预生成协调者滚动摘要：不推送用户可见事件；失败静默（下次压缩照常实时生成）。"""
-    import inspect
-
     from app.services import coordinator as coord_svc
     from app.services import goals as goal_svc
 
-    app_state = ctx["app_state"]
-    goal_id = ctx["goal_id"]
-    try:
-        with app_state.session_factory() as db2:
-            u = db2.get(User, ctx["user_id"])
-            goal = goal_svc.get_owned_goal(db2, u, goal_id)
-            history = coord_svc.conversation_history(db2, goal)
-            # 只预生成较老消息的摘要（保留最近 8 条原文）；太短的历史无需预生成
-            if len(history) < 16:
-                return
-            older = history[:-8]
-            if len(older) < 4:
-                return
-            kwargs = {
-                "on_delta": lambda delta: rt.publish({"type": "compaction_delta", "delta": delta}),
-                "from_hub": True,
-                "precompute_older": older,
-            }
-            if "precompute_older" not in inspect.signature(coord_svc.compact_chat).parameters:
-                kwargs.pop("precompute_older", None)
-            coord_svc.compact_chat(db2, u, goal.id, ctx.get("settings"), ctx.get("transport"), **kwargs)
-    except Exception:  # noqa: BLE001 预生成失败不影响对话，下次实时压缩照常工作
-        log.debug("coordinator summary precompute failed", exc_info=True)
-    finally:
-        _coordinator_precompute_release(goal_id)
+    with app_state.session_factory() as db2:
+        u = db2.get(User, ctx["user_id"])
+        goal = goal_svc.get_owned_goal(db2, u, goal_id)
+        history = coord_svc.conversation_history(db2, goal)
+        # 只预生成较老消息的摘要（保留最近 8 条原文）；太短的历史无需预生成
+        if len(history) < 16:
+            return
+        older = history[:-8]
+        if len(older) < 4:
+            return
+        coord_svc.compact_chat(
+            db2, u, goal.id, ctx.get("settings"), ctx.get("transport"),
+            from_hub=True, precompute_older=older,
+        )
 
 
 def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
@@ -640,10 +674,6 @@ def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
     """
     if not params.get("compact"):
         yield from coordinator_turn(rt, ctx, params)
-        return
-    # 后台预生成摘要：自动压缩触发前先开始写摘要，到阈值时直接复用（不阻塞对话）
-    if params.get("bg_compact"):
-        yield from _coordinator_precompute(rt, ctx)
         return
     from app.services import coordinator as coord_svc
     from app.services import goals as goal_svc
