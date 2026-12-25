@@ -1522,6 +1522,17 @@ export interface MCPTestResult {
 /** GET /me/mcp-servers 响应（兼容直接返回数组） */
 export type MCPServerListResult = { servers?: MCPServer[] } | MCPServer[]
 
+/** 网络搜索工具状态（GET /me/web-tools，由部署环境变量配置，前端只读） */
+export interface WebToolsStatus {
+  enabled: boolean
+  /** 搜索引擎：searxng / tavily / brave；未配置时为空串 */
+  provider: string
+  /** 已注入 Agent 的工具名，如 web_search / web_fetch */
+  tools: string[]
+  /** 未启用时的说明文案 */
+  message?: string
+}
+
 /** 研究假设状态：待验证 / 验证中 / 已证实 / 已证伪 / 暂不确定 / 已放弃 */
 export type HypothesisStatus = 'open' | 'testing' | 'supported' | 'refuted' | 'inconclusive' | 'dropped'
 

@@ -30,6 +30,7 @@ import type {
   TrainingEnvOverlayInstallResult,
   TrainingEnvOverlayResult,
   TrainingEnvTestResult,
+  WebToolsStatus,
 } from './types'
 
 const TOKEN_KEY = 'orbit_token'
@@ -648,4 +649,11 @@ export function testMcpServer(id: number | string): Promise<MCPTestResult> {
 
 export function probeMcpServer(payload: MCPServerPayload): Promise<MCPTestResult> {
   return api.post<MCPTestResult>('/me/mcp-servers/probe', payload)
+}
+
+/* ---------- 网络搜索工具状态（只读，由部署环境变量配置） ---------- */
+
+/** 获取当前账号可见的网络搜索工具状态；旧后端无此接口时调用方应静默降级 */
+export function getWebTools(): Promise<WebToolsStatus> {
+  return api.get<WebToolsStatus>('/me/web-tools')
 }

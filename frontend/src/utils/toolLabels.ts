@@ -6,6 +6,8 @@ const TOOL_LABELS: Record<string, string> = {
   freeze_slot: '冻结槽位',
   release_slot: '解冻槽位',
   schedule_message: '设置定时消息',
+  web_search: '网络搜索',
+  web_fetch: '抓取网页',
   list_scheduled_messages: '查看定时消息',
   cancel_scheduled_message: '取消定时消息',
   get_experiments: '查询实验',
@@ -70,6 +72,8 @@ export function toolIcon(name?: string | null): string {
   if (key === 'cancel_scheduled_message') return '✕'
   if (key === 'validate_training_contract') return '✓'
   if (key === 'ask_user') return '❝'
+  if (key === 'web_search') return '🌐'
+  if (key === 'web_fetch') return '📄'
   if (key === 'bind_training_env' || key === 'configure_training_env') return '⚙'
   if (key === 'add_hypothesis') return '❓'
   if (key === 'list_hypotheses') return '☰'

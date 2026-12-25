@@ -32,3 +32,12 @@ describe('toolLabels 研究假设账本', () => {
     expect(toolIcon('conclude_hypothesis')).toBe('⚖')
   })
 })
+
+describe('toolLabels 网络搜索', () => {
+  it('给出中文名与图标', () => {
+    expect(toolLabel('web_search')).toBe('网络搜索')
+    expect(toolIcon('web_search')).toBe('🌐')
+    expect(toolLabel('web_fetch')).toBe('抓取网页')
+    expect(toolIcon('web_fetch')).toBe('📄')
+  })
+})
