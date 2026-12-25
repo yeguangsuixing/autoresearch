@@ -867,10 +867,6 @@
         </template>
       </div>
 
-      <div v-else-if="tab === 'logs'">
-        <p v-for="(l, i) in goal.log" :key="i" style="margin: 5px 0; font-size: 13px">{{ l }}</p>
-      </div>
-
       <div v-else-if="tab === 'report'" data-testid="goal-report-tab">
         <h3>{{ goal.state }} · {{ goal.hist_count }} 份实验总结</h3>
         <p v-if="!hasBaseline" class="muted" data-testid="report-no-baseline">尚无基线实验</p>
@@ -923,7 +919,6 @@
           </div>
         </template>
         <p class="muted" data-testid="goal-mode-note">同一方案满足全部指标才算达成。{{ goalModeNote }}</p>
-        <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
       </div>
     </section>
@@ -1035,18 +1030,21 @@
               <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
                 <summary>
                   <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
-                  <small class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
+                  <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
                 </summary>
                 <ul>
                   <li v-for="event in g.events" :key="event.id">
-                    <small class="muted">{{ event.created_at }}</small>
-                    <div>{{ event.text }}</div>
+                    <small v-if="event.created_at" class="muted">{{ event.created_at }}</small>
+                    <div>{{ eventText(event) }}</div>
                   </li>
                 </ul>
               </details>
               <template v-else-if="g.events[0]">
-                <small class="muted">{{ g.events[0].created_at }} <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b></small>
-                <div>{{ g.events[0].text }}</div>
+                <small v-if="g.events[0].created_at || g.events[0].serial != null" class="muted">
+                  <template v-if="g.events[0].created_at">{{ g.events[0].created_at }}</template>
+                  <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b>
+                </small>
+                <div>{{ eventText(g.events[0]) }}</div>
               </template>
             </li>
           </ol>
@@ -1954,12 +1952,11 @@ async function archiveGoal() {
 }
 const graph = ref<GraphData | null>(null)
 const mode = ref<'focus' | 'best' | 'recent'>('focus')
-const tab = ref<'graph' | 'chat' | 'experience' | 'logs' | 'report'>('graph')
+const tab = ref<'graph' | 'chat' | 'experience' | 'report'>('graph')
 const tabs = [
   { key: 'graph', label: '实验图谱' },
 
   { key: 'experience', label: '项目经验' },
-  { key: 'logs', label: '协调记录' },
   { key: 'report', label: '研究报告' },
 ]
 
@@ -2923,18 +2920,20 @@ const planMeta = computed(() => {
 
 /* ---------- 协调事件：筛选与按实验分组 ---------- */
 type EventItem = NonNullable<GoalDetail['coordinator_events']>[number]
-type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'warn'
+type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'log' | 'warn'
 
 const EVENT_FILTERS: { key: EventKind; label: string }[] = [
   { key: 'all', label: '全部' },
   { key: 'experiment', label: '实验' },
   { key: 'tool', label: '派发' },
   { key: 'platform', label: '平台' },
+  { key: 'log', label: '协调动作' },
   { key: 'warn', label: '仅异常' },
 ]
 const eventFilter = ref<EventKind>('all')
 
 function eventKindOf(e: EventItem): Exclude<EventKind, 'all'> {
+  if (String(e.id || '').startsWith('log-')) return 'log'
   const text = String(e.text || '')
   if (/失败|错误|异常|中断|超时|拦截|error|failed/i.test(text)) return 'warn'
   if (/派发给|工具|调用/.test(text)) return 'tool'
@@ -2942,10 +2941,27 @@ function eventKindOf(e: EventItem): Exclude<EventKind, 'all'> {
   return 'platform'
 }
 
-const allEvents = computed<EventItem[]>(() => goal.value?.coordinator_events || [])
+const allEvents = computed<EventItem[]>(() => {
+  const base = goal.value?.coordinator_events || []
+  const logs = (goal.value?.log || []).map((text, i) => {
+    const m = /#(\d+)/.exec(String(text || ''))
+    return {
+      id: 'log-' + i,
+      text: String(text || ''),
+      serial: m ? Number(m[1]) : null,
+      created_at: '',
+    } as EventItem
+  })
+  return [...base, ...logs]
+})
+
+/** 事件正文：去掉「通知协调者 · 状态 · 」前缀，保留可读内容 */
+function eventText(e: EventItem): string {
+  return String(e.text || '').replace(/^通知协调者 · [^·]+ · /, '')
+}
 
 const eventCounts = computed<Record<string, number>>(() => {
-  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, warn: 0 }
+  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, log: 0, warn: 0 }
   for (const e of allEvents.value) counts[eventKindOf(e)] += 1
   return counts
 })

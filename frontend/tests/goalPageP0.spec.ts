@@ -270,3 +270,34 @@ describe('目标详情页 P0 信息密度优化', () => {
     wrapper.unmount()
   })
 })
+
+describe('协调记录并入事件时间线', () => {
+  it('目标日志作为「协调动作」出现在事件列表，通知前缀被去掉，且不再有独立的协调记录标签页', async () => {
+    mockApi(goalDetail({
+      coordinator_events: [
+        { id: 1, created_at: '2026-12-25 10:00:00', serial: null, text: '通知协调者 · 排队中 · 实验 #12 运行中' },
+      ],
+      log: ['目标派发失败 #12：请求超时', '已冻结槽位 2'],
+    }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    // 旧的「协调记录」标签页已移除
+    expect(wrapper.text()).not.toContain('协调记录')
+    // 两条日志都进入事件列表，且不需要时间
+    const list = wrapper.find('[data-testid="event-list"]')
+    expect(list.exists()).toBe(true)
+    expect(list.text()).toContain('目标派发失败 #12：请求超时')
+    expect(list.text()).toContain('已冻结槽位 2')
+    expect(list.text()).toContain('实验 #12 运行中')
+    // 通知前缀不再显示
+    expect(list.text()).not.toContain('通知协调者 ·')
+
+    // 「协调动作」筛选只保留日志条目
+    await wrapper.find('[data-testid="event-filter-log"]').trigger('click')
+    const filtered = wrapper.find('[data-testid="event-list"]').text()
+    expect(filtered).toContain('目标派发失败 #12：请求超时')
+    expect(filtered).not.toContain('实验 #12 运行中')
+    wrapper.unmount()
+  })
+})
