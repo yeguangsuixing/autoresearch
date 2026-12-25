@@ -722,7 +722,9 @@ def arm_dispatch_hold(session: Session, goal: Goal, settings) -> None:
             return
     except Exception:  # noqa: BLE001 判断失败不阻断实验收尾
         return
-    goal.dispatch_hold_until = utcnow() + timedelta(seconds=seconds)
+    until = utcnow() + timedelta(seconds=seconds)
+    if goal.dispatch_hold_until is None or goal.dispatch_hold_until < until:
+        goal.dispatch_hold_until = until
 
 
 # ---------- 重复实验组：同一改动的 N 次重复 + 中位数判定 ----------
@@ -1968,6 +1970,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         exps.append(exp)
         live.append(exp)
         added += 1
+    if added:
+        # 停止实验兜底已因新派发失效：有实验进来就清空，避免随后误报“时间到”
+        goal.stop_fallback_until = None
+        goal.stop_fallback_state = None
     return added
 
 

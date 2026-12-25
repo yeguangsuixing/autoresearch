@@ -5,6 +5,7 @@ import logging
 import math
 import threading
 import time
+from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, select, update
@@ -89,6 +90,12 @@ def _log(goal: Goal, text: str) -> None:
 
 def _publish(firm_id: int, kind: str, goal_id: int, extra: dict | None = None) -> None:
     bus.publish(firm_id, {"type": kind, "goal_id": goal_id, **(extra or {})})
+
+
+def _clear_stop_fallback(goal: Goal) -> None:
+    """清空停止实验兜底：出现新派发或槽位/目标状态变化后条件不再成立。"""
+    goal.stop_fallback_until = None
+    goal.stop_fallback_state = None
 
 
 def _kill_remote_experiment(db: Session, goal: Goal, exp: Experiment, settings=None) -> None:
@@ -623,6 +630,7 @@ def pause_goal(db: Session, user: User, goal_id: int, *, settings=None, transpor
                     g = db2.get(Goal, gid)
                     if g is not None and g.state == "研究中":
                         g.state = "已暂停"
+                        _clear_stop_fallback(g)
                         _log(g, "暂停派发新实验（在途实验继续完成）")
                         try:
                             from app.services import user_notifications
@@ -671,6 +679,7 @@ def resume_goal(db: Session, user: User, goal_id: int, *, settings=None, transpo
                     if g is not None and g.state == "已暂停":
                         try:
                             g.state = "研究中"
+                            _clear_stop_fallback(g)
                             fill_goal(db2, g, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
                             _log(g, "恢复派发")
                             try:
@@ -758,6 +767,7 @@ def unfreeze_slot(db: Session, user: User, goal_id: int, slot: int, *, settings=
     if resumed:
         goal.state = "研究中"
     _log(goal, f"人工干预 · 解冻槽位 {slot}" + (" · 冻结已全部解除" if not goal.held else ""))
+    _clear_stop_fallback(goal)
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.unfreeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held},
@@ -793,6 +803,7 @@ def freeze_slot(db: Session, user: User, goal_id: int, slot: int, *, reason: str
         goal.state = "干预中"
     reason = str(reason or "").strip()[:200]
     _log(goal, f"人工干预 · 冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""))
+    _clear_stop_fallback(goal)
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.slot.freeze",
         detail={"goal_id": goal.id, "slot": slot, "held": goal.held, "reason": reason},
@@ -842,6 +853,7 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                                 e.finished_at = utcnow()
                                 stopped += 1
                         g.state = "已终止"
+                        _clear_stop_fallback(g)
                         _log(g, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
                         db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
                                          detail={"goal_id": gid, "stopped": stopped}))
@@ -945,6 +957,7 @@ def _intervene_resume(db: Session, user: User, goal: Goal, *, settings=None, tra
                             g.dataset = copy.deepcopy(ver.dataset)
                             g.held = []
                             g.state = "研究中"
+                            _clear_stop_fallback(g)
                             _log(g, f"按当前数据 D{ver.dataset['ver']} 和最新指导释放全部冻结槽位，派发新实验")
                             try:
                                 from app.services import user_notifications
@@ -1037,6 +1050,25 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
         if payload.get("refill", False):
             fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
+        if settings is not None:
+            seconds = float(getattr(settings, "stop_fallback_seconds", 600.0) or 0)
+            if seconds > 0:
+                # 停止后兜底：10 分钟内协调者从未派发新实验且槽位/目标状态未变时提醒它总结。
+                live = [e for e in exps if e.state == "running"]
+                live_slots = {e.slot for e in live}
+                held = set(goal.held or [])
+                free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in held]
+                now = utcnow()
+                goal.stop_fallback_until = now + timedelta(seconds=seconds)
+                goal.stop_fallback_state = {
+                    "serials": sorted({e.serial for e in targets}),
+                    "free_slots": free_slots,
+                    "live_count": len(live),
+                    "held": list(goal.held or []),
+                    "goal_state": goal.state,
+                }
+                base = goal.dispatch_hold_until if goal.dispatch_hold_until and goal.dispatch_hold_until > now else now
+                goal.dispatch_hold_until = max(base, goal.stop_fallback_until)
     else:  # halt_all
         guide = str(payload.get("guide", "") or "").strip()
         if guide:
@@ -1053,6 +1085,7 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
                 held.append(e.slot)
         goal.held = sorted(held)
         goal.state = "干预中"
+        _clear_stop_fallback(goal)
         _log(goal, f"人工干预 · 全部停止并锁定 {len(running)} 个实验 · 冻结槽位 {goal.held}" + (f" · 指导：{guide}" if guide else ""))
     if settings is not None and goal.state == "研究中":
         # 停止实验也进入协调者总结窗口：先禁止自动补位，等协调者处理中断通知、总结完再恢复。
@@ -1073,6 +1106,60 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
     db.refresh(goal)
     _publish(goal.firm_id, "goal.updated", goal.id)
     return goal
+
+
+def check_stop_fallbacks(db: Session, settings) -> int:
+    """检查到期的停止兜底：状态未变则给协调者投递一条“时间到”通知，返回发送条数。"""
+    from app.db.base import utcnow as _utcnow
+
+    now = _utcnow()
+    rows = db.scalars(select(Goal).where(
+        Goal.stop_fallback_until.is_not(None),
+        Goal.stop_fallback_until <= now,
+    )).all()
+    if not rows:
+        return 0
+    try:
+        minutes = max(1, int(round(float(getattr(settings, "stop_fallback_seconds", 600.0) or 600.0) / 60)))
+    except (TypeError, ValueError):
+        minutes = 10
+    sent = 0
+    for goal in rows:
+        state = goal.stop_fallback_state if isinstance(goal.stop_fallback_state, dict) else {}
+        serials = list(state.get("serials") or [])
+        live = db.scalars(select(Experiment).where(
+            Experiment.goal_id == goal.id, Experiment.state == "running")).all()
+        live_slots = {e.slot for e in live}
+        held = sorted(goal.held or [])
+        free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in set(held)]
+        current = {
+            "serials": serials,
+            "free_slots": free_slots,
+            "live_count": len(live),
+            "held": held,
+            "goal_state": goal.state,
+        }
+        unchanged = all(
+            current.get(k) == state.get(k)
+            for k in ("serials", "free_slots", "live_count", "held", "goal_state")
+        )
+        if goal.state != "研究中" or not unchanged:
+            _clear_stop_fallback(goal)
+            continue
+        serial_text = "、".join(f"#{s}" for s in serials) or "（未知）"
+        slot_text = f"槽位 {'、'.join(str(s) for s in free_slots)} 仍可用" if free_slots else "当前没有空闲槽位"
+        db.add(CoordinatorNotice(
+            goal_id=goal.id,
+            firm_id=goal.firm_id,
+            state="排队中",
+            text=(
+                f"【兜底提醒】停止实验 {serial_text} 已等待 {minutes} 分钟：期间没有新实验派发，{slot_text}。"
+                "请先总结本次实验并决定下一步；需要继续时调用 start_experiment。"
+            ),
+        ))
+        _clear_stop_fallback(goal)
+        sent += 1
+    return sent
 
 
 @with_goal_lock

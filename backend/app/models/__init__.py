@@ -285,6 +285,9 @@ class Goal(Base):
     archived_at = Column(DateTime, nullable=True)
     # 实验完成后的「协调者总结窗口」截止时间：窗口内调度器不自动补位，等协调者先归纳经验
     dispatch_hold_until = Column(DateTime, nullable=True)
+    # 停止实验兜底：截止时间，以及停止时的快照（实验序号 / 可用槽位 / 在途数 / 冻结槽位 / 目标状态）
+    stop_fallback_until = Column(DateTime, nullable=True)
+    stop_fallback_state = Column(JSON, nullable=True)
     # 最近一次「用户主动停止协调者」的原因：供下一轮协调者判断是否需要重新派活
     last_stop_code = Column(String(40), nullable=True)
     last_stop_label = Column(String(80), nullable=True)
