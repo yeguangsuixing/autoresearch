@@ -189,12 +189,12 @@ describe('目标详情页 P0 信息密度优化', () => {
     // 专家对话入口与战略同卡：按钮在战略卡片内，默认不加载面板
     expect(strategy.find('[data-testid="goal-director-open"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-director-chat"]').exists()).toBe(false)
-    expect(wrapper.find('.dialog-stub').exists()).toBe(false)
+    expect(wrapper.find('[data-window-id="goal-director"]').exists()).toBe(false)
     await strategy.find('[data-testid="goal-director-open"]').trigger('click')
-    const dialog = wrapper.find('.dialog-stub')
-    expect(dialog.exists()).toBe(true)
-    expect(dialog.text()).toContain('与模型训练专家对话')
-    expect(dialog.html()).toContain('director-chat-panel')
+    const directorWindow = wrapper.find('[data-window-id="goal-director"]')
+    expect(directorWindow.exists()).toBe(true)
+    expect(directorWindow.text()).toContain('与模型训练专家对话')
+    expect(directorWindow.html()).toContain('director-chat-panel')
     wrapper.unmount()
   })
 
