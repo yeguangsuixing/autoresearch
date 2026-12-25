@@ -202,12 +202,43 @@ def test_compaction_client_uses_compact_model_and_keeps_fake_double():
     assert cheap.model == "cheap-model"
     assert cheap.base_url == llm.base_url and cheap.api_key == llm.api_key and cheap.timeout == 7.5
     assert cheap.extra_body.get("enable_thinking") is False and cheap.extra_body.get("foo") == "bar"
+    # 顶层 enable_thinking 之外同时写入嵌套 chat_template_kwargs（只认该字段的网关）
+    assert cheap.extra_body.get("chat_template_kwargs") == {"enable_thinking": False}
     # 未配置 / 空白时沿用主模型
     assert _compaction_client(llm, None).model == "main-model"
     assert _compaction_client(llm, "   ").model == "main-model"
     # 测试替身无法重建时保持原对象
     fake = _FakeLLM()
     assert _compaction_client(fake, "cheap-model") is fake
+
+
+def test_compaction_client_merges_chat_template_kwargs_and_does_not_mutate_source():
+    llm = LLMClient(
+        "https://api.example.invalid/v1", "secret-key", "main-model",
+        timeout=7.5,
+        extra_body={"foo": "bar", "chat_template_kwargs": {"thinking": True, "enable_thinking": True}},
+    )
+    cheap = _compaction_client(llm, "cheap-model")
+    # 保留已有模板变量，仅覆盖 enable_thinking
+    assert cheap.extra_body["chat_template_kwargs"] == {"thinking": True, "enable_thinking": False}
+    assert cheap.extra_body.get("enable_thinking") is False and cheap.extra_body.get("foo") == "bar"
+    # 不修改原 llm.extra_body 及其嵌套字典（避免共享可变对象）
+    assert llm.extra_body == {
+        "foo": "bar", "chat_template_kwargs": {"thinking": True, "enable_thinking": True},
+    }
+    assert _compaction_client(llm, "cheap-model").extra_body["chat_template_kwargs"] is not (
+        llm.extra_body["chat_template_kwargs"]
+    )
+    # chat_template_kwargs 异常非 dict 值时重建为仅含开关的新字典
+    for bad in ("oops", [1, 2], 3, None):
+        weird = LLMClient(
+            "https://api.example.invalid/v1", "secret-key", "main-model",
+            extra_body={"chat_template_kwargs": bad},
+        )
+        out = _compaction_client(weird, None)
+        assert out.extra_body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert out.extra_body.get("enable_thinking") is False
+        assert weird.extra_body["chat_template_kwargs"] == bad
 
 
 def test_coordinator_compaction_uses_compact_model_and_continuation_constraints(app, client, h_admin1):
@@ -238,6 +269,7 @@ def test_coordinator_compaction_uses_compact_model_and_continuation_constraints(
         assert len(compaction_calls) == 1 and len(main_calls) == 1
         assert compaction_calls[0]["model"] == "cheap-model"
         assert compaction_calls[0].get("enable_thinking") is False
+        assert compaction_calls[0].get("chat_template_kwargs") == {"enable_thinking": False}
         assert main_calls[0]["model"] == "main-model"
 
         prompt = compaction_calls[0]["messages"][1]["content"]
@@ -388,7 +420,11 @@ def test_experiment_compaction_uses_compact_model_state_and_continues(client, h_
 
     # 压缩调用使用 compact_model 并关闭思考；主工作区请求仍用主模型
     assert compaction_requests
-    assert all(b["model"] == "cheap-model" and b.get("enable_thinking") is False for b in compaction_requests)
+    assert all(
+        b["model"] == "cheap-model" and b.get("enable_thinking") is False
+        and b.get("chat_template_kwargs") == {"enable_thinking": False}
+        for b in compaction_requests
+    )
     assert all(b["model"] == "main-model" for b in workspace_requests)
 
     # 自动压缩后同一回合继续请求，且模型收到摘要 + 确定性关键状态
@@ -440,6 +476,7 @@ def test_draft_auto_compaction_uses_compact_model_and_continues(client, h_admin1
     assert len(compaction_calls) == 1 and len(main_calls) == 1
     assert compaction_calls[0]["model"] == "cheap-model"
     assert compaction_calls[0].get("enable_thinking") is False
+    assert compaction_calls[0].get("chat_template_kwargs") == {"enable_thinking": False}
     assert main_calls[0]["model"] == "main-model"
     system = str(main_calls[0]["messages"][0].get("content") or "")
     assert "【早前对话摘要】" in system and "摘要：用户已确认项目名称为声学实验项目 A。" in system
