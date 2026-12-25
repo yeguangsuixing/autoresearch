@@ -175,7 +175,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
     await flushPromises()
 
     const store = useWindowsStore()
-    const meta = () => store.items.find((item) => item.id === 'goal-coordinator')
+    const meta = () => store.items['goal-coordinator']
 
     // 页面只保留入口卡片，对话内容整体搬进浮动窗口
     expect(wrapper.find('[data-testid="goal-chat-open-window"]').exists()).toBe(true)
@@ -224,7 +224,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
 
     wrapper.unmount()
     // 离开目标页注销窗口，顶栏不再残留图标
-    expect(store.items.some((item) => item.id === 'goal-coordinator')).toBe(false)
+    expect(store.items['goal-coordinator']).toBeUndefined()
   })
 
   it('150 条消息默认只渲染最近 60 条，每次向前加载 40 条，全部加载后按钮消失', async () => {

@@ -2979,7 +2979,7 @@ function syncGoalChatWindow() {
 
 /** 入口按钮 / 顶栏图标：打开或从最小化恢复，并置于最前 */
 function openChatWindow() {
-  const item = windows.items.find((entry) => entry.id === GOAL_CHAT_WINDOW_ID)
+  const item = windows.items[GOAL_CHAT_WINDOW_ID]
   if (item?.minimized) windows.restore(GOAL_CHAT_WINDOW_ID)
   else windows.setOpen(GOAL_CHAT_WINDOW_ID, true)
   windows.bringToFront(GOAL_CHAT_WINDOW_ID)
@@ -2992,7 +2992,7 @@ const chatLoadedOnce = ref(false)
 watch(
   () => windows.restoreSeq,
   () => {
-    const item = windows.items.find((entry) => entry.id === GOAL_CHAT_WINDOW_ID)
+    const item = windows.items[GOAL_CHAT_WINDOW_ID]
     if (!item || !item.open || item.minimized) return
     // 顶栏图标可能属于别的目标页，只处理当前目标的窗口
     if (item.path && item.path !== goalChatWindowPath()) return
