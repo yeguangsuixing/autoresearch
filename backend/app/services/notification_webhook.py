@@ -20,7 +20,8 @@ import logging
 import threading
 import urllib.request
 from collections import deque
-from datetime import timedelta
+from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
@@ -35,6 +36,8 @@ DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_TRACKED = 5000
 SEVERITIES = ("info", "warning", "critical")
+# 实际外发使用标准库 urllib.request，供「接入文档」页展示。
+TRANSPORT = "urllib"
 
 _lock = threading.Lock()
 _pending: deque[int] = deque(maxlen=MAX_TRACKED)
@@ -44,14 +47,23 @@ _sent_order: deque[int] = deque()
 _settings_override = None
 _factory_lock = threading.Lock()
 _factory_cache: tuple[str, object] | None = None
+# 进程内最近一次成功外发时间（naive UTC）；进程重启后归零。
+_last_sent_at: datetime | None = None
 
 
 def reset_state() -> None:
-    """清空进程内队列与已发送记录（仅测试使用）。"""
+    """清空进程内队列、已发送记录与最近发送时间（仅测试使用）。"""
+    global _last_sent_at
     with _lock:
         _pending.clear()
         _sent.clear()
         _sent_order.clear()
+        _last_sent_at = None
+
+
+def last_sent_at():
+    """进程内最近一次成功外发时间（naive UTC）；从未成功发送时为 None。"""
+    return _last_sent_at
 
 
 def _settings():
@@ -78,6 +90,29 @@ def _config(settings=None) -> tuple[str, str]:
     if minimum not in SEVERITIES:
         minimum = "critical"
     return url, minimum
+
+
+def url_host(url: str) -> str:
+    """脱敏展示：只保留 host[:port]，去掉协议、账号、path、query 与 token。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if not parsed.netloc and not parsed.scheme:
+        parsed = urlsplit("//" + text)
+    return parsed.netloc.rsplit("@", 1)[-1]
+
+
+def status(settings=None) -> dict:
+    """当前 Webhook 配置概况（URL 已脱敏），供接入文档页展示。"""
+    url, minimum = _config(settings)
+    return {
+        "enabled": bool(url),
+        "min_severity": minimum,
+        "url_host": url_host(url),
+        "transport": TRANSPORT,
+        "last_sent_at": local_str(_last_sent_at),
+    }
 
 
 def _allowed(severity, minimum: str) -> bool:
@@ -112,9 +147,11 @@ def _is_sent(notification_id: int) -> bool:
 
 
 def _mark_sent(notification_id: int) -> None:
+    global _last_sent_at
     with _lock:
         if notification_id in _sent:
             return
+        _last_sent_at = utcnow()
         _sent.add(notification_id)
         _sent_order.append(notification_id)
         while len(_sent_order) > MAX_TRACKED:

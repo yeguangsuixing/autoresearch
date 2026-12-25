@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user, get_db, require_platform_admin, user_from_token
+from app.core.deps import get_current_user, get_db, require_firm_admin, require_platform_admin, user_from_token
 from app.core.events import bus
 from app.core.security import (
     create_access_token,
@@ -16,7 +16,7 @@ from app.core.security import (
     mask_secret,
     verify_password,
 )
-from app.db.base import local_str
+from app.db.base import local_str, utcnow
 from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
 from app.models import (
     AgentConfig,
@@ -630,6 +630,55 @@ def dismiss_notification(
     ok = notify_svc.dismiss(db, user, notification_id)
     db.commit()
     return {"ok": ok}
+
+
+# ---------- notify webhook（接入文档页） ----------
+@router.get("/notify-webhook/status")
+def notify_webhook_status(request: Request, user: User = Depends(get_current_user)):
+    """Webhook 是否启用、阈值、脱敏 host 与进程内最近一次成功外发时间。"""
+    from app.services import notification_webhook as webhook_svc
+
+    return webhook_svc.status(getattr(request.app.state, "settings", None))
+
+
+@router.post("/notify-webhook/test")
+def notify_webhook_test(
+    request: Request,
+    user: User = Depends(require_firm_admin),
+    db: Session = Depends(get_db),
+):
+    """企业管理员：写一条 webhook_test 站内通知并立即尝试外发，便于验证链路。"""
+    from app.services import notification_webhook as webhook_svc
+    from app.services import user_notifications as notify_svc
+
+    stamp = local_str(utcnow())
+    notify_svc.emit(
+        db,
+        firm_id=user.firm_id,
+        user_id=user.id,
+        kind="webhook_test",
+        title="Webhook 测试通知",
+        body=f"发起人：{user.name}（{user.email}）\n时间：{stamp}",
+        severity="critical",
+        target_type="system",
+        link_path="",
+    )
+    # 先提交站内通知：即使外发失败也不回滚，用户仍可在铃铛里确认站内链路。
+    db.commit()
+    current = webhook_svc.status(getattr(request.app.state, "settings", None))
+    if not current["enabled"]:
+        return {"ok": False, "enabled": False, "sent": 0, "error": "未配置 ORBIT_NOTIFY_WEBHOOK_URL"}
+    try:
+        sent = webhook_svc.dispatch_pending(
+            session_factory=request.app.state.session_factory,
+            settings=getattr(request.app.state, "settings", None),
+        )
+    except Exception as exc:  # noqa: BLE001 测试接口只返回摘要，不向上抛出
+        detail = str(exc).strip() or exc.__class__.__name__
+        return {"ok": False, "enabled": True, "sent": 0, "error": detail[:300]}
+    if sent <= 0:
+        return {"ok": False, "enabled": True, "sent": 0, "error": "Webhook 请求失败，请检查地址、网络与接收端日志"}
+    return {"ok": True, "enabled": True, "sent": sent, "error": ""}
 
 
 # ---------- projects & drafts ----------
