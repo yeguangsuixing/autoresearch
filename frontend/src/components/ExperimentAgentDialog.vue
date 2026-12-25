@@ -329,6 +329,7 @@
                   </div>
                 </div>
                 <div v-else class="bubble" v-html="renderMd(item.ev.content || '')" />
+                <ChatAttachmentChips v-if="item.ev.attachments && item.ev.attachments.length" :attachments="item.ev.attachments" chip-test-id="chat-attachment-chip" />
                 <div class="msg-actions">
                   <button
                     v-if="item.ev.content && String(item.ev.content).trim()"
@@ -495,25 +496,77 @@
           @hover-command="setExpCommandIndex"
           @close-help="closeExpHelp"
         />
-        <textarea
-          ref="inputRef"
-          v-model="inputText"
-          data-testid="exp-agent-input"
-          rows="2"
-          :disabled="!canSend"
-          :placeholder="inputPlaceholder"
-          @keydown="onInputKeydown"
-        />
+        <div
+          class="composer-attach-zone"
+          :class="{ dragging: attachDragging }"
+          data-testid="exp-agent-attach-dropzone"
+          @dragover.prevent="onAttachDragOver"
+          @dragleave.prevent="onAttachDragLeave"
+          @drop.prevent="onAttachDrop"
+        >
+          <ChatAttachmentChips
+            v-if="attachUploading || pendingAttachList.length"
+            class="composer-attachments"
+            :attachments="pendingAttachList"
+            removable
+            chip-test-id="chat-attachment-chip"
+            @remove="removePendingAttachment"
+          />
+          <small v-if="attachUploading" class="attach-uploading" data-testid="exp-agent-attachment-uploading">附件上传中…</small>
+        </div>
+        <div class="exp-agent-input-row">
+          <label
+            class="attach-btn exp-agent-attach-btn"
+            data-testid="btn-chat-attach"
+            aria-label="添加附件"
+            title="添加附件（图片 / 文本 / 代码，≤10MB）"
+          >
+            <span aria-hidden="true">📎</span>
+            <input
+              ref="attachInputRef"
+              type="file"
+              multiple
+              class="attach-input"
+              data-testid="exp-agent-attach-input"
+              :accept="attachAccept"
+              :disabled="!canSend"
+              @change="onAttachFileChange"
+            />
+          </label>
+          <textarea
+            ref="inputRef"
+            v-model="inputText"
+            data-testid="exp-agent-input"
+            rows="2"
+            :disabled="!canSend"
+            :placeholder="inputPlaceholder"
+            @keydown="onInputKeydown"
+            @paste="onExpPaste"
+          />
+        </div>
         <div class="between exp-agent-composer-actions">
           <small class="muted">Enter 发送 / Shift+Enter 换行</small>
-          <button
-            class="primary"
-            data-testid="exp-agent-send"
-            :disabled="!canSend || sending || !inputText.trim()"
-            @click="send"
-          >
-            {{ sending ? '发送中…' : '发送' }}
-          </button>
+          <div class="exp-agent-action-row">
+            <button
+              v-if="agentRunning"
+              type="button"
+              class="danger"
+              data-testid="btn-stop-exp-agent"
+              aria-label="停止实验 Agent"
+              :disabled="stoppingAgent"
+              @click="stopAgent"
+            >
+              {{ stoppingAgent ? '停止中…' : '停止' }}
+            </button>
+            <button
+              class="primary"
+              data-testid="exp-agent-send"
+              :disabled="!canSend || sending || (!inputText.trim() && !pendingAttachmentIds.length) || attachUploading"
+              @click="send"
+            >
+              {{ sending ? '发送中…' : '发送' }}
+            </button>
+          </div>
         </div>
         <p v-if="sendError" class="exp-agent-send-error" role="alert" data-testid="exp-agent-send-error">{{ sendError }}</p>
       </div>
@@ -532,15 +585,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
 import {
   api,
   cancelExperimentAgentMessage,
   exportExperimentAgent,
   getExperimentAgentLlmRequests,
   requestExperimentAgentCompact,
+  stopExperimentAgent,
 } from '../api/client'
 import type {
+  ChatAttachment,
   ExperimentAgentContext,
   ExperimentAgentEvent,
   ExperimentAgentMessageResult,
@@ -556,6 +611,8 @@ import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
+import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
+import ChatAttachmentChips from './ChatAttachmentChips.vue'
 import ChatInputOverlays from './ChatInputOverlays.vue'
 import { downloadTextFile } from '../utils/download'
 import { copyCodeFromClick } from '../utils/clipboard'
@@ -1245,8 +1302,40 @@ async function cancelQueued(ev: ExperimentAgentEvent) {
   }
 }
 
-/* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
+/* ---------- 停止运行中的实验 Agent（协作式取消） ---------- */
 
+/** 停止调用失败 / 返回 active=false 时的错误提示（不污染发送错误区） */
+function stopErrText(e: any): string {
+  const detail = e && typeof e === 'object' ? e.detail : null
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  const text = errText(e)
+  return text && text !== '[object Object]' ? text : '停止失败，请稍后重试'
+}
+
+async function stopAgent() {
+  const id = props.experimentId
+  if (!props.modelValue || !id || !agentRunning.value || stoppingAgent.value) return
+  const { ElMessage } = await import('element-plus/es/components/message/index')
+  stoppingAgent.value = true
+  try {
+    const res = await stopExperimentAgent(id, { reason_code: 'other', reason_label: '用户主动停止', note: '' })
+    if (!props.modelValue || props.experimentId !== id) return
+    if (res && res.active === false) {
+      stoppingAgent.value = false
+      ElMessage.info('当前没有进行中的回合')
+      return
+    }
+    // 停止已受理：保持「停止中…」，等轮询到会话 status=stopped 后再恢复
+    ElMessage.success('已请求停止，当前步骤结束后生效')
+    schedulePoll()
+  } catch (e) {
+    if (!props.modelValue || props.experimentId !== id) return
+    stoppingAgent.value = false
+    ElMessage.error(stopErrText(e))
+  }
+}
+
+/* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
 function clearLlmPollTimer() {
   if (llmPollTimer !== undefined) {
     window.clearTimeout(llmPollTimer)
@@ -1435,7 +1524,9 @@ async function saveEditUser() {
   editSaving.value = true
   editError.value = ''
   try {
-    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages/${seq}/edit-resend`, { text })
+    const editBody: { text: string; attachments?: number[] } = { text }
+    if (pendingAttachmentIds.value.length) editBody.attachments = pendingAttachmentIds.value.slice()
+    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages/${seq}/edit-resend`, editBody)
     if (epoch !== editEpoch) return
     if (!props.modelValue || props.experimentId !== id) return
     // 乐观更新：替换该用户消息正文并丢弃其后的旧事件，再把会话标记为运行中以立即恢复轮询
@@ -1449,6 +1540,7 @@ async function saveEditUser() {
     editingSeq.value = null
     editText.value = ''
     editError.value = ''
+    if (pendingAttachmentIds.value.length) clearPendingAttachments()
     schedulePoll()
     void load()
   } catch (e) {
@@ -1713,7 +1805,40 @@ const inputPlaceholder = computed(() =>
 )
 
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+const attachInputRef = ref<HTMLInputElement | null>(null)
 
+/* ---------- 对话附件：选择 / 粘贴 / 拖拽 → POST /api/v1/uploads → 待发送 chips ---------- */
+
+const attachAccept = CHAT_ATTACHMENT_ACCEPT
+const {
+  pending: pendingAttachments,
+  uploading: attachUploading,
+  dragging: attachDragging,
+  attachmentIds: pendingAttachmentIds,
+  removeAttachment: removePendingAttachment,
+  clear: clearPendingAttachments,
+  onFileChange: onAttachFileChange,
+  onPaste: onAttachPaste,
+  onDragOver: onAttachDragOver,
+  onDragLeave: onAttachDragLeave,
+  onDrop: onAttachDrop,
+} = useChatAttachments()
+/** 待发送附件（模板 v-for 用） */
+const pendingAttachList = computed<ChatAttachment[]>(() => pendingAttachments.value)
+
+function hasAttachments(list: any): boolean {
+  // 模板里的 list 可能来自 draft（reactive Proxy），Array.isArray(Proxy) 为 false，需先 toRaw
+  const raw = toRaw(list)
+  return Array.isArray(raw) && raw.length > 0
+}
+
+/** textarea paste：剪贴板里有图片 / 文件时上传（纯文本粘贴不拦截） */
+function onExpPaste(e: ClipboardEvent) {
+  if (onAttachPaste(e)) e.preventDefault()
+}
+
+/** 已请求停止实验 Agent（协作式取消）：按钮显示「停止中…」，轮询到 status=stopped 且非运行后恢复 */
+const stoppingAgent = ref(false)
 /* ---------- 输入框体验原语：草稿 / 历史 / @ 引用 / / 命令（实验 Agent 无后端停止接口） ---------- */
 
 /** 可 `@` 引用的对象：仅有当前实验自身（EXP-<serial>），不伪造其它数据源 */
@@ -1771,17 +1896,26 @@ function onInputKeydown(e: KeyboardEvent) {
 async function send() {
   const id = props.experimentId
   const text = inputText.value.trim()
-  if (!id || !canSend.value || sending.value || !text) return
-  recordExpHistory(text)
+  const attachments = pendingAttachmentIds.value.slice()
+  if (!id || !canSend.value || sending.value || (!text && !attachments.length)) return
+  if (attachUploading.value) {
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.info('附件上传中，请稍候')
+    return
+  }
+  if (text) recordExpHistory(text)
   const token = ++sendSeq
   sending.value = true
   sendError.value = ''
   try {
-    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages`, { text })
+    const body: { text: string; attachments?: number[] } = { text }
+    if (attachments.length) body.attachments = attachments
+    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages`, body)
     if (token !== sendSeq) return
     if (!props.modelValue || props.experimentId !== id) return
     inputText.value = ''
     clearExpInputDraft()
+    if (attachments.length) clearPendingAttachments()
     // 立即刷新 trace，新消息会以 queued 状态出现在时间线末尾
     await load()
   } catch (e) {
@@ -1856,6 +1990,8 @@ function resetState() {
   sendError.value = ''
   // 关闭 / 切换实验时不清空输入框：草稿按实验写入 localStorage，由 useChatInput 在 key 变化时恢复
   sending.value = false
+  stoppingAgent.value = false
+  clearPendingAttachments()
   infoOpen.value = false
   toolsOpen.value = false
   promptCopied.value = false
@@ -1926,6 +2062,14 @@ async function load() {
   }
 }
 
+// 轮询到会话已停止（status=stopped 且非运行）或重新进入运行态时，恢复停止按钮
+watch(
+  () => [agentRunning.value, trace.value?.status || ''] as const,
+  ([running, status]) => {
+    if (!running || status === 'stopped') stoppingAgent.value = false
+  },
+)
+
 watch(
   () => [props.modelValue, props.experimentId] as const,
   ([open, id]) => {
@@ -1950,6 +2094,7 @@ onBeforeUnmount(() => {
   cancelEpoch += 1
   compactEpoch += 1
   editEpoch += 1
+  clearPendingAttachments()
 })
 </script>
 
@@ -2371,7 +2516,18 @@ onBeforeUnmount(() => {
 .exp-agent-composer-actions {
   margin-top: 6px;
 }
-.exp-agent-send-error {
+.exp-agent-input-row { display: flex; align-items: flex-start; gap: 6px; }
+.exp-agent-input-row textarea { flex: 1 1 auto; min-width: 0; }
+.exp-agent-action-row { display: inline-flex; align-items: center; gap: 6px; }
+.exp-agent-attach-btn { margin-top: 6px; }
+.composer-attach-zone { border-radius: 10px; transition: background .15s, outline-color .15s; }
+.composer-attach-zone.dragging { background: #eef4ff; outline: 2px dashed #8fb0e6; outline-offset: 2px; }
+.composer-attachments { margin: 6px 0 0; }
+.attach-uploading { display: inline-block; margin: 6px 0 0; color: #52657d; font-size: 12px; }
+.attach-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border: 1px solid #d9e2ee; border-radius: 8px; background: #fff; color: #32588c; font-size: 16px; cursor: pointer; position: relative; }
+.attach-btn:hover { background: #eef4ff; border-color: #b9cdf0; }
+.attach-btn:focus-within { outline: 2px solid #8fb0e6; outline-offset: 1px; }
+.attach-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }.exp-agent-send-error {
   margin: 6px 0 0;
   color: #b0322c;
   font-size: 12px;

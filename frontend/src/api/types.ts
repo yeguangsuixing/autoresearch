@@ -704,6 +704,23 @@ export interface ProjectTestsCheck {
   items: ProjectTestsCheckItem[]
 }
 
+/* ---------- 对话附件（POST /api/v1/uploads） ---------- */
+
+/** 对话附件描述（服务端返回：url 为 `/api/v1/uploads/{id}`，下载 / 预览需登录鉴权） */
+export interface ChatAttachment {
+  id: number
+  filename: string
+  mime: string
+  size: number
+  url: string
+  /** image（图片缩略图）/ text（文本 / 代码文件名 chip） */
+  kind: 'image' | 'text' | string
+}
+
+/** 单条消息最多附件数 / 单个附件上限（与后端 MAX_ATTACHMENTS_PER_MESSAGE / upload_max_bytes 一致） */
+export const MAX_CHAT_ATTACHMENTS = 8
+export const MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024
+
 /* ---------- 实验 Agent 执行过程（GET /experiments/{id}/agent-trace） ---------- */
 
 /** 实验 Agent 执行事件类型 */
@@ -736,6 +753,8 @@ export interface ExperimentAgentEvent {
   output?: string
   /** user 事件："queued"（排队中，尚未注入）、"sent"（已发送）或 "cancelled"（排队期间已撤回） */
   status?: string
+  /** user 事件的附件描述列表（旧数据缺省） */
+  attachments?: ChatAttachment[] | null
   meta?: Record<string, any>
 }
 
@@ -893,6 +912,8 @@ export interface ChatMessage {
   queued?: boolean
   /** 后端落库状态：queued / running / sent（缺省时沿用 queued/pending） */
   status?: string | null
+  /** 用户消息的附件描述列表（图片缩略图 / 文本文件名 chip） */
+  attachments?: ChatAttachment[] | null
 }
 
 /** 项目筹备草稿中的单条对话消息（GET /projects/chat-drafts/{id}） */
@@ -907,6 +928,8 @@ export interface ChatDraftMessage {
   name?: string
   /** 后端落库状态：queued / running / sent（缺省时沿用 queued/pending） */
   status?: string | null
+  /** 用户消息的附件描述列表（图片缩略图 / 文本文件名 chip） */
+  attachments?: ChatAttachment[] | null
   [key: string]: any
 }
 

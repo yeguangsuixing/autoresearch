@@ -194,6 +194,7 @@
               </div>
             </div>
             <div v-else-if="msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(msg.content)" />
+            <ChatAttachmentChips v-if="msg.role === 'user' && msg.attachments && msg.attachments.length" :attachments="msg.attachments" chip-test-id="chat-attachment-chip" />
           </template>
           <div class="msg-actions">
             <button
@@ -285,8 +286,21 @@
             <time :datetime="item.msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
           </div>
           <div v-if="item.msg.content" class="bubble" data-testid="director-chat-bubble" v-html="renderMd(item.msg.content)" />
+          <ChatAttachmentChips v-if="item.msg.attachments && item.msg.attachments.length" :attachments="item.msg.attachments" chip-test-id="chat-attachment-chip" />
+          <div class="msg-actions">
+            <button
+              type="button"
+              class="small btn-cancel-queued"
+              data-testid="btn-cancel-queued"
+              aria-label="撤回排队消息"
+              title="撤回这条还没发送的排队消息"
+              :disabled="cancelQueuedBusyKey === queuedDirectorKey(item)"
+              @click="cancelQueuedDirector(item)"
+            >{{ cancelQueuedBusyKey === queuedDirectorKey(item) ? '撤回中…' : '撤回' }}</button>
+          </div>
         </div>
       </div>
+      <div v-if="cancelQueuedError" class="failure-box" role="alert" data-testid="director-chat-queue-cancel-error">{{ cancelQueuedError }}</div>
     </div>
 
     <button v-if="!follow" type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
@@ -357,6 +371,24 @@
 
     <div class="composer director-composer composer-with-send">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
+      <div
+        class="composer-attach-zone"
+        :class="{ dragging: attachDragging }"
+        data-testid="director-chat-attach-dropzone"
+        @dragover.prevent="onAttachDragOver"
+        @dragleave.prevent="onAttachDragLeave"
+        @drop.prevent="onAttachDrop"
+      >
+        <ChatAttachmentChips
+          v-if="attachUploading || pendingAttachList.length"
+          class="composer-attachments"
+          :attachments="pendingAttachList"
+          removable
+          chip-test-id="chat-attachment-chip"
+          @remove="removePendingAttachment"
+        />
+        <small v-if="attachUploading" class="attach-uploading" data-testid="director-chat-attachment-uploading">附件上传中…</small>
+      </div>
       <ChatInputOverlays
         :mention-open="directorMentionOpen"
         :mention-items="directorMentionItems"
@@ -372,24 +404,57 @@
         @hover-command="setDirectorCommandIndex"
         @close-help="closeDirectorHelp"
       />
-      <div class="composer-input-wrap">
-        <textarea
-          ref="inputRef"
-          v-model="input"
-          data-testid="director-chat-input"
-          rows="2"
-          :disabled="!canSend"
-          placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？（每个项目共享一份总监对话记录；生成中可继续发送；Markdown · Enter 发送 / Shift+Enter 换行）"
-          @keydown="onKeydown"
-        />
-        <button
-          class="small composer-send-btn"
-          data-testid="director-chat-send"
-          :disabled="!canSend || !input.trim() || queueBusy"
-          @click="send"
+      <div class="composer-input-row">
+        <label
+          class="attach-btn director-attach-btn"
+          data-testid="btn-chat-attach"
+          aria-label="添加附件"
+          title="添加附件（图片 / 文本 / 代码，≤10MB）"
         >
-          {{ streaming ? '排队发送 →' : '发送 →' }}
-        </button>
+          <span aria-hidden="true">📎</span>
+          <input
+            ref="attachInputRef"
+            type="file"
+            multiple
+            class="attach-input"
+            data-testid="director-chat-attach-input"
+            :accept="attachAccept"
+            :disabled="!canSend"
+            @change="onAttachFileChange"
+          />
+        </label>
+        <div class="composer-input-wrap">
+          <textarea
+            ref="inputRef"
+            v-model="input"
+            data-testid="director-chat-input"
+            rows="2"
+            class="director-textarea-with-attach"
+            :disabled="!canSend"
+            placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？（每个项目共享一份总监对话记录；生成中可继续发送；Markdown · Enter 发送 / Shift+Enter 换行）"
+            @keydown="onKeydown"
+            @paste="onDirectorPaste"
+          />
+          <button
+            v-if="streaming || generating"
+            type="button"
+            class="small danger composer-stop-btn"
+            data-testid="btn-stop-director"
+            aria-label="停止生成"
+            :disabled="stoppingDirector"
+            @click="stopDirectorFromInput()"
+          >
+            {{ stoppingDirector ? '停止中…' : '停止' }}
+          </button>
+          <button
+            class="small composer-send-btn"
+            data-testid="director-chat-send"
+            :disabled="!canSend || !input.trim() || queueBusy || attachUploading"
+            @click="send"
+          >
+            {{ streaming ? '排队发送 →' : '发送 →' }}
+          </button>
+        </div>
       </div>
     </div>
     <p v-if="!canSend" class="muted director-readonly" data-testid="director-chat-readonly">
@@ -409,9 +474,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
 import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, streamGet, streamRequest } from '../api/client'
-import type { ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
+import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
 import { useUiStore } from '../stores/ui'
@@ -429,6 +494,8 @@ import { useChatSearch } from '../utils/useChatSearch'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
 import ChatInputOverlays from './ChatInputOverlays.vue'
 import { downloadTextFile } from '../utils/download'
+import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
+import ChatAttachmentChips from './ChatAttachmentChips.vue'
 
 interface DirectorTool {
   name: string
@@ -452,6 +519,8 @@ interface DirectorMessage {
   queued?: boolean
   status?: string
   optimistic?: boolean
+  /** 用户消息的附件描述列表 */
+  attachments?: ChatAttachment[] | null
 }
 
 interface DirectorCompression {
@@ -499,7 +568,128 @@ const streamSegments = ref<StreamSegment[]>([])
 const streamStartedAt = ref('')
 const input = ref('')
 const inputRef = ref<HTMLTextAreaElement | null>(null)
+const attachInputRef = ref<HTMLInputElement | null>(null)
 
+/* ---------- 对话附件：选择 / 粘贴 / 拖拽 → POST /api/v1/uploads → 待发送 chips ---------- */
+
+const attachAccept = CHAT_ATTACHMENT_ACCEPT
+const {
+  pending: pendingAttachments,
+  uploading: attachUploading,
+  dragging: attachDragging,
+  attachmentIds: pendingAttachmentIds,
+  removeAttachment: removePendingAttachment,
+  clear: clearPendingAttachments,
+  onFileChange: onAttachFileChange,
+  onPaste: onAttachPaste,
+  onDragOver: onAttachDragOver,
+  onDragLeave: onAttachDragLeave,
+  onDrop: onAttachDrop,
+} = useChatAttachments()
+/** 待发送附件（模板 v-for 用） */
+const pendingAttachList = computed<ChatAttachment[]>(() => pendingAttachments.value)
+
+function hasAttachments(list: any): boolean {
+  // 模板里的 list 可能来自 draft（reactive Proxy），Array.isArray(Proxy) 为 false，需先 toRaw
+  const raw = toRaw(list)
+  return Array.isArray(raw) && raw.length > 0
+}
+
+/** textarea paste：剪贴板里有图片 / 文件时上传（纯文本粘贴不拦截） */
+function onDirectorPaste(e: ClipboardEvent) {
+  if (onAttachPaste(e)) e.preventDefault()
+}
+
+/** 停止请求已受理：按钮显示「停止中…」，SSE stopped / done 或流结束后恢复 */
+const stoppingDirector = ref(false)
+
+/** 排队消息撤回：正在撤回的排队项 key 与错误提示 */
+const cancelQueuedBusyKey = ref<string | null>(null)
+const cancelQueuedError = ref('')
+
+function queuedDirectorKey(item: { msg: DirectorMessage; index: number }): string {
+  return item.msg.id !== null && item.msg.id !== undefined ? `id:${item.msg.id}` : `local:${item.index}:${item.msg.content}`
+}
+
+/**
+ * 排队消息刚提交时本地只有乐观项（id=null）；撤回前按「内容 + status=queued」回查历史拿到真实 id
+ * （ProjectDirectorMessage.id，用于 DELETE /director/messages/{id}/queue）。
+ */
+async function resolveDirectorQueuedId(
+  pid: number,
+  msg: DirectorMessage,
+  all: { msg: DirectorMessage; index: number }[],
+): Promise<number | null> {
+  if (msg.id !== null && msg.id !== undefined) return msg.id
+  try {
+    const goalId = currentGoalId()
+    const url = `/projects/${pid}/director/messages${goalId != null ? `?goal_id=${goalId}` : ''}`
+    const res = await api.get<DirectorHistory>(url)
+    const list = Array.isArray(res?.messages) ? res.messages : []
+    const claimed = new Set<number>()
+    for (const it of all) {
+      if (it.msg.id !== null && it.msg.id !== undefined) claimed.add(it.msg.id)
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i]
+      if (
+        m &&
+        m.role === 'user' &&
+        String(m.content || '') === String(msg.content || '') &&
+        String(m.status || '') === 'queued' &&
+        m.id !== null &&
+        m.id !== undefined &&
+        !claimed.has(m.id)
+      ) {
+        return m.id
+      }
+    }
+  } catch {
+    /* 回查失败：按无法定位处理 */
+  }
+  return null
+}
+
+/** 撤回仍在排队中的总监消息（messageId 为 ProjectDirectorMessage.id） */
+async function cancelQueuedDirector(item: { msg: DirectorMessage; index: number }) {
+  const pid = props.projectId
+  const key = queuedDirectorKey(item)
+  if (!pid || cancelQueuedBusyKey.value !== null) return
+  const { ElMessage } = await import('element-plus/es/components/message/index')
+  cancelQueuedBusyKey.value = key
+  cancelQueuedError.value = ''
+  const id = await resolveDirectorQueuedId(pid, item.msg, queuedMessages.value)
+  if (props.projectId !== pid) return
+  if (id === null) {
+    const msg = '无法定位排队消息，请刷新后重试'
+    cancelQueuedError.value = msg
+    ElMessage.error(msg)
+    cancelQueuedBusyKey.value = null
+    return
+  }
+  try {
+    await api.del(`/projects/${pid}/director/messages/${id}/queue`)
+    if (props.projectId !== pid) return
+    messages.value = messages.value.filter((m) => m.id !== id && !(m.id === null && m.content === item.msg.content && msgQueued(m)))
+    ElMessage.success('已撤回排队消息')
+  } catch (e) {
+    if (props.projectId !== pid) return
+    const status = Number((e as any)?.status)
+    const msg =
+      status === 409 ? '消息已进入本轮请求，无法撤回' : status === 404 ? '消息不存在或已失效' : errText(e)
+    cancelQueuedError.value = msg
+    ElMessage.error(msg)
+    if (status === 409 || status === 404) {
+      // 已进入本轮 / 已失效：从排队区移除；409 时刷新历史（该消息会作为本轮 user 消息出现）
+      messages.value = messages.value.filter(
+        (m) => !((m.id === id || (m.id === null && m.content === item.msg.content)) && msgQueued(m)),
+      )
+      if (status === 409) void loadMessages({ force: true, silent: true, skipReattach: true })
+    }
+  } finally {
+    if (cancelQueuedBusyKey.value === key) cancelQueuedBusyKey.value = null
+  }
+}
 /* ---------- 输入框体验原语：草稿 / 历史 / / 命令 / Esc 停止（无实验提及数据源，@ 不弹面板） ---------- */
 
 /** 研究总监对话停止当前回合（预留接口 POST /projects/{id}/director-chat/stop；404/405 优雅降级） */
@@ -512,22 +702,24 @@ async function stopDirectorFromInput() {
     return
   }
   try {
-    const res = await api.post<{ ok?: boolean; active?: boolean }>(`/projects/${pid}/director-chat/stop`, {
+    const res = await api.post<{ ok?: boolean; active?: boolean; stopping?: boolean }>(`/projects/${pid}/director-chat/stop`, {
       reason_code: 'other',
       reason_label: '用户主动停止',
       note: '',
     })
     if (props.projectId !== pid) return
-    if (res && res.active === false) ElMessage.info('本轮已经结束，无需停止')
-    else ElMessage.success('已请求停止')
-  } catch (e) {
-    const status = Number((e as any)?.status)
-    if (status === 404 || status === 405) {
-      // 后端尚未实现停止接口：不改动现有生成态，仅提示
-      ElMessage.warning('当前对话暂不支持停止')
-    } else if (props.projectId === pid) {
-      error.value = errText(e)
+    if (res && res.active === false) {
+      ElMessage.info('当前没有进行中的回合')
+    } else {
+      // 停止已受理：按钮进入「停止中…」，等 SSE stopped / done 或流结束恢复
+      stoppingDirector.value = true
+      ElMessage.success('已请求停止')
     }
+  } catch (e) {
+    if (props.projectId !== pid) return
+    const msg = errText(e)
+    error.value = msg
+    ElMessage.error(msg)
   }
 }
 
@@ -934,6 +1126,8 @@ let activeRun = 0
 let postAbort: AbortController | null = null
 let reconnectAbort: AbortController | null = null
 let pendingQueued = ''
+/** 本地流收尾期间暂存的排队附件（流结束后随 pendingQueued 自动发送） */
+let pendingQueuedAttachments: { ids: number[]; echo: ChatAttachment[] } = { ids: [], echo: [] }
 
 function renderMd(text: string) {
   return renderMarkdown(text || '')
@@ -1116,6 +1310,7 @@ async function handleInterrupted(pid: number, content: string, createdAt?: strin
   generating.value = false
   streamSegments.value = []
   streamStartedAt.value = ''
+  stoppingDirector.value = false
   error.value = ''
   scrollToBottom()
 }
@@ -1194,7 +1389,13 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
   } else if (ev.type === 'user_message') {
     markUserDelivered(String(ev.content || ''), typeof ev.created_at === 'string' ? ev.created_at : undefined)
     scrollToBottom()
+  } else if (ev.type === 'stopped') {
+    // 用户主动停止：本轮已收尾（随后仍可能有 done 快照），恢复停止按钮
+    stoppingDirector.value = false
+    appendSystemNote(String(ev.text || '已停止当前回合'), evTime)
+    scrollToBottom()
   } else if (ev.type === 'done') {
+    stoppingDirector.value = false
     if (ev.user_message && !skipDoneUser) {
       markUserDelivered(String(ev.user_message.content || ''), typeof ev.user_message.created_at === 'string' ? ev.user_message.created_at : undefined)
     }
@@ -1205,6 +1406,7 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
     clearQueuedFlags()
     return { done: true, doneMsg: ev.message, doneContext, doneCompression }
   } else if (ev.type === 'error') {
+    stoppingDirector.value = false
     const raw = ev.message ?? ev.detail ?? ev.error ?? '对话失败'
     return { error: typeof raw === 'string' ? raw : JSON.stringify(raw) }
   } else if (ev.type === 'resumed') {
@@ -1369,6 +1571,11 @@ function resetState() {
   llmDialogPid = null
   queueBusy.value = false
   pendingQueued = ''
+  pendingQueuedAttachments = { ids: [], echo: [] }
+  stoppingDirector.value = false
+  cancelQueuedBusyKey.value = null
+  cancelQueuedError.value = ''
+  clearPendingAttachments()
   follow.value = true
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
 }
@@ -1400,33 +1607,53 @@ async function send() {
   const text = input.value.trim()
   const pid = props.projectId
   if (!pid || !text || !canSend.value) return
+  if (attachUploading.value) {
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.info('附件上传中，请稍候')
+    return
+  }
+  const attachments = pendingAttachmentIds.value.slice()
+  const echoAttachments = pendingAttachments.value.slice()
   recordDirectorHistory(text)
   if (streaming.value) {
-    await queueMessage(text)
+    await queueMessage(text, attachments, echoAttachments)
     return
   }
   if (queueBusy.value) return
-  await submitStream(text)
+  await submitStream(text, attachments, echoAttachments)
 }
 
-async function queueMessage(text: string) {
+async function queueMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
   const pid = props.projectId
   if (!pid || queueBusy.value) return
   queueBusy.value = true
   error.value = ''
   const goalId = currentGoalId()
   try {
+    const body: { text: string; goal_id?: number; attachments?: number[] } = goalId != null ? { text, goal_id: goalId } : { text }
+    if (attachments.length) body.attachments = attachments
     const res = await api.post<{ ok?: boolean; active?: boolean; queued?: number }>(
       `/projects/${pid}/director/messages/queue`,
-      goalId != null ? { text, goal_id: goalId } : { text },
+      body,
     )
     if (props.projectId !== pid) return
     if (res?.active) {
       input.value = ''
       clearDirectorInputDraft()
+      if (attachments.length) clearPendingAttachments()
       messages.value = [
         ...messages.value,
-        { id: null, created_at: localTime(), role: 'user', content: text, tools: [], pending: true, queued: true, optimistic: true },
+        {
+          id: null,
+          created_at: localTime(),
+          role: 'user',
+          content: text,
+          tools: [],
+          pending: true,
+          queued: true,
+          optimistic: true,
+          attachments: echoAttachments.length ? echoAttachments : undefined,
+        },
       ]
       scrollToBottom()
       return
@@ -1434,13 +1661,16 @@ async function queueMessage(text: string) {
     if (streaming.value) {
       // 后端已完成当前回合但本地流仍在收尾：等流结束后再自动发送
       pendingQueued = text
+      pendingQueuedAttachments = { ids: attachments, echo: echoAttachments }
       input.value = ''
       clearDirectorInputDraft()
+      if (attachments.length) clearPendingAttachments()
       return
     }
     input.value = ''
     clearDirectorInputDraft()
-    await submitStream(text)
+    if (attachments.length) clearPendingAttachments()
+    await submitStream(text, attachments, echoAttachments)
   } catch (e) {
     if (props.projectId === pid) error.value = errText(e)
   } finally {
@@ -1485,10 +1715,13 @@ async function finishTurn(pid: number, failed: string, doneMsg: any, doneContext
   scrollToBottom()
   if (failed) {
     pendingQueued = ''
+    pendingQueuedAttachments = { ids: [], echo: [] }
   } else if (pendingQueued && canSend.value && props.projectId === pid && !streaming.value) {
     const next = pendingQueued
+    const nextAtt = pendingQueuedAttachments
     pendingQueued = ''
-    void submitStream(next)
+    pendingQueuedAttachments = { ids: [], echo: [] }
+    void submitStream(next, nextAtt.ids, nextAtt.echo)
   }
 }
 
@@ -1507,7 +1740,7 @@ async function runDirectorStream(
   pid: number,
   path: string,
   body: any,
-  opts: { prepare?: () => void; appendUserText?: string; onTransportError?: () => void } = {},
+  opts: { prepare?: () => void; appendUserText?: string; appendUserAttachments?: ChatAttachment[]; onTransportError?: () => void } = {},
 ): Promise<DirectorStreamOutcome | null> {
   if (!pid || streaming.value) return null
   const run = ++runSeq
@@ -1526,7 +1759,15 @@ async function runDirectorStream(
   if (opts.appendUserText !== undefined) {
     messages.value = [
       ...messages.value,
-      { id: null, created_at: localTime(), role: 'user', content: opts.appendUserText, tools: [], optimistic: true },
+      {
+        id: null,
+        created_at: localTime(),
+        role: 'user',
+        content: opts.appendUserText,
+        tools: [],
+        optimistic: true,
+        attachments: hasAttachments(opts.appendUserAttachments) ? opts.appendUserAttachments : undefined,
+      },
     ]
   }
   scrollToBottom()
@@ -1564,6 +1805,7 @@ async function runDirectorStream(
   streaming.value = false
   streamMode.value = ''
   generating.value = false
+  stoppingDirector.value = false
   if (props.projectId !== pid) return null
   // SSE 在服务重启时可能直接 EOF：没有 done 且仍在生成态视为连接中断
   const eofNoDone = !failed && !doneMsg && !interrupted
@@ -1580,22 +1822,27 @@ async function runDirectorStream(
   return { failed, doneMsg, interrupted, eofNoDone }
 }
 
-async function submitStream(text: string) {
+async function submitStream(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
   const pid = props.projectId
   if (!pid || streaming.value) return
   const goalId = currentGoalId()
+  const body: { text: string; goal_id?: number; attachments?: number[] } = goalId != null ? { text, goal_id: goalId } : { text }
+  if (attachments.length) body.attachments = attachments
   await runDirectorStream(
     pid,
     `/projects/${pid}/director/messages/stream`,
-    goalId != null ? { text, goal_id: goalId } : { text },
+    body,
     {
       prepare: () => {
         input.value = ''
         clearDirectorInputDraft()
+        if (attachments.length) clearPendingAttachments()
       },
       appendUserText: text,
+      appendUserAttachments: echoAttachments,
       onTransportError: () => {
         input.value = text
+        if (echoAttachments.length && !pendingAttachments.value.length) pendingAttachments.value = echoAttachments.slice()
       },
     },
   )
@@ -1719,6 +1966,7 @@ async function attachStream(pid: number) {
   streaming.value = false
   streamMode.value = ''
   generating.value = false
+  stoppingDirector.value = false
   if (props.projectId !== pid) return
   const fallbackText = streamTextContent()
   streamSegments.value = []
@@ -1796,9 +2044,23 @@ onBeforeUnmount(() => {
 .tool-detail-block small { display: block; color: #6b7c93; margin-bottom: 2px; }
 .tool-detail-block pre { margin: 0; max-height: 220px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .director-composer { margin-top: 10px; border: 1px solid #e2e9f4; border-radius: 12px; }
-.director-composer .composer-input-wrap { position: relative; }
-.director-composer .composer-input-wrap textarea { display: block; width: 100%; padding-right: 96px; box-sizing: border-box; }
+.director-composer .composer-input-row { display: flex; align-items: flex-start; gap: 6px; }
+.director-composer .composer-input-wrap { flex: 1 1 auto; min-width: 0; position: relative; }
+.director-composer .composer-input-wrap textarea { display: block; width: 100%; padding-right: 176px; box-sizing: border-box; }
 .director-composer .composer-send-btn { position: absolute; right: 8px; bottom: 8px; }
+.director-composer .composer-stop-btn { position: absolute; right: 86px; bottom: 8px; }
+.director-composer .director-attach-btn { margin-top: 0; }
+.composer-attach-zone { border-radius: 10px; transition: background .15s, outline-color .15s; }
+.composer-attach-zone.dragging { background: #eef4ff; outline: 2px dashed #8fb0e6; outline-offset: 2px; }
+.composer-attachments { margin: 0 0 4px; }
+.attach-uploading { display: inline-block; margin: 2px 0 4px; color: #52657d; font-size: 12px; }
+.attach-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px solid #d9e2ee; border-radius: 8px; background: #fff; color: #32588c; font-size: 16px; cursor: pointer; position: relative; }
+.attach-btn:hover { background: #eef4ff; border-color: #b9cdf0; }
+.attach-btn:focus-within { outline: 2px solid #8fb0e6; outline-offset: 1px; }
+.attach-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); border: 0; opacity: 0; }
+.btn-cancel-queued { padding: 1px 8px; font-size: 11.5px; color: #b23b32; background: #fff1ef; border: 1px solid #f0cfcd; border-radius: 999px; }
+.btn-cancel-queued:hover:not(:disabled) { color: #fff; background: #c9443a; border-color: #c9443a; }
+.btn-cancel-queued:disabled { opacity: .55; cursor: default; }
 .director-composer textarea:disabled { background: #f1f4f9; color: #8a97a8; cursor: not-allowed; }
 .director-composer button:disabled { opacity: .55; cursor: not-allowed; }
 .director-readonly { margin: 8px 2px 0; }
