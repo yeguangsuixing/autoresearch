@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     sim_tick_seconds: float = 1.0
     # 演示种子数据默认关闭；需要时通过 ORBIT_SEED_DEMO=true 或 .env 显式开启
     seed_demo: bool = False
+    # 登录页演示身份快捷登录：只对白名单演示账号生效，且要求密码仍是 orbit123；
+    # 与 seed_demo 解耦，开启后不会写入任何演示数据
+    demo_login_enabled: bool = False
     cors_origins: str = "*"
     frontend_dist: str = ""
     llm_timeout_seconds: float = 45.0
