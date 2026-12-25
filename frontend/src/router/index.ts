@@ -11,6 +11,8 @@ const routes = [
   { path: '/goals/:id', name: 'goal', component: () => import('../views/ResearchView.vue'), meta: { title: '研究详情' } },
   { path: '/storage', name: 'storage', component: () => import('../views/StorageView.vue'), meta: { title: '存储管理' } },
   { path: '/ops', name: 'ops', component: () => import('../views/OpsView.vue'), meta: { title: '运维平台' } },
+  { path: '/quality', name: 'quality', component: () => import('../views/QualityView.vue'), meta: { title: '质量观测' } },
+  { path: '/evolution', name: 'evolution', component: () => import('../views/EvolutionView.vue'), meta: { title: '自进化提案' } },
   { path: '/wiki', name: 'wiki', component: () => import('../views/WikiView.vue'), meta: { title: '接入文档' } },
   { path: '/admin', name: 'admin', component: () => import('../views/AdminView.vue'), meta: { title: '账号管理' } },
   { path: '/:pathMatch(.*)*', redirect: '/' },

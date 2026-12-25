@@ -280,6 +280,18 @@ def end_turn(session_factory, turn_id: int, status: str, error: str = "") -> Non
                 return None
             _close_turn(db, turn, status, error)
             db.flush()
+            if status == "error":
+                try:
+                    from app.services import quality as quality_svc
+                    quality_svc.record_event(
+                        db, kind="turn_error", firm_id=turn.firm_id, user_id=turn.user_id,
+                        goal_id=turn.target_id if turn.kind == "coordinator" else None,
+                        target_type=turn.kind, target_id=turn.target_id,
+                        detail={"surface": turn.kind, "turn_id": turn.id,
+                                "error": (error or "")[:500]},
+                    )
+                except Exception:  # noqa: BLE001 质量信号失败不影响轮次收尾
+                    pass
             if status in ("error", "interrupted"):
                 try:
                     expire_stale_queued(db)

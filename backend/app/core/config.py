@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     # 对话附件上传：单文件大小上限（字节，默认 10 MB）；存储根目录留空时使用 backend/uploads/
     upload_max_bytes: int = 10 * 1024 * 1024
     upload_dir: str = ""
+    # 自进化闭环（RSI）P3：允许在其上创建 git worktree / 跑测试 / 留分支的仓库根目录；
+    # 留空表示禁用自动补丁验证（不会执行任何 git 操作）
+    evolution_repo_root: str = ""
+    # 补丁验证时要跑的测试命令（在 worktree 内执行，如 "python -m pytest tests/test_quality.py -q"）；
+    # 留空表示只做语法/应用检查、不跑测试
+    evolution_test_command: str = ""
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 
