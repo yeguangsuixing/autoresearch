@@ -1533,6 +1533,7 @@ onBeforeUnmount(() => {
 }
 .exp-agent-head {
   flex: 0 0 auto;
+  min-height: 0;
   margin-bottom: 8px;
 }
 .exp-agent-body {
@@ -1942,9 +1943,13 @@ onBeforeUnmount(() => {
 .exp-agent-info {
   margin-top: 8px;
   padding: 10px 12px;
+  padding-right: 4px;
   border: 1px solid #e2e9f4;
   border-radius: 10px;
   background: #fbfdff;
+  max-height: 40vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .exp-agent-info-sec + .exp-agent-info-sec {
   margin-top: 10px;
