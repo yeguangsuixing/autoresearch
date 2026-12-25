@@ -311,6 +311,7 @@
             :session-title="w.title"
             :is-default="w.isDefault"
             :goal-mine="goal.mine"
+            :mention-experiments="goalMentionExperiments"
             :header-target-id="chatHeaderTargetId(w.id)"
             :win-key="w.id + '@' + goal.id"
             :restore-seq="chatRestoreSeq(w.id)"
@@ -1437,6 +1438,40 @@ async function archiveGoal() {
   }
 }
 const graph = ref<GraphData | null>(null)
+/** 协调者对话 `@` 提及候选：当前目标图谱中的实验（serial + 标题/类型/状态）；无数据时不提供 */
+const goalMentionExperiments = computed(() => {
+  const out: { serial: number; title?: string; kind_name?: string; status?: string; metrics?: (number | null)[] | null }[] = []
+  const seen = new Set<number>()
+  const g: any = graph.value
+  const nodes: any[] = Array.isArray(g?.nodes) ? g.nodes : []
+  for (const n of nodes) {
+    if (!n || n.type !== 'exp') continue
+    const serial = Number(n.serial)
+    if (!Number.isInteger(serial) || serial <= 0 || seen.has(serial)) continue
+    seen.add(serial)
+    out.push({
+      serial,
+      title: String(n.title || n.label || ''),
+      kind_name: String(n.kind_name || ''),
+      status: String(n.status_text || ''),
+    })
+  }
+  const live: any[] = Array.isArray((goal.value as any)?.live) ? (goal.value as any).live : []
+  for (const x of live) {
+    const serial = Number(x?.serial)
+    if (!Number.isInteger(serial) || serial <= 0 || seen.has(serial)) continue
+    seen.add(serial)
+    out.push({
+      serial,
+      title: String(x.title || x.kind_name || ''),
+      kind_name: String(x.kind_name || ''),
+      status: String(x.status || ''),
+      metrics: Array.isArray(x.metrics) ? x.metrics : null,
+    })
+  }
+  out.sort((a, b) => a.serial - b.serial)
+  return out
+})
 const mode = ref<'focus' | 'best' | 'recent'>('focus')
 const tab = ref<'graph' | 'chat' | 'experience' | 'report'>('graph')
 const tabs = [

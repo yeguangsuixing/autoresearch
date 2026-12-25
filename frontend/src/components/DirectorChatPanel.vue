@@ -348,8 +348,24 @@
 
     <div class="composer director-composer composer-with-send">
       <small v-if="streaming" class="queue-hint" data-testid="director-chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
+      <ChatInputOverlays
+        :mention-open="directorMentionOpen"
+        :mention-items="directorMentionItems"
+        :mention-index="directorMentionIndex"
+        :command-open="directorCommandOpen"
+        :command-items="directorCommandItems"
+        :command-index="directorCommandIndex"
+        :help-open="directorHelpOpen"
+        :help-commands="directorHelpCommands"
+        @select-mention="selectDirectorMention"
+        @hover-mention="setDirectorMentionIndex"
+        @select-command="selectDirectorCommand"
+        @hover-command="setDirectorCommandIndex"
+        @close-help="closeDirectorHelp"
+      />
       <div class="composer-input-wrap">
         <textarea
+          ref="inputRef"
           v-model="input"
           data-testid="director-chat-input"
           rows="2"
@@ -398,6 +414,8 @@ import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useChatInput, type ChatCommand } from '../utils/useChatInput'
+import ChatInputOverlays from './ChatInputOverlays.vue'
 import { downloadTextFile } from '../utils/download'
 
 interface DirectorTool {
@@ -470,6 +488,74 @@ const streamMode = ref<'post' | 'reconnect' | ''>('')
 const streamSegments = ref<StreamSegment[]>([])
 const streamStartedAt = ref('')
 const input = ref('')
+const inputRef = ref<HTMLTextAreaElement | null>(null)
+
+/* ---------- 输入框体验原语：草稿 / 历史 / / 命令 / Esc 停止（无实验提及数据源，@ 不弹面板） ---------- */
+
+/** 研究总监对话停止当前回合（预留接口 POST /projects/{id}/director-chat/stop；404/405 优雅降级） */
+async function stopDirectorFromInput() {
+  const pid = props.projectId
+  if (!pid) return
+  const { ElMessage } = await import('element-plus/es/components/message/index')
+  if (!streaming.value && !generating.value) {
+    ElMessage.info('当前没有进行中的回合')
+    return
+  }
+  try {
+    const res = await api.post<{ ok?: boolean; active?: boolean }>(`/projects/${pid}/director-chat/stop`, {
+      reason_code: 'other',
+      reason_label: '用户主动停止',
+      note: '',
+    })
+    if (props.projectId !== pid) return
+    if (res && res.active === false) ElMessage.info('本轮已经结束，无需停止')
+    else ElMessage.success('已请求停止')
+  } catch (e) {
+    const status = Number((e as any)?.status)
+    if (status === 404 || status === 405) {
+      // 后端尚未实现停止接口：不改动现有生成态，仅提示
+      ElMessage.warning('当前对话暂不支持停止')
+    } else if (props.projectId === pid) {
+      error.value = errText(e)
+    }
+  }
+}
+
+const directorChatCommands: ChatCommand[] = [
+  { name: 'compact', description: '压缩较早的研究总监对话上下文', run: () => compactContext() },
+  { name: 'export', description: '导出对话为 Markdown', run: () => exportChat() },
+  { name: 'stop', description: '停止当前回合生成', run: () => stopDirectorFromInput() },
+]
+
+const {
+  mentionOpen: directorMentionOpen,
+  mentionItems: directorMentionItems,
+  mentionIndex: directorMentionIndex,
+  selectMention: selectDirectorMention,
+  setMentionIndex: setDirectorMentionIndex,
+  commandOpen: directorCommandOpen,
+  commandItems: directorCommandItems,
+  commandIndex: directorCommandIndex,
+  selectCommand: selectDirectorCommand,
+  setCommandIndex: setDirectorCommandIndex,
+  helpOpen: directorHelpOpen,
+  helpCommands: directorHelpCommands,
+  closeHelp: closeDirectorHelp,
+  recordHistory: recordDirectorHistory,
+  clearDraft: clearDirectorInputDraft,
+  onKeydown: onDirectorInputKeydown,
+} = useChatInput({
+  kind: 'director',
+  id: () => props.projectId,
+  input,
+  textarea: inputRef,
+  // 研究总监面板暂无可靠的提及数据源：输入 @ 不弹面板
+  mentions: () => [],
+  commands: directorChatCommands,
+  send: () => send(),
+  stop: () => stopDirectorFromInput(),
+})
+
 const error = ref('')
 const compacting = ref(false)
 const compactError = ref('')
@@ -1229,7 +1315,7 @@ function resetState() {
   streamMode.value = ''
   streamSegments.value = []
   streamStartedAt.value = ''
-  input.value = ''
+  // 切换项目时不清空输入框：草稿按项目写入 localStorage，由 useChatInput 在 key 变化时恢复（清空即删 key）
   error.value = ''
   compacting.value = false
   compactError.value = ''
@@ -1279,16 +1365,15 @@ watch(
 )
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    void send()
-  }
+  // 统一交给 useChatInput：弹层拦截 → Esc 退出历史/停止 → ↑↓ 历史 → Enter 发送（Shift+Enter 换行、isComposing 保护）
+  onDirectorInputKeydown(e)
 }
 
 async function send() {
   const text = input.value.trim()
   const pid = props.projectId
   if (!pid || !text || !canSend.value) return
+  recordDirectorHistory(text)
   if (streaming.value) {
     await queueMessage(text)
     return
@@ -1311,6 +1396,7 @@ async function queueMessage(text: string) {
     if (props.projectId !== pid) return
     if (res?.active) {
       input.value = ''
+      clearDirectorInputDraft()
       messages.value = [
         ...messages.value,
         { id: null, created_at: localTime(), role: 'user', content: text, tools: [], pending: true, queued: true, optimistic: true },
@@ -1322,9 +1408,11 @@ async function queueMessage(text: string) {
       // 后端已完成当前回合但本地流仍在收尾：等流结束后再自动发送
       pendingQueued = text
       input.value = ''
+      clearDirectorInputDraft()
       return
     }
     input.value = ''
+    clearDirectorInputDraft()
     await submitStream(text)
   } catch (e) {
     if (props.projectId === pid) error.value = errText(e)
@@ -1476,6 +1564,7 @@ async function submitStream(text: string) {
     {
       prepare: () => {
         input.value = ''
+        clearDirectorInputDraft()
       },
       appendUserText: text,
       onTransportError: () => {

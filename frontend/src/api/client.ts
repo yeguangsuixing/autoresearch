@@ -278,6 +278,48 @@ export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
 }
 
+/* ---------- 停止当前对话回合 API（草稿 / 研究总监） ---------- */
+
+/** 停止请求体：与后端协调者 stop 的 StopBody 保持一致（均带默认值，可只传 {}） */
+export interface ChatStopPayload {
+  reason_code?: string
+  reason_label?: string
+  note?: string
+}
+
+export interface ChatStopResult {
+  ok: boolean
+  active?: boolean
+  stopped_subagents?: number
+  [key: string]: any
+}
+
+/**
+ * 停止项目草稿对话当前回合（预留约定）。
+ * 后端尚未实现时返回 404 / 405，调用方应优雅降级（保持生成态并提示暂不支持停止）。
+ */
+export function stopDraftChat(draftId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
+  return api.post<ChatStopResult>(`/projects/chat-drafts/${draftId}/stop`, {
+    reason_code: 'other',
+    reason_label: '用户主动停止',
+    note: '',
+    ...payload,
+  })
+}
+
+/**
+ * 停止项目研究总监对话当前回合（预留约定）。
+ * 后端尚未实现时返回 404 / 405，调用方应优雅降级（保持生成态并提示暂不支持停止）。
+ */
+export function stopDirectorChat(projectId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
+  return api.post<ChatStopResult>(`/projects/${projectId}/director-chat/stop`, {
+    reason_code: 'other',
+    reason_label: '用户主动停止',
+    note: '',
+    ...payload,
+  })
+}
+
 /** 人工干预目标：当前用于用户在目标详情页编辑人工指导（guidance），返回最新目标详情 */
 export function interveneGoal(
   goalId: number,

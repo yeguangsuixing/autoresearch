@@ -462,7 +462,23 @@
 
       <div class="exp-agent-composer">
         <small class="exp-agent-hint" :class="{ off: !canSend }" data-testid="exp-agent-send-hint">{{ sendHint }}</small>
+        <ChatInputOverlays
+          :mention-open="expMentionOpen"
+          :mention-items="expMentionItems"
+          :mention-index="expMentionIndex"
+          :command-open="expCommandOpen"
+          :command-items="expCommandItems"
+          :command-index="expCommandIndex"
+          :help-open="expHelpOpen"
+          :help-commands="expHelpCommands"
+          @select-mention="selectExpMention"
+          @hover-mention="setExpMentionIndex"
+          @select-command="selectExpCommand"
+          @hover-command="setExpCommandIndex"
+          @close-help="closeExpHelp"
+        />
         <textarea
+          ref="inputRef"
           v-model="inputText"
           data-testid="exp-agent-input"
           rows="2"
@@ -522,6 +538,8 @@ import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useChatInput, type ChatCommand } from '../utils/useChatInput'
+import ChatInputOverlays from './ChatInputOverlays.vue'
 import { downloadTextFile } from '../utils/download'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
@@ -1673,17 +1691,67 @@ const inputPlaceholder = computed(() =>
   canSend.value ? '输入要发送给实验 Agent 的消息，例如：先检查一下当前训练日志' : 'Agent 未在运行，无法发送消息',
 )
 
+const inputRef = ref<HTMLTextAreaElement | null>(null)
+
+/* ---------- 输入框体验原语：草稿 / 历史 / @ 引用 / / 命令（实验 Agent 无后端停止接口） ---------- */
+
+/** 可 `@` 引用的对象：仅有当前实验自身（EXP-<serial>），不伪造其它数据源 */
+const expMentions = computed(() => {
+  const serial = Number(props.serial ?? trace.value?.serial)
+  if (!Number.isInteger(serial) || serial <= 0) return []
+  return [
+    {
+      key: `exp-${serial}`,
+      title: `EXP-${serial}`,
+      detail: '当前实验',
+      insert: `@EXP-${serial}`,
+      keywords: `exp-${serial}`,
+    },
+  ]
+})
+
+const expChatCommands: ChatCommand[] = [
+  { name: 'compact', description: '请求在下一轮模型请求前压缩当前实验 Agent 上下文', run: () => compactAgent() },
+  { name: 'export', description: '导出实验 Agent 执行记录为 Markdown', run: () => exportAgent() },
+]
+
+const {
+  mentionOpen: expMentionOpen,
+  mentionItems: expMentionItems,
+  mentionIndex: expMentionIndex,
+  selectMention: selectExpMention,
+  setMentionIndex: setExpMentionIndex,
+  commandOpen: expCommandOpen,
+  commandItems: expCommandItems,
+  commandIndex: expCommandIndex,
+  selectCommand: selectExpCommand,
+  setCommandIndex: setExpCommandIndex,
+  helpOpen: expHelpOpen,
+  helpCommands: expHelpCommands,
+  closeHelp: closeExpHelp,
+  recordHistory: recordExpHistory,
+  clearDraft: clearExpInputDraft,
+  onKeydown: onExpInputKeydown,
+} = useChatInput({
+  kind: 'experiment',
+  id: () => props.experimentId,
+  input: inputText,
+  textarea: inputRef,
+  mentions: () => expMentions.value,
+  commands: expChatCommands,
+  send: () => send(),
+})
+
 function onInputKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    void send()
-  }
+  // 统一交给 useChatInput：弹层拦截 → ↑↓ 历史 → Enter 发送（Shift+Enter 换行、isComposing 保护）
+  onExpInputKeydown(e)
 }
 
 async function send() {
   const id = props.experimentId
   const text = inputText.value.trim()
   if (!id || !canSend.value || sending.value || !text) return
+  recordExpHistory(text)
   const token = ++sendSeq
   sending.value = true
   sendError.value = ''
@@ -1692,6 +1760,7 @@ async function send() {
     if (token !== sendSeq) return
     if (!props.modelValue || props.experimentId !== id) return
     inputText.value = ''
+    clearExpInputDraft()
     // 立即刷新 trace，新消息会以 queued 状态出现在时间线末尾
     await load()
   } catch (e) {
@@ -1764,7 +1833,7 @@ function resetState() {
   loading.value = false
   loadError.value = ''
   sendError.value = ''
-  inputText.value = ''
+  // 关闭 / 切换实验时不清空输入框：草稿按实验写入 localStorage，由 useChatInput 在 key 变化时恢复
   sending.value = false
   infoOpen.value = false
   toolsOpen.value = false
