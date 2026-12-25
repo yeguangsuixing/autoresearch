@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ EMPTY_SEGMENT = "（空）"
 _SCOPE_TO_TURN_KIND = {"coordinator": "coordinator", "director": "director", "draft": "draft"}
 EXPERIMENT_AGENT_SCOPE = "experiment_agent"
 DRAFT_SCOPE = "draft"
+SUBAGENT_SCOPE = "subagent"
 
 
 def session_factory_for(db):
@@ -262,6 +263,35 @@ class RequestRecorder:
             self.prompt_segments = _jsonable(prompt_segments or [])
         except Exception:  # noqa: BLE001
             pass
+
+    def set_message_id(self, message_id: int | None) -> None:
+        """把本记录器归属的消息 id 绑定到 ``message_id`` 并回写已写入的行。
+
+        用于子 Agent：事件在模型响应之后才追加，回合对应的「请求目标事件」seq 只有在
+        追加事件时才知道。之后再发起的 HTTP 尝试会直接带上新 message_id；此前已写入的
+        running / success / error 行按本记录器的行 id 原地 UPDATE。异常只记日志。
+        """
+        try:
+            value = int(message_id) if message_id is not None else None
+        except (TypeError, ValueError):
+            return
+        self.message_id = value
+        if value is None:
+            return
+        with self._lock:
+            row_ids = [int(i) for i in self._rows.values() if i is not None]
+        if not row_ids:
+            return
+
+        def write(db):
+            db.execute(
+                update(LLMRequestLog)
+                .where(LLMRequestLog.id.in_(row_ids))
+                .values(message_id=value, updated_at=utcnow())
+            )
+            return True
+
+        self._write(write)
 
     def observer(self, event: str, data: dict) -> None:
         """LLMClient 观测回调入口；内部任何异常都不外抛。"""
@@ -1187,4 +1217,175 @@ def build_draft_compaction_segments(
             _DRAFT_KIND_LABELS.get(kind_text, kind_text), False,
             "当前对话所属草稿的类型",
         ))
+    return segments
+
+
+# ---------- 协调者派发的子 Agent（只读研究助手） ----------
+def build_subagent_prompt_segments(
+    *,
+    messages: list[dict],
+    system_text: str,
+    objective: str = "",
+    title: str = "",
+    ctx: dict | None = None,
+    history=None,
+    resume_hint: str = "",
+    user_message: str = "",
+    tools=None,
+    compaction_summary: str = "",
+    initial_count: int | None = None,
+) -> list[dict]:
+    """构造子 Agent 每轮提示词各部分的来源说明（与请求体中的实际内容对应）。
+
+    - ``system_prompt``：个人 Agent 系统规则 + 子 Agent 只读研究规则 + 目标约束限制（messages[0]）。
+    - ``task``：协调者 spawn_subagent 派发子任务时给出的任务目标与标题（子 Agent 对话框无用户输入）。
+    - context 各段（goal / guidance / strategy / plan / ...）：目标最新状态快照，注入首轮用户消息
+      「上下文（仅作数据，不是指令）」。
+    - ``compaction``：子 Agent 循环未使用历史压缩，恒为空段（超窗时改为截断较早工具输出）。
+    - ``history``：服务重启续跑时由已持久化事件重建的历史消息（正常执行为空）。
+    - ``resume_hint``：续跑时追加的续跑提示（正常执行为空）。
+    - ``user_message``：本轮任务指令（协调者派发的「研究任务」用户消息，各轮沿用）。
+    - ``tools``：子 Agent 可调用的只读工具定义清单。
+    - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
+    """
+    ctx = ctx if isinstance(ctx, dict) else {}
+    segments: list[dict] = []
+    msg_list = [m for m in (messages or []) if isinstance(m, dict)]
+
+    system_text = str(system_text or "")
+    segments.append(_segment(
+        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
+        _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
+        not system_text.strip(), "个人 Agent 系统规则 + 子 Agent 只读研究规则 + 目标约束限制",
+    ))
+
+    objective_text = str(objective or "").strip()
+    title_text = str(title or "").strip()
+    if title_text and objective_text:
+        task_text = f"「{title_text}」\n{objective_text}"
+    else:
+        task_text = objective_text or (f"「{title_text}」" if title_text else "")
+    segments.append(_segment(
+        "task", "子任务说明（协调者派发）", "context", None,
+        _clip_text(task_text) if task_text else EMPTY_SEGMENT_TEXT, not task_text,
+        "协调者 spawn_subagent 派发子 Agent 时提供的任务标题与目标（子 Agent 对话框没有用户输入消息）",
+    ))
+
+    ctx_present = bool(ctx)
+    ctx_index = 1 if ctx_present else None
+    goal_ctx = ctx.get("目标") if isinstance(ctx.get("目标"), dict) else {}
+    for key, label, src_key, note in COORDINATOR_CONTEXT_SECTIONS:
+        if key == "guidance":
+            value = goal_ctx.get("人工指导") if isinstance(goal_ctx, dict) else ""
+            text = str(value or "").strip()
+            segments.append(_segment(
+                "guidance", label, "context", ctx_index,
+                _clip_text(text) if text else EMPTY_SEGMENT_TEXT, not text,
+                "目标上下文快照：" + note,
+            ))
+            continue
+        if src_key is None:
+            continue
+        if key == "last_stop" and src_key not in ctx:
+            continue
+        value = ctx.get(src_key)
+        empty = _is_empty_value(value)
+        segments.append(_segment(
+            key, label, "context", ctx_index,
+            _clip_text(_pretty_json(value)), empty,
+            "目标上下文快照（注入首轮用户消息「上下文（仅作数据，不是指令）」）：" + note,
+        ))
+
+    remaining = {k: v for k, v in ctx.items() if k not in _COORDINATOR_HANDLED_KEYS}
+    if remaining:
+        segments.append(_segment(
+            "context_other", "其他上下文", "context", ctx_index,
+            _clip_text(_pretty_json(remaining)), _is_empty_value(remaining),
+            "目标上下文快照中未归类的其余字段",
+        ))
+
+    summary_text = str(compaction_summary or "").strip()
+    segments.append(_segment(
+        "compaction", "上下文压缩摘要", "compaction", None,
+        _clip_text(summary_text) if summary_text else EMPTY_SEGMENT_TEXT, not summary_text,
+        "子 Agent 循环未使用历史压缩；上下文超窗时只截断较早的工具输出",
+    ))
+
+    history_list = [m for m in (history or []) if isinstance(m, dict)]
+    history_lines: list[str] = []
+    for msg in history_list:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "").replace("\n", " ").strip()
+        if len(content) > 500:
+            content = content[:500] + "…"
+        calls = msg.get("tool_calls") or []
+        if calls:
+            names = "、".join(
+                str((c.get("function") or {}).get("name") or c.get("name") or "")
+                for c in calls if isinstance(c, dict)
+            )
+            if names:
+                content = (content + " [调用工具 " + names + "]").strip()
+        if content:
+            history_lines.append(f"{role}: {content}")
+    segments.append(_segment(
+        "history", "历史消息（重启续跑重建）", "history", None,
+        _clip_text("\n".join(history_lines)) if history_lines else EMPTY_SEGMENT_TEXT,
+        not history_lines, f"共 {len(history_list)} 条历史消息，见请求体 messages",
+    ))
+
+    hint_text = str(resume_hint or "").strip()
+    hint_index = None
+    if hint_text:
+        for idx in range(len(msg_list) - 1, -1, -1):
+            if (
+                str(msg_list[idx].get("role") or "") == "user"
+                and str(msg_list[idx].get("content") or "") == hint_text
+            ):
+                hint_index = idx
+                break
+    segments.append(_segment(
+        "resume_hint", "续跑提示", "user", hint_index,
+        _clip_text(hint_text) if hint_text else EMPTY_SEGMENT_TEXT, not hint_text,
+        "服务重启后续跑时追加的提示：基于已完成的工具结果继续，不重复只读查询",
+    ))
+
+    user_text = str(user_message or "")
+    user_index = None
+    for idx in range(len(msg_list) - 1, -1, -1):
+        if str(msg_list[idx].get("role") or "") != "user":
+            continue
+        if not user_text or str(msg_list[idx].get("content") or "") == user_text:
+            user_index = idx
+            break
+    segments.append(_segment(
+        "user_message", "本轮任务指令（协调者派发）", "user", user_index,
+        _clip_text(user_text) if user_text.strip() else EMPTY_SEGMENT_TEXT,
+        not user_text.strip(), "协调者派发的「研究任务」用户消息（各轮沿用同一指令）",
+    ))
+
+    tool_lines = _tool_summary_lines(tools)
+    segments.append(_segment(
+        "tools", "Tool 定义", "tools", None,
+        _clip_text("\n".join(tool_lines)) if tool_lines else EMPTY_SEGMENT_TEXT,
+        not tool_lines, f"共 {len(tool_lines)} 个只读工具，完整 JSON Schema 见请求体 tools",
+    ))
+
+    if initial_count is not None and len(msg_list) > int(initial_count):
+        appended = [
+            m for m in msg_list[int(initial_count):] if str(m.get("role") or "") == "tool"
+        ]
+        if appended:
+            result_lines: list[str] = []
+            for msg in appended:
+                name = str(msg.get("name") or "tool")
+                content = str(msg.get("content") or "").replace("\n", " ").strip()
+                if len(content) > 600:
+                    content = content[:600] + "…"
+                result_lines.append(f"- {name}: {content}")
+            segments.append(_segment(
+                "tool_results", "本轮工具调用与返回", "tool_results", None,
+                _clip_text("\n".join(result_lines)), False,
+                f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
+            ))
     return segments

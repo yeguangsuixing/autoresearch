@@ -9,6 +9,7 @@ vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportExperimentAgent: vi.fn(),
   exportSubagent: vi.fn(),
+  getSubagentLlmRequests: vi.fn(),
   exportExperimentReport: vi.fn(),
   cancelExperimentAgentMessage: vi.fn(),
   requestExperimentAgentCompact: vi.fn(),

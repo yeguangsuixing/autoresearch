@@ -1776,6 +1776,25 @@ def stop_goal_subagent(goal_id: int, subagent_id: int, user: User = Depends(get_
     return subagent_svc.stop_for_goal(db, user, goal_id, subagent_id)
 
 
+@router.get("/goals/{goal_id}/subagents/{subagent_id}/llm-requests")
+def get_goal_subagent_llm_requests(goal_id: int, subagent_id: int, message_id: int | None = None,
+                                   latest: int = 0, kind: str | None = None,
+                                   user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """查询子 Agent 的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+
+    权限口径与 /events、/export 一致（他人或不存在返回 404）。
+    - kind 指定时按类型返回该子 Agent 全部日志；
+    - message_id 指定时（子 Agent 事件 seq）：每轮请求归属到本轮首个输出事件（reasoning /
+      text / tool_call）的 seq；其他事件回退到包含它的轮次（不大于该 seq 的最近请求目标，
+      早于全部目标时取最早一轮）；
+    - 否则（latest / 默认）返回最后一轮（round_no 最大）的日志。
+    子 Agent 的任务由协调者派发（seq=1 的 user 事件），对话框没有用户输入消息，因此不提供编辑重发。
+    """
+    return subagent_svc.llm_requests_for_goal(
+        db, user, goal_id, subagent_id, message_id=message_id, latest=latest, kind=kind,
+    )
+
+
 @router.patch("/goals/{goal_id}/concurrency")
 def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload = {}

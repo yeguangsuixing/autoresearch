@@ -436,6 +436,27 @@ export function exportSubagent(goalId: number, subagentId: number, format = 'mar
   )
 }
 
+/**
+ * 查询子 Agent 的 LLM 请求记录。
+ * - messageId：子 Agent 事件 seq（该轮首个输出事件取该轮；其他 seq 回退到最近一轮）
+ * - latest：最近一轮 / 运行中的请求
+ * - kind：按请求类型筛选（如 compaction）
+ */
+export function getSubagentLlmRequests(
+  goalId: number,
+  subagentId: number,
+  params: { messageId?: number; latest?: boolean; kind?: string } = {},
+): Promise<LlmRequestsResult> {
+  const qs = new URLSearchParams()
+  if (params.messageId !== undefined && params.messageId !== null) qs.set('message_id', String(params.messageId))
+  if (params.latest) qs.set('latest', '1')
+  if (params.kind) qs.set('kind', params.kind)
+  const query = qs.toString()
+  return api.get<LlmRequestsResult>(
+    `/goals/${goalId}/subagents/${subagentId}/llm-requests${query ? '?' + query : ''}`,
+  )
+}
+
 /** 更新目标子 Agent 并发上限（max_parallel 为 null 表示恢复默认） */
 export function updateSubagentSettings(goalId: number, maxParallel: number | null): Promise<SubagentSettingsResult> {
   return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })

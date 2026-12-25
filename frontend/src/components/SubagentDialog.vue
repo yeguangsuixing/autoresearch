@@ -59,7 +59,17 @@
 
           <section v-if="isActive" class="subagent-info subagent-progress" data-testid="subagent-progress">
             <small class="subagent-info-label">运行进度</small>
-            <div>{{ progressText }}</div>
+            <div class="subagent-progress-row">
+              <span>{{ progressText }}</span>
+              <button
+                type="button"
+                class="msg-action-btn streaming-llm-info"
+                data-testid="subagent-running-llm-info"
+                aria-label="查看本次请求的 LLM 请求"
+                title="查看本次请求的 LLM 请求"
+                @click="openLatestLlmRequests"
+              >ℹ 查看本次请求</button>
+            </div>
           </section>
 
           <section
@@ -122,6 +132,16 @@
                       <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
                     </div>
                     <div class="bubble" data-testid="subagent-user-text">{{ item.text }}</div>
+                    <div class="msg-actions">
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        data-testid="subagent-llm-info"
+                        aria-label="查看 LLM 请求"
+                        title="查看这条消息对应的 LLM 请求"
+                        @click="openEventLlmRequests(item.ev)"
+                      >ℹ</button>
+                    </div>
                   </div>
                 </template>
 
@@ -132,13 +152,33 @@
                       <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
                     </div>
                     <div class="bubble" data-testid="subagent-text" v-html="renderMd(item.text)" />
+                    <div class="msg-actions">
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        data-testid="subagent-llm-info"
+                        aria-label="查看 LLM 请求"
+                        title="查看这条消息对应的 LLM 请求"
+                        @click="openEventLlmRequests(item.ev)"
+                      >ℹ</button>
+                    </div>
                   </div>
                 </template>
 
                 <template v-else-if="item.kind === 'reasoning'">
                   <div class="subagent-reasoning" data-testid="subagent-reasoning">
                     <ReasoningBlock :text="item.text" :time="item.ev.created_at" />
-                    <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                    <div class="msg-actions subagent-reasoning-actions">
+                      <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        data-testid="subagent-llm-info"
+                        aria-label="查看 LLM 请求"
+                        title="查看这条消息对应的 LLM 请求"
+                        @click="openEventLlmRequests(item.ev)"
+                      >ℹ</button>
+                    </div>
                   </div>
                 </template>
 
@@ -154,6 +194,14 @@
                       <small v-if="eventTime(item.call || item.result)" class="subagent-time" data-testid="subagent-event-time">
                         {{ eventTime(item.call || item.result) }}
                       </small>
+                      <button
+                        type="button"
+                        class="msg-action-btn subagent-tool-llm-info"
+                        data-testid="subagent-llm-info"
+                        aria-label="查看 LLM 请求"
+                        title="查看这条消息对应的 LLM 请求"
+                        @click="openEventLlmRequests(item.call || item.result)"
+                      >ℹ</button>
                     </div>
                     <div v-if="item.result" class="subagent-tool-result">
                       <div v-if="item.output" class="subagent-tool-output-wrap">
@@ -182,6 +230,16 @@
                   <div class="subagent-line">
                     <small v-if="eventTime(item.ev)" class="subagent-time" data-testid="subagent-event-time">{{ eventTime(item.ev) }}</small>
                     <div class="failure-box subagent-alert" role="alert" data-testid="subagent-error-event">{{ item.text }}</div>
+                    <div class="msg-actions">
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        data-testid="subagent-llm-info"
+                        aria-label="查看 LLM 请求"
+                        title="查看这条消息对应的 LLM 请求"
+                        @click="openEventLlmRequests(item.ev)"
+                      >ℹ</button>
+                    </div>
                   </div>
                 </template>
               </div>
@@ -190,14 +248,24 @@
         </template>
       </div>
     </div>
+
+    <LlmRequestDialog
+      v-model="llmDialogOpen"
+      :title="llmDialogTitle"
+      :loading="llmDialogLoading"
+      :error="llmDialogError"
+      :requests="llmDialogRequests"
+      :live="llmDialogLive"
+      :empty-text="llmDialogEmptyText"
+    />
   </el-dialog>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api, exportSubagent } from '../api/client'
-import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
+import { api, exportSubagent, getSubagentLlmRequests } from '../api/client'
+import type { LlmRequestLog, LlmRequestsResult, Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
@@ -205,6 +273,7 @@ import { errText, fmtDateTime } from '../utils/format'
 import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
 import ReasoningBlock from './ReasoningBlock.vue'
+import LlmRequestDialog from './LlmRequestDialog.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -225,6 +294,7 @@ const visible = computed({
 })
 
 const POLL_MS = 2000
+const LLM_POLL_MS = 1500
 const OUTPUT_CLIP = 240
 const md = MarkdownIt({ html: false, breaks: true })
 
@@ -239,11 +309,25 @@ const exporting = ref(false)
 const exportError = ref('')
 const outputOpenMap = ref<Record<string, boolean>>({})
 const timelineRef = ref<HTMLElement | null>(null)
+/** LLM 请求弹窗状态（复用 LlmRequestDialog） */
+const llmDialogOpen = ref(false)
+const llmDialogTitle = ref('LLM 请求')
+const llmDialogLoading = ref(false)
+const llmDialogError = ref('')
+const llmDialogRequests = ref<LlmRequestLog[]>([])
+const llmDialogLive = ref(false)
+const llmDialogEmptyText = ref('')
 
 let pollTimer: number | undefined
 let loadSeq = 0
 let lastSeq = 0
 let exportEpoch = 0
+let llmPollTimer: number | undefined
+let llmDialogToken = 0
+/** 当前弹窗的请求函数（已绑定打开时的子 Agent 与查询参数），null 表示空态 */
+let llmQuery: (() => Promise<LlmRequestsResult>) | null = null
+let llmDialogGid: number | null = null
+let llmDialogSid: number | null = null
 
 /* ---------- 状态 / 展示 ---------- */
 
@@ -741,6 +825,17 @@ function resetState() {
   exporting.value = false
   exportError.value = ''
   outputOpenMap.value = {}
+  // 关闭 / 切换子 Agent 时关闭 LLM 请求弹窗并清除其轮询
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogOpen.value = false
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmDialogRequests.value = []
+  llmDialogError.value = ''
+  llmQuery = null
+  llmDialogGid = null
+  llmDialogSid = null
   // 关闭 / 切换子 Agent 时清空搜索，避免旧查询带到新子 Agent
   clearSearch()
   lastSeq = 0
@@ -834,6 +929,143 @@ async function stop() {
   }
 }
 
+/* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
+
+function clearLlmPollTimer() {
+  if (llmPollTimer !== undefined) {
+    window.clearTimeout(llmPollTimer)
+    llmPollTimer = undefined
+  }
+}
+
+function llmRequestsRunning(list: LlmRequestLog[]): boolean {
+  return list.some((r) => !!r && String(r.status || '') === 'running')
+}
+
+/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
+function openLlmDialog(
+  title: string,
+  query: { messageId?: number; latest?: boolean } | null,
+  emptyText = '',
+) {
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  const token = llmDialogToken
+  const gid = props.goalId
+  const sid = props.subagentId
+  llmDialogOpen.value = true
+  llmDialogTitle.value = title
+  llmDialogError.value = ''
+  llmDialogRequests.value = []
+  llmDialogEmptyText.value = emptyText
+  if (!gid || !sid || !query) {
+    llmQuery = null
+    llmDialogGid = null
+    llmDialogSid = null
+    llmDialogLoading.value = false
+    llmDialogLive.value = false
+    return
+  }
+  llmDialogGid = gid
+  llmDialogSid = sid
+  llmQuery = () => getSubagentLlmRequests(gid, sid, query)
+  llmDialogLoading.value = true
+  llmDialogLive.value = isActive.value
+  void fetchLlmRequests(token, false)
+}
+
+function llmContextCurrent(token: number): boolean {
+  if (token !== llmDialogToken || !llmDialogOpen.value) return false
+  return props.goalId === llmDialogGid && props.subagentId === llmDialogSid
+}
+
+/** 仍在运行 / 有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
+function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
+  clearLlmPollTimer()
+  if (!llmContextCurrent(token) || !llmQuery) return
+  if (!(resActive || running || isActive.value)) {
+    llmDialogLive.value = false
+    return
+  }
+  llmPollTimer = window.setTimeout(() => {
+    llmPollTimer = undefined
+    if (!llmContextCurrent(token)) return
+    void fetchLlmRequests(token, true)
+  }, LLM_POLL_MS)
+}
+
+async function fetchLlmRequests(token: number, isPoll: boolean) {
+  const query = llmQuery
+  if (!query) return
+  if (!isPoll) {
+    llmDialogLoading.value = true
+    llmDialogError.value = ''
+  }
+  try {
+    const res = await query()
+    if (!llmContextCurrent(token)) return
+    const list = Array.isArray(res?.requests) ? res.requests : []
+    llmDialogRequests.value = list
+    llmDialogError.value = ''
+    llmDialogLoading.value = false
+    const running = llmRequestsRunning(list)
+    const resActive = !!res?.active
+    llmDialogLive.value = resActive || running || isActive.value
+    scheduleLlmPoll(token, resActive, running)
+  } catch (e) {
+    if (!llmContextCurrent(token)) return
+    if (!isPoll) {
+      llmDialogError.value = errText(e)
+      llmDialogLoading.value = false
+      llmDialogLive.value = false
+      return
+    }
+    // 轮询失败：保留已有记录；仍在运行中则继续重试，否则停止
+    if (llmDialogLive.value && (isActive.value || llmRequestsRunning(llmDialogRequests.value))) {
+      scheduleLlmPoll(token, false, true)
+    } else {
+      llmDialogLive.value = false
+    }
+  }
+}
+
+function hasEventSeq(ev?: SubagentEvent | null): boolean {
+  if (!ev) return false
+  const seq = Number(ev.seq)
+  return Number.isFinite(seq) && seq > 0
+}
+
+/** 打开某条事件对应的 LLM 请求：有 seq 按 seq 查询；无 seq 时运行中查最近一轮，否则空态 */
+function openEventLlmRequests(ev?: SubagentEvent | null) {
+  if (!props.goalId || !props.subagentId) return
+  if (!hasEventSeq(ev)) {
+    const title = '子 Agent · 当前请求的 LLM 请求'
+    if (isActive.value) openLlmDialog(title, { latest: true })
+    else openLlmDialog(title, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    return
+  }
+  const seq = Number(ev!.seq)
+  openLlmDialog(`子 Agent · 第 ${seq} 步的 LLM 请求`, { messageId: seq })
+}
+
+/** 运行中提示条上的“查看本次请求”：查询最近一轮 / 运行中的请求 */
+function openLatestLlmRequests() {
+  if (!props.goalId || !props.subagentId) return
+  openLlmDialog('子 Agent · 本轮 LLM 请求', { latest: true })
+}
+
+// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
+watch(llmDialogOpen, (open) => {
+  if (open) return
+  clearLlmPollTimer()
+  llmDialogToken += 1
+  llmDialogLive.value = false
+  llmDialogLoading.value = false
+  llmQuery = null
+  llmDialogGid = null
+  llmDialogSid = null
+})
+
 /* ---------- 导出 Markdown ---------- */
 
 /** 导出子 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/轮询状态 */
@@ -876,6 +1108,8 @@ watch(
 
 onBeforeUnmount(() => {
   stopPolling()
+  clearLlmPollTimer()
+  llmDialogToken += 1
   loadSeq += 1
   exportEpoch += 1
 })
@@ -1246,5 +1480,58 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
   background: #f5f9ff;
   border-radius: 8px;
+}
+/* ---------- 消息操作（查看该轮 LLM 请求） ---------- */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  min-height: 20px;
+}
+.msg.me .msg-actions {
+  justify-content: flex-end;
+}
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9aa7b8;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+.msg-action-btn:hover:not(:disabled) {
+  color: #2455cc;
+  background: #eef4ff;
+}
+.msg-action-btn:disabled {
+  opacity: .5;
+  cursor: default;
+}
+.subagent-reasoning-actions {
+  margin-top: 0;
+  min-height: 0;
+}
+.subagent-tool-llm-info {
+  margin-inline-start: auto;
+}
+.streaming-llm-info {
+  margin-inline-start: 8px;
+  font-size: 11.5px;
+  color: #32588c;
+  background: #f3f7ff;
+}
+.subagent-progress-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 </style>

@@ -6,6 +6,7 @@ import type { Subagent, SubagentEvent, SubagentEventsResult } from '../src/api/t
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   exportSubagent: vi.fn(),
+  getSubagentLlmRequests: vi.fn(),
 }))
 
 import { api } from '../src/api/client'
