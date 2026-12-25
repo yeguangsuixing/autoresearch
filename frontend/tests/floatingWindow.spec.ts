@@ -200,7 +200,8 @@ describe('FloatingWindow', () => {
     await wrapper.find('[data-testid="floating-window"]').trigger('pointerdown')
     expect(store.items.a.z).toBeGreaterThan(before)
     expect(store.items.a.z).toBeGreaterThan(store.items.b.z)
-    expect((wrapper.find('[data-testid="floating-window"]').element as HTMLElement).style.zIndex).toBe(String(store.items.a.z))
+    // 组件在 store 序号上叠加固定基准层级（800），保证高于页面标签栏/顶栏
+    expect((wrapper.find('[data-testid="floating-window"]').element as HTMLElement).style.zIndex).toBe(String(800 + store.items.a.z))
   })
 
   it('closeOnEsc 时按 Esc 关闭', async () => {
@@ -209,5 +210,22 @@ describe('FloatingWindow', () => {
     await nextTick()
     expect(store.items[id].open).toBe(false)
     expect(wrapper.find('[data-testid="floating-window"]').exists()).toBe(false)
+  })
+})
+
+describe('FloatingWindow 层级', () => {
+  it('窗口 z-index 带固定基准，保持在页面标签栏与顶栏之上', async () => {
+    const { wrapper, store } = mountWindow()
+    await nextTick()
+    const el = wrapper.find('[data-testid="floating-window"]').element as HTMLElement
+    const z = Number(el.style.zIndex)
+    expect(Number.isFinite(z)).toBe(true)
+    // 页面标签栏 z-index 14、顶栏 15、侧边栏 20；窗口必须高于它们
+    expect(z).toBeGreaterThan(20)
+    expect(z).toBeGreaterThanOrEqual(800)
+    // 置顶后仍然高于页面元素
+    store.bringToFront('w1')
+    await nextTick()
+    expect(Number((wrapper.find('[data-testid="floating-window"]').element as HTMLElement).style.zIndex)).toBeGreaterThanOrEqual(800)
   })
 })
