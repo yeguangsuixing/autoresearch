@@ -331,7 +331,6 @@ def _wake_report_goal(client, headers, app, *, name="真实报告唤醒项目"):
     with app.state.session_factory() as db:
         goal = db.get(Goal, gid)
         goal.guide = "优先保证误唤醒不超标"
-        goal.brief = "目标 brief：在保持误唤醒受控的前提下提高唤醒率"
         # 直接写入规范化后的目标条件（与 _normalize_conditions 结构一致）
         goal.conditions = [
             {"id": "c1", "metric": "false_wake_count", "metric_label": "误唤醒次数", "scope": "single",
@@ -439,7 +438,7 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
         "Agent 探索生成", "旁证经验", "未再刷新最佳", "仅改动与该方向直接相关的配置",
     ):
         assert bad not in text, bad
-    # 真实目标阈值 / 条件 / 测试集 / 人工指导 / brief
+    # 真实目标阈值 / 条件 / 测试集 / 人工指导
     sec3 = _sections_text(report, "hypothesis")
     assert "唤醒真实报告目标" in sec3
     assert "唤醒率 % ≥ 97.00%" in sec3 and "误唤醒次数 ≤ 4" in sec3
@@ -562,7 +561,6 @@ def test_real_report_all_config_uses_dispatch_snapshot_not_current(client, h_adm
         project.domain = 1
         project.base_metrics = [90.0, 5.0]
         goal.name = "派发时的目标名"
-        goal.brief = "派发时的目标说明"
         goal.target = [97, 4]
         goal.conditions = old_conditions
         goal.tests = [["旧测试集", "/data/old_test", "旧说明"]]
@@ -587,7 +585,6 @@ def test_real_report_all_config_uses_dispatch_snapshot_not_current(client, h_adm
         project.domain = 0
         project.base_metrics = [10.0, 88.0]
         goal.name = "后来改的目标名"
-        goal.brief = "后来改的目标说明"
         goal.target = [55, 99]
         goal.conditions = new_conditions
         goal.tests = [["新测试集", "/data/new_test", "新说明"]]
@@ -609,11 +606,11 @@ def test_real_report_all_config_uses_dispatch_snapshot_not_current(client, h_adm
     assert report["header"]["task_type"] == "wake_word"
     assert report["header"]["conditions"] == old_conditions
     text = _sections_text(report)
-    for old in ("派发时的目标名", "派发时的目标说明", "派发时的旧指导", "旧测试集", "唤醒率 % ≥ 97.00%",
+    for old in ("派发时的目标名", "派发时的旧指导", "旧测试集", "唤醒率 % ≥ 97.00%",
                 "误唤醒次数 ≤ 4", "旧测试集 唤醒率 ≥ 96%"):
         assert old in text, old
     assert "唤醒率 % 90.00% / 误唤醒次数 5" in _sections_text(report, "references")
-    for new in ("后来改的项目名", "后来改的目标名", "后来改的目标说明", "后来改的新指导", "新测试集",
+    for new in ("后来改的项目名", "后来改的目标名", "后来改的新指导", "新测试集",
                 "新唤醒率", "WER", "CER", "88.00%"):
         assert new not in text, new
 
@@ -626,7 +623,6 @@ def test_real_report_without_report_snapshot_uses_defaults_not_current(client, h
         project.name = "当前项目新名"
         project.base_metrics = [11.0, 22.0]
         goal.name = "当前目标新名"
-        goal.brief = "当前目标新说明"
         goal.target = [97, 4]
         goal.guide = "当前新指导"
         goal.tests = [["当前新测试集", "/data/current_test"]]
@@ -655,7 +651,7 @@ def test_real_report_without_report_snapshot_uses_defaults_not_current(client, h
     # 当前名称只用于标题字段，不进入报告正文
     for new in ("当前项目新名", "当前目标新名"):
         assert new not in text, new
-    for new in ("当前目标新说明", "当前新指导", "当前新测试集", "当前新条件", "93.00%"):
+    for new in ("当前新指导", "当前新测试集", "当前新条件", "93.00%"):
         assert new not in text, new
 
 
@@ -740,7 +736,6 @@ def test_sim_report_all_config_uses_dispatch_snapshot_not_current(client, h_admi
         project.metric_names = ["准确率 %", "F1 %", "延迟 ms"]
         project.base_metrics = [85.0, 80.0, 20.0]
         goal.name = "派发时的模拟目标"
-        goal.brief = "派发时的模拟说明"
         goal.target = [99.0, 88.0, 12.0]
         goal.conditions = old_conditions
         goal.tests = [["模拟旧测试集", "/data/sim_old", "旧说明"]]
@@ -758,7 +753,6 @@ def test_sim_report_all_config_uses_dispatch_snapshot_not_current(client, h_admi
         project.metric_names = ["PESQ", "STOI", "RTF"]
         project.base_metrics = [1.0, 2.0, 3.0]
         goal.name = "后来改的模拟目标"
-        goal.brief = "后来改的模拟说明"
         goal.target = [10.0, 20.0, 30.0]
         goal.conditions = new_conditions
         goal.tests = [["模拟新测试集", "/data/sim_new", "新说明"]]
@@ -784,7 +778,7 @@ def test_sim_report_all_config_uses_dispatch_snapshot_not_current(client, h_admi
     assert "目标要求：" in sec3 and "准确率 % ≥ 99.0" in sec3 and "模拟旧测试集 准确率 ≥ 85%" in sec3
     assert "派发时的模拟旧指导" in sec7
     text = _sections_text(report)
-    for new in ("后来改的模拟项目", "后来改的模拟目标", "后来改的模拟说明", "后来改的模拟新指导",
+    for new in ("后来改的模拟项目", "后来改的模拟目标", "后来改的模拟新指导",
                 "模拟新测试集", "新准确率", "PESQ", "12,000 段", "33.00%"):
         assert new not in text, new
 
@@ -801,7 +795,6 @@ def test_sim_report_without_report_snapshot_uses_defaults_not_current(client, h_
         project.domain = 0
         project.base_metrics = [11.0, 22.0, 33.0]
         goal.name = "当前模拟新目标"
-        goal.brief = "当前模拟新说明"
         goal.target = [99.0, 88.0, 12.0]
         goal.guide = "当前模拟新指导"
         goal.tests = [["当前模拟新测试集", "/data/current_sim"]]
@@ -823,7 +816,7 @@ def test_sim_report_without_report_snapshot_uses_defaults_not_current(client, h_
     # 当前名称只用于标题字段，不进入报告正文
     for new in ("当前模拟新项目", "当前模拟新目标"):
         assert new not in text, new
-    for new in ("当前模拟新说明", "当前模拟新指导",
+    for new in ("当前模拟新指导",
                 "当前模拟新测试集", "当前模拟新条件", "9,600 张", "12,000 段", "77.00%"):
         assert new not in text, new
 
@@ -838,7 +831,7 @@ def test_task_prompt_context_embeds_report_snapshot(client, h_admin1, app):
         assert snap["领域"] == goal.project.domain
         assert snap["项目基线指标"] == list(goal.project.base_metrics or [])
         assert snap["目标名称"] == goal.name
-        assert snap["目标说明"] == goal.brief
+        assert "目标说明" not in snap
         assert snap["指标目标"] == goal.target
         assert snap["目标条件"] == goal.conditions
         assert snap["测试集"] == goal.tests
