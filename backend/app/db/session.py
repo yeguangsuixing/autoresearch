@@ -45,9 +45,17 @@ def make_engine(database_url: str):
         @event.listens_for(engine, "connect")
         def _set_pragma(dbapi_conn, _):
             cur = dbapi_conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL")
+            mode = cur.execute("PRAGMA journal_mode=WAL").fetchone()
+            cur.execute("PRAGMA busy_timeout=30000")
+            cur.execute("PRAGMA synchronous=NORMAL")
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
+            if mode and str(mode[0]).lower() != "wal":
+                log.warning(
+                    "SQLite journal_mode=%s（未能启用 WAL）：数据库文件可能位于网络盘/挂载卷，"
+                    "并发写入容易 database is locked；请把数据库放到本机磁盘或改用 PostgreSQL",
+                    mode[0],
+                )
 
     return engine
 

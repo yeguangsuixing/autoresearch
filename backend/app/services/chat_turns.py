@@ -106,15 +106,9 @@ def _begin_write(db) -> None:
     """先用写语句开启事务，避免「先读后写」在 SQLite 上与其它写线程互相等待。
 
     SQLite 的延迟事务如果先拿读锁、再升级写锁，而另一个连接已持有写锁并等待读锁释放，
-    两边会一直等到 busy timeout。这里第一条语句就是 UPDATE（命中 0 行也会取得写锁）。
-    同时把本连接的 busy timeout 调短：真遇到长时间占用的写事务时快速失败并重试，
-    而不是让整轮对话卡在数据库锁上。
+    两边会一直等到 busy timeout。这里第一条语句就是 UPDATE（命中 0 行也会取得写锁），
+    不再需要缩短 busy timeout：沿用连接级 30 秒等待 + 外层重试，避免高频写入时过早失败。
     """
-    try:
-        if db.get_bind().dialect.name == "sqlite":
-            db.connection().exec_driver_sql("PRAGMA busy_timeout=1500")
-    except Exception:  # noqa: BLE001 非 SQLite 或连接不可用时忽略
-        pass
     db.execute(text("UPDATE chat_turns SET last_seq = last_seq WHERE id = -1"))
 
 
