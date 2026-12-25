@@ -15,6 +15,14 @@
           <small v-if="createdText" class="muted" data-testid="subagent-created">创建 {{ createdText }}</small>
           <small v-if="finishedText" class="muted" data-testid="subagent-finished">结束 {{ finishedText }}</small>
           <button
+            type="button"
+            class="small subagent-export-btn"
+            data-testid="subagent-export"
+            :disabled="exporting || !canExport"
+            :title="exportTitle"
+            @click="exportMarkdown"
+          >{{ exporting ? '导出中…' : '导出 Markdown' }}</button>
+          <button
             v-if="canStop"
             type="button"
             class="danger small subagent-stop-btn"
@@ -42,6 +50,7 @@
             </button>
           </div>
           <div v-if="stopError" class="failure-box subagent-alert" role="alert" data-testid="subagent-stop-error">停止失败：{{ stopError }}</div>
+          <div v-if="exportError" class="failure-box subagent-alert" role="alert" data-testid="subagent-export-error">{{ exportError }}</div>
 
           <section v-if="objectiveText" class="subagent-info" data-testid="subagent-objective">
             <small class="subagent-info-label">任务目标</small>
@@ -156,8 +165,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { api } from '../api/client'
+import { api, exportSubagent } from '../api/client'
 import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
+import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime } from '../utils/format'
 import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
@@ -191,17 +201,25 @@ const loading = ref(false)
 const loadError = ref('')
 const stopping = ref(false)
 const stopError = ref('')
+/** 导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响时间线 */
+const exporting = ref(false)
+const exportError = ref('')
 const outputOpenMap = ref<Record<string, boolean>>({})
 
 let pollTimer: number | undefined
 let loadSeq = 0
 let lastSeq = 0
+let exportEpoch = 0
 
 /* ---------- 状态 / 展示 ---------- */
 
 const statusRaw = computed(() => String(subagent.value?.status || '').trim())
 const isActive = computed(() => statusRaw.value === 'running' || statusRaw.value === 'interrupted')
 const canStop = computed(() => !!subagent.value && isActive.value)
+const canExport = computed(() => !!subagent.value && !!props.goalId && !!props.subagentId)
+const exportTitle = computed(() =>
+  exporting.value ? '正在导出子 Agent 记录…' : '导出子 Agent 记录为 Markdown',
+)
 
 const statusLabel = computed(() => subagentStatusLabel(statusRaw.value))
 
@@ -574,6 +592,9 @@ function resetState() {
   loadError.value = ''
   stopping.value = false
   stopError.value = ''
+  exportEpoch += 1
+  exporting.value = false
+  exportError.value = ''
   outputOpenMap.value = {}
   lastSeq = 0
 }
@@ -584,6 +605,7 @@ async function loadInitial() {
   if (!props.modelValue || !gid || !sid) return
   const seq = ++loadSeq
   loadError.value = ''
+  exportError.value = ''
   loading.value = true
   stopPolling()
   try {
@@ -665,6 +687,33 @@ async function stop() {
   }
 }
 
+/* ---------- 导出 Markdown ---------- */
+
+/** 导出子 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/轮询状态 */
+async function exportMarkdown() {
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!gid || !sid || exporting.value || !canExport.value) return
+  const epoch = exportEpoch
+  exporting.value = true
+  exportError.value = ''
+  const stale = () => epoch !== exportEpoch || props.goalId !== gid || props.subagentId !== sid
+  try {
+    const res = await exportSubagent(gid, sid)
+    if (stale()) return
+    if (!res || typeof res.content !== 'string' || !res.content.trim()) throw new Error('导出结果为空')
+    downloadTextFile(res.filename || 'subagent-export.md', res.content)
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    if (stale()) return
+    ElMessage.success('已导出对话')
+  } catch (e) {
+    if (stale()) return
+    exportError.value = errText(e) || '导出失败，请稍后重试'
+  } finally {
+    if (epoch === exportEpoch) exporting.value = false
+  }
+}
+
 watch(
   () => [props.modelValue, props.goalId, props.subagentId] as const,
   ([open, gid, sid]) => {
@@ -681,6 +730,7 @@ watch(
 onBeforeUnmount(() => {
   stopPolling()
   loadSeq += 1
+  exportEpoch += 1
 })
 </script>
 
@@ -769,8 +819,11 @@ onBeforeUnmount(() => {
   background: #eef2f8;
   color: #52657d;
 }
-.subagent-stop-btn {
+.subagent-export-btn {
   margin-inline-start: auto;
+}
+.subagent-export-btn + .subagent-stop-btn {
+  margin-inline-start: 0;
 }
 .subagent-body {
   flex: 1 1 auto;

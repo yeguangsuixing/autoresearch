@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorSummary, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -178,6 +178,29 @@ describe('api client', () => {
     await exportExperimentReport(456, 'json v2')
     const [url2, init2] = fetchMock.mock.calls[1]
     expect(url2).toBe('/api/v1/experiments/456/report/export?format=json%20v2')
+    expect(init2.method).toBe('GET')
+  })
+
+  it('exportSubagent requests GET subagent export with default and encoded format', async () => {
+    setToken('tok')
+    const exportResult = { filename: 'subagent-9-export.md', content: '# 子 Agent', format: 'markdown', message_count: 3 }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => exportResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(exportSubagent(4, 9)).resolves.toEqual(exportResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/goals/4/subagents/9/export?format=markdown')
+    expect(init.method).toBe('GET')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+
+    await exportSubagent(4, 9, 'json v2')
+    const [url2, init2] = fetchMock.mock.calls[1]
+    expect(url2).toBe('/api/v1/goals/4/subagents/9/export?format=json%20v2')
     expect(init2.method).toBe('GET')
   })
 

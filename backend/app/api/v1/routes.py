@@ -1389,6 +1389,17 @@ def get_goal_subagent_events(goal_id: int, subagent_id: int, after_seq: int = 0,
     return subagent_svc.events_for_goal(db, user, goal_id, subagent_id, after_seq=after_seq)
 
 
+@router.get("/goals/{goal_id}/subagents/{subagent_id}/export")
+def export_goal_subagent(goal_id: int, subagent_id: int, format: str = "markdown",
+                         user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """导出子 Agent 会话为 Markdown（权限口径与子 Agent 详情/事件接口一致）。"""
+    from app.services import chat_export
+
+    return chat_export.export_subagent_markdown(
+        db, user, goal_id, subagent_id, export_format=format,
+    )
+
+
 @router.post("/goals/{goal_id}/subagents/{subagent_id}/stop")
 def stop_goal_subagent(goal_id: int, subagent_id: int, user: User = Depends(get_current_user),
                        db: Session = Depends(get_db)):

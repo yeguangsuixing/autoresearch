@@ -631,3 +631,217 @@ def export_experiment_agent_markdown(
     content = "\n".join(lines).rstrip() + "\n"
     filename = f"goal-{goal.id}-exp-{serial_text}-agent-{stamp}.md"
     return {**_export_result(filename, content, len(events)), "format": fmt}
+
+
+# ---------- 协调者子 Agent 会话导出 ----------
+
+SUBAGENT_MODE_LABELS = {
+    "wait": "等待（wait）",
+    "background": "后台（background）",
+}
+
+
+def _subagent_event_data(ev: dict) -> dict:
+    data = ev.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _subagent_call_id(data: dict) -> str:
+    return str(data.get("id") or data.get("call_id") or "").strip()
+
+
+def _subagent_args_text(data: dict) -> str:
+    args = data.get("arguments")
+    if args is None:
+        args = data.get("args")
+    if args is None:
+        args = {}
+    if isinstance(args, str):
+        text = args
+    else:
+        try:
+            text = json.dumps(args, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            text = str(args)
+    return _truncate(text, AGENT_ARG_LIMIT)
+
+
+def _subagent_output_text(data: dict) -> str:
+    raw = data.get("output")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = data.get("summary")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "（无输出）"
+    if not isinstance(raw, str):
+        try:
+            raw = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = str(raw)
+    return _truncate(raw, AGENT_OUTPUT_LIMIT)
+
+
+def _render_subagent_tool_call(data: dict, result: dict | None) -> str:
+    if isinstance(result, dict) and isinstance(result.get("data"), dict):
+        result = result["data"]
+    name = str(data.get("name") or "").strip() or "（未知工具）"
+    args_text = _subagent_args_text(data)
+    fence = _code_fence(args_text)
+    lines = [f"### 工具调用：{name}", ""]
+    if result is None:
+        lines.append("- 状态：未返回结果")
+    else:
+        lines.append(f"- 状态：{'成功' if bool(result.get('ok', False)) else '失败'}")
+    lines.extend(["- 参数：", "", f"{fence}json", args_text, fence, ""])
+    if result is not None:
+        output = _subagent_output_text(result)
+        ofence = _code_fence(output)
+        label = "输出（失败）" if not bool(result.get("ok", False)) else "输出"
+        lines.extend([f"- {label}：", "", f"{ofence}text", output, ofence, ""])
+    return "\n".join(lines).rstrip()
+
+
+def _render_subagent_tool_result(data: dict) -> str:
+    name = str(data.get("name") or "").strip() or "（未知工具）"
+    ok = bool(data.get("ok", False))
+    output = _subagent_output_text(data)
+    fence = _code_fence(output)
+    lines = [f"### 工具结果：{name}", "", f"- 状态：{'成功' if ok else '失败'}"]
+    call_id = _subagent_call_id(data)
+    if call_id:
+        lines.append(f"- 调用 ID：{_inline_code(call_id)}")
+    lines.extend(["- 输出：", "", f"{fence}text", output, fence])
+    return "\n".join(lines)
+
+
+def _render_subagent_event(ev: dict, result: dict | None = None) -> str:
+    type_ = str(ev.get("type") or "")
+    data = _subagent_event_data(ev)
+    if type_ == "user":
+        body = str(data.get("content") or data.get("objective") or "").rstrip() or "（无正文）"
+        return f"### 任务目标\n\n{body}"
+    if type_ == "text":
+        body = str(data.get("text") or data.get("content") or "").rstrip() or "（无正文）"
+        return f"### 回复\n\n{body}"
+    if type_ == "reasoning":
+        text = str(data.get("text") or data.get("content") or "")
+        if not text.strip():
+            return ""
+        return _details_block(text.rstrip())
+    if type_ == "tool_call":
+        return _render_subagent_tool_call(data, result)
+    if type_ == "tool_result":
+        return _render_subagent_tool_result(data)
+    if type_ == "error":
+        return _quote_block("错误：", str(data.get("error") or data.get("content") or "").strip() or "（未知错误）")
+    if type_ == "status":
+        status = str(data.get("status") or "").strip()
+        reason = str(data.get("reason") or data.get("note") or "").strip()
+        return _quote_block("状态：", f"{status} {reason}".strip() or "（无说明）")
+    body = str(data.get("text") or data.get("content") or data.get("error") or "").strip() or "（无内容）"
+    return f"### {type_ or '事件'}\n\n{body}"
+
+
+def render_subagent_events(events: list[dict]) -> list[str]:
+    """按 seq 顺序渲染子 Agent 事件块；tool_result 按相同调用 id/工具名挂到 tool_call 下，未匹配的单独展示。"""
+    ordered = sorted(
+        [ev for ev in events if isinstance(ev, dict)],
+        key=lambda ev: int(ev.get("seq") or 0),
+    )
+    call_names: dict[str, str] = {}
+    for ev in ordered:
+        if ev.get("type") != "tool_call":
+            continue
+        data = _subagent_event_data(ev)
+        cid = _subagent_call_id(data)
+        if cid:
+            call_names[cid] = str(data.get("name") or "").strip()
+    results_by_call: dict[str, dict] = {}
+    for ev in ordered:
+        if ev.get("type") != "tool_result":
+            continue
+        data = _subagent_event_data(ev)
+        cid = _subagent_call_id(data)
+        if not cid or cid not in call_names or cid in results_by_call:
+            continue
+        call_name = call_names[cid]
+        result_name = str(data.get("name") or "").strip()
+        if call_name and result_name and call_name != result_name:
+            continue
+        results_by_call[cid] = ev
+    blocks: list[str] = []
+    for ev in ordered:
+        type_ = str(ev.get("type") or "")
+        if type_ == "tool_call":
+            data = _subagent_event_data(ev)
+            cid = _subagent_call_id(data)
+            block = _render_subagent_event(ev, results_by_call.get(cid) if cid else None)
+        elif type_ == "tool_result":
+            data = _subagent_event_data(ev)
+            cid = _subagent_call_id(data)
+            if cid and results_by_call.get(cid) is ev:
+                continue
+            block = _render_subagent_event(ev)
+        else:
+            block = _render_subagent_event(ev)
+        if block:
+            blocks.append(block)
+    return blocks
+
+
+def export_subagent_markdown(
+    db: Session, user: User, goal_id: int, subagent_id: int, *,
+    export_format: str | None = "markdown",
+) -> dict:
+    """导出协调者子 Agent 会话为 Markdown；权限口径与详情/事件接口一致（仅项目所有者）。"""
+    from app.services import subagents as subagent_svc
+
+    fmt = _check_format(export_format)
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    sess = subagent_svc._find_session(db, goal.id, subagent_id)
+    dto = subagent_svc.session_dto(db, sess)
+    raw_events = subagent_svc.load_events(subagent_svc.session_factory_from_db(db), sess.id)
+    events = [ev for ev in raw_events if isinstance(ev, dict)]
+
+    now = to_local(utcnow())
+    stamp = now.strftime("%Y%m%d-%H%M")
+    export_time = now.strftime("%Y-%m-%d %H:%M")
+
+    objective = str(dto.get("objective") or "").strip()
+    title_text = _one_line(dto.get("title"))
+    if not title_text:
+        title_text = _one_line(objective)[:40] or "未命名任务"
+    goal_name = _one_line(goal.name) or f"目标 #{goal.id}"
+    title = f"# 子 Agent #{sess.id} · {title_text} · {goal_name}"
+
+    mode = str(dto.get("mode") or "wait").strip()
+    mode_label = SUBAGENT_MODE_LABELS.get(mode, mode)
+    status = _one_line(dto.get("status")) or "unknown"
+    summary = str(dto.get("summary") or "").strip()
+    error = str(dto.get("error") or "").strip()
+    meta = [
+        f"- 导出时间：{export_time}",
+        f"- 模式：{mode_label}",
+        f"- 状态：{status}",
+        f"- 创建时间：{_minute(dto.get('created_at'))}",
+        f"- 开始时间：{_minute(dto.get('started_at'))}",
+        f"- 结束时间：{_minute(dto.get('finished_at'))}",
+        f"- 事件总数：{len(events)}",
+    ]
+    if summary:
+        meta.append(f"- 摘要：{_one_line(summary)}")
+    if error:
+        meta.append(f"- 错误：{_one_line(error)}")
+
+    lines = [title, ""]
+    lines.extend(meta)
+    if objective:
+        lines.extend(["", "## 任务目标", "", objective.rstrip()])
+    lines.extend(["", "## 事件时间线", ""])
+    blocks = render_subagent_events(events)
+    if not blocks:
+        lines.append("暂无事件记录。")
+    else:
+        lines.append("\n\n---\n\n".join(blocks))
+    content = "\n".join(lines).rstrip() + "\n"
+    filename = f"goal-{goal.id}-subagent-{sess.id}-{stamp}.md"
+    return {**_export_result(filename, content, len(events)), "format": fmt}

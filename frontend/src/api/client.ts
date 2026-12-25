@@ -335,6 +335,13 @@ export function stopSubagent(goalId: number, subagentId: number): Promise<Subage
   return api.post<Subagent>(`/goals/${goalId}/subagents/${subagentId}/stop`, {})
 }
 
+/** 导出子 Agent 执行记录为 Markdown（默认 markdown 格式） */
+export function exportSubagent(goalId: number, subagentId: number, format = 'markdown'): Promise<ChatExportResult> {
+  return api.get<ChatExportResult>(
+    `/goals/${goalId}/subagents/${subagentId}/export?format=${encodeURIComponent(format)}`,
+  )
+}
+
 /** 更新目标子 Agent 并发上限（max_parallel 为 null 表示恢复默认） */
 export function updateSubagentSettings(goalId: number, maxParallel: number | null): Promise<SubagentSettingsResult> {
   return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })
