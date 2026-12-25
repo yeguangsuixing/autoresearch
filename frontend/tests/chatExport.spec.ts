@@ -280,6 +280,7 @@ describe('协调者对话导出（ResearchView）', () => {
     vi.mocked(exportCoordinatorChat).mockResolvedValue(exportResult())
     const wrapper = mountResearch()
     await flushPromises()
+    await wrapper.find('[data-testid="goal-chat-search-toggle"]').trigger('click')
 
     const searchInput = wrapper.find('[data-testid="goal-chat-search-input"]')
     await searchInput.setValue('进展')

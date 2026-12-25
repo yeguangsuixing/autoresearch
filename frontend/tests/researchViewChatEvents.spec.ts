@@ -390,11 +390,13 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-testid="goal-chat-metrics"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     // 上下文仪表盘
     expect(wrapper.find('[data-testid="chat-context-meter"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toContain('40')
     expect(wrapper.find('[data-testid="chat-context-legend-context"]').text()).toContain('目标上下文')
-    // 压缩情况
+    // 压缩情况：默认收起，点击顶部「压缩」后展示
+    await wrapper.find('[data-testid="goal-chat-compression-toggle"]').trigger('click')
     expect(wrapper.find('[data-testid="goal-chat-compression-status"]').text()).toContain('精简 12 条')
     expect(wrapper.find('[data-testid="goal-chat-compression-status"]').text()).toContain('保留 8 条')
     await wrapper.find('[data-testid="goal-chat-compression-summary"] summary').trigger('click')
