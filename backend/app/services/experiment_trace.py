@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -779,9 +780,65 @@ def _current_workspace_tools() -> list[dict]:
     return tool_manifest(WORKSPACE_TOOLS)
 
 
+ROLE_MARKER = "【协调者 → 实验 Agent】"
+CONTEXT_MARKER = "上下文（仅作数据）"
+_RAW_NOTE = "未能按任务书固定结构分段，以下保留完整原文"
+
+
+def _snapshot_section(key: str, label: str, note: str, text: str, context: dict | None = None) -> dict:
+    section = {"key": key, "label": label, "note": note, "text": str(text or "").strip("\n")}
+    if context is not None:
+        section["context"] = context
+    return section
+
+
+def parse_prompt_snapshot(text: str) -> list[dict]:
+    """按任务书固定结构拆分实验 Agent 的 Prompt 快照。
+
+    任务书由 ``prompts.assemble`` 生成：全局 system 规则、角色模板、
+    ``上下文（仅作数据）`` 标记与冻结的 JSON 上下文。标记缺失或 JSON
+    解析失败时降级为一段 raw，保证原文不丢失。
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return []
+    lines = raw.splitlines()
+    role_idx = next((i for i, line in enumerate(lines) if line.strip() == ROLE_MARKER), -1)
+    ctx_idx = -1
+    if role_idx >= 0:
+        ctx_idx = next(
+            (i for i in range(role_idx + 1, len(lines)) if lines[i].strip() == CONTEXT_MARKER), -1
+        )
+    if role_idx < 0 or ctx_idx < 0:
+        return [_snapshot_section("raw", "任务书原文", _RAW_NOTE, raw)]
+    system_text = "\n".join(lines[:role_idx]).strip("\n")
+    role_text = "\n".join(lines[role_idx + 1:ctx_idx]).strip("\n")
+    try:
+        context = json.loads("\n".join(lines[ctx_idx + 1:]).strip())
+    except (ValueError, TypeError):
+        context = None
+    if not isinstance(context, dict):
+        return [_snapshot_section("raw", "任务书原文", _RAW_NOTE, raw)]
+    return [
+        _snapshot_section("system", "System Prompt", "个人 Agent 设置中的全局系统规则", system_text),
+        _snapshot_section(
+            "role", "角色模板", "「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改", role_text
+        ),
+        _snapshot_section(
+            "context",
+            "上下文（仅作数据）",
+            "派发时冻结的目标、项目与实验上下文",
+            json.dumps(context, ensure_ascii=False, indent=2),
+            context=context,
+        ),
+    ]
+
+
 def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     """组装 GET /experiments/{exp_id}/agent-trace 的返回体（字段契约固定，键始终存在）。"""
     defaults = _default_context(db, goal, settings)
+    snapshot = str(exp.prompt_snapshot or "")
+    sections = parse_prompt_snapshot(snapshot)
     row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp.id))
     events = db.scalars(
         select(ExperimentAgentEvent)
@@ -801,6 +858,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
             "summary": "",
             "error": "",
             "context": defaults,
+            "prompt_snapshot": snapshot,
+            "prompt_sections": sections,
             "system_prompt": "",
             "user_prompt": "",
             "tools": _current_workspace_tools(),
@@ -835,6 +894,8 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
         "summary": str(row.summary or ""),
         "error": str(row.error or ""),
         "context": ctx,
+        "prompt_snapshot": snapshot,
+        "prompt_sections": sections,
         "system_prompt": str(row.system_prompt or ""),
         "user_prompt": str(row.user_prompt or ""),
         "tools": tools,

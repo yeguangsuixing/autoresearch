@@ -131,9 +131,54 @@
             </ul>
           </section>
 
+          <section v-if="promptSections.length" class="exp-agent-info-sec" data-testid="exp-agent-info-prompt-snapshot">
+            <h4 class="exp-agent-info-title">任务书 Prompt 快照</h4>
+            <small class="exp-agent-prompt-hint">派发时固化；以下按任务书结构分段标注</small>
+            <div
+              v-for="sec in promptSections"
+              :key="sec.key"
+              class="exp-agent-prompt-sec"
+              :data-testid="`exp-agent-prompt-sec-${sec.key}`"
+            >
+              <div class="exp-agent-prompt-sec-head">
+                <strong>{{ sec.label }}</strong>
+                <button
+                  type="button"
+                  class="exp-agent-copy"
+                  :data-testid="`exp-agent-copy-${sec.key}`"
+                  @click="copyPromptSection(sec)"
+                >{{ copiedPromptKey === sec.key ? '已复制' : '复制' }}</button>
+              </div>
+              <small class="exp-agent-prompt-note">{{ sec.note }}</small>
+              <pre class="exp-agent-prompt" :data-testid="`exp-agent-prompt-${sec.key}`">{{ sec.text }}</pre>
+              <template v-if="sec.key === 'context' && sec.context">
+                <dl class="exp-agent-prompt-fields" data-testid="exp-agent-prompt-context-fields">
+                  <template v-for="row in contextFieldRows(sec.context)" :key="row.key">
+                    <dt>
+                      {{ row.label }}
+                      <small class="exp-agent-prompt-field-note">{{ row.note }}</small>
+                    </dt>
+                    <dd>
+                      <span>{{ row.summary }}</span>
+                      <details v-if="row.full !== row.summary" class="exp-agent-prompt-field-details">
+                        <summary>展开原文</summary>
+                        <pre class="exp-agent-prompt">{{ row.full }}</pre>
+                      </details>
+                    </dd>
+                  </template>
+                </dl>
+                <details class="exp-agent-prompt-json" data-testid="exp-agent-prompt-context-json">
+                  <summary>查看原始 JSON</summary>
+                  <pre class="exp-agent-prompt">{{ sec.text }}</pre>
+                </details>
+              </template>
+            </div>
+          </section>
+
           <section v-if="systemPrompt" class="exp-agent-info-sec" data-testid="exp-agent-info-system-prompt">
             <h4 class="exp-agent-info-title">
               System Prompt
+              <small class="exp-agent-prompt-inline-note">本次实验实际使用的 system 规则</small>
               <button type="button" class="exp-agent-copy" data-testid="exp-agent-copy-prompt" @click="copySystemPrompt">
                 {{ promptCopied ? '已复制' : '复制' }}
               </button>
@@ -143,6 +188,7 @@
 
           <section v-if="userPrompt" class="exp-agent-info-sec" data-testid="exp-agent-info-user-prompt">
             <h4 class="exp-agent-info-title">首轮 User Prompt</h4>
+            <small class="exp-agent-prompt-hint">首轮 user 消息（上下文 + 任务尾部），不等于完整任务书</small>
             <pre class="exp-agent-prompt" data-testid="exp-agent-user-prompt">{{ userPrompt }}</pre>
           </section>
 
@@ -369,6 +415,7 @@ import type {
   ExperimentAgentContext,
   ExperimentAgentEvent,
   ExperimentAgentMessageResult,
+  ExperimentAgentPromptSection,
   ExperimentAgentTool,
   ExperimentAgentTrace,
 } from '../api/types'
@@ -408,6 +455,7 @@ const infoOpen = ref(false)
 // 工具清单默认收起：标题只显示数量，按钮展开后才列出全部工具
 const toolsOpen = ref(false)
 const promptCopied = ref(false)
+const copiedPromptKey = ref('')
 /** 导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响时间线 */
 const exporting = ref(false)
 const exportError = ref('')
@@ -421,6 +469,7 @@ const cancelErrors = ref<Record<number, string>>({})
 
 let pollTimer: number | undefined
 let copyTimer: number | undefined
+let sectionCopyTimer: number | undefined
 let loadSeq = 0
 let sendSeq = 0
 /** 重置/切换实验时递增，用于忽略过期的撤回结果 */
@@ -631,6 +680,106 @@ const userPrompt = computed(() => {
   return typeof v === 'string' && v.trim() ? v : ''
 })
 
+/** 任务书分段：优先后端分段；旧后端只给原文时回退为一段 raw；都为空则不展示 */
+const promptSections = computed<ExperimentAgentPromptSection[]>(() => {
+  const list = trace.value?.prompt_sections
+  if (Array.isArray(list) && list.length) {
+    return list
+      .filter((sec: any) => sec && typeof sec === 'object' && typeof sec.text === 'string')
+      .map((sec: any) => ({
+        key: String(sec.key || ''),
+        label: String(sec.label || ''),
+        note: typeof sec.note === 'string' ? sec.note : '',
+        text: sec.text,
+        context: sec.context && typeof sec.context === 'object' ? sec.context : undefined,
+      }))
+  }
+  const snapshot = typeof trace.value?.prompt_snapshot === 'string' ? trace.value.prompt_snapshot : ''
+  if (snapshot.trim()) {
+    return [{ key: 'raw', label: '任务书原文', note: '未能按任务书结构分段，以下为原始内容', text: snapshot }]
+  }
+  return []
+})
+
+/** 任务书上下文 key 的中文说明：后端只保证 context 是 dict，逐项含义由前端维护 */
+const CONTEXT_FIELD_NOTES: Record<string, string> = {
+  项目: '研究项目名称',
+  目标: '本次研究目标名称',
+  指标: '目标指标与判定阈值',
+  指标名称: '参与评估的指标名称',
+  指标定义: '指标口径与计算方式',
+  项目类型: '项目任务类型（视觉 / 声学 / 文本等）',
+  目标条件: '目标必须同时满足的条件',
+  测试集类型: '测试集及其评估类型',
+  人工指导: '研究者补充的人工指导',
+  报告快照: '派发时的项目与目标报告配置快照',
+  实验: '实验序号',
+  执行者: '分配的执行槽位（并发位）',
+  方向: '本次实验尝试的改动方向',
+  设备: '本次实验使用的设备',
+  训练配方: '训练配置（数据、超参与采样权重等）',
+  测试集: '用于评估的测试集列表',
+  来源: '继承的基线 / 父实验序号',
+  继承: '复用 Recipe 还是同时加载 Checkpoint',
+  经验: '最近一次实验留下的经验',
+  最近动态: '目标最近一条动态',
+  全部历史实验总结: '派发前汇总的全部历史实验结论（截断注入）',
+  优化策略: '协调者给出的优化策略提示',
+  实验工作目录: '本次实验的工作目录路径',
+  'Agent 规划': '协调者下发的实验规划（方向 / 改动 / 假设）',
+  任务类型: '本实验的任务类型',
+  训练工程目录: '训练工程目录（只读参考）',
+  工作目录初始内容: '工作目录初始化时复制的文件清单',
+  测试环境: '测试集评估使用的远端环境',
+  title: '方向标题',
+  change: '方向的唯一实验改动',
+  hypothesis: '可检验假设',
+  rationale: '选择该方向的理由',
+  risk: '风险与回退方式',
+  标题: '方向标题',
+  改动: '方向的唯一实验改动',
+  假设: '可检验假设',
+  理由: '选择该方向的理由',
+  风险: '风险与回退方式',
+}
+const UNKNOWN_FIELD_NOTE = '任务书上下文中的其他冻结字段'
+const FIELD_SUMMARY_LIMIT = 240
+
+function fieldValueText(value: any): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  return prettyJson(value) || String(value)
+}
+
+/** 字段值摘要：压缩空白并按字数截断，完整原文放在 details 中 */
+function summarizeFieldValue(value: any): string {
+  const text = fieldValueText(value).replace(/\s+/g, ' ').trim()
+  if (!text) return '（空）'
+  return text.length > FIELD_SUMMARY_LIMIT ? `${text.slice(0, FIELD_SUMMARY_LIMIT)}…` : text
+}
+
+/** 已知 key 按固定顺序在前，未知 key 用兜底说明追加在后，保证不隐藏任何字段 */
+function contextFieldRows(ctx: Record<string, any> | undefined) {
+  if (!ctx) return []
+  const rows: { key: string; label: string; note: string; summary: string; full: string }[] = []
+  const seen = new Set<string>()
+  const push = (key: string) => {
+    if (seen.has(key) || !(key in ctx)) return
+    seen.add(key)
+    const full = fieldValueText(ctx[key]).trim() || '（空）'
+    rows.push({
+      key,
+      label: key,
+      note: CONTEXT_FIELD_NOTES[key] || UNKNOWN_FIELD_NOTE,
+      summary: summarizeFieldValue(ctx[key]),
+      full,
+    })
+  }
+  for (const key of Object.keys(CONTEXT_FIELD_NOTES)) push(key)
+  for (const key of Object.keys(ctx)) push(key)
+  return rows
+}
+
 const tools = computed<ExperimentAgentTool[]>(() => {
   const list = trace.value?.tools
   if (!Array.isArray(list)) return []
@@ -756,6 +905,7 @@ const toolUsagePreview = computed(() => {
 
 const hasInfoBlocks = computed(
   () =>
+    promptSections.value.length > 0 ||
     runtimeRows.value.length > 0 ||
     paramRows.value.length > 0 ||
     roundRows.value.length > 0 ||
@@ -799,6 +949,27 @@ async function copySystemPrompt() {
     }, 1600)
   } catch {
     /* 复制失败时保留 prompt 原文，用户可手动选择复制 */
+  }
+}
+
+/** 复制单个任务书分段：与 System Prompt 复制共用降级方案，清空定时器互不影响 */
+async function copyPromptSection(sec: ExperimentAgentPromptSection) {
+  const text = sec.text
+  if (!text) return
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+    } else if (!legacyCopy(text)) {
+      return
+    }
+    copiedPromptKey.value = sec.key
+    if (sectionCopyTimer !== undefined) window.clearTimeout(sectionCopyTimer)
+    sectionCopyTimer = window.setTimeout(() => {
+      copiedPromptKey.value = ''
+      sectionCopyTimer = undefined
+    }, 1600)
+  } catch {
+    /* 复制失败时保留原文，用户可手动选择复制 */
   }
 }
 
@@ -1205,6 +1376,10 @@ function normalizeTrace(raw: any, id: number): ExperimentAgentTrace {
     error: r.error || '',
     system_prompt: typeof r.system_prompt === 'string' ? r.system_prompt : '',
     user_prompt: typeof r.user_prompt === 'string' ? r.user_prompt : '',
+    prompt_snapshot: typeof r.prompt_snapshot === 'string' ? r.prompt_snapshot : '',
+    prompt_sections: Array.isArray(r.prompt_sections)
+      ? r.prompt_sections.filter((sec: any) => sec && typeof sec === 'object')
+      : [],
     tools: Array.isArray(r.tools) ? r.tools.filter((t: any) => t && typeof t === 'object') : [],
     tools_source: typeof r.tools_source === 'string' ? r.tools_source : '',
     params: r.params && typeof r.params === 'object' ? r.params : null,
@@ -1246,6 +1421,7 @@ function resetState() {
   infoOpen.value = false
   toolsOpen.value = false
   promptCopied.value = false
+  copiedPromptKey.value = ''
   exporting.value = false
   exportError.value = ''
   compactEpoch += 1
@@ -1260,6 +1436,10 @@ function resetState() {
   if (copyTimer !== undefined) {
     window.clearTimeout(copyTimer)
     copyTimer = undefined
+  }
+  if (sectionCopyTimer !== undefined) {
+    window.clearTimeout(sectionCopyTimer)
+    sectionCopyTimer = undefined
   }
 }
 
@@ -1309,6 +1489,7 @@ watch(
 onBeforeUnmount(() => {
   stopPolling()
   if (copyTimer !== undefined) window.clearTimeout(copyTimer)
+  if (sectionCopyTimer !== undefined) window.clearTimeout(sectionCopyTimer)
   loadSeq += 1
   sendSeq += 1
   cancelEpoch += 1
@@ -1810,6 +1991,72 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.exp-agent-prompt-hint {
+  display: block;
+  margin: -2px 0 6px;
+  font-size: 11.5px;
+  color: #7e8ea3;
+}
+.exp-agent-prompt-sec {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  background: #fff;
+}
+.exp-agent-prompt-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #33475f;
+}
+.exp-agent-prompt-note {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: #7e8ea3;
+}
+.exp-agent-prompt-inline-note {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: #7e8ea3;
+}
+.exp-agent-prompt-fields {
+  display: grid;
+  grid-template-columns: minmax(110px, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+.exp-agent-prompt-fields dt {
+  color: #33475f;
+  font-weight: 600;
+}
+.exp-agent-prompt-field-note {
+  display: block;
+  font-weight: 400;
+  font-size: 11px;
+  color: #8a97a8;
+}
+.exp-agent-prompt-fields dd {
+  margin: 0;
+  color: #44576e;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.exp-agent-prompt-field-details {
+  margin-top: 4px;
+}
+.exp-agent-prompt-field-details summary,
+.exp-agent-prompt-json summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #2f5adb;
+}
+.exp-agent-prompt-json {
+  margin-top: 8px;
 }
 .exp-agent-copy {
   margin-left: auto;

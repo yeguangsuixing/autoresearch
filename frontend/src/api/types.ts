@@ -799,6 +799,17 @@ export interface ExperimentAgentRuntime {
   duration_ms?: number
 }
 
+/** 实验 Agent 任务书快照分段（后端 parse_prompt_snapshot 输出） */
+export interface ExperimentAgentPromptSection {
+  /** system / role / context；无法分段时为 raw */
+  key: string
+  label: string
+  note: string
+  text: string
+  /** 仅 context 段：JSON 解析成功时后端附带的冻结上下文 */
+  context?: Record<string, any> | null
+}
+
 /** 实验 Agent 执行过程 trace */
 export interface ExperimentAgentTrace {
   experiment_id: number
@@ -815,6 +826,10 @@ export interface ExperimentAgentTrace {
   system_prompt?: string
   /** 首轮 user 消息原文（后端新增，可能缺省） */
   user_prompt?: string
+  /** 派发时固化的任务书 Prompt 快照原文（旧实验为空串） */
+  prompt_snapshot?: string
+  /** 任务书按结构分段后的内容（旧实验为空数组） */
+  prompt_sections?: ExperimentAgentPromptSection[]
   /** 可用工具清单（后端新增，可能缺省） */
   tools?: ExperimentAgentTool[]
   /** 工具清单来源：session=该实验会话记录；current=会话未记录时回退到当前可用工具 */
