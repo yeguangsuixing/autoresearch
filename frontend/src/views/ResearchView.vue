@@ -126,22 +126,6 @@
       <div><small>刷新最佳</small><b>{{ goal.refresh_count }}</b></div>
     </div>
 
-    <div v-if="goalConditions.length" class="cond-strip" data-testid="goal-condition-strip">
-      <span class="cond-strip-title">目标条件</span>
-      <span
-        v-for="(r, i) in conditionRows"
-        :key="r.id || i"
-        class="cond-chip"
-        :class="conditionChipClass(r)"
-        :data-testid="`goal-condition-${i}`"
-        :title="condText(r)"
-      >
-        <b>{{ condText(r) }}</b>
-        <span class="cond-actual">最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
-        <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
-      </span>
-    </div>
-
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div v-if="chatExpanded" class="chat-expand-mask" data-testid="goal-chat-mask" @click="chatExpanded = false" />
       <div id="goal-conversation" class="conversation" :class="{ 'chat-expanded': chatExpanded }" data-testid="goal-chat-tab">
@@ -2084,11 +2068,6 @@ const metricDefs = computed<any[]>(() => {
   return Array.isArray(g?.metric_defs) ? g.metric_defs : []
 })
 
-const goalConditions = computed<any[]>(() => {
-  const g: any = goal.value
-  return Array.isArray(g?.conditions) ? g.conditions : []
-})
-
 const bestTestMetrics = computed<Record<string, Record<string, number>>>(() => {
   const g: any = goal.value
   const tm = g?.best_test_metrics
@@ -3593,8 +3572,9 @@ async function confirmTerminate() {
 /* 页内导航 */
 .goal-nav {
   position: sticky;
-  top: 0;
-  z-index: 30;
+  /* 贴在顶栏下方，避免置顶时盖住顶栏与通知；顶栏高度由 App.vue 写入 --topbar-h */
+  top: var(--topbar-h, 56px);
+  z-index: 14;
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
@@ -3615,6 +3595,10 @@ async function confirmTerminate() {
   transition: border-color .15s, color .15s, background .15s;
 }
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
+/* 锚点跳转时给顶栏与页内导航留出空间 */
+#goal-overview, #goal-workbench, #goal-events, #goal-audit, #goal-slots {
+  scroll-margin-top: calc(var(--topbar-h, 56px) + 52px);
+}
 .goal-strategy-panel .strategy-board { margin-top: 10px; }
 .goal-events-panel ol { max-height: 320px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
 .goal-audit-panel .audit-nowrap { white-space: nowrap; }
@@ -3721,23 +3705,6 @@ async function confirmTerminate() {
   background: #eef4ff;
 }
 
-.cond-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 12px;
-  padding: 8px 10px;
-  border: 1px solid #d9e5f4;
-  background: #f7fbff;
-  border-radius: 10px;
-}
-.cond-strip-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #1c4fb8;
-  margin-right: 2px;
-}
 .cond-overview {
   margin: 6px 0 8px;
   padding: 8px 10px;

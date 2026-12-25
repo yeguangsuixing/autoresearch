@@ -27,7 +27,7 @@
       </footer>
     </aside>
     <main class="main">
-      <header class="topbar">
+      <header ref="topbarRef" class="topbar">
         <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
         <div class="top-actions">
           <div v-if="pendingVisible" ref="pendingWrap" class="pending-wrap">
@@ -230,6 +230,8 @@ import { identityAccounts as identityAccountsOf } from './utils/identity'
 import { errText, fmtDateTime } from './utils/format'
 
 const pwdOpen = ref(false)
+const topbarRef = ref<HTMLElement | null>(null)
+let topbarObserver: ResizeObserver | null = null
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -651,7 +653,20 @@ function onVisibilityChange() {
   if (notifOpen.value) void loadNotifications({ silent: true })
 }
 
+function syncTopbarHeight() {
+  const el = topbarRef.value
+  if (!el) return
+  const h = Math.ceil(el.getBoundingClientRect().height)
+  document.documentElement.style.setProperty('--topbar-h', `${h}px`)
+}
+
 onMounted(async () => {
+  syncTopbarHeight()
+  if (typeof ResizeObserver !== 'undefined' && topbarRef.value) {
+    topbarObserver = new ResizeObserver(syncTopbarHeight)
+    topbarObserver.observe(topbarRef.value)
+  }
+  window.addEventListener('resize', syncTopbarHeight)
   window.addEventListener('orbit:unauthorized', onUnauthorized)
   window.addEventListener('orbit:event', onOrbitEvent)
   document.addEventListener('mousedown', onPendingDocClick)
@@ -697,6 +712,9 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  topbarObserver?.disconnect()
+  topbarObserver = null
+  window.removeEventListener('resize', syncTopbarHeight)
   if (buildTimer) window.clearInterval(buildTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
