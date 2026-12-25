@@ -281,7 +281,6 @@ class Goal(Base):
     guide = Column(Text, default="")
     held = Column(JSON, nullable=False, default=list)
     from_goal_id = Column(Integer, nullable=True)
-    brief = Column(Text, default="")
     archived_at = Column(DateTime, nullable=True)
     # 实验完成后的「协调者总结窗口」截止时间：窗口内调度器不自动补位，等协调者先归纳经验
     dispatch_hold_until = Column(DateTime, nullable=True)
@@ -624,7 +623,7 @@ class AgentRun(Base):
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    kind = Column(String(20), nullable=False, default="plan")  # plan | goal_brief | dispatch | workspace | experiment
+    kind = Column(String(20), nullable=False, default="plan")  # plan | dispatch | workspace | experiment
     provider = Column(String(160), nullable=False, default="")
     base_url = Column(String(500), nullable=False, default="")
     model = Column(String(160), nullable=False, default="")
@@ -785,9 +784,9 @@ class UserNotification(Base):
 
 
 class LLMRequestLog(Base):
-    """显式 LLM 请求日志（协调者对话 / 目标简报等），记录每次 HTTP 尝试的请求体、响应与耗时。
+    """显式 LLM 请求日志（协调者对话等），记录每次 HTTP 尝试的请求体、响应与耗时。
 
-    scope_type：coordinator（scope_id=goal_id）等；kind：chat / goal_brief。
+    scope_type：coordinator（scope_id=goal_id）等；kind：chat 等。
     prompt_segments 记录本次提示词各部分的来源说明（每段含 key/label/source/message_index/text/empty/note）。
     新表由 create_all 自动创建。
     """

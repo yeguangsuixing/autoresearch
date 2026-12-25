@@ -212,17 +212,6 @@
             </template>
           </template>
         </div>
-        <div v-if="!chatLoading" class="chat-first-request" data-testid="goal-chat-first-request">
-          <span class="chat-first-request-ico" aria-hidden="true">ℹ</span>
-          <span class="chat-first-request-label">首轮请求（目标简报生成）</span>
-          <button
-            type="button"
-            class="small chat-first-request-btn"
-            data-testid="goal-chat-first-request-info"
-            title="查看首轮目标简报生成的 LLM 请求"
-            @click="openGoalBriefLlmRequests"
-          >查看</button>
-        </div>
         <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
           <div class="chat-search-bar">
             <input
@@ -1373,7 +1362,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import MarkdownIt from 'markdown-it'
 import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, interveneGoal, streamGet, streamRequest } from '../api/client'
-import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalBriefStatus, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
+import type { AgentPlan, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, GoalDetail, GraphData, GraphNode, LlmRequestLog, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import SubagentDialog from '../components/SubagentDialog.vue'
@@ -2170,7 +2159,7 @@ function retryChatSummary() {
   void loadChatSummary()
 }
 
-/* ---------- 消息 / 流式气泡 / 首轮目标简报对应的 LLM 请求记录弹窗 ---------- */
+/* ---------- 消息 / 流式气泡对应的 LLM 请求记录弹窗 ---------- */
 
 interface LlmRequestsQuery {
   messageId?: number
@@ -2224,7 +2213,7 @@ function openLlmDialog(title: string, gid: number, query: LlmRequestsQuery | nul
 }
 
 function llmDialogShouldBeLive(query: LlmRequestsQuery, resActive: boolean, running: boolean): boolean {
-  // 首轮目标简报（goal_brief）不做实时提示
+  // 按 kind 筛选的查询不做实时提示
   if (query.kind) return false
   return resActive || running || chatSending.value
 }
@@ -2299,12 +2288,6 @@ function openStreamingLlmRequests() {
   const gid = goal.value?.id
   if (!gid) return
   openLlmDialog('本轮 LLM 请求', gid, { latest: true })
-}
-
-function openGoalBriefLlmRequests() {
-  const gid = goal.value?.id
-  if (!gid) return
-  openLlmDialog('首轮请求 · 目标简报', gid, { kind: 'goal_brief' }, '暂无首轮请求记录（旧目标未记录）')
 }
 
 // 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
@@ -4434,32 +4417,7 @@ async function confirmTerminate() {
   margin-top: 4px;
 }
 
-/* 协调者对话：首轮请求入口、消息操作（查看 LLM 请求 / 编辑重发） */
-.chat-first-request {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 5px 10px;
-  border: 1px solid #e2e9f4;
-  border-radius: 9px;
-  background: #f8fafd;
-  font-size: 12.5px;
-  color: #42546c;
-}
-.chat-first-request-ico {
-  color: #32588c;
-  font-size: 12px;
-  line-height: 1;
-}
-.chat-first-request-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.chat-first-request-btn {
-  flex: none;
-}
+/* 协调者对话：消息操作（查看 LLM 请求 / 编辑重发） */
 .msg-actions {
   display: flex;
   align-items: center;

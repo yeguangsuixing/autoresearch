@@ -4,7 +4,7 @@
   attempt_start / attempt_end / attempt_error 事件写入 ``llm_request_logs``。每次写入
   使用独立短事务（优先 ``session_factory()``，否则复用传入的 ``db`` 并提交），遇到
   SQLite 锁冲突最多重试 3 次；任何异常只记日志，绝不影响模型请求与对话主流程。
-- ``MemoryRecorder``：用于目标简报同步生成路径（写库前目标行尚不存在），把事件缓存在
+- ``MemoryRecorder``：用于写库前目标行尚不存在的场景，把事件缓存在
   内存，待目标落库后由 ``replay_memory_trace`` 一次写入。
 - ``list_requests`` / ``latest_turn_requests``：按作用域 / 消息 / 轮次读取日志。
 - prompt segment 构造器：解释送入模型的每一部分提示词来自哪里。
@@ -579,60 +579,6 @@ def build_coordinator_prompt_segments(
                 _clip_text("\n".join(result_lines)), False,
                 f"共 {len(appended)} 条工具返回，完整内容见请求体 messages",
             ))
-    return segments
-
-
-BRIEF_CONTEXT_LABELS = {
-    "项目": ("project", "项目信息"),
-    "项目档案": ("project_profile", "项目档案"),
-    "目标": ("goal", "目标信息"),
-    "指标": ("metrics", "指标"),
-    "阈值": ("thresholds", "目标阈值"),
-    "当前基线": ("baseline", "当前基线"),
-    "测试": ("tests", "测试集"),
-    "并发": ("concurrency", "并发"),
-    "设备": ("devices", "设备"),
-    "数据版本": ("dataset_version", "数据版本"),
-    "项目类型": ("project_type", "项目类型"),
-    "目标条件": ("conditions", "目标条件"),
-    "测试集类型": ("test_kinds", "测试集类型"),
-    "约束限制": ("guidance", "约束限制"),
-    "人工指导": ("guidance", "约束限制"),
-    "研究战略": ("strategy", "研究战略（模型训练专家，只读）"),
-    "模型训练专家战略": ("strategy", "研究战略（模型训练专家，只读）"),
-    "本计划": ("plan", "本目标计划（协调者维护）"),
-    "本目标计划": ("plan", "本目标计划（协调者维护）"),
-}
-
-
-def build_goal_brief_prompt_segments(
-    *, system_text: str, scene_template: str, ctx: dict | None, instruction: str,
-) -> list[dict]:
-    """构造目标简报（首轮请求）的提示词来源说明。"""
-    ctx = ctx if isinstance(ctx, dict) else {}
-    segments: list[dict] = []
-    system_text = str(system_text or "")
-    segments.append(_segment(
-        "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0, system_text,
-        not system_text.strip(), "来自个人 Agent 设置的系统规则与目标定义助手说明",
-    ))
-    template_text = str(scene_template or "")
-    segments.append(_segment(
-        "scene_template", "场景模板：目标简报", "scene_template", 1, template_text,
-        not template_text.strip(), "来自个人 Agent 设置的目标简报场景模板",
-    ))
-    for key, value in ctx.items():
-        mapped = BRIEF_CONTEXT_LABELS.get(str(key))
-        seg_key, label = mapped if mapped else (f"ctx_{key}", str(key))
-        empty = _is_empty_value(value)
-        segments.append(_segment(
-            seg_key, label, "context", 1, _pretty_json(value), empty, "目标简报上下文（仅作数据）",
-        ))
-    instr_text = str(instruction or "")
-    segments.append(_segment(
-        "user_instruction", "输出要求", "user", 1, instr_text,
-        not instr_text.strip(), "要求模型输出的目标简报格式与内容要点",
-    ))
     return segments
 
 
