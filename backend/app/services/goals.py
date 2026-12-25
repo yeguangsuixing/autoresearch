@@ -1025,15 +1025,22 @@ def _slot_change_event(old: int, new: int, slots: list, added: list, removed: li
     }
 
 
-@with_goal_lock
 def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
     """调整并发 / 槽位：统一槽位模型下 n = len(slots)，末位增删，已有设备顺序不变。
 
     纯 CPU 旧目标（slots=None 且无 GPU 可加、未指定 device）保持 1–50 并发语义；
     其他目标可给同一目标混合追加 CPU 与多个 GPU 槽位（每卡可多槽位）。
-    真正发生变化时给协调者对话写一条【槽位调整】事件（研究中「排队中」，否则「仅记录」），
-    并发布 goal.slots.changed 供前端刷新；notices.collect 不再为同一变化补通用通知。
+    请求路径只做短事务写入：不获取全局 goal_lock，也不调用 fill_goal（请求内与后台都不补位派发，
+    不调用协调者模型 / SSH）；真正发生变化时给协调者写一条【槽位调整】事件
+    （研究中「排队中」，否则「仅记录」），由协调者按新并发与方向自行决定是否派发实验，
+    并发布 goal.updated / goal.slots.changed 供前端刷新；notices.collect 不再为同一变化补通用通知。
+
+    并发权衡：去掉 goal_lock 后本接口与调度 tick 之间可能存在极小的派发窗口（tick 已读到旧
+    n/slots 时本接口提交）；SQLite 写事务串行保证不丢更新，tick 下一轮会按最新 n/slots 校正。
+    保留 settings / transport 参数仅为兼容现有路由调用，本接口不再使用它们。
     """
+    # 重新读取最新 goal 后再校验并写入短事务，避免在旧快照上改动槽位 / 并发
+    db.expire_all()
     goal = get_owned_goal(db, user, goal_id)
     _ensure_no_pending(goal)
     if goal.held:
@@ -1064,8 +1071,6 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     try:
         goal.slots = new_slots if slot_mode else None
         goal.n = new
-        if goal.state == "研究中":
-            fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
         db.commit()
     finally:
         db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
