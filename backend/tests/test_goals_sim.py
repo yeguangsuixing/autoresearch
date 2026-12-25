@@ -95,8 +95,12 @@ def test_gpu_slots_dispatch_and_refill_keep_devices(client, h_admin1):
     assert Counter(x["device"] for x in replaced["live"]) == Counter({"GPU 0": 2, "GPU 2": 3})
     for x in replaced["live"]:
         assert slots[x["slot"] - 1] == x["device"]
+    # GPU 目标也支持增减槽位：模拟模式（未绑定环境）补当前最少的卡（GPU 0 用了 2 次、GPU 2 用了 3 次）
     r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1})
-    assert r.status_code == 409
+    assert r.status_code == 200, r.text
+    grown = r.json()
+    assert grown["n"] == 6 and grown["slots"] == slots + ["GPU 0"]
+    assert "调整槽位 5 → 6（新增 GPU 0）" in grown["log"]
     r = client.post(f"/api/v1/goals/{g['id']}/terminate", headers=h_admin1)
     assert r.status_code == 200 and r.json()["state"] in ("终止中", "已终止")
     assert _wait_state(client, h_admin1, g["id"], "已终止")["live"] == []

@@ -670,16 +670,116 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
     return goal
 
 
-@with_goal_lock
-def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
-    goal = get_owned_goal(db, user, goal_id)
-    _ensure_no_pending(goal)
-    if goal.held:
-        raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
-    if goal.slots:
-        raise HTTPException(status_code=409, detail="GPU 目标的并发由每卡槽位固定，不能直接调整")
-    if goal.state not in ("待开始", "研究中", "已暂停"):
-        raise _transition_error(goal, "调整并发")
+def _gpu_slot_index(label) -> int | None:
+    """槽位设备标签（形如「GPU 0」）里的 GPU 序号；非法标签返回 None。"""
+    text = str(label or "").strip()
+    if not text.startswith("GPU "):
+        return None
+    rest = text[4:].strip()
+    return int(rest) if rest.isdigit() else None
+
+
+def _gpu_resource_options(db: Session, goal: Goal) -> dict:
+    """目标所属项目绑定的训练环境资源选项；未绑定或环境已删除时按模拟模式（slot_max=50）。"""
+    project = goal.project
+    env = None
+    if project is not None and project.env_id:
+        env = db.get(TrainingEnv, project.env_id)
+        if env is not None and env.owner_id != project.owner_id:
+            env = None
+    return training_env.resource_options(env)
+
+
+def _gpu_append_device(slots: list[str], opts: dict) -> str:
+    """追加槽位时选卡：优先未占用的已探测 GPU（index 升序），其次补最少使用的已有 GPU。"""
+    used = [i for i in (_gpu_slot_index(s) for s in slots) if i is not None]
+    probed = [
+        g["index"] for g in (opts.get("gpus") or [])
+        if isinstance(g, dict) and isinstance(g.get("index"), int)
+    ]
+    unused = [i for i in probed if i not in used]
+    if unused:
+        return f"GPU {unused[0]}"
+    counts: dict[int, int] = {}
+    order: list[int] = []
+    for i in used:
+        if i not in counts:
+            counts[i] = 0
+            order.append(i)
+        counts[i] += 1
+    if not order:
+        return "GPU 0"
+    # 没有环境 / 未探测到 GPU（模拟模式）时允许重复已有设备标签；同次数按 slots 首次出现顺序
+    candidates = [i for i in order if i in probed] or order
+    return f"GPU {min(candidates, key=lambda i: counts[i])}"
+
+
+def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
+    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。"""
+    frozen = sorted(s for s in (goal.held or []) if isinstance(s, int) and s > new_n)
+    if frozen:
+        raise HTTPException(
+            status_code=409,
+            detail=f"槽位 {'、'.join(str(s) for s in frozen)} 处于冻结状态，请先解冻后再减少槽位",
+        )
+    busy = sorted({
+        e.slot for e in _exps(db, goal)
+        if e.state == "running" and isinstance(e.slot, int) and e.slot > new_n
+    })
+    if busy:
+        raise HTTPException(
+            status_code=409,
+            detail=f"槽位 {'、'.join(str(s) for s in busy)} 上有运行中的实验，请先停止后再减少槽位",
+        )
+
+
+def _adjust_gpu_slots(db: Session, goal: Goal, payload: dict) -> bool:
+    """GPU 目标增删槽位（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；返回是否有变化。
+
+    增加：按 `_gpu_append_device` 选卡追加到末尾；减少：只从末尾移除，已有槽位设备与序号不变。
+    """
+    slots = [str(s) for s in (goal.slots or [])]
+    cur = len(slots)
+    if "n" in payload:
+        try:
+            new = int(payload["n"])
+        except Exception:
+            raise HTTPException(status_code=422, detail="槽位数必须是整数")
+    else:
+        try:
+            new = cur + int(payload.get("delta", 0))
+        except Exception:
+            raise HTTPException(status_code=422, detail="槽位变化量必须是整数")
+    if new == cur:
+        return False
+    if new < 1:
+        raise HTTPException(status_code=422, detail="GPU 目标至少保留 1 个槽位")
+    opts = _gpu_resource_options(db, goal)
+    slot_max = opts.get("slot_max") or 50
+    if new > slot_max:
+        raise HTTPException(
+            status_code=409,
+            detail=f"GPU 槽位数不能超过运行环境上限 {slot_max}（当前 {cur} 个，最多可加到 {slot_max} 个）",
+        )
+    if new > cur:
+        added: list[str] = []
+        for _ in range(new - cur):
+            device = _gpu_append_device(slots, opts)
+            slots.append(device)
+            added.append(device)
+        goal.slots = slots
+        _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
+    else:
+        _gpu_removed_slots_guard(db, goal, new)
+        removed = slots[new:]
+        goal.slots = slots[:new]
+        _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
+    goal.n = new
+    return True
+
+
+def _adjust_cpu_concurrency(goal: Goal, payload: dict) -> bool:
+    """CPU 目标调整并发：保持原有 delta / n、1–50 钳制与「调整并发」日志；返回是否有变化。"""
     cur = goal.n
     if "n" in payload:
         try:
@@ -693,9 +793,25 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
             raise HTTPException(status_code=422, detail="并发变化量必须是整数")
     new = max(1, min(50, new))
     if new == cur:
-        return goal
+        return False
     goal.n = new
     _log(goal, f"调整并发 {cur} → {new}")
+    return True
+
+
+@with_goal_lock
+def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None) -> Goal:
+    """调整并发：CPU 目标改 n；GPU 目标按槽位增减（n = len(slots)，末位增删，已有设备顺序不变）。"""
+    goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
+    if goal.held:
+        raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
+    gpu = bool(goal.slots)
+    if goal.state not in ("待开始", "研究中", "已暂停"):
+        raise _transition_error(goal, "调整槽位" if gpu else "调整并发")
+    changed = _adjust_gpu_slots(db, goal, payload) if gpu else _adjust_cpu_concurrency(goal, payload)
+    if not changed:
+        return goal
     if goal.state == "研究中":
         fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
     db.commit()
