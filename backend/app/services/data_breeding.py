@@ -751,10 +751,10 @@ def _manifest_payload(
 def _write_manifest_safe(
     target, task: DataBreedingTask, run: DataBreedingRun,
     project: Project, cfg: dict, env_name: str = "",
-) -> None:
+) -> bool:
     work_dir, _, _ = _run_dirs(task, run)
     if not work_dir:
-        return
+        return True
     try:
         payload = _manifest_payload(
             task, project, cfg, run=run, env_name=env_name, status=run.status, result=run.summary,
@@ -764,6 +764,8 @@ def _write_manifest_safe(
         )
     except Exception as exc:  # noqa: BLE001 manifest 回写失败不影响任务状态
         log.warning("写回繁衍 run #%s（任务 #%s）manifest 失败：%s", run.id, task.id, exc)
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- 启动任务
@@ -1376,6 +1378,79 @@ def _problem_message(run: DataBreedingRun) -> str:
     return "已取消" if run.status == "cancelled" else "繁衍任务失败"
 
 
+def _notify_project(
+    db: Session,
+    project: Project,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    severity: str,
+    dedupe_key: str,
+    cooldown_seconds: int = 86400,
+) -> None:
+    """向项目属主写一条繁衍通知；任何异常只记日志，绝不影响繁衍主流程。"""
+    try:
+        from app.services import user_notifications
+
+        user_notifications.emit_to_project(
+            db,
+            project,
+            kind=kind,
+            title=title,
+            body=body,
+            severity=severity,
+            target_type="project",
+            target_id=project.id,
+            link_path=f"/projects/{project.id}",
+            dedupe_key=dedupe_key,
+            cooldown_seconds=cooldown_seconds,
+        )
+    except Exception:  # noqa: BLE001 通知失败不影响繁衍状态汇总
+        log.warning("繁衍任务通知写入失败（%s project=%s）", kind, getattr(project, "id", None), exc_info=True)
+
+
+def _breeding_registered_body(task: DataBreedingTask, runs: list[DataBreedingRun]) -> str:
+    summary = task.summary if isinstance(task.summary, dict) else {}
+    kept = int(summary.get("kept") or 0)
+    total = int(summary.get("total") or 0)
+    outputs = len([r for r in runs if r.status == "succeeded" and r.output_dir])
+    return "\n".join([
+        f"任务：#{task.id}「{task.name}」",
+        f"产物：{outputs} 个输出目录（保留 {kept} / 总数 {total}）",
+        f"数据版本：D{task.dataset_version}",
+    ])
+
+
+def _notify_breeding_result(
+    db: Session,
+    project: Project,
+    task: DataBreedingTask,
+    runs: list[DataBreedingRun],
+) -> None:
+    """繁衍任务终态通知：失败 / 取消 critical，部分成功 warning；全部成功由登记通知负责。"""
+    if task.status == "succeeded":
+        return
+    success = len([r for r in runs if r.status == "succeeded"])
+    problems = len([r for r in runs if r.status in ("failed", "cancelled")])
+    if task.status == "partial":
+        severity, title = "warning", "数据繁衍任务部分成功"
+    elif task.status == "cancelled":
+        severity, title = "critical", "数据繁衍任务已取消"
+    else:
+        severity, title = "critical", "数据繁衍任务失败"
+    body = "\n".join([
+        f"任务：#{task.id}「{task.name}」",
+        f"成功 {success} / 失败或取消 {problems}",
+        f"错误：{(task.error or '未知原因')[:200]}",
+    ])
+    _notify_project(
+        db, project,
+        kind="breeding_failed", title=title, body=body, severity=severity,
+        dedupe_key=f"breeding_failed:{task.id}",
+    )
+
+
 def _aggregate_task(
     db: Session,
     task: DataBreedingTask,
@@ -1517,19 +1592,52 @@ def _aggregate_task(
         task.log_tail = "\n".join(parts)[-LOG_TAIL_CHARS:]
 
     if not active and register and succeeded and not task.is_registered:
-        outcome = _register_outputs(db, task, project, runs)
+        outcome = ""
+        register_error = ""
+        try:
+            outcome = _register_outputs(db, task, project, runs)
+        except Exception as exc:  # noqa: BLE001 登记异常只记日志并通知，不影响任务终态
+            log.warning("登记繁衍任务 #%s 输出失败：%s", task.id, exc)
+            register_error = f"登记输出失败：{str(exc).strip()[:200]}"
         if outcome in ("registered", "existing"):
             # 登记后回写成功 run 的 manifest（包含 is_registered / dataset_version）
             cfg = normalize_config(project.breeding_config)
+            manifest_errors: list[str] = []
             for run in succeeded:
                 env = db.get(TrainingEnv, run.env_id) if run.env_id else None
                 if env is None:
                     continue
                 try:
                     target = training_env_svc.target_for(env, secret=_secret(settings or get_settings()))
-                    _write_manifest_safe(target, task, run, project, cfg, env.name or "")
+                    if _write_manifest_safe(target, task, run, project, cfg, env.name or "") is False:
+                        manifest_errors.append(f"run #{run.id}")
                 except Exception as exc:  # noqa: BLE001 manifest 回写失败不影响登记结果
                     log.warning("登记后回写繁衍 run #%s manifest 失败：%s", run.id, exc)
+                    manifest_errors.append(f"run #{run.id}")
+            if manifest_errors:
+                register_error = "manifest 回写失败：" + "、".join(manifest_errors)
+        if outcome == "registered":
+            _notify_project(
+                db, project,
+                kind="breeding_registered",
+                title=f"繁衍完成，已登记 D{task.dataset_version}",
+                body=_breeding_registered_body(task, succeeded),
+                severity="info",
+                dedupe_key=f"breeding_registered:{task.id}",
+            )
+        if register_error:
+            _notify_project(
+                db, project,
+                kind="breeding_register_failed",
+                title="数据繁衍登记失败",
+                body=(
+                    f"任务：#{task.id}「{task.name}」\n"
+                    f"错误：{register_error[:200]}\n"
+                    "任务输出已保留，可稍后在项目数据版本中重新登记。"
+                ),
+                severity="warning",
+                dedupe_key=f"breeding_register_failed:{task.id}",
+            )
     if (
         emit_events
         and old_status != task.status
@@ -1568,6 +1676,8 @@ def _aggregate_task(
             )
         except Exception:  # noqa: BLE001 事件失败不影响任务状态
             pass
+    if old_status != task.status and not active and task.status in TASK_TERMINAL:
+        _notify_breeding_result(db, project, task, runs)
     return old_status != task.status
 
 

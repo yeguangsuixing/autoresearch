@@ -560,6 +560,12 @@ def _fail(db: Session, env: TrainingEnv, message: str, now) -> dict:
     env.last_status = "error"
     env.last_error = message
     env.last_check_at = now
+    try:
+        from app.services import ops_notifications
+
+        ops_notifications.note_env_failure(db, env, message)
+    except Exception:  # noqa: BLE001 通知失败不影响连接测试结果
+        pass
     db.commit()
     return {
         "ok": False,
@@ -625,6 +631,12 @@ def test_connection(db: Session, env: TrainingEnv, *, secret: str | None = None)
         )
     if not env.host_key_fp and reported_fp:
         env.host_key_fp = reported_fp
+    try:
+        from app.services import ops_notifications
+
+        ops_notifications.note_env_success(db, env)
+    except Exception:  # noqa: BLE001 通知失败不影响连接测试结果
+        pass
     env.last_status = "ok"
     env.last_error = None
     env.last_check_at = now

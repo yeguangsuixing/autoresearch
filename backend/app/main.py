@@ -14,7 +14,7 @@ from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import chat_turns, coordinator_selfcheck, data_breeding, notices
+from app.services import chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 
@@ -30,6 +30,7 @@ def _tick_once(app: FastAPI) -> None:
         )
         if changed:
             log.debug("tick changed goals: %s", changed)
+        ops_notifications.note_scheduler_tick(db)
 
 
 BREEDING_POLL_INTERVAL_SECONDS = 2.5  # 数据繁衍任务轮询节流：若干次 tick 才访问一次远端
@@ -68,8 +69,9 @@ async def _scheduler(app: FastAPI) -> None:
         try:
             await asyncio.to_thread(notices.deliver, app.state)
             await asyncio.to_thread(_tick_once, app)
-        except Exception:
+        except Exception as exc:
             log.exception("simulation tick failed")
+            ops_notifications.note_scheduler_error(exc)
         try:
             await asyncio.to_thread(_selfcheck_once, app)
         except Exception:
@@ -78,6 +80,24 @@ async def _scheduler(app: FastAPI) -> None:
             await asyncio.to_thread(_breeding_poll_once, app)
         except Exception:
             log.exception("data breeding poll failed")
+
+
+SCHEDULER_GUARD_INTERVAL_SECONDS = 30.0
+
+
+def _check_scheduler_stall(app: FastAPI) -> None:
+    with app.state.session_factory() as db:
+        ops_notifications.check_scheduler_stall(db)
+
+
+async def _scheduler_guard(app: FastAPI) -> None:
+    """独立守护协程：调度循环被阻塞（不是进程退出）时也能发现停摆并通知管理员。"""
+    while True:
+        await asyncio.sleep(SCHEDULER_GUARD_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(_check_scheduler_stall, app)
+        except Exception:
+            log.exception("scheduler stall check failed")
 
 
 def _sample_storage_once(app: FastAPI) -> None:
@@ -184,7 +204,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:  # noqa: BLE001 续跑失败不能阻止服务启动
             log.exception("resume interrupted chat turns failed")
         if settings.sim_autostart:
+            ops_notifications.note_scheduler_start()
             tasks.append(asyncio.create_task(_scheduler(app)))
+            tasks.append(asyncio.create_task(_scheduler_guard(app)))
         tasks.append(asyncio.create_task(_storage_sampler(app)))
         yield
         for task in tasks:

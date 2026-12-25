@@ -1134,6 +1134,8 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         detail={"experiment_id": exp.id, "serial": exp.serial, "result": exp.result, "state": exp.state,
                 "metrics": v, "test_metrics": tm, "real": bool(real), "note": (note or exp.note or "")[:300]},
     )
+    if not in_group and v is not None:
+        _notify_experiment_result(session, goal, exp, v, status, prev)
 
 
 def _report_config_snapshot(goal: Goal, project: Project) -> dict:
@@ -1368,6 +1370,45 @@ def _notify_train_failed(session: Session, goal: Goal, exp: Experiment, note: st
         severity="critical",
         dedupe_key=f"train_failed:{goal.id}:{exp.serial}",
         cooldown_seconds=86400,
+    )
+
+
+def _experiment_change_text(goal: Goal, prev, v) -> tuple[str, str]:
+    """实验指标变化：返回（主指标名, "旧值 → 新值" 或 "新值"）。"""
+    names = metric_names(goal)
+    if not names:
+        return "指标", fmt_metrics(goal, v)
+    name = names[0]
+    prev0 = prev[0] if prev else None
+    cur0 = v[0] if v else None
+    if _is_num(prev0) and _is_num(cur0):
+        return name, f"{fmt_value(goal, 0, prev0)} → {fmt_value(goal, 0, cur0)}"
+    return name, fmt_value(goal, 0, cur0)
+
+
+def _notify_experiment_result(session: Session, goal: Goal, exp: Experiment, v, status: str, prev) -> None:
+    """实验成功完成 / 刷新最佳的 P2 汇总通知；失败由 train_failed 单独负责，不在此重复。"""
+    metrics_text = fmt_metrics(goal, v) if v is not None else ""
+    direction = direction_name(goal, exp, session) or "未指定方向"
+    body = "\n".join([
+        f"实验：#{exp.serial}",
+        f"方向：{direction}",
+        f"指标：{metrics_text or '—'}",
+        f"结果：{status}",
+    ])[:_USER_NOTIFY_BODY_LIMIT]
+    _notify_goal(
+        session, goal,
+        kind="experiment_done", title=f"实验 #{exp.serial} 完成", body=body, severity="info",
+        dedupe_key=f"experiment_done:{goal.id}:{exp.serial}", cooldown_seconds=86400,
+    )
+    if status != "刷新最佳" or v is None:
+        return
+    name, change = _experiment_change_text(goal, prev, v)
+    title = f"刷新最佳：{name} 从 {change}" if "→" in change else f"刷新最佳：{name} {change}"
+    _notify_goal(
+        session, goal,
+        kind="experiment_best", title=title, body=body, severity="info",
+        dedupe_key=f"experiment_best:{goal.id}:{exp.serial}", cooldown_seconds=86400,
     )
 
 
