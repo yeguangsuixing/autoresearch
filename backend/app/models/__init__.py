@@ -749,3 +749,30 @@ class SubagentEvent(Base):
     type = Column(String(30), nullable=False)  # user | reasoning | text | tool_call | tool_result | status | error
     data = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, default=utcnow)
+
+
+class UserNotification(Base):
+    """面向用户的站内通知收件箱（与目标级 CoordinatorNotice 分离）。
+
+    业务侧在状态变更的同一事务里通过 app.services.user_notifications.emit 写入；
+    新表由 create_all 自动创建，不给旧表加非空无默认列。
+    """
+
+    __tablename__ = "user_notifications"
+    __table_args__ = (
+        Index("ix_user_notifications_user_state_created", "user_id", "state", "created_at"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    kind = Column(String(32), nullable=False, default="")          # dispatch_failed / experiment_failed / question / restart_resumed ...
+    severity = Column(String(16), nullable=False, default="info")  # info / warning / critical
+    title = Column(String(200), nullable=False, default="")
+    body = Column(Text, nullable=False, default="")
+    target_type = Column(String(16), nullable=False, default="system")  # project / goal / experiment / chat / system
+    target_id = Column(Integer, nullable=True)
+    link_path = Column(String(300), nullable=False, default="")     # 前端可直接 router.push 的站内路径
+    dedupe_key = Column(String(200), nullable=False, default="")    # 同类事件去重
+    state = Column(String(16), nullable=False, default="unread")    # unread / read / dismissed
+    created_at = Column(DateTime, default=utcnow, index=True)
+    read_at = Column(DateTime, nullable=True)
