@@ -679,150 +679,156 @@
       </div>
       <hr />
       <div v-if="tab === 'graph'">
-        <div class="graph-toolbar">
-          <b>◈ 训练图谱</b>
-          <select v-model="mode" data-testid="graph-mode" @change="loadGraph">
-            <option value="focus">聚焦：近期完成 + 最佳 + 运行中</option>
-            <option value="best">最佳演化路径（最近 16 次刷新）</option>
-            <option value="recent">最近 70 个实验 + 运行中</option>
-          </select>
-          <span class="zoom-group" role="group" aria-label="图谱缩放">
-            <button class="icon-btn" data-testid="graph-zoom-out" title="缩小" aria-label="缩小" @click="graphRef?.zoomOut()">
-              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
-            </button>
-            <button class="icon-btn" data-testid="graph-zoom-in" title="放大" aria-label="放大" @click="graphRef?.zoomIn()">
-              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
-            </button>
-            <el-dropdown trigger="click">
-              <button class="icon-btn" data-testid="graph-more-actions" title="更多视图操作" aria-label="更多视图操作">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="8" cy="8" r="1.2" fill="currentColor" /><circle cx="13" cy="8" r="1.2" fill="currentColor" /></svg>
-              </button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item @click="graphRef?.reset100()"><span data-testid="graph-reset">实际大小 100%</span></el-dropdown-item>
-                  <el-dropdown-item @click="graphRef?.fit()"><span data-testid="graph-fit">适配画布</span></el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </span>
-          <span class="legend">
-            <span><i class="best" />刷新最佳</span>
-            <span><i class="top" />当前最佳</span>
-            <span><i class="same" />未超越</span>
-            <span><i class="fail" />失败</span>
-            <span><i class="run" />运行中</span>
-            <span><i class="ghost" />历史来源</span>
-            <span><i style="background: #0b7a58" />条件 k/n</span>
-          </span>
-        </div>
-        <div class="cond-overview" data-testid="graph-condition-overview">
-          <div class="row" style="justify-content: space-between; align-items: baseline">
-            <b>◈ 目标条件达成概览</b>
-            <small class="muted">节点右上角 k/n 表示目标条件满足数</small>
-          </div>
-          <div v-if="graphConditionRows.length" class="cond-overview-list">
-            <div
-              v-for="(r, i) in graphConditionRows"
-              :key="r.id || i"
-              class="cond-chip"
-              :class="conditionChipClass(r)"
-              :data-testid="`graph-condition-chip-${i}`"
-              :title="condText(r)"
-            >
-              <b>{{ condText(r) }}</b>
-              <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
-              <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
-              <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
+        <div class="graph-layout">
+          <div class="graph-main">
+            <div class="graph-toolbar">
+              <b>◈ 训练图谱</b>
+              <select v-model="mode" data-testid="graph-mode" @change="loadGraph">
+                <option value="focus">聚焦：近期完成 + 最佳 + 运行中</option>
+                <option value="best">最佳演化路径（最近 16 次刷新）</option>
+                <option value="recent">最近 70 个实验 + 运行中</option>
+              </select>
+              <span class="zoom-group" role="group" aria-label="图谱缩放">
+                <button class="icon-btn" data-testid="graph-zoom-out" title="缩小" aria-label="缩小" @click="graphRef?.zoomOut()">
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+                </button>
+                <button class="icon-btn" data-testid="graph-zoom-in" title="放大" aria-label="放大" @click="graphRef?.zoomIn()">
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+                </button>
+                <el-dropdown trigger="click">
+                  <button class="icon-btn" data-testid="graph-more-actions" title="更多视图操作" aria-label="更多视图操作">
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="8" cy="8" r="1.2" fill="currentColor" /><circle cx="13" cy="8" r="1.2" fill="currentColor" /></svg>
+                  </button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item @click="graphRef?.reset100()"><span data-testid="graph-reset">实际大小 100%</span></el-dropdown-item>
+                      <el-dropdown-item @click="graphRef?.fit()"><span data-testid="graph-fit">适配画布</span></el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </span>
+              <span class="legend">
+                <span><i class="best" />刷新最佳</span>
+                <span><i class="top" />当前最佳</span>
+                <span><i class="same" />未超越</span>
+                <span><i class="fail" />失败</span>
+                <span><i class="run" />运行中</span>
+                <span><i class="ghost" />历史来源</span>
+                <span><i style="background: #0b7a58" />条件 k/n</span>
+              </span>
             </div>
+            <div class="row graph-stats-row" style="margin: -2px 0 8px">
+              <small v-if="graph" data-testid="graph-stats">
+                当前视图 {{ graph.node_count }} 个节点（含 {{ graph.ghost_count }} 个窗口外来源）· 历史累计 {{ graph.hist_count }} 个实验 ·
+                实线＝直接继承，紫色虚线＝借鉴成果 · 节点右上角 k/n 表示目标条件满足数 · 可拖拽平移（支持拖出画布）与滚轮缩放 · 点击节点查看实验报告
+              </small>
+            </div>
+            <div v-if="graphLoading && !graph" class="empty">加载关系图谱…</div>
+            <GraphView
+              v-else-if="graph"
+              :key="`${goal.id}-${mode}`"
+              ref="graphRef"
+              :data="graph"
+              @select="onSelect"
+            />
           </div>
-          <small v-else class="muted">本目标未设置按测试集条件</small>
-        </div>
-        <div class="row" style="margin: -2px 0 8px">
-          <small v-if="graph" data-testid="graph-stats">
-            当前视图 {{ graph.node_count }} 个节点（含 {{ graph.ghost_count }} 个窗口外来源）· 历史累计 {{ graph.hist_count }} 个实验 ·
-            实线＝直接继承，紫色虚线＝借鉴成果 · 节点右上角 k/n 表示目标条件满足数 · 可拖拽平移（支持拖出画布）与滚轮缩放 · 点击节点查看实验报告
-          </small>
-        </div>
-        <div v-if="graphLoading && !graph" class="empty">加载关系图谱…</div>
-        <GraphView
-          v-else-if="graph"
-          :key="`${goal.id}-${mode}`"
-          ref="graphRef"
-          :data="graph"
-          @select="onSelect"
-        />
-        <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
-          <h3 style="margin: 4px 0 8px">目标条件核对（{{ hasBest ? '当前最佳实验 EXP-' + goal.top : '尚无基线实验' }}）</h3>
-          <div v-if="conditionRows.length" class="cond-table-wrap">
-            <table class="cond-table" data-testid="condition-results-table">
-              <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
-              <tbody>
-                <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
-                  <td>{{ conditionName(r, metricDefs) }}</td>
-                  <td>{{ conditionRequirement(r, metricDefs) }}</td>
-                  <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
-                  <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <small v-else class="muted">本目标未设置按测试集条件。</small>
+          <aside class="graph-side">
+            <div class="cond-overview" data-testid="graph-condition-overview">
+              <div class="row cond-overview-head">
+                <b>◈ 目标条件达成概览</b>
+                <small class="muted">节点右上角 k/n 表示目标条件满足数</small>
+              </div>
+              <div v-if="graphConditionRows.length" class="cond-overview-list">
+                <div
+                  v-for="(r, i) in graphConditionRows"
+                  :key="r.id || i"
+                  class="cond-chip"
+                  :class="conditionChipClass(r)"
+                  :data-testid="`graph-condition-chip-${i}`"
+                  :title="condText(r)"
+                >
+                  <b>{{ condText(r) }}</b>
+                  <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
+                  <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
+                  <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
+                </div>
+              </div>
+              <small v-else class="muted">本目标未设置按测试集条件</small>
+            </div>
+            <div v-if="showConditionDetail" class="cond-detail-panel" data-testid="condition-detail-panel">
+              <h3>目标条件核对（{{ hasBest ? '当前最佳实验 EXP-' + goal.top : '尚无基线实验' }}）</h3>
+              <div v-if="conditionRows.length" class="cond-table-wrap">
+                <table class="cond-table" data-testid="condition-results-table">
+                  <thead><tr><th>条件</th><th>要求</th><th>最佳实测</th><th>结果</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(r, i) in conditionRows" :key="r.id || i" :data-testid="`condition-result-row-${i}`">
+                      <td>{{ conditionName(r, metricDefs) }}</td>
+                      <td>{{ conditionRequirement(r, metricDefs) }}</td>
+                      <td>{{ formatConditionActualValue(r, metricDefs) }}</td>
+                      <td><span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }} {{ conditionStateText(r) }}</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <small v-else class="muted">本目标未设置按测试集条件。</small>
 
-          <div v-if="selectedNodeConditions.length" style="margin-top: 10px" data-testid="selected-node-conditions">
-            <h4 style="margin: 4px 0">已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
-            <div class="cond-table-wrap">
-              <table class="cond-table">
-                <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
-                <tbody>
-                  <tr v-for="(c, i) in selectedNodeConditions" :key="i">
-                    <td>{{ c.text || conditionSummary(c) }}</td>
-                    <td>{{ c.missing || c.actual === null || c.actual === undefined ? '—' : `${c.actual}${c.unit || ''}` }}</td>
-                    <td>{{ c.op }} {{ c.value }}{{ c.unit || '' }}</td>
-                    <td><span class="cond-state" :class="conditionStateClass(c)">{{ conditionIcon(c) }}</span></td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
+              <div v-if="selectedNodeConditions.length" class="selected-node-block" data-testid="selected-node-conditions">
+                <h4>已选节点 EXP-{{ selectedNode?.serial }} 条件核对</h4>
+                <div class="cond-table-wrap">
+                  <table class="cond-table">
+                    <thead><tr><th>条件</th><th>实测</th><th>要求</th><th>结果</th></tr></thead>
+                    <tbody>
+                      <tr v-for="(c, i) in selectedNodeConditions" :key="i">
+                        <td>{{ c.text || conditionSummary(c) }}</td>
+                        <td>{{ c.missing || c.actual === null || c.actual === undefined ? '—' : `${c.actual}${c.unit || ''}` }}</td>
+                        <td>{{ c.op }} {{ c.value }}{{ c.unit || '' }}</td>
+                        <td><span class="cond-state" :class="conditionStateClass(c)">{{ conditionIcon(c) }}</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
 
-          <h4 style="margin: 10px 0 4px">最佳实验各测试集指标</h4>
-          <div class="scroll">
-            <table data-testid="test-metrics-table">
-              <thead>
-                <tr>
-                  <th>测试集</th>
-                  <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-if="!testMetricRows.length">
-                  <td :colspan="testMetricColumns.length + 1" class="empty">暂无测试集指标</td>
-                </tr>
-                <tr v-for="row in testMetricRows" :key="row.test" :data-testid="`test-metrics-row-${row.test}`">
-                  <td>{{ row.test }}</td>
-                  <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-        <div v-if="goal.live.length" class="livechips" style="margin-top: 10px">
-          <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
-            <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
-            <span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="live-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span>
-            <span v-else-if="x.mode === 'sim'" class="tag gray report-mode-badge" data-testid="live-sim-badge">模拟</span>
-            <span v-if="liveCond(x)" class="tag" :class="liveCond(x)!.all ? 'best' : 'gray'" data-testid="live-cond-badge">条件 {{ liveCond(x)!.passed }}/{{ liveCond(x)!.total }}</span>
-            <div>
-              {{ x.stage }} · {{ x.progress }}%
-              <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
+              <h4 class="test-metrics-title">最佳实验各测试集指标</h4>
+              <div class="scroll">
+                <table data-testid="test-metrics-table">
+                  <thead>
+                    <tr>
+                      <th>测试集</th>
+                      <th v-for="c in testMetricColumns" :key="c.key">{{ c.label || c.name || c.key }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-if="!testMetricRows.length">
+                      <td :colspan="testMetricColumns.length + 1" class="empty">暂无测试集指标</td>
+                    </tr>
+                    <tr v-for="row in testMetricRows" :key="row.test" :data-testid="`test-metrics-row-${row.test}`">
+                      <td>{{ row.test }}</td>
+                      <td v-for="c in testMetricColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
-            <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
-            <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
-            <div class="chip-actions">
-              <button class="link" :data-testid="'live-agent-' + x.id" @click.stop="openAgentTrace(x.id, x.serial)">Agent 过程</button>
+            <div v-if="goal.live.length" class="livechips graph-side-live">
+              <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
+                <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
+                <span v-if="x.mode === 'real'" class="tag real report-mode-badge" data-testid="live-real-badge">真实训练{{ remoteStatusSuffix(x.remote_status, x.remote_exit) }}</span>
+                <span v-else-if="x.mode === 'sim'" class="tag gray report-mode-badge" data-testid="live-sim-badge">模拟</span>
+                <span v-if="liveCond(x)" class="tag" :class="liveCond(x)!.all ? 'best' : 'gray'" data-testid="live-cond-badge">条件 {{ liveCond(x)!.passed }}/{{ liveCond(x)!.total }}</span>
+                <div>
+                  {{ x.stage }} · {{ x.progress }}%
+                  <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
+                </div>
+                <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
+                <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
+                <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
+                <div class="chip-actions">
+                  <button class="link" :data-testid="'live-agent-' + x.id" @click.stop="openAgentTrace(x.id, x.serial)">Agent 过程</button>
+                </div>
+              </div>
             </div>
-          </div>
+          </aside>
         </div>
       </div>
 
@@ -865,10 +871,6 @@
             <small v-else>暂无该方向经验。</small>
           </details>
         </template>
-      </div>
-
-      <div v-else-if="tab === 'logs'">
-        <p v-for="(l, i) in goal.log" :key="i" style="margin: 5px 0; font-size: 13px">{{ l }}</p>
       </div>
 
       <div v-else-if="tab === 'report'" data-testid="goal-report-tab">
@@ -923,7 +925,6 @@
           </div>
         </template>
         <p class="muted" data-testid="goal-mode-note">同一方案满足全部指标才算达成。{{ goalModeNote }}</p>
-        <p v-if="goal.log.length">最近协调记录：{{ goal.log[0] }}</p>
       </div>
       </div>
     </section>
@@ -1016,94 +1017,127 @@
 
     <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
       <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与事件通知 · {{ goal.coordinator_events?.length || 0 }}</h3>
-        <small class="muted">平台事件与协调动作；可按类型筛选，同一实验的连续事件会折叠成一组</small>
+        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与活动审计 · {{ goalEventsView === 'audit' ? auditTotal : (goal.coordinator_events?.length || 0) }}</h3>
+        <small class="muted">时间线看研究过程，审计看后台动作与错误</small>
       </div>
-          <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
-            <button
-              v-for="f in EVENT_FILTERS"
-              :key="f.key"
-              type="button"
-              class="event-filter"
-              :class="{ on: eventFilter === f.key }"
-              :data-testid="'event-filter-' + f.key"
-              @click="eventFilter = f.key"
-            >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
-          </div>
-          <ol v-if="eventGroups.length" data-testid="event-list">
-            <li v-for="g in eventGroups" :key="g.key" class="event-item">
-              <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
-                <summary>
-                  <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
-                  <small class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
-                </summary>
-                <ul>
-                  <li v-for="event in g.events" :key="event.id">
-                    <small class="muted">{{ event.created_at }}</small>
-                    <div>{{ event.text }}</div>
-                  </li>
-                </ul>
-              </details>
-              <template v-else-if="g.events[0]">
-                <small class="muted">{{ g.events[0].created_at }} <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b></small>
-                <div>{{ g.events[0].text }}</div>
-              </template>
-            </li>
-          </ol>
-          <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
-    </section>
-
-    <section v-if="goal.mine" id="goal-audit" class="panel goal-audit-panel" data-testid="goal-audit-panel" style="margin-top: 14px">
-      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台活动审计 · {{ auditTotal }} 条</h3>
-        <small class="muted">仅本目标的后台动作：派发、训练契约、数据繁衍、对话回合与失败退避等</small>
+      <div class="goal-events-views" role="tablist" aria-label="时间线与运维审计" data-testid="goal-events-views">
+        <button
+          type="button"
+          class="small goal-events-view"
+          role="tab"
+          :aria-selected="goalEventsView === 'timeline'"
+          :class="{ on: goalEventsView === 'timeline' }"
+          data-testid="goal-events-view-timeline"
+          @click="showGoalEventsView('timeline')"
+        >时间线</button>
+        <button
+          v-if="goal.mine"
+          type="button"
+          class="small goal-events-view"
+          role="tab"
+          :aria-selected="goalEventsView === 'audit'"
+          :class="{ on: goalEventsView === 'audit' }"
+          data-testid="goal-events-view-audit"
+          @click="showGoalEventsView('audit')"
+        >运维审计</button>
       </div>
-      <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
-        <input
-          v-model="auditQuery"
-          type="text"
-          placeholder="搜索动作或摘要"
-          data-testid="goal-audit-search"
-          style="flex: 1; min-width: 200px"
-          @keyup.enter="loadAudit(true)"
-        />
-        <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
-        <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
-        <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
-        <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
-        <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
-          {{ auditLoading ? '加载中…' : '刷新' }}
-        </button>
+      <div v-show="goalEventsView === 'timeline'" class="goal-events-timeline" role="tabpanel" data-testid="goal-events-timeline">
+        <small class="muted" style="display: block; margin-top: 8px">实验生命周期、平台通知与协调动作</small>
+        <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
+          <button
+            v-for="f in EVENT_FILTERS"
+            :key="f.key"
+            type="button"
+            class="event-filter"
+            :class="{ on: eventFilter === f.key }"
+            :data-testid="'event-filter-' + f.key"
+            @click="eventFilter = f.key"
+          >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
+        </div>
+        <ol v-if="eventGroups.length" data-testid="event-list">
+          <li v-for="g in eventGroups" :key="g.key" class="event-item">
+            <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
+              <summary>
+                <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
+                <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
+              </summary>
+              <ul>
+                <li v-for="event in g.events" :key="event.id">
+                  <small v-if="event.created_at" class="muted">{{ event.created_at }}</small>
+                  <div>{{ eventText(event) }}</div>
+                </li>
+              </ul>
+            </details>
+            <template v-else-if="g.events[0]">
+              <small v-if="g.events[0].created_at || g.events[0].serial != null" class="muted">
+                <template v-if="g.events[0].created_at">{{ g.events[0].created_at }}</template>
+                <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b>
+              </small>
+              <div>{{ eventText(g.events[0]) }}</div>
+            </template>
+          </li>
+        </ol>
+        <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
       </div>
-      <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
-      <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
-      <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
-        {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
-      </p>
-      <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
-        <table data-testid="goal-audit-table">
-          <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
-          <tbody>
-            <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
-              <td class="audit-nowrap">{{ a.created_at }}</td>
-              <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
-              <td class="audit-nowrap">{{ a.action }}</td>
-              <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
-              <td class="audit-summary">
-                <div>{{ a.summary }}</div>
-                <details v-if="auditDetailText(a)" class="audit-detail">
-                  <summary>详情</summary>
-                  <pre>{{ auditDetailText(a) }}</pre>
-                </details>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
-        <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
-        <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
-        <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
+      <div
+        v-if="goal.mine"
+        v-show="goalEventsView === 'audit'"
+        id="goal-audit"
+        class="goal-audit-panel"
+        role="tabpanel"
+        data-testid="goal-audit-panel"
+      >
+        <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 8px">
+          <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台动作与错误 · {{ auditTotal }} 条</h3>
+          <small class="muted">含状态、耗时与错误详情，可搜索</small>
+        </div>
+        <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
+          <input
+            v-model="auditQuery"
+            type="text"
+            placeholder="搜索动作或摘要"
+            data-testid="goal-audit-search"
+            style="flex: 1; min-width: 200px"
+            @keyup.enter="loadAudit(true)"
+          />
+          <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
+          <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
+          <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
+          <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
+          <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
+            {{ auditLoading ? '加载中…' : '刷新' }}
+          </button>
+        </div>
+        <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
+        <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
+        <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
+          {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
+        </p>
+        <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
+          <table data-testid="goal-audit-table">
+            <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
+            <tbody>
+              <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
+                <td class="audit-nowrap">{{ a.created_at }}</td>
+                <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
+                <td class="audit-nowrap">{{ a.action }}</td>
+                <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
+                <td class="audit-summary">
+                  <div>{{ a.summary }}</div>
+                  <details v-if="auditDetailText(a)" class="audit-detail">
+                    <summary>详情</summary>
+                    <pre>{{ auditDetailText(a) }}</pre>
+                  </details>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
+          <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
+          <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
+          <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
+        </div>
       </div>
     </section>
 
@@ -1954,12 +1988,11 @@ async function archiveGoal() {
 }
 const graph = ref<GraphData | null>(null)
 const mode = ref<'focus' | 'best' | 'recent'>('focus')
-const tab = ref<'graph' | 'chat' | 'experience' | 'logs' | 'report'>('graph')
+const tab = ref<'graph' | 'chat' | 'experience' | 'report'>('graph')
 const tabs = [
   { key: 'graph', label: '实验图谱' },
 
   { key: 'experience', label: '项目经验' },
-  { key: 'logs', label: '协调记录' },
   { key: 'report', label: '研究报告' },
 ]
 
@@ -1991,6 +2024,19 @@ const auditQuery = ref('')
 const auditLoading = ref(false)
 const auditError = ref('')
 let auditSeq = 0
+type GoalEventsView = 'timeline' | 'audit'
+const goalEventsView = ref<GoalEventsView>('timeline')
+let auditLoaded = false
+
+function showGoalEventsView(view: GoalEventsView) {
+  if (view === 'audit' && !goal.value?.mine) return
+  goalEventsView.value = view
+  // 审计视图按需加载：只有第一次切入时才请求
+  if (view === 'audit' && !auditLoaded) {
+    auditLoaded = true
+    void loadAudit(true)
+  }
+}
 
 function setAuditStatus(status: string) {
   auditStatus.value = status
@@ -2889,7 +2935,10 @@ function jumpTo(id: string) {
     openDirectorWindow()
     return
   }
-  const el = document.getElementById(id)
+  if (id === 'goal-audit') showGoalEventsView('audit')
+  else if (id === 'goal-events') showGoalEventsView('timeline')
+  const anchorId = id === 'goal-audit' || id === 'goal-events' ? 'goal-events' : id
+  const el = document.getElementById(anchorId)
   if (el && typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
@@ -2923,18 +2972,20 @@ const planMeta = computed(() => {
 
 /* ---------- 协调事件：筛选与按实验分组 ---------- */
 type EventItem = NonNullable<GoalDetail['coordinator_events']>[number]
-type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'warn'
+type EventKind = 'all' | 'experiment' | 'platform' | 'tool' | 'log' | 'warn'
 
 const EVENT_FILTERS: { key: EventKind; label: string }[] = [
   { key: 'all', label: '全部' },
   { key: 'experiment', label: '实验' },
   { key: 'tool', label: '派发' },
   { key: 'platform', label: '平台' },
+  { key: 'log', label: '协调动作' },
   { key: 'warn', label: '仅异常' },
 ]
 const eventFilter = ref<EventKind>('all')
 
 function eventKindOf(e: EventItem): Exclude<EventKind, 'all'> {
+  if (String(e.id || '').startsWith('log-')) return 'log'
   const text = String(e.text || '')
   if (/失败|错误|异常|中断|超时|拦截|error|failed/i.test(text)) return 'warn'
   if (/派发给|工具|调用/.test(text)) return 'tool'
@@ -2942,10 +2993,27 @@ function eventKindOf(e: EventItem): Exclude<EventKind, 'all'> {
   return 'platform'
 }
 
-const allEvents = computed<EventItem[]>(() => goal.value?.coordinator_events || [])
+const allEvents = computed<EventItem[]>(() => {
+  const base = goal.value?.coordinator_events || []
+  const logs = (goal.value?.log || []).map((text, i) => {
+    const m = /#(\d+)/.exec(String(text || ''))
+    return {
+      id: 'log-' + i,
+      text: String(text || ''),
+      serial: m ? Number(m[1]) : null,
+      created_at: '',
+    } as EventItem
+  })
+  return [...base, ...logs]
+})
+
+/** 事件正文：去掉「通知协调者 · 状态 · 」前缀，保留可读内容 */
+function eventText(e: EventItem): string {
+  return String(e.text || '').replace(/^通知协调者 · [^·]+ · /, '')
+}
 
 const eventCounts = computed<Record<string, number>>(() => {
-  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, warn: 0 }
+  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, log: 0, warn: 0 }
   for (const e of allEvents.value) counts[eventKindOf(e)] += 1
   return counts
 })
@@ -3910,6 +3978,8 @@ async function init() {
   auditQuery.value = ''
   auditError.value = ''
   auditSeq += 1
+  goalEventsView.value = 'timeline'
+  auditLoaded = false
   chatError.value = ''
   chatCompacting.value = false
   chatCompactError.value = ''
@@ -3962,7 +4032,6 @@ async function init() {
   if (goal.value) syncGoalChatWindow()
   if (goal.value) syncDirectorWindow()
   if (goal.value?.mine) {
-    void loadAudit(true)
     void loadSubagentList()
   }
   void loadStrategy()
@@ -4478,6 +4547,80 @@ async function confirmTerminate() {
 .conversation .thread { overscroll-behavior: contain; }
 .research-content { overflow-x: auto; }
 .graph-toolbar select { min-width: 0; max-width: 100%; }
+/* 训练图谱：左侧限宽图谱 + 右侧条件信息栏 */
+.graph-layout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: flex-start;
+}
+.graph-main {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 1000px;
+  min-width: 0;
+}
+.graph-side {
+  flex: 1 1 320px;
+  min-width: 280px;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.graph-side .cond-overview { margin: 0; }
+.graph-side .cond-overview-head {
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.graph-side .cond-overview-list {
+  flex-direction: column;
+  gap: 4px;
+}
+.graph-side .cond-chip {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+}
+.graph-side .cond-chip b { flex: 1 1 auto; min-width: 0; }
+.graph-side .cond-chip .cond-state { margin-left: auto; }
+.graph-side .cond-detail-panel {
+  margin-top: 0;
+  padding: 10px;
+}
+.graph-side .cond-detail-panel h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.graph-side .cond-detail-panel h4 {
+  margin: 10px 0 4px;
+  font-size: 12.5px;
+}
+.graph-side .selected-node-block { margin-top: 10px; }
+.graph-side .cond-table { font-size: 11.5px; }
+.graph-side .cond-table th,
+.graph-side .cond-table td { padding: 5px 6px; }
+.graph-side .test-metrics-title { margin-top: 10px; }
+.graph-side .graph-side-live {
+  flex-direction: column;
+  margin: 0;
+}
+.graph-side .graph-side-live .chip { width: 100%; }
+@media (max-width: 1100px) {
+  .graph-layout { flex-direction: column; align-items: stretch; }
+  .graph-side {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+}
 /* 页内导航 */
 .goal-nav {
   position: sticky;
@@ -4504,6 +4647,8 @@ async function confirmTerminate() {
   transition: border-color .15s, color .15s, background .15s;
 }
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
+.goal-events-views { display: flex; gap: 6px; margin-top: 8px; }
+.goal-events-view.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
 /* 锚点跳转时给顶栏与页内导航留出空间 */
 #goal-overview, #goal-workbench, #goal-events, #goal-audit, #goal-slots {
   scroll-margin-top: calc(var(--topbar-h, 56px) + 52px);
