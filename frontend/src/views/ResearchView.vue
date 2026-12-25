@@ -150,6 +150,31 @@
           <small class="muted">可询问进展、反馈实验结果或调整下一步方向。</small>
           <button class="small" data-testid="goal-chat-expand" @click="chatExpanded = !chatExpanded">{{ chatExpanded ? '收起' : '放大' }}</button>
         </div>
+        <div v-if="chatMessages.length" class="chat-search" data-testid="goal-chat-search">
+          <div class="chat-search-bar">
+            <input
+              v-model="chatSearchInput"
+              class="chat-search-input"
+              type="text"
+              data-testid="goal-chat-search-input"
+              placeholder="搜索对话内容"
+              aria-label="搜索对话内容"
+              @keydown.enter.prevent="applyChatSearch(true)"
+            />
+            <span v-if="chatSearchQuery" class="chat-search-count" data-testid="goal-chat-search-count">{{ chatSearchCountText }}</span>
+            <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-prev" :disabled="!chatSearchMatches.length" @click="stepChatSearch(-1)">↑ 上一条</button>
+            <button v-if="chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-next" :disabled="!chatSearchMatches.length" @click="stepChatSearch(1)">↓ 下一条</button>
+            <button v-if="chatSearchInput || chatSearchQuery" type="button" class="small" data-testid="goal-chat-search-clear" @click="clearChatSearch">清除</button>
+          </div>
+          <ul v-if="chatSearchQuery && chatSearchMatches.length" class="chat-search-results" data-testid="goal-chat-search-results">
+            <li v-for="(m, mi) in chatSearchMatches" :key="m.index" :class="{ active: mi === chatSearchCurrentIndex }">
+              <button type="button" class="chat-search-result" :data-testid="'goal-chat-search-result-' + mi" @click="jumpChatSearch(mi)">
+                <span class="chat-search-result-meta">{{ chatWho(chatMessages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+                <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, chatSearchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+              </button>
+            </li>
+          </ul>
+        </div>
         <div v-if="chatPrompt.trim() || chatTools.length" :key="goal?.id" class="chat-info">
           <details v-if="chatTools.length" data-testid="goal-chat-tools">
             <summary>可用工具（{{ chatTools.length }}） · 工具清单</summary>
@@ -190,7 +215,17 @@
             {{ chatAgentMissingText }}
           </div>
           <template v-for="item in chatTimeline" :key="item.key">
-            <div v-if="item.kind === 'msg' && item.msg" class="msg" :class="{ me: item.msg.role === 'user' }" data-testid="goal-chat-msg">
+            <div
+              v-if="item.kind === 'msg' && item.msg"
+              class="msg"
+              :class="{
+                me: item.msg.role === 'user',
+                'chat-search-hit': chatSearchMatchedIndexes.has(item.index),
+                'chat-search-current': chatSearchCurrentMessageIndex === item.index,
+              }"
+              :data-chat-index="item.index"
+              data-testid="goal-chat-msg"
+            >
               <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
                 <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
               </div>
@@ -1151,6 +1186,8 @@ import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } 
 import { toolLabel } from '../utils/toolLabels'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
+import { splitHighlight } from '../utils/chatSearch'
+import { useChatSearch } from '../utils/useChatSearch'
 import {
   isSubagentActive,
   sortSubagents,
@@ -1664,7 +1701,7 @@ function chatTimeMs(value?: string | null): number {
 }
 
 type ChatTimelineEntry =
-  | { kind: 'msg'; key: string; ts: number; msg: ChatMessage }
+  | { kind: 'msg'; key: string; ts: number; msg: ChatMessage; index: number }
   | { kind: 'event'; key: string; ts: number; event: CoordinatorNotice }
 
 /** 对话消息与平台事件按时间升序合并展示；无法解析时间的条目排在末尾，同时间保持原有相对顺序 */
@@ -1672,7 +1709,7 @@ const chatTimeline = computed<ChatTimelineEntry[]>(() => {
   const items: { entry: ChatTimelineEntry; idx: number }[] = []
   chatMessages.value.forEach((m, i) => {
     items.push({
-      entry: { kind: 'msg', key: 'msg-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m },
+      entry: { kind: 'msg', key: 'msg-' + (m.id ?? 'local-' + i), ts: chatTimeMs(m.created_at), msg: m, index: i },
       idx: items.length,
     })
   })
@@ -1748,6 +1785,41 @@ const chatLoading = ref(true)
 /** 协调者对话加载失败信息（空串表示无错误）；有旧数据时仅作非阻塞提示，不覆盖已有消息 */
 const chatLoadError = ref('')
 const chatThreadRef = ref<HTMLElement | null>(null)
+
+/** 滚动到对话内搜索的当前匹配消息（测试环境可能没有 scrollIntoView） */
+function scrollToChatSearchMatch(index: number) {
+  const root = chatThreadRef.value
+  if (!root) return
+  let el: Element | null = null
+  try {
+    el = root.querySelector(`[data-chat-index="${Number(index)}"]`)
+  } catch {
+    el = null
+  }
+  if (!el) return
+  const target = el as HTMLElement
+  if (typeof target.scrollIntoView === 'function') {
+    try {
+      target.scrollIntoView({ block: 'center' })
+    } catch {
+      /* 忽略滚动异常 */
+    }
+  }
+}
+
+const {
+  input: chatSearchInput,
+  query: chatSearchQuery,
+  matches: chatSearchMatches,
+  currentIndex: chatSearchCurrentIndex,
+  currentMessageIndex: chatSearchCurrentMessageIndex,
+  matchedIndexes: chatSearchMatchedIndexes,
+  countText: chatSearchCountText,
+  apply: applyChatSearch,
+  step: stepChatSearch,
+  jump: jumpChatSearch,
+  clear: clearChatSearch,
+} = useChatSearch(chatMessages, scrollToChatSearchMatch)
 
 /** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
 interface ChatQuestionOption { label: string; description: string }
@@ -2828,6 +2900,7 @@ async function init() {
   chatStreamActive = false
   chatSending.value = false
   chatMessages.value = []
+  clearChatSearch()
   chatNotices.value = []
   chatNoticePending.value = 0
   chatNoticeProcessing.value = 0
@@ -3392,6 +3465,20 @@ async function confirmTerminate() {
 .conversation.chat-expanded .composer { flex: none; }
 .conversation.chat-expanded .events { flex: none; max-height: 120px; overflow: auto; }
 .goal-chat-thread { margin-top: 10px; height: clamp(280px, 46vh, 560px); flex: none; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.chat-search { margin-top: 8px; }
+.chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chat-search-input { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 12.5px; background: #fff; }
+.chat-search-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
+.chat-search-count { font-size: 12px; color: #52657d; white-space: nowrap; }
+.chat-search-results { list-style: none; margin: 6px 0 0; padding: 0; max-height: 150px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
+.chat-search-results li + li { border-top: 1px solid #eef3f9; }
+.chat-search-results li.active { background: #f1f6ff; }
+.chat-search-result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; width: 100%; padding: 5px 9px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: #33475f; }
+.chat-search-result-meta { flex: none; color: #6b7c93; font-size: 11.5px; }
+.chat-search-snippet { min-width: 0; overflow-wrap: anywhere; }
+.chat-search-mark { background: #ffe58f; color: inherit; padding: 0 1px; border-radius: 2px; }
+.msg.chat-search-hit, .chat-event.chat-search-hit { box-shadow: inset 3px 0 0 #f0c040; }
+.msg.chat-search-current { box-shadow: inset 3px 0 0 #3d6bea; background: #f5f9ff; border-radius: 8px; }
 .agent-missing { margin: 8px 2px 12px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; }
 .chat-event { margin: 0 0 12px; padding: 7px 11px; border: 1px dashed #d5dff0; border-left: 3px solid #8a9bb5; border-radius: 10px; background: #f7f9fc; color: #33475f; font-size: 12.5px; }
 .chat-event-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }

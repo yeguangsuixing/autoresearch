@@ -5,6 +5,32 @@
       <small class="muted">项目级战略对话 · 可讨论研究方向、假设、停滞与下一步思路</small>
     </div>
 
+    <div v-if="messages.length" class="chat-search" data-testid="director-chat-search">
+      <div class="chat-search-bar">
+        <input
+          v-model="directorSearchInput"
+          class="chat-search-input"
+          type="text"
+          data-testid="director-chat-search-input"
+          placeholder="搜索对话内容"
+          aria-label="搜索对话内容"
+          @keydown.enter.prevent="applyDirectorSearch(true)"
+        />
+        <span v-if="directorSearchQuery" class="chat-search-count" data-testid="director-chat-search-count">{{ directorSearchCountText }}</span>
+        <button v-if="directorSearchQuery" type="button" class="small" data-testid="director-chat-search-prev" :disabled="!directorSearchMatches.length" @click="stepDirectorSearch(-1)">↑ 上一条</button>
+        <button v-if="directorSearchQuery" type="button" class="small" data-testid="director-chat-search-next" :disabled="!directorSearchMatches.length" @click="stepDirectorSearch(1)">↓ 下一条</button>
+        <button v-if="directorSearchInput || directorSearchQuery" type="button" class="small" data-testid="director-chat-search-clear" @click="clearDirectorSearch">清除</button>
+      </div>
+      <ul v-if="directorSearchQuery && directorSearchMatches.length" class="chat-search-results" data-testid="director-chat-search-results">
+        <li v-for="(m, mi) in directorSearchMatches" :key="m.index" :class="{ active: mi === directorSearchCurrentIndex }">
+          <button type="button" class="chat-search-result" :data-testid="'director-chat-search-result-' + mi" @click="jumpDirectorSearch(mi)">
+            <span class="chat-search-result-meta">{{ directorMsgLabel(messages[m.index]) }} · 第 {{ m.index + 1 }} 条</span>
+            <span class="chat-search-snippet"><template v-for="(part, pi) in splitHighlight(m.snippet, directorSearchQuery)" :key="pi"><mark v-if="part.hit" class="chat-search-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+          </button>
+        </li>
+      </ul>
+    </div>
+
     <div v-if="tools.length || systemPrompt.trim()" class="chat-info director-info">
       <details v-if="tools.length" data-testid="director-chat-tools">
         <summary>可用工具（{{ tools.length }}） · 工具清单</summary>
@@ -28,11 +54,31 @@
       </div>
 
       <template v-for="(msg, i) in messages" :key="'msg-' + (msg.id ?? 'local-' + i)">
-        <div v-if="msg.role === 'system' || msg.role === 'feedback'" class="director-system-note" :class="{ pending: msg.pending }" data-testid="director-chat-system-note">
+        <div
+          v-if="msg.role === 'system' || msg.role === 'feedback'"
+          class="director-system-note"
+          :class="{
+            pending: msg.pending,
+            'chat-search-hit': directorSearchMatchedIndexes.has(i),
+            'chat-search-current': directorSearchCurrentMessageIndex === i,
+          }"
+          :data-chat-index="i"
+          data-testid="director-chat-system-note"
+        >
           <time :datetime="msg.created_at || undefined" data-testid="director-chat-system-note-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
           <span class="director-system-note-text">{{ msg.content }}</span>
         </div>
-        <div v-else class="msg" :class="{ me: msg.role === 'user' }" data-testid="director-chat-msg">
+        <div
+          v-else
+          class="msg"
+          :class="{
+            me: msg.role === 'user',
+            'chat-search-hit': directorSearchMatchedIndexes.has(i),
+            'chat-search-current': directorSearchCurrentMessageIndex === i,
+          }"
+          :data-chat-index="i"
+          data-testid="director-chat-msg"
+        >
           <div class="who">
             {{ msg.role === 'user' ? '我' : '◈ 模型训练专家' }}
             <span v-if="msgQueued(msg)" class="queued-chip" data-testid="director-chat-queued">排队中</span>
@@ -214,6 +260,8 @@ import { toolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
+import { splitHighlight } from '../utils/chatSearch'
+import { useChatSearch } from '../utils/useChatSearch'
 
 interface DirectorTool {
   name: string
@@ -291,6 +339,50 @@ const compactError = ref('')
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
 const follow = ref(true)
+
+/** 滚动到对话内搜索的当前匹配消息（测试环境可能没有 scrollIntoView） */
+function scrollToDirectorSearchMatch(index: number) {
+  const root = threadRef.value
+  if (!root) return
+  let el: Element | null = null
+  try {
+    el = root.querySelector(`[data-chat-index="${Number(index)}"]`)
+  } catch {
+    el = null
+  }
+  if (!el) return
+  const target = el as HTMLElement
+  if (typeof target.scrollIntoView === 'function') {
+    try {
+      target.scrollIntoView({ block: 'center' })
+    } catch {
+      /* 忽略滚动异常 */
+    }
+  }
+}
+
+const {
+  input: directorSearchInput,
+  query: directorSearchQuery,
+  matches: directorSearchMatches,
+  currentIndex: directorSearchCurrentIndex,
+  currentMessageIndex: directorSearchCurrentMessageIndex,
+  matchedIndexes: directorSearchMatchedIndexes,
+  countText: directorSearchCountText,
+  apply: applyDirectorSearch,
+  step: stepDirectorSearch,
+  jump: jumpDirectorSearch,
+  clear: clearDirectorSearch,
+} = useChatSearch(messages, scrollToDirectorSearchMatch)
+
+function directorMsgLabel(m: DirectorMessage | undefined): string {
+  if (!m) return '消息'
+  if (m.role === 'user') return '我'
+  if (m.role === 'assistant') return '模型训练专家'
+  if (m.role === 'system') return '系统提示'
+  if (m.role === 'feedback') return '反馈'
+  return String(m.role || '消息')
+}
 
 const compressionSummary = computed(() => String(compression.value?.summary || '').trim())
 const compressionStatusText = computed(() => {
@@ -633,6 +725,7 @@ function resetState() {
   reconnectAbort?.abort()
   reconnectAbort = null
   messages.value = []
+  clearDirectorSearch()
   tools.value = []
   systemPrompt.value = ''
   context.value = null
@@ -947,6 +1040,20 @@ onBeforeUnmount(() => {
 <style scoped>
 .director-chat { min-width: 0; }
 .director-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.chat-search { margin-top: 8px; }
+.chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chat-search-input { flex: 1 1 180px; min-width: 0; max-width: 320px; padding: 4px 9px; border: 1px solid #d9e2ee; border-radius: 8px; font: inherit; font-size: 12.5px; background: #fff; }
+.chat-search-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
+.chat-search-count { font-size: 12px; color: #52657d; white-space: nowrap; }
+.chat-search-results { list-style: none; margin: 6px 0 0; padding: 0; max-height: 150px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
+.chat-search-results li + li { border-top: 1px solid #eef3f9; }
+.chat-search-results li.active { background: #f1f6ff; }
+.chat-search-result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; width: 100%; padding: 5px 9px; border: 0; background: transparent; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: #33475f; }
+.chat-search-result-meta { flex: none; color: #6b7c93; font-size: 11.5px; }
+.chat-search-snippet { min-width: 0; overflow-wrap: anywhere; }
+.chat-search-mark { background: #ffe58f; color: inherit; padding: 0 1px; border-radius: 2px; }
+.msg.chat-search-hit, .director-system-note.chat-search-hit { box-shadow: inset 3px 0 0 #f0c040; }
+.msg.chat-search-current, .director-system-note.chat-search-current { box-shadow: inset 3px 0 0 #3d6bea; background: #f5f9ff; border-radius: 8px; }
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; white-space: pre-wrap; font: inherit; }
