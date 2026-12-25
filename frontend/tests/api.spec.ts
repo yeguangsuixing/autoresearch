@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, getToken, request, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, checkProjectTests, exportExperimentAgent, getToken, request, setToken, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -134,6 +134,28 @@ describe('api client', () => {
     expect(dUrl).toBe('/api/v1/projects/chat-drafts/5/breeding-envs')
     expect(dInit.method).toBe('PUT')
     expect(JSON.parse(dInit.body)).toEqual({ env_ids: [] })
+  })
+
+  it('exportExperimentAgent requests GET agent-export with encoded format', async () => {
+    setToken('tok')
+    const exportResult = { filename: 'experiment-123-agent-export.md', content: '# 实验 Agent' }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => exportResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(exportExperimentAgent(123)).resolves.toEqual(exportResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/experiments/123/agent-export?format=markdown')
+    expect(init.method).toBe('GET')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+
+    await exportExperimentAgent(456, 'json v2')
+    const [url2] = fetchMock.mock.calls[1]
+    expect(url2).toBe('/api/v1/experiments/456/agent-export?format=json%20v2')
   })
 
   it('streamRequest throws ApiError with backend detail', async () => {

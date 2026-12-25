@@ -1610,6 +1610,20 @@ def get_experiment_agent_trace(
     return experiment_trace.trace_dto(db, goal, exp, getattr(request.app.state, "settings", None))
 
 
+@router.get("/experiments/{exp_id}/agent-export")
+def get_experiment_agent_export(
+    exp_id: int, request: Request, format: str = "markdown",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """导出实验工作区 Agent 执行记录为 Markdown（权限口径与 GET /experiments/{exp_id} 一致）。"""
+    from app.services import chat_export
+
+    goal, exp = _get_exp(db, user, exp_id)
+    return chat_export.export_experiment_agent_markdown(
+        db, goal, exp, getattr(request.app.state, "settings", None), export_format=format,
+    )
+
+
 @router.get("/experiments/{exp_id}/ops")
 def get_experiment_ops(exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """实验运维信息：阶段时间轴、工具调用耗时、资源占用。"""

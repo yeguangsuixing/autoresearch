@@ -268,6 +268,11 @@ export function exportDirectorChat(projectId: number): Promise<ChatExportResult>
   return api.get<ChatExportResult>(`/projects/${projectId}/director-chat/export`)
 }
 
+/** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */
+export function exportExperimentAgent(expId: number, format = 'markdown'): Promise<ChatExportResult> {
+  return api.get<ChatExportResult>(`/experiments/${expId}/agent-export?format=${encodeURIComponent(format)}`)
+}
+
 /* ---------- 待回答问题全局提醒 API ---------- */
 
 /** 列出当前登录用户权限内等待回答的问题（草稿与目标；需登录） */
