@@ -92,7 +92,7 @@
           </ul>
         </div>
 
-        <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick">
+        <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick" @scroll.passive="trackChatScroll" @wheel.passive="releaseFollowOnUserWheel">
           <div v-if="draftToolsOpen && draftTools.length" class="chat-info chat-info-panel" data-testid="chat-agent-tools">
           <div class="chat-info-head">
             <span>可用工具（{{ draftTools.length }}） · 工具清单</span>
@@ -443,6 +443,7 @@
           </div>
         </div>
 
+        <button v-if="!followChat" type="button" class="small chat-back-latest" data-testid="chat-back-latest" @click="followToLatest">回到最新 ↓</button>
         <p v-if="editError && !editSaving && editingMsgIndex === null" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error" style="margin-top: 8px">{{ editError }}</p>
 
         <div class="composer">
@@ -1929,9 +1930,33 @@ function reopenQuestion() {
   openQuestionFromPending()
 }
 
+const followChat = ref(true)
+let lastChatScrollTop = 0
+function trackChatScroll() {
+  const el = threadRef.value
+  if (!el) return
+  const top = el.scrollTop
+  const distance = el.scrollHeight - top - el.clientHeight
+  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 120px 恢复跟随
+  if (top < lastChatScrollTop - 1) followChat.value = false
+  else followChat.value = distance < 120
+  lastChatScrollTop = top
+}
+/** 用户滚轮上滑：立即放开自动跟随，避免思考流式更新把滚动位置抢回底部 */
+function releaseFollowOnUserWheel(e: WheelEvent) {
+  if (e.deltaY < 0) followChat.value = false
+}
+function followToLatest() {
+  followChat.value = true
+  void scrollBottom()
+}
+
 async function scrollBottom() {
+  if (!followChat.value) return
   await nextTick()
-  if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
+  if (!followChat.value) return
+  const el = threadRef.value
+  if (el) el.scrollTop = el.scrollHeight
 }
 
 async function loadEnvs() {
@@ -2064,6 +2089,11 @@ async function changeDraftEnv(kind: 'training' | 'test', rawValue: string, el?: 
 async function load() {
   loading.value = true
   error.value = ''
+  const requestedDraftId = Number(route.params.draftId)
+  if (!Number.isFinite(requestedDraftId) || !draft.value || draft.value.id !== requestedDraftId) {
+    followChat.value = true
+    lastChatScrollTop = 0
+  }
   try {
     draft.value = mergeDraftSystemNotes(draft.value, await api.get(`/projects/chat-drafts/${route.params.draftId}`))
     openQuestionFromPending()
@@ -2260,6 +2290,8 @@ async function runTurnStream(
   streamStartedAt.value = localChatTime()
   streamUsers.value = []
   pendingUser.value = echo
+  // 用户主动发送/编辑重发：恢复自动跟随
+  followChat.value = true
   startThinkingTimer()
   scrollBottom()
   let gotEvent = false
@@ -3099,6 +3131,7 @@ onBeforeUnmount(() => {
 .chat-confirm-btn {
   width: 100%;
 }
+.chat-back-latest { display: block; margin: 6px 0 0 auto; }
 .confirm-success-banner {
   display: flex;
   align-items: center;

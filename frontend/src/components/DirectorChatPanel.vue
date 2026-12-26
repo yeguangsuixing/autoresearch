@@ -64,7 +64,7 @@
       <button class="small" type="button" data-testid="director-chat-open-settings" @click="openAgentSettings">去 Agent 设置</button>
     </div>
 
-    <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @scroll="trackScroll" @click="copyCodeFromClick">
+    <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @wheel.passive="onUserWheel" @scroll="trackScroll" @click="copyCodeFromClick">
       <div v-if="loading && !messages.length && !streaming" class="empty" data-testid="director-chat-loading">正在加载对话…</div>
       <div v-else-if="!messages.length && !streaming" class="empty" data-testid="director-chat-empty">
         还没有对话。可以问：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？
@@ -1223,17 +1223,34 @@ function streamTextContent(): string {
   return streamSegments.value.filter((s) => s.type === 'text').map((s) => s.text || '').join('')
 }
 
+let lastScrollTop = 0
 function trackScroll() {
   const el = threadRef.value
-  // 距底 < 80px 视为仍在跟随最新消息，否则放开跟随并显示「回到最新」
-  if (el) follow.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  if (!el) return
+  const top = el.scrollTop
+  const distance = el.scrollHeight - top - el.clientHeight
+  // 向上滚动（含滚动条拖动、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
+  if (top < lastScrollTop - 1) follow.value = false
+  else follow.value = distance < 80
+  lastScrollTop = top
 }
 
 function scrollToBottom() {
   if (!follow.value) return
   nextTick(() => {
+    // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
+    if (!follow.value) return
     if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
   })
+}
+
+/** 用户滚轮上滑：离开底部附近立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
+function releaseFollowOnUserScroll() {
+  if (!follow.value) return
+  follow.value = false
+}
+function onUserWheel(e: WheelEvent) {
+  if (e.deltaY < 0) releaseFollowOnUserScroll()
 }
 
 /** 「回到最新」：恢复跟随并滚到底部 */
@@ -1764,6 +1781,8 @@ async function runDirectorStream(
   error.value = ''
   streamSegments.value = []
   streamStartedAt.value = localTime()
+  // 用户主动发送/编辑重发：恢复自动跟随
+  follow.value = true
   opts.prepare?.()
   if (opts.appendUserText !== undefined) {
     messages.value = [

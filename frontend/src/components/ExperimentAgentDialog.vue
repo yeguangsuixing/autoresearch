@@ -2048,7 +2048,9 @@ async function load() {
     if (stick) {
       nextTick(() => {
         const box = threadRef.value
-        if (box) box.scrollTop = box.scrollHeight
+        if (!box) return
+        // 请求期间用户可能已向上滚离底部：尊重用户的阅读位置，不再强行拽回底部
+        if (box.scrollHeight - box.scrollTop - box.clientHeight < 120) box.scrollTop = box.scrollHeight
       })
     }
     schedulePoll()

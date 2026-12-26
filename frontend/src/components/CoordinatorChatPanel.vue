@@ -207,7 +207,7 @@
           <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
         </details>
       </div>
-      <div ref="chatThreadRef" @scroll="trackChatScroll" @click="copyCodeFromClick" class="thread goal-chat-thread" data-testid="goal-chat-thread">
+      <div ref="chatThreadRef" @scroll="trackChatScroll" @click="copyCodeFromClick" class="thread goal-chat-thread" data-testid="goal-chat-thread" @wheel.passive="onUserWheel">
         <div v-if="chatHiddenCount" class="chat-load-earlier">
           <button type="button" class="small" data-testid="goal-chat-load-earlier" @click="loadEarlierChat">加载更早 {{ chatLoadEarlierStep }} 条</button>
         </div>
@@ -1806,15 +1806,32 @@ function loadEarlierChat() {
 const followChat = ref(true)
 interface ChatNote { text: string; created_at: string }
 const chatNotes = ref<ChatNote[]>([])
+let lastChatScrollTop = 0
 function trackChatScroll() {
   const el = chatThreadRef.value
-  // 距底 < 80px 视为仍在跟随最新消息，否则放开跟随并显示「回到最新」
-  if (el) followChat.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  if (!el) return
+  const top = el.scrollTop
+  const distance = el.scrollHeight - top - el.clientHeight
+  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
+  if (top < lastChatScrollTop - 1) followChat.value = false
+  else followChat.value = distance < 80
+  lastChatScrollTop = top
+}
+
+/** 用户滚轮 / 触摸上滑：只要离开底部附近就立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
+function releaseFollowOnUserScroll() {
+  if (!followChat.value) return
+  followChat.value = false
+}
+function onUserWheel(e: WheelEvent) {
+  if (e.deltaY < 0) releaseFollowOnUserScroll()
 }
 
 function scrollChat() {
   if (!followChat.value) return
   nextTick(() => {
+    // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
+    if (!followChat.value) return
     if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
   })
 }
@@ -2219,6 +2236,8 @@ async function sendChat() {
   // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
   if (chatQuestion.value) clearChatQuestion()
   emit('activity')
+  // 用户主动发送新消息：恢复自动跟随并滚到最新
+  followChat.value = true
   if (chatSending.value || chatCompacting.value) {
     if (!text) return
     await queueChatMessage(text, attachments, echoAttachments)
