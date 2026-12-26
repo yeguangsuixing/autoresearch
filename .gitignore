@@ -12,6 +12,8 @@ frontend/node_modules/
 desktop/node_modules/
 desktop/ui/
 desktop/release/
+# desktop-updates/ 里的安装包由 Git LFS 跟踪（.gitattributes）；仓库内不缓存 LFS 对象
+.git/lfs/
 e2e/test-results/
 e2e/playwright-report/
 *.log

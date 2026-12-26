@@ -46,7 +46,7 @@ cd ..\backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-> 部署更新：`frontend/dist` 已随仓库提交，Linux 上 `git pull` 后重启后端即可生效；若改动了 `frontend/src`，请先 `npm run build` 再提交。浏览器若仍显示旧界面，按 `Ctrl+F5` 强制刷新一次。
+> 部署更新：`frontend/dist` 与桌面端更新源 `desktop-updates/` 已随仓库提交，Linux 上 `git pull`（桌面端安装包较大，使用 Git LFS；服务器首次部署需安装 `git-lfs` 并执行一次 `git lfs install && git lfs pull`）后重启后端即可生效；若改动了 `frontend/src`，请先 `npm run build` 再提交。浏览器若仍显示旧界面，按 `Ctrl+F5` 强制刷新一次。桌面端更新源固定路径：`ORBIT_DESKTOP_UPDATE_DIR=<仓库根>/desktop-updates`。
 
 打开 http://127.0.0.1:8000 。演示账号密码均为 `orbit123`：
 
