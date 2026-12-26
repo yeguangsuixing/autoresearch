@@ -726,6 +726,7 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训�
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 - 运行环境：{env}。文件工具与 run_bash 均经平台 SSH 在远端环境执行：env="training"（默认）在训练环境；env="test" 在独立测试环境只读测试集。
 - 在工作目录内修改代码/配置后，可用 run_bash 做语法检查、查看文件、短时间试运行；不要执行长时间训练或常驻命令。
+- 平台提交训练时：如果实验工作目录根下已有你编写的 `run.sh`，平台会保留并直接 `bash run.sh` 启动，不会覆盖；若没有则使用平台默认 `run.sh`。自定义 `run.sh` 必须写 `orbit.pid`（当前 shell PID）、退出时写 `orbit.exit`（退出码）并把训练输出重定向到 `train.log`，且自行保证激活所需环境。
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
   {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}

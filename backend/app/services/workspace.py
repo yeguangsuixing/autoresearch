@@ -357,7 +357,8 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
     lines.extend([
         "",
         "## 训练与指标采集",
-        "- 平台提交后台训练时会在本目录生成 run.sh，并写入 orbit.pid / orbit.exit / train.log。",
+        "- 平台提交后台训练时：若本目录根下已存在 `run.sh`（例如你为本实验编写的启动脚本），平台会保留并直接 `bash run.sh` 启动，不会覆盖；否则平台才生成默认 `run.sh`。",
+        "- 若自定义 `run.sh`：必须在脚本中写入 `orbit.pid`（当前 shell 进程 PID）、正常/异常退出时写入 `orbit.exit`（退出码），并将训练输出重定向到 `train.log`；同时自行保证所需的运行环境激活。",
     ])
     if is_custom_metric_task(project_task_type(project)):
         lines.append("- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：按测试集逐行输出 JSON 对象（见上文指标契约）。")

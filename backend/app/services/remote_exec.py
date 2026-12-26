@@ -273,21 +273,41 @@ def register_checkpoints(session: Session, goal: Goal, exp: Experiment, target, 
 
 
 def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: Experiment, env: TrainingEnv) -> bool:
-    """在远端目录写入 run.sh 并以 setsid/nohup 后台启动训练；失败时置 remote_status='error' 并返回 False。"""
+    """在远端目录写入 run.sh 并以 setsid/nohup 后台启动训练；失败时置 remote_status='error' 并返回 False。
+
+    若远端实验目录已存在工作区 Agent 创建的 run.sh，则保留原文件、不覆盖，直接 ``bash run.sh`` 启动；
+    只有不存在（或为空文件）时才生成平台默认 run.sh。
+    """
     if env is None:
         exp.remote_status = "error"
         return False
     remote_dir = exp.remote_dir or experiment_remote_dir(env, project.id, goal.id, exp.serial)
-    command = build_run_command(project, exp)
-    script = build_run_script(env, command)
     try:
         target = training_env_svc.target_for(env, secret=_secret_of(settings))
     except Exception as exc:  # noqa: BLE001 凭据解密 / 目标构造失败
         log.warning("提交远端任务失败 #%s：%s", exp.serial, exc)
         exp.remote_status = "error"
         return False
+    run_sh_path = f"{remote_dir}/run.sh"
+    custom_run_sh = False
     try:
-        remote_ssh.write_file(target, f"{remote_dir}/run.sh", script)
+        info = remote_ssh.stat(target, run_sh_path)
+        if info and not info.get("is_dir"):
+            size = info.get("size")
+            custom_run_sh = size is None or int(size) > 0
+    except Exception as exc:  # noqa: BLE001 检查已有脚本失败时按不存在处理，后续写入/启动会给出真实错误
+        log.warning("提交远端任务前检查已有 run.sh 失败 #%s：%s", exp.serial, exc)
+        custom_run_sh = False
+    if custom_run_sh:
+        command = "bash run.sh"
+        script = ""
+        log.info("提交远端任务 #%s：检测到工作区已有 run.sh，保留不覆盖并直接使用", exp.serial)
+    else:
+        command = build_run_command(project, exp)
+        script = build_run_script(env, command)
+    try:
+        if not custom_run_sh:
+            remote_ssh.write_file(target, run_sh_path, script)
         # 优先用 setsid 让训练脱离会话（Linux 上 kill -TERM -- -$pid 可按进程组终止）；没有 setsid 的环境
         # （如 Git Bash / 精简容器）退回 nohup 后台启动，命令本身仍返回 launched。
         launch = build_launch_command(env, remote_dir)
