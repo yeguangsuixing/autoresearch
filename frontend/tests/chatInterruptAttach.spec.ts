@@ -36,6 +36,7 @@ vi.mock('../src/api/client', () => ({
   exportDirectorChat: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
   getGoalHypotheses: vi.fn().mockResolvedValue({ hypotheses: [], counts: { total: 0, open: 0, testing: 0, supported: 0, refuted: 0, inconclusive: 0, dropped: 0 } }),
@@ -80,6 +81,7 @@ import {
   listTrainingEnvs,
   releaseUploadBlobUrl,
   resolveUploadBlobUrl,
+  steerCoordinatorMessage,
   steerExperimentAgentMessage,
   stopExperimentAgent,
   streamGet,
@@ -322,6 +324,7 @@ beforeEach(() => {
   vi.mocked(streamGet).mockReset().mockResolvedValue(undefined as any)
   vi.mocked(api.get).mockReset()
   vi.mocked(api.post).mockReset().mockResolvedValue({ ok: true, active: true } as any)
+  vi.mocked(steerCoordinatorMessage).mockReset().mockResolvedValue({ ok: true, steered: true, active: true, message_id: 0, session_id: 1, queued: true })
   vi.mocked(api.del).mockReset().mockResolvedValue({ ok: true, cancelled: true, status: 'cancelled' } as any)
   vi.mocked(uploadChatFile).mockReset()
   vi.mocked(resolveUploadBlobUrl).mockReset().mockImplementation((att: any) => Promise.resolve(`blob:${att && typeof att === 'object' ? att.id : att}`))
@@ -547,24 +550,28 @@ describe('B. 排队消息撤回', () => {
     expect(wrapper.find('[data-testid="goal-chat-queued-list"]').exists()).toBe(false)
   })
 
-  it('协调者：刚排队的乐观消息（无 id）点击时回查历史拿到真实 id 再撤回', async () => {
+  it('协调者：生成中发送走插队接口（不再排队），新消息进队列区标记「已插队」并可按真实 id 撤回', async () => {
     const { stream } = streamCapture()
-    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 } as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, steered: true, active: true, message_id: 42, session_id: 1, queued: true } as any)
+    vi.mocked(steerCoordinatorMessage).mockResolvedValue({ ok: true, steered: true, active: true, message_id: 42, session_id: 1, queued: true })
     vi.mocked(api.del).mockResolvedValue({ ok: true, cancelled: true, id: 42, status: 'cancelled' } as any)
     const wrapper = await mountCoordinator([])
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('第一问')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="goal-chat-input"]').setValue('排队的问题')
+    // 插队接口成功后后端已把新消息以 queued 状态写入：立即刷新历史带回
+    coordinatorMessages = [
+      { id: 42, role: 'user', content: '插队的问题', tools: [], status: 'queued', created_at: '2026-12-23 10:00:00' },
+    ]
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('插队的问题')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
+    expect(steerCoordinatorMessage).toHaveBeenCalledWith(4, 1, { text: '插队的问题' })
+    expect(api.post).not.toHaveBeenCalledWith('/goals/4/coordinator/messages/queue?session_id=1', expect.anything())
+
     const queued = wrapper.find('[data-testid="goal-chat-queued-list"]')
     expect(queued.exists()).toBe(true)
-
-    // 服务端已为排队消息落库（status=queued，真实 id=42）
-    coordinatorMessages = [
-      { id: 42, role: 'user', content: '排队的问题', tools: [], status: 'queued', created_at: '2026-12-23 10:00:00' },
-    ]
+    expect(queued.find('[data-testid="goal-chat-queued"]').text()).toBe('已插队 · 即将发送')
     await queued.find('[data-testid="btn-cancel-queued"]').trigger('click')
     await flushPromises()
     expect(api.del).toHaveBeenCalledWith('/goals/4/coordinator/messages/42/queue?session_id=1')

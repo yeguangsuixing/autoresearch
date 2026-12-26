@@ -53,6 +53,8 @@ class TurnRuntime:
         self.worker_done = threading.Event()
         self.stop = threading.Event()
         self._stop_info: dict = {}
+        # 插队打断标记：用户发新消息要求立刻中止当前生成/工具轮并带着新消息开新一轮（与 stop 独立，stop 优先）
+        self.steer = threading.Event()
         self.persist_queued = None  # (pairs) -> None，由具体链路注册，用于排队消息落库
 
     # ----- 事件 -----
@@ -192,6 +194,21 @@ class TurnRuntime:
         with self.cond:
             return dict(self._stop_info)
 
+    def request_steer(self) -> bool:
+        """登记插队打断请求；回合已结束（收尾关闭）时返回 False。"""
+        with self.cond:
+            if self.closed:
+                return False
+            self.steer.set()
+            return True
+
+    def steer_requested(self) -> bool:
+        return self.steer.is_set()
+
+    def clear_steer(self) -> None:
+        """清除插队打断标记（新一轮开头已取走排队消息 / 插队已处理时调用）。"""
+        self.steer.clear()
+
     def finish(self) -> None:
         with self.cond:
             self.closed = True
@@ -224,6 +241,13 @@ class ChatRuntimeHub:
         if rt is None:
             return False
         return rt.request_stop(info)
+
+    def request_steer(self, key: tuple[str, int]) -> bool:
+        """请求插队打断进行中的回合；没有进行中的回合或回合已结束时返回 False。"""
+        rt = self.get(key)
+        if rt is None:
+            return False
+        return rt.request_steer()
 
     def enqueue(self, key: tuple[str, int], text: str, msg_id: int | None = None,
                 attachments: list | None = None) -> tuple[bool, int]:
@@ -821,6 +845,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 session_factory=app_state.session_factory, drain=drain, claim_done=claim,
                 drain_entries=drain_entries, claim_done_entries=claim_entries,
                 stop_requested=rt.stop_requested, stop_info=rt.stop_info,
+                steer_requested=rt.steer_requested, clear_steer=rt.clear_steer,
                 pending_tokens=tokens, pending_snapshot=rt.pending_snapshot,
                 # 平台事件/自检触发的无人在场回合不清空用户待回答的问题
                 user_message=not ctx.get("notice_ids"),

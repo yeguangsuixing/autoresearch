@@ -300,9 +300,10 @@
             :data-chat-index="item.index"
             data-testid="goal-chat-msg"
           >
-            <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 排队中' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+            <div class="who">{{ chatWho(item.msg) }}{{ msgQueued(item.msg) ? ' · 已插队' : msgPending(item.msg) ? ' · 保存中' : '' }}<span v-if="msgQueued(item.msg)" class="queued-chip" data-testid="goal-chat-queued">已插队 · 即将发送</span>
               <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
             </div>
+            <div v-if="isInterruptedAssistant(item.msg)" class="msg-interrupted" data-testid="goal-chat-assistant-interrupted">已中止（插队）</div>
             <template v-if="item.msg.role === 'assistant' && item.msg.segments && item.msg.segments.length">
               <template v-for="(seg, si) in item.msg.segments" :key="'seg-' + si">
                 <ReasoningBlock v-if="seg.type === 'reasoning' && seg.text" :text="seg.text" :time="seg.created_at || item.msg.created_at" />
@@ -471,7 +472,13 @@
             <div class="chat-event-text">{{ item.event.text }}</div>
           </div>
         </template>
-        <div v-for="(note, i) in chatNotes" :key="'note-' + i" class="chat-note muted" data-testid="goal-chat-note">
+        <div
+          v-for="(note, i) in chatNotes"
+          :key="'note-' + i"
+          class="chat-note"
+          :class="note.kind === 'steered' ? 'chat-note-steered' : 'muted'"
+          :data-testid="note.kind === 'steered' ? 'goal-chat-steered' : 'goal-chat-note'"
+        >
           <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
           <span class="chat-note-text">{{ note.text }}</span>
         </div>
@@ -545,7 +552,7 @@
             :data-chat-index="item.index"
             data-testid="goal-chat-msg"
           >
-            <div class="who">{{ chatWho(item.msg) }} · 排队中<span class="queued-chip" data-testid="goal-chat-queued">下一次模型请求前发送</span>
+            <div class="who">{{ chatWho(item.msg) }} · 已插队<span class="queued-chip" data-testid="goal-chat-queued">已插队 · 即将发送</span>
               <time :datetime="item.msg.created_at || undefined" data-testid="goal-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
             </div>
             <div v-if="item.msg.content" class="bubble" v-html="renderMd(item.msg.content)" />
@@ -556,7 +563,7 @@
                 class="small btn-cancel-queued"
                 data-testid="btn-cancel-queued"
                 aria-label="撤回排队消息"
-                title="撤回这条还没发送的排队消息"
+                title="撤回这条已插队、还没开始发送的消息"
                 :disabled="cancelQueuedBusyKey === item.key"
                 @click="cancelQueuedChat(item)"
               >{{ cancelQueuedBusyKey === item.key ? '撤回中…' : '撤回' }}</button>
@@ -651,7 +658,7 @@
               v-model="chatInput"
               data-testid="goal-chat-input"
               rows="2"
-              placeholder="向协调者询问最新进展，例如：现在进展如何？（每轮都会读取目标最新状态；生成中可继续发送，消息会在下一次模型请求前带上；Enter 发送 / Shift+Enter 换行）"
+              placeholder="向协调者询问最新进展，例如：现在进展如何？（每轮都会读取目标最新状态；生成中发送会立即插队：中止当前生成并马上带上你的新消息开始新一轮；Enter 发送 / Shift+Enter 换行）"
               @keydown="onChatKeydown"
               @paste="onChatPaste"
             />
@@ -662,10 +669,10 @@
               <button
                 class="small"
                 data-testid="goal-chat-send"
-                :disabled="!chatInput.trim() && !pendingAttachList.length"
+                :disabled="(!chatInput.trim() && !pendingAttachList.length) || chatSteering"
                 @click="sendChat"
               >
-                {{ chatSending || chatCompacting ? '排队发送 ↑' : '发送 ↑' }}
+                {{ chatSteering ? '插队中…' : chatSending ? '插队发送 ↑' : chatCompacting ? '排队发送 ↑' : '发送 ↑' }}
               </button>
             </div>
           </div>
@@ -760,7 +767,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, toRaw, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, streamGet, streamRequest } from '../api/client'
+import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmRequests, getCoordinatorSummary, steerCoordinatorMessage, streamGet, streamRequest } from '../api/client'
 import type { ChatAttachment, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
@@ -1830,6 +1837,12 @@ let winKey = props.winKey || ''
 /** 当前会话是否处于生成中（用于入口会话列表的「生成中」标记） */
 const chatGeneratingNow = computed(() => chatSending.value || chatStreamActiveFlag.value)
 
+/** 插队请求进行中（生成中发送 → POST /coordinator/messages/steer）：期间禁用发送按钮并显示「插队中…」 */
+const chatSteering = ref(false)
+let chatSteerSeq = 0
+/** 协调者被打断的轮次已进入下一轮：旧 POST SSE 流随之结束，不应触发收尾（刷新/清生成态/误报连接中断） */
+let chatSteerHandoff = false
+
 /** 组件是否仍挂载在当前目标与窗口上 */
 function stillCurrent(gid: number): boolean {
   if (unmounted) return false
@@ -1926,7 +1939,7 @@ function loadEarlierChat() {
 }
 
 const followChat = ref(true)
-interface ChatNote { text: string; created_at: string }
+interface ChatNote { text: string; created_at: string; kind?: 'steered' }
 const chatNotes = ref<ChatNote[]>([])
 let lastChatScrollTop = 0
 function trackChatScroll() {
@@ -1986,7 +1999,7 @@ function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, create
   }
 }
 
-async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; allowWhileSending?: boolean } = {}) {
+async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; allowWhileSending?: boolean; allowWhileDetached?: boolean } = {}) {
   const gid = runGid
   if (!gid || !props.goalId) {
     // 目标尚未加载（或加载失败）：对话没有可请求的对象，结束加载态避免一直显示“加载中”
@@ -2007,7 +2020,8 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     const res = await api.get<CoordinatorHistory>(coordinatorUrl(gid, props.sessionId, '/coordinator/messages'))
     if (seq !== chatReqSeq) return
     if (!stillCurrent(gid)) return
-    if (chatSending.value && !opts.allowWhileSending) return
+    // 生成中默认不刷新（避免半截流覆盖当前显示）；插队交接（旧流结束、新一轮仍在后台生成）时允许刷新历史
+    if (chatSending.value && !opts.allowWhileSending && !opts.allowWhileDetached) return
     chatLoadError.value = ''
     chatLoadedOnce.value = true
     chatMessages.value = res.messages || []
@@ -2198,8 +2212,15 @@ function msgPending(m: ChatMessage): boolean {
   return !!m.pending || String(m.status || '') === 'running'
 }
 
-function markChatUserDelivered(content: string, attachments?: ChatAttachment[]) {
-  const idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
+function markChatUserDelivered(content: string, attachments?: ChatAttachment[], id?: number | null) {
+  const idVal = typeof id === 'number' && Number.isFinite(id) ? id : null
+  let idx = -1
+  if (idVal !== null) {
+    // 按真实消息 id 去重：历史刷新已带入（已发送）或本地乐观气泡（已插队）都命中
+    idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.id === idVal)
+    if (idx >= 0 && !msgQueued(chatMessages.value[idx]) && !msgPending(chatMessages.value[idx])) return
+  }
+  if (idx < 0) idx = chatMessages.value.findIndex((m) => m.role === 'user' && m.queued && m.content === content)
   if (idx >= 0) {
     const item = chatMessages.value[idx]
     const next: ChatMessage = { ...item, pending: false, queued: false, status: 'sent' }
@@ -2208,16 +2229,24 @@ function markChatUserDelivered(content: string, attachments?: ChatAttachment[]) 
     return
   }
   if (content) {
-    const next: ChatMessage = { id: null, created_at: localChatTime(), role: 'user', content, tools: [] }
+    const next: ChatMessage = { id: idVal, created_at: localChatTime(), role: 'user', content, tools: [] }
     if (hasAttachments(attachments)) next.attachments = attachments
     chatMessages.value = [...chatMessages.value, next]
   }
 }
 
-/** 追加带日期的对话提示（重启续跑 / 中断 / 压缩 / 反馈共用） */
-function appendChatNote(text: string, createdAt?: string) {
-  chatNotes.value = [...chatNotes.value.slice(-9), { text, created_at: createdAt || localChatTime() }]
+/** 追加带日期的对话提示（重启续跑 / 中断 / 压缩 / 反馈 / 插队共用）；kind='steered' 单独渲染为插队提示行 */
+function appendChatNote(text: string, createdAt?: string, kind?: 'steered') {
+  const note: ChatNote = { text, created_at: createdAt || localChatTime() }
+  if (kind) note.kind = kind
+  chatNotes.value = [...chatNotes.value.slice(-9), note]
   scrollChat()
+}
+
+/** 历史助手消息被插队打断（partial 正文保留）：展示「已中止（插队）」，不视为仍在生成 */
+function isInterruptedAssistant(m: ChatMessage): boolean {
+  if (!m || m.role !== 'assistant') return false
+  return m.steered === true || m.meta?.steered === true || m.partial === true
 }
 
 /** 服务重启中断：先刷新已落库历史，再清空流式状态，避免停在半截或永久生成中 */
@@ -2276,8 +2305,35 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]
     scrollChat()
   } else if (ev.type === 'user_message') {
-    markChatUserDelivered(String(ev.content || ''), Array.isArray(ev.attachments) ? ev.attachments : undefined)
+    // 插队后的新消息：消息已在队列区（历史刷新带回）时由 markChatUserDelivered 转为已发送，不重复追加气泡；
+    // 尚未落入队列区时由 markChatUserDelivered 追加，随后立即刷新一次历史拿到真实 id（生成中允许刷新）
+    markChatUserDelivered(
+      String(ev.content || ''),
+      Array.isArray(ev.attachments) ? ev.attachments : undefined,
+      ev.id ?? ev.message_id,
+    )
+    // 插队新消息以 user_message 事件带来：随后立即刷新一次历史拿到真实 id/附件描述并去重
+    if (chatSending.value) {
+      chatSteerHandoff = true
+      void loadChat({ force: true, silent: true, skipReattach: true, allowWhileSending: true, allowWhileDetached: true })
+    }
     scrollChat()
+  } else if (ev.type === 'steered') {
+    // 用户新消息插队打断当前生成：后端继续新一轮（本轮不发 done）。
+    // 只追加一行插队提示；不当作 error/done，也不结束「生成中」状态。
+    chatStopping.value = false
+    chatSteering.value = false
+    // 已进入下一轮：旧 POST SSE 流若随之结束，不再把它当作回合结束收尾
+    chatSteerHandoff = true
+    const text = String(ev.content || '').trim() || '已中断当前生成（插队）'
+    appendChatNote(text, evTime, 'steered')
+    // 被中止那一轮的流式片段属于旧回合：清空后新一轮从空白开始实时展示（旧 partial 正文随历史刷新带回）
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = localChatTime()
+    scrollChat()
+    // 立即刷新一次历史：带回被中止轮的 partial 正文与已写入的 queued 新消息（生成中仍允许刷新）
+    void loadChat({ force: true, silent: true, skipReattach: true, allowWhileSending: true, allowWhileDetached: true })
+    return {}
   } else if (ev.type === 'stopped') {
     chatStopping.value = false
     appendChatNote(String(ev.text || '已停止当前回合'), evTime)
@@ -2362,18 +2418,78 @@ async function sendChat() {
     ElMessage.info('附件上传中，请稍候')
     return
   }
-  recordChatHistory(text)
+  // 插队请求进行中：忽略重复发送（按钮同时禁用）
+  if (chatSteering.value) return
+  if (text) recordChatHistory(text)
   // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
   if (chatQuestion.value) clearChatQuestion()
   emit('activity')
   // 用户主动发送新消息：恢复自动跟随并滚到最新
   followChat.value = true
-  if (chatSending.value || chatCompacting.value) {
+  if (chatSending.value) {
+    // 协调者生成中：发送即插队 — 中止当前生成并马上带着这条消息开始新一轮，不再排队到下一次模型请求前
+    await steerChatMessage(text, attachments, echoAttachments)
+    return
+  }
+  if (chatCompacting.value) {
+    // 手动压缩中（无流式回合可打断）：沿用普通排队，压缩完成后自动带上
     if (!text) return
     await queueChatMessage(text, attachments, echoAttachments)
     return
   }
   await submitChat(text, attachments, echoAttachments)
+}
+
+/** 生成中发送：插队接口（中止协调者当前生成并立即开始新一轮）；成功后清空输入/草稿/附件并立即刷新历史 */
+async function steerChatMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
+  const gid = runGid
+  if (!gid || chatSteering.value) return
+  const seq = ++chatSteerSeq
+  chatSteering.value = true
+  chatError.value = ''
+  try {
+    const body: { text: string; attachments?: number[] } = { text }
+    if (attachments.length) body.attachments = attachments
+    const res = await steerCoordinatorMessage(gid, props.sessionId, body)
+    if (seq !== chatSteerSeq) return
+    if (!stillCurrent(gid)) return
+    // 成功后清空输入 / 草稿 / 待发送附件（失败时保留，便于重试）
+    chatInput.value = ''
+    clearChatInputDraft()
+    if (attachments.length) clearPendingAttachments()
+    // 后端已把新消息以 queued 状态写入：先用返回的 message_id 补一条本地乐观气泡（很快由 SSE user_message 或刷新转为已发送），
+    // 随后的历史刷新与 user_message 按 id 去重，不会重复出现
+    const msgId = typeof res?.message_id === 'number' && Number.isFinite(res.message_id) && res.message_id > 0 ? res.message_id : null
+    const known = msgId !== null && chatMessages.value.some((m) => m.id === msgId)
+    if (!known && (text || echoAttachments.length)) {
+      chatMessages.value = [
+        ...chatMessages.value,
+        {
+          id: msgId,
+          created_at: localChatTime(),
+          role: 'user',
+          content: text,
+          tools: [],
+          pending: true,
+          queued: true,
+          attachments: echoAttachments.length ? echoAttachments : undefined,
+        },
+      ]
+    }
+    // 立即刷新一次历史（生成中仍允许）：带回被中止轮的 partial 正文与已写入的新消息
+    void loadChat({ force: true, silent: true, skipReattach: true, allowWhileSending: true, allowWhileDetached: true })
+    scrollChat()
+  } catch (e) {
+    if (seq !== chatSteerSeq || unmounted) return
+    const msg = errText(e)
+    chatError.value = msg
+    if (msg.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
+      ui.openSettings('config')
+    }
+  } finally {
+    if (seq === chatSteerSeq && !unmounted) chatSteering.value = false
+  }
 }
 
 async function queueChatMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
@@ -2471,6 +2587,8 @@ async function runChatStream(
   let failed = ''
   let doneMsg: any = null
   let interrupted = false
+  // 本轮是否发生过插队交接（steered / 插队后的 user_message）：旧流随后结束属于正常流程，不是连接中断
+  chatSteerHandoff = false
   try {
     await streamRequest(coordinatorUrl(gid, props.sessionId, path), body, (ev) => {
       if (chatActiveRun !== run) return
@@ -2480,7 +2598,8 @@ async function runChatStream(
       if (r.interrupted) interrupted = true
     })
   } catch (e) {
-    if (chatActiveRun !== run || unmounted) return null
+    // 已插队交接（进入新一轮）后的旧流断开：不是失败，也不清生成态（新一轮仍在后台生成）
+    if (chatActiveRun !== run || unmounted || (chatSteerHandoff && chatSending.value)) return null
     failed = errText(e)
     opts.onTransportError?.()
     if (failed.includes('AGENT_NOT_CONFIGURED')) {
@@ -2490,6 +2609,17 @@ async function runChatStream(
   }
   if (chatActiveRun !== run || unmounted) return null
   chatActiveRun = 0
+  const handoff = chatSteerHandoff
+  chatSteerHandoff = false
+  if (handoff && chatSending.value && !failed && !doneMsg && !interrupted) {
+    // 已被新消息插队：旧流结束不代表回合结束，不按失败/连接中断收尾；先退出旧生成态并刷新历史，
+    // 后端仍在生成新一轮时 loadChat 会按 generating 自动重连新一轮流，否则平稳落到空闲
+    chatSending.value = false
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
+    await loadChat({ force: true, skipReattach: false, silent: true })
+    return { failed, doneMsg, interrupted, eofNoDone: false }
+  }
   const eofNoDone = !failed && !doneMsg && !interrupted
   if (stillCurrent(gid)) {
     chatSending.value = false
@@ -2600,6 +2730,7 @@ async function attachChatStream(gid: number) {
   chatReconnectAbort = ctrl
   let failed = ''
   let doneMsg: any = null
+  chatSteerHandoff = false
   // 若排队消息已被后台持久化在最后一条助手消息之后，重放 user_message 时不再重复追加
   const baseMessages = chatMessages.value.slice()
   const claimedTail = new Set<number>()
@@ -2647,9 +2778,20 @@ async function attachChatStream(gid: number) {
   chatStreamActiveFlag.value = false
   if (ctrl.signal.aborted) return
   if (!stillCurrent(gid)) {
+    chatSteerHandoff = false
     chatSending.value = false
     chatStreamSegments.value = []
     chatStreamStartedAt.value = ''
+    return
+  }
+  const handoff = chatSteerHandoff
+  chatSteerHandoff = false
+  if (handoff && chatSending.value && !failed && !doneMsg) {
+    // 重连流里发生插队：旧流结束不代表回合结束；回到「未连接」后按历史 generating 重新接入新一轮流
+    chatSending.value = false
+    chatStreamSegments.value = []
+    chatStreamStartedAt.value = ''
+    await loadChat({ force: true, skipReattach: false, silent: true })
     return
   }
   chatSending.value = false
@@ -2694,6 +2836,9 @@ function resetChatState() {
   chatMessages.value = []
   cancelQueuedBusyKey.value = null
   cancelQueuedError.value = ''
+  chatSteering.value = false
+  chatSteerSeq += 1
+  chatSteerHandoff = false
   clearPendingAttachments()
   clearChatSearch()
   chatNotices.value = []
@@ -3004,6 +3149,11 @@ function openSubagent(id: number | null | undefined) {
 .chat-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; font-size: 12.5px; line-height: 1.6; }
 .chat-note time { flex: none; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
 .chat-note-text { min-width: 0; overflow-wrap: anywhere; }
+/* 插队打断提示（SSE steered）：小字、橙色斜体，区别于普通系统提示与错误 */
+.chat-note-steered { color: #a15c00; font-style: italic; }
+.chat-note-steered time { color: #c08a3e; }
+/* 被插队中止的历史助手消息：部分正文保留，标注已中止（与执行者对话框一致） */
+.msg-interrupted { display: inline-block; margin: 0 0 4px; padding: 0 7px; color: #a15c00; background: #fff4dc; border: 1px solid #f0d49a; border-radius: 999px; font-size: 10.5px; line-height: 1.7; white-space: nowrap; }
 .conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .conversation .composer { flex: none; }
 .composer-input-wrap { position: relative; }
