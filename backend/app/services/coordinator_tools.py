@@ -18,7 +18,7 @@ from app.models import (
     HypothesisExperiment,
 )
 from app.providers.llm import LLMError
-from app.services import controls, goals, research_director, scheduled_messages
+from app.services import controls, goals, hypothesis_eval, research_director, scheduled_messages
 from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
 from app.services.sim import (
@@ -127,7 +127,7 @@ TOOLS = [
             },
             "hypothesis_code": {
                 "type": "string",
-                "description": "可选：本实验验证的假设编号（如 H2）；派发成功后自动挂到该假设下（relation=tests）",
+                "description": "可选：本实验验证的假设编号（如 H2）；派发成功后自动挂到该假设下（relation=tests），并把假设的 predicted 快照写进实验供完成时自动判定；证据不足（需补证据）的假设用它补重复验证实验",
             },
         },
         ["direction"],
@@ -145,7 +145,8 @@ TOOLS = [
         "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目模型训练专家、协调者只读，不能用本工具修改；"
         "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，"
         "hypothesis 可填已有假设 code 如 H2 或空字符串表示新想法，其余可选），"
-        "hypotheses 为可检验假设，next_steps 为后续动作",
+        "hypotheses 为可检验假设，next_steps 为后续动作；"
+        "候选方向与已证伪假设相似时返回 warnings 提示（计划本身不改写），请据此换方向",
         {
             "summary": TEXT,
             "ideas": {"type": "array", "items": PLAN_IDEA, "minItems": 1, "maxItems": 8},
@@ -246,7 +247,8 @@ TOOLS = [
         "link_experiment",
         "把当前目标的一条实验挂到某条假设下，建立「实验验证了哪条假设」的关联：hypothesis_id 来自 add_hypothesis/list_hypotheses，"
         "serial 为当前目标内的实验序号；relation 为 tests（验证，默认）/ control（对照）/ ablation（消融）。"
-        "假设处于 open 时自动置为 testing；重复关联同一条实验幂等。",
+        "假设处于 open 时自动置为 testing；重复关联同一条实验幂等。会同步把假设（含 predicted 快照）写入实验；"
+        "若关联的是已完成实验，会立即按 predicted 自动补算 verdict（predicted_met/predicted_not_met/inconclusive）。",
         {
             "hypothesis_id": NUMBER,
             "serial": NUMBER,
@@ -257,9 +259,10 @@ TOOLS = [
     _tool(
         "conclude_hypothesis",
         "给一条假设下结论：status 为 supported（证实）/ refuted（证伪）/ inconclusive（不确定）/ dropped（放弃），"
-        "conclusion 必填（一句话说明依据）。证据不足时请用 inconclusive：status 为 supported/refuted 时若关联实验少于 2 个"
-        "或缺少 relation=control 的对照，仍会按所给状态记录，但返回 warning 提示证据不足、由人复核。"
-        "可选 next_hypothesis：证伪后派生的新假设陈述（一句话），会新建一条 open 假设并返回其 code。"
+        "conclusion 必填（一句话说明依据）。supported/refuted 需要证据充分：至少 2 个已完成的验证实验（tests/ablation）"
+        "且有 relation=control 的已完成对照；证据不足（账本标「需补证据」/ evidence.recommended=needs_more_data）时会被拒绝——"
+        "先用 start_experiment(hypothesis_code=...) 补同方向重复实验或挂 control 对照，或改用 inconclusive。"
+        "inconclusive/dropped 不受限。可选 next_hypothesis：证伪后派生的新假设陈述（一句话），会新建一条 open 假设并返回其 code。"
         "证伪的假设保留在账本中，不要重复提出同一方向。",
         {
             "hypothesis_id": NUMBER,
@@ -272,8 +275,10 @@ TOOLS = [
     _tool(
         "list_hypotheses",
         "查看当前目标的研究假设账本：可选 status 过滤（open/testing/supported/refuted/inconclusive/dropped）。"
-        "返回每条假设的 id、code、statement、rationale、predicted、status、conclusion 与关联实验"
-        "（serial/relation/result/metrics），以及顶层统计 total/open/testing/supported/refuted/inconclusive/dropped。",
+        "返回每条假设的 id、code、statement、rationale、predicted、status、conclusion、evidence 与关联实验"
+        "（serial/relation/result/metrics/verdict/verdict_note/verdict_metrics），以及顶层统计 "
+        "total/open/testing/supported/refuted/inconclusive/dropped。evidence={repeats, has_control, met_count, "
+        "not_met_count, recommended}；recommended=needs_more_data 表示需补证据（验证实验 < 2 或缺对照）。",
         {"status": TEXT},
     ),
     _tool(
@@ -322,6 +327,7 @@ def _plan_payload(db, goal):
         "hypotheses": res.get("hypotheses") or [],
         "ideas": res.get("ideas") or [],
         "next_steps": res.get("next_steps") or [],
+        "warnings": res.get("warnings") or [],
     }
 
 
@@ -779,7 +785,12 @@ def _next_hypothesis_code(db, goal_id: int) -> str:
 
 
 def _hypothesis_experiment_rows(db, goal, hypothesis_ids: list[int]) -> dict[int, list[dict]]:
-    """批量取假设关联的实验（按实验序号升序）：{hypothesis_id: [{serial, relation, result, metrics}]}。"""
+    """批量取假设关联的实验（按实验序号升序）：{hypothesis_id: [{serial, relation, result, metrics, ...}]}。
+
+    二期起每项另带自动判定字段：verdict（predicted_met/predicted_not_met/inconclusive/null）、
+    verdict_note、verdict_metrics（含 repeats / has_control，假设级证据汇总可直接从这些行派生）；
+    另带 state（completed 等，供 evidence 只统计已完成实验）。
+    """
     out: dict[int, list[dict]] = {hid: [] for hid in hypothesis_ids}
     if not hypothesis_ids:
         return out
@@ -802,14 +813,23 @@ def _hypothesis_experiment_rows(db, goal, hypothesis_ids: list[int]) -> dict[int
         out.setdefault(link.hypothesis_id, []).append({
             "serial": exp.serial,
             "relation": link.relation,
+            "state": exp.state or "",
             "result": exp.result or "",
             "metrics": metrics,
+            "verdict": link.verdict,
+            "verdict_note": link.verdict_note or "",
+            "verdict_metrics": link.verdict_metrics,
         })
     return out
 
 
+def _hypothesis_evidence(experiments: list[dict]) -> dict:
+    """由关联实验行派生假设级证据：{repeats, has_control, met_count, not_met_count, recommended}。"""
+    return hypothesis_eval.evidence_from_rows(experiments)
+
+
 def _hypothesis_dto(hyp: Hypothesis, experiments: list[dict]) -> dict:
-    """假设 DTO（字段名与前端约定一致）。"""
+    """假设 DTO（字段名与前端约定一致）；evidence 为假设级自动证据汇总。"""
     return {
         "id": hyp.id,
         "code": hyp.code,
@@ -821,6 +841,7 @@ def _hypothesis_dto(hyp: Hypothesis, experiments: list[dict]) -> dict:
         "concluded_by": hyp.concluded_by or "",
         "concluded_at": local_str(hyp.concluded_at) or "",
         "experiments": experiments,
+        "evidence": _hypothesis_evidence(experiments),
         "created_at": local_str(hyp.created_at) or "",
         "updated_at": local_str(hyp.updated_at) or "",
     }
@@ -878,13 +899,27 @@ def compact_hypotheses_text(db, goal) -> str:
 
     linked = _hypothesis_experiment_rows(db, goal, [h.id for h in rows])
 
+    exp_labels = {
+        "predicted_met": "满足", "predicted_not_met": "不满足", "inconclusive": "无法判定",
+    }
+
     def exp_text(hyp: Hypothesis) -> str:
         items = linked.get(hyp.id, [])
         if not items:
             return "未关联实验"
-        return "、".join(f"#{e['serial']} {e['relation']}" for e in items[:8]) + (
+        def one(e: dict) -> str:
+            label = exp_labels.get(e.get("verdict") or "")
+            return f"#{e['serial']} {e['relation']}" + (f"[{label}]" if label else "")
+        return "、".join(one(e) for e in items[:8]) + (
             f" 等 {len(items)} 个" if len(items) > 8 else ""
         )
+
+    def evidence_text(hyp: Hypothesis) -> str:
+        ev = _hypothesis_evidence(linked.get(hyp.id, []))
+        if ev["recommended"] == hypothesis_eval.VERDICT_NEEDS_MORE_DATA:
+            reason = "无对照" if not ev["has_control"] else f"仅 {ev['repeats']} 个验证实验"
+            return f"｜证据：{ev['repeats']} 验证实验/{'有' if ev['has_control'] else '无'}对照（{reason}）"
+        return f"｜证据充分，自动推荐 {ev['recommended']}"
 
     def predicted_text(hyp: Hypothesis) -> str:
         p = hyp.predicted
@@ -898,10 +933,13 @@ def compact_hypotheses_text(db, goal) -> str:
     if active:
         lines.append("进行中/待验证（open/testing）：")
         for h in active:
+            ev = _hypothesis_evidence(linked.get(h.id, []))
             line = (
                 f"- {h.code} [{h.status}] {_clip_chars(h.statement, 90)}"
-                f"{predicted_text(h)}｜实验：{exp_text(h)}"
+                f"{predicted_text(h)}{evidence_text(h)}｜实验：{exp_text(h)}"
             )
+            if ev["recommended"] == hypothesis_eval.VERDICT_NEEDS_MORE_DATA:
+                line += " (需补证据)"
             if h.rationale:
                 line += f"｜依据：{_clip_chars(h.rationale, 40)}"
             lines.append(line)
@@ -1168,7 +1206,15 @@ def _link_experiment(db, user, goal_id, args):
         created = True
     elif link.relation != relation:
         link.relation = relation
+        link.verdict = None
+        link.verdict_note = ""
+        link.verdict_metrics = None
+        link.verdict_at = None
         relation_changed = True
+    # 同期写入实验列与假设快照（首次关联或尚无快照时），旧数据补 snapshot
+    if exp.hypothesis_id is None or exp.hypothesis_snapshot is None:
+        exp.hypothesis_id = hyp.id
+        exp.hypothesis_snapshot = hypothesis_eval.snapshot_for_hypothesis(hyp)
     previous_status = hyp.status
     if hyp.status == "open":
         hyp.status = "testing"
@@ -1185,6 +1231,16 @@ def _link_experiment(db, user, goal_id, args):
             {"goal_id": goal.id, "hypothesis_id": hyp.id, "serial": serial, "relation": relation,
              "created": created},
         )
+    # 关联的是已完成实验（或关系变化 / 尚未判定过）：立即补算一次自动判定（不抛异常、不重复通知）
+    verdict_info = None
+    if exp.state == "completed" and (
+        created or relation_changed or (link.verdict is None and link.verdict_at is None)
+    ):
+        evaluated = hypothesis_eval.evaluate_for_experiment(db, goal, exp) or {}
+        for item in evaluated.get("links") or []:
+            if item.get("hypothesis_id") == hyp.id:
+                verdict_info = item
+                break
     db.commit()
     goals._publish(goal.firm_id, "goal.updated", goal.id)
     dto = _hypothesis_dto(hyp, _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, []))
@@ -1193,37 +1249,45 @@ def _link_experiment(db, user, goal_id, args):
         f"假设 {hyp.code} {action}实验 #{serial}（{relation}）"
         + ("，状态改为 testing" if previous_status != hyp.status else "")
     )
+    payload = {"ok": True, "hypothesis": dto, "serial": serial, "relation": relation, "created": created,
+               "status": hyp.status}
+    if verdict_info is not None and verdict_info.get("verdict"):
+        payload["verdict"] = verdict_info["verdict"]
+        payload["verdict_note"] = verdict_info.get("note") or ""
+        summary += f"；自动判定 {verdict_info['verdict']}"
     return (
         True,
         summary,
-        json.dumps(
-            {"ok": True, "hypothesis": dto, "serial": serial, "relation": relation, "created": created,
-             "status": hyp.status},
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, ensure_ascii=False),
     )
+
+
+def _evidence_warning(evidence: dict) -> str:
+    """证据不足（验证实验 < 2 或缺对照）时的一句话警告；证据充分返回空串。"""
+    if evidence.get("recommended") != hypothesis_eval.VERDICT_NEEDS_MORE_DATA:
+        return ""
+    reasons = []
+    if int(evidence.get("repeats") or 0) < hypothesis_eval.MIN_REPEATS:
+        reasons.append(f"仅 {int(evidence.get('repeats') or 0)} 个验证实验")
+    if not evidence.get("has_control"):
+        reasons.append("缺少对照")
+    why = "/".join(reasons) or "证据不足"
+    return f"{why}，证据不足，建议补证据（start_experiment 补重复实验或挂 control 对照）或改为 inconclusive"
 
 
 def _conclude_hypothesis_row(
     db, goal, hyp: Hypothesis, *, status: str, conclusion: str, concluded_by: str,
     next_hypothesis: str | None = None,
 ) -> tuple[Hypothesis, str, str, Hypothesis | None, bool]:
-    """给假设写入结论（不提交）；返回 (hyp, warning, evidence_count, 派生假设, 派生是否重复)。"""
+    """给假设写入结论（不提交）；返回 (hyp, warning, 关联实验数, 派生假设, 派生是否重复)。
+
+    证据不足（已完成验证实验 < 2 或缺 relation=control 对照）时按 status 给 warning；
+    协调者工具侧据此拒绝 supported/refuted，人工裁断（REST）不受限，仅回传 warning。
+    """
     links = _hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, [])
     evidence_count = len(links)
-    control_count = sum(1 for e in links if e["relation"] == "control")
-    warning = ""
-    if status in ("supported", "refuted"):
-        if evidence_count < 2 and control_count == 0:
-            warning = (
-                f"仅 {evidence_count} 个实验/缺少对照，结论证据不足，建议继续验证或改为 inconclusive"
-            )
-        elif evidence_count < 2:
-            warning = (
-                f"仅 {evidence_count} 个实验，结论证据不足，建议继续验证或改为 inconclusive"
-            )
-        elif control_count == 0:
-            warning = "缺少对照，结论证据不足，建议继续验证或改为 inconclusive"
+    evidence = _hypothesis_evidence(links)
+    warning = _evidence_warning(evidence) if status in ("supported", "refuted") else ""
     hyp.status = status
     hyp.conclusion = conclusion
     hyp.concluded_by = concluded_by
@@ -1242,7 +1306,8 @@ def _conclude_hypothesis_row(
 
 @with_goal_lock
 def _conclude_hypothesis(db, user, goal_id, args):
-    """给假设下结论；证据不足仍按模型状态记录但返回 warning；可派生新假设。"""
+    """给假设下结论；supported/refuted 需要证据充分（≥2 个已完成验证实验且有 control 对照），
+    证据不足直接拒绝（提示补实验或改用 inconclusive）；inconclusive/dropped 不受限；可派生新假设。"""
     db.expire_all()
     goal = goals.get_owned_goal(db, user, goal_id)
     hyp = _get_hypothesis(db, goal, args.get("hypothesis_id"))
@@ -1255,6 +1320,21 @@ def _conclude_hypothesis(db, user, goal_id, args):
     conclusion = conclusion.strip()
     if len(conclusion) > HYPOTHESIS_CONCLUSION_MAX:
         raise ValueError(f"conclusion 不能超过 {HYPOTHESIS_CONCLUSION_MAX} 字")
+    # 证据门槛（先校验参数格式，再校验证据，避免空 conclusion 的错误被证据提示掩盖）
+    if status in ("supported", "refuted"):
+        evidence = hypothesis_eval.hypothesis_evidence_summary(db, hyp)
+        if evidence["recommended"] == hypothesis_eval.VERDICT_NEEDS_MORE_DATA:
+            reasons = []
+            if evidence["repeats"] < hypothesis_eval.MIN_REPEATS:
+                reasons.append(f"验证实验 {evidence['repeats']}/{hypothesis_eval.MIN_REPEATS}")
+            if not evidence["has_control"]:
+                reasons.append("无 relation=control 对照")
+            # 注意 execute 会把错误截断到 160 字：把补证据建议放在前面
+            raise ValueError(
+                f"证据不足，未结论：假设 {hyp.code} {'、'.join(reasons)}。"
+                f"请用 start_experiment(hypothesis_code=\"{hyp.code}\") 补重复实验并挂 control 对照，"
+                "或改用 inconclusive"
+            )
     raw_next = args.get("next_hypothesis")
     next_statement = ""
     if raw_next is not None:
@@ -1302,7 +1382,11 @@ def _conclude_hypothesis(db, user, goal_id, args):
 
 
 def conclude_hypothesis_by_user(db, goal, hypothesis_id, status: str, conclusion: str, user):
-    """人工裁断（REST）：写 Hypothesis、goal.log、AuditLog 与运维事件；调用方负责提交/发布。"""
+    """人工裁断（REST）：写 Hypothesis、goal.log、AuditLog 与运维事件；调用方负责提交/发布。
+
+    人工裁断不受证据门槛限制（人是最终裁决），返回 (hyp, evidence_warning)：证据不足时
+    warning 非空，由 REST 写入 DTO 的 evidence_warning 供前端提示。
+    """
     hyp = _get_hypothesis(db, goal, hypothesis_id)
     if status not in HYPOTHESIS_CONCLUDE_STATUSES:
         raise ValueError("status 只能是 supported、refuted、inconclusive 或 dropped")
@@ -1311,27 +1395,30 @@ def conclude_hypothesis_by_user(db, goal, hypothesis_id, status: str, conclusion
     conclusion = conclusion.strip()
     if len(conclusion) > HYPOTHESIS_CONCLUSION_MAX:
         raise ValueError(f"conclusion 不能超过 {HYPOTHESIS_CONCLUSION_MAX} 字")
-    hyp, _warning, evidence_count, _derived, _dup = _conclude_hypothesis_row(
+    # 人工裁断是最终裁决：证据不足不拒绝，只在 evidence_warning 里提示（前端展示）
+    hyp, warning, evidence_count, _derived, _dup = _conclude_hypothesis_row(
         db, goal, hyp, status=status, conclusion=conclusion,
         concluded_by=f"user:{user.id}",
     )
     goals._log(
         goal,
-        f"用户裁断假设 {hyp.code}：{status} · {_clip_chars(conclusion, 80)}",
+        f"用户裁断假设 {hyp.code}：{status} · {_clip_chars(conclusion, 80)}"
+        + (f" · {warning}" if warning else ""),
     )
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.hypothesis.conclude",
         detail={"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code,
-                "status": status, "conclusion": _clip_chars(conclusion, 300)},
+                "status": status, "conclusion": _clip_chars(conclusion, 300),
+                "evidence_warning": warning},
     ))
     _record_hypothesis_event(
         db, goal, "goal.hypothesis.conclude",
         f"用户裁断假设 {hyp.code}：{status} · {_clip_chars(conclusion, 100)}",
         {"goal_id": goal.id, "hypothesis_id": hyp.id, "code": hyp.code, "status": status,
-         "evidence_count": int(evidence_count), "user_id": user.id},
+         "evidence_count": int(evidence_count), "user_id": user.id, "evidence_warning": warning},
         actor="user",
     )
-    return hyp
+    return hyp, warning
 
 
 @with_goal_lock
@@ -1510,6 +1597,9 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
                     hypothesis_id=link_hypothesis.id, experiment_id=exp.id,
                     relation="tests", created_at=utcnow(),
                 ))
+            # 假设账本二期：实验列 + 派发时 predicted 快照（两处都写；关联表以 relation 为准）
+            exp.hypothesis_id = link_hypothesis.id
+            exp.hypothesis_snapshot = hypothesis_eval.snapshot_for_hypothesis(link_hypothesis)
             if link_hypothesis.status == "open":
                 link_hypothesis.status = "testing"
             link_hypothesis.updated_at = utcnow()
@@ -1727,6 +1817,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 goal.project.domain,
             )
             purpose = str(args.get("purpose") or "")
+            # 负结果闭环：idea 与已证伪假设相似时给出警告（不改写 plan 本身，warnings 随 plan 保留）
+            plan_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
             run = AgentRun(
                 firm_id=goal.firm_id,
                 goal_id=goal.id,
@@ -1738,7 +1830,7 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 model=cfg.model,
                 prompt=("[协调者 write_plan] " + purpose)[:20000],
                 response=json.dumps(plan, ensure_ascii=False),
-                result=plan,
+                result={**plan, "warnings": plan_warnings},
                 error="",
                 latency_ms=0,
             )
@@ -1748,17 +1840,25 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             ops_svc.record_event(
                 db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
                 firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-                summary=f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）",
-                detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"])},
+                summary=(
+                    f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）"
+                    + (f" · {len(plan_warnings)} 条与已证伪假设相似" if plan_warnings else "")
+                ),
+                detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"]),
+                        "warnings": plan_warnings},
             )
             firm_id = goal.firm_id
             db.commit()
             goals._publish(firm_id, "goal.plan", goal.id)
+            summary = f"计划已更新（{len(plan['ideas'])} 条候选方向）"
+            if plan_warnings:
+                summary += f"；注意：{len(plan_warnings)} 条候选方向与已证伪假设相似，请改用其它方向"
             return (
                 True,
-                f"计划已更新（{len(plan['ideas'])} 条候选方向）",
+                summary,
                 json.dumps(
-                    {"run_id": run.id, "updated_at": local_str(run.created_at) or "", "ideas": len(plan["ideas"])},
+                    {"run_id": run.id, "updated_at": local_str(run.created_at) or "",
+                     "ideas": len(plan["ideas"]), "warnings": plan_warnings},
                     ensure_ascii=False,
                 ),
             )

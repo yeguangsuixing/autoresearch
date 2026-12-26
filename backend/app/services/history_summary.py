@@ -190,6 +190,28 @@ def collect_history(db: Session, goal: Goal, up_to_serial: int | None = None) ->
         key = rec["direction"] or "未指定方向"
         by_direction.setdefault(key, []).append(rec)
 
+    # 假设账本二期：已证伪假设清单进入历史总结（避免重复提出同一方向），最多 REFUTED_LIMIT 条
+    refuted: list[dict] = []
+    try:
+        from app.models import Hypothesis
+
+        rows = db.scalars(
+            select(Hypothesis)
+            .where(Hypothesis.goal_id == goal.id, Hypothesis.status == "refuted")
+            .order_by(Hypothesis.concluded_at.desc(), Hypothesis.id.desc())
+        ).all()
+        refuted = [
+            {
+                "code": str(h.code or ""),
+                "statement": str(h.statement or ""),
+                "conclusion": str(h.conclusion or ""),
+                "hypothesis_id": h.id,
+            }
+            for h in rows[:REFUTED_LIMIT]
+        ]
+    except Exception:  # noqa: BLE001 旧库无假设表等情况下忽略
+        refuted = []
+
     fp_payload = {
         "goal": goal.id,
         "experiments": [
@@ -201,6 +223,7 @@ def collect_history(db: Session, goal: Goal, up_to_serial: int | None = None) ->
             for r in records
         ],
         "orphan_knowledge": [[k["code"], k["kind"], k["content"]] for k in orphan_knowledge],
+        "refuted_hypotheses": [[h["code"], h["statement"], h["conclusion"]] for h in refuted],
     }
     fingerprint = hashlib.sha256(
         json.dumps(fp_payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -212,6 +235,7 @@ def collect_history(db: Session, goal: Goal, up_to_serial: int | None = None) ->
         "records": records,
         "knowledge_count": len(knowledge),
         "orphan_knowledge": orphan_knowledge,
+        "refuted_hypotheses": refuted,
         "stats": stats,
         "by_direction": by_direction,
         "first_serial": first_serial,
@@ -220,6 +244,23 @@ def collect_history(db: Session, goal: Goal, up_to_serial: int | None = None) ->
         "experiment_count": len(records),
         "fingerprint": fingerprint,
     }
+
+
+REFUTED_LIMIT = 10
+
+
+def _refuted_text(data: dict, statement_len: int = 50, conclusion_len: int = 40) -> str:
+    """已证伪假设的一行文本；无已证伪假设时返回空串。"""
+    refuted = data.get("refuted_hypotheses") or []
+    if not refuted:
+        return ""
+    parts = []
+    for h in refuted:
+        item = f"{h['code']} {_plain_clip(h['statement'], statement_len)}"
+        if h.get("conclusion"):
+            item += f"（{_plain_clip(h['conclusion'], conclusion_len)}）"
+        parts.append(item)
+    return "；".join(parts)
 
 
 def coverage_header(goal: Goal, data: dict) -> str:
@@ -316,6 +357,10 @@ def _rule_text(goal: Goal, data: dict, layer: int) -> str:
 
     if not records and not data["orphan_knowledge"]:
         lines.append("尚无已完成实验，暂无历史经验教训。")
+        refuted_text = _refuted_text(data)
+        if refuted_text:
+            lines.append("## 已证伪假设（假设账本，后续不要重复提出同一方向）")
+            lines.append("- " + refuted_text)
         return "\n".join(lines)
 
     # 失败 / 中断实验：任何压缩层级都逐条保留 serial 与原因
@@ -410,6 +455,10 @@ def _rule_text(goal: Goal, data: dict, layer: int) -> str:
     lines.append("## 已证实 / 未证实假设")
     lines.append("- 已证实（刷新最佳）：" + ("；".join(confirmed) if confirmed else "暂无"))
     lines.append("- 未证实 / 收益有限：" + ("；".join(unconfirmed) if unconfirmed else "暂无"))
+    refuted_text = _refuted_text(data)
+    if refuted_text:
+        lines.append("## 已证伪假设（假设账本，后续不要重复提出同一方向）")
+        lines.append("- " + refuted_text)
     lines.append("## 重复尝试过且无效的改动（后续应避免直接重复）")
     lines.append("- " + ("；".join(repeated_ineffective) if repeated_ineffective else "暂无"))
 
@@ -564,6 +613,9 @@ def build_llm_summary(client, cfg, opts: dict, goal: Goal, data: dict, budget_to
     stats_text = (
         f"目标：{goal.name}；{coverage_header(goal, data)}；当前最佳：{current_best_text(goal)}。"
     )
+    refuted_text = _refuted_text(data, statement_len=80, conclusion_len=60)
+    if refuted_text:
+        stats_text += f"\n已证伪假设（假设账本，避免重复提出同一方向）：{refuted_text}。"
     parts: list[str] = []
     for i, (recs, text) in enumerate(batches):
         serials = [r["serial"] for r in recs]
@@ -632,7 +684,8 @@ def build_llm_summary(client, cfg, opts: dict, goal: Goal, data: dict, budget_to
             f"1) 开头写明覆盖范围：{header}；",
             "2) 按方向/结果归纳经验教训：成功原因、失败原因、踩过的坑与规避建议；",
             "3) 已证实 / 未证实假设；4) 重复尝试过且无效的改动（后续避免重复）；",
-            "5) 当前最佳与指标变化；6) 全部失败/中断实验的 serial 与原因要点；7) 下一步建议。",
+            "5) 当前最佳与指标变化；6) 全部失败/中断实验的 serial 与原因要点；7) 下一步建议；"
+            "8) 已证伪假设（假设账本的证伪清单，单列一节并提醒不要重复提出同一方向）。",
             "不得丢失失败/中断实验与知识条目，只引用给定信息，不要编造。",
         ]
     )
@@ -838,6 +891,14 @@ def history_summary_payload(
             "method": "rule",
             "model": "",
         }
+    # 假设账本二期：已证伪假设清单随总结进入上下文（避免重复提出同一方向）；查询失败不影响总结
+    refuted_hypotheses: list[dict] = []
+    try:
+        from app.services import hypothesis_eval
+
+        refuted_hypotheses = hypothesis_eval.refuted_hypotheses(db, goal)
+    except Exception:  # noqa: BLE001
+        log.warning("目标 %s 已证伪假设清单读取失败", getattr(goal, "id", None), exc_info=True)
     return {
         "覆盖实验数": int(row.get("experiment_count") or 0),
         "截至": int(row.get("up_to_serial") or 0),
@@ -845,6 +906,10 @@ def history_summary_payload(
         "总结": str(row.get("content") or ""),
         "生成方式": str(row.get("method") or "rule"),
         "模型": str(row.get("model") or ""),
+        "已证伪假设": [
+            {"code": h["code"], "statement": h["statement"], "conclusion": h["conclusion"]}
+            for h in refuted_hypotheses
+        ],
     }
 
 

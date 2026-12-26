@@ -362,6 +362,10 @@ class Experiment(Base):
     remote_metrics = Column(JSON, nullable=True)
     remote_check_at = Column(DateTime, nullable=True)
     logs = Column(JSON, nullable=False, default=list)
+    # 假设账本二期：派发/关联时快照所验证的假设（hypotheses.id；可空，旧库由 _add_missing_columns 补列）
+    hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=True, index=True)
+    # {"hypothesis_id", "code", "statement", "predicted": {...}|null}：派发时的假设快照，后续修订假设不影响已派发实验
+    hypothesis_snapshot = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     goal = relationship("Goal", back_populates="experiments")
@@ -524,7 +528,9 @@ class Hypothesis(Base):
 class HypothesisExperiment(Base):
     """假设与实验的关联：relation 为 tests（验证）/ control（对照）/ ablation（消融）。
 
-    同一条假设与同一实验只保留一条关联；关系只在本表表达，Experiment 上不加列。
+    同一条假设与同一实验只保留一条关联（关系以本表为准）；二期起 Experiment 上另存派发时的
+    hypothesis_id 与 hypothesis_snapshot 快照，自动判定结果写在本表的 verdict / verdict_note /
+    verdict_at / verdict_metrics 列。
     """
 
     __tablename__ = "hypothesis_experiments"
@@ -535,6 +541,13 @@ class HypothesisExperiment(Base):
     hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=False, index=True)
     experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
     relation = Column(String(20), nullable=False, default="tests")  # tests | control | ablation
+    # 假设账本二期：自动判定结果（可空，旧库由 _add_missing_columns 补列）
+    # verdict：predicted_met | predicted_not_met | inconclusive | null（未判定）；control 实验不判
+    verdict = Column(String(30), nullable=True)
+    verdict_note = Column(Text, nullable=False, default="")  # 一句话说明（预测 / 实测 / 对照 / 证据）
+    verdict_at = Column(DateTime, nullable=True)
+    # {predicted_metric, predicted_op, predicted_target, test_set, actual, control_actual, delta, repeats, verdict}
+    verdict_metrics = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
 

@@ -941,6 +941,10 @@ def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: l
     if full and better and has_baseline(med) and fits(goal, med, med_tm) and goal.state != "已终止":
         goal.state = "达标收尾"
     _goal_log_insert(goal, f"重复组 #{group_serial} 判定 · {label} · {stats or '无有效指标'}", dedupe=True)
+    # 假设账本二期：重复组组长结果确定后触发假设自动判定；判定失败不影响结算
+    from app.services import hypothesis_eval
+
+    hypothesis_eval.evaluate_for_experiment(session, goal, leader)
     if settings is not None:
         arm_dispatch_hold(session, goal, settings)
     return True
@@ -1138,6 +1142,10 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     )
     if not in_group and v is not None:
         _notify_experiment_result(session, goal, exp, v, status, prev)
+    # 假设账本二期：实验完成（模拟 / 真实同一路径）后按 predicted 自动判定并通知协调者；失败不影响收尾
+    from app.services import hypothesis_eval
+
+    hypothesis_eval.evaluate_for_experiment(session, goal, exp)
 
 
 def _report_config_snapshot(goal: Goal, project: Project) -> dict:

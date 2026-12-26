@@ -2948,7 +2948,7 @@ def goal_hypothesis_conclude(
     if exists is None:
         raise HTTPException(status_code=404, detail="假设不存在")
     try:
-        hyp = coordinator_tools.conclude_hypothesis_by_user(
+        hyp, evidence_warning = coordinator_tools.conclude_hypothesis_by_user(
             db, goal, hypothesis_id, body.status, body.conclusion, user,
         )
     except ValueError as exc:
@@ -2957,7 +2957,10 @@ def goal_hypothesis_conclude(
     db.commit()
     goal_svc._publish(goal.firm_id, "goal.updated", goal.id)
     linked = coordinator_tools._hypothesis_experiment_rows(db, goal, [hyp.id]).get(hyp.id, [])
-    return coordinator_tools._hypothesis_dto(hyp, linked)
+    dto = coordinator_tools._hypothesis_dto(hyp, linked)
+    # 人工裁断不受证据门槛限制；证据不足时给前端 evidence_warning 提示
+    dto["evidence_warning"] = evidence_warning
+    return dto
 
 
 @router.post("/goals/{goal_id}/agent-plan")
