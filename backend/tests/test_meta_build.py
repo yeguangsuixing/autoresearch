@@ -92,6 +92,22 @@ def test_meta_build_hosted_update_dir_derives_download_and_update_urls(tmp_path)
     desktop = TestClient(app).get("/api/v1/meta/build").json()["desktop"]
     assert desktop["download_url"] == "http://testserver/desktop-updates/Orbit%20Setup%200.4.0.exe"
     assert desktop["update_url"] == "http://testserver/desktop-updates/"
+    assert desktop["latest_version"] == "0.4.0"
+
+
+def test_meta_build_latest_version_prefers_feed_over_env(tmp_path):
+    _write_dist(tmp_path)
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    (updates / "latest.yml").write_text(
+        "version: 0.6.0\nfiles:\n  - url: 'Orbit%20Setup%200.6.0.exe'\n    sha512: 'abc'\n    size: 3\n",
+        encoding="utf-8",
+    )
+    (updates / "Orbit Setup 0.6.0.exe").write_bytes(b"exe")
+    app = create_app(_settings(tmp_path, desktop_update_dir=str(updates), desktop_latest_version="0.5.0"))
+    desktop = TestClient(app).get("/api/v1/meta/build").json()["desktop"]
+    assert desktop["latest_version"] == "0.6.0"
+    assert desktop["download_url"] == "http://testserver/desktop-updates/Orbit%20Setup%200.6.0.exe"
 
 
 def test_meta_build_desktop_policy_defaults_empty(tmp_path):

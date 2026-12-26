@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urljoin
@@ -63,6 +64,61 @@ def _latest_exe_in_dir(update_dir: str) -> str:
         return ""
 
 
+_FEED_VERSION_RE = re.compile(r"^version:\s*(.+?)\s*$")
+_FEED_PATH_RE = re.compile(r"^path:\s*(.+?)\s*$")
+_FEED_FILE_URL_RE = re.compile(r"^\s*-\s*url:\s*(.+?)\s*$")
+
+
+def _latest_feed_info(update_dir: str) -> dict:
+    """从更新目录的 latest.yml 读取最新版本号与安装包路径。
+
+    只做轻量逐行解析（不引入 YAML 依赖）；latest.yml 是 electron-updater 更新源，
+    也是「最新版本」的唯一事实来源，避免还要手工维护桌面端最新版本号。
+    """
+    if not update_dir:
+        return {}
+    try:
+        text = (Path(update_dir) / "latest.yml").read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    version = ""
+    path_name = ""
+    url_name = ""
+    in_files = False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        top_level = not line.startswith((" ", "\t"))
+        if top_level:
+            in_files = stripped.startswith("files:")
+        if not version:
+            m = _FEED_VERSION_RE.match(line)
+            if m:
+                version = m.group(1).strip().strip("'\"")
+        if not path_name and top_level:
+            m = _FEED_PATH_RE.match(line)
+            if m:
+                path_name = m.group(1).strip().strip("'\"")
+        if in_files and not url_name:
+            m = _FEED_FILE_URL_RE.match(line)
+            if m:
+                url_name = m.group(1).strip().strip("'\"")
+    if not version:
+        return {}
+    return {"version": version, "file_name": path_name or url_name}
+
+
+def _desktop_latest_version(settings) -> str:
+    """最新桌面端版本：优先取更新目录 latest.yml（实际发布的更新源），否则回退环境变量。"""
+    update_dir = str(getattr(settings, "desktop_update_dir", "") or "").strip()
+    feed_version = str(_latest_feed_info(update_dir).get("version") or "").strip()
+    if feed_version:
+        return feed_version
+    return str(getattr(settings, "desktop_latest_version", "") or "").strip()
+
+
 def _desktop_download_url(settings, base_url: str) -> str:
     explicit = str(getattr(settings, "desktop_download_url", "") or "").strip()
     if explicit:
@@ -70,6 +126,10 @@ def _desktop_download_url(settings, base_url: str) -> str:
     update_dir = str(getattr(settings, "desktop_update_dir", "") or "").strip()
     public_base = str(base_url or "").strip()
     if update_dir and public_base:
+        feed_name = str(_latest_feed_info(update_dir).get("file_name") or "").strip()
+        if feed_name:
+            safe_name = quote(feed_name, safe="%/")
+            return urljoin(_with_slash(public_base), DESKTOP_UPDATES_PATH + safe_name)
         name = _latest_exe_in_dir(update_dir)
         if name:
             return urljoin(_with_slash(public_base), DESKTOP_UPDATES_PATH + quote(name))
@@ -104,7 +164,7 @@ def meta_payload(dist_dir: str | None = None, settings=None, base_url: str = "")
     info["api_version"] = API_VERSION
     download_url = _desktop_download_url(settings, base_url)
     info["desktop"] = {
-        "latest_version": str(getattr(settings, "desktop_latest_version", "") or ""),
+        "latest_version": _desktop_latest_version(settings),
         "min_version": str(getattr(settings, "desktop_min_version", "") or ""),
         "download_url": download_url,
         # 静默自动更新源（结尾带 /）：桌面端配置 electron-updater generic provider 后自动检查/下载/安装

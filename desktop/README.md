@@ -149,7 +149,7 @@ node_modules\electron\dist\electron.exe . --smoke
 
 1. **构建握手**：服务端 `GET /api/v1/meta/build` 返回 `build`（服务器 `frontend/dist/index.html` 的 sha256 前 12 位），以及桌面端版本策略 `desktop: { latest_version, min_version, download_url, remote_ui }`；桌面端启动时和每 5 分钟各拉取一次，与本地内置界面构建（`LOCAL_UI_BUILD`，同一哈希口径）及自身版本比较。
 2. **界面过期 → 改用服务器最新界面**：服务器 `build` 与本地内置不一致时，弹出提示/页面横幅「服务器界面已更新」，可一键「改用服务器界面」（主窗口 `loadURL` 到服务器地址，仍由 preload 注入桌面端能力，页面使用 hash 路由）；下次服务端升级只需刷新即可，无需重新安装桌面端。选「稍后」本轮不再打扰，服务器再次构建变化后会重新提示。
-3. **桌面端有新版本 → 提示下载**：服务器配置 `ORBIT_DESKTOP_LATEST_VERSION`（高于当前版本时提示，不阻断）与 `ORBIT_DESKTOP_DOWNLOAD_URL`（「下载新版桌面端」按钮通过系统浏览器打开）。
+3. **桌面端有新版本 → 提示下载**：服务器 latest.yml 中的最新版本号（或未托管更新目录时用 `ORBIT_DESKTOP_LATEST_VERSION`）高于当前版本时提示（不阻断）；`ORBIT_DESKTOP_DOWNLOAD_URL` 可显式指定安装包地址（未配置时按更新目录推导，「下载新版桌面端」按钮通过系统浏览器打开）。
 4. **API 不兼容 → 强制升级**：服务器配置 `ORBIT_DESKTOP_MIN_VERSION`，低于该版本的桌面端会弹窗要求升级并给出下载地址。
 5. **旧服务器兼容**：服务器未返回 `desktop` 字段时按「仅比较 build」处理；`build` 为 `unknown`（未构建前端）时不触发提示。
 6. **手动检查**：菜单「文件 → 检查更新」、托盘菜单「检查更新」可立即重新拉取策略。
@@ -235,7 +235,7 @@ node_modules\electron\dist\electron.exe . --smoke
 - **Windows**：NSIS x64 安装包；未配置代码签名证书时 SmartScreen 会提示，正式分发前应在 `build.win` 配置证书（`certificateFile`/`certificatePassword` 或 `sign` 钩子），并给自动更新源使用 HTTPS。
 - **macOS**：`npm run dist:mac` 构建 dmg；分发前需要 Apple Developer ID 签名与公证（`notarize`），令牌安全存储走 Keychain（safeStorage），托盘/全局快捷键行为与 Windows 一致（菜单栏图标、dock 角标）。
 - **Linux**：`npm run dist:linux` 构建 AppImage/deb；托盘图标依赖桌面环境（`tray.getBounds` 不可用时快捷面板自动贴右下角），令牌安全存储回退为 `basic_text`（建议本地登录密钥环）；AppImage 需要 `--no-sandbox` 或 SUID 沙箱配置。
-- 更新源与服务端托管保持跨平台一致；发布新版本后记得更新 `ORBIT_DESKTOP_LATEST_VERSION` 并运行 `npm run gen-update-feed`。
+- 更新源与服务端托管保持跨平台一致；发布新版本后运行 `npm run gen-update-feed` 并替换服务端更新目录即可（最新版本号与下载地址自动从 `latest.yml` 推导）。
 
 ## 静默自动下载与安装
 
@@ -255,10 +255,11 @@ node_modules\electron\dist\electron.exe . --smoke
 
 ```powershell
 ORBIT_DESKTOP_UPDATE_DIR=E:\projects\autoresearch\desktop-updates
-ORBIT_DESKTOP_LATEST_VERSION=0.4.0
+# 可选：仅当未配置更新目录或目录里没有 latest.yml 时才需要手工指定
+# ORBIT_DESKTOP_LATEST_VERSION=0.5.0
 ```
 
-发版流程：`npm run dist:win` → `npm run gen-update-feed` → 将 `release/desktop-updates/` 复制到服务端更新目录 → 更新 `ORBIT_DESKTOP_LATEST_VERSION` 并重启服务端；已安装 0.4.0+ 的桌面端会在下次检查时自动后台下载并在空闲/退出时静默安装，无需用户操作。
+发版流程：`npm run dist:win` → `npm run gen-update-feed` → 将 `release/desktop-updates/` 复制到服务端更新目录（`latest.yml` 即最新版本与安装包地址的来源）；已安装 0.4.0+ 的桌面端会在下次检查时自动后台下载并在空闲/退出时静默安装，无需用户操作。
 
 自动更新冒烟（本地静态更新源 + 打包后的 `Orbit.exe`）：
 
