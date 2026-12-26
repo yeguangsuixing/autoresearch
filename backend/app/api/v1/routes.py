@@ -2908,6 +2908,48 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, session_id: int |
     return {"ok": True, "active": active, "queued": queued}
 
 
+@router.post("/goals/{goal_id}/coordinator/messages/steer")
+def coordinator_message_steer(goal_id: int, body: MessageBody, session_id: int | None = None,
+                              user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """插队发送运行中协调者的新消息：落库为 queued 并入队，同时置插队打断标记。
+
+    协调者循环在流式每段 / 下一个工具调用前 / 每轮开始前检查该标记（stop 优先）：立即中止当前
+    生成或剩余工具，保留已生成的部分正文，不发 stopped、不结束回合、不级联停子 Agent，清标记后
+    立刻带着这条新消息开新一轮（轮首 drain 取走排队消息）。会话未在运行返回 409（不写消息）。
+    返回 ``{ok, steered, active, message_id, session_id, queued}``。
+    """
+    from app.services import chat_runtime
+    from app.services import coordinator as coord_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    session = coord_svc.get_session_or_404(db, goal, session_id)
+    # 先结束请求事务：后续由其它连接写库 / 后台线程读取，避免 SQLite 写锁互等
+    db.commit()
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
+    rt = chat_runtime.hub.get(coord_svc.get_hub_key(goal.id, session))
+    if rt is None or rt.is_closed():
+        raise HTTPException(status_code=409, detail="协调者当前未在运行，无法插队发送")
+    msg = GoalChatMessage(
+        firm_id=goal.firm_id, goal_id=goal.id, user_id=user.id,
+        role="user", content=text, status="queued", session_id=session.id, attachments=attachments or None,
+    )
+    db.add(msg)
+    db.commit()
+    # 先入队再置插队标记：保证标记置位时队列里已有这条消息（队列为空=已被撤回，检查点不误打断）
+    ok, _queued = rt.enqueue(text, msg.id, attachments=attachments or None)
+    if not ok or not rt.request_steer():
+        msg.status = ""
+        db.commit()
+        raise HTTPException(status_code=409, detail="协调者当前未在运行，无法插队发送")
+    return {
+        "ok": True, "steered": True, "active": True, "message_id": msg.id,
+        "session_id": session.id, "queued": True,
+    }
+
+
 @router.delete("/goals/{goal_id}/coordinator/messages/{message_id}/queue")
 def coordinator_message_queue_cancel(
     goal_id: int, message_id: int, session_id: int | None = None,
@@ -2989,8 +3031,9 @@ def coordinator_stream_reconnect(goal_id: int, request: Request, session_id: int
 @router.post("/goals/{goal_id}/coordinator/messages/stream")
 def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request, session_id: int | None = None,
                                user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """与目标协调者对话：SSE 逐段推送 text / tool_call / tool_result / user_message / done / error。
-    生成在后台线程中执行（刷新/断开后继续），回合进行中再发送的消息会排队并在下一次模型请求前带上。按会话。"""
+    """与目标协调者对话：SSE 逐段推送 text / reasoning / tool_call / tool_result / user_message /
+    steered / stopped / done / error。生成在后台线程中执行（刷新/断开后继续），回合进行中再发送的
+    消息会排队并在下一次模型请求前带上；``/messages/steer`` 则立即插队打断当前生成开新一轮。按会话。"""
     from app.services import agent as agent_svc
     from app.services import coordinator as coord_svc
 

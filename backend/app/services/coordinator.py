@@ -1778,12 +1778,15 @@ def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> N
 
 def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, transport=None, session_factory=None,
                 drain=None, claim_done=None, drain_entries=None, claim_done_entries=None,
-                stop_requested=None, stop_info=None, pending_tokens=None, pending_snapshot=None,
+                stop_requested=None, stop_info=None, steer_requested=None, clear_steer=None,
+                pending_tokens=None, pending_snapshot=None,
                 user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None,
                 turn_id: int | None = None, message_id: int | None = None, session_id: int | None = None,
                 attachments=None, app_state=None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
-    claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）。
+    claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）/
+    steer_requested + clear_steer（用户新消息插队打断：立即中止当前生成或工具轮，保留已生成部分，
+    不结束回合，带着新消息开新一轮；stop 优先于 steer）。
 
     turn_id / message_id 用于把本轮助手消息关联到 ChatTurn 与用户消息，并把每次 LLM
     请求（含重试、多轮工具调用）写入 llm_request_logs。"""
@@ -1944,6 +1947,44 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         if stop_requested is not None and stop_requested():
             raise TurnStopped(_current_stop_info())
 
+    def _clear_steer() -> None:
+        if clear_steer is None:
+            return
+        try:
+            clear_steer()
+        except Exception:  # noqa: BLE001 清标记失败不影响主流程
+            pass
+
+    def _steer_pending() -> bool:
+        """是否应因插队打断当前生成 / 工具轮。stop 优先；队列里已无排队消息（如被撤回）则清标记不打断。"""
+        if stop_requested is not None and stop_requested():
+            return False
+        if steer_requested is None:
+            return False
+        try:
+            if not steer_requested():
+                return False
+            if pending_snapshot is not None and not pending_snapshot():
+                _clear_steer()
+                return False
+            return True
+        except Exception:  # noqa: BLE001 标记检查失败按未插队处理
+            return False
+
+    def _steered_event(executed: int, total: int) -> dict:
+        if executed >= total:
+            content_text = "用户新消息打断当前生成，开始新一轮"
+        else:
+            content_text = (
+                f"用户新消息打断当前生成，开始新一轮（本轮 {total} 个工具调用已完成 {executed} 个，"
+                "其余未执行）"
+            )
+        return {
+            "type": "steered", "content": content_text, "round": rounds,
+            "executed_calls": executed, "unexecuted_calls": max(0, total - executed),
+            "created_at": local_str(utcnow()),
+        }
+
     if not agent_roles_enabled(settings) or found is None:
         for entry in _drain_entries():
             _append_user_entry(entry)
@@ -2029,6 +2070,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             _raise_if_stopped()
             # 每次请求模型前取走排队中的用户消息，作为用户消息追加到对话里
             queued_in = _drain_entries()
+            # 轮首已取走排队消息（含上一轮插队消息）或插队消息已被撤回：清掉遗留的插队打断标记，
+            # 避免误打断本轮请求；本轮请求期间新到达的插队消息会在流式 / 工具检查点生效
+            _clear_steer()
             if queued_in:
                 for entry in queued_in:
                     messages.append({"role": "user", "content": _user_content(entry["text"], entry.get("attachments"))})
@@ -2079,10 +2123,16 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 user_id=owner_id, tool_name=request_tool_name,
             )
             stream_guard = agent_loop_guard.StreamRepetitionGuard()
+            stream_steered = False
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
                 observer=recorder.observer,
             ):
+                # 流式每段（处理前）先检查停止 / 插队：停止优先；插队打断时不再并入后续分片
+                _raise_if_stopped()
+                if _steer_pending():
+                    stream_steered = True
+                    break
                 if kind == "reasoning":
                     _loop_info = stream_guard.feed("reasoning", payload)
                     if _loop_info:
@@ -2111,6 +2161,19 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                                 agent_loop_guard.stream_stop_decision(_loop_ch, _loop_info)
                             )
                     final = payload
+                _raise_if_stopped()
+            if stream_steered or (final is not None and _steer_pending()):
+                # 插队打断当前生成：保留已生成的部分正文作为本轮（不完整）助手内容，不发 stopped、
+                # 不结束回合、不级联停子 Agent；清标记后进入下一轮（轮首 drain 取走新消息）
+                partial_text = (content or "").strip()
+                if partial_text:
+                    messages.append({"role": "assistant", "content": partial_text})
+                _clear_steer()
+                yield _steered_event(0, 0)
+                answer = ""
+                answer_reasoning = ""
+                truncated_output = False
+                continue
             if final is None:
                 raise LLMError("模型响应意外结束")
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
@@ -2118,6 +2181,16 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 answer = (content or final.get("content") or "").strip()
                 answer_reasoning = round_reasoning or str(final.get("reasoning") or "")
                 truncated_output = str(final.get("finish_reason") or "").strip().lower() == "length"
+                if _steer_pending():
+                    # 模型已给出最终答复但用户刚插队：保留答复，清标记后直接开新一轮注入新消息
+                    if answer:
+                        messages.append({"role": "assistant", "content": answer})
+                    _clear_steer()
+                    yield _steered_event(0, 0)
+                    answer = ""
+                    answer_reasoning = ""
+                    truncated_output = False
+                    continue
                 queued_now = _claim_entries()
                 if queued_now:
                     # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
@@ -2147,7 +2220,39 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             # ask_user 放到最后处理：同批普通工具先执行并写回结果，提问后立即结束本轮等待回答
             ordered = [tc for tc in calls if str(tc.get("name") or "").strip() != "ask_user"] + \
                       [tc for tc in calls if str(tc.get("name") or "").strip() == "ask_user"]
+            calls_steered = False
             for i, tc in enumerate(ordered):
+                _raise_if_stopped()
+                if _steer_pending():
+                    # 插队打断：剩余工具不再执行；已写入 assistant.tool_calls 的调用逐个补占位结果，
+                    # 保证消息序列合法（无悬空 tool_call），下一轮带上新消息继续
+                    calls_steered = True
+                    for j in range(i, len(ordered)):
+                        pending_tc = ordered[j]
+                        pending_id = str(pending_tc.get("id") or f"call_{rounds}_{j + 1}")
+                        pending_name = str(pending_tc.get("name") or "").strip()
+                        pending_args = _parse_tool_args(str(pending_tc.get("arguments") or "{}"))
+                        pending_purpose = _tool_purpose(pending_args)
+                        placeholder_text = "已被用户新消息打断，未执行"
+                        placeholder_ts = local_str(utcnow())
+                        segments.append({
+                            "type": "tool", "id": pending_id, "name": pending_name, "ok": False,
+                            "summary": placeholder_text, "purpose": pending_purpose,
+                            "args": pending_args, "output": placeholder_text, "created_at": placeholder_ts,
+                        })
+                        messages.append({
+                            "role": "tool", "tool_call_id": pending_id, "name": pending_name,
+                            "content": placeholder_text + "。",
+                        })
+                        yield {
+                            "type": "tool_result", "id": pending_id, "name": pending_name, "ok": False,
+                            "summary": placeholder_text, "purpose": pending_purpose,
+                            "args": pending_args, "output": placeholder_text,
+                            "skipped": True, "created_at": placeholder_ts,
+                        }
+                    _clear_steer()
+                    yield _steered_event(i, len(ordered))
+                    break
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
@@ -2254,6 +2359,12 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                             "pending_question": pending,
                         }
                         return
+            if calls_steered:
+                # 工具轮被插队打断（未执行 / 仅执行部分工具）：下一轮带上新消息继续
+                answer = ""
+                answer_reasoning = ""
+                truncated_output = False
+                continue
         else:
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
