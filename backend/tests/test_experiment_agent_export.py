@@ -1,4 +1,4 @@
-"""实验工作区 Agent 执行记录导出 Markdown：内容结构、事件映射、工具截断、权限与格式校验。"""
+"""执行者 Agent 执行记录导出 Markdown：内容结构、事件映射、工具截断、权限与格式校验。"""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def test_empty_export_contains_no_records(app, client, h_admin1):
     assert set(data) >= {"filename", "content", "format", "message_count"}
     assert re.fullmatch(rf"goal-{gid}-exp-2-agent-\d{{8}}-\d{{4}}\.md", data["filename"]), data["filename"]
     content = data["content"]
-    assert content.startswith("# 实验 #2 · 工作区 Agent 执行记录 · 空导出目标（空导出项目）")
+    assert content.startswith("# 实验 #2 · 执行者 Agent 执行记录 · 空导出目标（空导出项目）")
     assert "- 状态：none" in content
     assert "- 事件总数：0" in content
     assert "## 执行事件" in content
@@ -112,7 +112,7 @@ def test_full_timeline_markdown(app, client, h_admin1):
     content = data["content"]
 
     # 标题与元信息
-    assert content.startswith("# 实验 #1 · 工作区 Agent 执行记录 · 全事件目标（全事件项目）")
+    assert content.startswith("# 实验 #1 · 执行者 Agent 执行记录 · 全事件目标（全事件项目）")
     assert "- 导出时间：" in content
     assert "- 状态：done" in content
     assert "- 模型：orbit-demo" in content

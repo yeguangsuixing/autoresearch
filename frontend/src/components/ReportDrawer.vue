@@ -5,7 +5,7 @@
       <aside ref="panelRef" class="report-panel" @click="copyCodeFromClick">
         <div class="between" style="padding: 12px 20px; border-bottom: 1px solid #e6edf5; position: sticky; top: 0; background: #fff; z-index: 4">
           <div class="row">
-            <small class="muted">实验研究报告 · 协调者 + 实验 Agent 联合生成</small>
+            <small class="muted">实验研究报告 · 协调者 + 执行者 Agent 联合生成</small>
             <span v-if="report" class="tag gray">EXP-{{ report.header.serial }}</span>
           </div>
           <button class="small" data-testid="report-close" @click="close">关闭报告 ×</button>
@@ -78,10 +78,10 @@
           </div>
           <p style="margin: 10px 0 6px">
             <span class="author co">◈ 协调者 Agent</span> 任务书签发与复核　
-            <span class="author ex">⚙ 实验 Agent-{{ report.header.agent_slot }}</span> 执行与回报
+            <span class="author ex">⚙ 执行者 Agent-{{ report.header.agent_slot }}</span> 执行与回报
           </p>
           <div class="report-lead">
-            本报告由研究协调者与执行本次实验的实验 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；实验 Agent 负责改动、运行信息、训练过程和实际效果。{{ isReal ? '所有数值与日志均来自远端真实训练。' : isSim ? '所有数值与路径均为后端确定性模拟数据。' : '报告内容以后端返回为准。' }}
+            本报告由研究协调者与执行本次实验的执行者 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；执行者 Agent 负责改动、运行信息、训练过程和实际效果。{{ isReal ? '所有数值与日志均来自远端真实训练。' : isSim ? '所有数值与路径均为后端确定性模拟数据。' : '报告内容以后端返回为准。' }}
           </div>
 
           <div class="metricrow">
@@ -551,7 +551,7 @@ watch(
   { immediate: true },
 )
 
-// 报告抽屉关闭时一并关闭实验 Agent 过程对话框，避免残留弹窗
+// 报告抽屉关闭时一并关闭执行者 Agent 过程对话框，避免残留弹窗
 watch(
   () => props.modelValue,
   (open) => {
@@ -661,7 +661,7 @@ function authorClass(author: string) {
 }
 
 function authorLabel(author: string) {
-  return author === 'coordinator' ? '◈ 协调者 Agent' : author === 'executor' ? '⚙ 实验 Agent' : '◈ 协调者复核'
+  return author === 'coordinator' ? '◈ 协调者 Agent' : author === 'executor' ? '⚙ 执行者 Agent' : '◈ 协调者复核'
 }
 
 function curveInfo(b: ReportBlock) {

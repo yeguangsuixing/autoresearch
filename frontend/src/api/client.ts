@@ -350,7 +350,7 @@ export interface ChatStopPayload {
 export interface ChatStopResult {
   ok: boolean
   active?: boolean
-  /** 已接受停止请求、正在等待当前步骤结束（草稿 / 模型训练专家 / 实验 Agent 返回） */
+  /** 已接受停止请求、正在等待当前步骤结束（草稿 / 模型训练专家 / 执行者 Agent 返回） */
   stopping?: boolean
   stopped_subagents?: number
   reason_code?: string
@@ -395,7 +395,7 @@ export function stopDirectorChat(projectId: number, payload: ChatStopPayload = {
 }
 
 /**
- * 停止运行中的实验 Agent（协作式取消：在当前流式片段 / 工具轮次之间生效）。
+ * 停止运行中的执行者 Agent（协作式取消：在当前流式片段 / 工具轮次之间生效）。
  * 幂等：未运行时返回 200 + active=false；after stop, trace.status=stopped、不再继续下一工具 / 轮次。
  */
 export function stopExperimentAgent(expId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
@@ -738,10 +738,10 @@ export function getDirectorLlmRequests(
   return api.get<LlmRequestsResult>(`/projects/${projectId}/director/llm-requests${query ? '?' + query : ''}`)
 }
 
-/* ---------- 实验 Agent LLM 请求记录 API ---------- */
+/* ---------- 执行者 Agent LLM 请求记录 API ---------- */
 
 /**
- * 查询实验 Agent 的 LLM 请求记录。
+ * 查询执行者 Agent 的 LLM 请求记录。
  * - messageId：某条事件对应的请求（用户事件 seq 取该轮；助手/工具事件取之前最近一条用户事件的轮次）
  * - latest：最近一轮 / 运行中的请求
  */
@@ -776,7 +776,7 @@ export function getDraftLlmRequests(
   return api.get<LlmRequestsResult>(`/projects/chat-drafts/${draftId}/llm-requests${query ? '?' + query : ''}`)
 }
 
-/** 导出实验 Agent 执行记录为 Markdown（默认 markdown 格式） */
+/** 导出执行者 Agent 执行记录为 Markdown（默认 markdown 格式） */
 export function exportExperimentAgent(expId: number, format = 'markdown'): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/experiments/${expId}/agent-export?format=${encodeURIComponent(format)}`)
 }
@@ -791,12 +791,12 @@ export function exportDraftChat(draftId: number, format = 'markdown'): Promise<D
   return api.get<DraftChatExportResult>(`/projects/chat-drafts/${draftId}/export?format=${encodeURIComponent(format)}`)
 }
 
-/** 撤回仍在排队中的实验 Agent 补充消息（下一次模型请求前发送的消息） */
+/** 撤回仍在排队中的执行者 Agent 补充消息（下一次模型请求前发送的消息） */
 export function cancelExperimentAgentMessage(expId: number, seq: number): Promise<ExperimentAgentCancelResult> {
   return api.post<ExperimentAgentCancelResult>(`/experiments/${expId}/agent-messages/${seq}/cancel`, {})
 }
 
-/** 请求手动压缩运行中实验 Agent 的上下文（下一轮模型请求前执行） */
+/** 请求手动压缩运行中执行者 Agent 的上下文（下一轮模型请求前执行） */
 export function requestExperimentAgentCompact(expId: number): Promise<ExperimentAgentCompactResult> {
   return api.post<ExperimentAgentCompactResult>(`/experiments/${expId}/agent-compact`, {})
 }

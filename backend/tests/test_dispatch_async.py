@@ -1,6 +1,6 @@
-"""实验异步准备：方向必填、准备中快速返回、后台状态机、实验 Agent 决策工具。
+"""实验异步准备：方向必填、准备中快速返回、后台状态机、执行者 Agent 决策工具。
 
-派发工具只创建「准备中」实验并立即返回；工作区 / 实验 Agent / 提交都在后台线程完成，
+派发工具只创建「准备中」实验并立即返回；工作区 / 执行者 Agent / 提交都在后台线程完成，
 本文件用假工作区与假 Agent（不访问 SSH 与外网）覆盖各条分支。
 """
 from __future__ import annotations
@@ -278,7 +278,7 @@ def test_background_sim_mode_starts_simulation(client, h_admin1, app, monkeypatc
     assert submitted == []
     assert any("模拟" in t for t in _notices(app, goal["id"]))
 
-# ---------------------------------------------------------------- 实验 Agent 决策工具
+# ---------------------------------------------------------------- 执行者 Agent 决策工具
 @pytest.fixture
 def install_llm(app):
     def install(handler):

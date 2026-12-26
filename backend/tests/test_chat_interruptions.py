@@ -1,8 +1,8 @@
 """对话停止 / 撤回排队消息测试。
 
-覆盖：草稿 / 模型训练专家 / 实验 Agent 的停止（空闲幂等、进行中停止、ChatTurn=stopped / SSE stopped 事件、
-非 owner 拒绝），草稿 / 协调者 / 模型训练专家 / 实验 Agent 的排队消息撤回（成功、已消费 409、不存在 404、
-撤回后不再出现在后续 drain / 上下文中），以及实验 Agent 既有 agent-messages/{seq}/cancel 回归。
+覆盖：草稿 / 模型训练专家 / 执行者 Agent 的停止（空闲幂等、进行中停止、ChatTurn=stopped / SSE stopped 事件、
+非 owner 拒绝），草稿 / 协调者 / 模型训练专家 / 执行者 Agent 的排队消息撤回（成功、已消费 409、不存在 404、
+撤回后不再出现在后续 drain / 上下文中），以及执行者 Agent 既有 agent-messages/{seq}/cancel 回归。
 """
 
 from __future__ import annotations
@@ -284,7 +284,7 @@ def test_director_stop_active_turn_marks_stopped(client, h_admin1, app):
     assert "方向要调整" in assistant[-1]["content"]
 
 
-# ---------------------------------------------------------------- 4) 实验 Agent 停止
+# ---------------------------------------------------------------- 4) 执行者 Agent 停止
 def _create_exp(app, client, headers, *, name="停止实验项目", session_status="running"):
     configure_agent(client, headers, context_tokens=32000)
     project = create_project(client, headers, name=name)
@@ -580,7 +580,7 @@ def test_director_queue_cancel_removes_message_and_409_404(client, h_admin1, app
         rt.finish()
 
 
-# ---------------------------------------------------------------- 8) 实验 Agent 排队撤回回归
+# ---------------------------------------------------------------- 8) 执行者 Agent 排队撤回回归
 def test_experiment_agent_cancel_endpoint_regression(client, h_admin1, app):
     _goal_id, exp_id = _create_exp(app, client, h_admin1, name="实验撤回回归")
     r = client.post(

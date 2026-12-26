@@ -1,4 +1,4 @@
-"""实验工作区 Agent 手动压缩上下文请求测试。
+"""执行者 Agent 手动压缩上下文请求测试。
 
 覆盖：request_compact 会话状态校验（缺失/结束/中断返回 None，running/resuming 返回 seq）、
 事件内容与去重、claim_compact_request 领取且不影响排队用户消息、claim_queued_messages 跳过
@@ -220,7 +220,7 @@ def test_route_request_compact_returns_409_when_not_running(client, h_admin1, ap
     _goal_id, exp_id = _create_exp(app, client, h_admin1, name=f"路由未运行-{session_status}", session_status=session_status)
     r = _post_compact(client, h_admin1, exp_id)
     assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "实验 Agent 未在运行，无法手动压缩"
+    assert r.json()["detail"] == "执行者 Agent 未在运行，无法手动压缩"
     assert _events(app, exp_id) == []
 
 

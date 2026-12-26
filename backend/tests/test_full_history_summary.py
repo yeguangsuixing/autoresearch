@@ -537,7 +537,7 @@ def _sse_reply(text: str) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=raw.encode("utf-8"))
 
 
-# ---------- h) 实验工作区 Agent 提示包含全量历史总结 ----------
+# ---------- h) 执行者 Agent 提示包含全量历史总结 ----------
 def test_workspace_agent_prompt_includes_full_history(client, h_admin1, app, install_llm, tmp_path):
     configure_agent(client, h_admin1, model="mock-model")
     _p, g = _make_goal(client, h_admin1)
@@ -577,7 +577,7 @@ def test_workspace_agent_prompt_includes_full_history(client, h_admin1, app, ins
             )
             db.commit()
         assert run is not None and run.status == "ok" and result is not None
-        assert prompts, "工作区 Agent 应发出模型请求"
+        assert prompts, "执行者 Agent 应发出模型请求"
         prompt = prompts[0]
         assert "全部历史实验总结" in prompt
         assert "覆盖 #1–#15 共 15 个实验" in prompt

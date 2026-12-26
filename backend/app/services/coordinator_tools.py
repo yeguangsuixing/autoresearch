@@ -110,7 +110,7 @@ TOOLS = [
     _tool(
         "start_experiment",
         "按协调者已确定的方向立即开一个实验（幂等，可跳过总结窗口）。本工具只执行、不生成方向："
-        "direction 必填（title 与 change 至少）。调用后只创建实验并返回「准备中」，不会等待工作区创建、实验 Agent 改代码或训练提交；"
+        "direction 必填（title 与 change 至少）。调用后只创建实验并返回「准备中」，不会等待工作区创建、执行者 Agent 改代码或训练提交；"
         "后台结果通过平台事件通知：提交成功会收到「实验 #N 已提交训练」，放弃或准备失败会收到通知及原因。"
         "调用后不要反复调用 start_experiment 等待结果，也不要假设训练已开始；可以继续处理其他工作或结束本轮。"
         "需要查看当前阶段时用 get_experiments 看 launch_state（preparing/submitted/sim）与实验状态。"
@@ -1498,7 +1498,7 @@ def _seed_direction(raw) -> dict | None:
 def _start_experiment(db, user, goal_id, args, settings, transport, session_factory=None):
     """协调者显式派发：方向必须由协调者给出；只创建「准备中」实验并立即返回。
 
-    工作区创建、实验 Agent 改代码、远端提交都在后台线程完成（dispatch_jobs），
+    工作区创建、执行者 Agent 改代码、远端提交都在后台线程完成（dispatch_jobs），
     不在 goal_lock 内跑模型或 SSH，其他目标操作不会被一次派发长时间阻塞。
     """
     from app.models import TrainingEnv
@@ -1632,7 +1632,7 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
         linked_code = link_hypothesis.code if link_hypothesis is not None else ""
         db.commit()
 
-    # 锁外提交后台准备：工作区、实验 Agent 与远端提交都不在 goal_lock 内执行
+    # 锁外提交后台准备：工作区、执行者 Agent 与远端提交都不在 goal_lock 内执行
     dispatch_jobs.start_preparation(None, factory, exp_id, idea, settings, transport=transport)
     goals._publish(firm_id, "goal.updated", goal_id)
     payload = {"added": 1, "serials": [serial], "state": "preparing"}

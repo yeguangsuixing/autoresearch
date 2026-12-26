@@ -138,7 +138,7 @@ describe('api client', () => {
 
   it('exportExperimentAgent requests GET agent-export with encoded format', async () => {
     setToken('tok')
-    const exportResult = { filename: 'experiment-123-agent-export.md', content: '# 实验 Agent' }
+    const exportResult = { filename: 'experiment-123-agent-export.md', content: '# 执行者 Agent' }
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,

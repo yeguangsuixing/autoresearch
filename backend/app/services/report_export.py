@@ -23,7 +23,7 @@ METRICS_TABLE_COLUMNS = 6
 
 AUTHOR_LABELS = {
     "coordinator": "协调者 Agent",
-    "executor": "实验 Agent",
+    "executor": "执行者 Agent",
     "verifier": "协调者复核",
 }
 
@@ -53,7 +53,7 @@ def build_report_payload(db: Session, goal: Goal, exp: Experiment) -> dict:
         report["sections"].append(
             {
                 "key": "agent-report",
-                "title": "实验 Agent 回报（模型生成）",
+                "title": "执行者 Agent 回报（模型生成）",
                 "author": "executor",
                 "blocks": [
                     {

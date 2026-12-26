@@ -354,7 +354,7 @@ def test_director_message_with_image_attachment(client, h_admin1, app):
     assert user_msg["attachments"][0]["url"] == up["url"]
 
 
-# ---------------------------------------------------------------- 5) 实验 Agent：图片附件
+# ---------------------------------------------------------------- 5) 执行者 Agent：图片附件
 def test_experiment_agent_message_with_image_attachment(client, h_admin1, app, monkeypatch):
     configure_agent(client, h_admin1, context_tokens=32000)
     project = create_project(client, h_admin1, name="实验附件项目")

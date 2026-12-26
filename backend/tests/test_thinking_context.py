@@ -204,7 +204,7 @@ def test_director_messages_and_snapshot_report_thinking(client, h_admin1, app):
     assert on["context"]["parts"] == off["context"]["parts"]
 
 
-# ---------------------------------------------------------------- 5) 实验 Agent
+# ---------------------------------------------------------------- 5) 执行者 Agent
 def _run_workspace_agent(app, goal_id: int, exp_id: int, reasoning: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)

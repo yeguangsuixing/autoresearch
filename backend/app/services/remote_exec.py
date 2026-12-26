@@ -2,7 +2,7 @@
 
 真实模式的实验生命周期：
 1. 派发时由 ``workspace.create_experiment_workspace`` 在远端创建独立工作目录并从参考工程复制代码；
-2. 工作区 Agent 修改代码并写 ``orbit_metrics.py`` 后，本模块 ``submit_remote_job`` 生成 ``run.sh``
+2. 执行者 Agent 修改代码并写 ``orbit_metrics.py`` 后，本模块 ``submit_remote_job`` 生成 ``run.sh``
    并通过 ``setsid nohup bash run.sh`` 提交后台训练（run.sh 写 ``orbit.pid`` / ``orbit.exit`` /
    ``train.log``）；
 3. ``tick_goal`` 每轮调用 ``poll_goal``：一条批量 bash 命令轮询该环境下全部活跃实验的退出码、

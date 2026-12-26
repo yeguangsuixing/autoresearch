@@ -4,7 +4,7 @@
 - 用户的「训练工程目录」（AgentConfig.workspace_root）只作为只读参考；
 - 每次派发实验时，平台在 <workspace_dir>/p<项目>/g<目标>/exp-<序号>/ 创建该实验自己的工作目录，
   并把训练工程目录里的文本/代码文件（跳过数据、权重、日志、依赖缓存与大型二进制）复制进去；
-- 实验 Agent 只在这个工作目录内修改代码或配置。
+- 执行者 Agent 只在这个工作目录内修改代码或配置。
 - 项目绑定 SSH 训练环境（project.env_id 非空）时进入「真实训练模式」：远端工作目录为
   <remote_root>/p<项目>/g<目标>/exp-<序号>，按环境配置的 workspace_mode 准备文件：
   auto（默认）优先 overlay（零复制，参考工程只读），overlay 不可用时回退 copy（复制参考工程当前工作树
@@ -177,7 +177,7 @@ def write_manifest(workspace: Path, *, project: Project, goal: Goal, exp: Experi
         f"- 创建时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
         "## 说明",
-        "- 本目录是该实验独立的工作目录；实验 Agent 只在本目录内修改代码或配置，不会改动训练工程目录。",
+        "- 本目录是该实验独立的工作目录；执行者 Agent 只在本目录内修改代码或配置，不会改动训练工程目录。",
         f"- 初始化时从训练工程目录复制了 {seed['copied']} 个文本/代码文件（{seed['bytes'] / 1024:.1f} KB）；训练数据、权重、日志与大型文件不会复制。",
     ]
     if seed.get("truncated"):
@@ -324,7 +324,7 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         f"- 创建时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
         "## 说明",
-        "- 本目录位于远端训练主机上，是本次实验独立的工作目录；实验 Agent 只在本目录内修改代码或配置，不会改动参考训练工程目录。",
+        "- 本目录位于远端训练主机上，是本次实验独立的工作目录；执行者 Agent 只在本目录内修改代码或配置，不会改动参考训练工程目录。",
         f"- 初始化时从参考训练工程目录复制了 {seed['copied']} 个文本/代码文件（{seed['bytes'] / 1024:.1f} KB）；训练数据、权重、日志与大型文件不会复制。",
     ]
     mode = str(seed.get("mode") or "copy")

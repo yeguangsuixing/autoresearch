@@ -209,7 +209,7 @@
               {{ toolNames }}
             </small>
             <small v-if="toolsSource === 'current'" class="exp-agent-tools-source" data-testid="exp-agent-tools-source">
-              该实验未记录会话工具清单，以下为当前实验 Agent 可调用的工具
+              该实验未记录会话工具清单，以下为当前执行者 Agent 可调用的工具
             </small>
             <ToolList
               v-if="toolsOpen"
@@ -364,7 +364,7 @@
             <template v-else-if="item.kind === 'assistant'">
               <div class="msg">
                 <div class="who">
-                  ◉ 实验 Agent
+                  ◉ 执行者 Agent
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <MessageBubble :html="renderMd(item.ev.content || '')" />
@@ -466,7 +466,7 @@
         </div>
         <div v-if="agentRunning" class="turn-stream exp-agent-running" data-testid="exp-agent-running">
           <div class="who">
-            ◉ 实验 Agent · 运行中…
+            ◉ 执行者 Agent · 运行中…
             <button
               type="button"
               class="msg-action-btn streaming-llm-info"
@@ -552,7 +552,7 @@
               type="button"
               class="danger"
               data-testid="btn-stop-exp-agent"
-              aria-label="停止实验 Agent"
+              aria-label="停止执行者 Agent"
               :disabled="stoppingAgent"
               @click="stopAgent"
             >
@@ -695,7 +695,7 @@ let llmQuery: (() => Promise<LlmRequestsResult>) | null = null
 let llmDialogExpId: number | null = null
 
 const title = computed(() =>
-  props.serial !== null && props.serial !== undefined ? `实验 Agent · EXP-${props.serial}` : '实验 Agent',
+  props.serial !== null && props.serial !== undefined ? `执行者 Agent · EXP-${props.serial}` : '执行者 Agent',
 )
 
 /* ---------- 状态 / 上下文 ---------- */
@@ -1198,9 +1198,9 @@ async function copyPromptSection(sec: ExperimentAgentPromptSection) {
 
 /* ---------- 导出 Markdown ---------- */
 
-const exportTitle = computed(() => (exporting.value ? '正在导出实验 Agent 记录…' : '导出实验 Agent 记录为 Markdown'))
+const exportTitle = computed(() => (exporting.value ? '正在导出执行者 Agent 记录…' : '导出执行者 Agent 记录为 Markdown'))
 
-/** 导出实验 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/输入/运行信息状态 */
+/** 导出执行者 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/输入/运行信息状态 */
 async function exportAgent() {
   const id = props.experimentId
   if (!id || exporting.value) return
@@ -1232,7 +1232,7 @@ function compactErrText(e: any): string {
   return text && text !== '[object Object]' ? text : '请求压缩失败，请稍后重试'
 }
 
-/** 请求手动压缩运行中实验 Agent 的上下文：成功后显示提示，可再次请求 */
+/** 请求手动压缩运行中执行者 Agent 的上下文：成功后显示提示，可再次请求 */
 async function compactAgent() {
   const id = props.experimentId
   if (!id || compacting.value) return
@@ -1302,7 +1302,7 @@ async function cancelQueued(ev: ExperimentAgentEvent) {
   }
 }
 
-/* ---------- 停止运行中的实验 Agent（协作式取消） ---------- */
+/* ---------- 停止运行中的执行者 Agent（协作式取消） ---------- */
 
 /** 停止调用失败 / 返回 active=false 时的错误提示（不污染发送错误区） */
 function stopErrText(e: any): string {
@@ -1433,19 +1433,19 @@ function hasSeq(ev?: ExperimentAgentEvent | null): boolean {
 function openMessageLlmRequests(ev: ExperimentAgentEvent) {
   if (!props.experimentId) return
   if (!hasSeq(ev)) {
-    const title = '实验 Agent · 当前请求的 LLM 请求'
+    const title = '执行者 Agent · 当前请求的 LLM 请求'
     if (agentRunning.value) openLlmDialog(title, { latest: true })
     else openLlmDialog(title, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
     return
   }
   const seq = Number(ev.seq)
-  openLlmDialog(`实验 Agent · 第 ${seq} 条消息的 LLM 请求`, { messageId: seq })
+  openLlmDialog(`执行者 Agent · 第 ${seq} 条消息的 LLM 请求`, { messageId: seq })
 }
 
 /** 运行中提示条上的“查看本次请求”：查询最近一轮 / 运行中的请求 */
 function openLatestLlmRequests() {
   if (!props.experimentId) return
-  openLlmDialog('实验 Agent · 本轮 LLM 请求', { latest: true })
+  openLlmDialog('执行者 Agent · 本轮 LLM 请求', { latest: true })
 }
 
 // 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
@@ -1778,7 +1778,7 @@ function searchKindLabel(item: TimelineItem | undefined): string {
     case 'user':
       return '我'
     case 'assistant':
-      return '实验 Agent'
+      return '执行者 Agent'
     case 'reasoning':
       return '思考'
     case 'tool':
@@ -1801,7 +1801,7 @@ const sendHint = computed(() =>
   canSend.value ? 'Agent 运行中可发送消息，消息会在下一次模型请求前带上' : 'Agent 未在运行，无法发送消息',
 )
 const inputPlaceholder = computed(() =>
-  canSend.value ? '输入要发送给实验 Agent 的消息，例如：先检查一下当前训练日志' : 'Agent 未在运行，无法发送消息',
+  canSend.value ? '输入要发送给执行者 Agent 的消息，例如：先检查一下当前训练日志' : 'Agent 未在运行，无法发送消息',
 )
 
 const inputRef = ref<HTMLTextAreaElement | null>(null)
@@ -1837,9 +1837,9 @@ function onExpPaste(e: ClipboardEvent) {
   if (onAttachPaste(e)) e.preventDefault()
 }
 
-/** 已请求停止实验 Agent（协作式取消）：按钮显示「停止中…」，轮询到 status=stopped 且非运行后恢复 */
+/** 已请求停止执行者 Agent（协作式取消）：按钮显示「停止中…」，轮询到 status=stopped 且非运行后恢复 */
 const stoppingAgent = ref(false)
-/* ---------- 输入框体验原语：草稿 / 历史 / @ 引用 / / 命令（实验 Agent 无后端停止接口） ---------- */
+/* ---------- 输入框体验原语：草稿 / 历史 / @ 引用 / / 命令（执行者 Agent 无后端停止接口） ---------- */
 
 /** 可 `@` 引用的对象：仅有当前实验自身（EXP-<serial>），不伪造其它数据源 */
 const expMentions = computed(() => {
@@ -1857,8 +1857,8 @@ const expMentions = computed(() => {
 })
 
 const expChatCommands: ChatCommand[] = [
-  { name: 'compact', description: '请求在下一轮模型请求前压缩当前实验 Agent 上下文', run: () => compactAgent() },
-  { name: 'export', description: '导出实验 Agent 执行记录为 Markdown', run: () => exportAgent() },
+  { name: 'compact', description: '请求在下一轮模型请求前压缩当前执行者 Agent 上下文', run: () => compactAgent() },
+  { name: 'export', description: '导出执行者 Agent 执行记录为 Markdown', run: () => exportAgent() },
 ]
 
 const {

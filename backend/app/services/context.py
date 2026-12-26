@@ -44,7 +44,7 @@ def messages_tokens(messages: list[dict]) -> int:
 def thinking_tokens_of(messages: list[dict]) -> int:
     """最近一条带思考过程的助手消息的思考 token 估算。
 
-    四个对话框（草稿 / 协调者 / 专家 / 实验 Agent）都不会把 reasoning 发回上游，
+    四个对话框（草稿 / 协调者 / 专家 / 执行者 Agent）都不会把 reasoning 发回上游，
     因此思考不计入上下文占用的 used / parts，只作独立展示与输出预留使用。
     """
     for msg in reversed(messages or []):

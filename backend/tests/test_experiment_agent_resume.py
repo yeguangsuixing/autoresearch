@@ -1,4 +1,4 @@
-"""实验工作区 Agent 重启后续跑测试。
+"""执行者 Agent 重启后续跑测试。
 
 覆盖：流式 reasoning / 正文增量落库（重启后可从事件还原最后内容）、
 ``resume_interrupted_sessions`` 对 running 会话重新投递续跑、续跑注入历史工具结果且不重复执行、

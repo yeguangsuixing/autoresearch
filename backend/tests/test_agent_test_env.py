@@ -1,7 +1,7 @@
-"""草稿 Agent 与实验 Agent 的「独立测试环境」支持测试。
+"""草稿 Agent 与执行者 Agent 的「独立测试环境」支持测试。
 
 覆盖：configure_training_env(role=test) 绑定/标签/结果、read_training_env 返回 test_env、
-草稿状态行/上下文/快照、草稿远端只读工具按 env/路径路由、实验 Agent env=test 只读访问与未配置报错、
+草稿状态行/上下文/快照、草稿远端只读工具按 env/路径路由、执行者 Agent env=test 只读访问与未配置报错、
 独立测试环境 SSH target 构造失败容错、运行环境与测试环境相同时测试集路径并入训练只读根。
 全部走真实 FastAPI 路由 + 假 LLM（httpx.MockTransport）与 monkeypatch 的 remote_ssh 层。
 """
@@ -686,7 +686,7 @@ def test_draft_stream_routes_test_env_tool_and_reports_error(client, h_admin1, a
     assert fake_remote.calls[-1] == ("listdir", "10.0.0.6", "/data/test_noise")
 
 
-# ---------------------------------------------------------------- 实验 Agent
+# ---------------------------------------------------------------- 执行者 Agent
 def test_dispatch_remote_workspace_tool_test_env_guards():
     for name, args in (
         ("write_file", {"env": "test", "path": "a", "content": "x"}),

@@ -1,4 +1,4 @@
-"""实验工作区 Agent 的显式 LLM 请求日志：分段出处、多轮/重试日志、查询 API 与编辑重发。
+"""执行者 Agent 的显式 LLM 请求日志：分段出处、多轮/重试日志、查询 API 与编辑重发。
 
 全部走真实 FastAPI 路由 + 假 LLM（httpx.MockTransport）+ 内存假远端，不访问外网。
 """
@@ -739,10 +739,10 @@ def test_edit_resend_supplementary_message_keeps_history_and_removes_trailing(cl
     _seed_session(app, goal_id, exp_id, status="done")
     _seed_event(app, exp_id, "user", content="实验 #1 · 方向 剪枝 · 唯一改动 X", status="sent")  # seq 1
     _seed_event(app, exp_id, "assistant", content="旧答复")                                       # seq 2
-    _seed_event(app, exp_id, "status", content="实验 Agent 已完成", status="done")                 # seq 3
+    _seed_event(app, exp_id, "status", content="执行者 Agent 已完成", status="done")                 # seq 3
     _seed_event(app, exp_id, "user", content="原始补充要求", status="sent")                        # seq 4
     _seed_event(app, exp_id, "assistant", content="旧补充答复")                                    # seq 5
-    _seed_event(app, exp_id, "status", content="实验 Agent 已完成", status="done")                 # seq 6
+    _seed_event(app, exp_id, "status", content="执行者 Agent 已完成", status="done")                 # seq 6
     _seed_log(app, exp_id, 1, response="旧答复")
     _seed_log(app, exp_id, 4, response="旧补充答复")
     calls: list[dict] = []

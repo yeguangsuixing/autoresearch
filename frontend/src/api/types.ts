@@ -221,9 +221,9 @@ export interface ExperimentDTO {
   warm: boolean
   dataset: { ver: number; rows: (string | number)[][] }
   tests: TestItem[]
-  /** 平台为该实验创建的独立工作目录（实验 Agent 只在此目录内改代码/配置） */
+  /** 平台为该实验创建的独立工作目录（执行者 Agent 只在此目录内改代码/配置） */
   workspace?: string | null
-  /** 实验 Agent 在工作目录中的改动记录 / 失败原因 */
+  /** 执行者 Agent 在工作目录中的改动记录 / 失败原因 */
   workspace_note?: string | null
   /** 运行模式：real = SSH 远端真实训练，sim = 模拟模式（缺省按 sim 处理） */
   mode?: 'sim' | 'real'
@@ -728,9 +728,9 @@ export interface ChatAttachment {
 export const MAX_CHAT_ATTACHMENTS = 8
 export const MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
-/* ---------- 实验 Agent 执行过程（GET /experiments/{id}/agent-trace） ---------- */
+/* ---------- 执行者 Agent 执行过程（GET /experiments/{id}/agent-trace） ---------- */
 
-/** 实验 Agent 执行事件类型 */
+/** 执行者 Agent 执行事件类型 */
 export type ExperimentAgentEventType =
   | 'user'
   | 'assistant'
@@ -742,7 +742,7 @@ export type ExperimentAgentEventType =
   | 'status'
   | string
 
-/** 实验 Agent 执行过程单条事件 */
+/** 执行者 Agent 执行过程单条事件 */
 export interface ExperimentAgentEvent {
   seq: number
   type: ExperimentAgentEventType
@@ -765,7 +765,7 @@ export interface ExperimentAgentEvent {
   meta?: Record<string, any>
 }
 
-/** 实验 Agent 上下文占用信息 */
+/** 执行者 Agent 上下文占用信息 */
 export interface ExperimentAgentContext {
   total: number
   used: number
@@ -787,7 +787,7 @@ export interface ExperimentAgentContext {
   warning_threshold?: number
 }
 
-/** 实验 Agent 可用工具（GET /experiments/{id}/agent-trace 的 tools 项） */
+/** 执行者 Agent 可用工具（GET /experiments/{id}/agent-trace 的 tools 项） */
 export interface ExperimentAgentTool {
   name: string
   description?: string
@@ -795,7 +795,7 @@ export interface ExperimentAgentTool {
   parameters?: Record<string, any>
 }
 
-/** 实验 Agent 运行参数（字段都可能缺省） */
+/** 执行者 Agent 运行参数（字段都可能缺省） */
 export interface ExperimentAgentParams {
   temperature?: number
   max_output_tokens?: number
@@ -804,7 +804,7 @@ export interface ExperimentAgentParams {
   compact_ratio?: number
 }
 
-/** 实验 Agent 运行环境与轮次统计（字段都可能缺省） */
+/** 执行者 Agent 运行环境与轮次统计（字段都可能缺省） */
 export interface ExperimentAgentRuntime {
   mode?: 'remote' | 'unbound' | 'local' | string
   env?: string
@@ -816,7 +816,7 @@ export interface ExperimentAgentRuntime {
   duration_ms?: number
 }
 
-/** 实验 Agent 任务书快照分段（后端 parse_prompt_snapshot 输出） */
+/** 执行者 Agent 任务书快照分段（后端 parse_prompt_snapshot 输出） */
 export interface ExperimentAgentPromptSection {
   /** system / role / context；无法分段时为 raw */
   key: string
@@ -827,7 +827,7 @@ export interface ExperimentAgentPromptSection {
   context?: Record<string, any> | null
 }
 
-/** 实验 Agent 执行过程 trace */
+/** 执行者 Agent 执行过程 trace */
 export interface ExperimentAgentTrace {
   experiment_id: number
   serial: number

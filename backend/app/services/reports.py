@@ -192,9 +192,9 @@ def _parse_actual(goal: Goal, exp: Experiment, db=None) -> tuple[list[dict], str
     changes = actual_changes(db, exp)
     if changes.get("available"):
         files = [{"path": f["path"], "lines": list(f["lines"])} for f in changes.get("files") or []]
-        return files, "real", False, "来自实验 Agent 实际工具调用记录；按片段编号，不代表源码行号"
+        return files, "real", False, "来自执行者 Agent 实际工具调用记录；按片段编号，不代表源码行号"
     if exp.env_id:
-        return [], "real", False, "真实实验未记录到工作区 Agent 的改动明细；按片段编号，不代表源码行号"
+        return [], "real", False, "真实实验未记录到执行者 Agent 的改动明细；按片段编号，不代表源码行号"
     files = _parse_diff_lines(DIRS[goal.project.domain][exp.kind]["diff"])
     return files, "sim", True, "模拟模板 diff（非真实改动）；按片段编号，不代表源码行号"
 

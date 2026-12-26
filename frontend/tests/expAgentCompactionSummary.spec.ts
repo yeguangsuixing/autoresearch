@@ -191,7 +191,7 @@ describe('ExperimentAgentDialog 压缩摘要', () => {
     const wrapper = await mountDialogReady([
       { seq: 1, type: 'user', content: '请检查训练日志', status: 'sent' },
       { seq: 2, type: 'compaction', content: '较早的 6 条消息已压缩为摘要', meta: { summary: SUMMARY } },
-      { seq: 3, type: 'status', content: '实验 Agent 已结束：训练完成' },
+      { seq: 3, type: 'status', content: '执行者 Agent 已结束：训练完成' },
     ])
     // 该短语只存在于摘要中，不存在于 content
     await typeAndSearch(wrapper, '学习率过高')

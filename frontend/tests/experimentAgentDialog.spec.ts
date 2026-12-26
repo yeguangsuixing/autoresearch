@@ -140,7 +140,7 @@ describe('ExperimentAgentDialog 时间线', () => {
     expect(userEvent.text()).toContain('我')
     expect(userEvent.text()).toContain('检查一下工作目录')
     const assistantEvent = wrapper.find('[data-testid="exp-agent-event"][data-type="assistant"]')
-    expect(assistantEvent.text()).toContain('◉ 实验 Agent')
+    expect(assistantEvent.text()).toContain('◉ 执行者 Agent')
     expect(assistantEvent.find('.bubble strong').text()).toBe('好的')
     expect(assistantEvent.text()).toContain('先列出文件')
   })
@@ -176,7 +176,7 @@ describe('ExperimentAgentDialog 时间线', () => {
             meta: { before_tokens: 24000, after_tokens: 8000, kept: 4, folded: 6 },
           },
           { seq: 2, type: 'error', content: '模型请求超时' },
-          { seq: 3, type: 'status', content: '实验 Agent 已结束：训练完成' },
+          { seq: 3, type: 'status', content: '执行者 Agent 已结束：训练完成' },
         ],
       }),
     )
@@ -192,7 +192,7 @@ describe('ExperimentAgentDialog 时间线', () => {
     expect(err.text()).toBe('模型请求超时')
 
     const statusEvent = wrapper.find('[data-testid="exp-agent-status-event"]')
-    expect(statusEvent.text()).toBe('实验 Agent 已结束：训练完成')
+    expect(statusEvent.text()).toBe('执行者 Agent 已结束：训练完成')
 
     expect(wrapper.findAll('[data-testid="exp-agent-event"]').length).toBe(3)
   })
@@ -223,7 +223,7 @@ describe('ExperimentAgentDialog 时间线', () => {
       {
         seq: 4,
         type: 'status',
-        content: '实验 Agent 已结束：训练完成',
+        content: '执行者 Agent 已结束：训练完成',
         ts: '2026-12-24T00:10:04+08:00',
       },
     ]
@@ -236,7 +236,7 @@ describe('ExperimentAgentDialog 时间线', () => {
       '模型首次返回空内容',
       '空内容重试第 1/2 次：开始',
       '空内容重试第 1/2 次：成功',
-      '实验 Agent 已结束：训练完成',
+      '执行者 Agent 已结束：训练完成',
     ])
 
     const times = statusEvents.map((ev) => ev.find('[data-testid="exp-agent-event-time"]').text())
@@ -316,18 +316,18 @@ describe('ExperimentAgentDialog 摘要展示去重', () => {
         summary: summaryMd,
         events: [
           { seq: 1, type: 'assistant', content: summaryMd },
-          { seq: 2, type: 'status', content: '实验 Agent 已完成', meta: { kind: 'done' } },
+          { seq: 2, type: 'status', content: '执行者 Agent 已完成', meta: { kind: 'done' } },
           { seq: 3, type: 'status', content: '模型首次返回空内容' },
         ],
       }),
     )
     const statusLines = wrapper.findAll('[data-testid="exp-agent-status-event"]')
-    expect(statusLines.map((n) => n.text())).toEqual(['实验 Agent 已完成', '模型首次返回空内容'])
+    expect(statusLines.map((n) => n.text())).toEqual(['执行者 Agent 已完成', '模型首次返回空内容'])
     expect(statusLines[0].classes()).toContain('exp-agent-status-line')
     const events = wrapper.findAll('[data-testid="exp-agent-event"]')
     expect(events).toHaveLength(3)
     expect(events.map((e) => e.attributes('data-type'))).toEqual(['assistant', 'status', 'status'])
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-5')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent · EXP-5')
   })
 })
 
@@ -336,7 +336,7 @@ describe('ExperimentAgentDialog 头部与状态', () => {
     const wrapper = await mountDialogReady(
       makeTrace({ status: 'running', active: true, events: [] }),
     )
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-5')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent · EXP-5')
     const status = wrapper.find('[data-testid="exp-agent-status"]')
     expect(status.text()).toBe('运行中')
     expect(status.classes()).toContain('run')
@@ -404,9 +404,9 @@ describe('ExperimentAgentDialog 头部与状态', () => {
     expect(plain.find('[data-testid="exp-agent-context-calc"]').exists()).toBe(false)
   })
 
-  it('无 serial 时标题为「实验 Agent」，done / error 状态标签正确', async () => {
+  it('无 serial 时标题为「执行者 Agent」，done / error 状态标签正确', async () => {
     const w1 = await mountDialogReady(makeTrace({ status: 'done', events: [] }), { serial: null })
-    expect(w1.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent')
+    expect(w1.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent')
     expect(w1.find('[data-testid="exp-agent-status"]').text()).toBe('已完成')
 
     const w2 = await mountDialogReady(makeTrace({ status: 'error', error: '训练进程异常退出', events: [] }))
@@ -444,7 +444,7 @@ describe('ExperimentAgentDialog 头部与状态', () => {
     resolveNew(makeTrace({ experiment_id: 2, serial: 2, events: [{ seq: 1, type: 'status', content: 'EXP2 状态' }] }))
     await flushPromises()
     expect(wrapper.text()).toContain('EXP2 状态')
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-2')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent · EXP-2')
 
     resolveOld(makeTrace({ experiment_id: 1, serial: 1, events: [{ seq: 1, type: 'status', content: 'EXP1 状态' }] }))
     await flushPromises()
@@ -492,14 +492,14 @@ describe('ExperimentAgentDialog 发送消息', () => {
   it('发送失败（409）显示行内错误并保留输入', async () => {
     const trace = makeTrace({ status: 'running', active: true, events: [] })
     vi.mocked(api.get).mockResolvedValue(trace)
-    vi.mocked(api.post).mockRejectedValue(new Error('实验 Agent 未在运行，无法发送消息'))
+    vi.mocked(api.post).mockRejectedValue(new Error('执行者 Agent 未在运行，无法发送消息'))
     const wrapper = await mountDialogReady(trace)
     const input = wrapper.find('[data-testid="exp-agent-input"]')
     await input.setValue('稍后再试')
     await wrapper.find('[data-testid="exp-agent-send"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="exp-agent-send-error"]').text()).toBe('实验 Agent 未在运行，无法发送消息')
+    expect(wrapper.find('[data-testid="exp-agent-send-error"]').text()).toBe('执行者 Agent 未在运行，无法发送消息')
     expect((input.element as HTMLTextAreaElement).value).toBe('稍后再试')
     expect(api.get).toHaveBeenCalledTimes(1)
   })
@@ -654,7 +654,7 @@ describe('ExperimentAgentDialog 事件时间与工具耗时', () => {
 describe('ExperimentAgentDialog 运行信息', () => {
   function richTrace(overrides: Partial<ExperimentAgentTrace> = {}): ExperimentAgentTrace {
     return makeTrace({
-      system_prompt: '你是实验 Agent。\n请谨慎执行命令。',
+      system_prompt: '你是执行者 Agent。\n请谨慎执行命令。',
       user_prompt: '请帮我训练模型',
       tools: [
         { name: 'run_bash', description: '执行 shell 命令', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
@@ -705,7 +705,7 @@ describe('ExperimentAgentDialog 运行信息', () => {
     expect(rounds).toContain('7')
 
     const prompt = panel.find('[data-testid="exp-agent-system-prompt"]')
-    expect(prompt.text()).toContain('你是实验 Agent')
+    expect(prompt.text()).toContain('你是执行者 Agent')
     expect(panel.find('[data-testid="exp-agent-user-prompt"]').text()).toBe('请帮我训练模型')
 
     // 工具清单默认只显示数量与名字预览，点按钮才展开
@@ -744,7 +744,7 @@ describe('ExperimentAgentDialog 运行信息', () => {
     const section = wrapper.find('[data-testid="exp-agent-info-tools"]')
     expect(section.exists()).toBe(true)
     expect(section.text()).toContain('可用工具（2）')
-    expect(wrapper.find('[data-testid="exp-agent-tools-source"]').text()).toContain('当前实验 Agent 可调用的工具')
+    expect(wrapper.find('[data-testid="exp-agent-tools-source"]').text()).toContain('当前执行者 Agent 可调用的工具')
 
     await wrapper.find('[data-testid="exp-agent-tools-toggle"]').trigger('click')
     const items = wrapper.findAll('[data-testid="exp-agent-tool-item"]')
@@ -847,7 +847,7 @@ describe('ExperimentAgentDialog 运行信息', () => {
 })
 
 describe('ReportDrawer 入口', () => {
-  it('报告头部按钮打开实验 Agent 过程对话框并传入当前实验', async () => {
+  it('报告头部按钮打开执行者 Agent 过程对话框并传入当前实验', async () => {
     const report: any = {
       mode: 'sim',
       experiment: { id: 123, kind_name: '训练', warm: false },
@@ -896,7 +896,7 @@ describe('ReportDrawer 入口', () => {
     await flushPromises()
     expect(api.get).toHaveBeenCalledWith('/experiments/123/agent-trace')
     expect(wrapper.find('[data-testid="exp-agent-dialog"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-5')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent · EXP-5')
     expect(wrapper.text()).toContain('Agent 已结束')
   })
 
@@ -984,7 +984,7 @@ describe('ExperimentAgentDialog 任务书快照', () => {
     {
       key: 'role',
       label: '角色模板',
-      note: '「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改',
+      note: '「协调者 → 执行者 Agent」场景模板，可在 Agent 设置中修改',
       text: '你是协调者指定的实验执行者。',
     },
     {
@@ -1020,7 +1020,7 @@ describe('ExperimentAgentDialog 任务书快照', () => {
     expect(systemSec.text()).toContain('System Prompt')
     expect(systemSec.text()).toContain('个人 Agent 设置中的全局系统规则')
     expect(roleSec.text()).toContain('角色模板')
-    expect(roleSec.text()).toContain('「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改')
+    expect(roleSec.text()).toContain('「协调者 → 执行者 Agent」场景模板，可在 Agent 设置中修改')
     expect(ctxSec.text()).toContain('上下文（仅作数据）')
     expect(ctxSec.text()).toContain('派发时冻结的目标、项目与实验上下文')
     expect(systemSec.find('[data-testid="exp-agent-prompt-system"]').text()).toBe('你是研究助手。')

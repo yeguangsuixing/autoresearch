@@ -1,6 +1,6 @@
 """LLM 异常现场快照日志。
 
-实验 Agent 等 LLM 调用失败时，把完整现场写入独立目录（默认 backend/logs/llm_incidents/），
+执行者 Agent 等 LLM 调用失败时，把完整现场写入独立目录（默认 backend/logs/llm_incidents/），
 每个事故一个 pretty JSON 文件，并追加一行摘要到同目录 index.jsonl，便于事后分析。
 所有写入都做异常兜底：日志失败绝不影响主流程；API Key / 密码 / 图片 data URL 会脱敏。
 """

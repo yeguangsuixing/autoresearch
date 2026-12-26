@@ -1,4 +1,4 @@
-/** 工具名称与图标：协调者、模型训练专家、实验 Agent 共用同一套中文名。 */
+/** 工具名称与图标：协调者、模型训练专家、执行者 Agent 共用同一套中文名。 */
 const TOOL_LABELS: Record<string, string> = {
   // 实验与槽位
   start_experiment: '立即派发实验',

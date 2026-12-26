@@ -1,4 +1,4 @@
-"""草稿 Agent 运行环境工具、草稿绑定/确认、远端实验工作区 Agent 与远端实验回报测试。
+"""草稿 Agent 运行环境工具、草稿绑定/确认、远端执行者 Agent 与远端实验回报测试。
 
 全部走真实 FastAPI 路由 + 假 LLM（``httpx.MockTransport``）与 monkeypatch 的 ``remote_ssh`` 层，
 不访问真实 SSH / 外网。
@@ -780,7 +780,7 @@ def test_modify_draft_env_only_change_confirmed_and_untouched_env_preserved(clie
         assert db.get(Project, pid).env_id == env_b_id
 
 
-# ---------------------------------------------------------------- 实验工作区 Agent（真实模式）
+# ---------------------------------------------------------------- 执行者 Agent（真实模式）
 def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_llm, fake_remote):
     configure_agent(client, h_admin1)
     project = create_project(client, h_admin1, name="远端工作区项目")
@@ -903,7 +903,7 @@ def test_experiment_workspace_agent_remote_mode(client, h_admin1, app, install_l
     assert lines[-1] == "python orbit_metrics.py"
 
 
-# ---------------------------------------------------------------- 实验 Agent：工具描述与未配置环境
+# ---------------------------------------------------------------- 执行者 Agent：工具描述与未配置环境
 def test_workspace_tools_remote_descriptions_and_rules():
     from app.services import agent as agent_svc
 

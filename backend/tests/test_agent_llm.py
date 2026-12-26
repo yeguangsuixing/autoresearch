@@ -480,7 +480,7 @@ def test_goal_agent_plan_and_dispatch_uses_plan(client, h_admin1, h_member1, h_a
     req = seen[0]
     assert req["model"] == "deepseek-ai/DeepSeek-V3"
     assert req["messages"][0]["role"] == "system" and "你是测试公共规则" in req["messages"][0]["content"]
-    assert "【协调者 → 实验 Agent】" in req["messages"][1]["content"]
+    assert "【协调者 → 执行者 Agent】" in req["messages"][1]["content"]
     assert "几何增强" in req["messages"][1]["content"]
     assert req["response_format"] == {"type": "json_object"}
 
@@ -1294,8 +1294,8 @@ def test_dispatch_uses_coordinator_llm_and_falls_back(client, h_admin1, app, ins
         assert "通道剪枝：对第一层卷积剪掉 20% 通道" in live[0]["prompt_snapshot"]
         assert "假设：剪枝后延迟下降" in live[0]["prompt_snapshot"]
         assert "协调者指派「通道剪枝」" in detail["log"][0]
-        assert "可选方向" in seen[0] and "几何增强" in seen[0] and "【协调者 → 实验 Agent】" in seen[0]
-        # 派发后会创建实验工作目录并调用实验 Agent 在工作目录中实现改动
+        assert "可选方向" in seen[0] and "几何增强" in seen[0] and "【协调者 → 执行者 Agent】" in seen[0]
+        # 派发后会创建实验工作目录并调用执行者 Agent 在工作目录中实现改动
         ws_prompt = next(p for p in seen if "你在实验工作目录中工作" in p)
         assert "实验工作目录（唯一可写）" in ws_prompt and "训练工程目录（只读参考）" in ws_prompt
         assert live[0]["workspace"] and Path(live[0]["workspace"]).is_dir()
@@ -1392,7 +1392,7 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             run = db.scalars(select(AgentRun).where(AgentRun.kind == "experiment").order_by(AgentRun.id.desc())).first()
             assert run.status == "ok" and run.result["serial"] == 1 and run.result["status"] == exp.result
         detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
-        assert any(line.startswith("实验 Agent 回报 #1（orbit-demo）") for line in detail["log"])
+        assert any(line.startswith("执行者 Agent 回报 #1（orbit-demo）") for line in detail["log"])
 
         # 第二次实验：回报模型失败 → 报告仍在，但不生成 agent 章节，也不降级为模板经验；知识库与日志写明失败原因
         state = {"report": False}
@@ -1430,12 +1430,12 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
         assert report2["experiment"]["result"] == exp2_result
         with app.state.session_factory() as db:
             entry2 = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.goal_id == g["id"], KnowledgeEntry.experiment_id == exp2_id)).first()
-            assert entry2 is not None and entry2.content.startswith("实验 Agent 回报失败（orbit-demo）")
+            assert entry2 is not None and entry2.content.startswith("执行者 Agent 回报失败（orbit-demo）")
             assert "report model down" in entry2.content
             failed = db.scalars(select(AgentRun).where(AgentRun.kind == "experiment", AgentRun.status == "error").order_by(AgentRun.id.desc())).first()
             assert failed is not None and "report model down" in failed.error
         detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
-        assert any(line.startswith("实验 Agent 回报失败 #2（orbit-demo）") and "report model down" in line for line in detail["log"])
+        assert any(line.startswith("执行者 Agent 回报失败 #2（orbit-demo）") and "report model down" in line for line in detail["log"])
     finally:
         app.state.settings.llm_agents_enabled = False
 
@@ -1619,7 +1619,7 @@ def test_tool_round_limit_configurable(client, h_admin1, app, install_llm, enabl
 
 
 def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app, install_llm, tmp_path):
-    """每个实验由平台创建独立工作目录：从训练工程目录复制轻量代码/配置（只读参考）；未绑定运行环境时实验 Agent 工具全部拒绝且不改本机文件。"""
+    """每个实验由平台创建独立工作目录：从训练工程目录复制轻量代码/配置（只读参考）；未绑定运行环境时执行者 Agent 工具全部拒绝且不改本机文件。"""
     from app.models import AgentRun, Experiment
     from app.services.goals import run_tick
 
@@ -1686,7 +1686,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         manifest = (ws / "EXPERIMENT.md").read_text(encoding="utf-8")
         assert "工作目录项目" in manifest and "通道剪枝" in manifest and "对第一层卷积剪掉 20% 通道" in manifest
         assert str(train_dir.resolve()) in manifest and "复制了 3 个文本/代码文件" in manifest and "跳过了 1 个超过" in manifest
-        # 未绑定运行环境：实验 Agent 不读取/修改平台本机文件，工具全部拒绝并提示先配置环境
+        # 未绑定运行环境：执行者 Agent 不读取/修改平台本机文件，工具全部拒绝并提示先配置环境
         assert (ws / "config.yaml").read_text(encoding="utf-8") == "lr: 0.001\nbatch: 32\n"
         assert (train_dir / "config.yaml").read_text(encoding="utf-8") == "lr: 0.001\nbatch: 32\n"
         assert not (ws / "notes" / "plan.md").exists() and not (train_dir / "hack.py").exists()
@@ -1721,7 +1721,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         assert report["experiment"]["workspace_note"] == "当前尚未配置运行环境，未修改任何文件。"
         plan = next(s for s in report["sections"] if s["key"] == "plan")
         assert any(b["type"] == "p" and str(ws) in b["text"] for b in plan["blocks"])
-        assert any(b["type"] == "prompt" and b["title"] == "实验 Agent 在工作目录中的改动记录" for b in plan["blocks"])
+        assert any(b["type"] == "prompt" and b["title"] == "执行者 Agent 在工作目录中的改动记录" for b in plan["blocks"])
         run_sec = next(s for s in report["sections"] if s["key"] == "run")
         kv = next(b for b in run_sec["blocks"] if b["type"] == "kv")
         assert ["实验工作目录", str(ws)] in kv["rows"]

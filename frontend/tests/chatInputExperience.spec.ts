@@ -651,14 +651,14 @@ describe('对话输入：草稿本地保留', () => {
   it('ExperimentAgentDialog 草稿按实验 id 保存并恢复', async () => {
     const first = await mountExperimentDialog()
     const input = first.find('[data-testid="exp-agent-input"]')
-    await input.setValue('实验 Agent 草稿')
+    await input.setValue('执行者 Agent 草稿')
     await flushPromises()
-    expect(localStorage.getItem('orbit.inputDraft.experiment.123')).toBe('实验 Agent 草稿')
+    expect(localStorage.getItem('orbit.inputDraft.experiment.123')).toBe('执行者 Agent 草稿')
     first.unmount()
     wrappers.length = 0
 
     const second = await mountExperimentDialog()
-    expect((second.find('[data-testid="exp-agent-input"]').element as HTMLTextAreaElement).value).toBe('实验 Agent 草稿')
+    expect((second.find('[data-testid="exp-agent-input"]').element as HTMLTextAreaElement).value).toBe('执行者 Agent 草稿')
   })
 })
 

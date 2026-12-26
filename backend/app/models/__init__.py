@@ -344,7 +344,7 @@ class Experiment(Base):
     prev = Column(JSON, nullable=True)
     result = Column(String(30), nullable=True)
     note = Column(Text, default="")
-    # 该实验独立的工作目录（平台创建；实验 Agent 只在此目录内修改代码/配置）与 Agent 改动摘要
+    # 该实验独立的工作目录（平台创建；执行者 Agent 只在此目录内修改代码/配置）与 Agent 改动摘要
     workspace = Column(String(500), nullable=True)
     workspace_note = Column(Text, nullable=True)
     # 创建实验工作目录时的实际模式（overlay|worktree|copy|local）与复制统计
@@ -774,7 +774,7 @@ class AgentRun(Base):
 
 
 class ExperimentAgentSession(Base):
-    """实验工作区 Agent 的一次执行会话（每个实验一条），用于实时展示执行过程与上下文占用。"""
+    """执行者 Agent 的一次执行会话（每个实验一条），用于实时展示执行过程与上下文占用。"""
 
     __tablename__ = "experiment_agent_sessions"
     id = Column(Integer, primary_key=True)
@@ -797,7 +797,7 @@ class ExperimentAgentSession(Base):
 
 
 class ExperimentAgentEvent(Base):
-    """实验工作区 Agent 执行过程中的事件流（seq 从 1 递增；独立短事务写入，前端轮询实时可见）。"""
+    """执行者 Agent 执行过程中的事件流（seq 从 1 递增；独立短事务写入，前端轮询实时可见）。"""
 
     __tablename__ = "experiment_agent_events"
     __table_args__ = (UniqueConstraint("experiment_id", "seq", name="uq_exp_agent_event_seq"),)

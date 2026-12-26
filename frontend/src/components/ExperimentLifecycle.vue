@@ -64,7 +64,7 @@ interface LifecycleStep extends StepDef {
 const STEPS: StepDef[] = [
   { key: 'dispatch', title: '派发创建', desc: '协调者 / 平台指派方向并创建实验' },
   { key: 'workspace', title: '准备工作区', desc: '创建独立实验工作目录并写入清单' },
-  { key: 'agent', title: 'Agent 改代码', desc: '实验 Agent 在工作目录落地改动' },
+  { key: 'agent', title: 'Agent 改代码', desc: '执行者 Agent 在工作目录落地改动' },
   { key: 'submit', title: '提交训练', desc: '生成任务书并提交训练任务' },
   { key: 'training', title: '训练运行', desc: '远端训练 / 模拟推进' },
   { key: 'metrics', title: '指标评测', desc: '采集指标、测试集评测与最佳判定' },

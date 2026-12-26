@@ -67,7 +67,7 @@ function makeTrace(overrides: Partial<ExperimentAgentTrace> = {}): ExperimentAge
 function exportResult(overrides: Record<string, any> = {}): any {
   return {
     filename: 'experiment-123-agent-export.md',
-    content: '# 实验 Agent 记录\n\n- 用户: 开始实验',
+    content: '# 执行者 Agent 记录\n\n- 用户: 开始实验',
     format: 'markdown',
     message_count: 2,
     ...overrides,
@@ -178,7 +178,7 @@ describe('ExperimentAgentDialog 导出 Markdown', () => {
     expect(clickedDownload).toEqual(['experiment-123-agent-export.md'])
     const blob = createObjectURLSpy.mock.calls[0][0] as Blob
     expect(blob.type).toBe('text/markdown;charset=utf-8')
-    expect(await readBlob(blob)).toBe('# 实验 Agent 记录\n\n- 用户: 开始实验')
+    expect(await readBlob(blob)).toBe('# 执行者 Agent 记录\n\n- 用户: 开始实验')
     expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:exp-agent-export-1')
     expect(ElMessage.success).toHaveBeenCalledWith('已导出对话')
     expect(wrapper.find('[data-testid="exp-agent-export-error"]').exists()).toBe(false)

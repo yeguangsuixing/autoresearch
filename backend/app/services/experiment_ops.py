@@ -162,14 +162,14 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
         stages.append(
             _stage(
                 "agent",
-                "实验 Agent 执行",
+                "执行者 Agent 执行",
                 session.started_at,
                 session.finished_at,
                 status="done" if session.finished_at else "running",
             )
         )
     else:
-        stages.append(_stage("agent", "实验 Agent 执行", None, None, status="unknown", note="无 Agent 会话记录"))
+        stages.append(_stage("agent", "执行者 Agent 执行", None, None, status="unknown", note="无 Agent 会话记录"))
 
     if exp.remote_started_at:
         stages.append(

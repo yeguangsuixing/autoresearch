@@ -87,7 +87,7 @@ class StopBody(BaseModel):
 
 
 class SimpleStopBody(BaseModel):
-    """草稿 / 模型训练专家 / 实验 Agent 的停止请求：可选原因，空 body 也可调用。"""
+    """草稿 / 模型训练专家 / 执行者 Agent 的停止请求：可选原因，空 body 也可调用。"""
 
     reason: str | None = None
     reason_code: str | None = None
@@ -3292,7 +3292,7 @@ def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Sess
 def get_experiment_agent_trace(
     exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
-    """实验工作区 Agent 执行过程 trace（权限口径与 GET /experiments/{exp_id} 一致）。"""
+    """执行者 Agent 执行过程 trace（权限口径与 GET /experiments/{exp_id} 一致）。"""
     from app.services import experiment_trace
 
     goal, exp = _get_exp(db, user, exp_id)
@@ -3308,7 +3308,7 @@ def get_experiment_agent_llm_requests(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """查询实验 Agent 的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+    """查询执行者 Agent 的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
 
     权限口径与 GET /experiments/{exp_id}/agent-trace 一致（他人实验返回 404）。
     - kind 指定时按类型返回该实验全部日志（如 compaction）；
@@ -3328,7 +3328,7 @@ def get_experiment_agent_export(
     exp_id: int, request: Request, format: str = "markdown",
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """导出实验工作区 Agent 执行记录为 Markdown（权限口径与 GET /experiments/{exp_id} 一致）。"""
+    """导出执行者 Agent 执行记录为 Markdown（权限口径与 GET /experiments/{exp_id} 一致）。"""
     from app.services import chat_export
 
     goal, exp = _get_exp(db, user, exp_id)
@@ -3350,7 +3350,7 @@ def get_experiment_ops(exp_id: int, request: Request, user: User = Depends(get_c
 def post_experiment_agent_message(
     exp_id: int, body: ExperimentAgentMessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
-    """运行中的实验 Agent 发送补充消息（入队，由 Agent 循环在下一轮注入）。"""
+    """运行中的执行者 Agent 发送补充消息（入队，由 Agent 循环在下一轮注入）。"""
     from app.services import experiment_trace
 
     goal, exp = _get_exp(db, user, exp_id)
@@ -3366,7 +3366,7 @@ def stop_experiment_agent(
     exp_id: int, body: SimpleStopBody | None = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """请求停止运行中的实验 Agent（协作式：在当前流式片段 / 工具轮次之间检查取消标记）。
+    """请求停止运行中的执行者 Agent（协作式：在当前流式片段 / 工具轮次之间检查取消标记）。
 
     幂等：会话未运行时返回 200 + active=false。停止后落 ``status=stopped`` 状态事件与会话状态，
     已产生的正文 / 工具结果保留；队列里尚未发送的补充消息标记为 expired（不再自动继续）。
@@ -3419,7 +3419,7 @@ def cancel_experiment_agent_message(
         if status:
             detail = f"{detail}（当前状态：{status}）"
         raise HTTPException(status_code=409, detail=detail)
-    raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无需撤回")
+    raise HTTPException(status_code=409, detail="执行者 Agent 未在运行，无需撤回")
 
 
 @router.post("/experiments/{exp_id}/agent-messages/{seq}/edit-resend")
@@ -3427,7 +3427,7 @@ def edit_resend_experiment_agent_message(
     exp_id: int, seq: int, body: ExperimentAgentMessageBody, request: Request,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """编辑最后一条用户消息并重新运行实验 Agent：更新内容、删除其后的旧事件与旧日志后重发。"""
+    """编辑最后一条用户消息并重新运行执行者 Agent：更新内容、删除其后的旧事件与旧日志后重发。"""
     from app.services import experiment_trace
 
     goal, exp = _get_exp(db, user, exp_id)
@@ -3459,13 +3459,13 @@ def edit_resend_experiment_agent_message(
 def request_experiment_agent_compact(
     exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
-    """手动请求压缩运行中实验 Agent 的上下文（下一轮模型请求前执行）。"""
+    """手动请求压缩运行中执行者 Agent 的上下文（下一轮模型请求前执行）。"""
     from app.services import experiment_trace
 
     goal, exp = _get_exp(db, user, exp_id)
     seq = experiment_trace.request_compact(db, exp.id)
     if seq is None:
-        raise HTTPException(status_code=409, detail="实验 Agent 未在运行，无法手动压缩")
+        raise HTTPException(status_code=409, detail="执行者 Agent 未在运行，无法手动压缩")
     return {"ok": True, "queued": True, "seq": seq}
 
 

@@ -444,7 +444,7 @@ describe('对话渲染层：长消息折叠', () => {
   })
 })
 
-describe('对话渲染层：实验 Agent 对话', () => {
+describe('对话渲染层：执行者 Agent 对话', () => {
   it('用户与助手事件都提供复制按钮，点击复制纯文本正文', async () => {
     const writeText = mockClipboard()
     const wrapper = await mountExperiment(
@@ -465,7 +465,7 @@ describe('对话渲染层：实验 Agent 对话', () => {
     expect(writeText.mock.calls[0][0]).not.toContain('<p>')
   })
 
-  it('实验 Agent 长回复默认折叠，点击后可展开', async () => {
+  it('执行者 Agent 长回复默认折叠，点击后可展开', async () => {
     const wrapper = await mountExperiment(
       makeTrace({ events: [{ seq: 1, type: 'assistant', content: LONG_TEXT }] }),
     )

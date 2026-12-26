@@ -80,7 +80,7 @@ def test_prompt_templates_save_reset_preview(client, h_admin1):
     data = r.json()
     assert len(data["templates"]) == 4
     assert len(data["defaults"]) == 4
-    assert data["roles"] == ["新建项目", "修改项目", "协调者 → 实验 Agent", "协调者对话"]
+    assert data["roles"] == ["新建项目", "修改项目", "协调者 → 执行者 Agent", "协调者对话"]
     custom = ["新项目模板X", "改项目模板X", "派发模板X", "协调者对话模板X"]
     r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": custom})
     assert r.status_code == 200 and r.json()["templates"] == custom
@@ -92,17 +92,37 @@ def test_prompt_templates_save_reset_preview(client, h_admin1):
     assert r.status_code == 200
     assert r.json()["templates"][0] == data["defaults"][0]
     assert r.json()["templates"][1] == "改项目模板X"
-    # 已删除「新建目标」模板：旧编号 2 现在是「协调者 → 实验 Agent」，4 越界
+    # 已删除「新建目标」模板：旧编号 2 现在是「协调者 → 执行者 Agent」，4 越界
     r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 2, "template": "预览派发模板", "system_prompt": "系统规则"})
     assert r.status_code == 200
     preview = r.json()["preview"]
-    assert "系统规则" in preview and "【协调者 → 实验 Agent】" in preview and "预览派发模板" in preview
+    assert "系统规则" in preview and "【协调者 → 执行者 Agent】" in preview and "预览派发模板" in preview
     r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 3, "template": "预览对话模板", "system_prompt": "系统规则"})
     assert r.status_code == 200 and "【协调者对话】" in r.json()["preview"] and "预览对话模板" in r.json()["preview"]
     r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 4, "template": "x", "system_prompt": "系统规则"})
     assert r.status_code == 422
     r = client.post("/api/v1/me/prompts/4/reset", headers=h_admin1)
     assert r.status_code == 422
+
+
+def test_legacy_executor_default_template_auto_upgrades(client, h_admin1, app):
+    """仍等于旧默认（含「实验工作区 Agent（实验执行者）」）的执行者模板会自动升级为新的「执行者 Agent」默认值。"""
+    from app.models import PromptTemplate, User
+    from app.services import prompts
+
+    r = client.get("/api/v1/me/prompts", headers=h_admin1)
+    assert r.status_code == 200
+    assert "执行者 Agent" in r.json()["defaults"][2]
+    with app.state.session_factory() as db:
+        user = db.scalar(select(User).where(User.email == "admin1@test.local"))
+        row = db.scalar(select(PromptTemplate).where(PromptTemplate.user_id == user.id, PromptTemplate.role == 2))
+        row.content = prompts._LEGACY_EXECUTOR_DEFAULT
+        db.commit()
+    r = client.get("/api/v1/me/prompts", headers=h_admin1)
+    assert r.status_code == 200
+    tpl = r.json()["templates"][2]
+    assert tpl == r.json()["defaults"][2]
+    assert "你的角色是「执行者 Agent」" in tpl and "实验工作区 Agent" not in tpl
 
 
 def test_create_project_via_chat_and_visibility(client, h_admin1, h_member1, h_admin2, h_platform, app):

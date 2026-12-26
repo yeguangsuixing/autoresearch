@@ -1,4 +1,4 @@
-﻿"""实验 Agent 任务书快照：分段解析、降级原文与 trace 字段暴露。"""
+﻿"""执行者 Agent 任务书快照：分段解析、降级原文与 trace 字段暴露。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from tests.test_experiment_agent_export import _create_exp
 def _standard_task() -> str:
     return assemble(
         "你是研究助手。\n记录实验并区分实测与假设。",
-        3,
+        2,
         "你是协调者指定的实验执行者。依据任务书提出可检验假设。",
         {
             "项目": "视觉项目", "目标": "提升 mAP", "指标": [88.0, None, None],
@@ -38,12 +38,22 @@ def test_parse_standard_task_splits_three_sections():
     assert sections[0]["text"] == "你是研究助手。\n记录实验并区分实测与假设。"
     assert sections[0]["note"] == "个人 Agent 设置中的全局系统规则"
     assert sections[1]["text"].startswith("你是协调者指定的实验执行者")
-    assert "【协调者 → 实验 Agent】" not in sections[1]["text"]
-    assert "「协调者 → 实验 Agent」" in sections[1]["note"]
+    assert "【协调者 → 执行者 Agent】" not in sections[1]["text"]
+    assert "「协调者 → 执行者 Agent」" in sections[1]["note"]
     ctx = sections[2]["context"]
     assert isinstance(ctx, dict) and ctx["方向"] == "增强数据增广"
     assert json.loads(sections[2]["text"]) == ctx
     assert sections[2]["note"] == "派发时冻结的目标、项目与实验上下文"
+
+
+def test_parse_legacy_role_marker_still_splits_sections():
+    """改名前的任务书标记（【协调者 → 实验 Agent】）在历史 prompt_snapshot 中仍能正确分段。"""
+    text = "SYS\n【协调者 → 实验 Agent】\nROLE\n上下文（仅作数据）\n{\"方向\": \"增强数据增广\"}"
+    sections = parse_prompt_snapshot(text)
+    assert [s["key"] for s in sections] == ["system", "role", "context"]
+    assert sections[0]["text"] == "SYS" and sections[1]["text"] == "ROLE"
+    assert "「协调者 → 执行者 Agent」" in sections[1]["note"]
+    assert sections[2]["context"]["方向"] == "增强数据增广"
 
 
 def test_parse_missing_marker_falls_back_to_raw():
@@ -56,7 +66,7 @@ def test_parse_missing_marker_falls_back_to_raw():
 
 
 def test_parse_bad_json_falls_back_to_raw_and_keeps_text():
-    text = "SYS\n【协调者 → 实验 Agent】\nROLE\n上下文（仅作数据）\n{不是合法 JSON"
+    text = "SYS\n【协调者 → 执行者 Agent】\nROLE\n上下文（仅作数据）\n{不是合法 JSON"
     sections = parse_prompt_snapshot(text)
     assert len(sections) == 1
     assert sections[0]["key"] == "raw"

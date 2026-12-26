@@ -1,4 +1,4 @@
-"""实验异步准备：start_experiment 只创建「准备中」实验并立即返回，工作区 / 实验 Agent / 提交在后台完成。
+"""实验异步准备：start_experiment 只创建「准备中」实验并立即返回，工作区 / 执行者 Agent / 提交在后台完成。
 
 状态机（Experiment.launch_state）：
 - preparing：已创建，后台准备中（state=running，占住槽位，不会被重复派发）
@@ -6,7 +6,7 @@
 - sim：模拟模式已开始推进
 - aborted：准备放弃 / 失败（state=interrupted、result=中断），训练未提交
 
-平台默认：实验 Agent 崩溃、未给出决定或超过轮次 → 不提交训练，按准备失败收口并通知协调者。
+平台默认：执行者 Agent 崩溃、未给出决定或超过轮次 → 不提交训练，按准备失败收口并通知协调者。
 每个步骤都用独立短事务，不长时间持有 goal_lock 或数据库事务，也不在锁内跑模型 / SSH。
 """
 from __future__ import annotations
@@ -144,7 +144,7 @@ def _after_submit(session_factory, experiment_id: int, *, real: bool, note: str 
         else:
             text = f"【准备完成】实验 #{exp.serial} 已开始模拟推进（准备阶段改动已落地）"
         if note:
-            text += f"。实验 Agent 备注：{note[:160]}"
+            text += f"。执行者 Agent 备注：{note[:160]}"
         db.add(CoordinatorNotice(goal_id=goal.id, firm_id=goal.firm_id, state="排队中", text=text))
         ops_svc.record_event(
             db, category="dispatch", action=PREPARE_ACTION, status="success", actor="system",
@@ -187,7 +187,7 @@ def _prepare(session_factory, experiment_id: int, idea: dict, settings, transpor
                    stage="workspace")
             return
 
-        # 2) 实验 Agent 在实验工作目录里改代码，并决定提交 / 放弃
+        # 2) 执行者 Agent 在实验工作目录里改代码，并决定提交 / 放弃
         decision = "submit"
         note = ""
         reason = ""
@@ -200,9 +200,9 @@ def _prepare(session_factory, experiment_id: int, idea: dict, settings, transpor
             except Exception:  # noqa: BLE001 配置判断失败按未启用处理
                 ready = False
             if not ready:
-                # 未启用实验 Agent：保持原行为，按协调者方向直接提交（没有可决策的 Agent）
+                # 未启用执行者 Agent：保持原行为，按协调者方向直接提交（没有可决策的 Agent）
                 db.rollback()
-                sim._goal_log_insert(goal, f"#{serial} 实验 Agent 未启用，按协调者方向直接提交")
+                sim._goal_log_insert(goal, f"#{serial} 执行者 Agent 未启用，按协调者方向直接提交")
                 db.commit()
             else:
                 try:
@@ -212,17 +212,17 @@ def _prepare(session_factory, experiment_id: int, idea: dict, settings, transpor
                 except Exception as exc:  # noqa: BLE001 Agent 崩溃不提交训练
                     db.rollback()
                     _abort(session_factory, exp_id,
-                           f"实验 Agent 执行失败：{str(exc)[:200] or '未知错误'}", stage="agent")
+                           f"执行者 Agent 执行失败：{str(exc)[:200] or '未知错误'}", stage="agent")
                     return
                 if ws_run is not None and ws_run.status == "error":
                     err = (ws_run.error or "未知错误")[:200]
                     db.rollback()
-                    _abort(session_factory, exp_id, f"实验 Agent 执行失败：{err}", stage="agent")
+                    _abort(session_factory, exp_id, f"执行者 Agent 执行失败：{err}", stage="agent")
                     return
                 if not isinstance(ws_result, dict):
                     db.rollback()
                     _abort(session_factory, exp_id,
-                           "实验 Agent 未返回结果（平台默认不提交训练）", stage="agent")
+                           "执行者 Agent 未返回结果（平台默认不提交训练）", stage="agent")
                     return
                 decision = str(ws_result.get("decision") or "")
                 note = str(ws_result.get("note") or "").strip()[:600]
@@ -232,11 +232,11 @@ def _prepare(session_factory, experiment_id: int, idea: dict, settings, transpor
                     exp.workspace_note = summary
                 db.commit()
         if decision == "abort":
-            _abort(session_factory, exp_id, reason or "实验 Agent 决定放弃本次准备", stage="agent")
+            _abort(session_factory, exp_id, reason or "执行者 Agent 决定放弃本次准备", stage="agent")
             return
         if decision != "submit":
             _abort(session_factory, exp_id,
-                   "实验 Agent 未给出提交或放弃的决定（平台默认不提交训练）", stage="agent")
+                   "执行者 Agent 未给出提交或放弃的决定（平台默认不提交训练）", stage="agent")
             return
 
         status, guard_reason = _guard(session_factory, exp_id)

@@ -342,7 +342,7 @@ afterEach(() => {
 /* A. 停止按钮                                                         */
 /* ================================================================== */
 
-describe('A. 停止按钮（草稿 / 模型训练专家 / 实验 Agent）', () => {
+describe('A. 停止按钮（草稿 / 模型训练专家 / 执行者 Agent）', () => {
   it('草稿生成中显示 btn-stop-chat；点击调用 stop，按钮变「停止中…」禁用，done 后恢复', async () => {
     const { stream, emit } = streamCapture()
     vi.mocked(api.post).mockImplementation(((url: string) => {
@@ -454,7 +454,7 @@ describe('A. 停止按钮（草稿 / 模型训练专家 / 实验 Agent）', () =
     await flushPromises()
   })
 
-  it('实验 Agent 运行中显示 btn-stop-exp-agent；点击调 stopExperimentAgent，轮询到 stopped 后恢复', async () => {
+  it('执行者 Agent 运行中显示 btn-stop-exp-agent；点击调 stopExperimentAgent，轮询到 stopped 后恢复', async () => {
     vi.useFakeTimers()
     vi.mocked(stopExperimentAgent).mockResolvedValue({ ok: true, active: true, stopping: true } as any)
     const wrapper = await mountExperiment()
@@ -479,7 +479,7 @@ describe('A. 停止按钮（草稿 / 模型训练专家 / 实验 Agent）', () =
     expect(wrapper.find('[data-testid="btn-stop-exp-agent"]').exists()).toBe(false)
   })
 
-  it('实验 Agent 停止失败 toast 错误并恢复按钮；非运行中不显示停止按钮', async () => {
+  it('执行者 Agent 停止失败 toast 错误并恢复按钮；非运行中不显示停止按钮', async () => {
     const wrapper = await mountExperiment()
     vi.mocked(stopExperimentAgent).mockRejectedValue(errWithStatus(500, '停止失败原因'))
     await wrapper.find('[data-testid="btn-stop-exp-agent"]').trigger('click')
@@ -493,7 +493,7 @@ describe('A. 停止按钮（草稿 / 模型训练专家 / 实验 Agent）', () =
     expect(done.find('[data-testid="btn-stop-exp-agent"]').exists()).toBe(false)
   })
 
-  it('实验 Agent stop 返回 active=false 时提示「当前没有进行中的回合」', async () => {
+  it('执行者 Agent stop 返回 active=false 时提示「当前没有进行中的回合」', async () => {
     vi.mocked(stopExperimentAgent).mockResolvedValue({ ok: true, active: false } as any)
     const wrapper = await mountExperiment()
     await wrapper.find('[data-testid="btn-stop-exp-agent"]').trigger('click')
@@ -841,7 +841,7 @@ describe('C. 附件选择、上传与预览', () => {
     expect(releaseUploadBlobUrl).toHaveBeenCalledWith(expect.objectContaining({ id: 5 }))
   })
 
-  it('实验 Agent：历史 user 事件带 attachments 时渲染附件 chips 与缩略图', async () => {
+  it('执行者 Agent：历史 user 事件带 attachments 时渲染附件 chips 与缩略图', async () => {
     vi.mocked(resolveUploadBlobUrl).mockResolvedValue('blob:7')
     const wrapper = await mountExperiment(
       makeTrace({
@@ -858,7 +858,7 @@ describe('C. 附件选择、上传与预览', () => {
     expect(wrapper.find('[data-testid="chat-attachment-image"]').attributes('src')).toBe('blob:7')
   })
 
-  it('实验 Agent：发送消息时请求 body 含 attachments（支持仅附件消息）', async () => {
+  it('执行者 Agent：发送消息时请求 body 含 attachments（支持仅附件消息）', async () => {
     vi.mocked(uploadChatFile).mockResolvedValue(imageAtt(41, 'only-image.png'))
     const wrapper = await mountExperiment()
     await pickFiles(wrapper.find('[data-testid="exp-agent-attach-input"]'), [makeFile('only-image.png', 'image/png')])

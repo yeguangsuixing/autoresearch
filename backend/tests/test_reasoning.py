@@ -5,7 +5,7 @@
 - reasoning 不混入正文与工具调用；done 携带完整 reasoning；已输出 reasoning 后不重试
 - 项目草稿（draft_agent_turn）SSE reasoning 事件、落库与历史请求不带 reasoning 字段
 - 协调者（coordinator.stream_chat）与模型训练专家（research_director_chat.stream_chat）同理
-- 实验工作区 Agent trace 的 reasoning 事件写入、查询与轮次统计
+- 执行者 Agent trace 的 reasoning 事件写入、查询与轮次统计
 - 旧库自动补 reasoning 列
 """
 
@@ -376,7 +376,7 @@ def test_director_streams_and_persists_reasoning(client, h_admin1, app):
                 assert "reasoning" not in m
 
 
-# ---------------------------------------------------------------- 5) 实验 Agent trace
+# ---------------------------------------------------------------- 5) 执行者 Agent trace
 def test_experiment_trace_records_reasoning_per_round(client, h_admin1, app, tmp_path):
     from app.models import Experiment, Goal
     from app.services.agent import experiment_workspace_agent

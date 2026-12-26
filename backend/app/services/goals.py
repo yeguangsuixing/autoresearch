@@ -1156,7 +1156,7 @@ def _set_guidance(db: Session, user: User, goal_id: int, payload: dict) -> Goal:
     """快速保存约束限制：不获取 goal_lock，避免被调度线程的模型调用阻塞。
 
     guide 允许留空表示「不设置约束限制」：空串或纯空白按清除处理，写入空串而不是报错，
-    这样清除后协调者 / 实验 Agent 的 system prompt 不再带【约束限制（硬约束）】块。
+    这样清除后协调者 / 执行者 Agent 的 system prompt 不再带【约束限制（硬约束）】块。
     """
     goal = get_owned_goal(db, user, goal_id)
     if goal.state in ("已终止", "已修订", "已达成"):

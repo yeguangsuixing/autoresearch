@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 45.0
     llm_max_retries: int = 1
     llm_retry_backoff_seconds: float = 0.5
-    # 真实 Agent 角色调用：新建/修改项目对话、新建目标、协调者派发、实验 Agent 回报
+    # 真实 Agent 角色调用：新建/修改项目对话、新建目标、协调者派发、执行者 Agent 回报
     llm_agents_enabled: bool = True
     # 协调者摘要后台预生成：对话接近压缩阈值时先写摘要，下一次自动压缩直接复用（不阻塞对话）
     compact_precompute: bool = True

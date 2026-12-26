@@ -561,7 +561,7 @@ def run_rows(goal: Goal, exp: Experiment, params: dict | None = None) -> dict:
         ["模型产物", f"{root}/best.pt（{size:.1f} MB）· {root}/config.yaml"],
         ["资源消耗", f"CPU {cpu_h:.1f} 核时 · 峰值内存 {mem_p:.1f} GB · 磁盘产出 {disk_out:.0f} MB（含 {math.ceil(ep / 2)} 个 Checkpoint）"],
         ["存储保护", "best.pt 与当前最佳受保护；中间 checkpoint 超出保留数量后由存储管理器按策略回收"],
-        ["执行记录", f"实验 Agent-{exp.slot} · 独立工作目录与独立分支"],
+        ["执行记录", f"执行者 Agent-{exp.slot} · 独立工作目录与独立分支"],
     ]
     return {"root": root, "rows": rows}
 
@@ -1067,7 +1067,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if real and exp.remote_finished_at is None:
         exp.remote_finished_at = exp.finished_at
     exp.refs_list = compute_refs(goal, exp, exps)
-    # 实验 Agent（真实模型）在实验结束后写回报与经验；调用失败时记录错误（不降级为确定性模板经验）
+    # 执行者 Agent（真实模型）在实验结束后写回报与经验；调用失败时记录错误（不降级为确定性模板经验）
     report, report_run = None, None
     if settings is not None:
         from app.services.agent import experiment_agent_report
@@ -1080,9 +1080,9 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         session.flush()
     glog = list(goal.log or [])
     if report and report_run is not None:
-        glog.insert(0, f"实验 Agent 回报 #{exp.serial}（{report_run.model}）· {(report.get('report') or '')[:80]}")
+        glog.insert(0, f"执行者 Agent 回报 #{exp.serial}（{report_run.model}）· {(report.get('report') or '')[:80]}")
     elif report_error and report_run is not None:
-        glog.insert(0, f"实验 Agent 回报失败 #{exp.serial}（{report_run.model}）· {(report_run.error or '未知错误')[:160]}")
+        glog.insert(0, f"执行者 Agent 回报失败 #{exp.serial}（{report_run.model}）· {(report_run.error or '未知错误')[:160]}")
     glog.insert(0, f"#{exp.serial} 已总结 · {exp.note}")
     goal.log = glog
     lesson_type = "正向经验" if status == "刷新最佳" else ("工程 / 资源经验" if status == "失败" else "负向 / 边界经验")
@@ -1096,7 +1096,7 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         lesson_txt = report["lesson"]
     elif report_error and report_run is not None:
         # 不再退回模板经验：知识库条目如实写明模型回报失败及原因
-        lesson_txt = f"实验 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"
+        lesson_txt = f"执行者 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"
     elif real:
         # 真实模式且无模型回报：如实记录远端执行结果摘要
         lesson_txt = exp.note or lesson_txt
@@ -1763,7 +1763,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     协调者模型（慢模型超时也就不会挡住派发）；此时 agent_run 为 None。
 
     项目绑定 SSH 训练环境（project.env_id 且环境存在）时进入真实模式：工作目录在远端创建，
-    工作区 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
+    执行者 Agent 改完后提交远端后台训练；否则保持原有模拟模式。若绑定的环境已被删除，
     记一条日志并回退为模拟模式。
     """
     from app.models import TrainingEnv
@@ -1954,9 +1954,9 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             exps.append(exp)
             added += 1
             break
-        # 实验 Agent 在实验工作目录中按指派实现改动（真实模型；失败记录原因，不降级为模板）
+        # 执行者 Agent 在实验工作目录中按指派实现改动（真实模型；失败记录原因，不降级为模板）
         if settings is not None and exp.workspace and agent_svc.sim_agent_ready(settings, session, project.owner_id):
-            # 提前提交实验行与当前状态：工作区 Agent 运行期间前端即可按 exp_id 实时读取 trace 事件
+            # 提前提交实验行与当前状态：执行者 Agent 运行期间前端即可按 exp_id 实时读取 trace 事件
             # （Agent 的事件写入使用独立短事务，不依赖外层事务提交）。
             session.commit()
             ws_result, ws_run = None, None
@@ -1976,8 +1976,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 elif ws_result is not None:
                     exp.workspace_note = str(ws_result.get("summary") or "").strip() or None
                     if str(ws_result.get("decision") or "") == "abort":
-                        # 实验 Agent 明确放弃：不提交训练，按准备失败收口并停止本轮派发
-                        reason = str(ws_result.get("reason") or "").strip() or "实验 Agent 放弃本次准备"
+                        # 执行者 Agent 明确放弃：不提交训练，按准备失败收口并停止本轮派发
+                        reason = str(ws_result.get("reason") or "").strip() or "执行者 Agent 放弃本次准备"
                         abort_preparation(session, goal, exp, reason)
                         session.commit()
                         exps.append(exp)
@@ -2337,11 +2337,11 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
 
 
 def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
-    """有 trace 时报告第四部分：只给改动概况与审阅入口；命令明细在实验 Agent 记录中查看，不重复列在报告里。"""
+    """有 trace 时报告第四部分：只给改动概况与审阅入口；命令明细在执行者 Agent 记录中查看，不重复列在报告里。"""
     blocks: list[dict] = [{
         "type": "p",
         "text": (
-            f"实验 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成改动"
+            f"执行者 Agent-{sl} 收到任务书后，在{where}工作目录中通过工作区工具完成改动"
             "（来自实际工具调用记录）。"
         ),
     }]
@@ -2353,7 +2353,7 @@ def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
         parts.append(f"{len(failed)} 项失败")
     if commands:
         parts.append(f"执行 {len(commands)} 条命令")
-    hint = "，命令明细见实验 Agent 记录" if commands else ""
+    hint = "，命令明细见执行者 Agent 记录" if commands else ""
     blocks.append({
         "type": "p",
         "text": "；".join(parts) + hint + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
@@ -2899,7 +2899,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     elif exp.workspace_note:
         hyp_blocks.append({
             "type": "md",
-            "title": "实际改动摘要（实验 Agent 记录）",
+            "title": "实际改动摘要（执行者 Agent 记录）",
             "text": str(exp.workspace_note),
         })
     sections.append({"key": "hypothesis", "title": "三、实验目标与假设", "author": "coordinator", "blocks": hyp_blocks})
@@ -2910,17 +2910,17 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         if exp.workspace:
             plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
         if changes.get("summary"):
-            plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": changes["summary"]})
+            plan_blocks.append({"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": changes["summary"]})
     else:
         if exp.workspace_note:
             plan_blocks = [
-                {"type": "p", "text": "该实验未保存工具级改动明细，以下为实验 Agent 的改动记录。"},
-                {"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
+                {"type": "p", "text": "该实验未保存工具级改动明细，以下为执行者 Agent 的改动记录。"},
+                {"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
                 {"type": "kv", "title": "关键执行参数", "rows": param_rows},
             ]
         else:
             plan_blocks = [
-                {"type": "p", "text": "该实验未记录到工作区 Agent 的工具调用与改动明细（可能未启用 Agent 或早于记录功能）。"},
+                {"type": "p", "text": "该实验未记录到执行者 Agent 的工具调用与改动明细（可能未启用 Agent 或早于记录功能）。"},
                 {"type": "kv", "title": "关键执行参数", "rows": param_rows},
             ]
         if exp.workspace:
@@ -2930,7 +2930,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     summary = (response or {}).get("implementation_summary")
     if not summary:
         summary = "实验进行中，等待执行者回报。" if live else "未记录独立方案总结，以下为执行记录。"
-    plan_blocks.insert(0, {"type": "p", "text": f"实验 Agent 方案总结：{summary}"})
+    plan_blocks.insert(0, {"type": "p", "text": f"执行者 Agent 方案总结：{summary}"})
     plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
 
@@ -3026,7 +3026,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
     if live:
-        verdict = "实验尚在执行中。协调者将在收到实验 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
+        verdict = "实验尚在执行中。协调者将在收到执行者 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
         summary_blocks = [
             {"type": "p", "text": "复核判定：" + verdict},
             {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
@@ -3259,7 +3259,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     ]
     if live:
         logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] epoch {max(1, round(params['epochs'] * exp.t / exp.length))}/{params['epochs']} · 阶段：{stage} · 进度 {prog}%")
-        logs.append("[等待] 训练完成后由实验 Agent 回报指标，协调者复核并写入知识库。")
+        logs.append("[等待] 训练完成后由执行者 Agent 回报指标，协调者复核并写入知识库。")
     elif exp.metrics is None:
         logs.append(f"[{clock_t(exp.serial, 9)}] [Agent-{sl}] 异常退出（退出码 1），未能保存 best.pt。")
         logs.append("[失败] 失败现场归档，等待协调者派发替代实验。")
@@ -3292,11 +3292,11 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         if exp.workspace:
             plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
         if changes.get("summary"):
-            plan_blocks.append({"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": changes["summary"]})
+            plan_blocks.append({"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": changes["summary"]})
     elif exp.workspace_note:
         plan_blocks = [
-            {"type": "p", "text": "该实验未保存工具级改动明细，以下为实验 Agent 的改动记录。"},
-            {"type": "prompt", "title": "实验 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
+            {"type": "p", "text": "该实验未保存工具级改动明细，以下为执行者 Agent 的改动记录。"},
+            {"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
             sim_param_kv,
         ]
         if exp.workspace:
@@ -3306,8 +3306,8 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             {
                 "type": "p",
                 "text": (
-                    "（模拟实验：未启用工作区 Agent，以下为按研究方向生成的模拟方案模板，并非真实工具改动）"
-                    f"实验 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："
+                    "（模拟实验：未启用执行者 Agent，以下为按研究方向生成的模拟方案模板，并非真实工具改动）"
+                    f"执行者 Agent-{sl} 收到任务书后，在独立工作目录创建分支并完成以下改动："
                 ),
             },
             {"type": "list", "items": d["changes"]},
@@ -3331,7 +3331,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         result_blocks.append({"type": "p", "text": f"实验正在执行：{stage} · {prog}%。执行 Agent 正在按任务书训练并在完成后提交回报；下面是基于当前进度的模拟曲线。"})
         result_blocks.append({"type": "progress", "value": prog, "stage": stage})
         result_blocks.append({"type": "curve", "metric": names[0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": (goal.target[0] if goal.target else None)})
-        result_blocks.append({"type": "p", "text": "实际指标将在实验 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
+        result_blocks.append({"type": "p", "text": "实际指标将在执行者 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
     elif exp.metrics is None:
         err = ERRORS[exp.serial % 4]
         result_blocks.append({"type": "failure", "title": "执行失败", "stage": "训练中" if exp.serial % 3 == 0 else "数据加载 / 初始化", "text": err + f"\n[Agent-{sl}] 实验进程退出，退出码 1；失败现场与日志已归档。"})
@@ -3365,7 +3365,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         result_blocks.append({"type": "domain", "domain": a, "has_metrics": False})
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
     if live:
-        verdict = "实验尚在执行中。协调者将在收到实验 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
+        verdict = "实验尚在执行中。协调者将在收到执行者 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
         summary_blocks = [
             {"type": "p", "text": "复核判定（模拟模板）：" + verdict},
             {"type": "p", "text": f"（模拟模板）实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},

@@ -246,7 +246,7 @@ def test_agent_settings_and_prompts(session, base_url):
     session.tid("preview-role").click()
     session.page.wait_for_selector('[data-testid="role-preview"]')
     preview = session.tid("role-preview").inner_text()
-    assert marker in preview and "【协调者 → 实验 Agent】" in preview
+    assert marker in preview and "【协调者 → 执行者 Agent】" in preview
 
     session.page.reload()
     session.wait_overview()
@@ -684,7 +684,7 @@ def test_graph_drag_zoom_report_and_review(session, base_url):
     report = session.tid("report-drawer")
     assert report.locator("section").count() == 7
     text = report.inner_text()
-    for kw in ["实验背景与动机", "借鉴的已有成果", "实验目标与假设", "实验方案与具体改动", "实验运行信息", "执行过程与实际效果", "复核结论与经验沉淀", "Checkpoint", "复现命令", "数据配方", "协调者 Agent", "实验 Agent-"]:
+    for kw in ["实验背景与动机", "借鉴的已有成果", "实验目标与假设", "实验方案与具体改动", "实验运行信息", "执行过程与实际效果", "复核结论与经验沉淀", "Checkpoint", "复现命令", "数据配方", "协调者 Agent", "执行者 Agent-"]:
         assert kw in text, f"报告缺少：{kw}"
     header_before = report.locator("h2").first.inner_text()
     ref_btn = report.locator('[data-testid^="ref-exp-"]').first

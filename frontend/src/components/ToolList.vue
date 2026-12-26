@@ -35,7 +35,7 @@ withDefaults(defineProps<{
   tools: ToolEntry[]
   /** 列表是否需要内部滚动（嵌在对话信息区时开启） */
   scroll?: boolean
-  /** 是否展示参数详情（实验 Agent 的运行信息面板需要） */
+  /** 是否展示参数详情（执行者 Agent 的运行信息面板需要） */
   showParams?: boolean
   listTestid?: string
   itemTestid?: string

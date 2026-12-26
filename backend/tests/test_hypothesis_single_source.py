@@ -2,7 +2,7 @@
 
 覆盖：
 - 协调者计划 write_plan / read_plan / PLAN_SCHEMA_HINT / normalize_plan / 上下文注入 / idea.hypothesis 校验提示
-- 实验 Agent 派发上下文：计划块无假设自由文本，有 hypothesis_snapshot 时给出 statement 与 predicted
+- 执行者 Agent 派发上下文：计划块无假设自由文本，有 hypothesis_snapshot 时给出 statement 与 predicted
 - 研究战略：schema / patch / 旧数据兼容 / 上下文注入不再带「跨实验假设」
 """
 import json
@@ -209,7 +209,7 @@ def test_coordinator_context_plan_has_no_free_text_hypotheses(app, client, h_adm
         assert payload["summary"] == "旧计划摘要"
 
 
-# ---------- 5. 实验 Agent 派发上下文：账本兜底、计划块无假设自由文本 ----------
+# ---------- 5. 执行者 Agent 派发上下文：账本兜底、计划块无假设自由文本 ----------
 def _dispatch_prompt(app, client, headers, gid, uid, *, serial=1):
     """调 coordinator_dispatch，返回捕获到的模型 prompt 文本与 idea。"""
     app.state.settings.llm_agents_enabled = True

@@ -459,7 +459,7 @@ def export_director_chat(
     return {**_export_result(filename, content, len(messages)), "format": fmt}
 
 
-# ---------- 实验工作区 Agent 执行记录导出 ----------
+# ---------- 执行者 Agent 执行记录导出 ----------
 
 AGENT_ARG_LIMIT = 300
 AGENT_OUTPUT_LIMIT = 500
@@ -625,7 +625,7 @@ def export_experiment_agent_markdown(
     db: Session, goal: Goal, exp: Experiment, settings=None, *,
     export_format: str | None = "markdown",
 ) -> dict:
-    """导出实验工作区 Agent 执行记录（trace）为 Markdown；权限由调用方校验。"""
+    """导出执行者 Agent 执行记录（trace）为 Markdown；权限由调用方校验。"""
     fmt = _check_format(export_format)
     trace = experiment_trace.trace_dto(db, goal, exp, settings)
     events = [ev for ev in (trace.get("events") or []) if isinstance(ev, dict)]
@@ -639,9 +639,9 @@ def export_experiment_agent_markdown(
     project = getattr(goal, "project", None)
     project_name = _one_line(project.name if project is not None else "")
     if project_name:
-        title = f"# 实验 #{serial_text} · 工作区 Agent 执行记录 · {goal_name}（{project_name}）"
+        title = f"# 实验 #{serial_text} · 执行者 Agent 执行记录 · {goal_name}（{project_name}）"
     else:
-        title = f"# 实验 #{serial_text} · 工作区 Agent 执行记录 · {goal_name}"
+        title = f"# 实验 #{serial_text} · 执行者 Agent 执行记录 · {goal_name}"
 
     status = _one_line(trace.get("status")) or "unknown"
     model = _one_line(trace.get("model"))

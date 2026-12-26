@@ -59,7 +59,7 @@ function searchEvents(): ExperimentAgentEvent[] {
     { seq: 7, type: 'tool_result', call_id: 'c2', name: 'read_file', ok: false, output: 'No such file: configs/model.yaml' },
     { seq: 8, type: 'compaction', content: '较早的 8 条消息已压缩为摘要' },
     { seq: 9, type: 'error', content: '模型请求超时' },
-    { seq: 10, type: 'status', content: '实验 Agent 已结束：训练完成' },
+    { seq: 10, type: 'status', content: '执行者 Agent 已结束：训练完成' },
   ]
 }
 
@@ -191,7 +191,7 @@ describe('ExperimentAgentDialog 时间线搜索', () => {
     expect(items).toHaveLength(3)
     const texts = items.map((item: any) => item.text())
     expect(texts[0]).toContain('我')
-    expect(texts[1]).toContain('实验 Agent')
+    expect(texts[1]).toContain('执行者 Agent')
     expect(texts[2]).toContain('状态')
     const marks = results.findAll('mark.chat-search-mark')
     expect(marks.length).toBeGreaterThanOrEqual(3)
@@ -404,7 +404,7 @@ describe('ExperimentAgentDialog 时间线搜索', () => {
     await wrapper.setProps({ experimentId: 456, serial: 6 })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('实验 Agent · EXP-6')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent · EXP-6')
     const input = wrapper.find('[data-testid="exp-agent-search-input"]')
     expect((input.element as HTMLInputElement).value).toBe('')
     expect(wrapper.find('[data-testid="exp-agent-search-count"]').exists()).toBe(false)

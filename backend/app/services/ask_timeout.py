@@ -3,7 +3,7 @@
 判定完全基于数据库（Goal.pending_question 的 created_at）与活跃会话标记，不依赖进程内计时状态，
 服务重启后调度器恢复运行即可继续生效。
 
-仅用于协调者（以及今后接入 ask_user 的实验 Agent）的 Question Tool；
+仅用于协调者（以及今后接入 ask_user 的执行者 Agent）的 Question Tool；
 项目草稿对话等其他提问仍需人工回答，不走本机制。
 """
 from __future__ import annotations

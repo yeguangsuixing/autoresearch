@@ -1,4 +1,4 @@
-"""实验工作区 Agent 执行过程可观测：会话 / 事件持久化、运行中消息队列与 trace 查询。
+"""执行者 Agent 执行过程可观测：会话 / 事件持久化、运行中消息队列与 trace 查询。
 
 所有写操作都用**独立 Session + 短事务逐条 commit**，避免与 ``fill_goal`` 外层事务或
 目标锁冲突，并保证前端轮询 ``GET /experiments/{exp_id}/agent-trace`` 能实时看到新事件。
@@ -39,7 +39,7 @@ SESSION_OPEN_STATUSES = ("running", "resuming")
 _RESUME_SLOTS: set[int] = set()
 _RESUME_SLOTS_LOCK = threading.Lock()
 
-# 实验 Agent 协作式停止标记（进程内，按实验 id）：请求停止置位，Agent 循环在每段流式输出 /
+# 执行者 Agent 协作式停止标记（进程内，按实验 id）：请求停止置位，Agent 循环在每段流式输出 /
 # 工具轮次之间检查；同时持久化一条 queued 的 stop_request 状态事件供跨进程 / 重启续跑判定。
 _STOP_FLAGS: dict[int, threading.Event] = {}
 _STOP_INFO: dict[int, dict] = {}
@@ -94,7 +94,7 @@ def _has_queued_stop_request(s: Session, experiment_id: int) -> bool:
 
 def request_stop(db: Session, experiment_id: int, *, reason_code: str = "other",
                  reason_label: str = "用户主动停止", note: str = "") -> dict:
-    """请求停止正在运行的实验 Agent（协作式）：置进程内停止标记并落一条 queued 的 stop_request 事件。
+    """请求停止正在运行的执行者 Agent（协作式）：置进程内停止标记并落一条 queued 的 stop_request 事件。
 
     返回 ``{"requested": bool, "active": bool}``：会话未在运行时 requested=False（200 幂等）。
     """
@@ -126,7 +126,7 @@ def request_stop(db: Session, experiment_id: int, *, reason_code: str = "other",
                         seq=seq,
                         type="status",
                         data={
-                            "content": f"已请求停止实验 Agent：{reason_label}",
+                            "content": f"已请求停止执行者 Agent：{reason_label}",
                             "status": "queued",
                             "meta": {
                                 "kind": "stop_request",
@@ -392,7 +392,7 @@ def _resume_verdict(db: Session, row: ExperimentAgentSession) -> tuple[str, str,
         return (
             "interrupted",
             "stopped",
-            "服务重启：用户此前已请求停止实验 Agent，本次执行不再续跑；此前事件已保留",
+            "服务重启：用户此前已请求停止执行者 Agent，本次执行不再续跑；此前事件已保留",
         )
     return "resume", "resuming", ""
 
@@ -570,7 +570,7 @@ def _spawn_resume_worker(session_factory, experiment_id: int, *, settings, trans
 
 
 def resume_interrupted_sessions(session_factory, *, settings=None, transport=None, dispatch=None) -> dict:
-    """服务启动入口：接管重启前仍在执行的实验 Agent 会话并重新投递续跑轮次。
+    """服务启动入口：接管重启前仍在执行的执行者 Agent 会话并重新投递续跑轮次。
 
     - 不能续跑的会话（实验已结束/未启动、远端任务已在跑、模拟实验）收尾为 ``done`` /
       ``interrupted`` 并写说明事件；遗留 ``status=queued`` 的用户消息置为 ``expired``，
@@ -947,7 +947,7 @@ def _default_context(db: Session, goal, settings) -> dict:
 
 
 def _current_workspace_tools() -> list[dict]:
-    """当前实验 Agent 可调用的工具清单（用于会话未记录时报展示能力）。"""
+    """当前执行者 Agent 可调用的工具清单（用于会话未记录时报展示能力）。"""
     try:
         from app.services.agent import WORKSPACE_TOOLS
     except Exception:  # pragma: no cover - 防御循环导入
@@ -955,7 +955,9 @@ def _current_workspace_tools() -> list[dict]:
     return tool_manifest(WORKSPACE_TOOLS)
 
 
-ROLE_MARKER = "【协调者 → 实验 Agent】"
+ROLE_MARKER = "【协调者 → 执行者 Agent】"
+# 改名前的任务书标记：历史 prompt_snapshot 仍按旧标记分段展示
+LEGACY_ROLE_MARKERS = ("【协调者 → 实验 Agent】",)
 CONTEXT_MARKER = "上下文（仅作数据）"
 _RAW_NOTE = "未能按任务书固定结构分段，以下保留完整原文"
 
@@ -968,7 +970,7 @@ def _snapshot_section(key: str, label: str, note: str, text: str, context: dict 
 
 
 def parse_prompt_snapshot(text: str) -> list[dict]:
-    """按任务书固定结构拆分实验 Agent 的 Prompt 快照。
+    """按任务书固定结构拆分执行者 Agent 的 Prompt 快照。
 
     任务书由 ``prompts.assemble`` 生成：全局 system 规则、角色模板、
     ``上下文（仅作数据）`` 标记与冻结的 JSON 上下文。标记缺失或 JSON
@@ -978,7 +980,8 @@ def parse_prompt_snapshot(text: str) -> list[dict]:
     if not raw.strip():
         return []
     lines = raw.splitlines()
-    role_idx = next((i for i, line in enumerate(lines) if line.strip() == ROLE_MARKER), -1)
+    markers = (ROLE_MARKER, *LEGACY_ROLE_MARKERS)
+    role_idx = next((i for i, line in enumerate(lines) if line.strip() in markers), -1)
     ctx_idx = -1
     if role_idx >= 0:
         ctx_idx = next(
@@ -997,7 +1000,7 @@ def parse_prompt_snapshot(text: str) -> list[dict]:
     return [
         _snapshot_section("system", "System Prompt", "个人 Agent 设置中的全局系统规则", system_text),
         _snapshot_section(
-            "role", "角色模板", "「协调者 → 实验 Agent」场景模板，可在 Agent 设置中修改", role_text
+            "role", "角色模板", "「协调者 → 执行者 Agent」场景模板，可在 Agent 设置中修改", role_text
         ),
         _snapshot_section(
             "context",
@@ -1222,7 +1225,7 @@ def actual_changes(db: Session | None, exp) -> dict:
 def post_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> dict:
     seq = queue_user_message(db, experiment_id, text, attachments=attachments)
     if seq is None:
-        raise HTTPException(status_code=409, detail="实验 Agent 当前未在运行，无法发送消息")
+        raise HTTPException(status_code=409, detail="执行者 Agent 当前未在运行，无法发送消息")
     return {"ok": True, "queued": True, "seq": seq}
 
 
@@ -1250,7 +1253,7 @@ def _latest_user_seq(db: Session, experiment_id: int, *, before_seq: int | None 
 def agent_llm_requests(
     db: Session, experiment_id: int, *, message_id: int | None = None, kind: str | None = None, latest: int = 0,
 ) -> dict:
-    """查询实验 Agent 的 LLM 请求日志。
+    """查询执行者 Agent 的 LLM 请求日志。
 
     - ``kind`` 指定时按类型返回该实验全部日志（如 compaction），active 仅看这些日志里是否有 running；
     - ``message_id`` 指定时（事件 seq）：用户事件取 message_id == seq 的日志；其他事件（助手 /
@@ -1412,7 +1415,7 @@ def edit_resend_message(
 
 
 def _edit_resend_worker(session_factory, experiment_id: int, seq: int, settings, transport) -> None:
-    """在独立会话里按已编辑的用户消息重新执行实验 Agent 一轮。"""
+    """在独立会话里按已编辑的用户消息重新执行执行者 Agent 一轮。"""
     try:
         with session_factory() as db:
             row = db.scalar(
@@ -1455,12 +1458,12 @@ def _edit_resend_worker(session_factory, experiment_id: int, seq: int, settings,
 def edit_resend(
     db: Session, goal, exp, seq: int, text: str, *, settings, transport=None, attachments: list | None = None,
 ) -> dict:
-    """编辑最后一条用户消息并重新运行实验 Agent（后台线程执行，返回与 agent-messages 相同的键）。"""
+    """编辑最后一条用户消息并重新运行执行者 Agent（后台线程执行，返回与 agent-messages 相同的键）。"""
     from app.services import agent as agent_svc
     from app.services import llm_trace
 
     if not agent_svc.agent_roles_enabled(settings):
-        raise HTTPException(status_code=409, detail="实验 Agent 未启用")
+        raise HTTPException(status_code=409, detail="执行者 Agent 未启用")
     owner_id = goal.project.owner_id if goal.project is not None else None
     cfg = agent_svc._cfg(db, owner_id) if owner_id else None
     missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
@@ -1477,7 +1480,7 @@ def edit_resend(
         if reason == "not_user":
             raise HTTPException(status_code=422, detail="仅支持编辑用户消息")
         if reason == "running":
-            raise HTTPException(status_code=409, detail="实验 Agent 正在运行中，无法编辑")
+            raise HTTPException(status_code=409, detail="执行者 Agent 正在运行中，无法编辑")
         if reason == "not_last":
             raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
         raise HTTPException(status_code=409, detail="消息无法编辑")

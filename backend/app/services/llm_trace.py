@@ -649,15 +649,15 @@ def build_experiment_agent_prompt_segments(
     compaction_summary: str = "",
     initial_count: int | None = None,
 ) -> list[dict]:
-    """构造实验工作区 Agent 本轮提示词各部分的来源说明（与请求体中的实际内容对应）。
+    """构造执行者 Agent 本轮提示词各部分的来源说明（与请求体中的实际内容对应）。
 
-    - ``system_prompt``：实验 Agent 系统规则、工作区规则与角色模板（messages[0]）。
+    - ``system_prompt``：执行者 Agent 系统规则、工作区规则与角色模板（messages[0]）。
     - ``task_book``：派发实验时生成的实验任务书（``exp.prompt_snapshot``）。
     - ``experiment_info``：注入首轮用户消息「上下文（仅作数据）」的实验 / 目标 / 工作区信息。
     - ``compaction``：上下文压缩摘要（较早的执行过程被折叠后的摘要消息）。
     - ``history``：本轮指令之前的历史对话（上一轮或多轮的消息）。
     - ``user_message``：本轮指令（首轮为任务要求，运行中补充消息来自用户排队消息）。
-    - ``tools``：实验 Agent 可调用的工具定义清单。
+    - ``tools``：执行者 Agent 可调用的工具定义清单。
     - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
     """
     ctx = ctx if isinstance(ctx, dict) else {}
@@ -668,7 +668,7 @@ def build_experiment_agent_prompt_segments(
     segments.append(_segment(
         "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
         _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
-        not system_text.strip(), "实验 Agent 系统规则、工作区规则与角色模板",
+        not system_text.strip(), "执行者 Agent 系统规则、工作区规则与角色模板",
     ))
 
     book_text = str(task_book or "").strip()
@@ -756,7 +756,7 @@ def build_experiment_agent_compaction_segments(
     pending_lines=None,
     folded_lines=None,
 ) -> list[dict]:
-    """构造实验 Agent 上下文压缩请求的提示词来源说明。"""
+    """构造执行者 Agent 上下文压缩请求的提示词来源说明。"""
     segments: list[dict] = []
     sys_text = str(system_text or "")
     segments.append(_segment(

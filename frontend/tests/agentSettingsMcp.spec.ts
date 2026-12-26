@@ -137,7 +137,7 @@ describe('AgentSettings MCP 接入', () => {
     const wrapper = await mountMcpTab()
     expect(api.get).toHaveBeenCalledWith('/me/mcp-servers')
     const text = wrapper.text()
-    expect(text).toContain('MCP 工具会自动注入项目草稿对话、协调者对话、模型训练专家对话、实验工作区 Agent；工具输出视为外部数据；凭据只保存不显示')
+    expect(text).toContain('MCP 工具会自动注入项目草稿对话、协调者对话、模型训练专家对话、执行者 Agent；工具输出视为外部数据；凭据只保存不显示')
     const row = wrapper.find('[data-testid="mcp-row-1"]')
     expect(row.exists()).toBe(true)
     expect(row.text()).toContain('知识库')

@@ -1,4 +1,4 @@
-"""实验工作区 Agent 执行过程可观测（trace 事件 / 运行中消息 / 上下文自动压缩）测试。
+"""执行者 Agent 执行过程可观测（trace 事件 / 运行中消息 / 上下文自动压缩）测试。
 
 全部走真实 FastAPI 路由 + 假 LLM（httpx.MockTransport），不访问外网。
 """
@@ -67,7 +67,7 @@ ENV_PAYLOAD = {
 
 
 class FakeRemote:
-    """假远端：记录调用并在内存中保存文件，供实验 Agent 远端工具测试使用。"""
+    """假远端：记录调用并在内存中保存文件，供执行者 Agent 远端工具测试使用。"""
 
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
@@ -367,7 +367,7 @@ def test_tool_loop_events_and_trace_contract(client, h_admin1, app, install_llm,
         assert call2["meta"]["raw_arguments"] == "{bad-json"
         res2 = next(e for e in events if e["type"] == "tool_result" and e["call_id"] == "tc-2")
         assert res2["ok"] is False
-        assert events[-1]["type"] == "status" and events[-1]["content"] == "实验 Agent 已完成"
+        assert events[-1]["type"] == "status" and events[-1]["content"] == "执行者 Agent 已完成"
         assert events[-1]["meta"].get("kind") == "done"
         assert not any(e["type"] == "status" and e["content"] == "已完成 hello.txt 的修改。" for e in events)
     finally:
@@ -384,7 +384,7 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
     assert data["status"] == "none" and data["active"] is False and data["events"] == []
     assert data["model"] == "" and data["started_at"] is None and data["finished_at"] is None
     assert data["system_prompt"] == "" and data["user_prompt"] == ""
-    # 没有会话记录时仍展示当前实验 Agent 可调用的工具（来自当前工具清单）
+    # 没有会话记录时仍展示当前执行者 Agent 可调用的工具（来自当前工具清单）
     assert data["tools_source"] == "current"
     names = {t["name"] for t in data["tools"]}
     assert {"list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"} <= names
@@ -397,7 +397,7 @@ def test_trace_none_and_permissions(client, h_admin1, h_admin2, app, tmp_path):
 
     # 未运行时发送消息 → 409
     r = client.post(f"/api/v1/experiments/{exp_id}/agent-messages", headers=h_admin1, json={"text": "你好"})
-    assert r.status_code == 409 and r.json()["detail"] == "实验 Agent 当前未在运行，无法发送消息"
+    assert r.status_code == 409 and r.json()["detail"] == "执行者 Agent 当前未在运行，无法发送消息"
 
     # 他人（另一 firm）不可读不可写
     assert client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin2).status_code == 404
@@ -488,7 +488,7 @@ def test_runtime_message_injected_into_next_round(client, h_admin1, app, install
 
     # 结束后发送 → 409
     r = client.post(f"/api/v1/experiments/{exp_id}/agent-messages", headers=h_admin1, json={"text": "还在吗"})
-    assert r.status_code == 409 and r.json()["detail"] == "实验 Agent 当前未在运行，无法发送消息"
+    assert r.status_code == 409 and r.json()["detail"] == "执行者 Agent 当前未在运行，无法发送消息"
 
 
 # ---------------------------------------------------------------- 3) 上下文自动压缩
@@ -649,7 +649,7 @@ def test_compaction_failure_does_not_abort_experiment(client, h_admin1, app, ins
     assert "上下文自动压缩失败" in err["content"] and "compact down" in err["content"]
     assert err["meta"].get("stage") == "compaction"
     assert data["summary"] == "压缩失败但实验继续完成。"
-    assert data["events"][-1]["type"] == "status" and data["events"][-1]["content"] == "实验 Agent 已完成"
+    assert data["events"][-1]["type"] == "status" and data["events"][-1]["content"] == "执行者 Agent 已完成"
     assert not any(e["type"] == "status" and e["content"] == "压缩失败但实验继续完成。" for e in data["events"])
 
 
@@ -846,7 +846,7 @@ def test_empty_retry_trace_exhausted_after_consecutive_empty(client, h_admin1, a
 def test_llm_error_incident_log_keeps_full_context_and_redacts_secret(
     client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
 ):
-    """实验 Agent 遇到 HTTP 429 时把完整现场写入独立日志，且不泄露 API Key。"""
+    """执行者 Agent 遇到 HTTP 429 时把完整现场写入独立日志，且不泄露 API Key。"""
     incident_dir = tmp_path / "llm_incidents"
     monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(incident_dir))
     goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)

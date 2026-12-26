@@ -1,4 +1,4 @@
-"""实验 Agent 过程对话框端到端验证。
+"""执行者 Agent 过程对话框端到端验证。
 
 E2E 服务以 ORBIT_LLM_AGENTS_ENABLED=false 启动：实验不经过真实 LLM Agent，
 因此报告抽屉里「Agent 过程」对话框应展示「无记录」状态与空状态文案，输入区禁用；
@@ -69,7 +69,7 @@ def test_experiment_agent_dialog_empty_state_and_api_contract(session, base_url)
     dialog = session.wait_for(session.tid("exp-agent-dialog"))
     assert dialog.is_visible()
     dialog_wrap = session.page.locator(".el-dialog").filter(has=session.tid("exp-agent-dialog"))
-    assert f"实验 Agent · EXP-{serial}" in dialog_wrap.locator(".el-dialog__header").inner_text()
+    assert f"执行者 Agent · EXP-{serial}" in dialog_wrap.locator(".el-dialog__header").inner_text()
 
     # 状态标签：LLM Agent 在 E2E 中关闭，trace 为 none → 「无记录」
     session.wait_tid_text("exp-agent-status", "无记录")

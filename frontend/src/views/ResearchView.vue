@@ -109,7 +109,7 @@
           @click.prevent.stop="openGuideDialog"
         >编辑</button>
       </summary>
-      <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。</div>
+      <div class="goal-guide-hint" data-testid="goal-guide-hint">约束限制是硬性要求：会直接进入协调者与执行者 Agent 的 system prompt；与它冲突的实验方向不会派发，执行者 Agent 也必须遵守。</div>
       <div class="guide-md-body" data-testid="goal-guide-body" @click="copyCodeFromClick" v-html="renderMarkdown(goal.guide)" />
     </details>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
@@ -1068,7 +1068,7 @@
 
     <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
       <p class="muted" style="margin-top: 0">
-        约束限制是硬性要求，会直接进入协调者与实验 Agent 的 system prompt；与它冲突的实验方向不会派发，实验 Agent 也必须遵守。留空保存即清除约束限制（表示不设置）。
+        约束限制是硬性要求，会直接进入协调者与执行者 Agent 的 system prompt；与它冲突的实验方向不会派发，执行者 Agent 也必须遵守。留空保存即清除约束限制（表示不设置）。
       </p>
       <label>
         约束限制（0–2000 字，留空表示不设置）

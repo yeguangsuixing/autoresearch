@@ -55,7 +55,7 @@ def test_goal_validation_and_start_requires_agent(client, h_admin1):
     assert body["state"] == "研究中" and len(body["live"]) == 2
     assert body["name"] == "g1"
     assert all("派发模板-自定义" in x["prompt_snapshot"] for x in body["live"])
-    assert "【协调者 → 实验 Agent】" in body["live"][0]["prompt_snapshot"]
+    assert "【协调者 → 执行者 Agent】" in body["live"][0]["prompt_snapshot"]
     assert _start(client, h_admin1, g["id"]).status_code == 409
 
 

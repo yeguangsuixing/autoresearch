@@ -129,7 +129,7 @@ def test_export_report_markdown_structure(app, client, h_admin1):
 
     # 各章节标题（含作者标注）
     assert "## 一、实验背景与动机（协调者 Agent）" in content
-    assert "## 四、实验方案与具体改动（实验 Agent）" in content
+    assert "## 四、实验方案与具体改动（执行者 Agent）" in content
     assert "## 七、复核结论与经验沉淀（协调者复核）" in content
 
     report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
@@ -151,8 +151,8 @@ def test_export_content_matches_report_including_agent_report(app, client, h_adm
     assert report["agent_report"] is not None
     assert data["section_count"] == len(report["sections"])
     agent_section = next(s for s in report["sections"] if s["key"] == "agent-report")
-    assert agent_section["title"] == "实验 Agent 回报（模型生成）"
-    assert "## 实验 Agent 回报（模型生成）（实验 Agent）" in content
+    assert agent_section["title"] == "执行者 Agent 回报（模型生成）"
+    assert "## 执行者 Agent 回报（模型生成）（执行者 Agent）" in content
     assert "模型 orbit-demo · 1234 ms · 2026-12-25 08:00:00" in content
     assert "模型回报正文：本次实验达到目标。" in content
     assert "**写入知识库的经验：**剪枝 20% 延迟下降明显" in content
@@ -275,7 +275,7 @@ def _rich_report() -> dict:
                     },
                     {
                         "type": "prompt", "title": "任务书 Prompt 快照",
-                        "text": "你是实验 Agent。\n```\n任务书正文\n```",
+                        "text": "你是执行者 Agent。\n```\n任务书正文\n```",
                     },
                     {"type": "domain", "domain": 0, "has_metrics": True},
                     {"type": "unknown_widget", "text": "不应渲染的未知区块"},

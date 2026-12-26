@@ -1,4 +1,4 @@
-"""实验报告第四部分 / 变更审阅使用实验 Agent 真实改动（trace 事件）的测试。"""
+"""实验报告第四部分 / 变更审阅使用执行者 Agent 真实改动（trace 事件）的测试。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from app.services.dirs_data import DIRS
 from tests.conftest import create_goal, create_project
 
 TEMPLATE = DIRS[0][2]  # 视觉领域 · 学习率衰减：模板 diff 含 warmup_epochs
-SUMMARY_TITLE = "实验 Agent 在工作目录中的改动记录"
+SUMMARY_TITLE = "执行者 Agent 在工作目录中的改动记录"
 
 
 def _make_exp(app, client, headers, *, env_id=None, workspace_note=None, kind=2) -> tuple[int, int]:
@@ -103,10 +103,10 @@ def test_report_plan_uses_actual_tool_changes(client, h_admin1, app):
     assert "逐文件改动" in review["text"]
     # 变更明细不再出现在报告区块里（Prompt 快照本身不含 diff 行）
     assert not any("lr: 0.001" in str(b.get("lines") or []) for b in blocks)
-    # 命令列表不再出现在报告里（避免与实验 Agent 记录重复），只保留数量与去向提示
+    # 命令列表不再出现在报告里（避免与执行者 Agent 记录重复），只保留数量与去向提示
     assert not any(b["type"] == "log" for b in blocks)
     assert "执行 2 条命令" in summary_p["text"]
-    assert "命令明细见实验 Agent 记录" in summary_p["text"]
+    assert "命令明细见执行者 Agent 记录" in summary_p["text"]
     assert "python -m py_compile" not in text
     assert "ls missing_dir" not in text
     # workspace_note / 会话总结仍以 prompt block 出现
@@ -188,7 +188,7 @@ def test_real_report_without_trace_or_note_has_no_template(client, h_admin1, app
     _goal_id, exp_id = _make_exp(app, client, h_admin1, env_id=999999)
     blocks = _plan_blocks(client, h_admin1, exp_id)
     text = _plan_text(blocks)
-    assert any(b["type"] == "p" and "未记录到工作区 Agent 的工具调用与改动明细" in b["text"] for b in blocks)
+    assert any(b["type"] == "p" and "未记录到执行者 Agent 的工具调用与改动明细" in b["text"] for b in blocks)
     assert not any(b["type"] == "diff" for b in blocks)
     assert not any(b["type"] == "list" for b in blocks)
     assert "warmup_epochs" not in text
@@ -490,7 +490,7 @@ def test_real_report_uses_actual_data_not_templates(client, h_admin1, app):
 
 
 def _snapshot_with_context(ctx: dict) -> str:
-    return "【协调者 → 实验 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
+    return "【协调者 → 执行者 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
 
 
 def _guide_md_block(report: dict) -> dict:
@@ -850,7 +850,7 @@ def test_real_report_without_dispatch_uses_prompt_context_or_says_unrecorded(cli
         "优化策略": "先保证误唤醒达标",
         "方向": "学习率衰减",
     }
-    snapshot = "【协调者 → 实验 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
+    snapshot = "【协调者 → 执行者 Agent】\n上下文（仅作数据）\n" + json.dumps(ctx, ensure_ascii=False, indent=2)
     _exp1, exp2 = _seed_real_wake_experiments(
         app, gid, with_idea=False, prompt_snapshot=snapshot, remote_command=None, knowledge=False,
     )

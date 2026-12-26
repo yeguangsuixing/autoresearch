@@ -1,4 +1,4 @@
-"""实验工作区 Agent 运行中排队消息撤回测试。
+"""执行者 Agent 运行中排队消息撤回测试。
 
 覆盖：撤回排队消息后不再被 claim、已发送消息不可撤回（409）、不存在 / 非本实验 / 非用户消息（404）、
 跨 firm 不可见（404）、未登录（401）、会话未运行（409）、trace 中状态与内容、重复撤回（409）。
@@ -204,7 +204,7 @@ def test_cancel_when_session_not_running_returns_409(client, h_admin1, app, sess
 
     r = _cancel(client, h_admin1, exp_id, seq)
     assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "实验 Agent 未在运行，无需撤回"
+    assert r.json()["detail"] == "执行者 Agent 未在运行，无需撤回"
     with app.state.session_factory() as db:
         assert dict(_event(app, exp_id, seq).data or {})["status"] == "queued"
 

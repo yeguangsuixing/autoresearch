@@ -125,7 +125,7 @@ DRAFT_TOOL_RULE = """可用工具与参数格式见 tools 字段（每个工具�
 - 中文 Markdown 回复，简洁友好，不输出 JSON；不编造用户未提供的字段，相同值不重复记录。
 - 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（详见 update_profile 的「指标」参数说明），最多 3 个指标，第 3 个按越低越好。修改已有项目不能改变领域。
 - 信息齐全时提示用户核对并确认；需要追问时优先用 ask_user。
-- 训练工程目录只是只读参考；每个实验由平台在创建时分配独立工作目录，实验 Agent 只在该工作目录修改代码或配置。"""
+- 训练工程目录只是只读参考；每个实验由平台在创建时分配独立工作目录，执行者 Agent 只在该工作目录修改代码或配置。"""
 
 TEST_ITEM_SCHEMA = {
     "type": "object",
@@ -698,7 +698,7 @@ WORKSPACE_TOOLS = [
 
 
 def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
-    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具（含属主启用的内网站点）。"""
+    """执行者 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具（含属主启用的内网站点）。"""
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
@@ -750,7 +750,7 @@ DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验
 }
 要求：direction 必须从以下列表中选择：{directions}；change 只改一件事；不要重复最近实验已经验证过的方向与改动。"""
 
-EXPERIMENT_SCHEMA_HINT = """请以实验 Agent 身份，根据任务书与本次运行结果向协调者提交回报，只输出如下 JSON：
+EXPERIMENT_SCHEMA_HINT = """请以执行者 Agent 身份，根据任务书与本次运行结果向协调者提交回报，只输出如下 JSON：
 {
   "implementation_summary": "说明本次方案选择的依据、关键改动如何实现、与计划的偏差。以本次执行记录为准，区分已执行与计划，证据不足留空，不罗列文件",
   "report": "回报正文（中文，180–400 字）：假设是否成立、实际改动、结果对比、结论与后续建议；失败时写明失败原因",
@@ -1586,7 +1586,7 @@ def list_runs(db: Session, user: User, goal_id: int, limit: int = 10) -> dict:
 
 
 # ======================================================================================
-# 真实 Agent 角色：新建/修改项目对话、新建目标、协调者派发任务书、实验 Agent 回报
+# 真实 Agent 角色：新建/修改项目对话、新建目标、协调者派发任务书、执行者 Agent 回报
 # 角色开关关闭（llm_agents_enabled=false）时返回空值 / 由调用方走内置规则与模板；
 # 开关开启且已配置时调用远端模型，失败直接报错（HTTP 502 / 流式 error / 目标日志），不降级为规则或模板。
 # ======================================================================================
@@ -2008,8 +2008,8 @@ def _tool_purpose(args: dict) -> str:
 
 
 # ---------- 本地文件工具（历史兼容 / 单元测试使用） ----------
-# 草稿对话与实验 Agent 的文件/命令工具一律经平台 SSH 在远端环境执行（见 _draft_remote_tool_for /
-# _dispatch_remote_workspace_tool），实验 Agent 不再调用这些本地工具，也不访问平台本机文件系统。
+# 草稿对话与执行者 Agent 的文件/命令工具一律经平台 SSH 在远端环境执行（见 _draft_remote_tool_for /
+# _dispatch_remote_workspace_tool），执行者 Agent 不再调用这些本地工具，也不访问平台本机文件系统。
 WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
 MAX_FILE_BYTES = 512 * 1024
 MAX_READ_LINES = 200
@@ -3403,7 +3403,7 @@ def draft_agent_turn(
 
     def _end_read_tx() -> None:
         """模型请求前结束/提交外层 Session 的事务：LLM 请求日志走独立连接写入，
-        避免 SQLite WAL 下读事务升级写冲突（与实验工作区 Agent 的处理一致）。"""
+        避免 SQLite WAL 下读事务升级写冲突（与执行者 Agent 的处理一致）。"""
         try:
             db.commit()
         except Exception:  # noqa: BLE001 提交失败时回滚，不中断对话主流程
@@ -4266,7 +4266,7 @@ def draft_agent_turn(
         return
 
 
-# ---------- 2) 协调者 → 实验 Agent：为每次派发生成任务方向 ----------
+# ---------- 2) 协调者 → 执行者 Agent：为每次派发生成任务方向 ----------
 def _dispatch_timeout_error(exc: LLMError) -> bool:
     """模型调用是否因超时失败（文案含「请求超时」，或 retryable 且提到 timeout）。"""
     message = str(getattr(exc, "message", "") or "")
@@ -4581,7 +4581,7 @@ def coordinator_dispatch(
     return idea, run
 
 
-# ---------- 3.5) 实验 Agent：在实验工作目录中实现协调者指派的改动 ----------
+# ---------- 3.5) 执行者 Agent：在实验工作目录中实现协调者指派的改动 ----------
 _REMOTE_READ_TOOLS = ("list_files", "read_file", "search_files")
 _REMOTE_WRITE_TOOLS = ("write_file", "edit_file", "run_bash")
 
@@ -4608,7 +4608,7 @@ def _dispatch_remote_workspace_tool(
     test_error: str = "",
     output_limit: int | None = None,
 ) -> tuple[bool, str, str]:
-    """实验 Agent 远端工具分发：env="test" 只读访问独立测试环境；默认在运行环境工作目录执行。
+    """执行者 Agent 远端工具分发：env="test" 只读访问独立测试环境；默认在运行环境工作目录执行。
 
     ``output_limit`` 为调用方按当前剩余上下文计算的输出字符上限；None 时保持默认上限。
     """
@@ -4654,10 +4654,10 @@ def _dispatch_remote_workspace_tool(
     return False, f"未知工具：{name}", ""
 
 
-# ---------- 实验工作区 Agent 执行过程 trace / 上下文自动压缩 ----------
+# ---------- 执行者 Agent 执行过程 trace / 上下文自动压缩 ----------
 # 新前缀明确标识摘要不是用户指令；旧前缀仅用于兼容历史会话中已写入的摘要消息
 def _preparation_decision(name: str, args: dict) -> tuple[bool, str, dict | None]:
-    """实验 Agent 的提交 / 放弃决定：只记录决策，不在这里执行远端提交。"""
+    """执行者 Agent 的提交 / 放弃决定：只记录决策，不在这里执行远端提交。"""
     args = args if isinstance(args, dict) else {}
     if name == "submit_training":
         note = str(args.get("note") or "").strip()[:600]
@@ -4677,7 +4677,7 @@ EXP_AGENT_SUMMARY_SUFFIX = (
 )
 EXP_AGENT_STATE_HEADER = "【实验关键状态（由系统从执行记录提取）】\n"
 EXP_AGENT_COMPACT_PROMPT = (
-    "请把下面的实验 Agent 执行过程压缩成简洁的中文摘要，供后续继续完成实验任务使用。"
+    "请把下面的执行者 Agent 执行过程压缩成简洁的中文摘要，供后续继续完成实验任务使用。"
     "必须保留：任务目标、已修改的文件、执行过的命令与结果、出现的错误、用户的补充要求、当前进度；"
     "续接要求：后续将基于本摘要继续已有实验任务，不要重做已完成步骤；若与最新用户消息冲突，以最新用户消息为准。"
     "只引用出现过的信息，不要编造。只输出摘要正文（不超过 400 字）。\n\n"
@@ -4685,7 +4685,7 @@ EXP_AGENT_COMPACT_PROMPT = (
 
 
 def _split_exp_agent_summary(content: str) -> str | None:
-    """识别历史中的实验 Agent 摘要消息（兼容新旧前缀），返回摘要正文；非摘要返回 None。"""
+    """识别历史中的执行者 Agent 摘要消息（兼容新旧前缀），返回摘要正文；非摘要返回 None。"""
     text = str(content or "")
     for prefix in (EXP_AGENT_SUMMARY_PREFIX, EXP_AGENT_SUMMARY_LEGACY_PREFIX):
         if text.startswith(prefix):
@@ -4723,7 +4723,7 @@ def _compaction_event_summary(messages: list[dict]) -> str:
 
 
 def _experiment_compaction_state(db: Session | None, exp, *, goal=None, files_changed=None) -> list[str]:
-    """收集实验 Agent 压缩时要保留的关键状态；取不到的项目直接省略，不编造。"""
+    """收集执行者 Agent 压缩时要保留的关键状态；取不到的项目直接省略，不编造。"""
     lines: list[str] = []
     serial = getattr(exp, "serial", None)
     if serial is not None:
@@ -4773,7 +4773,7 @@ STREAM_FLUSH_CHARS = 200
 
 
 def _workspace_rough_tokens(messages: list[dict], tools: list[dict] | None = None) -> int:
-    """估算一次工作区 Agent 请求的输入 token：工具定义 JSON + 每条消息 content/tool_calls +8。"""
+    """估算一次执行者 Agent 请求的输入 token：工具定义 JSON + 每条消息 content/tool_calls +8。"""
     total = estimate_tokens(json.dumps(WORKSPACE_TOOLS if tools is None else tools, ensure_ascii=False))
     for m in messages:
         total += estimate_tokens(content_text(m.get("content")))
@@ -4952,7 +4952,7 @@ def _compact_workspace_messages(
     )
     summary = (res.get("content") or "").strip()
     if not summary:
-        raise LLMError("实验 Agent 上下文压缩摘要为空")
+        raise LLMError("执行者 Agent 上下文压缩摘要为空")
     if pending_tail:
         body_budget = max(64, max_summary_tokens - estimate_tokens(pending_tail))
         summary = clip_text(summary, body_budget) + pending_tail
@@ -4972,7 +4972,7 @@ def _compact_workspace_messages(
 
 
 class ExperimentAgentStopped(Exception):
-    """实验 Agent 被用户请求停止（协作式）：在流式回调 / 工具轮次之间抛出，由主循环收尾。"""
+    """执行者 Agent 被用户请求停止（协作式）：在流式回调 / 工具轮次之间抛出，由主循环收尾。"""
 
     def __init__(self, info: dict | None = None):
         self.info = dict(info or {})
@@ -5182,7 +5182,7 @@ def experiment_workspace_agent(
     resume: bool = False,
     replay_from_seq: int | None = None,
 ) -> tuple[dict | None, AgentRun | None]:
-    """实验 Agent 用文件工具在实验工作目录中修改代码/配置（训练工程目录只读参考）。
+    """执行者 Agent 用文件工具在实验工作目录中修改代码/配置（训练工程目录只读参考）。
 
     未配置 / 开关关闭返回 (None, None)；调用失败记 error run 并返回 (None, run)，
     由调用方把错误写入实验记录（不降级为模板）。
@@ -5358,7 +5358,7 @@ def experiment_workspace_agent(
         # 工作区提示总预算固定 4000 tokens：限制总结长度，避免被 fit_context/clip 截断掉其他关键字段
         ctx["全部历史实验总结"] = history_summary.clip_summary_payload(ws_summary, 1200)
     except Exception as exc:  # noqa: BLE001 总结失败不阻断执行 Agent
-        log.warning("实验工作区 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
+        log.warning("执行者 Agent 注入历史总结失败 #%s：%s", getattr(exp, "serial", "?"), exc)
     templates = prompts.get_templates(db, user_id)
     system_prompt = prompts.system_rule(db, user_id)
     max_tokens = int(opts["max_output_tokens"])
@@ -5504,11 +5504,11 @@ def experiment_workspace_agent(
         if active_sess is not None and str(active_sess.status or "") in experiment_trace.SESSION_OPEN_STATUSES:
             experiment_trace.finish_session(
                 db, exp.id, status="stopped",
-                summary="用户已请求停止实验 Agent，本轮未执行",
+                summary="用户已请求停止执行者 Agent，本轮未执行",
                 error="", context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
             )
             experiment_trace.append_event(
-                db, exp.id, "status", content="用户已请求停止实验 Agent，本轮未执行", status="stopped",
+                db, exp.id, "status", content="用户已请求停止执行者 Agent，本轮未执行", status="stopped",
                 meta={"kind": "stopped", **experiment_trace.stop_info(exp.id)},
             )
             experiment_trace.expire_queued_messages(db, exp.id, reason="用户已请求停止")
@@ -5517,12 +5517,12 @@ def experiment_workspace_agent(
     if pre_stopped:
         run = _tool_run(
             db, goal=goal, user_id=user_id, kind="workspace", cfg=cfg, status="stopped",
-            prompt="", response="用户已请求停止实验 Agent", result={"stopped": True, "decision": "abort"},
+            prompt="", response="用户已请求停止执行者 Agent", result={"stopped": True, "decision": "abort"},
             error="", latency_ms=0,
         )
         result = {
-            "serial": exp.serial, "summary": "用户已请求停止实验 Agent", "files": [], "rounds": 0,
-            "decision": "abort", "note": "", "reason": "用户已请求停止实验 Agent", "stopped": True,
+            "serial": exp.serial, "summary": "用户已请求停止执行者 Agent", "files": [], "rounds": 0,
+            "decision": "abort", "note": "", "reason": "用户已请求停止执行者 Agent", "stopped": True,
         }
         return result, run
     if resume:
@@ -5809,7 +5809,7 @@ def experiment_workspace_agent(
     last_prompt_segments: list = []
 
     def _record_incident(surface: str, exc: BaseException) -> None:
-        """把实验 Agent 的 LLM/执行异常现场写入独立日志目录；任何失败不影响主流程。"""
+        """把执行者 Agent 的 LLM/执行异常现场写入独立日志目录；任何失败不影响主流程。"""
         try:
             from app.services import llm_incidents
             env_info = None
@@ -5921,7 +5921,7 @@ def experiment_workspace_agent(
                     )
                     if truncated_count:
                         log.warning(
-                            "实验 Agent（实验 #%s）上下文超窗，已截断 %d 条工具输出后重试本请求",
+                            "执行者 Agent（实验 #%s）上下文超窗，已截断 %d 条工具输出后重试本请求",
                             getattr(exp, "serial", None), truncated_count,
                         )
                         experiment_trace.append_event(
@@ -6069,7 +6069,7 @@ def experiment_workspace_agent(
                     # 决定提交 / 放弃后结束本轮：远端提交由调用方（平台）执行，Agent 不直接提交
                     experiment_trace.append_event(
                         db, exp.id, "status",
-                        content=note or "实验 Agent 已给出准备决定",
+                        content=note or "执行者 Agent 已给出准备决定",
                         meta={"kind": "preparation_decision", **{
                             k: v for k, v in decision.items() if v
                         }},
@@ -6191,7 +6191,7 @@ def experiment_workspace_agent(
             db,
             exp.id,
             "status",
-            content=(error or "实验 Agent 执行失败") if error else "实验 Agent 已完成",
+            content=(error or "执行者 Agent 执行失败") if error else "执行者 Agent 已完成",
             status=final_status,
             meta={"error": error} if error else {"kind": "done"},
         )
@@ -6202,7 +6202,7 @@ def experiment_workspace_agent(
     if stopped:
         # 停止后不提交训练：按“放弃本次准备”收口（调用方据此 abort，不提交远端任务）
         decision_out = "abort"
-        reason_out = summary or "用户停止实验 Agent"
+        reason_out = summary or "用户停止执行者 Agent"
     if not error:
         result = {
             "serial": exp.serial, "summary": summary, "files": files_changed, "rounds": rounds,
@@ -6236,7 +6236,7 @@ def experiment_workspace_agent(
     return result, run
 
 
-# ---------- 4) 实验 Agent：完成后的回报与经验 ----------
+# ---------- 4) 执行者 Agent：完成后的回报与经验 ----------
 def normalize_experiment_report(data) -> dict:
     if not isinstance(data, dict):
         raise LLMError("实验回报不是 JSON 对象")
@@ -6317,7 +6317,7 @@ def experiment_agent_report(
     settings,
     transport=None,
 ) -> tuple[dict | None, AgentRun | None]:
-    """实验结束后让实验 Agent 模型写回报与经验。
+    """实验结束后让执行者 Agent 模型写回报与经验。
 
     未配置 / 开关关闭返回 (None, None)；已配置但调用失败记 error run 并返回 (None, run)，
     由调用方记录错误（不降级为确定性模板经验）。

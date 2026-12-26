@@ -629,7 +629,7 @@ def test_coordinator_compaction_keeps_pending_question_in_summary_and_prompt(app
         assert row is not None and "是否继续跑满 10 轮？" in row.summary
 
 
-# ================================================================ 任务 B：实验 Agent 保护待确认工具调用
+# ================================================================ 任务 B：执行者 Agent 保护待确认工具调用
 def test_workspace_compaction_protects_pending_tool_call(app, client, h_admin1, install_llm, enable_roles):
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=1600)
     captured: list[dict] = []

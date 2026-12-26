@@ -75,9 +75,9 @@ function llmRequest(overrides: Record<string, any> = {}): any {
     request_headers: { Authorization: 'Bearer ***' },
     request_body: { model: 'gpt-test', messages: [] },
     prompt_segments: [
-      { key: 'system_prompt', label: '系统提示词', source: 'system_prompt', text: '你是实验 Agent。', empty: false },
+      { key: 'system_prompt', label: '系统提示词', source: 'system_prompt', text: '你是执行者 Agent。', empty: false },
     ],
-    response_body: { content: '实验 Agent 回答', finish_reason: 'stop', model: 'gpt-test' },
+    response_body: { content: '执行者 Agent 回答', finish_reason: 'stop', model: 'gpt-test' },
     error: '',
     duration_ms: 500,
     created_at: '2026-12-25 10:00:00',
@@ -176,7 +176,7 @@ describe('ExperimentAgentDialog 消息 LLM 请求入口', () => {
     expect(wrapper.find('[data-testid="llm-request-dialog"]').exists()).toBe(true)
     expect(llmDialogComponent(wrapper).find('[data-testid="dialog-title"]').text()).toContain('第 1 条消息')
     expect(wrapper.find('[data-testid="llm-request-card-0"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="llm-request-response-content-0"]').text()).toBe('实验 Agent 回答')
+    expect(wrapper.find('[data-testid="llm-request-response-content-0"]').text()).toBe('执行者 Agent 回答')
     expect(wrapper.find('[data-testid="llm-request-headers-0"]').text()).toContain('Bearer ***')
     // 已结束且无运行中请求：不显示实时提示、不再轮询
     expect(wrapper.find('[data-testid="llm-request-live-hint"]').exists()).toBe(false)
@@ -510,12 +510,12 @@ describe('ExperimentAgentDialog 最后一条用户消息编辑重发', () => {
   })
 
   it('保存失败（Error 实例）时显示错误信息', async () => {
-    vi.mocked(api.post).mockRejectedValue(new Error('实验 Agent 正在运行中，无法编辑'))
+    vi.mocked(api.post).mockRejectedValue(new Error('执行者 Agent 正在运行中，无法编辑'))
     const wrapper = await mountDialogReady(makeTrace({ events: baseEvents() }))
     await wrapper.find('[data-testid="exp-agent-edit"]').trigger('click')
     await wrapper.find('[data-testid="exp-agent-edit-save"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="exp-agent-edit-error"]').text()).toBe('实验 Agent 正在运行中，无法编辑')
+    expect(wrapper.find('[data-testid="exp-agent-edit-error"]').text()).toBe('执行者 Agent 正在运行中，无法编辑')
   })
 
   it('保存中重复点击只提交一次（防重复提交）', async () => {

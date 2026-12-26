@@ -220,7 +220,7 @@ def test_history_summary_llm_requests_disable_thinking_in_chat_template_kwargs(
         _assert_thinking_off(body)
 
 
-# ---------------------------------------------------------------- e) 实验/工作区 Agent 对话压缩
+# ---------------------------------------------------------------- e) 执行者 Agent 对话压缩
 def test_workspace_compaction_request_disables_thinking_in_chat_template_kwargs(
     client, h_admin1, app,
 ):
