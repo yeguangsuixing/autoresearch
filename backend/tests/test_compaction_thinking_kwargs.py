@@ -168,7 +168,7 @@ def test_coordinator_manual_compact_request_disables_thinking_in_chat_template_k
     _assert_thinking_off(seen[0])
 
 
-# ---------------------------------------------------------------- c) 研究总监手动压缩
+# ---------------------------------------------------------------- c) 模型训练专家手动压缩
 def test_director_manual_compact_request_disables_thinking_in_chat_template_kwargs(
     client, h_admin1, app,
 ):
@@ -176,7 +176,7 @@ def test_director_manual_compact_request_disables_thinking_in_chat_template_kwar
         client, h_admin1, context_tokens=32000, max_output_tokens=512,
         compact_keep_messages=6, thinking_mode="on",
     )
-    p = create_project(client, h_admin1, name="压缩思考开关总监项目")
+    p = create_project(client, h_admin1, name="压缩思考开关模型训练专家项目")
     _seed_director(app, p["id"], _long_pairs(12))
     seen: list[dict] = []
 
@@ -184,7 +184,7 @@ def test_director_manual_compact_request_disables_thinking_in_chat_template_kwar
         body = json.loads(request.content)
         seen.append(body)
         assert str((body.get("messages") or [{}])[0].get("content") or "") == COMPACT_SYSTEM
-        return httpx.Response(200, json=chat_body(template_summary("总监手动摘要：学习率衰减策略已确认。")))
+        return httpx.Response(200, json=chat_body(template_summary("模型训练专家手动摘要：学习率衰减策略已确认。")))
 
     _roles_on(app, handler)
     r = client.post(f"/api/v1/projects/{p['id']}/director-chat/compact", headers=h_admin1, json={})

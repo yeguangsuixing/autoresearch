@@ -1,4 +1,4 @@
-"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
+"""上下文压缩改进 P1：协调者 / 模型训练专家 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
 
 from __future__ import annotations
 
@@ -423,10 +423,10 @@ def test_coordinator_boundary_invalidated_after_reset(app, client, h_admin1):
         app.state.llm_transport = None
 
 
-# ---------------------------------------------------------------- P1-4：研究总监 LLM 摘要
+# ---------------------------------------------------------------- P1-4：模型训练专家 LLM 摘要
 def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=512, compact_ratio=0.75)
-    p = create_project(client, h_admin1, name="总监摘要项目")
+    p = create_project(client, h_admin1, name="模型训练专家摘要项目")
     pid = p["id"]
     seeded = _long_pairs(12)
     ids = _seed_director(app, pid, seeded)
@@ -447,7 +447,7 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
         body = json.loads(request.content)
         if _is_compaction(body):
             compaction_calls.append(body)
-            return httpx.Response(200, json=chat_body(template_summary("总监摘要V1：继续验证学习率衰减。" * 30)))
+            return httpx.Response(200, json=chat_body(template_summary("模型训练专家摘要V1：继续验证学习率衰减。" * 30)))
         main_calls.append(body)
         return _sse_response(*_sse_text("收到。"))
 
@@ -462,12 +462,12 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
         assert "当前目标/策略要点" in prompt and "续接要求" in prompt
         summaries = _summary_messages(main_calls[0])
         assert len(summaries) == 1 and summaries[0].startswith(SUMMARY_PREFIX)
-        assert "总监摘要V1" in summaries[0] and "历史对话压缩摘录" not in summaries[0]
+        assert "模型训练专家摘要V1" in summaries[0] and "历史对话压缩摘录" not in summaries[0]
         with app.state.session_factory() as db:
             row = db.scalar(select(ChatHistorySummary).where(
                 ChatHistorySummary.scope_type == "director", ChatHistorySummary.scope_id == pid,
             ))
-            assert row is not None and "总监摘要V1" in row.summary and row.covered_id == expected_boundary
+            assert row is not None and "模型训练专家摘要V1" in row.summary and row.covered_id == expected_boundary
 
         # 同一份历史：先滚动合并本轮新增的 2 条 older，再次调用直接复用，不重复调用模型
         with app.state.session_factory() as db:
@@ -499,22 +499,22 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
             )
             assert len(compaction_calls) == calls_after_first
             assert info_reuse["mode"] == "reused" and info_reuse["summary_source"] == "persisted"
-            assert "总监摘要V1" in info_reuse["summary"]
+            assert "模型训练专家摘要V1" in info_reuse["summary"]
             # GET 快照只读复用持久化摘要
             snap = research_director_chat.context_snapshot(db, project, hist, settings=app.state.settings)
             assert snap["compression"]["mode"] == "reused"
             assert snap["compression"]["summary_source"] == "persisted"
-            assert "总监摘要V1" in snap["compression"]["summary"]
+            assert "模型训练专家摘要V1" in snap["compression"]["summary"]
 
         # 新增消息滚动合并 + 上一份摘要按约 25% 摘要预算喂回
-        _seed_director(app, pid, _long_pairs(40, tag="总监新增"))
+        _seed_director(app, pid, _long_pairs(40, tag="模型训练专家新增"))
         summary_budget = history_compaction.summary_budget_tokens(budget)
 
         def handler2(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             if _is_compaction(body):
                 compaction_calls.append(body)
-                return httpx.Response(200, json=chat_body(template_summary("总监摘要V2：新增消息已合并。")))
+                return httpx.Response(200, json=chat_body(template_summary("模型训练专家摘要V2：新增消息已合并。")))
             main_calls.append(body)
             return _sse_response(*_sse_text("继续。"))
 
@@ -524,16 +524,16 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
         assert events3[-1]["type"] == "done", events3[-1]
         assert len(compaction_calls) == before_events + 1
         prompt2 = compaction_calls[-1]["messages"][1]["content"]
-        assert "【已有摘要】" in prompt2 and "总监摘要V1" in prompt2
-        assert "总监新增" in prompt2 and "旧背景0轮" not in prompt2
+        assert "【已有摘要】" in prompt2 and "模型训练专家摘要V1" in prompt2
+        assert "模型训练专家新增" in prompt2 and "旧背景0轮" not in prompt2
         prev_seg = prompt2.split("【已有摘要】\n", 1)[1].split("\n\n【需要压缩的对话】", 1)[0]
         assert estimate_tokens(prev_seg) <= max(32, int(summary_budget * 0.25))
-        assert "总监摘要V2" in _summary_messages(main_calls[1])[0]
+        assert "模型训练专家摘要V2" in _summary_messages(main_calls[1])[0]
         with app.state.session_factory() as db:
             row = db.scalar(select(ChatHistorySummary).where(
                 ChatHistorySummary.scope_type == "director", ChatHistorySummary.scope_id == pid,
             ))
-            assert "总监摘要V2" in row.summary and row.covered_id > expected_boundary
+            assert "模型训练专家摘要V2" in row.summary and row.covered_id > expected_boundary
     finally:
         app.state.settings.llm_agents_enabled = False
         app.state.llm_transport = None
@@ -549,7 +549,7 @@ def _director_conversation(db, pid: int) -> list[dict]:
 
 def test_director_llm_failure_falls_back_without_writing(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=512)
-    p = create_project(client, h_admin1, name="总监摘要失败项目")
+    p = create_project(client, h_admin1, name="模型训练专家摘要失败项目")
     pid = p["id"]
     _seed_director(app, pid, _long_pairs(12))
     compaction_calls: list[dict] = []
@@ -659,11 +659,11 @@ def test_coordinator_tool_output_dynamically_clipped(app, client, h_admin1, monk
 
 def test_director_tool_output_dynamically_clipped(app, client, h_admin1, monkeypatch):
     configure_agent(client, h_admin1, context_tokens=16000, max_output_tokens=512)
-    p = create_project(client, h_admin1, name="总监截断项目")
+    p = create_project(client, h_admin1, name="模型训练专家截断项目")
     pid = p["id"]
     monkeypatch.setattr(
         research_director_chat, "execute",
-        lambda *a, **k: (True, "总监工具输出很大", "B" * 60000),
+        lambda *a, **k: (True, "模型训练专家工具输出很大", "B" * 60000),
     )
     n = {"v": 0}
     main_calls: list[dict] = []
@@ -958,7 +958,7 @@ def test_history_budget_by_remaining_space():
     assert history_compaction.DEFAULT_KEEP_TOKENS == 12000
     assert history_compaction.keep_tokens_limit({}) == 12000
     assert history_compaction.keep_tokens_limit({"compact_keep_tokens": 8000}) == 8000
-    # 协调者 / 总监的 history_budget_for 封顶 limit * 0.65
+    # 协调者 / 模型训练专家的 history_budget_for 封顶 limit * 0.65
     assert coordinator.history_budget_for(100000, "", "") == 65000
     assert research_director_chat.history_budget_for(100000, "", "") == 65000
     # 固定内容占比大时退回 limit // 6 保底
@@ -1249,8 +1249,8 @@ def test_rolling_compaction_template_invalid_falls_back_to_digest(app):
 
 def test_director_state_note_for(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
-    p = create_project(client, h_admin1, name="总监状态块项目")
-    g = create_goal(client, h_admin1, p["id"], name="总监状态目标", target=[99.9, None, None], concurrency=1)
+    p = create_project(client, h_admin1, name="模型训练专家状态块项目")
+    g = create_goal(client, h_admin1, p["id"], name="模型训练专家状态目标", target=[99.9, None, None], concurrency=1)
     with app.state.session_factory() as db:
         project = db.get(Project, p["id"])
         goal = db.get(Goal, g["id"])
@@ -1261,5 +1261,5 @@ def test_director_state_note_for(app, client, h_admin1):
         goal.pending_question = {"questions": [{"question": "是否继续？"}], "purpose": "确认"}
         db.commit()
         note = research_director_chat.state_note_for(db, project)
-    assert "目标「总监状态目标」实验 #2：running（槽 1，GPU 0）" in note
-    assert "目标「总监状态目标」有待回答问题" in note
+    assert "目标「模型训练专家状态目标」实验 #2：running（槽 1，GPU 0）" in note
+    assert "目标「模型训练专家状态目标」有待回答问题" in note

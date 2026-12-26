@@ -1,4 +1,4 @@
-"""对话导出为 Markdown：目标协调者对话与项目研究总监对话。
+"""对话导出为 Markdown：目标协调者对话与项目模型训练专家对话。
 
 导出内容包括标题、元信息、待回答问题（协调者）与按时间正序排列的消息。
 消息保留原始 Markdown 正文；思考过程放入可折叠的 ``<details>`` 块；
@@ -433,7 +433,7 @@ def export_coordinator_chat(
 def export_director_chat(
     db: Session, user: User, project_id: int, *, export_format: str | None = "markdown",
 ) -> dict:
-    """导出项目研究总监（模型训练专家）对话为 Markdown；仅项目所有者可导出。"""
+    """导出项目模型训练专家对话为 Markdown；仅项目所有者可导出。"""
     fmt = _check_format(export_format)
     project = proj_svc.get_owned_project(db, user, project_id)
     rows = db.scalars(
@@ -446,14 +446,14 @@ def export_director_chat(
     stamp = now.strftime("%Y%m%d-%H%M")
     export_time = now.strftime("%Y-%m-%d %H:%M")
     project_name = _one_line(project.name) or f"项目 #{project.id}"
-    title = f"# 研究总监对话导出 · {project_name}"
+    title = f"# 模型训练专家对话导出 · {project_name}"
     meta = [
         f"- 导出时间：{export_time}",
         f"- 消息总数：{len(messages)}",
         f"- 所属项目：{project_name}",
     ]
     content = _render_document(
-        title, meta, "", messages, assistant_label="研究总监",
+        title, meta, "", messages, assistant_label="模型训练专家",
     )
     filename = f"project-{project.id}-director-chat-{stamp}.md"
     return {**_export_result(filename, content, len(messages)), "format": fmt}

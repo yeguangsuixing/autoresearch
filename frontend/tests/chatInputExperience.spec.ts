@@ -638,14 +638,14 @@ describe('对话输入：草稿本地保留', () => {
   it('DirectorChatPanel 草稿按项目 id 隔离并恢复', async () => {
     const first = await mountDirector()
     const input = first.find('[data-testid="director-chat-input"]')
-    await input.setValue('总监对话草稿')
+    await input.setValue('模型训练专家对话草稿')
     await flushPromises()
-    expect(localStorage.getItem('orbit.inputDraft.director.7')).toBe('总监对话草稿')
+    expect(localStorage.getItem('orbit.inputDraft.director.7')).toBe('模型训练专家对话草稿')
     first.unmount()
     wrappers.length = 0
 
     const second = await mountDirector()
-    expect((second.find('[data-testid="director-chat-input"]').element as HTMLTextAreaElement).value).toBe('总监对话草稿')
+    expect((second.find('[data-testid="director-chat-input"]').element as HTMLTextAreaElement).value).toBe('模型训练专家对话草稿')
   })
 
   it('ExperimentAgentDialog 草稿按实验 id 保存并恢复', async () => {
@@ -870,9 +870,9 @@ describe('对话输入：其他面板接入', () => {
   })
 
   it('DirectorChatPanel：/export 调用 exportDirectorChat；/clear 清空输入', async () => {
-    vi.mocked(exportDirectorChat).mockResolvedValue({ filename: 'p7.md', content: '# 总监对话' } as any)
+    vi.mocked(exportDirectorChat).mockResolvedValue({ filename: 'p7.md', content: '# 模型训练专家对话' } as any)
     const wrapper = await mountDirector({
-      initialMessages: [{ id: 1, role: 'user', content: '总监历史问题', tools: [], created_at: '2026-12-23 10:00:00' }],
+      initialMessages: [{ id: 1, role: 'user', content: '模型训练专家历史问题', tools: [], created_at: '2026-12-23 10:00:00' }],
     })
     const input = wrapper.find('[data-testid="director-chat-input"]')
 

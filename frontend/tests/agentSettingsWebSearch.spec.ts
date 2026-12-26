@@ -113,7 +113,7 @@ describe('AgentSettings 网络搜索状态', () => {
     expect(badge.text()).toContain('SearXNG')
     const text = card.text()
     expect(text).toContain('`web_search`、`web_fetch`')
-    expect(text).toContain('已注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent')
+    expect(text).toContain('已注入项目草稿对话、协调者对话、模型训练专家对话、实验工作区 Agent')
     expect(text).toContain('搜索结果属于外部数据')
     expect(text).not.toContain('未配置搜索引擎')
   })

@@ -1132,7 +1132,7 @@ def test_coordinator_and_director_dispatch_intranet_search(client, h_admin1, app
     names = [t["name"] for t in r.json().get("available_tools") or []]
     assert "intranet_search" in names and "web_fetch" in names
 
-    # 研究总监
+    # 模型训练专家
     calls.clear()
 
     def director_llm(request: httpx.Request) -> httpx.Response:

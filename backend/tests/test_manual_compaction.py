@@ -1,4 +1,4 @@
-"""协调者 / 研究总监手动压缩（P1）：
+"""协调者 / 模型训练专家手动压缩（P1）：
 
 - POST /goals/{id}/coordinator/compact 与 POST /projects/{id}/director-chat/compact；
 - 强制折叠最近 compact_keep_messages 条之外的较早消息，持久化 ChatHistorySummary，
@@ -364,10 +364,10 @@ def test_coordinator_compact_stream_queued_message_continues_turn(app, client, h
     assert data["generating"] is False
 
 
-# ---------------------------------------------------------------- 研究总监
+# ---------------------------------------------------------------- 模型训练专家
 def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=6)
-    p = create_project(client, h_admin1, name="总监手动压缩项目")
+    p = create_project(client, h_admin1, name="模型训练专家手动压缩项目")
     pid = p["id"]
     seeded = _long_pairs(12)
     ids = _seed_director(app, pid, seeded)
@@ -377,7 +377,7 @@ def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1)
         body = json.loads(request.content)
         if _is_compaction(body):
             calls.append(body)
-            return httpx.Response(200, json=chat_body(template_summary("总监手动摘要：学习率衰减策略已确认。")))
+            return httpx.Response(200, json=chat_body(template_summary("模型训练专家手动摘要：学习率衰减策略已确认。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -391,9 +391,9 @@ def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1)
     assert comp["total_messages"] == 24
     assert comp["dropped_messages"] == 18 and comp["kept_messages"] == 6
     assert comp["covered_id"] == ids[17]
-    assert comp["summary"].startswith(SUMMARY_PREFIX) and "总监手动摘要：学习率衰减策略已确认。" in comp["summary"]
+    assert comp["summary"].startswith(SUMMARY_PREFIX) and "模型训练专家手动摘要：学习率衰减策略已确认。" in comp["summary"]
     row = _summary_row(app, "director", pid)
-    assert row is not None and "总监手动摘要" in row.summary and row.covered_id == ids[17]
+    assert row is not None and "模型训练专家手动摘要" in row.summary and row.covered_id == ids[17]
     with app.state.session_factory() as db:
         audit = db.scalar(select(AuditLog).where(AuditLog.action == "project.director_chat.compact"))
         assert audit is not None and audit.detail["project_id"] == pid
@@ -412,18 +412,18 @@ def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1)
         )
         assert info["compacted"] is True
         assert info["mode"] == "reused" and info["summary_source"] == "persisted"
-        assert "总监手动摘要" in info["summary"]
+        assert "模型训练专家手动摘要" in info["summary"]
         assert len(calls) == 1
         snap = research_director_chat.context_snapshot(db, project, history, settings=app.state.settings)
         assert snap["compression"]["mode"] == "reused"
         assert snap["compression"]["summary_source"] == "persisted"
-        assert "总监手动摘要" in snap["compression"]["summary"]
+        assert "模型训练专家手动摘要" in snap["compression"]["summary"]
         assert len(calls) == 1
 
 
 def test_director_manual_compact_no_foldable_returns_false_without_llm(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=6)
-    p = create_project(client, h_admin1, name="总监手动无压缩项目")
+    p = create_project(client, h_admin1, name="模型训练专家手动无压缩项目")
     pid = p["id"]
     _seed_director(app, pid, [("user", "讨论一下方向"), ("assistant", "好的。")])
     calls: list[dict] = []
@@ -539,10 +539,10 @@ def test_manual_compact_llm_failure_returns_502_and_keeps_persisted_summary(app,
     row2 = _summary_row(app, "coordinator", gid)
     assert row2.summary == old_summary and row2.covered_id == old_covered
 
-    # 研究总监路径同样返回 502 且不污染已有摘要
+    # 模型训练专家路径同样返回 502 且不污染已有摘要
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=4)
     app.state.settings.llm_agents_enabled = False
-    p2 = create_project(client, h_admin1, name="总监手动失败项目")
+    p2 = create_project(client, h_admin1, name="模型训练专家手动失败项目")
     pid = p2["id"]
     _seed_director(app, pid, _long_pairs(6))
     app.state.settings.llm_agents_enabled = True

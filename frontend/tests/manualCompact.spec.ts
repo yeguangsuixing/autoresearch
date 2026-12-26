@@ -546,7 +546,7 @@ describe('ResearchView 协调者手动压缩', () => {
   })
 })
 
-describe('DirectorChatPanel 研究总监手动压缩', () => {
+describe('DirectorChatPanel 模型训练专家手动压缩', () => {
   it('点击立即压缩→确认→调用 compactDirector(projectId)→刷新上下文且保留消息', async () => {
     let getCalls = 0
     vi.mocked(api.get).mockImplementation((url: string) => {
@@ -652,11 +652,11 @@ describe('DirectorChatPanel 研究总监手动压缩', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="director-compact-error"]').text()).toContain('压缩模型调用失败：上游 502')
 
-    vi.mocked(compactDirector).mockRejectedValueOnce(new Error('研究总监对话正在生成中，请稍后再试'))
+    vi.mocked(compactDirector).mockRejectedValueOnce(new Error('模型训练专家对话正在生成中，请稍后再试'))
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
     await flushPromises()
-    expect(wrapper.find('[data-testid="director-compact-error"]').text()).toContain('研究总监对话正在生成中，请稍后再试')
+    expect(wrapper.find('[data-testid="director-compact-error"]').text()).toContain('模型训练专家对话正在生成中，请稍后再试')
     wrapper.unmount()
   })
 

@@ -87,7 +87,7 @@ class StopBody(BaseModel):
 
 
 class SimpleStopBody(BaseModel):
-    """草稿 / 总监 / 实验 Agent 的停止请求：可选原因，空 body 也可调用。"""
+    """草稿 / 模型训练专家 / 实验 Agent 的停止请求：可选原因，空 body 也可调用。"""
 
     reason: str | None = None
     reason_code: str | None = None
@@ -1894,7 +1894,7 @@ def director_chat_export(
     project_id: int, format: str = "markdown",
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """导出项目研究总监对话为 Markdown（仅项目所有者可导出）。"""
+    """导出项目模型训练专家对话为 Markdown（仅项目所有者可导出）。"""
     from app.services import chat_export
 
     return chat_export.export_director_chat(db, user, project_id, export_format=format)
@@ -1934,7 +1934,7 @@ def director_chat_summary(
     project_id: int,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """查看项目研究总监对话当前持久化的滚动摘要（仅项目所有者可查看）。"""
+    """查看项目模型训练专家对话当前持久化的滚动摘要（仅项目所有者可查看）。"""
     from app.services import history_compaction
 
     project = proj_svc.get_owned_project(db, user, project_id)
@@ -1997,7 +1997,7 @@ def director_chat_stop(
 def director_message_queue_cancel(
     project_id: int, message_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
-    """撤回尚在内存队列里的总监对话排队消息（仅 status=queued 且未被取用的消息可撤回）。"""
+    """撤回尚在内存队列里的模型训练专家对话排队消息（仅 status=queued 且未被取用的消息可撤回）。"""
     project = proj_svc.get_owned_project(db, user, project_id)
     msg = db.get(ProjectDirectorMessage, message_id)
     if msg is None or msg.project_id != project.id:
@@ -2167,7 +2167,7 @@ def director_llm_requests(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """查询项目研究总监（模型训练专家）对话的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
+    """查询项目模型训练专家对话的 LLM 请求日志（提示词出处、请求体、响应、重试与耗时）。
 
     项目级对话的消息与请求日志不按目标归属：``goal_id`` 仅为与前端调用保持参数兼容而接受，
     不参与过滤（当前查看目标只影响该轮提示词上下文，不改变日志归属）。

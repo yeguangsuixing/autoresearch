@@ -112,7 +112,7 @@ async function toastError(msg: string): Promise<void> {
 }
 
 /**
- * 对话附件选择 / 上传 / 预览的共享 composable（草稿、协调者、研究总监、实验 Agent 四类面板复用）：
+ * 对话附件选择 / 上传 / 预览的共享 composable（草稿、协调者、模型训练专家、实验 Agent 四类面板复用）：
  * - 选文件 / 粘贴图片 / 拖拽文件 → 前端预校验 → POST /api/v1/uploads → 进入待发送列表；
  * - 上传中计数、失败时用 ElMessage.error 显示后端 detail；
  * - 发送时用 attachmentIds 组成 `attachments: [...]`，发送成功后 clear()。

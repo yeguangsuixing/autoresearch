@@ -95,7 +95,7 @@ node scripts/test-version-policy.js
   - 后端在 `ask_user` 产生待回答问题时广播 `chat.question` / `goal.chat` SSE 事件，正在运行的桌面端可立即刷新，不必等 30 秒轮询。
 - **托盘与角标**：托盘提示实时显示「N 个待回答 · M 条未读 · K 个对话生成中」；非 Windows 平台同时设置 Dock/任务栏数字角标（`app.setBadgeCount`）。
 - **后台不掉线**：主窗口设置 `backgroundThrottling: false`，最小化/隐藏到托盘时仍保持 SSE 连接、通知与待回答轮询；切到后台时前端还会主动刷新一次未读与待回答。首次关闭窗口隐藏到托盘时提示一次「仍在后台运行」。
-- **对话生成中阻止睡眠**：草稿对话、目标协调者对话、项目总监对话生成期间向主进程上报 `setRunning`，主进程用 `powerSaveBlocker('prevent-app-suspension')` 阻止系统进入睡眠，全部结束后自动恢复。
+- **对话生成中阻止睡眠**：草稿对话、目标协调者对话、模型训练专家对话生成期间向主进程上报 `setRunning`，主进程用 `powerSaveBlocker('prevent-app-suspension')` 阻止系统进入睡眠，全部结束后自动恢复。
 - **全局快捷键**：`Ctrl+Shift+O`（macOS 为 `Cmd+Shift+O`）在任意应用中呼出/隐藏 Orbit 主窗口。
 - **窗口菜单**：「窗口」菜单提供「关闭窗口时最小化到托盘」与「开机自动启动」开关（开机自启在打包后的安装版生效）；窗口缩放比例会记忆到配置。
 - **首次隐藏提示**：首次点关闭隐藏到托盘时发一条静默系统通知，说明应用仍在后台运行。

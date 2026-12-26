@@ -1,7 +1,7 @@
 """MCP（Model Context Protocol）客户端与工具接入：Streamable HTTP / 旧版 SSE / 本地 stdio。
 
 平台用户在「个人 Agent 设置」里配置 MCP 服务器；四类对话框 Agent（草稿 / 协调者 /
-研究总监 / 实验工作区）在组装工具清单时调用 ``mcp_tools_for_user`` 把 MCP 工具注入，
+模型训练专家 / 实验工作区）在组装工具清单时调用 ``mcp_tools_for_user`` 把 MCP 工具注入，
 模型调用 ``mcp__<server_slug>__<tool>`` 时由 ``dispatch`` 在本机按服务器配置的传输类型
 （``http`` = Streamable HTTP POST；``sse`` = 旧版 HTTP+SSE；``stdio`` = 本地子进程管道）转发
 JSON-RPC 2.0 请求。只依赖标准库 + httpx，不引入 mcp SDK。

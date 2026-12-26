@@ -342,7 +342,7 @@ afterEach(() => {
 /* A. 停止按钮                                                         */
 /* ================================================================== */
 
-describe('A. 停止按钮（草稿 / 总监 / 实验 Agent）', () => {
+describe('A. 停止按钮（草稿 / 模型训练专家 / 实验 Agent）', () => {
   it('草稿生成中显示 btn-stop-chat；点击调用 stop，按钮变「停止中…」禁用，done 后恢复', async () => {
     const { stream, emit } = streamCapture()
     vi.mocked(api.post).mockImplementation(((url: string) => {
@@ -408,7 +408,7 @@ describe('A. 停止按钮（草稿 / 总监 / 实验 Agent）', () => {
     await flushPromises()
   })
 
-  it('总监流式中显示 btn-stop-director；点击调用 stop，按钮「停止中…」禁用，done 后恢复', async () => {
+  it('模型训练专家流式中显示 btn-stop-director；点击调用 stop，按钮「停止中…」禁用，done 后恢复', async () => {
     const { stream, emit } = streamCapture()
     vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, stopping: true } as any)
     const wrapper = await mountDirector([])
@@ -437,7 +437,7 @@ describe('A. 停止按钮（草稿 / 总监 / 实验 Agent）', () => {
     expect(wrapper.find('[data-testid="btn-stop-director"]').exists()).toBe(false)
   })
 
-  it('总监 stop 返回 active=false 提示无进行中回合；非流式不显示按钮', async () => {
+  it('模型训练专家 stop 返回 active=false 提示无进行中回合；非流式不显示按钮', async () => {
     const wrapper = await mountDirector([])
     expect(wrapper.find('[data-testid="btn-stop-director"]').exists()).toBe(false)
 
@@ -571,7 +571,7 @@ describe('B. 排队消息撤回', () => {
     await flushPromises()
   })
 
-  it('总监：历史排队消息点击撤回调 DELETE /projects/{pid}/director/messages/{id}/queue，成功后移除', async () => {
+  it('模型训练专家：历史排队消息点击撤回调 DELETE /projects/{pid}/director/messages/{id}/queue，成功后移除', async () => {
     vi.mocked(api.del).mockResolvedValue({ ok: true, cancelled: true, id: 42, status: 'cancelled' } as any)
     const wrapper = await mountDirector([
       { id: 42, role: 'user', content: '排队的问题', tools: [], status: 'queued', created_at: '2026-12-23 10:00:00' },
@@ -586,7 +586,7 @@ describe('B. 排队消息撤回', () => {
     expect(ElMessage.success).toHaveBeenCalledWith('已撤回排队消息')
   })
 
-  it('总监：撤回返回 409 时显示错误提示并移除排队气泡', async () => {
+  it('模型训练专家：撤回返回 409 时显示错误提示并移除排队气泡', async () => {
     vi.mocked(api.del).mockRejectedValue(errWithStatus(409, '消息已进入本轮请求，无法撤回'))
     const wrapper = await mountDirector([
       { id: 42, role: 'user', content: '排队的问题', tools: [], status: 'queued', created_at: '2026-12-23 10:00:00' },
@@ -869,7 +869,7 @@ describe('C. 附件选择、上传与预览', () => {
     expect(wrapper.find('[data-testid="exp-agent-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
   })
 
-  it('总监：发送时请求 body 含 attachments，输入区显示待发送 chips', async () => {
+  it('模型训练专家：发送时请求 body 含 attachments，输入区显示待发送 chips', async () => {
     vi.mocked(uploadChatFile).mockResolvedValue(textAtt(51, 'strategy.md'))
     const wrapper = await mountDirector([])
     await pickFiles(wrapper.find('[data-testid="director-chat-attach-input"]'), [makeFile('strategy.md', 'text/markdown')])

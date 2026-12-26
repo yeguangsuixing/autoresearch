@@ -122,7 +122,7 @@ const props = withDefaults(defineProps<{
   showCompact?: boolean
   /** 点击后先弹出确认框（文案「立即压缩」）；默认 false 保持 ChatView 直接触发 compact 事件 */
   confirmCompact?: boolean
-  /** 压缩按钮 data-testid，协调者 / 研究总监可传入独立标识；默认沿用 chat-compact-btn */
+  /** 压缩按钮 data-testid，协调者 / 模型训练专家可传入独立标识；默认沿用 chat-compact-btn */
   compactTestId?: string
   /** 收起时只保留一行极简用量与颜色条，点击后由父组件切换展开 */
   collapsed?: boolean

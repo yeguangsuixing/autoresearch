@@ -1,4 +1,4 @@
-"""网络搜索与网页抓取工具：给四类对话框 Agent（草稿 / 协调者 / 研究总监 / 实验工作区）注入 ``web_search`` / ``intranet_search`` / ``web_fetch``。
+"""网络搜索与网页抓取工具：给四类对话框 Agent（草稿 / 协调者 / 模型训练专家 / 实验工作区）注入 ``web_search`` / ``intranet_search`` / ``web_fetch``。
 
 接入方式与 ``mcp.py`` 保持一致：
 

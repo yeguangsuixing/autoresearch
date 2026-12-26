@@ -605,19 +605,19 @@ def test_compact_ledger_limits_and_length(app, client, h_admin1):
 
 
 def test_director_context_and_subagent_ledger(app, client, h_admin1):
-    gid, user_id = _goal_with_user(app, client, h_admin1, "总监假设上下文")
+    gid, user_id = _goal_with_user(app, client, h_admin1, "模型训练专家假设上下文")
     db, user = _session_and_user(app, user_id)
-    _add(db, user, gid, "总监可见的假设")
+    _add(db, user, gid, "模型训练专家可见的假设")
     db.close()
     with app.state.session_factory() as db2:
         goal = db2.get(Goal, gid)
         ctx = director_chat.build_context(
             db2, goal.project, settings=app.state.settings, limit=16000, current_goal_id=gid,
         )
-        assert "【假设账本】" in ctx["假设账本"] and "H1 [open] 总监可见的假设" in ctx["假设账本"]
+        assert "【假设账本】" in ctx["假设账本"] and "H1 [open] 模型训练专家可见的假设" in ctx["假设账本"]
         no_goal = director_chat.build_context(db2, goal.project, settings=app.state.settings, limit=16000)
         assert no_goal["假设账本"] is None
-        assert "总监可见的假设" not in json.dumps(no_goal, ensure_ascii=False)
+        assert "模型训练专家可见的假设" not in json.dumps(no_goal, ensure_ascii=False)
     # 子 Agent 只读工具清单含 list_hypotheses，且仍不含写工具
     from app.services import subagents
 

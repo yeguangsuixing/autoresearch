@@ -450,7 +450,7 @@ describe('AgentSettings 内网站点 / 内网 Wiki', () => {
     const card = wrapper.find('[data-testid="web-search-status"]')
     expect(card.exists()).toBe(true)
     expect(card.text()).toContain('`intranet_search`')
-    expect(card.text()).toContain('已注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent')
+    expect(card.text()).toContain('已注入项目草稿对话、协调者对话、模型训练专家对话、实验工作区 Agent')
     expect(card.text()).toContain('当前已配置 1 个内网站点')
     expect(wrapper.find('[data-testid="web-search-source-note"]').text()).toBe(
       '搜索引擎由运维平台 → 网络搜索统一配置；内网站点与您的账号凭据在本页下方维护。',

@@ -897,7 +897,7 @@ def test_mcp_tool_failure_is_swallowed_in_loop(client, h_admin1, app):
 
 
 def test_mcp_in_agent_loops_skips_broken_server_and_keeps_builtin(client, h_admin1, app, caplog):
-    """草稿 / 协调者 / 研究总监循环中坏 MCP 服务器被跳过，内置工具照常出现在 tools 里。"""
+    """草稿 / 协调者 / 模型训练专家循环中坏 MCP 服务器被跳过，内置工具照常出现在 tools 里。"""
     configure_agent(client, h_admin1, context_tokens=32000)
     _add_server_via_api(client, h_admin1, name="坏服务器", url="https://bad.example.invalid/mcp")
     broken = BrokenMCPServer()

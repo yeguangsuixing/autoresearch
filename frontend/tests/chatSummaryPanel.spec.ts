@@ -487,7 +487,7 @@ describe('ResearchView 协调者滚动摘要', () => {
   })
 })
 
-describe('DirectorChatPanel 研究总监滚动摘要', () => {
+describe('DirectorChatPanel 模型训练专家滚动摘要', () => {
   it('面板可见时显示「查看摘要」按钮，未打开不请求；无项目时按钮禁用', async () => {
     vi.mocked(api.get).mockResolvedValue(directorHistory())
     const wrapper = mountPanel(7)
@@ -529,12 +529,12 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     expect(wrapper.find('[data-testid="director-chat-summary-panel"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="director-chat-summary-loading"]').text()).toBe('加载摘要中…')
 
-    pending.resolve(summaryInfo({ summary: '总监摘要第一行\n总监摘要第二行', covered_id: 9, summary_tokens: 64 }))
+    pending.resolve(summaryInfo({ summary: '模型训练专家摘要第一行\n模型训练专家摘要第二行', covered_id: 9, summary_tokens: 64 }))
     await flushPromises()
     expect(wrapper.find('[data-testid="director-chat-summary-loading"]').exists()).toBe(false)
     const textEl = wrapper.find('[data-testid="director-chat-summary-text"]')
     expect(textEl.element.tagName).toBe('PRE')
-    expect(textEl.text()).toBe('总监摘要第一行\n总监摘要第二行')
+    expect(textEl.text()).toBe('模型训练专家摘要第一行\n模型训练专家摘要第二行')
     const meta = wrapper.find('[data-testid="director-chat-summary-meta"]').text()
     expect(meta).toContain('模型 gpt-4o-mini')
     expect(meta).toContain('更新于 2026-12-23 10:05:00')
@@ -563,7 +563,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     vi.mocked(api.get).mockResolvedValue(directorHistory())
     vi.mocked(getDirectorSummary)
       .mockRejectedValueOnce(new ApiError(403, '无权查看该对话摘要'))
-      .mockResolvedValueOnce(summaryInfo({ summary: '重试后的总监摘要' }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '重试后的模型训练专家摘要' }))
     const wrapper = mountPanel(7)
     await flushPromises()
     await wrapper.find('[data-testid="director-chat-summary-btn"]').trigger('click')
@@ -578,22 +578,22 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     await flushPromises()
     expect(getDirectorSummary).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="director-chat-summary-error"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('重试后的总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('重试后的模型训练专家摘要')
     wrapper.unmount()
   })
 
   it('再次点击收起面板，重新打开时重新拉取摘要', async () => {
     vi.mocked(api.get).mockResolvedValue(directorHistory())
     vi.mocked(getDirectorSummary)
-      .mockResolvedValueOnce(summaryInfo({ summary: '第一次总监摘要' }))
-      .mockResolvedValueOnce(summaryInfo({ summary: '第二次总监摘要' }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '第一次模型训练专家摘要' }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '第二次模型训练专家摘要' }))
     const wrapper = mountPanel(7)
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="director-chat-summary-btn"]')
     await btn.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('第一次总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('第一次模型训练专家摘要')
 
     await btn.trigger('click')
     await flushPromises()
@@ -603,7 +603,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     await btn.trigger('click')
     await flushPromises()
     expect(getDirectorSummary).toHaveBeenCalledTimes(2)
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('第二次总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('第二次模型训练专家摘要')
     wrapper.unmount()
   })
 
@@ -612,7 +612,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     const stale = deferred<any>()
     vi.mocked(getDirectorSummary)
       .mockReturnValueOnce(stale.promise)
-      .mockResolvedValueOnce(summaryInfo({ summary: '新请求的总监摘要' }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '新请求的模型训练专家摘要' }))
     const wrapper = mountPanel(7)
     await flushPromises()
 
@@ -623,14 +623,14 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
 
     await btn.trigger('click')
     await flushPromises()
-    stale.resolve(summaryInfo({ summary: '过期的总监摘要' }))
+    stale.resolve(summaryInfo({ summary: '过期的模型训练专家摘要' }))
     await flushPromises()
     expect(wrapper.find('[data-testid="director-chat-summary-panel"]').exists()).toBe(false)
 
     await btn.trigger('click')
     await flushPromises()
     expect(getDirectorSummary).toHaveBeenCalledTimes(2)
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('新请求的总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('新请求的模型训练专家摘要')
     wrapper.unmount()
   })
 
@@ -639,7 +639,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     const oldPending = deferred<any>()
     vi.mocked(getDirectorSummary).mockImplementation((pid: number) => {
       if (pid === 7) return oldPending.promise
-      return Promise.resolve(summaryInfo({ summary: '项目 8 的总监摘要' }))
+      return Promise.resolve(summaryInfo({ summary: '项目 8 的模型训练专家摘要' }))
     })
     const wrapper = mountPanel(7)
     await flushPromises()
@@ -660,7 +660,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     await wrapper.find('[data-testid="director-chat-summary-btn"]').trigger('click')
     await flushPromises()
     expect(getDirectorSummary).toHaveBeenLastCalledWith(8)
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('项目 8 的总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('项目 8 的模型训练专家摘要')
     wrapper.unmount()
   })
 
@@ -682,14 +682,14 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
     vi.mocked(compactDirector).mockResolvedValue({ compression: compression({ compacted: true }) } as any)
     vi.mocked(getDirectorSummary)
-      .mockResolvedValueOnce(summaryInfo({ summary: '压缩前的旧总监摘要' }))
-      .mockResolvedValueOnce(summaryInfo({ summary: '压缩后的新总监摘要', summary_tokens: 90 }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '压缩前的旧模型训练专家摘要' }))
+      .mockResolvedValueOnce(summaryInfo({ summary: '压缩后的新模型训练专家摘要', summary_tokens: 90 }))
     const wrapper = mountPanel(7)
     await flushPromises()
 
     await wrapper.find('[data-testid="director-chat-summary-btn"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('压缩前的旧总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('压缩前的旧模型训练专家摘要')
 
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
@@ -698,7 +698,7 @@ describe('DirectorChatPanel 研究总监滚动摘要', () => {
 
     expect(compactDirector).toHaveBeenCalledWith(7)
     expect(getDirectorSummary).toHaveBeenCalledTimes(2)
-    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('压缩后的新总监摘要')
+    expect(wrapper.find('[data-testid="director-chat-summary-text"]').text()).toBe('压缩后的新模型训练专家摘要')
     expect(wrapper.find('[data-testid="director-chat-summary-meta"]').text()).toContain('约 90 tokens')
     wrapper.unmount()
   })

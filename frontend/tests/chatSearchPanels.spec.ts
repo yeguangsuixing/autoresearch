@@ -430,7 +430,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
   })
 })
 
-describe('研究总监对话内搜索（DirectorChatPanel）', () => {
+describe('模型训练专家对话内搜索（DirectorChatPanel）', () => {
   function mountPanel(projectId = 7) {
     return mount(DirectorChatPanel, {
       props: { projectId },

@@ -1,4 +1,4 @@
-"""对话导出 Markdown（协调者 / 研究总监）：内容结构、角色标注、工具截断、权限与格式校验。"""
+"""对话导出 Markdown（协调者 / 模型训练专家）：内容结构、角色标注、工具截断、权限与格式校验。"""
 
 from __future__ import annotations
 
@@ -180,7 +180,7 @@ def test_coordinator_export_markdown(app, client, h_admin1):
 
 
 def test_director_export_markdown_and_empty(app, client, h_admin1):
-    p = create_project(client, h_admin1, name="总监导出项目")
+    p = create_project(client, h_admin1, name="模型训练专家导出项目")
     pid = p["id"]
     items = [
         {
@@ -211,11 +211,11 @@ def test_director_export_markdown_and_empty(app, client, h_admin1):
     assert data["message_count"] == 3
     assert re.fullmatch(rf"project-{pid}-director-chat-\d{{8}}-\d{{4}}\.md", data["filename"]), data["filename"]
     content = data["content"]
-    assert content.startswith("# 研究总监对话导出 · 总监导出项目")
+    assert content.startswith("# 模型训练专家对话导出 · 模型训练专家导出项目")
     assert "- 消息总数：3" in content
     assert "### 1. 用户 · 2026-12-25 09:00" in content
-    assert "### 2. 研究总监 · 2026-12-25 09:01" in content
-    assert "### 3. 研究总监 · 2026-12-25 09:02" in content
+    assert "### 2. 模型训练专家 · 2026-12-25 09:01" in content
+    assert "### 3. 模型训练专家 · 2026-12-25 09:02" in content
     assert "建议聚焦学习率衰减。" in content
     assert "<summary>思考过程</summary>" in content
     assert "#### 工具调用 1：写入研究战略（write_strategy）（成功）" in content
@@ -231,7 +231,7 @@ def test_director_export_markdown_and_empty(app, client, h_admin1):
     assert r2.status_code == 200, r2.text
     d2 = r2.json()
     assert d2["message_count"] == 0
-    assert d2["content"].startswith("# 研究总监对话导出 · 空对话项目")
+    assert d2["content"].startswith("# 模型训练专家对话导出 · 空对话项目")
     assert "消息总数：0" in d2["content"]
     assert "## 消息" in d2["content"] and "暂无消息。" in d2["content"]
 
