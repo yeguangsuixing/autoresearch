@@ -1412,6 +1412,9 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
     if (typeof ev.output === 'string') t.output = ev.output
     if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
     scrollToBottom()
+  } else if (ev.type === 'context') {
+    // 工具循环实时推送的上下文占用（含本轮工具调用与工具结果），不必等 done 刷新
+    if (ev.context && typeof ev.context === 'object') context.value = ev.context as ContextUsage
   } else if (ev.type === 'user_message') {
     markUserDelivered(String(ev.content || ''), typeof ev.created_at === 'string' ? ev.created_at : undefined)
     scrollToBottom()

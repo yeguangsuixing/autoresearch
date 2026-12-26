@@ -1248,3 +1248,41 @@ def test_director_stream_uses_current_goal_for_write(client, h_admin1, app):
         assert _goal_rows(app, pid, None) == []
         assert len(_strategy_rows(app, pid)) == 1
         _wait_director_messages(client, h_admin1, pid, 2)
+
+
+def test_director_stream_emits_live_context_growth(client, h_admin1, app):
+    """模型训练专家工具调用循环实时推送 context 事件，工具结果写入后立即增长。"""
+    configure_agent(client, h_admin1)
+    p = create_project(client, h_admin1, name="训练专家实时上下文项目")
+    calls: list[int] = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return _sse_response(*_sse_tool("list_goals", {"purpose": "查看全部目标"}, call_id="c1"))
+        return _sse_response(*_sse_text("已查看目标。"))
+
+    with _roles_on(app, handler):
+        events = _post_director_stream(client, h_admin1, p["id"], {"text": "列出当前目标"})
+        assert events[-1]["type"] == "done"
+        _wait_director_messages(client, h_admin1, p["id"], 2)
+
+    assert len(calls) == 2
+    context_events = [e for e in events if e.get("type") == "context"]
+    assert len(context_events) >= 2, [e.get("type") for e in events]
+    for ev in context_events:
+        usage = ev["context"]
+        assert usage["configured"] is True
+        assert usage["used"] == sum(p["tokens"] for p in usage["parts"])
+        assert usage["percent"] == round(usage["used"] / usage["total"] * 100, 1)
+        assert [p["key"] for p in usage["parts"]] == ["system", "tools", "context", "summary", "messages"]
+
+    first, last = context_events[0]["context"], context_events[-1]["context"]
+    assert last["used"] > first["used"]
+    first_msg = next(p["tokens"] for p in first["parts"] if p["key"] == "messages")
+    last_msg = next(p["tokens"] for p in last["parts"] if p["key"] == "messages")
+    assert last_msg > first_msg
+
+    types = [e["type"] for e in events]
+    assert types.index("context") < types.index("tool_call")
+    assert types[types.index("tool_result") + 1] == "context"

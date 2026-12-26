@@ -734,6 +734,7 @@ def _context_usage(
     configured: bool,
     thinking_tokens: int = 0,
     tools: list[dict] | None = None,
+    message_tokens: int | None = None,
 ) -> dict:
     max_out = int(opts.get("max_output_tokens") or 0)
     if total > 0:
@@ -748,7 +749,7 @@ def _context_usage(
         "tools": estimate_tokens(json.dumps(TOOLS if tools is None else tools, ensure_ascii=False)),
         "context": estimate_tokens(ctx_text),
         "summary": estimate_tokens(str(summary_msg.get("content") or "")) if summary_msg else 0,
-        "messages": sum(_message_tokens(m) for m in recent),
+        "messages": int(message_tokens) if message_tokens is not None else sum(_message_tokens(m) for m in recent),
     }
     parts = [
         {
@@ -1273,6 +1274,32 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
 
     mcp_secret = getattr(settings, "fernet_secret", None)
     tools = _director_tools(db, owner_id, mcp_secret, settings=settings)
+    _ctx_total = int(opts.get("context_tokens") or 0)
+    _ctx_configured = bool(cfg is not None and _ctx_total > 0)
+    _summary_cost = _message_tokens(summary_msg) if summary_msg else 0
+    last_context_sig: tuple | None = None
+
+    def _live_context_event() -> dict | None:
+        """按本轮实际发送给模型的消息估算上下文占用（含工具调用与工具结果）。
+
+        与 done 快照口径一致，但基于当前 messages；仅在占用变化时推送 context 事件。
+        """
+        nonlocal last_context_sig
+        msg_tokens = max(
+            0,
+            sum(_message_tokens(m) for m in messages[2:] if isinstance(m, dict)) - _summary_cost,
+        )
+        usage = _context_usage(
+            system_text, ctx_text, summary_msg, [], opts=opts,
+            total=_ctx_total, configured=_ctx_configured,
+            thinking_tokens=thinking, tools=tools, message_tokens=msg_tokens,
+        )
+        sig = (usage["used"], tuple(p["tokens"] for p in usage["parts"]))
+        if sig == last_context_sig:
+            return None
+        last_context_sig = sig
+        return {"type": "context", "context": usage}
+
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -1320,6 +1347,9 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
+            _ctx_ev = _live_context_event()
+            if _ctx_ev is not None:
+                yield _ctx_ev
             prompt_segments = llm_trace.build_director_prompt_segments(
                 messages=messages, system_text=system_text, ctx=ctx, tools=tools,
                 history=recent_history, compaction_summary=compaction_summary_text,
@@ -1426,6 +1456,9 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                     "output": detail,
                     "created_at": local_str(utcnow()),
                 }
+                _ctx_ev = _live_context_event()
+                if _ctx_ev is not None:
+                    yield _ctx_ev
         else:
             raise LLMError(
                 f"已达到工具调用轮次上限（{max_rounds}）；可在「个人 Agent 设置 → 高级调用参数 → 工具调用轮次上限」调整，设为 0 表示不限制"
