@@ -9,7 +9,11 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  Benchmark,
+  BenchmarkInput,
   EnvGpuUsage,
+  EvalSet,
+  EvalSetInput,
   ExperimentAgentSteerResult,
   ExperimentDTO,
   GpuHoursResult,
@@ -158,6 +162,50 @@ export const api = {
 
 export function listTrainingEnvs(): Promise<{ items: TrainingEnv[] }> {
   return api.get<{ items: TrainingEnv[] }>('/training-envs')
+}
+
+/* ---------- 评测集与基准 ---------- */
+
+export function listEvalSets(query: { q?: string } = {}): Promise<{ items: EvalSet[] }> {
+  const qs = new URLSearchParams()
+  if (query.q) qs.set('q', query.q)
+  const q = qs.toString()
+  return api.get<{ items: EvalSet[] }>(`/eval-sets${q ? '?' + q : ''}`)
+}
+
+export function getEvalSet(id: number): Promise<EvalSet> {
+  return api.get<EvalSet>(`/eval-sets/${id}`)
+}
+
+export function createEvalSet(payload: EvalSetInput): Promise<EvalSet> {
+  return api.post<EvalSet>('/eval-sets', payload)
+}
+
+export function updateEvalSet(id: number, payload: Partial<EvalSetInput>): Promise<EvalSet> {
+  return api.put<EvalSet>(`/eval-sets/${id}`, payload)
+}
+
+export function deleteEvalSet(id: number): Promise<{ ok: boolean; id: number }> {
+  return api.del<{ ok: boolean; id: number }>(`/eval-sets/${id}`)
+}
+
+export function listBenchmarks(evalSetId?: number): Promise<{ items: Benchmark[] }> {
+  const qs = new URLSearchParams()
+  if (evalSetId !== undefined) qs.set('eval_set_id', String(evalSetId))
+  const q = qs.toString()
+  return api.get<{ items: Benchmark[] }>(`/benchmarks${q ? '?' + q : ''}`)
+}
+
+export function createBenchmark(payload: BenchmarkInput): Promise<Benchmark> {
+  return api.post<Benchmark>('/benchmarks', payload)
+}
+
+export function updateBenchmark(id: number, payload: Partial<BenchmarkInput>): Promise<Benchmark> {
+  return api.put<Benchmark>(`/benchmarks/${id}`, payload)
+}
+
+export function deleteBenchmark(id: number): Promise<{ ok: boolean; id: number }> {
+  return api.del<{ ok: boolean; id: number }>(`/benchmarks/${id}`)
 }
 
 /** 并排对比多个实验（顺序与 ids 一致，最多 8 个） */

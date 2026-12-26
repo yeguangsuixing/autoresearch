@@ -7,6 +7,7 @@ const routes = [
   { path: '/projects', name: 'projects', component: () => import('../views/ProjectsView.vue'), meta: { title: '项目中心' } },
   { path: '/projects/:id', name: 'project', component: () => import('../views/ProjectView.vue'), meta: { title: '项目档案' } },
   { path: '/environments', name: 'environments', component: () => import('../views/EnvironmentsView.vue'), meta: { title: '运行环境' } },
+  { path: '/evals', name: 'evals', component: () => import('../views/EvalSetsView.vue'), meta: { title: '评测集与基准' } },
   { path: '/chat/:draftId', name: 'chat', component: () => import('../views/ChatView.vue'), meta: { title: '项目工作区' } },
   { path: '/goals/:id', name: 'goal', component: () => import('../views/ResearchView.vue'), meta: { title: '研究详情' } },
   { path: '/goals/:id/compare', name: 'goal-compare', component: () => import('../views/ExperimentCompareView.vue'), meta: { title: '实验并排对比' } },

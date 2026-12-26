@@ -1936,3 +1936,58 @@ export interface GpuHoursResult {
   totals: GpuHoursTotals
   groups: GpuHoursGroup[]
 }
+
+// ---------- 评测集与基准 ----------
+export interface EvalSetItem {
+  input: string
+  expected?: string
+  note?: string
+}
+
+export interface Benchmark {
+  id: number
+  eval_set_id: number
+  name: string
+  description: string
+  metric: string
+  baseline_value: number | null
+  target_value: number | null
+  higher_is_better: boolean
+  notes: string
+  created_at: string
+  updated_at: string
+}
+
+export interface BenchmarkInput {
+  eval_set_id?: number
+  name: string
+  description?: string
+  metric?: string
+  baseline_value?: number | null
+  target_value?: number | null
+  higher_is_better?: boolean
+  notes?: string
+}
+
+export interface EvalSet {
+  id: number
+  name: string
+  description: string
+  kind: string
+  kind_label?: string
+  tags: string[]
+  item_count: number
+  benchmark_count: number
+  created_at: string
+  updated_at: string
+  items?: EvalSetItem[]
+  benchmarks?: Benchmark[]
+}
+
+export interface EvalSetInput {
+  name: string
+  description?: string
+  kind?: string
+  tags?: string | string[]
+  items?: string | EvalSetItem[]
+}

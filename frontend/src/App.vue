@@ -467,6 +467,7 @@ const menu = computed(() => {
     { key: 'overview', icon: '▦', label: '全局总览' },
     { key: 'projects', icon: '▤', label: '项目中心' },
     { key: 'environments', icon: '⚙', label: '运行环境' },
+    { key: 'evals', icon: '🧪', label: '评测集与基准' },
     { key: 'research', icon: '◈', label: '研究详情' },
     { key: 'storage', icon: '◫', label: '存储管理' },
   ]
@@ -478,6 +479,7 @@ const activeMenu = computed(() => {
   if (route.path.startsWith('/projects') || route.path.startsWith('/chat')) return 'projects'
   if (route.path.startsWith('/goals')) return 'research'
   if (route.path === '/environments') return 'environments'
+  if (route.path.startsWith('/evals')) return 'evals'
   if (route.path === '/storage') return 'storage'
   if (route.path.startsWith('/ops')) return 'ops'
   if (route.path.startsWith('/quality')) return 'quality'
@@ -1893,6 +1895,7 @@ async function goMenu(key: string) {
       }
     }
   } else if (key === 'environments') await router.push('/environments')
+  else if (key === 'evals') await router.push('/evals')
   else if (key === 'storage') await router.push('/storage')
   else if (key === 'ops') await router.push('/ops')
   else if (key === 'quality') await router.push('/quality')

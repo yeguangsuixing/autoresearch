@@ -1171,3 +1171,41 @@ class TokenUsageRecord(Base):
     pricing_version = Column(String(40), nullable=False, default="")
     duration_ms = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow, index=True)
+
+
+class EvalSet(Base):
+    """评测集：一组可复用的评测用例（输入 / 期望输出 / 备注），按用户隔离。
+
+    items 为 [{input, expected, note}]；旧数据/空值按 [] 处理。
+    """
+
+    __tablename__ = "eval_sets"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False, default="")
+    kind = Column(String(30), nullable=False, default="custom")  # custom | qa | classification | generation | regression
+    items = Column(JSON, nullable=False, default=list)
+    tags = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class Benchmark(Base):
+    """基准：评测集上的指标基线与目标值（如 accuracy ≥ 0.9）。"""
+
+    __tablename__ = "benchmarks"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    eval_set_id = Column(Integer, ForeignKey("eval_sets.id"), nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False, default="")
+    metric = Column(String(100), nullable=False, default="accuracy")
+    baseline_value = Column(Float, nullable=True)
+    target_value = Column(Float, nullable=True)
+    higher_is_better = Column(Boolean, nullable=False, default=True)
+    notes = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
