@@ -1,7 +1,7 @@
 """目标协调者对话：用户可随时向目标协调者询问最新进展。
 
 每轮对话都重新读取目标实时状态（在途实验、最近完成、知识库、日志、模型训练专家战略、远端环境），
-再带上最近若干轮对话历史调用模型；协调者可使用只读远端文件工具与 run_bash 核实细节（经平台 SSH 在训练环境/测试环境执行，不读取平台本机目录）。
+再带上最近若干轮对话历史调用模型；协调者可使用只读远端文件工具与 run_bash（训练环境可写，测试环境只读）核实细节（经平台 SSH 在训练环境/测试环境执行，不读取平台本机目录）。
 未启用真实模型时返回平台根据实时状态生成的确定性摘要。
 
 对话消息在后台线程保存（SQLite 写锁被模拟 tick 占用时自动重试），保存前先放入内存待写列表，
@@ -120,7 +120,7 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 启动实验前平台会检查项目训练契约；未校验/未通过时不会派发且目标自动暂停。此时告诉所有者先到项目编辑页修复信息/契约脚本并重新校验，然后点击「恢复派发」，不要反复调用 start_experiment。
 - 信息不足、需要所有者确认方向或做取舍时，用 ask_user 提问并结束本轮等待回答，不要自行假设。实验明显异常、反复失败、偏离约束、长时间无进展或资源浪费时，可自行调用 stop_experiment 停止（给 serial 与具体 reason）；也可自行决定冻结或解冻槽位，不必等待用户确认；冻结/解冻都不影响正在运行的实验。停止不会冻结槽位，槽位可被后续实验复用。
 - 需要独立只读调研/分析时用 spawn_subagent（wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
-- 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具只读，必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。run_bash 仅用于只读查看、统计或只读脚本，test 测试环境不支持 run_bash；不要修改文件或启停实验/服务。
+- 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），test 测试环境只读、不支持 run_bash。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。"""
 
@@ -567,8 +567,10 @@ _COORDINATOR_FILE_TOOL_DESCRIPTIONS = {
 }
 
 COORDINATOR_RUN_BASH_DESCRIPTION = (
-    "通过 SSH 在 env 指定的远端环境（training 训练环境 / test 测试环境）执行 shell 命令并返回输出；"
-    "测试环境只读，不支持 run_bash。仅用于只读查看、统计或只读脚本；不要修改文件、启停实验或服务。"
+    "通过 SSH 在 env 指定的远端环境（training 训练环境可写 / test 测试环境只读）执行 shell 命令并返回输出；"
+    "训练环境可读取/修改训练环境允许范围（参考目录、项目工作根目录与各实验工作目录）内的文件，用于查看、调试、修复或运行短命令；"
+    "不要修改测试集、系统其他文件，不要启停实验或服务、不要执行破坏性命令。"
+    "测试环境只读，不支持 run_bash。"
 )
 
 
@@ -624,7 +626,7 @@ _COORDINATOR_ENV_TOOLS = (*_COORDINATOR_ENV_READ_TOOLS, "run_bash")
 
 
 def _dispatch_env_tool(scopes: CoordinatorEnvScopes, name: str, args: dict) -> tuple[bool, str, str]:
-    """协调者远端工具分发：env=training（默认）走运行环境只读 scope；env=test 走独立测试环境只读 scope。"""
+    """协调者远端工具分发：env=training（默认）走运行环境 scope（run_bash 可写）；env=test 走独立测试环境只读 scope。"""
     args = args if isinstance(args, dict) else {}
     env_name = str(args.get("env") or "training").strip().lower()
     if env_name not in ("training", "test"):
@@ -1165,11 +1167,13 @@ def _build_context(
                 if test_env_obj is None:
                     # 未配置独立测试环境时，训练机上的测试集目录也允许只读访问
                     read_roots += test_paths
+                train_base = train_ref or train_project_root or train_root
+                write_roots = [train_ref, train_project_root, train_root] + [d for _e, d in exp_dirs]
                 scopes.training_scope = remote_tools.RemoteScope(
                     target,
                     read_roots=_dedupe_roots(read_roots),
-                    write_roots=[],
-                    base=train_ref or train_project_root or train_root,
+                    write_roots=_dedupe_roots(write_roots),
+                    base=train_base,
                     activate_cmd=env.activate_cmd,
                 )
     scopes.training_env = train_meta
@@ -1236,7 +1240,7 @@ def _build_context(
             "平台为项目提供两个远端环境：训练环境（运行环境，训练代码、参考工程与各实验工作目录所在机器）和"
             "测试环境（独立存放测试集的机器，只读；可能未配置或与训练环境相同）。"
             "文件工具与 run_bash 均经平台通过 SSH 在所选环境执行，不存在本机文件访问；"
-            "env=training 为训练环境，env=test 为测试环境（只读测试集）。"
+            "env=training 为训练环境（run_bash 可写，可修改训练环境允许范围内的文件），env=test 为测试环境（只读测试集）。"
             "测试集相关读取用 test，训练代码/实验工作目录/日志用 training。"
         ),
         "运行环境（训练环境）": {

@@ -132,11 +132,14 @@ def test_build_context_envs_and_no_secrets(client, h_admin1, app, fake_remote, f
         goal = db.get(Goal, goal_dto["id"])
         ctx, scopes = coordinator._build_context(db, goal, goal.project.owner_id, settings=app.state.settings)
 
-    # scope：训练环境只读，含参考目录/项目工作根/远端实验目录，不含本地 Windows 路径
+    # scope：训练环境 run_bash 可写（训练目录可写、测试集保持只读），含参考目录/项目工作根/远端实验目录，不含本地 Windows 路径
     assert scopes.training_scope is not None and scopes.test_scope is not None
     train_scope = scopes.training_scope
     assert train_scope.target.host == "10.0.0.5"
-    assert train_scope.write_roots == []
+    assert "/data/ref-project" in train_scope.write_roots
+    assert f"/data/orbit/p{pid}" in train_scope.write_roots
+    assert remote_dir in train_scope.write_roots
+    assert "/data/test_noise" not in train_scope.write_roots
     assert "/data/ref-project" in train_scope.read_roots
     assert f"/data/orbit/p{pid}" in train_scope.read_roots
     assert "/data/orbit" in train_scope.read_roots
@@ -371,6 +374,17 @@ def test_training_env_test_paths_merged_when_no_separate_test_env(client, h_admi
     assert "未配置独立测试环境" in scopes.test_error
     assert scopes.training_scope is not None
     assert "/data/test_noise" in scopes.training_scope.read_roots
+    assert "/data/test_noise" not in scopes.training_scope.write_roots
+    # 训练环境目录的 run_bash 可写；测试集目录保持只读，不能用 run_bash 进入
+    assert scopes.training_scope.write_roots
+    ok, summary, _ = coordinator._dispatch_env_tool(
+        scopes, "run_bash", {"command": "ls", "cwd": "/data/ref-project"},
+    )
+    assert ok is True, summary
+    ok, summary, _ = coordinator._dispatch_env_tool(
+        scopes, "run_bash", {"command": "ls", "cwd": "/data/test_noise"},
+    )
+    assert ok is False and "只读" in summary
     ctx_test = ctx["环境"]["测试环境"]
     assert "未配置" in ctx_test["状态"]
     assert "env=training" in ctx_test["说明"]
@@ -407,6 +421,7 @@ def test_system_prompt_and_tool_descriptions_mention_envs(client, h_admin1, app)
     assert "通过 SSH" in tools["run_bash"]["description"]
     assert "平台后端主机" not in tools["run_bash"]["description"]
     assert "测试环境只读" in tools["run_bash"]["description"]
+    assert "可写" in tools["run_bash"]["description"]
 
     # 共享常量未被原地修改
     assert "平台后端主机" in agent.RUN_BASH_TOOL["function"]["description"]
