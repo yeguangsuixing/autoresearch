@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
@@ -163,6 +164,7 @@ describe('ResearchView 协调者对话重启续跑与中断提示', () => {
     mockBaseApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await startChat(wrapper)
 
     emit({ type: 'resumed', text: '服务重启后已自动继续上一轮', created_at: '2026-12-24 20:10:00' })
@@ -199,6 +201,7 @@ describe('ResearchView 协调者对话重启续跑与中断提示', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await startChat(wrapper)
 
     emit({ type: 'interrupted', text: '服务重启，本轮已中断', created_at: '2026-12-24 20:11:30' })
@@ -219,6 +222,7 @@ describe('ResearchView 协调者对话重启续跑与中断提示', () => {
     mockBaseApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await startChat(wrapper)
 
     emit({ type: 'resumed', text: '服务重启后已自动继续上一轮', created_at: '2026-12-24 20:12:00' })

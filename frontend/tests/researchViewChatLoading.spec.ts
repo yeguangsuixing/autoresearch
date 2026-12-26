@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -163,6 +164,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const loading = wrapper.find('[data-testid="goal-chat-loading"]')
     expect(loading.exists()).toBe(true)
@@ -193,6 +195,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const box = wrapper.find('[data-testid="goal-chat-load-error"]')
     expect(box.exists()).toBe(true)
@@ -230,6 +233,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(wrapper.find('[data-testid="goal-chat-loading"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="goal-chat-load-error"]').exists()).toBe(false)
@@ -253,6 +257,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(wrapper.find('[data-testid="goal-chat-empty"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="goal-chat-loading"]').exists()).toBe(false)
@@ -285,6 +290,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(wrapper.findAll('[data-testid="goal-chat-msg"]').length).toBe(1)
 
     // 5 秒周期静默刷新失败
@@ -319,6 +325,7 @@ describe('ResearchView 协调者对话加载态与失败重试', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(wrapper.find('[data-testid="goal-chat-load-error"]').exists()).toBe(true)
 
     vi.advanceTimersByTime(5000)

@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -175,6 +176,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     // 空状态：有对话与平台事件时不显示
     expect(wrapper.find('[data-testid="goal-chat-empty"]').exists()).toBe(false)
@@ -228,6 +230,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     )
     const withEvent = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(withEvent)
     expect(withEvent.find('[data-testid="goal-chat-empty"]').exists()).toBe(false)
     expect(withEvent.findAll('[data-testid="goal-chat-event"]').length).toBe(1)
     withEvent.unmount()
@@ -236,6 +239,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     mockBaseApi(() => Promise.resolve({ messages: [], notices: [] }))
     const empty = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(empty)
     expect(empty.find('[data-testid="goal-chat-empty"]').exists()).toBe(true)
     expect(empty.findAll('[data-testid="goal-chat-event"]').length).toBe(0)
     expect(empty.find('[data-testid="goal-chat-agent-missing"]').exists()).toBe(false)
@@ -254,6 +258,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     )
     const queued = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(queued)
     const hint = queued.find('[data-testid="goal-chat-agent-missing"]')
     expect(hint.exists()).toBe(true)
     expect(hint.text()).toBe('当前账号未配置 Agent 模型，平台事件已排队（3 条），协调者暂无法处理。')
@@ -270,6 +275,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     )
     const noPending = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(noPending)
     const hint2 = noPending.find('[data-testid="goal-chat-agent-missing"]')
     expect(hint2.exists()).toBe(true)
     expect(hint2.text()).toBe('当前账号未配置 Agent 模型，协调者暂无法回复。')
@@ -287,6 +293,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     )
     const ready = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(ready)
     expect(ready.find('[data-testid="goal-chat-agent-missing"]').exists()).toBe(false)
     ready.unmount()
 
@@ -294,6 +301,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     mockBaseApi(() => Promise.resolve({ messages: [] }))
     const legacy = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(legacy)
     expect(legacy.find('[data-testid="goal-chat-agent-missing"]').exists()).toBe(false)
     expect(legacy.find('[data-testid="goal-chat-empty"]').exists()).toBe(true)
     legacy.unmount()
@@ -315,6 +323,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(chatCalls).toBe(1)
 
     // 5 秒刷新触发第二次请求并保持未完成
@@ -390,6 +399,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(wrapper.find('[data-testid="goal-chat-metrics"]').exists()).toBe(true)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
@@ -425,6 +435,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     const blocks = wrapper.findAll('[data-testid="goal-chat-msg"] [data-testid="reasoning-block"]')
     expect(blocks).toHaveLength(1)
     expect(blocks[0].find('[data-testid="reasoning-text"]').text()).toBe('先读取目标状态。\n再汇总实验。')
@@ -451,6 +462,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('现在进展如何？')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
@@ -493,6 +505,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     )
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
     expect(msgs).toHaveLength(5)
     expect(msgs[0].text()).toContain('我')
@@ -536,6 +549,7 @@ describe('ResearchView 协调者对话中的平台事件', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('第一问')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
@@ -617,6 +631,7 @@ describe('ResearchView 协调者片段顺序与每段时间', () => {
     )
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     const msg = wrapper.findAll('[data-testid="goal-chat-msg"]')[1]
     const nodes = msg.findAll('[data-testid="reasoning-block"], [data-testid="goal-chat-content-time"], [data-testid="goal-chat-tool"]')
     expect(nodes.map((n) => n.attributes('data-testid'))).toEqual([
@@ -656,6 +671,7 @@ describe('ResearchView 协调者片段顺序与每段时间', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('交错事件')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
@@ -715,6 +731,7 @@ describe('ResearchView 协调者片段顺序与每段时间', () => {
     )
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     const msg = wrapper.find('[data-testid="goal-chat-msg"]')
     expect(msg.find('[data-testid="reasoning-time"]').text()).toBe('2026-12-23 12:34:56')
     expect(msg.find('[data-testid="goal-chat-tool-time"]').text()).toBe('2026-12-23 12:34:56')
@@ -740,6 +757,7 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
     expect(msgs.map((m) => m.text())).toHaveLength(4)
@@ -801,6 +819,7 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('第三问')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')

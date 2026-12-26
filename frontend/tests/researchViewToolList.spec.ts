@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -145,6 +146,7 @@ describe('ResearchView 协调者工具清单', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-chat-tools-toggle"]').trigger('click')
     const panel = wrapper.find('[data-testid="goal-chat-tools"]')
@@ -199,6 +201,7 @@ describe('ResearchView 协调者工具清单', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const card = wrapper.find('[data-testid="goal-chat-ask-questions"]')
     expect(card.exists()).toBe(true)
