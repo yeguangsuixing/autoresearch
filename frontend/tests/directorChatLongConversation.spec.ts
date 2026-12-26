@@ -147,8 +147,8 @@ describe('DirectorChatPanel 长对话渲染', () => {
     await wrapper.find('[data-testid="director-chat-send"]').trigger('click')
     await flushPromises()
 
-    // 距底 10px：仍在跟随，新内容到达后滚到底部
-    el.scrollTop = 590
+    // 贴底：仍在跟随，新内容到达后滚到底部
+    el.scrollTop = 1000
     await thread.trigger('scroll')
     expect(wrapper.find('[data-testid="director-chat-back-latest"]').exists()).toBe(false)
     onEvent!({ type: 'text', text: '第一段增量', created_at: '2026-12-23 11:00:01' })
@@ -163,6 +163,19 @@ describe('DirectorChatPanel 长对话渲染', () => {
     await flushPromises()
     expect(el.scrollTop).toBe(0)
     expect(wrapper.find('[data-testid="director-chat-stream-text"]').text()).toContain('第二段增量')
+
+    // 上滑后收到同位置 scroll 事件（布局/锚定变化）不能重新开启跟随
+    el.scrollTop = 1000
+    await thread.trigger('scroll')
+    expect(wrapper.find('[data-testid="director-chat-back-latest"]').exists()).toBe(false)
+    el.scrollTop = 550
+    await thread.trigger('scroll')
+    expect(wrapper.find('[data-testid="director-chat-back-latest"]').exists()).toBe(true)
+    await thread.trigger('scroll')
+    expect(wrapper.find('[data-testid="director-chat-back-latest"]').exists()).toBe(true)
+    onEvent!({ type: 'text', text: '第三段增量', created_at: '2026-12-23 11:00:02.5' })
+    await flushPromises()
+    expect(el.scrollTop).toBe(550)
 
     // 点击「回到最新」恢复跟随并滚到底部
     await wrapper.find('[data-testid="director-chat-back-latest"]').trigger('click')

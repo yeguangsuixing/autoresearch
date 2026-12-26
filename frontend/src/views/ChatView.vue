@@ -92,7 +92,8 @@
           </ul>
         </div>
 
-        <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick" @scroll.passive="trackChatScroll" @wheel.passive="releaseFollowOnUserWheel">
+        <div class="thread-wrap">
+          <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick" @scroll.passive="trackChatScroll" @wheel.passive="releaseFollowOnUserWheel">
           <div v-if="draftToolsOpen && draftTools.length" class="chat-info chat-info-panel" data-testid="chat-agent-tools">
           <div class="chat-info-head">
             <span>可用工具（{{ draftTools.length }}） · 工具清单</span>
@@ -443,7 +444,8 @@
           </div>
         </div>
 
-        <button v-if="!followChat" type="button" class="small chat-back-latest" data-testid="chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+          <button v-if="!followChat" type="button" class="small chat-back-latest" data-testid="chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+        </div>
         <p v-if="editError && !editSaving && editingMsgIndex === null" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error" style="margin-top: 8px">{{ editError }}</p>
 
         <div class="composer">
@@ -1932,23 +1934,79 @@ function reopenQuestion() {
 
 const followChat = ref(true)
 let lastChatScrollTop = 0
+let followScrollRaf = 0
+let followScrollTimer: ReturnType<typeof setTimeout> | undefined
+const BOTTOM_FOLLOW_EPS = 24
+function isChatAtBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_FOLLOW_EPS
+}
+function cancelFollowScroll() {
+  if (followScrollRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(followScrollRaf)
+  if (followScrollTimer !== undefined) {
+    clearTimeout(followScrollTimer)
+    followScrollTimer = undefined
+  }
+  followScrollRaf = 0
+}
+/** 只有真实向上滚动才关闭跟随；只有滚动到底部才重新开启，避免布局/程序化滚动把视图反复拽回底部 */
 function trackChatScroll() {
   const el = threadRef.value
   if (!el) return
   const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 120px 恢复跟随
-  if (top < lastChatScrollTop - 1) followChat.value = false
-  else followChat.value = distance < 120
+  const delta = top - lastChatScrollTop
   lastChatScrollTop = top
+  if (delta < -1) {
+    followChat.value = false
+    cancelFollowScroll()
+    return
+  }
+  if (delta > 0 && isChatAtBottom(el)) followChat.value = true
 }
 /** 用户滚轮上滑：立即放开自动跟随，避免思考流式更新把滚动位置抢回底部 */
 function releaseFollowOnUserWheel(e: WheelEvent) {
-  if (e.deltaY < 0) followChat.value = false
+  if (e.deltaY < 0) {
+    followChat.value = false
+    cancelFollowScroll()
+  }
 }
 function followToLatest() {
   followChat.value = true
   void scrollBottom()
+}
+
+/** 贴底并在随后两帧复核：content-visibility 延迟展开高度时仍能稳定落到底部 */
+function pinChatToBottom() {
+  cancelFollowScroll()
+  const started = Date.now()
+  let lastHeight = -1
+  let stable = 0
+  const step = () => {
+    followScrollRaf = 0
+    followScrollTimer = undefined
+    if (!followChat.value) return
+    const el = threadRef.value
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastChatScrollTop = el.scrollTop
+    const height = el.scrollHeight
+    if (height === lastHeight) stable += 1
+    else {
+      lastHeight = height
+      stable = 0
+    }
+    if (stable < 2 && Date.now() - started < 600) {
+      if (typeof requestAnimationFrame === 'function') {
+        followScrollRaf = requestAnimationFrame(step)
+      } else {
+        followScrollTimer = setTimeout(step, 16)
+      }
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    followScrollRaf = requestAnimationFrame(step)
+  } else {
+    followScrollTimer = setTimeout(step, 16)
+  }
 }
 
 async function scrollBottom() {
@@ -1956,7 +2014,11 @@ async function scrollBottom() {
   await nextTick()
   if (!followChat.value) return
   const el = threadRef.value
-  if (el) el.scrollTop = el.scrollHeight
+  if (el) {
+    el.scrollTop = el.scrollHeight
+    lastChatScrollTop = el.scrollTop
+  }
+  pinChatToBottom()
 }
 
 async function loadEnvs() {
@@ -2093,6 +2155,7 @@ async function load() {
   if (!Number.isFinite(requestedDraftId) || !draft.value || draft.value.id !== requestedDraftId) {
     followChat.value = true
     lastChatScrollTop = 0
+    cancelFollowScroll()
   }
   try {
     draft.value = mergeDraftSystemNotes(draft.value, await api.get(`/projects/chat-drafts/${route.params.draftId}`))
@@ -3067,6 +3130,7 @@ onMounted(() => {
   void loadEnvs()
 })
 onBeforeUnmount(() => {
+  cancelFollowScroll()
   invalidateExport()
   ui?.setRunningChat(runningKey.value, false)
   stopConfirmPolling()
@@ -3131,7 +3195,9 @@ onBeforeUnmount(() => {
 .chat-confirm-btn {
   width: 100%;
 }
-.chat-back-latest { display: block; margin: 6px 0 0 auto; }
+.thread-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.thread-wrap .thread { flex: 1; min-height: 0; }
+.chat-back-latest { position: absolute; right: 14px; bottom: 10px; z-index: 2; display: block; margin: 0; box-shadow: 0 2px 8px rgba(16, 32, 56, .16); }
 .confirm-success-banner {
   display: flex;
   align-items: center;

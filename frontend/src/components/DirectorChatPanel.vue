@@ -64,7 +64,8 @@
       <button class="small" type="button" data-testid="director-chat-open-settings" @click="openAgentSettings">去 Agent 设置</button>
     </div>
 
-    <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @wheel.passive="onUserWheel" @scroll="trackScroll" @click="copyCodeFromClick">
+    <div class="director-thread-wrap">
+      <div ref="threadRef" class="thread director-thread" data-testid="director-chat-thread" @wheel.passive="onUserWheel" @scroll="trackScroll" @click="copyCodeFromClick">
       <div v-if="loading && !messages.length && !streaming" class="empty" data-testid="director-chat-loading">正在加载对话…</div>
       <div v-else-if="!messages.length && !streaming" class="empty" data-testid="director-chat-empty">
         还没有对话。可以问：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？
@@ -303,7 +304,8 @@
       <div v-if="cancelQueuedError" class="failure-box" role="alert" data-testid="director-chat-queue-cancel-error">{{ cancelQueuedError }}</div>
     </div>
 
-    <button v-if="!follow" type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+      <button v-if="!follow" type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+    </div>
 
     <div v-if="context || compression" class="director-metrics" data-testid="director-metrics">
       <ContextMeter
@@ -1102,6 +1104,7 @@ function loadEarlierMessages() {
     const node = threadRef.value
     if (!node) return
     node.scrollTop = node.scrollHeight - prevHeight + prevTop
+    lastScrollTop = node.scrollTop
   })
 }
 
@@ -1224,15 +1227,68 @@ function streamTextContent(): string {
 }
 
 let lastScrollTop = 0
+let followScrollRaf = 0
+let followScrollTimer: ReturnType<typeof setTimeout> | undefined
+const BOTTOM_FOLLOW_EPS = 24
+function isChatAtBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_FOLLOW_EPS
+}
+function cancelFollowScroll() {
+  if (followScrollRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(followScrollRaf)
+  if (followScrollTimer !== undefined) {
+    clearTimeout(followScrollTimer)
+    followScrollTimer = undefined
+  }
+  followScrollRaf = 0
+}
+/** 只有真实向上滚动才关闭跟随；只有滚动到底部才重新开启，避免布局/程序化滚动把视图反复拽回底部 */
 function trackScroll() {
   const el = threadRef.value
   if (!el) return
   const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含滚动条拖动、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
-  if (top < lastScrollTop - 1) follow.value = false
-  else follow.value = distance < 80
+  const delta = top - lastScrollTop
   lastScrollTop = top
+  if (delta < -1) {
+    follow.value = false
+    cancelFollowScroll()
+    return
+  }
+  if (delta > 0 && isChatAtBottom(el)) follow.value = true
+}
+
+/** 贴底并在随后两帧复核：content-visibility 延迟展开高度时仍能稳定落到底部 */
+function pinChatToBottom() {
+  cancelFollowScroll()
+  const started = Date.now()
+  let lastHeight = -1
+  let stable = 0
+  const step = () => {
+    followScrollRaf = 0
+    followScrollTimer = undefined
+    if (!follow.value) return
+    const el = threadRef.value
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTop = el.scrollTop
+    const height = el.scrollHeight
+    if (height === lastHeight) stable += 1
+    else {
+      lastHeight = height
+      stable = 0
+    }
+    if (stable < 2 && Date.now() - started < 600) {
+      if (typeof requestAnimationFrame === 'function') {
+        followScrollRaf = requestAnimationFrame(step)
+      } else {
+        followScrollTimer = setTimeout(step, 16)
+      }
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    followScrollRaf = requestAnimationFrame(step)
+  } else {
+    followScrollTimer = setTimeout(step, 16)
+  }
 }
 
 function scrollToBottom() {
@@ -1240,7 +1296,11 @@ function scrollToBottom() {
   nextTick(() => {
     // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
     if (!follow.value) return
-    if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
+    const el = threadRef.value
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTop = el.scrollTop
+    pinChatToBottom()
   })
 }
 
@@ -1248,6 +1308,7 @@ function scrollToBottom() {
 function releaseFollowOnUserScroll() {
   if (!follow.value) return
   follow.value = false
+  cancelFollowScroll()
 }
 function onUserWheel(e: WheelEvent) {
   if (e.deltaY < 0) releaseFollowOnUserScroll()
@@ -2010,6 +2071,7 @@ async function attachStream(pid: number) {
 }
 
 onBeforeUnmount(() => {
+  cancelFollowScroll()
   try {
     useUiStore().setRunningChat(runningKey, false)
   } catch {
@@ -2047,10 +2109,11 @@ onBeforeUnmount(() => {
 .chat-info { margin-top: 10px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
 .chat-info summary { cursor: pointer; color: #32588c; padding: 5px 0; }
 .chat-info pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; white-space: pre-wrap; font: inherit; }
-.director-thread { margin-top: 10px; height: clamp(260px, 42vh, 520px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
+.director-thread-wrap { position: relative; margin-top: 10px; height: clamp(260px, 42vh, 520px); display: flex; flex-direction: column; }
+.director-thread { flex: 1; min-height: 0; margin-top: 0; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
 .msg.chat-cv, .director-system-note.chat-cv, .turn-queued.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
-.chat-back-latest { display: block; margin: 6px 0 0 auto; }
+.chat-back-latest { position: absolute; right: 12px; bottom: 10px; z-index: 2; display: block; margin: 0; box-shadow: 0 2px 8px rgba(16, 32, 56, .16); }
 .agent-missing { margin: 8px 2px 4px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
 .director-system-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; padding: 4px 8px; border-radius: 8px; background: #f4f6f9; color: #52657d; font-size: 12.5px; line-height: 1.6; }

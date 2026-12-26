@@ -256,7 +256,8 @@
           <small v-else class="muted" data-testid="goal-chat-compression-summary-empty">暂无压缩摘要正文</small>
         </details>
       </div>
-      <div ref="chatThreadRef" @scroll="trackChatScroll" @click="copyCodeFromClick" class="thread goal-chat-thread" data-testid="goal-chat-thread" @wheel.passive="onUserWheel">
+      <div class="goal-chat-thread-wrap">
+        <div ref="chatThreadRef" @scroll="trackChatScroll" @click="copyCodeFromClick" class="thread goal-chat-thread" data-testid="goal-chat-thread" @wheel.passive="onUserWheel">
         <div v-if="chatHiddenCount" class="chat-load-earlier">
           <button type="button" class="small" data-testid="goal-chat-load-earlier" @click="loadEarlierChat">加载更早 {{ chatLoadEarlierStep }} 条</button>
         </div>
@@ -572,7 +573,8 @@
         </div>
         <div v-if="cancelQueuedError" class="failure-box" role="alert" data-testid="goal-chat-queue-cancel-error">{{ cancelQueuedError }}</div>
       </div>
-      <button v-if="!followChat" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
+        <button v-if="!followChat" type="button" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
+      </div>
       <div
         v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
         class="failure-box chat-refresh-error"
@@ -1935,6 +1937,7 @@ function loadEarlierChat() {
     const node = chatThreadRef.value
     if (!node) return
     node.scrollTop = node.scrollHeight - prevHeight + prevTop
+    lastChatScrollTop = node.scrollTop
   })
 }
 
@@ -1942,24 +1945,78 @@ const followChat = ref(true)
 interface ChatNote { text: string; created_at: string; kind?: 'steered' }
 const chatNotes = ref<ChatNote[]>([])
 let lastChatScrollTop = 0
+let followScrollRaf = 0
+let followScrollTimer: ReturnType<typeof setTimeout> | undefined
+const BOTTOM_FOLLOW_EPS = 24
+function isChatAtBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_FOLLOW_EPS
+}
+function cancelFollowScroll() {
+  if (followScrollRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(followScrollRaf)
+  if (followScrollTimer !== undefined) {
+    clearTimeout(followScrollTimer)
+    followScrollTimer = undefined
+  }
+  followScrollRaf = 0
+}
+/** 只有真实向上滚动才关闭跟随；只有滚动到底部才重新开启，避免布局/程序化滚动把视图反复拽回底部 */
 function trackChatScroll() {
   const el = chatThreadRef.value
   if (!el) return
   const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
-  if (top < lastChatScrollTop - 1) followChat.value = false
-  else followChat.value = distance < 80
+  const delta = top - lastChatScrollTop
   lastChatScrollTop = top
+  if (delta < -1) {
+    followChat.value = false
+    cancelFollowScroll()
+    return
+  }
+  if (delta > 0 && isChatAtBottom(el)) followChat.value = true
 }
 
-/** 用户滚轮 / 触摸上滑：只要离开底部附近就立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
+/** 用户滚轮 / 触摸上滑：立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
 function releaseFollowOnUserScroll() {
   if (!followChat.value) return
   followChat.value = false
+  cancelFollowScroll()
 }
 function onUserWheel(e: WheelEvent) {
   if (e.deltaY < 0) releaseFollowOnUserScroll()
+}
+
+/** 贴底并在随后两帧复核：content-visibility 延迟展开高度时仍能稳定落到底部 */
+function pinChatToBottom() {
+  cancelFollowScroll()
+  const started = Date.now()
+  let lastHeight = -1
+  let stable = 0
+  const step = () => {
+    followScrollRaf = 0
+    followScrollTimer = undefined
+    if (!followChat.value) return
+    const el = chatThreadRef.value
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastChatScrollTop = el.scrollTop
+    const height = el.scrollHeight
+    if (height === lastHeight) stable += 1
+    else {
+      lastHeight = height
+      stable = 0
+    }
+    if (stable < 2 && Date.now() - started < 600) {
+      if (typeof requestAnimationFrame === 'function') {
+        followScrollRaf = requestAnimationFrame(step)
+      } else {
+        followScrollTimer = setTimeout(step, 16)
+      }
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    followScrollRaf = requestAnimationFrame(step)
+  } else {
+    followScrollTimer = setTimeout(step, 16)
+  }
 }
 
 function scrollChat() {
@@ -1967,7 +2024,11 @@ function scrollChat() {
   nextTick(() => {
     // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
     if (!followChat.value) return
-    if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
+    const el = chatThreadRef.value
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastChatScrollTop = el.scrollTop
+    pinChatToBottom()
   })
 }
 
@@ -2887,6 +2948,7 @@ function resetChatState() {
   chatQuestionSubmitting.value = false
   followChat.value = true
   lastChatScrollTop = 0
+  cancelFollowScroll()
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
   chatLoadedOnce.value = false
   chatNotes.value = []
@@ -2936,6 +2998,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelFollowScroll()
   unmounted = true
   if (chatTimer) window.clearInterval(chatTimer)
   if (chatRefreshTimer) window.clearInterval(chatRefreshTimer)
@@ -3172,12 +3235,13 @@ function openSubagent(id: number | null | undefined) {
 .btn-cancel-queued { padding: 1px 8px; font-size: 11.5px; color: #b23b32; background: #fff1ef; border: 1px solid #f0cfcd; border-radius: 999px; }
 .btn-cancel-queued:hover:not(:disabled) { color: #fff; background: #c9443a; border-color: #c9443a; }
 .btn-cancel-queued:disabled { opacity: .55; cursor: default; }
-.goal-chat-thread { flex: 1; min-height: 0; margin-top: 10px; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
+.goal-chat-thread-wrap { position: relative; flex: 1; min-height: 0; margin-top: 10px; display: flex; flex-direction: column; }
+.goal-chat-thread { flex: 1; min-height: 0; margin-top: 0; overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; }
 /* 离屏消息跳过布局与绘制：长对话只为可见区域付渲染成本 */
 .goal-chat-thread .msg.chat-cv,
 .goal-chat-thread .chat-event.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
-.chat-back-latest { flex: none; margin-top: 6px; }
+.chat-back-latest { position: absolute; right: 14px; bottom: 10px; z-index: 2; flex: none; margin: 0; box-shadow: 0 2px 8px rgba(16, 32, 56, .16); }
 .goal-chat-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; padding: 11px 14px; border: 1px solid #e2e9f4; border-radius: 12px; background: #fbfdff; }
 .goal-chat-entry-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .goal-chat-entry-text b { color: #1c2f4a; }
