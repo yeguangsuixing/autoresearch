@@ -438,11 +438,12 @@ export function cancelCoordinatorQueuedMessage(
  * 协调者运行中插队发送：中止协调者当前生成/剩余工具调用，立即带上这条消息开始新一轮。
  * 消息立刻以 queued 状态写入（随后由 SSE user_message 或历史刷新带到），被中止轮已生成的正文保留。
  * 409：协调者当前未在运行，无法插队发送；422：空消息。sessionId 缺省/0 时不带 session_id（后端按默认会话处理）。
+ * question_id：回答协调者提问时回传；与当前 pending 匹配视为回答，不匹配/已过期返回 409。
  */
 export function steerCoordinatorMessage(
   goalId: number,
   sessionId: number | null | undefined,
-  payload: { text: string; attachments?: number[] },
+  payload: { text: string; attachments?: number[]; question_id?: string },
 ): Promise<CoordinatorSteerResult> {
   const q = sessionQuery(sessionId)
   return api.post<CoordinatorSteerResult>(

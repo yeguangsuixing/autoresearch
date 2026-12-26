@@ -1040,12 +1040,43 @@ export interface CoordinatorHistory {
   context?: ContextUsage | null
   /** 压缩情况（仅属主且 Agent 可用时返回） */
   compression?: ChatCompression | null
-  /** 协调者调用 ask_user 后的待回答问题（{questions, purpose, created_at}）；刷新后据此恢复弹窗 */
-  pending_question?: {
-    questions: { id?: string; question: string; options?: { label: string; description?: string }[] }[]
-    purpose?: string
-    created_at?: string
-  } | null
+  /** 协调者调用 ask_user 后的待回答问题（{id, questions, purpose, created_at, status}）；刷新后据此恢复弹窗 */
+  pending_question?: CoordinatorPendingQuestion | null
+  /** 提问状态（新后端）：pending 为当前待答，last_expired 为最近一次过期（pending 为空时才用于提示） */
+  question_state?: CoordinatorQuestionState | null
+}
+
+/** 协调者提问中单个问题 */
+export interface CoordinatorQuestionItem {
+  id?: string
+  question: string
+  options?: { label: string; description?: string }[]
+}
+
+/** 待回答问题（pending_question / question_state.pending，SSE question 事件与 done.pending_question 同构） */
+export interface CoordinatorPendingQuestion {
+  id?: string
+  questions: CoordinatorQuestionItem[]
+  purpose?: string
+  created_at?: string
+  status?: string
+}
+
+/** 已过期提问（question_state.last_expired）：reason 为 answered/new_event/user_message/replaced/terminal/timeout */
+export interface CoordinatorExpiredQuestion {
+  id?: string
+  questions: CoordinatorQuestionItem[]
+  purpose?: string
+  expired_at?: string
+  reason?: string
+  status?: string
+}
+
+/** GET /goals/{id}/coordinator/messages 的 question_state */
+export interface CoordinatorQuestionState {
+  pending?: CoordinatorPendingQuestion | null
+  last_expired?: CoordinatorExpiredQuestion | null
+  answered?: boolean
 }
 
 /** 协调者对话的单个会话（GET /goals/{id}/coordinator/sessions） */

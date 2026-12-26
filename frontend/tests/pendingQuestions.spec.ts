@@ -9,6 +9,7 @@ vi.mock('../src/api/client', () => ({
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
   connectEvents: vi.fn(() => () => {}),
+  getApiBase: vi.fn(() => ''),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
 }))
@@ -34,6 +35,7 @@ vi.mock('vue-router', () => ({
 }))
 
 import { api } from '../src/api/client'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import App from '../src/App.vue'
 import { useAuthStore } from '../src/stores/auth'
 
@@ -72,6 +74,7 @@ function pendingResult(overrides: Record<string, any> = {}): any {
         questions: [{ text: '是否接受当前最佳结果？' }],
         purpose: null,
         created_at: '2026-12-25 08:00:00',
+        question_id: 'gq-7',
       },
     ],
     total: 2,
@@ -393,6 +396,75 @@ describe('App 待回答问题提醒', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="pending-questions-count"]').text()).toBe('2')
     wrapper.unmount()
+  })
+
+  it('桌面端快捷回答目标提问：提交体携带 question_id；提交失败（409 过期）提示后端原因', async () => {
+    const quickHandlers: Record<string, (payload: any) => void> = {}
+    const sendHandlers: Record<string, (payload: any) => void> = {}
+    const syncPending = vi.fn().mockResolvedValue({ ok: true })
+    const syncQuickTargets = vi.fn().mockResolvedValue({ ok: true })
+    ;(window as any).orbitDesktop = {
+      syncPending,
+      syncQuickTargets,
+      onQuickAnswer: (fn: (payload: any) => void) => {
+        quickHandlers.quickAnswer = fn
+      },
+      onQuickSend: (fn: (payload: any) => void) => {
+        sendHandlers.quickSend = fn
+      },
+    }
+    // POST 始终返回 409（提问已过期），渲染进程应提示后端 detail；只关心快捷回答/发送的 POST
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve({
+        ok: false,
+        status: 409,
+        json: () => Promise.resolve({ detail: '该问题已过期或已被新问题替代，请刷新后重新作答' }),
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const quickPosts = () =>
+      fetchMock.mock.calls.filter((c: any[]) => /\/coordinator\/messages\/stream/.test(String(c[0])))
+    try {
+      const { wrapper } = await mountApp()
+      // /pending-questions 填了 question_id（目标 pending.id）→ 同步给桌面端托盘条目
+      expect(syncPending).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.objectContaining({ kind: 'goal', targetId: 7, questionId: 'gq-7' })]),
+      )
+      expect(typeof quickHandlers.quickAnswer).toBe('function')
+      expect(typeof sendHandlers.quickSend).toBe('function')
+
+      // 托盘面板快捷回答：携带 question_id；409 过期提示后端 detail
+      quickHandlers.quickAnswer({ kind: 'goal', targetId: 7, answer: '接受', questionId: 'gq-7' })
+      await flushPromises()
+      expect(quickPosts().length).toBe(1)
+      let [url, init] = quickPosts()[0] as any[]
+      expect(String(url)).toBe('/api/v1/goals/7/coordinator/messages/stream')
+      expect(JSON.parse(init.body)).toEqual({ text: '接受', question_id: 'gq-7' })
+      expect(ElMessage.error).toHaveBeenCalledWith('该问题已过期或已被新问题替代，请刷新后重新作答')
+
+      // 没有 question_id 时保持旧 body（兼容旧后端）
+      quickHandlers.quickAnswer({ kind: 'goal', targetId: 7, answer: '继续', questionId: '' })
+      await flushPromises()
+      expect(quickPosts().length).toBe(2)
+      expect(JSON.parse((quickPosts()[1] as any[])[1].body)).toEqual({ text: '继续' })
+
+      // 全局快速发送：目标处于待回答且带 question_id → 视为回答并携带 question_id
+      sendHandlers.quickSend({ target: { kind: 'goal', id: 7, title: '唤醒率提升目标', pending: true, questionId: 'gq-7' }, text: '同意' })
+      await flushPromises()
+      expect(quickPosts().length).toBe(3)
+      ;[url, init] = quickPosts()[2] as any[]
+      expect(String(url)).toBe('/api/v1/goals/7/coordinator/messages/stream')
+      expect(JSON.parse(init.body)).toEqual({ text: '同意', question_id: 'gq-7' })
+
+      // 非待回答目标：普通消息不带 question_id
+      sendHandlers.quickSend({ target: { kind: 'goal', id: 7, title: '唤醒率提升目标', pending: false, questionId: 'gq-7' }, text: '进展如何' })
+      await flushPromises()
+      expect(quickPosts().length).toBe(4)
+      expect(JSON.parse((quickPosts()[3] as any[])[1].body)).toEqual({ text: '进展如何' })
+      wrapper.unmount()
+    } finally {
+      delete (window as any).orbitDesktop
+    }
   })
 
   it('退出登录后停止轮询并隐藏提醒', async () => {

@@ -462,6 +462,13 @@
                 @click="startEditMessage(item.msg)"
               >✎</button>
             </div>
+            <!-- 提问已过期：在历史里最后一条带 ask_user 的消息下方提示一行过期原因 -->
+            <div
+              v-if="lastExpiredQuestion && item.index === lastAskUserMessageIndex"
+              class="question-expired"
+              role="status"
+              data-testid="goal-chat-question-expired"
+            >该问题已过期：{{ questionExpiredReasonText(lastExpiredQuestion.reason) }}</div>
           </div>
           <div v-else-if="item.kind === 'event' && item.event" class="chat-event chat-cv" :class="noticeStateClass(item.event.state)" data-testid="goal-chat-event">
             <div class="chat-event-head">
@@ -472,6 +479,12 @@
             <div class="chat-event-text">{{ item.event.text }}</div>
           </div>
         </template>
+        <div
+          v-if="lastExpiredQuestion && !expiredQuestionShownInline"
+          class="question-expired question-expired-fallback"
+          role="status"
+          data-testid="goal-chat-question-expired"
+        >该问题已过期：{{ questionExpiredReasonText(lastExpiredQuestion.reason) }}</div>
         <div
           v-for="(note, i) in chatNotes"
           :key="'note-' + i"
@@ -1726,9 +1739,32 @@ function toggleChatPanel(key: ChatPanelKey) {
 /** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
 interface ChatQuestionOption { label: string; description: string }
 interface ChatQuestionItem { question: string; options: ChatQuestionOption[] }
-interface ChatQuestionState { questions: ChatQuestionItem[]; purpose: string }
+interface ChatQuestionState { id?: string; questions: ChatQuestionItem[]; purpose: string }
+/** 已过期提问（GET coordinator/messages 的 question_state.last_expired），仅用于历史下方的一行过期提示 */
+interface ChatQuestionExpiredState {
+  id: string
+  questions: ChatQuestionItem[]
+  purpose: string
+  expired_at: string
+  reason: string
+}
+
+/** 过期原因（question_state.last_expired.reason）→ 中文文案；未知原因回退为「已失效」 */
+const QUESTION_EXPIRED_REASON_TEXT: Record<string, string> = {
+  answered: '已回答',
+  new_event: '期间有新事件，协调者已继续推进',
+  user_message: '你已发送新消息',
+  replaced: '已被新问题替代',
+  terminal: '目标已结束',
+  timeout: '等待超时',
+}
+function questionExpiredReasonText(reason?: string | null): string {
+  const key = String(reason || '').trim()
+  return QUESTION_EXPIRED_REASON_TEXT[key] || '已失效'
+}
 
 const chatQuestion = ref<ChatQuestionState | null>(null)
+const lastExpiredQuestion = ref<ChatQuestionExpiredState | null>(null)
 const chatQuestionAnswers = ref<string[]>([])
 const chatQuestionOpen = ref(false)
 const chatQuestionSubmitting = ref(false)
@@ -1736,13 +1772,48 @@ const chatQuestionAllAnswered = computed(
   () => !!chatQuestion.value && chatQuestion.value.questions.every((_, i) => !!(chatQuestionAnswers.value[i] || '').trim()),
 )
 
-/** 从 pending_question（或历史里最后一条 assistant 的 ask_user 工具调用）解析出待回答问题 */
+/** 从 pending_question（或历史里最后一条 assistant 的 ask_user 工具调用）解析出待回答问题；保留后端问题 id */
 function normalizeChatQuestion(pending: any): ChatQuestionState | null {
   if (!pending || typeof pending !== 'object') return null
   const questions = parseAskQuestions(pending)
   if (!questions.length) return null
-  return { questions, purpose: parseAskPayload(pending).purpose }
+  const idVal = pending.id
+  const id = typeof idVal === 'string' ? idVal.trim() : ''
+  return { ...(id ? { id } : {}), questions, purpose: parseAskPayload(pending).purpose }
 }
+
+function normalizeExpiredQuestion(raw: any): ChatQuestionExpiredState | null {
+  if (!raw || typeof raw !== 'object') return null
+  const questions = parseAskQuestions(raw)
+  if (!questions.length) return null
+  const idVal = raw.id
+  return {
+    id: typeof idVal === 'string' ? idVal.trim() : '',
+    questions,
+    purpose: parseAskPayload(raw).purpose,
+    expired_at: String(raw.expired_at || ''),
+    reason: String(raw.reason || '').trim(),
+  }
+}
+
+/** 历史里最后一条带 ask_user 工具调用的助手消息下标（过期提示挂在它下方；找不到返回 -1） */
+const lastAskUserMessageIndex = computed(() => {
+  const list = chatMessages.value
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]
+    if (!m || m.role !== 'assistant') continue
+    const tools = Array.isArray(m.tools) ? (m.tools as any[]) : []
+    const segs = Array.isArray(m.segments) ? m.segments : []
+    if (tools.some((t) => t && t.name === 'ask_user') || segs.some((s) => s && s.type === 'tool' && s.name === 'ask_user')) {
+      return i
+    }
+  }
+  return -1
+})
+/** 过期提示是否已挂在历史消息下方（否则落到时间线末尾的兜底行） */
+const expiredQuestionShownInline = computed(
+  () => lastAskUserMessageIndex.value >= 0 && lastAskUserMessageIndex.value < chatMessages.value.length,
+)
 
 function clearChatQuestion() {
   chatQuestion.value = null
@@ -1750,21 +1821,24 @@ function clearChatQuestion() {
   chatQuestionOpen.value = false
 }
 
-/** 设置待回答问题：问题内容变化时重置答案并自动弹窗；同一组问题刷新时保持用户当前选择与开合状态 */
+/** 设置待回答问题：问题内容变化（或问题 id 变化）时重置答案并自动弹窗；同一组问题刷新时保持用户当前选择与开合状态 */
 function setChatQuestion(pending: any, opts: { open?: boolean } = {}) {
   const q = normalizeChatQuestion(pending)
   if (!q) {
     clearChatQuestion()
     return
   }
+  // 出现新的待回答问题后，旧的「已过期」提示不再展示
+  lastExpiredQuestion.value = null
   let sig = ''
   try {
     sig = JSON.stringify(q.questions)
   } catch {
     sig = ''
   }
-  const changed = sig !== (chatQuestion.value ? JSON.stringify(chatQuestion.value.questions) : '')
-  const empty = !chatQuestion.value
+  const prev = chatQuestion.value
+  const changed = sig !== (prev ? JSON.stringify(prev.questions) : '') || String(q.id || '') !== String(prev?.id || '')
+  const empty = !prev
   chatQuestion.value = q
   if (changed || empty) {
     chatQuestionAnswers.value = q.questions.map(() => '')
@@ -1807,11 +1881,13 @@ async function submitChatQuestion() {
   if (!props.goalMine || chatQuestionSubmitting.value) return
   const text = chatQuestionAnswerText()
   if (!text) return
+  // 本次作答对应的后端问题 id：随 stream/queue/steer 请求体回传，供后端精确匹配 pending（过期时返回 409）
+  const questionId = chatQuestion.value?.id || undefined
   chatQuestionSubmitting.value = true
   clearChatQuestion()
   try {
-    if (chatSending.value) await queueChatMessage(text)
-    else await submitChat(text)
+    if (chatSending.value) await queueChatMessage(text, [], [], questionId)
+    else await submitChat(text, [], [], questionId)
   } finally {
     if (!unmounted) chatQuestionSubmitting.value = false
   }
@@ -2034,8 +2110,22 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     if (chatTodosOpen.value) void loadChatTodos({ silent: true })
     chatContext.value = res.context ?? null
     chatCompression.value = res.compression ?? null
-    // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
-    setChatQuestion(res.pending_question ?? pendingQuestionFromHistory(chatMessages.value))
+    // 待回答问题：优先取后端 pending_question（带问题 id），刷新后仍能恢复弹窗/横幅
+    if (res.pending_question) {
+      setChatQuestion(res.pending_question)
+    } else if (res.question_state?.last_expired) {
+      // 问题已过期：关闭弹窗/横幅，不再回退历史工具调用（避免过期问题复活）；只记录过期信息用于提示一行原因
+      clearChatQuestion()
+      lastExpiredQuestion.value = normalizeExpiredQuestion(res.question_state.last_expired)
+    } else if ('question_state' in res && res.question_state) {
+      // 新后端明确返回 question_state 但既无 pending 也无 last_expired（已答复且记录已清理）：以服务端为准
+      clearChatQuestion()
+      lastExpiredQuestion.value = null
+    } else {
+      // 旧响应（无 question_state 字段）：保留历史工具调用兜底，向后兼容
+      lastExpiredQuestion.value = null
+      setChatQuestion(pendingQuestionFromHistory(chatMessages.value))
+    }
     lastChatScrollTop = 0
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
@@ -2346,6 +2436,8 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     chatStopping.value = false
     clearChatQueuedFlags()
     if (ev.pending_question) setChatQuestion(ev.pending_question)
+    // 本轮没有新问题（done.pending_question 为空）：本地仍开着的旧问题已失效，关闭弹窗/横幅
+    else if (ev.pending_question == null && chatQuestion.value) clearChatQuestion()
     return { done: true, doneMsg: ev.message }
   } else if (ev.type === 'error') {
     chatStopping.value = false
@@ -2440,16 +2532,40 @@ async function sendChat() {
   await submitChat(text, attachments, echoAttachments)
 }
 
+/** 错误文案是否表示「提问已过期或已被新问题替代」（后端 409 detail）：此时关闭提问态并刷新历史，不把答案当普通消息重发 */
+function isQuestionExpiredError(msg: string): boolean {
+  const text = String(msg || '')
+  return text.includes('该问题已过期') || text.includes('已被新问题替代') || text.includes('请刷新后重新作答')
+}
+
+/** 作答请求体带 question_id 且被后端 409 拒绝（详情文案不符时也按提问过期处理） */
+function isQuestionExpiredBodyReject(body: any, e: any): boolean {
+  return !!body && typeof body === 'object' && !!body.question_id && Number(e?.status) === 409
+}
+
+/** 提问已过期（409）：关闭弹窗、在错误区提示原因并立即刷新历史（带回 last_expired 与过期提示） */
+function handleExpiredQuestionError(gid: number, msg: string) {
+  chatError.value = msg
+  clearChatQuestion()
+  void loadChat({ force: true, allowWhileSending: true })
+}
+
 /** 生成中发送：插队接口（中止协调者当前生成并立即开始新一轮）；成功后清空输入/草稿/附件并立即刷新历史 */
-async function steerChatMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
+async function steerChatMessage(
+  text: string,
+  attachments: number[] = [],
+  echoAttachments: ChatAttachment[] = [],
+  questionId?: string,
+) {
   const gid = runGid
   if (!gid || chatSteering.value) return
   const seq = ++chatSteerSeq
   chatSteering.value = true
   chatError.value = ''
   try {
-    const body: { text: string; attachments?: number[] } = { text }
+    const body: { text: string; attachments?: number[]; question_id?: string } = { text }
     if (attachments.length) body.attachments = attachments
+    if (questionId) body.question_id = questionId
     const res = await steerCoordinatorMessage(gid, props.sessionId, body)
     if (seq !== chatSteerSeq) return
     if (!stillCurrent(gid)) return
@@ -2482,6 +2598,10 @@ async function steerChatMessage(text: string, attachments: number[] = [], echoAt
   } catch (e) {
     if (seq !== chatSteerSeq || unmounted) return
     const msg = errText(e)
+    if (questionId && isQuestionExpiredError(msg)) {
+      handleExpiredQuestionError(gid, msg)
+      return
+    }
     chatError.value = msg
     if (msg.includes('AGENT_NOT_CONFIGURED')) {
       ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
@@ -2492,13 +2612,19 @@ async function steerChatMessage(text: string, attachments: number[] = [], echoAt
   }
 }
 
-async function queueChatMessage(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
+async function queueChatMessage(
+  text: string,
+  attachments: number[] = [],
+  echoAttachments: ChatAttachment[] = [],
+  questionId?: string,
+) {
   const gid = runGid
   if (!gid) return
   chatError.value = ''
   try {
-    const body: { text: string; attachments?: number[] } = { text }
+    const body: { text: string; attachments?: number[]; question_id?: string } = { text }
     if (attachments.length) body.attachments = attachments
+    if (questionId) body.question_id = questionId
     const res = await api.post<{ ok: boolean; active: boolean; queued: number }>(
       coordinatorUrl(gid, props.sessionId, '/coordinator/messages/queue'),
       body,
@@ -2524,14 +2650,18 @@ async function queueChatMessage(text: string, attachments: number[] = [], echoAt
       scrollChat()
       return
     }
-    // 当前没有进行中的轮次：回退为普通流式发送
+    // 当前没有进行中的轮次：回退为普通流式发送（作答场景继续携带 question_id）
     chatInput.value = ''
     clearChatInputDraft()
     if (attachments.length) clearPendingAttachments()
-    await submitChat(text, attachments, echoAttachments)
+    await submitChat(text, attachments, echoAttachments, questionId)
   } catch (e) {
     if (unmounted) return
     const msg = errText(e)
+    if (questionId && isQuestionExpiredError(msg)) {
+      handleExpiredQuestionError(gid, msg)
+      return
+    }
     chatError.value = msg
     if (msg.includes('AGENT_NOT_CONFIGURED')) {
       ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
@@ -2585,6 +2715,8 @@ async function runChatStream(
   }
   scrollChat()
   let failed = ''
+  /** 传输错误的 HTTP 状态码（0 表示流内 error 事件或无状态）；用于识别作答被拒的 409 */
+  let failureStatus = 0
   let doneMsg: any = null
   let interrupted = false
   // 本轮是否发生过插队交接（steered / 插队后的 user_message）：旧流随后结束属于正常流程，不是连接中断
@@ -2601,7 +2733,10 @@ async function runChatStream(
     // 已插队交接（进入新一轮）后的旧流断开：不是失败，也不清生成态（新一轮仍在后台生成）
     if (chatActiveRun !== run || unmounted || (chatSteerHandoff && chatSending.value)) return null
     failed = errText(e)
-    opts.onTransportError?.()
+    failureStatus = Number((e as any)?.status) || 0
+    // 作答被拒（提问过期/被替代，后端 409）：不把答案回填到输入框重试，交给收尾分支关弹窗并刷新历史
+    const expiredReject = isQuestionExpiredError(failed) || isQuestionExpiredBodyReject(body, e)
+    if (!expiredReject) opts.onTransportError?.()
     if (failed.includes('AGENT_NOT_CONFIGURED')) {
       ElMessage.warning('请先完成个人 Agent 配置，再与协调者对话')
       ui.openSettings('config')
@@ -2628,6 +2763,10 @@ async function runChatStream(
     if (failed) {
       chatError.value = failed
       clearChatQueuedFlags()
+      // 作答被拒（提问已过期/被替代）：关闭仍打开的提问弹窗，随后刷新历史获取 last_expired 与过期提示
+      if (isQuestionExpiredError(failed) || isQuestionExpiredBodyReject(body, { status: failureStatus })) {
+        clearChatQuestion()
+      }
     }
     await loadChat({ force: true, skipReattach: true })
     if (!unmounted && !failed && !chatMessages.value.some((m) => m.role === 'assistant' && m.content === (doneMsg?.content || ''))) {
@@ -2655,14 +2794,20 @@ async function runChatStream(
   return { failed, doneMsg, interrupted, eofNoDone }
 }
 
-async function submitChat(text: string, attachments: number[] = [], echoAttachments: ChatAttachment[] = []) {
+async function submitChat(
+  text: string,
+  attachments: number[] = [],
+  echoAttachments: ChatAttachment[] = [],
+  questionId?: string,
+) {
   const gid = runGid
   if (!gid) return
   chatInput.value = ''
   clearChatInputDraft()
   if (attachments.length) clearPendingAttachments()
-  const body: { text: string; attachments?: number[] } = { text }
+  const body: { text: string; attachments?: number[]; question_id?: string } = { text }
   if (attachments.length) body.attachments = attachments
+  if (questionId) body.question_id = questionId
   await runChatStream(gid, `/coordinator/messages/stream`, body, {
     appendUserText: text,
     appendUserAttachments: echoAttachments,
@@ -2884,6 +3029,7 @@ function resetChatState() {
   chatStreamSegments.value = []
   chatStreamStartedAt.value = ''
   clearChatQuestion()
+  lastExpiredQuestion.value = null
   chatQuestionSubmitting.value = false
   followChat.value = true
   lastChatScrollTop = 0
