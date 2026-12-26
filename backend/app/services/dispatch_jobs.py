@@ -185,6 +185,7 @@ def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *
                 ctx = sim.task_prompt_context(
                     goal, exp.serial, exp.slot, exp.kind, exp.device, exp.dataset, bool(exp.warm),
                     agent_idea=idea, real=real, settings=settings, transport=transport,
+                    devices=sim.experiment_devices(exp),
                 )
                 if exp.workspace:
                     ctx["实验工作目录"] = exp.workspace
@@ -197,16 +198,18 @@ def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *
                 return False
             if real:
                 launched = False
+                submit_error = ""
                 try:
                     launched = remote_exec.submit_remote_job(db, settings, project, goal, exp, env)
                 except Exception as exc:  # noqa: BLE001 提交异常按失败处理
                     exp.remote_status = "error"
+                    submit_error = str(exc)[:200]
                     log.warning("实验 #%s 远端训练提交异常：%s", exp.serial, exc)
                 if not launched:
-                    detail = exp.remote_status or "error"
+                    detail = submit_error or exp.remote_status or "error"
                     db.rollback()
                     _abort(session_factory, exp_id,
-                           f"远端训练提交失败（远端状态：{detail}）", stage="submit")
+                           f"远端训练提交失败（{detail}）", stage="submit")
                     return False
                 sim._goal_log_insert(
                     goal, f"远端训练已提交 #{exp.serial} → {exp.remote_dir or exp.workspace}"

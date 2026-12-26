@@ -19,7 +19,12 @@ from app.models import (
 )
 from app.providers.llm import LLMError
 from app.services import (
-    controls, experiment_trace, goals, hypothesis_eval, research_director, scheduled_messages,
+    controls,
+    experiment_trace,
+    goals,
+    hypothesis_eval,
+    research_director,
+    scheduled_messages,
 )
 from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
@@ -27,6 +32,7 @@ from app.services.progress import progress_info
 from app.services.sim import (
     dispatch_backoff_state,
     dispatch_blockers,
+    experiment_slot_indices,
     metric_names,
     pause_for_contract,
 )
@@ -570,7 +576,9 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
         "refill": False,
     }, settings=settings, transport=transport)
     db.refresh(exp)
-    summary = f"实验 #{serial} 已中断，槽位 {exp.slot} 已释放（不冻结，可由后续实验复用）"
+    stopped_slots = experiment_slot_indices(exp)
+    stopped_slot_text = "槽位 " + "、".join(str(x) for x in stopped_slots) if len(stopped_slots) > 1 else f"槽位 {exp.slot}"
+    summary = f"实验 #{serial} 已中断，{stopped_slot_text} 已释放（不冻结，可由后续实验复用）"
     if exp.env_id or exp.remote_dir:
         summary += "；远端取消命令已执行" if exp.remote_status == "cancelled" else "；远端取消未确认，请人工核查"
     from app.services import ops as ops_svc
@@ -579,7 +587,7 @@ def _stop(db, user, goal_id, args, instruction, settings, transport):
         db, category="dispatch", action="coordinator.stop_experiment", status="ok", actor="coordinator",
         firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
         summary=f"协调者停止实验 #{serial}：{reason.strip()[:120]}",
-        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "reason": reason.strip()[:200]},
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "slots": stopped_slots, "reason": reason.strip()[:200]},
     )
     db.commit()
     return True, summary, ""
@@ -595,30 +603,35 @@ def _release_slot(db, user, goal_id, args, instruction):
     exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
     if exp is None:
         raise ValueError("当前目标中未找到实验")
+    exp_slots = experiment_slot_indices(exp)
     held = list(goal.held or [])
-    if exp.slot not in held:
-        return True, f"槽位 {exp.slot}（实验 #{serial}）当前未冻结", ""
-    held.remove(exp.slot)
+    frozen_slots = [s for s in exp_slots if s in held]
+    if not frozen_slots:
+        slot_text = "、".join(str(s) for s in exp_slots) if len(exp_slots) > 1 else str(exp.slot)
+        return True, f"槽位 {slot_text}（实验 #{serial}）当前未冻结", ""
+    for s in frozen_slots:
+        held.remove(s)
     goal.held = sorted(held)
     if not goal.held and goal.state == "干预中":
         goal.state = "研究中"
     reason = str(args.get("reason") or "").strip()[:200]
-    goals._log(goal, f"协调者解除槽位冻结 · 实验 #{serial} · 槽位 {exp.slot}" + (f" · 原因：{reason}" if reason else ""))
+    slot_text = "、".join(str(s) for s in frozen_slots)
+    goals._log(goal, f"协调者解除槽位冻结 · 实验 #{serial} · 槽位 {slot_text}" + (f" · 原因：{reason}" if reason else ""))
     db.add(AuditLog(
         firm_id=goal.firm_id, user_id=user.id, action="goal.coordinator.release_slot",
-        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot},
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "slots": frozen_slots},
     ))
     from app.services import ops as ops_svc
 
     ops_svc.record_event(
         db, category="dispatch", action="coordinator.release_slot", status="ok", actor="coordinator",
         firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-        summary=f"协调者解冻槽位 {exp.slot}（实验 #{serial}）" + (f" · 原因：{reason}" if reason else ""),
-        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "reason": reason},
+        summary=f"协调者解冻槽位 {slot_text}（实验 #{serial}）" + (f" · 原因：{reason}" if reason else ""),
+        detail={"goal_id": goal.id, "serial": serial, "slot": exp.slot, "slots": frozen_slots, "reason": reason},
     )
     db.commit()
     goals._publish(goal.firm_id, "goal.updated", goal.id)
-    return True, f"已解除实验 #{serial} 对应槽位 {exp.slot} 的冻结；后续实验会按并发自动补位", ""
+    return True, f"已解除实验 #{serial} 对应槽位 {slot_text} 的冻结；后续实验会按并发自动补位", ""
 
 
 SCHEDULE_MIN_SECONDS = 30
@@ -1556,25 +1569,40 @@ def _freeze_slot(db, user, goal_id, args, instruction):
         raise ValueError("须指定槽位或实验序号")
     db.expire_all()
     goal = goals.get_owned_goal(db, user, goal_id)
+    slots_to_freeze: list[int] = []
     if serial and not slot:
         exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
         if exp is None:
             raise ValueError("当前目标中未找到实验")
-        slot = exp.slot
-    if not isinstance(slot, int) or slot < 1:
-        raise ValueError("槽位必须为正整数")
-    goals.freeze_slot(db, user, goal_id, int(slot), reason=str(args.get("reason") or ""))
+        slots_to_freeze = experiment_slot_indices(exp)
+    else:
+        if not isinstance(slot, int) or slot < 1:
+            raise ValueError("槽位必须为正整数")
+        slots_to_freeze = [int(slot)]
+    if not slots_to_freeze:
+        raise ValueError("未找到可冻结的槽位")
     reason = str(args.get("reason") or "").strip()[:200]
+    held_before = set(goal.held or [])
+    newly = []
+    for one_slot in slots_to_freeze:
+        if one_slot in held_before:
+            continue
+        goals.freeze_slot(db, user, goal_id, int(one_slot), reason=reason)
+        newly.append(int(one_slot))
+    if not newly:
+        slot_text = "、".join(str(s) for s in slots_to_freeze)
+        raise ValueError(f"槽位 {slot_text} 已经冻结")
     from app.services import ops as ops_svc
 
+    slot_text = "、".join(str(s) for s in newly)
     ops_svc.record_event(
         db, category="dispatch", action="coordinator.freeze_slot", status="ok", actor="coordinator",
         firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-        summary=f"协调者冻结槽位 {slot}" + (f" · 原因：{reason}" if reason else ""),
-        detail={"goal_id": goal.id, "slot": int(slot), "serial": serial, "reason": reason},
+        summary=f"协调者冻结槽位 {slot_text}" + (f" · 原因：{reason}" if reason else ""),
+        detail={"goal_id": goal.id, "slot": newly[0], "slots": newly, "serial": serial, "reason": reason},
     )
     db.commit()
-    return True, f"已冻结槽位 {slot}，该槽位不再自动派发；正在运行的实验不受影响", ""
+    return True, f"已冻结槽位 {slot_text}，该槽位不再自动派发；正在运行的实验不受影响", ""
 
 
 SEED_DIRECTION_LIMITS = {"title": 120, "change": 2000, "hypothesis": 600, "rationale": 600, "risk": 400}
@@ -1671,8 +1699,8 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
                 goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True
             )
         limit = sim.dispatch_limit(goal, real, real_env)
-        slot = sim.dispatch_slot(goal, live)
-        if len(live) >= limit or slot is None or (
+        slot_choice = sim.dispatch_slot_group(goal, live)
+        if len(live) >= limit or slot_choice is None or (
             real and time.monotonic() < sim._REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0)
         ):
             blockers = dispatch_blockers(db, goal, settings) or ["当前没有空闲槽位"]
@@ -1704,10 +1732,13 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
             seed_kind = seed_idea.get("kind")
             # 与 fill_goal 的 seed 方向保持同一结构（action/kind 供报告与方向名使用）
             idea = {**seed_idea, "action": "dispatch", "kind": seed_kind if seed_kind is not None else "model"}
+        slot = int(slot_choice["slot"])
+        slots_now = list(slot_choice["slots"])
+        devices_now = list(slot_choice["devices"])
         serial = goal.serial + 1
         exp = sim.create_experiment_row(
-            db, goal, project, idea=idea, slot=slot, serial=serial, real=real, real_env=real_env,
-            exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
+            db, goal, project, idea=idea, slots=slots_now, devices=devices_now, serial=serial, real=real,
+            real_env=real_env, exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
         )
         db.flush()
         exp_id = int(exp.id)
@@ -1734,6 +1765,7 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
         sim._goal_log_insert(
             goal,
             f"开始准备 #{serial} → Agent {slot}"
+            + (f"（槽位 {'、'.join(str(s) for s in slots_now)}）" if len(slots_now) > 1 else "")
             + (f" · 协调者指派「{title}」" if title else "")
             + (" · 沿用重复组方向" if repeat_leader is not None else "")
             + (f" · 关联假设 {link_hypothesis.code}" if link_hypothesis is not None else ""),

@@ -28,6 +28,7 @@ export function buildRevisePrevious(goal: any): any {
     target: goal.target,
     tests: goal.tests,
     slots: goal.slots,
+  gpus_per_experiment: (goal as any).gpus_per_experiment ?? 1,
     n: goal.n,
     concurrency: goal.concurrency ?? goal.n ?? null,
     conditions: Array.isArray(goal.conditions) ? goal.conditions : [],

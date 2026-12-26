@@ -17,7 +17,11 @@
           <span class="tag gray">EXP-{{ data.experiment.serial }}</span>
           <span class="tag" :class="stateClass(data.experiment.state)">{{ data.experiment.state }}</span>
           <span class="tag gray">{{ sourceLabel }}</span>
-          <span class="muted">进度 {{ data.experiment.progress_label || (data.experiment.progress + '%') }} · {{ data.experiment.device }} · 槽 {{ data.experiment.slot }}</span>
+          <span class="muted">
+            进度 {{ data.experiment.progress_label || (data.experiment.progress + '%') }} ·
+            {{ data.experiment.devices && data.experiment.devices.length ? data.experiment.devices.join(' + ') : data.experiment.device }} ·
+            槽 {{ data.experiment.slot_indices && data.experiment.slot_indices.length ? data.experiment.slot_indices.join('、') : data.experiment.slot }}
+          </span>
         </div>
 
         <h4>阶段时间轴</h4>

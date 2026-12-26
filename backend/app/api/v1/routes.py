@@ -43,7 +43,7 @@ from app.services import training_env as training_env_svc
 from app.services import uploads as uploads_svc
 from app.services.metric_schema import goal_task_type, task_type_label
 from app.services.reports import build_review
-from app.services.sim import desc, experiment_to_dto, metric_names
+from app.services.sim import desc, experiment_to_dto, goal_effective_concurrency, goal_gpu_count, metric_names
 
 router = APIRouter()
 
@@ -325,6 +325,7 @@ class GoalBody(BaseModel):
     tests: list = []
     slots: list[str] | None = None
     concurrency: int | None = 4
+    gpus_per_experiment: int | None = None  # 每实验 GPU 数（默认 1）
     repeats: int | None = None  # 同一改动的重复次数（1..5），默认 1
 
 
@@ -342,6 +343,14 @@ class ConcurrencyBody(BaseModel):
     n: int | None = None
     delta: int | None = None
     device: str | None = None
+
+
+class GpusPerExperimentBody(BaseModel):
+    gpus_per_experiment: int
+
+
+class RunCommandBody(BaseModel):
+    command: str = ""
 
 
 class SelfcheckBody(BaseModel):
@@ -2242,6 +2251,11 @@ def director_llm_requests(
     }
 
 
+@router.put("/projects/{project_id}/run-command")
+def set_project_run_command(project_id: int, body: RunCommandBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return proj_svc.set_project_run_command(db, user, project_id, body.command)
+
+
 @router.patch("/projects/{project_id}/share")
 def share_project(project_id: int, body: ShareBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return proj_svc.set_share(db, user, project_id, body.share)
@@ -2551,6 +2565,12 @@ def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: Use
         db, user, goal_id, payload,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
+@router.put("/goals/{goal_id}/gpus-per-experiment")
+def set_gpus_per_experiment(goal_id: int, body: GpusPerExperimentBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.set_gpus_per_experiment(db, user, goal_id, body.gpus_per_experiment)
     return goal_svc.goal_detail(db, user, goal_id)
 
 
@@ -3691,6 +3711,8 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
                 "conditions": g.conditions or [],
                 "task_type": goal_task_type(g), "task_type_label": task_type_label(goal_task_type(g)),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
+                "gpus_per_experiment": goal_gpu_count(g),
+                "effective_concurrency": goal_effective_concurrency(g),
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
                 "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,
                 "share": p.share, "firm_id": p.firm_id, "hist_count": len(hist), "live_count": len(live),

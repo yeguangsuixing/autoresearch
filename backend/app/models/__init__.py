@@ -152,6 +152,8 @@ class Project(Base):
     # 最近一次训练契约校验结果：{ok, checked_at, env_id, env_name, test_env_id, test_env_name, checks:[{name,label,ok,detail}], error}
     # 仅保存最近一次结果，旧库启动时由 _add_missing_columns 自动补列
     contract = Column(JSON, nullable=True)
+    # 项目级默认训练启动命令模板（可选）；支持 {seed}/{device}/{script}/{serial}/{config}/{gpu_count}/{gpu_ids}/{devices}/{cuda_visible_devices}
+    run_command = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     firm = relationship("Firm", back_populates="projects")
@@ -272,6 +274,8 @@ class Goal(Base):
     conditions = Column(JSON, nullable=True)
     n = Column(Integer, nullable=False, default=4)
     slots = Column(JSON, nullable=True)  # ["GPU 0", ...]
+    # 每个实验占用的 GPU 数（1 表示单卡/现有行为；>1 时需按组原子占用多张不同 GPU）
+    gpus_per_experiment = Column(Integer, nullable=True)
     tests = Column(JSON, nullable=False, default=list)
     dataset = Column(JSON, nullable=False, default=dict)
     state = Column(String(30), nullable=False, default="待开始")
@@ -333,6 +337,10 @@ class Experiment(Base):
     refs_list = Column(JSON, nullable=False, default=list)
     slot = Column(Integer, nullable=False)
     device = Column(String(30), nullable=False, default="CPU")
+    # 多 GPU 实验占用槽位组：如 [1, 2]；旧数据为空时按 [slot] 处理
+    slot_indices = Column(JSON, nullable=True)
+    # 多 GPU 实验设备组：如 ["GPU 0", "GPU 1"]；旧数据为空时按 [device] 处理
+    devices = Column(JSON, nullable=True)
     dataset = Column(JSON, nullable=False, default=dict)
     tests = Column(JSON, nullable=False, default=list)
     prompt_snapshot = Column(Text, nullable=False, default="")

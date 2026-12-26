@@ -171,18 +171,72 @@ def _metric_keys(project_or_goal) -> list[str]:
 
 
 # ---------------------------------------------------------------- 提交远端任务
+def _exp_gpu_devices(exp: Experiment) -> list[str]:
+    raw = getattr(exp, "devices", None)
+    if isinstance(raw, list):
+        vals = [str(x).strip() for x in raw if str(x or "").strip()]
+        if vals:
+            return vals
+    device = str(getattr(exp, "device", None) or "").strip()
+    return [device] if device else []
+
+
+def _exp_gpu_ids(exp: Experiment) -> list[str]:
+    ids: list[str] = []
+    for label in _exp_gpu_devices(exp):
+        parts = label.split()
+        if len(parts) >= 2 and parts[0].upper() == "GPU" and parts[1].isdigit() and parts[1] not in ids:
+            ids.append(parts[1])
+    return ids
+
+
+def _gpu_env_exports(exp: Experiment | None) -> list[str]:
+    if exp is None:
+        return []
+    ids = _exp_gpu_ids(exp)
+    if not ids:
+        return []
+    joined = ",".join(ids)
+    return [
+        f"export CUDA_VISIBLE_DEVICES={joined}",
+        f"export ORBIT_GPU_IDS={joined}",
+        f"export ORBIT_GPU_COUNT={len(ids)}",
+    ]
+
+
 def build_run_command(project: Project, exp: Experiment) -> str:
-    """训练启动命令（与模拟模式 build_report 中的命令保持一致）。"""
+    """训练启动命令：优先项目默认命令模板（支持占位符），否则平台默认模板。"""
     script = "train_enhance.py" if int(project.domain or 0) == 1 else "train.py"
-    device = "gpu" if str(exp.device or "").startswith("GPU") else "cpu"
+    gpu_labels = _exp_gpu_devices(exp)
+    gpu_ids = _exp_gpu_ids(exp)
+    is_gpu = any(str(x).upper().startswith("GPU") for x in gpu_labels)
+    device = "gpu" if is_gpu else "cpu"
+    seed = 42 + int(exp.serial) % 500
+    template = str(getattr(project, "run_command", None) or "").strip()
+    if template:
+        command = template
+        replacements = {
+            "{seed}": str(seed),
+            "{device}": device,
+            "{script}": script,
+            "{serial}": str(getattr(exp, "serial", 0) or 0),
+            "{config}": "config.yaml",
+            "{gpu_count}": str(len(gpu_ids) if gpu_ids else (1 if is_gpu else 0)),
+            "{gpu_ids}": ",".join(gpu_ids),
+            "{devices}": ",".join(gpu_labels) if gpu_labels else device,
+            "{cuda_visible_devices}": ",".join(gpu_ids),
+        }
+        for key, value in replacements.items():
+            command = command.replace(key, value)
+        return command
     return (
-        f"python {script} --config config.yaml --seed {42 + int(exp.serial) % 500} "
+        f"python {script} --config config.yaml --seed {seed} "
         f"--device {device} --threads 8"
     )
 
 
-def build_run_script(env: TrainingEnv, command: str) -> str:
-    """生成远端 ``run.sh`` 内容（LF 换行）。"""
+def build_run_script(env: TrainingEnv, command: str, exp: Experiment | None = None) -> str:
+    """生成远端 ``run.sh`` 内容（LF 换行）；包含本实验 GPU 可见性环境变量。"""
     lines = [
         "#!/usr/bin/env bash",
         'cd "$(dirname "$0")" || exit 1',
@@ -191,6 +245,7 @@ def build_run_script(env: TrainingEnv, command: str) -> str:
     activate = (getattr(env, "activate_cmd", None) or "").strip()
     if activate:
         lines.append(activate)
+    lines.extend(_gpu_env_exports(exp))
     lines.extend([
         f"{command} > train.log 2>&1",
         "code=$?",
@@ -200,16 +255,14 @@ def build_run_script(env: TrainingEnv, command: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_launch_command(env, remote_dir: str) -> str:
-    """生成远端启动命令：激活命令同样作用于启动 shell 本身。
-
-    macOS 等环境没有 util-linux ``setsid``，需要在 PATH 里放一个垫片，
-    因此激活命令必须前置到启动命令，而不只是写在 run.sh 里。
-    """
+def build_launch_command(env, remote_dir: str, exp: Experiment | None = None) -> str:
+    """生成远端启动命令：激活命令与 GPU 可见性环境变量作用于启动 shell 本身。"""
     activate = (getattr(env, "activate_cmd", None) or "").strip()
     prefix = f"{activate} ; " if activate else ""
+    exports = _gpu_env_exports(exp)
+    launch_env = ("; ".join(exports) + "; ") if exports else ""
     return (
-        f"{prefix}cd {shlex.quote(remote_dir)} && rm -f orbit.exit train.log && "
+        f"{prefix}{launch_env}cd {shlex.quote(remote_dir)} && rm -f orbit.exit train.log && "
         "( if command -v setsid >/dev/null 2>&1; "
         "then setsid nohup bash run.sh </dev/null >/dev/null 2>&1 & "
         "else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi ) ; echo launched"
@@ -303,19 +356,25 @@ def submit_remote_job(db: Session, settings, project: Project, goal: Goal, exp: 
     except Exception as exc:  # noqa: BLE001 检查已有脚本失败时按不存在处理，后续写入/启动会给出真实错误
         log.warning("提交远端任务前检查已有 run.sh 失败 #%s：%s", exp.serial, exc)
         custom_run_sh = False
+    gpu_count = len(_exp_gpu_ids(exp)) or (1 if any(str(x).upper().startswith("GPU") for x in _exp_gpu_devices(exp)) else 0)
     if custom_run_sh:
         command = "bash run.sh"
         script = ""
         log.info("提交远端任务 #%s：检测到工作区已有 run.sh，保留不覆盖并直接使用", exp.serial)
     else:
+        if gpu_count > 1 and not str(getattr(project, "run_command", None) or "").strip():
+            raise ValueError(
+                "多 GPU 实验需要先在项目配置「默认训练启动命令」（支持 {gpu_count}/{gpu_ids}/{devices}/{cuda_visible_devices} 占位符），"
+                "或由执行者 Agent 在实验目录提供 run.sh"
+            )
         command = build_run_command(project, exp)
-        script = build_run_script(env, command)
+        script = build_run_script(env, command, exp)
     try:
         if not custom_run_sh:
             remote_ssh.write_file(target, run_sh_path, script)
         # 优先用 setsid 让训练脱离会话（Linux 上 kill -TERM -- -$pid 可按进程组终止）；没有 setsid 的环境
         # （如 Git Bash / 精简容器）退回 nohup 后台启动，命令本身仍返回 launched。
-        launch = build_launch_command(env, remote_dir)
+        launch = build_launch_command(env, remote_dir, exp)
         result = remote_ssh.run(target, launch, timeout=_command_timeout(settings))
     except Exception as exc:  # noqa: BLE001 远端写入 / 执行失败
         log.warning("提交远端任务失败 #%s：%s", exp.serial, exc)

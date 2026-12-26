@@ -35,7 +35,17 @@ from app.services.metric_schema import (
     version_task_type,
 )
 from app.services.metric_schema import detect_task_type as detect_task_type_for
-from app.services.sim import EXAMPLES, FIELDS, NAMES, QUESTIONS, default_tests, metric_names, ratio
+from app.services.sim import (
+    EXAMPLES,
+    FIELDS,
+    NAMES,
+    QUESTIONS,
+    default_tests,
+    goal_effective_concurrency,
+    goal_gpu_count,
+    metric_names,
+    ratio,
+)
 from app.services.test_sets import make_test, test_kind, test_parts
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
@@ -237,6 +247,7 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "breed_env_ids": [e.id for e in breed_envs],
         "breed_envs": [training_env.env_summary(e) for e in breed_envs] if owner else [],
         "contract": project.contract,
+        "run_command": getattr(project, "run_command", None) or "",
         "created_at": local_str(project.created_at), "updated_at": local_str(project.updated_at),
     }
     if with_goals:
@@ -277,7 +288,10 @@ def goal_summary(db: Session, goal) -> dict:
         "state": controls.apply_pending(goal.state, pending),
         "archived": goal.archived_at is not None,
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
-        "slots": goal.slots, "tests": goal.tests, "live_count": live_count, "hist_count": hist_count,
+        "slots": goal.slots,
+        "gpus_per_experiment": goal_gpu_count(goal),
+        "effective_concurrency": goal_effective_concurrency(goal),
+        "tests": goal.tests, "live_count": live_count, "hist_count": hist_count,
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
         "guide": goal.guide or "",
         "conditions": goal.conditions or [],
@@ -468,6 +482,26 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
     db.add(d)
     db.flush()
     return d
+
+
+def set_project_run_command(db: Session, user: User, project_id: int, command) -> dict:
+    """保存项目级默认训练启动命令模板（空串表示清空，恢复平台默认模板）。"""
+    project = get_owned_project(db, user, project_id)
+    if command is not None and not isinstance(command, str):
+        raise HTTPException(status_code=422, detail="训练启动命令必须是字符串")
+    text = str(command or "").strip()
+    if len(text) > 1000:
+        raise HTTPException(status_code=422, detail="训练启动命令不能超过 1000 字")
+    project.run_command = text or None
+    db.add(AuditLog(
+        firm_id=project.firm_id,
+        user_id=user.id,
+        action="project.run_command",
+        detail={"project_id": project.id, "command": text[:300]},
+    ))
+    db.commit()
+    db.refresh(project)
+    return project_dto(db, project, user)
 
 
 def set_project_breeding_envs(db: Session, user: User, project_id: int, raw_ids) -> list[int]:

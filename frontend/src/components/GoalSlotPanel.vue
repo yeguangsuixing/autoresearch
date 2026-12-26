@@ -10,7 +10,7 @@ type SlotOption = NonNullable<GoalDetail['slot_options']>[number]
 
 const props = withDefaults(
   defineProps<{
-    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live'>
+    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live' | 'gpus_per_experiment' | 'effective_concurrency'>
     unfreezingSlot?: number | null
     freezingSlot?: number | null
     /** 是否展示并发/槽位步进器（仅所有者且目标处于可调整状态时为 true） */
@@ -27,10 +27,22 @@ const emit = defineEmits<{
   (e: 'freeze', slot: number): void
   /** 无设备菜单时：{delta:±1}（±1 自动选卡/CPU）；下拉选定设备后：{delta:1, device} */
   (e: 'adjust', delta: number, device?: string): void
+  (e: 'change-gpus', value: number): void
 }>()
 
 /** 目标是否包含任意 GPU 槽位（混合槽位数组如 ["CPU","GPU 0"] 也算）：有 GPU 即按槽位管理并发 */
 const hasGpuSlot = computed(() => (props.goal.slots ?? []).some((s) => String(s).startsWith('GPU')))
+const gpusPerExperiment = computed(() => Math.max(1, Math.floor(Number(props.goal.gpus_per_experiment ?? 1) || 1)))
+const effectiveConcurrency = computed(() => Math.max(0, Math.floor(Number(props.goal.effective_concurrency ?? props.goal.n) || 0)))
+const canEditGpusPer = computed(() => props.canAdjust && hasGpuSlot.value && !props.goal.live.length)
+const gpusPerOptions = computed(() => {
+  const maxN = Math.max(1, Math.min(16, Math.max(props.goal.n, gpusPerExperiment.value)))
+  return Array.from({ length: maxN }, (_, i) => i + 1)
+})
+function onGpuPerChange(e: Event) {
+  const val = Math.floor(Number((e.target as HTMLSelectElement).value) || 1)
+  if (val !== gpusPerExperiment.value) emit('change-gpus', val)
+}
 
 /** 步进器文案：含 GPU 槽位显示「槽位」，纯 CPU 显示「并发」 */
 const concurrencyWord = computed(() => (hasGpuSlot.value ? '槽位' : '并发'))
@@ -86,11 +98,17 @@ function onPickSlot(device: string) {
 
 const rows = computed(() => {
   const { n, slots, held, live } = props.goal
-  const experiments = new Map(live.map(exp => [exp.slot, exp]))
+  const experiments = new Map<number, any>()
+  for (const exp of live) {
+    const idxs = Array.isArray((exp as any).slot_indices) && (exp as any).slot_indices.length
+      ? (exp as any).slot_indices
+      : [exp.slot]
+    for (const idx of idxs) experiments.set(Number(idx), exp)
+  }
   return Array.from({ length: n }, (_, index) => {
     const slot = index + 1
     const exp = experiments.get(slot)
-    return { slot, exp, device: exp?.device || slots?.[index] || 'CPU', frozen: held.includes(slot) }
+    return { slot, exp, device: slots?.[index] || exp?.device || 'CPU', frozen: held.includes(slot) }
   })
 })
 </script>
@@ -98,8 +116,22 @@ const rows = computed(() => {
 <template>
   <section aria-label="实验槽位" data-testid="goal-slot-panel">
     <div class="slot-panel-head">
-      <h3>实验槽位 · 共 {{ goal.n }} 个</h3>
+      <h3>
+        实验槽位 · 共 {{ goal.n }} 个
+        <template v-if="gpusPerExperiment > 1"> · 每实验 {{ gpusPerExperiment }} GPU · 可并发 {{ effectiveConcurrency }} 组</template>
+      </h3>
       <div v-if="canAdjust" class="row slot-stepper-bar" data-testid="slot-stepper">
+        <label v-if="hasGpuSlot" class="muted slot-gpu-per" title="修改每实验占用的 GPU 数（存在运行中实验时不可改）">
+          每实验
+          <select
+            :value="gpusPerExperiment"
+            :disabled="busy || !canEditGpusPer"
+            data-testid="goal-gpus-per-experiment"
+            @change="onGpuPerChange"
+          >
+            <option v-for="k in gpusPerOptions" :key="'gp-' + k" :value="k">{{ k }} GPU</option>
+          </select>
+        </label>
         <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
         <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
           <button
@@ -178,7 +210,10 @@ const rows = computed(() => {
           </div>
         </template>
         <template v-else-if="row.exp">
-          <span>EXP-{{ row.exp.serial }} · {{ row.exp.stage || '阶段未上报' }} · {{ row.exp.progress }}%</span>
+          <span>
+            EXP-{{ row.exp.serial }} · {{ row.exp.stage || '阶段未上报' }} · {{ row.exp.progress }}%
+            <template v-if="(row.exp.slot_indices?.length || 1) > 1"> · 占用 {{ row.exp.slot_indices.join('、') }} 槽</template>
+          </span>
           <progress :aria-label="'槽 ' + row.slot + ' 实验进度'" :value="row.exp.progress" max="100" />
         </template>
         <span v-else class="muted">空闲</span>
@@ -197,6 +232,8 @@ const rows = computed(() => {
   margin-bottom: 10px;
 }
 .slot-panel-head h3 { margin: 0; }
+.slot-gpu-per { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.slot-gpu-per select { padding: 2px 4px; border: 1px solid #dce5ef; border-radius: 6px; background: #fff; font: inherit; }
 .slot-stepper-bar { gap: 6px; }
 .icon-btn {
   display: inline-flex;

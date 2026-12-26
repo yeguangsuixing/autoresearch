@@ -91,7 +91,6 @@ from app.services.context import (
     thinking_tokens_of,
 )
 from app.services.metric_schema import (
-    condition_text,
     goal_requirement_texts,
     goal_task_type,
     optimization_hint,
@@ -512,7 +511,6 @@ def _delete_session_summary(db: Session, session_id: int) -> None:
 
 def delete_session(db: Session, user: User, goal_id: int, session_id: int) -> dict:
     """删除非默认会话：连同其消息、轮次（事件）与滚动摘要一起删除；运行中或默认会话返回 409。"""
-    from app.services import chat_turns
 
     goal = goal_svc.get_goal_or_404(db, user, goal_id)
     if goal.project.owner_id != user.id:
@@ -735,7 +733,6 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
                 queued_msg["attachments"] = atts
             msgs.append(queued_msg)
     # 进程重启导致中断、又没有写入最终助手消息时，用事件日志还原最后一个已落库片段
-    from app.services import chat_turns
 
     partial = chat_turns.partial_assistant(db, "coordinator", goal.id, session_id=sid)
     if partial is not None:
@@ -1018,8 +1015,12 @@ def _build_context(
 
     live_items = []
     for e in live:
+        exp_devs = [str(d) for d in (getattr(e, "devices", None) or [e.device]) if str(d or "").strip()]
+        exp_slots = list(getattr(e, "slot_indices", None) or [e.slot])
         item = {
-            "实验": f"#{e.serial}", "方向": direction_name(goal, e, db), "设备": e.device, "槽位": e.slot,
+            "实验": f"#{e.serial}", "方向": direction_name(goal, e, db),
+            "设备": " + ".join(exp_devs) or e.device,
+            "槽位": exp_slots[0] if len(exp_slots) == 1 else exp_slots,
             "进度": progress_label(e), "阶段": _stage(e),
         }
         if e.remote_dir or e.workspace:
@@ -1275,8 +1276,14 @@ def _build_context(
             "指标方向": {names[i]: metric_direction(goal, i) for i in range(len(names))},
             "项目类型": task_type_label(goal_task_type(goal)),
             "目标条件": goal_requirement_texts(goal),
-            "最佳方案": f"EXP-{goal.top}" if goal.top else "基线", "并发": goal.n,
+            "最佳方案": f"EXP-{goal.top}" if goal.top else "基线",
+            "并发": (
+                int(getattr(goal, "n", 0) or 0)
+                if int(getattr(goal, "gpus_per_experiment", None) or 1) <= 1
+                else max(0, len(list(goal.slots or [])) // int(goal.gpus_per_experiment or 1))
+            ),
             "设备槽位": goal.slots or f"CPU × {goal.n}", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
+            **({"每实验 GPU 数": int(goal.gpus_per_experiment or 1)} if int(goal.gpus_per_experiment or 1) > 1 else {}),
             "数据版本": f"D{goal.dataset.get('ver', 1)}",
             "测试集": [
                 {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
@@ -1597,7 +1604,9 @@ def state_note_for(db: Session, goal: Goal) -> str:
         return ""
     blocks: list[str] = []
     exp_items = [
-        {"serial": e.serial, "state": e.state, "slot": e.slot, "device": e.device} for e in exps
+        {"serial": e.serial, "state": e.state, "slot": e.slot,
+         "device": " + ".join(str(d) for d in (getattr(e, "devices", None) or [e.device]) if str(d or "").strip()) or e.device}
+        for e in exps
     ]
     sub_items = [{"id": s.id, "status": s.status, "title": s.title or s.objective or ""} for s in subs]
     active = history_compaction.format_active_state(exp_items, sub_items)

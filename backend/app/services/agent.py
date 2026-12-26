@@ -81,7 +81,6 @@ from app.services.context import (
     thinking_tokens_of,
 )
 from app.services.metric_schema import (
-    condition_text,
     goal_metric_defs,
     goal_requirement_texts,
     goal_task_type,
@@ -754,6 +753,7 @@ REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 - 运行环境：{env}。文件工具与 run_bash 均经平台 SSH 在远端环境执行：env="training"（默认）在训练环境；env="test" 在独立测试环境只读测试集。
 - 在工作目录内修改代码/配置后，可用 run_bash 做语法检查、查看文件、短时间试运行；不要执行长时间训练或常驻命令。
 - 平台提交训练时：如果实验工作目录根下已有你编写的 `run.sh`，平台会保留并直接 `bash run.sh` 启动，不会覆盖；若没有则使用平台默认 `run.sh`。自定义 `run.sh` 必须写 `orbit.pid`（当前 shell PID）、退出时写 `orbit.exit`（退出码）并把训练输出重定向到 `train.log`，且自行保证激活所需环境。
+{gpu_rule}
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，识别项目按 epoch 还是 step 训练，并找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch/step 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
   {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "total_steps": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
@@ -1181,7 +1181,7 @@ def _plan_context(
     opts=None,
 ) -> dict:
     from app.services import coordinator_tools
-    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics
 
     project = goal.project
     domain = project.domain
@@ -1227,6 +1227,7 @@ def _plan_context(
         "人工指导": goal.guide or "",
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
+        **({"每实验 GPU 数": int(goal.gpus_per_experiment or 1)} if int(goal.gpus_per_experiment or 1) > 1 else {}),
     }
     from app.services import research_director
 
@@ -4440,7 +4441,7 @@ def coordinator_dispatch(
     if not found:
         return None, None
     client, cfg, opts = found
-    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
+    from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics
 
     domain = project.domain
     # 全量历史：包含全部已完成实验（含无指标的失败/中断），由总结承载，不再只取最近 12/5 条
@@ -5519,6 +5520,22 @@ def experiment_workspace_agent(
         else:
             metric_keys_text = "、".join(metric_names(goal)) or "（见项目指标）"
         test_contract = "\n".join(workspace_svc._test_contract_lines(project, goal))
+        devs = []
+        raw_devs = getattr(exp, "devices", None)
+        if isinstance(raw_devs, list):
+            devs = [str(x).strip() for x in raw_devs if str(x or "").strip()]
+        if not devs and getattr(exp, "device", None):
+            devs = [str(exp.device).strip()]
+        gpu_ids = [d.split()[1] for d in devs if len(d.split()) >= 2 and d.split()[0].upper() == "GPU" and d.split()[1].isdigit()]
+        if gpu_ids:
+            gpu_rule = (
+                f"- 本实验分配 GPU：{'、'.join(devs)}（CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}，共 {len(gpu_ids)} 张）；"
+                "平台启动前会注入 CUDA_VISIBLE_DEVICES / ORBIT_GPU_IDS / ORBIT_GPU_COUNT。"
+                "若需要多卡训练且项目未配置默认训练启动命令，请在实验目录编写 run.sh 使用多卡方式启动"
+                "（例如 torchrun --nproc_per_node=" + str(len(gpu_ids)) + " ...），并写 orbit.pid / orbit.exit / train.log。"
+            )
+        else:
+            gpu_rule = "- 本实验使用 CPU 槽位。"
         rule += "\n\n" + REMOTE_WORKSPACE_RULE.format(
             env=f"{env.name}（{env.username}@{env.host}:{env.port}）",
             workspace=remote_dir,
@@ -5526,6 +5543,7 @@ def experiment_workspace_agent(
             siblings=siblings_text,
             metrics=metric_keys_text,
             test_contract=test_contract,
+            gpu_rule=gpu_rule,
         )
     else:
         rule += (
@@ -6053,13 +6071,16 @@ def experiment_workspace_agent(
                 },
                 "goal": {
                     "id": goal.id, "name": goal.name, "state": goal.state, "n": goal.n,
-                    "slots": goal.slots, "target": goal.target, "conditions": goal.conditions,
+                    "slots": goal.slots, "gpus_per_experiment": getattr(goal, "gpus_per_experiment", None) or 1,
+                    "target": goal.target, "conditions": goal.conditions,
                     "version": getattr(goal, "version", None), "firm_id": getattr(goal, "firm_id", None),
                     "held": goal.held,
                 },
                 "experiment": {
                     "id": exp.id, "serial": exp.serial, "kind": exp.kind, "state": exp.state,
                     "launch_state": getattr(exp, "launch_state", None), "slot": exp.slot,
+                    "slot_indices": getattr(exp, "slot_indices", None),
+                    "devices": getattr(exp, "devices", None),
                     "device": exp.device, "workspace": exp.workspace, "remote_dir": getattr(exp, "remote_dir", None),
                     "env_id": getattr(exp, "env_id", None), "workspace_note": getattr(exp, "workspace_note", None),
                     "prompt_snapshot": getattr(exp, "prompt_snapshot", None),
@@ -6717,7 +6738,7 @@ def experiment_agent_report(
         "实验": exp.serial,
         "方向": IDEAS[domain][exp.kind],
         "执行者": exp.slot,
-        "设备": exp.device,
+        "设备": " + ".join(str(d) for d in (getattr(exp, "devices", None) or [exp.device])) if getattr(exp, "devices", None) else exp.device,
         "来源实验": exp.parent or "基线",
         "继承": "Recipe + Checkpoint" if exp.warm else "Recipe",
         "任务书": clip_text(exp.prompt_snapshot or "", 700),

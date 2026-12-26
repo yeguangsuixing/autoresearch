@@ -1173,7 +1173,8 @@ def _report_config_snapshot(goal: Goal, project: Project) -> dict:
 
 
 def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: str, dataset: dict, warm_flag: bool,
-                        agent_idea: dict | None = None, *, real: bool = False, settings=None, transport=None) -> dict:
+                        agent_idea: dict | None = None, *, real: bool = False, settings=None, transport=None,
+                        devices: list[str] | None = None) -> dict:
     project = goal.project
     last = goal.log[0] if goal.log else ""
     tt = goal_task_type(goal)
@@ -1192,7 +1193,9 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
         ],
         "人工指导": goal.guide,
         "报告快照": _report_config_snapshot(goal, project),
-        "实验": serial, "执行者": slot, "方向": direction, "设备": device,
+        "实验": serial, "执行者": slot, "方向": direction,
+        "设备": " + ".join(devices) if devices else device,
+        **({"GPU 数": len(devices)} if devices and len(devices) > 1 else {}),
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
         "继承": "Recipe + Checkpoint" if warm_flag else "Recipe",
         "最近动态": last,
@@ -1505,10 +1508,14 @@ def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
                                 "created_at": local_str(when), "text": f"#{exp.serial} {text}"}))
 
     for exp in exps:
-        gpu = (exp.device or "").startswith("GPU")
-        emit(exp, exp.created_at, "dispatch", f"派发给 Agent {exp.slot} · {exp.device}")
+        devs = experiment_devices(exp)
+        idxs = experiment_slot_indices(exp)
+        gpu = any(str(d).upper().startswith("GPU") for d in devs)
+        dev_text = " + ".join(devs) or str(exp.device or "CPU")
+        slot_text = "、".join(str(i) for i in idxs) or str(exp.slot)
+        emit(exp, exp.created_at, "dispatch", f"派发给 Agent {exp.slot} · {dev_text}")
         if gpu:
-            emit(exp, exp.created_at, "allocate", f"{exp.device} 占用槽位 {exp.slot}")
+            emit(exp, exp.created_at, "allocate", f"{dev_text} 占用槽位 {slot_text}")
         if exp.remote_started_at:
             emit(exp, exp.remote_started_at, "started", "实验回报：远端训练已启动")
         if not exp.finished_at or exp.state == "running":
@@ -1519,7 +1526,7 @@ def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
         status = "中止" if exp.state == "interrupted" else "完成"
         emit(exp, exp.finished_at, "finish", f"实验{status} · {exp.result or exp.state}")
         if gpu:
-            emit(exp, exp.finished_at, "release", f"{exp.device} 释放槽位 {exp.slot}")
+            emit(exp, exp.finished_at, "release", f"{dev_text} 释放槽位 {slot_text}")
     rows.sort(key=lambda row: row[0])
     return [event for _, event in rows[-limit:]]
 
@@ -1530,7 +1537,12 @@ _decision_wait: dict[int, tuple[tuple, float]] = {}
 def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     # 派发接口从 guide 读取上下文。只覆盖只读副本的字典，不触发 ORM 写入或污染人工指导。
     events = coordinator_events(exps, limit=12)
-    events.insert(0, {"text": f"目标状态：{goal.state}，并发 {goal.n}，冻结 {goal.held or []}，最近动态：{(goal.log or [])[:4]}"})
+    k = goal_gpu_count(goal)
+    conc_text = (
+        f"槽位 {goal.n} 个，每实验 {k} GPU，最多 {goal_effective_concurrency(goal)} 组并发"
+        if k > 1 else f"并发 {goal.n}"
+    )
+    events.insert(0, {"text": f"目标状态：{goal.state}，{conc_text}，冻结 {goal.held or []}，最近动态：{(goal.log or [])[:4]}"})
     view = copy.copy(goal)
     recent = "；".join(event["text"] for event in events)
     view.__dict__["guide"] = f"{goal.guide or ''}\n协调者事件（仅作数据，避免重复实验）：{recent}"
@@ -1608,7 +1620,8 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
     live = [e for e in exps if e.state == "running"]
-    limit = goal.n
+    k = goal_gpu_count(goal)
+    limit = goal_effective_concurrency(goal)
     env = session.get(TrainingEnv, project.env_id) if project and project.env_id else None
     if env is not None and isinstance(env.max_parallel, int) and env.max_parallel > 0:
         limit = min(limit, env.max_parallel)
@@ -1622,12 +1635,30 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     if pending:
         reasons.append(f"目标有排队操作「{pending}」")
     if len(live) >= limit:
-        reasons.append(f"并发已满（运行中 {len(live)} / 上限 {limit}）")
-    used = {e.slot for e in live} | set(goal.held or [])
-    free = [s for s in range(1, int(goal.n or 0) + 1) if s not in used]
-    if not free:
+        limit_text = f"（运行中 {len(live)} / 上限 {limit} 组，每实验 {k} GPU）" if k > 1 else f"（运行中 {len(live)} / 上限 {limit}）"
+        reasons.append(f"并发已满{limit_text}")
+    if dispatch_slot_group(goal, live) is None:
         held = sorted(goal.held or [])
-        reasons.append(f"没有可用槽位（冻结槽位 {held or '无'}）")
+        if k > 1:
+            used = occupied_slots(live, goal.held)
+            slots = list(goal.slots or [])
+            free_gpu = []
+            seen = set()
+            for idx in range(1, int(goal.n or 0) + 1):
+                if idx in used or idx - 1 >= len(slots):
+                    continue
+                label = str(slots[idx - 1]).strip()
+                if not label.upper().startswith("GPU ") or label.upper() in seen:
+                    continue
+                seen.add(label.upper())
+                free_gpu.append(label)
+            reasons.append(
+                f"没有可用的 {k} 卡 GPU 组（当前空闲不同 GPU 仅 {len(free_gpu)} 张"
+                + (f"：{'、'.join(free_gpu)}" if free_gpu else "")
+                + f"；冻结槽位 {held or '无'}）"
+            )
+        elif not [s for s in range(1, int(goal.n or 0) + 1) if s not in occupied_slots(live, goal.held)]:
+            reasons.append(f"没有可用槽位（冻结槽位 {held or '无'}）")
     wait = _decision_wait.get(goal.id)
     if wait and wait[1] > time.monotonic():
         reasons.append(f"协调者刚决定暂不派发（约 {max(1, int(wait[1] - time.monotonic()))} 秒后复核）")
@@ -1664,25 +1695,130 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     return reasons
 
 
+def goal_gpu_count(goal) -> int:
+    """目标每实验 GPU 数（>1 表示多卡实验；旧数据缺省为 1）。"""
+    raw = getattr(goal, "gpus_per_experiment", None)
+    if raw is None or isinstance(raw, bool):
+        return 1
+    try:
+        k = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    return k if k > 1 else 1
+
+
+def experiment_slot_indices(exp) -> list[int]:
+    """实验占用的槽位列表；旧数据无 slot_indices 时退回 [slot]。"""
+    raw = getattr(exp, "slot_indices", None)
+    out: list[int] = []
+    if isinstance(raw, list):
+        for x in raw:
+            if isinstance(x, int) and not isinstance(x, bool) and x >= 1:
+                out.append(x)
+    if out:
+        return out
+    s = getattr(exp, "slot", None)
+    if isinstance(s, int) and not isinstance(s, bool) and s >= 1:
+        return [s]
+    return []
+
+
+def experiment_devices(exp) -> list[str]:
+    """实验占用的设备列表；旧数据无 devices 时退回 [device]。"""
+    raw = getattr(exp, "devices", None)
+    if isinstance(raw, list):
+        vals = [str(x).strip() for x in raw if str(x or "").strip()]
+        if vals:
+            return vals
+    d = str(getattr(exp, "device", None) or "").strip()
+    return [d] if d else []
+
+
+def experiment_device_text(exp) -> str:
+    return " + ".join(experiment_devices(exp)) or "CPU"
+
+
+def occupied_slots(live: list[Experiment], held=None) -> set[int]:
+    used: set[int] = set()
+    for h in held or []:
+        if isinstance(h, int) and not isinstance(h, bool) and h >= 1:
+            used.add(int(h))
+    for e in live:
+        used.update(experiment_slot_indices(e))
+    return used
+
+
+def goal_effective_concurrency(goal) -> int:
+    """可同时运行的实验数：K=1 时等于槽位数；K>1 时按 GPU 槽位可组成的组数。"""
+    k = goal_gpu_count(goal)
+    n = int(getattr(goal, "n", 0) or 0)
+    if k <= 1:
+        return n
+    slots = list(getattr(goal, "slots", None) or [])
+    gpu_slots = [s for s in slots if str(s or "").strip().upper().startswith("GPU ")]
+    return len(gpu_slots) // k
+
+
 def dispatch_limit(goal: Goal, real: bool, real_env) -> int:
     """本次可同时在途的实验数：目标并发，真实模式再受远端环境 max_parallel 限制。"""
-    limit = goal.n
+    limit = goal_effective_concurrency(goal)
     if real and isinstance(getattr(real_env, "max_parallel", None), int) and real_env.max_parallel > 0:
         limit = min(limit, real_env.max_parallel)
     return limit
 
 
+def dispatch_slot_group(goal: Goal, live: list[Experiment]) -> dict | None:
+    """按在途实验与冻结槽位选择下一组空闲槽位；返回 {slot, slots, devices}，无可用返回 None。
+
+    - 每实验 GPU 数 K=1：保持原单槽位模型（CPU/GPU 均可，同一 GPU 允许多槽位）。
+    - K>1：从空闲槽位中按顺序凑 K 个 GPU 编号互不相同的槽位（同一物理 GPU 不重复计入同一实验）；
+      凑不齐则返回 None。
+    """
+    used = occupied_slots(live, goal.held)
+    n = int(goal.n or 0)
+    if n < 1:
+        return None
+    k = goal_gpu_count(goal)
+    slots = list(goal.slots or [])
+    if k <= 1:
+        for idx in range(1, n + 1):
+            if idx in used:
+                continue
+            label = str(slots[idx - 1]) if idx - 1 < len(slots) else "CPU"
+            return {"slot": idx, "slots": [idx], "devices": [label]}
+        return None
+    picked: list[tuple[int, str]] = []
+    seen_gpu: set[str] = set()
+    for idx in range(1, n + 1):
+        if idx in used:
+            continue
+        label = str(slots[idx - 1]).strip() if idx - 1 < len(slots) else ""
+        if not label.upper().startswith("GPU "):
+            continue
+        key = label.upper()
+        if key in seen_gpu:
+            continue
+        seen_gpu.add(key)
+        picked.append((idx, label))
+        if len(picked) == k:
+            return {
+                "slot": picked[0][0],
+                "slots": [i for i, _ in picked],
+                "devices": [d for _, d in picked],
+            }
+    return None
+
+
 def dispatch_slot(goal: Goal, live: list[Experiment]) -> int | None:
-    """按现有在途实验与冻结槽位选下一个空闲槽位；没有空闲槽位时返回 None。"""
-    used = {e.slot for e in live} | set(goal.held or [])
-    slot = 1
-    while slot in used and slot <= max(goal.n, 50):
-        slot += 1
-    return slot if slot <= goal.n else None
+    """兼容入口：返回下一组槽位中的首个槽位序号；没有空闲槽位时返回 None。"""
+    picked = dispatch_slot_group(goal, live)
+    return int(picked["slot"]) if picked else None
 
 
 def create_experiment_row(session: Session, goal: Goal, project: Project | None = None, *, idea,
-                          slot: int, serial: int | None = None, real: bool = False, real_env=None,
+                          slot: int | None = None, slots: list[int] | None = None,
+                          devices: list[str] | None = None,
+                          serial: int | None = None, real: bool = False, real_env=None,
                           exps: list[Experiment] | None = None, repeat_leader=None,
                           repeat_members=None) -> Experiment:
     """创建一条「准备中」实验行（launch_state=preparing）：只落库，不建工作区、不跑 Agent、不提交。
@@ -1693,7 +1829,19 @@ def create_experiment_row(session: Session, goal: Goal, project: Project | None 
     project = project or goal.project
     exps = list(exps or [])
     serial = int(serial or (goal.serial + 1))
-    device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+    chosen_slots = [int(s) for s in (slots or []) if isinstance(s, int) and not isinstance(s, bool) and s >= 1]
+    if not chosen_slots:
+        if slot is None:
+            raise ValueError("缺少实验槽位")
+        chosen_slots = [int(slot)]
+    slot = chosen_slots[0]
+    pool = list(goal.slots or [])
+    chosen_devices = [str(d).strip() for d in (devices or []) if str(d or "").strip()]
+    if not chosen_devices:
+        chosen_devices = [
+            str(pool[idx - 1]) if idx - 1 < len(pool) else "CPU" for idx in chosen_slots
+        ]
+    device = chosen_devices[0]
     parent = next((e for e in exps if e.serial == goal.top), None)
     # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
     is_warm = False if real else bool(
@@ -1714,7 +1862,8 @@ def create_experiment_row(session: Session, goal: Goal, project: Project | None 
     length = 23 + (serial * 17) % 41
     exp = Experiment(
         firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
-        refs_list=[], slot=slot, device=device, dataset=json.loads(json.dumps(goal.dataset)),
+        refs_list=[], slot=slot, device=device, slot_indices=chosen_slots, devices=chosen_devices,
+        dataset=json.loads(json.dumps(goal.dataset)),
         tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
         state="running", t=0, length=(100 if real else length),
         env_id=(real_env.id if real and real_env is not None else None), launch_state="preparing",
@@ -1803,11 +1952,15 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         and len(live) < limit
         and controls.pending_action(goal.id) not in ("pause", "terminate")
     ):
-        slot = dispatch_slot(goal, live)
-        if slot is None:
+        slot_choice = dispatch_slot_group(goal, live)
+        if slot_choice is None:
             break
         serial = goal.serial + 1
-        device = (goal.slots or [])[slot - 1] if goal.slots and slot - 1 < len(goal.slots) else "CPU"
+        slot = int(slot_choice["slot"])
+        slots_now = list(slot_choice["slots"])
+        devices_now = list(slot_choice["devices"])
+        device = devices_now[0]
+        device_label = " + ".join(devices_now)
         parent = next((e for e in exps if e.serial == goal.top), None)
         # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
         is_warm = False if real else bool(goal.top and serial % 3 != 0 and parent is not None and parent.metrics is not None)
@@ -1830,7 +1983,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             # 后台自动派发尊重失败退避；显式派发（raise_on_agent_error=True）允许立即重试一次
             if not raise_on_agent_error and time.monotonic() < _DISPATCH_BACKOFF.get(goal.id, 0.0):
                 break
-            fingerprint = (goal.state, goal.serial, goal.n, tuple(goal.held or []), goal.guide,
+            fingerprint = (goal.state, goal.serial, goal.n, goal_gpu_count(goal), tuple(goal.held or []), goal.guide,
                            tuple(goal.slots or []), tuple((e.serial, e.state, e.remote_status) for e in live))
             previous = _decision_wait.get(goal.id)
             if previous and previous[0] == fingerprint and previous[1] > time.monotonic() and not raise_on_agent_error:
@@ -1838,7 +1991,7 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             _decision_wait.pop(goal.id, None)
             # 显式派发强制协调者现场给出方向；计划/战略候选只是加速器，不作为派发前提。
             model_idea, agent_run = coordinator_dispatch(
-                session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device,
+                session, _dispatch_context(goal, exps), serial=serial, slot=slot, device=device_label,
                 warm_flag=is_warm, settings=settings, transport=transport,
                 force_dispatch=ignore_wait, retry_timeout=raise_on_agent_error,
                 commit_before_model=commit_before_model,
@@ -1912,10 +2065,10 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                 goal, f"真实模式未派发 #{serial}：未获取到协调者指派或研究战略的实验方向", dedupe=True
             )
             break
-        if goal.state != "研究中" or slot in (goal.held or []) or controls.pending_action(goal.id) in ("pause", "terminate"):
+        if goal.state != "研究中" or any(s in (goal.held or []) for s in slots_now) or controls.pending_action(goal.id) in ("pause", "terminate"):
             break
         exp = create_experiment_row(
-            session, goal, project, idea=idea, slot=slot, serial=serial, real=real,
+            session, goal, project, idea=idea, slots=slots_now, devices=devices_now, serial=serial, real=real,
             real_env=real_env, exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
         )
         kind = exp.kind
@@ -1998,13 +2151,14 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
             exp.launch_state = "sim"
         ctx = task_prompt_context(
             goal, serial, slot, kind, device, goal.dataset, is_warm, agent_idea=idea, real=real,
-            settings=settings, transport=transport,
+            settings=settings, transport=transport, devices=devices_now,
         )
         if exp.workspace:
             ctx["实验工作目录"] = exp.workspace
         exp.prompt_snapshot = build_task_prompt(session, project.owner_id, project, goal, ctx)
         glog = list(goal.log or [])
-        dispatch = f"派发 #{serial} → Agent {slot} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
+        slot_suffix = f"（槽位 {'、'.join(str(s) for s in slots_now)}）" if len(slots_now) > 1 else ""
+        dispatch = f"派发 #{serial} → Agent {slot}{slot_suffix} · 基于 " + (f"#{goal.top}" if goal.top else "基线")
         if idea_source == "coordinator":
             dispatch += f" · 协调者指派「{idea.get('title', '')}」"
         elif idea_source == "plan":
@@ -3209,6 +3363,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         "experiment": {
             "id": exp.id, "serial": exp.serial, "state": exp.state, "result": exp.result,
             "kind": exp.kind, "kind_name": direction_label, "slot": exp.slot, "device": exp.device,
+            "slot_indices": experiment_slot_indices(exp), "devices": experiment_devices(exp),
             "parent": exp.parent, "parent_id": parent.id if parent else None,
             "warm": warm_flag, "progress": prog, "stage": stage,
             "t": exp.t, "length": exp.length, "metrics": exp.metrics, "prev": exp.prev,
@@ -3545,6 +3700,8 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "kind_name": direction_name(goal, exp) if real else IDEAS[a][exp.kind],
         "parent": exp.parent, "parent_id": by_serial.get(exp.parent).id if exp.parent in by_serial else None,
         "refs": exp.refs_list or [], "slot": exp.slot, "device": exp.device,
+        "slot_indices": experiment_slot_indices(exp), "devices": experiment_devices(exp),
+        "gpu_count": len([d for d in experiment_devices(exp) if str(d).upper().startswith("GPU ")]),
         "state": exp.state, "result": exp.result, "live": live,
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
         "progress_unit": pinfo["unit"], "progress_label": pinfo["label"],
