@@ -8,6 +8,8 @@ vi.mock('../src/api/client', () => {
   return {
     api,
     getWebTools: () => api.get('/me/web-tools'),
+    getMeUsage: (q: any) => api.get('/me/usage' + (q ? '?' + new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)])).toString() : '')),
+    getOpsUsage: (q: any) => api.get('/ops/usage' + (q ? '?' + new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)])).toString() : '')),
     listIntranetSites: () => api.get('/me/intranet-sites'),
     createIntranetSite: (payload: any) => api.post('/me/intranet-sites', payload),
     updateIntranetSite: (id: any, payload: any) => api.put(`/me/intranet-sites/${id}`, payload),
@@ -226,5 +228,40 @@ describe('AgentSettings 操作区不再有「更多」折叠菜单', () => {
     expect(token.attributes('placeholder')).toContain('首次配置必填')
     expect(token.attributes('placeholder')).not.toContain('演示配置')
     expect(token.attributes('placeholder')).not.toContain('更多')
+  })
+})
+
+
+describe('AgentSettings 我的用量', () => {
+  it('切换到我的用量页签请求 /me/usage 并渲染汇总与按模型明细', async () => {
+    vi.mocked(api.get).mockImplementation((async (url: string) => {
+      if (url === '/me/agent-presets') return { presets: [] }
+      if (String(url).startsWith('/me/usage')) {
+        return {
+          pricing_version: '2026-12-25a',
+          totals: { requests: 5, prompt_tokens: 500, completion_tokens: 200, reasoning_tokens: 0, total_tokens: 700, input_cost: 0.001, output_cost: 0.002, total_cost: 0.003, estimated_requests: 0 },
+          groups: [{ model: 'deepseek-chat', requests: 5, prompt_tokens: 500, completion_tokens: 200, reasoning_tokens: 0, total_tokens: 700, input_cost: 0.001, output_cost: 0.002, total_cost: 0.003, estimated_requests: 0 }],
+        }
+      }
+      return state()
+    }) as any)
+    const wrapper = mount(AgentSettings, {
+      props: { modelValue: false },
+      global: { plugins: [createPinia()], stubs: { 'el-dialog': ElDialogStub } },
+    })
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    await wrapper.find('[data-testid="settings-tab-usage"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="usage-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="usage-requests"]').text()).toBe('5')
+    expect(wrapper.find('[data-testid="usage-tokens"]').text()).toBe('700')
+    expect(wrapper.find('[data-testid="usage-cost"]').text()).toBe('0.0030')
+    const rows = wrapper.findAll('[data-testid="usage-row"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].text()).toContain('deepseek-chat')
+    const calls = vi.mocked(api.get).mock.calls.map((c) => String(c[0]))
+    expect(calls.some((u) => u.startsWith('/me/usage') && u.includes('group_by=model'))).toBe(true)
+    expect(calls.some((u) => u.startsWith('/me/usage') && u.includes('since='))).toBe(true)
   })
 })

@@ -5,6 +5,8 @@ import { reactive } from 'vue'
 
 vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
+  getOpsUsage: vi.fn(),
+  getMeUsage: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
   connectEvents: vi.fn(() => () => {}),
@@ -32,7 +34,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: pushMock }),
 }))
 
-import { api } from '../src/api/client'
+import { api, getOpsUsage } from '../src/api/client'
 import App from '../src/App.vue'
 import OpsView from '../src/views/OpsView.vue'
 import { useAuthStore } from '../src/stores/auth'
@@ -604,5 +606,81 @@ describe('App 运维平台菜单', () => {
     expect(wrapper.find('[data-testid="nav-admin"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="nav-overview"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+})
+
+
+describe('OpsView 用量与成本', () => {
+  function usageAgg(overrides: Record<string, any> = {}): any {
+    return {
+      pricing_version: '2026-12-25a',
+      totals: {
+        requests: 12, prompt_tokens: 1000, completion_tokens: 400, reasoning_tokens: 100,
+        total_tokens: 1500, input_cost: 0.01, output_cost: 0.02, total_cost: 0.03, estimated_requests: 1,
+        ...(overrides.totals || {}),
+      },
+      groups: overrides.groups || [
+        { model: 'deepseek-chat', requests: 8, prompt_tokens: 800, completion_tokens: 300, reasoning_tokens: 0, total_tokens: 1100, input_cost: 0.005, output_cost: 0.01, total_cost: 0.015, estimated_requests: 0 },
+        { model: 'qwen-plus', requests: 4, prompt_tokens: 200, completion_tokens: 100, reasoning_tokens: 100, total_tokens: 400, input_cost: 0.005, output_cost: 0.01, total_cost: 0.015, estimated_requests: 1 },
+      ],
+    }
+  }
+
+  it('切换到用量与成本页签请求 /ops/usage，渲染汇总与按模型明细', async () => {
+    vi.mocked(getOpsUsage).mockResolvedValue(usageAgg())
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-usage"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="ops-tab-usage"]').classes()).toContain('on')
+    expect(getOpsUsage).toHaveBeenCalledTimes(1)
+    const q = vi.mocked(getOpsUsage).mock.calls[0][0] as any
+    expect(q.group_by).toBe('model')
+    expect(typeof q.since).toBe('string')
+
+    expect(wrapper.find('[data-testid="ops-usage-requests"]').text()).toBe('12')
+    expect(wrapper.find('[data-testid="ops-usage-tokens"]').text()).toBe('1500')
+    expect(wrapper.find('[data-testid="ops-usage-cost"]').text()).toBe('$0.0300')
+    expect(wrapper.find('[data-testid="ops-usage-pricing"]').text()).toContain('2026-12-25a')
+    const rows = wrapper.findAll('[data-testid="ops-usage-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('deepseek-chat')
+    expect(rows[1].text()).toContain('qwen-plus')
+  })
+
+  it('切换分组与时间范围重新请求，重置恢复默认', async () => {
+    vi.mocked(getOpsUsage).mockResolvedValue(usageAgg({
+      groups: [{ scope_type: 'coordinator', requests: 3, prompt_tokens: 10, completion_tokens: 5, reasoning_tokens: 0, total_tokens: 15, input_cost: 0.001, output_cost: 0.001, total_cost: 0.002, estimated_requests: 0 }],
+    }))
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-usage"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="ops-usage-group"]').setValue('scope_type')
+    await flushPromises()
+    expect((vi.mocked(getOpsUsage).mock.calls.at(-1) as any)[0].group_by).toBe('scope_type')
+    expect(wrapper.findAll('[data-testid="ops-usage-row"]')[0].text()).toContain('协调者')
+
+    await wrapper.find('[data-testid="ops-usage-range"]').setValue('all')
+    await flushPromises()
+    expect((vi.mocked(getOpsUsage).mock.calls.at(-1) as any)[0].since).toBeUndefined()
+
+    await wrapper.find('[data-testid="ops-usage-reset"]').trigger('click')
+    await flushPromises()
+    const last = (vi.mocked(getOpsUsage).mock.calls.at(-1) as any)[0]
+    expect(last.group_by).toBe('model')
+    expect(typeof last.since).toBe('string')
+  })
+
+  it('请求失败显示错误信息', async () => {
+    vi.mocked(getOpsUsage).mockRejectedValue(new Error('需要管理员权限'))
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-usage"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ops-usage-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="ops-usage-error"]').text()).toContain('需要管理员权限')
   })
 })

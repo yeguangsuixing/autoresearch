@@ -428,6 +428,124 @@
           </table>
         </div>
       </section>
+    </template>
+
+    <!-- 用量与成本 -->
+    <template v-if="tab === 'usage'">
+      <div class="between">
+        <p class="muted" style="margin: 0">LLM token 用量与成本（按请求日志账本聚合，价格为牌价近似值，单位 USD）。</p>
+        <button class="small" data-testid="ops-usage-refresh" :disabled="usageLoading" @click="loadUsage">刷新</button>
+      </div>
+      <div class="form-grid ops-filters">
+        <label>
+          时间范围
+          <select v-model="usageForm.range" data-testid="ops-usage-range" @change="loadUsage">
+            <option value="24h">最近 24 小时</option>
+            <option value="7d">最近 7 天</option>
+            <option value="30d">最近 30 天</option>
+            <option value="all">全部</option>
+          </select>
+        </label>
+        <label>
+          模型
+          <input v-model.trim="usageForm.model" type="text" placeholder="如 deepseek-chat（可选）" data-testid="ops-usage-model" @keyup.enter="loadUsage" />
+        </label>
+        <label>
+          链路
+          <select v-model="usageForm.scope_type" data-testid="ops-usage-scope" @change="loadUsage">
+            <option value="">全部链路</option>
+            <option value="coordinator">协调者</option>
+            <option value="director">模型训练专家</option>
+            <option value="draft">项目对话</option>
+            <option value="experiment_agent">执行者</option>
+            <option value="subagent">子 Agent</option>
+            <option value="compaction">上下文压缩</option>
+          </select>
+        </label>
+        <label>
+          用途
+          <select v-model="usageForm.kind" data-testid="ops-usage-kind" @change="loadUsage">
+            <option value="">全部用途</option>
+            <option value="chat">对话</option>
+            <option value="compaction">压缩</option>
+            <option value="plan">规划</option>
+            <option value="dispatch">派发</option>
+            <option value="report">回报</option>
+          </select>
+        </label>
+        <label>
+          分组维度
+          <select v-model="usageForm.group_by" data-testid="ops-usage-group" @change="loadUsage">
+            <option value="model">按模型</option>
+            <option value="scope_type">按链路</option>
+            <option value="kind">按用途</option>
+            <option value="user_id">按用户</option>
+            <option value="tool_name">按工具</option>
+            <option value="">不分组</option>
+          </select>
+        </label>
+      </div>
+      <div class="row ops-actions">
+        <button class="primary" data-testid="ops-usage-query" :disabled="usageLoading" @click="loadUsage">查询</button>
+        <button data-testid="ops-usage-reset" :disabled="usageLoading" @click="resetUsageFilters">重置</button>
+      </div>
+      <p v-if="usageError" class="failure-box" role="alert" data-testid="ops-usage-error">{{ usageError }}</p>
+      <p v-if="usageLoading && !usage" class="empty" data-testid="ops-usage-loading">加载中…</p>
+      <template v-if="usage">
+        <div class="stats ops-stats" data-testid="ops-usage-totals">
+          <div>
+            <small class="muted">请求数</small>
+            <b data-testid="ops-usage-requests">{{ usage.totals.requests }}</b>
+          </div>
+          <div>
+            <small class="muted">总 tokens</small>
+            <b data-testid="ops-usage-tokens">{{ usage.totals.total_tokens }}</b>
+          </div>
+          <div>
+            <small class="muted">输入 / 输出 tokens</small>
+            <b data-testid="ops-usage-io">{{ usage.totals.prompt_tokens }} / {{ usage.totals.completion_tokens }}</b>
+          </div>
+          <div>
+            <small class="muted">估算请求数</small>
+            <b data-testid="ops-usage-estimated">{{ usage.totals.estimated_requests }}</b>
+          </div>
+          <div>
+            <small class="muted">总成本（USD）</small>
+            <b data-testid="ops-usage-cost">${{ fmtUsageCost(usage.totals.total_cost) }}</b>
+          </div>
+        </div>
+        <section class="panel">
+          <div class="between">
+            <h2 style="margin: 0">分组明细</h2>
+            <span class="tag gray" data-testid="ops-usage-pricing">定价版本 {{ usage.pricing_version }}</span>
+          </div>
+          <div class="scroll" style="margin-top: 8px">
+            <table data-testid="ops-usage-table">
+              <thead>
+                <tr>
+                  <th>{{ usageGroupLabel(usageForm.group_by) }}</th>
+                  <th>请求数</th>
+                  <th>输入 tokens</th>
+                  <th>输出 tokens</th>
+                  <th>总 tokens</th>
+                  <th>成本（USD）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(g, idx) in usage.groups" :key="idx" data-testid="ops-usage-row">
+                  <td>{{ usageGroupValue(g, usageForm.group_by) }}</td>
+                  <td>{{ g.requests }}</td>
+                  <td>{{ g.prompt_tokens }}</td>
+                  <td>{{ g.completion_tokens }}</td>
+                  <td>{{ g.total_tokens }}</td>
+                  <td>{{ fmtUsageCost(g.total_cost) }}</td>
+                </tr>
+                <tr v-if="!usage.groups.length"><td colspan="6" class="muted">暂无用量数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </template>
     </template>  </div>
 </template>
 
@@ -438,6 +556,7 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
   api,
   deleteOpsSearchConfig,
+  getOpsUsage,
   getOpsSearchConfig,
   listOpsIntranetSites,
   testOpsSearchConfig,
@@ -455,10 +574,11 @@ import type {
   OpsStatus,
   SearchConfig,
   SearchConfigTestResult,
+  UsageAggregate,
 } from '../api/types'
 import { errText } from '../utils/format'
 
-type OpsTab = 'background' | 'overview' | 'audit' | 'search'
+type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage'
 
 const PAGE_SIZE = 50
 const AUTO_REFRESH_MS = 15000
@@ -468,6 +588,7 @@ const tabs: Array<{ key: OpsTab; label: string }> = [
   { key: 'overview', label: '运维概览' },
   { key: 'audit', label: '操作审计' },
   { key: 'search', label: '网络搜索' },
+  { key: 'usage', label: '用量与成本' },
 ]
 
 const tab = ref<OpsTab>('background')
@@ -484,6 +605,7 @@ function reloadActive() {
   if (tab.value === 'background') void loadEvents()
   else if (tab.value === 'overview') void loadOverview()
   else if (tab.value === 'audit') void loadAudit()
+  else if (tab.value === 'usage') void loadUsage()
   else loadSearchTab()
 }
 
@@ -672,6 +794,93 @@ function syncAutoTimer() {
 }
 
 watch([autoRefresh, tab], syncAutoTimer)
+
+/* ---------- 用量与成本 ---------- */
+
+const usage = ref<UsageAggregate | null>(null)
+const usageLoading = ref(false)
+const usageError = ref('')
+const usageForm = reactive({
+  range: '7d',
+  model: '',
+  scope_type: '',
+  kind: '',
+  group_by: 'model',
+})
+let usageSeq = 0
+
+function fmtUsageCost(v: number | null | undefined): string {
+  const n = Number(v || 0)
+  if (!Number.isFinite(n)) return '0.00'
+  return n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(2) : n.toFixed(4)
+}
+
+function usageGroupLabel(dim: string): string {
+  if (dim === 'model') return '模型'
+  if (dim === 'scope_type') return '链路'
+  if (dim === 'kind') return '用途'
+  if (dim === 'user_id') return '用户 ID'
+  if (dim === 'tool_name') return '工具'
+  return '分组'
+}
+
+function usageGroupValue(g: any, dim: string): string {
+  if (dim === 'scope_type') {
+    const labels: Record<string, string> = {
+      coordinator: '协调者', director: '模型训练专家', draft: '项目对话',
+      experiment_agent: '执行者', subagent: '子 Agent', compaction: '上下文压缩',
+    }
+    const k = String(g.scope_type ?? '')
+    return labels[k] || k || '—'
+  }
+  if (dim === 'kind') {
+    const labels: Record<string, string> = { chat: '对话', compaction: '压缩', plan: '规划', dispatch: '派发', report: '回报' }
+    const k = String(g.kind ?? '')
+    return labels[k] || k || '—'
+  }
+  const v = g[dim]
+  return v === null || v === undefined || v === '' ? '（空）' : String(v)
+}
+
+function usageRangeSince(): string {
+  const now = Date.now()
+  if (usageForm.range === '24h') return new Date(now - 24 * 3600 * 1000).toISOString()
+  if (usageForm.range === '7d') return new Date(now - 7 * 24 * 3600 * 1000).toISOString()
+  if (usageForm.range === '30d') return new Date(now - 30 * 24 * 3600 * 1000).toISOString()
+  return ''
+}
+
+async function loadUsage() {
+  const seq = ++usageSeq
+  usageLoading.value = true
+  usageError.value = ''
+  try {
+    const since = usageRangeSince()
+    const res = await getOpsUsage({
+      since: since || undefined,
+      model: usageForm.model || undefined,
+      scope_type: usageForm.scope_type || undefined,
+      kind: usageForm.kind || undefined,
+      group_by: usageForm.group_by || undefined,
+    })
+    if (seq !== usageSeq) return
+    usage.value = res
+  } catch (e) {
+    if (seq !== usageSeq) return
+    usageError.value = friendlyError(e)
+  } finally {
+    if (seq === usageSeq) usageLoading.value = false
+  }
+}
+
+function resetUsageFilters() {
+  usageForm.range = '7d'
+  usageForm.model = ''
+  usageForm.scope_type = ''
+  usageForm.kind = ''
+  usageForm.group_by = 'model'
+  void loadUsage()
+}
 
 /* ---------- 运维概览 ---------- */
 

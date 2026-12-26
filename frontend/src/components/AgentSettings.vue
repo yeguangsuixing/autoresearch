@@ -4,6 +4,7 @@
       <button :class="{ on: tab === 'config' }" data-testid="settings-tab-config" @click="tab = 'config'">Agent 配置</button>
       <button :class="{ on: tab === 'prompts' }" data-testid="settings-tab-prompts" @click="tab = 'prompts'">场景 Prompt</button>
       <button :class="{ on: tab === 'mcp' }" data-testid="settings-tab-mcp" @click="switchTab('mcp')">MCP 接入</button>
+      <button :class="{ on: tab === 'usage' }" data-testid="settings-tab-usage" @click="switchTab('usage')">我的用量</button>
       <small class="muted">仅本次登录账号有效；API Key 加密保存、脱敏返回，不会回显。推荐官方 API 或正规聚合平台（如硅基流动、OpenRouter），不要使用来源不明的转售 Key。</small>
     </div>
 
@@ -181,7 +182,7 @@
         <button type="button" class="link small" @click="tab = 'config'">← 返回 Agent 配置</button>
       </div>
     </div>
-    <div v-else data-testid="mcp-panel">
+    <div v-else-if="tab === 'mcp'" data-testid="mcp-panel">
       <section class="card" style="background: #f4f7ff">
         <div class="between" style="gap: 8px; flex-wrap: wrap">
           <h3 style="margin: 0">MCP 服务器</h3>
@@ -473,6 +474,73 @@
         </form>
       </el-dialog>
     </div>
+
+    <div v-else-if="tab === 'usage'" data-testid="usage-panel">
+      <div class="between">
+        <p class="muted" style="margin: 0">你自己的 LLM token 用量与成本（USD，牌价近似值）。</p>
+        <button type="button" class="small" data-testid="usage-refresh" :disabled="usageLoading" @click="loadUsage">刷新</button>
+      </div>
+      <div class="row" style="margin: 10px 0; gap: 8px; flex-wrap: wrap">
+        <label class="muted" style="display: inline-flex; align-items: center; gap: 4px">
+          时间范围
+          <select v-model="usageRange" data-testid="usage-range" @change="loadUsage">
+            <option value="24h">最近 24 小时</option>
+            <option value="7d">最近 7 天</option>
+            <option value="30d">最近 30 天</option>
+            <option value="all">全部</option>
+          </select>
+        </label>
+        <label class="muted" style="display: inline-flex; align-items: center; gap: 4px">
+          分组
+          <select v-model="usageGroupBy" data-testid="usage-group" @change="loadUsage">
+            <option value="model">按模型</option>
+            <option value="scope_type">按链路</option>
+            <option value="kind">按用途</option>
+          </select>
+        </label>
+      </div>
+      <p v-if="usageError" class="error-text" role="alert" data-testid="usage-error">{{ usageError }}</p>
+      <p v-if="usageLoading && !usage" class="empty" data-testid="usage-loading">加载中…</p>
+      <template v-if="usage">
+        <div class="stats" data-testid="usage-totals">
+          <div>
+            <small class="muted">请求数</small>
+            <b data-testid="usage-requests">{{ usage.totals.requests }}</b>
+          </div>
+          <div>
+            <small class="muted">总 tokens</small>
+            <b data-testid="usage-tokens">{{ usage.totals.total_tokens }}</b>
+          </div>
+          <div>
+            <small class="muted">总成本（USD）</small>
+            <b data-testid="usage-cost">{{ fmtUsageCost(usage.totals.total_cost) }}</b>
+          </div>
+        </div>
+        <div class="scroll" style="margin-top: 10px; max-height: 260px">
+          <table data-testid="usage-table">
+            <thead>
+              <tr>
+                <th>{{ usageGroupLabel(usageGroupBy) }}</th>
+                <th>请求数</th>
+                <th>输入</th>
+                <th>输出</th>
+                <th>成本（USD）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(g, idx) in usage.groups" :key="idx" data-testid="usage-row">
+                <td>{{ usageGroupValue(g, usageGroupBy) }}</td>
+                <td>{{ g.requests }}</td>
+                <td>{{ g.prompt_tokens }}</td>
+                <td>{{ g.completion_tokens }}</td>
+                <td>{{ fmtUsageCost(g.total_cost) }}</td>
+              </tr>
+              <tr v-if="!usage.groups.length"><td colspan="5" class="muted">暂无用量数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </div>
   </el-dialog>
 </template>
 
@@ -485,6 +553,7 @@ import {
   createMcpServer,
   deleteIntranetSite,
   deleteMcpServer,
+  getMeUsage,
   getWebTools,
   listIntranetSites,
   listMcpServers,
@@ -507,6 +576,7 @@ import type {
   MCPServer,
   MCPTestResult,
   MCPTransport,
+  UsageAggregate,
   WebToolsStatus,
 } from '../api/types'
 import { useSettingsStore } from '../stores/settings'
@@ -518,7 +588,7 @@ const emit = defineEmits<{ (e: 'saved'): void }>()
 const settings = useSettingsStore()
 const ui = useUiStore()
 
-const tab = ref<'config' | 'prompts' | 'mcp'>('config')
+const tab = ref<'config' | 'prompts' | 'mcp' | 'usage'>('config')
 const loading = ref(false)
 const saving = ref(false)
 const testing = ref(false)
@@ -895,12 +965,76 @@ function mcpCommandSummary(srv: MCPServer): string {
   return [command, ...args].join(' ').trim()
 }
 
-function switchTab(next: 'config' | 'prompts' | 'mcp') {
+function switchTab(next: 'config' | 'prompts' | 'mcp' | 'usage') {
   tab.value = next
   if (next === 'mcp') {
     ui.settingsTab = next
     if (!mcpLoaded.value) void loadMcpServers()
     if (!intranetLoaded.value) void loadIntranetSites()
+  }
+  if (next === 'usage' && !usage.value) void loadUsage()
+}
+
+/* ---------- 我的用量 ---------- */
+
+const usage = ref<UsageAggregate | null>(null)
+const usageLoading = ref(false)
+const usageError = ref('')
+const usageRange = ref('7d')
+const usageGroupBy = ref('model')
+let usageSeq = 0
+
+function fmtUsageCost(v: number | null | undefined): string {
+  const n = Number(v || 0)
+  if (!Number.isFinite(n)) return '0.00'
+  return n >= 1 ? n.toFixed(2) : n.toFixed(4)
+}
+
+function usageGroupLabel(dim: string): string {
+  if (dim === 'model') return '模型'
+  if (dim === 'scope_type') return '链路'
+  if (dim === 'kind') return '用途'
+  return '分组'
+}
+
+function usageGroupValue(g: any, dim: string): string {
+  if (dim === 'scope_type') {
+    const labels: Record<string, string> = {
+      coordinator: '协调者', director: '模型训练专家', draft: '项目对话',
+      experiment_agent: '执行者', subagent: '子 Agent', compaction: '上下文压缩',
+    }
+    const k = String(g.scope_type ?? '')
+    return labels[k] || k || '—'
+  }
+  if (dim === 'kind') {
+    const labels: Record<string, string> = { chat: '对话', compaction: '压缩', plan: '规划', dispatch: '派发', report: '回报' }
+    const k = String(g.kind ?? '')
+    return labels[k] || k || '—'
+  }
+  const v = g[dim]
+  return v === null || v === undefined || v === '' ? '（空）' : String(v)
+}
+
+async function loadUsage() {
+  const seq = ++usageSeq
+  usageLoading.value = true
+  usageError.value = ''
+  try {
+    const now = Date.now()
+    const since = usageRange.value === '24h' ? new Date(now - 24 * 3600 * 1000).toISOString()
+      : usageRange.value === '7d' ? new Date(now - 7 * 24 * 3600 * 1000).toISOString()
+      : usageRange.value === '30d' ? new Date(now - 30 * 24 * 3600 * 1000).toISOString() : ''
+    const res = await getMeUsage({
+      since: since || undefined,
+      group_by: usageGroupBy.value || undefined,
+    })
+    if (seq !== usageSeq) return
+    usage.value = res
+  } catch (e) {
+    if (seq !== usageSeq) return
+    usageError.value = errText(e)
+  } finally {
+    if (seq === usageSeq) usageLoading.value = false
   }
 }
 function normalizeMcpServers(res: any): MCPServer[] {

@@ -1440,6 +1440,41 @@ export interface OpsIntranetSiteListResult {
   sites: OpsIntranetSite[]
 }
 
+/* ---------- LLM token 用量与成本（GET /ops/usage、GET /me/usage） ---------- */
+
+export interface UsageTotals {
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  reasoning_tokens: number
+  total_tokens: number
+  input_cost: number
+  output_cost: number
+  total_cost: number
+  estimated_requests: number
+}
+
+export interface UsageGroup extends UsageTotals {
+  time_bucket?: string
+  model?: string
+  provider?: string
+  user_id?: number | null
+  scope_type?: string | null
+  scope_id?: number | null
+  kind?: string | null
+  tool_name?: string | null
+  goal_id?: number | null
+  project_id?: number | null
+  status?: string | null
+  [key: string]: any
+}
+
+export interface UsageAggregate {
+  pricing_version: string
+  totals: UsageTotals
+  groups: UsageGroup[]
+}
+
 /* ---------- 协调者子 Agent（GET /goals/{goal_id}/subagents） ---------- */
 
 /** 子 Agent 运行模式：wait=等待结果返回；background=后台运行 */

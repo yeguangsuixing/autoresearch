@@ -36,6 +36,7 @@ import type {
   SubagentListResult,
   SearchConfig,
   SearchConfigTestResult,
+  UsageAggregate,
   SubagentSettingsResult,
   TrainingEnv,
   TrainingEnvInput,
@@ -1080,6 +1081,40 @@ export function deleteOpsSearchConfig(): Promise<SearchConfig> {
 /** 使用当前表单值（未保存）或已保存配置测试搜索 */
 export function testOpsSearchConfig(payload: SearchConfigTestPayload = {}): Promise<SearchConfigTestResult> {
   return api.post<SearchConfigTestResult>('/ops/search-config/test', payload)
+}
+
+export interface UsageQuery {
+  since?: string
+  until?: string
+  group_by?: string
+  time_bucket?: string
+  scope_type?: string
+  kind?: string
+  model?: string
+  goal_id?: number | null
+  project_id?: number | null
+  tool_name?: string
+  status?: string
+  user_id?: number | null
+}
+
+function _usageQueryString(q: UsageQuery): string {
+  const parts: string[] = []
+  for (const [k, v] of Object.entries(q || {})) {
+    if (v === undefined || v === null || v === '') continue
+    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+  }
+  return parts.length ? `?${parts.join('&')}` : ''
+}
+
+/** 平台维度 LLM token 用量与成本统计（管理员；企业管理员仅本企业） */
+export function getOpsUsage(query: UsageQuery = {}): Promise<UsageAggregate> {
+  return api.get<UsageAggregate>(`/ops/usage${_usageQueryString(query)}`)
+}
+
+/** 当前用户自己的 LLM token 用量与成本统计 */
+export function getMeUsage(query: UsageQuery = {}): Promise<UsageAggregate> {
+  return api.get<UsageAggregate>(`/me/usage${_usageQueryString(query)}`)
 }
 
 /** 列出各用户在个人 Agent 设置中配置的内网站点（只读，无凭据） */
