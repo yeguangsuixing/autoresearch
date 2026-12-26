@@ -26,7 +26,8 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
     frontend_dist: str = ""
     # 桌面端版本策略（随 /api/v1/meta/build 下发）：桌面端启动/轮询时比对自身版本与内置界面构建
-    # - latest_version：最新桌面端版本，高于客户端时提示可下载（不阻断）
+    # - latest_version：最新桌面端版本，高于客户端时提示可下载（不阻断）；
+    #   配置 desktop_update_dir 时优先从其中 latest.yml 自动读取，无需手工维护
     # - min_version：最低兼容桌面端版本，低于此版本将弹窗要求升级（API 不兼容时使用）
     # - download_url：安装包下载地址（可为服务器上的静态文件，亦可留空只在服务端说明）
     desktop_latest_version: str = ""
