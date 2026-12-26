@@ -24,6 +24,9 @@ git commit -m "发布桌面端 0.6.0"
 git push
 ```
 
+推送后，GitHub Actions 工作流 `.github/workflows/desktop-release.yml` 会自动按 `latest.yml` 的版本号创建/更新 GitHub Release（tag 为 `v<version>`），并上传安装包、`.blockmap` 与 `latest.yml` 作为 Release 附件，例如：
+`https://github.com/yeguangsuixing/autoresearch/releases/tag/v0.5.0`。
+
 ## 部署注意
 
 服务器首次拉取需要 Git LFS：
