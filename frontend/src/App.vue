@@ -39,6 +39,29 @@
       @click="retryConnection"
     >{{ connectionChecking ? '检测中…' : '立即重试' }}</button>
   </div>
+  <!-- 锁屏遮罩：隐藏页面内容，输入登录密码解锁 -->
+  <div v-if="locked" class="lock-screen" data-testid="lock-screen">
+    <div class="lock-card">
+      <div class="lock-brand"><span class="brand-mark">◉</span> Orbit 已锁定</div>
+      <p class="lock-hint">输入当前账号（{{ lockAccountHint }}）的登录密码解锁</p>
+      <form class="lock-form" @submit.prevent="unlockScreen">
+        <input
+          ref="lockInputRef"
+          v-model="lockPassword"
+          type="password"
+          autocomplete="off"
+          placeholder="登录密码"
+          data-testid="lock-password"
+          :disabled="lockChecking"
+        />
+        <button type="submit" class="primary" data-testid="lock-unlock" :disabled="lockChecking || !lockPassword">
+          {{ lockChecking ? '验证中…' : '解锁' }}
+        </button>
+      </form>
+      <p v-if="lockError" class="lock-error" data-testid="lock-error">{{ lockError }}</p>
+      <button type="button" class="link small" data-testid="lock-logout" @click="logout">退出登录</button>
+    </div>
+  </div>
   <div v-if="isPublic" class="public-shell">
     <router-view />
   </div>
@@ -332,7 +355,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, connectEvents, getApiBase } from './api/client'
@@ -450,6 +473,39 @@ const activeMenu = computed(() => {
 })
 
 let stopSse: (() => void) | null = null
+
+/* ---------- 锁屏：隐藏界面内容，重新验证登录密码后解锁 ---------- */
+
+const locked = ref(false)
+const lockPassword = ref('')
+const lockError = ref('')
+const lockChecking = ref(false)
+const lockInputRef = ref<HTMLInputElement | null>(null)
+const lockAccountHint = computed(() => auth.user?.email || auth.user?.name || '当前账号')
+
+async function unlockScreen() {
+  const email = auth.user?.email || ''
+  const password = lockPassword.value
+  if (!email || !password || lockChecking.value) return
+  lockChecking.value = true
+  lockError.value = ''
+  try {
+    // 用登录接口重新校验密码：成功即解锁，不更换当前令牌
+    await api.post('/auth/login', { email, password })
+    locked.value = false
+    lockPassword.value = ''
+  } catch (e: any) {
+    lockError.value = e?.status === 401 || e?.status === 403 ? '密码不正确' : errText(e) || '验证失败'
+    lockPassword.value = ''
+  } finally {
+    lockChecking.value = false
+    nextTick(() => lockInputRef.value?.focus())
+  }
+}
+
+watch(locked, (v) => {
+  if (v) nextTick(() => lockInputRef.value?.focus())
+})
 
 /* ---------- 连接状态：SSE 断线退避重连 + 健康探测 + 断线横幅 ---------- */
 
@@ -700,6 +756,7 @@ function syncPendingToDesktop() {
     }
   })
   void desk.syncPending(items).catch(() => {})
+  syncQuickTargetsToDesktop()
 }
 
 // 待回答问题数量变化时同步桌面端角标/托盘/系统通知
@@ -776,7 +833,9 @@ async function loadMonitor() {
   try {
     const data = await api.get('/monitor/active')
     if (!monitorKey || monitorEligibleKey() !== monitorKey) return
+    monitorSnapshot = data || null
     await desk.syncMonitor(data || {})
+    syncQuickTargetsToDesktop()
   } catch {
     /* 网络抖动不打扰；轮询会自动重试 */
   }
@@ -801,11 +860,13 @@ function syncMonitor() {
   monitorKey = key
   stopMonitorPolling()
   if (!key) {
+    monitorSnapshot = null
     try {
       void Promise.resolve(desk.syncMonitor(null)).catch(() => {})
     } catch {
       /* ignore */
     }
+    syncQuickTargetsToDesktop()
     return
   }
   void loadMonitor()
@@ -1063,6 +1124,66 @@ async function handleQuickAction(payload: any) {
   } catch (e: any) {
     ElMessage.error(errText(e) || '操作失败')
     return { ok: false, error: errText(e) }
+  }
+}
+
+/* ---------- 全局快速输入：同步发送对象 + 处理快速发送 ---------- */
+
+let monitorSnapshot: any = null
+
+function syncQuickTargetsToDesktop() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.syncQuickTargets !== 'function') return
+  const out: any[] = []
+  const seen = new Set<string>()
+  for (const item of pendingItems.value) {
+    const key = `pending:${item.kind}:${item.target_id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      key,
+      kind: item.kind,
+      id: item.target_id,
+      title: item.title || '',
+      pending: true,
+      questionId: item.question_id || '',
+    })
+  }
+  const goals = Array.isArray(monitorSnapshot?.goals) ? monitorSnapshot.goals : []
+  for (const g of goals) {
+    const key = `goal:${g.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ key, kind: 'goal', id: g.id, title: g.name || `目标 #${g.id}`, pending: false })
+  }
+  void Promise.resolve(desk.syncQuickTargets(out.slice(0, 30))).catch(() => {})
+}
+
+async function handleQuickSend(payload: any) {
+  const desk = (window as any).orbitDesktop
+  const target = payload?.target || {}
+  const text = String(payload?.text || '').trim()
+  const kind = String(target.kind || '')
+  const id = Number(target.id || 0)
+  if (!id || !text) return
+  let path = ''
+  let body: any = { text }
+  if (kind === 'draft') {
+    path = `/projects/chat-drafts/${id}/messages/stream`
+    if (target.pending && target.questionId) body = { text, answer: text, question_id: target.questionId }
+  } else if (kind === 'goal') {
+    path = `/goals/${id}/coordinator/messages/stream`
+  } else {
+    return
+  }
+  const res = await consumeStreamQuiet(path, body)
+  if (res.ok) {
+    ElMessage.success(`已发送给 ${target.title || ('#' + id)}`)
+    void loadPendingQuestions({ silent: true })
+    scheduleMonitorRefresh()
+  } else {
+    ElMessage.error(res.error || '快速发送失败')
+    desk?.notify?.('快速发送失败', res.error || '请打开主窗口检查', target.kind === 'goal' ? `/goals/${id}` : `/chat/${id}`)
   }
 }
 
@@ -1553,6 +1674,27 @@ onMounted(async () => {
       void loadNotifications({ silent: notifLoaded.value })
     })
   }
+  // 全局快速发送条：发送请求与目标刷新
+  if (deskNav && typeof deskNav.onQuickSend === 'function') {
+    deskNav.onQuickSend((payload: any) => {
+      void handleQuickSend(payload)
+    })
+  }
+  if (deskNav && typeof deskNav.onQuickTargetsRefresh === 'function') {
+    deskNav.onQuickTargetsRefresh(() => {
+      void loadMonitor()
+      void loadPendingQuestions({ silent: true })
+      syncQuickTargetsToDesktop()
+    })
+  }
+  // 桌面端锁屏：隐藏界面并要求重新输入登录密码
+  if (deskNav && typeof deskNav.onLock === 'function') {
+    deskNav.onLock(() => {
+      locked.value = true
+      lockPassword.value = ''
+      lockError.value = ''
+    })
+  }
   // 桌面端连接状态变化（如主进程健康探测判定离线/恢复）：同步断线横幅
   if (deskNav && typeof deskNav.onConnectionChanged === 'function') {
     deskNav.onConnectionChanged((st: any) => {
@@ -1713,6 +1855,9 @@ async function goMenu(key: string) {
 }
 
 async function logout() {
+  locked.value = false
+  lockPassword.value = ''
+  lockError.value = ''
   auth.logout()
   await router.push('/login')
 }

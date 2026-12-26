@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit · 快速发送</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        background: #f7f9fd; color: #16283f; font-size: 13px;
+        border: 1px solid #cfdaea; border-radius: 12px; overflow: hidden;
+        display: flex; flex-direction: column; user-select: none;
+      }
+      header {
+        display: flex; align-items: center; gap: 7px; padding: 9px 12px;
+        background: linear-gradient(180deg, #162b49, #1c3559); color: #fff;
+        -webkit-app-region: drag; font-weight: 700; font-size: 13px;
+      }
+      .brand-mark { color: #7fb0ff; font-size: 15px; }
+      .hint-key { margin-left: auto; font-weight: 400; font-size: 11px; color: #b8cbe6; }
+      main { flex: 1; padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+      select, input[type="text"] {
+        width: 100%; border: 1px solid #c9d6e8; border-radius: 8px; padding: 7px 9px;
+        font-size: 13px; font-family: inherit; background: #fff; color: #16283f; outline: none;
+      }
+      select:focus, input[type="text"]:focus { border-color: #4f7fe0; box-shadow: 0 0 0 2px #4f7fe033; }
+      .row { display: flex; gap: 8px; align-items: center; }
+      .row input[type="text"] { flex: 1; }
+      button {
+        border: 1px solid #2f6fe4; background: #2f6fe4; color: #fff; border-radius: 8px;
+        padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; flex: none;
+      }
+      button:hover { background: #245fc9; }
+      button:disabled { opacity: .55; cursor: default; }
+      .status { min-height: 16px; font-size: 11.5px; color: #64778f; }
+      .status.ok { color: #1c7c54; }
+      .status.err { color: #b23b32; }
+      .links { display: flex; gap: 8px; margin-top: auto; }
+      .links button { background: #fff; color: #33485f; border-color: #d7e0ec; padding: 4px 9px; font-size: 11.5px; }
+      .links button:hover { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
+    </style>
+  </head>
+  <body data-testid="quick-input">
+    <header>
+      <span class="brand-mark">◉</span><span>Orbit 快速发送</span>
+      <button id="btn-close-quick" type="button" data-testid="quick-close" title="关闭（Esc）" style="margin-left: auto; -webkit-app-region: no-drag; background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.25); color: #fff; padding: 1px 8px; font-size: 12px">✕</button>
+    </header>
+    <main>
+      <select id="target" data-testid="quick-target" title="发送对象"></select>
+      <div class="row">
+        <input id="text" type="text" data-testid="quick-text" placeholder="输入要发送的消息，例如：先跑基准测试集，控制在 2 小时内…" spellcheck="false" autocomplete="off" />
+        <button id="btn-send" type="button" data-testid="quick-send">发送</button>
+      </div>
+      <div id="status" class="status" data-testid="quick-status"></div>
+      <div class="links">
+        <button type="button" id="btn-new-goal">打开项目中心</button>
+        <button type="button" id="btn-monitor">实验监控</button>
+        <button type="button" id="btn-main">显示主窗口</button>
+      </div>
+    </main>
+    <script>
+      const api = window.orbitDesktop
+      const $ = (id) => document.getElementById(id)
+      const targetEl = $('target')
+      const textEl = $('text')
+      const btnSend = $('btn-send')
+      const statusEl = $('status')
+      let targets = []
+
+      function setStatus(text, cls) {
+        statusEl.textContent = text || ''
+        statusEl.className = 'status' + (cls ? ' ' + cls : '')
+      }
+
+      function renderTargets(list) {
+        targets = Array.isArray(list) ? list : []
+        const prev = targetEl.value
+        targetEl.textContent = ''
+        if (!targets.length) {
+          const opt = document.createElement('option')
+          opt.value = ''
+          opt.textContent = '暂无可用对话（打开主窗口后自动刷新）'
+          targetEl.appendChild(opt)
+          return
+        }
+        for (const t of targets) {
+          const opt = document.createElement('option')
+          opt.value = t.key || `${t.kind}:${t.id}`
+          opt.textContent = (t.pending ? '待回答 · ' : '') + (t.title || ('#' + t.id)) + (t.kind === 'draft' ? '（草稿）' : '（目标）')
+          targetEl.appendChild(opt)
+        }
+        if (prev && targets.some((t) => (t.key || `${t.kind}:${t.id}`) === prev)) targetEl.value = prev
+      }
+
+      function render(s) {
+        const data = s && typeof s === 'object' ? s : {}
+        renderTargets(data.targets || [])
+        if (data.error) setStatus(data.error, 'err')
+      }
+
+      function currentTarget() {
+        const key = targetEl.value
+        return targets.find((t) => (t.key || `${t.kind}:${t.id}`) === key) || targets[0] || null
+      }
+
+      async function send() {
+        const text = (textEl.value || '').trim()
+        if (!text) return setStatus('请先输入消息内容', 'err')
+        const t = currentTarget()
+        if (!t) return setStatus('暂无发送对象，请先打开主窗口登录', 'err')
+        btnSend.disabled = true
+        setStatus('正在发送…')
+        try {
+          const res = await api.quickAction('send', { key: t.key || `${t.kind}:${t.id}`, text })
+          if (res && res.ok) {
+            setStatus('已发送给 ' + (t.title || '') + '，Agent 将在后台处理', 'ok')
+            textEl.value = ''
+            setTimeout(() => { if (api) api.quickAction('hide') }, 700)
+          } else {
+            setStatus((res && res.error) || '发送失败', 'err')
+            btnSend.disabled = false
+          }
+        } catch (e) {
+          setStatus('发送失败：' + (e && e.message || e), 'err')
+          btnSend.disabled = false
+        }
+      }
+
+      btnSend.addEventListener('click', () => void send())
+      textEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault()
+          void send()
+        } else if (e.key === 'Escape') {
+          api && api.quickAction('hide')
+        }
+      })
+      $('btn-close-quick').addEventListener('click', () => api && api.quickAction('hide'))
+      $('btn-main').addEventListener('click', () => api && api.quickAction('show-main'))
+      $('btn-monitor').addEventListener('click', () => api && api.quickAction('show-monitor'))
+      $('btn-new-goal').addEventListener('click', () => api && api.quickAction('open-path', '/projects'))
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') api && api.quickAction('hide')
+      })
+
+      if (api && typeof api.onQuickState === 'function') api.onQuickState((s) => render(s))
+      ;(async () => {
+        try {
+          const res = api && typeof api.quickAction === 'function' ? await api.quickAction('refresh') : null
+          render(res || {})
+        } catch { /* ignore */ }
+        textEl.focus()
+      })()
+    </script>
+  </body>
+</html>

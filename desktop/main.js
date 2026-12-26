@@ -26,6 +26,8 @@ const {
   globalShortcut,
   powerSaveBlocker,
   screen,
+  session,
+  powerMonitor,
 } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
@@ -82,6 +84,77 @@ let autoInstallTimer = null
 
 /** @type {{ serverUrl?: string; closeToTray?: boolean; windowBounds?: {x?:number,y?:number,width?:number,height?:number}; maximized?: boolean }} */
 let config = {}
+// 登录令牌的持久化放在用户数据目录的独立文件（不进 config.json，不随配置导出）；
+// electron.safeStorage 可用时用 DPAPI 等系统密钥加密（enc:v1:...），不可用时明文存储并标记 enc 不可用
+const TOKEN_FILE = path.join(path.dirname(CONFIG_FILE), 'token.dat')
+let tokenCache = null
+
+function readTokenFile() {
+  try {
+    if (!fs.existsSync(TOKEN_FILE)) return ''
+    return fs.readFileSync(TOKEN_FILE, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function loadToken() {
+  const raw = readTokenFile()
+  if (!raw) return ''
+  if (raw.startsWith('enc:v1:')) {
+    try {
+      const { safeStorage } = require('electron')
+      if (safeStorage && safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(raw.slice(7), 'base64'))
+      }
+    } catch {
+      /* 解密失败按无令牌处理，前端会重新登录 */
+    }
+    return ''
+  }
+  if (raw.startsWith('plain:v1:')) return raw.slice(9)
+  return ''
+}
+
+function saveToken(token) {
+  tokenCache = String(token || '')
+  try {
+    fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true })
+    if (!tokenCache) {
+      if (fs.existsSync(TOKEN_FILE)) fs.unlinkSync(TOKEN_FILE)
+      return { stored: false, encrypted: false }
+    }
+    let encrypted = false
+    let payload = 'plain:v1:' + tokenCache
+    try {
+      const { safeStorage } = require('electron')
+      if (safeStorage && safeStorage.isEncryptionAvailable()) {
+        payload = 'enc:v1:' + safeStorage.encryptString(tokenCache).toString('base64')
+        encrypted = true
+      }
+    } catch {
+      /* fall back to plain */
+    }
+    fs.writeFileSync(TOKEN_FILE, payload, 'utf8')
+    return { stored: true, encrypted }
+  } catch {
+    return { stored: false, encrypted: false }
+  }
+}
+
+function tokenSecurityInfo() {
+  try {
+    const { safeStorage } = require('electron')
+    return {
+      safeStorageAvailable: Boolean(safeStorage && safeStorage.isEncryptionAvailable()),
+      backend: process.platform === 'win32' ? 'dpapi' : process.platform === 'darwin' ? 'keychain' : 'basic_text',
+      stored: fs.existsSync(TOKEN_FILE),
+      encrypted: readTokenFile().startsWith('enc:v1:'),
+    }
+  } catch {
+    return { safeStorageAvailable: false, backend: 'none', stored: false, encrypted: false }
+  }
+}
 
 function loadConfig() {
   try {
@@ -510,6 +583,15 @@ let monitorBoundsTimer = null
 // 冒烟观测：最近一次转发给渲染进程的快捷回答 / 目标控制请求
 let lastQuickAnswerPayload = null
 let lastGoalActionPayload = null
+// 全局快速输入条（Ctrl+Shift+Space）：给当前协调者/草稿发消息
+const QUICK_INPUT_WIDTH = 560
+const QUICK_INPUT_HEIGHT = 192
+let quickInputWindow = null
+let quickTargets = []
+let quickSendPayload = null
+// 冒烟观测：令牌存储（验证 safeStorage 加密落盘）
+let tokenSmokeResult = null
+let lockSmokeSent = false
 // 系统通知偏好（分类开关 / 免打扰 / 静音目标项目 / 聚合窗口），由渲染进程同步并持久化到 config.notifyPrefs
 let notifyPrefs = normalizeNotifyPrefs({})
 let notifBuffer = []
@@ -663,6 +745,18 @@ function toggleWindowVisibility() {
   }
 }
 
+/** 自签名证书开关：只影响本应用会话的证书校验（默认使用系统校验） */
+function applyInsecureTlsSetting() {
+  try {
+    session.defaultSession.setCertificateVerifyProc((request, callback) => {
+      if (config.allowInsecureTls) callback(0)
+      else callback(-3) // 使用 Chromium 默认校验
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
 function applyLoginItemSetting(enabled) {
   try {
     if (!app.isPackaged) return
@@ -709,8 +803,11 @@ const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
-    showMainWindow()
+  app.on('second-instance', (_event, argv) => {
+    const args = Array.isArray(argv) ? argv : []
+    if (args.includes('--monitor')) showMonitorWindow()
+    else if (args.includes('--quick')) showQuickInputWindow()
+    else showMainWindow()
   })
 }
 
@@ -843,15 +940,59 @@ function createSetupWindow() {
   })
 }
 
+/** 把窗口矩形夹回可见显示器工作区：位置在已拔掉/移走的显示器上时居中回主屏 */
+function clampBoundsToWorkAreas(bounds) {
+  try {
+    const displays = screen.getAllDisplays().map((d) => d.workArea)
+    const b = {
+      x: Number(bounds.x) || 0,
+      y: Number(bounds.y) || 0,
+      width: Math.max(200, Number(bounds.width) || 1000),
+      height: Math.max(150, Number(bounds.height) || 640),
+    }
+    const visible = displays.some((wa) => (
+      b.x < wa.x + wa.width - 60 && b.x + b.width > wa.x + 60 &&
+      b.y < wa.y + wa.height - 40 && b.y + b.height > wa.y + 40
+    ))
+    if (visible) return b
+    const wa = screen.getPrimaryDisplay().workArea
+    const width = Math.min(b.width, wa.width)
+    const height = Math.min(b.height, wa.height)
+    return {
+      x: Math.round(wa.x + (wa.width - width) / 2),
+      y: Math.round(wa.y + (wa.height - height) / 2),
+      width,
+      height,
+    }
+  } catch {
+    return bounds
+  }
+}
+
+function repairOffscreenWindows() {
+  try {
+    for (const w of [mainWindow, monitorWindow, setupWindow]) {
+      if (!w || w.isDestroyed() || w.isMinimized() || w.isMaximized()) continue
+      const b = w.getBounds()
+      const next = clampBoundsToWorkAreas(b)
+      if (next.x !== b.x || next.y !== b.y || next.width !== b.width || next.height !== b.height) w.setBounds(next)
+    }
+    hideTrayPanel()
+  } catch {
+    /* ignore */
+  }
+}
+
 function applyWindowBounds(win) {
   const bounds = config.windowBounds
   if (bounds && Number.isFinite(bounds.width) && bounds.width >= 800) {
-    win.setBounds({
+    const clamped = clampBoundsToWorkAreas({
       x: Number.isFinite(bounds.x) ? bounds.x : undefined,
       y: Number.isFinite(bounds.y) ? bounds.y : undefined,
       width: Math.min(Math.max(bounds.width, 1000), 4000),
       height: Math.min(Math.max(bounds.height, 640), 3000),
     })
+    win.setBounds(clamped)
   }
 }
 
@@ -1052,7 +1193,47 @@ function createMainWindow() {
             console.error('SMOKE_BADGE_ERROR ' + (e?.message || e))
           }
         }
-        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR || process.env.ORBIT_SMOKE_DIAGNOSE) {
+        if (process.env.ORBIT_SMOKE_LOCK) {
+          // 锁屏冒烟：主进程发送 orbit:lock，检查遮罩是否出现；ORBIT_SMOKE_LOCK_SHOT 保存截图
+          try {
+            if (process.env.ORBIT_SMOKE_LOCK_SHOT) {
+              await new Promise((r) => setTimeout(r, 300))
+              const img = await mainWindow.webContents.capturePage()
+              fs.writeFileSync(process.env.ORBIT_SMOKE_LOCK_SHOT, img.toPNG())
+            }
+            mainWindow.webContents.send('orbit:lock')
+            lockSmokeSent = true
+            for (let i = 0; i < 20; i += 1) {
+              const ok = await mainWindow.webContents.executeJavaScript(
+                `Boolean(document.querySelector('[data-testid="lock-screen"]'))`,
+              )
+              if (ok) break
+              await new Promise((r) => setTimeout(r, 100))
+            }
+            const lockInfo = await mainWindow.webContents.executeJavaScript(
+              `(() => { const el = document.querySelector('[data-testid="lock-screen"]'); return {
+                hasLock: Boolean(el),
+                hasPassword: Boolean(document.querySelector('[data-testid="lock-password"]')),
+                text: el ? el.innerText.replace(/\\s+/g, ' ').trim().slice(0, 120) : '',
+              } })()`,
+            )
+            console.log('SMOKE_LOCK_RESULT ' + JSON.stringify(lockInfo))
+            if (process.env.ORBIT_SMOKE_LOCK_SHOT) {
+              await new Promise((r) => setTimeout(r, 300))
+              const img = await mainWindow.webContents.capturePage()
+              fs.writeFileSync(process.env.ORBIT_SMOKE_LOCK_SHOT, img.toPNG())
+            }
+          } catch (e) {
+            console.error('SMOKE_LOCK_ERROR ' + (e?.message || e))
+          }
+          setTimeout(() => {
+            app.isQuitting = true
+            app.exit(0)
+          }, 200)
+          mainSmokeDone = true
+          return
+        }
+        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR || process.env.ORBIT_SMOKE_DIAGNOSE || process.env.ORBIT_SMOKE_QUICK_INPUT) {
           // 由托盘面板 / 自动更新 / 监控小窗冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
           mainSmokeDone = true
           return
@@ -1096,6 +1277,7 @@ function createMainWindow() {
 
 function showMainWindow() {
   hideTrayPanel()
+  hideQuickInputWindow()
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (!config.serverUrl) {
       createSetupWindow()
@@ -1747,6 +1929,148 @@ function toggleMonitorWindow() {
   }
 }
 
+// ---------- 锁屏：隐藏敏感内容，需重新输入登录密码解锁 ----------
+function lockMainWindow() {
+  hideMonitorWindow()
+  hideTrayPanel()
+  hideQuickInputWindow()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.webContents.send('orbit:lock') } catch { /* ignore */ }
+  }
+  showMainWindow()
+}
+
+// ---------- 全局快速输入条（Ctrl+Shift+Space） ----------
+function createQuickInputWindow() {
+  if (quickInputWindow && !quickInputWindow.isDestroyed()) return quickInputWindow
+  quickInputWindow = new BrowserWindow({
+    width: QUICK_INPUT_WIDTH,
+    height: QUICK_INPUT_HEIGHT,
+    frame: false,
+    resizable: false,
+    movable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    title: `${APP_NAME} · 快速发送`,
+    backgroundColor: '#f7f9fd',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+    },
+  })
+  try { quickInputWindow.setAlwaysOnTop(true, 'pop-up-menu') } catch { /* ignore */ }
+  quickInputWindow.loadFile(path.join(__dirname, 'quick-input.html'))
+  quickInputWindow.on('blur', () => {
+    if (quickInputWindow && !quickInputWindow.isDestroyed() && !SMOKE_TEST) {
+      if (process.env.ORBIT_DESKTOP_DEBUG) console.log('[orbit] quick input blur hide')
+      hideQuickInputWindow()
+    }
+  })
+  quickInputWindow.on('close', (ev) => {
+    if (!app.isQuitting) {
+      ev.preventDefault()
+      hideQuickInputWindow()
+    }
+  })
+  quickInputWindow.on('closed', () => { quickInputWindow = null })
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_QUICK_INPUT) {
+    quickInputWindow.webContents.once('did-finish-load', async () => {
+      try { await win_quickInputSmoke() } catch (e) { console.error('SMOKE_QUICK_INPUT_ERROR ' + (e?.message || e)) }
+    })
+  }
+  return quickInputWindow
+}
+
+function pushQuickInputState() {
+  if (quickInputWindow && !quickInputWindow.isDestroyed()) {
+    try { quickInputWindow.webContents.send('orbit:quick-state', { targets: quickTargets }) } catch { /* ignore */ }
+  }
+}
+
+function positionQuickInput(w) {
+  try {
+    const display = screen.getPrimaryDisplay()
+    const wa = display.workArea
+    const [width, height] = w.getSize()
+    w.setPosition(Math.round(wa.x + (wa.width - width) / 2), Math.round(wa.y + Math.max(40, wa.height * 0.18)))
+  } catch {
+    /* ignore */
+  }
+}
+
+function showQuickInputWindow() {
+  const w = createQuickInputWindow()
+  if (!w || w.isDestroyed()) return false
+  positionQuickInput(w)
+  pushQuickInputState()
+  w.show()
+  w.focus()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.webContents.send('orbit:quick-targets-refresh') } catch { /* ignore */ }
+  }
+  return true
+}
+
+function hideQuickInputWindow() {
+  if (quickInputWindow && !quickInputWindow.isDestroyed() && quickInputWindow.isVisible()) quickInputWindow.hide()
+}
+
+function toggleQuickInputWindow() {
+  if (quickInputWindow && !quickInputWindow.isDestroyed() && quickInputWindow.isVisible()) hideQuickInputWindow()
+  else showQuickInputWindow()
+}
+
+async function win_quickInputSmoke() {
+  const w = quickInputWindow
+  if (!w || w.isDestroyed()) return
+  quickTargets = [
+    { key: 'goal:7', kind: 'goal', id: 7, title: '烟测目标 · 唤醒词识别', pending: true },
+    { key: 'draft:3', kind: 'draft', id: 3, title: '草稿甲', pending: false },
+  ]
+  pushQuickInputState()
+  for (let i = 0; i < 20; i += 1) {
+    const ready = await w.webContents.executeJavaScript(`document.querySelectorAll('#target option').length >= 2`)
+    if (ready) break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  const info = await w.webContents.executeJavaScript(
+    `({
+      title: document.title,
+      hasApi: Boolean(window.orbitDesktop && typeof window.orbitDesktop.quickAction === 'function'),
+      targets: Array.from(document.querySelectorAll('#target option')).map((o) => o.textContent),
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      bodyScroll: { scrollHeight: document.documentElement.scrollHeight, clientHeight: document.documentElement.clientHeight },
+    })`,
+  )
+  console.log('SMOKE_QUICK_INPUT_RESULT ' + JSON.stringify(info))
+  if (process.env.ORBIT_SMOKE_QUICK_INPUT_SHOT) {
+    try {
+      await new Promise((r) => setTimeout(r, 250))
+      const img = await w.webContents.capturePage()
+      fs.writeFileSync(process.env.ORBIT_SMOKE_QUICK_INPUT_SHOT, img.toPNG())
+    } catch (e) {
+      console.error('SMOKE_QUICK_INPUT_SHOT_ERROR ' + (e?.message || e))
+    }
+  }
+  // 选择第一个目标、输入文字、点击发送：应把消息转发给渲染进程
+  quickSendPayload = null
+  await w.webContents.executeJavaScript(
+    `(() => { const t = document.getElementById('text'); t.value = '先跑基准测试集'; document.getElementById('btn-send').click(); return true })()`,
+  )
+  await new Promise((r) => setTimeout(r, 400))
+  const status = await w.webContents.executeJavaScript(`document.getElementById('status').textContent`)
+  console.log('SMOKE_QUICK_SEND_RESULT ' + JSON.stringify({ forwarded: quickSendPayload, status }))
+  for (let i = 0; i < 30 && !mainSmokeDone; i += 1) {
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  app.isQuitting = true
+  app.exit(0)
+}
+
 async function win_monitorSmoke() {
   const w = monitorWindow
   if (!w || w.isDestroyed()) return
@@ -1892,19 +2216,36 @@ async function manualCheckUpdates() {
   }
 }
 
+/** 服务器切换子菜单：已保存服务器列表 + 管理入口 */
+function serverMenuTemplate() {
+  const current = normalizeServerUrl(config.serverUrl || '')
+  const list = serverProfiles()
+  const items = list.map((s) => ({
+    label: `${s.name}（${s.url}）${s.url === current ? ' ✓' : ''}`,
+    type: 'radio',
+    checked: s.url === current,
+    click: () => switchServerUrl(s.url),
+  }))
+  if (!items.length) items.push({ label: '（暂无已保存服务器）', enabled: false })
+  items.push({ type: 'separator' }, { label: '管理服务器…', click: () => createSetupWindow() })
+  return items
+}
+
 /** 托盘右键菜单：显示待回答的问题（点击直达目标/草稿）与未读/生成中状态 */
 function buildTrayMenu() {
   const mStats = monitorData && monitorData.stats ? monitorData.stats : {}
   const runningExps = Number(mStats.running_experiments) || 0
   const monitorLabel = runningExps > 0 ? `实验监控小窗（${runningExps} 个实验运行中）` : '实验监控小窗'
   const template = [
+    { label: '快速发送消息（Ctrl+Shift+Space）', click: () => showQuickInputWindow() },
     { label: '打开快捷面板', click: () => showTrayPanel() },
     { label: monitorLabel, click: () => showMonitorWindow() },
     { label: '显示主窗口', click: () => showMainWindow() },
     { label: '重新加载', click: () => mainWindow && mainWindow.webContents.reload() },
     updateMenuEntry(),
     { label: '连接诊断…', click: () => { void showDiagnosisDialog() } },
-    { label: '切换服务器…', click: () => createSetupWindow() },
+    { label: '切换服务器', submenu: serverMenuTemplate() },
+    { label: '锁定界面（Ctrl+Shift+L）', click: () => lockMainWindow() },
     { type: 'separator' },
   ]
   if (connectionState.status !== 'online') {
@@ -1946,9 +2287,11 @@ function buildAppMenu() {
       label: '文件',
       submenu: [
         { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => mainWindow && mainWindow.webContents.reload() },
+        { label: '快速发送…', accelerator: 'CmdOrCtrl+Shift+Space', registerAccelerator: false, click: () => showQuickInputWindow() },
         { label: '检查更新', click: () => { void manualCheckUpdates() } },
         { label: '连接诊断…', click: () => { void showDiagnosisDialog() } },
-        { label: '切换服务器…', click: () => createSetupWindow() },
+        { label: '锁定界面', accelerator: 'CmdOrCtrl+Shift+L', registerAccelerator: false, click: () => lockMainWindow() },
+        { label: '切换服务器', submenu: serverMenuTemplate() },
         { type: 'separator' },
         { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => quitApplication() },
       ],
@@ -2054,6 +2397,9 @@ ipcMain.on('orbit:get-config', (event) => {
     localUiBuild: LOCAL_UI_BUILD,
     remoteUi: usingRemoteUi,
     serverPolicy,
+    servers: serverProfiles(),
+    allowInsecureTls: Boolean(config.allowInsecureTls),
+    proxyUrl: String(config.proxyUrl || ''),
     updater: updaterSnapshot(),
     badge: { ...badgeState },
     pendingCount: pendingItemsForTray.length,
@@ -2085,26 +2431,84 @@ ipcMain.handle('orbit:use-local-ui', async () => {
 
 ipcMain.handle('orbit:test-server', async (_event, url) => testServer(url))
 
-ipcMain.handle('orbit:save-server', async (_event, url) => {
+// 应用内重启（切换服务器、更新设置后可用；不依赖 AutoUpdater）
+ipcMain.handle('orbit:relaunch', async () => {
+  app.isQuitting = true
+  app.relaunch()
+  app.exit(0)
+  return true
+})
+
+// ---------- 多服务器：服务器档案（名称 + 地址）+ 快速切换 ----------
+function serverProfiles() {
+  const list = Array.isArray(config.servers) ? config.servers : []
+  const out = list.filter((s) => s && s.url && normalizeServerUrl(s.url)).map((s) => ({
+    name: String(s.name || serverHostOf(s.url) || s.url),
+    url: normalizeServerUrl(s.url),
+  }))
+  const current = normalizeServerUrl(config.serverUrl || '')
+  if (current && !out.some((s) => s.url === current)) {
+    out.unshift({ name: '当前服务器', url: current })
+  }
+  return out
+}
+
+function rememberServer(url, name) {
+  const list = serverProfiles().filter((s) => s.url !== url)
+  list.push({ name: String(name || serverHostOf(url) || url), url })
+  saveConfig({ servers: list.slice(-12) })
+}
+
+function switchServerUrl(url) {
   const normalized = normalizeServerUrl(url)
   if (!normalized) return { ok: false, error: '地址格式不正确' }
-  // 切换服务器后清空更新提示状态，重新轮询
+  const isSame = normalized === normalizeServerUrl(config.serverUrl || '')
+  // 切换服务器后清空更新提示状态，重新轮询；令牌按服务器隔离存到 config.serverTokens（不跨服务器复用）
   saveConfig({ serverUrl: normalized, notifiedUpdateKey: '', pendingUpdate: null })
   serverPolicy = {}
   usingRemoteUi = false
+  connectionState = { status: 'online', attempts: 0, since: 0 }
+  if (!isSame) {
+    // 令牌不跨服务器复用：切换后清空登录令牌，重新登录新服务器
+    saveToken('')
+    tokenCache = ''
+  }
   if (setupWindow && !setupWindow.isDestroyed()) setupWindow.close()
   if (mainWindow && !mainWindow.isDestroyed()) {
-    // 重新加载让 preload 注入新地址
     usingRemoteUi = false
     mainWindow.loadURL('app://bundle/index.html')
     showMainWindow()
     void pollServerUpdate({ silent: false })
+    void refreshTrayServerHealth().then(() => pushTrayPanelState())
   } else {
     createMainWindow()
     startUpdateWatcher()
   }
   return { ok: true, url: normalized }
+}
+
+ipcMain.handle('orbit:save-server', async (_event, url, name) => {
+  const normalized = normalizeServerUrl(url)
+  if (!normalized) return { ok: false, error: '地址格式不正确' }
+  rememberServer(normalized, name)
+  return switchServerUrl(normalized)
 })
+
+ipcMain.handle('orbit:switch-server', async (_event, url) => {
+  const normalized = normalizeServerUrl(url)
+  if (!normalized) return { ok: false, error: '地址格式不正确' }
+  return switchServerUrl(normalized)
+})
+
+ipcMain.handle('orbit:list-servers', async () => {
+  const current = normalizeServerUrl(config.serverUrl || '')
+  return {
+    current,
+    servers: serverProfiles().map((s) => ({ ...s, current: s.url === current })),
+  }
+})
+
+
 
 function flushNotifBuffer() {
   notifBufferTimer = null
@@ -2189,6 +2593,32 @@ ipcMain.on('orbit:notify', (_event, payload) => {
     console.warn('[orbit] notify failed', e)
   }
 })
+
+// 登录令牌安全存储（safeStorage 加密落盘到 token.dat；getToken 供 preload 同步读取）
+ipcMain.on('orbit:get-token-sync', (event) => { event.returnValue = tokenCache || '' })
+ipcMain.on('orbit:set-token-sync', (event, token) => { event.returnValue = saveToken(token) })
+if (SMOKE_TEST && process.env.ORBIT_SMOKE_TOKEN) {
+  // 令牌存储冒烟：写入测试令牌 -> 检查落盘格式 -> 重新读取 -> 清除
+  setTimeout(() => {
+    const saved = saveToken('smoke-token-123')
+    const raw = readTokenFile()
+    const readBack = loadToken()
+    const info = tokenSecurityInfo()
+    saveToken('')
+    tokenSmokeResult = {
+      ...saved,
+      rawPrefix: raw.slice(0, 8),
+      rawLooksEncrypted: raw.startsWith('enc:v1:'),
+      rawContainsPlain: raw.includes('smoke-token-123'),
+      readBackMatches: readBack === 'smoke-token-123' && Boolean(raw),
+      afterClear: readTokenFile() === '',
+      info,
+    }
+    console.log('SMOKE_TOKEN_RESULT ' + JSON.stringify(tokenSmokeResult))
+  }, 120)
+}
+ipcMain.handle('orbit:set-token', async (_event, token) => saveToken(token))
+ipcMain.handle('orbit:token-info', async () => tokenSecurityInfo())
 
 ipcMain.handle('orbit:set-connection', async (_event, state) => setConnectionState(state))
 ipcMain.handle('orbit:diagnose-server', async (_event, url) => diagnoseServer(url))
@@ -2313,6 +2743,79 @@ ipcMain.handle('orbit:sync-monitor', async (_event, data) => {
   return true
 })
 
+ipcMain.handle('orbit:sync-quick-targets', async (_event, items) => {
+  quickTargets = Array.isArray(items) ? items.filter((x) => x && x.kind && x.id).slice(0, 30) : []
+  pushQuickInputState()
+  return { count: quickTargets.length }
+})
+
+ipcMain.handle('orbit:quick-state', async () => ({ targets: quickTargets }))
+
+// 诊断/导出信息：版本、配置摘要（不含令牌）、连接状态、更新状态
+ipcMain.handle('orbit:diagnostics-info', async () => ({
+  appVersion: app.getVersion(),
+  platform: process.platform,
+  arch: process.arch,
+  electron: process.versions.electron,
+  node: process.versions.node,
+  serverUrl: config.serverUrl || '',
+  servers: serverProfiles(),
+  uiBuild: LOCAL_UI_BUILD,
+  remoteUi: usingRemoteUi,
+  connection: { ...connectionState },
+  updater: updaterSnapshot(),
+  tokenSecurity: tokenSecurityInfo(),
+  proxy: String(config.proxyUrl || ''),
+  autoUpdate: config.autoUpdate !== false,
+  closeToTray: config.closeToTray !== false,
+  notifyPrefs,
+}))
+
+ipcMain.handle('orbit:quick-action', async (_event, action, payload) => {
+  const act = String(action || '')
+  if (act === 'send') {
+    const key = String(payload?.key || '')
+    const text = String(payload?.text || '').trim()
+    const target = quickTargets.find((t) => String(t.key) === key) || quickTargets[0] || null
+    if (!target) return { ok: false, error: '暂无发送对象' }
+    if (!text) return { ok: false, error: '消息不能为空' }
+    quickSendPayload = { target, text }
+    const sent = forwardToRenderer('orbit:quick-send', { target, text })
+    if (!sent) return { ok: false, error: '主窗口尚未就绪' }
+    hideQuickInputWindow()
+    return { ok: true, target: target.title || target.key }
+  }
+  if (act === 'refresh') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.webContents.send('orbit:quick-targets-refresh') } catch { /* ignore */ }
+    }
+    return { targets: quickTargets }
+  }
+  if (act === 'hide') {
+    hideQuickInputWindow()
+    return true
+  }
+  if (act === 'show-main') {
+    hideQuickInputWindow()
+    showMainWindow()
+    return true
+  }
+  if (act === 'show-monitor') {
+    hideQuickInputWindow()
+    showMonitorWindow()
+    return true
+  }
+  if (act === 'open-path') {
+    hideQuickInputWindow()
+    showMainWindow()
+    if (mainWindow && !mainWindow.isDestroyed() && payload) {
+      mainWindow.webContents.send('orbit:navigate', String(payload))
+    }
+    return true
+  }
+  return false
+})
+
 ipcMain.handle('orbit:monitor-state', async () => monitorPayload())
 ipcMain.on('orbit:get-monitor-state-sync', (event) => { event.returnValue = monitorPayload() })
 
@@ -2381,6 +2884,17 @@ ipcMain.on('orbit:quit', () => {
   quitApplication()
 })
 
+ipcMain.on('orbit:lock', () => {
+  lockMainWindow()
+})
+
+// 自签名 HTTPS 证书开关（仅内网自建场景使用）：写入配置并即时应用到默认会话
+ipcMain.handle('orbit:set-insecure-tls', async (_event, enabled) => {
+  saveConfig({ allowInsecureTls: Boolean(enabled) })
+  applyInsecureTlsSetting()
+  return { ok: true, allowInsecureTls: Boolean(config.allowInsecureTls) }
+})
+
 ipcMain.handle('orbit:pick-directory', async () => {
   const res = await dialog.showOpenDialog(mainWindow || undefined, { properties: ['openDirectory'] })
   return res.canceled ? '' : res.filePaths[0] || ''
@@ -2389,7 +2903,31 @@ ipcMain.handle('orbit:pick-directory', async () => {
 // ---------- 生命周期 ----------
 app.whenReady().then(async () => {
   config = loadConfig()
+  tokenCache = loadToken()
   notifyPrefs = normalizeNotifyPrefs(config.notifyPrefs || {})
+  applyInsecureTlsSetting()
+  // 代理设置：显式配置的 HTTP/HTTPS 代理（config.proxyUrl 或 ORBIT_DESKTOP_PROXY）应用到默认会话
+  const proxyUrl = String(process.env.ORBIT_DESKTOP_PROXY || config.proxyUrl || '').trim()
+  if (proxyUrl) {
+    try {
+      session.defaultSession.setProxy({ proxyRules: proxyUrl, proxyBypassRules: '<local>' }).catch(() => {})
+    } catch { /* ignore */ }
+  }
+  // 显示器变化（拔插扩展屏、DPI 变化）后把越界窗口拉回可见区域
+  try {
+    screen.on('display-removed', () => setTimeout(repairOffscreenWindows, 200))
+    screen.on('display-added', () => setTimeout(repairOffscreenWindows, 200))
+    screen.on('display-metrics-changed', () => setTimeout(repairOffscreenWindows, 200))
+  } catch { /* ignore */ }
+  // 系统休眠唤醒/解锁后主动刷新一次连接与监控
+  try {
+    powerMonitor.on('resume', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        try { mainWindow.webContents.send('orbit:monitor-refresh') } catch { /* ignore */ }
+      }
+      void refreshTrayServerHealth().then(() => pushTrayPanelState())
+    })
+  } catch { /* ignore */ }
   app.setAppUserModelId('com.orbit.desktop')
   registerAppProtocol()
   applyLoginItemSetting(config.openAtLogin)
@@ -2399,12 +2937,40 @@ app.whenReady().then(async () => {
   try {
     globalShortcut.register('CommandOrControl+Shift+O', () => toggleWindowVisibility())
     globalShortcut.register('CommandOrControl+Shift+M', () => toggleMonitorWindow())
+    globalShortcut.register('CommandOrControl+Shift+Space', () => toggleQuickInputWindow())
+    globalShortcut.register('CommandOrControl+Shift+L', () => lockMainWindow())
   } catch (e) {
     console.warn('[orbit] register global shortcut failed', e)
   }
   if (process.env.ORBIT_DESKTOP_DEBUG) {
     console.log('[orbit] ready, config=' + JSON.stringify(config) + ' uiDir=' + UI_DIR)
   }
+  // 系统锁屏/休眠时自动锁定 Orbit 界面（可在配置里关闭）
+  try {
+    const autoLock = () => {
+      if (config.autoLockOnSystemLock === false) return
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) lockMainWindow()
+    }
+    powerMonitor.on('lock-screen', autoLock)
+    powerMonitor.on('suspend', autoLock)
+  } catch { /* ignore */ }
+  // 托盘/开始菜单快捷入口：Jump List（Windows）
+  try {
+    if (process.platform === 'win32') {
+      const baseArgs = app.isPackaged ? [] : [app.getAppPath()]
+      app.setJumpList([
+        {
+          type: 'custom',
+          name: 'Orbit 快捷操作',
+          items: [
+            { type: 'task', title: '显示主窗口', program: process.execPath, args: [...baseArgs, '--show'] },
+            { type: 'task', title: '实验监控', program: process.execPath, args: [...baseArgs, '--monitor'] },
+            { type: 'task', title: '快速发送', program: process.execPath, args: [...baseArgs, '--quick'] },
+          ],
+        },
+      ])
+    }
+  } catch { /* ignore */ }
   // 静默自动更新：初始化 updater 并在启动后延迟检查（不阻塞首屏）
   if (autoUpdateEnabled()) {
     initAutoUpdater()
@@ -2416,6 +2982,9 @@ app.whenReady().then(async () => {
   if (config.serverUrl) {
     createMainWindow()
     startUpdateWatcher()
+    // 通过 Jump List 启动：直接打开对应窗口
+    if (process.argv.includes('--monitor')) setTimeout(() => showMonitorWindow(), 500)
+    else if (process.argv.includes('--quick')) setTimeout(() => showQuickInputWindow(), 500)
   } else {
     createSetupWindow()
   }
@@ -2481,6 +3050,10 @@ app.whenReady().then(async () => {
   createTrayPanelWindow()
   startTrayHealthWatcher()
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_TRAY_PANEL) showTrayPanel()
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_QUICK_INPUT) {
+    createQuickInputWindow()
+    showQuickInputWindow()
+  }
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_MONITOR) {
     createMonitorWindow()
     showMonitorWindow()
@@ -2603,6 +3176,9 @@ app.on('will-quit', () => {
   }
   if (monitorWindow && !monitorWindow.isDestroyed()) {
     try { monitorWindow.destroy() } catch { /* ignore */ }
+  }
+  if (quickInputWindow && !quickInputWindow.isDestroyed()) {
+    try { quickInputWindow.destroy() } catch { /* ignore */ }
   }
   if (monitorBoundsTimer) clearTimeout(monitorBoundsTimer)
   monitorBoundsTimer = null

@@ -394,6 +394,19 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .conn-banner button{padding:3px 10px;border-radius:7px;font-size:12px;border:1px solid rgba(255,255,255,.45);background:rgba(255,255,255,.12);color:#fff;cursor:pointer}
 .conn-banner button:hover:not(:disabled){background:rgba(255,255,255,.24)}
 .conn-banner button:disabled{opacity:.6;cursor:default}
+/* 锁屏遮罩：覆盖整个界面，隐藏敏感内容 */
+.lock-screen{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 30%, #1d3557, #0b1626 70%)}
+.lock-card{width:min(360px, 90vw);background:#fff;border-radius:16px;padding:26px 26px 18px;box-shadow:0 30px 80px -24px rgba(0,0,0,.7);text-align:center;color:#16283f}
+.lock-brand{font-size:19px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:6px}
+.lock-brand .brand-mark{color:#2f6fe4;font-size:22px}
+.lock-hint{margin:0 0 16px;color:#64778f;font-size:12.5px;line-height:1.6;word-break:break-all}
+.lock-form{display:flex;flex-direction:column;gap:10px}
+.lock-form input{width:100%;border:1px solid #c9d6e8;border-radius:9px;padding:10px 12px;font-size:14px;font-family:inherit;outline:none}
+.lock-form input:focus{border-color:#4f7fe0;box-shadow:0 0 0 2px #4f7fe033}
+.lock-form button{width:100%;padding:10px;border-radius:9px;font-size:14px;border:1px solid #2f6fe4;background:#2f6fe4;color:#fff;cursor:pointer;font-family:inherit}
+.lock-form button:disabled{opacity:.55;cursor:default}
+.lock-error{margin:10px 0 0;color:#b23b32;font-size:12.5px}
+.lock-card > .link{margin-top:10px}
 
 /* 目标页专家对话弹窗：标题由弹窗承担，隐藏面板内部重复标题 */
 .goal-director-dialog .director-head { display: none; }

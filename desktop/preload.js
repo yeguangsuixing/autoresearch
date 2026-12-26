@@ -60,6 +60,45 @@ const api = {
     }
   },
   onOpenNotifications: (fn) => addListener('orbit:open-notifications', fn),
+  // 全局快速发送条
+  syncQuickTargets: (items) => ipcRenderer.invoke('orbit:sync-quick-targets', items),
+  quickAction: (action, payload) => ipcRenderer.invoke('orbit:quick-action', action, payload),
+  onQuickState: (fn) => addListener('orbit:quick-state', fn),
+  onQuickSend: (fn) => addListener('orbit:quick-send', fn),
+  onQuickTargetsRefresh: (fn) => addListener('orbit:quick-targets-refresh', fn),
+  // 多服务器与连接配置
+  listServers: () => ipcRenderer.invoke('orbit:list-servers'),
+  switchServer: (url) => ipcRenderer.invoke('orbit:switch-server', url),
+  relaunch: () => ipcRenderer.invoke('orbit:relaunch'),
+  setInsecureTls: (enabled) => ipcRenderer.invoke('orbit:set-insecure-tls', enabled),
+  diagnosticsInfo: () => ipcRenderer.invoke('orbit:diagnostics-info'),
+  // 锁屏
+  lock: () => ipcRenderer.send('orbit:lock'),
+  onLock: (fn) => addListener('orbit:lock', fn),
+  // 登录令牌安全存储（主进程 safeStorage 加密落盘，不写 localStorage）
+  getToken: () => {
+    try {
+      return ipcRenderer.sendSync('orbit:get-token-sync') || ''
+    } catch {
+      return ''
+    }
+  },
+  setToken: (token) => {
+    // 同步写（sendSync）确保同一调用栈里后续 isTokenStored 能拿到一致结果
+    try {
+      ipcRenderer.sendSync('orbit:set-token-sync', token || '')
+    } catch {
+      /* ignore */
+    }
+  },
+  isTokenStored: () => {
+    try {
+      return Boolean(ipcRenderer.sendSync('orbit:get-token-sync'))
+    } catch {
+      return false
+    }
+  },
+  tokenInfo: () => ipcRenderer.invoke('orbit:token-info'),
   // 连接状态（SSE 断线重连/健康探测结果）
   setConnectionState: (state) => ipcRenderer.invoke('orbit:set-connection', state),
   diagnoseServer: (url) => ipcRenderer.invoke('orbit:diagnose-server', url),

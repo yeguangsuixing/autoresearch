@@ -43,6 +43,10 @@
       .diag-list .mark { flex: none; width: 14px; font-weight: 700; }
       .diag-list .label { flex: none; color: #44586f; }
       .diag-list .detail { color: #64778f; overflow-wrap: anywhere; }
+      .recent { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+      .recent button { padding: 3px 10px; font-size: 12px; border-radius: 999px; background: #f3f7fe; border-color: #c9d9f8; color: #2455cc; }
+      .recent button:hover { background: #e3eeff; }
+      .tls { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #52657d; margin-top: 10px; font-weight: 400; cursor: pointer; }
     </style>
   </head>
   <body>
@@ -53,6 +57,11 @@
     </p>
     <label for="server-url">服务器地址</label>
     <input id="server-url" type="url" placeholder="http://127.0.0.1:8000" spellcheck="false" />
+    <div id="recent" class="recent" data-testid="setup-recent"></div>
+    <label class="tls">
+      <input id="allow-insecure" type="checkbox" data-testid="setup-insecure-tls" />
+      <span>忽略自签名 HTTPS 证书错误（仅内网自建证书时使用；保存后立即生效）</span>
+    </label>
     <small class="hint">地址需能在本机浏览器中正常打开 Orbit 页面；保存后会自动测试连通性。</small>
     <div class="actions">
       <button id="btn-test" type="button">测试连接</button>
@@ -178,6 +187,47 @@
         if (e.key === 'Enter') doSave()
       })
 
+      const recentEl = document.getElementById('recent')
+      const insecureEl = document.getElementById('allow-insecure')
+
+      function renderRecent(list) {
+        recentEl.textContent = ''
+        for (const s of list || []) {
+          if (!s || !s.url) continue
+          const btn = document.createElement('button')
+          btn.type = 'button'
+          btn.textContent = (s.name || '') + ' · ' + s.url.replace(/^https?:\/\//, '')
+          btn.title = s.url + (s.current ? '（当前）' : '（点击切换）')
+          btn.dataset.testid = 'setup-recent-item'
+          btn.addEventListener('click', async () => {
+            if (s.current) return
+            btn.disabled = true
+            try {
+              const res = await api.switchServer(s.url)
+              if (res && res.ok) {
+                setStatus('已切换到 ' + s.url + '，将重新加载并需要重新登录', 'ok')
+              } else {
+                setStatus((res && res.error) || '切换失败', 'err')
+                btn.disabled = false
+              }
+            } catch (e) {
+              setStatus('切换失败：' + (e && e.message || e), 'err')
+              btn.disabled = false
+            }
+          })
+          recentEl.appendChild(btn)
+        }
+      }
+
+      insecureEl.addEventListener('change', async () => {
+        try {
+          const res = await api.setInsecureTls(insecureEl.checked)
+          setStatus(res && res.allowInsecureTls ? '已开启：忽略自签名 HTTPS 证书错误' : '已关闭：恢复系统证书校验', 'ok')
+        } catch (e) {
+          setStatus('设置失败：' + (e && e.message || e), 'err')
+        }
+      })
+
       ;(async () => {
         try {
           const cfg = api && typeof api.getConfig === 'function' ? api.getConfig() : {}
@@ -185,6 +235,13 @@
             input.value = cfg.serverUrl
             input.select()
           }
+          insecureEl.checked = Boolean(cfg && cfg.allowInsecureTls)
+        } catch {
+          /* ignore */
+        }
+        try {
+          const res = await api.listServers()
+          renderRecent((res && res.servers) || [])
         } catch {
           /* ignore */
         }

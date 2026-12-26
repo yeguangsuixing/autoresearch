@@ -35,6 +35,7 @@
       "setup.html",
       "tray-panel.html",
       "monitor.html",
+      "quick-input.html",
       "tray-layout.js",
       "update-feed.js",
       "notify-prefs.js",

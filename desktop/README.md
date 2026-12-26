@@ -212,6 +212,17 @@ node_modules\electron\dist\electron.exe . --smoke
 - **恢复上次页面**：登录后若当前在首页且 `localStorage['orbit.lastRoute']` 保存了非首页路径，自动回到上次停留页面；断线期间不主动清空页面与输入。
 - 冒烟：`ORBIT_SMOKE_DIAGNOSE=1` 输出 `SMOKE_DIAGNOSE_RESULT`（对不可达地址应 `ok: false`）；`ORBIT_SMOKE_SETUP_DIAG=http://127.0.0.1:8000` 在设置窗口执行诊断并输出 `SMOKE_SETUP_DIAG_RESULT`（8 项检查全 ✓）。
 
+## 全局快捷输入、多服务器、锁屏与安全存储
+
+- **全局快速发送条（`Ctrl+Shift+Space`）**：无边框置顶小输入条（`quick-input.html`），下拉选择发送对象（待回答的目标/草稿优先，其次活跃目标），输入后 Enter 发送；渲染进程通过 `orbitDesktop.syncQuickTargets()` 提供对象列表、主进程转发 `orbit:quick-send` 由渲染进程带令牌调用协调者/草稿 SSE，发送后 0.7 秒自动隐藏；托盘菜单、文件菜单同入口。
+- **托盘 Jump List（Windows）**：开始菜单/任务栏快捷列表增加「显示主窗口 / 实验监控 / 快速发送」，通过 `--show` / `--monitor` / `--quick` 启动参数直接打开对应窗口（单实例二次启动同样支持 `--monitor` / `--quick`）。
+- **多服务器**：服务器地址保存为档案列表（`config.servers`，名称+地址），设置窗口顶部列出最近服务器一键切换；托盘与文件菜单「切换服务器」子菜单列出已保存服务器（当前项打勾）与「管理服务器…」。切换服务器会清空登录令牌（不跨服务器复用）并重新加载。设置窗口新增「忽略自签名 HTTPS 证书错误」开关（`orbitDesktop.setInsecureTls`，写入 `config.allowInsecureTls`，仅影响本应用会话证书校验，默认关闭）。代理通过 `ORBIT_DESKTOP_PROXY` 或 `config.proxyUrl` 设置（默认会话 `setProxy`）。
+- **锁屏**：`Ctrl+Shift+L` / 托盘与文件菜单「锁定界面」→ 主进程发 `orbit:lock`，前端显示全屏锁屏遮罩（隐藏页面内容），需重新输入当前账号登录密码（调 `/auth/login` 校验，不更换令牌）解锁；系统锁屏/休眠时自动锁定（`config.autoLockOnSystemLock !== false` 时）。
+- **登录令牌安全存储**：桌面端令牌不再写 `localStorage`，由主进程 `safeStorage`（Windows DPAPI / macOS Keychain）加密落盘到 userData 下的 `token.dat`（`enc:v1:` 前缀），`orbitDesktop.getToken()/setToken()` 同步读写；安全存储不可用时回退明文并标记。网页版不变。注：`config.json` 仍保存服务器地址等非敏感配置，令牌单独存放且不随配置导出。
+- **多屏与休眠**：显示器移除/新增/DPI 变化后自动把越界窗口拉回主屏幕可见区域；系统 `resume` 后主动刷新监控与连接状态；窗口边界越界时启动自动夹回工作区。
+
+冒烟：`ORBIT_SMOKE_QUICK_INPUT=1`（`SMOKE_QUICK_INPUT_RESULT` + `SMOKE_QUICK_SEND_RESULT`）、`ORBIT_SMOKE_TOKEN=1`（`SMOKE_TOKEN_RESULT` 应 `encrypted: true`、`rawContainsPlain: false`）、`ORBIT_SMOKE_LOCK=1`（`SMOKE_LOCK_RESULT`）。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：

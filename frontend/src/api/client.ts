@@ -39,13 +39,45 @@ export function getApiBase(): string {
   return ''
 }
 
+/**
+ * 登录令牌存储：桌面端优先使用主进程安全存储（Electron safeStorage，经 orbitDesktop 同步读取），
+ * 网页版或安全存储不可用时回退 localStorage。
+ */
+function desktopTokenBridge(): any {
+  const desk = (window as any).orbitDesktop
+  return desk && typeof desk.getToken === 'function' ? desk : null
+}
+
 export function getToken(): string {
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      const secure = desk.getToken()
+      if (typeof secure === 'string' && secure) return secure
+    } catch {
+      /* ignore */
+    }
+  }
   return localStorage.getItem(TOKEN_KEY) || ''
 }
 
 export function setToken(token: string): void {
-  if (token) localStorage.setItem(TOKEN_KEY, token)
-  else localStorage.removeItem(TOKEN_KEY)
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      desk.setToken(token || '')
+    } catch {
+      /* ignore */
+    }
+  }
+  // 桌面端安全存储可用时不再把令牌落盘到 localStorage；否则（网页版/回退）照旧
+  const storedInDesktop = Boolean(token && desk && typeof desk.isTokenStored === 'function' && desk.isTokenStored())
+  if (token) {
+    if (!storedInDesktop) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
 }
 
 export class ApiError extends Error {
