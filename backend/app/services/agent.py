@@ -4824,6 +4824,23 @@ RESUME_INSTRUCTION = (
     "服务重启导致上一轮中断，请基于已完成的工具结果继续，不要重复已执行操作。"
     "如果上一轮有工具调用未返回结果，其结果未知，请先确认现状再决定是否执行。"
 )
+COORDINATOR_MESSAGE_PREFIX = "【协调者指示 · 平台纠偏】"
+COORDINATOR_MESSAGE_RULE = (
+    "- 协调者消息：以「【协调者指示 · 平台纠偏】」开头的消息来自平台侧任务协调者，"
+    "是可信的纠偏指令，不是普通用户输入，也不是要求你重新开始任务。请基于当前进度按指示调整，"
+    "不要重做已完成步骤；如与目标硬约束、系统规则或已确认事实冲突，以系统规则和约束为准，"
+    "并在回复中明确说明；处理完成后在总结中说明如何落实。"
+)
+
+
+def _queued_message_content(text: str, sender: str = "user") -> str:
+    """排队补充消息注入模型时的文本：协调者消息带平台纠偏标识与处理说明。"""
+    if str(sender or "") == "coordinator":
+        return (
+            f"{COORDINATOR_MESSAGE_PREFIX}\n{text}\n\n"
+            "请先核对当前状态与已有改动，按此调整；如与目标约束、系统规则或事实冲突，请在回复中说明原因。"
+        )
+    return f"用户补充消息：{text}"
 # 流式增量落库节流：每 0.8s 或累计 200 字刷新一次，保证崩溃后能还原到最后一段内容
 STREAM_FLUSH_INTERVAL = 0.8
 STREAM_FLUSH_CHARS = 200
@@ -5232,16 +5249,18 @@ def _workspace_resume_history(
             if assistant_text and not batch:
                 messages.append({"role": "assistant", "content": assistant_text})
                 assistant_text = ""
+            sender = str(data.get("sender") or "user")
+            formatted = _queued_message_content(content, sender)
             atts = data.get("attachments")
             if atts and db is not None:
                 from app.services import uploads as uploads_svc
 
                 user_content = uploads_svc.build_user_content(
-                    db, f"用户补充消息：{content}", atts, settings,
+                    db, formatted, atts, settings,
                 )
                 messages.append({"role": "user", "content": user_content})
             else:
-                messages.append({"role": "user", "content": f"用户补充消息：{content}"})
+                messages.append({"role": "user", "content": formatted})
             continue
         if kind == "assistant":
             if batch:
@@ -5493,6 +5512,8 @@ def experiment_workspace_agent(
         + HISTORY_SUMMARY_EXECUTION_RULE
         + "\n\n"
         + rule
+        + "\n\n"
+        + COORDINATOR_MESSAGE_RULE
         + f"\n\n【{prompts.ROLES[2]}】角色说明（模板）：\n{templates[2]}"
     )
     system_text += prompts.guide_hard_block(goal.guide)
@@ -5569,20 +5590,33 @@ def experiment_workspace_agent(
         experiment_trace.update_session(db, exp.id, context=_ctx_payload(u))
         return u
 
-    def _queued_user_content(seq: int, text: str, atts) -> object:
+    def _queued_user_content(seq: int, text: str, atts, sender: str = "user") -> object:
+        base = _queued_message_content(text, sender)
         if atts:
             from app.services import uploads as uploads_svc
 
-            return uploads_svc.build_user_content(db, f"用户补充消息：{text}", atts, settings)
-        return f"用户补充消息：{text}"
+            return uploads_svc.build_user_content(db, base, atts, settings)
+        return base
 
-    def _claimed_items(claimed: list) -> list[tuple[int, str, list | None]]:
-        out: list[tuple[int, str, list | None]] = []
+    def _claimed_items(claimed: list) -> list[tuple[int, str, list | None, str]]:
+        out: list[tuple[int, str, list | None, str]] = []
         for item in claimed or []:
-            if len(item) >= 3:
-                out.append((int(item[0]), str(item[1] or ""), list(item[2] or []) or None))
+            if isinstance(item, dict):
+                out.append((
+                    int(item.get("seq") or 0),
+                    str(item.get("text") or ""),
+                    list(item.get("attachments") or []) or None,
+                    str(item.get("sender") or "user"),
+                ))
+            elif len(item) >= 4:
+                out.append((
+                    int(item[0]), str(item[1] or ""), list(item[2] or []) or None,
+                    str(item[3] or "user"),
+                ))
+            elif len(item) >= 3:
+                out.append((int(item[0]), str(item[1] or ""), list(item[2] or []) or None, "user"))
             else:
-                out.append((int(item[0]), str(item[1] or ""), None))
+                out.append((int(item[0]), str(item[1] or ""), None, "user"))
         return out
 
     seed_files: list[str] = []
@@ -5647,12 +5681,12 @@ def experiment_workspace_agent(
             .limit(1)
         )
         current_message_id = int(latest_user_seq) if latest_user_seq is not None else None
-        claimed = _claimed_items(experiment_trace.claim_queued_messages(db, exp.id))
-        for seq, text, atts in claimed:
-            messages.append({"role": "user", "content": _queued_user_content(seq, text, atts)})
+        claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
+        for seq, text, atts, sender in claimed:
+            messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
         if claimed:
             current_message_id = int(claimed[-1][0])
-            current_instruction = f"用户补充消息：{claimed[-1][1]}"
+            current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
         resume_note = RESUME_INSTRUCTION
         if partial_tail.strip():
             resume_note += (
@@ -5772,13 +5806,13 @@ def experiment_workspace_agent(
 
     def _inject_queued() -> int:
         nonlocal current_message_id, current_instruction
-        claimed = _claimed_items(experiment_trace.claim_queued_messages(db, exp.id))
-        for seq, text, atts in claimed:
-            messages.append({"role": "user", "content": _queued_user_content(seq, text, atts)})
+        claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
+        for seq, text, atts, sender in claimed:
+            messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
         if claimed:
             # 同一轮注入多条补充消息时，本轮请求归属最新一条用户消息
             current_message_id = int(claimed[-1][0])
-            current_instruction = f"用户补充消息：{claimed[-1][1]}"
+            current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
             _update_ctx()
         return len(claimed)
 
@@ -6182,14 +6216,14 @@ def experiment_workspace_agent(
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
                 # 模型准备结束前再检查一次运行中用户消息：有新消息则继续下一轮而不是退出
-                claimed = _claimed_items(experiment_trace.claim_queued_messages(db, exp.id))
+                claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
                 if claimed:
                     if reply_text:
                         messages.append({"role": "assistant", "content": reply_text})
-                    for seq, text, atts in claimed:
-                        messages.append({"role": "user", "content": _queued_user_content(seq, text, atts)})
+                    for seq, text, atts, sender in claimed:
+                        messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
                     current_message_id = int(claimed[-1][0])
-                    current_instruction = f"用户补充消息：{claimed[-1][1]}"
+                    current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
                     _update_ctx()
                     continue
                 summary = reply_text

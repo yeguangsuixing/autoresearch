@@ -762,6 +762,8 @@ export interface ExperimentAgentEvent {
   status?: string
   /** user 事件的附件描述列表（旧数据缺省） */
   attachments?: ChatAttachment[] | null
+  /** user 事件发送者：coordinator=协调者平台纠偏消息；旧数据或普通用户消息缺省为 user */
+  sender?: string
   /** assistant 事件：插队打断后保留的部分正文标记为 true（被中止的那一轮） */
   partial?: boolean
   meta?: Record<string, any>

@@ -14,7 +14,7 @@ vi.mock('../src/api/client', () => ({
   stopExperimentAgent: vi.fn(),
 }))
 
-import { api, steerExperimentAgentMessage } from '../src/api/client'
+import { api, cancelExperimentAgentMessage, steerExperimentAgentMessage } from '../src/api/client'
 import ExperimentAgentDialog from '../src/components/ExperimentAgentDialog.vue'
 import ReportDrawer from '../src/components/ReportDrawer.vue'
 
@@ -1158,5 +1158,51 @@ describe('ExperimentAgentDialog 上下文分段统计', () => {
     expect(wrapper.find('[data-testid="exp-agent-context-legend"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="exp-agent-context-seg-system"]').exists()).toBe(false)
     expect(wrapper.find('.exp-agent-context-bar').exists()).toBe(true)
+  })
+})
+
+
+describe('ExperimentAgentDialog 协调者消息', () => {
+  it('协调者消息展示与撤回：区分发送者、无编辑按钮，排队时可撤回', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'user', content: '用户原始要求', status: 'sent' },
+      {
+        seq: 2, type: 'user', content: '请改用余弦学习率', status: 'queued',
+        sender: 'coordinator',
+      },
+    ]
+    vi.mocked(cancelExperimentAgentMessage).mockResolvedValue({ ok: true, seq: 2, status: 'cancelled' } as any)
+    const wrapper = await mountDialogReady(makeTrace({ status: 'done', active: false, events }))
+
+    const userEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="user"]')
+    expect(userEvents.length).toBe(2)
+    // 协调者消息排在末尾（queued）
+    const coordEvent = wrapper.find('[data-testid="exp-agent-event"][data-type="user"][data-sender="coordinator"]')
+    expect(coordEvent.exists()).toBe(true)
+    expect(coordEvent.text()).toContain('◈ 协调者')
+    expect(coordEvent.text()).not.toContain('我')
+    expect(coordEvent.find('.msg-coordinator').exists()).toBe(true)
+    expect(coordEvent.find('[data-testid="exp-agent-coordinator-queued"]').text()).toBe('协调者消息 · 待送达')
+    expect(coordEvent.find('[data-testid="exp-agent-edit"]').exists()).toBe(false)
+
+    const cancelBtn = coordEvent.find('[data-testid="exp-agent-cancel-queued"]')
+    expect(cancelBtn.exists()).toBe(true)
+    await cancelBtn.trigger('click')
+    await flushPromises()
+    expect(cancelExperimentAgentMessage).toHaveBeenCalledWith(123, 2)
+    const cancelled = wrapper.find('[data-testid="exp-agent-event"][data-type="user"][data-sender="coordinator"]')
+    expect(cancelled.text()).toContain('协调者消息已撤回')
+    expect(cancelled.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+  })
+
+  it('协调者消息不是用户消息，不显示编辑入口', async () => {
+    const wrapper = await mountDialogReady(makeTrace({
+      status: 'done', active: false,
+      events: [{ seq: 1, type: 'user', content: '协调者已发送纠偏', status: 'sent', sender: 'coordinator' }],
+    }))
+    const coordEvent = wrapper.find('[data-testid="exp-agent-event"][data-type="user"]')
+    expect(coordEvent.text()).toContain('◈ 协调者')
+    expect(coordEvent.find('[data-testid="exp-agent-edit"]').exists()).toBe(false)
+    expect(coordEvent.find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
   })
 })

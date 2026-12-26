@@ -18,7 +18,9 @@ from app.models import (
     HypothesisExperiment,
 )
 from app.providers.llm import LLMError
-from app.services import controls, goals, hypothesis_eval, research_director, scheduled_messages
+from app.services import (
+    controls, experiment_trace, goals, hypothesis_eval, research_director, scheduled_messages,
+)
 from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
 from app.services.sim import (
@@ -139,6 +141,25 @@ TOOLS = [
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
+    _tool(
+        "send_experiment_message",
+        "给本目标某个实验的执行者 Agent 发一条纠偏/沟通消息，不重派实验。"
+        "适合发现执行者方向偏差、改动不符合要求、遗漏验证或需要及时补充信息时使用。"
+        "默认 mode=steer：立即打断执行者当前生成/工具轮，带着消息开始新一轮；"
+        "mode=queue：等执行者下一轮模型请求前再处理。"
+        "消息要基于已看到的事实写清问题和正确做法；每个实验最多发送 5 条协调者消息，"
+        "达到上限或多次纠偏仍无改善时不要再发，直接 stop_experiment 并重新派发新实验。"
+        "实验准备阶段（执行者尚未启动或重启暂未恢复）也可先入队；实验已提交训练或执行者已结束时无法送达。",
+        {
+            "serial": NUMBER,
+            "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "mode": {
+                "type": "string", "enum": ["steer", "queue"],
+                "description": "steer（默认）立即插队；queue 等待下一轮模型请求前处理",
+            },
+        },
+        ["serial", "text"],
+    ),
     _tool("read_strategy", "只读读取项目模型训练专家最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断，以及本目标的现状评估、下一阶段聚焦、候选思路（可能引用假设账本 code）、应避免事项与后续动作；研究假设见假设账本（list_hypotheses）", {}),
     _tool("read_plan", "读取当前目标的研究计划（协调者自己维护；与只读的研究战略分开）", {}),
     _tool(
@@ -1439,6 +1460,81 @@ def conclude_hypothesis_by_user(db, goal, hypothesis_id, status: str, conclusion
     return hyp, warning
 
 
+def _send_experiment_message(db, goal, args):
+    """协调者给执行者 Agent 发送纠偏消息：默认插队，支持排队；每实验有总量上限。"""
+    serial = args.get("serial")
+    raw_text = args.get("text")
+    if type(serial) is not int or serial < 1:
+        raise ValueError("serial 必须为正整数")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("text 不能为空")
+    text = raw_text.strip()
+    if len(text) > 2000:
+        raise ValueError("text 不能超过 2000 字")
+    mode = str(args.get("mode") or "steer").strip().lower()
+    if mode not in ("steer", "queue"):
+        raise ValueError("mode 只能是 steer 或 queue")
+    db.expire_all()
+    exp = db.scalar(select(Experiment).filter_by(goal_id=goal.id, serial=serial))
+    if exp is None:
+        raise ValueError(f"当前目标中未找到实验 #{serial}")
+    block = experiment_trace.coordinator_message_block_reason(db, exp.id)
+    if block:
+        raise ValueError(f"无法向实验 #{serial} 的执行者 Agent 发送消息：{block}")
+    used = experiment_trace.coordinator_message_count(db, exp.id)
+    limit = experiment_trace.COORDINATOR_MESSAGE_LIMIT
+    if used >= limit:
+        raise ValueError(
+            f"实验 #{serial} 的协调者消息已达上限（{limit} 条）：请不要再继续纠偏，"
+            "直接评估并停止当前实验，然后重新派发一个新实验"
+        )
+    try:
+        if mode == "steer":
+            res = experiment_trace.steer_message(db, exp.id, text, sender="coordinator")
+        else:
+            res = experiment_trace.post_message(db, exp.id, text, sender="coordinator")
+    except HTTPException as exc:
+        raise ValueError(
+            f"无法向实验 #{serial} 的执行者 Agent 发送消息：{getattr(exc, 'detail', exc)}"
+        ) from exc
+    seq = int(res.get("seq") or 0)
+    steered = bool(res.get("steered"))
+    waiting_start = bool(res.get("waiting_start"))
+    goals._log(
+        goal,
+        f"协调者向实验 #{serial} 执行者 Agent 发送纠偏消息（{'插队' if steered else mode}）：{_clip_chars(text, 80)}",
+    )
+    db.commit()
+    from app.services import ops as ops_svc
+
+    ops_svc.record_event(
+        db, category="dispatch", action="coordinator.send_experiment_message", status="ok",
+        actor="coordinator", firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+        summary=(
+            f"协调者向实验 #{serial} 执行者 Agent 发送纠偏消息"
+            f"（{'插队' if steered else ('等待启动' if waiting_start else '排队')}）"
+        ),
+        detail={"goal_id": goal.id, "serial": serial, "seq": seq, "mode": mode,
+                "steered": steered, "waiting_start": waiting_start, "used": used + 1, "limit": limit},
+    )
+    db.commit()
+    payload = {
+        "ok": True, "serial": serial, "seq": seq, "mode": mode,
+        "steered": steered, "queued": True, "waiting_start": waiting_start,
+        "sender": "coordinator", "used": used + 1, "limit": limit,
+    }
+    summary = f"已向实验 #{serial} 的执行者 Agent 发送纠偏消息"
+    if steered:
+        summary += "（已插队，将在当前步骤检查点立即处理）"
+    elif waiting_start:
+        summary += "（实验仍在准备阶段，执行者启动后会先处理这条消息）"
+    elif mode == "queue":
+        summary += "（排队，执行者下一轮模型请求前处理）"
+    else:
+        summary += "（已入队）"
+    return True, summary, json.dumps(payload, ensure_ascii=False)
+
+
 @with_goal_lock
 def _freeze_slot(db, user, goal_id, args, instruction):
     serial = args.get("serial")
@@ -1792,6 +1888,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             )
         if name == "stop_experiment":
             return _stop(db, user, goal_id, args, instruction, settings, transport)
+        if name == "send_experiment_message":
+            return _send_experiment_message(db, goal, args)
         if name == "release_slot":
             return _release_slot(db, user, goal_id, args, instruction)
         if name == "schedule_message":

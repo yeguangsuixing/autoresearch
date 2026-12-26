@@ -813,3 +813,70 @@ def test_leftover_steer_flag_is_cleared_on_direct_run(client, h_admin1, app, mon
     events = _events(app, exp_id)
     assert _status_kind(events, "steered") == []
     assert experiment_trace.steer_requested(exp_id) is False
+
+
+def test_coordinator_message_steer_injected_with_platform_label(
+    client, h_admin1, app, monkeypatch, fake_remote, agent_enabled,
+):
+    """协调者插队消息注入执行者：带平台纠偏前缀与注意事项，系统提示词包含协调者消息规则。"""
+    _goal_id, exp_id, _ = _create_exp(app, client, h_admin1, name="协调者消息插队")
+    agent_enabled()
+    fake_remote.dirs.add("/data/ref-project")
+    seen: list[list[dict]] = []
+    first_chunk_seen = threading.Event()
+    release_first = threading.Event()
+    sent: dict = {}
+
+    def factory(idx, messages):
+        seen.append([dict(m) for m in messages])
+        if idx == 0:
+            def first():
+                yield "text", "第一轮开头"
+                first_chunk_seen.set()
+                assert release_first.wait(8), "test did not release first stream"
+                yield "text", "第一轮剩余内容应被丢弃"
+                yield _done("第一轮开头第一轮剩余内容应被丢弃")
+            return first()
+
+        def second():
+            yield "text", "已按协调者要求调整"
+            yield _done("已按协调者要求调整")
+        return second()
+
+    _fake_stream(monkeypatch, factory)
+    thread, box = _run_agent_in_thread(app, exp_id)
+    try:
+        assert first_chunk_seen.wait(8), "agent did not start streaming"
+        with app.state.session_factory() as db:
+            sent["res"] = experiment_trace.steer_message(
+                db, exp_id, "请改用余弦学习率", sender="coordinator",
+            )
+        assert sent["res"]["steered"] is True
+        release_first.set()
+        thread.join(15)
+        assert not thread.is_alive(), "agent loop did not finish after coordinator steer"
+    finally:
+        release_first.set()
+
+    assert "err" not in box, box.get("err")
+    result, run = box["out"]
+    assert result is not None and run is not None and run.status == "ok"
+    assert result["summary"] == "已按协调者要求调整"
+    assert len(seen) == 2
+    second = seen[1]
+    system = next(m["content"] for m in second if m.get("role") == "system")
+    assert "协调者消息：以「【协调者指示 · 平台纠偏】」开头的消息" in system
+    coord_msgs = [
+        m for m in second
+        if m.get("role") == "user" and str(m.get("content") or "").startswith("【协调者指示 · 平台纠偏】")
+    ]
+    assert len(coord_msgs) == 1
+    assert "请改用余弦学习率" in coord_msgs[0]["content"]
+    assert "如与目标约束、系统规则或事实冲突" in coord_msgs[0]["content"]
+    ev = next(
+        e for e in _events(app, exp_id)
+        if e.type == "user" and (e.data or {}).get("content") == "请改用余弦学习率"
+    )
+    assert ev.seq == sent["res"]["seq"]
+    assert (ev.data or {}).get("sender") == "coordinator" and (ev.data or {}).get("status") == "sent"
+    experiment_trace.clear_steer_signal(exp_id)

@@ -34,6 +34,8 @@ log = logging.getLogger("orbit")
 ACTIVE_GOAL_STATES = ("待开始", "研究中", "已暂停", "干预中", "达标收尾")
 # 重启后需要接管的会话状态：running 是崩溃时状态；resuming 是续跑过程中再次崩溃留下的
 SESSION_OPEN_STATUSES = ("running", "resuming")
+COORDINATOR_MESSAGE_LIMIT = 5
+COORDINATOR_SENDER = "coordinator"
 
 # 进程内续跑占用：同一实验已有续跑在执行时直接跳过（数据库侧另有 running→resuming 条件更新兜底）
 _RESUME_SLOTS: set[int] = set()
@@ -721,18 +723,37 @@ def resume_interrupted_sessions(session_factory, *, settings=None, transport=Non
 
 
 
-def queue_user_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> int | None:
-    """运行中 Agent 的消息入队：插入 type=user、status=queued 事件。未在运行返回 None。"""
+def queue_user_message(
+    db: Session, experiment_id: int, text: str, attachments: list | None = None,
+    *, sender: str = "user",
+) -> int | None:
+    """消息入队：插入 type=user、status=queued 事件。
+
+    用户消息要求执行者会话处于开启状态；协调者消息尽量可发：会话开启时正常入队，
+    实验仍在准备阶段（launch_state=preparing）但执行者尚未启动/暂时中断时也先入队，
+    等执行者启动后续跑时再领取。无法送达返回 None。
+    """
 
     def work() -> int | None:
         with _independent(db) as s:
             row = s.scalar(
                 select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
             )
-            if row is None or row.status not in SESSION_OPEN_STATUSES:
-                return None
+            active = row is not None and row.status in SESSION_OPEN_STATUSES
+            if not active:
+                if sender != COORDINATOR_SENDER:
+                    return None
+                exp = s.get(Experiment, experiment_id)
+                if (
+                    exp is None
+                    or str(exp.state or "") != "running"
+                    or str(getattr(exp, "launch_state", "") or "") != "preparing"
+                ):
+                    return None
             seq = _next_seq(s, experiment_id)
             data: dict = {"content": text, "status": "queued"}
+            if sender and sender != "user":
+                data["sender"] = sender
             if attachments:
                 data["attachments"] = list(attachments)
             s.add(
@@ -750,20 +771,21 @@ def queue_user_message(db: Session, experiment_id: int, text: str, attachments: 
     return _with_retry(work)
 
 
-def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple]:
+def claim_queued_entries(db: Session, experiment_id: int) -> list[dict]:
     """取走尚未注入的 queued 用户消息（按 seq 升序），并把事件 status 更新为 sent。
 
-    返回 ``(seq, text)`` 二元组（无附件）或 ``(seq, text, attachments)`` 三元组（带附件）。
+    返回条目包含 seq / text / attachments / sender，供执行者 Agent 注入时区分用户与协调者消息；
+    ``claim_queued_messages`` 保留旧的二元/三元组返回接口供既有调用方与测试使用。
     """
 
-    def work() -> list[tuple]:
+    def work() -> list[dict]:
         with _independent(db) as s:
             rows = s.scalars(
                 select(ExperimentAgentEvent)
                 .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user")
                 .order_by(ExperimentAgentEvent.seq)
             ).all()
-            out: list[tuple] = []
+            out: list[dict] = []
             for r in rows:
                 data = dict(r.data or {})
                 if str(data.get("status") or "") == "queued":
@@ -771,15 +793,59 @@ def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple]:
                     data["status"] = "sent"
                     r.data = data
                     atts = data.get("attachments")
-                    if atts:
-                        out.append((int(r.seq), text, list(atts)))
-                    else:
-                        out.append((int(r.seq), text))
+                    out.append({
+                        "seq": int(r.seq),
+                        "text": text,
+                        "attachments": list(atts) if atts else None,
+                        "sender": str(data.get("sender") or "user"),
+                    })
             if out:
                 s.commit()
             return out
 
     return list(_with_retry(work) or [])
+
+
+def claim_queued_messages(db: Session, experiment_id: int) -> list[tuple]:
+    """取走尚未注入的 queued 用户消息（按 seq 升序），旧接口返回二元/三元组。"""
+    out: list[tuple] = []
+    for item in claim_queued_entries(db, experiment_id):
+        if item.get("attachments"):
+            out.append((int(item["seq"]), item["text"], list(item["attachments"])))
+        else:
+            out.append((int(item["seq"]), item["text"]))
+    return out
+
+
+def coordinator_message_count(db: Session, experiment_id: int) -> int:
+    """统计协调者已向该实验发送的消息条数（含排队、已发送、已撤回/过期，用于次数上限）。"""
+    rows = db.scalars(
+        select(ExperimentAgentEvent)
+        .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user")
+    ).all()
+    return sum(
+        1 for r in rows
+        if str(((r.data or {}) if isinstance(r.data, dict) else {}).get("sender") or "") == COORDINATOR_SENDER
+    )
+
+
+def coordinator_message_block_reason(db: Session, experiment_id: int) -> str:
+    """判断协调者能否向该实验执行者发消息：可发送返回空串，否则返回可读原因。"""
+    exp = db.get(Experiment, experiment_id)
+    if exp is None:
+        return "实验不存在"
+    row = db.scalar(
+        select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+    )
+    if row is not None and str(row.status or "") in SESSION_OPEN_STATUSES:
+        return ""
+    if str(exp.state or "") == "running" and str(getattr(exp, "launch_state", "") or "") == "preparing":
+        return ""
+    if str(exp.state or "") != "running":
+        return f"实验当前状态为 {exp.state}，执行者 Agent 已不在运行"
+    if str(getattr(exp, "launch_state", "") or "") in ("submitted", "sim"):
+        return "实验准备阶段已结束（训练已提交或模拟运行中），执行者 Agent 不再接收消息"
+    return "执行者 Agent 当前未在运行"
 
 
 def expire_queued_messages(db: Session, experiment_id: int, *, reason: str = "") -> int:
@@ -940,7 +1006,14 @@ def cancel_queued_message(db: Session, experiment_id: int, seq: int) -> dict:
                 select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
             )
             if row is None or row.status not in SESSION_OPEN_STATUSES:
-                return {"ok": False, "reason": "not_running"}
+                exp = s.get(Experiment, experiment_id)
+                if not (
+                    str(data.get("sender") or "") == COORDINATOR_SENDER
+                    and exp is not None
+                    and str(exp.state or "") == "running"
+                    and str(getattr(exp, "launch_state", "") or "") == "preparing"
+                ):
+                    return {"ok": False, "reason": "not_running"}
             data["status"] = "cancelled"
             data["cancelled_at"] = local_str(utcnow())
             ev.data = data
@@ -987,6 +1060,9 @@ def _event_dto(ev: ExperimentAgentEvent) -> dict:
         # 流式增量事件在整轮结束前为 partial=True，重启后可直接从事件还原到最后一段内容
         "partial": bool(data.get("partial", False)),
     }
+    sender = str(data.get("sender") or "")
+    if sender and sender != "user":
+        dto["sender"] = sender
     atts = data.get("attachments")
     if atts:
         from app.services import uploads as uploads_svc
@@ -1364,24 +1440,36 @@ def actual_changes(db: Session | None, exp) -> dict:
     }
 
 
-def post_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> dict:
-    seq = queue_user_message(db, experiment_id, text, attachments=attachments)
+def post_message(
+    db: Session, experiment_id: int, text: str, attachments: list | None = None,
+    *, sender: str = "user",
+) -> dict:
+    seq = queue_user_message(db, experiment_id, text, attachments=attachments, sender=sender)
     if seq is None:
         raise HTTPException(status_code=409, detail="执行者 Agent 当前未在运行，无法发送消息")
     return {"ok": True, "queued": True, "seq": seq}
 
 
-def steer_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> dict:
+def steer_message(
+    db: Session, experiment_id: int, text: str, attachments: list | None = None,
+    *, sender: str = "user",
+) -> dict:
     """插队发送运行中 Agent 的补充消息：先落 queued 用户事件，再置进程内插队打断标记。
 
     Agent 循环会在流式每段输出 / 下一个工具调用之前检查该标记，中止当前轮并立刻带着这条消息开
-    新一轮（消息本身与普通排队消息一样由 ``claim_queued_messages`` 注入）。会话未运行返回 409。
+    新一轮（消息本身与普通排队消息一样由 ``claim_queued_messages`` 注入）。会话未运行返回 409；
+    协调者消息在实验准备阶段（执行者尚未启动）可先入队，启动后第一轮即处理（steered=False）。
     """
-    seq = queue_user_message(db, experiment_id, text, attachments=attachments)
+    seq = queue_user_message(db, experiment_id, text, attachments=attachments, sender=sender)
     if seq is None:
         raise HTTPException(status_code=409, detail="执行者 Agent 当前未在运行，无法插队发送")
-    request_steer(experiment_id)
-    return {"ok": True, "steered": True, "queued": True, "seq": seq}
+    active = _session_open(db, experiment_id)
+    result = {"ok": True, "steered": bool(active), "queued": True, "seq": seq}
+    if active:
+        request_steer(experiment_id)
+    elif sender == COORDINATOR_SENDER:
+        result["waiting_start"] = True
+    return result
 
 
 # ---------- LLM 请求日志查询 / 编辑重发 ----------
@@ -1500,6 +1588,8 @@ def edit_resend_message(
             if ev is None:
                 return {"ok": False, "reason": "not_found"}
             if str(ev.type or "") != "user":
+                return {"ok": False, "reason": "not_user"}
+            if str(((ev.data or {}) if isinstance(ev.data, dict) else {}).get("sender") or "") == COORDINATOR_SENDER:
                 return {"ok": False, "reason": "not_user"}
             row = s.scalar(
                 select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)

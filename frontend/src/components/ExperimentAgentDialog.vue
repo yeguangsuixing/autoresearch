@@ -311,13 +311,15 @@
             :data-exp-index="i"
             data-testid="exp-agent-event"
             :data-type="item.kind"
+            :data-sender="eventSender(item)"
           >
             <template v-if="item.kind === 'user'">
-              <div class="msg me">
+              <div class="msg" :class="{ me: !isCoordinatorEvent(item.ev), 'msg-coordinator': isCoordinatorEvent(item.ev) }">
                 <div class="who">
-                  我
+                  {{ isCoordinatorEvent(item.ev) ? '◈ 协调者' : '我' }}
                   <template v-if="item.ev.status === 'queued'">
-                    <span class="queued-chip" data-testid="exp-agent-queued">已插队 · 即将发送</span>
+                    <span v-if="isCoordinatorEvent(item.ev)" class="queued-chip coordinator" data-testid="exp-agent-coordinator-queued">协调者消息 · 待送达</span>
+                    <span v-else class="queued-chip" data-testid="exp-agent-queued">已插队 · 即将发送</span>
                     <button
                       type="button"
                       class="exp-agent-cancel-queued"
@@ -326,7 +328,7 @@
                       @click="cancelQueued(item.ev)"
                     >{{ isCancelling(item.ev.seq) ? '撤回中…' : '撤回' }}</button>
                   </template>
-                  <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">已撤回</span>
+                  <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">{{ isCoordinatorEvent(item.ev) ? '协调者消息已撤回' : '已撤回' }}</span>
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <div
@@ -1570,12 +1572,21 @@ const hasQueuedUser = computed(() =>
   (trace.value?.events || []).some((ev) => ev.type === 'user' && ev.status === 'queued'),
 )
 
+function isCoordinatorEvent(ev?: ExperimentAgentEvent | null): boolean {
+  return !!ev && ev.sender === 'coordinator'
+}
+
+function eventSender(item: any): string {
+  return item && item.kind === 'user' && item.ev ? String(item.ev.sender || 'user') : ''
+}
+
 function isEditingUser(ev?: ExperimentAgentEvent | null): boolean {
-  return editingSeq.value !== null && !!ev && ev.type === 'user' && Number(ev.seq) === editingSeq.value
+  return editingSeq.value !== null && !!ev && ev.type === 'user' && !isCoordinatorEvent(ev) && Number(ev.seq) === editingSeq.value
 }
 
 function canEditUser(ev?: ExperimentAgentEvent | null): boolean {
   if (!ev || ev.type !== 'user') return false
+  if (isCoordinatorEvent(ev)) return false
   if (!hasSeq(ev)) return false
   if (ev.status === 'queued') return false
   if (Number(ev.seq) !== lastUserSeq.value) return false
@@ -3056,5 +3067,24 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 6px;
   justify-content: flex-end;
+}
+.msg.msg-coordinator {
+  align-items: flex-start;
+}
+.msg.msg-coordinator .bubble {
+  background: linear-gradient(180deg, #f3efff, #ece7ff);
+  border-color: #d6ccf7;
+  border-radius: 4px 16px 16px 16px;
+}
+.msg.msg-coordinator .who {
+  color: #5b4bb7;
+}
+.msg.msg-coordinator .msg-actions {
+  justify-content: flex-start;
+}
+.queued-chip.coordinator {
+  background: #eef0ff;
+  border-color: #cfd6ff;
+  color: #3f4db3;
 }
 </style>
