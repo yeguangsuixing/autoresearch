@@ -1206,3 +1206,28 @@ describe('ExperimentAgentDialog 协调者消息', () => {
     expect(coordEvent.find('[data-testid="exp-agent-queued"]').exists()).toBe(false)
   })
 })
+
+
+describe('ExperimentAgentDialog 协调者消息状态', () => {
+  it('协调者消息状态：已送达、已确认、已过期，仅 queued 可撤回', async () => {
+    const events: ExperimentAgentEvent[] = [
+      { seq: 1, type: 'user', content: '协调者已送达消息', status: 'delivered', sender: 'coordinator' },
+      { seq: 2, type: 'user', content: '协调者已确认消息', status: 'acknowledged', sender: 'coordinator' },
+      { seq: 3, type: 'user', content: '协调者已过期消息', status: 'expired', sender: 'coordinator' },
+      { seq: 4, type: 'user', content: '协调者排队消息', status: 'queued', sender: 'coordinator' },
+    ]
+    const wrapper = await mountDialogReady(makeTrace({ status: 'running', active: true, events }))
+    const coordEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="user"][data-sender="coordinator"]')
+    expect(coordEvents.length).toBe(4)
+    const byText = (text: string) => coordEvents.find((e) => e.text().includes(text))!
+    expect(byText('协调者已送达消息').find('[data-testid="exp-agent-coordinator-delivered"]').text()).toBe('协调者消息 · 已送达')
+    expect(byText('协调者已确认消息').find('[data-testid="exp-agent-coordinator-acknowledged"]').text()).toBe('协调者消息 · 已确认')
+    expect(byText('协调者已过期消息').find('[data-testid="exp-agent-coordinator-expired"]').text()).toBe('协调者消息 · 已过期')
+    const queued = byText('协调者排队消息')
+    expect(queued.find('[data-testid="exp-agent-coordinator-queued"]').text()).toBe('协调者消息 · 待送达')
+    expect(queued.find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(true)
+    expect(byText('协调者已送达消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+    expect(byText('协调者已确认消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+    expect(byText('协调者已过期消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+  })
+})

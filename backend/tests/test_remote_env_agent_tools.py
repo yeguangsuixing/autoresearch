@@ -909,7 +909,7 @@ def test_workspace_tools_remote_descriptions_and_rules():
 
     by_name = {t["function"]["name"]: t["function"] for t in WORKSPACE_TOOLS}
     # 提交 / 放弃决定工具不是远端文件工具，不带 env 参数
-    decision_tools = {"submit_training", "abort_preparation"}
+    decision_tools = {"submit_training", "abort_preparation", "message_coordinator"}
     assert set(by_name) == {
         "list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash",
     } | decision_tools

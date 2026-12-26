@@ -142,6 +142,13 @@ TOOLS = [
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
     _tool(
+        "get_experiment_messages",
+        "查看某实验的协调者↔执行者消息记录：协调者发出的纠偏消息及状态"
+        "（queued/delivered/acknowledged/expired/cancelled），以及执行者发来的回执/提问。"
+        "发送纠偏前先查看，避免重复发送或遗漏执行者的问题。",
+        {"serial": NUMBER}, ["serial"],
+    ),
+    _tool(
         "send_experiment_message",
         "给本目标某个实验的执行者 Agent 发一条纠偏/沟通消息，不重派实验。"
         "适合发现执行者方向偏差、改动不符合要求、遗漏验证或需要及时补充信息时使用。"
@@ -414,6 +421,10 @@ def _query(db, goal, name, args):
     if "serial" in args:
         query = query.where(Experiment.serial == args["serial"])
     before = args.get("before")
+    if name == "get_experiment_messages":
+        if "serial" not in args or (exp := db.scalar(query)) is None:
+            raise ValueError("当前目标中未找到实验")
+        return experiment_trace.coordinator_message_history(db, exp.id)
     if name == "get_agent_messages":
         if "serial" not in args or (exp := db.scalar(query)) is None:
             raise ValueError("当前目标中未找到实验")

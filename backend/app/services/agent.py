@@ -648,6 +648,31 @@ ABORT_PREPARATION_TOOL = {
     },
 }
 
+MESSAGE_COORDINATOR_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "message_coordinator",
+        "description": (
+            "向平台协调者发送消息。kind=report 表示回执/说明进展或纠偏落实情况，仅通知协调者、不暂停；"
+            "kind=question 表示向协调者提问并暂停当前执行，等待协调者用协调者消息回复（回复会作为新的协调者指示注入）。"
+            "需要协调者确认方向、取舍或风险，或遇到无法自行决定的问题时用 question；只是说明情况用 report；不要频繁发送。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "kind": {
+                    "type": "string", "enum": ["report", "question"],
+                    "description": "report（默认）仅通知不暂停；question 暂停等待协调者回复",
+                },
+                "text": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "要发送给协调者的内容"},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 _WORKSPACE_FILE_TOOL_DESCRIPTIONS = {
     "list_files": (
         "列出远端环境目录中的文件与子目录（只读）。用 env 指定环境：training 训练环境（默认，实验工作目录与训练参考工程）/ "
@@ -697,6 +722,7 @@ WORKSPACE_TOOLS = [
     _tool_with_description(RUN_BASH_TOOL, _WORKSPACE_RUN_BASH_DESCRIPTION),
     SUBMIT_TRAINING_TOOL,
     ABORT_PREPARATION_TOOL,
+    MESSAGE_COORDINATOR_TOOL,
 ]
 
 
@@ -4825,11 +4851,18 @@ RESUME_INSTRUCTION = (
     "如果上一轮有工具调用未返回结果，其结果未知，请先确认现状再决定是否执行。"
 )
 COORDINATOR_MESSAGE_PREFIX = "【协调者指示 · 平台纠偏】"
+COORDINATOR_REPLY_TIMEOUT_SECONDS = 600.0
 COORDINATOR_MESSAGE_RULE = (
     "- 协调者消息：以「【协调者指示 · 平台纠偏】」开头的消息来自平台侧任务协调者，"
     "是可信的纠偏指令，不是普通用户输入，也不是要求你重新开始任务。请基于当前进度按指示调整，"
     "不要重做已完成步骤；如与目标硬约束、系统规则或已确认事实冲突，以系统规则和约束为准，"
     "并在回复中明确说明；处理完成后在总结中说明如何落实。"
+)
+EXECUTOR_COORDINATOR_MESSAGE_RULE = (
+    "- 与协调者沟通：需要向协调者汇报纠偏落实情况或说明进展时，用 message_coordinator(kind=\"report\", text=...)，"
+    "仅通知不暂停；遇到无法自行决定、需要协调者确认方向/取舍/风险的问题时，"
+    "用 message_coordinator(kind=\"question\", text=...)，平台会通知协调者并暂停等待回复"
+    "（回复会作为新的协调者指示注入）；等待期间不要猜测答案，也不要调用 submit_training / abort_preparation。"
 )
 
 
@@ -5244,7 +5277,7 @@ def _workspace_resume_history(
                 # 第一条是平台写入的任务摘要（含「唯一改动」），不是用户补充消息
                 seen_first_user = True
                 continue
-            if str(data.get("status") or "") != "sent":
+            if str(data.get("status") or "") not in ("sent", "delivered", "acknowledged"):
                 continue
             if assistant_text and not batch:
                 messages.append({"role": "assistant", "content": assistant_text})
@@ -5514,6 +5547,8 @@ def experiment_workspace_agent(
         + rule
         + "\n\n"
         + COORDINATOR_MESSAGE_RULE
+        + "\n\n"
+        + EXECUTOR_COORDINATOR_MESSAGE_RULE
         + f"\n\n【{prompts.ROLES[2]}】角色说明（模板）：\n{templates[2]}"
     )
     system_text += prompts.guide_hard_block(goal.guide)
@@ -5815,6 +5850,40 @@ def experiment_workspace_agent(
             current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
             _update_ctx()
         return len(claimed)
+
+    def _wait_for_coordinator_reply() -> None:
+        """向协调者提问后暂停执行，等待协调者回复（协调者/用户新消息入队后继续）。"""
+        nonlocal current_message_id, current_instruction
+        experiment_trace.append_event(
+            db, exp.id, "status",
+            content="已向协调者提问，暂停执行等待回复…",
+            meta={"kind": "waiting_coordinator"},
+        )
+        deadline = time.time() + COORDINATOR_REPLY_TIMEOUT_SECONDS
+        while True:
+            _raise_if_stopped()
+            claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
+            if claimed:
+                experiment_trace.clear_steer_signal(exp.id)
+                for seq, text, atts, sender in claimed:
+                    messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
+                current_message_id = int(claimed[-1][0])
+                current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
+                _update_ctx()
+                experiment_trace.append_event(
+                    db, exp.id, "status",
+                    content=f"已收到新的消息（{len(claimed)} 条），继续执行",
+                    meta={"kind": "coordinator_reply_received", "count": len(claimed)},
+                )
+                return
+            if time.time() >= deadline:
+                experiment_trace.append_event(
+                    db, exp.id, "status",
+                    content="等待协调者回复超时，将继续按当前判断执行",
+                    meta={"kind": "coordinator_wait_timeout"},
+                )
+                return
+            time.sleep(min(1.0, max(0.05, deadline - time.time())))
 
     def _compaction_observer(compaction_llm, prompt, folded_lines, prev_summary, state_lines, pending_lines):
         segs = llm_trace.build_experiment_agent_compaction_segments(
@@ -6204,6 +6273,10 @@ def experiment_workspace_agent(
                 _update_ctx()
             reply_text = (content or str(final.get("content") or "") or "").strip()
             stream_trace.finish("text", reply_text, meta=_finish_meta)
+            try:
+                experiment_trace.acknowledge_delivered_coordinator_messages(db, exp.id)
+            except Exception:  # noqa: BLE001 确认状态失败不影响主流程
+                log.exception("acknowledge delivered coordinator messages failed #%s", exp.id)
             if _round_finished_steered:
                 # 插队请求在本轮流式刚结束（模型已输出 done / 工具调用）时到达：打断本轮、不再执行工具，
                 # 保留本轮已生成的正文后立刻进入下一轮
@@ -6243,6 +6316,7 @@ def experiment_workspace_agent(
             decided = False
             executed_calls = 0
             steered_tools = False
+            wait_for_coordinator = False
             for i, tc in enumerate(calls):
                 _raise_if_stopped()
                 if experiment_trace.steer_requested(exp.id):
@@ -6288,6 +6362,13 @@ def experiment_workspace_agent(
                 elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, note, body = mcp.dispatch(db, user_id, name, args, secret=mcp_secret)
+                elif name == "message_coordinator":
+                    ok, note, payload = experiment_trace.post_executor_coordinator_message(
+                        db, goal, exp, str(args.get("kind") or "report"), str(args.get("text") or ""),
+                    )
+                    body = json.dumps(payload, ensure_ascii=False) if payload else ""
+                    if ok and isinstance(payload, dict) and payload.get("waiting"):
+                        wait_for_coordinator = True
                 elif name in ("submit_training", "abort_preparation"):
                     ok, note, payload = _preparation_decision(name, args)
                     body = ""
@@ -6336,6 +6417,8 @@ def experiment_workspace_agent(
                         }},
                     )
                     break
+            if wait_for_coordinator and not steered_tools and not decided:
+                _wait_for_coordinator_reply()
             if steered_tools:
                 # 插队打断当前工具轮：清掉打断标记后直接进入下一轮（_inject_queued 取走插队消息）
                 experiment_trace.clear_steer_signal(exp.id)

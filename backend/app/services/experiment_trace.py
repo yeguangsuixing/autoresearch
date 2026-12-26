@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import local_str, utcnow
 from app.models import (
+    CoordinatorNotice,
     Experiment,
     ExperimentAgentEvent,
     ExperimentAgentSession,
@@ -36,6 +37,8 @@ ACTIVE_GOAL_STATES = ("待开始", "研究中", "已暂停", "干预中", "达�
 SESSION_OPEN_STATUSES = ("running", "resuming")
 COORDINATOR_MESSAGE_LIMIT = 5
 COORDINATOR_SENDER = "coordinator"
+EXECUTOR_REPORT_PREFIX = "【执行者 Agent 回执】"
+EXECUTOR_QUESTION_PREFIX = "【执行者 Agent 提问】"
 
 # 进程内续跑占用：同一实验已有续跑在执行时直接跳过（数据库侧另有 running→resuming 条件更新兜底）
 _RESUME_SLOTS: set[int] = set()
@@ -790,14 +793,21 @@ def claim_queued_entries(db: Session, experiment_id: int) -> list[dict]:
                 data = dict(r.data or {})
                 if str(data.get("status") or "") == "queued":
                     text = str(data.get("content") or "")
-                    data["status"] = "sent"
+                    sender = str(data.get("sender") or "user")
+                    if sender == COORDINATOR_SENDER:
+                        # 协调者消息状态：queued → delivered（已注入模型）→ acknowledged（模型已响应）
+                        data["status"] = "delivered"
+                        data["delivered_at"] = local_str(utcnow())
+                    else:
+                        data["status"] = "sent"
                     r.data = data
                     atts = data.get("attachments")
                     out.append({
                         "seq": int(r.seq),
                         "text": text,
                         "attachments": list(atts) if atts else None,
-                        "sender": str(data.get("sender") or "user"),
+                        "sender": sender,
+                        "status": str(data.get("status") or ""),
                     })
             if out:
                 s.commit()
@@ -846,6 +856,136 @@ def coordinator_message_block_reason(db: Session, experiment_id: int) -> str:
     if str(getattr(exp, "launch_state", "") or "") in ("submitted", "sim"):
         return "实验准备阶段已结束（训练已提交或模拟运行中），执行者 Agent 不再接收消息"
     return "执行者 Agent 当前未在运行"
+
+
+def acknowledge_delivered_coordinator_messages(db: Session, experiment_id: int) -> int:
+    """执行者已消费并响应本轮消息：把已送达（delivered）的协调者消息标记为 acknowledged。"""
+
+    def work() -> int:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "user")
+            ).all()
+            count = 0
+            now = local_str(utcnow())
+            for r in rows:
+                data = dict(r.data or {}) if isinstance(r.data, dict) else {}
+                if (
+                    str(data.get("sender") or "") == COORDINATOR_SENDER
+                    and str(data.get("status") or "") == "delivered"
+                ):
+                    data["status"] = "acknowledged"
+                    data["acknowledged_at"] = now
+                    r.data = data
+                    count += 1
+            if count:
+                s.commit()
+            return count
+
+    return int(_with_retry(work) or 0)
+
+
+def post_executor_coordinator_message(db: Session, goal, exp, kind: str, text: str) -> tuple[bool, str, dict]:
+    """执行者向协调者发送回执/提问：写入目标平台通知，返回 (ok, 文案, payload)。
+
+    kind=report 仅通知协调者；kind=question 通知协调者并标记等待回复（waiting=True），
+    由执行者循环暂停等待协调者通过 send_experiment_message 回复。
+    """
+    kind = str(kind or "report").strip().lower()
+    if kind not in ("report", "question"):
+        return False, "kind 只能是 report 或 question", {}
+    content = str(text or "").strip()
+    if not content:
+        return False, "text 不能为空", {}
+    if len(content) > 2000:
+        return False, "text 不能超过 2000 字", {}
+
+    def work() -> dict | None:
+        with _independent(db) as s:
+            g = s.get(Goal, getattr(goal, "id", None))
+            e = s.get(Experiment, getattr(exp, "id", None))
+            if g is None or e is None:
+                return None
+            prefix = EXECUTOR_QUESTION_PREFIX if kind == "question" else EXECUTOR_REPORT_PREFIX
+            if kind == "question":
+                notice_text = (
+                    f"{prefix}实验 #{e.serial} 执行者 Agent 暂停执行，等待你的回复：{content}\n"
+                    f"请用 send_experiment_message(serial={e.serial}, text=...) 回复；发送后执行者会继续。"
+                )
+            else:
+                notice_text = f"{prefix}实验 #{e.serial} 执行者 Agent 回执：{content}"
+            state = "排队中" if str(g.state or "") == "研究中" else "仅记录"
+            row = CoordinatorNotice(goal_id=g.id, firm_id=g.firm_id, text=notice_text, state=state)
+            s.add(row)
+            s.commit()
+            return {"notice_id": int(row.id), "state": state, "notice_text": notice_text, "serial": int(e.serial)}
+
+    info = _with_retry(work)
+    if not info:
+        return False, "实验或目标记录不存在", {}
+    waiting = kind == "question" and info["state"] == "排队中"
+    seq = append_event(
+        db,
+        exp.id,
+        "status",
+        content=content,
+        meta={
+            "kind": f"coordinator_{kind}", "notice_id": info["notice_id"],
+            "state": info["state"], "sender": "executor",
+        },
+    )
+    payload = {
+        "ok": True, "kind": kind, "seq": seq, "notice_id": info["notice_id"],
+        "notice_state": info["state"], "waiting": waiting,
+    }
+    if kind == "question":
+        note = (
+            "已向协调者提问，暂停执行等待回复"
+            if waiting else "已向协调者提问（目标当前不在研究中，协调者可能稍后处理）"
+        )
+    else:
+        note = "已向协调者发送回执"
+    return True, note, payload
+
+
+def coordinator_message_history(db: Session, experiment_id: int) -> dict:
+    """协调者查看与执行者的消息记录：协调者纠偏（含状态）与执行者回执/提问。"""
+    rows = db.scalars(
+        select(ExperimentAgentEvent)
+        .where(ExperimentAgentEvent.experiment_id == experiment_id)
+        .order_by(ExperimentAgentEvent.seq)
+    ).all()
+    coord: list[dict] = []
+    executor: list[dict] = []
+    for r in rows:
+        data = dict(r.data or {}) if isinstance(r.data, dict) else {}
+        if str(r.type or "") == "user" and str(data.get("sender") or "") == COORDINATOR_SENDER:
+            coord.append({
+                "seq": int(r.seq),
+                "text": str(data.get("content") or ""),
+                "status": str(data.get("status") or ""),
+                "created_at": local_str(r.created_at) or "",
+                "delivered_at": str(data.get("delivered_at") or ""),
+                "acknowledged_at": str(data.get("acknowledged_at") or ""),
+            })
+        elif str(r.type or "") == "status":
+            meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+            kind = str(meta.get("kind") or "")
+            if kind in ("coordinator_question", "coordinator_report"):
+                executor.append({
+                    "seq": int(r.seq),
+                    "kind": kind.split("_", 1)[1],
+                    "text": str(data.get("content") or ""),
+                    "created_at": local_str(r.created_at) or "",
+                })
+    return {
+        "experiment_id": int(experiment_id),
+        "coordinator_messages": coord,
+        "executor_messages": executor,
+        "used": len(coord),
+        "limit": COORDINATOR_MESSAGE_LIMIT,
+    }
 
 
 def expire_queued_messages(db: Session, experiment_id: int, *, reason: str = "") -> int:

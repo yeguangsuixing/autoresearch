@@ -28,7 +28,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models import Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal
+from app.models import CoordinatorNotice, Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal
 from app.providers.llm import LLMClient
 from app.services import experiment_trace, remote_ssh
 from app.services.agent import experiment_workspace_agent
@@ -878,5 +878,87 @@ def test_coordinator_message_steer_injected_with_platform_label(
         if e.type == "user" and (e.data or {}).get("content") == "请改用余弦学习率"
     )
     assert ev.seq == sent["res"]["seq"]
-    assert (ev.data or {}).get("sender") == "coordinator" and (ev.data or {}).get("status") == "sent"
+    assert (ev.data or {}).get("sender") == "coordinator"
+    assert (ev.data or {}).get("status") == "acknowledged"
+    assert (ev.data or {}).get("delivered_at") and (ev.data or {}).get("acknowledged_at")
     experiment_trace.clear_steer_signal(exp_id)
+
+
+def test_executor_message_coordinator_question_pauses_and_resumes_with_reply(
+    client, h_admin1, app, monkeypatch, fake_remote, agent_enabled,
+):
+    """执行者 message_coordinator(question) 通知协调者并暂停，协调者回复后继续执行。"""
+    goal_id, exp_id, _ = _create_exp(app, client, h_admin1, name="向协调者提问暂停")
+    agent_enabled()
+    fake_remote.dirs.add("/data/ref-project")
+    seen: list[list[dict]] = []
+
+    def factory(idx, messages):
+        seen.append([dict(m) for m in messages])
+        if idx == 0:
+            def first():
+                yield "text", "需要确认学习率方案"
+                yield _done("需要确认学习率方案", tool_calls=[
+                    _tc("mc-1", "message_coordinator", {
+                        "kind": "question", "text": "是否改用余弦学习率？", "purpose": "向协调者确认学习率方案",
+                    }),
+                ])
+            return first()
+
+        def second():
+            yield "text", "已按协调者回复改用余弦学习率"
+            yield _done("已按协调者回复改用余弦学习率")
+        return second()
+
+    _fake_stream(monkeypatch, factory)
+    thread, box = _run_agent_in_thread(app, exp_id)
+    try:
+        assert _wait_until(lambda: any(
+            e.type == "status" and ((e.data or {}).get("meta") or {}).get("kind") == "waiting_coordinator"
+            for e in _events(app, exp_id)
+        )), "agent did not pause waiting for coordinator"
+        with app.state.session_factory() as db:
+            notices = [
+                n for n in db.scalars(
+                    select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)
+                ).all()
+                if n.text.startswith(("【执行者 Agent 提问】", "【执行者 Agent 回执】"))
+            ]
+            assert len(notices) == 1 and notices[0].state == "排队中"
+            assert notices[0].text.startswith("【执行者 Agent 提问】")
+            assert "是否改用余弦学习率？" in notices[0].text
+            assert "send_experiment_message(serial=1" in notices[0].text
+            res = experiment_trace.steer_message(
+                db, exp_id, "同意，改用余弦学习率", sender="coordinator",
+            )
+            assert res["steered"] is True
+        thread.join(20)
+        assert not thread.is_alive(), "agent did not resume after coordinator reply"
+    finally:
+        pass
+
+    assert "err" not in box, box.get("err")
+    result, run = box["out"]
+    assert result is not None and run is not None and run.status == "ok"
+    assert result["summary"] == "已按协调者回复改用余弦学习率"
+    assert result.get("stopped") is not True
+    assert len(seen) == 2
+    second = seen[1]
+    coord_msgs = [
+        m for m in second
+        if m.get("role") == "user" and "【协调者指示 · 平台纠偏】" in str(m.get("content") or "")
+    ]
+    assert len(coord_msgs) == 1 and "同意，改用余弦学习率" in coord_msgs[0]["content"]
+
+    events = _events(app, exp_id)
+    kinds = [((e.data or {}).get("meta") or {}).get("kind") for e in events if e.type == "status"]
+    assert "waiting_coordinator" in kinds and "coordinator_reply_received" in kinds
+    tool_ev = next(e for e in events if e.type == "tool_call" and (e.data or {}).get("name") == "message_coordinator")
+    assert tool_ev is not None
+    reply_ev = next(
+        e for e in events
+        if e.type == "user"
+        and (e.data or {}).get("sender") == "coordinator"
+        and (e.data or {}).get("content") == "同意，改用余弦学习率"
+    )
+    assert (reply_ev.data or {}).get("status") == "acknowledged"

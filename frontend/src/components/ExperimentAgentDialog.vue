@@ -328,7 +328,13 @@
                       @click="cancelQueued(item.ev)"
                     >{{ isCancelling(item.ev.seq) ? '撤回中…' : '撤回' }}</button>
                   </template>
-                  <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">{{ isCoordinatorEvent(item.ev) ? '协调者消息已撤回' : '已撤回' }}</span>
+                  <template v-else-if="isCoordinatorEvent(item.ev)">
+                    <span v-if="['delivered', 'sent'].includes(String(item.ev.status || ''))" class="queued-chip coordinator delivered" data-testid="exp-agent-coordinator-delivered">协调者消息 · 已送达</span>
+                    <span v-else-if="item.ev.status === 'acknowledged'" class="queued-chip coordinator acknowledged" data-testid="exp-agent-coordinator-acknowledged">协调者消息 · 已确认</span>
+                    <span v-else-if="item.ev.status === 'expired'" class="queued-chip cancelled" data-testid="exp-agent-coordinator-expired">协调者消息 · 已过期</span>
+                    <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">协调者消息已撤回</span>
+                  </template>
+                  <span v-else-if="item.ev.status === 'cancelled'" class="queued-chip cancelled" data-testid="exp-agent-cancelled">已撤回</span>
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <div
@@ -3086,5 +3092,15 @@ onBeforeUnmount(() => {
   background: #eef0ff;
   border-color: #cfd6ff;
   color: #3f4db3;
+}
+.queued-chip.coordinator.delivered {
+  background: #edf4ff;
+  border-color: #c8dafa;
+  color: #2859b6;
+}
+.queued-chip.coordinator.acknowledged {
+  background: #eaf8ef;
+  border-color: #c5e8d2;
+  color: #227a4a;
 }
 </style>

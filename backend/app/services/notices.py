@@ -228,9 +228,13 @@ def deliver(state):
             merged_ids = [r.id for r in merged]
             from app.services.ask_timeout import ASK_TIMEOUT_PREFIX
             from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
+            from app.services.experiment_trace import EXECUTOR_QUESTION_PREFIX, EXECUTOR_REPORT_PREFIX
             from app.services.scheduled_messages import MESSAGE_PREFIX
             if len(rows) == 1 and not merged and (rows[0].text or "").startswith(
-                (SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX, MESSAGE_PREFIX, SLOT_CHANGE_PREFIX)
+                (
+                    SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX, MESSAGE_PREFIX, SLOT_CHANGE_PREFIX,
+                    EXECUTOR_QUESTION_PREFIX, EXECUTOR_REPORT_PREFIX,
+                )
             ):
                 # 单条平台自检 / 提问超时 / 协调者定时消息 / 槽位调整：原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
                 text = rows[0].text
