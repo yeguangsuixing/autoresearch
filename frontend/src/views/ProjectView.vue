@@ -5,8 +5,7 @@
       <div class="row">
         <span v-if="!project.mine" class="tag gray">共享只读</span>
         <template v-if="project.mine">
-          <button class="small" data-testid="project-edit-chat" @click="editProject">与 Agent 对话修改</button>
-          <button class="primary" data-testid="project-new-goal" @click="targetOpen = true">新建目标</button>
+          <button class="small" data-testid="project-edit-chat" @click="editProject">修改</button>
         </template>
       </div>
     </div>
@@ -16,7 +15,7 @@
     <section class="panel" style="margin-top: 14px">
       <div class="between">
         <h2 style="margin: 0">训练数据 · D{{ project.dataset.ver }}</h2>
-        <button v-if="project.mine" class="small" data-testid="add-dataset-btn" @click="datasetOpen = true">通过对话增补数据</button>
+        <button v-if="project.mine" class="small" data-testid="add-dataset-btn" @click="datasetOpen = true">手动添加</button>
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
@@ -482,6 +481,7 @@
           <button class="small" data-testid="goal-filter-active" :class="{ on: goalFilter === 'active' }" @click="goalFilter = 'active'">进行中</button>
           <button class="small" data-testid="goal-filter-archived" :class="{ on: goalFilter === 'archived' }" @click="goalFilter = 'archived'">已归档</button>
           <button class="small" data-testid="goal-filter-all" :class="{ on: goalFilter === 'all' }" @click="goalFilter = 'all'">全部</button>
+          <button v-if="project.mine" class="small primary" data-testid="project-new-goal" @click="targetOpen = true">＋ 新建目标</button>
         </div>
       </div>
       <div class="scroll" style="margin-top: 8px">
