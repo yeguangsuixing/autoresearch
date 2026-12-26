@@ -38,7 +38,7 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.providers.llm import LLMError
+from app.providers.llm import LLMError, content_text
 from app.services import (
     agent_loop_guard,
     chat_turns,
@@ -122,6 +122,22 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具只读，必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。run_bash 仅用于只读查看、统计或只读脚本，test 测试环境不支持 run_bash；不要修改文件或启停实验/服务。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。"""
+
+COORDINATOR_RESTART_NOTICE = (
+    "【平台通知 · 重启恢复会话】\n"
+    "服务重启导致上一轮中断，平台已自动恢复本轮对话并继续执行原用户请求；这不是用户新发来的消息。"
+    "请基于上方已恢复的助手内容与工具结果继续完成任务，并注意：\n"
+    "1. 已有明确结果的工具调用不要重复执行（尤其是 start_experiment、stop_experiment、write_plan 等有副作用或写入操作）。\n"
+    "2. 若某个工具调用只恢复为“执行中断、未得到结果”，平台无法确认它是否已经生效："
+    "先用 get_experiments、get_agent_messages 等只读工具核实当前目标状态与在途实验/序号，再决定是否重试，"
+    "严禁盲目重复派发或重复写入。\n"
+    "3. 重启期间目标、实验、槽位、环境或平台事件可能已发生变化；做关键决策前重新读取最新状态，"
+    "不要依赖中断前的旧快照，也不要把平台重启误判为模型或工具失败。\n"
+    "4. 继续完成原用户请求的剩余步骤，不要重做已完成的步骤；若已有待处理的平台通知或用户排队消息，"
+    "优先按平台后续投递处理。\n"
+    "5. 只依据已恢复内容与重新查询到的真实结果作答；不要编造中断期间发生的事件、工具结果或状态。"
+    "若无法安全续跑或发现状态异常，如实向用户说明并给出下一步建议。"
+)
 
 HISTORY_SUMMARY_CHAT_RULE = (
     "回答进展、经验教训与下一步问题时，必须先阅读上下文中的「全部历史实验总结」"
@@ -2246,13 +2262,56 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         *[dict(m) for m in ((resume or {}).get("messages") or [])],
         {"role": "user", "content": _user_content(text, user_items[0].get("attachments"))},
     ]
-    if resume and resume.get("has_output"):
-        messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
+    if resume is not None:
+        # 重启恢复：无论中断前是否已有已落盘输出，都向协调者注入平台通知与注意事项
+        messages.append({"role": "user", "content": COORDINATOR_RESTART_NOTICE})
     initial_message_count = len(messages)
     stored_summary = history_compaction.load_summary(db, scope_type, scope_id)
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
     mcp_secret = getattr(settings, "fernet_secret", None)
     tools = _chat_tools_for(db, owner_id, mcp_secret, settings=settings)
+    _display_limit, _display_err = display_budget(
+        int(opts["context_tokens"]), PROTOCOL_OVERHEAD + output_reserve(max_out, thinking),
+    )
+    live_budget = _display_limit if _display_limit > 0 else limit
+    last_context_sig: tuple | None = None
+
+    def _live_context_event() -> dict | None:
+        """按本轮实际发送给模型的消息估算上下文占用（含工具调用与工具结果）。
+
+        与 GET /coordinator/messages 的持久化口径不同：本轮工具循环里的 assistant
+        tool_calls 与 tool 结果在请求模型前真实占用上下文，结束后不会持久化重发。
+        仅在占用变化时生成事件，随 SSE 推给前端实时刷新上下文统计。
+        """
+        nonlocal last_context_sig
+        message_tokens = 0
+        for _m in messages[2:]:
+            if not isinstance(_m, dict):
+                continue
+            message_tokens += estimate_tokens(content_text(_m.get("content", ""))) + 6
+            _tcs = _m.get("tool_calls") or []
+            if _tcs:
+                message_tokens += estimate_tokens(json.dumps(_tcs, ensure_ascii=False))
+        message_tokens = max(0, message_tokens - estimate_tokens(stored_summary_text))
+        usage = _context_usage(
+            total=int(opts["context_tokens"]),
+            budget=live_budget,
+            ratio=float(opts.get("compact_ratio") or 0.8),
+            system_text=system_text,
+            context_text=ctx_text,
+            message_tokens=message_tokens,
+            summary_text=stored_summary_text,
+            thinking_tokens=thinking,
+            max_output=max_out,
+            budget_error=_display_err,
+            tools=tools,
+        )
+        sig = (usage["used"], tuple(p["tokens"] for p in usage["parts"]))
+        if sig == last_context_sig:
+            return None
+        last_context_sig = sig
+        return {"type": "context", "context": usage}
+
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -2318,9 +2377,13 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
+            _ctx_ev = _live_context_event()
+            if _ctx_ev is not None:
+                yield _ctx_ev
             prompt_segments = llm_trace.build_coordinator_prompt_segments(
                 messages=messages, system_text=system_text, ctx=ctx, tools=tools, history=history,
                 compaction_summary=stored_summary_text, initial_count=initial_message_count,
+                resume_hint=COORDINATOR_RESTART_NOTICE if resume is not None else "",
             )
             recorder = llm_trace.RequestRecorder(
                 session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,
@@ -2533,6 +2596,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     "args": args, "output": detail,
                     "created_at": local_str(utcnow()),
                 }
+                _ctx_ev = _live_context_event()
+                if _ctx_ev is not None:
+                    yield _ctx_ev
                 if name == "ask_user" and ok:
                     pending = ask_question_pending(body, purpose)
                     if pending is not None:

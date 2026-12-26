@@ -2217,6 +2217,9 @@ function handleStreamEvent(ev: any, onError?: (msg: string) => void): { interrup
       if (typeof ev.output === 'string') t.output = ev.output
     }
     scrollBottom()
+  } else if (ev.type === 'context') {
+    // 草稿工具循环实时推送的上下文占用（含本轮工具调用与工具结果）
+    if (draft.value && ev.context && typeof ev.context === 'object') draft.value.context = ev.context
   } else if (ev.type === 'compaction') {
     if (draft.value) {
       draft.value.context_summary = ev.summary || ''

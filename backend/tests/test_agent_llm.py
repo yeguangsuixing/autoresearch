@@ -1904,3 +1904,40 @@ def test_llm_stream_empty_content_truncated_without_observer_is_not_retried():
     assert ei.value.retryable is False
     assert "max_output_tokens" in ei.value.message
     assert len(calls) == 1
+
+
+def test_draft_stream_emits_live_context_growth(client, h_admin1, app, install_llm, enable_roles):
+    """草稿工具调用循环实时推送 context 事件，工具结果写入后立即增长。"""
+    configure_agent(client, h_admin1)
+    d = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return _sse_response(*_sse_tool("read_profile", {"purpose": "核对档案"}, call_id="rp1"))
+        return _sse_response(*_sse_text("已核对。"))
+
+    install_llm(handler)
+    events = _post_stream(client, h_admin1, d["id"], {"text": "核对一下当前档案"})
+    assert events[-1]["type"] == "done"
+    assert len(calls) == 2
+
+    context_events = [e for e in events if e.get("type") == "context"]
+    assert len(context_events) >= 2, [e.get("type") for e in events]
+    for ev in context_events:
+        usage = ev["context"]
+        assert usage["configured"] is True
+        assert usage["used"] == sum(p["tokens"] for p in usage["parts"])
+        assert usage["percent"] == round(usage["used"] / usage["total"] * 100, 1)
+        assert [p["key"] for p in usage["parts"]] == ["system", "tools", "context", "summary", "messages"]
+
+    first, last = context_events[0]["context"], context_events[-1]["context"]
+    assert last["used"] > first["used"]
+    first_msg = next(p["tokens"] for p in first["parts"] if p["key"] == "messages")
+    last_msg = next(p["tokens"] for p in last["parts"] if p["key"] == "messages")
+    assert last_msg > first_msg
+
+    types = [e["type"] for e in events]
+    assert types.index("context") < types.index("tool_call")
+    assert types[types.index("tool_result") + 1] == "context"

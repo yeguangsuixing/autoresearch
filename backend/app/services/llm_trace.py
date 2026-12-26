@@ -538,7 +538,7 @@ def _tool_summary_lines(tools) -> list[str]:
 
 def build_coordinator_prompt_segments(
     *, messages: list[dict], system_text: str, ctx: dict | None, tools=None, history=None,
-    compaction_summary: str = "", initial_count: int | None = None,
+    compaction_summary: str = "", initial_count: int | None = None, resume_hint: str = "",
 ) -> list[dict]:
     """构造协调者本轮提示词各部分的来源说明（与请求体中的实际内容对应）。"""
     ctx = ctx if isinstance(ctx, dict) else {}
@@ -596,13 +596,32 @@ def build_coordinator_prompt_segments(
         f"共 {len(history_list)} 条历史消息，见请求体 messages",
     ))
 
+    hint_text = str(resume_hint or "").strip()
+    hint_index = None
+    if hint_text:
+        for idx in range(len(msg_list) - 1, -1, -1):
+            if (
+                str(msg_list[idx].get("role") or "") == "user"
+                and content_text(msg_list[idx].get("content")) == hint_text
+            ):
+                hint_index = idx
+                break
+    segments.append(_segment(
+        "resume_hint", "续跑提示（平台通知）", "user", hint_index,
+        _clip_text(hint_text) if hint_text else EMPTY_SEGMENT_TEXT, not hint_text,
+        "服务重启后续跑注入的平台通知：说明这是重启恢复会话并列出注意事项（正常执行为空）",
+    ))
+
     user_index = None
     user_text = ""
     for idx in range(len(msg_list) - 1, -1, -1):
-        if str(msg_list[idx].get("role") or "") == "user":
-            user_index = idx
-            user_text = content_text(msg_list[idx].get("content"))
-            break
+        if str(msg_list[idx].get("role") or "") != "user":
+            continue
+        if hint_index is not None and idx == hint_index:
+            continue
+        user_index = idx
+        user_text = content_text(msg_list[idx].get("content"))
+        break
     segments.append(_segment(
         "user_message", "本轮用户消息", "user", user_index, user_text,
         not user_text.strip(), "用户在界面输入的本轮消息",

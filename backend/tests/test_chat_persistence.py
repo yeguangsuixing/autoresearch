@@ -8,8 +8,12 @@ import httpx
 from sqlalchemy import select
 
 from app.db.base import local_str, utcnow
-from app.models import ChatTurn, ChatTurnEvent, ConversationDraft, GoalChatMessage, ProjectDirectorMessage
+from app.models import (
+    ChatTurn, ChatTurnEvent, ConversationDraft, GoalChatMessage, LLMRequestLog,
+    ProjectDirectorMessage,
+)
 from app.services import chat_runtime, chat_turns
+from app.services import coordinator as coord_svc
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool
 
@@ -452,3 +456,54 @@ def test_director_queued_message_persisted(client, h_admin1, app):
         assert queued.status == "sent"
     msgs = _wait_messages(client, h_admin1, f"/api/v1/projects/{pid}/director/messages", 3)
     assert [m["role"] for m in msgs] == ["user", "user", "assistant"]
+
+
+def test_coordinator_resume_always_injects_restart_notice_with_precautions(client, h_admin1, app):
+    """重启中断后即使没有已落盘输出，也先向协调者注入平台恢复通知与注意事项。"""
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "重启通知项目")
+    gid = g["id"]
+    user_id = _me(client, h_admin1)["id"]
+    with app.state.session_factory() as db:
+        turn = chat_turns.start_turn(app.state.session_factory, "coordinator", gid, user_id, "继续完成目标分析")
+    chat_turns.reconcile_on_startup(app.state.session_factory)
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        msgs = body["messages"]
+        notices = [
+            m["content"] for m in msgs
+            if m.get("role") == "user" and "【平台通知 · 重启恢复会话】" in str(m.get("content") or "")
+        ]
+        assert len(notices) == 1
+        notice = notices[0]
+        assert notice == coord_svc.COORDINATOR_RESTART_NOTICE
+        for phrase in (
+            "服务重启导致上一轮中断", "不是用户新发来的消息", "不要重复执行",
+            "start_experiment", "get_experiments", "重新读取最新状态", "不要编造",
+        ):
+            assert phrase in notice
+        assert any(m.get("role") == "user" and m.get("content") == "继续完成目标分析" for m in msgs)
+        assert msgs[-1]["role"] == "user" and msgs[-1]["content"] == notice
+        return _sse_response(*_sse_text("续跑完成。"))
+
+    with _roles_on(app, handler):
+        assert chat_runtime.resume_interrupted(app.state) == 1
+        _wait_idle()
+    assert len(calls) == 1
+    with app.state.session_factory() as db:
+        saved = db.get(ChatTurn, turn.id)
+        assert saved.status == "done"
+        row = db.scalar(
+            select(LLMRequestLog).where(
+                LLMRequestLog.scope_type == "coordinator", LLMRequestLog.scope_id == gid,
+            ).order_by(LLMRequestLog.id)
+        )
+        assert row is not None
+        segs = {seg["key"]: seg for seg in row.prompt_segments}
+        assert segs["resume_hint"]["empty"] is False
+        assert "【平台通知 · 重启恢复会话】" in segs["resume_hint"]["text"]
+        assert segs["resume_hint"]["message_index"] == len(calls[0]["messages"]) - 1
+        assert segs["user_message"]["text"] == "继续完成目标分析"
