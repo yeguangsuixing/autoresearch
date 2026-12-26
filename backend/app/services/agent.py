@@ -608,7 +608,9 @@ def _draft_tools_for(db: Session, user_id: int, secret: str | None = None, setti
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, user_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, user_id)))
+    extra.extend(web_search.web_tools_for(
+        settings, web_search.intranet_sites_for_user(db, user_id), db=db, secret=secret,
+    ))
     return [*DRAFT_TOOLS, *extra] if extra else DRAFT_TOOLS
 
 
@@ -709,7 +711,9 @@ def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, 
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, owner_id)))
+    extra.extend(web_search.web_tools_for(
+        settings, web_search.intranet_sites_for_user(db, owner_id), db=db, secret=secret,
+    ))
     return [*WORKSPACE_TOOLS, *extra] if extra else WORKSPACE_TOOLS
 
 

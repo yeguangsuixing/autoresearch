@@ -577,7 +577,9 @@ def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None, setti
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, owner_id)))
+    extra.extend(web_search.web_tools_for(
+        settings, web_search.intranet_sites_for_user(db, owner_id), db=db, secret=secret,
+    ))
     return [*CHAT_TOOLS, *extra] if extra else CHAT_TOOLS
 
 

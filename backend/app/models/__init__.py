@@ -1005,6 +1005,22 @@ class IntranetSite(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class SystemSetting(Base):
+    """平台级系统设置（运维「系统设置 / 搜索配置」界面写入；运行时优先于环境变量 Settings）。
+
+    key 为主键（如 ``search.provider`` / ``search.base_url`` / ``search.api_key`` /
+    ``search.timeout_seconds`` / ``web_fetch.allow_private``，见 web_search.SYSTEM_SETTING_KEYS）；
+    value_enc 为整条 JSON 值的 Fernet 密文（含 api_key 等敏感值，库里不存明文）；
+    任何 DTO / 日志 / 审计都不返回或记录明文。没有对应行的键回退环境变量。新表由 create_all 自动建。
+    """
+
+    __tablename__ = "system_settings"
+    key = Column(String(100), primary_key=True)
+    value_enc = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    updated_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+
+
 class UploadedFile(Base):
     """对话附件上传记录（图片 / 纯文本）。文件本体存 ``backend/uploads/<firm_id>/<uuid><ext>``。
 

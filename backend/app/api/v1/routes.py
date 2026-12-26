@@ -285,6 +285,24 @@ class IntranetSiteProbeBody(BaseModel):
     headers: list[MCPHeaderBody] | None = None
 
 
+class SearchConfigUpdateBody(BaseModel):
+    # 校验放在服务层（web_search.plan_search_config_update）：空 / 省略 api_key 保留原值，clear_api_key=true 清空
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool | None = None
+    timeout_seconds: float | None = None
+    allow_private: bool | None = None
+
+
+class SearchConfigTestBody(BaseModel):
+    # 字段均可选：省略用已保存 / 环境生效配置；api_key 为空用已保存的 api_key
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    query: str | None = None
+
+
 class PromptsBody(BaseModel):
     templates: list[str] | None = None
     role: int | None = None
@@ -635,7 +653,9 @@ def get_web_tools(request: Request, user: User = Depends(get_current_user), db: 
 
     settings = request.app.state.settings
     sites = web_search_svc.intranet_sites_for_user(db, user.id)
-    return web_search_svc.get_web_tools_config(settings, sites, getattr(settings, "fernet_secret", None))
+    return web_search_svc.get_web_tools_config(
+        settings, sites, getattr(settings, "fernet_secret", None), db=db,
+    )
 
 
 @router.put("/me/agent-config")
@@ -3582,6 +3602,104 @@ def ops_events(
         db, user, category=category, status=status, project_id=project_id, goal_id=goal_id,
         q=q, limit=limit, offset=offset,
     )
+
+
+# ---------- ops search config（运维平台 → 系统设置：网络搜索配置） ----------
+def _ops_search_config_ret(request: Request, db: Session, user: User) -> dict:
+    from app.services import web_search as web_search_svc
+
+    settings = request.app.state.settings
+    return web_search_svc.system_config_dto(db, settings, getattr(settings, "fernet_secret", None))
+
+
+@router.get("/ops/search-config")
+def ops_get_search_config(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """系统级网络搜索配置（生效值 = SystemSetting 覆盖优先，未设置回退环境变量）。绝不返回 api_key 明文。"""
+    ops.require_ops_admin(user)
+    return _ops_search_config_ret(request, db, user)
+
+
+@router.put("/ops/search-config")
+def ops_put_search_config(body: SearchConfigUpdateBody, request: Request,
+                          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """保存系统级网络搜索配置到 SystemSetting 并即时生效（清空结果缓存）。
+
+    空 / 省略 api_key 保留原值；clear_api_key=true 清空；provider 只允许 "" / searxng / tavily / brave；
+    searxng 需合法 http/https base_url；timeout_seconds 1–120。审计日志只记录字段摘要，不含密钥。
+    """
+    from app.services import web_search as web_search_svc
+
+    ops.require_ops_admin(user)
+    settings = request.app.state.settings
+    secret = getattr(settings, "fernet_secret", None)
+    payload = body.model_dump(exclude_unset=True)
+    try:
+        plan = web_search_svc.plan_search_config_update(db, payload, settings, secret)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc))
+    patch = plan["patch"]
+    for key, value in patch.items():
+        web_search_svc.set_system_setting(db, key, value, user_id=user.id, secret=secret)
+    db.add(AuditLog(
+        firm_id=user.firm_id, user_id=user.id, action="ops.search_config.update",
+        detail={
+            "keys": sorted(patch.keys()),
+            "provider": plan["effective"]["provider"],
+            "base_url": plan["effective"]["base_url"],
+            "timeout_seconds": plan["effective"]["timeout_seconds"],
+            "allow_private": bool(plan["effective"]["allow_private"]),
+            "api_key_changed": web_search_svc.KEY_SEARCH_API_KEY in patch,
+            "api_key_cleared": patch.get(web_search_svc.KEY_SEARCH_API_KEY) == "" and web_search_svc.KEY_SEARCH_API_KEY in patch,
+            "api_key_set": bool(plan["effective"]["api_key"]),
+        },
+    ))
+    db.commit()
+    web_search_svc.clear_cache()
+    return _ops_search_config_ret(request, db, user)
+
+
+@router.delete("/ops/search-config")
+def ops_delete_search_config(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """清除系统搜索配置覆盖（回退环境变量 Settings），清空搜索缓存后返回生效结果。"""
+    from app.services import web_search as web_search_svc
+
+    ops.require_ops_admin(user)
+    cleared = web_search_svc.clear_system_search_config(db)
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="ops.search_config.reset",
+                    detail={"cleared": cleared}))
+    db.commit()
+    web_search_svc.clear_cache()
+    return _ops_search_config_ret(request, db, user)
+
+
+@router.post("/ops/search-config/test")
+def ops_test_search_config(request: Request, body: SearchConfigTestBody | None = None,
+                           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """用当前生效配置（或本次临时填写的 provider / base_url / api_key）执行一次搜索测试，不落库、不写缓存。
+
+    失败也返回 200 + ok=False，消息不含 api_key。
+    """
+    from app.services import web_search as web_search_svc
+
+    ops.require_ops_admin(user)
+    settings = request.app.state.settings
+    payload = body.model_dump(exclude_unset=True) if body is not None else {}
+    return web_search_svc.test_search_config(
+        payload, db, settings,
+        transport=getattr(request.app.state, "web_transport", None),
+        secret=getattr(settings, "fernet_secret", None),
+    )
+
+
+@router.get("/ops/search-config/intranet-sites")
+def ops_list_intranet_sites(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """只读列出全部用户配置的内网站点摘要（跨用户，不含任何凭据值）；不提供增删改。"""
+    from app.services import web_search as web_search_svc
+
+    ops.require_ops_admin(user)
+    secret = getattr(request.app.state.settings, "fernet_secret", None)
+    return {"sites": web_search_svc.admin_intranet_sites(db, secret)}
 
 
 # ---------- quality（平台质量观测 / RSI Phase 0） ----------
