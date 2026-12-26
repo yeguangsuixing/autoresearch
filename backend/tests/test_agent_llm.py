@@ -1721,7 +1721,7 @@ def test_experiment_workspace_created_seeded_and_modified(client, h_admin1, app,
         assert report["experiment"]["workspace_note"] == "当前尚未配置运行环境，未修改任何文件。"
         plan = next(s for s in report["sections"] if s["key"] == "plan")
         assert any(b["type"] == "p" and str(ws) in b["text"] for b in plan["blocks"])
-        assert any(b["type"] == "prompt" and b["title"] == "执行者 Agent 在工作目录中的改动记录" for b in plan["blocks"])
+        assert not any(b["type"] == "prompt" for b in plan["blocks"])
         run_sec = next(s for s in report["sections"] if s["key"] == "run")
         kv = next(b for b in run_sec["blocks"] if b["type"] == "kv")
         assert ["实验工作目录", str(ws)] in kv["rows"]
