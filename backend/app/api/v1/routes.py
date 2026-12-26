@@ -633,7 +633,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
     missing = agent_svc.missing_config_detail(cfg, opts)
     return {
         "configured": True, "base_url": cfg.base_url, "model": cfg.model, "has_api_key": True,
-        "api_key_masked": mask_secret(key), "system_prompt": cfg.system_prompt,
+        "api_key_masked": mask_secret(key), "system_prompt": prompts.system_rule(db, user.id),
         "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
         "thinking_mode": agent_svc.thinking_mode_of(cfg),
         "workspace_root": cfg.workspace_root or "",

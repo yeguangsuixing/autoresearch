@@ -1963,6 +1963,7 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
     text += (
         "\n\n" + DRAFT_TOOL_RULE
         + "\n\n" + contract.CONTRACT_RULE
+        + f"\n\n你的角色是「{prompts.ROLE_LABELS[role_idx]}」。"
         + f"\n\n【{prompts.ROLES[role_idx]}】角色说明（模板）：\n{templates[role_idx]}"
     )
     env = _draft_env_for(db, draft)
@@ -5367,6 +5368,7 @@ def experiment_workspace_agent(
         + HISTORY_SUMMARY_EXECUTION_RULE
         + "\n\n"
         + rule
+        + f"\n\n你的角色是「{prompts.ROLE_LABELS[3]}」。"
         + f"\n\n【{prompts.ROLES[3]}】角色说明（模板）：\n{templates[3]}"
     )
     system_text += prompts.guide_hard_block(goal.guide)
