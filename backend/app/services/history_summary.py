@@ -750,7 +750,7 @@ def _resolve_client(db: Session, goal: Goal, settings, transport, client, cfg, o
     try:
         from app.services.agent import get_agent_client
 
-        found = get_agent_client(db, goal.project.owner_id, settings, transport)
+        found = get_agent_client(db, goal.project.owner_id, settings, transport, role="compaction")
     except Exception as exc:  # noqa: BLE001
         log.warning("解析历史总结模型客户端失败：%s", exc)
         return None, None, None

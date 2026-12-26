@@ -745,7 +745,7 @@ def _maybe_schedule_precompute(app_state, db, goal_id: int, user, ctx: dict) -> 
 
     try:
         goal = goal_svc.get_owned_goal(db, user, goal_id)
-        found = coord_svc.require_agent_client(db, goal.project.owner_id, settings, ctx.get("transport"))
+        found = coord_svc.require_agent_client(db, goal.project.owner_id, settings, ctx.get("transport"), role="coordinator")
         if found is None:
             return
         opts = found[2]

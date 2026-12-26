@@ -1655,7 +1655,7 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
     if not from_hub and chat_runtime.hub.is_active(_hub_key(goal.id, sid)):
         raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
     found = agent.get_agent_client(
-        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0, role="compaction",
     )
     if not found:
         raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
@@ -2103,7 +2103,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     # Keep source messages intact; compress only the model-facing view.
     templates = prompts.get_templates(db, owner_id)
     system_prompt = prompts.system_rule(db, owner_id)
-    found = require_agent_client(db, owner_id, settings, transport)
+    found = require_agent_client(db, owner_id, settings, transport, role="coordinator")
     cfg = found[1] if found else None
     provider = provider_name(cfg.base_url) if cfg is not None else ""
     base_url = cfg.base_url if cfg is not None else ""

@@ -33,6 +33,10 @@ export interface AgentConfigState {
   compact_model?: string | null
   /** 备用模型（可选）：逗号分隔，主模型重试耗尽后按顺序降级 */
   fallback_models?: string | null
+  /** 多模型路由：single / by_role / cost_first */
+  routing_mode?: string | null
+  /** 按 Agent 角色配置的模型：{role: model} */
+  role_models?: Record<string, string> | null
 }
 
 export interface AgentConfigPayload {
@@ -54,6 +58,10 @@ export interface AgentConfigPayload {
   compact_model?: string | null
   /** 备用模型（可选）：逗号分隔，空字符串表示清空 */
   fallback_models?: string | null
+  /** 多模型路由：single / by_role / cost_first */
+  routing_mode?: string
+  /** 按 Agent 角色配置的模型：{role: model} */
+  role_models?: Record<string, string>
 }
 
 export const useSettingsStore = defineStore('settings', () => {

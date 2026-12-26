@@ -186,6 +186,10 @@ class AgentConfigBody(BaseModel):
     compact_model: str | None = None
     # 备用模型（逗号分隔；不填保持原值；空字符串表示清空，不降级）
     fallback_models: str | None = None
+    # 多模型路由：single / by_role / cost_first（不填保持原值）
+    routing_mode: str | None = None
+    # 按 Agent 角色配置的模型：{role: model}（不填保持原值；空对象表示清空）
+    role_models: Any = None
     # 可选调用参数（不填时用默认值，保存后回显）
     compact_ratio: float | None = None
     compact_keep_messages: int | None = None
@@ -626,6 +630,8 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
     option_fields = {
         "compact_model": opts.get("compact_model"),
         "fallback_models": ", ".join(opts.get("fallback_models") or []),
+        "routing_mode": opts.get("routing_mode") or "single",
+        "role_models": opts.get("role_models") or {},
         "compact_ratio": opts["compact_ratio"],
         "compact_keep_messages": opts["compact_keep_messages"],
         "temperature": opts["temperature"],
@@ -700,6 +706,28 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         for part in str(fallback_raw).replace("，", ",").replace(";", ",").replace("；", ",").replace("\n", ",").split(","):
             if len(part.strip()) > 160:
                 raise HTTPException(status_code=422, detail="备用模型名称不能超过 160 个字符")
+    routing_mode: str | None = None
+    if body.routing_mode is not None:
+        routing_mode = str(body.routing_mode).strip().lower() or "single"
+        if routing_mode not in agent_svc.ROUTING_MODES:
+            raise HTTPException(status_code=422, detail="模型路由模式取值应为 single / by_role / cost_first")
+    role_models: dict | None = None
+    if body.role_models is not None:
+        raw_roles = body.role_models
+        if isinstance(raw_roles, str):
+            try:
+                raw_roles = json.loads(raw_roles) if raw_roles.strip() else {}
+            except Exception:  # noqa: BLE001
+                raise HTTPException(status_code=422, detail="按角色模型需为对象")
+        if not isinstance(raw_roles, dict):
+            raise HTTPException(status_code=422, detail="按角色模型需为对象")
+        unknown_roles = [str(k) for k in raw_roles if str(k) not in agent_svc.AGENT_ROLE_KEYS]
+        if unknown_roles:
+            raise HTTPException(status_code=422, detail="未知的 Agent 角色：" + "、".join(unknown_roles))
+        for value in raw_roles.values():
+            if value is not None and len(str(value).strip()) > 160:
+                raise HTTPException(status_code=422, detail="角色模型名称不能超过 160 个字符")
+        role_models = agent_svc.normalize_role_models(raw_roles)
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
@@ -740,6 +768,10 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
     if body.fallback_models is not None:
         parsed_fallbacks = agent_svc.parse_fallback_models(fallback_raw, primary=cfg.model)
         cfg.fallback_models = ", ".join(parsed_fallbacks) or None
+    if routing_mode is not None:
+        cfg.routing_mode = routing_mode
+    if body.role_models is not None:
+        cfg.role_models = role_models or None
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)
@@ -1467,7 +1499,7 @@ def compact_draft(draft_id: int, request: Request, user: User = Depends(get_curr
         raise HTTPException(status_code=409, detail="正在生成中，请稍后压缩")
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
-    client = agent_svc.get_agent_client(db, user.id, settings, transport, timeout=20.0, max_retries=0)
+    client = agent_svc.get_agent_client(db, user.id, settings, transport, timeout=20.0, max_retries=0, role="compaction")
     if not client:
         raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
     _llm, _cfg, opts = client
@@ -2635,7 +2667,7 @@ def coordinator_compact_stream(goal_id: int, request: Request, session_id: int |
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
     found = agent_svc.get_agent_client(
-        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0, role="compaction",
     )
     if not found:
         raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")

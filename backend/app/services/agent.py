@@ -878,11 +878,103 @@ def make_client(
     )
 
 
+# Agent 角色（多模型路由按角色选模型）；key 与用量账本的 scope_type 对齐
+AGENT_ROUTING_ROLES = (
+    ("coordinator", "协调者"),
+    ("director", "模型训练专家"),
+    ("draft", "项目对话"),
+    ("experiment_agent", "执行者"),
+    ("subagent", "子 Agent"),
+    ("compaction", "上下文压缩"),
+    ("dispatch", "派发 / 规划"),
+)
+AGENT_ROLE_KEYS = tuple(k for k, _ in AGENT_ROUTING_ROLES)
+ROUTING_MODES = ("single", "by_role", "cost_first")
+
+
+def normalize_role_models(value) -> dict[str, str]:
+    """归一化按角色配置的模型：只保留已知角色，值为非空模型名（≤160 字符）。"""
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        try:
+            value = json.loads(text)
+        except Exception:  # noqa: BLE001
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, raw in value.items():
+        role = str(key or "").strip()
+        model = str(raw or "").strip()
+        if role in AGENT_ROLE_KEYS and model:
+            out[role] = model[:160]
+    return out
+
+
+def normalize_routing_mode(value) -> str:
+    mode = str(value or "single").strip().lower() or "single"
+    return mode if mode in ROUTING_MODES else "single"
+
+
+def model_price_summary(model: str) -> dict:
+    """按定价表给出模型综合单价（每百万 token 输入+输出），用于成本最优选择。"""
+    from app.services import usage_ledger
+
+    pin, pout, key = usage_ledger.pricing_for(model)
+    return {
+        "model": model, "input_price": pin, "output_price": pout,
+        "total_price": round(pin + pout, 6), "pricing_key": key,
+    }
+
+
+def model_candidates_for(cfg, opts: dict) -> list[str]:
+    """成本最优路由的候选模型池：主模型 + 备用模型 + 各角色模型（去重保序）。"""
+    out: list[str] = []
+    items = [getattr(cfg, "model", "") or ""]
+    items.extend(opts.get("fallback_models") or [])
+    items.extend((opts.get("role_models") or {}).values())
+    for item in items:
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def resolve_role_model(cfg, opts: dict, role: str | None = None) -> str:
+    """按路由模式解析某角色实际使用的模型名。
+
+    - single：统一使用主模型；
+    - by_role：优先该角色配置的模型，未配置时回退主模型；
+    - cost_first：在主模型 + 备用模型 + 角色模型组成的候选池中，按定价表选综合单价最低者
+      （同价时优先靠前的候选，主模型排第一）。
+    """
+    primary = str(getattr(cfg, "model", "") or "").strip()
+    mode = normalize_routing_mode(opts.get("routing_mode"))
+    if mode == "by_role" and role:
+        role_model = str((opts.get("role_models") or {}).get(role) or "").strip()
+        if role_model:
+            return role_model
+    if mode == "cost_first":
+        candidates = model_candidates_for(cfg, opts)
+        if candidates:
+            priced = [(model_price_summary(m)["total_price"], idx, m) for idx, m in enumerate(candidates)]
+            return min(priced)[2]
+    return primary
+
+
 DEFAULT_OPTIONS = {
     # 摘要/压缩专用模型：None 表示沿用主模型
     "compact_model": None,
     # 备用模型列表：主模型重试耗尽后按顺序降级，空列表表示不降级
     "fallback_models": [],
+    # 多模型路由：single / by_role / cost_first
+    "routing_mode": "single",
+    # 按角色配置的模型：{role: model}
+    "role_models": {},
     "compact_ratio": 0.8,
     "compact_keep_messages": 8,
     "temperature": 0.4,
@@ -923,6 +1015,8 @@ def option_defaults(settings) -> dict:
         "context_tokens": None,
         "compact_model": DEFAULT_OPTIONS["compact_model"],
         "fallback_models": list(DEFAULT_OPTIONS["fallback_models"]),
+        "routing_mode": DEFAULT_OPTIONS["routing_mode"],
+        "role_models": {},
         "compact_ratio": DEFAULT_OPTIONS["compact_ratio"],
         "compact_keep_messages": DEFAULT_OPTIONS["compact_keep_messages"],
         "temperature": DEFAULT_OPTIONS["temperature"],
@@ -946,6 +1040,8 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
     opts["fallback_models"] = parse_fallback_models(
         getattr(cfg, "fallback_models", None), primary=str(getattr(cfg, "model", "") or ""),
     )
+    opts["routing_mode"] = normalize_routing_mode(getattr(cfg, "routing_mode", None))
+    opts["role_models"] = normalize_role_models(getattr(cfg, "role_models", None))
     if cfg.compact_ratio is not None:
         opts["compact_ratio"] = float(cfg.compact_ratio)
     if cfg.compact_keep_messages is not None:
@@ -989,22 +1085,24 @@ def _thinking_extra(cfg: AgentConfig | None) -> dict | None:
     return None if val is None else {"enable_thinking": bool(val)}
 
 
-def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, timeout: float | None = None, max_retries: int | None = None) -> LLMClient:
+def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, timeout: float | None = None, max_retries: int | None = None, role: str | None = None) -> LLMClient:
     api_key = decrypt_secret(cfg.api_key_enc, settings.fernet_secret) if cfg.api_key_enc else ""
+    model = resolve_role_model(cfg, opts, role)
+    fallback = [cfg.model, *(opts.get("fallback_models") or [])]
     return LLMClient(
         cfg.base_url,
         api_key,
-        cfg.model,
+        model,
         timeout=opts["timeout_seconds"] if timeout is None else timeout,
         max_retries=opts["max_retries"] if max_retries is None else max_retries,
         backoff_seconds=settings.llm_retry_backoff_seconds,
         extra_body=_thinking_extra(cfg),
         transport=transport,
-        fallback_models=opts.get("fallback_models") or None,
+        fallback_models=[m for m in fallback if m and m != model] or None,
     )
 
 
-def require_agent_client(db: Session, user_id: int, settings, transport=None, *, timeout: float | None = None, max_retries: int | None = None):
+def require_agent_client(db: Session, user_id: int, settings, transport=None, *, timeout: float | None = None, max_retries: int | None = None, role: str | None = None):
     """交互式路径：开关关闭返回 None；开启但未配置完整（含上下文窗口）抛 409 AGENT_NOT_CONFIGURED。"""
     if not agent_roles_enabled(settings):
         return None
@@ -1013,11 +1111,11 @@ def require_agent_client(db: Session, user_id: int, settings, transport=None, *,
     missing = missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries)
+    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries, role=role)
     return client, cfg, opts
 
 
-def get_agent_client(db: Session, user_id: int, settings, transport=None, *, timeout: float | None = None, max_retries: int | None = None):
+def get_agent_client(db: Session, user_id: int, settings, transport=None, *, timeout: float | None = None, max_retries: int | None = None, role: str | None = None):
     """完整配置时返回 (LLMClient, AgentConfig, opts)，否则 None（不抛异常，供后台/压缩等辅助路径使用）。"""
     if not agent_roles_enabled(settings):
         return None
@@ -1027,11 +1125,11 @@ def get_agent_client(db: Session, user_id: int, settings, transport=None, *, tim
     opts = resolve_options(cfg, settings)
     if missing_config_detail(cfg, opts):
         return None
-    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries)
+    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries, role=role)
     return client, cfg, opts
 
 
-def sim_agent(settings, db: Session, user_id: int, transport=None):
+def sim_agent(settings, db: Session, user_id: int, transport=None, role: str | None = None):
     """模拟线程内的调用：已完整配置返回 (client, cfg, opts)；未配置 / 开关关闭返回 None；短超时、不重试。"""
     if not agent_roles_enabled(settings):
         return None
@@ -1044,7 +1142,7 @@ def sim_agent(settings, db: Session, user_id: int, transport=None):
     cap = float(opts.get("sim_timeout_seconds") or getattr(settings, "llm_sim_timeout_seconds", 20.0) or 20.0)
     cap = max(1.0, min(600.0, cap))
     timeout = max(1.0, min(opts["timeout_seconds"], cap))
-    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=0)
+    client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=0, role=role)
     return client, cfg, opts
 
 
@@ -3260,7 +3358,7 @@ def _compact_draft_history(
         if one_line.strip():
             lines.append(f"{who}：{one_line[:400]}")
     prev_summary = (draft.context_summary or "").strip()
-    found = client or get_agent_client(db, user.id, settings, transport, timeout=20.0, max_retries=0)
+    found = client or get_agent_client(db, user.id, settings, transport, timeout=20.0, max_retries=0, role="compaction")
     if not found:
         raise LLMError("未配置可用的模型，无法压缩对话上下文")
     llm, _cfg, opts = found
@@ -3454,7 +3552,7 @@ def draft_agent_turn(
         msgs.append(msg)
         return msg
 
-    found = get_agent_client(db, user.id, settings, transport)
+    found = get_agent_client(db, user.id, settings, transport, role="draft")
     if not found:
         raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置（含上下文窗口）")
     client, cfg, opts = found
@@ -4469,7 +4567,7 @@ def coordinator_dispatch(
         return None, None
     project = goal.project
     user_id = project.owner_id
-    found = sim_agent(settings, db, user_id, transport)
+    found = sim_agent(settings, db, user_id, transport, role="dispatch")
     if not found:
         return None, None
     client, cfg, opts = found
@@ -5396,7 +5494,7 @@ def experiment_workspace_agent(
         return None, None
     project = goal.project
     user_id = project.owner_id
-    found = sim_agent(settings, db, user_id, transport)
+    found = sim_agent(settings, db, user_id, transport, role="experiment_agent")
     if not found:
         return None, None
     client, cfg, opts = found
@@ -6743,7 +6841,7 @@ def experiment_agent_report(
         return None, None
     project = goal.project
     user_id = project.owner_id
-    found = sim_agent(settings, db, user_id, transport)
+    found = sim_agent(settings, db, user_id, transport, role="experiment_agent")
     if not found:
         return None, None
     client, cfg, opts = found

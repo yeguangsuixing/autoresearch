@@ -59,6 +59,29 @@
           <small class="muted">主模型遇到 429 / 5xx 等失败并重试耗尽后，按顺序降级到这些模型（同一端点与 API Key，最多 5 个）</small>
         </label>
         <label>
+          多模型路由
+          <select v-model="form.routing_mode" data-testid="opt-routing-mode">
+            <option value="single">统一使用主模型</option>
+            <option value="by_role">按 Agent 角色选择模型</option>
+            <option value="cost_first">成本最优（候选池中选综合单价最低）</option>
+          </select>
+          <small class="muted">
+            按角色配置时，未填写的角色沿用主模型；成本最优会在主模型、备用模型与各角色模型中按定价表选择综合单价最低的模型
+          </small>
+        </label>
+        <div v-if="form.routing_mode === 'by_role'" class="routing-roles" data-testid="routing-roles">
+          <label v-for="r in ROUTING_ROLES" :key="r.key">
+            {{ r.label }}
+            <input
+              v-model.trim="form.role_models[r.key]"
+              :data-testid="`opt-role-model-${r.key}`"
+              type="text"
+              maxlength="160"
+              :placeholder="form.model ? `沿用主模型 ${form.model}` : '沿用主模型'"
+            />
+          </label>
+        </div>
+        <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
           <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，请填写服务商控制台生成的密钥'" autocomplete="new-password" />
         </label>
@@ -606,6 +629,16 @@ const saving = ref(false)
 const testing = ref(false)
 const error = ref('')
 const testResult = ref<AgentTestResult | null>(null)
+const ROUTING_ROLES = [
+  { key: 'coordinator', label: '协调者' },
+  { key: 'director', label: '模型训练专家' },
+  { key: 'draft', label: '项目对话' },
+  { key: 'experiment_agent', label: '执行者' },
+  { key: 'subagent', label: '子 Agent' },
+  { key: 'compaction', label: '上下文压缩' },
+  { key: 'dispatch', label: '派发 / 规划' },
+]
+
 const DEFAULTS = {
   context_tokens: null as number | null,
   temperature: 0.4,
@@ -619,6 +652,8 @@ const DEFAULTS = {
   max_tool_rounds: 0,
   compact_model: '',
   fallback_models: '',
+  routing_mode: 'single',
+  role_models: {} as Record<string, string>,
 }
 const form = reactive({
   base_url: '',
@@ -684,6 +719,8 @@ function apply(data: any) {
   form.model = data.model || ''
   form.compact_model = data.compact_model || ''
   form.fallback_models = data.fallback_models || ''
+  form.routing_mode = data.routing_mode || 'single'
+  form.role_models = { ...(data.role_models || {}) }
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
   form.context_tokens = data.context_tokens ?? null
@@ -782,6 +819,15 @@ async function saveConfig() {
     error.value = '备用模型名称不能超过 160 个字符。'
     return
   }
+  const roleModels: Record<string, string> = {}
+  for (const r of ROUTING_ROLES) {
+    const name = String(form.role_models?.[r.key] ?? '').trim()
+    if (name.length > 160) {
+      error.value = '角色模型名称不能超过 160 个字符。'
+      return
+    }
+    if (name) roleModels[r.key] = name
+  }
   if (!settings.data?.has_api_key && !form.api_key) {
     error.value = '首次配置需要填写 API Key。'
     return
@@ -805,6 +851,8 @@ async function saveConfig() {
       max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
       compact_model: compactModel ? compactModel : null,
       fallback_models: fallbackModels.length ? fallbackModels.join(', ') : null,
+      routing_mode: form.routing_mode || 'single',
+      role_models: roleModels,
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')
@@ -1814,6 +1862,12 @@ async function confirmDeleteIntranet(site: IntranetSite) {
 </script>
 
 <style scoped>
+.routing-roles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px;
+  margin: 4px 0 8px;
+}
 .error-text { color: #b0322c; margin-top: 8px; }
 .ok-text { color: #0b7a58; margin-top: 8px; }
 .req-dot { font-style: normal; font-size: 11px; color: #b04a20; background: #fff0e6; border-radius: 8px; padding: 1px 6px; margin-left: 6px; }

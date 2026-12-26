@@ -768,7 +768,7 @@ def subagent_turn(rt, ctx: dict, params: dict):
             config_error = ""
             found = None
             try:
-                found = agent_svc.require_agent_client(db, owner_id, settings, transport)
+                found = agent_svc.require_agent_client(db, owner_id, settings, transport, role="subagent")
             except HTTPException as exc:
                 config_error = str(exc.detail)
             except Exception as exc:  # noqa: BLE001

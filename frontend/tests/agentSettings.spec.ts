@@ -239,6 +239,63 @@ describe('AgentSettings 备用模型', () => {
   })
 })
 
+describe('AgentSettings 多模型路由', () => {
+  it('默认统一使用主模型，不显示角色输入框', async () => {
+    const wrapper = await mountReady()
+    const select = wrapper.find('[data-testid="opt-routing-mode"]')
+    expect(select.exists()).toBe(true)
+    expect((select.element as HTMLSelectElement).value).toBe('single')
+    expect(wrapper.find('[data-testid="routing-roles"]').exists()).toBe(false)
+  })
+
+  it('选择按角色配置时显示 7 个角色输入框并保存非空角色模型', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-routing-mode"]').setValue('by_role')
+    const roles = wrapper.find('[data-testid="routing-roles"]')
+    expect(roles.exists()).toBe(true)
+    expect(roles.findAll('input')).toHaveLength(7)
+    await wrapper.find('[data-testid="opt-role-model-director"]').setValue('  deepseek-chat  ')
+    await wrapper.find('[data-testid="opt-role-model-coordinator"]').setValue('qwen-plus')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(
+      '/me/agent-config',
+      expect.objectContaining({
+        routing_mode: 'by_role',
+        role_models: { director: 'deepseek-chat', coordinator: 'qwen-plus' },
+      }),
+    )
+  })
+
+  it('成本最优模式保存空角色模型对象', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-routing-mode"]').setValue('cost_first')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(
+      '/me/agent-config',
+      expect.objectContaining({ routing_mode: 'cost_first', role_models: {} }),
+    )
+  })
+
+  it('加载时回填 routing_mode 与 role_models', async () => {
+    const wrapper = await mountReady(state({ routing_mode: 'by_role', role_models: { director: 'deepseek-chat' } }))
+    expect((wrapper.find('[data-testid="opt-routing-mode"]').element as HTMLSelectElement).value).toBe('by_role')
+    expect((wrapper.find('[data-testid="opt-role-model-director"]').element as HTMLInputElement).value).toBe('deepseek-chat')
+    expect((wrapper.find('[data-testid="opt-role-model-draft"]').element as HTMLInputElement).value).toBe('')
+  })
+
+  it('角色模型名超过 160 字符时阻止保存并提示', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-routing-mode"]').setValue('by_role')
+    await wrapper.find('[data-testid="opt-role-model-draft"]').setValue('m'.repeat(161))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="settings-error"]').text()).toContain('角色模型名称不能超过 160 个字符')
+  })
+})
+
 describe('AgentSettings 压缩默认值', () => {
   it('默认自动压缩触发比例为 0.80（与后端 DEFAULT_OPTIONS 一致）', async () => {
     const cfg = state()

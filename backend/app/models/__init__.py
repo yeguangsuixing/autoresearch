@@ -51,6 +51,10 @@ class AgentConfig(Base):
     compact_model = Column(String(200), nullable=True)
     # 备用模型（逗号分隔，可空）：主模型 429/5xx 等重试耗尽后按顺序降级；同一端点与 API Key
     fallback_models = Column(String(600), nullable=True)
+    # 多模型路由：single=统一主模型；by_role=按 Agent 角色选择模型；cost_first=候选池中选综合单价最低
+    routing_mode = Column(String(20), nullable=True)
+    # 按 Agent 角色配置的模型名：{role: model}（可空）
+    role_models = Column(JSON, nullable=True)
     api_key_enc = Column(Text, nullable=False)
     system_prompt = Column(Text, nullable=False)
     # 模型上下文窗口（tokens，由用户在配置界面填写，不用隐藏默认值）与调用参数
