@@ -1489,6 +1489,7 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
     canSend.value = res?.can_send === true
     generating.value = !!res?.generating
     if (!opts.preserveError) error.value = ''
+    lastScrollTop = 0
     scrollToBottom()
     if (res?.generating && !opts.skipReattach && !streaming.value) {
       void attachStream(pid)
@@ -1603,6 +1604,7 @@ function resetState() {
   cancelQueuedError.value = ''
   clearPendingAttachments()
   follow.value = true
+  lastScrollTop = 0
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
 }
 
