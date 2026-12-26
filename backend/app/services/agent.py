@@ -5733,6 +5733,7 @@ def experiment_workspace_agent(
                     observer_factory=_compaction_observer,
                 )
             except Exception as exc:  # noqa: BLE001 压缩失败不中断实验：记一条 error 事件后继续
+                _record_incident("experiment_workspace_compaction", exc)
                 reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
                 experiment_trace.append_event(
                     db, exp.id, "error", content=f"上下文自动压缩失败：{reason}", meta={"stage": "compaction"}
@@ -5804,6 +5805,89 @@ def experiment_workspace_agent(
     final_content = ""
     final_reasoning = ""
     stream_trace = None
+    last_recorder = None
+    last_prompt_segments: list = []
+
+    def _record_incident(surface: str, exc: BaseException) -> None:
+        """把实验 Agent 的 LLM/执行异常现场写入独立日志目录；任何失败不影响主流程。"""
+        try:
+            from app.services import llm_incidents
+            env_info = None
+            if env is not None:
+                env_info = {
+                    "id": env.id, "name": env.name, "host": env.host, "port": env.port,
+                    "username": env.username, "reference_dir": env.reference_dir,
+                    "remote_root": env.remote_root, "workspace_mode": getattr(env, "workspace_mode", None),
+                }
+            recent_events: list = []
+            if log_session_factory is not None:
+                try:
+                    with log_session_factory() as rdb:
+                        rows = rdb.scalars(
+                            select(ExperimentAgentEvent)
+                            .where(ExperimentAgentEvent.experiment_id == exp.id)
+                            .order_by(ExperimentAgentEvent.seq.desc())
+                            .limit(80)
+                        ).all()
+                        recent_events = [
+                            {"seq": e.seq, "type": e.type, "content": e.content,
+                             "status": e.status, "meta": e.meta}
+                            for e in reversed(rows)
+                        ]
+                except Exception:  # noqa: BLE001
+                    recent_events = []
+            log_ids: list = []
+            if last_recorder is not None:
+                try:
+                    log_ids = sorted({int(v) for v in last_recorder._rows.values() if v is not None})
+                except Exception:  # noqa: BLE001
+                    log_ids = []
+            context = {
+                "project": {
+                    "id": project.id, "name": project.name, "owner_id": user_id,
+                    "domain": getattr(project, "domain", None), "task_type": getattr(project, "task_type", None),
+                    "env_id": getattr(project, "env_id", None), "test_env_id": getattr(project, "test_env_id", None),
+                },
+                "goal": {
+                    "id": goal.id, "name": goal.name, "state": goal.state, "n": goal.n,
+                    "slots": goal.slots, "target": goal.target, "conditions": goal.conditions,
+                    "version": getattr(goal, "version", None), "firm_id": getattr(goal, "firm_id", None),
+                    "held": goal.held,
+                },
+                "experiment": {
+                    "id": exp.id, "serial": exp.serial, "kind": exp.kind, "state": exp.state,
+                    "launch_state": getattr(exp, "launch_state", None), "slot": exp.slot,
+                    "device": exp.device, "workspace": exp.workspace, "remote_dir": getattr(exp, "remote_dir", None),
+                    "env_id": getattr(exp, "env_id", None), "workspace_note": getattr(exp, "workspace_note", None),
+                    "prompt_snapshot": getattr(exp, "prompt_snapshot", None),
+                    "remote_status": getattr(exp, "remote_status", None),
+                    "remote_exit": getattr(exp, "remote_exit", None),
+                },
+                "idea": idea,
+                "agent": {
+                    "model": log_model, "provider": log_provider, "base_url": log_base_url,
+                    "options": opts, "remote_mode": remote_mode, "env": env_info,
+                    "max_rounds": max_rounds, "max_tokens": max_tokens,
+                },
+                "run": {
+                    "rounds": rounds, "current_message_id": current_message_id,
+                    "files_changed": list(files_changed), "compactions": compactions,
+                    "decision": decision, "error": error, "summary": summary,
+                    "stop_requested": bool(experiment_trace.stop_requested(exp.id)),
+                    "messages_count": len(messages or []), "tools_count": len(tools or []),
+                    "final_content_length": len(final_content or ""),
+                    "final_reasoning_length": len(final_reasoning or ""),
+                    "final_content_tail": str(final_content or "")[-2000:],
+                    "llm_request_log_ids": log_ids,
+                    "prompt_segments": last_prompt_segments,
+                },
+                "messages": messages,
+                "tools": tools,
+                "recent_trace_events": recent_events,
+            }
+            llm_incidents.record_incident(surface, exc, context=context)
+        except Exception:  # noqa: BLE001 记录现场失败绝不影响主流程
+            log.exception("record experiment workspace agent incident failed (surface=%s)", surface)
 
     def _raise_if_stopped() -> None:
         if experiment_trace.stop_requested(exp.id):
@@ -5872,6 +5956,8 @@ def experiment_workspace_agent(
                 prompt_segments=prompt_segments, model=log_model, provider=log_provider, base_url=log_base_url,
                 user_id=goal.project.owner_id,
             )
+            last_recorder = recorder
+            last_prompt_segments = prompt_segments
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry, observer=recorder.observer,
@@ -6022,6 +6108,7 @@ def experiment_workspace_agent(
             summary += f"；{expired} 条排队消息不再发送"
         experiment_trace.clear_stop_signal(exp.id)
     except LLMError as exc:
+        _record_incident("experiment_workspace_agent", exc)
         if experiment_trace.stop_requested(exp.id):
             # 停止后上游可能以空回复 / 中断错误结束：按用户主动停止处理，不记为失败
             stopped = True
@@ -6051,6 +6138,7 @@ def experiment_workspace_agent(
         else:
             error = exc.message[:400]
     except Exception as exc:  # noqa: BLE001 未预期异常：标记会话失败后按原行为抛出
+        _record_incident("experiment_workspace_agent_unexpected", exc)
         reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:400]
         experiment_trace.finish_session(
             db,
@@ -6348,6 +6436,40 @@ def experiment_agent_report(
         parsed = normalize_experiment_report(data)
     except LLMError as exc:
         error = exc.message[:400]
+        try:
+            from app.services import llm_incidents
+            report_messages = []
+            try:
+                report_messages = build_messages(int(opts["context_tokens"]))
+            except Exception:  # noqa: BLE001
+                report_messages = []
+            llm_incidents.record_incident(
+                "experiment_report_agent", exc,
+                context={
+                    "project": {
+                        "id": project.id, "name": project.name, "owner_id": user_id,
+                        "domain": getattr(project, "domain", None), "task_type": getattr(project, "task_type", None),
+                    },
+                    "goal": {
+                        "id": goal.id, "name": goal.name, "state": goal.state, "target": goal.target,
+                        "conditions": goal.conditions, "n": goal.n, "slots": goal.slots,
+                    },
+                    "experiment": {
+                        "id": exp.id, "serial": exp.serial, "kind": exp.kind, "state": exp.state,
+                        "workspace": exp.workspace, "remote_dir": getattr(exp, "remote_dir", None),
+                    },
+                    "agent": {
+                        "model": str(cfg.model or ""), "base_url": str(cfg.base_url or ""),
+                        "provider": provider_name(str(cfg.base_url or "")), "options": opts,
+                        "status": status, "max_tokens": max_tokens,
+                    },
+                    "metrics": metrics, "prev": prev, "changes": changes,
+                    "context": ctx,
+                    "messages": report_messages,
+                },
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("record experiment report agent incident failed")
     latency_ms = int((time.perf_counter() - started) * 1000)
     run = _tool_run(
         db,

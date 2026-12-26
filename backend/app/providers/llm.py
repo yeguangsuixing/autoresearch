@@ -9,7 +9,9 @@ honours HTTP_PROXY / HTTPS_PROXY from the environment by default.
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 import httpx
 
@@ -20,11 +22,14 @@ RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 class LLMError(Exception):
     """Raised when the upstream model service fails or returns an unusable body."""
 
-    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False,
+                 details: dict | None = None):
         super().__init__(message)
         self.message = message
         self.status = status
         self.retryable = retryable
+        # 保留完整失败现场（请求体、响应状态/头/体、每次重试记录等），供事故日志分析；不包含 API Key。
+        self.details: dict = dict(details or {})
 
 
 # Providers word "prompt exceeds the context window" differently; these hints cover
@@ -51,7 +56,7 @@ class EmptyContentError(LLMError):
     """An otherwise valid completion without text or tool calls."""
 
 
-def empty_content_error(finish_reason=None) -> LLMError:
+def empty_content_error(finish_reason=None, *, details: dict | None = None) -> LLMError:
     """构造「空回复」错误：被 max_tokens 截断的不重试，其余按上游偶发处理、允许重试。
 
     个别 OpenAI 兼容网关会在模型停止但未产出文本、或中转丢包时返回空 content；
@@ -59,13 +64,19 @@ def empty_content_error(finish_reason=None) -> LLMError:
     chat_stream() 的重试循环处理（次数来自 Agent 配置的 max_retries，默认 1）。
     """
     reason = str(finish_reason or "").strip().lower()
+    info = dict(details or {})
+    info.setdefault("kind", "empty_content")
+    info.setdefault("finish_reason", reason or None)
     if reason == "length":
         return EmptyContentError(
             "模型返回了空内容：输出被截断（finish_reason=length，已达 max_tokens 上限），"
             "请调大 max_output_tokens 后重试",
             retryable=False,
+            details=info,
         )
-    return EmptyContentError("模型返回了空内容（上游偶发空回复，已按可重试处理）", retryable=True)
+    return EmptyContentError(
+        "模型返回了空内容（上游偶发空回复，已按可重试处理）", retryable=True, details=info,
+    )
 
 
 def chat_url(base_url: str) -> str:
@@ -80,7 +91,7 @@ def redact_headers(headers: dict | None) -> dict:
     out: dict = {}
     for key, value in (headers or {}).items():
         low = str(key).strip().lower()
-        if low in ("authorization", "api-key", "x-api-key"):
+        if low in ("authorization", "api-key", "x-api-key", "cookie", "set-cookie"):
             text = str(value or "")
             out[key] = "Bearer ***" if text.lower().startswith("bearer ") else "***"
         else:
@@ -96,6 +107,87 @@ def _emit_observer(observer, event: str, data: dict) -> None:
         observer(event, data)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _safe_payload(payload: dict) -> dict:
+    """请求体脱敏副本（内联图片 data URL 替换为占位），用于错误现场保存。"""
+    try:
+        out = sanitize_payload_for_log(payload)
+        if isinstance(out.get("tools"), list):
+            out["tools"] = json.loads(json.dumps(out["tools"], ensure_ascii=False, default=str))
+        return out
+    except Exception:
+        return {"model": str(payload.get("model") or ""), "messages_count": len(payload.get("messages") or [])}
+
+
+def _response_snapshot(resp: httpx.Response, *, limit: int = 16000) -> dict:
+    """响应快照：状态码、响应头、正文（截断），供 429/空回复等事故分析。"""
+    out: dict = {"status_code": resp.status_code}
+    try:
+        out["headers"] = redact_headers(dict(resp.headers))
+    except Exception:
+        out["headers"] = {}
+    body = ""
+    try:
+        body = resp.text or ""
+    except Exception:
+        try:
+            raw = resp.content or b""
+            body = raw.decode("utf-8", "replace")
+        except Exception:
+            body = ""
+    out["body_text"] = body[:limit]
+    if len(body) > limit:
+        out["body_truncated"] = True
+        out["body_length"] = len(body)
+    try:
+        parsed = resp.json()
+        dumped = json.dumps(parsed, ensure_ascii=False, default=str)
+        if len(dumped) <= limit:
+            out["body_json"] = parsed
+        else:
+            out["body_json_truncated"] = True
+    except Exception:
+        pass
+    return out
+
+
+def _attempt_summary(attempt_no: int, started_at: str, duration_ms: int, error: LLMError,
+                     *, partial: bool = False) -> dict:
+    details = dict(getattr(error, "details", {}) or {})
+    out = {
+        "attempt": attempt_no,
+        "started_at": started_at,
+        "duration_ms": duration_ms,
+        "error": error.message,
+        "error_type": type(error).__name__,
+        "status": getattr(error, "status", None),
+        "retryable": bool(getattr(error, "retryable", False)),
+        "kind": str(details.get("kind") or ""),
+        "partial": bool(partial),
+    }
+    if isinstance(details.get("response"), dict):
+        out["response"] = details["response"]
+    for key in ("finish_reason", "model", "usage", "error_object", "raw_tail", "response_json"):
+        if details.get(key) is not None:
+            out[key] = details[key]
+    return out
+
+
+def _request_details(base_url: str, model: str, url: str, payload: dict, *, stream: bool,
+                     headers: dict | None = None) -> dict:
+    return {
+        "url": url,
+        "base_url": base_url,
+        "model": model,
+        "stream": bool(stream),
+        "headers": redact_headers(headers or {}),
+        "payload": _safe_payload(payload),
+    }
 
 
 def _error_text(resp: httpx.Response) -> str:
@@ -331,8 +423,10 @@ class LLMClient:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
+        attempts: list[dict] = []
         for attempt in range(self.max_retries + 1):
             attempt_no = attempt + 1
+            attempt_started_at = _utc_iso()
             started_at = time.perf_counter()
             _emit_observer(observer, "attempt_start", {
                 "attempt": attempt_no, "url": url, "headers": redact_headers(self._headers()),
@@ -341,15 +435,30 @@ class LLMClient:
             try:
                 resp = self._post(url, payload)
             except httpx.TimeoutException as exc:
-                last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
+                last_error = LLMError(
+                    f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
+                    details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "timeout_seconds": self.timeout, "url": url},
+                )
             except httpx.HTTPError as exc:
-                last_error = LLMError(f"网络错误：{exc}", retryable=True)
+                last_error = LLMError(
+                    f"网络错误：{exc}", retryable=True,
+                    details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "url": url},
+                )
             else:
                 if resp.status_code < 400:
                     try:
                         parsed = self._parse(resp)
                     except LLMError as exc:
                         last_error = exc
+                        try:
+                            last_error.details.setdefault("response", _response_snapshot(resp))
+                            last_error.details.setdefault(
+                                "kind", "empty_content" if isinstance(last_error, EmptyContentError) else "parse_error",
+                            )
+                        except Exception:
+                            pass
                     else:
                         _emit_observer(observer, "attempt_end", {
                             "attempt": attempt_no, "ok": True, "response": parsed,
@@ -361,13 +470,16 @@ class LLMClient:
                         f"HTTP {resp.status_code}：{_error_text(resp)}",
                         status=resp.status_code,
                         retryable=resp.status_code in RETRYABLE_STATUS,
+                        details={"kind": "http_error", "response": _response_snapshot(resp), "url": url},
                     )
+            duration_ms = int((time.perf_counter() - started_at) * 1000)
+            attempts.append(_attempt_summary(attempt_no, attempt_started_at, duration_ms, last_error))
             _emit_observer(observer, "attempt_error", {
                 "attempt": attempt_no, "ok": False, "error": last_error.message,
                 "status": getattr(last_error, "status", None),
                 "retryable": bool(getattr(last_error, "retryable", False)),
                 "partial": False,
-                "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                "duration_ms": duration_ms,
             })
             if attempt < self.max_retries and last_error.retryable:
                 if self.backoff_seconds:
@@ -375,15 +487,30 @@ class LLMClient:
                 continue
             break
         assert last_error is not None
+        details = dict(last_error.details or {})
+        details.setdefault("kind", "error")
+        details["request"] = _request_details(
+            self.base_url, self.model, url, payload, stream=False, headers=self._headers(),
+        )
+        details["attempts"] = attempts
+        if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
+            details["response"] = attempts[-1]["response"]
+        last_error.details = details
         raise last_error
 
     def _yield_json_completion(self, data):
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
-            raise LLMError("响应格式异常：缺少 choices")
+            raise LLMError(
+                "响应格式异常：缺少 choices",
+                details={"kind": "invalid_response", "response_json": data},
+            )
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         if not isinstance(message, dict):
-            raise LLMError("响应格式异常：缺少 choices[0].message")
+            raise LLMError(
+                "响应格式异常：缺少 choices[0].message",
+                details={"kind": "invalid_response", "response_json": data},
+            )
         text = content_text(message.get("content"))
         reasoning = delta_reasoning(message)
         tool_calls: list[dict] = []
@@ -399,7 +526,14 @@ class LLMClient:
                 "arguments": str(fn.get("arguments") or "{}"),
             })
         if not text.strip() and not tool_calls:
-            raise empty_content_error(choices[0].get("finish_reason"))
+            raise empty_content_error(
+                choices[0].get("finish_reason"),
+                details={
+                    "kind": "empty_content", "model": str(data.get("model") or self.model),
+                    "finish_reason": choices[0].get("finish_reason"), "usage": data.get("usage") or {},
+                    "response_json": data,
+                },
+            )
         if reasoning:
             yield "reasoning", reasoning
         if text:
@@ -416,7 +550,9 @@ class LLMClient:
         """解析一次流式响应：逐段产出 ("text", delta)，最后产出 ("done", 汇总)。
 
         兼容 SSE（text/event-stream）与部分中转站忽略 stream=true 直接返回 JSON 的情况。
+        出错时把响应状态/头/正文与最近原始事件线索保留在 LLMError.details 中。
         """
+        raw_tail: deque = deque(maxlen=24)
         if resp.status_code >= 400:
             try:
                 resp.read()
@@ -426,13 +562,17 @@ class LLMClient:
                 f"HTTP {resp.status_code}：{_error_text(resp)}",
                 status=resp.status_code,
                 retryable=resp.status_code in RETRYABLE_STATUS,
+                details={"kind": "http_error", "response": _response_snapshot(resp)},
             )
         ctype = (resp.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
             try:
                 data = resp.json()
             except Exception:
-                raise LLMError("响应不是合法 JSON：" + (resp.text or "")[:120])
+                raise LLMError(
+                    "响应不是合法 JSON：" + (resp.text or "")[:120],
+                    details={"kind": "invalid_json", "response": _response_snapshot(resp)},
+                )
             yield from self._yield_json_completion(data)
             return
         content_parts: list[str] = []
@@ -444,6 +584,8 @@ class LLMClient:
         saw_data = False
         for raw_line in resp.iter_lines():
             line = raw_line.decode("utf-8", "replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+            if line:
+                raw_tail.append(line[:1200])
             if not line or line.startswith(":") or not line.startswith("data:"):
                 continue
             data_str = line[5:].strip()
@@ -462,7 +604,13 @@ class LLMClient:
             if chunk.get("error"):
                 err = chunk["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)
-                raise LLMError(f"流式响应错误：{str(msg)[:300]}")
+                raise LLMError(
+                    f"流式响应错误：{str(msg)[:300]}",
+                    details={
+                        "kind": "stream_error", "error_object": err, "model": model,
+                        "finish_reason": finish_reason, "usage": usage, "raw_tail": list(raw_tail),
+                    },
+                )
             if chunk.get("model"):
                 model = str(chunk["model"])
             # 捕获流末尾的 usage 统计（stream_options.include_usage 与不支持的网关均兼容）
@@ -523,7 +671,15 @@ class LLMClient:
             if calls[i]["name"]
         ]
         if not content.strip() and not tool_calls:
-            raise empty_content_error(finish_reason)
+            raise empty_content_error(
+                finish_reason,
+                details={
+                    "kind": "empty_content", "model": model, "finish_reason": finish_reason,
+                    "usage": usage, "saw_data": saw_data,
+                    "content_length": len(content), "reasoning_length": len(reasoning),
+                    "tool_calls_count": len(tool_calls), "raw_tail": list(raw_tail),
+                },
+            )
         yield "done", {
             "content": content,
             "tool_calls": tool_calls,
@@ -581,10 +737,12 @@ class LLMClient:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
         last_error: LLMError | None = None
+        attempts: list[dict] = []
         # Count only requests actually made after the first empty completion.
         first_empty: int | None = None
         for attempt in range(self.max_retries + 1):
             attempt_no = attempt + 1
+            attempt_started_at = _utc_iso()
             started_at = time.perf_counter()
             if first_empty is not None and on_empty_retry:
                 on_empty_retry("start", attempt - first_empty, self.max_retries - first_empty, "")
@@ -617,16 +775,32 @@ class LLMClient:
                 return
             except LLMError as exc:
                 last_error = exc
+                last_error.details.setdefault(
+                    "kind", "empty_content" if isinstance(exc, EmptyContentError) else "error",
+                )
+                last_error.details.setdefault("url", url)
             except httpx.TimeoutException as exc:
-                last_error = LLMError(f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True)
+                last_error = LLMError(
+                    f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
+                    details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "timeout_seconds": self.timeout, "url": url},
+                )
             except httpx.HTTPError as exc:
-                last_error = LLMError(f"网络错误：{exc}", retryable=True)
+                last_error = LLMError(
+                    f"网络错误：{exc}", retryable=True,
+                    details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "url": url},
+                )
+            duration_ms = int((time.perf_counter() - started_at) * 1000)
+            attempts.append(_attempt_summary(
+                attempt_no, attempt_started_at, duration_ms, last_error, partial=bool(started),
+            ))
             _emit_observer(observer, "attempt_error", {
                 "attempt": attempt_no, "ok": False, "error": last_error.message,
                 "status": getattr(last_error, "status", None),
                 "retryable": bool(getattr(last_error, "retryable", False)),
                 "partial": bool(started),
-                "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                "duration_ms": duration_ms,
             })
             stop = started or attempt >= self.max_retries or not last_error.retryable
             empty = isinstance(last_error, EmptyContentError)
@@ -649,22 +823,51 @@ class LLMClient:
             if self.backoff_seconds:
                 time.sleep(self.backoff_seconds * (attempt + 1))
         assert last_error is not None
+        details = dict(last_error.details or {})
+        details.setdefault("kind", "error")
+        stream_accept = dict(self._headers())
+        stream_accept["Accept"] = "text/event-stream"
+        details["request"] = _request_details(
+            self.base_url, self.model, url, payload, stream=True, headers=stream_accept,
+        )
+        details["attempts"] = attempts
+        if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
+            details["response"] = attempts[-1]["response"]
+        last_error.details = details
         raise last_error
 
     def _parse(self, resp: httpx.Response) -> dict:
         try:
             data = resp.json()
         except Exception:
-            raise LLMError("响应不是合法 JSON：" + (resp.text or "")[:120])
+            raise LLMError(
+                "响应不是合法 JSON：" + (resp.text or "")[:120],
+                details={"kind": "invalid_json", "response": _response_snapshot(resp)},
+            )
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
-            raise LLMError("响应格式异常：缺少 choices")
+            raise LLMError(
+                "响应格式异常：缺少 choices",
+                details={"kind": "invalid_response", "response": _response_snapshot(resp),
+                         "response_json": data},
+            )
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         if not isinstance(message, dict):
-            raise LLMError("响应格式异常：缺少 choices[0].message")
+            raise LLMError(
+                "响应格式异常：缺少 choices[0].message",
+                details={"kind": "invalid_response", "response": _response_snapshot(resp),
+                         "response_json": data},
+            )
         text = content_text(message.get("content"))
         if not text.strip():
-            raise empty_content_error(choices[0].get("finish_reason"))
+            raise empty_content_error(
+                choices[0].get("finish_reason"),
+                details={
+                    "kind": "empty_content", "model": str(data.get("model") or self.model),
+                    "finish_reason": choices[0].get("finish_reason"),
+                    "usage": data.get("usage") or {}, "response": _response_snapshot(resp),
+                },
+            )
         return {
             "content": text,
             "reasoning": delta_reasoning(message),
@@ -688,4 +891,22 @@ class LLMClient:
                 res = self.chat(messages, temperature=temperature, max_tokens=max_tokens)
             else:
                 raise
-        return parse_json_object(res["content"]), res
+        try:
+            return parse_json_object(res["content"]), res
+        except LLMError as exc:
+            exc.details = {
+                **(exc.details or {}),
+                "kind": "invalid_json_content",
+                "response_content": str(res.get("content") or "")[:16000],
+                "response": dict(res),
+                "request": {
+                    "url": chat_url(self.base_url), "base_url": self.base_url, "model": self.model,
+                    "stream": False,
+                    "payload": _safe_payload({
+                        "model": self.model, "messages": messages,
+                        "temperature": temperature, "max_tokens": max_tokens,
+                        "response_format": {"type": "json_object"},
+                    }),
+                },
+            }
+            raise

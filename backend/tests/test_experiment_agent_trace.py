@@ -841,3 +841,94 @@ def test_empty_retry_trace_exhausted_after_consecutive_empty(client, h_admin1, a
         "空内容重试第 1/1 次：仍为空内容，重试次数已耗尽",
     ]
     assert all(e["type"] == "status" and e["ts"] for e in events)
+
+
+def test_llm_error_incident_log_keeps_full_context_and_redacts_secret(
+    client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
+):
+    """实验 Agent 遇到 HTTP 429 时把完整现场写入独立日志，且不泄露 API Key。"""
+    incident_dir = tmp_path / "llm_incidents"
+    monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(incident_dir))
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(
+            429,
+            json={"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}},
+            headers={"x-ratelimit-remaining": "0", "retry-after": "30", "x-request-id": "req-429-test"},
+        )
+
+    install_llm(handler)
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert len(calls) == 1
+    assert out["run"].status == "error"
+    assert "HTTP 429" in out["run"].error
+
+    files = sorted(incident_dir.glob("incident_*.json"))
+    assert len(files) == 1
+    raw = files[0].read_text(encoding="utf-8")
+    assert "demo-only" not in raw
+    data = json.loads(raw)
+    assert data["surface"] == "experiment_workspace_agent"
+    assert data["error"]["type"] == "LLMError"
+    assert data["error"]["status"] == 429
+    assert data["error"]["retryable"] is True
+    details = data["error"]["details"]
+    assert details["kind"] == "http_error"
+    resp = details["response"]
+    assert resp["status_code"] == 429
+    assert "rate limit exceeded" in resp["body_text"]
+    assert resp["headers"].get("retry-after") == "30"
+    assert resp["headers"].get("x-request-id") == "req-429-test"
+    req = details["request"]
+    assert req["url"].endswith("/chat/completions")
+    assert req["headers"]["Authorization"] == "Bearer ***"
+    assert req["headers"]["Accept"] == "text/event-stream"
+    assert any(m.get("role") == "system" for m in req["payload"]["messages"])
+    assert data["attempts"] and data["attempts"][0]["attempt"] == 1
+    assert data["attempts"][0]["response"]["status_code"] == 429
+    ctx = data["context"]
+    assert ctx["goal"]["id"] == goal_id
+    assert ctx["experiment"]["id"] == exp_id and ctx["experiment"]["serial"] == 1
+    assert ctx["agent"]["model"] == "orbit-demo"
+    assert ctx["project"]["owner_id"] == 1
+    assert isinstance(ctx["messages"], list) and isinstance(ctx["tools"], list)
+    assert data["traceback"] and "LLMError" in data["traceback"]
+    lines = (incident_dir / "index.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["experiment_id"] == exp_id
+
+
+def test_empty_content_incident_log_keeps_finish_reason_and_attempts(
+    client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
+):
+    """模型空回复也写入独立现场日志，保留 finish_reason、请求体、响应与尝试记录。"""
+    incident_dir = tmp_path / "llm_incidents_empty"
+    monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(incident_dir))
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    install_llm(lambda request: httpx.Response(200, json=chat_body("")))
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert out["run"].status == "error"
+    assert "空内容" in out["run"].error
+
+    files = sorted(incident_dir.glob("incident_*.json"))
+    assert len(files) == 1
+    data = json.loads(files[0].read_text(encoding="utf-8"))
+    assert data["surface"] == "experiment_workspace_agent"
+    assert data["error"]["type"] == "EmptyContentError"
+    assert data["error"]["retryable"] is True
+    details = data["error"]["details"]
+    assert details["kind"] == "empty_content"
+    assert details["finish_reason"] == "stop"
+    assert details["model"] == "mock-model"
+    assert details["response_json"]["choices"][0]["message"]["content"] == ""
+    assert details["request"]["headers"]["Authorization"] == "Bearer ***"
+    assert any(m.get("role") == "system" for m in details["request"]["payload"]["messages"])
+    assert data["attempts"] and data["attempts"][0]["kind"] == "empty_content"
+    assert "EmptyContentError" in data["traceback"]
+    assert data["context"]["goal"]["id"] == goal_id and data["context"]["experiment"]["id"] == exp_id
