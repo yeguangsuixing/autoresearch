@@ -1567,10 +1567,44 @@ export interface HypothesisPrediction {
   test_set: string
 }
 
+/** 实验自动判定结果：达标（符合预测）/ 未达预测 / 无法判定 */
+export type HypothesisVerdict = 'predicted_met' | 'predicted_not_met' | 'inconclusive'
+
+/** 实验自动判定的指标明细（二期字段，旧数据可能缺失） */
+export interface HypothesisVerdictMetrics {
+  predicted_metric?: string | null
+  predicted_op?: string | null
+  predicted_target?: number | string | null
+  test_set?: string | null
+  actual?: number | null
+  control_actual?: number | null
+  delta?: number | null
+  repeats?: number | null
+  verdict?: HypothesisVerdict | null
+}
+
 /** 假设关联实验的引用（serial 为实验序号，relation 为关联方式） */
 export interface HypothesisExperimentRef {
   serial: number
   relation: 'tests' | 'control' | 'ablation'
+  /** 二期：该实验的自动判定结果；旧数据可能缺失或为 null */
+  verdict?: HypothesisVerdict | null
+  /** 二期：自动判定依据说明 */
+  verdict_note?: string
+  /** 二期：自动判定指标明细 */
+  verdict_metrics?: HypothesisVerdictMetrics | null
+}
+
+/** 自动证据推荐的结论枚举 */
+export type HypothesisEvidenceRecommendation = 'supported' | 'refuted' | 'inconclusive' | 'needs_more_data'
+
+/** 假设自动证据汇总（二期字段，旧数据可能缺失） */
+export interface HypothesisEvidence {
+  repeats: number
+  has_control: boolean
+  met_count: number
+  not_met_count: number
+  recommended: HypothesisEvidenceRecommendation
 }
 
 /** 研究假设账本条目 DTO */
@@ -1585,6 +1619,10 @@ export interface GoalHypothesis {
   concluded_by: string
   concluded_at: string
   experiments: HypothesisExperimentRef[]
+  /** 二期：自动证据汇总；旧数据/一期后端可能缺失 */
+  evidence?: HypothesisEvidence
+  /** 二期：人工裁断证据不足时的提示（可能为空） */
+  evidence_warning?: string
   created_at: string
   updated_at: string
 }
