@@ -33,9 +33,9 @@ def test_parse_eval_output():
         '{"name":"CER %","value":8.5}\n'
         "not-json\n"
     )
-    metrics, epoch, loss = remote_exec._parse_eval_output(out)
+    metrics, epoch, loss, step = remote_exec._parse_eval_output(out)
     assert metrics == {"准确率 %": 91.5, "CER %": 8.5}
-    assert epoch == 1 and loss == 1.25
+    assert epoch == 1 and loss == 1.25 and step is None
 
 
 def test_sync_checkpoints_creates_rows(client, h_admin1, app, monkeypatch):
@@ -51,7 +51,10 @@ def test_sync_checkpoints_creates_rows(client, h_admin1, app, monkeypatch):
 
     def fake_eval(target, env, remote_dir, name):
         calls.append(name)
-        return {"准确率 %": 90.0 if name.endswith("1.pt") else 93.0}, int(name[-6:-3].lstrip("0") or 0), 1.0, True
+        return (
+            {"准确率 %": 90.0 if name.endswith("1.pt") else 93.0},
+            int(name[-6:-3].lstrip("0") or 0), 1.0, None, True,
+        )
 
     monkeypatch.setattr(remote_exec, "_eval_checkpoint", fake_eval)
     with app.state.session_factory() as db:

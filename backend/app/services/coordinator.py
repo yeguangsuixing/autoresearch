@@ -59,6 +59,7 @@ from app.services import (
     web_search,
 )
 from app.services import goals as goal_svc
+from app.services.progress import progress_label
 from app.services.agent import (
     FILE_READ_TOOLS,
     MAX_TOOL_OUTPUT,
@@ -1017,10 +1018,9 @@ def _build_context(
 
     live_items = []
     for e in live:
-        pct = int(e.t / e.length * 100) if e.length else 0
         item = {
             "实验": f"#{e.serial}", "方向": direction_name(goal, e, db), "设备": e.device, "槽位": e.slot,
-            "进度": f"{pct}%（{e.t}/{e.length}）", "阶段": _stage(e),
+            "进度": progress_label(e), "阶段": _stage(e),
         }
         if e.remote_dir or e.workspace:
             item["工作目录"] = e.remote_dir or e.workspace

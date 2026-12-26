@@ -15,6 +15,7 @@ from app.db.base import local_str, to_local, utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
 from app.services import controls, experiment_trace
 from app.services.contract import project_contract_blocker
+from app.services.progress import progress_info
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
@@ -2346,30 +2347,47 @@ def _remote_log_lines(exp: Experiment, limit: int = 80) -> list[str]:
     return lines[-limit:]
 
 
-def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict]]:
-    """从 remote_metrics 提取主指标序列 → ReportDrawer curve 区块的 points（[{epoch, val}]）。"""
+def _real_curve_points(goal: Goal, exp: Experiment) -> tuple[str, list[dict], str]:
+    """从 remote_metrics 提取主指标序列 → curve 区块的 points（[{epoch, val}]）与横轴单位（epoch/step）。"""
     names = metric_names(goal)
     main = names[0]
     data = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
     raw_points = data.get("points") if isinstance(data.get("points"), list) else []
+    main_points = [
+        p for p in raw_points
+        if isinstance(p, dict) and p.get("name") == main and not p.get("test")
+        and isinstance(p.get("value"), (int, float)) and not isinstance(p.get("value"), bool)
+        and math.isfinite(float(p.get("value")))
+    ]
+    prog = data.get("progress") if isinstance(data.get("progress"), dict) else {}
+    unit = str(prog.get("unit") or "").strip().lower()
+    if unit not in ("epoch", "step"):
+        explicit = next(
+            (str(p.get("unit")).strip().lower() for p in main_points
+             if str(p.get("unit") or "").strip().lower() in ("epoch", "step")),
+            "",
+        )
+        if explicit:
+            unit = explicit
+        elif any(isinstance(p.get("epoch"), (int, float)) and not isinstance(p.get("epoch"), bool) for p in main_points):
+            unit = "epoch"
+        elif any(isinstance(p.get("step"), (int, float)) and not isinstance(p.get("step"), bool) for p in main_points):
+            unit = "step"
+        else:
+            unit = "epoch"
     points: list[dict] = []
-    for point in raw_points:
-        if not isinstance(point, dict) or point.get("name") != main or point.get("test"):
-            continue
-        value = point.get("value")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-            continue
-        epoch = point.get("epoch")
-        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
-            epoch = point.get("step")
-        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
-            epoch = len(points) + 1
-        val = round(float(value), 4)
+    for point in main_points:
+        x = point.get(unit)
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            x = point.get("step") if unit == "epoch" else point.get("epoch")
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            x = len(points) + 1
+        val = round(float(point.get("value")), 4)
         # 真实远端只产出验证指标，没有训练集曲线：只输出真实 val，不伪造 train（前端用 p.train ?? p.val 兜底）
-        points.append({"epoch": int(epoch), "val": val})
+        points.append({"epoch": int(x), "val": val})
     if len(points) > 200:
         points = points[-200:]
-    return main, points
+    return main, points, unit
 
 
 def _metric_comparison_rows(goal: Goal, exp: Experiment, parent_vals) -> list:
@@ -3075,16 +3093,16 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     })
     sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": run_blocks})
 
-    main_name, curve_points = _real_curve_points(goal, exp)
+    main_name, curve_points, curve_unit = _real_curve_points(goal, exp)
     log_lines = _remote_log_lines(exp, 80)
     log_title = "远端训练日志（SSH 轮询，最近 80 行）"
     result_blocks = []
     if live:
         result_blocks.append({"type": "p", "text": f"实验正在远端执行：{stage} · {prog}%。训练日志与指标通过 SSH 轮询获取。"})
         if int(exp.t or 0) > 0:
-            result_blocks.append({"type": "progress", "value": prog, "stage": stage})
+            result_blocks.append({"type": "progress", "value": prog, "stage": stage, "note": progress_info(exp)["short_label"]})
         if len(curve_points) >= 2:
-            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": (goal.target[0] if goal.target else None)})
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "x_unit": curve_unit, "target": (goal.target[0] if goal.target else None)})
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     elif exp.metrics is None:
         tail_lines = [ln for ln in (exp.remote_log or "").splitlines() if ln.strip()][-10:]
@@ -3099,7 +3117,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
     else:
         if len(curve_points) >= 2:
-            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "target": (goal.target[0] if goal.target else None)})
+            result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "x_unit": curve_unit, "target": (goal.target[0] if goal.target else None)})
         rows = _metric_comparison_rows(goal, exp, parent_vals)
         result_blocks.append({"type": "metrics_table", "headers": ["指标", "来源方案值", "本次结果", "变化", "项目目标", "判定"], "rows": rows})
         cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
@@ -3403,7 +3421,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     result_blocks = []
     if live:
         result_blocks.append({"type": "p", "text": f"实验正在执行：{stage} · {prog}%。执行 Agent 正在按任务书训练并在完成后提交回报；下面是基于当前进度的模拟曲线。"})
-        result_blocks.append({"type": "progress", "value": prog, "stage": stage})
+        result_blocks.append({"type": "progress", "value": prog, "stage": stage, "note": progress_info(exp)["short_label"]})
         result_blocks.append({"type": "curve", "metric": names[0], "points": events[: max(2, round(len(events) * exp.t / exp.length))], "target": (goal.target[0] if goal.target else None)})
         result_blocks.append({"type": "p", "text": "实际指标将在执行者 Agent 提交结果、协调者复核后写入本报告，当前不提供未完成数据。"})
     elif exp.metrics is None:
@@ -3521,6 +3539,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
     else:
         stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
     cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
+    pinfo = progress_info(exp)
     return {
         "id": exp.id, "goal_id": goal.id, "serial": exp.serial, "kind": exp.kind,
         "kind_name": direction_name(goal, exp) if real else IDEAS[a][exp.kind],
@@ -3528,6 +3547,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "refs": exp.refs_list or [], "slot": exp.slot, "device": exp.device,
         "state": exp.state, "result": exp.result, "live": live,
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
+        "progress_unit": pinfo["unit"], "progress_label": pinfo["label"],
         "stage": stage if live else None, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
         "test_metrics": exp.test_metrics, "condition_results": cond_results,
         "conditions_passed": len([r for r in cond_results if r["satisfied"]]), "conditions_total": len(cond_results),

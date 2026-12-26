@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import local_str
 from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession, TrainingEnv
+from app.services.progress import progress_info
 
 
 def _iso(value) -> str | None:
@@ -249,6 +250,7 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
         disk_free = None
 
     context = session.context if session is not None and isinstance(session.context, dict) else {}
+    pinfo = progress_info(exp)
     return {
         "experiment": {
             "id": exp.id,
@@ -256,6 +258,8 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
             "state": exp.state,
             "stage": _sim_stage(exp),
             "progress": 100 if exp.state != "running" else min(100, round(100 * int(exp.t or 0) / max(1, int(exp.length or 1)))),
+            "progress_unit": pinfo["unit"],
+            "progress_label": pinfo["label"],
             "device": exp.device,
             "slot": exp.slot,
             "created_at": _iso(exp.created_at),
@@ -286,6 +290,7 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
                 "name": os.path.basename(cp.path or ""),
                 "size_mb": cp.size_mb,
                 "epoch": cp.epoch,
+                "step": cp.step,
                 "loss": cp.loss,
                 "role": cp.role,
                 "protected": bool(cp.protected),

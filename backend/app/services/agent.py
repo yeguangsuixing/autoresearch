@@ -512,7 +512,8 @@ VALIDATE_TRAINING_CONTRACT_TOOL = {
         "name": "validate_training_contract",
         "description": (
             "在当前草稿已绑定的训练环境上校验训练契约：参考工程根目录必须有 orbit_metrics.py 与 orbit_eval.py，"
-            "训练入口脚本每个 epoch 保存 epoch-XXXX.pt 并追加 checkpoints.jsonl；绑定测试环境时还检查测试环境 orbit_eval.py。"
+            "训练入口脚本按项目节奏（每个 epoch 或按 step 间隔）保存 checkpoint（epoch-XXXX.pt / step-XXXXXX.pt）并追加 checkpoints.jsonl；"
+            "绑定测试环境时还检查测试环境 orbit_eval.py。"
             "返回逐项检查的结构化 JSON；项目创建 / 修改完成前必须调用并通过。"
         ),
         "parameters": {
@@ -753,9 +754,10 @@ REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 - 运行环境：{env}。文件工具与 run_bash 均经平台 SSH 在远端环境执行：env="training"（默认）在训练环境；env="test" 在独立测试环境只读测试集。
 - 在工作目录内修改代码/配置后，可用 run_bash 做语法检查、查看文件、短时间试运行；不要执行长时间训练或常驻命令。
 - 平台提交训练时：如果实验工作目录根下已有你编写的 `run.sh`，平台会保留并直接 `bash run.sh` 启动，不会覆盖；若没有则使用平台默认 `run.sh`。自定义 `run.sh` 必须写 `orbit.pid`（当前 shell PID）、退出时写 `orbit.exit`（退出码）并把训练输出重定向到 `train.log`，且自行保证激活所需环境。
-- 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
+- 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，识别项目按 epoch 还是 step 训练，并找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch/step 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
-  {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
+  {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "total_steps": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
+- 按训练工程实际节奏输出：epoch 型项目提供 epoch/total_epochs，step 型项目提供 step/total_steps（没有 epoch 概念就不要硬填 epoch，也不要混用两种单位）。
 - name 必须与项目指标名完全一致：{metrics}。
 {test_contract}
 - orbit_metrics.py 必须轻量、只读现有日志/输出文件：不要训练、不要依赖 GPU 或重型库、不要联网；训练进行中与训练结束后都可以运行。

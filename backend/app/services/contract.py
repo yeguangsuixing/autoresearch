@@ -1,11 +1,13 @@
 """项目训练契约：校验参考训练工程是否满足 Orbit 的训练 / 评估约定，并写入契约文件。
 
 契约（与草稿 Agent 提示词共用同一份定义）：
-- ``orbit_metrics.py``：在实验目录执行 ``python orbit_metrics.py`` 时，stdout 每行输出一个实验级指标 JSON；
+- ``orbit_metrics.py``：在实验目录执行 ``python orbit_metrics.py`` 时，stdout 每行输出一个实验级指标 JSON
+  （epoch 型输出 ``epoch/total_epochs``，step 型输出 ``step/total_steps``）；
 - ``orbit_eval.py``：支持 ``python orbit_eval.py --checkpoint <file> --split dev|test``，
-  每个 checkpoint 输出一行包含 ``checkpoint/epoch/loss/name/value`` 的 JSON；
-- 训练入口脚本（``train.py`` / ``train_enhance.py`` 等）每个 epoch 保存 ``epoch-XXXX.pt``，
-  并向 ``checkpoints.jsonl`` 追加一行 ``{"file", "epoch", "loss"}``。
+  每个 checkpoint 输出一行包含 ``checkpoint/(epoch|step)/loss/name/value`` 的 JSON；
+- 训练入口脚本（``train.py`` / ``train_enhance.py`` 等）按项目节奏（每个 epoch 或按 step 间隔）保存
+  checkpoint（如 ``epoch-XXXX.pt`` 或 ``step-XXXXXX.pt``），并向 ``checkpoints.jsonl`` 追加一行
+  ``{"file", "epoch" 或 "step", "loss"}``。
 
 校验一律通过 ``remote_ssh`` 的 stat / read_file / listdir 访问训练环境，测试可 monkeypatch 这些函数。
 """
@@ -24,8 +26,9 @@ from app.services import remote_ssh, training_env
 
 METRICS_FILE = "orbit_metrics.py"
 EVAL_FILE = "orbit_eval.py"
-# 训练入口必须出现的两处文本：逐 epoch checkpoint 文件名与索引文件
-ENTRY_MARKERS = ("epoch-", "checkpoints.jsonl")
+# 训练入口必须出现：checkpoint 索引文件 + 至少一种 checkpoint 命名（epoch- / step- / checkpoint- / ckpt-）
+CHECKPOINT_NAME_MARKERS = ("epoch-", "step-", "checkpoint-", "ckpt-")
+ENTRY_MARKERS = ("checkpoints.jsonl",)
 # 优先检查的常见训练入口，其余 .py 按名称排序后继续检查
 ENTRY_PREFERRED = ("train.py", "train_enhance.py", "train_model.py")
 # 写入契约文件的白名单后缀与大小上限
@@ -35,9 +38,9 @@ WRITE_MAX_PATH = 300
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 CONTRACT_RULE = """训练契约（项目创建 / 修改完成前必须满足）：
-- 参考训练工程根目录必须有 orbit_metrics.py：平台会执行 `python orbit_metrics.py`，stdout 每行输出一个实验级指标 JSON，name 必须与项目指标名一致。
-- 参考训练工程根目录必须有 orbit_eval.py：支持 `python orbit_eval.py --checkpoint <file> --split dev|test`，每个 checkpoint 输出一行 JSON，含 checkpoint / epoch / loss / name / value。
-- 训练入口脚本（train.py、train_enhance.py 等）必须每个 epoch 保存 epoch-XXXX.pt，并向 checkpoints.jsonl 追加一行 {"file", "epoch", "loss"}。
+- 参考训练工程根目录必须有 orbit_metrics.py：平台会执行 `python orbit_metrics.py`，stdout 每行输出一个实验级指标 JSON，name 必须与项目指标名一致；按项目训练节奏提供 epoch/total_epochs（epoch 型）或 step/total_steps（step 型）。
+- 参考训练工程根目录必须有 orbit_eval.py：支持 `python orbit_eval.py --checkpoint <file> --split dev|test`，每个 checkpoint 输出一行 JSON，含 checkpoint / (epoch 或 step) / loss / name / value。
+- 训练入口脚本（train.py、train_enhance.py 等）必须按项目节奏（每个 epoch 或按 step 间隔）保存 checkpoint（如 epoch-XXXX.pt 或 step-XXXXXX.pt），并向 checkpoints.jsonl 追加一行 {"file", "epoch" 或 "step", "loss"}。
 - 项目创建 / 修改完成前必须调用 validate_training_contract 校验并确保通过；缺少脚本时用 write_training_contract_file 生成或更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md 或修正训练入口，然后再次调用 validate_training_contract 自检。
 - 最终回复必须列出契约检查结果（每项名称、是否通过；未通过时说明原因）。
 - 校验结果会显示在项目创建 / 编辑页右侧「训练契约」卡片，用户也可手动点击「校验契约」；生成或修改脚本后必须再次校验。"""
@@ -80,12 +83,12 @@ def _check_file(checks: list[dict], name: str, label: str, target, path: str) ->
 
 
 def _check_entry(checks: list[dict], target, reference_dir: str) -> tuple[bool, str]:
-    """在参考工程根目录的 .py 文件中寻找同时包含 epoch- 与 checkpoints.jsonl 的训练入口。"""
+    """在参考工程根目录的 .py 文件中寻找包含 checkpoint 命名（epoch-/step-/checkpoint-）与 checkpoints.jsonl 的训练入口。"""
     try:
         entries = remote_ssh.listdir(target, reference_dir)
     except Exception as exc:  # noqa: BLE001
         message = f"远端检查失败：{_err(exc)}"
-        checks.append(_check("train_entry", "训练入口（逐 epoch checkpoint）", False, message))
+        checks.append(_check("train_entry", "训练入口（逐 checkpoint 保存）", False, message))
         return False, message
     names = [
         str(item.get("name") or "")
@@ -95,7 +98,7 @@ def _check_entry(checks: list[dict], target, reference_dir: str) -> tuple[bool, 
     names = [n for n in names if n not in (METRICS_FILE, EVAL_FILE)]
     ordered = [n for n in ENTRY_PREFERRED if n in names] + sorted(n for n in names if n not in ENTRY_PREFERRED)
     if not ordered:
-        checks.append(_check("train_entry", "训练入口（逐 epoch checkpoint）", False, "参考工程根目录没有训练入口 .py 文件"))
+        checks.append(_check("train_entry", "训练入口（逐 checkpoint 保存）", False, "参考工程根目录没有训练入口 .py 文件"))
         return False, ""
     tried: list[str] = []
     for name in ordered:
@@ -107,14 +110,16 @@ def _check_entry(checks: list[dict], target, reference_dir: str) -> tuple[bool, 
             tried.append(f"{name}（读取失败：{_err(exc)}）")
             continue
         missing = [marker for marker in ENTRY_MARKERS if marker not in text]
+        if not any(marker in text for marker in CHECKPOINT_NAME_MARKERS):
+            missing.append("epoch-/step-/checkpoint- checkpoint 命名")
         if not missing:
-            checks.append(_check("train_entry", "训练入口（逐 epoch checkpoint）", True, f"训练入口 {path} 已逐 epoch 保存 checkpoint"))
+            checks.append(_check("train_entry", "训练入口（逐 checkpoint 保存）", True, f"训练入口 {path} 已按训练节奏保存 checkpoint 并写入 checkpoints.jsonl"))
             return True, ""
         tried.append(f"{name} 缺少 {'、'.join(missing)}")
-    detail = "未找到同时包含 epoch- 与 checkpoints.jsonl 的训练入口脚本"
+    detail = "未找到同时包含 checkpoint 命名（epoch-/step-/checkpoint-）与 checkpoints.jsonl 的训练入口脚本"
     if tried:
         detail += "；已检查：" + "；".join(tried[:6])
-    checks.append(_check("train_entry", "训练入口（逐 epoch checkpoint）", False, detail))
+    checks.append(_check("train_entry", "训练入口（逐 checkpoint 保存）", False, detail))
     return False, ""
 
 

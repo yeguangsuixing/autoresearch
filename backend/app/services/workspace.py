@@ -364,8 +364,9 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         lines.append("- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：按测试集逐行输出 JSON 对象（见上文指标契约）。")
     else:
         lines.append(
-            "- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：每行输出一个 JSON 对象，例如 "
-            '`{"name": "准确率 %", "value": 92.1, "step": 1, "epoch": 1, "total_epochs": 10}`。'
+            "- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：每行输出一个 JSON 对象；"
+            "epoch 型项目输出 `epoch/total_epochs`（如 `{\"name\": \"准确率 %\", \"value\": 92.1, \"epoch\": 3, \"total_epochs\": 10}`），"
+            "step 型项目输出 `step/total_steps`（如 `{\"name\": \"准确率 %\", \"value\": 92.1, \"step\": 500, \"total_steps\": 5000}`），按项目实际训练节奏输出，不要硬套 epoch。"
         )
     return "\n".join(lines) + "\n"
 

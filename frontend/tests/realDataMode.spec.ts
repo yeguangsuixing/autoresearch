@@ -174,6 +174,36 @@ async function mountReport(mode?: 'sim' | 'real') {
   return wrapper
 }
 
+describe('ReportDrawer step 进度展示', () => {
+  it('step 型真实曲线横轴显示 step 刻度，进度块显示单位', async () => {
+    const payload: any = reportPayload('real')
+    payload.sections = [
+      {
+        key: 'result',
+        title: '结果',
+        author: null,
+        blocks: [
+          { type: 'curve', metric: '准确率 %', x_unit: 'step', points: [{ epoch: 500, val: 80 }, { epoch: 1000, val: 90 }], target: 90 },
+          { type: 'progress', value: 50, stage: '训练中', note: 'step 500/1000' },
+        ],
+      },
+    ]
+    vi.mocked(api.get).mockResolvedValue(payload)
+    const wrapper = mount(ReportDrawer, {
+      props: { modelValue: true, experimentId: 5 },
+      global: {
+        stubs: { teleport: TeleportStub, ExperimentAgentDialog: true, ExperimentOpsDialog: true },
+      },
+    })
+    await flushPromises()
+    const text = wrapper.text()
+    expect(text).toContain('step 500')
+    expect(text).toContain('step 1000')
+    expect(text).toContain('训练中 · 50% · step 500/1000')
+    wrapper.unmount()
+  })
+})
+
 describe('ReportDrawer 运行模式展示', () => {
   it('真实模式隐藏合成音频与几何样本示意，不自动播放合成音频，曲线不补造训练集曲线', async () => {
     const wrapper = await mountReport('real')

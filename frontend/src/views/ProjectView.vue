@@ -447,7 +447,7 @@
           >{{ contractChecking ? '校验中…' : '校验契约' }}</button>
         </div>
       </div>
-      <small class="muted">参考训练工程需提供 orbit_metrics.py、orbit_eval.py，训练入口每个 epoch 保存 epoch-XXXX.pt 并追加 checkpoints.jsonl；项目创建或修改完成前应通过校验。</small>
+      <small class="muted">参考训练工程需提供 orbit_metrics.py、orbit_eval.py，训练入口按项目节奏（epoch 或 step）保存 checkpoint（如 epoch-XXXX.pt / step-XXXXXX.pt）并追加 checkpoints.jsonl；项目创建或修改完成前应通过校验。</small>
       <p v-if="contractError" class="failure-box" role="alert" data-testid="project-contract-error">{{ contractError }}</p>
       <template v-if="projectContract">
         <div class="kv" style="margin-top: 8px">

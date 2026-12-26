@@ -365,6 +365,7 @@ def execute(
                 select(Experiment).where(Experiment.goal_id == goal.id)
                 .order_by(Experiment.serial.desc()).limit(limit)
             ).all()
+            from app.services.progress import progress_label
             data = {
                 "目标ID": goal.id,
                 "目标名称": goal.name,
@@ -377,7 +378,7 @@ def execute(
                         "指标": fmt_metrics(goal, e.metrics) if e.metrics else "",
                         "备注": clip_text(e.note or "", 120),
                         "工作区备注": clip_text(e.workspace_note or "", 300),
-                        "进度": f"{e.t}/{e.length}",
+                        "进度": progress_label(e),
                         "设备": e.device or "",
                         "槽位": e.slot,
                     }

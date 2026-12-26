@@ -692,8 +692,9 @@ class Checkpoint(Base):
     path = Column(String(500), nullable=False)
     size_mb = Column(Float, nullable=False, default=0.0)
     protected = Column(Boolean, default=True)
-    # 训练中按 epoch 产出的 checkpoint 评估结果：指标由平台在训练期间计算
+    # 训练中按 epoch 或 step 产出的 checkpoint 评估结果：指标由平台在训练期间计算
     epoch = Column(Integer, nullable=True)
+    step = Column(Integer, nullable=True)
     loss = Column(Float, nullable=True)
     metrics = Column(JSON, nullable=True)
     role = Column(String(20), nullable=True)  # metric_best | loss_best | other

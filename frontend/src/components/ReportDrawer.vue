@@ -247,8 +247,8 @@
                   <line :x1="PAD_L" :y1="CURVE_H - PAD_B" :x2="CURVE_W - PAD_R" :y2="CURVE_H - PAD_B" stroke="#d8e2ee" />
                   <text x="4" :y="PAD_T + 8" font-size="10" fill="#7a8aa0">{{ curveInfo(b).hi }}</text>
                   <text x="4" :y="CURVE_H - PAD_B" font-size="10" fill="#7a8aa0">{{ curveInfo(b).lo }}</text>
-                  <text :x="PAD_L" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0">epoch 1</text>
-                  <text :x="CURVE_W - PAD_R" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0" text-anchor="end">epoch {{ b.points.length }}</text>
+                  <text :x="PAD_L" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0">{{ curveAxisLabel(b, false) }}</text>
+                  <text :x="CURVE_W - PAD_R" :y="CURVE_H - 6" font-size="10" fill="#7a8aa0" text-anchor="end">{{ curveAxisLabel(b, true) }}</text>
                   <line v-if="curveInfo(b).targetY !== null" :x1="PAD_L" :x2="CURVE_W - PAD_R" :y1="curveInfo(b).targetY ?? 0" :y2="curveInfo(b).targetY ?? 0" stroke="#00a57d" stroke-dasharray="5 4" />
                   <text v-if="curveInfo(b).targetY !== null" :x="CURVE_W - PAD_R" :y="(curveInfo(b).targetY ?? 0) - 4" text-anchor="end" font-size="10" fill="#008568">目标 {{ b.target }}</text>
                   <polyline v-if="isSim" fill="none" stroke="#a9c0ea" stroke-width="1.6" stroke-dasharray="4 3" :points="curveInfo(b).trainPts" />
@@ -261,7 +261,7 @@
 
               <div v-else-if="b.type === 'progress'" class="progress-line">
                 <span class="bar"><span :style="{ width: b.value + '%' }" /></span>
-                <small>{{ b.stage }} · {{ b.value }}%</small>
+                <small>{{ b.stage }} · {{ b.value }}%<template v-if="b.note"> · {{ b.note }}</template></small>
               </div>
 
               <div v-else-if="b.type === 'failure'" class="failure-box">
@@ -662,6 +662,17 @@ function authorClass(author: string) {
 
 function authorLabel(author: string) {
   return author === 'coordinator' ? '◈ 协调者 Agent' : author === 'executor' ? '⚙ 执行者 Agent' : '◈ 协调者复核'
+}
+
+function curveAxisLabel(b: ReportBlock, end: boolean): string {
+  const unit = String(b?.x_unit || 'epoch')
+  const pts: any[] = Array.isArray(b?.points) ? b.points : []
+  if (!pts.length) return `${unit} ${end ? 0 : 1}`
+  const p = end ? pts[pts.length - 1] : pts[0]
+  const raw = p && typeof p === 'object' ? (p.x ?? p.epoch) : undefined
+  const n = Number(raw)
+  const value = Number.isFinite(n) ? Math.round(n * 100) / 100 : (end ? pts.length : 1)
+  return `${unit} ${value}`
 }
 
 function curveInfo(b: ReportBlock) {

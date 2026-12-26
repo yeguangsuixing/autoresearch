@@ -17,7 +17,7 @@
           <span class="tag gray">EXP-{{ data.experiment.serial }}</span>
           <span class="tag" :class="stateClass(data.experiment.state)">{{ data.experiment.state }}</span>
           <span class="tag gray">{{ sourceLabel }}</span>
-          <span class="muted">进度 {{ data.experiment.progress }}% · {{ data.experiment.device }} · 槽 {{ data.experiment.slot }}</span>
+          <span class="muted">进度 {{ data.experiment.progress_label || (data.experiment.progress + '%') }} · {{ data.experiment.device }} · 槽 {{ data.experiment.slot }}</span>
         </div>
 
         <h4>阶段时间轴</h4>
@@ -102,11 +102,11 @@
         <h4>Checkpoints</h4>
         <div class="tools" data-testid="exp-ops-checkpoints">
           <table v-if="data.checkpoints?.length">
-            <thead><tr><th>文件</th><th>Epoch</th><th>Loss</th><th>指标</th><th>角色</th></tr></thead>
+            <thead><tr><th>文件</th><th>进度</th><th>Loss</th><th>指标</th><th>角色</th></tr></thead>
             <tbody>
               <tr v-for="(c, i) in data.checkpoints" :key="i">
                 <td><code>{{ c.name || c.path }}</code></td>
-                <td>{{ c.epoch ?? '—' }}</td>
+                <td>{{ checkpointProgressText(c) }}</td>
                 <td>{{ c.loss !== null && c.loss !== undefined ? Number(c.loss).toFixed(4) : '—' }}</td>
                 <td class="wrap">{{ metricSummary(c.metrics) }}</td>
                 <td>
@@ -191,6 +191,12 @@ function testEvalStatusText(status: string | null | undefined): string {
   if (status === 'skipped') return '已跳过'
   if (status === 'error') return '评估失败'
   return '未评估'
+}
+
+function checkpointProgressText(c: any): string {
+  if (c && c.step !== null && c.step !== undefined) return `step ${c.step}`
+  if (c && c.epoch !== null && c.epoch !== undefined) return `epoch ${c.epoch}`
+  return '—'
 }
 
 function metricSummary(metrics: Record<string, number> | null | undefined): string {

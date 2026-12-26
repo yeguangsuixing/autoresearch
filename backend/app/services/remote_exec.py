@@ -45,6 +45,11 @@ METRIC_POINTS_LIMIT = 5000  # remote_metrics.points 最多保留的指标点数
 METRICS_TIMEOUT_SECONDS = 15.0  # 执行 orbit_metrics.py 的超时
 
 CHECKPOINT_GLOB = "epoch-*.pt"
+# 训练中 checkpoint 评估支持的命名模式：epoch 型 / step 型 / 通用 checkpoint 前缀
+EVAL_CHECKPOINT_GLOBS = (
+    "epoch-*.pt", "step-*.pt", "checkpoint-*.pt", "ckpt-*.pt",
+    "epoch-*.pth", "step-*.pth", "checkpoint-*.pth", "ckpt-*.pth",
+)
 CHECKPOINT_EVAL_SCRIPT = "orbit_eval.py"
 CHECKPOINT_EVAL_TIMEOUT_SECONDS = 600.0
 CHECKPOINT_SCAN_INTERVAL_SECONDS = 15.0
@@ -441,14 +446,17 @@ def parse_metric_lines(stdout: str) -> list[dict]:
         test_name = obj.get("test")
         if isinstance(test_name, str) and test_name.strip():
             point["test"] = test_name.strip()
-        for key in ("step", "epoch", "total_epochs"):
+        for key in ("step", "epoch", "total_epochs", "total_steps"):
             raw_num = obj.get(key)
             if not _finite_number(raw_num):
                 continue
-            if key in ("epoch", "total_epochs") or float(raw_num).is_integer():
+            if key in ("epoch", "total_epochs", "total_steps") or float(raw_num).is_integer():
                 point[key] = int(raw_num)
             else:
                 point[key] = float(raw_num)
+        raw_unit = obj.get("unit")
+        if isinstance(raw_unit, str) and raw_unit.strip().lower() in ("epoch", "step"):
+            point["unit"] = raw_unit.strip().lower()
         points.append(point)
     return points
 
@@ -498,7 +506,8 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
         points = points[-METRIC_POINTS_LIMIT:]
     series: dict[str, list] = {}
     for point in points:
-        item = {k: point[k] for k in ("step", "epoch", "total_epochs", "value", "test") if k in point}
+        item = {k: point[k] for k in
+                ("step", "epoch", "total_epochs", "total_steps", "value", "test", "unit") if k in point}
         item["name"] = point.get("name")
         series.setdefault(str(point.get("name")), []).append(item)
     exp.remote_metrics = {
@@ -513,12 +522,13 @@ def _apply_metrics(exp: Experiment, new_points: list[dict], now) -> None:
 
 def _checkpoint_scan_script(remote_dir: str) -> str:
     q = shlex.quote(remote_dir)
+    patterns = " ".join(EVAL_CHECKPOINT_GLOBS)
     return (
         f"cd {q} || exit 0\n"
-        f"for f in {CHECKPOINT_GLOB}; do\n"
+        f"for f in {patterns}; do\n"
         "  [ -f \"$f\" ] || continue\n"
         "  printf '%s %s\\n' \"$f\" \"$(wc -c < \"$f\" 2>/dev/null | tr -d '[:space:]')\"\n"
-        "done | sort | head -" + str(CHECKPOINT_MAX_EVAL) + "\n"
+        "done | sort -u | head -" + str(CHECKPOINT_MAX_EVAL) + "\n"
     )
 
 
@@ -531,7 +541,7 @@ def _list_checkpoints(target, remote_dir: str) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
     for raw in (res.stdout or "").splitlines():
         parts = raw.strip().split()
-        if len(parts) != 2 or not parts[0].endswith(".pt"):
+        if len(parts) != 2 or not parts[0].endswith((".pt", ".pth", ".ckpt")):
             continue
         try:
             out.append((parts[0], max(0, int(parts[1]))))
@@ -540,9 +550,10 @@ def _list_checkpoints(target, remote_dir: str) -> list[tuple[str, int]]:
     return out
 
 
-def _parse_eval_output(stdout: str) -> tuple[dict, int | None, float | None]:
+def _parse_eval_output(stdout: str) -> tuple[dict, int | None, float | None, int | None]:
     metrics: dict[str, float] = {}
     epoch = None
+    step = None
     loss = None
     for raw in (stdout or "").splitlines():
         line = raw.strip()
@@ -554,18 +565,22 @@ def _parse_eval_output(stdout: str) -> tuple[dict, int | None, float | None]:
             continue
         if not isinstance(obj, dict):
             continue
-        if epoch is None and isinstance(obj.get("epoch"), int):
+        if epoch is None and isinstance(obj.get("epoch"), int) and not isinstance(obj.get("epoch"), bool):
             epoch = obj["epoch"]
+        if step is None and isinstance(obj.get("step"), int) and not isinstance(obj.get("step"), bool):
+            step = obj["step"]
         if loss is None and isinstance(obj.get("loss"), (int, float)) and not isinstance(obj.get("loss"), bool):
             loss = float(obj["loss"])
         name = str(obj.get("name") or "").strip()
         value = obj.get("value")
         if name and isinstance(value, (int, float)) and not isinstance(value, bool):
             metrics[name] = float(value)
-    return metrics, epoch, loss
+    return metrics, epoch, loss, step
 
 
-def _eval_checkpoint(target, env: TrainingEnv, remote_dir: str, name: str) -> tuple[dict, int | None, float | None, bool]:
+def _eval_checkpoint(
+    target, env: TrainingEnv, remote_dir: str, name: str,
+) -> tuple[dict, int | None, float | None, int | None, bool]:
     activate = (getattr(env, "activate_cmd", None) or "").strip()
     prefix = f"{activate} && " if activate else ""
     command = (
@@ -576,13 +591,13 @@ def _eval_checkpoint(target, env: TrainingEnv, remote_dir: str, name: str) -> tu
         res = remote_ssh.run(target, command, timeout=CHECKPOINT_EVAL_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
         log.warning("评估 checkpoint 失败 %s/%s：%s", remote_dir, name, exc)
-        return {}, None, None, False
-    metrics, epoch, loss = _parse_eval_output(res.stdout)
+        return {}, None, None, None, False
+    metrics, epoch, loss, step = _parse_eval_output(res.stdout)
     if res.exit_code != 0 or not metrics:
         detail = (res.stderr or res.stdout or "").strip()[:200]
         log.warning("评估 checkpoint 失败 %s/%s（退出码 %s）：%s", remote_dir, name, res.exit_code, detail)
-        return metrics, epoch, loss, False
-    return metrics, epoch, loss, True
+        return metrics, epoch, loss, step, False
+    return metrics, epoch, loss, step, True
 
 
 def _test_env_of(session: Session, project: Project) -> TrainingEnv | None:
@@ -619,13 +634,13 @@ def _ensure_test_workspace(target, test_env: TrainingEnv, project: Project, goal
     return mirror, ""
 
 
-def _training_checkpoint_meta(target, remote_dir: str) -> dict[str, tuple[int | None, float | None]]:
-    """读取训练机 checkpoints.jsonl，作为测试环境评估结果里 epoch/loss 的兜底。"""
+def _training_checkpoint_meta(target, remote_dir: str) -> dict[str, dict]:
+    """读取训练机 checkpoints.jsonl，作为测试环境评估结果里 epoch/step/loss 的兜底。"""
     try:
         raw = remote_ssh.read_file(target, remote_dir.rstrip("/") + "/checkpoints.jsonl", max_bytes=512 * 1024)
     except Exception:  # noqa: BLE001
         return {}
-    meta: dict[str, tuple[int | None, float | None]] = {}
+    meta: dict[str, dict] = {}
     for line in (raw or b"").decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -640,11 +655,13 @@ def _training_checkpoint_meta(target, remote_dir: str) -> dict[str, tuple[int | 
         if not name:
             continue
         epoch = obj.get("epoch")
+        step = obj.get("step")
         loss = obj.get("loss")
-        meta[name] = (
-            int(epoch) if isinstance(epoch, int) else None,
-            float(loss) if isinstance(loss, (int, float)) and not isinstance(loss, bool) else None,
-        )
+        meta[name] = {
+            "epoch": int(epoch) if isinstance(epoch, int) and not isinstance(epoch, bool) else None,
+            "step": int(step) if isinstance(step, int) and not isinstance(step, bool) else None,
+            "loss": float(loss) if isinstance(loss, (int, float)) and not isinstance(loss, bool) else None,
+        }
     return meta
 
 
@@ -691,18 +708,21 @@ def _sync_checkpoints(session: Session, goal: Goal, exp: Experiment, target, env
                 tried.add(name)
                 log.warning("checkpoint 未同步到测试环境 %s/%s，跳过评估", mirror, name)
             continue
-        metrics, epoch, loss, ok = _eval_checkpoint(test_target, test_env, mirror, name)
-        if epoch is None or loss is None:
-            meta_epoch, meta_loss = meta.get(name, (None, None))
-            epoch = epoch if epoch is not None else meta_epoch
-            loss = loss if loss is not None else meta_loss
+        metrics, epoch, loss, step, ok = _eval_checkpoint(test_target, test_env, mirror, name)
+        meta_info = meta.get(name) if isinstance(meta.get(name), dict) else {}
+        if epoch is None:
+            epoch = meta_info.get("epoch")
+        if step is None:
+            step = meta_info.get("step")
+        if loss is None:
+            loss = meta_info.get("loss")
         tried.add(name)
         if not ok:
             continue
         session.add(Checkpoint(
             firm_id=goal.firm_id, experiment_id=exp.id, path=path,
             size_mb=round(size / (1024 * 1024), 3), protected=False,
-            epoch=epoch, loss=loss, metrics=metrics, role="other", evaluated_at=utcnow(),
+            epoch=epoch, step=step, loss=loss, metrics=metrics, role="other", evaluated_at=utcnow(),
         ))
         created += 1
         if created >= limit:
@@ -741,7 +761,7 @@ def _evaluate_on_test_env(session: Session, goal: Goal, exp: Experiment, project
         res = remote_ssh.run(target, command, timeout=TEST_EVAL_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": f"测试环境评估异常：{exc}"}
-    metrics, _epoch, _loss = _parse_eval_output(res.stdout)
+    metrics, _epoch, _loss, _step = _parse_eval_output(res.stdout)
     if res.exit_code != 0 or not metrics:
         detail = (res.stderr or res.stdout or "").strip()[:200]
         return {"status": "error", "error": f"测试环境评估失败：{detail}"}
@@ -881,18 +901,35 @@ def _exit_metrics(project: Project, goal: Goal, exp: Experiment) -> tuple[list[f
 
 
 def _update_progress(exp: Experiment, new_points: list[dict], all_points: list[dict]) -> None:
+    """按 epoch/total_epochs 或 step/total_steps 更新归一化进度（0-100）及原始单位进度。"""
     for source in (list(reversed(new_points or [])), list(reversed(all_points or []))):
         for point in source:
-            epoch = point.get("epoch")
-            total = point.get("total_epochs")
-            if not _finite_number(epoch) or not _finite_number(total):
-                continue
-            if float(total) <= 0 or float(epoch) < 0:
-                continue
-            pct = int(round(100.0 * float(epoch) / float(total)))
-            exp.length = 100
-            exp.t = max(1, min(99, pct))
-            return
+            point_unit = str(point.get("unit") or "").strip().lower()
+            candidates: list[tuple[str, object, object]] = []
+            if point_unit == "step":
+                candidates.append(("step", point.get("step"), point.get("total_steps")))
+            elif point_unit == "epoch":
+                candidates.append(("epoch", point.get("epoch"), point.get("total_epochs")))
+            else:
+                candidates.append(("epoch", point.get("epoch"), point.get("total_epochs")))
+                candidates.append(("step", point.get("step"), point.get("total_steps")))
+            for unit, current, total in candidates:
+                if not _finite_number(current) or not _finite_number(total):
+                    continue
+                if float(total) <= 0 or float(current) < 0:
+                    continue
+                pct = int(round(100.0 * float(current) / float(total)))
+                exp.length = 100
+                exp.t = max(1, min(99, pct))
+                metrics = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+                metrics["progress"] = {
+                    "unit": unit,
+                    "value": int(current) if float(current).is_integer() else float(current),
+                    "total": int(total) if float(total).is_integer() else float(total),
+                    "percent": pct,
+                }
+                exp.remote_metrics = metrics
+                return
 
 
 def _collect_metrics(target, env: TrainingEnv, remote_dir: str) -> tuple[list[dict], bool]:

@@ -23,6 +23,7 @@ from app.services import (
 )
 from app.services.contract import project_contract_blocker
 from app.services.locks import with_goal_lock
+from app.services.progress import progress_info
 from app.services.sim import (
     dispatch_backoff_state,
     dispatch_blockers,
@@ -437,10 +438,17 @@ def _query(db, goal, name, args):
                 for e in reversed(events)]
     if before:
         query = query.where(Experiment.serial < before)
-    return [{"serial": e.serial, "state": e.state, "progress": [e.t, e.length],
-             "result": e.result, "metrics": dict(zip(metric_names(goal), e.metrics or [])),
-             "note": (e.note or "")[:200]}
-            for e in db.scalars(query.order_by(Experiment.serial.desc()).limit(12))]
+    out = []
+    for e in db.scalars(query.order_by(Experiment.serial.desc()).limit(12)):
+        info = progress_info(e)
+        out.append({
+            "serial": e.serial, "state": e.state, "progress": [e.t, e.length],
+            "progress_unit": info["unit"], "progress_percent": info["percent"],
+            "progress_label": info["label"],
+            "result": e.result, "metrics": dict(zip(metric_names(goal), e.metrics or [])),
+            "note": (e.note or "")[:200],
+        })
+    return out
 
 
 STOP_VERBS = ("停止", "停掉", "停了", "中断", "终止", "停下")

@@ -191,3 +191,37 @@ describe('ExperimentOpsDialog 工作目录模式', () => {
     expect(box.text()).toContain('该实验创建较早')
   })
 })
+
+
+describe('ExperimentOpsDialog step checkpoint', () => {
+  it('checkpoint 展示 step 进度且表头为通用进度', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      ...OPS,
+      experiment: {
+        ...OPS.experiment,
+        progress_unit: 'step',
+        progress_label: 'step 500/5000（10%）',
+      },
+      checkpoints: [
+        {
+          path: '/r/exp-1/step-000500.pt', name: 'step-000500.pt', size_mb: 1,
+          epoch: null, step: 500, loss: 0.5, role: 'other',
+          metrics: { '准确率 %': 92.0 }, protected: true, evaluated_at: null,
+        },
+      ],
+    } as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    const box = wrapper.find('[data-testid="exp-ops-checkpoints"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('进度')
+    expect(box.text()).toContain('step-000500.pt')
+    expect(box.text()).toContain('step 500')
+    expect(wrapper.text()).toContain('step 500/5000（10%）')
+  })
+})

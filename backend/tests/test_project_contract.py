@@ -522,3 +522,31 @@ def test_confirm_modify_writes_new_contract_or_clears_stale(client, h_admin1, ap
     confirm_project(client, h_admin1, md2["id"])
     with app.state.session_factory() as db:
         assert db.get(Project, pid).contract is None
+
+def test_validate_contract_accepts_step_checkpoint_entry(client, h_admin1, app, monkeypatch):
+    """step 型训练工程：保存 step-XXXXXX.pt 并写 checkpoints.jsonl 也能通过训练契约。"""
+    env = _create_env(client, h_admin1, payload=dict(ENV_PAYLOAD, name="step 契约训练机"))
+    project = create_project(client, h_admin1, name="step 契约项目")
+    pid = project["id"]
+    _bind(client, h_admin1, pid, env["id"])
+    step_train = (
+        "import json, torch\n"
+        "for step in range(0, 1000, 100):\n"
+        "    torch.save({'step': step}, f'step-{step:06d}.pt')\n"
+        "    with open('checkpoints.jsonl', 'a') as f:\n"
+        "        f.write(json.dumps({'file': f'step-{step:06d}.pt', 'step': step, 'loss': 0.1}) + '\\n')\n"
+    )
+    tree = {
+        "/data/ref-project": {
+            **GOOD_TREE["/data/ref-project"],
+            "train.py": step_train,
+        }
+    }
+    _install_remote(monkeypatch, tree)
+    r = client.post(f"/api/v1/projects/{pid}/contract/validate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True, body
+    checks = _checks(body)
+    assert checks["train_entry"]["ok"] is True
+    assert "train.py" in checks["train_entry"]["detail"]
