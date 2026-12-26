@@ -194,13 +194,16 @@ describe('AgentSettings 压缩默认值', () => {
   })
 })
 describe('AgentSettings 操作区不再有「更多」折叠菜单', () => {
-  it('配置页直接展示「使用演示配置」，没有「更多」入口', async () => {
+  it('配置页没有「更多」入口，也没有「使用演示配置」按钮', async () => {
     const wrapper = await mountReady()
     expect(wrapper.text()).not.toContain('更多 ⋯')
+    expect(wrapper.text()).not.toContain('使用演示配置')
     expect(wrapper.find('[data-testid="settings-more-actions"]').exists()).toBe(false)
-    const demo = wrapper.find('[data-testid="demo-config"]')
-    expect(demo.exists()).toBe(true)
-    expect(demo.text()).toContain('使用演示配置')
+    expect(wrapper.find('[data-testid="demo-config"]').exists()).toBe(false)
+    // 底部只留取消与保存
+    const actions = wrapper.find('.dialog-actions')
+    expect(actions.text()).toContain('取消')
+    expect(actions.text()).toContain('保存配置')
     // 进入场景 Prompt 用顶部页签
     expect(wrapper.find('[data-testid="settings-tab-prompts"]').text()).toContain('场景 Prompt')
   })
@@ -217,10 +220,11 @@ describe('AgentSettings 操作区不再有「更多」折叠菜单', () => {
     expect(wrapper.find('[data-testid="preview-role"]').text()).toContain('预览拼装')
   })
 
-  it('API Key 占位提示指向「使用演示配置」而不再提「更多」', async () => {
+  it('API Key 占位提示不再指向已移除的演示配置', async () => {
     const wrapper = await mountReady(state({ has_api_key: false }))
     const token = wrapper.find('#token')
-    expect(token.attributes('placeholder')).toContain('使用演示配置')
-    expect(token.attributes('placeholder')).not.toContain('「更多」')
+    expect(token.attributes('placeholder')).toContain('首次配置必填')
+    expect(token.attributes('placeholder')).not.toContain('演示配置')
+    expect(token.attributes('placeholder')).not.toContain('更多')
   })
 })
