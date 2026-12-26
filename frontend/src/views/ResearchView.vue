@@ -496,28 +496,6 @@
             />
           </div>
           <aside class="graph-side">
-            <div class="cond-overview" data-testid="graph-condition-overview">
-              <div class="row cond-overview-head">
-                <b>◈ 目标条件达成概览</b>
-                <small class="muted">节点右上角 k/n 表示目标条件满足数</small>
-              </div>
-              <div v-if="graphConditionRows.length" class="cond-overview-list">
-                <div
-                  v-for="(r, i) in graphConditionRows"
-                  :key="r.id || i"
-                  class="cond-chip"
-                  :class="conditionChipClass(r)"
-                  :data-testid="`graph-condition-chip-${i}`"
-                  :title="condText(r)"
-                >
-                  <b>{{ condText(r) }}</b>
-                  <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
-                  <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
-                  <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
-                </div>
-              </div>
-              <small v-else class="muted">本目标未设置按测试集条件</small>
-            </div>
             <div v-if="goal.live.length" class="livechips graph-side-live">
               <div v-for="x in goal.live" :key="x.id" class="chip" :data-testid="'live-chip-' + x.id" @click="openReport(x.id)">
                 <b>EXP-{{ x.serial }} · Agent {{ x.slot }}</b> {{ x.kind_name }}
@@ -1942,28 +1920,6 @@ const condOverviewSummary = computed(() => {
   return `已满足 ${satisfiedConditionCount.value}/${rows.length} 条件 · ${baseline}`
 })
 
-/** 图谱 tab 的目标条件概览：优先使用图谱接口的 condition_overview，缺省时回退目标条件核对结果 */
-const graphConditionRows = computed<any[]>(() => {
-  const g: any = graph.value
-  const overview: any[] = Array.isArray(g?.condition_overview) ? g.condition_overview : []
-  if (overview.length) {
-    return overview.map((c: any) => {
-      const raw = c.best_actual
-      const actual = raw === null || raw === undefined || Number.isNaN(Number(raw)) ? null : Number(raw)
-      const missing = actual === null
-      return {
-        ...c,
-        text: c.text || '',
-        actual,
-        missing,
-        satisfied: !missing && !!c.satisfied,
-        best_serial: c.best_serial ?? null,
-      }
-    })
-  }
-  return conditionRows.value
-})
-
 const testMetricRows = computed(() =>
   Object.entries(bestTestMetrics.value).map(([test, values]) => ({ test, values: values || {} })),
 )
@@ -1990,7 +1946,7 @@ const selectedNodeConditions = computed<any[]>(() => {
 })
 
 const showConditionDetail = computed(
-  () => conditionRows.value.length > 0 || testMetricRows.value.length > 0 || graphConditionRows.value.length > 0,
+  () => conditionRows.value.length > 0 || testMetricRows.value.length > 0,
 )
 
 function liveCond(x: any): { passed: number; total: number; all: boolean } | null {
