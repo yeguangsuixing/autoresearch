@@ -201,7 +201,8 @@ def test_normalize_strategy_mapping_filter_and_truncate():
     }
     res = rd.normalize_strategy(data, project, goals)
     assert len(res["summary"]) == 300 and len(res["diagnosis"]) == 500
-    assert len(res["hypotheses"]) == 6 and len(res["next_steps"]) == 5
+    # 假设单一事实源：战略不再保存 hypotheses（输入里的也丢弃），next_steps 截断保留
+    assert "hypotheses" not in res and len(res["next_steps"]) == 5
     assert [g["goal_id"] for g in res["goals"]] == [1, 2]
     g1, g2 = res["goals"]
     assert len(g1["assessment"]) == 400 and len(g1["focus"]) == 200
@@ -407,7 +408,9 @@ def test_generate_strategy_api_versions_and_errors(client, app, h_admin1, h_admi
     assert latest["project_id"] == pid and latest["goal_id"] == gid and latest["model"] == "director-model"
     assert latest["provider"] == "api.example.invalid"
     assert latest["summary"].startswith("项目整体稳步推进")
-    assert latest["diagnosis"] and latest["hypotheses"] and latest["next_steps"]
+    assert latest["diagnosis"] and latest["next_steps"]
+    # 新生成的战略不再带 hypotheses 自由文本（假设统一记在目标假设账本），历史字段兼容为空列表
+    assert latest["hypotheses"] == []
     assert latest["goals"][0]["goal_id"] == gid
     assert latest["goals"][0]["ideas"][0]["kind"] == 2
     assert "prompt" not in latest and "response" not in latest and "legacy" not in latest
@@ -526,7 +529,8 @@ def test_coordinator_tools_plan_and_strategy_are_separate(app, client, h_admin1,
         assert ok and payload["exists"] is True and payload["run_id"] == run_id
         assert payload["summary"] == "先验证几何增强"
         assert payload["ideas"][0]["title"] == "几何增强"
-        assert payload["hypotheses"] == ["随机裁剪可提升泛化"]
+        # 计划不再保存/返回 hypotheses 自由文本（旧调用方传入也会被忽略），假设统一记在假设账本
+        assert "hypotheses" not in payload and "hypotheses" not in latest.result
         assert payload["updated_at"]
 
     _add_strategy(app, p, [gid], focus="聚焦学习率衰减", avoid=["批归一化（无效）"])
@@ -621,7 +625,10 @@ def test_coordinator_context_includes_research_strategy(app, client, h_admin1):
         assert strat["来源"].startswith("模型训练专家战略") and strat["版本"] == 1
         assert strat["模型"] == "director-model" and strat["时间"]
         assert strat["项目摘要"] == "战略摘要甲" and strat["项目诊断"] == "战略诊断乙"
-        assert strat["跨实验假设"] == ["跨实验假设甲"]
+        # 假设单一事实源：战略里的旧 hypotheses 不再注入上下文，由 hypotheses_overview 假设账本提供
+        assert "跨实验假设" not in strat
+        assert "跨实验假设甲" not in json.dumps(ctx, ensure_ascii=False)
+        assert ctx["hypotheses_overview"].startswith("【假设账本】")
         assert strat["本目标现状"] == "目标现状" and strat["下一阶段聚焦"] == "下一阶段聚焦丙"
         assert strat["候选方向"][0]["标题"] == "学习率衰减"
         assert strat["候选方向"][0]["改动"] == "加入余弦退火调度"

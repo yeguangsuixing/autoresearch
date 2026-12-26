@@ -52,7 +52,8 @@ GOAL_DIRECTOR_SYSTEM_RULE = (
     "给出建议前必须先阅读该目标的「历史实验总结」「方向台账」与「停滞检测」："
     "结合训练指标与日志诊断训练问题（如发散、振荡、过拟合、欠拟合、数据泄漏等），"
     "避免重复已经验证无效的改动或方向；停滞或重复实验时明确给出诊断，并优先建议与近期方向不同的探索。\n"
-    "summary、diagnosis、hypotheses、next_steps 都必须只针对该目标；其他目标仅作简要参考（不输出它们的战略）。\n"
+    "summary、diagnosis、next_steps 与 goals 都必须只针对该目标；其他目标仅作简要参考（不输出它们的战略）。\n"
+    "研究假设不写进研究战略：假设与结论统一由目标的假设账本维护（上下文「假设账本」），战略 idea 的 hypothesis 只填账本 code（如 H2）或留空。\n"
     "该目标给出的 ideas 必须是可在真实训练工程中落地的唯一实验改动（具体、可执行，"
     "尽量单变量、相对基线可比较，并写明风险与回退），"
     "direction 必须从该项目的可选方向中选择；没有把握的方向不要凑数。\n"
@@ -62,14 +63,13 @@ GOAL_STRATEGY_SCHEMA_HINT = """请以项目模型训练专家身份，只针对�
 {
   "summary": "该目标研究战略总判断（不超过 300 字，只针对该目标）",
   "diagnosis": "该目标的停滞、重复、局部最优等诊断（不超过 500 字）",
-  "hypotheses": ["针对该目标的高层假设，最多 6 条"],
   "goals": [
     {
       "goal_id": {goal_id},
       "assessment": "该目标现状与问题（不超过 400 字）",
       "focus": "下一阶段聚焦（不超过 200 字）",
       "ideas": [
-        {"title": "方向名（不超过 40 字）", "direction": "从可选方向中选一个", "change": "唯一实验改动（具体、可执行）", "hypothesis": "可检验假设", "rationale": "依据（引用上面的实验或方向台账）", "risk": "风险与回退"}
+        {"title": "方向名（不超过 40 字）", "direction": "从可选方向中选一个", "change": "唯一实验改动（具体、可执行）", "hypothesis": "可选：引用的假设账本 code（如 H2）；不填表示新想法，由协调者登记到假设账本", "rationale": "依据（引用上面的实验或方向台账）", "risk": "风险与回退"}
       ],
       "avoid": ["已验证无效或应避免的改动/方向"],
       "next_steps": ["该目标后续动作"]
@@ -79,7 +79,9 @@ GOAL_STRATEGY_SCHEMA_HINT = """请以项目模型训练专家身份，只针对�
 }
 要求：goals 只能包含目标 {goal_id} 这一个条目（不要编造其他 goal_id）；
 该目标的 ideas 最多 8 条（可以为空）；每条 idea 的 change 应为单变量、具体可执行的训练改动，
-rationale 需引用真实实验或方向台账作为证据；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
+rationale 需引用真实实验或方向台账作为证据；每条 idea 的 direction 必须从以下列表中选择：{directions}。
+研究假设不写进战略：可检验假设与结论统一以该目标的假设账本为准（上下文「假设账本」，由协调者用 add_hypothesis 登记）；
+每条 idea 的 hypothesis 只能填账本中已有的 code（如 H2）或留空，不要写假设自由文本。"""
 
 
 def direction_ledger(db: Session, goal: Goal) -> list[dict]:
@@ -315,7 +317,6 @@ def _prev_strategy_digest(db: Session, project_id: int, goal_id: int) -> dict | 
         "时间": local_str(row.created_at) or "",
         "摘要": str(res.get("summary") or "")[:300],
         "诊断": str(res.get("diagnosis") or "")[:500],
-        "假设": [str(h)[:200] for h in (res.get("hypotheses") or [])[:6]],
         "各目标聚焦": [
             {
                 "goal_id": g.get("goal_id"),
@@ -378,7 +379,9 @@ def _goal_strategy_context(
     *,
     summary_tokens: int | None = None,
 ) -> dict:
-    """目标级模型训练专家上下文：项目基本信息 + 目标完整上下文 + 兄弟目标简要列表 + 该目标上一版战略摘要。"""
+    """目标级模型训练专家上下文：项目基本信息 + 目标完整上下文 + 兄弟目标简要列表 + 该目标假设账本 + 上版战略摘要。"""
+    from app.services import coordinator_tools
+
     goals = _project_goals(db, project)
     domain = project.domain
     directions = list(IDEAS[domain]) if isinstance(domain, int) and 0 <= domain < len(IDEAS) else list(IDEAS[2])
@@ -398,6 +401,8 @@ def _goal_strategy_context(
             {"目标ID": g.id, "名称": g.name, "状态": g.state}
             for g in goals if g.id != goal.id
         ],
+        "假设账本": coordinator_tools.compact_hypotheses_text(db, goal),
+        "假设账本说明": "本目标研究假设账本：假设与结论一律以此为准；战略的 idea.hypothesis 只填账本 code（如 H2）或留空，不要写假设自由文本。",
         "上一版战略摘要": _prev_strategy_digest(db, project.id, goal.id),
     }
 
@@ -510,7 +515,6 @@ def normalize_strategy(data, project, goals) -> dict:
     known_ids = {int(getattr(g, "id", g)) for g in (goals or [])}
     summary = str(data.get("summary") or "").strip()[:300]
     diagnosis = str(data.get("diagnosis") or "").strip()[:500]
-    hypotheses = _str_list(data.get("hypotheses"), limit=6, max_len=300)
     out_goals: list[dict] = []
     seen: set[int] = set()
     raw_goals = data.get("goals")
@@ -556,7 +560,6 @@ def normalize_strategy(data, project, goals) -> dict:
     return {
         "summary": summary,
         "diagnosis": diagnosis,
-        "hypotheses": hypotheses,
         "goals": out_goals,
         "next_steps": next_steps,
     }
@@ -678,7 +681,7 @@ def generate_strategy(
     return {"ok": True, "goal_id": goal.id, "strategy": strategy_dto(row), "version": row.version}
 
 
-STRATEGY_PATCH_FIELDS = ("summary", "diagnosis", "hypotheses", "goals", "next_steps")
+STRATEGY_PATCH_FIELDS = ("summary", "diagnosis", "goals", "next_steps")
 STRATEGY_GOAL_PATCH_FIELDS = ("assessment", "focus", "ideas", "avoid", "next_steps")
 
 
@@ -699,7 +702,9 @@ def merge_strategy_patch(
 ) -> dict:
     """以该目标最新 ok 战略为基线合并 patch，再交给 normalize_strategy 规范化。
 
-    patch 顶层可选字段 summary / diagnosis / hypotheses / goals / next_steps，未提供的沿用该目标最新战略。
+    patch 顶层可选字段 summary / diagnosis / goals / next_steps，未提供的沿用该目标最新战略。
+    旧字段 hypotheses 已废弃：传入会被忽略（不写入、不报错），假设统一记在目标假设账本；
+    旧战略数据里已有的 hypotheses 也不再合并进新版本（读取旧战略时仍兼容展示）。
     goals 中条目按 assessment / focus / ideas / avoid / next_steps 字段合并：
     patch 中出现的字段覆盖（ideas 整体替换该目标的候选思路），未出现的沿用旧值。
     patch.goals 只能包含目标 goal_id；无历史战略且 patch 未提供该目标条目时报错。
@@ -707,12 +712,13 @@ def merge_strategy_patch(
     goal_id = _require_goal_id(goal_id)
     if not isinstance(patch, dict):
         raise ValueError("战略内容必须是 JSON 对象")
+    # 假设单一事实源：战略不再写入 hypotheses 自由文本（旧调用方/旧提示词仍传时忽略）
+    patch = {k: v for k, v in patch.items() if k != "hypotheses"}
     unknown = set(patch) - set(STRATEGY_PATCH_FIELDS)
     if unknown:
         raise ValueError("未知字段：" + "、".join(sorted(str(k) for k in unknown)))
-    for field in ("hypotheses", "next_steps"):
-        if field in patch and not isinstance(patch[field], list):
-            raise ValueError(f"{field} 必须是数组")
+    if "next_steps" in patch and not isinstance(patch["next_steps"], list):
+        raise ValueError("next_steps 必须是数组")
     known_ids = {int(getattr(g, "id", g)) for g in (goals or [])}
     if goal_id not in known_ids:
         raise ValueError(f"目标 {goal_id} 不属于当前项目")
@@ -771,7 +777,6 @@ def merge_strategy_patch(
     merged = {
         "summary": patch["summary"] if "summary" in patch else base.get("summary", ""),
         "diagnosis": patch["diagnosis"] if "diagnosis" in patch else base.get("diagnosis", ""),
-        "hypotheses": patch["hypotheses"] if "hypotheses" in patch else base.get("hypotheses", []),
         "goals": base_goals,
         "next_steps": patch["next_steps"] if "next_steps" in patch else base.get("next_steps", []),
     }
@@ -982,6 +987,7 @@ def strategy_dto(row: ProjectStrategy) -> dict:
         "model": row.model,
         "summary": res.get("summary") or "",
         "diagnosis": res.get("diagnosis") or "",
+        # 旧战略数据兼容：历史版本库里可能仍带 hypotheses，读取时原样返回（新版本不再写入）
         "hypotheses": res.get("hypotheses") or [],
         "goals": res.get("goals") or [],
         "next_steps": res.get("next_steps") or [],
@@ -1007,7 +1013,7 @@ def strategy_for_goal(db: Session, goal_id: int) -> dict | None:
         "created_at": local_str(row.created_at) or "",
         "summary": res.get("summary") or "",
         "diagnosis": res.get("diagnosis") or "",
-        "hypotheses": res.get("hypotheses") or [],
+        # 假设单一事实源：不再返回战略里的 hypotheses（旧数据读取也不崩，字段直接省略；假设由假设账本提供）
         "goal": goal_entry,
         "next_steps": res.get("next_steps") or [],
         "goal_id": goal.id,
