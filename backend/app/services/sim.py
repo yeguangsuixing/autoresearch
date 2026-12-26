@@ -1539,7 +1539,8 @@ def _dispatch_context(goal: Goal, exps: list[Experiment]) -> Goal:
     events = coordinator_events(exps, limit=12)
     k = goal_gpu_count(goal)
     conc_text = (
-        f"槽位 {goal.n} 个，每实验 {k} GPU，最多 {goal_effective_concurrency(goal)} 组并发"
+        f"槽位 {goal.n} 个，每实验默认/上限 {k} GPU（start_experiment 可用 gpu_count 请求 1–{k}），"
+        f"默认最多 {goal_effective_concurrency(goal)} 组并发"
         if k > 1 else f"并发 {goal.n}"
     )
     events.insert(0, {"text": f"目标状态：{goal.state}，{conc_text}，冻结 {goal.held or []}，最近动态：{(goal.log or [])[:4]}"})
@@ -1615,16 +1616,14 @@ def _direction_hint(session: Session, goal: Goal) -> str:
     )
 
 
-def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
-    """返回“为什么现在派发不出去”的具体原因；空列表表示没有已知阻塞。"""
+def dispatch_blockers(session: Session, goal: Goal, settings=None, gpu_count: int | None = None) -> list[str]:
+    """返回“为什么现在派发不出去”的具体原因；空列表表示没有已知阻塞。gpu_count 为本实验请求的 GPU 数。"""
     project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
     live = [e for e in exps if e.state == "running"]
-    k = goal_gpu_count(goal)
-    limit = goal_effective_concurrency(goal)
+    k = int(gpu_count) if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and gpu_count > 0 else goal_gpu_count(goal)
     env = session.get(TrainingEnv, project.env_id) if project and project.env_id else None
-    if env is not None and isinstance(env.max_parallel, int) and env.max_parallel > 0:
-        limit = min(limit, env.max_parallel)
+    limit = dispatch_limit(goal, env is not None, env)
     reasons: list[str] = []
     contract_blocker = project_contract_blocker(project)
     if contract_blocker:
@@ -1637,7 +1636,7 @@ def dispatch_blockers(session: Session, goal: Goal, settings=None) -> list[str]:
     if len(live) >= limit:
         limit_text = f"（运行中 {len(live)} / 上限 {limit} 组，每实验 {k} GPU）" if k > 1 else f"（运行中 {len(live)} / 上限 {limit}）"
         reasons.append(f"并发已满{limit_text}")
-    if dispatch_slot_group(goal, live) is None:
+    if dispatch_slot_group(goal, live, gpu_count=k) is None:
         held = sorted(goal.held or [])
         if k > 1:
             used = occupied_slots(live, goal.held)
@@ -1738,6 +1737,17 @@ def experiment_device_text(exp) -> str:
     return " + ".join(experiment_devices(exp)) or "CPU"
 
 
+def experiment_gpu_count(exp) -> int:
+    """实验实际占用 GPU 数（优先设备组中的 GPU 标签数，其次 gpu_count 字段）。"""
+    gpus = [d for d in experiment_devices(exp) if str(d).upper().startswith("GPU")]
+    if gpus:
+        return len(gpus)
+    raw = getattr(exp, "gpu_count", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 0
+
+
 def occupied_slots(live: list[Experiment], held=None) -> set[int]:
     used: set[int] = set()
     for h in held or []:
@@ -1761,13 +1771,18 @@ def goal_effective_concurrency(goal) -> int:
 
 def dispatch_limit(goal: Goal, real: bool, real_env) -> int:
     """本次可同时在途的实验数：目标并发，真实模式再受远端环境 max_parallel 限制。"""
-    limit = goal_effective_concurrency(goal)
+    if goal_gpu_count(goal) > 1:
+        # 多 GPU 目标允许实验级 gpu_count 动态请求（1..默认 K），并发上限按槽位总数控制，
+        # 具体能否派发由 dispatch_slot_group 按实际空闲 GPU 组判断；max_parallel 仍限制实验数。
+        limit = int(goal.n or 0)
+    else:
+        limit = goal_effective_concurrency(goal)
     if real and isinstance(getattr(real_env, "max_parallel", None), int) and real_env.max_parallel > 0:
         limit = min(limit, real_env.max_parallel)
     return limit
 
 
-def dispatch_slot_group(goal: Goal, live: list[Experiment]) -> dict | None:
+def dispatch_slot_group(goal: Goal, live: list[Experiment], gpu_count: int | None = None) -> dict | None:
     """按在途实验与冻结槽位选择下一组空闲槽位；返回 {slot, slots, devices}，无可用返回 None。
 
     - 每实验 GPU 数 K=1：保持原单槽位模型（CPU/GPU 均可，同一 GPU 允许多槽位）。
@@ -1778,7 +1793,7 @@ def dispatch_slot_group(goal: Goal, live: list[Experiment]) -> dict | None:
     n = int(goal.n or 0)
     if n < 1:
         return None
-    k = goal_gpu_count(goal)
+    k = int(gpu_count) if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and gpu_count > 0 else goal_gpu_count(goal)
     slots = list(goal.slots or [])
     if k <= 1:
         for idx in range(1, n + 1):
@@ -1809,15 +1824,15 @@ def dispatch_slot_group(goal: Goal, live: list[Experiment]) -> dict | None:
     return None
 
 
-def dispatch_slot(goal: Goal, live: list[Experiment]) -> int | None:
+def dispatch_slot(goal: Goal, live: list[Experiment], gpu_count: int | None = None) -> int | None:
     """兼容入口：返回下一组槽位中的首个槽位序号；没有空闲槽位时返回 None。"""
-    picked = dispatch_slot_group(goal, live)
+    picked = dispatch_slot_group(goal, live, gpu_count=gpu_count)
     return int(picked["slot"]) if picked else None
 
 
 def create_experiment_row(session: Session, goal: Goal, project: Project | None = None, *, idea,
                           slot: int | None = None, slots: list[int] | None = None,
-                          devices: list[str] | None = None,
+                          devices: list[str] | None = None, gpu_count: int | None = None,
                           serial: int | None = None, real: bool = False, real_env=None,
                           exps: list[Experiment] | None = None, repeat_leader=None,
                           repeat_members=None) -> Experiment:
@@ -1842,6 +1857,10 @@ def create_experiment_row(session: Session, goal: Goal, project: Project | None 
             str(pool[idx - 1]) if idx - 1 < len(pool) else "CPU" for idx in chosen_slots
         ]
     device = chosen_devices[0]
+    chosen_gpu_count = (
+        int(gpu_count) if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and gpu_count >= 0
+        else len([d for d in chosen_devices if str(d).upper().startswith("GPU")])
+    )
     parent = next((e for e in exps if e.serial == goal.top), None)
     # 真实远端当前不继承 checkpoint：真实模式 warm 必须为 False（只有确实完成真实 checkpoint 继承才可为 True）
     is_warm = False if real else bool(
@@ -1863,6 +1882,7 @@ def create_experiment_row(session: Session, goal: Goal, project: Project | None 
     exp = Experiment(
         firm_id=goal.firm_id, goal_id=goal.id, serial=serial, kind=kind, parent=goal.top,
         refs_list=[], slot=slot, device=device, slot_indices=chosen_slots, devices=chosen_devices,
+        gpu_count=chosen_gpu_count,
         dataset=json.loads(json.dumps(goal.dataset)),
         tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
         state="running", t=0, length=(100 if real else length),
@@ -2068,7 +2088,8 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
         if goal.state != "研究中" or any(s in (goal.held or []) for s in slots_now) or controls.pending_action(goal.id) in ("pause", "terminate"):
             break
         exp = create_experiment_row(
-            session, goal, project, idea=idea, slots=slots_now, devices=devices_now, serial=serial, real=real,
+            session, goal, project, idea=idea, slots=slots_now, devices=devices_now,
+            gpu_count=goal_gpu_count(goal), serial=serial, real=real,
             real_env=real_env, exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
         )
         kind = exp.kind
@@ -3701,7 +3722,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "parent": exp.parent, "parent_id": by_serial.get(exp.parent).id if exp.parent in by_serial else None,
         "refs": exp.refs_list or [], "slot": exp.slot, "device": exp.device,
         "slot_indices": experiment_slot_indices(exp), "devices": experiment_devices(exp),
-        "gpu_count": len([d for d in experiment_devices(exp) if str(d).upper().startswith("GPU ")]),
+        "gpu_count": experiment_gpu_count(exp),
         "state": exp.state, "result": exp.result, "live": live,
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
         "progress_unit": pinfo["unit"], "progress_label": pinfo["label"],

@@ -1,12 +1,14 @@
 """一个实验占用多个 GPU：目标配置、槽位组预留、启动命令与 GPU 环境注入。"""
+import json
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
-from app.models import CoordinatorNotice, Experiment, Goal
-from app.services import remote_exec, sim
+from app.models import CoordinatorNotice, Experiment, Goal, User
+from app.services import coordinator_tools, remote_exec, sim
 from tests.conftest import create_project
+from tests.test_coordinator_stop import _me
 
 
 def _gpu_goal(client, headers, *, name="多 GPU 目标", slots=("GPU 0", "GPU 1", "GPU 2", "GPU 3"), k=2):
@@ -180,3 +182,63 @@ def test_task_prompt_context_includes_multi_gpu(app, client, h_admin1):
             g, 1, 1, 0, "GPU 0", g.dataset, False, devices=["GPU 0", "GPU 1"],
         )
         assert ctx["设备"] == "GPU 0 + GPU 1" and ctx["GPU 数"] == 2
+def test_dynamic_per_experiment_gpu_count_packing():
+    g = Goal(firm_id=1, project_id=1, name="g", n=4, gpus_per_experiment=2,
+             slots=["GPU 0", "GPU 1", "GPU 2", "GPU 3"], held=[])
+    first = sim.dispatch_slot_group(g, [], gpu_count=1)
+    assert first == {"slot": 1, "slots": [1], "devices": ["GPU 0"]}
+    live = [SimpleNamespace(slot=1, slot_indices=[1], state="running")]
+    second = sim.dispatch_slot_group(g, live, gpu_count=2)
+    assert second == {"slot": 2, "slots": [2, 3], "devices": ["GPU 1", "GPU 2"]}
+    live.append(SimpleNamespace(slot=2, slot_indices=[2, 3], state="running"))
+    third = sim.dispatch_slot_group(g, live, gpu_count=1)
+    assert third == {"slot": 4, "slots": [4], "devices": ["GPU 3"]}
+    live.append(SimpleNamespace(slot=4, slot_indices=[4], state="running"))
+    assert sim.dispatch_slot_group(g, live, gpu_count=1) is None
+
+
+def test_start_experiment_accepts_per_experiment_gpu_count(client, app, h_admin1, monkeypatch):
+    _, goal = _gpu_goal(client, h_admin1, name="动态卡数", slots=["GPU 0", "GPU 1", "GPU 2", "GPU 3"], k=2)
+    gid = goal["id"]
+    with app.state.session_factory() as db:
+        g = db.get(Goal, gid)
+        g.state = "研究中"
+        db.commit()
+        user = db.get(User, _me(client, h_admin1)["id"])
+    monkeypatch.setattr("app.services.dispatch_jobs.start_preparation", lambda *a, **k: None)
+    direction = {"title": "单卡方向", "change": "先用 1 张卡验证"}
+    with app.state.session_factory() as db:
+        user = db.get(User, user.id)
+        ok, msg, _ = coordinator_tools.execute(
+            db, user, gid, "start_experiment",
+            {"purpose": "非法卡数", "direction": direction, "gpu_count": 3},
+            settings=app.state.settings, session_factory=app.state.session_factory,
+        )
+        assert not ok and "1–2" in msg, msg
+        ok, msg, body = coordinator_tools.execute(
+            db, user, gid, "start_experiment",
+            {"purpose": "单卡实验", "direction": direction, "gpu_count": 1},
+            settings=app.state.settings, session_factory=app.state.session_factory,
+        )
+        assert ok, msg
+    with app.state.session_factory() as db:
+        exp1 = db.scalar(select(Experiment).where(Experiment.goal_id == gid, Experiment.serial == 1))
+        assert exp1.slot_indices == [1] and exp1.devices == ["GPU 0"] and exp1.gpu_count == 1
+        uid = _me(client, h_admin1)["id"]
+        user = db.get(User, uid)
+        ok, msg, body = coordinator_tools.execute(
+            db, user, gid, "start_experiment",
+            {"purpose": "双卡实验", "direction": {"title": "双卡方向", "change": "再用 2 张卡"}},
+            settings=app.state.settings, session_factory=app.state.session_factory,
+        )
+        assert ok, msg
+        exp2 = db.scalar(select(Experiment).where(Experiment.goal_id == gid, Experiment.serial == 2))
+        assert exp2.slot_indices == [2, 3] and exp2.devices == ["GPU 1", "GPU 2"] and exp2.gpu_count == 2
+        ok, msg, body = coordinator_tools.execute(
+            db, user, gid, "start_experiment",
+            {"purpose": "再派双卡", "direction": {"title": "第三方向", "change": "没有足够卡"}},
+            settings=app.state.settings, session_factory=app.state.session_factory,
+        )
+        assert ok, msg
+        payload = json.loads(body)
+        assert payload["added"] == 0 and any("2 卡 GPU 组" in b for b in payload["blockers"])

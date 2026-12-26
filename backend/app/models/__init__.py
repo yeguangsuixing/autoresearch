@@ -341,6 +341,8 @@ class Experiment(Base):
     slot_indices = Column(JSON, nullable=True)
     # 多 GPU 实验设备组：如 ["GPU 0", "GPU 1"]；旧数据为空时按 [device] 处理
     devices = Column(JSON, nullable=True)
+    # 实验级 GPU 数请求（缺省/旧数据按设备组或 1 处理；不能超过目标 gpus_per_experiment）
+    gpu_count = Column(Integer, nullable=True)
     dataset = Column(JSON, nullable=False, default=dict)
     tests = Column(JSON, nullable=False, default=list)
     prompt_snapshot = Column(Text, nullable=False, default="")

@@ -139,6 +139,10 @@ TOOLS = [
                 "type": "string",
                 "description": "可选：本实验验证的假设编号（如 H2）；派发成功后自动挂到该假设下（relation=tests），并把假设的 predicted 快照写进实验供完成时自动判定；证据不足（需补证据）的假设用它补重复验证实验",
             },
+            "gpu_count": {
+                **NUMBER,
+                "description": "可选：本实验占用的 GPU 数，1 到目标「每实验 GPU 数」之间；省略使用目标默认值。用于同一个目标里按需安排单卡/多卡实验",
+            },
         },
         ["direction"],
     ),
@@ -1684,6 +1688,18 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
                     f"未派发：假设 {hyp_code} 已结论（status={link_hypothesis.status}），不能再关联新实验；"
                     "请用 add_hypothesis 登记新假设"
                 )
+        default_gpu_count = sim.goal_gpu_count(goal)
+        raw_gpu_count = args.get("gpu_count")
+        if raw_gpu_count is None or raw_gpu_count == "":
+            exp_gpu_count = default_gpu_count
+        else:
+            if isinstance(raw_gpu_count, bool) or not isinstance(raw_gpu_count, int):
+                raise ValueError("gpu_count 必须是正整数")
+            if raw_gpu_count < 1 or raw_gpu_count > default_gpu_count:
+                raise ValueError(
+                    f"gpu_count 需在 1–{default_gpu_count} 之间（本目标每实验 GPU 数上限 {default_gpu_count}）"
+                )
+            exp_gpu_count = int(raw_gpu_count)
         factory = session_factory or llm_trace.session_factory_for(db)
         if factory is None:
             raise ValueError("缺少数据库会话工厂，无法后台准备实验")
@@ -1699,11 +1715,11 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
                 goal, f"项目绑定的训练环境 #{project.env_id} 已不存在，已回退为模拟模式", dedupe=True
             )
         limit = sim.dispatch_limit(goal, real, real_env)
-        slot_choice = sim.dispatch_slot_group(goal, live)
+        slot_choice = sim.dispatch_slot_group(goal, live, gpu_count=exp_gpu_count)
         if len(live) >= limit or slot_choice is None or (
             real and time.monotonic() < sim._REMOTE_DISPATCH_BACKOFF.get(goal.id, 0.0)
         ):
-            blockers = dispatch_blockers(db, goal, settings) or ["当前没有空闲槽位"]
+            blockers = dispatch_blockers(db, goal, settings, gpu_count=exp_gpu_count) or ["当前没有空闲槽位"]
             detail = "；".join(blockers)
             from app.services import ops as ops_svc
 
@@ -1737,7 +1753,8 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
         devices_now = list(slot_choice["devices"])
         serial = goal.serial + 1
         exp = sim.create_experiment_row(
-            db, goal, project, idea=idea, slots=slots_now, devices=devices_now, serial=serial, real=real,
+            db, goal, project, idea=idea, slots=slots_now, devices=devices_now, gpu_count=exp_gpu_count,
+            serial=serial, real=real,
             real_env=real_env, exps=exps, repeat_leader=repeat_leader, repeat_members=repeat_members,
         )
         db.flush()
@@ -1765,7 +1782,7 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
         sim._goal_log_insert(
             goal,
             f"开始准备 #{serial} → Agent {slot}"
-            + (f"（槽位 {'、'.join(str(s) for s in slots_now)}）" if len(slots_now) > 1 else "")
+            + (f"（槽位 {'、'.join(str(s) for s in slots_now)} · {exp_gpu_count} GPU）" if len(slots_now) > 1 else "")
             + (f" · 协调者指派「{title}」" if title else "")
             + (" · 沿用重复组方向" if repeat_leader is not None else "")
             + (f" · 关联假设 {link_hypothesis.code}" if link_hypothesis is not None else ""),
@@ -1777,6 +1794,8 @@ def _start_experiment(db, user, goal_id, args, settings, transport, session_fact
     dispatch_jobs.start_preparation(None, factory, exp_id, idea, settings, transport=transport)
     goals._publish(firm_id, "goal.updated", goal_id)
     payload = {"added": 1, "serials": [serial], "state": "preparing"}
+    if exp_gpu_count > 1:
+        payload["gpu_count"] = exp_gpu_count
     if linked_code:
         payload["hypothesis_code"] = linked_code
     return (
