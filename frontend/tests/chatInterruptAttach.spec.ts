@@ -23,6 +23,7 @@ vi.mock('../src/api/client', () => ({
   cancelExperimentAgentMessage: vi.fn(),
   requestExperimentAgentCompact: vi.fn(),
   getExperimentAgentLlmRequests: vi.fn(),
+  steerExperimentAgentMessage: vi.fn(),
   getDraftLlmRequests: vi.fn(),
   getCoordinatorLlmRequests: vi.fn(),
   getDirectorLlmRequests: vi.fn(),
@@ -79,6 +80,7 @@ import {
   listTrainingEnvs,
   releaseUploadBlobUrl,
   resolveUploadBlobUrl,
+  steerExperimentAgentMessage,
   stopExperimentAgent,
   streamGet,
   streamRequest,
@@ -858,14 +860,17 @@ describe('C. 附件选择、上传与预览', () => {
     expect(wrapper.find('[data-testid="chat-attachment-image"]').attributes('src')).toBe('blob:7')
   })
 
-  it('执行者 Agent：发送消息时请求 body 含 attachments（支持仅附件消息）', async () => {
+  it('执行者 Agent：运行中发送消息时请求 body 含 attachments（支持仅附件消息，走插队接口）', async () => {
     vi.mocked(uploadChatFile).mockResolvedValue(imageAtt(41, 'only-image.png'))
+    vi.mocked(api.post).mockReset().mockResolvedValue({ ok: true, steered: true, seq: 11 } as any)
+    vi.mocked(steerExperimentAgentMessage).mockReset().mockResolvedValue({ ok: true, steered: true, seq: 11 })
     const wrapper = await mountExperiment()
     await pickFiles(wrapper.find('[data-testid="exp-agent-attach-input"]'), [makeFile('only-image.png', 'image/png')])
     expect(wrapper.find('[data-testid="exp-agent-send"]').attributes('disabled')).toBeUndefined()
     await wrapper.find('[data-testid="exp-agent-send"]').trigger('click')
     await flushPromises()
-    expect(api.post).toHaveBeenCalledWith('/experiments/123/agent-messages', { text: '', attachments: [41] })
+    expect(steerExperimentAgentMessage).toHaveBeenCalledWith(123, { text: '', attachments: [41] })
+    expect(api.post).not.toHaveBeenCalledWith('/experiments/123/agent-messages', expect.anything())
     expect(wrapper.find('[data-testid="exp-agent-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
   })
 

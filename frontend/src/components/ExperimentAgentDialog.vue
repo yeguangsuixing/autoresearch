@@ -317,7 +317,7 @@
                 <div class="who">
                   我
                   <template v-if="item.ev.status === 'queued'">
-                    <span class="queued-chip" data-testid="exp-agent-queued">排队中 · 下一次模型请求前发送</span>
+                    <span class="queued-chip" data-testid="exp-agent-queued">已插队 · 即将发送</span>
                     <button
                       type="button"
                       class="exp-agent-cancel-queued"
@@ -400,6 +400,11 @@
               <div class="msg">
                 <div class="who">
                   ◉ 执行者 Agent
+                  <small
+                    v-if="isInterruptedAssistant(item.ev)"
+                    class="exp-agent-interrupted"
+                    data-testid="exp-agent-assistant-interrupted"
+                  >已中止（插队）</small>
                   <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
                 </div>
                 <MessageBubble :html="renderMd(item.ev.content || '')" />
@@ -494,7 +499,12 @@
             <template v-else-if="item.kind === 'status'">
               <div class="exp-agent-line">
                 <small v-if="eventClock(item.ev)" class="exp-agent-time" data-testid="exp-agent-event-time">{{ eventClock(item.ev) }}</small>
-                <div class="exp-agent-status-line" data-testid="exp-agent-status-event">{{ item.ev.content }}</div>
+                <div
+                  v-if="isSteeredStatus(item.ev)"
+                  class="exp-agent-status-line exp-agent-steered-line"
+                  data-testid="exp-agent-steered"
+                >已中断当前生成（插队）</div>
+                <div v-else class="exp-agent-status-line" data-testid="exp-agent-status-event">{{ item.ev.content }}</div>
               </div>
             </template>
           </div>
@@ -599,7 +609,7 @@
               :disabled="!canSend || sending || (!inputText.trim() && !pendingAttachmentIds.length) || attachUploading"
               @click="send"
             >
-              {{ sending ? '发送中…' : '发送' }}
+              {{ sending ? (agentRunning ? '插队中…' : '发送中…') : '发送' }}
             </button>
           </div>
         </div>
@@ -627,6 +637,7 @@ import {
   exportExperimentAgent,
   getExperimentAgentLlmRequests,
   requestExperimentAgentCompact,
+  steerExperimentAgentMessage,
   stopExperimentAgent,
 } from '../api/client'
 import type {
@@ -1774,6 +1785,16 @@ function compactionDetail(ev: ExperimentAgentEvent): string {
   return parts.join(' · ')
 }
 
+/** status 事件是否为插队打断标记（后端 meta.kind === 'steered'） */
+function isSteeredStatus(ev: ExperimentAgentEvent): boolean {
+  return ev.type === 'status' && (ev.meta?.kind === 'steered' || ev.meta?.steered === true)
+}
+
+/** 被插队打断的那一轮 assistant 部分正文（partial=true 或 meta.steered=true）：展示「已中止」而不视为仍在生成 */
+function isInterruptedAssistant(ev: ExperimentAgentEvent): boolean {
+  return ev.type === 'assistant' && (ev.partial === true || ev.meta?.steered === true)
+}
+
 function compactionSummary(ev: ExperimentAgentEvent): string {
   const raw = ev.meta?.summary
   if (typeof raw !== 'string') return ''
@@ -1879,10 +1900,14 @@ function searchKindLabel(item: TimelineItem | undefined): string {
 
 const canSend = computed(() => !!trace.value?.active)
 const sendHint = computed(() =>
-  canSend.value ? 'Agent 运行中可发送消息，消息会在下一次模型请求前带上' : 'Agent 未在运行，无法发送消息',
+  canSend.value
+    ? 'Agent 运行中发送会立即插队：中止当前生成并马上带上你的新消息开始下一轮'
+    : 'Agent 未在运行，无法发送消息',
 )
 const inputPlaceholder = computed(() =>
-  canSend.value ? '输入要发送给执行者 Agent 的消息，例如：先检查一下当前训练日志' : 'Agent 未在运行，无法发送消息',
+  canSend.value
+    ? '输入消息（运行中发送会插队，中止当前生成并开始新一轮）'
+    : 'Agent 未在运行，无法发送消息',
 )
 
 const inputRef = ref<HTMLTextAreaElement | null>(null)
@@ -1991,13 +2016,19 @@ async function send() {
   try {
     const body: { text: string; attachments?: number[] } = { text }
     if (attachments.length) body.attachments = attachments
-    await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages`, body)
+    if (agentRunning.value) {
+      // 运行中：发送即插队 — 打断 Agent 当前生成并马上带着这条消息开始新一轮，不再排队到下一次模型请求前
+      await steerExperimentAgentMessage(id, body)
+    } else {
+      // 非运行中：沿用普通排队接口（agent-stopped 等情况由后端返回 409）
+      await api.post<ExperimentAgentMessageResult>(`/experiments/${id}/agent-messages`, body)
+    }
     if (token !== sendSeq) return
     if (!props.modelValue || props.experimentId !== id) return
     inputText.value = ''
     clearExpInputDraft()
     if (attachments.length) clearPendingAttachments()
-    // 立即刷新 trace，新消息会以 queued 状态出现在时间线末尾
+    // 立即刷新 trace（不等下一个轮询间隔）：新消息会以 queued 状态出现在时间线末尾并很快变为已发送
     await load()
   } catch (e) {
     if (token !== sendSeq) return
@@ -2458,6 +2489,20 @@ onBeforeUnmount(() => {
   margin: 4px 0 0;
   font-size: 12px;
   color: #b0322c;
+}
+.exp-agent-interrupted {
+  color: #a15c00;
+  background: #fff4dc;
+  border: 1px solid #f0d49a;
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.exp-agent-steered-line {
+  color: #a15c00;
+  font-style: italic;
 }
 .exp-agent-thread {
   flex: 1 1 auto;

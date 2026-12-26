@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, steerExperimentAgentMessage, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -260,6 +260,42 @@ describe('api client', () => {
     })
     const [url2, init2] = conflictMock.mock.calls[0]
     expect(url2).toBe('/api/v1/experiments/123/agent-messages/8/cancel')
+    expect(init2.method).toBe('POST')
+  })
+
+  it('steerExperimentAgentMessage posts to agent-messages steer endpoint', async () => {
+    setToken('tok')
+    const steerResult = { ok: true, steered: true, seq: 13 }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => steerResult,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(steerExperimentAgentMessage(123, { text: '改为降低学习率', attachments: [4, 5] })).resolves.toEqual(steerResult)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/experiments/123/agent-messages/steer')
+    expect(init.method).toBe('POST')
+    expect(init.headers.Authorization).toBe('Bearer tok')
+    expect(JSON.parse(init.body)).toEqual({ text: '改为降低学习率', attachments: [4, 5] })
+
+    // 会话未运行：409 透传后端 detail
+    const conflictMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      statusText: 'Conflict',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: '执行者 Agent 当前未在运行，无法插队发送' }),
+    })
+    vi.stubGlobal('fetch', conflictMock)
+    await expect(steerExperimentAgentMessage(123, { text: '插队' })).rejects.toMatchObject({
+      status: 409,
+      detail: '执行者 Agent 当前未在运行，无法插队发送',
+    })
+    const [url2, init2] = conflictMock.mock.calls[0]
+    expect(url2).toBe('/api/v1/experiments/123/agent-messages/steer')
     expect(init2.method).toBe('POST')
   })
 

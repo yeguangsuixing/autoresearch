@@ -762,6 +762,8 @@ export interface ExperimentAgentEvent {
   status?: string
   /** user 事件的附件描述列表（旧数据缺省） */
   attachments?: ChatAttachment[] | null
+  /** assistant 事件：插队打断后保留的部分正文标记为 true（被中止的那一轮） */
+  partial?: boolean
   meta?: Record<string, any>
 }
 
@@ -866,6 +868,14 @@ export interface ExperimentAgentMessageResult {
   ok: boolean
   queued?: boolean
   seq?: number
+}
+
+/** POST /experiments/{id}/agent-messages/steer 响应（运行中插队：中止当前生成并立即开始新一轮） */
+export interface ExperimentAgentSteerResult {
+  ok: boolean
+  steered: boolean
+  seq: number
+  queued?: boolean
 }
 
 /** POST /experiments/{id}/agent-messages/{seq}/cancel 响应 */

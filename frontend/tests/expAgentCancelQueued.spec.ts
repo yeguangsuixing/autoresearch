@@ -135,8 +135,8 @@ describe('ExperimentAgentDialog 撤回排队消息', () => {
     expect(events[2].find('[data-testid="exp-agent-cancel-queued"]').attributes('disabled')).toBeUndefined()
     expect(events[0].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
     expect(events[1].find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
-    // 既有排队标签保持不变
-    expect(events[2].find('[data-testid="exp-agent-queued"]').text()).toBe('排队中 · 下一次模型请求前发送')
+    // 排队标签改为插队文案
+    expect(events[2].find('[data-testid="exp-agent-queued"]').text()).toBe('已插队 · 即将发送')
   })
 
   it('点击撤回以当前实验 id 与事件 seq 调用 cancelExperimentAgentMessage', async () => {

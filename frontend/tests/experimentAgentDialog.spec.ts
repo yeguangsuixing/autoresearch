@@ -10,9 +10,11 @@ vi.mock('../src/api/client', () => ({
   cancelExperimentAgentMessage: vi.fn(),
   requestExperimentAgentCompact: vi.fn(),
   getExperimentAgentLlmRequests: vi.fn(),
+  steerExperimentAgentMessage: vi.fn(),
+  stopExperimentAgent: vi.fn(),
 }))
 
-import { api } from '../src/api/client'
+import { api, steerExperimentAgentMessage } from '../src/api/client'
 import ExperimentAgentDialog from '../src/components/ExperimentAgentDialog.vue'
 import ReportDrawer from '../src/components/ReportDrawer.vue'
 
@@ -156,7 +158,7 @@ describe('ExperimentAgentDialog 时间线', () => {
     )
     const queued = wrapper.findAll('[data-testid="exp-agent-queued"]')
     expect(queued.length).toBe(1)
-    expect(queued[0].text()).toBe('排队中 · 下一次模型请求前发送')
+    expect(queued[0].text()).toBe('已插队 · 即将发送')
     const userEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="user"]')
     expect(userEvents.length).toBe(2)
     // 排队中的用户消息统一排在末尾
@@ -404,6 +406,33 @@ describe('ExperimentAgentDialog 头部与状态', () => {
     expect(plain.find('[data-testid="exp-agent-context-calc"]').exists()).toBe(false)
   })
 
+  it('插队打断：被中止那一轮的 assistant 部分正文标记为已中止，meta.kind=steered 的 status 渲染为插队提示', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        events: [
+          { seq: 1, type: 'user', content: '开始训练', status: 'sent' },
+          { seq: 2, type: 'assistant', content: '正在启动训练脚本…', partial: true },
+          { seq: 3, type: 'status', content: '用户新消息打断当前生成，开始新一轮', meta: { kind: 'steered' } },
+          { seq: 4, type: 'user', content: '改为降低学习率', status: 'sent' },
+          { seq: 5, type: 'assistant', content: '好的，已改为 lr=1e-4' },
+        ],
+      }),
+    )
+    const interrupted = wrapper.find('[data-testid="exp-agent-assistant-interrupted"]')
+    expect(interrupted.exists()).toBe(true)
+    expect(interrupted.text()).toBe('已中止（插队）')
+    const assistantEvents = wrapper.findAll('[data-testid="exp-agent-event"][data-type="assistant"]')
+    expect(assistantEvents).toHaveLength(2)
+    expect(assistantEvents[0].find('[data-testid="exp-agent-assistant-interrupted"]').exists()).toBe(true)
+    expect(assistantEvents[0].text()).toContain('正在启动训练脚本')
+    expect(assistantEvents[1].find('[data-testid="exp-agent-assistant-interrupted"]').exists()).toBe(false)
+    const steered = wrapper.find('[data-testid="exp-agent-steered"]')
+    expect(steered.exists()).toBe(true)
+    expect(steered.text()).toBe('已中断当前生成（插队）')
+    // 插队 status 不再重复渲染为普通 status 行
+    expect(wrapper.find('[data-testid="exp-agent-status-event"]').exists()).toBe(false)
+  })
+
   it('无 serial 时标题为「执行者 Agent」，done / error 状态标签正确', async () => {
     const w1 = await mountDialogReady(makeTrace({ status: 'done', events: [] }), { serial: null })
     expect(w1.find('[data-testid="dialog-title"]').text()).toBe('执行者 Agent')
@@ -454,7 +483,7 @@ describe('ExperimentAgentDialog 头部与状态', () => {
 })
 
 describe('ExperimentAgentDialog 发送消息', () => {
-  it('运行中发送：POST 消息、清空输入并刷新 trace 显示排队消息', async () => {
+  it('运行中发送：调用插队接口 steer、清空输入并刷新 trace 显示插队消息', async () => {
     const initial = makeTrace({ status: 'running', active: true, events: [] })
     const updated = makeTrace({
       status: 'running',
@@ -462,7 +491,7 @@ describe('ExperimentAgentDialog 发送消息', () => {
       events: [{ seq: 12, type: 'user', content: '请检查训练日志', status: 'queued' }],
     })
     vi.mocked(api.get).mockResolvedValueOnce(initial).mockResolvedValue(updated)
-    vi.mocked(api.post).mockResolvedValue({ ok: true, queued: true, seq: 12 })
+    vi.mocked(steerExperimentAgentMessage).mockResolvedValue({ ok: true, steered: true, seq: 12 })
     const wrapper = mount(ExperimentAgentDialog, {
       props: { modelValue: true, experimentId: 123, serial: 5 },
       global: { stubs: { 'el-dialog': ElDialogStub } },
@@ -471,7 +500,7 @@ describe('ExperimentAgentDialog 发送消息', () => {
     await flushPromises()
 
     const hint = wrapper.find('[data-testid="exp-agent-send-hint"]')
-    expect(hint.text()).toBe('Agent 运行中可发送消息，消息会在下一次模型请求前带上')
+    expect(hint.text()).toBe('Agent 运行中发送会立即插队：中止当前生成并马上带上你的新消息开始下一轮')
     const input = wrapper.find('[data-testid="exp-agent-input"]')
     expect((input.element as HTMLTextAreaElement).disabled).toBe(false)
     await input.setValue('请检查训练日志')
@@ -480,8 +509,9 @@ describe('ExperimentAgentDialog 发送消息', () => {
     await wrapper.find('[data-testid="exp-agent-send"]').trigger('click')
     await flushPromises()
 
-    expect(api.post).toHaveBeenCalledTimes(1)
-    expect(api.post).toHaveBeenCalledWith('/experiments/123/agent-messages', { text: '请检查训练日志' })
+    expect(steerExperimentAgentMessage).toHaveBeenCalledTimes(1)
+    expect(steerExperimentAgentMessage).toHaveBeenCalledWith(123, { text: '请检查训练日志' })
+    expect(api.post).not.toHaveBeenCalled()
     expect((input.element as HTMLTextAreaElement).value).toBe('')
     expect(api.get).toHaveBeenCalledTimes(2)
     expect(api.get).toHaveBeenLastCalledWith('/experiments/123/agent-trace')
@@ -492,7 +522,7 @@ describe('ExperimentAgentDialog 发送消息', () => {
   it('发送失败（409）显示行内错误并保留输入', async () => {
     const trace = makeTrace({ status: 'running', active: true, events: [] })
     vi.mocked(api.get).mockResolvedValue(trace)
-    vi.mocked(api.post).mockRejectedValue(new Error('执行者 Agent 未在运行，无法发送消息'))
+    vi.mocked(steerExperimentAgentMessage).mockRejectedValue(new Error('执行者 Agent 未在运行，无法发送消息'))
     const wrapper = await mountDialogReady(trace)
     const input = wrapper.find('[data-testid="exp-agent-input"]')
     await input.setValue('稍后再试')
@@ -508,16 +538,16 @@ describe('ExperimentAgentDialog 发送消息', () => {
     const trace = makeTrace({ status: 'running', active: true, events: [] })
     vi.mocked(api.get).mockResolvedValue(trace)
     let resolvePost: (v: any) => void = () => {}
-    vi.mocked(api.post).mockReturnValue(new Promise((r) => (resolvePost = r)))
+    vi.mocked(steerExperimentAgentMessage).mockReturnValue(new Promise((r) => (resolvePost = r)))
     const wrapper = await mountDialogReady(trace)
     await wrapper.find('[data-testid="exp-agent-input"]').setValue('消息一')
     const btn = wrapper.find('[data-testid="exp-agent-send"]')
     await btn.trigger('click')
     await btn.trigger('click')
     await Promise.resolve()
-    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(steerExperimentAgentMessage).toHaveBeenCalledTimes(1)
     expect(btn.attributes('disabled')).toBeDefined()
-    resolvePost({ ok: true, queued: true, seq: 1 })
+    resolvePost({ ok: true, steered: true, seq: 1 })
     await flushPromises()
     expect(api.get).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="exp-agent-send-error"]').exists()).toBe(false)
@@ -533,6 +563,7 @@ describe('ExperimentAgentDialog 发送消息', () => {
     await wrapper.find('[data-testid="exp-agent-send"]').trigger('click')
     await flushPromises()
     expect(api.post).not.toHaveBeenCalled()
+    expect(steerExperimentAgentMessage).not.toHaveBeenCalled()
   })
 })
 
