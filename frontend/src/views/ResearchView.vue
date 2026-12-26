@@ -31,7 +31,9 @@
           </button>
         </h1>
         <div v-if="goal.archived" class="side-warn" style="margin: 4px 0" data-testid="goal-archived">该目标已归档：实验、报告与知识库只读保留</div>
-        <small class="muted">{{ goal.desc }}　·　{{ bestSummary }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
+        <small class="muted" data-testid="goal-subtitle">
+          <template v-if="goal.desc">{{ goal.desc }}　·　</template>测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}
+        </small>
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
@@ -260,21 +262,6 @@
           @click="hypothesesExpanded = !hypothesesExpanded"
         >{{ hypothesesExpanded ? '收起已结论' : `展开全部（${concludedHypotheses.length} 条已结论）` }}</button>
       </template>
-    </details>
-
-    <details class="panel goal-plan-panel" data-testid="goal-todo-card" open>
-      <summary class="goal-todo-summary" data-testid="goal-todo-summary">
-        <b>◈ 协调者待办</b>
-        <small class="muted" data-testid="goal-todo-progress">{{ todoProgressText }}</small>
-      </summary>
-      <ul v-if="coordinatorTodos.length" class="goal-todo-list" data-testid="goal-todo-list">
-        <li v-for="t in coordinatorTodos" :key="t.id" :data-testid="'goal-todo-item-' + t.id" class="goal-todo-item" :class="'is-' + t.status">
-          <span class="goal-todo-mark" aria-hidden="true">{{ t.status === 'done' ? '[✓]' : t.status === 'cancelled' ? '[×]' : '[ ]' }}</span>
-          <span class="goal-todo-content">{{ t.content }}</span>
-          <time class="goal-todo-time muted">{{ t.updated_at }}</time>
-        </li>
-      </ul>
-      <p v-else class="muted" data-testid="goal-todo-empty">协调者暂无待办事项</p>
     </details>
 
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
@@ -1789,12 +1776,6 @@ const hasBaseline = computed(() => !allMetricsBlank(baseline.value))
 /** 当前最佳是否已有任何实测值（全 null 表示尚无基线实验） */
 const hasBest = computed(() => !allMetricsBlank(goal.value?.best))
 
-/** 顶部副标题：没有任何最佳值时不再显示「基线」模板文案 */
-const bestSummary = computed(() => {
-  if (!hasBest.value) return '尚无基线实验'
-  return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
-})
-
 /** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器 */
 const canAdjustSlots = computed(() => {
   const g = goal.value
@@ -2000,45 +1981,6 @@ const planMeta = computed(() => {
   const at = p.created_at ? fmtDateTime(p.created_at) : ''
   return [at ? `更新于 ${at}` : '', p.model ? `模型 ${p.model}` : ''].filter(Boolean).join(' · ')
 })
-
-/* ---------- 协调者待办（只读小面板；数据来自 /goals/{id}/coordinator/todos） ---------- */
-interface CoordinatorTodoItem {
-  id: number
-  content: string
-  status: string
-  created_at: string
-  updated_at: string
-}
-const coordinatorTodos = ref<CoordinatorTodoItem[]>([])
-let todoReqInFlight = false
-
-/** opencode 风格进度摘要：待办 N · 完成 K/M */
-const todoProgressText = computed(() => {
-  const total = coordinatorTodos.value.length
-  const done = coordinatorTodos.value.filter((t) => t.status === 'done').length
-  const pending = coordinatorTodos.value.filter((t) => t.status === 'pending').length
-  if (!total) return '暂无待办'
-  return `待办 ${pending} · 完成 ${done}/${total}`
-})
-
-async function loadCoordinatorTodos() {
-  const gid = goal.value?.id
-  if (!gid || todoReqInFlight) return
-  todoReqInFlight = true
-  try {
-    const res = await api.get<{ todos: CoordinatorTodoItem[]; pending_count: number; done_count: number }>(
-      `/goals/${gid}/coordinator/todos?status=all`,
-    )
-    if (goal.value?.id !== gid) return
-    coordinatorTodos.value = [...(res?.todos || [])].sort((a, b) =>
-      a.status === b.status ? 0 : a.status === 'pending' ? -1 : b.status === 'pending' ? 1 : 0,
-    )
-  } catch {
-    /* 加载失败不打断主流程，面板保持空态 */
-  } finally {
-    todoReqInFlight = false
-  }
-}
 
 /* ---------- 研究假设账本（只读卡片 + owner 人工裁断；数据来自 /goals/{id}/hypotheses） ---------- */
 
@@ -3286,7 +3228,6 @@ async function init() {
   void loadStrategy()
   await loadGraph()
   void loadProjectMode()
-  void loadCoordinatorTodos()
   if (ui.lastGoalId === null && goal.value) ui.lastGoalId = goal.value.id
 }
 
@@ -3615,7 +3556,6 @@ function onEvent(ev: Event) {
   loadGoal()
   loadGraph()
   if (detail?.type === 'goal.chat') chatRefreshTick.value += 1
-  if (detail?.type === 'goal.plan' || detail?.type === 'goal.chat') void loadCoordinatorTodos()
 }
 
 onMounted(() => {
@@ -4125,42 +4065,6 @@ async function confirmTerminate() {
 </style>
 
 <style scoped>
-/* 协调者待办面板：opencode 风格 [✓]/[•]/[ ] 行式清单 */
-.goal-todo-summary {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  cursor: pointer;
-  list-style: none;
-}
-.goal-todo-summary::-webkit-details-marker { display: none; }
-.goal-todo-list {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.goal-todo-item {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 13px;
-  line-height: 1.55;
-  min-width: 0;
-}
-.goal-todo-mark { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.goal-todo-item.is-pending .goal-todo-mark,
-.goal-todo-item.is-pending .goal-todo-content { color: #33475f; }
-.goal-todo-item.is-done .goal-todo-mark { color: #0b7a58; }
-.goal-todo-item.is-done .goal-todo-content { color: #8a97a8; text-decoration: line-through; }
-.goal-todo-item.is-cancelled .goal-todo-mark { color: #d89a96; }
-.goal-todo-item.is-cancelled .goal-todo-content { color: #8a97a8; }
-.goal-todo-content { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; }
-.goal-todo-time { flex: none; margin-inline-start: auto; font-size: 11.5px; }
-
 /* 假设账本卡片：独立的 .card（白底 16px 圆角描边阴影，与其它页面卡片一致）；条目默认折叠已结论项 */
 .goal-hypotheses-panel {
   border-left: 3px solid #5b8def;

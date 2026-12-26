@@ -30,6 +30,14 @@
                     <button
                       type="button"
                       class="small chat-header-btn"
+                      data-testid="goal-chat-todos-toggle"
+                      :aria-expanded="chatTodosOpen"
+                      :title="chatTodosOpen ? '收起协调者待办' : '查看协调者待办'"
+                      @click="toggleChatPanel('todos')"
+                    >待办</button>
+                    <button
+                      type="button"
+                      class="small chat-header-btn"
                       data-testid="goal-chat-prompt-toggle"
                       :aria-expanded="chatPromptOpen"
                       :disabled="!chatPrompt.trim()"
@@ -83,6 +91,14 @@
                         :title="chatTools.length ? (chatToolsOpen ? '收起工具清单' : '查看可用工具清单') : '暂无可用工具'"
                         @click="toggleChatPanel('tools')"
                       >工具</button>
+                      <button
+                        type="button"
+                        class="small chat-header-btn"
+                        data-testid="goal-chat-todos-toggle"
+                        :aria-expanded="chatTodosOpen"
+                        :title="chatTodosOpen ? '收起协调者待办' : '查看协调者待办'"
+                        @click="toggleChatPanel('todos')"
+                      >待办</button>
                       <button
                         type="button"
                         class="small chat-header-btn"
@@ -166,6 +182,39 @@
           <button type="button" class="small" title="收起工具清单" @click="toggleChatPanel('tools')">收起</button>
         </div>
         <ToolList :tools="chatTools" />
+      </div>
+      <div v-if="chatTodosOpen" class="chat-info chat-info-panel" data-testid="goal-chat-todos">
+        <div class="chat-info-head">
+          <span>协调者待办 · <span data-testid="goal-chat-todos-progress">{{ chatTodosProgressText }}</span></span>
+          <button type="button" class="small" title="收起协调者待办" @click="toggleChatPanel('todos')">收起</button>
+        </div>
+        <div v-if="chatTodosLoading && !chatTodos.length" class="muted" data-testid="goal-chat-todos-loading">加载中…</div>
+        <div
+          v-else-if="chatTodosError && !chatTodos.length"
+          class="failure-box"
+          role="alert"
+          data-testid="goal-chat-todos-error"
+        >
+          <span>待办加载失败：{{ chatTodosError }}</span>
+          <button type="button" class="small" data-testid="goal-chat-todos-retry" :disabled="chatTodosLoading" @click="loadChatTodos()">重试</button>
+        </div>
+        <ul v-else-if="chatTodos.length" class="chat-todo-list" data-testid="goal-chat-todo-list">
+          <li
+            v-for="t in chatTodos"
+            :key="t.id"
+            class="chat-todo-item"
+            :class="'is-' + t.status"
+            :data-testid="'goal-chat-todo-item-' + t.id"
+          >
+            <span class="chat-todo-mark" aria-hidden="true">{{ t.status === 'done' ? '[✓]' : t.status === 'cancelled' ? '[×]' : '[ ]' }}</span>
+            <span class="chat-todo-content">{{ t.content }}</span>
+            <time class="chat-todo-time muted">{{ t.updated_at }}</time>
+          </li>
+        </ul>
+        <p v-else class="muted" data-testid="goal-chat-todos-empty">协调者暂无待办事项</p>
+        <small v-if="chatTodosError && chatTodos.length" class="muted" data-testid="goal-chat-todos-stale">
+          刷新失败：{{ chatTodosError }}
+        </small>
       </div>
       <div v-if="chatPromptOpen && chatPrompt.trim()" :key="goalId" class="chat-info chat-info-panel" data-testid="goal-chat-system-prompt">
         <div class="chat-info-head">
@@ -796,6 +845,7 @@ const headerAriaSpec: { testid: string; key: string; attr: string }[] = [
   { testid: 'goal-chat-summary-btn', key: 'chatSummaryOpen', attr: 'aria-expanded' },
   { testid: 'goal-chat-search-toggle', key: 'chatSearchOpen', attr: 'aria-expanded' },
   { testid: 'goal-chat-tools-toggle', key: 'chatToolsOpen', attr: 'aria-expanded' },
+  { testid: 'goal-chat-todos-toggle', key: 'chatTodosOpen', attr: 'aria-expanded' },
   { testid: 'goal-chat-prompt-toggle', key: 'chatPromptOpen', attr: 'aria-expanded' },
   { testid: 'goal-chat-compression-toggle', key: 'chatCompressionOpen', attr: 'aria-expanded' },
 ]
@@ -804,6 +854,7 @@ function headerPanelState(key: string): boolean {
   if (key === 'chatSummaryOpen') return chatSummaryOpen.value
   if (key === 'chatSearchOpen') return chatSearchOpen.value
   if (key === 'chatToolsOpen') return chatToolsOpen.value
+  if (key === 'chatTodosOpen') return chatTodosOpen.value
   if (key === 'chatPromptOpen') return chatPromptOpen.value
   if (key === 'chatCompressionOpen') return chatCompressionOpen.value
   return false
@@ -829,6 +880,7 @@ function syncHeaderAria() {
     'goal-chat-summary-btn': chatSummaryOpen.value ? '收起当前滚动摘要' : '查看当前滚动压缩摘要',
     'goal-chat-search-toggle': chatSearchOpen.value ? '收起对话搜索' : '搜索对话内容',
     'goal-chat-tools-toggle': chatToolsOpen.value ? '收起工具清单' : '查看可用工具清单',
+    'goal-chat-todos-toggle': chatTodosOpen.value ? '收起协调者待办' : '查看协调者待办',
     'goal-chat-prompt-toggle': chatPromptOpen.value ? '收起系统提示词' : '查看系统提示词',
     'goal-chat-compression-toggle': chatCompressionOpen.value ? '收起压缩情况' : '查看压缩情况',
     'goal-chat-export': chatExportTitle.value,
@@ -1577,19 +1629,79 @@ const {
 
 /** 顶部按钮收纳的对话面板：默认全部收起，把空间留给对话内容 */
 const chatSearchOpen = ref(false)
+/* ---------- 协调者待办（目标级清单，展示在会话窗口内；数据来自 /goals/{id}/coordinator/todos） ---------- */
+interface CoordinatorTodoItem {
+  id: number
+  content: string
+  status: string
+  created_at: string
+  updated_at: string
+}
+const chatTodosOpen = ref(false)
+const chatTodos = ref<CoordinatorTodoItem[]>([])
+const chatTodosLoading = ref(false)
+const chatTodosError = ref('')
+let chatTodosSeq = 0
+
+/** opencode 风格进度摘要：待办 N · 完成 K/M */
+const chatTodosProgressText = computed(() => {
+  const total = chatTodos.value.length
+  const done = chatTodos.value.filter((t) => t.status === 'done').length
+  const pending = chatTodos.value.filter((t) => t.status === 'pending').length
+  if (!total) return '暂无待办'
+  return `待办 ${pending} · 完成 ${done}/${total}`
+})
+
+/** 待办按 pending 优先排序，其余保持后端加入顺序 */
+function sortChatTodos(list: CoordinatorTodoItem[]): CoordinatorTodoItem[] {
+  return [...list].sort((a, b) =>
+    a.status === b.status ? 0 : a.status === 'pending' ? -1 : b.status === 'pending' ? 1 : 0,
+  )
+}
+
+/** 拉取目标待办清单（status=all 含已完成/已取消）；silent 用于后台刷新，不打断当前展示 */
+async function loadChatTodos(opts: { silent?: boolean } = {}) {
+  const gid = props.goalId
+  const seq = ++chatTodosSeq
+  if (!gid) {
+    chatTodosLoading.value = false
+    chatTodosError.value = ''
+    chatTodos.value = []
+    return
+  }
+  if (!opts.silent) {
+    chatTodosLoading.value = true
+    chatTodosError.value = ''
+  }
+  try {
+    const res = await api.get<{ todos: CoordinatorTodoItem[]; pending_count: number; done_count: number }>(
+      `/goals/${gid}/coordinator/todos?status=all`,
+    )
+    if (seq !== chatTodosSeq || props.goalId !== gid) return
+    chatTodosError.value = ''
+    chatTodos.value = sortChatTodos(res?.todos || [])
+  } catch (e) {
+    if (seq !== chatTodosSeq || props.goalId !== gid) return
+    chatTodosError.value = errText(e)
+  } finally {
+    if (seq === chatTodosSeq) chatTodosLoading.value = false
+  }
+}
+
 const chatToolsOpen = ref(false)
 const chatPromptOpen = ref(false)
 const chatCompressionOpen = ref(false)
 /** 底部上下文默认只显示颜色条，点击后展开完整明细 */
 const chatContextOpen = ref(false)
 
-type ChatPanelKey = 'search' | 'tools' | 'prompt' | 'compression'
+type ChatPanelKey = 'search' | 'tools' | 'todos' | 'prompt' | 'compression'
 
 /** 顶部面板互斥展开：打开一个时收起其他，避免面板叠加侵占对话空间 */
 function toggleChatPanel(key: ChatPanelKey) {
   const panels = {
     search: chatSearchOpen,
     tools: chatToolsOpen,
+    todos: chatTodosOpen,
     prompt: chatPromptOpen,
     compression: chatCompressionOpen,
   }
@@ -1600,6 +1712,8 @@ function toggleChatPanel(key: ChatPanelKey) {
   target.value = next
   // 收起搜索时保留输入，重新打开后按原输入恢复匹配结果
   if (key === 'search' && next && chatSearchInput.value.trim()) applyChatSearch()
+  // 打开待办面板时立即拉取最新清单
+  if (key === 'todos' && next) void loadChatTodos()
 }
 
 /** 协调者通过 ask_user 提出的待回答问题（弹窗 / 横幅共用） */
@@ -1903,6 +2017,7 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     chatNoticeProcessing.value = Math.max(0, Number(res.notice_processing) || 0)
     chatPrompt.value = res.system_prompt ?? ''
     chatTools.value = res.available_tools ?? []
+    if (chatTodosOpen.value) void loadChatTodos({ silent: true })
     chatContext.value = res.context ?? null
     chatCompression.value = res.compression ?? null
     // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
@@ -2149,6 +2264,9 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
       if (ev.args && typeof ev.args === 'object') t.args = ev.args
       if (typeof ev.output === 'string') t.output = ev.output
       if (!t.purpose) t.purpose = String(ev.purpose || '').trim()
+    }
+    if (['add_todo', 'list_todos', 'update_todo'].includes(String(ev.name || '')) && chatTodosOpen.value) {
+      void loadChatTodos({ silent: true })
     }
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
     const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
@@ -2592,6 +2710,11 @@ function resetChatState() {
   chatSummaryOpen.value = false
   chatSearchOpen.value = false
   chatToolsOpen.value = false
+  chatTodosOpen.value = false
+  chatTodos.value = []
+  chatTodosLoading.value = false
+  chatTodosError.value = ''
+  chatTodosSeq += 1
   chatPromptOpen.value = false
   chatCompressionOpen.value = false
   chatContextOpen.value = false
@@ -2642,6 +2765,7 @@ watch(
   () => {
     if (!runGid) return
     void loadChat()
+    if (chatTodosOpen.value) void loadChatTodos({ silent: true })
   },
 )
 
@@ -2858,6 +2982,18 @@ function openSubagent(id: number | null | undefined) {
 .coord-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
 .coord-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .chat-info pre { white-space: pre-wrap; font: inherit; }
+/* 协调者待办面板：opencode 风格 [✓]/[×]/[ ] 行式清单（与工具面板同宽） */
+.chat-todo-list { list-style: none; margin: 6px 0 2px; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 30vh; overflow: auto; }
+.chat-todo-item { display: flex; align-items: baseline; gap: 6px; font-size: 13px; line-height: 1.55; min-width: 0; }
+.chat-todo-mark { flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.chat-todo-item.is-pending .chat-todo-mark,
+.chat-todo-item.is-pending .chat-todo-content { color: #33475f; }
+.chat-todo-item.is-done .chat-todo-mark { color: #0b7a58; }
+.chat-todo-item.is-done .chat-todo-content { color: #8a97a8; text-decoration: line-through; }
+.chat-todo-item.is-cancelled .chat-todo-mark { color: #d89a96; }
+.chat-todo-item.is-cancelled .chat-todo-content { color: #8a97a8; }
+.chat-todo-content { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; }
+.chat-todo-time { flex: none; margin-inline-start: auto; font-size: 11.5px; }
 .who time { margin-inline-start: 8px; font-weight: 400; font-size: 12px; white-space: nowrap; }
 .bubble-wrap { display: flex; flex-direction: column; gap: 3px; }
 .seg-time { align-self: flex-start; font-size: 11.5px; color: #7e8ea3; white-space: nowrap; }
