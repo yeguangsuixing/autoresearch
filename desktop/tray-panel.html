@@ -122,6 +122,19 @@
       .upd-banner span { flex: 1; min-width: 0; }
       .upd-banner button { border: 1px solid var(--brand); background: var(--brand); color: #fff; border-radius: 7px; padding: 4px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; flex: none; }
       .upd-banner button:hover { background: #245fc9; }
+      .link-mini { margin-left: 6px; border: 1px solid #c9d9f8; background: #fff; color: var(--brand); border-radius: 6px; padding: 1px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
+      .link-mini:hover { background: var(--brand-soft); }
+      .mon-goal { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 6px 8px; cursor: pointer; }
+      .mon-goal:hover { background: #f7faff; border-color: #c5d7f8; }
+      .mon-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+      .mon-name { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+      .mon-meta { color: var(--muted); font-size: 11px; white-space: nowrap; flex: none; }
+      .mon-exp { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: #44586f; }
+      .mon-exp .bar { flex: 1; min-width: 30px; height: 6px; border-radius: 999px; background: #e8eef8; overflow: hidden; }
+      .mon-exp .bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #4d8df5, #2f6fe4); }
+      .mon-exp .ser { font-variant-numeric: tabular-nums; width: 48px; flex: none; }
+      .mon-exp .stg { color: var(--muted); flex: none; }
+      .mon-exp .pct { width: 30px; text-align: right; font-variant-numeric: tabular-nums; flex: none; }
       .nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
       .nav button {
         border: 1px solid var(--line);
@@ -188,6 +201,13 @@
         <span id="upd-text"></span>
         <button type="button" id="btn-install" data-testid="tray-install-update" style="display: none">重启安装</button>
       </div>
+
+      <section id="monitor-section" data-testid="tray-monitor" style="display: none">
+        <div class="sec-head">实验监控<span class="count" id="monitor-note"></span>
+          <button type="button" class="link-mini" id="btn-monitor" data-testid="tray-open-monitor" title="打开置顶监控小窗">置顶小窗</button>
+        </div>
+        <div id="monitor-goals" style="display: flex; flex-direction: column; gap: 6px"></div>
+      </section>
 
       <section>
         <div class="sec-head">待回答问题<span class="count" id="pending-note"></span></div>
@@ -308,6 +328,51 @@
         renderPending(state.pending)
         renderNotifications(state.notifications)
         renderUpdater(data.updater || {})
+        renderMonitor(data.monitor || null)
+      }
+
+      function renderMonitor(mon) {
+        const sec = $('monitor-section')
+        const box = $('monitor-goals')
+        if (!mon || typeof mon !== 'object') {
+          sec.style.display = 'none'
+          return
+        }
+        const stats = mon.stats || {}
+        const goals = Array.isArray(mon.goals) ? mon.goals : []
+        const running = Number(stats.running_experiments) || 0
+        if (!running && !goals.length) {
+          sec.style.display = 'none'
+          return
+        }
+        sec.style.display = 'flex'
+        $('monitor-note').textContent = running + ' 个实验运行中 · 槽位 ' + (Number(stats.slots_used) || 0) + '/' + (Number(stats.slots_total) || 0)
+        box.textContent = ''
+        for (const g of goals) {
+          const card = el('div', 'mon-goal')
+          card.dataset.testid = 'tray-monitor-goal'
+          const head = el('div', 'mon-head')
+          head.appendChild(el('span', 'mon-name', g.name || ('目标 #' + g.id)))
+          if (g.pending_question) head.appendChild(el('span', 'item-tag', '待回答'))
+          head.appendChild(el('span', 'mon-meta', (g.state || '') + ' · ' + (Number(g.live_count) || 0) + '/' + (Number(g.slots_total) || 0)))
+          card.appendChild(head)
+          for (const exp of (Array.isArray(g.experiments) ? g.experiments : [])) {
+            const row = el('div', 'mon-exp')
+            row.appendChild(el('span', 'ser', 'EXP-' + exp.serial))
+            const bar = el('span', 'bar')
+            const fill = el('i')
+            fill.style.width = Math.max(0, Math.min(100, Number(exp.progress) || 0)) + '%'
+            bar.appendChild(fill)
+            row.appendChild(bar)
+            row.appendChild(el('span', 'pct', (Number(exp.progress) || 0) + '%'))
+            row.appendChild(el('span', 'stg', exp.stage || ''))
+            card.appendChild(row)
+          }
+          card.addEventListener('click', () => {
+            if (api) api.trayAction('open-path', '/goals/' + g.id)
+          })
+          box.appendChild(card)
+        }
       }
 
       function renderUpdater(u) {
@@ -362,6 +427,10 @@
       $('btn-hide').addEventListener('click', () => api && api.trayAction('hide'))
       $('btn-quit').addEventListener('click', () => api && api.trayAction('quit'))
       $('btn-install').addEventListener('click', () => api && api.trayAction('install-update'))
+      $('btn-monitor').addEventListener('click', (e) => {
+        e.stopPropagation()
+        if (api) api.trayAction('open-monitor')
+      })
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') api && api.trayAction('hide')
       })

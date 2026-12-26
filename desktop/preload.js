@@ -51,6 +51,18 @@ const api = {
   setRunning: (count) => ipcRenderer.invoke('orbit:set-running', count),
   syncPending: (items) => ipcRenderer.invoke('orbit:sync-pending', items),
   jumpNextPending: () => ipcRenderer.invoke('orbit:jump-next-pending'),
+  // 实验监控小窗数据（活动目标/运行中实验/槽位）
+  syncMonitor: (data) => ipcRenderer.invoke('orbit:sync-monitor', data),
+  onMonitorRefresh: (fn) => addListener('orbit:monitor-refresh', fn),
+  getMonitorState: () => {
+    try {
+      return ipcRenderer.sendSync('orbit:get-monitor-state-sync') || {}
+    } catch {
+      return {}
+    }
+  },
+  onMonitorState: (fn) => addListener('orbit:monitor-state', fn),
+  monitorAction: (action, payload) => ipcRenderer.invoke('orbit:monitor-action', action, payload),
   // 托盘快捷面板
   trayAction: (action, payload) => ipcRenderer.invoke('orbit:tray-action', action, payload),
   getTrayState: () => ipcRenderer.invoke('orbit:tray-state'),

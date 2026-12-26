@@ -485,10 +485,17 @@ let unreadNotificationsForTray = []
 let lastServerOk = null
 let trayHealthTimer = null
 const TRAY_PANEL_WIDTH = 380
-const TRAY_PANEL_HEIGHT = 600
+const TRAY_PANEL_HEIGHT = 720
 let trayPanelWindow = null
 let trayClickTimer = null
 let powerBlockerId = null
+// ---------- 实验监控置顶小窗 ----------
+const MONITOR_WINDOW_WIDTH = 420
+const MONITOR_WINDOW_HEIGHT = 560
+let monitorWindow = null
+let monitorData = null
+let monitorUpdatedAt = ''
+let monitorBoundsTimer = null
 // 上次点击待回答问题并跳转时的信号（供快捷键复用）
 let pendingJumpCount = 0
 
@@ -521,8 +528,11 @@ const trayAlertState = { value: null }
 
 function updateBadge() {
   const { unread, pending, running } = badgeState
+  const mStats = monitorData && monitorData.stats ? monitorData.stats : {}
+  const runningExps = Number(mStats.running_experiments) || 0
   const parts = []
   if (pending > 0) parts.push(`${pending} 个待回答`)
+  if (runningExps > 0) parts.push(`${runningExps} 个实验运行中`)
   if (unread > 0) parts.push(`${unread} 条未读`)
   if (running > 0) parts.push(`${running} 个对话生成中`)
   const tip = parts.length ? `${APP_NAME} · ${parts.join(' · ')}` : APP_NAME
@@ -977,8 +987,8 @@ function createMainWindow() {
             console.error('SMOKE_BADGE_ERROR ' + (e?.message || e))
           }
         }
-        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER) {
-          // 由托盘面板 / 自动更新冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
+        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR) {
+          // 由托盘面板 / 自动更新 / 监控小窗冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
           mainSmokeDone = true
           return
         }
@@ -1071,12 +1081,28 @@ async function refreshTrayServerHealth() {
 }
 
 function trayPanelState() {
+  const mon = monitorPayload()
   return {
     serverUrl: config.serverUrl || '',
     serverHost: serverHostOf(config.serverUrl || ''),
     serverOk: lastServerOk,
     badge: { ...badgeState },
     updater: updaterSnapshot(),
+    monitor: {
+      stats: mon.stats,
+      goals: mon.goals.slice(0, 3).map((g) => ({
+        id: g.id,
+        name: g.name || '',
+        state: g.state || '',
+        live_count: Number(g.live_count) || 0,
+        slots_used: Number(g.slots_used) || 0,
+        slots_total: Number(g.slots_total) || 0,
+        pending_question: Boolean(g.pending_question),
+        experiments: (Array.isArray(g.experiments) ? g.experiments : []).slice(0, 3).map((e) => ({
+          serial: e.serial, device: e.device || '', stage: e.stage || '', progress: Number(e.progress) || 0, mode: e.mode || '',
+        })),
+      })),
+    },
     pending: pendingItemsForTray.map((it) => ({
       key: it.key,
       kind: it.kind || '',
@@ -1122,7 +1148,14 @@ function positionTrayPanel() {
   // 面板高度按当前待回答/通知列表估算内容高度（上限 600）；更新横幅显示时再增加 46px
   const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62
   const updaterExtra = (updaterState.status === 'downloaded' || updaterState.status === 'downloading' || updaterState.status === 'checking') ? 46 : 0
-  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra + updaterExtra)
+  let monitorExtra = 0
+  if (monitorData && monitorData.stats && (Number(monitorData.stats.running_experiments) || 0) > 0) {
+    const goals = Array.isArray(monitorData.goals) ? monitorData.goals.slice(0, 3) : []
+    let exps = 0
+    for (const g of goals) exps += Math.min(3, Array.isArray(g.experiments) ? g.experiments.length : 0)
+    monitorExtra = 44 + goals.length * 30 + exps * 22
+  }
+  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra + updaterExtra + monitorExtra)
   const pos = computeTrayPanelPosition(trayBounds, { width: TRAY_PANEL_WIDTH, height }, workArea)
   trayPanelWindow.setBounds({ x: pos.x, y: pos.y, width: TRAY_PANEL_WIDTH, height })
 }
@@ -1264,6 +1297,248 @@ function toggleTrayPanel() {
   }
 }
 
+// ---------- 实验监控置顶小窗 ----------
+function monitorPayload() {
+  const base = monitorData && typeof monitorData === 'object' ? monitorData : {}
+  const stats = base.stats && typeof base.stats === 'object' ? base.stats : {}
+  return {
+    generated_at: String(base.generated_at || monitorUpdatedAt || ''),
+    updatedAt: monitorUpdatedAt || '',
+    serverUrl: config.serverUrl || '',
+    serverHost: serverHostOf(config.serverUrl || ''),
+    serverOk: lastServerOk,
+    stats: {
+      running_experiments: Number(stats.running_experiments) || 0,
+      active_goals: Number(stats.active_goals) || 0,
+      slots_total: Number(stats.slots_total) || 0,
+      slots_used: Number(stats.slots_used) || 0,
+      pending_questions: Number(stats.pending_questions) || 0,
+      failed_recent: Number(stats.failed_recent) || 0,
+    },
+    goals: Array.isArray(base.goals) ? base.goals : [],
+    recent_failures: Array.isArray(base.recent_failures) ? base.recent_failures : [],
+  }
+}
+
+function pushMonitorState() {
+  if (monitorWindow && !monitorWindow.isDestroyed()) {
+    try {
+      monitorWindow.webContents.send('orbit:monitor-state', monitorPayload())
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** 渲染进程同步实验监控数据（/api/v1/monitor/active 的结果）；null/空对象表示登出或清空 */
+function syncMonitorData(data) {
+  if (!data || typeof data !== 'object') {
+    monitorData = null
+    monitorUpdatedAt = ''
+  } else {
+    monitorData = data
+    monitorUpdatedAt = new Date().toISOString()
+  }
+  pushMonitorState()
+  updateBadge()
+  buildTrayMenu()
+  pushTrayPanelState()
+}
+
+function saveMonitorBounds() {
+  if (!monitorWindow || monitorWindow.isDestroyed() || monitorWindow.isMinimized()) return
+  try {
+    const b = monitorWindow.getBounds()
+    saveConfig({ monitorBounds: { x: b.x, y: b.y, width: b.width, height: b.height } })
+  } catch {
+    /* ignore */
+  }
+}
+
+function scheduleSaveMonitorBounds() {
+  if (monitorBoundsTimer) clearTimeout(monitorBoundsTimer)
+  monitorBoundsTimer = setTimeout(() => {
+    monitorBoundsTimer = null
+    saveMonitorBounds()
+  }, 400)
+}
+
+function clampMonitorToWorkArea(w) {
+  try {
+    const b = w.getBounds()
+    const display = screen.getDisplayMatching(b)
+    const wa = display.workArea
+    const width = Math.min(Math.max(b.width, 360), Math.max(360, wa.width))
+    const height = Math.min(Math.max(b.height, 320), Math.max(320, wa.height))
+    const x = Math.min(Math.max(b.x, wa.x), wa.x + wa.width - width)
+    const y = Math.min(Math.max(b.y, wa.y), wa.y + wa.height - height)
+    w.setBounds({ x, y, width, height })
+  } catch {
+    /* ignore */
+  }
+}
+
+function positionMonitorDefault(w) {
+  try {
+    const wa = screen.getPrimaryDisplay().workArea
+    const [width, height] = w.getSize()
+    w.setPosition(Math.round(wa.x + wa.width - width - 20), Math.round(wa.y + wa.height - height - 20))
+  } catch {
+    /* ignore */
+  }
+}
+
+function createMonitorWindow() {
+  if (monitorWindow && !monitorWindow.isDestroyed()) return monitorWindow
+  const saved = config.monitorBounds && typeof config.monitorBounds === 'object' ? config.monitorBounds : {}
+  const width = Math.max(360, Math.min(1000, Number(saved.width) || MONITOR_WINDOW_WIDTH))
+  const height = Math.max(320, Math.min(1000, Number(saved.height) || MONITOR_WINDOW_HEIGHT))
+  monitorWindow = new BrowserWindow({
+    width,
+    height,
+    x: Number.isFinite(saved.x) ? saved.x : undefined,
+    y: Number.isFinite(saved.y) ? saved.y : undefined,
+    minWidth: 360,
+    minHeight: 320,
+    frame: false,
+    resizable: true,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    alwaysOnTop: true,
+    show: false,
+    backgroundColor: '#f7f9fd',
+    title: `${APP_NAME} · 实验监控`,
+    icon: iconPath(),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+    },
+  })
+  try {
+    monitorWindow.setAlwaysOnTop(true, 'floating')
+    monitorWindow.setMenuBarVisibility(false)
+  } catch {
+    /* ignore */
+  }
+  monitorWindow.loadFile(path.join(__dirname, 'monitor.html'))
+  monitorWindow.on('move', scheduleSaveMonitorBounds)
+  monitorWindow.on('resize', scheduleSaveMonitorBounds)
+  monitorWindow.on('close', (ev) => {
+    // 关闭只隐藏，保持置顶小窗实例复用
+    if (!app.isQuitting) {
+      ev.preventDefault()
+      saveMonitorBounds()
+      hideMonitorWindow()
+    }
+  })
+  monitorWindow.on('closed', () => {
+    monitorWindow = null
+  })
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_MONITOR) {
+    monitorWindow.webContents.once('did-finish-load', async () => {
+      try {
+        await win_monitorSmoke()
+      } catch (e) {
+        console.error('SMOKE_MONITOR_ERROR ' + (e?.message || e))
+      }
+    })
+  }
+  return monitorWindow
+}
+
+function showMonitorWindow(opts = {}) {
+  const w = createMonitorWindow()
+  if (!w || w.isDestroyed()) return false
+  if (config.monitorBounds) clampMonitorToWorkArea(w)
+  else positionMonitorDefault(w)
+  pushMonitorState()
+  if (opts.focus === false) w.showInactive()
+  else {
+    w.show()
+    w.focus()
+  }
+  saveConfig({ monitorOpen: true })
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.webContents.send('orbit:monitor-refresh') } catch { /* ignore */ }
+  }
+  return true
+}
+
+function hideMonitorWindow() {
+  if (monitorWindow && !monitorWindow.isDestroyed() && monitorWindow.isVisible()) {
+    monitorWindow.hide()
+  }
+  if (config.monitorOpen) saveConfig({ monitorOpen: false })
+}
+
+function toggleMonitorWindow() {
+  if (monitorWindow && !monitorWindow.isDestroyed() && monitorWindow.isVisible()) {
+    hideMonitorWindow()
+  } else {
+    showMonitorWindow()
+  }
+}
+
+async function win_monitorSmoke() {
+  const w = monitorWindow
+  if (!w || w.isDestroyed()) return
+  for (let i = 0; i < 25; i += 1) {
+    const ready = await w.webContents.executeJavaScript(
+      `Boolean(document.querySelector('[data-testid="monitor-goal"]') || document.getElementById('empty-hint'))`,
+    )
+    if (ready) break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  const info = await w.webContents.executeJavaScript(
+    `({
+      title: document.title,
+      hasApi: Boolean(window.orbitDesktop),
+      hasMonitorAction: Boolean(window.orbitDesktop && typeof window.orbitDesktop.monitorAction === 'function'),
+      running: (document.getElementById('s-running') || {}).textContent || '',
+      goals: document.querySelectorAll('[data-testid="monitor-goal"]').length,
+      exps: document.querySelectorAll('[data-testid="monitor-exp"]').length,
+      failures: document.querySelectorAll('[data-testid="monitor-failure"]').length,
+      slots: (document.getElementById('s-slots') || {}).textContent || '',
+      pending: (document.getElementById('s-pending') || {}).textContent || '',
+      emptyVisible: (document.getElementById('empty-hint') || {}).style.display !== 'none',
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      mainScroll: { scrollHeight: (document.querySelector('main') || {}).scrollHeight || 0, clientHeight: (document.querySelector('main') || {}).clientHeight || 0 },
+    })`,
+  )
+  console.log('SMOKE_MONITOR_RESULT ' + JSON.stringify(info))
+  if (process.env.ORBIT_SMOKE_MONITOR_SHOT) {
+    try {
+      await new Promise((r) => setTimeout(r, 300))
+      const img = await w.webContents.capturePage()
+      fs.writeFileSync(process.env.ORBIT_SMOKE_MONITOR_SHOT, img.toPNG())
+      console.log('SMOKE_MONITOR_SHOT ' + img.getSize().width + 'x' + img.getSize().height)
+    } catch (e) {
+      console.error('SMOKE_MONITOR_SHOT_ERROR ' + (e?.message || e))
+    }
+  }
+  // 点击第一个目标卡片：应打开主窗口并跳转目标页
+  await w.webContents.executeJavaScript(
+    `(() => { const el = document.querySelector('.goal-head'); if (el) el.click(); return Boolean(el) })()`,
+  )
+  await new Promise((r) => setTimeout(r, 350))
+  const action = await w.webContents.executeJavaScript(
+    `(() => ({ mainVisible: true }))()`,
+  )
+  console.log('SMOKE_MONITOR_ACTION_RESULT ' + JSON.stringify({
+    mainVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    ...action,
+  }))
+  for (let i = 0; i < 30 && !mainSmokeDone; i += 1) {
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  app.isQuitting = true
+  app.exit(0)
+}
+
 function startTrayHealthWatcher() {
   if (trayHealthTimer) clearInterval(trayHealthTimer)
   trayHealthTimer = setInterval(() => {
@@ -1342,8 +1617,12 @@ async function manualCheckUpdates() {
 
 /** 托盘右键菜单：显示待回答的问题（点击直达目标/草稿）与未读/生成中状态 */
 function buildTrayMenu() {
+  const mStats = monitorData && monitorData.stats ? monitorData.stats : {}
+  const runningExps = Number(mStats.running_experiments) || 0
+  const monitorLabel = runningExps > 0 ? `实验监控小窗（${runningExps} 个实验运行中）` : '实验监控小窗'
   const template = [
     { label: '打开快捷面板', click: () => showTrayPanel() },
+    { label: monitorLabel, click: () => showMonitorWindow() },
     { label: '显示主窗口', click: () => showMainWindow() },
     { label: '重新加载', click: () => mainWindow && mainWindow.webContents.reload() },
     updateMenuEntry(),
@@ -1359,6 +1638,7 @@ function buildTrayMenu() {
     template.push({ type: 'separator' })
   }
   const stats = []
+  if (runningExps > 0) stats.push(`${runningExps} 个实验运行中`)
   if (badgeState.running > 0) stats.push(`${badgeState.running} 个对话生成中`)
   if (badgeState.unread > 0) stats.push(`${badgeState.unread} 条未读通知`)
   if (stats.length) {
@@ -1410,6 +1690,12 @@ function buildAppMenu() {
           accelerator: 'CmdOrCtrl+Shift+O',
           registerAccelerator: false,
           click: () => toggleWindowVisibility(),
+        },
+        {
+          label: '实验监控置顶小窗',
+          accelerator: 'CmdOrCtrl+Shift+M',
+          registerAccelerator: false,
+          click: () => toggleMonitorWindow(),
         },
         { type: 'separator' },
         {
@@ -1626,6 +1912,11 @@ ipcMain.handle('orbit:tray-action', async (_event, action, payload) => {
     showMainWindow()
     return true
   }
+  if (act === 'open-monitor') {
+    hideTrayPanel()
+    showMonitorWindow()
+    return true
+  }
   if (act === 'check-update') {
     hideTrayPanel()
     void manualCheckUpdates()
@@ -1654,6 +1945,45 @@ ipcMain.handle('orbit:tray-action', async (_event, action, payload) => {
 })
 
 ipcMain.handle('orbit:sync-pending', async (_event, items) => syncPendingItems(items))
+
+ipcMain.handle('orbit:sync-monitor', async (_event, data) => {
+  syncMonitorData(data)
+  return true
+})
+
+ipcMain.handle('orbit:monitor-state', async () => monitorPayload())
+ipcMain.on('orbit:get-monitor-state-sync', (event) => { event.returnValue = monitorPayload() })
+
+ipcMain.handle('orbit:monitor-action', async (_event, action, payload) => {
+  const act = String(action || '')
+  if (act === 'open-path') {
+    showMainWindow()
+    if (mainWindow && !mainWindow.isDestroyed() && payload) {
+      mainWindow.webContents.send('orbit:navigate', String(payload))
+    }
+    return true
+  }
+  if (act === 'show-main') {
+    showMainWindow()
+    return true
+  }
+  if (act === 'hide') {
+    hideMonitorWindow()
+    return true
+  }
+  if (act === 'refresh') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.webContents.send('orbit:monitor-refresh') } catch { /* ignore */ }
+    }
+    setTimeout(() => pushMonitorState(), 400)
+    return monitorPayload()
+  }
+  if (act === 'toggle') {
+    toggleMonitorWindow()
+    return true
+  }
+  return false
+})
 
 ipcMain.handle('orbit:set-running', async (_event, count) => setRunningCount(count))
 
@@ -1684,6 +2014,7 @@ app.whenReady().then(async () => {
   // 全局快捷键：任何应用中按 Ctrl+Shift+O 呼出/隐藏 Orbit
   try {
     globalShortcut.register('CommandOrControl+Shift+O', () => toggleWindowVisibility())
+    globalShortcut.register('CommandOrControl+Shift+M', () => toggleMonitorWindow())
   } catch (e) {
     console.warn('[orbit] register global shortcut failed', e)
   }
@@ -1721,11 +2052,57 @@ app.whenReady().then(async () => {
       updaterState.version = '0.4.1'
       updaterState.percent = 100
     }
+    // 托盘面板冒烟同时展示实验监控摘要
+    if (!monitorData) {
+      monitorData = {
+        generated_at: '2026-12-26 09:00:00',
+        stats: { running_experiments: 2, active_goals: 1, slots_total: 2, slots_used: 2, pending_questions: 1, failed_recent: 0 },
+        goals: [{
+          id: 7, name: '烟测目标', state: '研究中', project_id: 3, project_name: '项目甲',
+          slots_total: 2, slots_used: 2, live_count: 2, pending_question: true,
+          experiments: [
+            { serial: 12, slot: 0, device: 'GPU 0', stage: '训练中', progress: 64, mode: 'real' },
+            { serial: 13, slot: 1, device: 'GPU 1', stage: '评估中', progress: 93, mode: 'sim' },
+          ],
+        }],
+        recent_failures: [],
+      }
+      monitorUpdatedAt = new Date().toISOString()
+    }
+  }
+  // 实验监控冒烟：注入示例监控数据，验证置顶小窗渲染与点击跳转
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_MONITOR) {
+    lastServerOk = true
+    monitorData = {
+      generated_at: '2026-12-26 09:00:00',
+      stats: { running_experiments: 2, active_goals: 1, slots_total: 2, slots_used: 2, pending_questions: 1, failed_recent: 1 },
+      goals: [{
+        id: 7, name: '烟测目标 · 唤醒词识别', state: '研究中', project_id: 3, project_name: '项目甲',
+        metric_names: ['准确率', '误唤醒', '参数'],
+        best: { name: '准确率', value: 92.4 }, target: [95, 0.1, 30],
+        slots_total: 2, slots_used: 2, live_count: 2, pending_question: true,
+        experiments: [
+          { id: 51, goal_id: 7, serial: 12, slot: 0, device: 'GPU 0', state: 'running', result: '', mode: 'real', env_id: 1, env_name: '训练机 A', stage: '训练中', progress: 64, metrics: { '准确率': 91.8, '误唤醒': 0.12 }, elapsed_seconds: 3720, note: '' },
+          { id: 52, goal_id: 7, serial: 13, slot: 1, device: 'GPU 1', state: 'running', result: '', mode: 'sim', env_id: null, env_name: '', stage: '评估中', progress: 93, metrics: { '准确率': 92.4, '误唤醒': 0.11 }, elapsed_seconds: 5400, note: '' },
+        ],
+      }],
+      recent_failures: [
+        { id: 49, goal_id: 7, goal_name: '烟测目标', serial: 11, slot: 0, device: 'GPU 0', state: 'completed', result: '失败', mode: 'real', env_name: '训练机 A', finished_at: '2026-12-26 08:40:00', note: 'CUDA out of memory' },
+      ],
+    }
+    monitorUpdatedAt = new Date().toISOString()
   }
   // 托盘快捷面板：预创建（隐藏）并启动服务器健康轮询
   createTrayPanelWindow()
   startTrayHealthWatcher()
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_TRAY_PANEL) showTrayPanel()
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_MONITOR) {
+    createMonitorWindow()
+    showMonitorWindow()
+  } else if (config.monitorOpen) {
+    // 上次关闭时监控小窗处于打开状态：启动后恢复置顶小窗
+    setTimeout(() => showMonitorWindow({ focus: false }), 800)
+  }
   if (config.serverUrl) void refreshTrayServerHealth().then(() => pushTrayPanelState())
   // 静默自动更新冒烟：等待 updater 状态到达期望值后输出结果并退出
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_UPDATER) {
@@ -1808,6 +2185,11 @@ app.on('will-quit', () => {
   if (trayPanelWindow && !trayPanelWindow.isDestroyed()) {
     try { trayPanelWindow.destroy() } catch { /* ignore */ }
   }
+  if (monitorWindow && !monitorWindow.isDestroyed()) {
+    try { monitorWindow.destroy() } catch { /* ignore */ }
+  }
+  if (monitorBoundsTimer) clearTimeout(monitorBoundsTimer)
+  monitorBoundsTimer = null
   try { globalShortcut.unregisterAll() } catch { /* ignore */ }
   try {
     if (powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId)) {

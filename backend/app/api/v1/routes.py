@@ -2462,6 +2462,14 @@ def sim_tick(request: Request, user: User = Depends(get_current_user), db: Sessi
     return {"changed": changed}
 
 
+@router.get("/monitor/active")
+def monitor_active(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """桌面端实验监控小窗/托盘轮询：活跃目标、运行中实验、槽位占用与近期失败实验。"""
+    from app.services import desktop_monitor
+
+    return desktop_monitor.active_monitor(db, user)
+
+
 @router.get("/overview")
 def overview(scope: str = "all", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.models import Experiment

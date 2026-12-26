@@ -164,6 +164,28 @@ ORBIT_DESKTOP_DOWNLOAD_URL=https://orbit.example.com/desktop/Orbit-Setup-0.2.0.e
 
 发版流程：构建并发布新版桌面端后，把安装包上传到 `ORBIT_DESKTOP_DOWNLOAD_URL`，并更新 `LATEST_VERSION`（如有不兼容 API 变更再提高到 `MIN_VERSION`）；服务端其余升级不需要改动桌面端策略。`0.1.0` 及更早版本没有版本握手逻辑，需要手动升级一次到带握手的版本，之后即可享受自动提示与界面回退。
 
+## 实验监控置顶小窗
+
+面向自动研究「长时间跑实验」的值守场景，桌面端新增无边框置顶监控小窗（`monitor.html`，默认 420×560，可缩放并记忆位置）：
+
+- **数据来源**：后端 `GET /api/v1/monitor/active` 返回当前用户可见项目内的活跃目标（有运行中实验或状态为研究中/干预中/已暂停）、每个目标下的运行中实验（进度、阶段、指标、设备/槽位、已运行时长、真实/模拟与运行环境名）、槽位占用与近 24 小时失败/中断实验。渲染进程每 10 秒轮询一次，并在 SSE `goal.*` / `experiment` / `project.*` / `chat` 事件后 600ms 内触发刷新，通过 `orbitDesktop.syncMonitor(data)` 同步给主进程。
+- **界面内容**：顶部统计（运行中实验、活跃目标、槽位占用、待回答问题）；活跃目标卡片显示目标名、状态、待回答标记、项目名、槽位占用与最佳指标；每个运行中实验显示 `EXP-序号`、设备、进度条与百分比、阶段、指标摘要、已运行时长，真实实验带运行环境名标签；下方列出近 24 小时失败/中断实验（设备、原因、完成时间）；点击目标或实验打开主窗口对应目标页。
+- **入口**：托盘右键菜单「实验监控小窗（N 个实验运行中）」、托盘快捷面板「实验监控」区块的「置顶小窗」、窗口菜单「实验监控置顶小窗」、全局快捷键 `Ctrl+Shift+M`（macOS 为 `Cmd+Shift+M`）；上次关闭时保持打开则下次启动自动恢复（`config.monitorOpen`）。
+- **托盘联动**：托盘提示追加「N 个实验运行中」，快捷面板新增实验监控区块（运行中/槽位、前 3 个目标与实验进度，点击打开目标页），面板高度会随之自适应（上限 720px）。
+- **小窗行为**：置顶（`floating`）、不拦截关闭（关闭即隐藏、实例复用）、位置越界自动夹回工作区、窗口尺寸与位置保存在 `config.monitorBounds`；小窗头部「刷新」会通知渲染进程立刻拉取最新数据。
+
+冒烟验证（注入示例监控数据渲染小窗与托盘面板）：
+
+```powershell
+$env:ORBIT_DESKTOP_CONFIG="$env:TEMP\orbit-smoke-mon.json"
+[System.IO.File]::WriteAllText($env:ORBIT_DESKTOP_CONFIG, '{"serverUrl":"http://127.0.0.1:8000"}')
+$env:ORBIT_SMOKE_MONITOR = "1"
+$env:ORBIT_SMOKE_MONITOR_SHOT = "release\monitor-window-smoke.png"   # 可选：保存截图
+node_modules\electron\dist\electron.exe . --smoke
+```
+
+输出 `SMOKE_MONITOR_RESULT`（`running=2`、`goals=1`、`exps=2`、`failures=1`、`slots="2/2"`、`emptyVisible=false`）与 `SMOKE_MONITOR_ACTION_RESULT`（点击目标卡片后 `mainVisible=true`）即通过。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：

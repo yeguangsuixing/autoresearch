@@ -34,6 +34,7 @@
       "preload.js",
       "setup.html",
       "tray-panel.html",
+      "monitor.html",
       "tray-layout.js",
       "update-feed.js",
       "assets/**/*",

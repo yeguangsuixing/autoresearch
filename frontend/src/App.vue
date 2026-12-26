@@ -550,7 +550,79 @@ function isPendingRelevant(detail: any): boolean {
   return /draft/i.test(type)
 }
 
+/* ---------- 桌面端实验监控同步（置顶监控小窗 / 托盘） ---------- */
+
+const MONITOR_POLL_MS = 10000
+const MONITOR_EVENT_DEBOUNCE_MS = 600
+let monitorKey = ''
+let monitorTimer: number | undefined
+let monitorEventTimer: number | undefined
+
+function monitorEligibleKey(): string {
+  if (isPublic.value) return ''
+  if (!auth.token || !auth.user || auth.user.firm_id === null) return ''
+  return `${auth.token}|${auth.user.id}`
+}
+
+async function loadMonitor() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.syncMonitor !== 'function') return
+  if (!monitorKey || monitorEligibleKey() !== monitorKey) return
+  try {
+    const data = await api.get('/monitor/active')
+    if (!monitorKey || monitorEligibleKey() !== monitorKey) return
+    await desk.syncMonitor(data || {})
+  } catch {
+    /* 网络抖动不打扰；轮询会自动重试 */
+  }
+}
+
+function stopMonitorPolling() {
+  if (monitorTimer) {
+    window.clearInterval(monitorTimer)
+    monitorTimer = undefined
+  }
+  if (monitorEventTimer) {
+    window.clearTimeout(monitorEventTimer)
+    monitorEventTimer = undefined
+  }
+}
+
+function syncMonitor() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.syncMonitor !== 'function') return
+  const key = monitorEligibleKey()
+  if (key === monitorKey) return
+  monitorKey = key
+  stopMonitorPolling()
+  if (!key) {
+    try {
+      void Promise.resolve(desk.syncMonitor(null)).catch(() => {})
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  void loadMonitor()
+  monitorTimer = window.setInterval(() => {
+    void loadMonitor()
+  }, MONITOR_POLL_MS)
+}
+
+function scheduleMonitorRefresh() {
+  if (!monitorKey) return
+  if (monitorEventTimer) window.clearTimeout(monitorEventTimer)
+  monitorEventTimer = window.setTimeout(() => {
+    monitorEventTimer = undefined
+    void loadMonitor()
+  }, MONITOR_EVENT_DEBOUNCE_MS)
+}
+
 function onOrbitEvent(ev: Event) {
+  // SSE 事件无论是否登录/待回答都先安排实验监控刷新（无需等 10 秒轮询）
+  const detail0 = (ev as CustomEvent).detail
+  const type0 = String(detail0?.type || detail0?.event || '')
+  if (/goal\.|experiment|project\.|chat|question/i.test(type0)) scheduleMonitorRefresh()
   if (!pendingKey) return
   const detail = (ev as CustomEvent).detail
   if (!isPendingRelevant(detail)) return
@@ -1039,10 +1111,11 @@ watch(
 
 function onVisibilityChange() {
   if (document.hidden) {
-    // 切到后台/最小化时，桌面端主动刷新一次未读与待回答，避免依赖后台轮询
+    // 切到后台/最小化时，桌面端主动刷新一次未读、待回答与实验监控，避免依赖后台轮询
     if (isDesktopBundle.value) {
       void loadNotifUnread()
       void loadPendingQuestions({ silent: true })
+      void loadMonitor()
       void desktopNotifyNew().catch(() => {})
     }
     return
@@ -1050,7 +1123,10 @@ function onVisibilityChange() {
   void checkBuild()
   void loadNotifUnread()
   if (notifOpen.value) void loadNotifications({ silent: true })
-  if (isDesktopBundle.value) void loadPendingQuestions({ silent: true })
+  if (isDesktopBundle.value) {
+    void loadPendingQuestions({ silent: true })
+    void loadMonitor()
+  }
 }
 
 function syncTopbarHeight() {
@@ -1091,6 +1167,12 @@ onMounted(async () => {
       void loadPendingQuestions({ silent: true })
     })
   }
+  // 桌面端实验监控小窗点击刷新：立刻拉取最新监控数据
+  if (deskNav && typeof deskNav.onMonitorRefresh === 'function') {
+    deskNav.onMonitorRefresh(() => {
+      void loadMonitor()
+    })
+  }
   // 桌面端静默自动更新状态：下载进度 / 下载完成待重启安装
   if (deskNav && typeof deskNav.onUpdaterState === 'function') {
     deskNav.onUpdaterState((s: any) => {
@@ -1112,6 +1194,7 @@ onMounted(async () => {
   }
   syncPending()
   syncNotifications()
+  syncMonitor()
 })
 
 // 登录 / 退出 / 恢复会话 / 切换身份 / 进入或离开公开页时重新同步提醒状态
@@ -1120,6 +1203,7 @@ watch(
   () => {
     syncPending()
     syncNotifications()
+    syncMonitor()
   },
 )
 
@@ -1156,6 +1240,8 @@ onBeforeUnmount(() => {
   stopNotifPolling()
   notifKey = ''
   notifSeq++
+  stopMonitorPolling()
+  monitorKey = ''
 })
 
 async function switchIdentity(id: number) {
