@@ -450,3 +450,15 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .notif-time{flex:none;margin-left:auto;font-size:11px}
 .notif-body{margin:0;font-size:12.5px;color:#3d5169;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .notif-go{font-size:11.5px;color:#2455cc;align-self:flex-end}
+.notif-prefs{display:flex;flex-direction:column;gap:7px;border:1px solid #e3eaf4;background:#f8fbff;border-radius:10px;padding:9px 10px;font-size:12px;color:#33485f}
+.pref-row{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0}
+.pref-row.pref-wrap{flex-wrap:wrap}
+.pref-row label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
+.pref-label{color:#64778f;font-weight:600;margin-right:2px}
+.pref-dnd{font-weight:600}
+.notif-prefs input[type="time"]{border:1px solid #c9d6e8;border-radius:6px;padding:1px 4px;font-size:12px;font-family:inherit;background:#fff;color:#1c2f4a}
+.notif-prefs input[type="time"]:disabled{opacity:.5}
+.pref-hint{margin:0;color:#71839a;font-size:11px;line-height:1.55}
+.muted-chip{display:inline-flex;align-items:center;border-radius:999px;background:#fff2e0;color:#a25c05;padding:1px 8px;font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.notif-mute{flex:none;border:1px solid #d7e0ec;background:#fff;color:#6b7c93;border-radius:6px;padding:0 5px;font-size:11px;line-height:17px;cursor:pointer;font-family:inherit}
+.notif-mute:hover{border-color:#f0c27a;background:#fff7ea;color:#a25c05}

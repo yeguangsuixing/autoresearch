@@ -194,6 +194,15 @@ node_modules\electron\dist\electron.exe . --smoke
 
 快捷处理冒烟：`ORBIT_SMOKE_TRAY_PANEL=1` 的 `SMOKE_TRAY_PANEL_RESULT` 带 `quickOptions=2`、`monitorGoals=1`，并输出 `SMOKE_TRAY_QUICK_ANSWER`（转发 `{ kind: 'goal', answer: 'A' }` 且面板仍打开）；`ORBIT_SMOKE_MONITOR=1` 的 `SMOKE_MONITOR_RESULT` 带 `goalActions=1`，并输出 `SMOKE_MONITOR_GOAL_ACTION`（转发 `{ goalId: 7, action: 'pause' }`）。
 
+## 通知分级与降噪
+
+- **分类开关**：提示 / 警告 / 严重 三个级别可分别开启或关闭（总开关「启用桌面端系统通知」优先）。
+- **免打扰时段**：默认 22:00–08:00（支持跨午夜），时段内不弹提示/警告通知；严重（critical）通知仍会提醒，除非在分类里关闭严重级别。
+- **静音目标/项目**：通知中心每条通知右侧有「静音」按钮，可对所属目标或项目静音（只影响桌面端系统通知，站内通知中心仍照常显示）；已静音列表与「全部恢复」在通知设置里查看。
+- **聚合**：1.5 秒内到达的多条通知合并为一条系统通知（「Orbit 有 N 条新通知」+ 前 3 条标题），点击打开通知中心。
+- 偏好保存在 `config.notifyPrefs`（`%APPDATA%/orbit-desktop/config.json`），渲染进程通过 `orbitDesktop.getNotifyPrefs()/setNotifyPrefs(prefs)` 读写；前端 `src/utils/notifyPrefs.ts` 与主进程 `desktop/notify-prefs.js` 使用同一套过滤规则（渲染进程先过滤再发送，主进程用同一规则兜底并负责聚合，避免重复或穿透规则）。
+- 入口：顶栏通知中心头部「通知设置」；冒烟 `ORBIT_SMOKE_NOTIFY_PREFS=1` 输出各类过滤判定结果，纯函数单测 `node scripts/test-notify-prefs.js`。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：

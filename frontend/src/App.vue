@@ -190,10 +190,56 @@
                 <span class="muted">{{ notifUnread > 0 ? notifUnread + ' 条未读' : '暂无未读' }}</span>
                 <button
                   class="link small"
+                  data-testid="notifications-prefs-toggle"
+                  @click="notifPrefsOpen = !notifPrefsOpen"
+                >{{ notifPrefsOpen ? '收起设置' : '通知设置' }}</button>
+                <button
+                  class="link small"
                   data-testid="notifications-read-all"
                   :disabled="notifReadingAll || notifUnread <= 0"
                   @click="readAllNotifications"
                 >全部已读</button>
+              </div>
+              <div v-if="notifPrefsOpen" class="notif-prefs" data-testid="notifications-prefs">
+                <label class="pref-row">
+                  <input type="checkbox" v-model="notifyPrefs.enabled" data-testid="notif-pref-enabled" @change="saveNotifyPrefs" />
+                  <span>启用桌面端系统通知</span>
+                </label>
+                <div class="pref-row pref-wrap">
+                  <span class="pref-label">提醒级别</span>
+                  <label><input type="checkbox" v-model="notifyPrefs.kinds.info" @change="saveNotifyPrefs" /> 提示</label>
+                  <label><input type="checkbox" v-model="notifyPrefs.kinds.warning" @change="saveNotifyPrefs" /> 警告</label>
+                  <label><input type="checkbox" v-model="notifyPrefs.kinds.critical" @change="saveNotifyPrefs" /> 严重</label>
+                </div>
+                <div class="pref-row pref-wrap">
+                  <label class="pref-dnd">
+                    <input type="checkbox" v-model="notifyPrefs.dndEnabled" data-testid="notif-dnd-enabled" @change="saveNotifyPrefs" />
+                    <span>免打扰时段</span>
+                  </label>
+                  <input
+                    type="time"
+                    v-model="notifyPrefs.dndStart"
+                    :disabled="!notifyPrefs.dndEnabled"
+                    data-testid="notif-dnd-start"
+                    @change="saveNotifyPrefs"
+                  />
+                  <span>至</span>
+                  <input
+                    type="time"
+                    v-model="notifyPrefs.dndEnd"
+                    :disabled="!notifyPrefs.dndEnabled"
+                    data-testid="notif-dnd-end"
+                    @change="saveNotifyPrefs"
+                  />
+                </div>
+                <p class="pref-hint">
+                  免打扰时段内不弹提示/警告通知，严重通知仍会提醒（可在上方关闭严重级别）；1.5 秒内的多条通知合并为一条；可点击通知条目右侧「静音」屏蔽该目标/项目。
+                </p>
+                <div v-if="mutedTargets.length" class="pref-row pref-wrap">
+                  <span class="pref-label">已静音</span>
+                  <span v-for="t in mutedTargets" :key="t.key" class="muted-chip">{{ t.label }}</span>
+                  <button class="link small" data-testid="notif-clear-mutes" @click="clearMutedTargets">全部恢复</button>
+                </div>
               </div>
               <div v-if="notifError" class="pending-error" data-testid="notifications-error">
                 <span>{{ notifError }}</span>
@@ -224,6 +270,14 @@
                   <div class="notif-item-main">
                     <div class="notif-item-head">
                       <b class="notif-title">{{ item.title }}</b>
+                      <button
+                        v-if="notificationMuteInfo(item)"
+                        class="notif-mute"
+                        type="button"
+                        :title="notificationMuteInfo(item)?.label"
+                        data-testid="notification-mute"
+                        @click.stop="muteNotificationTarget(item)"
+                      >静音</button>
                       <span class="muted notif-time" data-testid="notification-time">{{ fmtDateTime(item.created_at) }}</span>
                     </div>
                     <p class="notif-body" data-testid="notification-body">{{ item.body }}</p>
@@ -286,6 +340,12 @@ import { useUiStore } from './stores/ui'
 import { useWindowsStore } from './stores/windows'
 import { identityAccounts as identityAccountsOf } from './utils/identity'
 import { errText, fmtDateTime } from './utils/format'
+import {
+  normalizeNotifyPrefs,
+  shouldDesktopNotify,
+  notifyTargetOf,
+  type NotificationPrefs,
+} from './utils/notifyPrefs'
 
 const pwdOpen = ref(false)
 const topbarRef = ref<HTMLElement | null>(null)
@@ -672,6 +732,68 @@ const notifLoading = ref(false)
 const notifLoaded = ref(false)
 const notifError = ref('')
 const notifReadingAll = ref(false)
+// 桌面端系统通知偏好：分类开关 / 免打扰时段 / 静音目标项目 / 聚合窗口（持久化到桌面端配置）
+const notifPrefsOpen = ref(false)
+const notifyPrefs = ref<NotificationPrefs>(normalizeNotifyPrefs({}))
+const mutedTargets = computed(() => {
+  const p = notifyPrefs.value
+  const goByName = new Map<number, string>()
+  const projByName = new Map<number, string>()
+  for (const it of notifItems.value) {
+    const { goalId, projectId } = notifyTargetOf(it)
+    if (goalId && !goByName.has(goalId)) goByName.set(goalId, `目标 #${goalId}${it.target_type === 'goal' ? '：' + (it.title || '') : ''}`)
+    if (projectId && !projByName.has(projectId)) projByName.set(projectId, `项目 #${projectId}：${it.title || ''}`)
+  }
+  const out: { key: string; label: string }[] = []
+  for (const id of p.mutedGoals) out.push({ key: `g${id}`, label: goByName.get(id) || `目标 #${id}` })
+  for (const id of p.mutedProjects) out.push({ key: `p${id}`, label: projByName.get(id) || `项目 #${id}` })
+  return out
+})
+
+function loadNotifyPrefs() {
+  const desk = (window as any).orbitDesktop
+  if (!desk || typeof desk.getNotifyPrefs !== 'function') return
+  try {
+    notifyPrefs.value = normalizeNotifyPrefs(desk.getNotifyPrefs() || {})
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveNotifyPrefs() {
+  const desk = (window as any).orbitDesktop
+  notifyPrefs.value = normalizeNotifyPrefs(notifyPrefs.value)
+  if (!desk || typeof desk.setNotifyPrefs !== 'function') return
+  void Promise.resolve(desk.setNotifyPrefs(notifyPrefs.value)).catch(() => {})
+}
+
+function notificationMuteInfo(item: UserNotification): { kind: 'goal' | 'project'; id: number; label: string } | null {
+  const { goalId, projectId } = notifyTargetOf(item)
+  if (goalId) return { kind: 'goal', id: goalId, label: `静音目标 #${goalId} 的桌面通知` }
+  if (projectId) return { kind: 'project', id: projectId, label: `静音项目 #${projectId} 的桌面通知` }
+  return null
+}
+
+function muteNotificationTarget(item: UserNotification) {
+  const info = notificationMuteInfo(item)
+  if (!info) return
+  const next = normalizeNotifyPrefs(notifyPrefs.value)
+  if (info.kind === 'goal') {
+    if (!next.mutedGoals.includes(info.id)) next.mutedGoals.push(info.id)
+  } else if (!next.mutedProjects.includes(info.id)) next.mutedProjects.push(info.id)
+  notifyPrefs.value = next
+  saveNotifyPrefs()
+  notifPrefsOpen.value = true
+  ElMessage.success(`已静音${info.kind === 'goal' ? '目标' : '项目'} #${info.id} 的桌面通知`)
+}
+
+function clearMutedTargets() {
+  const next = normalizeNotifyPrefs(notifyPrefs.value)
+  next.mutedGoals = []
+  next.mutedProjects = []
+  notifyPrefs.value = next
+  saveNotifyPrefs()
+}
 const notifWrap = ref<HTMLElement | null>(null)
 let notifSeq = 0
 let notifKey = ''
@@ -985,11 +1107,16 @@ async function desktopNotifyNew() {
     lastNotifIdSeen = items.reduce((m, n) => Math.max(m, n.id), 0)
     return
   }
-  for (const n of fresh.slice(0, 3)) {
+  for (const n of fresh.slice(0, 10)) {
+    const decision = shouldDesktopNotify(notifyPrefs.value, n, new Date())
+    if (!decision.notify) continue
     try {
       desk.notify(n.title || 'Orbit 通知', n.body || '', n.link_path || notificationTargetPath(n), {
         notificationId: n.id,
         severity: n.severity || 'info',
+        kind: n.kind || '',
+        targetType: n.target_type || '',
+        targetId: n.target_id || 0,
       })
     } catch {
       /* ignore */
@@ -1281,6 +1408,23 @@ onMounted(async () => {
     deskNav.onQuickAction((payload: any) => {
       void handleQuickAction(payload)
     })
+  }
+  // 桌面端多条通知聚合后点击：打开顶栏通知中心
+  if (deskNav && typeof deskNav.onOpenNotifications === 'function') {
+    deskNav.onOpenNotifications(() => {
+      notifOpen.value = true
+      void loadNotifUnread()
+      void loadNotifications({ silent: notifLoaded.value })
+    })
+  }
+  // 恢复桌面端通知偏好并同步一次（以主进程 config.notifyPrefs 为准）
+  loadNotifyPrefs()
+  if (deskNav && typeof deskNav.setNotifyPrefs === 'function') {
+    try {
+      void Promise.resolve(deskNav.setNotifyPrefs(notifyPrefs.value)).catch(() => {})
+    } catch {
+      /* ignore */
+    }
   }
   // 桌面端静默自动更新状态：下载进度 / 下载完成待重启安装
   if (deskNav && typeof deskNav.onUpdaterState === 'function') {

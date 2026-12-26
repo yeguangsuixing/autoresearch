@@ -46,7 +46,20 @@ const api = {
     linkPath,
     notificationId: opts && opts.notificationId ? opts.notificationId : 0,
     severity: (opts && opts.severity) || 'info',
+    kind: (opts && opts.kind) || '',
+    targetType: (opts && opts.targetType) || '',
+    targetId: (opts && opts.targetId) || 0,
   }),
+  // 通知偏好（分类开关 / 免打扰 / 静音目标项目 / 聚合窗口）
+  setNotifyPrefs: (prefs) => ipcRenderer.invoke('orbit:set-notify-prefs', prefs),
+  getNotifyPrefs: () => {
+    try {
+      return ipcRenderer.sendSync('orbit:get-notify-prefs-sync') || {}
+    } catch {
+      return {}
+    }
+  },
+  onOpenNotifications: (fn) => addListener('orbit:open-notifications', fn),
   setUnread: (count, items) => ipcRenderer.send('orbit:set-unread', count, items),
   setRunning: (count) => ipcRenderer.invoke('orbit:set-running', count),
   syncPending: (items) => ipcRenderer.invoke('orbit:sync-pending', items),

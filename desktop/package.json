@@ -10,7 +10,7 @@
     "sync-ui": "node scripts/sync-ui.js",
     "publish-app-update": "node scripts/write-app-update.js",
     "gen-update-feed": "node scripts/gen-update-feed.js",
-    "test": "node scripts/test-version-policy.js && node scripts/test-tray-layout.js && node scripts/test-update-feed.js",
+    "test": "node scripts/test-version-policy.js && node scripts/test-tray-layout.js && node scripts/test-update-feed.js && node scripts/test-notify-prefs.js",
     "start": "electron .",
     "dev": "npm run sync-ui && electron .",
     "dist": "npm run sync-ui && electron-builder",
@@ -37,6 +37,7 @@
       "monitor.html",
       "tray-layout.js",
       "update-feed.js",
+      "notify-prefs.js",
       "assets/**/*",
       "ui/**/*",
       "package.json"

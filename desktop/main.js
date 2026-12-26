@@ -33,6 +33,7 @@ const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const { computeTrayPanelPosition } = require('./tray-layout.js')
 const { resolveUpdateFeed, shouldAutoCheck } = require('./update-feed.js')
+const { normalizePrefs: normalizeNotifyPrefs, shouldDesktopNotify } = require('./notify-prefs.js')
 
 // 静默自动更新（electron-updater）：仅打包后的安装版启用；开发环境可用 ORBIT_AUTO_UPDATE_FORCE=1 强制测试
 let autoUpdater = null
@@ -499,6 +500,10 @@ let monitorBoundsTimer = null
 // 冒烟观测：最近一次转发给渲染进程的快捷回答 / 目标控制请求
 let lastQuickAnswerPayload = null
 let lastGoalActionPayload = null
+// 系统通知偏好（分类开关 / 免打扰 / 静音目标项目 / 聚合窗口），由渲染进程同步并持久化到 config.notifyPrefs
+let notifyPrefs = normalizeNotifyPrefs({})
+let notifBuffer = []
+let notifBufferTimer = null
 // 上次点击待回答问题并跳转时的信号（供快捷键复用）
 let pendingJumpCount = 0
 
@@ -1872,36 +1877,98 @@ ipcMain.handle('orbit:save-server', async (_event, url) => {
   return { ok: true, url: normalized }
 })
 
-ipcMain.on('orbit:notify', (_event, payload) => {
+function flushNotifBuffer() {
+  notifBufferTimer = null
+  const items = notifBuffer.splice(0)
+  if (!items.length || SMOKE_TEST || !Notification.isSupported()) return
   try {
-    if (!Notification.isSupported()) return
-    const title = String(payload?.title || APP_NAME)
-    const body = String(payload?.body || '')
-    const linkPath = String(payload?.linkPath || '')
-    const notificationId = payload?.notificationId ? Number(payload.notificationId) : 0
-    const severity = String(payload?.severity || 'info')
-    const target = notificationId > 0 ? { path: linkPath, notificationId } : linkPath
-    if (SMOKE_TEST) return
+    const focused = mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && mainWindow.isVisible()
+    if (items.length === 1) {
+      const it = items[0]
+      const target = it.notificationId > 0 ? { path: it.linkPath, notificationId: it.notificationId } : it.linkPath
+      const n = new Notification({
+        title: it.title,
+        body: it.body,
+        silent: false,
+        urgency: it.severity === 'critical' ? 'critical' : 'normal',
+      })
+      n.on('click', () => {
+        showMainWindow()
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (it.linkPath || it.notificationId) mainWindow.webContents.send('orbit:navigate', target)
+          try { mainWindow.flashFrame(false) } catch { /* ignore */ }
+        }
+      })
+      if (!focused) {
+        try { mainWindow && mainWindow.flashFrame(true) } catch { /* ignore */ }
+      }
+      n.show()
+      return
+    }
+    // 窗口内多条通知聚合为一条系统通知，点击打开通知中心
+    const critical = items.some((it) => it.severity === 'critical')
+    const title = `${APP_NAME} 有 ${items.length} 条新通知`
+    const body = items.slice(0, 3).map((it) => `· ${it.title}`).join('\n') +
+      (items.length > 3 ? `\n…另有 ${items.length - 3} 条` : '')
     const n = new Notification({
       title,
       body,
       silent: false,
-      urgency: severity === 'critical' ? 'critical' : 'normal',
+      urgency: critical ? 'critical' : 'normal',
     })
     n.on('click', () => {
       showMainWindow()
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if (linkPath || notificationId) mainWindow.webContents.send('orbit:navigate', target)
+        mainWindow.webContents.send('orbit:open-notifications')
         try { mainWindow.flashFrame(false) } catch { /* ignore */ }
       }
     })
-    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) {
+    if (!focused) {
       try { mainWindow && mainWindow.flashFrame(true) } catch { /* ignore */ }
     }
     n.show()
   } catch (e) {
     console.warn('[orbit] notify failed', e)
   }
+}
+
+ipcMain.on('orbit:notify', (_event, payload) => {
+  if (SMOKE_TEST) return
+  try {
+    const item = {
+      title: String(payload?.title || APP_NAME),
+      body: String(payload?.body || ''),
+      linkPath: String(payload?.linkPath || ''),
+      link_path: String(payload?.linkPath || ''),
+      notificationId: payload?.notificationId ? Number(payload.notificationId) : 0,
+      severity: String(payload?.severity || 'info'),
+      kind: String(payload?.kind || ''),
+      target_type: String(payload?.targetType || ''),
+      target_id: Number(payload?.targetId) || 0,
+    }
+    const decision = shouldDesktopNotify(notifyPrefs, item, new Date())
+    if (!decision.notify) {
+      if (process.env.ORBIT_DESKTOP_DEBUG) console.log('[orbit] notification suppressed: ' + decision.reason)
+      return
+    }
+    notifBuffer.push(item)
+    if (!notifBufferTimer) {
+      const windowMs = Math.max(0, Math.min(10000, Number(notifyPrefs.groupWindowMs) || 0))
+      notifBufferTimer = setTimeout(flushNotifBuffer, windowMs)
+    }
+  } catch (e) {
+    console.warn('[orbit] notify failed', e)
+  }
+})
+
+ipcMain.handle('orbit:set-notify-prefs', async (_event, prefs) => {
+  notifyPrefs = normalizeNotifyPrefs(prefs)
+  saveConfig({ notifyPrefs })
+  return notifyPrefs
+})
+
+ipcMain.on('orbit:get-notify-prefs-sync', (event) => {
+  event.returnValue = notifyPrefs
 })
 
 ipcMain.on('orbit:set-unread', (_event, count, items) => {
@@ -2086,6 +2153,7 @@ ipcMain.handle('orbit:pick-directory', async () => {
 // ---------- 生命周期 ----------
 app.whenReady().then(async () => {
   config = loadConfig()
+  notifyPrefs = normalizeNotifyPrefs(config.notifyPrefs || {})
   app.setAppUserModelId('com.orbit.desktop')
   registerAppProtocol()
   applyLoginItemSetting(config.openAtLogin)
@@ -2249,6 +2317,21 @@ app.whenReady().then(async () => {
       app.exit(0)
     }
     setTimeout(poll, 250)
+  }
+  // 通知偏好冒烟：验证过滤规则（分类开关 / 免打扰 / 静音目标 / 聚合窗口）
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_NOTIFY_PREFS) {
+    const now = new Date()
+    const mk = (sev, path) => ({ severity: sev, title: sev + ' ' + path, link_path: path, target_type: '', target_id: 0, kind: '', body: '' })
+    const at = (h) => new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, 0, 0)
+    const p = normalizeNotifyPrefs({ kinds: { info: false }, dndEnabled: true, dndStart: '22:00', dndEnd: '08:00', mutedGoals: [5] })
+    console.log('SMOKE_NOTIFY_PREFS_RESULT ' + JSON.stringify({
+      infoDisabled: shouldDesktopNotify(p, mk('info', '/goals/1'), at(12)).reason,
+      mutedGoal: shouldDesktopNotify(p, mk('warning', '/goals/5'), at(12)).reason,
+      dndQuiet: shouldDesktopNotify(p, mk('warning', '/goals/1'), at(23)).reason,
+      dndDay: shouldDesktopNotify(p, mk('warning', '/goals/1'), at(12)).notify,
+      criticalAtNight: shouldDesktopNotify(p, mk('critical', '/goals/5'), at(23)).notify,
+      groupWindowMs: p.groupWindowMs,
+    }))
   }
   app.on('activate', () => showMainWindow())
 })
