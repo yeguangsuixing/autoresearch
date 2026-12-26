@@ -122,6 +122,9 @@
       .upd-banner span { flex: 1; min-width: 0; }
       .upd-banner button { border: 1px solid var(--brand); background: var(--brand); color: #fff; border-radius: 7px; padding: 4px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; flex: none; }
       .upd-banner button:hover { background: #245fc9; }
+      .quick-opts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+      .quick-opt { border: 1px solid #c9d9f8; background: #f5f9ff; color: #2455cc; border-radius: 999px; padding: 2px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .quick-opt:hover { background: var(--brand); border-color: var(--brand); color: #fff; }
       .link-mini { margin-left: 6px; border: 1px solid #c9d9f8; background: #fff; color: var(--brand); border-radius: 6px; padding: 1px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
       .link-mini:hover { background: var(--brand-soft); }
       .mon-goal { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 6px 8px; cursor: pointer; }
@@ -273,6 +276,27 @@
           if (item.question) li.appendChild(el('div', 'item-body', item.question))
           if (Array.isArray(item.options) && item.options.length) {
             li.appendChild(el('div', 'item-meta', '可选：' + item.options.slice(0, 4).join(' / ')))
+          }
+          // 可快捷回答（单问题且有选项）：直接点选项提交，不用打开主窗口
+          if (item.quickAnswer && Array.isArray(item.options) && item.options.length) {
+            const row = el('div', 'quick-opts')
+            for (const opt of item.options.slice(0, 4)) {
+              const btn = el('button', 'quick-opt', opt)
+              btn.type = 'button'
+              btn.dataset.testid = 'tray-quick-option'
+              btn.title = '直接回复：' + opt
+              btn.addEventListener('click', (ev) => {
+                ev.stopPropagation()
+                if (api) {
+                  Promise.resolve(api.trayAction('quick-answer', {
+                    kind: item.kind, targetId: item.targetId, questionId: item.questionId || '',
+                    questionText: item.questionText || item.question || '', answer: opt,
+                  })).catch(() => {})
+                }
+              })
+              row.appendChild(btn)
+            }
+            li.appendChild(row)
           }
           li.addEventListener('click', () => {
             if (api) api.trayAction('open-pending', item)

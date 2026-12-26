@@ -496,6 +496,9 @@ let monitorWindow = null
 let monitorData = null
 let monitorUpdatedAt = ''
 let monitorBoundsTimer = null
+// 冒烟观测：最近一次转发给渲染进程的快捷回答 / 目标控制请求
+let lastQuickAnswerPayload = null
+let lastGoalActionPayload = null
 // 上次点击待回答问题并跳转时的信号（供快捷键复用）
 let pendingJumpCount = 0
 
@@ -1109,7 +1112,11 @@ function trayPanelState() {
       targetId: it.targetId,
       title: it.title || '',
       question: it.question || '',
+      questionText: it.questionText || it.question || '',
+      questionCount: Number(it.questionCount) || 1,
+      questionId: it.questionId || '',
       options: Array.isArray(it.options) ? it.options : [],
+      quickAnswer: Boolean(it.quickAnswer),
       path: it.path || '',
     })),
     notifications: unreadNotificationsForTray.slice(0, 6),
@@ -1146,7 +1153,12 @@ function positionTrayPanel() {
     workArea = null
   }
   // 面板高度按当前待回答/通知列表估算内容高度（上限 600）；更新横幅显示时再增加 46px
-  const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62
+  // 待回答条目有可快捷点击的选项行时各多约 28px
+  let quickExtra = 0
+  for (const it of pendingItemsForTray.slice(0, 6)) {
+    if (it.quickAnswer && Array.isArray(it.options) && it.options.length) quickExtra += 28
+  }
+  const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62 + quickExtra
   const updaterExtra = (updaterState.status === 'downloaded' || updaterState.status === 'downloading' || updaterState.status === 'checking') ? 46 : 0
   let monitorExtra = 0
   if (monitorData && monitorData.stats && (Number(monitorData.stats.running_experiments) || 0) > 0) {
@@ -1241,6 +1253,8 @@ async function win_trayPanelSmoke() {
       mainScroll: { scrollHeight: (document.querySelector('main') || {}).scrollHeight || 0, clientHeight: (document.querySelector('main') || {}).clientHeight || 0 },
       footerBottom: Math.round((document.querySelector('footer') || { getBoundingClientRect: () => ({ bottom: 0 }) }).getBoundingClientRect().bottom),
       navCount: document.querySelectorAll('.nav button').length,
+      quickOptions: document.querySelectorAll('[data-testid="tray-quick-option"]').length,
+      monitorGoals: document.querySelectorAll('[data-testid="tray-monitor-goal"]').length,
     })`,
   )
   console.log('SMOKE_TRAY_PANEL_RESULT ' + JSON.stringify(info))
@@ -1257,9 +1271,21 @@ async function win_trayPanelSmoke() {
       console.error('SMOKE_TRAY_SHOT_ERROR ' + (e?.message || e))
     }
   }
+  // 快捷回答：点击第一个选项按钮，应直接把答案转发给渲染进程（面板保持打开）
+  if (info.quickOptions > 0) {
+    lastQuickAnswerPayload = null
+    await w.webContents.executeJavaScript(
+      `(() => { const b = document.querySelector('[data-testid="tray-quick-option"]'); if (b) b.click(); return Boolean(b) })()`,
+    )
+    await new Promise((r) => setTimeout(r, 300))
+    console.log('SMOKE_TRAY_QUICK_ANSWER ' + JSON.stringify({
+      forwarded: lastQuickAnswerPayload,
+      panelVisible: Boolean(trayPanelWindow && !trayPanelWindow.isDestroyed() && trayPanelWindow.isVisible()),
+    }))
+  }
   // 点击第一条待回答问题：应隐藏面板并显示主窗口
   await w.webContents.executeJavaScript(
-    `(() => { const it = document.querySelector('[data-testid="tray-pending-item"]'); if (it) it.click(); return Boolean(it) })()`,
+    `(() => { const it = document.querySelector('[data-testid="tray-pending-item"] .item-title') || document.querySelector('[data-testid="tray-pending-item"]'); if (it) it.click(); return Boolean(it) })()`,
   )
   await new Promise((r) => setTimeout(r, 350))
   console.log('SMOKE_TRAY_ACTION_RESULT ' + JSON.stringify({
@@ -1298,6 +1324,19 @@ function toggleTrayPanel() {
 }
 
 // ---------- 实验监控置顶小窗 ----------
+/** 把桌面端快捷操作转发给渲染进程执行（渲染进程持有登录令牌与 API 客户端） */
+function forwardToRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send(channel, payload)
+      return true
+    } catch {
+      /* ignore */
+    }
+  }
+  return false
+}
+
 function monitorPayload() {
   const base = monitorData && typeof monitorData === 'object' ? monitorData : {}
   const stats = base.stats && typeof base.stats === 'object' ? base.stats : {}
@@ -1505,6 +1544,7 @@ async function win_monitorSmoke() {
       slots: (document.getElementById('s-slots') || {}).textContent || '',
       pending: (document.getElementById('s-pending') || {}).textContent || '',
       emptyVisible: (document.getElementById('empty-hint') || {}).style.display !== 'none',
+      goalActions: document.querySelectorAll('[data-testid="monitor-goal-action"]').length,
       viewport: { width: window.innerWidth, height: window.innerHeight },
       mainScroll: { scrollHeight: (document.querySelector('main') || {}).scrollHeight || 0, clientHeight: (document.querySelector('main') || {}).clientHeight || 0 },
     })`,
@@ -1520,9 +1560,21 @@ async function win_monitorSmoke() {
       console.error('SMOKE_MONITOR_SHOT_ERROR ' + (e?.message || e))
     }
   }
-  // 点击第一个目标卡片：应打开主窗口并跳转目标页
+  // 目标操作：点击「暂停」按钮，应把控制操作转发给渲染进程并乐观显示「暂停中…」
+  if (info.goalActions > 0) {
+    lastGoalActionPayload = null
+    await w.webContents.executeJavaScript(
+      `(() => { const b = document.querySelector('[data-testid="monitor-goal-action"]'); if (b) b.click(); return Boolean(b) })()`,
+    )
+    await new Promise((r) => setTimeout(r, 300))
+    const afterAction = await w.webContents.executeJavaScript(
+      `(() => { const b = document.querySelector('[data-testid="monitor-goal-action"]'); return { text: b ? b.textContent : '', disabled: b ? b.disabled : false } })()`,
+    )
+    console.log('SMOKE_MONITOR_GOAL_ACTION ' + JSON.stringify({ forwarded: lastGoalActionPayload, ...afterAction }))
+  }
+  // 点击第二个目标卡片头部（避开暂停按钮）：应打开主窗口并跳转目标页
   await w.webContents.executeJavaScript(
-    `(() => { const el = document.querySelector('.goal-head'); if (el) el.click(); return Boolean(el) })()`,
+    `(() => { const el = document.querySelector('.goal-head .goal-name'); if (el) el.click(); return Boolean(el) })()`,
   )
   await new Promise((r) => setTimeout(r, 350))
   const action = await w.webContents.executeJavaScript(
@@ -1917,6 +1969,16 @@ ipcMain.handle('orbit:tray-action', async (_event, action, payload) => {
     showMonitorWindow()
     return true
   }
+  if (act === 'quick-answer') {
+    lastQuickAnswerPayload = payload || {}
+    const sent = forwardToRenderer('orbit:quick-answer', payload || {})
+    return { ok: sent, error: sent ? '' : '主窗口尚未就绪' }
+  }
+  if (act === 'quick-action') {
+    const p = payload || {}
+    const sent = forwardToRenderer('orbit:quick-action', { goalId: Number(p.goalId) || 0, action: String(p.action || '') })
+    return { ok: sent, error: sent ? '' : '主窗口尚未就绪' }
+  }
   if (act === 'check-update') {
     hideTrayPanel()
     void manualCheckUpdates()
@@ -1982,6 +2044,24 @@ ipcMain.handle('orbit:monitor-action', async (_event, action, payload) => {
     toggleMonitorWindow()
     return true
   }
+  if (act === 'goal-action') {
+    const p = payload || {}
+    const goalId = Number(p.goalId) || 0
+    const op = String(p.action || '')
+    if (!goalId || !['pause', 'resume'].includes(op)) return { ok: false, error: '无效操作' }
+    lastGoalActionPayload = { goalId, action: op }
+    const sent = forwardToRenderer('orbit:quick-action', { goalId, action: op })
+    if (sent && monitorData && Array.isArray(monitorData.goals)) {
+      // 乐观更新目标状态，等待渲染进程执行后由 SSE 同步真实状态
+      monitorData.goals = monitorData.goals.map((g) => (
+        Number(g.id) === goalId ? { ...g, state: op === 'pause' ? '暂停中' : '恢复中' } : g
+      ))
+      pushMonitorState()
+      pushTrayPanelState()
+      updateBadge()
+    }
+    return { ok: sent, error: sent ? '' : '主窗口尚未就绪' }
+  }
   return false
 })
 
@@ -2040,7 +2120,8 @@ app.whenReady().then(async () => {
     badgeState = { unread: 2, pending: 1, running: 1 }
     pendingItemsForTray = [{
       key: 'smoke-tray-q1', kind: 'goal', title: '烟测目标', question: '选 A 还是 B？',
-      options: ['A', 'B'], path: '/goals/1',
+      questionText: '选 A 还是 B？', questionCount: 1, questionId: '',
+      options: ['A', 'B'], quickAnswer: true, path: '/goals/1',
     }]
     unreadNotificationsForTray = [{
       id: 101, title: '烟测通知', body: '实验已完成', severity: 'warning',
@@ -2080,7 +2161,7 @@ app.whenReady().then(async () => {
         id: 7, name: '烟测目标 · 唤醒词识别', state: '研究中', project_id: 3, project_name: '项目甲',
         metric_names: ['准确率', '误唤醒', '参数'],
         best: { name: '准确率', value: 92.4 }, target: [95, 0.1, 30],
-        slots_total: 2, slots_used: 2, live_count: 2, pending_question: true,
+        slots_total: 2, slots_used: 2, live_count: 2, pending_question: true, mine: true, held_slots: 0,
         experiments: [
           { id: 51, goal_id: 7, serial: 12, slot: 0, device: 'GPU 0', state: 'running', result: '', mode: 'real', env_id: 1, env_name: '训练机 A', stage: '训练中', progress: 64, metrics: { '准确率': 91.8, '误唤醒': 0.12 }, elapsed_seconds: 3720, note: '' },
           { id: 52, goal_id: 7, serial: 13, slot: 1, device: 'GPU 1', state: 'running', result: '', mode: 'sim', env_id: null, env_name: '', stage: '评估中', progress: 93, metrics: { '准确率': 92.4, '误唤醒': 0.11 }, elapsed_seconds: 5400, note: '' },

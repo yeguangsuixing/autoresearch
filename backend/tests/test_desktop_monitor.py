@@ -75,6 +75,7 @@ def test_monitor_active_aggregates_running_experiments(app, client, h_member1):
     assert goal["state"] == "研究中" and goal["project_name"] == "项目甲"
     assert goal["slots_total"] == 2 and goal["slots_used"] == 2 and goal["live_count"] == 2
     assert goal["pending_question"] is True
+    assert goal["mine"] is True and goal["held_slots"] == 0
     assert goal["best"]["value"] == 3.2 and goal["best"]["name"]
     exps = goal["experiments"]
     assert [e["serial"] for e in exps] == [5, 6]
@@ -94,3 +95,11 @@ def test_monitor_active_aggregates_running_experiments(app, client, h_member1):
 
 def test_monitor_active_requires_auth(client):
     assert client.get(URL).status_code == 401
+
+
+def test_health_endpoints_expose_api_version(client):
+    root = client.get("/healthz").json()
+    assert root["ok"] is True and root["api_version"] == "1"
+    assert root["service"] == "orbit-backend" and root["time"]
+    mh = client.get("/api/v1/monitor/health").json()
+    assert mh["ok"] is True and mh["api_version"] == "1" and mh["time"]

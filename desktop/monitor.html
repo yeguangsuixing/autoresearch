@@ -91,7 +91,10 @@
       .chip.state { background: var(--ok-soft); color: #167a4d; }
       .chip.pending { background: var(--warn-soft); color: var(--warn); }
       .chip.real { background: #eef2ff; color: #4a55c9; }
-      .goal-meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; flex: none; }
+      .goal-meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+      .goal-act { flex: none; font-size: 11px; border: 1px solid #c9d9f8; background: #f5f9ff; color: #2455cc; border-radius: 999px; padding: 1px 8px; cursor: pointer; font-family: inherit; }
+      .goal-act:hover:not(:disabled) { background: var(--brand); border-color: var(--brand); color: #fff; }
+      .goal-act:disabled { opacity: .55; cursor: default; }
       .exp {
         display: flex;
         align-items: center;
@@ -226,6 +229,35 @@
           metaParts.push((goal.best.name || '最佳') + ' ' + (Number.isFinite(v) ? (Math.abs(v) < 10 ? v.toFixed(2) : v.toFixed(1)) : goal.best.value))
         }
         head.appendChild(el('span', 'goal-meta', truncate(metaParts.join(' · '), 34)))
+        // 目标所有者可直接暂停派发 / 恢复研究（其他操作仍点击打开目标页）
+        if (goal.mine && (goal.state === '研究中' || goal.state === '已暂停')) {
+          const pauseBtn = el('button', 'goal-act', goal.state === '研究中' ? '暂停' : '恢复')
+          pauseBtn.type = 'button'
+          pauseBtn.dataset.testid = 'monitor-goal-action'
+          pauseBtn.title = goal.state === '研究中' ? '暂停派发（在途实验继续完成）' : '恢复研究并继续派发'
+          if (goal.state === '已暂停' && Number(goal.held_slots) > 0) {
+            pauseBtn.disabled = true
+            pauseBtn.title = '存在冻结槽位，请到目标页恢复'
+          }
+          pauseBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation()
+            if (!api) return
+            const op = goal.state === '研究中' ? 'pause' : 'resume'
+            pauseBtn.disabled = true
+            Promise.resolve(api.monitorAction('goal-action', { goalId: goal.id, action: op })).then((r) => {
+              if (r && r.ok) {
+                pauseBtn.textContent = op === 'pause' ? '暂停中…' : '恢复中…'
+              } else {
+                pauseBtn.disabled = false
+                pauseBtn.textContent = op === 'pause' ? '暂停' : '恢复'
+                pauseBtn.title = (r && r.error) || '操作未发送'
+              }
+            }).catch(() => {
+              pauseBtn.disabled = false
+            })
+          })
+          head.appendChild(pauseBtn)
+        }
         head.addEventListener('click', () => openGoal(goal.id))
         card.appendChild(head)
 

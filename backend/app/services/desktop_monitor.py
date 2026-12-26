@@ -170,6 +170,8 @@ def active_monitor(db: Session, user: User) -> dict:
             "slots_used": len(used_slots),
             "live_count": len(exps),
             "pending_question": pending,
+            "mine": bool(project is not None and project.owner_id == user.id),
+            "held_slots": len(g.held or []),
             "experiments": exps,
         })
 

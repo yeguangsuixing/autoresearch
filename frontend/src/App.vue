@@ -484,13 +484,22 @@ function syncPendingToDesktop() {
     const first = qs[0] || { text: '' }
     const key = `${item.kind}:${item.target_id}:${item.created_at || ''}:${qs.map((q) => q.text).join('|').slice(0, 120)}`
     const opts = Array.isArray(first.options) ? first.options.map((o: any) => (typeof o === 'string' ? o : o?.label || o?.text || '')).filter(Boolean) : []
+    const optsText = qs.length
+      ? qs.map((q, i) => `${qs.length > 1 ? `${i + 1}. ` : ''}${q.text}`).join('\n')
+      : first.text
     return {
       key,
       kind: item.kind,
       targetId: item.target_id,
       title: item.title || '',
       question: first.text || '',
+      // 全部问题原文（多问题时用于拼接回答）+ 问题数/可选项数，供桌面端决定是否可「快捷回答」
+      questionText: optsText,
+      questionCount: qs.length,
+      questionId: String(item.question_id || ''),
       options: opts,
+      // 第一题有可选项才提供快捷按钮；无选项的问题需用户自行输入，只能打开主窗口回答
+      quickAnswer: qs.length === 1 && opts.length > 0,
       path: pendingTargetPath(item),
     }
   })
@@ -707,6 +716,95 @@ function stopNotifPolling() {
   if (notifDebounceTimer) {
     window.clearTimeout(notifDebounceTimer)
     notifDebounceTimer = undefined
+  }
+}
+
+/* ---------- 桌面端快捷处理：托盘面板一键回答 ask_user / 监控小窗暂停恢复 ---------- */
+
+/** 读取 SSE 流到结束（只关心是否收到 done / error，不渲染界面）；用于后台提交答案或控制操作 */
+async function consumeStreamQuiet(path: string, body: any): Promise<{ ok: boolean; error: string }> {
+  const token = auth.token
+  if (!token) return { ok: false, error: '未登录' }
+  let done = false
+  let error = ''
+  try {
+    const res = await fetch(getApiBase() + '/api/v1' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body ?? {}),
+    })
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const data = await res.json()
+        detail = String(data?.detail || detail)
+      } catch {
+        /* ignore */
+      }
+      return { ok: false, error: detail }
+    }
+    const reader = res.body?.getReader()
+    if (!reader) return { ok: true, error: '' }
+    const decoder = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { value, done: finished } = await reader.read()
+      if (finished) break
+      buf += decoder.decode(value, { stream: true })
+      const parts = buf.split(/\n\n/)
+      buf = parts.pop() || ''
+      for (const part of parts) {
+        const lines = part.split('\n').filter((l) => l.startsWith('data:'))
+        for (const line of lines) {
+          try {
+            const ev = JSON.parse(line.slice(5).trim())
+            if (ev?.type === 'done') done = true
+            if (ev?.type === 'error') error = String(ev?.error || '对话失败')
+          } catch {
+            /* ignore malformed */
+          }
+        }
+      }
+    }
+    return { ok: !error && done, error }
+  } catch (e: any) {
+    return { ok: false, error: errText(e) }
+  }
+}
+
+async function handleQuickAnswer(payload: any) {
+  const kind = String(payload?.kind || '')
+  const targetId = Number(payload?.targetId || 0)
+  const answer = String(payload?.answer || '').trim()
+  if (!targetId || !answer) return { ok: false, error: '参数不完整' }
+  if (auth.user && auth.user.firm_id === null) return { ok: false, error: '平台管理员不支持此操作' }
+  const path = kind === 'goal'
+    ? `/goals/${targetId}/coordinator/messages/stream`
+    : `/projects/chat-drafts/${targetId}/messages/stream`
+  const body = kind === 'goal' ? { text: answer } : { text: answer, answer, question_id: payload?.questionId || undefined }
+  const res = await consumeStreamQuiet(path, body)
+  if (res.ok) {
+    ElMessage.success(kind === 'goal' ? '已回复协调者' : '已提交回答，Agent 已继续')
+    void loadPendingQuestions({ silent: true })
+    scheduleMonitorRefresh()
+  } else {
+    ElMessage.error(res.error || '提交失败，请打开页面回答')
+  }
+  return res
+}
+
+async function handleQuickAction(payload: any) {
+  const goalId = Number(payload?.goalId || 0)
+  const action = String(payload?.action || '')
+  if (!goalId || !['pause', 'resume'].includes(action)) return { ok: false, error: '无效操作' }
+  try {
+    await api.post(`/goals/${goalId}/${action}`, {})
+    ElMessage.success(action === 'pause' ? '已请求暂停派发' : '已请求恢复研究')
+    scheduleMonitorRefresh()
+    return { ok: true, error: '' }
+  } catch (e: any) {
+    ElMessage.error(errText(e) || '操作失败')
+    return { ok: false, error: errText(e) }
   }
 }
 
@@ -1171,6 +1269,17 @@ onMounted(async () => {
   if (deskNav && typeof deskNav.onMonitorRefresh === 'function') {
     deskNav.onMonitorRefresh(() => {
       void loadMonitor()
+    })
+  }
+  // 桌面端托盘面板快捷回答 / 监控小窗暂停恢复：主进程转发，渲染进程带令牌执行
+  if (deskNav && typeof deskNav.onQuickAnswer === 'function') {
+    deskNav.onQuickAnswer((payload: any) => {
+      void handleQuickAnswer(payload)
+    })
+  }
+  if (deskNav && typeof deskNav.onQuickAction === 'function') {
+    deskNav.onQuickAction((payload: any) => {
+      void handleQuickAction(payload)
     })
   }
   // 桌面端静默自动更新状态：下载进度 / 下载完成待重启安装

@@ -186,6 +186,14 @@ node_modules\electron\dist\electron.exe . --smoke
 
 输出 `SMOKE_MONITOR_RESULT`（`running=2`、`goals=1`、`exps=2`、`failures=1`、`slots="2/2"`、`emptyVisible=false`）与 `SMOKE_MONITOR_ACTION_RESULT`（点击目标卡片后 `mainVisible=true`）即通过。
 
+## 快捷处理（不用打开主窗口）
+
+- **托盘面板一键回答 `ask_user`**：单问题且带可选项的待回答条目下方显示选项按钮（`tray-quick-option`），点击直接把答案提交（`orbitDesktop.trayAction('quick-answer', {...})` → 主进程转发 `orbit:quick-answer` → 渲染进程 `handleQuickAnswer` 带令牌调用草稿/协调者 SSE 接口），面板保持打开；后端 `/api/v1/pending-questions` 新增 `question_id`（草稿 `pending_question.id`），草稿回答可精确匹配提问。多题或无选项的问题仍需点条目打开主窗口填写。
+- **监控小窗暂停/恢复目标**：目标卡片头部对所有者显示「暂停」/「恢复」按钮（`monitor-goal-action`），调用 `monitorAction('goal-action', { goalId, action })` 转发 `orbit:quick-action` 由渲染进程 `POST /goals/{id}/pause|resume`，并乐观显示「暂停中…/恢复中…」；存在冻结槽位时禁用恢复并提示到目标页处理。
+- **监控面板同样可快捷回答**：托盘面板「实验监控」区块列出运行中实验进度与槽位，头部「置顶小窗」按钮打开监控小窗。
+
+快捷处理冒烟：`ORBIT_SMOKE_TRAY_PANEL=1` 的 `SMOKE_TRAY_PANEL_RESULT` 带 `quickOptions=2`、`monitorGoals=1`，并输出 `SMOKE_TRAY_QUICK_ANSWER`（转发 `{ kind: 'goal', answer: 'A' }` 且面板仍打开）；`ORBIT_SMOKE_MONITOR=1` 的 `SMOKE_MONITOR_RESULT` 带 `goalActions=1`，并输出 `SMOKE_MONITOR_GOAL_ACTION`（转发 `{ goalId: 7, action: 'pause' }`）。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：

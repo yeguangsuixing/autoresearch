@@ -87,6 +87,9 @@ const api = {
   onNavigate: (fn) => addListener('orbit:navigate', fn),
   onServerChanged: (fn) => addListener('orbit:server-changed', fn),
   onPendingRefresh: (fn) => addListener('orbit:pending-refresh', fn),
+  // 桌面端快捷处理：托盘面板快捷回答 / 监控小窗暂停恢复
+  onQuickAnswer: (fn) => addListener('orbit:quick-answer', fn),
+  onQuickAction: (fn) => addListener('orbit:quick-action', fn),
 }
 
 contextBridge.exposeInMainWorld('orbitDesktop', api)
