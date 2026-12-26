@@ -141,7 +141,7 @@ describe('训练图谱两栏布局', () => {
     wrapper.unmount()
   })
 
-  it('图谱与统计在左栏，条件概览 chips 在右栏，条件详情面板独立在整行（不在两栏内）', async () => {
+  it('图谱与统计在左栏，条件详情面板独立在整行（不在两栏内），图谱侧栏不再重复条件概览', async () => {
     mockApi(goalDetail())
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
@@ -154,12 +154,10 @@ describe('训练图谱两栏布局', () => {
     expect(main.find('graph-view-stub').exists()).toBe(true)
     expect(main.find('[data-testid="graph-stats"]').exists()).toBe(true)
 
-    // 条件概览 chips 在右栏，且不在左栏
-    const overview = side.find('[data-testid="graph-condition-overview"]')
-    expect(overview.exists()).toBe(true)
-    expect(overview.find('[data-testid="graph-condition-chip-0"]').exists()).toBe(true)
-    expect(main.find('[data-testid="graph-condition-overview"]').exists()).toBe(false)
-    expect(main.find('[data-testid="graph-condition-chip-0"]').exists()).toBe(false)
+    // 条件达成概览只在页面顶部保留一份；图谱侧栏与左栏都不再重复展示
+    expect(wrapper.find('[data-testid="goal-cond-overview"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="graph-condition-overview"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="graph-condition-chip-0"]').exists()).toBe(false)
 
     // 条件详情面板已从窄右栏移出：不在右栏、不在左栏，作为整行块紧跟 .graph-layout 之后
     const detail = wrapper.find('[data-testid="condition-detail-panel"]')
@@ -199,7 +197,7 @@ describe('训练图谱两栏布局', () => {
     wrapper.unmount()
   })
 
-  it('既无条件也无测试集指标时不渲染条件详情面板，右栏仍显示条件概览', async () => {
+  it('既无条件也无测试集指标时不渲染条件详情面板，图谱侧栏不再重复条件概览', async () => {
     mockApi(
       goalDetail({ condition_results: [], conditions: [], best_test_metrics: {} }),
       { ...graphFixture(), condition_overview: [] },
@@ -209,8 +207,10 @@ describe('训练图谱两栏布局', () => {
 
     expect(wrapper.find('[data-testid="condition-detail-panel"]').exists()).toBe(false)
     const side = wrapper.find('.graph-side')
-    expect(side.find('[data-testid="graph-condition-overview"]').exists()).toBe(true)
-    expect(side.text()).toContain('本目标未设置按测试集条件')
+    expect(side.exists()).toBe(true)
+    expect(side.find('[data-testid="graph-condition-overview"]').exists()).toBe(false)
+    // 顶部保留的条件概览仍显示空态
+    expect(wrapper.find('[data-testid="goal-cond-overview-empty"]').text()).toContain('本目标未设置按测试集条件')
     wrapper.unmount()
   })
 

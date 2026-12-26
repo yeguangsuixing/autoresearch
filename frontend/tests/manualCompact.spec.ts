@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -289,6 +290,7 @@ describe('ResearchView 协调者手动压缩', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toContain('已用 500 / 1000')
     expect(msgCalls).toBe(1)
@@ -316,6 +318,7 @@ describe('ResearchView 协调者手动压缩', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
@@ -336,6 +339,7 @@ describe('ResearchView 协调者手动压缩', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
@@ -365,6 +369,7 @@ describe('ResearchView 协调者手动压缩', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
@@ -393,6 +398,7 @@ describe('ResearchView 协调者手动压缩', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()

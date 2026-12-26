@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -182,8 +183,11 @@ function mockApi(opts: ChatMockOptions) {
   })
 }
 
-function mountView() {
-  return mount(ResearchView, { global: { stubs } })
+async function mountView() {
+  const wrapper = mount(ResearchView, { global: { stubs } })
+  await flushPromises()
+  await openCoordinatorWindow(wrapper)
+  return wrapper
 }
 
 function sessionItem(wrapper: any, sessionId: number) {
@@ -222,7 +226,7 @@ describe('目标详情页协调者对话多会话', () => {
         }
       },
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     expect(wrapper.find('[data-testid="goal-chat-sessions"]').exists()).toBe(true)
@@ -266,7 +270,7 @@ describe('目标详情页协调者对话多会话', () => {
         return { messages: [], notices: [], agent_ready: true }
       },
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
@@ -298,7 +302,7 @@ describe('目标详情页协调者对话多会话', () => {
       if (url === '/goals/4/coordinator/messages/queue') return Promise.resolve({ ok: true, active: false, queued: 0 })
       return Promise.reject(new Error('unexpected ' + url))
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await wrapper.find('[data-testid="goal-chat-new-session"]').trigger('click')
@@ -328,7 +332,7 @@ describe('目标详情页协调者对话多会话', () => {
       }
       return Promise.reject(new Error('unexpected ' + url))
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     // 打开会话 2，便于检查窗口标题同步
@@ -360,7 +364,7 @@ describe('目标详情页协调者对话多会话', () => {
     mockApi({
       sessions: () => [defaultSession(), session({ id: 2, title: '会话 2', is_default: false })],
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     expect(sessionItem(wrapper, 1).find('[data-testid="goal-chat-delete-session"]').exists()).toBe(false)
@@ -374,7 +378,7 @@ describe('目标详情页协调者对话多会话', () => {
     const sessions = [defaultSession(), session({ id: 2, title: '运行中的会话', is_default: false, generating: true })]
     mockApi({ sessions: () => sessions.slice() })
     vi.mocked(api.del).mockRejectedValue(Object.assign(new Error('会话正在生成中，无法删除'), { status: 409 }))
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
@@ -401,7 +405,7 @@ describe('目标详情页协调者对话多会话', () => {
       }
       return Promise.reject(new Error('unexpected ' + url))
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
@@ -450,7 +454,7 @@ describe('目标详情页协调者对话多会话', () => {
         }
       },
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
@@ -494,7 +498,7 @@ describe('目标详情页协调者对话多会话', () => {
     mockApi({
       sessions: () => [defaultSession(), session({ id: 2, title: '会话 A', is_default: false })],
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
@@ -525,7 +529,7 @@ describe('目标详情页协调者对话多会话', () => {
           ? [defaultSession({ last_message_preview: '旧预览' })]
           : [defaultSession({ last_message_preview: '新预览', message_count: 5 })],
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const sessionCalls = () =>
@@ -571,7 +575,7 @@ describe('目标详情页协调者对话多会话', () => {
     mockApi({
       sessions: () => [defaultSession(), session({ id: 2, title: '会话 A', is_default: false })],
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-open"]').trigger('click')
     await flushPromises()
@@ -584,7 +588,7 @@ describe('目标详情页协调者对话多会话', () => {
     expect(store.items['goal-coordinator-2']).toBeUndefined()
 
     // 重新挂载：再次 GET sessions 并打开默认会话窗口
-    const again = mountView()
+    const again = await mountView()
     await flushPromises()
     expect(store.items['goal-coordinator']).toBeTruthy()
     expect(store.items['goal-coordinator'].open).toBe(true)

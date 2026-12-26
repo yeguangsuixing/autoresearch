@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -127,6 +128,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail({ guide }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const box = wrapper.find('[data-testid="goal-guide"]')
     expect(box.exists()).toBe(true)
@@ -143,6 +145,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail({ coordinator_events: eventsFixture() }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const latest = wrapper.find('[data-testid="coordinator-latest-log"]')
     expect(latest.text()).toContain('按方向 A 派发实验 #12')
@@ -156,6 +159,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail({ coordinator_events: eventsFixture() }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     // 同一实验连续事件折叠为一组，组内 3 条
     const group = wrapper.find('[data-testid="event-group-9"]')
@@ -179,6 +183,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail({ coordinator_events: eventsFixture(), guide: '', mine: true }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const chat = wrapper.find('[data-testid="goal-chat-tab"]')
     const strategy = wrapper.find('[data-testid="goal-strategy-panel"]')
@@ -230,6 +235,7 @@ describe('目标详情页 P0 信息密度优化', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     // 默认时间线视图，审计不预加载
     expect(auditCalls).toHaveLength(0)
@@ -264,6 +270,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail({ coordinator_events: eventsFixture() }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const slots = wrapper.find('[data-testid="goal-slots-panel"]')
     expect(slots.exists()).toBe(true)
@@ -281,6 +288,7 @@ describe('目标详情页 P0 信息密度优化', () => {
     mockApi(goalDetail())
     const wrapper = mount(ResearchView, { global: { stubs }, attachTo: document.body })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const nav = wrapper.find('[data-testid="goal-nav"]')
     expect(nav.exists()).toBe(true)
@@ -301,6 +309,7 @@ describe('协调记录并入事件时间线', () => {
     }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     // 旧的「协调记录」标签页已移除
     expect(wrapper.text()).not.toContain('协调记录')
@@ -347,6 +356,7 @@ describe('时间线与运维审计双视图', () => {
     mockMerged(true, auditCalls)
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(wrapper.find('[data-testid="goal-events-view-timeline"]').attributes('aria-selected')).toBe('true')
     expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
@@ -377,6 +387,7 @@ describe('时间线与运维审计双视图', () => {
     mockMerged(false, auditCalls)
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(shown(wrapper.find('[data-testid="goal-events-timeline"]'))).toBe(true)
     expect(wrapper.find('[data-testid="goal-events-view-audit"]').exists()).toBe(false)
@@ -393,6 +404,7 @@ describe('时间线与运维审计双视图', () => {
     mockMerged(true, auditCalls)
     const wrapper = mount(ResearchView, { global: { stubs }, attachTo: document.body })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-nav-goal-audit"]').trigger('click')
     await flushPromises()

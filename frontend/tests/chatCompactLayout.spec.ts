@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -152,6 +153,7 @@ async function mountView() {
   mockApi()
   const wrapper = mount(ResearchView, { global: { stubs } })
   await flushPromises()
+  await openCoordinatorWindow(wrapper)
   return wrapper
 }
 
