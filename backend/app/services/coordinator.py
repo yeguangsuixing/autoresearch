@@ -651,6 +651,7 @@ def _system_text(system_prompt, templates, stopped, limit, guide=""):
         + COORDINATOR_TOOL_RULE
         + "\n\n"
         + HISTORY_SUMMARY_CHAT_RULE
+        + "\n\n你的角色是「目标协调者」，负责本目标的实验协调、总结与派发决策。"
         + f"\n\n【{prompts.ROLES[COORDINATOR_ROLE]}】角色说明（模板）：\n{templates[COORDINATOR_ROLE]}"
     )
     system_text += prompts.guide_hard_block(guide)
