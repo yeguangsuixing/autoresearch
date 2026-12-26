@@ -223,6 +223,20 @@ node_modules\electron\dist\electron.exe . --smoke
 
 冒烟：`ORBIT_SMOKE_QUICK_INPUT=1`（`SMOKE_QUICK_INPUT_RESULT` + `SMOKE_QUICK_SEND_RESULT`）、`ORBIT_SMOKE_TOKEN=1`（`SMOKE_TOKEN_RESULT` 应 `encrypted: true`、`rawContainsPlain: false`）、`ORBIT_SMOKE_LOCK=1`（`SMOKE_LOCK_RESULT`）。
 
+## 日志、崩溃自愈与诊断包
+
+- **日志落盘**：主进程 `console` 输出（含关键 warn/error）同时追加到 `<userData>/logs/orbit.log`，渲染进程 warn/error 与调试输出追加到 `logs/renderer.log`；单文件超过 2MB 自动轮转为 `.1`。
+- **渲染进程崩溃自愈**：主窗口 `render-process-gone`（非 clean-exit）时记录日志、发系统通知「Orbit 界面进程异常退出」，800ms 后自动重载恢复页面（同一分钟内只处理一次）；`did-fail-load` 记录到日志便于排查。
+- **诊断包导出**：菜单「帮助 → 导出诊断包…」生成 `orbit-diagnostics-<时间>.json`，内容包含应用与 Electron 版本、当前服务器与服务器档案、界面构建、连接与更新状态、令牌安全存储信息、通知偏好、脱敏后的 `config.json`（token/secret/password/key 等字段替换为 `***`）、完整连接诊断结果与主进程/渲染进程日志尾部；导出后在资源管理器中定位文件。`ORBIT_DIAGNOSTICS_OUT=<路径>`（或冒烟）可跳过保存对话框直接落盘；`orbitDesktop.diagnosticsBundle()` 可只读获取诊断包对象。
+- 冒烟：`ORBIT_SMOKE_DIAGNOSTICS=1` 输出 `SMOKE_DIAGNOSTICS_RESULT`（诊断检查数、日志大小、配置脱敏情况）。
+
+## 跨平台与发布说明
+
+- **Windows**：NSIS x64 安装包；未配置代码签名证书时 SmartScreen 会提示，正式分发前应在 `build.win` 配置证书（`certificateFile`/`certificatePassword` 或 `sign` 钩子），并给自动更新源使用 HTTPS。
+- **macOS**：`npm run dist:mac` 构建 dmg；分发前需要 Apple Developer ID 签名与公证（`notarize`），令牌安全存储走 Keychain（safeStorage），托盘/全局快捷键行为与 Windows 一致（菜单栏图标、dock 角标）。
+- **Linux**：`npm run dist:linux` 构建 AppImage/deb；托盘图标依赖桌面环境（`tray.getBounds` 不可用时快捷面板自动贴右下角），令牌安全存储回退为 `basic_text`（建议本地登录密钥环）；AppImage 需要 `--no-sandbox` 或 SUID 沙箱配置。
+- 更新源与服务端托管保持跨平台一致；发布新版本后记得更新 `ORBIT_DESKTOP_LATEST_VERSION` 并运行 `npm run gen-update-feed`。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：
@@ -231,7 +245,7 @@ node_modules\electron\dist\electron.exe . --smoke
 - **检查时机**：应用启动后延迟 15 秒检查一次；之后每 30 分钟最多检查一次（服务器策略每 5 分钟刷新时顺带触发）；菜单「文件 → 检查更新」「帮助 → 检查桌面端更新」、托盘菜单「检查更新」、托盘快捷面板「检查更新」都会立即检查。开发模式默认跳过，可设 `ORBIT_AUTO_UPDATE_FORCE=1` 强制测试；设置 `ORBIT_DISABLE_AUTO_UPDATE=1` 或关闭「窗口 → 自动检查并下载桌面端更新」可禁用。
 - **静默下载**：`autoDownload = true`，下载进度通过 `orbit:updater-state` 推送到前端横幅与托盘快捷面板（「正在后台静默下载桌面端新版本 x.y.z（45%）」）；完成后发系统通知「Orbit 新版本已就绪」（点击通知可立即重启安装）。
 - **静默安装**：
-  - 默认开启「新版本下载后自动重启安装」（`config.silentAutoInstall !== false`）：下载完成后等 8 秒，若当前没有生成中的对话（`badgeState.running === 0`）则自动 `quitAndInstall(false, true)` 重启并静默安装；若正在生成对话则等对话结束后再自动安装；
+  - 默认开启「新版本下载后自动重启安装」（`config.silentAutoInstall !== false`）：下载完成后等待 30 秒，仅在「没有生成中的对话、没有待回答问题、主窗口未聚焦或已隐藏」时自动 `quitAndInstall(false, true)` 重启并静默安装；用户正在使用窗口、正在生成对话或有待回答问题时继续等待（窗口失焦后 8 秒、对话结束或待回答问题清空后 10 秒重新检查）；
   - 关闭该开关时：退出应用（托盘退出 / 菜单退出 / 快捷键退出）时自动静默安装（`autoInstallOnAppQuit` + 退出入口调用 `quitAndInstall`），也可点击横幅/通知/托盘面板上的「立即重启安装」。
 - **状态展示**：前端横幅显示下载进度/已下载待重启并提供「立即重启安装」按钮；托盘菜单显示「正在下载更新 x%…」或「重启并安装 x.y.z」，退出项变为「退出并安装 x.y.z」；托盘快捷面板顶部显示更新横幅与「重启安装」按钮；窗口「帮助 → 检查桌面端更新」可手动检查并弹出结果。
 - **打包配置**：`desktop/resources/app-update.yml` 作为占位配置（`provider: generic, url: ''`）随 `extraResources` 打进安装包 `resources/app-update.yml`，实际更新源运行时由 `setFeedURL` 覆盖；`npm run dist:win` 打包后自动执行 `scripts/write-app-update.js` 补写解包目录的 `app-update.yml`。

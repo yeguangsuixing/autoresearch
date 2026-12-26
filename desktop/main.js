@@ -74,6 +74,44 @@ if (process.env.ORBIT_DESKTOP_USER_DATA) {
 const CONFIG_FILE = process.env.ORBIT_DESKTOP_CONFIG || path.join(app.getPath('userData'), 'config.json')
 const SMOKE_TEST = process.argv.includes('--smoke')
 let mainSmokeDone = false
+// ---------- 日志落盘（主进程 console + 渲染进程 warn/error）----------
+const LOG_DIR = path.join(path.dirname(CONFIG_FILE), 'logs')
+const LOG_FILE = path.join(LOG_DIR, 'orbit.log')
+const RENDERER_LOG_FILE = path.join(LOG_DIR, 'renderer.log')
+const __consoleOrig = { log: console.log.bind(console), warn: console.warn.bind(console), error: console.error.bind(console) }
+function appendLogFile(file, level, args) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true })
+    try {
+      if (fs.existsSync(file) && fs.statSync(file).size > 2 * 1024 * 1024) fs.renameSync(file, file + '.1')
+    } catch { /* ignore */ }
+    const text = args.map((a) => {
+      if (typeof a === 'string') return a
+      if (a instanceof Error) return a.stack || a.message
+      try { return JSON.stringify(a) } catch { return String(a) }
+    }).join(' ')
+    fs.appendFileSync(file, `${new Date().toISOString()} [${level}] ${text}\n`, 'utf8')
+  } catch { /* 日志写失败不影响主流程 */ }
+}
+function installLogTee() {
+  for (const level of ['log', 'warn', 'error']) {
+    console[level] = (...args) => {
+      __consoleOrig[level](...args)
+      appendLogFile(LOG_FILE, level, args)
+    }
+  }
+}
+function readLogTail(file, maxBytes = 24000) {
+  try {
+    if (!fs.existsSync(file)) return ''
+    const buf = fs.readFileSync(file)
+    const slice = buf.length > maxBytes ? buf.subarray(buf.length - maxBytes) : buf
+    return slice.toString('utf8')
+  } catch {
+    return ''
+  }
+}
+installLogTee()
 // 自动更新状态（主进程 → 渲染进程横幅 / 托盘菜单与面板 / 菜单）
 const AUTO_UPDATE_CHECK_MS = 30 * 60 * 1000
 const updaterState = { status: 'idle', version: '', percent: 0, message: '', checkedAt: '' }
@@ -444,13 +482,18 @@ function initAutoUpdater() {
 }
 
 /** 下载完成后：弹系统通知 + 若「静默自动安装」开启且当前空闲（无生成中对话）则自动重启安装 */
+function notifyUpdateDownloadedSafe(version) {
+  // 兼容旧调用名
+  return notifyUpdateDownloaded(version)
+}
+
 function notifyUpdateDownloaded(version) {
   if (updateReadyNotified) return
   updateReadyNotified = true
   const silentInstall = config.silentAutoInstall !== false
   const lines = [
     `新版本 ${version || ''} 已下载完成。`,
-    silentInstall ? '对话空闲时将自动重启并安装；点击本通知可立即重启安装。' : '退出应用时自动安装；点击本通知可立即重启安装。',
+    silentInstall ? '窗口空闲（未聚焦且无生成中对话）时自动重启安装；点击本通知可立即重启安装。' : '退出应用时自动安装；点击本通知可立即重启安装。',
   ]
   flashAndNotify('Orbit 新版本已就绪', lines.join('\n'), '', {
     urgency: 'normal',
@@ -461,19 +504,21 @@ function notifyUpdateDownloaded(version) {
   if (silentInstall) scheduleAutoInstall(version)
 }
 
-function scheduleAutoInstall(version) {
+/**
+ * 静默自动重启安装的保守策略：下载完成后等待 30 秒，仅在「无生成中对话、无待回答问题、主窗口未聚焦或隐藏」
+ * 时才自动重启安装；用户正在使用、正在生成对话或有待回答问题时继续等待（窗口失焦/对话结束/回答问题后再次触发）。
+ */
+function scheduleAutoInstall(version, delayMs = 30000) {
   if (autoInstallTimer) clearTimeout(autoInstallTimer)
+  saveConfig({ autoInstallPendingVersion: version || '' })
   autoInstallTimer = setTimeout(() => {
     autoInstallTimer = null
     if (updaterState.status !== 'downloaded') return
-    if (badgeState.running > 0) {
-      // 正在生成对话：等对话结束后再静默重启安装
-      saveConfig({ autoInstallPendingVersion: version || '' })
-      return
-    }
+    const winBusy = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused())
+    if (badgeState.running > 0 || badgeState.pending > 0 || winBusy) return
     saveConfig({ autoInstallPendingVersion: '' })
     void quitAndInstallNow('空闲自动安装')
-  }, 8000)
+  }, Math.max(1000, Number(delayMs) || 30000))
 }
 
 async function quitAndInstallNow(reason) {
@@ -705,6 +750,10 @@ function syncPendingItems(items) {
   updateBadge()
   buildTrayMenu()
   pushTrayPanelState()
+  // 待回答问题清空后，如果新版本已下载且开启静默自动安装，重新安排空闲安装
+  if (badgeState.pending === 0 && updaterState.status === 'downloaded' && config.silentAutoInstall !== false) {
+    scheduleAutoInstall(updaterState.version || config.autoInstallPendingVersion || '', 10000)
+  }
   return { pending: badgeState.pending, fresh: fresh.length }
 }
 
@@ -732,7 +781,7 @@ function setRunningCount(count) {
   pushTrayPanelState()
   // 对话空闲后：若自动更新已下载完成且有挂起的静默安装，重新安排重启安装
   if (n === 0 && updaterState.status === 'downloaded' && config.silentAutoInstall !== false) {
-    scheduleAutoInstall(updaterState.version || config.autoInstallPendingVersion || '')
+    scheduleAutoInstall(updaterState.version || config.autoInstallPendingVersion || '', 10000)
   }
   return n
 }
@@ -1052,6 +1101,30 @@ function createMainWindow() {
   win.on('focus', () => {
     try { win.flashFrame(false) } catch { /* ignore */ }
   })
+  // 窗口失焦且新版本已下载等待空闲安装：重新安排一次空闲安装检查
+  win.on('blur', () => {
+    if (updaterState.status === 'downloaded' && config.silentAutoInstall !== false) {
+      scheduleAutoInstall(updaterState.version || config.autoInstallPendingVersion || '', 8000)
+    }
+  })
+  // 渲染进程崩溃：记录日志并显示提示，主窗口重载恢复页面
+  let rendererCrashNotifiedAt = 0
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[orbit] renderer gone: ' + JSON.stringify(details))
+    if (SMOKE_TEST || details?.reason === 'clean-exit') return
+    if (Date.now() - rendererCrashNotifiedAt < 60000) return
+    rendererCrashNotifiedAt = Date.now()
+    flashAndNotify('Orbit 界面进程异常退出', '正在自动恢复页面。如反复出现，请在菜单「文件 → 导出诊断包」后反馈。', '', { flash: false })
+    setTimeout(() => {
+      if (win && !win.isDestroyed()) {
+        try { win.webContents.reload() } catch { /* ignore */ }
+      }
+    }, 800)
+  })
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    if (code === -3) return // 中断的导航（重定向/取消）
+    console.warn(`[orbit] did-fail-load ${code} ${desc} ${url}`)
+  })
   win.on('close', (ev) => {
     saveWindowBounds(win)
     // 关闭窗口时最小化到托盘（可在菜单里关闭）；托盘点「退出」才真正退出
@@ -1101,17 +1174,17 @@ function createMainWindow() {
     }
   })
   win.loadURL('app://bundle/index.html')
-  if (process.env.ORBIT_DESKTOP_DEBUG) {
-    win.webContents.on('console-message', (_e, level, message) => {
-      console.log(`[orbit][renderer:${level}] ${message}`)
-    })
-    win.webContents.on('render-process-gone', (_e, details) => {
-      console.error('[orbit] renderer gone: ' + JSON.stringify(details))
-    })
-    win.webContents.on('did-fail-load', (_e, code, desc, url) => {
-      console.error(`[orbit] did-fail-load ${code} ${desc} ${url}`)
-    })
-  }
+  // 渲染进程日志落盘（warn/error 级别 + 调试输出），便于导出诊断包
+  win.webContents.on('console-message', (event, level, message) => {
+    const lvl = typeof event?.level === 'number' ? event.level : level
+    const msg = typeof event?.message === 'string' ? event.message : message
+    const text = String(msg || '')
+    const isWarnOrError = lvl >= 2 || text.includes('[orbit-error]')
+    if (isWarnOrError || process.env.ORBIT_DESKTOP_DEBUG) {
+      appendLogFile(RENDERER_LOG_FILE, lvl >= 3 ? 'error' : lvl === 2 ? 'warn' : 'debug', [text])
+    }
+    if (process.env.ORBIT_DESKTOP_DEBUG) __consoleOrig.log(`[orbit][renderer:${lvl}] ${text}`)
+  })
   if (SMOKE_TEST) {
     win.webContents.once('did-finish-load', async () => {
       try {
@@ -1233,7 +1306,7 @@ function createMainWindow() {
           mainSmokeDone = true
           return
         }
-        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR || process.env.ORBIT_SMOKE_DIAGNOSE || process.env.ORBIT_SMOKE_QUICK_INPUT) {
+        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR || process.env.ORBIT_SMOKE_DIAGNOSE || process.env.ORBIT_SMOKE_QUICK_INPUT || process.env.ORBIT_SMOKE_DIAGNOSTICS || process.env.ORBIT_SMOKE_LOCK) {
           // 由托盘面板 / 自动更新 / 监控小窗冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
           mainSmokeDone = true
           return
@@ -2372,6 +2445,7 @@ function buildAppMenu() {
       label: '帮助',
       submenu: [
         { label: '检查桌面端更新', click: () => { void manualCheckUpdates() } },
+        { label: '导出诊断包…', click: () => { void exportDiagnosticsInteractive() } },
         {
           label: '关于 Orbit', click: () => {
           dialog.showMessageBox(mainWindow || undefined, {
@@ -2895,6 +2969,89 @@ ipcMain.handle('orbit:set-insecure-tls', async (_event, enabled) => {
   return { ok: true, allowInsecureTls: Boolean(config.allowInsecureTls) }
 })
 
+// ---------- 诊断包导出 ----------
+function redactConfig(value) {
+  const out = {}
+  for (const [k, v] of Object.entries(value && typeof value === 'object' ? value : {})) {
+    if (/token|secret|password|passwd|api[_-]?key|license/i.test(k)) {
+      out[k] = v ? '***' : ''
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = redactConfig(v)
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+async function buildDiagnosticsBundle() {
+  let diagnosis = null
+  try { diagnosis = await diagnoseServer() } catch (e) { diagnosis = { ok: false, error: String(e?.message || e) } }
+  return {
+    generatedAt: new Date().toISOString(),
+    app: {
+      name: APP_NAME,
+      version: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      electron: process.versions.electron,
+      node: process.versions.node,
+      packaged: app.isPackaged,
+    },
+    environment: {
+      serverUrl: config.serverUrl || '',
+      servers: serverProfiles(),
+      uiBuild: LOCAL_UI_BUILD,
+      remoteUi: usingRemoteUi,
+      connection: { ...connectionState },
+      updater: updaterSnapshot(),
+      tokenSecurity: tokenSecurityInfo(),
+      proxy: String(config.proxyUrl || ''),
+      autoUpdate: config.autoUpdate !== false,
+      silentAutoInstall: config.silentAutoInstall !== false,
+      allowInsecureTls: Boolean(config.allowInsecureTls),
+      notifyPrefs,
+    },
+    config: redactConfig(config),
+    diagnosis,
+    logs: {
+      main: readLogTail(LOG_FILE),
+      renderer: readLogTail(RENDERER_LOG_FILE),
+    },
+  }
+}
+
+ipcMain.handle('orbit:diagnostics-bundle', async () => buildDiagnosticsBundle())
+
+async function exportDiagnosticsInteractive() {
+  const bundle = await buildDiagnosticsBundle()
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 13)
+  let target = process.env.ORBIT_DIAGNOSTICS_OUT || ''
+  if (!target) {
+    const res = await dialog.showSaveDialog(mainWindow || undefined, {
+      title: '导出诊断包',
+      defaultPath: path.join(app.getPath('documents'), `orbit-diagnostics-${stamp}.json`),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (res.canceled || !res.filePath) return { ok: false, canceled: true }
+    target = res.filePath
+  }
+  try {
+    fs.writeFileSync(target, JSON.stringify(bundle, null, 2), 'utf8')
+    if (!process.env.ORBIT_DIAGNOSTICS_OUT) {
+      shell.showItemInFolder(target)
+      void dialog.showMessageBox(mainWindow || undefined, {
+        type: 'info', title: '诊断包已导出', message: '已导出诊断包', detail: target, buttons: ['知道了'],
+      })
+    }
+    return { ok: true, path: target }
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) }
+  }
+}
+
+ipcMain.handle('orbit:export-diagnostics', async () => exportDiagnosticsInteractive())
+
 ipcMain.handle('orbit:pick-directory', async () => {
   const res = await dialog.showOpenDialog(mainWindow || undefined, { properties: ['openDirectory'] })
   return res.canceled ? '' : res.filePaths[0] || ''
@@ -3126,6 +3283,30 @@ app.whenReady().then(async () => {
       app.exit(0)
     }
     setTimeout(poll, 250)
+  }
+  // 诊断包冒烟：生成诊断包（可选写入 ORBIT_DIAGNOSTICS_OUT）并输出摘要
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_DIAGNOSTICS) {
+    setTimeout(async () => {
+      try {
+        const bundle = await buildDiagnosticsBundle()
+        const out = process.env.ORBIT_DIAGNOSTICS_OUT
+        if (out) fs.writeFileSync(out, JSON.stringify(bundle, null, 2), 'utf8')
+        console.log('SMOKE_DIAGNOSTICS_RESULT ' + JSON.stringify({
+          ok: Boolean(bundle.diagnosis && bundle.diagnosis.ok),
+          checks: (bundle.diagnosis && bundle.diagnosis.checks || []).length,
+          hasConfig: Boolean(bundle.config),
+          configHasSecretFields: Object.keys(bundle.config || {}).filter((k) => /token|secret|password|key/i.test(k)),
+          mainLogBytes: bundle.logs.main.length,
+          rendererLogBytes: bundle.logs.renderer.length,
+          out: out || '',
+        }))
+      } catch (e) {
+        console.error('SMOKE_DIAGNOSTICS_ERROR ' + (e?.message || e))
+      }
+      for (let i = 0; i < 30 && !mainSmokeDone; i += 1) await new Promise((r) => setTimeout(r, 100))
+      app.isQuitting = true
+      app.exit(0)
+    }, 500)
   }
   // 连接诊断冒烟：对当前配置服务器执行完整诊断并输出结果
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_DIAGNOSE) {
