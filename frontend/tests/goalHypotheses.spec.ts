@@ -535,4 +535,370 @@ describe('目标详情页：研究假设账本卡片', () => {
     expect(calls).toBe(3)
     wrapper.unmount()
   })
+
+  describe('二期：自动判定与证据展示', () => {
+    function evidence(overrides: Record<string, any> = {}): any {
+      return { repeats: 2, has_control: true, met_count: 1, not_met_count: 0, recommended: 'supported', ...overrides }
+    }
+
+    it('条目 verdict + evidence：4 种 recommended 枚举显示对应徽标文案与配色', async () => {
+      const hyps = [
+        hypo({
+          id: 1, code: 'H1', statement: '需补证据', status: 'testing',
+          experiments: [{ serial: 11, relation: 'tests', verdict: 'inconclusive' }],
+          evidence: evidence({ repeats: 1, has_control: false, met_count: 0, not_met_count: 0, recommended: 'needs_more_data' }),
+        }),
+        hypo({
+          id: 2, code: 'H2', statement: '建议证实', status: 'testing',
+          experiments: [{ serial: 12, relation: 'tests', verdict: 'predicted_met' }],
+          evidence: evidence({ recommended: 'supported' }),
+        }),
+        hypo({
+          id: 3, code: 'H3', statement: '建议证伪', status: 'testing',
+          experiments: [{ serial: 13, relation: 'tests', verdict: 'predicted_not_met' }],
+          evidence: evidence({ met_count: 0, not_met_count: 2, recommended: 'refuted' }),
+        }),
+        hypo({
+          id: 4, code: 'H4', statement: '证据不足', status: 'testing',
+          experiments: [{ serial: 14, relation: 'tests', verdict: 'inconclusive' }],
+          evidence: evidence({ met_count: 1, not_met_count: 1, recommended: 'inconclusive' }),
+        }),
+      ]
+      mockGoalApi(goalDetail())
+      mockHypotheses(hyps)
+      const wrapper = await mountView()
+
+      const expectVerdict = (id: number, text: string, cls: string) => {
+        const el = wrapper.find(`[data-testid="goal-hypothesis-verdict-${id}"]`)
+        expect(el.exists()).toBe(true)
+        expect(el.text()).toBe(text)
+        expect(el.classes()).toContain('hypo-badge')
+        expect(el.classes()).toContain(cls)
+      }
+      expectVerdict(1, '需补证据', 'hypo-badge-warn')
+      expectVerdict(2, '建议证实', 'hypo-badge-ok')
+      expectVerdict(3, '建议证伪', 'hypo-badge-fail')
+      expectVerdict(4, '证据不足', 'hypo-badge-muted')
+      // 状态徽标仍在
+      expect(wrapper.find('[data-testid="goal-hypothesis-status-2"]').text()).toBe('验证中')
+      wrapper.unmount()
+    })
+
+    it('证据行文案：验证 N 次 · 有/无对照', async () => {
+      const hyps = [
+        hypo({ id: 1, code: 'H1', statement: 'a', status: 'testing', evidence: evidence({ repeats: 2, has_control: true }) }),
+        hypo({ id: 2, code: 'H2', statement: 'b', status: 'testing', evidence: evidence({ repeats: 1, has_control: false, recommended: 'needs_more_data' }) }),
+      ]
+      mockGoalApi(goalDetail())
+      mockHypotheses(hyps)
+      const wrapper = await mountView()
+
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-1"]').text()).toBe('验证 2 次 · 有对照')
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-2"]').text()).toBe('验证 1 次 · 无对照')
+      wrapper.unmount()
+    })
+
+    it('needs_more_data 时显示橙色补证据提示', async () => {
+      const h = hypo({
+        id: 1, code: 'H1', statement: 'a', status: 'testing',
+        experiments: [{ serial: 11, relation: 'tests', verdict: 'inconclusive' }],
+        evidence: evidence({ repeats: 1, has_control: false, recommended: 'needs_more_data' }),
+      })
+      mockGoalApi(goalDetail())
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      const item = wrapper.find('[data-testid="goal-hypothesis-item-1"]')
+      expect(item.text()).toContain('需补证据：再跑同方向重复或补对照组')
+      expect(item.find('.goal-hypo-need-more').exists()).toBe(true)
+      // 证据行本身保持简洁文案
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-1"]').text()).toBe('验证 1 次 · 无对照')
+      wrapper.unmount()
+    })
+
+    it('实验 chip 显示 ✓ 达标 / ✗ 未达 / ? 无法判定 标记，无 verdict 不显示；title 优先 verdict_note', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: 's', status: 'testing',
+        experiments: [
+          { serial: 27, relation: 'tests', verdict: 'predicted_met', verdict_note: '实际 92% ≥ 预测 90%' },
+          { serial: 20, relation: 'control', verdict: 'predicted_not_met' },
+          { serial: 22, relation: 'ablation', verdict: 'inconclusive' },
+          { serial: 30, relation: 'tests' },
+        ],
+        evidence: evidence(),
+      })
+      mockGoalApi(goalDetail())
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      const met = wrapper.find('[data-testid="goal-hypothesis-exp-verdict-2-27"]')
+      expect(met.exists()).toBe(true)
+      expect(met.text()).toBe('✓ 达标')
+      expect(met.classes()).toContain('exp-verdict-met')
+
+      const notMet = wrapper.find('[data-testid="goal-hypothesis-exp-verdict-2-20"]')
+      expect(notMet.text()).toBe('✗ 未达')
+      expect(notMet.classes()).toContain('exp-verdict-not-met')
+
+      const inc = wrapper.find('[data-testid="goal-hypothesis-exp-verdict-2-22"]')
+      expect(inc.text()).toBe('? 无法判定')
+      expect(inc.classes()).toContain('exp-verdict-inconclusive')
+
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-verdict-2-30"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-2-30-tests"]').text()).toBe('EXP-30 ×tests')
+      // title：有 verdict_note 时悬停显示依据；无则回退
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-2-27-tests"]').attributes('title')).toBe('实际 92% ≥ 预测 90%')
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-2-30-tests"]').attributes('title')).toBe('查看 EXP-30 实验报告')
+      wrapper.unmount()
+    })
+
+    it('旧数据（无 verdict / evidence 字段）不显示二期元素且不崩溃', async () => {
+      const h = hypo({
+        id: 1, code: 'H1', statement: '旧假设', status: 'testing',
+        experiments: [
+          { serial: 27, relation: 'tests' },
+          { serial: 20, relation: 'control', verdict: null },
+        ],
+      })
+      mockGoalApi(goalDetail())
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      expect(wrapper.find('[data-testid="goal-hypothesis-item-1"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="goal-hypothesis-verdict-1"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-1"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-warning-1"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-verdict-1-27"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-exp-verdict-1-20"]').exists()).toBe(false)
+      const chips = wrapper.findAll('.goal-hypo-exp-chip')
+      expect(chips.map((c) => c.text())).toEqual(['EXP-27 ×tests', 'EXP-20 ×control'])
+      expect(chips[0].attributes('title')).toBe('查看 EXP-27 实验报告')
+      wrapper.unmount()
+    })
+
+    it('已结论（status=supported / refuted）时只显示状态徽标，不显示 recommended 徽标', async () => {
+      const hyps = [
+        hypo({
+          id: 1, code: 'H1', statement: '已证实假设', status: 'supported', conclusion: '充分',
+          concluded_at: '2026-12-25 10:00:00',
+          experiments: [{ serial: 11, relation: 'tests', verdict: 'predicted_met' }],
+          evidence: evidence({ recommended: 'supported', met_count: 2 }),
+        }),
+        hypo({
+          id: 2, code: 'H2', statement: '已证伪假设', status: 'refuted', conclusion: '反驳',
+          concluded_at: '2026-12-24 10:00:00',
+          experiments: [{ serial: 21, relation: 'tests', verdict: 'predicted_not_met' }],
+          evidence: evidence({ recommended: 'refuted', met_count: 0, not_met_count: 2 }),
+        }),
+      ]
+      mockGoalApi(goalDetail())
+      mockHypotheses(hyps)
+      const wrapper = await mountView()
+
+      expect(wrapper.find('[data-testid="goal-hypothesis-status-1"]').text()).toBe('已证实')
+      expect(wrapper.find('[data-testid="goal-hypothesis-status-2"]').text()).toBe('已证伪')
+      expect(wrapper.find('[data-testid="goal-hypothesis-verdict-1"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-verdict-2"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-item-1"]').text()).not.toContain('建议证实')
+      expect(wrapper.find('[data-testid="goal-hypothesis-item-2"]').text()).not.toContain('建议证伪')
+      wrapper.unmount()
+    })
+
+    it('裁断弹窗显示自动证据小结（recommended + 次数/对照/达标未达）', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '学习率预热可降低错误率', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'predicted_met' }],
+        evidence: evidence({ repeats: 2, has_control: true, met_count: 2, not_met_count: 0, recommended: 'supported' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      const block = wrapper.find('[data-testid="hypothesis-conclude-evidence"]')
+      expect(block.exists()).toBe(true)
+      expect(block.text()).toContain('自动证据')
+      expect(block.text()).toContain('建议证实')
+      expect(block.text()).toContain('验证 2 次 · 有对照 · 达标 2 / 未达 0')
+      // 未选择「已证实/已证伪」时无证据不足提醒
+      expect(wrapper.find('[data-testid="hypothesis-conclude-warning"]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('裁断弹窗：needs_more_data 选择已证实时显示黄色提醒但仍可保存', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '证据不足的假设', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'inconclusive' }],
+        evidence: evidence({ repeats: 1, has_control: false, met_count: 0, not_met_count: 0, recommended: 'needs_more_data' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const updated = hypo({
+        id: 2, code: 'H2', statement: '证据不足的假设', status: 'supported',
+        conclusion: '人工判定支持', concluded_by: 'tester', concluded_at: '2026-12-26 03:00:00',
+        evidence: h.evidence,
+      })
+      vi.mocked(concludeGoalHypothesis).mockResolvedValue(updated as any)
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      const block = wrapper.find('[data-testid="hypothesis-conclude-evidence"]')
+      expect(block.text()).toContain('需补证据')
+      expect(block.text()).toContain('验证 1 次 · 无对照 · 达标 0 / 未达 0')
+
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-supported"]').setValue(true)
+      await flushPromises()
+      const warning = wrapper.find('[data-testid="hypothesis-conclude-warning"]')
+      expect(warning.exists()).toBe(true)
+      expect(warning.text()).toBe('证据不足（仅 1 个验证实验 / 缺对照），人工裁断将以你的判断为准')
+
+      await wrapper.find('[data-testid="hypothesis-conclude-input"]').setValue('人工综合判断支持')
+      const save = wrapper.find('[data-testid="hypothesis-conclude-save"]')
+      expect(save.attributes('disabled')).toBeUndefined()
+      await save.trigger('click')
+      await flushPromises()
+      expect(concludeGoalHypothesis).toHaveBeenCalledWith(4, 2, { status: 'supported', conclusion: '人工综合判断支持' })
+      expect(wrapper.find('[data-testid="hypothesis-conclude-dialog"]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('裁断弹窗：缺对照（repeats≥2）选择已证伪也显示提醒；切换为暂不确定后提醒消失', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '无对照假设', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'predicted_met' }],
+        evidence: evidence({ repeats: 2, has_control: false, recommended: 'supported' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="hypothesis-conclude-warning"]').exists()).toBe(false)
+
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-refuted"]').setValue(true)
+      await flushPromises()
+      const warning = wrapper.find('[data-testid="hypothesis-conclude-warning"]')
+      expect(warning.exists()).toBe(true)
+      expect(warning.text()).toContain('证据不足')
+      expect(warning.text()).toContain('缺对照')
+      expect(warning.text()).toContain('人工裁断将以你的判断为准')
+
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-inconclusive"]').setValue(true)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="hypothesis-conclude-warning"]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('裁断弹窗：证据充足（repeats≥2 且有对照）选择已证实时不显示提醒', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '充分假设', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'predicted_met' }],
+        evidence: evidence({ repeats: 2, has_control: true, recommended: 'supported' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-supported"]').setValue(true)
+      await wrapper.find('[data-testid="hypothesis-conclude-input"]').setValue('证据充分')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="hypothesis-conclude-warning"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="hypothesis-conclude-save"]').attributes('disabled')).toBeUndefined()
+      wrapper.unmount()
+    })
+
+    it('裁断响应带 evidence_warning 时卡片条目显示小号橙色提示', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '证据不足的假设', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'inconclusive' }],
+        evidence: evidence({ repeats: 1, has_control: false, recommended: 'needs_more_data' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const updated = hypo({
+        id: 2, code: 'H2', statement: '证据不足的假设', status: 'supported',
+        conclusion: '人工判定支持', concluded_by: 'tester', concluded_at: '2026-12-26 03:00:00',
+        evidence: h.evidence,
+        evidence_warning: '自动证据不足，人工裁断以你的判断为准',
+      })
+      vi.mocked(concludeGoalHypothesis).mockResolvedValue(updated as any)
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-supported"]').setValue(true)
+      await wrapper.find('[data-testid="hypothesis-conclude-input"]').setValue('人工判定支持')
+      await wrapper.find('[data-testid="hypothesis-conclude-save"]').trigger('click')
+      await flushPromises()
+
+      const el = wrapper.find('[data-testid="goal-hypothesis-evidence-warning-2"]')
+      expect(el.exists()).toBe(true)
+      expect(el.text()).toBe('自动证据不足，人工裁断以你的判断为准')
+      expect(el.classes()).toContain('goal-hypo-evidence-warning')
+      wrapper.unmount()
+    })
+
+    it('裁断响应无 evidence_warning 时条目不显示提示且流程正常', async () => {
+      const h = hypo({
+        id: 2, code: 'H2', statement: '正常假设', status: 'testing',
+        experiments: [{ serial: 27, relation: 'tests', verdict: 'predicted_met' }],
+        evidence: evidence({ repeats: 2, has_control: true, recommended: 'supported' }),
+      })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const updated = hypo({
+        id: 2, code: 'H2', statement: '正常假设', status: 'supported',
+        conclusion: '证据充分', concluded_by: 'tester', concluded_at: '2026-12-26 03:00:00',
+        evidence: h.evidence,
+      })
+      vi.mocked(concludeGoalHypothesis).mockResolvedValue(updated as any)
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-supported"]').setValue(true)
+      await wrapper.find('[data-testid="hypothesis-conclude-input"]').setValue('证据充分')
+      await wrapper.find('[data-testid="hypothesis-conclude-save"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-warning-2"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-status-2"]').text()).toBe('已证实')
+      expect(wrapper.find('[data-testid="goal-hypothesis-conclusion-2"]').text()).toContain('证据充分')
+      wrapper.unmount()
+    })
+
+    it('旧数据（无 evidence）裁断弹窗不显示自动证据小结与提醒，仍可正常保存', async () => {
+      const h = hypo({ id: 2, code: 'H2', statement: '旧数据假设', status: 'testing' })
+      mockGoalApi(goalDetail({ mine: true }))
+      mockHypotheses([h])
+      const updated = hypo({
+        id: 2, code: 'H2', statement: '旧数据假设', status: 'supported',
+        conclusion: '人工结论', concluded_by: 'tester', concluded_at: '2026-12-26 03:00:00',
+      })
+      vi.mocked(concludeGoalHypothesis).mockResolvedValue(updated as any)
+      const wrapper = await mountView()
+
+      await wrapper.find('[data-testid="goal-hypothesis-conclude-2"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="hypothesis-conclude-evidence"]').exists()).toBe(false)
+      await wrapper.find('input[data-testid="hypothesis-conclude-status-supported"]').setValue(true)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="hypothesis-conclude-warning"]').exists()).toBe(false)
+
+      await wrapper.find('[data-testid="hypothesis-conclude-input"]').setValue('人工结论')
+      const save = wrapper.find('[data-testid="hypothesis-conclude-save"]')
+      expect(save.attributes('disabled')).toBeUndefined()
+      await save.trigger('click')
+      await flushPromises()
+      expect(concludeGoalHypothesis).toHaveBeenCalledWith(4, 2, { status: 'supported', conclusion: '人工结论' })
+      expect(wrapper.find('[data-testid="goal-hypothesis-evidence-warning-2"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-hypothesis-status-2"]').text()).toBe('已证实')
+      wrapper.unmount()
+    })
+  })
 })

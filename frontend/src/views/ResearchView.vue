@@ -187,6 +187,13 @@
                 :class="hypothesisStatusClass(h.status)"
                 :data-testid="'goal-hypothesis-status-' + h.id"
               >{{ hypothesisStatusLabel(h.status) }}</span>
+              <span
+                v-if="showHypothesisVerdictBadge(h)"
+                class="hypo-badge goal-hypo-verdict"
+                :class="hypothesisRecommendedClass(h)"
+                :data-testid="'goal-hypothesis-verdict-' + h.id"
+                title="自动判定"
+              >{{ hypothesisRecommendedLabel(h) }}</span>
               <span class="goal-hypo-statement" :data-testid="'goal-hypothesis-statement-' + h.id">{{ h.statement }}</span>
               <button
                 v-if="goal.mine && isHypothesisActive(h.status)"
@@ -202,6 +209,21 @@
               class="goal-hypo-predicted"
               :data-testid="'goal-hypothesis-predicted-' + h.id"
             >{{ hypothesisPredictedText(h) }}</p>
+            <div v-if="h.evidence" class="goal-hypo-evidence-row">
+              <span
+                class="goal-hypo-evidence"
+                :data-testid="'goal-hypothesis-evidence-' + h.id"
+              >{{ hypothesisEvidenceText(h) }}</span>
+              <span
+                v-if="hypothesisNeedsMoreData(h)"
+                class="goal-hypo-need-more"
+              >需补证据：再跑同方向重复或补对照组</span>
+            </div>
+            <p
+              v-if="hypothesisEvidenceWarning(h)"
+              class="goal-hypo-evidence-warning"
+              :data-testid="'goal-hypothesis-evidence-warning-' + h.id"
+            >{{ hypothesisEvidenceWarning(h) }}</p>
             <div v-if="h.experiments && h.experiments.length" class="goal-hypo-experiments">
               <button
                 v-for="ex in h.experiments"
@@ -209,9 +231,14 @@
                 type="button"
                 class="goal-hypo-exp-chip"
                 :data-testid="`goal-hypothesis-exp-${h.id}-${ex.serial}-${ex.relation}`"
-                :title="`查看 EXP-${ex.serial} 实验报告`"
+                :title="experimentChipTitle(ex)"
                 @click="openReportBySerial(ex.serial)"
-              >EXP-{{ ex.serial }} ×{{ ex.relation }}</button>
+              >EXP-{{ ex.serial }} ×{{ ex.relation }}<span
+                v-if="experimentVerdictKey(ex.verdict)"
+                class="goal-hypo-exp-verdict"
+                :class="experimentVerdictClass(ex.verdict)"
+                :data-testid="`goal-hypothesis-exp-verdict-${h.id}-${ex.serial}`"
+              >{{ experimentVerdictLabel(ex.verdict) }}</span></button>
             </div>
             <p
               v-if="h.conclusion"
@@ -1130,6 +1157,11 @@
   >
     <div v-if="concludeTarget" class="goal-hypo-conclude-body">
       <p class="goal-hypo-conclude-statement" data-testid="hypothesis-conclude-statement">{{ concludeTarget.statement }}</p>
+      <p
+        v-if="concludeEvidenceText"
+        class="goal-hypo-conclude-evidence"
+        data-testid="hypothesis-conclude-evidence"
+      ><b>自动证据：</b>{{ concludeEvidenceText }}</p>
       <fieldset class="goal-hypo-conclude-status" data-testid="hypothesis-conclude-status">
         <legend>裁断状态</legend>
         <label v-for="opt in CONCLUDE_STATUS_OPTIONS" :key="opt.value">
@@ -1158,6 +1190,11 @@
       <div class="row" style="justify-content: flex-end">
         <small class="muted" data-testid="hypothesis-conclude-count">{{ concludeConclusion.trim().length }}/{{ HYPOTHESIS_CONCLUSION_MAX }}</small>
       </div>
+      <p
+        v-if="concludeEvidenceWarning"
+        class="goal-hypo-conclude-warning"
+        data-testid="hypothesis-conclude-warning"
+      >{{ concludeEvidenceWarning }}</p>
       <p v-if="concludeError" class="failure-box" role="alert" data-testid="hypothesis-conclude-error">{{ concludeError }}</p>
       <div class="row" style="justify-content: flex-end">
         <button type="button" class="small" data-testid="hypothesis-conclude-cancel" :disabled="concludeSaving" @click="concludeOpen = false">
@@ -1189,7 +1226,7 @@ import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api, concludeGoalHypothesis, getGoalHypotheses, interveneGoal } from '../api/client'
-import type { AgentPlan, ChatMessage, GoalDetail, GoalHypothesis, GoalHypothesesResponse, GraphData, GraphNode, HypothesisCounts, HypothesisStatus, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
+import type { AgentPlan, ChatMessage, GoalDetail, GoalHypothesis, GoalHypothesesResponse, GraphData, GraphNode, HypothesisCounts, HypothesisEvidenceRecommendation, HypothesisStatus, HypothesisVerdict, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import FloatingWindow from '../components/FloatingWindow.vue'
@@ -2200,7 +2237,147 @@ function hypothesisPredictedText(h: GoalHypothesis): string {
   return `预测：${head}${testSet ? ' @' + testSet : ''}`.trim()
 }
 
-/** 实验关联 chip：按 serial 找到实验 id 后打开报告；当前视图未包含时补查一次图谱 */
+/* ---------- 假设账本二期：自动判定与证据展示 ---------- */
+
+/** 条目级「判定」徽标：需补证据（橙）/ 建议证实（绿）/ 建议证伪（红）/ 证据不足（灰） */
+const HYPOTHESIS_RECOMMENDED_META: Record<HypothesisEvidenceRecommendation, HypothesisStatusMeta> = {
+  needs_more_data: { label: '需补证据', cls: 'hypo-badge-warn' },
+  supported: { label: '建议证实', cls: 'hypo-badge-ok' },
+  refuted: { label: '建议证伪', cls: 'hypo-badge-fail' },
+  inconclusive: { label: '证据不足', cls: 'hypo-badge-muted' },
+}
+
+type ExperimentVerdictKey = 'met' | 'not_met' | 'inconclusive'
+
+/** 实验级自动判定标记：✓ 达标 / ✗ 未达 / ? 无法判定 */
+const EXPERIMENT_VERDICT_META: Record<ExperimentVerdictKey, HypothesisStatusMeta> = {
+  met: { label: '✓ 达标', cls: 'exp-verdict-met' },
+  not_met: { label: '✗ 未达', cls: 'exp-verdict-not-met' },
+  inconclusive: { label: '? 无法判定', cls: 'exp-verdict-inconclusive' },
+}
+
+function experimentVerdictKey(verdict: HypothesisVerdict | null | undefined): ExperimentVerdictKey | '' {
+  if (verdict === 'predicted_met') return 'met'
+  if (verdict === 'predicted_not_met') return 'not_met'
+  if (verdict === 'inconclusive') return 'inconclusive'
+  return ''
+}
+
+function experimentVerdictLabel(verdict: HypothesisVerdict | null | undefined): string {
+  const k = experimentVerdictKey(verdict)
+  return k ? EXPERIMENT_VERDICT_META[k].label : ''
+}
+
+function experimentVerdictClass(verdict: HypothesisVerdict | null | undefined): string {
+  const k = experimentVerdictKey(verdict)
+  return k ? EXPERIMENT_VERDICT_META[k].cls : ''
+}
+
+function experimentChipTitle(ex: { serial?: number; verdict?: HypothesisVerdict | null; verdict_note?: string } | null | undefined): string {
+  const note = String(ex?.verdict_note ?? '').trim()
+  if (note) return note
+  const label = experimentVerdictLabel(ex?.verdict)
+  return label ? `自动判定：${label}` : `查看 EXP-${ex?.serial} 实验报告`
+}
+
+/** 推荐结论：优先取 evidence.recommended；旧数据缺 evidence 时按实验 verdict 兜底推导 */
+function hypothesisRecommended(h: GoalHypothesis | null | undefined): HypothesisEvidenceRecommendation | '' {
+  const raw = h?.evidence?.recommended
+  if (raw && HYPOTHESIS_RECOMMENDED_META[raw as HypothesisEvidenceRecommendation]) {
+    return raw as HypothesisEvidenceRecommendation
+  }
+  let met = 0
+  let notMet = 0
+  for (const ex of h?.experiments || []) {
+    if (!ex) continue
+    if (ex.verdict === 'predicted_met') met += 1
+    else if (ex.verdict === 'predicted_not_met') notMet += 1
+  }
+  if (!met && !notMet) return ''
+  if (met > notMet) return 'supported'
+  if (notMet > met) return 'refuted'
+  return 'inconclusive'
+}
+
+/** 条目已有自动判定信号：至少一条实验 verdict 或 evidence 字段存在 */
+function hasHypothesisVerdictSignal(h: GoalHypothesis | null | undefined): boolean {
+  if (!h) return false
+  if (h.evidence && typeof h.evidence === 'object') return true
+  return Array.isArray(h.experiments) && h.experiments.some((ex) => !!ex && experimentVerdictKey(ex.verdict) !== '')
+}
+
+/** 推荐结论文案（未知值返回空串） */
+function hypothesisRecommendedLabel(h: GoalHypothesis | null | undefined): string {
+  const r = hypothesisRecommended(h)
+  return (r && HYPOTHESIS_RECOMMENDED_META[r]?.label) || ''
+}
+
+function hypothesisRecommendedClass(h: GoalHypothesis | null | undefined): string {
+  const r = hypothesisRecommended(h)
+  return (r && HYPOTHESIS_RECOMMENDED_META[r]?.cls) || 'hypo-badge-muted'
+}
+
+/** 是否展示条目级「判定」徽标：有 verdict/evidence 信号且 status 仍为进行中（open/testing）；
+ *  status 已结论（supported/refuted/inconclusive/dropped）时优先显示状态本身，不重复显示 recommended */
+function showHypothesisVerdictBadge(h: GoalHypothesis | null | undefined): boolean {
+  if (!h) return false
+  if (HYPOTHESIS_STATUS_META[h.status as HypothesisStatus] && !isHypothesisActive(h.status)) return false
+  if (!hasHypothesisVerdictSignal(h)) return false
+  return !!hypothesisRecommended(h)
+}
+
+function hypothesisNeedsMoreData(h: GoalHypothesis | null | undefined): boolean {
+  return hypothesisRecommended(h) === 'needs_more_data'
+}
+
+function hypothesisEvidenceWarning(h: GoalHypothesis | null | undefined): string {
+  return String(h?.evidence_warning ?? '').trim()
+}
+
+/** 证据行文案：验证 N 次 · 有/无对照 */
+function hypothesisEvidenceText(h: GoalHypothesis): string {
+  const ev = h?.evidence
+  if (!ev) return ''
+  const n = Number.isFinite(Number(ev.repeats)) ? Math.max(0, Number(ev.repeats)) : 0
+  return `验证 ${n} 次 · ${ev.has_control ? '有对照' : '无对照'}`
+}
+
+/** 人工裁断证据不足的提醒（不阻止保存）：仅当用户选择已证实/已证伪且自动证据不足以支撑 */
+const concludeEvidenceWarning = computed(() => {
+  const h = concludeTarget.value
+  if (!h) return ''
+  const s = concludeStatus.value
+  if (s !== 'supported' && s !== 'refuted') return ''
+  const ev = h.evidence
+  if (!ev) return ''
+  const repeats = Number.isFinite(Number(ev.repeats)) ? Math.max(0, Number(ev.repeats)) : 0
+  const hasControl = !!ev.has_control
+  const lacks = ev.recommended === 'needs_more_data' || repeats < 2 || !hasControl
+  if (!lacks) return ''
+  const reasons: string[] = []
+  if (repeats < 2) reasons.push(`仅 ${repeats} 个验证实验`)
+  if (!hasControl) reasons.push('缺对照')
+  return `证据不足（${reasons.join(' / ') || '自动证据不足'}），人工裁断将以你的判断为准`
+})
+
+/** 裁断弹窗自动证据小结：推荐结论 + 验证 N 次 · 有无对照 · 达标 x / 未达 y */
+const concludeEvidenceText = computed(() => {
+  const h = concludeTarget.value
+  const ev = h?.evidence
+  if (!ev) return ''
+  const n = Number.isFinite(Number(ev.repeats)) ? Math.max(0, Number(ev.repeats)) : 0
+  const met = Number.isFinite(Number(ev.met_count)) ? Math.max(0, Number(ev.met_count)) : 0
+  const notMet = Number.isFinite(Number(ev.not_met_count)) ? Math.max(0, Number(ev.not_met_count)) : 0
+  const rec = hypothesisRecommendedLabel(h)
+  const parts = [
+    `验证 ${n} 次`,
+    ev.has_control ? '有对照' : '无对照',
+    `达标 ${met} / 未达 ${notMet}`,
+  ]
+  return `${rec ? rec + ' · ' : ''}${parts.join(' · ')}`
+})
+
+/* ---------- 实验关联 chip：按 serial 找到实验 id 后打开报告；当前视图未包含时补查一次图谱 ---------- */
 function findExperimentIdBySerial(serial: number): number | null {
   const live = Array.isArray(goal.value?.live) ? goal.value!.live : []
   for (const x of live as any[]) {
@@ -2292,6 +2469,10 @@ function applyHypothesisUpdate(updated: GoalHypothesis | null | undefined, targe
   const next = hypotheses.value.slice()
   const idx = next.findIndex((x) => x && x.id === target.id)
   const merged: GoalHypothesis = updated && typeof updated === 'object' ? { ...target, ...updated } : target
+  // 裁断响应未携带 evidence_warning（旧后端/明确为空）时清掉旧提示，避免残留
+  if (updated && typeof updated === 'object' && !String(updated.evidence_warning ?? '').trim()) {
+    delete (merged as any).evidence_warning
+  }
   if (idx >= 0) next[idx] = merged
   else next.push(merged)
   hypotheses.value = next
@@ -4099,6 +4280,43 @@ async function confirmTerminate() {
   cursor: pointer;
 }
 .goal-hypo-exp-chip:hover { border-color: #b9d2f5; background: #e8f1ff; }
+.goal-hypo-exp-verdict {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.exp-verdict-met { background: #e6f6ee; color: #0b7a58; border-color: #b5e2cd; }
+.exp-verdict-not-met { background: #fdecec; color: #b42323; border-color: #f3c2c2; }
+.exp-verdict-inconclusive { background: #eef2f7; color: #5b6b80; border-color: #dfe6ef; }
+.goal-hypo-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.goal-hypo-evidence {
+  font-size: 11.5px;
+  color: #506684;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-need-more {
+  font-size: 11.5px;
+  color: #b45309;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-evidence-warning {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: #b45309;
+  overflow-wrap: anywhere;
+}
 .goal-hypo-conclusion {
   margin: 5px 0 0;
   font-size: 12.5px;
@@ -4148,6 +4366,28 @@ async function confirmTerminate() {
   padding: 6px 8px;
   border: 1px solid #d5dfee;
   border-radius: 6px;
+}
+.goal-hypo-conclude-evidence {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid #e2e9f4;
+  border-radius: 8px;
+  background: #f8fafd;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #3d4f66;
+  overflow-wrap: anywhere;
+}
+.goal-hypo-conclude-warning {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid #f0c27a;
+  border-radius: 8px;
+  background: #fff4dd;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #9a5b06;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 640px) {
   .goal-hypo-summary { flex-direction: column; align-items: flex-start; gap: 2px; }
