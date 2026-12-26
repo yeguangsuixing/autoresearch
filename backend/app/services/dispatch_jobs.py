@@ -158,6 +158,75 @@ def _after_submit(session_factory, experiment_id: int, *, real: bool, note: str 
         goals_svc._publish(firm_id, "goal.updated", goal_id)
 
 
+def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *, note: str = "",
+                        settings=None, transport=None) -> bool:
+    """工作区改动完成后提交训练：真实模式提交远端后台训练，模拟模式直接开始推进。
+
+    供后台准备线程（_prepare）与重启续跑 worker 共用：生成任务书 → 提交/推进 → 通知协调者。
+    失败或已被取消时按准备失败收口并返回 False；成功返回 True。
+    """
+    exp_id = int(experiment_id)
+    status, guard_reason = _guard(session_factory, exp_id)
+    if status == "gone":
+        return False
+    if status == "abort":
+        _abort(session_factory, exp_id, guard_reason)
+        return False
+    try:
+        idea = dict(idea or {})
+        real = False
+        with session_factory() as db:
+            exp = db.get(Experiment, exp_id)
+            goal = db.get(Goal, exp.goal_id)
+            project = goal.project
+            env = db.get(TrainingEnv, exp.env_id) if exp.env_id else None
+            real = bool(exp.env_id) and env is not None
+            try:
+                ctx = sim.task_prompt_context(
+                    goal, exp.serial, exp.slot, exp.kind, exp.device, exp.dataset, bool(exp.warm),
+                    agent_idea=idea, real=real, settings=settings, transport=transport,
+                )
+                if exp.workspace:
+                    ctx["实验工作目录"] = exp.workspace
+                exp.prompt_snapshot = build_task_prompt(db, project.owner_id, project, goal, ctx)
+                db.commit()
+            except Exception as exc:  # noqa: BLE001 任务书生成失败不提交
+                db.rollback()
+                _abort(session_factory, exp_id,
+                       f"任务书生成失败：{str(exc)[:200] or '未知错误'}", stage="prompt")
+                return False
+            if real:
+                launched = False
+                try:
+                    launched = remote_exec.submit_remote_job(db, settings, project, goal, exp, env)
+                except Exception as exc:  # noqa: BLE001 提交异常按失败处理
+                    exp.remote_status = "error"
+                    log.warning("实验 #%s 远端训练提交异常：%s", exp.serial, exc)
+                if not launched:
+                    detail = exp.remote_status or "error"
+                    db.rollback()
+                    _abort(session_factory, exp_id,
+                           f"远端训练提交失败（远端状态：{detail}）", stage="submit")
+                    return False
+                sim._goal_log_insert(
+                    goal, f"远端训练已提交 #{exp.serial} → {exp.remote_dir or exp.workspace}"
+                )
+            else:
+                sim._goal_log_insert(goal, f"模拟实验已开始推进 #{exp.serial}")
+            exp.launch_state = "submitted" if real else "sim"
+            db.commit()
+
+        _after_submit(session_factory, exp_id, real=real, note=note)
+        return True
+    except Exception as exc:  # noqa: BLE001 提交阶段任何未预期异常都收口，避免实验卡在 preparing
+        log.exception("实验 #%s 提交训练异常", exp_id)
+        try:
+            _abort(session_factory, exp_id, f"后台准备异常：{str(exc)[:200] or '未知错误'}")
+        except Exception:  # noqa: BLE001
+            log.exception("实验 #%s 准备失败收口也失败", exp_id)
+        return False
+
+
 def _prepare(session_factory, experiment_id: int, idea: dict, settings, transport) -> None:
     exp_id = int(experiment_id)
     try:
@@ -239,57 +308,10 @@ def _prepare(session_factory, experiment_id: int, idea: dict, settings, transpor
                    "执行者 Agent 未给出提交或放弃的决定（平台默认不提交训练）", stage="agent")
             return
 
-        status, guard_reason = _guard(session_factory, exp_id)
-        if status == "gone":
-            return
-        if status == "abort":
-            _abort(session_factory, exp_id, guard_reason)
-            return
-
         # 3) 生成任务书并提交：真实模式提交远端后台训练，模拟模式直接开始推进
-        real = False
-        with session_factory() as db:
-            exp = db.get(Experiment, exp_id)
-            goal = db.get(Goal, exp.goal_id)
-            project = goal.project
-            env = db.get(TrainingEnv, exp.env_id) if exp.env_id else None
-            real = bool(exp.env_id) and env is not None
-            try:
-                ctx = sim.task_prompt_context(
-                    goal, exp.serial, exp.slot, exp.kind, exp.device, exp.dataset, bool(exp.warm),
-                    agent_idea=idea, real=real, settings=settings, transport=transport,
-                )
-                if exp.workspace:
-                    ctx["实验工作目录"] = exp.workspace
-                exp.prompt_snapshot = build_task_prompt(db, project.owner_id, project, goal, ctx)
-                db.commit()
-            except Exception as exc:  # noqa: BLE001 任务书生成失败不提交
-                db.rollback()
-                _abort(session_factory, exp_id,
-                       f"任务书生成失败：{str(exc)[:200] or '未知错误'}", stage="prompt")
-                return
-            if real:
-                launched = False
-                try:
-                    launched = remote_exec.submit_remote_job(db, settings, project, goal, exp, env)
-                except Exception as exc:  # noqa: BLE001 提交异常按失败处理
-                    exp.remote_status = "error"
-                    log.warning("实验 #%s 远端训练提交异常：%s", exp.serial, exc)
-                if not launched:
-                    detail = exp.remote_status or "error"
-                    db.rollback()
-                    _abort(session_factory, exp_id,
-                           f"远端训练提交失败（远端状态：{detail}）", stage="submit")
-                    return
-                sim._goal_log_insert(
-                    goal, f"远端训练已提交 #{exp.serial} → {exp.remote_dir or exp.workspace}"
-                )
-            else:
-                sim._goal_log_insert(goal, f"模拟实验已开始推进 #{exp.serial}")
-            exp.launch_state = "submitted" if real else "sim"
-            db.commit()
-
-        _after_submit(session_factory, exp_id, real=real, note=note)
+        finish_preparation(
+            session_factory, exp_id, idea, note=note, settings=settings, transport=transport,
+        )
     except Exception as exc:  # noqa: BLE001 后台线程任何未预期异常都收口，避免实验卡在 preparing
         log.exception("实验 #%s 后台准备异常", exp_id)
         try:

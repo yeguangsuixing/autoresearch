@@ -345,3 +345,101 @@ def test_resume_worker_skips_when_agent_disabled(client, h_admin1, app, tmp_path
     assert "\u672a\u542f\u7528" in row.summary
     events = _events(app, exp_id)
     assert any(e.type == "status" and e.data.get("meta", {}).get("kind") == "resume_skipped" for e in events)
+
+
+# ---------------------------------------------------------------- 6) 续跑完成后按 decision 提交训练 / 收口实验
+def test_resume_worker_submits_training_after_decision(client, h_admin1, app, monkeypatch):
+    from app.models import CoordinatorNotice
+    from app.services import agent as agent_svc, remote_exec, sim
+
+    goal_id, exp_id, remote_dir = _create_exp(
+        app, client, h_admin1, name="续跑提交项目", launch_state="preparing",
+    )
+    _seed_session(app, goal_id, exp_id, status="running")
+    resumed_flags: list[bool] = []
+
+    def fake_agent(db, goal, exp, *, idea, settings, transport=None, resume=False, **kwargs):
+        resumed_flags.append(bool(resume))
+        experiment_trace.finish_session(
+            db, exp.id, status="done", summary="已续跑并确认可训练。", error="", context={},
+        )
+        return {
+            "serial": exp.serial, "summary": "已续跑并确认可训练。", "files": ["config.yaml"],
+            "rounds": 1, "decision": "submit", "note": "学习率已调整", "reason": "",
+        }, None
+
+    monkeypatch.setattr(agent_svc, "experiment_workspace_agent", fake_agent)
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *a: True)
+    monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **kw: True)
+
+    # 模拟启动顺序：先实验对账（保留可续跑的实验），再会话对账 + 续跑
+    with app.state.session_factory() as db:
+        stats = sim.reconcile_experiments_on_startup(db, settings=app.state.settings)
+        assert stats["unstarted"] == 0
+        assert experiment_trace.reconcile_interrupted_sessions(db) == 0
+
+    res = experiment_trace.resume_interrupted_sessions(
+        app.state.session_factory, settings=app.state.settings,
+        dispatch=lambda eid: experiment_trace._resume_worker(
+            app.state.session_factory, eid, app.state.settings, None,
+        ),
+    )
+    assert res["resumed"] == 1 and resumed_flags == [True]
+
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "running" and exp.launch_state == "submitted"
+        assert exp.workspace_note == "已续跑并确认可训练。"
+        assert "实验工作目录" in (exp.prompt_snapshot or "")
+        notices = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)).all()
+        assert any("【准备完成】" in n.text and "已提交远端训练" in n.text for n in notices)
+
+
+def test_resume_worker_aborts_experiment_when_agent_disabled(client, h_admin1, app):
+    from app.models import CoordinatorNotice
+
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="续跑未启用项目", launch_state="preparing",
+    )
+    _seed_session(app, goal_id, exp_id, status="resuming")
+    app.state.settings.llm_agents_enabled = False
+    experiment_trace._resume_worker(app.state.session_factory, exp_id, app.state.settings, None)
+
+    row = _session(app, exp_id)
+    assert row.status == "interrupted" and "未启用" in row.summary
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "interrupted" and exp.launch_state == "aborted"
+        assert "准备阶段放弃" in (exp.note or "")
+        notices = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)).all()
+        assert any("【准备失败】" in n.text for n in notices)
+
+
+def test_resume_worker_aborts_experiment_when_agent_decides_abort(client, h_admin1, app, monkeypatch):
+    from app.models import CoordinatorNotice
+    from app.services import agent as agent_svc
+
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="续跑放弃项目", launch_state="preparing",
+    )
+    _seed_session(app, goal_id, exp_id, status="resuming")
+
+    def fake_agent(db, goal, exp, *, idea, settings, transport=None, resume=False, **kwargs):
+        experiment_trace.finish_session(
+            db, exp.id, status="done", summary="放弃本次准备：依赖缺失", error="", context={},
+        )
+        return {
+            "serial": exp.serial, "summary": "放弃本次准备：依赖缺失", "files": [], "rounds": 1,
+            "decision": "abort", "note": "", "reason": "依赖缺失，无法验证",
+        }, None
+
+    monkeypatch.setattr(agent_svc, "experiment_workspace_agent", fake_agent)
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *a: True)
+    experiment_trace._resume_worker(app.state.session_factory, exp_id, app.state.settings, None)
+
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "interrupted" and exp.launch_state == "aborted"
+        assert "依赖缺失，无法验证" in (exp.note or "")
+        notices = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)).all()
+        assert any("【准备失败】" in n.text for n in notices)

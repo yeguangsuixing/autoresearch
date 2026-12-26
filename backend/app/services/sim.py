@@ -2099,6 +2099,33 @@ def mark_experiment_unstarted(session: Session, goal: Goal | None, exp: Experime
         _goal_log_insert(goal, f"#{exp.serial} 未启动 · {note}")
 
 
+def _has_resumable_agent_session(session: Session, exp: Experiment) -> bool:
+    """启动对账：实验仍有可续跑的活跃执行者会话时先不收口，交给 experiment_trace 的续跑流程。"""
+    from app.models import ExperimentAgentSession
+
+    if exp.id is None:
+        return False
+    try:
+        from app.services import experiment_trace
+
+        rows = session.scalars(
+            select(ExperimentAgentSession).where(
+                ExperimentAgentSession.experiment_id == exp.id,
+                ExperimentAgentSession.status.in_(experiment_trace.SESSION_OPEN_STATUSES),
+            )
+        ).all()
+        for row in rows:
+            try:
+                action, _status, _note = experiment_trace._resume_verdict(session, row)
+            except Exception:  # noqa: BLE001 判断失败按不可续跑处理
+                continue
+            if action == "resume":
+                return True
+    except Exception:  # noqa: BLE001 会话表读取失败不影响对账
+        return False
+    return False
+
+
 def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict:
     """服务启动对账：收口无法继续跟踪的实验；模拟实验在 Agent 中断后继续推进并标注。"""
     timeout = float(getattr(settings, "remote_launch_timeout_seconds", 600.0) or 600.0)
@@ -2112,6 +2139,9 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
             continue
         if exp.env_id:
             if exp.launch_state == "preparing":
+                if _has_resumable_agent_session(session, exp):
+                    # 执行者 Agent 仍在工作区准备中且会话可续跑：保留实验，由启动续跑继续并提交训练
+                    continue
                 mark_experiment_unstarted(
                     session, goal, exp,
                     "服务重启：实验尚未提交（Agent 正在准备工作区），本次实验未启动；目标恢复调度时由协调者判断是否补派",
@@ -2124,6 +2154,8 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
                 and exp.created_at is not None
                 and (utcnow() - exp.created_at).total_seconds() > timeout
             ):
+                if _has_resumable_agent_session(session, exp):
+                    continue
                 mark_experiment_unstarted(
                     session, goal, exp,
                     "服务重启：未发现远端提交记录，本次实验未启动；目标恢复调度时由协调者判断是否补派",
