@@ -7,6 +7,13 @@ vi.mock('../src/api/client', () => {
   const api = { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() }
   return {
     api,
+    getWebTools: () => api.get('/me/web-tools'),
+    listIntranetSites: () => api.get('/me/intranet-sites'),
+    createIntranetSite: (payload: any) => api.post('/me/intranet-sites', payload),
+    updateIntranetSite: (id: any, payload: any) => api.put(`/me/intranet-sites/${id}`, payload),
+    deleteIntranetSite: (id: any) => api.del(`/me/intranet-sites/${id}`),
+    testIntranetSite: (id: any) => api.post(`/me/intranet-sites/${id}/test`, {}),
+    probeIntranetSite: (payload: any) => api.post('/me/intranet-sites/probe', payload),
     listMcpServers: () => api.get('/me/mcp-servers'),
     createMcpServer: (payload: any) => api.post('/me/mcp-servers', payload),
     updateMcpServer: (id: any, payload: any) => api.put(`/me/mcp-servers/${id}`, payload),
