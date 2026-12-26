@@ -157,7 +157,13 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
     tools = _tool_calls(events)
 
     stages: list[dict] = []
-    stages.append(_stage("created", "实验创建", exp.created_at, exp.remote_started_at or session.started_at if session else exp.created_at, status="done"))
+    # 创建是一次瞬时事件：只展示创建时刻，不再把「创建后到 Agent 启动前」的耗时算进创建阶段
+    stages.append(_stage("created", "实验创建", exp.created_at, None, status="done"))
+    agent_start = session.started_at if session is not None and session.started_at else None
+    prep_end = agent_start or exp.remote_started_at
+    if isinstance(exp.created_at, datetime) and isinstance(prep_end, datetime) and prep_end > exp.created_at:
+        # 实验行创建后到执行者 Agent 启动前的准备耗时（建工作目录、构建上下文、等待调度）
+        stages.append(_stage("prepare", "准备工作区", exp.created_at, prep_end, status="done"))
     if session is not None and session.started_at:
         stages.append(
             _stage(
@@ -171,6 +177,7 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
     else:
         stages.append(_stage("agent", "执行者 Agent 执行", None, None, status="unknown", note="无 Agent 会话记录"))
 
+    aborted_before_train = str(exp.launch_state or "") == "aborted" and not exp.remote_started_at
     if exp.remote_started_at:
         stages.append(
             _stage(
@@ -185,14 +192,37 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
             _stage("collect", "指标采集", exp.remote_finished_at, exp.finished_at, status="done" if exp.finished_at else "unknown")
         )
         derived = "real"
-    elif exp.finished_at:
+    elif aborted_before_train:
+        # 准备阶段就中断/放弃：未提交训练，不能把创建→结束整段算成训练耗时
         stages.append(
-            _stage("train", "训练执行（模拟）", exp.created_at, exp.finished_at, status="done", note="模拟实验，仅记录整体时间")
+            _stage("train", "训练执行", None, None, status="unknown", note="准备阶段中断，未进入训练")
+        )
+        derived = "real" if exp.env_id else "sim"
+    elif exp.finished_at:
+        # 模拟训练从执行者 Agent 结束（改动落地并提交）后开始；缺会话结束时间时才退回创建时间
+        train_start = (session.finished_at if session is not None and session.finished_at else None) or exp.created_at
+        if isinstance(train_start, datetime) and isinstance(exp.finished_at, datetime) and train_start > exp.finished_at:
+            train_start = exp.finished_at
+        stages.append(
+            _stage(
+                "train",
+                "训练执行（模拟）",
+                train_start,
+                exp.finished_at,
+                status="done",
+                note="模拟实验；从执行者 Agent 结束后开始计时",
+            )
         )
         derived = "sim"
     else:
-        stages.append(_stage("train", "训练执行", None, None, status="unknown", note="尚无结束时间"))
-        derived = "unknown"
+        if str(exp.launch_state or "") == "sim" and session is not None and session.finished_at:
+            stages.append(
+                _stage("train", "训练执行（模拟）", session.finished_at, None, status="running", note="模拟实验进行中")
+            )
+            derived = "sim"
+        else:
+            stages.append(_stage("train", "训练执行", None, None, status="unknown", note="尚无结束时间"))
+            derived = "unknown"
 
     stages.append(_stage("finish", "总结与归档", exp.finished_at, exp.finished_at, status="done" if exp.finished_at else "unknown"))
 
