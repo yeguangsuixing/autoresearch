@@ -5065,12 +5065,16 @@ class _WorkspaceStreamTrace:
         self.last_at[kind] = now
         self.flushed[kind] = len(text)
 
-    def finish(self, kind: str, text: str) -> None:
+    def finish(self, kind: str, text: str, *, meta: dict | None = None) -> None:
         seq = self.seqs.get(kind, 0)
         text = text or ""
+        extra = dict(meta or {})
         if not text.strip():
             if seq:
-                experiment_trace.update_event(self.db, self.experiment_id, seq, partial=False)
+                fields = {"partial": False}
+                if extra:
+                    fields["meta"] = {"round": self.round, **extra}
+                experiment_trace.update_event(self.db, self.experiment_id, seq, **fields)
             return
         if not seq:
             experiment_trace.append_event(
@@ -5079,10 +5083,13 @@ class _WorkspaceStreamTrace:
                 self._event_type(kind),
                 content=text,
                 partial=False,
-                meta={"round": self.round},
+                meta={"round": self.round, **extra},
             )
             return
-        experiment_trace.update_event(self.db, self.experiment_id, seq, content=text, partial=False)
+        fields = {"content": text, "partial": False}
+        if extra:
+            fields["meta"] = {"round": self.round, "stream": True, **extra}
+        experiment_trace.update_event(self.db, self.experiment_id, seq, **fields)
 
 
 def _workspace_resume_history(
@@ -5516,6 +5523,8 @@ def experiment_workspace_agent(
     seed_files: list[str] = []
     current_message_id: int | None = None
     current_instruction = user_tail
+    # 进入本次运行：清除上一轮可能遗留的插队打断标记（排队消息本身仍会在下一轮开头被注入）
+    experiment_trace.clear_steer_signal(exp.id)
     # 启动前已登记停止请求（跨进程 / 续跑前）：直接跳过建模，按 stopped 收尾
     pre_stopped = experiment_trace.stop_requested(exp.id) or experiment_trace._has_queued_stop_request(db, exp.id)
     if pre_stopped:
@@ -5898,6 +5907,7 @@ def experiment_workspace_agent(
                     "files_changed": list(files_changed), "compactions": compactions,
                     "decision": decision, "error": error, "summary": summary,
                     "stop_requested": bool(experiment_trace.stop_requested(exp.id)),
+                    "steer_requested": bool(experiment_trace.steer_requested(exp.id)),
                     "messages_count": len(messages or []), "tools_count": len(tools or []),
                     "final_content_length": len(final_content or ""),
                     "final_reasoning_length": len(final_reasoning or ""),
@@ -5919,6 +5929,43 @@ def experiment_workspace_agent(
         if experiment_trace.stop_requested(exp.id):
             raise ExperimentAgentStopped(experiment_trace.stop_info(exp.id))
 
+    def _steer_outcome(executed: int, total: int) -> str:
+        """插队打断后的收尾：保留已生成的部分文本 / 工具结果（不过期排队消息），返回前端提示文本。"""
+        partial_reply = (final_content or "").strip()
+        partial_reasoning = final_reasoning or ""
+        if stream_trace is not None:
+            try:
+                # 已生成的正文作为本轮（不完整）的助手内容保留；meta 标记 steered 供前端展示
+                stream_trace.finish("reasoning", partial_reasoning, meta={"steered": True})
+                stream_trace.finish("text", partial_reply, meta={"steered": True})
+            except Exception:  # noqa: BLE001 插队收尾流式事件失败不影响继续
+                log.exception("finish stream trace on experiment agent steer failed #%s", exp.id)
+        elif partial_reply or partial_reasoning:
+            meta = {"steered": True}
+            if partial_reply:
+                experiment_trace.append_event(
+                    db, exp.id, "assistant", content=partial_reply, partial=False, meta=meta,
+                )
+            elif partial_reasoning:
+                experiment_trace.append_event(
+                    db, exp.id, "reasoning", content=partial_reasoning, partial=False, meta=meta,
+                )
+        if executed >= total:
+            content = "用户新消息打断当前生成，开始新一轮"
+        else:
+            content = (
+                f"用户新消息打断当前生成，开始新一轮（本轮 {total} 个工具调用已完成 {executed} 个，"
+                "其余未执行）"
+            )
+        experiment_trace.append_event(
+            db, exp.id, "status", content=content,
+            meta={
+                "kind": "steered", "round": rounds,
+                "executed_calls": executed, "unexecuted_calls": max(0, total - executed),
+            },
+        )
+        return content
+
     loop_guard = agent_loop_guard.LoopGuard(surface="experiment_workspace_agent")
     try:
         while max_rounds <= 0 or rounds < max_rounds:
@@ -5929,6 +5976,9 @@ def experiment_workspace_agent(
             rounds += 1
             # 每次模型请求前：先注入运行中用户消息，再按需自动压缩上下文
             _inject_queued()
+            # 本轮开头已取走排队消息：清掉上一轮遗留的插队打断标记，避免误打断本次请求
+            # （若插队消息在本轮请求期间才到达，标记会在流式 / 工具检查点生效并立刻进入下一轮）
+            experiment_trace.clear_steer_signal(exp.id)
             manual = experiment_trace.claim_compact_request(db, exp.id)
             _compact_if_needed(force=manual)
             # 动态上下文裁剪：只裁剪模型可见的旧工具结果/写入参数，减少 token 占用
@@ -5986,10 +6036,23 @@ def experiment_workspace_agent(
             last_recorder = recorder
             last_prompt_segments = prompt_segments
             stream_guard = agent_loop_guard.StreamRepetitionGuard()
+            # 发起模型请求前最后检查一次是否被插队（例如压缩上下文期间用户插队）：停止优先
+            _raise_if_stopped()
+            if experiment_trace.steer_requested(exp.id):
+                _steer_outcome(0, 0)
+                _update_ctx()
+                continue
+            stream_steered = False
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry, observer=recorder.observer,
             ):
+                # 流式每段到达（处理前）先检查停止 / 插队：避免把插队后的后续分片并入本轮内容；
+                # 停止优先（_raise_if_stopped 先抛 ExperimentAgentStopped）
+                _raise_if_stopped()
+                if experiment_trace.steer_requested(exp.id):
+                    stream_steered = True
+                    break
                 if kind == "reasoning":
                     reasoning += payload
                     final_reasoning = reasoning
@@ -6017,11 +6080,23 @@ def experiment_workspace_agent(
                             )
                     final = payload
                 _raise_if_stopped()
+            if stream_steered:
+                # 插队打断当前生成：保留已生成的部分正文（事件 meta 标 steered），不停止会话，
+                # 立刻进入下一轮（下一轮开头 _inject_queued 会取走排队中的插队消息）
+                partial_reply = (final_content or "").strip()
+                if partial_reply:
+                    messages.append({"role": "assistant", "content": partial_reply})
+                _steer_outcome(0, 0)
+                _update_ctx()
+                continue
             if final is None:
                 raise LLMError("模型响应意外结束")
             round_reasoning = reasoning or str(final.get("reasoning") or "")
-            # 整轮结束用同一事件补全（partial=False），不重复追加
-            stream_trace.finish("reasoning", round_reasoning)
+            # 整轮结束用同一事件补全（partial=False），不重复追加；
+            # 若本轮结束前用户刚插队（标记已置位），保留本轮记录并标记 steered（下面工具分支前会被打断）
+            _round_finished_steered = experiment_trace.steer_requested(exp.id) and not experiment_trace.stop_requested(exp.id)
+            _finish_meta = {"steered": True} if _round_finished_steered else None
+            stream_trace.finish("reasoning", round_reasoning, meta=_finish_meta)
             # 思考不进 messages / used，只刷新独立展示字段；预留变大后触发阈值随之降低
             round_thinking = estimate_tokens(round_reasoning)
             # 取“最近一条带 reasoning 的助手消息”：本轮无思考时保留上一轮的展示值
@@ -6029,7 +6104,16 @@ def experiment_workspace_agent(
                 thinking_tokens = round_thinking
                 _update_ctx()
             reply_text = (content or str(final.get("content") or "") or "").strip()
-            stream_trace.finish("text", reply_text)
+            stream_trace.finish("text", reply_text, meta=_finish_meta)
+            if _round_finished_steered:
+                # 插队请求在本轮流式刚结束（模型已输出 done / 工具调用）时到达：打断本轮、不再执行工具，
+                # 保留本轮已生成的正文后立刻进入下一轮
+                experiment_trace.clear_steer_signal(exp.id)
+                if reply_text:
+                    messages.append({"role": "assistant", "content": reply_text})
+                _steer_outcome(0, 0)
+                _update_ctx()
+                continue
             calls = [tc for tc in (final.get("tool_calls") or [])[:6] if tc.get("name")]
             if not calls:
                 # 模型准备结束前再检查一次运行中用户消息：有新消息则继续下一轮而不是退出
@@ -6058,8 +6142,28 @@ def experiment_workspace_agent(
                 ],
             })
             decided = False
+            executed_calls = 0
+            steered_tools = False
             for i, tc in enumerate(calls):
                 _raise_if_stopped()
+                if experiment_trace.steer_requested(exp.id):
+                    # 插队打断：剩余工具不再执行；已记录在 assistant.tool_calls 里的调用逐个补占位结果，
+                    # 保证消息序列合法（无悬空 tool_call），下一轮带上新消息继续
+                    steered_tools = True
+                    for j in range(i, len(calls)):
+                        pending_tc = calls[j]
+                        pending_id = str(pending_tc.get("id") or f"call_{rounds}_{j + 1}")
+                        pending_name = str(pending_tc.get("name") or "").strip()
+                        experiment_trace.append_event(
+                            db, exp.id, "tool_result", call_id=pending_id, name=pending_name,
+                            ok=False, output="已被用户新消息打断，未执行", skipped=True,
+                        )
+                        messages.append({
+                            "role": "tool", "tool_call_id": pending_id, "name": pending_name,
+                            "content": "已被用户新消息打断，未执行。",
+                        })
+                    _steer_outcome(executed_calls, len(calls))
+                    break
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 raw_args = str(tc.get("arguments") or "{}")
@@ -6122,6 +6226,7 @@ def experiment_workspace_agent(
                 )
                 clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": clipped})
+                executed_calls += 1
                 if decided:
                     # 决定提交 / 放弃后结束本轮：远端提交由调用方（平台）执行，Agent 不直接提交
                     experiment_trace.append_event(
@@ -6132,6 +6237,11 @@ def experiment_workspace_agent(
                         }},
                     )
                     break
+            if steered_tools:
+                # 插队打断当前工具轮：清掉打断标记后直接进入下一轮（_inject_queued 取走插队消息）
+                experiment_trace.clear_steer_signal(exp.id)
+                _update_ctx()
+                continue
             if decided:
                 break
             _update_ctx()
@@ -6164,6 +6274,7 @@ def experiment_workspace_agent(
         if expired:
             summary += f"；{expired} 条排队消息不再发送"
         experiment_trace.clear_stop_signal(exp.id)
+        experiment_trace.clear_steer_signal(exp.id)
     except agent_loop_guard.LoopGuardStop as exc:
         incident_path = _record_incident("experiment_workspace_agent_loop_guard", exc)
         error = llm_incidents.with_log_path(str(exc), incident_path)
@@ -6195,6 +6306,7 @@ def experiment_workspace_agent(
             if expired:
                 summary += f"；{expired} 条排队消息不再发送"
             experiment_trace.clear_stop_signal(exp.id)
+            experiment_trace.clear_steer_signal(exp.id)
         else:
             error = llm_incidents.with_log_path(exc.message, incident_path)
     except Exception as exc:  # noqa: BLE001 未预期异常：标记会话失败后按原行为抛出
@@ -6261,6 +6373,8 @@ def experiment_workspace_agent(
             status=final_status,
             meta={"error": error} if error else {"kind": "done"},
         )
+    # 会话结束：清除遗留的插队打断标记，避免影响下一次运行
+    experiment_trace.clear_steer_signal(exp.id)
     latency_ms = int((time.perf_counter() - started) * 1000)
     result: dict | None = None
     decision_out = str(decision.get("decision") or "")
