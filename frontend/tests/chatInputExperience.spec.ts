@@ -24,6 +24,8 @@ vi.mock('../src/api/client', () => ({
   cancelExperimentAgentMessage: vi.fn(),
   requestExperimentAgentCompact: vi.fn(),
   getExperimentAgentLlmRequests: vi.fn(),
+  steerExperimentAgentMessage: vi.fn(),
+  stopExperimentAgent: vi.fn(),
   getDraftLlmRequests: vi.fn(),
   getCoordinatorLlmRequests: vi.fn(),
   getDirectorLlmRequests: vi.fn(),
@@ -65,6 +67,7 @@ import {
   exportDirectorChat,
   listTrainingEnvs,
   requestExperimentAgentCompact,
+  steerExperimentAgentMessage,
   streamGet,
   streamRequest,
 } from '../src/api/client'
@@ -294,6 +297,7 @@ async function mountChat(draft: any = draftDto()) {
 async function mountExperimentDialog(trace: any = makeTrace(), props: Record<string, any> = {}) {
   vi.mocked(api.get).mockResolvedValue(trace)
   vi.mocked(api.post).mockResolvedValue({ ok: true, seq: 9 } as any)
+  vi.mocked(steerExperimentAgentMessage).mockResolvedValue({ ok: true, steered: true, seq: 9 })
   const wrapper = mount(ExperimentAgentDialog, {
     props: { modelValue: true, experimentId: 123, serial: 5, ...props },
     global: { stubs },
@@ -722,7 +726,8 @@ describe('对话输入：输入历史（↑↓ / Esc）', () => {
     await flushPromises()
     await press(input, 'Enter')
 
-    expect(api.post).toHaveBeenCalledWith('/experiments/123/agent-messages', { text: '先检查训练日志' })
+    expect(steerExperimentAgentMessage).toHaveBeenCalledWith(123, { text: '先检查训练日志' })
+    expect(api.post).not.toHaveBeenCalledWith('/experiments/123/agent-messages', expect.anything())
     expect(localStorage.getItem('orbit.inputHistory.experiment.123')).toContain('先检查训练日志')
 
     await press(input, 'ArrowUp')

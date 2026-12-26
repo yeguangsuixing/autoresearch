@@ -45,6 +45,42 @@ _STOP_FLAGS: dict[int, threading.Event] = {}
 _STOP_INFO: dict[int, dict] = {}
 _STOP_LOCK = threading.Lock()
 
+# 执行者 Agent 插队打断标记（进程内，按实验 id）：用户插队发消息时置位，Agent 循环在流式每段输出 /
+# 工具轮次之间检查并中止当前轮、立刻带着新消息开新一轮。只存在内存中，不落持久化事件（无需重启续跑语义）。
+_STEER_FLAGS: dict[int, threading.Event] = {}
+_STEER_LOCK = threading.Lock()
+
+
+def _steer_event(experiment_id: int) -> threading.Event:
+    exp_id = int(experiment_id)
+    with _STEER_LOCK:
+        event = _STEER_FLAGS.get(exp_id)
+        if event is None:
+            event = threading.Event()
+            _STEER_FLAGS[exp_id] = event
+        return event
+
+
+def request_steer(experiment_id: int) -> None:
+    """请求插队打断当前这一轮生成 / 工具执行（协作式，仅进程内内存标记）。"""
+    _steer_event(experiment_id).set()
+
+
+def steer_requested(experiment_id: int) -> bool:
+    """检查是否有插队打断请求（仅查进程内标记，开销极小，可在流式回调中高频调用）。"""
+    with _STEER_LOCK:
+        event = _STEER_FLAGS.get(int(experiment_id))
+        return bool(event is not None and event.is_set())
+
+
+def clear_steer_signal(experiment_id: int) -> None:
+    """清除进程内插队打断标记（新一轮已注入消息 / 会话结束时调用）。"""
+    exp_id = int(experiment_id)
+    with _STEER_LOCK:
+        event = _STEER_FLAGS.get(exp_id)
+        if event is not None:
+            event.clear()
+
 
 def _stop_event(experiment_id: int) -> threading.Event:
     exp_id = int(experiment_id)
@@ -305,6 +341,7 @@ def start_session(
     _with_retry(work)
     # 新一轮开始：清除上一轮遗留的停止信号与未处理的 stop_request 事件
     clear_stop_signal(experiment_id)
+    clear_steer_signal(experiment_id)
     mark_stop_request_handled(db, experiment_id, status="expired")
 
 
@@ -1332,6 +1369,19 @@ def post_message(db: Session, experiment_id: int, text: str, attachments: list |
     if seq is None:
         raise HTTPException(status_code=409, detail="执行者 Agent 当前未在运行，无法发送消息")
     return {"ok": True, "queued": True, "seq": seq}
+
+
+def steer_message(db: Session, experiment_id: int, text: str, attachments: list | None = None) -> dict:
+    """插队发送运行中 Agent 的补充消息：先落 queued 用户事件，再置进程内插队打断标记。
+
+    Agent 循环会在流式每段输出 / 下一个工具调用之前检查该标记，中止当前轮并立刻带着这条消息开
+    新一轮（消息本身与普通排队消息一样由 ``claim_queued_messages`` 注入）。会话未运行返回 409。
+    """
+    seq = queue_user_message(db, experiment_id, text, attachments=attachments)
+    if seq is None:
+        raise HTTPException(status_code=409, detail="执行者 Agent 当前未在运行，无法插队发送")
+    request_steer(experiment_id)
+    return {"ok": True, "steered": True, "queued": True, "seq": seq}
 
 
 # ---------- LLM 请求日志查询 / 编辑重发 ----------

@@ -8,6 +8,7 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  ExperimentAgentSteerResult,
   GoalDetail,
   GoalHypothesis,
   GoalHypothesesResponse,
@@ -789,6 +790,18 @@ export function exportExperimentReport(expId: number, format = 'markdown'): Prom
 /** 导出项目草稿对话为 Markdown（默认 markdown 格式） */
 export function exportDraftChat(draftId: number, format = 'markdown'): Promise<DraftChatExportResult> {
   return api.get<DraftChatExportResult>(`/projects/chat-drafts/${draftId}/export?format=${encodeURIComponent(format)}`)
+}
+
+/**
+ * 运行中插队发送：中断执行者 Agent 当前生成/剩余工具调用，立即带上这条消息开始新一轮。
+ * 消息会立刻以 user 事件写入（短暂 queued → sent），被中止那一轮的部分正文保留。
+ * 409：Agent 当前未在运行，无法插队发送；422：空消息。
+ */
+export function steerExperimentAgentMessage(
+  expId: number,
+  payload: { text: string; attachments?: number[] },
+): Promise<ExperimentAgentSteerResult> {
+  return api.post<ExperimentAgentSteerResult>(`/experiments/${expId}/agent-messages/steer`, payload)
 }
 
 /** 撤回仍在排队中的执行者 Agent 补充消息（下一次模型请求前发送的消息） */

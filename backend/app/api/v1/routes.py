@@ -3361,6 +3361,27 @@ def post_experiment_agent_message(
     return experiment_trace.post_message(db, exp.id, text, attachments=attachments or None)
 
 
+@router.post("/experiments/{exp_id}/agent-messages/steer")
+def steer_experiment_agent_message(
+    exp_id: int, body: ExperimentAgentMessageBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """插队发送运行中的执行者 Agent 补充消息：立即入队并请求中止当前正在进行的生成 / 下一工具间隙。
+
+    与 ``agent-messages`` 不同：不等当前轮自然结束，而是请求协作式打断当前轮（流式每段 / 下一个工具调用前
+    检查），保留已生成的部分内容后立刻带着这条消息开新一轮。消息仍先以 ``status=queued`` 落库，返回
+    ``{ok, steered, queued, seq}``；会话未运行时 409。远端长时间阻塞的单个工具调用无法中途打断（在工具
+    结束时生效）。
+    """
+    from app.services import experiment_trace
+
+    goal, exp = _get_exp(db, user, exp_id)
+    text = (body.text or "").strip()
+    attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
+    if not text and not attachments:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    return experiment_trace.steer_message(db, exp.id, text, attachments=attachments or None)
+
+
 @router.post("/experiments/{exp_id}/agent-stop")
 def stop_experiment_agent(
     exp_id: int, body: SimpleStopBody | None = None,
