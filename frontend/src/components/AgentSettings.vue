@@ -47,7 +47,7 @@
         </label>
         <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
-          <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，可在「更多」中使用演示配置'" autocomplete="new-password" />
+          <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填；没有 Key 可点下方「使用演示配置」填入示例值'" autocomplete="new-password" />
         </label>
         <div class="field-action">
           <small class="muted">保存前可先验证端点、模型与密钥是否可用。</small>
@@ -129,13 +129,7 @@
           </div>
         </details>
         <div class="dialog-actions">
-          <details class="more-menu" data-testid="settings-more-actions">
-            <summary class="more-trigger" title="更多配置操作" aria-label="更多配置操作">更多 ⋯</summary>
-            <div class="more-list">
-              <button type="button" class="small" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
-              <button type="button" class="small" @click="tab = 'prompts'">编辑场景 Prompt</button>
-            </div>
-          </details>
+          <button type="button" class="small" data-testid="demo-config" @click="fillDemo">使用演示配置</button>
           <div class="actions-right">
             <button type="button" class="small" data-testid="settings-cancel" @click="close">取消</button>
             <button type="submit" class="primary" data-testid="save-agent" :disabled="saving">{{ saving ? '保存中…' : '保存配置' }}</button>
@@ -170,13 +164,8 @@
         </div>
         <textarea v-model="templates[selectedRole]" rows="7" data-testid="role-template" @input="notice = '有未保存的修改'"></textarea>
         <div class="dialog-actions">
-          <details class="more-menu" data-testid="prompt-more-actions">
-            <summary class="more-trigger" title="更多模板操作" aria-label="更多模板操作">更多 ⋯</summary>
-            <div class="more-list">
-              <button type="button" class="small danger" data-testid="reset-role" @click="confirmResetRole">恢复当前默认</button>
-              <button type="button" class="small" data-testid="preview-role" @click="doPreview">预览拼装</button>
-            </div>
-          </details>
+          <button type="button" class="small danger" data-testid="reset-role" @click="confirmResetRole">恢复当前默认</button>
+          <button type="button" class="small" data-testid="preview-role" @click="doPreview">预览拼装</button>
           <div class="actions-right">
             <button type="button" class="small" data-testid="settings-cancel-prompts" @click="close">取消</button>
             <button type="button" class="primary" data-testid="save-role" @click="saveTemplate">保存场景模板</button>
@@ -1691,13 +1680,6 @@ async function confirmDeleteIntranet(site: IntranetSite) {
 .field-action { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -2px 0 8px; flex-wrap: wrap; }
 .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .actions-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
-.more-menu { position: relative; }
-.more-trigger { display: inline-flex; align-items: center; gap: 4px; list-style: none; cursor: pointer; padding: 3px 8px; border: 1px solid #d7e0ec; border-radius: 9px; font-size: 12px; color: #667890; background: #fff; user-select: none; }
-.more-trigger::-webkit-details-marker { display: none; }
-.more-trigger:hover { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
-.more-menu[open] .more-trigger { background: #eef3ff; color: #2455cc; border-color: #c5d6f7; }
-.more-list { position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 150px; padding: 6px; background: #fff; border: 1px solid #dde6f2; border-radius: 10px; box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35); }
-.more-list button { text-align: left; white-space: nowrap; }
 .prompt-footnote { margin-top: 10px; }
 .mcp-row { border: 1px solid #e2e9f4; border-radius: 10px; padding: 8px 12px; margin-top: 8px; background: #fff; }
 .mcp-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

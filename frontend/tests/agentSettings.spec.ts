@@ -193,3 +193,34 @@ describe('AgentSettings 压缩默认值', () => {
     expect((input.element as HTMLInputElement).value).toBe('0.8')
   })
 })
+describe('AgentSettings 操作区不再有「更多」折叠菜单', () => {
+  it('配置页直接展示「使用演示配置」，没有「更多」入口', async () => {
+    const wrapper = await mountReady()
+    expect(wrapper.text()).not.toContain('更多 ⋯')
+    expect(wrapper.find('[data-testid="settings-more-actions"]').exists()).toBe(false)
+    const demo = wrapper.find('[data-testid="demo-config"]')
+    expect(demo.exists()).toBe(true)
+    expect(demo.text()).toContain('使用演示配置')
+    // 进入场景 Prompt 用顶部页签
+    expect(wrapper.find('[data-testid="settings-tab-prompts"]').text()).toContain('场景 Prompt')
+  })
+
+  it('场景 Prompt 页的恢复默认与预览拼装改为直接按钮', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="settings-tab-prompts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('更多 ⋯')
+    expect(wrapper.find('[data-testid="prompt-more-actions"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="reset-role"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="preview-role"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="reset-role"]').text()).toContain('恢复当前默认')
+    expect(wrapper.find('[data-testid="preview-role"]').text()).toContain('预览拼装')
+  })
+
+  it('API Key 占位提示指向「使用演示配置」而不再提「更多」', async () => {
+    const wrapper = await mountReady(state({ has_api_key: false }))
+    const token = wrapper.find('#token')
+    expect(token.attributes('placeholder')).toContain('使用演示配置')
+    expect(token.attributes('placeholder')).not.toContain('「更多」')
+  })
+})
