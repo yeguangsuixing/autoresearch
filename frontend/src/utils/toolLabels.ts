@@ -15,6 +15,10 @@ const TOOL_LABELS: Record<string, string> = {
   // 计划与战略
   read_plan: '读取本目标计划',
   write_plan: '更新研究计划',
+  // 待办清单
+  add_todo: '添加待办',
+  list_todos: '查看待办清单',
+  update_todo: '更新待办',
   // 研究假设账本
   add_hypothesis: '登记假设',
   list_hypotheses: '查看假设账本',
@@ -77,6 +81,7 @@ export function toolIcon(name?: string | null): string {
   if (key === 'bind_training_env' || key === 'configure_training_env') return '⚙'
   if (key === 'add_hypothesis') return '❓'
   if (key === 'list_hypotheses') return '☰'
+  if (key === 'add_todo' || key === 'list_todos' || key === 'update_todo') return '☑'
   if (key === 'link_experiment') return '🔗'
   if (key === 'conclude_hypothesis') return '⚖'
   if (key.startsWith('write_') || key.startsWith('update_') || key === 'edit_file') return '✎'
