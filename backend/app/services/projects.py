@@ -5,11 +5,11 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
-from app.db.base import local_str
+from app.db.base import local_str, utcnow
 from app.models import (
     AuditLog,
     ConversationDraft,
@@ -250,15 +250,19 @@ def goal_summary(db: Session, goal) -> dict:
     from app.services.sim import desc
 
     pending = controls.pending_action(goal.id)
-    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
-    live = [e for e in exps if e.state == "running"]
-    hist = [e for e in exps if e.state != "running"]
+    # 只统计运行中 / 历史实验数量：按 state 聚合计数，避免把该目标全部实验整行（含日志/指标 JSON）读进内存
+    # （大目标上万条实验时整行加载会让 GET /projects、项目详情等接口耗时到秒级）
+    state_counts = db.execute(
+        select(Experiment.state, func.count()).where(Experiment.goal_id == goal.id).group_by(Experiment.state)
+    ).all()
+    live_count = sum(int(cnt) for state, cnt in state_counts if state == "running")
+    hist_count = sum(int(cnt) for state, cnt in state_counts if state != "running")
     return {
         "id": goal.id, "project_id": goal.project_id, "name": goal.name,
         "state": controls.apply_pending(goal.state, pending),
         "archived": goal.archived_at is not None,
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
-        "slots": goal.slots, "tests": goal.tests, "live_count": len(live), "hist_count": len(hist),
+        "slots": goal.slots, "tests": goal.tests, "live_count": live_count, "hist_count": hist_count,
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
         "guide": goal.guide or "",
         "conditions": goal.conditions or [],
@@ -276,7 +280,7 @@ def _draft_breed_raw_ids(d: ConversationDraft, project=None):
     return raw
 
 
-def _draft_messages_dto(messages) -> list:
+def _draft_messages_dto(messages, fallback_created_at: str | None = None) -> list:
     """草稿消息 DTO：助手消息补充有序片段 segments（旧数据缺失时返回 []），并保持旧字段兼容。"""
     out: list = []
     for m in messages or []:
@@ -297,6 +301,10 @@ def _draft_messages_dto(messages) -> list:
                     for t in tools
                 ]
         out.append(item)
+    # 旧草稿的种子开场消息（创建时未写 created_at）：整条对话只有这一条且没时间时，用草稿创建时间兜底，
+    # 避免界面显示「时间未知」；其余历史消息保持原样。
+    if fallback_created_at and len(out) == 1 and isinstance(out[0], dict) and not out[0].get("created_at"):
+        out[0]["created_at"] = fallback_created_at
     return out
 
 
@@ -351,7 +359,7 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "breed_env_ids": breed_env_ids,
         "breed_envs": [training_env.env_summary(e) for e in breed_envs],
         "values": d.values, "rows": d.rows,
-        "tests": d.tests, "messages": _draft_messages_dto(d.messages), "index": d.index, "test_changed": d.test_changed,
+        "tests": d.tests, "messages": _draft_messages_dto(d.messages, local_str(d.created_at)), "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
         "task_type": tt, "task_type_label": task_type_label(tt),
         "task_type_options": task_type_options(domain if domain is not None else getattr(project, "domain", None)),
@@ -382,9 +390,11 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
     values = [""] * 6
     rows: list = []
     tests = default_tests()
+    created_at = local_str(utcnow()) or ""
     messages = [{
         "role": "assistant",
         "content": "### 你好，我是 Orbit\n我们一起补齐实验资料。可以分多轮回答，也可以用 Markdown 和代码块。\n\n" + QUESTIONS[0],
+        "created_at": created_at,
     }]
     index = 0
     env_id = None
@@ -398,7 +408,11 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         values = list(ver.info)
         rows = copy.deepcopy(ver.dataset["rows"])
         tests = copy.deepcopy(ver.tests)
-        messages = [{"role": "assistant", "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。"}]
+        messages = [{
+            "role": "assistant",
+            "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。",
+            "created_at": created_at,
+        }]
         index = -1
         env_id = project.env_id  # 保留项目已有的训练环境绑定
         test_env_id = project.test_env_id  # 保留项目已有的测试环境绑定

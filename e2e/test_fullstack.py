@@ -237,7 +237,7 @@ def test_agent_settings_and_prompts(session, base_url):
 
     session.tid("open-settings").click()
     session.tid("settings-tab-prompts").click()
-    session.tid("role-select").select_option("3")
+    session.tid("role-select").select_option("2")
     marker = "E2E 派发模板：先提出单一可检验假设，再执行。"
     session.tid("role-template").fill(marker)
     session.tid("save-role").click()
@@ -252,7 +252,7 @@ def test_agent_settings_and_prompts(session, base_url):
     session.wait_overview()
     session.tid("open-settings").click()
     session.tid("settings-tab-prompts").click()
-    session.tid("role-select").select_option("3")
+    session.tid("role-select").select_option("2")
     assert session.tid("role-template").input_value() == marker
     session.tid("reset-role").click()
     session.page.wait_for_function(

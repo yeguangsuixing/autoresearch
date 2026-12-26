@@ -1,0 +1,67 @@
+name: Desktop Release
+
+# 只要 desktop-updates/（固定更新源目录）在 main 上更新，就同步发布/更新对应的 GitHub Release：
+# Release tag 取自 latest.yml 的 version（vX.Y.Z），附件为安装包、blockmap 与 latest.yml。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop-updates/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (with Git LFS installers)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Read version from latest.yml
+        id: version
+        run: |
+          version=$(sed -nE "s/^version:[[:space:]]*['\"]?([^'\"[:space:]]+)['\"]?.*/\1/p" desktop-updates/latest.yml | head -n1)
+          file=$(sed -nE "s/^path:[[:space:]]*['\"]?([^'\"]+)['\"]?.*/\1/p" desktop-updates/latest.yml | head -n1)
+          if [ -z "$version" ] || [ -z "$file" ]; then
+            echo "latest.yml 缺少 version 或 path" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: Validate installer is a real file (not LFS pointer)
+        run: |
+          installer="desktop-updates/${FILE}"
+          test -f "$installer"
+          size=$(stat -c%s "$installer")
+          echo "installer=$installer size=$size"
+          test "$size" -gt 1000000
+        env:
+          FILE: ${{ steps.version.outputs.file }}
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          FILE: ${{ steps.version.outputs.file }}
+        run: |
+          tag="v${VERSION}"
+          notes="Orbit 桌面端 v${VERSION} 安装包与自动更新源。
+
+          - Windows NSIS 安装包：${FILE}
+          - 自动更新：latest.yml + blockmap
+          - 仓库固定更新源目录：desktop-updates/（Git LFS）"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Orbit 桌面端 ${tag}" --notes "$notes"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Orbit 桌面端 ${tag}" --notes "$notes"
+          fi
+          gh release upload "$tag" \
+            "desktop-updates/${FILE}" \
+            "desktop-updates/${FILE}.blockmap" \
+            "desktop-updates/latest.yml" \
+            --clobber

@@ -78,23 +78,31 @@ def test_prompt_templates_save_reset_preview(client, h_admin1):
     r = client.get("/api/v1/me/prompts", headers=h_admin1)
     assert r.status_code == 200
     data = r.json()
-    assert len(data["templates"]) == 5
-    assert len(data["defaults"]) == 5
-    custom = ["新项目模板X", "改项目模板X", "新目标模板X", "派发模板X", "协调者对话模板X"]
+    assert len(data["templates"]) == 4
+    assert len(data["defaults"]) == 4
+    assert data["roles"] == ["新建项目", "修改项目", "协调者 → 实验 Agent", "协调者对话"]
+    custom = ["新项目模板X", "改项目模板X", "派发模板X", "协调者对话模板X"]
     r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": custom})
     assert r.status_code == 200 and r.json()["templates"] == custom
-    r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": ["", "b", "c", "d"]})
+    r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": ["", "b", "c"]})
+    assert r.status_code == 422
+    r = client.put("/api/v1/me/prompts", headers=h_admin1, json={"templates": custom + ["多出来"]})
     assert r.status_code == 422
     r = client.post("/api/v1/me/prompts/0/reset", headers=h_admin1)
     assert r.status_code == 200
     assert r.json()["templates"][0] == data["defaults"][0]
     assert r.json()["templates"][1] == "改项目模板X"
-    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 2, "template": "预览目标模板", "system_prompt": "系统规则"})
+    # 已删除「新建目标」模板：旧编号 2 现在是「协调者 → 实验 Agent」，4 越界
+    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 2, "template": "预览派发模板", "system_prompt": "系统规则"})
     assert r.status_code == 200
     preview = r.json()["preview"]
-    assert "系统规则" in preview and "【新建目标】" in preview and "预览目标模板" in preview
-    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 4, "template": "预览对话模板", "system_prompt": "系统规则"})
+    assert "系统规则" in preview and "【协调者 → 实验 Agent】" in preview and "预览派发模板" in preview
+    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 3, "template": "预览对话模板", "system_prompt": "系统规则"})
     assert r.status_code == 200 and "【协调者对话】" in r.json()["preview"] and "预览对话模板" in r.json()["preview"]
+    r = client.post("/api/v1/me/prompts/preview", headers=h_admin1, json={"role": 4, "template": "x", "system_prompt": "系统规则"})
+    assert r.status_code == 422
+    r = client.post("/api/v1/me/prompts/4/reset", headers=h_admin1)
+    assert r.status_code == 422
 
 
 def test_create_project_via_chat_and_visibility(client, h_admin1, h_member1, h_admin2, h_platform, app):
@@ -213,3 +221,39 @@ def test_modify_project_does_not_change_existing_goal_version(client, h_admin1):
     assert client.get(f"/api/v1/projects/{p['id']}", headers=h_admin1).json()["version"] == 2
     assert old["tests"] == g["tests"]
     assert old["dataset"]["ver"] == 1
+
+
+def test_init_schema_migrates_prompt_template_roles(tmp_path):
+    """旧库 5 套模板编号（0 新建项目/1 修改项目/2 新建目标/3 派发/4 对话）
+    启动迁移后变为 4 套（0 新建项目/1 修改项目/2 派发/3 对话），旧 2 号行删除，且幂等。"""
+    from sqlalchemy import create_engine, text
+
+    from app.db.session import init_schema
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy_prompts.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(80) NOT NULL DEFAULT '')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE prompt_templates (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "role INTEGER NOT NULL, content TEXT NOT NULL, updated_at DATETIME, "
+            "UNIQUE (user_id, role))"
+        ))
+        conn.execute(text("INSERT INTO users (id, name) VALUES (1, 'u1')"))
+        for role, content in [(0, "新"), (1, "改"), (2, "目标"), (3, "派发"), (4, "对话")]:
+            conn.execute(text(
+                "INSERT INTO prompt_templates (user_id, role, content) VALUES (1, :r, :c)"
+            ), {"r": role, "c": content})
+    init_schema(engine)
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT role, content FROM prompt_templates WHERE user_id = 1 ORDER BY role"
+        )).all()
+    assert [(r, c) for r, c in rows] == [(0, "新"), (1, "改"), (2, "派发"), (3, "对话")]
+    init_schema(engine)  # 幂等：再次启动不重复迁移
+    with engine.connect() as conn:
+        rows2 = conn.execute(text(
+            "SELECT role, content FROM prompt_templates WHERE user_id = 1 ORDER BY role"
+        )).all()
+    assert [(r, c) for r, c in rows2] == [(0, "新"), (1, "改"), (2, "派发"), (3, "对话")]
