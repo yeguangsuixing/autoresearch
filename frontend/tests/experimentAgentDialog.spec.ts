@@ -1080,3 +1080,52 @@ describe('ExperimentAgentDialog 任务书快照', () => {
     expect(panel.find('[data-testid="exp-agent-info-empty"]').exists()).toBe(true)
   })
 })
+
+describe('ExperimentAgentDialog 上下文分段统计', () => {
+  it('按类型展示分段条与占比图例，并单独显示剩余额度', async () => {
+    const wrapper = await mountDialogReady(
+      makeTrace({
+        events: [],
+        context: {
+          total: 32000,
+          used: 12000,
+          percent: 37.5,
+          compact_ratio: 0.75,
+          compact_trigger: 22000,
+          compactions: 1,
+          parts: [
+            { key: 'system', label: 'System Prompt', tokens: 2000, percent: 6.3 },
+            { key: 'tools', label: '工具定义', tokens: 3000, percent: 9.4 },
+            { key: 'context', label: '任务上下文', tokens: 4000, percent: 12.5 },
+            { key: 'summary', label: '压缩摘要', tokens: 0, percent: 0 },
+            { key: 'messages', label: '对话消息', tokens: 3000, percent: 9.4 },
+          ],
+        },
+      }),
+    )
+    const legend = wrapper.find('[data-testid="exp-agent-context-legend"]')
+    expect(legend.exists()).toBe(true)
+    expect(legend.text()).toContain('System Prompt 6.3%')
+    expect(legend.text()).toContain('工具定义 9.4%')
+    expect(legend.text()).toContain('任务上下文 12.5%')
+    expect(legend.text()).toContain('压缩摘要 0%')
+    expect(legend.text()).toContain('对话消息 9.4%')
+    expect(legend.text()).toContain('剩余 62.5%')
+
+    const sys = wrapper.find('[data-testid="exp-agent-context-seg-system"]')
+    expect(sys.exists()).toBe(true)
+    expect(sys.attributes('style')).toContain('width: 6.25%')
+    expect(sys.attributes('title')).toBe('System Prompt: 2000 tokens (6.3%)')
+    expect(wrapper.find('[data-testid="exp-agent-context-seg-tools"]').attributes('style')).toContain('width: 9.375%')
+    const free = wrapper.find('[data-testid="exp-agent-context-seg-free"]')
+    expect(free.exists()).toBe(true)
+    expect(free.attributes('style')).toContain('width: 62.5%')
+  })
+
+  it('旧响应缺少 parts 时不展示分段图例，仍保留原占用条', async () => {
+    const wrapper = await mountDialogReady(makeTrace({ events: [] }))
+    expect(wrapper.find('[data-testid="exp-agent-context-legend"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exp-agent-context-seg-system"]').exists()).toBe(false)
+    expect(wrapper.find('.exp-agent-context-bar').exists()).toBe(true)
+  })
+})

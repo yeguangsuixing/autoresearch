@@ -4774,6 +4774,47 @@ def _workspace_rough_tokens(messages: list[dict], tools: list[dict] | None = Non
     return total
 
 
+_WORKSPACE_CONTEXT_PART_LABELS = [
+    ("system", "System Prompt"),
+    ("tools", "工具定义"),
+    ("context", "任务上下文"),
+    ("summary", "压缩摘要"),
+    ("messages", "对话消息"),
+]
+
+
+def _workspace_context_part_tokens(messages: list[dict], tools: list[dict] | None = None) -> dict[str, int]:
+    """执行者 Agent 上下文按分段估算 token：system / tools / 任务上下文 / 压缩摘要 / 对话消息。"""
+    tools_tokens = estimate_tokens(json.dumps(WORKSPACE_TOOLS if tools is None else tools, ensure_ascii=False))
+    system_text = ""
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        system_text = str(messages[0].get("content") or "")
+    context_text = ""
+    if len(messages) > 1 and isinstance(messages[1], dict) and messages[1].get("role") == "user":
+        context_text = str(messages[1].get("content") or "")
+    summary_text = ""
+    msg_start = 2
+    if len(messages) > 2 and isinstance(messages[2], dict) and messages[2].get("role") == "user":
+        summary_body = str(messages[2].get("content") or "")
+        if _split_exp_agent_summary(summary_body) is not None:
+            summary_text = summary_body
+            msg_start = 3
+    message_tokens = 0
+    for m in messages[msg_start:]:
+        if not isinstance(m, dict):
+            continue
+        message_tokens += estimate_tokens(content_text(m.get("content")))
+        message_tokens += estimate_tokens(json.dumps(m.get("tool_calls") or [], ensure_ascii=False))
+        message_tokens += 8
+    return {
+        "system": estimate_tokens(system_text) + 64,
+        "tools": tools_tokens,
+        "context": estimate_tokens(context_text),
+        "summary": estimate_tokens(summary_text) if summary_text else 0,
+        "messages": message_tokens,
+    }
+
+
 def _trace_tool_args(raw: str) -> tuple[dict, dict]:
     """解析工具参数用于 trace：合法 JSON 对象放 args；解析失败保留原始字符串到 meta。"""
     text = (raw or "").strip()
@@ -5426,10 +5467,19 @@ def experiment_workspace_agent(
 
     def _ctx_payload(used: int) -> dict:
         budget, budget_error = _ctx_budget()
-        percent = round(used / ctx_total * 100, 1) if ctx_total > 0 else 0.0
+        raw_parts = _workspace_context_part_tokens(messages, tools)
+        parts = [
+            {
+                "key": key, "label": label, "tokens": int(raw_parts[key]),
+                "percent": round(int(raw_parts[key]) / ctx_total * 100, 1) if ctx_total > 0 else 0.0,
+            }
+            for key, label in _WORKSPACE_CONTEXT_PART_LABELS
+        ]
+        used_total = sum(p["tokens"] for p in parts)
+        percent = round(used_total / ctx_total * 100, 1) if ctx_total > 0 else 0.0
         return {
             "total": ctx_total,
-            "used": int(used),
+            "used": int(used_total),
             "percent": percent,
             "thinking_tokens": int(thinking_tokens),
             "budget": budget,
@@ -5438,6 +5488,7 @@ def experiment_workspace_agent(
             "compact_ratio": ctx_ratio,
             "compact_trigger": int(budget * ctx_ratio) if budget > 0 else 0,
             "compactions": compactions,
+            "parts": parts,
             **context_warning_fields(percent, ctx_ratio),
         }
 

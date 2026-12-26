@@ -942,6 +942,16 @@ def _default_context(db: Session, goal, settings) -> dict:
         "compact_ratio": ratio,
         "compact_trigger": int(budget * ratio) if total > 0 else 0,
         "compactions": 0,
+        "parts": [
+            {"key": key, "label": label, "tokens": 0, "percent": 0.0}
+            for key, label in (
+                ("system", "System Prompt"),
+                ("tools", "工具定义"),
+                ("context", "任务上下文"),
+                ("summary", "压缩摘要"),
+                ("messages", "对话消息"),
+            )
+        ],
         **context_warning_fields(0.0, ratio),
     }
 

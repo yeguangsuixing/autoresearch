@@ -785,6 +785,8 @@ export interface ExperimentAgentContext {
   warning?: boolean
   warning_level?: 'ok' | 'warn' | 'critical'
   warning_threshold?: number
+  /** 上下文字段的分段占比（system / tools / context / summary / messages）；旧会话可能缺失 */
+  parts?: ContextPart[]
 }
 
 /** 执行者 Agent 可用工具（GET /experiments/{id}/agent-trace 的 tools 项） */

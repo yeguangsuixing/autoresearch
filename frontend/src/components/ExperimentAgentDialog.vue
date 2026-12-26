@@ -48,7 +48,42 @@
               已用 {{ contextUsed }}/{{ contextTotal }} tokens（{{ contextPercentText }}%）<template v-if="thinkingTokens > 0"> · 上次思考 {{ thinkingTokens }} tokens（输出）</template> · 触发阈值 {{ compactTrigger }} · 已压缩 {{ compactions }} 次
             </span>
             <div class="exp-agent-context-bar" :class="contextWarningClass" role="img" :aria-label="contextAria">
-              <span :class="{ over: contextOver }" :style="{ width: contextBarWidth + '%' }" />
+              <template v-if="contextParts.length">
+                <span
+                  v-for="seg in contextParts"
+                  :key="seg.key"
+                  class="exp-agent-context-seg"
+                  :class="{ over: contextOver }"
+                  :data-testid="'exp-agent-context-seg-' + seg.key"
+                  :style="{ width: seg.width + '%', background: seg.color }"
+                  :title="seg.title"
+                />
+                <span
+                  v-if="contextFreeWidth > 0"
+                  class="exp-agent-context-seg exp-agent-context-seg-free"
+                  data-testid="exp-agent-context-seg-free"
+                  :style="{ width: contextFreeWidth + '%', background: '#e5e7eb' }"
+                  :title="contextFreeTitle"
+                />
+              </template>
+              <span v-else :class="{ over: contextOver }" :style="{ width: contextBarWidth + '%' }" />
+            </div>
+            <div
+              v-if="contextParts.length"
+              class="exp-agent-context-legend"
+              data-testid="exp-agent-context-legend"
+            >
+              <span
+                v-for="seg in contextParts"
+                :key="seg.key"
+                class="exp-agent-context-legend-item"
+                :data-testid="'exp-agent-context-legend-' + seg.key"
+              >
+                <i :style="{ background: seg.color }" />{{ seg.label }} {{ seg.percent }}%
+              </span>
+              <span class="exp-agent-context-legend-item" data-testid="exp-agent-context-legend-free">
+                <i style="background: #e5e7eb" />剩余 {{ contextFreePercent }}%
+              </span>
             </div>
             <div
               v-if="contextWarning.warning"
@@ -768,6 +803,52 @@ const compactTrigger = computed(() => {
 
 const compactions = computed(() => Math.max(0, Number(context.value?.compactions) || 0))
 const contextBarWidth = computed(() => Math.min(100, Math.max(0, contextPercent.value)))
+/** 上下文分段颜色：与 ContextMeter（草稿 / 协调者 / 模型训练专家）保持同一套配色 */
+const CONTEXT_PART_COLORS: Record<string, string> = {
+  system: '#6c5ce7',
+  tools: '#f59e0b',
+  context: '#10b981',
+  summary: '#e17055',
+  messages: '#0984e3',
+}
+const contextParts = computed<any[]>(() => {
+  const rawParts = Array.isArray((context.value as any)?.parts) ? (context.value as any).parts : []
+  const denom = Math.max(contextTotal.value, contextUsed.value)
+  return rawParts.map((p: any) => {
+    const key = String(p?.key ?? '')
+    const label = String(p?.label ?? key)
+    const tokens = Math.max(0, Number(p?.tokens || 0))
+    const pct = Number(p?.percent)
+    const percent = Number.isFinite(pct)
+      ? pct
+      : contextTotal.value > 0
+        ? Math.round((tokens / contextTotal.value) * 1000) / 10
+        : 0
+    const width = denom > 0 ? Math.min(100, Math.max(0, (tokens / denom) * 100)) : 0
+    return {
+      key,
+      label,
+      tokens,
+      percent,
+      color: CONTEXT_PART_COLORS[key] || '#94a3b8',
+      width: Math.round(width * 1000) / 1000,
+      title: `${label}: ${tokens} tokens (${percent}%)`,
+    }
+  })
+})
+const contextFreeWidth = computed(() => {
+  if (!contextParts.value.length || contextTotal.value <= 0) return 0
+  if (contextUsed.value >= contextTotal.value) return 0
+  return Math.round(((contextTotal.value - contextUsed.value) / contextTotal.value) * 100000) / 1000
+})
+const contextFreePercent = computed(() => {
+  if (contextTotal.value <= 0) return 0
+  return Math.round(Math.max(0, 100 - contextPercent.value) * 10) / 10
+})
+const contextFreeTitle = computed(() => {
+  if (contextTotal.value <= 0) return '未配置上下文窗口'
+  return `剩余: ${Math.max(0, contextTotal.value - contextUsed.value)} tokens (${contextFreePercent.value}%)`
+})
 const contextOver = computed(() => compactTrigger.value > 0 && contextUsed.value >= compactTrigger.value)
 const contextAria = computed(() => `上下文已用 ${contextUsed.value}/${contextTotal.value} tokens（${contextPercentText.value}%）`)
 
@@ -2179,7 +2260,9 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .exp-agent-context-bar {
-  height: 7px;
+  display: flex;
+  align-items: stretch;
+  height: 8px;
   margin-top: 5px;
   border-radius: 999px;
   background: #e5e7eb;
@@ -2188,9 +2271,44 @@ onBeforeUnmount(() => {
 .exp-agent-context-bar > span {
   display: block;
   height: 100%;
-  border-radius: 999px;
   background: #3d6bea;
   transition: width 0.25s ease;
+}
+.exp-agent-context-seg {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+.exp-agent-context-seg + .exp-agent-context-seg {
+  border-left: 1px solid rgba(255, 255, 255, 0.55);
+}
+.exp-agent-context-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: #52657d;
+  min-width: 0;
+}
+.exp-agent-context-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.exp-agent-context-legend-item i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex: 0 0 9px;
+}
+@media (max-width: 520px) {
+  .exp-agent-context-legend-item {
+    white-space: normal;
+  }
 }
 .exp-agent-context-bar > span.over {
   background: #d9822b;
