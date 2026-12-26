@@ -227,6 +227,8 @@ export interface ExperimentDTO {
   workspace_note?: string | null
   /** 运行模式：real = SSH 远端真实训练，sim = 模拟模式（缺省按 sim 处理） */
   mode?: 'sim' | 'real'
+  /** 派发中间态：preparing=Agent 正在准备工作区 | submitted=远端已提交 | sim=模拟已开始推进 | aborted=准备失败 */
+  launch_state?: string | null
   /** 远端训练状态：submitted / running / vanished / exited / error / cancelled */
   remote_status?: string | null
   /** 远端训练退出码 */

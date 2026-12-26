@@ -67,6 +67,8 @@
             </small>
           </div>
 
+          <ExperimentLifecycle :report="report" />
+
           <div v-if="exportError" class="failure-box" role="alert" data-testid="report-export-error" style="margin-top: 8px">
             {{ exportError }}
           </div>
@@ -392,6 +394,7 @@ import { copyCodeFromClick } from '../utils/clipboard'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'
+import ExperimentLifecycle from './ExperimentLifecycle.vue'
 import { errText, remoteStatusLabel, statusClass } from '../utils/format'
 import { renderMarkdown } from '../utils/markdown'
 import {
