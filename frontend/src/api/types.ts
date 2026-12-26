@@ -300,6 +300,8 @@ export interface GoalDetail {
   project_tests?: TestItem[]
   project_dataset_version?: number
   project_metric_keys?: number[]
+  /** 目标创建时配置版本启用的指标下标（编辑目标只展示/提交这些指标） */
+  goal_metric_keys?: number[]
   /** 项目基线指标（部分响应附带）；首个实验完成前为全 null */
   base_metrics?: (number | null)[] | null
   agent_runs?: AgentRun[]
@@ -320,15 +322,18 @@ export interface AgentPlanIdea {
   direction: string
   kind: number | null
   change: string
+  /** 可选：引用的假设账本 code（如 H2），留空表示新想法；假设内容以假设账本为准 */
+  hypothesis?: string
   rationale: string
   risk: string
 }
 
 export interface AgentPlan {
   summary: string
-  hypotheses: string[]
+  /** 假设不在计划里保存（单一事实源 = 假设账本），旧数据的 hypotheses 字段会被忽略 */
   ideas: AgentPlanIdea[]
   next_steps: string[]
+  warnings?: string[]
 }
 
 export interface AgentRun {
@@ -1063,7 +1068,8 @@ export interface ProjectStrategy {
   model: string
   summary: string
   diagnosis: string
-  hypotheses: string[]
+  /** @deprecated 历史兼容：旧版本战略可能仍带 hypotheses 自由文本；新版本不再写入，假设以假设账本为准 */
+  hypotheses?: string[]
   goals: StrategyGoal[]
   next_steps: string[]
   error: string

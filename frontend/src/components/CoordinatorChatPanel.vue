@@ -728,7 +728,7 @@ import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { useChatInput, type ChatCommand, type ChatMention } from '../utils/useChatInput'
-import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
+import { CHAT_ATTACHMENT_ACCEPT, chatAttachmentDraftKey, useChatAttachments } from '../utils/useChatAttachments'
 import ChatAttachmentChips from './ChatAttachmentChips.vue'
 import ChatInputOverlays from './ChatInputOverlays.vue'
 import { subagentStatusLabel } from '../utils/subagent'
@@ -1040,7 +1040,15 @@ const {
   onDragOver: onAttachDragOver,
   onDragLeave: onAttachDragLeave,
   onDrop: onAttachDrop,
-} = useChatAttachments()
+} = useChatAttachments({
+  // 最小化/关闭窗口会卸载面板：待发送附件按「目标 + 会话」本地保留，重新打开时恢复
+  persistKey: () => {
+    const gid = Number(props.goalId)
+    if (!Number.isInteger(gid) || gid <= 0) return ''
+    const sid = sessionArg(props.sessionId)
+    return chatAttachmentDraftKey('coordinator', sid !== undefined ? `${gid}.${sid}` : String(gid))
+  },
+})
 /** 待发送附件（模板 v-for 用） */
 const pendingAttachList = computed<ChatAttachment[]>(() => pendingAttachments.value)
 
@@ -2667,7 +2675,8 @@ onBeforeUnmount(() => {
   closeLlmDialog()
   cancelQueuedBusyKey.value = null
   cancelQueuedError.value = ''
-  clearPendingAttachments()
+  // 不在这里 clearPendingAttachments：窗口最小化/关闭会卸载面板，待发送附件已按会话持久化，
+  // 重新打开时由 useChatAttachments 恢复；发送成功或用户手动移除时才清空存储。
   ui.setRunningChat(runningKey.value, false)
   emit('generating', false)
 })

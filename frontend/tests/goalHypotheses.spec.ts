@@ -536,6 +536,53 @@ describe('目标详情页：研究假设账本卡片', () => {
     wrapper.unmount()
   })
 
+  it('空账本后台轮询刷新时不闪烁「加载中…」：只有首次加载显示加载态', async () => {
+    mockGoalApi(goalDetail())
+    let calls = 0
+    let resolveSecond!: (v: any) => void
+    vi.mocked(getGoalHypotheses).mockImplementation(() => {
+      calls += 1
+      if (calls === 1) return Promise.resolve({ hypotheses: [], counts: countsFixture([]) } as any)
+      return new Promise((res) => (resolveSecond = res)) as any
+    })
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).toBe('尚无假设')
+
+    // 下一次轮询在飞：仍显示「尚无假设」，不切「加载中…」
+    vi.advanceTimersByTime(2200)
+    await flushPromises()
+    expect(calls).toBe(2)
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).toBe('尚无假设')
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).not.toContain('加载中')
+
+    resolveSecond({ hypotheses: [], counts: countsFixture([]) })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).toBe('尚无假设')
+    wrapper.unmount()
+  })
+
+  it('首次加载未返回前显示「加载中…」，返回空账本后切到「尚无假设」', async () => {
+    mockGoalApi(goalDetail())
+    let resolve!: (v: any) => void
+    vi.mocked(getGoalHypotheses).mockImplementation(() => new Promise((res) => (resolve = res)) as any)
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).toBe('加载中…')
+    resolve({ hypotheses: [], counts: countsFixture([]) })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-hypotheses-empty"]').text()).toBe('尚无假设')
+    wrapper.unmount()
+  })
+
+  it('假设账本使用独立卡片样式（.card）', async () => {
+    mockGoalApi(goalDetail())
+    mockHypotheses([])
+    const wrapper = await mountView()
+    const card = wrapper.find('[data-testid="goal-hypotheses-card"]')
+    expect(card.classes()).toContain('card')
+    expect(card.classes()).toContain('goal-hypotheses-panel')
+    wrapper.unmount()
+  })
+
   describe('二期：自动判定与证据展示', () => {
     function evidence(overrides: Record<string, any> = {}): any {
       return { repeats: 2, has_control: true, met_count: 1, not_met_count: 0, recommended: 'supported', ...overrides }

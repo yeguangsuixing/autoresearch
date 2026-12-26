@@ -73,9 +73,8 @@ const PLAN = {
   prompt: '', response: '', error: '',
   result: {
     summary: '先做几何增强，再调学习率',
-    hypotheses: ['裁剪能提升泛化'],
     ideas: [
-      { title: '几何增强', direction: '', kind: null, change: '加入随机裁剪', rationale: '', risk: '' },
+      { title: '几何增强', direction: '', kind: null, change: '加入随机裁剪', hypothesis: '', rationale: '', risk: '' },
       { title: '学习率衰减', direction: '', kind: null, change: '改用余弦退火', rationale: '', risk: '' },
     ],
     next_steps: ['完成 #3 后复核验证集'],
