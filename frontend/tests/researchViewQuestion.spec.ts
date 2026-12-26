@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
@@ -170,6 +171,7 @@ describe('目标页协调者 Question Tool', () => {
     mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true, pending_question: PENDING }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     expect(dialog(wrapper).exists()).toBe(true)
     expect(dialog(wrapper).text()).toContain('协调者提问')
@@ -189,6 +191,7 @@ describe('目标页协调者 Question Tool', () => {
     mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true, pending_question: PENDING }))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-chat-question-later"]').trigger('click')
     await flushPromises()
@@ -218,6 +221,7 @@ describe('目标页协调者 Question Tool', () => {
     vi.mocked(streamRequest).mockResolvedValue(undefined as any)
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-chat-question-option-0-0"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-question-answer-1"]').setValue('5 轮')
@@ -255,6 +259,7 @@ describe('目标页协调者 Question Tool', () => {
     )
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(dialog(wrapper).exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-chat-question-text"]').text()).toContain('本轮以哪个测试集为准？')
     // 工具卡片仍保留问题展示
@@ -272,6 +277,7 @@ describe('目标页协调者 Question Tool', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(dialog(wrapper).exists()).toBe(false)
     expect(wrapper.find('[data-testid="goal-chat-pending-question"]').exists()).toBe(false)
     wrapper.unmount()
@@ -294,6 +300,7 @@ describe('目标页协调者 Question Tool', () => {
     }) as any)
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('下一步怎么做？')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')

@@ -362,6 +362,10 @@ class Experiment(Base):
     remote_metrics = Column(JSON, nullable=True)
     remote_check_at = Column(DateTime, nullable=True)
     logs = Column(JSON, nullable=False, default=list)
+    # 假设账本二期：派发/关联时快照所验证的假设（hypotheses.id；可空，旧库由 _add_missing_columns 补列）
+    hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=True, index=True)
+    # {"hypothesis_id", "code", "statement", "predicted": {...}|null}：派发时的假设快照，后续修订假设不影响已派发实验
+    hypothesis_snapshot = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     goal = relationship("Goal", back_populates="experiments")
@@ -524,7 +528,9 @@ class Hypothesis(Base):
 class HypothesisExperiment(Base):
     """假设与实验的关联：relation 为 tests（验证）/ control（对照）/ ablation（消融）。
 
-    同一条假设与同一实验只保留一条关联；关系只在本表表达，Experiment 上不加列。
+    同一条假设与同一实验只保留一条关联（关系以本表为准）；二期起 Experiment 上另存派发时的
+    hypothesis_id 与 hypothesis_snapshot 快照，自动判定结果写在本表的 verdict / verdict_note /
+    verdict_at / verdict_metrics 列。
     """
 
     __tablename__ = "hypothesis_experiments"
@@ -535,6 +541,13 @@ class HypothesisExperiment(Base):
     hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=False, index=True)
     experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=False, index=True)
     relation = Column(String(20), nullable=False, default="tests")  # tests | control | ablation
+    # 假设账本二期：自动判定结果（可空，旧库由 _add_missing_columns 补列）
+    # verdict：predicted_met | predicted_not_met | inconclusive | null（未判定）；control 实验不判
+    verdict = Column(String(30), nullable=True)
+    verdict_note = Column(Text, nullable=False, default="")  # 一句话说明（预测 / 实测 / 对照 / 证据）
+    verdict_at = Column(DateTime, nullable=True)
+    # {predicted_metric, predicted_op, predicted_target, test_set, actual, control_actual, delta, repeats, verdict}
+    verdict_metrics = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -966,6 +979,46 @@ class MCPServer(Base):
     created_at = Column(DateTime, default=utcnow)
     # mcp.py DTO 需要 updated_at；旧库由 db/session.py 的 _add_missing_columns 补列
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class IntranetSite(Base):
+    """用户配置的内网站点（内网网页 / Wiki 搜索与抓取，有的站点需要鉴权、有的不需要）。
+
+    - kind：``mediawiki``（MediaWiki API 搜索）| ``web``（内网网页搜索页 / SearXNG 形态）；
+    - auth_type：``none`` | ``header`` | ``cookie`` | ``basic``；
+    - headers_enc 存 Fernet 加密后的 JSON 数组 ``[{"name": ..., "value": ...}]``，只存密文：
+      header / cookie 存请求头（如 Authorization / X-Api-Key / Cookie），basic 存 ``user`` + ``password``（或 Authorization），
+      任何 DTO 只返回 header_names / auth_summary，日志与工具结果不出现凭据值；
+    - 新表由 create_all 自动创建（旧库启动时同样 create_all 建新表）。
+    """
+
+    __tablename__ = "intranet_sites"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    base_url = Column(String(1000), nullable=False)
+    kind = Column(String(30), nullable=False, default="web")
+    auth_type = Column(String(20), nullable=False, default="none")
+    headers_enc = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class SystemSetting(Base):
+    """平台级系统设置（运维「系统设置 / 搜索配置」界面写入；运行时优先于环境变量 Settings）。
+
+    key 为主键（如 ``search.provider`` / ``search.base_url`` / ``search.api_key`` /
+    ``search.timeout_seconds`` / ``web_fetch.allow_private``，见 web_search.SYSTEM_SETTING_KEYS）；
+    value_enc 为整条 JSON 值的 Fernet 密文（含 api_key 等敏感值，库里不存明文）；
+    任何 DTO / 日志 / 审计都不返回或记录明文。没有对应行的键回退环境变量。新表由 create_all 自动建。
+    """
+
+    __tablename__ = "system_settings"
+    key = Column(String(100), primary_key=True)
+    value_enc = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    updated_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
 
 class UploadedFile(Base):

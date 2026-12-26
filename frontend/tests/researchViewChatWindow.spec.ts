@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick, reactive } from 'vue'
@@ -164,7 +165,7 @@ afterEach(() => {
 })
 
 describe('ResearchView 协调者对话浮动窗口', () => {
-  it('默认打开窗口并保留聊天 DOM；入口按钮可重新打开，最小化后隐藏、恢复后重新出现', async () => {
+  it('默认隐藏窗口；点击入口按钮打开，最小化后隐藏、恢复后重新出现', async () => {
     mockApi(() =>
       Promise.resolve({
         messages: [{ id: 1, role: 'user', content: '历史问题', tools: [], created_at: '2026-12-23 10:00:00' }],
@@ -179,18 +180,25 @@ describe('ResearchView 协调者对话浮动窗口', () => {
     const store = useWindowsStore()
     const meta = () => store.items['goal-coordinator']
 
-    // 页面只保留入口卡片，对话内容整体搬进浮动窗口
+    // 页面只保留入口卡片，协调者浮动窗口默认隐藏（不自动弹出）
     expect(wrapper.find('[data-testid="goal-chat-open-window"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-chat-open-window"]').text()).toBe('与协调者对话')
+    expect(wrapper.find('[data-testid="floating-window"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-chat-thread"]').exists()).toBe(false)
+    expect(meta()?.open).toBe(false)
+    expect(meta()?.minimized).toBe(false)
+    // 窗口登记了当前目标的标题与 path，供打开后使用
+    expect(meta()?.title).toContain('与协调者对话')
+    expect(meta()?.path).toBe('/goals/4')
+
+    // 点击入口按钮打开窗口，对话内容挂载
+    await wrapper.find('[data-testid="goal-chat-open-window"]').trigger('click')
+    await flushPromises()
+    expect(meta()?.open).toBe(true)
     expect(wrapper.find('[data-testid="floating-window"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-chat-thread"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="goal-chat-msg"]').length).toBe(1)
     expect(wrapper.find('[data-testid="goal-chat-event"]').exists()).toBe(true)
-    expect(meta()?.open).toBe(true)
-    expect(meta()?.minimized).toBe(false)
-    // 窗口登记了当前目标的标题与 path，供顶栏图标使用
-    expect(meta()?.title).toContain('与协调者对话')
-    expect(meta()?.path).toBe('/goals/4')
 
     // 每条消息/事件都带离屏渲染优化类
     expect(wrapper.find('[data-testid="goal-chat-msg"]').classes()).toContain('chat-cv')
@@ -204,6 +212,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
 
     await wrapper.find('[data-testid="goal-chat-open-window"]').trigger('click')
     await nextTick()
+    await flushPromises()
     expect(meta()?.open).toBe(true)
     expect(wrapper.find('[data-testid="goal-chat-thread"]').exists()).toBe(true)
 
@@ -234,6 +243,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const count = () => wrapper.findAll('[data-testid="goal-chat-msg"]').length
     const loadEarlier = () => wrapper.find('[data-testid="goal-chat-load-earlier"]')
@@ -282,6 +292,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const thread = wrapper.find('[data-testid="goal-chat-thread"]')
     const el = thread.element as HTMLElement
@@ -326,6 +337,7 @@ describe('ResearchView 协调者对话浮动窗口', () => {
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     expect(wrapper.findAll('[data-testid="goal-chat-msg"]').length).toBe(60)
 
     await wrapper.find('[data-testid="goal-chat-search-toggle"]').trigger('click')

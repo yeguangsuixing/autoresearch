@@ -152,7 +152,10 @@
           {{ webToolsToolsText }} 已注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent；搜索结果属于外部数据。
         </p>
         <p v-else class="web-search-desc" data-testid="web-search-desc">{{ webToolsMessage }}</p>
-        <small class="muted">由部署环境变量统一配置，此处只读。</small>
+        <p class="web-search-desc" data-testid="web-search-intranet-note">
+          配置了内网站点时，`intranet_search` 会注入 Agent<template v-if="webToolsIntranetCount">（当前已配置 {{ webToolsIntranetCount }} 个内网站点）</template>；内网站点在「MCP 接入」页签的「内网站点 / 内网 Wiki」中配置。
+        </p>
+        <small class="muted" data-testid="web-search-source-note">搜索引擎由运维平台 → 网络搜索统一配置；内网站点与您的账号凭据在本页下方维护。</small>
       </section>
     </div>
 
@@ -250,6 +253,40 @@
       <div class="between prompt-footnote">
         <small>MCP 工具会在对话与实验 Agent 运行时按服务器启用状态加载。凭据只保存不显示。</small>
         <button type="button" class="link small" @click="switchTab('config')">← 返回 Agent 配置</button>
+      </div>
+
+      <section class="card intranet-card" data-testid="intranet-section" style="background: #f4f7ff; margin-top: 14px">
+        <div class="between" style="gap: 8px; flex-wrap: wrap">
+          <h3 style="margin: 0">内网站点 / 内网 Wiki</h3>
+          <button type="button" class="small primary" data-testid="intranet-add" @click="openIntranetDialog(null)">添加内网站点</button>
+        </div>
+        <small class="muted" data-testid="intranet-intro">
+          内网站点会让 `web_fetch` 允许抓取该站点并自动带上配置的鉴权信息；凭据只保存不显示。
+        </small>
+      </section>
+      <div v-if="intranetLoading" class="empty" data-testid="intranet-loading">加载中…</div>
+      <div v-else-if="intranetLoadError" class="error-text" role="alert" data-testid="intranet-load-error">加载内网站点失败：{{ intranetLoadError }}</div>
+      <div v-else-if="!intranetSites.length" class="empty" data-testid="intranet-empty">尚未配置内网站点</div>
+      <div v-else>
+        <div v-for="site in intranetSites" :key="site.id" class="mcp-row" :data-testid="'intranet-row-' + site.id">
+          <div class="mcp-row-head">
+            <strong :data-testid="'intranet-name-' + site.id">{{ site.name }}</strong>
+            <span class="tag mcp-transport-badge" :data-testid="'intranet-kind-badge-' + site.id">{{ intranetKindLabel(site.kind) }}</span>
+            <span class="tag" :data-testid="'intranet-auth-badge-' + site.id">{{ intranetAuthLabel(site.auth_type) }}</span>
+            <div class="mcp-row-actions actions-right">
+              <button type="button" class="small" :disabled="intranetTestingId === site.id" :data-testid="'intranet-test-' + site.id" @click="testIntranetRow(site)">{{ intranetTestingId === site.id ? '测试中…' : '测试连接' }}</button>
+              <button type="button" class="small" :data-testid="'intranet-edit-' + site.id" @click="openIntranetDialog(site)">编辑</button>
+              <button type="button" class="small danger" :disabled="intranetBusyId === site.id" :data-testid="'intranet-delete-' + site.id" @click="confirmDeleteIntranet(site)">删除</button>
+            </div>
+          </div>
+          <div class="mcp-meta">
+            <span class="mcp-url" :data-testid="'intranet-url-' + site.id">{{ site.base_url }}</span>
+            <span :data-testid="'intranet-auth-summary-' + site.id">{{ intranetAuthSummary(site) }}</span>
+          </div>
+          <div v-if="intranetRowResults[site.id]" :class="intranetRowResults[site.id].ok ? 'ok-text' : 'error-text'" role="status" :data-testid="'intranet-result-' + site.id">
+            {{ intranetRowResults[site.id].ok ? '连接成功' : '连接失败' }}：{{ intranetRowResults[site.id].message || (intranetRowResults[site.id].ok ? '站点可用' : '无法连接该内网站点') }}
+          </div>
+        </div>
       </div>
 
       <el-dialog v-model="mcpDialogOpen" :title="mcpEditingId === null ? '添加 MCP 服务器' : '编辑 MCP 服务器'" width="min(620px, 94vw)" append-to-body>
@@ -367,6 +404,86 @@
           </div>
         </form>
       </el-dialog>
+
+      <el-dialog v-model="intranetDialogOpen" :title="intranetEditingId === null ? '添加内网站点' : '编辑内网站点'" width="min(620px, 94vw)" append-to-body>
+        <form autocomplete="off" novalidate data-testid="intranet-form" @submit.prevent="saveIntranet">
+          <label>
+            名称
+            <input v-model.trim="intranetForm.name" data-testid="intranet-form-name" type="text" required maxlength="100" placeholder="例如：公司 Wiki" />
+          </label>
+          <label>
+            站点地址 Base URL
+            <input v-model.trim="intranetForm.base_url" data-testid="intranet-base-url" type="url" required placeholder="http://wiki.corp.local" />
+            <small class="muted">以 http:// 或 https:// 开头；MediaWiki 填站点根地址（如 http://wiki.corp.local），网页类型填内网搜索页地址。</small>
+          </label>
+          <label>
+            类型
+            <select v-model="intranetForm.kind" data-testid="intranet-kind">
+              <option value="mediawiki">MediaWiki API</option>
+              <option value="web">网页搜索页</option>
+            </select>
+          </label>
+          <label>
+            鉴权方式
+            <select v-model="intranetForm.auth_type" data-testid="intranet-auth-type" @change="onIntranetAuthTypeChange">
+              <option value="none">不需要鉴权</option>
+              <option value="header">Header Token</option>
+              <option value="cookie">Cookie</option>
+              <option value="basic">账号密码</option>
+            </select>
+          </label>
+          <template v-if="intranetForm.auth_type === 'header'">
+            <h4 class="group-title">Header 凭据</h4>
+            <div v-for="(h, i) in intranetForm.headerRows" :key="h.uid" class="mcp-header-edit">
+              <input v-model.trim="h.name" :data-testid="'intranet-header-name-' + i" type="text" placeholder="Header 名称，如 Authorization" />
+              <input v-model="h.value" :data-testid="'intranet-header-value-' + i" type="password" autocomplete="new-password" :placeholder="intranetValuePlaceholder(h)" />
+              <button type="button" class="small danger" :data-testid="'intranet-header-remove-' + i" @click="removeIntranetPair('header', i)">移除</button>
+            </div>
+            <div class="field-action">
+              <small v-if="intranetEditingId !== null" class="muted" data-testid="intranet-header-hint">已有 Header 只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+              <small v-else class="muted">Header 值加密保存，只保存不显示。</small>
+              <button type="button" class="small" data-testid="intranet-header-add" @click="addIntranetPair('header')">添加 Header</button>
+            </div>
+          </template>
+          <template v-else-if="intranetForm.auth_type === 'cookie'">
+            <h4 class="group-title">Cookie 凭据</h4>
+            <div v-for="(h, i) in intranetForm.cookieRows" :key="h.uid" class="mcp-header-edit">
+              <input v-model.trim="h.name" :data-testid="'intranet-cookie-name-' + i" type="text" placeholder="Cookie 名称，一般为 Cookie" />
+              <input v-model="h.value" :data-testid="'intranet-cookie-value-' + i" type="password" autocomplete="new-password" :placeholder="intranetValuePlaceholder(h)" />
+              <button type="button" class="small danger" :data-testid="'intranet-cookie-remove-' + i" @click="removeIntranetPair('cookie', i)">移除</button>
+            </div>
+            <div class="field-action">
+              <small v-if="intranetEditingId !== null" class="muted" data-testid="intranet-cookie-hint">已有 Cookie 只显示名称；值留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+              <small v-else class="muted">Cookie 值加密保存，只保存不显示。</small>
+              <button type="button" class="small" data-testid="intranet-cookie-add" @click="addIntranetPair('cookie')">添加 Cookie</button>
+            </div>
+          </template>
+          <template v-else-if="intranetForm.auth_type === 'basic'">
+            <h4 class="group-title">账号密码</h4>
+            <label>
+              用户名
+              <input v-model.trim="intranetForm.basicUser" data-testid="intranet-basic-user" type="text" autocomplete="off" :placeholder="intranetBasicUserPlaceholder" />
+            </label>
+            <label>
+              密码
+              <input v-model="intranetForm.basicPassword" data-testid="intranet-basic-password" type="password" autocomplete="new-password" :placeholder="intranetBasicPasswordPlaceholder" />
+            </label>
+            <small v-if="intranetEditingId !== null" class="muted" data-testid="intranet-basic-hint">已有账号密码不会回显；用户名 / 密码留空表示保持原值不变，填写则覆盖。凭据只保存不显示。</small>
+            <small v-else class="muted">账号密码加密保存，只保存不显示。</small>
+          </template>
+          <div class="dialog-actions">
+            <button type="button" class="small" data-testid="intranet-probe" :disabled="intranetProbing || intranetSaving" @click="probeIntranet">{{ intranetProbing ? '测试中…' : '测试连接' }}</button>
+            <div class="actions-right">
+              <button type="button" class="small" data-testid="intranet-dialog-cancel" :disabled="intranetSaving" @click="intranetDialogOpen = false">取消</button>
+              <button type="submit" class="primary" data-testid="intranet-save" :disabled="intranetSaving || intranetProbing">{{ intranetSaving ? '保存中…' : '保存' }}</button>
+            </div>
+          </div>
+          <p v-if="intranetDialogError" class="error-text" role="alert" data-testid="intranet-dialog-error">{{ intranetDialogError }}</p>
+          <div v-if="intranetDialogResult" :class="intranetDialogResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="intranet-dialog-result">
+            {{ intranetDialogResult.ok ? '连接成功' : '连接失败' }}：{{ intranetDialogResult.message || (intranetDialogResult.ok ? '站点可用' : '无法连接该内网站点') }}
+          </div>
+        </form>
+      </el-dialog>
     </div>
   </el-dialog>
 </template>
@@ -375,8 +492,35 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { createMcpServer, deleteMcpServer, getWebTools, listMcpServers, probeMcpServer, testMcpServer, updateMcpServer, type MCPServerPayload } from '../api/client'
-import type { AgentPreset, AgentTestResult, MCPServer, MCPTestResult, MCPTransport, WebToolsStatus } from '../api/types'
+import {
+  createIntranetSite,
+  createMcpServer,
+  deleteIntranetSite,
+  deleteMcpServer,
+  getWebTools,
+  listIntranetSites,
+  listMcpServers,
+  probeIntranetSite,
+  probeMcpServer,
+  testIntranetSite,
+  testMcpServer,
+  updateIntranetSite,
+  updateMcpServer,
+  type IntranetSitePayload,
+  type MCPServerPayload,
+} from '../api/client'
+import type {
+  AgentPreset,
+  AgentTestResult,
+  IntranetSite,
+  IntranetSiteAuthType,
+  IntranetSiteKind,
+  IntranetSiteTestResult,
+  MCPServer,
+  MCPTestResult,
+  MCPTransport,
+  WebToolsStatus,
+} from '../api/types'
 import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
@@ -448,6 +592,10 @@ watch(visible, async (open) => {
   mcpDialogOpen.value = false
   mcpLoaded.value = false
   Object.keys(mcpRowResults).forEach((k) => delete mcpRowResults[k])
+  intranetDialogOpen.value = false
+  intranetLoaded.value = false
+  intranetLoadError.value = ''
+  Object.keys(intranetRowResults).forEach((k) => delete intranetRowResults[k])
   loading.value = true
   try {
     await settings.loadPresets().catch(() => [])
@@ -664,13 +812,33 @@ function webToolsProviderLabel(provider: string): string {
 function normalizeWebTools(raw: any): WebToolsStatus | null {
   if (!raw || typeof raw !== 'object' || typeof raw.enabled !== 'boolean') return null
   const tools = Array.isArray(raw.tools) ? raw.tools.map((t: any) => String(t ?? '').trim()).filter(Boolean) : []
+  const intranetSitesRaw = Array.isArray(raw.intranet_sites)
+    ? raw.intranet_sites
+        .filter((x: any) => x && typeof x === 'object')
+        .map((x: any) => ({
+          id: x.id,
+          name: String(x.name ?? ''),
+          base_url: String(x.base_url ?? ''),
+          kind: x.kind == null ? undefined : String(x.kind),
+          auth_type: x.auth_type == null ? undefined : String(x.auth_type),
+        }))
+    : undefined
   return {
     enabled: raw.enabled,
     provider: String(raw.provider ?? '').trim(),
     tools,
     message: raw.message == null ? '' : String(raw.message),
+    ...(intranetSitesRaw ? { intranet_sites: intranetSitesRaw } : {}),
   }
 }
+
+/** 内网站点数量：优先取 /me/web-tools 的 intranet_sites，缺省时回退到已加载的内网站点列表 */
+const webToolsIntranetCount = computed(() => {
+  const list = webTools.value?.intranet_sites
+  if (list) return list.length
+  if (intranetLoaded.value) return intranetSites.value.length
+  return 0
+})
 
 const webToolsBadge = computed(() => {
   const w = webTools.value
@@ -755,6 +923,7 @@ function switchTab(next: 'config' | 'prompts' | 'mcp') {
   if (next === 'mcp') {
     ui.settingsTab = next
     if (!mcpLoaded.value) void loadMcpServers()
+    if (!intranetLoaded.value) void loadIntranetSites()
   }
 }
 function normalizeMcpServers(res: any): MCPServer[] {
@@ -1098,6 +1267,414 @@ async function confirmDeleteMcp(srv: MCPServer) {
     mcpBusyId.value = null
   }
 }
+
+/* ---------- 内网站点管理（内网 Wiki / 网页搜索源） ---------- */
+const INTRANET_KIND_LABELS: Record<IntranetSiteKind, string> = { mediawiki: 'MediaWiki', web: '网页' }
+const INTRANET_AUTH_LABELS: Record<IntranetSiteAuthType, string> = {
+  none: '无需鉴权',
+  header: 'Header',
+  cookie: 'Cookie',
+  basic: '账号密码',
+}
+const INTRANET_BASIC_USER = 'user'
+const INTRANET_BASIC_PASSWORD = 'password'
+
+const intranetSites = ref<IntranetSite[]>([])
+const intranetLoading = ref(false)
+const intranetLoaded = ref(false)
+const intranetLoadError = ref('')
+const intranetBusyId = ref<number | string | null>(null)
+const intranetTestingId = ref<number | string | null>(null)
+const intranetRowResults = reactive<Record<string, IntranetSiteTestResult>>({})
+const intranetDialogOpen = ref(false)
+const intranetEditingId = ref<number | string | null>(null)
+const intranetEditingAuth = ref<IntranetSiteAuthType>('none')
+const intranetProbing = ref(false)
+const intranetSaving = ref(false)
+const intranetDialogError = ref('')
+const intranetDialogResult = ref<IntranetSiteTestResult | null>(null)
+const intranetForm = reactive({
+  name: '',
+  base_url: '',
+  kind: 'mediawiki' as IntranetSiteKind,
+  auth_type: 'none' as IntranetSiteAuthType,
+  /** header / cookie 类型的凭据名值对 */
+  headerRows: [] as McpPairEdit[],
+  cookieRows: [] as McpPairEdit[],
+  /** basic 类型：提交为 headers 中的 user / password 两项 */
+  basicUser: '',
+  basicPassword: '',
+})
+
+function normalizeIntranetKind(value: any): IntranetSiteKind {
+  return String(value ?? '').trim().toLowerCase() === 'web' ? 'web' : 'mediawiki'
+}
+
+function normalizeIntranetAuthType(value: any): IntranetSiteAuthType {
+  const v = String(value ?? '').trim().toLowerCase()
+  return v === 'header' || v === 'cookie' || v === 'basic' ? v : 'none'
+}
+
+function intranetKindLabel(kind: any): string {
+  return INTRANET_KIND_LABELS[normalizeIntranetKind(kind)]
+}
+
+function intranetAuthLabel(authType: any): string {
+  return INTRANET_AUTH_LABELS[normalizeIntranetAuthType(authType)]
+}
+
+function normalizeIntranetSites(res: any): IntranetSite[] {
+  const list = Array.isArray(res) ? res : Array.isArray(res?.sites) ? res.sites : []
+  return list
+    .filter((s: any) => s && typeof s === 'object')
+    .map((s: any) => ({
+      id: s.id,
+      name: String(s.name ?? ''),
+      base_url: String(s.base_url ?? ''),
+      kind: normalizeIntranetKind(s.kind),
+      auth_type: normalizeIntranetAuthType(s.auth_type),
+      header_names: Array.isArray(s.header_names) ? s.header_names.map((n: any) => String(n ?? '')).filter(Boolean) : [],
+      enabled: s.enabled !== false,
+      created_at: s.created_at ?? null,
+    }))
+}
+
+/** 列表中的鉴权摘要：只显示类型与凭据名称，不显示任何值 */
+function intranetAuthSummary(site: IntranetSite): string {
+  const t = normalizeIntranetAuthType(site.auth_type)
+  if (t === 'none') return '无需鉴权'
+  const names = (site.header_names || []).filter(Boolean)
+  return names.length ? INTRANET_AUTH_LABELS[t] + '：' + names.join('、') : INTRANET_AUTH_LABELS[t]
+}
+
+async function loadIntranetSites() {
+  intranetLoading.value = true
+  intranetLoadError.value = ''
+  try {
+    intranetSites.value = normalizeIntranetSites(await listIntranetSites())
+    intranetLoaded.value = true
+  } catch (e: any) {
+    // 旧后端没有 /me/intranet-sites 接口（404 等）时静默降级为空列表
+    const status = Number(e?.status)
+    if (status === 404 || status === 405 || status === 501) {
+      intranetSites.value = []
+      intranetLoaded.value = true
+      return
+    }
+    if (visible.value) intranetLoadError.value = errText(e)
+  } finally {
+    intranetLoading.value = false
+  }
+}
+
+function intranetValuePlaceholder(row: McpPairEdit): string {
+  return row.existing ? '留空表示不修改（已有值不显示）' : '凭据值（只保存不显示）'
+}
+
+const intranetBasicUserPlaceholder = computed(() => {
+  const has = intranetEditingAuth.value === 'basic' && (intranetEditingSite()?.header_names || []).includes(INTRANET_BASIC_USER)
+  return has ? '留空表示不修改（已有用户名不显示）' : '用户名（只保存不显示）'
+})
+
+const intranetBasicPasswordPlaceholder = computed(() => {
+  const has = intranetEditingAuth.value === 'basic' && (intranetEditingSite()?.header_names || []).includes(INTRANET_BASIC_PASSWORD)
+  return has ? '留空表示保持原值不变' : '密码（只保存不显示）'
+})
+
+function intranetEditingSite(): IntranetSite | undefined {
+  if (intranetEditingId.value === null) return undefined
+  return intranetSites.value.find((s) => s.id === intranetEditingId.value)
+}
+function addIntranetPair(kind: 'header' | 'cookie') {
+  const rows = kind === 'header' ? intranetForm.headerRows : intranetForm.cookieRows
+  rows.push({ uid: ++mcpPairUid, name: '', value: '', existing: false })
+}
+
+function removeIntranetPair(kind: 'header' | 'cookie', index: number) {
+  const rows = kind === 'header' ? intranetForm.headerRows : intranetForm.cookieRows
+  rows.splice(index, 1)
+}
+
+/** 切换到 header / cookie 时若尚无输入行，补一条默认凭据行（header 默认 Authorization，cookie 默认 Cookie） */
+watch(
+  () => intranetForm.auth_type,
+  (next) => {
+    if (next === 'header' && !intranetForm.headerRows.length) {
+      intranetForm.headerRows.push({ uid: ++mcpPairUid, name: 'Authorization', value: '', existing: false })
+    } else if (next === 'cookie' && !intranetForm.cookieRows.length) {
+      intranetForm.cookieRows.push({ uid: ++mcpPairUid, name: 'Cookie', value: '', existing: false })
+    }
+  },
+)
+
+function onIntranetAuthTypeChange() {
+  intranetForm.headerRows = []
+  intranetForm.cookieRows = []
+  intranetForm.basicUser = ''
+  intranetForm.basicPassword = ''
+  intranetDialogResult.value = null
+  intranetDialogError.value = ''
+}
+
+function openIntranetDialog(site: IntranetSite | null) {
+  intranetDialogError.value = ''
+  intranetDialogResult.value = null
+  intranetProbing.value = false
+  intranetSaving.value = false
+  intranetForm.headerRows = []
+  intranetForm.cookieRows = []
+  intranetForm.basicUser = ''
+  intranetForm.basicPassword = ''
+  if (site) {
+    const auth = normalizeIntranetAuthType(site.auth_type)
+    intranetEditingId.value = site.id
+    intranetEditingAuth.value = auth
+    intranetForm.name = site.name
+    intranetForm.base_url = site.base_url || ''
+    intranetForm.kind = normalizeIntranetKind(site.kind)
+    intranetForm.auth_type = auth
+    const names = (site.header_names || []).filter(Boolean)
+    if (auth === 'header') {
+      for (const n of names) intranetForm.headerRows.push({ uid: ++mcpPairUid, name: n, value: '', existing: true })
+      if (!intranetForm.headerRows.length) intranetForm.headerRows.push({ uid: ++mcpPairUid, name: 'Authorization', value: '', existing: false })
+    } else if (auth === 'cookie') {
+      for (const n of names) intranetForm.cookieRows.push({ uid: ++mcpPairUid, name: n, value: '', existing: true })
+      if (!intranetForm.cookieRows.length) intranetForm.cookieRows.push({ uid: ++mcpPairUid, name: 'Cookie', value: '', existing: false })
+    }
+  } else {
+    intranetEditingId.value = null
+    intranetEditingAuth.value = 'none'
+    intranetForm.name = ''
+    intranetForm.base_url = ''
+    intranetForm.kind = 'mediawiki'
+    intranetForm.auth_type = 'none'
+  }
+  intranetDialogOpen.value = true
+}
+
+function validateIntranetForm(): string {
+  if (!intranetForm.name.trim()) return '请填写内网站点名称。'
+  const url = intranetForm.base_url.trim()
+  if (!url) return '请填写内网站点地址 Base URL。'
+  if (!/^https?:\/\//i.test(url)) return '内网站点地址需以 http:// 或 https:// 开头。'
+  return ''
+}
+
+interface IntranetPairsResult {
+  /** 需要发送的 headers 数组；undefined 表示省略该字段以保留后端原值 */
+  rows?: { name: string; value: string }[]
+  error?: string
+}
+
+/** header / cookie 名值对的校验提示 */
+function intranetHttpPairMessages(label: 'Header' | 'Cookie'): McpSecretPairMessages {
+  return {
+    existingName: '已有 ' + label + ' 名称不能为空；如需删除请点击「移除」。',
+    newName: '存在未填写名称的 ' + label + '，请补全名称或移除该行。',
+    newValue: (name) => label + '「' + name + '」缺少值。',
+    renamed: label + ' 名称已修改，请填写对应的新值。',
+  }
+}
+
+/**
+ * 组装 header / cookie 名值对，规则与 MCP headers 契约一致：
+ * - 新增：始终发送完整数组。
+ * - 编辑：已有项只显示名称，值留空且名称未变视作「不修改」；全部未修改且无新增时省略该字段（后端保留原值）；
+ *   有覆盖 / 新增 / 移除 / 改名时发送完整数组（未填值的保留项 value 为空串，由后端保留旧值）；全部移除发送 [] 清空。
+ */
+function buildIntranetHttpPairs(
+  rows: McpPairEdit[],
+  original: string[],
+  isEdit: boolean,
+  label: 'Header' | 'Cookie',
+): IntranetPairsResult {
+  const msgs = intranetHttpPairMessages(label)
+  const list: { name: string; value: string }[] = []
+  let changed = false
+  for (const row of rows) {
+    const name = row.name.trim()
+    const value = row.value
+    if (row.existing) {
+      if (!name) return { error: msgs.existingName }
+      if (value) {
+        list.push({ name, value })
+        changed = true
+      } else {
+        list.push({ name, value: '' })
+      }
+    } else {
+      if (!name && !value) continue
+      if (!name) return { error: msgs.newName }
+      if (!value) return { error: msgs.newValue(name) }
+      list.push({ name, value })
+      changed = true
+    }
+  }
+  const existingList = rows.filter((h) => h.existing)
+  const renamed = existingList.some((h) => !original.includes(h.name.trim()))
+  if (renamed) {
+    if (existingList.some((h) => !h.value)) return { error: msgs.renamed }
+    changed = true
+  }
+  const presentNames = new Set(existingList.map((h) => h.name.trim()))
+  const removed = original.some((n) => !presentNames.has(n))
+  if (!isEdit || changed || removed) return { rows: list }
+  return {}
+}
+/**
+ * basic 类型：用户名与密码分别提交为 name=user / name=password 两项。
+ * - 新增：用户名与密码均必填。
+ * - 编辑（打开时原鉴权方式也是 basic）：旧项存在时留空表示保留旧值；不存在则必须填写。
+ *   两项均留空则省略 headers；只填写一项时另一旧项发送空串，由后端保留旧值。
+ */
+function buildIntranetBasicPairs(original: string[]): IntranetPairsResult {
+  const isEdit = intranetEditingId.value !== null
+  const user = intranetForm.basicUser.trim()
+  const password = intranetForm.basicPassword
+  if (!isEdit) {
+    if (!user) return { error: '请填写账号（用户名）。' }
+    if (!password) return { error: '请填写密码。' }
+    return {
+      rows: [
+        { name: INTRANET_BASIC_USER, value: user },
+        { name: INTRANET_BASIC_PASSWORD, value: password },
+      ],
+    }
+  }
+  const keepUser = original.includes(INTRANET_BASIC_USER)
+  const keepPassword = original.includes(INTRANET_BASIC_PASSWORD)
+  if (!user && !keepUser) return { error: '请填写账号（用户名）。' }
+  if (!password && !keepPassword) return { error: '请填写密码。' }
+  if (!user && !password) return {}
+  const list: { name: string; value: string }[] = []
+  if (keepUser || user) list.push({ name: INTRANET_BASIC_USER, value: user })
+  if (keepPassword || password) list.push({ name: INTRANET_BASIC_PASSWORD, value: password })
+  return { rows: list }
+}
+
+/**
+ * 组装内网站点请求体：
+ * - none：不发送 headers。
+ * - header / cookie：按名值对规则组装 headers。
+ * - basic：提交 user / password 两项。
+ */
+function buildIntranetPayload(): { payload?: IntranetSitePayload; error?: string } {
+  const auth = normalizeIntranetAuthType(intranetForm.auth_type)
+  const isEdit = intranetEditingId.value !== null
+  const editingSite = intranetEditingSite()
+  const originalNames =
+    editingSite && intranetEditingAuth.value === auth ? (editingSite.header_names || []).filter(Boolean) : []
+  const payload: IntranetSitePayload = {
+    name: intranetForm.name.trim(),
+    base_url: intranetForm.base_url.trim(),
+    kind: normalizeIntranetKind(intranetForm.kind),
+    auth_type: auth,
+  }
+  if (auth === 'none') {
+    // 编辑时若原来保存过凭据（例如从 header 改为无需鉴权），显式发送 [] 清空旧凭据
+    if (isEdit && (editingSite?.header_names || []).length) payload.headers = []
+    return { payload }
+  }
+  if (auth === 'header' || auth === 'cookie') {
+    const rows = auth === 'header' ? intranetForm.headerRows : intranetForm.cookieRows
+    const res = buildIntranetHttpPairs(rows, originalNames, isEdit, auth === 'header' ? 'Header' : 'Cookie')
+    if (res.error) return { error: res.error }
+    if (res.rows) payload.headers = res.rows
+    return { payload }
+  }
+  const basic = buildIntranetBasicPairs(originalNames)
+  if (basic.error) return { error: basic.error }
+  if (basic.rows) payload.headers = basic.rows
+  return { payload }
+}
+
+async function probeIntranet() {
+  intranetDialogError.value = ''
+  intranetDialogResult.value = null
+  const msg = validateIntranetForm()
+  if (msg) {
+    intranetDialogError.value = msg
+    return
+  }
+  const { payload, error: perr } = buildIntranetPayload()
+  if (!payload) {
+    intranetDialogError.value = perr || '请检查鉴权凭据配置。'
+    return
+  }
+  intranetProbing.value = true
+  try {
+    intranetDialogResult.value = await probeIntranetSite(payload)
+  } catch (e) {
+    intranetDialogError.value = errText(e)
+  } finally {
+    intranetProbing.value = false
+  }
+}
+
+async function saveIntranet() {
+  intranetDialogError.value = ''
+  const msg = validateIntranetForm()
+  if (msg) {
+    intranetDialogError.value = msg
+    return
+  }
+  const { payload, error: perr } = buildIntranetPayload()
+  if (!payload) {
+    intranetDialogError.value = perr || '请检查鉴权凭据配置。'
+    return
+  }
+  intranetSaving.value = true
+  try {
+    if (intranetEditingId.value === null) {
+      await createIntranetSite(payload)
+      ElMessage.success('内网站点已添加')
+    } else {
+      await updateIntranetSite(intranetEditingId.value, payload)
+      ElMessage.success('内网站点已更新')
+    }
+    intranetDialogOpen.value = false
+    await loadIntranetSites()
+  } catch (e) {
+    intranetDialogError.value = errText(e)
+  } finally {
+    intranetSaving.value = false
+  }
+}
+
+async function testIntranetRow(site: IntranetSite) {
+  intranetTestingId.value = site.id
+  delete intranetRowResults[site.id]
+  try {
+    intranetRowResults[site.id] = await testIntranetSite(site.id)
+  } catch (e) {
+    intranetRowResults[site.id] = { ok: false, message: errText(e) }
+  } finally {
+    intranetTestingId.value = null
+  }
+}
+
+async function confirmDeleteIntranet(site: IntranetSite) {
+  try {
+    await ElMessageBox.confirm('确定删除内网站点「' + site.name + '」？其已保存的凭据也会一并删除，且无法恢复。', '删除内网站点', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  intranetBusyId.value = site.id
+  try {
+    await deleteIntranetSite(site.id)
+    delete intranetRowResults[site.id]
+    ElMessage.success('内网站点已删除')
+    await loadIntranetSites()
+  } catch (e) {
+    ElMessage.error('删除失败：' + errText(e))
+  } finally {
+    intranetBusyId.value = null
+  }
+}
 </script>
 
 <style scoped>
@@ -1139,4 +1716,5 @@ async function confirmDeleteMcp(srv: MCPServer) {
 .web-search-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .web-search-head .group-title { margin: 4px 0; }
 .web-search-desc { margin: 4px 0 2px; font-size: 13px; color: #33475f; line-height: 1.5; word-break: break-word; }
+.intranet-card { margin-top: 14px; }
 </style>

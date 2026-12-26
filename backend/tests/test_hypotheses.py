@@ -185,9 +185,16 @@ def test_link_experiment_status_and_idempotent(app, client, h_admin1):
     with app.state.session_factory() as dbm:
         names = metric_names(dbm.get(Goal, gid))
     expected_metrics = {names[0]: 0.5, names[1]: 0.4}
-    assert linked["hypothesis"]["experiments"] == [
-        {"serial": 1, "relation": "tests", "result": "未刷新", "metrics": expected_metrics},
-    ]
+    exp_row = linked["hypothesis"]["experiments"][0]
+    assert exp_row["serial"] == 1 and exp_row["relation"] == "tests"
+    assert exp_row["result"] == "未刷新" and exp_row["metrics"] == expected_metrics
+    # 二期：关联已完成实验立即补算 verdict（假设未设 predicted → inconclusive），并带假设级 evidence
+    assert exp_row["state"] == "completed" and exp_row["verdict"] == "inconclusive"
+    assert "predicted" in exp_row["verdict_note"] and exp_row["verdict_metrics"]["verdict"] == "inconclusive"
+    assert linked["hypothesis"]["evidence"] == {
+        "repeats": 1, "has_control": False, "met_count": 0, "not_met_count": 0,
+        "recommended": "needs_more_data",
+    }
     # 重复关联幂等：不新增记录
     ok, msg, data = execute(db, user, gid, "link_experiment", {"purpose": "p", "hypothesis_id": hyp_id, "serial": 1})
     assert ok and json.loads(data)["created"] is False, msg
@@ -197,6 +204,7 @@ def test_link_experiment_status_and_idempotent(app, client, h_admin1):
         "purpose": "p", "hypothesis_id": hyp_id, "serial": 2, "relation": "control",
     })
     assert ok and json.loads(data)["relation"] == "control", msg
+    assert json.loads(data)["hypothesis"]["evidence"]["has_control"] is True
     ok, msg, _ = execute(db, user, gid, "link_experiment", {
         "purpose": "p", "hypothesis_id": hyp_id, "serial": 2, "relation": "bogus",
     })
@@ -238,27 +246,38 @@ def test_conclude_hypothesis_statuses_validation_and_warning(app, client, h_admi
     })
     assert not ok and "status" in msg, msg
 
-    # supported 且关联 0 个实验 → 仍按模型状态记录，但带 warning
-    ok, msg, data = execute(db, user, gid, "conclude_hypothesis", {
+    # 二期：supported/refuted 证据不足（0 个验证实验/无对照）→ 拒绝并报错，假设保持 open
+    ok, msg, _data = execute(db, user, gid, "conclude_hypothesis", {
         "purpose": "p", "hypothesis_id": hyp["A"], "status": "supported", "conclusion": "单次实验提升",
+    })
+    assert not ok and "证据不足" in msg and "inconclusive" in msg, msg
+    with app.state.session_factory() as dbchk:
+        assert dbchk.get(Hypothesis, hyp["A"]).status == "open"
+    # 改为 inconclusive 不受限
+    ok, msg, data = execute(db, user, gid, "conclude_hypothesis", {
+        "purpose": "p", "hypothesis_id": hyp["A"], "status": "inconclusive", "conclusion": "单次实验提升",
     })
     assert ok, msg
     res = json.loads(data)
-    assert res["evidence_count"] == 0 and "证据不足" in res["warning"] and "inconclusive" in res["warning"]
-    assert res["hypothesis"]["status"] == "supported"
+    assert res["warning"] == "" and res["hypothesis"]["status"] == "inconclusive"
     assert res["hypothesis"]["conclusion"] == "单次实验提升"
     assert res["hypothesis"]["concluded_by"] == "coordinator" and res["hypothesis"]["concluded_at"]
 
-    # refuted + next_hypothesis 派生新假设
-    ok, msg, data = execute(db, user, gid, "conclude_hypothesis", {
+    # refuted 证据不足同样被拒绝（不派生新假设）；改用 inconclusive 后再验证 next_hypothesis 派生
+    ok, msg, _data = execute(db, user, gid, "conclude_hypothesis", {
         "purpose": "p", "hypothesis_id": hyp["B"], "status": "refuted", "conclusion": "指标下降",
+        "next_hypothesis": "更小的裁剪强度能减少噪声",
+    })
+    assert not ok and "证据不足" in msg and "start_experiment" in msg, msg
+    ok, msg, data = execute(db, user, gid, "conclude_hypothesis", {
+        "purpose": "p", "hypothesis_id": hyp["B"], "status": "inconclusive", "conclusion": "指标下降",
         "next_hypothesis": "更小的裁剪强度能减少噪声",
     })
     assert ok, msg
     res = json.loads(data)
-    assert res["hypothesis"]["status"] == "refuted"
+    assert res["hypothesis"]["status"] == "inconclusive"
     assert res["next_code"] == "H5" and res["next_hypothesis"]["status"] == "open"
-    assert res["next_duplicate"] is False and "warning" in res
+    assert res["next_duplicate"] is False and res["warning"] == ""
 
     # inconclusive 不要求证据也不带 warning；dropped 同理
     ok, msg, data = execute(db, user, gid, "conclude_hypothesis", {
@@ -295,14 +314,20 @@ def test_conclude_warning_clears_with_enough_evidence_and_control(app, client, h
 def test_list_hypotheses_filter_and_counts(app, client, h_admin1):
     gid, user_id = _goal_with_user(app, client, h_admin1, "假设列表")
     db, user = _session_and_user(app, user_id)
-    _add_experiments(app, gid, 1)
+    _add_experiments(app, gid, 3)
     a = _add(db, user, gid, "列表假设一")["hypothesis"]["id"]
     _add(db, user, gid, "列表假设二")
     ok, _, _ = execute(db, user, gid, "link_experiment", {"purpose": "p", "hypothesis_id": a, "serial": 1})
     assert ok
+    # 二期：refuted 需要证据充分（2 个验证实验 + 1 个对照）；同一实验可同时作为另一假设的对照
+    h3 = _add(db, user, gid, "列表假设三")["hypothesis"]["id"]
+    for serial, relation in ((2, "tests"), (3, "tests"), (1, "control")):
+        ok, msg, _ = execute(db, user, gid, "link_experiment", {
+            "purpose": "p", "hypothesis_id": h3, "serial": serial, "relation": relation,
+        })
+        assert ok, msg
     ok, _, _ = execute(db, user, gid, "conclude_hypothesis", {
-        "purpose": "p", "hypothesis_id": _add(db, user, gid, "列表假设三")["hypothesis"]["id"],
-        "status": "refuted", "conclusion": "无效",
+        "purpose": "p", "hypothesis_id": h3, "status": "refuted", "conclusion": "无效",
     })
     assert ok
     ok, _msg, data = execute(db, user, gid, "list_hypotheses", {"purpose": "看全部"})
@@ -313,8 +338,15 @@ def test_list_hypotheses_filter_and_counts(app, client, h_admin1):
     assert [h["code"] for h in payload["hypotheses"]] == ["H1", "H2", "H3"]
     h1 = payload["hypotheses"][0]
     assert set(h1) >= {"id", "code", "statement", "rationale", "predicted", "status", "conclusion",
-                       "concluded_by", "concluded_at", "experiments", "created_at", "updated_at"}
+                       "concluded_by", "concluded_at", "experiments", "evidence",
+                       "created_at", "updated_at"}
     assert h1["experiments"][0]["serial"] == 1 and h1["experiments"][0]["relation"] == "tests"
+    assert h1["evidence"] == {"repeats": 1, "has_control": False, "met_count": 0,
+                              "not_met_count": 0, "recommended": "needs_more_data"}
+    assert set(h1["experiments"][0]) >= {"verdict", "verdict_note", "verdict_metrics"}
+    h3_dto = payload["hypotheses"][2]
+    assert h3_dto["evidence"]["repeats"] == 2 and h3_dto["evidence"]["has_control"] is True
+    assert h3_dto["evidence"]["recommended"] == "inconclusive"  # 证据充分但两条实验均未设 predicted
     # status 过滤；counts 仍为全量统计
     ok, _msg, data = execute(db, user, gid, "list_hypotheses", {"purpose": "p", "status": "refuted"})
     payload = json.loads(data)
@@ -386,6 +418,12 @@ def test_start_experiment_hypothesis_code_links_tests(app, client, h_admin1, mon
         assert [link.relation for link in links] == ["tests"]
         hyp = db2.get(Hypothesis, links[0].hypothesis_id)
         assert hyp.status == "testing"
+        # 二期：实验列与派发时假设快照同步写入（predicted 为 null 时快照里 predicted=None）
+        assert exp.hypothesis_id == hyp.id
+        assert exp.hypothesis_snapshot == {
+            "hypothesis_id": hyp.id, "code": "H1",
+            "statement": "派发应验证的假设", "predicted": None,
+        }
     db.close()
 
 
@@ -409,8 +447,13 @@ def test_rest_list_and_counts(app, client, h_admin1):
                               "inconclusive": 0, "dropped": 0}
     first = body["hypotheses"][0]
     assert first["code"] == "H1" and first["status"] == "testing"
-    # REST 的 experiments 每项至少含 serial 与 relation（工具侧另有 result/metrics）
+    # REST 的 experiments 每项含 serial / relation 及二期自动判定字段 verdict / verdict_note / verdict_metrics
     assert [(e["serial"], e["relation"]) for e in first["experiments"]] == [(1, "tests")]
+    exp_row = first["experiments"][0]
+    assert set(exp_row) >= {"verdict", "verdict_note", "verdict_metrics"}
+    assert exp_row["verdict"] == "inconclusive" and exp_row["verdict_note"]
+    assert first["evidence"] == {"repeats": 1, "has_control": False, "met_count": 0,
+                                 "not_met_count": 0, "recommended": "needs_more_data"}
     assert first["predicted"] is None
     # ?status= 过滤
     r = client.get(url + "?status=open", headers=h_admin1)
@@ -482,20 +525,27 @@ def test_coordinator_ctx_view_contains_hypothesis_ledger(app, client, h_admin1):
     hyp_id = _add(db, user, gid, "批归一化能加快收敛")["hypothesis"]["id"]
     ok, _, _ = execute(db, user, gid, "link_experiment", {"purpose": "p", "hypothesis_id": hyp_id, "serial": 1})
     assert ok
-    ok, _, _ = execute(db, user, gid, "conclude_hypothesis", {
-        "purpose": "p", "hypothesis_id": _add(db, user, gid, "加大学习率总能提升精度")["hypothesis"]["id"],
-        "status": "refuted", "conclusion": "发散",
-    })
-    assert ok
+    # 二期：refuted 需证据充分（2 个验证实验），不足时用人工裁断保留 refuted 标记
+    h2 = _add(db, user, gid, "加大学习率总能提升精度")["hypothesis"]["id"]
+    db.close()
+    r = client.post(f"/api/v1/goals/{gid}/hypotheses/{h2}/conclude", headers=h_admin1,
+                    json={"status": "refuted", "conclusion": "发散"})
+    assert r.status_code == 200 and r.json()["evidence_warning"], r.text
+    db, user = _session_and_user(app, user_id)
     _add(db, user, gid, "知识蒸馏可缩小模型")
     with app.state.session_factory() as db2:
         goal = db2.get(Goal, gid)
         ctx, _scope = coordinator._build_context(db2, goal, goal.project.owner_id, settings=app.state.settings)
         ledger = ctx["hypotheses_overview"]
         assert ledger.startswith("【假设账本】")
-        assert "H1 [testing] 批归一化能加快收敛" in ledger and "#1 tests" in ledger
+        assert "H1 [testing] 批归一化能加快收敛" in ledger and "#1 tests[无法判定]" in ledger
+        # 二期：单实验/无对照的假设标「需补证据」并带证据摘要
+        assert "证据：1 验证实验/无对照（无对照）" in ledger and "(需补证据)" in ledger
         assert "H2 [refuted] 加大学习率总能提升精度" in ledger and "已证伪" in ledger
         assert "H3 [open] 知识蒸馏可缩小模型" in ledger
+        assert ledger.count("(需补证据)") >= 2  # H1（已关联但证据不足）与 H3（未关联）
+        rule = coordinator.COORDINATOR_TOOL_RULE
+        assert "需补证据" in rule and "start_experiment(hypothesis_code=...)" in rule
         # 系统提示词包含假设账本规则（完整规则不被预算截断时）
         rule = coordinator.COORDINATOR_TOOL_RULE
         assert "list_hypotheses" in rule and "add_hypothesis" in rule and "link_experiment" in rule

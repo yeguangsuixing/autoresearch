@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -234,6 +235,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory([])))
     const emptyWrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(emptyWrapper)
     expect(emptyWrapper.find('[data-testid="goal-chat-search-input"]').exists()).toBe(false)
     expect(emptyWrapper.find('[data-testid="goal-chat-search"]').exists()).toBe(false)
     emptyWrapper.unmount()
@@ -241,6 +243,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')
     expect(input.exists()).toBe(true)
@@ -252,6 +255,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')
@@ -286,6 +290,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')
@@ -325,6 +330,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')
@@ -351,6 +357,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')
@@ -392,6 +399,7 @@ describe('协调者对话内搜索（ResearchView）', () => {
     })
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
     await openChatSearch(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-search-input"]')

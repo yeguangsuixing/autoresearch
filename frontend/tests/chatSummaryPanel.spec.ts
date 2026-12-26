@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -203,8 +204,11 @@ function mockResearchApi(historyHandler: () => Promise<any> = () => Promise.reso
   })
 }
 
-function mountResearch() {
-  return mount(ResearchView, { global: { stubs } })
+async function mountResearch() {
+  const wrapper = mount(ResearchView, { global: { stubs } })
+  await flushPromises()
+  await openCoordinatorWindow(wrapper)
+  return wrapper
 }
 
 function directorHistory(overrides: Record<string, any> = {}): any {
@@ -244,7 +248,7 @@ afterEach(() => {
 describe('ResearchView 协调者滚动摘要', () => {
   it('初始显示「查看摘要」按钮且面板未展开（对话区域可见）', async () => {
     mockResearchApi()
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-summary-btn"]')
@@ -260,7 +264,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     mockResearchApi()
     const pending = deferred<any>()
     vi.mocked(getCoordinatorSummary).mockReturnValue(pending.promise)
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-summary-btn"]')
@@ -292,7 +296,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary).mockResolvedValue(
       summaryInfo({ has_summary: false, summary: '', covered_id: null, model: '', updated_at: null, summary_tokens: 0 }),
     )
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-summary-btn"]').trigger('click')
     await flushPromises()
@@ -308,7 +312,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary)
       .mockRejectedValueOnce(new ApiError(500, '摘要服务暂时不可用'))
       .mockResolvedValueOnce(summaryInfo({ summary: '重试后的摘要' }))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-summary-btn"]').trigger('click')
     await flushPromises()
@@ -334,7 +338,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary)
       .mockResolvedValueOnce(summaryInfo({ summary: '第一次摘要' }))
       .mockResolvedValueOnce(summaryInfo({ summary: '第二次摘要' }))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-summary-btn"]')
@@ -360,7 +364,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary)
       .mockReturnValueOnce(stale.promise)
       .mockResolvedValueOnce(summaryInfo({ summary: '新请求摘要' }))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-summary-btn"]')
@@ -401,7 +405,7 @@ describe('ResearchView 协调者滚动摘要', () => {
       if (gid === 4) return oldPending.promise
       return Promise.resolve(summaryInfo({ summary: '目标 5 的摘要' }))
     })
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-summary-btn"]')
@@ -412,6 +416,8 @@ describe('ResearchView 协调者滚动摘要', () => {
     route.params.id = '5'
     await flushPromises()
     await flushPromises()
+    // 切换目标后协调者窗口默认隐藏：点击入口按钮重新打开
+    await openCoordinatorWindow(wrapper)
     expect(wrapper.find('[data-testid="goal-chat-summary-panel"]').exists()).toBe(false)
 
     oldPending.resolve(summaryInfo({ summary: '旧目标摘要' }))
@@ -431,7 +437,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary).mockResolvedValueOnce(
       summaryInfo({ summary: '第一行\n第二行\n\n第三段', covered_id: null, model: '', updated_at: null, summary_tokens: 0 }),
     )
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-summary-btn"]').trigger('click')
     await flushPromises()
@@ -459,7 +465,7 @@ describe('ResearchView 协调者滚动摘要', () => {
     vi.mocked(getCoordinatorSummary)
       .mockResolvedValueOnce(summaryInfo({ summary: '压缩前的旧摘要' }))
       .mockResolvedValueOnce(summaryInfo({ summary: '压缩后的新摘要', summary_tokens: 180 }))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     await wrapper.find('[data-testid="goal-chat-summary-btn"]').trigger('click')

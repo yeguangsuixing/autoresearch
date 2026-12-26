@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, nextTick, reactive } from 'vue'
@@ -450,6 +451,7 @@ describe('对话输入：@ 提及（协调者）', () => {
     const wrapper = mount(ResearchView, { global: { stubs } })
     wrappers.push(wrapper)
     await flushPromises()
+    await openCoordinatorWindow(wrapper)
 
     const input = wrapper.find('[data-testid="goal-chat-input"]')
     expect(input.exists()).toBe(true)
