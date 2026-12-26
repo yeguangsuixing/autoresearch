@@ -1,5 +1,5 @@
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { LlmPromptSegment, LlmRequestLog } from '../src/api/types'
 import LlmRequestDialog from '../src/components/LlmRequestDialog.vue'
@@ -66,9 +66,29 @@ function mountDialog(props: Record<string, any> = {}) {
       live: false,
       ...props,
     },
-    global: { stubs: { 'el-dialog': ElDialogStub } },
+    global: { stubs: { 'el-dialog': ElDialogStub, teleport: true } },
   })
 }
+
+let clipboardWrite: ReturnType<typeof vi.fn>
+
+function mockClipboard(impl?: (text: string) => Promise<void>) {
+  const writeText = vi.fn(impl ?? (() => Promise.resolve()))
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  })
+  return writeText
+}
+
+beforeEach(() => {
+  clipboardWrite = mockClipboard()
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+})
 
 describe('LlmRequestDialog', () => {
   it('modelValue=false 时不渲染弹窗内容', () => {
@@ -362,6 +382,216 @@ describe('LlmRequestDialog', () => {
     })
     expect(wrapper.find('[data-testid="llm-request-card-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-request-body-0"]').text()).toContain('loop')
+    wrapper.unmount()
+  })
+
+  it('点击请求体复制按钮复制格式化请求体并反馈已复制', async () => {
+    const body = { model: 'gpt-test', messages: [{ role: 'user', content: '复制请求体' }] }
+    const wrapper = mountDialog({ requests: [request({ request_body: body })] })
+    const btn = wrapper.find('[data-testid="llm-copy-request-body-0"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toBe('复制')
+    await btn.trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenCalledTimes(1)
+    expect(clipboardWrite).toHaveBeenCalledWith(JSON.stringify(body, null, 2))
+    expect(btn.text()).toBe('已复制')
+    wrapper.unmount()
+  })
+
+  it('点击响应原始 JSON 复制按钮复制格式化响应体并反馈已复制', async () => {
+    const responseBody = {
+      content: '最终回答',
+      reasoning_content: '先思考一下',
+      finish_reason: 'stop',
+      model: 'gpt-test',
+    }
+    const wrapper = mountDialog({ requests: [request({ response_body: responseBody })] })
+    const btn = wrapper.find('[data-testid="llm-copy-response-raw-0"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenLastCalledWith(JSON.stringify(responseBody, null, 2))
+    expect(btn.text()).toBe('已复制')
+    wrapper.unmount()
+  })
+
+  it('卡片一键复制包含请求头、请求体、响应内容与响应原始 JSON', async () => {
+    const body = { model: 'gpt-test', messages: [{ role: 'user', content: '你好' }] }
+    const responseBody = {
+      content: '你好呀',
+      reasoning_content: '思考一下',
+      finish_reason: 'stop',
+      model: 'gpt-test',
+    }
+    const wrapper = mountDialog({
+      requests: [request({ request_body: body, response_body: responseBody })],
+    })
+    const btn = wrapper.find('[data-testid="llm-copy-card-0"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+    const calls = clipboardWrite.mock.calls
+    const copied = calls[calls.length - 1][0] as string
+    expect(copied).toContain('请求头')
+    expect(copied).toContain('"Authorization": "Bearer ***"')
+    expect(copied).toContain('请求体')
+    expect(copied).toContain('"content": "你好"')
+    expect(copied).toContain('响应内容')
+    expect(copied).toContain('你好呀')
+    expect(copied).toContain('思考过程')
+    expect(copied).toContain('思考一下')
+    expect(copied).toContain('响应原始 JSON')
+    expect(copied).toContain('"reasoning_content": "思考一下"')
+    expect(btn.text()).toBe('已复制')
+    wrapper.unmount()
+  })
+
+  it('请求头、响应内容与 Prompt 分段也可单独复制', async () => {
+    const wrapper = mountDialog({
+      requests: [
+        request({
+          prompt_segments: [
+            segment({ key: 'system', label: '系统提示词', source: 'system_prompt', text: '系统内容' }),
+          ],
+          response_body: { content: '响应正文', finish_reason: 'stop', model: 'gpt-test' },
+        }),
+      ],
+    })
+    await wrapper.find('[data-testid="llm-copy-headers-0"]').trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenLastCalledWith(JSON.stringify(request().request_headers, null, 2))
+    await wrapper.find('[data-testid="llm-copy-response-content-0"]').trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenLastCalledWith('响应正文')
+    await wrapper.find('[data-testid="llm-copy-segment-0-0"]').trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenLastCalledWith('系统内容')
+    wrapper.unmount()
+  })
+
+  it('点击复制按钮不会切换 details 的展开状态', async () => {
+    const wrapper = mountDialog({ requests: [request()] })
+    const rawDetails = wrapper.find('[data-testid="llm-request-response-raw-0"]')
+    expect(rawDetails.attributes('open')).toBeUndefined()
+    await wrapper.find('[data-testid="llm-copy-response-raw-0"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="llm-request-response-raw-0"]').attributes('open')).toBeUndefined()
+    await wrapper.find('[data-testid="llm-expand-response-raw-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-request-response-raw-0"]').attributes('open')).toBeUndefined()
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('复制失败时按钮反馈复制失败', async () => {
+    clipboardWrite = mockClipboard(() => Promise.reject(new Error('denied')))
+    const originalExecCommand = (document as any).execCommand
+    ;(document as any).execCommand = undefined
+    try {
+      const wrapper = mountDialog({ requests: [request()] })
+      const btn = wrapper.find('[data-testid="llm-copy-request-body-0"]')
+      await btn.trigger('click')
+      await flushPromises()
+      expect(btn.text()).toBe('复制失败')
+      wrapper.unmount()
+    } finally {
+      ;(document as any).execCommand = originalExecCommand
+    }
+  })
+
+  it('点击卡片全屏按钮出现全屏层并包含该卡片关键内容，点击退出后消失', async () => {
+    const wrapper = mountDialog({ requests: [request()] })
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(false)
+    const expandBtn = wrapper.find('[data-testid="llm-expand-card-0"]')
+    expect(expandBtn.exists()).toBe(true)
+    expect(expandBtn.attributes('title')).toBe('全屏查看')
+    await expandBtn.trigger('click')
+    const layer = wrapper.find('[data-testid="llm-fullscreen-layer"]')
+    expect(layer.exists()).toBe(true)
+    expect(layer.attributes('data-variant')).toBe('card')
+    expect(layer.text()).toContain('第 1 轮 · 第 1 次请求')
+    expect(layer.text()).toContain('进展顺利')
+    expect(layer.text()).toContain('"model": "gpt-test"')
+    expect(layer.find('[data-testid="llm-request-card-0"]').exists()).toBe(true)
+    const closeBtn = wrapper.find('[data-testid="llm-expand-close"]')
+    expect(closeBtn.exists()).toBe(true)
+    expect(closeBtn.text()).toContain('退出全屏')
+    await closeBtn.trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('全屏状态下按 Esc 退出全屏且不影响外层弹窗', async () => {
+    const wrapper = mountDialog({ requests: [request()] })
+    await wrapper.find('[data-testid="llm-expand-card-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(false)
+    expect(wrapper.emitted('update:modelValue')).toBeFalsy()
+    expect(wrapper.find('[data-testid="llm-request-dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('点击响应原始 JSON 全屏按钮展示格式化原始 JSON，并保留复制与关闭', async () => {
+    const responseBody = {
+      content: '最终回答',
+      reasoning_content: '先思考一下',
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'run_bash', arguments: '{}' } }],
+      finish_reason: 'tool_calls',
+      model: 'gpt-test',
+    }
+    const wrapper = mountDialog({ requests: [request({ response_body: responseBody })] })
+    const expandBtn = wrapper.find('[data-testid="llm-expand-response-raw-0"]')
+    expect(expandBtn.exists()).toBe(true)
+    await expandBtn.trigger('click')
+    const layer = wrapper.find('[data-testid="llm-fullscreen-layer"]')
+    expect(layer.exists()).toBe(true)
+    expect(layer.attributes('data-variant')).toBe('text')
+    expect(layer.text()).toContain('响应原始 JSON')
+    const pre = wrapper.find('[data-testid="llm-fullscreen-text"]')
+    expect(pre.exists()).toBe(true)
+    expect(pre.text()).toBe(JSON.stringify(responseBody, null, 2))
+    await wrapper.find('[data-testid="llm-fullscreen-copy"]').trigger('click')
+    await flushPromises()
+    expect(clipboardWrite).toHaveBeenLastCalledWith(JSON.stringify(responseBody, null, 2))
+    expect(wrapper.find('[data-testid="llm-fullscreen-copy"]').text()).toBe('已复制')
+    await wrapper.find('[data-testid="llm-expand-close"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('live 模式下全屏层内容随 requests 同步更新', async () => {
+    const wrapper = mountDialog({
+      live: true,
+      requests: [request({ status: 'running', response_body: { content: '第一段' } })],
+    })
+    const response = wrapper.find('[data-testid="llm-request-response-0"]')
+    expect(response.attributes('open')).toBeDefined()
+    await wrapper.find('[data-testid="llm-expand-response-content-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-text"]').text()).toBe('第一段')
+    // 打开全屏不会改动下层卡片的折叠状态
+    expect(wrapper.find('[data-testid="llm-request-response-0"]').attributes('open')).toBeDefined()
+    expect(wrapper.find('[data-testid="llm-request-response-raw-0"]').attributes('open')).toBeUndefined()
+    await wrapper.setProps({
+      requests: [
+        request({
+          status: 'success',
+          response_body: { content: '第一段，补充完成', finish_reason: 'stop', model: 'gpt-test' },
+        }),
+      ],
+    })
+    expect(wrapper.find('[data-testid="llm-fullscreen-text"]').text()).toBe('第一段，补充完成')
+    wrapper.unmount()
+  })
+
+  it('请求体全屏查看展示格式化 JSON 文本', async () => {
+    const body = { model: 'gpt-test', messages: [{ role: 'user', content: '看请求体' }] }
+    const wrapper = mountDialog({ requests: [request({ request_body: body })] })
+    await wrapper.find('[data-testid="llm-expand-request-body-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-text"]').text()).toBe(JSON.stringify(body, null, 2))
+    await wrapper.find('[data-testid="llm-expand-close"]').trigger('click')
+    expect(wrapper.find('[data-testid="llm-fullscreen-layer"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })
