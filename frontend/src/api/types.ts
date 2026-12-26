@@ -1454,6 +1454,8 @@ export interface Subagent {
   title: string
   objective: string
   mode: SubagentMode | string
+  /** 是否由协调者授权写权限（true=可写，false=只读研究助手） */
+  writable?: boolean
   status: SubagentStatus | string
   summary: string
   error: string

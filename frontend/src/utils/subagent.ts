@@ -33,6 +33,16 @@ export function subagentModeLabel(mode?: string | null): string {
   return m
 }
 
+/** 权限中文标签：协调者授权可写 → 可写，否则 只读 */
+export function subagentPermissionLabel(writable?: boolean | null): string {
+  return writable === true ? '可写' : '只读'
+}
+
+/** 权限标签样式类（可写 / 只读） */
+export function subagentPermissionClass(writable?: boolean | null): string {
+  return writable === true ? 'subagent-perm-writable' : 'subagent-perm-readonly'
+}
+
 /** 运行中 / 已中断视为活跃（仍需轮询刷新） */
 export function isSubagentActiveStatus(status?: string | null): boolean {
   const s = String(status ?? '').trim()

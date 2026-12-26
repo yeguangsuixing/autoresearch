@@ -3375,6 +3375,8 @@ function openSubagent(id: number | null | undefined) {
 .subagent-list-title { color: #1c2f4a; font-size: 13px; overflow-wrap: anywhere; }
 .subagent-list-tag { display: inline-flex; align-items: center; padding: 0 8px; border-radius: 999px; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; font-size: 11px; line-height: 1.7; white-space: nowrap; }
 .subagent-list-mode { border-color: #d6c9fb; background: #f1ecff; color: #5738b8; }
+.subagent-list-tag.subagent-perm-readonly { border-color: #d9e2ee; background: #eef2f8; color: #52657d; }
+.subagent-list-tag.subagent-perm-writable { border-color: #f0c98a; background: #fff3d6; color: #8a5a00; }
 .subagent-list-tag.subagent-status-running { border-color: #c9dcff; background: #e3edff; color: #2455cc; }
 .subagent-list-tag.subagent-status-interrupted { border-color: #f0d49a; background: #fff3d6; color: #8a5a00; }
 .subagent-list-tag.subagent-status-done { border-color: #bfe8d8; background: #e3f6ec; color: #0b7a58; }

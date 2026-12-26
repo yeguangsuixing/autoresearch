@@ -122,6 +122,8 @@ describe('SubagentDialog 加载 / 失败 / 空态', () => {
     expect(wrapper.find('[data-testid="subagent-loading"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="subagent-title"]').text()).toBe('调研数据清洗')
     expect(wrapper.find('[data-testid="subagent-mode"]').text()).toBe('后台')
+    expect(wrapper.find('[data-testid="subagent-permission"]').text()).toBe('只读')
+    expect(wrapper.find('[data-testid="subagent-permission"]').classes()).toContain('subagent-perm-readonly')
     expect(wrapper.find('[data-testid="subagent-status"]').text()).toBe('运行中')
     expect(wrapper.find('[data-testid="subagent-status"]').classes()).toContain('subagent-status-running')
     expect(wrapper.find('[data-testid="subagent-objective"]').text()).toContain('检查数据集中异常样本并给出处理建议')
@@ -134,6 +136,17 @@ describe('SubagentDialog 加载 / 失败 / 空态', () => {
     const urls = vi.mocked(api.get).mock.calls.map((c) => c[0])
     expect(urls).toContain('/goals/4/subagents/9')
     expect(urls).toContain('/goals/4/subagents/9/events?after_seq=0')
+  })
+
+  it('协调者授权可写时权限标签显示可写并带可写样式', async () => {
+    const detail = makeSubagent({ id: 9, status: 'running', summary: '', finished_at: null, writable: true })
+    mockDetail(detail, eventsRes([ev(1, 'user', { text: '请调研' })], 'running'))
+    const wrapper = mountDialog()
+    await flushPromises()
+    const tag = wrapper.find('[data-testid="subagent-permission"]')
+    expect(tag.text()).toBe('可写')
+    expect(tag.classes()).toContain('subagent-perm-writable')
+    expect(tag.attributes('title')).toContain('授权写权限')
   })
 
   it('加载失败显示错误与重新加载按钮，点击后重新请求并成功渲染', async () => {

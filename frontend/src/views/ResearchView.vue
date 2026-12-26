@@ -1031,6 +1031,7 @@
               <b class="subagent-list-id">#{{ s.id }}</b>
               <span class="subagent-list-title" data-testid="goal-subagent-title">{{ subagentDisplayTitle(s) }}</span>
               <span v-if="subagentModeLabel(s.mode)" class="subagent-list-tag subagent-list-mode" data-testid="goal-subagent-mode">{{ subagentModeLabel(s.mode) }}</span>
+              <span class="subagent-list-tag" :class="subagentPermissionClass(s.writable)" data-testid="goal-subagent-permission">{{ subagentPermissionLabel(s.writable) }}</span>
               <span class="subagent-list-tag" :class="subagentStatusClass(s.status)" data-testid="goal-subagent-status">{{ subagentStatusLabel(s.status) }}</span>
             </span>
             <span class="subagent-list-meta">
@@ -1213,6 +1214,8 @@ import {
   sortSubagents,
   subagentDisplayTitle,
   subagentModeLabel,
+  subagentPermissionClass,
+  subagentPermissionLabel,
   subagentStatusClass,
   subagentStatusLabel,
 } from '../utils/subagent'

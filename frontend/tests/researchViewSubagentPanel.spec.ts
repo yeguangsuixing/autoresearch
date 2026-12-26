@@ -214,6 +214,8 @@ describe('ResearchView 目标详情页子 Agent 列表面板', () => {
     expect(items[0].text()).toContain('#12')
     expect(items[0].text()).toContain('运行中的任务')
     expect(items[0].find('[data-testid="goal-subagent-mode"]').text()).toBe('后台')
+    expect(items[0].find('[data-testid="goal-subagent-permission"]').text()).toBe('只读')
+    expect(items[0].find('[data-testid="goal-subagent-permission"]').classes()).toContain('subagent-perm-readonly')
     expect(items[0].find('[data-testid="goal-subagent-status"]').text()).toBe('运行中')
     expect(items[0].find('[data-testid="goal-subagent-status"]').classes()).toContain('subagent-status-running')
     expect(items[0].find('[data-testid="goal-subagent-events"]').text()).toContain('7 条事件')

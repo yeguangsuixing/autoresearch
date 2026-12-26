@@ -11,6 +11,7 @@
         <div class="row subagent-meta">
           <b class="subagent-title" data-testid="subagent-title">{{ headTitle }}</b>
           <span v-if="modeText" class="subagent-tag subagent-mode" data-testid="subagent-mode">{{ modeText }}</span>
+          <span class="subagent-tag" :class="permissionClass" data-testid="subagent-permission" :title="permissionTitle">{{ permissionText }}</span>
           <span class="subagent-tag" :class="statusClass" data-testid="subagent-status">{{ statusLabel }}</span>
           <small v-if="createdText" class="muted" data-testid="subagent-created">创建 {{ createdText }}</small>
           <small v-if="finishedText" class="muted" data-testid="subagent-finished">结束 {{ finishedText }}</small>
@@ -290,7 +291,7 @@ import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
 import { useMessageCopy } from '../utils/useMessageCopy'
 import { errText, fmtDateTime } from '../utils/format'
-import { subagentModeLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
+import { subagentModeLabel, subagentPermissionClass, subagentPermissionLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
@@ -365,6 +366,14 @@ const statusLabel = computed(() => subagentStatusLabel(statusRaw.value))
 const statusClass = computed(() => subagentStatusClass(statusRaw.value))
 
 const modeText = computed(() => subagentModeLabel(subagent.value?.mode))
+// 权限标签：默认只读，协调者 spawn_subagent 传 writable=true 授权后才显示可写
+const permissionText = computed(() => subagentPermissionLabel(subagent.value?.writable))
+const permissionClass = computed(() => subagentPermissionClass(subagent.value?.writable))
+const permissionTitle = computed(() =>
+  subagent.value?.writable === true
+    ? '协调者已授权写权限：可在训练环境允许范围内使用 write_file / edit_file / run_bash'
+    : '只读研究助手：仅可调用只读工具，不能修改文件或调用 run_bash',
+)
 
 const headTitle = computed(() => {
   const t = String(subagent.value?.title || props.title || '').trim()
@@ -527,6 +536,7 @@ function normalizeSubagent(raw: any, gid: number, sid: number): Subagent {
     title: String(r.title ?? ''),
     objective: String(r.objective ?? ''),
     mode: String(r.mode ?? ''),
+    writable: r.writable === true,
     status: String(r.status ?? ''),
     summary: String(r.summary ?? ''),
     error: String(r.error ?? ''),
@@ -1195,6 +1205,16 @@ onBeforeUnmount(() => {
   border-color: #d6c9fb;
   background: #f1ecff;
   color: #5738b8;
+}
+.subagent-perm-readonly {
+  border-color: #d9e2ee;
+  background: #eef2f8;
+  color: #52657d;
+}
+.subagent-perm-writable {
+  border-color: #f0c98a;
+  background: #fff3d6;
+  color: #8a5a00;
 }
 .subagent-status-running {
   border-color: #c9dcff;
