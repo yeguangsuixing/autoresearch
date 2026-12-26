@@ -18,7 +18,10 @@ def test_modify_draft_seed_message_has_created_at(client, h_admin1):
     project = create_project(client, h_admin1)
     r = client.post(f"/api/v1/projects/{project['id']}/modify-drafts", headers=h_admin1, json={})
     assert r.status_code == 200, r.text
-    msg = r.json()["messages"][0]
+    msgs = r.json()["messages"]
+    # 修改草稿会续接该项目历史对话（新项目创建对话的记录），最后一条是修改项目开场消息
+    assert all(m.get("created_at") for m in msgs), "修改项目对话所有开场消息都应带 created_at"
+    msg = msgs[-1]
     assert "修改项目" in msg["content"]
     assert msg["created_at"], "修改项目开场消息应带 created_at"
     assert len(msg["created_at"]) == 19

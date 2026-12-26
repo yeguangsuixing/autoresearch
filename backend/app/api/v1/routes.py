@@ -1303,7 +1303,7 @@ def list_projects(scope: str = "all", user: User = Depends(get_current_user), db
         "id": d.id, "kind": d.kind, "project_id": d.project_id, "values": d.values,
         "ready": proj_svc.draft_dto(d, None, None, None)["ready"] if d.kind == "new" else False,
     } for d in draft_rows]
-    return {"projects": [proj_svc.project_dto(db, p, user) for p in projects], "drafts": drafts}
+    return {"projects": [proj_svc.project_dto(db, p, user, with_messages=False) for p in projects], "drafts": drafts}
 
 
 @router.post("/projects/chat-drafts")

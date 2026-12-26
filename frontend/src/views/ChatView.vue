@@ -15,11 +15,16 @@
           {{ exporting ? '导出中…' : '导出 Markdown' }}
         </button>
         <button class="small danger" data-testid="chat-delete" :disabled="deleting || pageLocked" @click="deleteOpen = true">删除草稿</button>
-        <button class="link" data-testid="chat-pause-exit" @click="router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">暂存退出</button>
+        <button class="link" data-testid="chat-pause-exit" @click="isConfirmed ? openProject() : router.push(draft.kind === 'modify' && draft.project_id ? `/projects/${draft.project_id}` : '/projects')">{{ isConfirmed ? '进入项目 →' : '暂存退出' }}</button>
       </div>
     </div>
 
     <p v-if="exportError" class="failure-box" role="alert" data-testid="chat-export-error" style="margin-top: 8px">{{ exportError }}</p>
+
+    <div v-if="isConfirmed" class="confirm-success-banner" role="status" data-testid="chat-confirmed-banner">
+      <span>{{ draft.kind === 'modify' ? '项目已更新为新配置版本。' : '项目创建成功。' }}对话记录已保留，可继续查看。</span>
+      <button type="button" class="small primary" data-testid="chat-enter-project" @click="openProject">进入项目 →</button>
+    </div>
 
     <div class="chat-layout" style="margin-top: 12px">
       <section class="chat-box">
@@ -752,7 +757,7 @@
           <summary>本轮 Prompt 注入快照</summary>
           <pre class="plain" data-testid="chat-last-prompt">{{ lastPrompt }}</pre>
         </details>
-        <p v-if="pageLocked" class="confirm-locked-hint" role="status" data-testid="chat-confirm-locked-hint">
+        <p v-if="pageLocked && !isConfirmed" class="confirm-locked-hint" role="status" data-testid="chat-confirm-locked-hint">
           提交中：正在生成项目指纹并{{ draft.kind === 'modify' ? '更新项目配置版本' : '创建项目' }}，请稍候…提交期间页面已锁定，禁止对话与修改任何内容。
         </p>
         <p>
@@ -762,7 +767,7 @@
             :disabled="!draft.ready || (draft.kind === 'modify' && !draft.changed) || pageLocked"
             @click="confirm"
           >
-            {{ pageLocked ? '提交中…' : draft.kind === 'modify' ? '确认修改（生成新配置版本）' : '确认创建项目' }}
+            {{ isConfirmed ? '已确认' : pageLocked ? '提交中…' : draft.kind === 'modify' ? '确认修改（生成新配置版本）' : '确认创建项目' }}
           </button>
         </p>
         <p v-if="contractWarning" class="contract-warning" data-testid="chat-contract-warning">{{ contractWarning }}</p>
@@ -987,8 +992,11 @@ const error = ref('')
 const input = ref('')
 const sending = ref(false)
 const confirming = ref(false)
-/** 提交中锁定整个草稿页：本地确认/轮询中，或后端草稿处于 confirming 状态 */
-const pageLocked = computed(() => confirming.value || draft.value?.status === 'confirming' || draft.value?.confirming === true)
+const confirmedProjectId = ref<number | null>(null)
+/** 草稿已确认完成：只读保留对话，可进入项目页 */
+const isConfirmed = computed(() => draft.value?.status === 'confirmed')
+/** 提交中或已确认锁定整个草稿页：本地确认/轮询中、后端 confirming，或已确认 */
+const pageLocked = computed(() => confirming.value || isConfirmed.value || draft.value?.status === 'confirming' || draft.value?.confirming === true)
 // 桌面端：生成中向主进程上报，用于阻止系统睡眠/托盘显示生成状态
 const runningKey = computed(() => `draft:${String(route.params.draftId || 'current')}`)
 watch(sending, (v) => ui?.setRunningChat(runningKey.value, v), { immediate: true })
@@ -2063,12 +2071,19 @@ async function load() {
     // 后端异步确认：刷新/重开页面时若草稿仍在确认中，恢复锁定并自动轮询
     if (draft.value?.status === 'confirming' || draft.value?.confirming === true) {
       confirming.value = true
+      confirmedProjectId.value = null
       startConfirmPolling(draft.value.id, draft.value.kind)
     } else {
       // 停止可能残留的轮询（例如切换草稿路由）
       stopConfirmPolling()
       confirming.value = false
-      if (draft.value?.confirm_error) error.value = String(draft.value.confirm_error)
+      if (isConfirmed.value) {
+        const pid = Number(draft.value?.confirm_project_id ?? draft.value?.project_id ?? 0)
+        confirmedProjectId.value = pid > 0 ? pid : null
+      } else {
+        confirmedProjectId.value = null
+        if (draft.value?.confirm_error) error.value = String(draft.value.confirm_error)
+      }
     }
     if (draft.value?.generating && !sending.value) {
       // 刷新/重开页面时后台仍在生成：重新接入 SSE 流以继续显示实时进度
@@ -2655,12 +2670,20 @@ function successText(kind: string): string {
   return kind === 'modify' ? '项目已更新为新配置版本' : '项目创建成功'
 }
 
-/** 确认成功：停止轮询、解锁并跳转到项目页 */
+/** 确认成功：停止轮询，留在当前对话页并展示已确认状态（对话记录保留） */
 function finishConfirmSuccess(projectId: number, kind: string) {
   stopConfirmPolling()
   confirming.value = false
+  confirmedProjectId.value = projectId > 0 ? projectId : null
+  if (draft.value && projectId > 0) {
+    draft.value = { ...draft.value, status: 'confirmed', confirming: false, confirm_project_id: projectId }
+  }
   ElMessage.success(successText(kind))
-  void router.push(`/projects/${projectId}`)
+}
+
+function openProject() {
+  const pid = confirmedProjectId.value ?? Number(draft.value?.confirm_project_id ?? draft.value?.project_id ?? 0)
+  void router.push(pid > 0 ? `/projects/${pid}` : '/projects')
 }
 
 /** 确认失败 / 超时 / 查询失败：解锁界面、展示错误并停止轮询 */
@@ -3075,6 +3098,20 @@ onBeforeUnmount(() => {
 .chat-system-note-text { min-width: 0; overflow-wrap: anywhere; }
 .chat-confirm-btn {
   width: 100%;
+}
+.confirm-success-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid #b7e0c0;
+  border-radius: 10px;
+  background: #f0faf2;
+  color: #1f6b38;
+  font-size: 13px;
 }
 .confirm-locked-hint {
   margin: 6px 0 8px;
