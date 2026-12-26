@@ -31,7 +31,9 @@
           </button>
         </h1>
         <div v-if="goal.archived" class="side-warn" style="margin: 4px 0" data-testid="goal-archived">该目标已归档：实验、报告与知识库只读保留</div>
-        <small class="muted">{{ goal.desc }}　·　{{ bestSummary }}　·　测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}</small>
+        <small class="muted" data-testid="goal-subtitle">
+          <template v-if="goal.desc">{{ goal.desc }}　·　</template>测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}
+        </small>
       </div>
       <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
@@ -1788,12 +1790,6 @@ const hasBaseline = computed(() => !allMetricsBlank(baseline.value))
 
 /** 当前最佳是否已有任何实测值（全 null 表示尚无基线实验） */
 const hasBest = computed(() => !allMetricsBlank(goal.value?.best))
-
-/** 顶部副标题：没有任何最佳值时不再显示「基线」模板文案 */
-const bestSummary = computed(() => {
-  if (!hasBest.value) return '尚无基线实验'
-  return goal.value?.top ? '最佳方案 EXP-' + goal.value.top : '基线'
-})
 
 /** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器 */
 const canAdjustSlots = computed(() => {
