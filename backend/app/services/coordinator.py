@@ -1029,7 +1029,6 @@ def _build_context(
             "时间": strategy.get("created_at") or "",
             "项目摘要": strategy.get("summary") or "",
             "项目诊断": strategy.get("diagnosis") or "",
-            "跨实验假设": strategy.get("hypotheses") or [],
             "本目标现状": goal_strategy.get("assessment") or "",
             "下一阶段聚焦": goal_strategy.get("focus") or "",
             "候选方向": [
@@ -1062,12 +1061,13 @@ def _build_context(
             "更新时间": local_str(plan_run.created_at) or "",
             "模型": plan_run.model or "",
             "摘要": str(res.get("summary") or ""),
-            "假设": res.get("hypotheses") or [],
             "候选方向": [
                 {
                     "标题": i.get("title"),
                     "方向": i.get("direction") or "",
                     "改动": clip_text(str(i.get("change") or ""), 120),
+                    # idea.hypothesis 是假设账本 code（如 H2）或空串；假设内容以 hypotheses_overview 账本为准
+                    "假设": clip_text(str(i.get("hypothesis") or ""), 40),
                 }
                 for i in (res.get("ideas") or []) if isinstance(i, dict)
             ][:8],
@@ -1259,7 +1259,8 @@ def _build_context(
         "本目标计划": plan_ctx,
         "本目标计划说明": (
             "本目标计划由协调者自己维护：可用 write_plan 写入/更新、read_plan 读取；"
-            "它与只读的研究战略相互独立，无计划时为空。"
+            "它与只读的研究战略相互独立，无计划时为空。计划只含摘要、候选方向（idea.hypothesis 可填假设账本 code）与下一步，"
+            "不写假设自由文本；假设与结论以 hypotheses_overview 假设账本为准。"
         ),
         "hypotheses_overview": coordinator_tools.compact_hypotheses_text(db, goal),
         "假设账本说明": (
