@@ -2379,7 +2379,7 @@ def _ref_primary_text(goal: Goal, parent_vals, i: int = 0) -> str:
 
 
 def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
-    """有 trace 时报告第四部分：只给改动概况与审阅入口；命令明细在执行者 Agent 记录中查看，不重复列在报告里。"""
+    """有 trace 时报告第四部分：只给改动概况与审阅入口；命令明细在实验运维弹窗查看，不重复列在报告里。"""
     blocks: list[dict] = [{
         "type": "p",
         "text": (
@@ -2395,7 +2395,7 @@ def _actual_plan_blocks(changes: dict, *, where: str, sl) -> list[dict]:
         parts.append(f"{len(failed)} 项失败")
     if commands:
         parts.append(f"执行 {len(commands)} 条命令")
-    hint = "，命令明细见执行者 Agent 记录" if commands else ""
+    hint = "，命令明细见实验运维面板" if commands else ""
     blocks.append({
         "type": "p",
         "text": "；".join(parts) + hint + "。具体改动与 diff 不在此展开，点击「展开变更审阅」查看逐文件内容。",
@@ -2948,32 +2948,17 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
 
     if changes.get("available"):
         plan_blocks = _actual_plan_blocks(changes, where="远端独立", sl=sl)
-        plan_blocks.append({"type": "kv", "title": "关键执行参数", "rows": param_rows})
-        if exp.workspace:
-            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
-        if changes.get("summary"):
-            plan_blocks.append({"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": changes["summary"]})
     else:
-        if exp.workspace_note:
-            plan_blocks = [
-                {"type": "p", "text": "该实验未保存工具级改动明细，以下为执行者 Agent 的改动记录。"},
-                {"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
-                {"type": "kv", "title": "关键执行参数", "rows": param_rows},
-            ]
-        else:
-            plan_blocks = [
-                {"type": "p", "text": "该实验未记录到执行者 Agent 的工具调用与改动明细（可能未启用 Agent 或早于记录功能）。"},
-                {"type": "kv", "title": "关键执行参数", "rows": param_rows},
-            ]
-        if exp.workspace:
-            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
+        plan_blocks = []
+    plan_blocks.append({"type": "kv", "title": "关键执行参数", "rows": param_rows})
+    if exp.workspace:
+        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
     from app.services.agent import latest_experiment_report
     response = latest_experiment_report(db, goal.id, exp.serial) if db is not None and not live else None
     summary = (response or {}).get("implementation_summary")
     if not summary:
         summary = "实验进行中，等待执行者回报。" if live else "未记录独立方案总结，以下为执行记录。"
     plan_blocks.insert(0, {"type": "p", "text": f"执行者 Agent 方案总结：{summary}"})
-    plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
 
     exit_text = str(exp.remote_exit) if exp.remote_exit is not None else ("—（运行中）" if live else "—")
@@ -3330,19 +3315,8 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     changes = experiment_trace.actual_changes(db, exp)
     if changes.get("available"):
         plan_blocks = _actual_plan_blocks(changes, where="本地", sl=sl)
-        plan_blocks.append(sim_param_kv)
-        if exp.workspace:
-            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
-        if changes.get("summary"):
-            plan_blocks.append({"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": changes["summary"]})
     elif exp.workspace_note:
-        plan_blocks = [
-            {"type": "p", "text": "该实验未保存工具级改动明细，以下为执行者 Agent 的改动记录。"},
-            {"type": "prompt", "title": "执行者 Agent 在工作目录中的改动记录", "text": exp.workspace_note},
-            sim_param_kv,
-        ]
-        if exp.workspace:
-            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
+        plan_blocks = []
     else:
         plan_blocks = [
             {
@@ -3354,11 +3328,10 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             },
             {"type": "list", "items": d["changes"]},
             {"type": "diff", "lines": d["diff"]},
-            sim_param_kv,
         ]
-        if exp.workspace:
-            plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
-    plan_blocks.append({"type": "prompt", "title": "派发任务书 Prompt 快照", "text": exp.prompt_snapshot})
+    plan_blocks.append(sim_param_kv)
+    if exp.workspace:
+        plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
     sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [
         {"type": "kv", "rows": run["rows"]},

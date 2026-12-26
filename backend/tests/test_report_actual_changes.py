@@ -106,18 +106,16 @@ def test_report_plan_uses_actual_tool_changes(client, h_admin1, app):
     # 命令列表不再出现在报告里（避免与执行者 Agent 记录重复），只保留数量与去向提示
     assert not any(b["type"] == "log" for b in blocks)
     assert "执行 2 条命令" in summary_p["text"]
-    assert "命令明细见执行者 Agent 记录" in summary_p["text"]
+    assert "命令明细见实验运维面板" in summary_p["text"]
     assert "python -m py_compile" not in text
     assert "ls missing_dir" not in text
-    # workspace_note / 会话总结仍以 prompt block 出现
-    prompt = next(b for b in blocks if b["type"] == "prompt" and b["title"] == SUMMARY_TITLE)
-    assert prompt["text"] == "已修改 config.yaml 并新建 orbit_metrics.py。"
+    # 改动记录与任务书快照不再出现在报告第四部分（可在实验运维弹窗查看）
+    assert not any(b["type"] == "prompt" for b in blocks)
+    assert "已修改 config.yaml 并新建 orbit_metrics.py。" not in text
     # 不含 DIRS 模板文案
     assert "warmup_epochs" not in text
     assert TEMPLATE["changes"][0] not in text
     assert "scheduler：StepLR → CosineAnnealingLR" not in text
-    # 任务书快照保留
-    assert any(b["type"] == "prompt" and b["title"] == "派发任务书 Prompt 快照" for b in blocks)
 
 
 def test_actual_changes_aggregates_truncates_and_limits(app, client, h_admin1):
@@ -175,9 +173,9 @@ def test_report_without_trace_uses_workspace_note_only(client, h_admin1, app):
         _goal_id, exp_id = _make_exp(app, client, h_admin1, env_id=env_id, workspace_note=note)
         blocks = _plan_blocks(client, h_admin1, exp_id)
         text = _plan_text(blocks)
-        assert any(b["type"] == "p" and "未保存工具级改动明细" in b["text"] for b in blocks)
-        prompt = next(b for b in blocks if b["type"] == "prompt" and b["title"] == SUMMARY_TITLE)
-        assert prompt["text"] == note
+        # 仅有 workspace_note 时也不在报告第四部分展示改动记录（运维弹窗可看）
+        assert not any(b["type"] == "prompt" for b in blocks)
+        assert note not in text
         assert not any(b["type"] == "diff" for b in blocks)
         assert "warmup_epochs" not in text
         assert TEMPLATE["changes"][0] not in text
@@ -188,12 +186,11 @@ def test_real_report_without_trace_or_note_has_no_template(client, h_admin1, app
     _goal_id, exp_id = _make_exp(app, client, h_admin1, env_id=999999)
     blocks = _plan_blocks(client, h_admin1, exp_id)
     text = _plan_text(blocks)
-    assert any(b["type"] == "p" and "未记录到执行者 Agent 的工具调用与改动明细" in b["text"] for b in blocks)
     assert not any(b["type"] == "diff" for b in blocks)
     assert not any(b["type"] == "list" for b in blocks)
+    assert not any(b["type"] == "prompt" for b in blocks)
     assert "warmup_epochs" not in text
     assert TEMPLATE["changes"][0] not in text
-    assert any(b["type"] == "prompt" and b["title"] == "派发任务书 Prompt 快照" for b in blocks)
 
 
 # ---------------------------------------------------------------- 3) 纯模拟：保留模板并标注
