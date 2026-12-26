@@ -62,10 +62,34 @@ const md = new MarkdownIt({
   },
 })
 
+let mermaidSeq = 0
+
+/** mermaid 流程图占位块：异步渲染器（mermaidRender.ts）扫描 `.md-mermaid[data-mermaid-block]` 后替换为 SVG */
+export function renderMermaidBlock(code: string): string {
+  const id = `md-mermaid-${++mermaidSeq}`
+  const source = String(code ?? '').trim()
+  return (
+    `<div class="md-mermaid" data-mermaid-block data-mermaid-id="${id}" data-mermaid-state="pending">` +
+    '<div class="md-mermaid-head">' +
+    '<span class="md-mermaid-title"><span class="md-mermaid-dot" aria-hidden="true"></span>Mermaid 流程图</span>' +
+    '<span class="md-mermaid-actions">' +
+    '<button type="button" class="md-mermaid-btn" data-mermaid-toggle aria-expanded="false">查看源码</button>' +
+    '<button type="button" class="md-mermaid-btn" data-copy-code>复制</button>' +
+    '</span>' +
+    '</div>' +
+    '<div class="md-mermaid-body" data-mermaid-body>' +
+    '<div class="md-mermaid-loading">正在渲染流程图…</div>' +
+    '</div>' +
+    `<pre class="md-mermaid-src" data-mermaid-src>${escapeHtml(source)}</pre>` +
+    '</div>'
+  )
+}
+
 // 仅覆写围栏代码块（```lang）：没有代码块的文本输出与 markdown-it 默认完全一致
 md.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx]
   const info = token.info ? md.utils.unescapeAll(token.info).trim() : ''
+  if (normalizeCodeLang(info) === 'mermaid') return renderMermaidBlock(token.content)
   return renderCodeBlock(token.content, info)
 }
 

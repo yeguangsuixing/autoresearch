@@ -22,6 +22,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { isLongMessageHtml, LONG_MESSAGE_HEIGHT } from '../utils/messageFold'
+import { renderMermaidIn } from '../utils/mermaidRender'
 
 defineOptions({ inheritAttrs: false })
 
@@ -60,7 +61,10 @@ function measureHeight() {
 }
 
 function scheduleMeasure() {
-  nextTick(measureHeight)
+  nextTick(() => {
+    measureHeight()
+    renderMermaidIn(bubbleRef.value)
+  })
 }
 
 watch(

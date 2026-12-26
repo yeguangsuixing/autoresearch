@@ -62,7 +62,7 @@ export async function copyCodeFromClick(event: Event): Promise<boolean> {
   if (!btn) return false
   if (typeof event.stopPropagation === 'function') event.stopPropagation()
   if (typeof event.preventDefault === 'function') event.preventDefault()
-  const root = btn.closest('.md-code')
+  const root = btn.closest('.md-code') || btn.closest('.md-mermaid')
   const pre = root ? root.querySelector('pre') : null
   const text = pre ? pre.textContent || '' : ''
   const idleText = btn.dataset.copyLabel || btn.textContent || '复制'

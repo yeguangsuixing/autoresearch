@@ -14,8 +14,11 @@ import 'element-plus/theme-chalk/el-input.css'
 import App from './App.vue'
 import router from './router'
 import './styles/main.css'
+import { initMermaidBlocks } from './utils/mermaidRender'
 
 const app = createApp(App)
+// 全局扫描 v-html 内容里的 mermaid 占位块（各对话框 / 流式气泡 / 报告 / 约束描述等）
+initMermaidBlocks()
 app.use(createPinia())
 app.use(router)
 app.component('ElDialog', ElDialog)
