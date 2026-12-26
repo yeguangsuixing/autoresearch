@@ -90,6 +90,19 @@ def _jsonable(value):
         return _sanitize(value)
 
 
+def with_log_path(message: str, path, *, max_message: int = 220, max_total: int = 400) -> str:
+    """把现场日志路径附加到用户可见的错误文案末尾（总长不超过 max_total，避免被 AgentRun 截断丢路径）。"""
+    base = str(message or "").strip()
+    if not path:
+        return base[:max_total]
+    suffix = f"（现场日志：{path}）"
+    keep = max(0, min(len(base), max_message, max_total - len(suffix)))
+    if keep < len(base):
+        base = (base[: max(0, keep - 1)] + "…") if keep > 0 else ""
+    out = base + suffix
+    return out[:max_total] if len(out) > max_total else out
+
+
 def record_incident(
     surface: str,
     error: BaseException | None = None,
