@@ -1545,15 +1545,58 @@ export interface MCPTestResult {
 /** GET /me/mcp-servers 响应（兼容直接返回数组） */
 export type MCPServerListResult = { servers?: MCPServer[] } | MCPServer[]
 
+/** 内网站点类型：mediawiki = MediaWiki API；web = 普通网页搜索页 */
+export type IntranetSiteKind = 'mediawiki' | 'web'
+
+/** 内网站点鉴权类型：none = 无需鉴权 / header = Header Token / cookie = Cookie / basic = 账号密码 */
+export type IntranetSiteAuthType = 'none' | 'header' | 'cookie' | 'basic'
+
+/**
+ * 个人内网站点（内网 Wiki / 网页搜索源；凭据只保存不返回）。
+ * header_names 仅包含已保存的凭据名称（不含值），具体名称由 auth_type 决定：
+ * header -> Authorization；cookie -> Cookie；basic -> user / password；none -> 空数组。
+ */
+export interface IntranetSite {
+  id: number | string
+  name: string
+  base_url: string
+  kind: IntranetSiteKind
+  auth_type: IntranetSiteAuthType
+  /** 已保存的凭据名称（不含值） */
+  header_names: string[]
+  enabled?: boolean
+  created_at?: string | null
+}
+
+/** GET /me/web-tools 返回的内网站点摘要 */
+export interface IntranetSiteSummary {
+  id: number | string
+  name: string
+  base_url: string
+  kind?: IntranetSiteKind | string
+  auth_type?: IntranetSiteAuthType | string
+}
+
+/** GET /me/intranet-sites 响应（兼容直接返回数组） */
+export type IntranetSiteListResult = { sites?: IntranetSite[] } | IntranetSite[]
+
+/** 内网站点测试连接 / 保存前探测结果 */
+export interface IntranetSiteTestResult {
+  ok: boolean
+  message: string
+}
+
 /** 网络搜索工具状态（GET /me/web-tools，由部署环境变量配置，前端只读） */
 export interface WebToolsStatus {
   enabled: boolean
   /** 搜索引擎：searxng / tavily / brave；未配置时为空串 */
   provider: string
-  /** 已注入 Agent 的工具名，如 web_search / web_fetch */
+  /** 已注入 Agent 的工具名，如 web_search / web_fetch（配置内网站点后可能出现 intranet_search） */
   tools: string[]
   /** 未启用时的说明文案 */
   message?: string
+  /** 当前账号已配置的内网站点摘要（旧后端无此字段） */
+  intranet_sites?: IntranetSiteSummary[]
 }
 
 /** 研究假设状态：待验证 / 验证中 / 已证实 / 已证伪 / 暂不确定 / 已放弃 */

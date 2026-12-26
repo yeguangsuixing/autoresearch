@@ -12,6 +12,11 @@ import type {
   GoalHypothesis,
   GoalHypothesesResponse,
   HypothesisStatus,
+  IntranetSite,
+  IntranetSiteAuthType,
+  IntranetSiteKind,
+  IntranetSiteListResult,
+  IntranetSiteTestResult,
   LlmRequestsResult,
   MCPServer,
   MCPServerListResult,
@@ -882,6 +887,53 @@ export function testMcpServer(id: number | string): Promise<MCPTestResult> {
 
 export function probeMcpServer(payload: MCPServerPayload): Promise<MCPTestResult> {
   return api.post<MCPTestResult>('/me/mcp-servers/probe', payload)
+}
+
+/* ---------- 个人内网站点管理 API（内网 Wiki / 网页搜索源） ---------- */
+
+/** 新增 / 修改内网站点的请求体（也用于 POST /me/intranet-sites/probe） */
+export interface IntranetSitePayload {
+  name: string
+  /** 站点根地址（http/https），如 http://wiki.corp.local */
+  base_url: string
+  kind: IntranetSiteKind
+  auth_type: IntranetSiteAuthType
+  /**
+   * 凭据名值对，按 auth_type 约定：
+   * header -> [{ name: 'Authorization', value }]；cookie -> [{ name: 'Cookie', value }]；
+   * basic -> [{ name: 'user', value }, { name: 'password', value }]；none -> 不发送。
+   * 编辑时省略表示保留原值，[] 清空，旧项 value 留空串表示保留旧值（与 MCP headers 契约一致）。
+   */
+  headers?: { name: string; value: string }[]
+  enabled?: boolean
+}
+
+export async function listIntranetSites(): Promise<IntranetSite[]> {
+  const res = await api.get<IntranetSiteListResult>('/me/intranet-sites')
+  if (Array.isArray(res)) return res
+  return Array.isArray(res?.sites) ? res.sites : []
+}
+
+export function createIntranetSite(payload: IntranetSitePayload): Promise<IntranetSite> {
+  return api.post<IntranetSite>('/me/intranet-sites', payload)
+}
+
+export function updateIntranetSite(id: number | string, payload: IntranetSitePayload): Promise<IntranetSite> {
+  return api.put<IntranetSite>(`/me/intranet-sites/${encodeURIComponent(String(id))}`, payload)
+}
+
+export function deleteIntranetSite(id: number | string): Promise<{ ok?: boolean }> {
+  return api.del<{ ok?: boolean }>(`/me/intranet-sites/${encodeURIComponent(String(id))}`)
+}
+
+/** 测试已保存的内网站点（使用后端已保存的凭据） */
+export function testIntranetSite(id: number | string): Promise<IntranetSiteTestResult> {
+  return api.post<IntranetSiteTestResult>(`/me/intranet-sites/${encodeURIComponent(String(id))}/test`, {})
+}
+
+/** 保存前探测：使用表单中的地址、类型与凭据（未保存） */
+export function probeIntranetSite(payload: IntranetSitePayload): Promise<IntranetSiteTestResult> {
+  return api.post<IntranetSiteTestResult>('/me/intranet-sites/probe', payload)
 }
 
 /* ---------- 网络搜索工具状态（只读，由部署环境变量配置） ---------- */
