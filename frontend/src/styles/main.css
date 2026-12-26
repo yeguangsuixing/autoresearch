@@ -233,6 +233,7 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .legend i.best{background:#2f61dc}.legend i.top{background:#e0a21c}.legend i.same{background:#8799b2}.legend i.fail{background:#d9534f}.legend i.run{background:#19a974}.legend i.ghost{background:#d3ddea;border:1px dashed #8ea2bd;width:11px;height:11px}
 .graph-wrap{position:relative;overflow:hidden;border:1px solid #e1e8f2;border-radius:12px;background:radial-gradient(#e8eef7 1px,transparent 1px) 0 0/18px 18px,#fbfcff;touch-action:none;user-select:none}
 .graph-wrap.tall{height:62vh;min-height:420px}
+.graph-wrap.compact{height:220px;min-height:200px}
 .graph-wrap.mini{height:300px}
 .graph-wrap svg{display:block;width:100%;height:100%;cursor:grab}
 .graph-wrap svg:active{cursor:grabbing}

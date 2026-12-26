@@ -50,3 +50,29 @@ describe('GraphView', () => {
     wrapper.unmount()
   })
 })
+
+describe('GraphView 空图谱尺寸', () => {
+  const empty: GraphData = {
+    goal_id: 1, mode: 'focus', hist_count: 0, live_count: 0, ghost_count: 0, node_count: 0, hidden_count: 0,
+    nodes: [], edges: [],
+  }
+
+  it('尚无实验记录时使用紧凑高度（compact），不再占满 62vh 大区域', () => {
+    const wrapper = mount(GraphView, { props: { data: empty }, attachTo: document.body })
+    const wrap = wrapper.find('.graph-wrap')
+    expect(wrap.classes()).toContain('compact')
+    expect(wrap.classes()).not.toContain('tall')
+    expect(wrapper.find('.graph-empty').text()).toContain('尚无实验记录')
+    wrapper.unmount()
+  })
+
+  it('有实验节点后恢复 tall 高度（开始研究后图谱区域放大）', async () => {
+    const wrapper = mount(GraphView, { props: { data: empty }, attachTo: document.body })
+    expect(wrapper.find('.graph-wrap').classes()).toContain('compact')
+    await wrapper.setProps({ data })
+    const wrap = wrapper.find('.graph-wrap')
+    expect(wrap.classes()).toContain('tall')
+    expect(wrap.classes()).not.toContain('compact')
+    wrapper.unmount()
+  })
+})
