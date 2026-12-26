@@ -480,3 +480,7 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 .muted-chip{display:inline-flex;align-items:center;border-radius:999px;background:#fff2e0;color:#a25c05;padding:1px 8px;font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .notif-mute{flex:none;border:1px solid #d7e0ec;background:#fff;color:#6b7c93;border-radius:6px;padding:0 5px;font-size:11px;line-height:17px;cursor:pointer;font-family:inherit}
 .notif-mute:hover{border-color:#f0c27a;background:#fff7ea;color:#a25c05}
+/* 顶栏桌面端下载入口（网页版右上角） */
+.desktop-download{display:inline-flex;align-items:center;gap:4px;text-decoration:none;border:1px solid #c9d9f8;background:#f3f8ff;color:#2455cc;border-radius:8px;padding:5px 9px;font-size:12px;font-weight:600;white-space:nowrap;line-height:1.2}
+.desktop-download:hover{background:#e6f0ff;border-color:#a9c5f5;color:#1b47b5}
+.desktop-download-ver{font-size:10px;font-weight:500;opacity:.75;margin-left:1px}

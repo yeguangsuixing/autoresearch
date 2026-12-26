@@ -323,6 +323,18 @@
               </ul>
             </div>
           </div>
+          <a
+            v-if="desktopDownloadUrl && !isDesktopClient"
+            class="soft desktop-download"
+            :href="desktopDownloadUrl"
+            :download="desktopDownloadName"
+            data-testid="desktop-download-link"
+            :title="desktopDownloadTitle"
+          >
+            <span aria-hidden="true">⬇</span>
+            <span>桌面端</span>
+            <small v-if="desktopLatestVersion" class="desktop-download-ver">v{{ desktopLatestVersion }}</small>
+          </a>
           <small class="muted">演示身份</small>
           <el-select
             :model-value="auth.user?.id"
@@ -1517,11 +1529,34 @@ function compareSemver(a: string, b: string): number {
   return 0
 }
 
+/** 桌面端安装包下载信息（服务端 /api/v1/meta/build 的 desktop 策略），供网页版右上角下载入口使用 */
+const desktopDownloadUrl = ref('')
+const desktopLatestVersion = ref('')
+const isDesktopClient = computed(() => Boolean((window as any).__ORBIT_DESKTOP__))
+const desktopDownloadName = computed(() => {
+  const url = desktopDownloadUrl.value
+  if (!url) return 'Orbit-Setup.exe'
+  try {
+    const last = new URL(url, window.location.origin).pathname.split('/').pop() || ''
+    return decodeURIComponent(last) || 'Orbit-Setup.exe'
+  } catch {
+    return 'Orbit-Setup.exe'
+  }
+})
+const desktopDownloadTitle = computed(() =>
+  desktopLatestVersion.value ? `下载 Orbit 桌面端 v${desktopLatestVersion.value} 安装包` : '下载 Orbit 桌面端安装包',
+)
+
 async function checkBuild() {
   try {
     const res = await fetch(getApiBase() + '/api/v1/meta/build', { cache: 'no-store' })
     if (!res.ok) return
     const data = await res.json()
+    const policy = data?.desktop && typeof data.desktop === 'object' ? data.desktop : null
+    if (policy) {
+      desktopDownloadUrl.value = String(policy.download_url || '')
+      desktopLatestVersion.value = String(policy.latest_version || '')
+    }
     const id = String(data.build || '')
     if (!id || id === 'unknown') return
     applyDesktopPolicy(data)
