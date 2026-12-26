@@ -135,7 +135,7 @@ def test_wake_word_project_goal_conditions(session, base_url):
     assert proj["tests"][4][0] == wake_b and _test_kind(proj["tests"][4]) == "wake", proj["tests"][4]
     _shot(session, "wake-goal-project-tests.png", full_page=True)
 
-    # 3) 新建目标：统一目标要求区（默认 1 条整体要求 + 按测试集要求）
+    # 3) 新建目标：统一目标要求区（唤醒项目不再提供整体指标，默认 1 条按测试集条件）
     session.tid("project-new-goal").click()
     session.wait_for(session.tid("target-name"))
     assert "模拟模式" in session.tid("target-env-info").inner_text()
@@ -145,18 +145,26 @@ def test_wake_word_project_goal_conditions(session, base_url):
     assert session.tid("req-value-0").count() == 1
     assert session.tid("req-value-1").count() == 0
     overall_values = _option_values(session, "req-type-0")
-    assert "overall:0" in overall_values and "overall:1" in overall_values, f"缺少整体指标：{overall_values}"
-    assert "overall:2" not in overall_values, f"唤醒项目不应出现第 3 个整体指标：{overall_values}"
+    assert all(not v.startswith("overall:") for v in overall_values), f"唤醒项目不应出现整体指标：{overall_values}"
+    assert "wake_rate|avg" in overall_values, f"缺少按测试集条件：{overall_values}"
+    # 默认行即平均唤醒率（多唤醒测试集），默认已勾选全部唤醒测试集
+    assert session.tid(f"req-tests-0-{wake_a}").count() == 1
+    assert session.tid(f"req-tests-0-{wake_b}").count() == 1
+    assert session.tid(f"req-tests-0-{false_wake_x}").count() == 0
+    assert "整体指标" not in session.tid("target-tests-note").inner_text()
     session.tid("target-name").fill(goal_name)
-    session.tid("req-value-0").fill("96")
 
-    # 条件 0：单个唤醒测试集的唤醒率 ≥ 95%（默认新增按测试集要求即为 single）
+    # 条件 0：默认行改为单个唤醒测试集的唤醒率 ≥ 95%
+    session.tid("req-type-0").select_option("wake_rate|single")
+    session.tid("req-test-0").select_option(wake_a)
+    session.tid("req-value-0").fill("95")
+    session.wait_tid_text("req-preview-0", f"{wake_a} 唤醒率 ≥ 95%")
+
+    # 条件 1：多个唤醒测试集的平均唤醒率 ≥ 93%
     session.tid("target-add-req").click()
     session.wait_for(session.tid("req-type-1"))
     type_values = _option_values(session, "req-type-1")
     for expected in (
-        "overall:0",
-        "overall:1",
         "wake_rate|single",
         "wake_rate|avg",
         "false_wake_count|single",
@@ -169,33 +177,26 @@ def test_wake_word_project_goal_conditions(session, base_url):
     assert wake_b in test_values, f"单个唤醒测试集下拉缺少 {wake_b}：{test_values}"
     assert false_wake_x not in test_values, f"唤醒测试集下拉不应包含误唤醒测试集：{test_values}"
     assert normal_set not in test_values, f"唤醒测试集下拉不应包含普通测试集：{test_values}"
-    session.tid("req-test-1").select_option(wake_a)
-    session.tid("req-value-1").fill("95")
-    session.wait_tid_text("req-preview-1", f"{wake_a} 唤醒率 ≥ 95%")
-
-    # 条件 1：多个唤醒测试集的平均唤醒率 ≥ 93%
-    session.tid("target-add-req").click()
-    session.wait_for(session.tid("req-type-2"))
-    session.tid("req-type-2").select_option("wake_rate|avg")
-    assert session.tid(f"req-tests-2-{wake_a}").count() == 1
-    assert session.tid(f"req-tests-2-{wake_b}").count() == 1
-    assert session.tid(f"req-tests-2-{false_wake_x}").count() == 0
-    session.tid(f"req-tests-2-{wake_a}").check()
-    session.tid(f"req-tests-2-{wake_b}").check()
-    session.tid("req-value-2").fill("93")
-    _wait_tid_contains(session, "req-preview-2", "平均唤醒率")
-    assert "93%" in session.tid("req-preview-2").inner_text()
+    session.tid("req-type-1").select_option("wake_rate|avg")
+    assert session.tid(f"req-tests-1-{wake_a}").count() == 1
+    assert session.tid(f"req-tests-1-{wake_b}").count() == 1
+    assert session.tid(f"req-tests-1-{false_wake_x}").count() == 0
+    session.tid(f"req-tests-1-{wake_a}").check()
+    session.tid(f"req-tests-1-{wake_b}").check()
+    session.tid("req-value-1").fill("93")
+    _wait_tid_contains(session, "req-preview-1", "平均唤醒率")
+    assert "93%" in session.tid("req-preview-1").inner_text()
 
     # 条件 2：误唤醒测试集的误唤醒总次数 ≤ 8
     session.tid("target-add-req").click()
-    session.wait_for(session.tid("req-type-3"))
-    session.tid("req-type-3").select_option("false_wake_count|sum")
-    assert session.tid(f"req-tests-3-{false_wake_x}").count() == 1
-    assert session.tid(f"req-tests-3-{wake_a}").count() == 0
-    session.tid(f"req-tests-3-{false_wake_x}").check()
-    session.tid("req-value-3").fill("8")
-    _wait_tid_contains(session, "req-preview-3", "总误唤醒次数")
-    assert "8" in session.tid("req-preview-3").inner_text()
+    session.wait_for(session.tid("req-type-2"))
+    session.tid("req-type-2").select_option("false_wake_count|sum")
+    assert session.tid(f"req-tests-2-{false_wake_x}").count() == 1
+    assert session.tid(f"req-tests-2-{wake_a}").count() == 0
+    session.tid(f"req-tests-2-{false_wake_x}").check()
+    session.tid("req-value-2").fill("8")
+    _wait_tid_contains(session, "req-preview-2", "总误唤醒次数")
+    assert "8" in session.tid("req-preview-2").inner_text()
 
     assert session.tid("target-error").count() == 0
     _shot(session, "wake-goal-target-dialog.png", full_page=True)
@@ -227,7 +228,7 @@ def test_wake_word_project_goal_conditions(session, base_url):
     # API 校验目标条件与自动并入的测试集
     goal = _get_goal_api(base_url, goal_id)
     assert len(goal.get("target") or []) == 2
-    assert float(goal["target"][0]) == 96 and goal["target"][1] is None, goal.get("target")
+    assert goal["target"][0] is None and goal["target"][1] is None, goal.get("target")
     conds = goal.get("conditions") or []
     assert len(conds) == 3, conds
     by_scope = {(c.get("metric"), c.get("scope")): c for c in conds}

@@ -69,7 +69,7 @@
       <hr />
       <p><b>参与评测的独立测试集（至少一项）</b></p>
       <p class="muted" data-testid="target-tests-note" style="margin: 2px 0 6px">
-        整体指标按这里勾选的独立测试集计算；按测试集条件会自动勾选对应测试集。
+        {{ isWakeTask ? '所选独立测试集参与评测；按测试集条件会自动勾选对应测试集。' : '整体指标按这里勾选的独立测试集计算；按测试集条件会自动勾选对应测试集。' }}
       </p>
       <div class="row" style="flex-wrap: wrap">
         <label v-for="(t, i) in project.tests" :key="t[0]" style="margin: 2px 10px 2px 0">
@@ -237,6 +237,8 @@ const metricIndices = computed<number[]>(() => {
   return Array.from({ length: n }, (_, i) => i)
 })
 const hasWakeTests = computed(() => (props.project?.tests || []).some((t) => testKind(t) === 'wake' || testKind(t) === 'false_wake'))
+/** 语音唤醒项目：整体唤醒率 / 整体误唤醒次数已由多个唤醒 / 误唤醒测试集的条件覆盖 */
+const isWakeTask = computed(() => String(props.project?.task_type || '') === 'wake_word')
 
 const ro = computed<ResourceOptions | null>(() => props.project?.resource_options || null)
 const isSsh = computed(() => ro.value?.mode === 'ssh')
@@ -339,10 +341,14 @@ function metricDir(i: number): 'ge' | 'le' | '' {
 function dirSymbol(dir: 'ge' | 'le' | ''): string {
   return dir === 'le' ? '≤' : dir === 'ge' ? '≥' : '—'
 }
-/** 统一要求类型选项：先所有整体指标，再按指标追加 single/avg/sum */
+/** 统一要求类型选项：先整体指标（语音唤醒新建时不再提供），再按指标追加 single/avg/sum */
 const reqTypeOptions = computed(() => {
   const out: { key: string; label: string }[] = []
+  const prevTarget = Array.isArray(props.previousGoal?.target) ? props.previousGoal!.target : []
   for (const i of metricIndices.value) {
+    // 语音唤醒：多个唤醒 / 误唤醒测试集的条件已覆盖整体指标，新建目标不再提供「整体」选项；
+    // 修订旧目标时仅在旧目标确有该整体目标值时保留回填项，避免修订时丢失已有目标值。
+    if (isWakeTask.value && (prevTarget[i] === null || prevTarget[i] === undefined)) continue
     out.push({ key: `overall:${i}`, label: `整体 · ${metricLabel(i)}` })
   }
   for (const i of metricIndices.value) {
@@ -486,7 +492,18 @@ function initRequirements(prev: PreviousGoal | null | undefined) {
   requirements.value = []
   const opts = reqTypeOptions.value
   if (!prev) {
-    // 新建目标：只添加一条空值的整体要求，不再预填任何写死的“典型目标值”
+    // 新建目标：不预填任何写死的“典型目标值”
+    if (isWakeTask.value) {
+      // 语音唤醒：默认添加一条按测试集条件「多个唤醒测试集的平均唤醒率」，并勾选全部唤醒测试集
+      const cond = opts.find((o) => o.key === 'wake_rate|avg') || opts.find((o) => o.key.includes('|')) || opts[0]
+      if (cond) {
+        const tests = cond.key.startsWith('wake_rate|')
+          ? (props.project?.tests || []).filter((t) => testKind(t) === 'wake').map((t) => String(t[0]))
+          : []
+        requirements.value.push({ key: cond.key, tests, value: '' })
+      }
+      return
+    }
     const first = metricIndices.value[0]
     if (first !== undefined && opts.some((o) => o.key === `overall:${first}`)) {
       requirements.value.push({ key: `overall:${first}`, tests: [], value: '' })
