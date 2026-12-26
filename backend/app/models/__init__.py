@@ -621,6 +621,49 @@ class GoalChatMessage(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class CoordinatorBypassThread(Base):
+    """协调者旁路提问会话：锚定主对话某条消息，以截至该条（含）的主对话快照作为只读上下文。
+
+    与主对话完全隔离：不写入 goal_chat_messages / chat_turns / agent_runs，
+    不进入主对话上下文统计、压缩、导出、续跑与后续主对话请求。
+    """
+
+    __tablename__ = "coordinator_bypass_threads"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False, index=True)
+    session_id = Column(Integer, ForeignKey("goal_chat_sessions.id"), nullable=False, index=True)
+    anchor_message_id = Column(Integer, ForeignKey("goal_chat_messages.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # 创建时固化的锚点前缀快照 [{id, role, content, created_at}]，后续旁路轮次复用同一快照
+    prefix_snapshot = Column(JSON, nullable=False, default=list)
+    anchor_preview = Column(String(300), nullable=False, default="")
+    anchor_role = Column(String(20), nullable=False, default="")
+    anchor_created_at = Column(DateTime, nullable=True)
+    context_message_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class CoordinatorBypassMessage(Base):
+    """旁路提问会话内的消息（独立于主对话，仅旁路自身使用）。"""
+
+    __tablename__ = "coordinator_bypass_messages"
+    id = Column(Integer, primary_key=True)
+    thread_id = Column(Integer, ForeignKey("coordinator_bypass_threads.id"), nullable=False, index=True)
+    role = Column(String(20), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False, default="")
+    reasoning = Column(Text, nullable=False, default="")
+    segments = Column(JSON, nullable=True)
+    # user: queued | running | sent | cancelled；assistant: done | stopped | error
+    status = Column(String(20), nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    context_tokens = Column(Integer, nullable=True)
+    context_truncated = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=utcnow)
+    finished_at = Column(DateTime, nullable=True)
+
+
 class ProjectDirectorMessage(Base):
     """用户与项目级模型训练专家的对话记录（按项目保存，上下文为项目全部目标与最新战略）。"""
 

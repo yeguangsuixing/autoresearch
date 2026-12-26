@@ -461,6 +461,15 @@
                 title="编辑这条消息并重新发送"
                 @click="startEditMessage(item.msg)"
               >✎</button>
+              <button
+                v-if="item.msg.id !== null && item.msg.id !== undefined && !msgPending(item.msg)"
+                type="button"
+                class="msg-action-btn msg-bypass-btn"
+                data-testid="goal-chat-bypass-ask"
+                aria-label="在此提问"
+                title="基于截至这条消息的主对话上下文旁路提问（不写入主对话）"
+                @click="openBypassQuestion(item.msg, item.index)"
+              >在此提问</button>
             </div>
             <!-- 提问已过期：在历史里最后一条带 ask_user 的消息下方提示一行过期原因 -->
             <div
@@ -773,6 +782,14 @@
         <button type="button" class="danger" data-testid="stop-confirm" :disabled="stopBusy" @click="confirmStop">确认停止</button>
       </div>
     </el-dialog>
+
+    <CoordinatorBypassSidebar
+      v-if="bypassAnchor"
+      :goal-id="goalId"
+      :session-id="props.sessionId"
+      :anchor="bypassAnchor"
+      @close="bypassAnchor = null"
+    />
   </div>
 </template>
 
@@ -786,6 +803,7 @@ import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import MessageBubble from './MessageBubble.vue'
+import CoordinatorBypassSidebar from './CoordinatorBypassSidebar.vue'
 import ToolList from './ToolList.vue'
 import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
@@ -858,6 +876,21 @@ function coordinatorUrl(gid: number, sid: number | null | undefined, path: strin
 }
 
 const chatLoadedOnce = ref(false)
+
+/** 旁路提问锚点：侧边栏内独立多轮对话，不插入主消息流也不写入主对话 */
+type BypassAnchor = { id: number; role: string; content: string; created_at?: string; index?: number }
+const bypassAnchor = ref<BypassAnchor | null>(null)
+function openBypassQuestion(msg: ChatMessage, index: number) {
+  if (msg.id === null || msg.id === undefined || msgPending(msg)) return
+  bypassAnchor.value = {
+    id: Number(msg.id),
+    role: String(msg.role || ''),
+    content: messageCopyText(msg),
+    created_at: msg.created_at || undefined,
+    index,
+  }
+}
+watch(() => props.sessionId, () => { bypassAnchor.value = null })
 /** 标题栏工具栏的 Teleport 目标（挂载后解析；测试环境/无目标时回退为内联渲染） */
 const headerTargetEl = ref<HTMLElement | null>(null)
 /** 跨 Teleport 后 Vue patch 不落在原节点上：每次渲染后把 aria-expanded / disabled / 文案同步到工具栏按钮上 */
@@ -3300,7 +3333,7 @@ function openSubagent(id: number | null | undefined) {
 .chat-note-steered time { color: #c08a3e; }
 /* 被插队中止的历史助手消息：部分正文保留，标注已中止（与执行者对话框一致） */
 .msg-interrupted { display: inline-block; margin: 0 0 4px; padding: 0 7px; color: #a15c00; background: #fff4dc; border: 1px solid #f0d49a; border-radius: 999px; font-size: 10.5px; line-height: 1.7; white-space: nowrap; }
-.conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.conversation { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .conversation .composer { flex: none; }
 .composer-input-wrap { position: relative; }
 .composer-input-wrap textarea { display: block; width: 100%; padding-right: 152px; box-sizing: border-box; }

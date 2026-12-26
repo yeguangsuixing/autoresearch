@@ -3161,6 +3161,95 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
     return chat_runtime.sse_response(rt)
 
 
+class BypassThreadBody(BaseModel):
+    anchor_message_id: int
+    text: str = ""
+    session_id: int | None = None
+
+
+class BypassMessageBody(BaseModel):
+    text: str = ""
+
+
+@router.get("/goals/{goal_id}/coordinator/bypass-threads")
+def coordinator_bypass_anchor_thread(goal_id: int, anchor_message_id: int, session_id: int | None = None,
+                                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """查询某条主对话消息锚点下最新的旁路会话（含旁路自身消息）；没有则为 thread=null。"""
+    from app.services import coordinator_bypass as bypass_svc
+
+    return bypass_svc.get_anchor_thread(db, user, goal_id, anchor_message_id, session_id=session_id)
+
+
+@router.post("/goals/{goal_id}/coordinator/bypass-threads")
+def coordinator_bypass_thread_create(goal_id: int, body: BypassThreadBody, request: Request,
+                                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """基于截至锚点消息的主对话快照创建旁路会话并流式回答首轮（SSE）。"""
+    from app.services import agent as agent_svc
+    from app.services import coordinator_bypass as bypass_svc
+
+    goal = bypass_svc._owned_goal(db, user, goal_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.require_agent_client(db, goal.project.owner_id, settings, transport, role="coordinator") is None:
+        raise HTTPException(status_code=409, detail="Agent 未启用")
+    thread, msg = bypass_svc.create_thread(db, user, goal_id, body.anchor_message_id, text)
+    rt = bypass_svc.start_turn(
+        request.app.state, user_id=user.id, goal_id=goal.id, thread=thread,
+        message=msg, text=text, settings=settings, transport=transport,
+    )
+    return chat_runtime.sse_response(rt)
+
+
+@router.get("/goals/{goal_id}/coordinator/bypass-threads/{thread_id}")
+def coordinator_bypass_thread_get(goal_id: int, thread_id: int,
+                                  user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import coordinator_bypass as bypass_svc
+
+    return bypass_svc.get_thread(db, user, goal_id, thread_id)
+
+
+@router.post("/goals/{goal_id}/coordinator/bypass-threads/{thread_id}/messages/stream")
+def coordinator_bypass_message_stream(goal_id: int, thread_id: int, body: BypassMessageBody, request: Request,
+                                      user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """向旁路会话追问（多轮）：SSE 逐段推送 reasoning / text / done / stopped / error。"""
+    from app.services import agent as agent_svc
+    from app.services import coordinator_bypass as bypass_svc
+
+    goal = bypass_svc._owned_goal(db, user, goal_id)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    if agent_svc.require_agent_client(db, goal.project.owner_id, settings, transport, role="coordinator") is None:
+        raise HTTPException(status_code=409, detail="Agent 未启用")
+    rt = bypass_svc.submit_message(
+        db, user, goal_id, thread_id, text,
+        app_state=request.app.state, settings=settings, transport=transport,
+    )
+    return chat_runtime.sse_response(rt)
+
+
+@router.post("/goals/{goal_id}/coordinator/bypass-threads/{thread_id}/stop")
+def coordinator_bypass_thread_stop(goal_id: int, thread_id: int, body: SimpleStopBody | None = None,
+                                   user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import coordinator_bypass as bypass_svc
+
+    info = {"reason": (body.reason if body is not None and body.reason else "user")}
+    return bypass_svc.stop_thread(db, user, goal_id, thread_id, info)
+
+
+@router.delete("/goals/{goal_id}/coordinator/bypass-threads/{thread_id}")
+def coordinator_bypass_thread_delete(goal_id: int, thread_id: int,
+                                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services import coordinator_bypass as bypass_svc
+
+    return bypass_svc.delete_thread(db, user, goal_id, thread_id)
+
+
 @router.post("/goals/{goal_id}/coordinator/messages/{message_id}/edit-resend")
 def coordinator_message_edit_resend(
     goal_id: int, message_id: int, body: MessageBody, request: Request, session_id: int | None = None,
