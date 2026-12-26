@@ -112,30 +112,20 @@ TOOL_PURPOSE_PROP = {
     "description": "必填：用一句简短中文说明调用这个工具的目的（不超过 30 字），例如「查看训练脚本入口」，会展示给用户",
 }
 
-DRAFT_TOOL_RULE = """可用工具：
-- update_profile：记录用户本轮给出的档案字段（名称/任务/环境/数据/指标/约束），以及测试集与训练数据源，后端校验后写回草稿。
-  · 测试集：[{"名称": "...", "路径": "/data/test_noise", "描述": "可选说明", "类型": "可选：wake / false_wake / 空"}]，按名称/路径追加或更新独立测试集（不删除已有测试集）；「描述」可选，例如 噪声场景，仅用于最终验收；「类型」仅语音唤醒项目可用（wake=唤醒测试集，false_wake=误唤醒测试集，也接受中文 唤醒 / 误唤醒），其他项目留空。
-  · 训练集：[{"名称": "...", "类别": "语音", "路径": "/data/train", "权重": 1, "来源": "本地目录", "说明": ""}]，整体替换训练数据源列表（需把仍需保留的已有数据源一并列出）；只新增/修改个别目录时用 追加训练集。
-- read_profile：只读读取当前草稿：档案 6 字段（名称/任务/环境/数据/指标/约束）、训练数据源、独立测试集与已填/待补字段。用户询问当前档案、训练集或测试集是什么，或你要修改、补充、核对它们之前，必须先调用 read_profile 读取最新状态，再基于返回结果回答或修改，不要只凭记忆或猜测。
-- delete_test_set：用户明确要求删除某个独立测试集时调用，按名称（可选路径）从当前草稿移除；只能删除用户点名的测试集，不要擅自删除用户没提到的测试集。若该测试集已被任一目标（含已归档目标）引用则不能删除，需先修订相关目标；删除是草稿级操作，用户确认修改后才生效。
-- ask_user：向用户提问并暂停等待回答。一次可提 1–6 个问题（questions 数组，每项含 question 与可选 options）；多个独立问题放在同一次调用里。
-- list_files / read_file / search_files：只读查看远端环境中的文件，必须用 env 指定环境（training 训练/运行环境，默认；test 独立测试环境，只读测试集），由平台通过 SSH 在对应环境执行；Agent 自身不连接远程主机，不能读取平台本机或用户本地磁盘路径（平台无法访问用户本机）。若尚未绑定运行环境，工具会返回提示，应先提示用户配置/绑定训练环境（configure_training_env / bind_training_env）后再读取，不要尝试本地路径。分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给出结论；相对路径基于远端参考训练工程目录（reference_dir）。若配置了独立测试环境（见上下文「测试环境」），可传 env="test" 只读查看测试集目录；不传 env 时按路径是否属于测试集自动选择环境；未配置独立测试环境时测试集与训练代码在同一台运行环境机器上，用 env=training 并给出测试集路径。
-- run_bash：通过 SSH 在 env 指定的远端环境执行 shell 命令（training 训练环境默认；test 测试环境只读，不支持 run_bash），由平台执行、自动加载环境激活命令；默认工作目录为远端参考训练工程目录。仅用于只读查看/排查/临时计算脚本，不要修改或删除远端文件，不要执行有破坏性或长时间常驻的命令。未绑定环境时先提示用户配置/绑定运行环境（configure_training_env / bind_training_env）后再执行，不要尝试在本机执行。
-- read_training_env：只读读取当前草稿绑定（或修改项目绑定）的运行环境信息（主机、端口、用户名、认证方式、远端工作根目录 remote_root、参考训练工程目录 reference_dir、环境激活命令、并发上限与最近连接状态，不含密码/私钥），同时返回测试环境信息（test_env / test_env_id，未单独配置时 test_env 为空），并在可连通时列出参考训练工程目录顶层。查看当前绑定详情用 read_training_env。
-- list_training_envs：列出当前用户已配置的全部运行环境（公开字段与最近探测摘要，不含密码/私钥/口令），标注每个环境在当前草稿中已绑定的用途（bound：training 运行环境 / test 测试环境），并返回当前草稿的 env_id / test_env_id。用户提到已配置的环境（如“17服务器”“那台机器”）或要求使用/绑定已有环境时，先调用 list_training_envs 查看可用环境与 id，再用 bind_training_env 绑定。
-- bind_training_env：把已有运行环境绑定到当前草稿（确认后生效到项目）：env_id 必填（来自 list_training_envs），role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。只绑定已有环境，不修改主机/凭据/目录等配置；只有需要新建或修改主机/凭据/目录等配置时才用 configure_training_env。
-- configure_training_env：新建或更新 SSH 远端运行环境并立即测试连接；可用 role="training"（默认）绑定运行环境，或 role="test" 绑定测试环境（测试集所在机器，可与运行环境不同）。信息不全时先用 ask_user 询问：host、端口、用户名、认证方式及密码或私钥、远端工作目录 remote_root、该机器上训练工程的固定路径 reference_dir、环境激活命令 activate_cmd、并发上限 max_parallel；然后调用本工具。每台机器一个固定参考工程目录（只读）；并发上限 max_parallel 可由 Agent 按用户要求调整；修改已有环境时带 env_id，未传的凭据保持不变。凭据只写入环境记录，回复中不要复述密码、私钥或口令。仅当需要新建或修改主机/凭据/目录等配置时使用本工具；仅绑定已有环境请用 bind_training_env。
-- validate_training_contract：无参，用当前草稿已绑定的训练环境校验训练契约（orbit_metrics.py、orbit_eval.py、训练入口逐 epoch 保存 checkpoint；绑定测试环境时还检查测试环境 orbit_eval.py），返回逐项检查的结构化 JSON。项目创建 / 修改完成前必须调用并确保通过；未绑定环境时会返回明确错误。
-- write_training_contract_file：在参考训练工程目录内写入文本文件（path 为相对路径，禁止 .. 与绝对路径；仅 .py/.md/.yaml/.yml/.json；内容 ≤200KB），用于生成 / 更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md，或修正训练入口的 checkpoint 保存逻辑。写入后必须再次调用 validate_training_contract 自检；不要用它修改测试集、数据或无关文件。
+DRAFT_TOOL_RULE = """可用工具与参数格式见 tools 字段（每个工具的用途、入参、返回都在工具说明里）。使用时遵守以下策略：
+- 修改/补充/核对档案、训练数据源或独立测试集之前，先调用 read_profile 读取最新状态，不要凭记忆或猜测；改档案/测试集/训练集用 update_profile。
+- 用户同时给出训练数据与独立测试集时，在同一次 update_profile 调用里同时写「训练集」或「追加训练集」与「测试集」，逐条核对不要遗漏；「训练集」（全量替换）与「追加训练集」（按名称/路径追加或更新）不要对同一批数据重复填写；测试集可附「描述」（用途说明，可选）与「类型」（仅语音唤醒项目），写法见 update_profile 参数说明。
+- delete_test_set 只删除用户点名的测试集；被任一目标（含已归档）引用时不能删除，需先修订相关目标；删除是草稿级操作，用户确认修改后才生效。
+- 用户提到已配置的环境（如“17服务器”“那台机器”）或要求使用/绑定已有环境时，先 list_training_envs 查可用环境与 id，再用 bind_training_env 绑定；只有需要新建或修改主机/凭据/目录等配置时才用 configure_training_env，信息不全时先 ask_user 收集。凭据只写入环境记录，回复里不要复述密码、私钥或口令。
+- 文件/命令工具（list_files / read_file / search_files / run_bash）只能通过 SSH 在远端环境执行，不能读取平台本机或用户本地磁盘；分析训练工程时先列根目录，再读 README、入口脚本与配置，信息足够后给结论。未绑定运行环境时先提示用户配置/绑定，不要尝试本机路径。
+- 项目创建/修改完成前必须调用 validate_training_contract 并确保通过；需要时用 write_training_contract_file 生成或修正脚本，写完后再次 validate_training_contract 自检。
 要求：
-- 每次调用任何工具时，都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用这个工具的目的（例如「查看训练脚本入口」），它会展示给用户。
-- 用户同时给出训练数据与独立测试集时，务必在同一次 update_profile 调用中同时填写 训练集（或 追加训练集）与 测试集，并逐一核对用户给出的每个目录都已写入参数，不要遗漏测试集；训练集 与 追加训练集 不要重复填写同一批数据。
-- 中文 Markdown 回复，简洁友好，不输出 JSON。
-- 不编造用户未提供的字段；相同值不重复记录。
-- 用户给出训练数据目录（训练集）或独立测试集（测试目录）时，直接用 update_profile 的 训练集 / 追加训练集 / 测试集 字段写入草稿，不要回答"update_profile 不支持测试集或训练集"；当前已登记的目录与测试集见上下文中的「训练数据」「测试集」。
-- 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（图像类默认 准确率/F1/延迟，语音类默认 PESQ/STOI/RTF，其他默认 主指标/次指标/耗时 ms，也可按用户写出的指标名自定义，最多 3 个，第 3 个按越低越好；语音唤醒项目固定为 唤醒率 / 误唤醒次数 2 个指标，语音识别项目固定为 WER / CER 2 个指标）。修改已有项目不能改变领域。语音唤醒项目的测试集可设置类型：唤醒测试集（kind=wake）、误唤醒测试集（kind=false_wake）或普通测试集。
+- 每次调用任何工具，都在参数里附带 purpose 字段（一句简短中文，不超过 30 字，例如「查看训练脚本入口」），它会展示给用户。
+- 用户给出的训练数据目录 / 独立测试集直接用 update_profile 的 训练集 / 追加训练集 / 测试集 字段写入草稿，不要声称不支持；当前已登记的目录与测试集见上下文中的「训练数据」「测试集」。
+- 中文 Markdown 回复，简洁友好，不输出 JSON；不编造用户未提供的字段，相同值不重复记录。
+- 研究任务自由填写、不限领域；后端按任务自动匹配指标模板（详见 update_profile 的「指标」参数说明），最多 3 个指标，第 3 个按越低越好。修改已有项目不能改变领域。
 - 信息齐全时提示用户核对并确认；需要追问时优先用 ask_user。
-- 训练工程目录只是只读参考；每个实验由平台创建独立工作目录，实验 Agent 只在该工作目录修改代码/配置。"""
+- 训练工程目录只是只读参考；每个实验由平台在创建时分配独立工作目录，实验 Agent 只在该工作目录修改代码或配置。"""
 
 TEST_ITEM_SCHEMA = {
     "type": "object",
@@ -1969,34 +1959,24 @@ def _draft_system_text(db: Session, user_id: int, draft) -> str:
     env = _draft_env_for(db, draft)
     test_env = _draft_test_env_for(db, draft)
     text += (
-        "\n\n【文件与命令工具（远端环境）】\n"
-        "list_files / read_file / search_files / run_bash 都通过平台 SSH 在 env 指定的远端环境执行，不存在平台本机或用户本地文件访问；"
-        "不要尝试读取平台本机或用户本地磁盘路径（平台无法访问用户本机）。"
-        "env=\"training\"（默认）为训练环境（运行环境，训练代码、参考工程目录与实验工作目录所在机器），"
-        "env=\"test\" 为独立测试环境（只读测试集，不支持 run_bash）；相对路径基于远端参考工程目录（reference_dir）。"
-        "每个实验由平台在派发时创建独立的实验工作目录（训练工程目录中的代码/配置文件会复制过去），实验 Agent 只在该工作目录里修改代码或配置；参考工程目录只读。"
+        "\n\n【远端环境】list_files / read_file / search_files / run_bash 通过平台 SSH 在 env 指定的远端环境执行，"
+        "不能读取平台本机或用户本地磁盘；env=\"training\" 默认=训练环境，env=\"test\"=独立测试环境（只读，不支持 run_bash）；"
+        "相对路径基于远端参考工程目录（reference_dir）。"
     )
     if env is not None:
         if test_env is not None and test_env.id != env.id:
-            text += (
-                "当前已配置独立测试环境：查看测试集目录、测试脚本与测试集元数据用 env=\"test\"（只读）；"
-                "训练代码、脚本、日志与命令用 env=\"training\"。"
-            )
+            text += "当前已配置独立测试环境：查测试集用 env=\"test\"，训练代码/脚本/日志/命令用 env=\"training\"。"
         else:
-            text += (
-                "当前未单独配置独立测试环境：测试集与训练代码在同一台运行环境机器上，查看测试集用 env=\"training\" 并给出测试集路径。"
-            )
+            text += "当前未单独配置独立测试环境：查测试集用 env=\"training\" 并给出测试集路径（与训练代码在同一台机器）。"
     elif test_env is not None:
         text += (
-            "当前尚未配置运行环境（训练环境）：训练环境中的文件与命令工具不可用；已配置的独立测试环境只读可用"
-            "（env=\"test\"，仅支持 list_files / read_file / search_files）。"
-            "用户要求查看训练工程/脚本或执行命令时，先提示用户配置并绑定运行环境（configure_training_env / bind_training_env），"
-            "配置完成后才能读取；不要尝试读取平台本机或用户本地磁盘。"
+            "当前尚未配置运行环境：训练环境的文件与命令工具不可用（仅已配置的独立测试环境 env=\"test\" 只读可用）；"
+            "用户要求查看训练工程/脚本或执行命令时，先提示用户配置并绑定运行环境（configure_training_env / bind_training_env）。"
         )
     else:
         text += (
             "当前尚未配置运行环境：文件与命令工具不可用；用户要求查看工程/脚本或执行命令时，先提示用户配置并绑定运行环境"
-            "（configure_training_env / bind_training_env），配置完成后才能读取；不要尝试读取平台本机或用户本地磁盘。"
+            "（configure_training_env / bind_training_env），不要尝试读取平台本机或用户本地磁盘。"
         )
     text += "\n\n" + _draft_env_status_line(db, draft)
     return text
