@@ -16,9 +16,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -748,10 +749,19 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
     from app.services import agent
 
     agent_ready = bool(agent.sim_agent_ready(settings, db, goal.project.owner_id)) if settings is not None else False
+    raw_pending = goal.pending_question if isinstance(goal.pending_question, dict) else None
+    pending_dto = None
+    if raw_pending is not None:
+        pending_dto = {
+            **raw_pending,
+            "id": _pending_id(raw_pending),
+            "status": str(raw_pending.get("status") or "pending"),
+        }
     result = {"messages": msgs[-200:], "system_prompt": "", "available_tools": [],
               "notices": notice_items, "notice_pending": notice_pending,
               "notice_processing": notice_processing, "agent_ready": agent_ready,
-              "pending_question": goal.pending_question if isinstance(goal.pending_question, dict) else None,
+              "pending_question": pending_dto,
+              "question_state": question_state_for(goal, is_default=is_default),
               "context": None, "compression": None, "session_id": sid}
     if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
@@ -1727,8 +1737,141 @@ def consume_stop_reason(db: Session, goal: Goal) -> None:
         log.exception("clear stop reason for goal %s failed", goal.id)
 
 
+QUESTION_EXPIRED_DETAIL = "该问题已过期或已被新问题替代，请刷新后重新作答"
+# 旧结构（无 id）的 pending 被新提问覆盖时，用于区分新记录的身份
+_LEGACY_PENDING_MARK = "legacy"
+
+
+def _pending_id(pending: dict | None) -> str:
+    """待答问题的身份 id；旧数据（无 id）返回空串。"""
+    if not isinstance(pending, dict):
+        return ""
+    value = pending.get("id")
+    return str(value).strip() if value is not None else ""
+
+
+def expire_pending_question(db: Session, goal_id: int, *, reason: str,
+                            status: str = "expired", commit: bool = True,
+                            goal: Goal | None = None) -> dict | None:
+    """统一把目标的待回答问题标记为结束：写过期快照到 last_expired_question、清空 pending_question。
+
+    reason 枚举：answered | new_event | user_message | replaced | terminal | timeout。
+    返回过期记录（含 id/questions/purpose/created_at/status/expired_reason/expired_at）；无 pending 返回 None。
+    只在目标已加载（goal 传入或同一会话已加载）时直接改 ORM 对象，避免读-改-写覆盖并发写入的 pending；
+    随后 clear 强制过期重读，保证内存里的 goal 反映最新 pending。
+    """
+    if goal is None:
+        goal = db.get(Goal, goal_id)
+    raw = goal.pending_question if goal is not None else None
+    if goal is None or not isinstance(raw, dict):
+        return None
+    record = dict(raw)
+    record["id"] = _pending_id(raw)
+    record["status"] = status
+    record["expired_reason"] = reason
+    record["expired_at"] = local_str(utcnow()) or ""
+    goal.last_expired_question = record
+    goal.pending_question = None
+    try:
+        from app.services import goals as goals_svc
+
+        goals_svc._log(goal, _pending_log_text(record, reason))
+    except Exception:  # noqa: BLE001 日志写入失败不影响过期处理
+        log.debug("append pending question log failed", exc_info=True)
+    if commit:
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            log.exception("expire pending question for goal %s failed", goal_id)
+            return None
+        # 直接 SQL UPDATE 清空旧 pending（不写回内存里的整对象），避免覆盖并发写入的新 pending；
+        # 随后让 ORM 对象过期，下次访问重读最新值
+        try:
+            db.execute(
+                update(Goal).where(Goal.id == goal.id).values(pending_question=None)
+            )
+            db.commit()
+            db.expire(goal, ["pending_question", "last_expired_question"])
+        except Exception:  # noqa: BLE001 清理失败不影响过期记录
+            db.rollback()
+            log.exception("clear pending question for goal %s failed", goal_id)
+    else:
+        db.flush()
+    return record
+
+
+def _pending_log_text(record: dict, reason: str) -> str:
+    head = f"协调者提问 #{_pending_id(record) or _LEGACY_PENDING_MARK}"
+    labels = {
+        "answered": "已由用户回答",
+        "new_event": "因新的平台事件触发协调者行动而过期",
+        "user_message": "因用户发送新消息而过期",
+        "replaced": "被新的提问替代",
+        "terminal": "因目标结束而作废",
+        "timeout": "超时未回答已作废",
+    }
+    return f"{head} {labels.get(reason, '已结束')}"
+
+
+def question_state_for(goal: Goal, *, is_default: bool = True) -> dict:
+    """GET /messages 顶层 question_state：当前待答、最近一次结束的提问与是否已回答。
+
+    非默认会话的提问不落 Goal（只随会话历史保存），统一返回空状态。
+    """
+    if not is_default:
+        return {"pending": None, "last_expired": None, "answered": False}
+    pending = goal.pending_question if isinstance(goal.pending_question, dict) and goal.pending_question.get("questions") else None
+    last = goal.last_expired_question if isinstance(goal.last_expired_question, dict) else None
+    pending_dto = None
+    if pending:
+        pending_dto = {
+            "id": _pending_id(pending),
+            "questions": pending.get("questions") or [],
+            "purpose": pending.get("purpose") or "",
+            "created_at": pending.get("created_at") or "",
+        }
+    last_dto = None
+    if last:
+        last_dto = {
+            "id": _pending_id(last),
+            "questions": last.get("questions") or [],
+            "purpose": last.get("purpose") or "",
+            "expired_at": last.get("expired_at") or "",
+            "reason": last.get("expired_reason") or last.get("reason") or "",
+            "status": last.get("status") or "expired",
+        }
+    return {
+        "pending": pending_dto,
+        "last_expired": last_dto,
+        "answered": bool(last_dto and last_dto["reason"] == "answered"),
+    }
+
+
+def purge_terminal_pending(db: Session, goal: Goal | None, *, commit: bool = False) -> dict | None:
+    """目标进入终态/归档时作废仍挂着的待答问题（reason=terminal）；供 goals / sim 等状态变更点调用。"""
+    if goal is not None and isinstance(goal.pending_question, dict):
+        return expire_pending_question(db, goal.id, reason="terminal", commit=commit, goal=goal)
+    return None
+
+
+def validate_question_id_for_answer(goal: Goal, is_default: bool, question_id: str | None) -> bool:
+    """校验用户消息携带的 question_id。
+
+    非默认会话或未携带 question_id：不校验（兼容普通消息）。携带 question_id 时要求默认会话当前
+    pending 的 id 与之匹配，否则 409（不写消息、不启动回合）。旧数据（pending 无 id）视为不匹配。
+    """
+    qid = str(question_id or "").strip()
+    if not qid or not is_default:
+        return True
+    pending = goal.pending_question if isinstance(goal.pending_question, dict) else None
+    if pending is None or not _pending_id(pending) or _pending_id(pending) != qid:
+        raise HTTPException(status_code=409, detail=QUESTION_EXPIRED_DETAIL)
+    return True
+
+
 def ask_question_pending(body, purpose: str = "") -> dict | None:
-    """把 ask_user 的工具输出解析成待回答问题快照：{questions, purpose, created_at}。"""
+    """把 ask_user 的工具输出解析成待回答问题快照：{id, questions, purpose, created_at, status}。"""
     try:
         data = json.loads(str(body or ""))
     except (TypeError, ValueError):
@@ -1757,19 +1900,51 @@ def ask_question_pending(body, purpose: str = "") -> dict | None:
     if not questions:
         return None
     return {
+        "id": f"q_{uuid4().hex[:12]}",
         "questions": questions,
         "purpose": str(purpose or "").strip()[:500],
         "created_at": local_str(utcnow()) or "",
+        "status": "pending",
     }
 
 
+def _same_pending(old: dict | None, new: dict | None) -> bool:
+    """新旧 pending 是否视为同一条提问（id 相同优先；旧数据无 id 时按问题文本兜底比较）。"""
+    if old is None and new is None:
+        return True
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    old_id, new_id = _pending_id(old), _pending_id(new)
+    if old_id or new_id:
+        return old_id == new_id
+    return old.get("questions") == new.get("questions") and (old.get("purpose") or "") == (new.get("purpose") or "")
+
+
 def store_pending_question(db: Session, goal_id: int, pending: dict | None) -> None:
-    """保存（或清空）协调者的待回答问题；失败只记日志，不影响本轮已生成的内容。"""
+    """保存（或清空）协调者的待回答问题；覆盖旧 pending（提问已变）时把旧问题记为 replaced 过期。
+
+    失败只记日志，不影响本轮已生成的内容。
+    """
     try:
         goal = db.get(Goal, goal_id)
         if goal is None:
             return
-        goal.pending_question = pending
+        old = goal.pending_question if isinstance(goal.pending_question, dict) else None
+        replaced = old is not None and pending is not None and not _same_pending(old, pending)
+        if replaced:
+            # 旧问题被新提问替代：保留过期快照并清掉旧 pending，新 pending 随后写入
+            expire_pending_question(db, goal_id, reason="replaced", commit=False, goal=goal)
+        if pending is not None:
+            goal.pending_question = pending
+            if isinstance(pending, dict) and not (old is not None and not replaced and pending == old):
+                try:
+                    from app.services import goals as goals_svc
+
+                    goals_svc._log(goal, f"协调者提问 #{_pending_id(pending) or _LEGACY_PENDING_MARK}：已发出，等待用户回答")
+                except Exception:  # noqa: BLE001 日志失败不影响保存
+                    log.debug("append pending question log failed", exc_info=True)
+        else:
+            goal.pending_question = None
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
@@ -1782,7 +1957,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 pending_tokens=None, pending_snapshot=None,
                 user_message: bool = True, save_user_messages: bool = True, exclude_message_ids=None, resume=None,
                 turn_id: int | None = None, message_id: int | None = None, session_id: int | None = None,
-                attachments=None, app_state=None):
+                attachments=None, app_state=None, question_id: str | None = None):
     """与目标协调者对话（生成器）。后台运行时模式下传入 drain（取走排队的用户消息）/
     claim_done（回合收尾原子关闭）/ pending_tokens（已登记待写的用户消息 token）/
     steer_requested + clear_steer（用户新消息插队打断：立即中止当前生成或工具轮，保留已生成部分，
@@ -1804,14 +1979,36 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     session = get_session_or_404(db, goal, session_id)
     sid = session.id
     is_default = sid == default.id
+    # 本轮开始时的待答问题身份：用于判断事件回合结束后旧问题是否已过期（未被重新提问）
+    start_pending = goal.pending_question if is_default and isinstance(goal.pending_question, dict) else None
+    start_pending_id = _pending_id(start_pending)
+    asked_this_turn = False
+    qid_in = str(question_id or "").strip()
     if is_default and user_message and goal.pending_question is not None:
-        # 新一轮用户消息：上一轮的待回答问题作废（回答或直接发了新消息），问题本身已随历史进入上下文
-        goal.pending_question = None
+        # 新一轮用户消息：上一轮的待回答问题作废（带匹配 question_id 视为回答，否则视为用户发了新消息）
+        reason = "answered" if (qid_in and start_pending_id and qid_in == start_pending_id) else "user_message"
+        expire_pending_question(
+            db, gid, reason=reason, status=("answered" if reason == "answered" else "expired"),
+        )
     # 仍有未回答的 ask_user 提问（例如自动回合）：压缩历史时不得折叠丢失，写入摘要提示与保留内容
     pending_note = (
         history_compaction.format_pending_note(goal.pending_question)
         if is_default and isinstance(goal.pending_question, dict) else ""
     )
+
+    def _expire_on_user_inject(entries: list[dict]) -> None:
+        """事件回合进行中注入的用户消息（排队 / 插队）：默认会话仍挂着的待答问题作废。"""
+        if not is_default or not entries or not isinstance(goal.pending_question, dict):
+            return
+        answered = any(
+            _pending_id(goal.pending_question) and str(e.get("question_id") or "").strip() == _pending_id(goal.pending_question)
+            for e in entries
+        )
+        expire_pending_question(
+            db, gid, reason=("answered" if answered else "user_message"),
+            status=("answered" if answered else "expired"),
+        )
+
     user_items: list[dict] = [{"text": text, "attachments": uploads.normalize_descriptors(attachments) or None}]
 
     def _append_user_entry(entry: dict) -> None:
@@ -1886,14 +2083,16 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     def _norm_queued(raw) -> list[dict]:
         out: list[dict] = []
         for item in raw or []:
+            q_id = None
             if isinstance(item, dict):
                 t = str(item.get("text") or "").strip()
                 a = uploads.normalize_descriptors(item.get("attachments"))
+                q_id = str(item.get("question_id") or "").strip() or None
             else:
                 t = str(item or "").strip()
                 a = []
             if t or a:
-                out.append({"text": t, "attachments": a})
+                out.append({"text": t, "attachments": a, "question_id": q_id})
         return out
 
     def _drain_entries() -> list[dict]:
@@ -1986,9 +2185,15 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         }
 
     if not agent_roles_enabled(settings) or found is None:
-        for entry in _drain_entries():
+        offline_entries = _drain_entries()
+        _expire_on_user_inject(offline_entries)
+        for entry in offline_entries:
             _append_user_entry(entry)
             yield _user_message_event(entry)
+        if is_default and not user_message and not asked_this_turn:
+            _cur = goal.pending_question if isinstance(goal.pending_question, dict) else None
+            if _cur is not None and _pending_id(_cur) == start_pending_id:
+                expire_pending_question(db, gid, reason="new_event")
         answer = _offline_summary(ctx)
         answer_ts = local_str(utcnow())
         offline_segments = [{"type": "text", "text": answer, "created_at": answer_ts}]
@@ -2074,6 +2279,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             # 避免误打断本轮请求；本轮请求期间新到达的插队消息会在流式 / 工具检查点生效
             _clear_steer()
             if queued_in:
+                _expire_on_user_inject(queued_in)
                 for entry in queued_in:
                     messages.append({"role": "user", "content": _user_content(entry["text"], entry.get("attachments"))})
                     _append_user_entry(entry)
@@ -2193,6 +2399,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     continue
                 queued_now = _claim_entries()
                 if queued_now:
+                    _expire_on_user_inject(queued_now)
                     # 模型已给出最终答复但用户又发了消息：保留答复，带上新消息继续请求模型
                     messages.append({"role": "assistant", "content": answer})
                     for entry in queued_now:
@@ -2329,6 +2536,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 if name == "ask_user" and ok:
                     pending = ask_question_pending(body, purpose)
                     if pending is not None:
+                        asked_this_turn = True
                         # 提问即结束本轮：保存问题等待回答，不再继续后续工具与模型调用（仅默认会话；其它会话只随本会话历史保存）
                         if is_default:
                             store_pending_question(db, gid, pending)
@@ -2385,6 +2593,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         partial = (content or "").strip()
         answer = (partial + "\n\n---\n" + notice) if partial else notice
         queued_stop = _drain_entries()
+        _expire_on_user_inject(queued_stop)
         for entry in queued_stop:
             _append_user_entry(entry)
             yield _user_message_event(entry)
@@ -2428,6 +2637,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     except agent_loop_guard.LoopGuardStop as exc:
         # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入
         queued_err = _drain_entries()
+        _expire_on_user_inject(queued_err)
         for entry in queued_err:
             _append_user_entry(entry)
             yield _user_message_event(entry)
@@ -2470,6 +2680,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     except LLMError as exc:
         # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入（不编造失败时的回复）
         queued_err = _drain_entries()
+        _expire_on_user_inject(queued_err)
         for entry in queued_err:
             _append_user_entry(entry)
             yield _user_message_event(entry)
@@ -2483,6 +2694,11 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
         }
         return
+    if is_default and not user_message and not asked_this_turn:
+        # 平台事件/自检回合结束且没有重新提问：旧待答问题已过时，作废（reason=new_event）
+        _cur = goal.pending_question if isinstance(goal.pending_question, dict) else None
+        if _cur is not None and _pending_id(_cur) == start_pending_id:
+            expire_pending_question(db, gid, reason="new_event")
     if not answer:
         answer = "（模型没有返回文本内容）"
     latency_ms = int((time.perf_counter() - started) * 1000)

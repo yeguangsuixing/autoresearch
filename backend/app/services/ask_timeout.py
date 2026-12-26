@@ -105,7 +105,9 @@ def preview_text(minutes: int) -> str:
 
 
 def _is_terminal(state: str | None) -> bool:
-    return str(state or "") in ("已终止", "已达成", "已修订", "终止中")
+    from app.services.pending_questions import is_terminal_goal_state
+
+    return is_terminal_goal_state(state)
 
 
 def scan(app_state, *, now=None) -> int:
@@ -161,7 +163,7 @@ def scan(app_state, *, now=None) -> int:
                 goal_id=gid, firm_id=goal.firm_id,
                 text=timeout_text(elapsed_minutes, pending), state="排队中",
             ))
-            goal.pending_question = None
+            coordinator_svc.expire_pending_question(db, gid, reason="timeout", commit=False)
             handled += 1
         if handled:
             db.commit()

@@ -20,6 +20,14 @@ from app.models import ConversationDraft, Goal, Project, User
 
 MAX_ITEMS = 50
 
+# 终态目标：与协调者提问超时判定（ask_timeout）共用同一口径，终态目标不再提醒待答问题
+TERMINAL_GOAL_STATES = ("已终止", "已达成", "已修订", "终止中")
+
+
+def is_terminal_goal_state(state: str | None) -> bool:
+    return str(state or "") in TERMINAL_GOAL_STATES
+
+
 DRAFT_STATUS_LABELS = {
     "draft": "待确认",
     "confirming": "提交中",
@@ -190,6 +198,7 @@ def collect_pending_questions(db: Session, user: User, *, limit: int = MAX_ITEMS
             Project.owner_id == user.id,
             Goal.pending_question.is_not(None),
             Goal.archived_at.is_(None),
+            Goal.state.notin_(TERMINAL_GOAL_STATES),
         )
     )
     if user.firm_id is not None:
@@ -198,13 +207,14 @@ def collect_pending_questions(db: Session, user: User, *, limit: int = MAX_ITEMS
         questions, purpose, pending_created = normalize_pending(goal.pending_question)
         if not questions:
             continue
+        raw_pending = goal.pending_question if isinstance(goal.pending_question, dict) else {}
         fallback = getattr(goal, "updated_at", None) or getattr(goal, "created_at", None)
         entries.append({
             "kind": "goal",
             "target_id": goal.id,
             "title": _goal_title(goal, project_name),
             "questions": questions,
-            "question_id": "",
+            "question_id": str(raw_pending.get("id") or raw_pending.get("question_id") or ""),
             "purpose": purpose,
             "created_at": _created_text(pending_created, fallback),
             "status_label": (goal.state or "").strip() or None,

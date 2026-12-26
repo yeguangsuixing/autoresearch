@@ -2240,8 +2240,21 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
         changed = True
     if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
         goal.state = "已达成"
+        _expire_terminal_pending(session, goal)
         changed = True
     return changed
+
+
+def _expire_terminal_pending(session: Session, goal: Goal) -> None:
+    """目标达标（终态）：作废仍挂着的待答问题（reason=terminal）；失败不影响状态变更。"""
+    if not isinstance(getattr(goal, "pending_question", None), dict):
+        return
+    try:
+        from app.services import coordinator as coord_svc
+
+        coord_svc.expire_pending_question(session, goal.id, reason="terminal", commit=False, goal=goal)
+    except Exception:  # noqa: BLE001
+        log.warning("expire pending question for achieved goal %s failed", goal.id, exc_info=True)
 
 
 def _real_env_for(exp: Experiment):

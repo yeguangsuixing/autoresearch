@@ -1,4 +1,4 @@
-﻿"""协调者 Question Tool：ask_user 保存待回答问题、结束本轮，用户回答/新消息后清空。"""
+"""协调者 Question Tool：ask_user 保存待回答问题、结束本轮，用户回答/新消息后清空。"""
 import json
 
 import httpx
@@ -179,25 +179,30 @@ def test_new_user_message_clears_pending(app, client, h_admin1):
         app.state.llm_transport = None
 
 
-def test_auto_turn_keeps_pending_and_can_ask(app, client, h_admin1):
+def test_auto_turn_expires_old_pending_and_can_ask(app, client, h_admin1):
     configure_agent(client, h_admin1)
     _, g = _goal(client, h_admin1, "自动回合提问项目")
     gid = g["id"]
     app.state.settings.llm_agents_enabled = True
     existing = {
+        "id": "q_old",
         "questions": [{"id": "q1", "question": "是否继续跑满 10 轮？", "options": []}],
-        "purpose": "确认轮次", "created_at": "2026-12-24 19:00:00",
+        "purpose": "确认轮次", "created_at": "2026-12-24 19:00:00", "status": "pending",
     }
     with app.state.session_factory() as db:
         goal = db.get(Goal, gid)
         goal.pending_question = existing
         db.commit()
-    # 自动回合（无人发话）不因新回合清空待回答的问题
+    # 自动回合（无人发话）结束且没有重新提问：旧待答问题已过时，作废（reason=new_event）
     app.state.llm_transport = httpx.MockTransport(lambda request: _sse_response(*_sse_text("实验运行正常")))
     try:
         _events, _owner = _stream(app, gid, text="【平台自检】检查实验", user_message=False)
         with app.state.session_factory() as db:
-            assert db.get(Goal, gid).pending_question["questions"][0]["question"] == "是否继续跑满 10 轮？"
+            goal = db.get(Goal, gid)
+            assert goal.pending_question is None
+            last = goal.last_expired_question
+            assert last["id"] == "q_old" and last["expired_reason"] == "new_event"
+            assert last["questions"][0]["question"] == "是否继续跑满 10 轮？"
         # 自动回合里模型提问：同样保存待回答并结束
         app.state.llm_transport = httpx.MockTransport(
             lambda request: _sse_response(*_sse_tools(("call_1", "ask_user", ASK_ARGS)))

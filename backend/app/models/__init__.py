@@ -293,8 +293,10 @@ class Goal(Base):
     last_stop_label = Column(String(80), nullable=True)
     last_stop_note = Column(Text, nullable=True)
     last_stop_at = Column(DateTime, nullable=True)
-    # 协调者调用 ask_user 后的待回答问题（{questions, purpose, created_at}）；用户回答或发新消息后清空
+    # 协调者调用 ask_user 后的待回答问题（{id, questions, purpose, created_at, status}）；用户回答或发新消息后清空
     pending_question = Column(JSON, nullable=True)
+    # 最近一次结束（回答/过期/被替代/终态/超时）的提问快照：{id, questions, purpose, created_at, status, expired_reason, expired_at}
+    last_expired_question = Column(JSON, nullable=True)
     # 协调者 30 分钟自动自检开关，NULL 视为开启
     selfcheck_enabled = Column(Boolean, nullable=True)
     # 协调者提问（ask_user）超时自动继续的分钟数；NULL 视为默认 10，0 表示关闭

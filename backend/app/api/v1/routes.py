@@ -64,6 +64,8 @@ class MessageBody(BaseModel):
     goal_id: int | None = None
     # 可选：消息附件（先用 POST /api/v1/uploads 上传得到的附件 id）
     attachments: list[int] | None = None
+    # 协调者消息：可选提问身份（回答 ask_user 时携带 pending_question.id）；不匹配当前待答 → 409
+    question_id: str | None = None
 
 
 class StrategyGenerateBody(BaseModel):
@@ -2885,12 +2887,16 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, session_id: int |
     from app.services import coordinator as coord_svc
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
+    default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
     session = coord_svc.get_session_or_404(db, goal, session_id)
-    # 先结束请求事务：后续可能启动后台回合或由其它连接写库
-    db.commit()
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    # 携带 question_id 回答提问：与默认会话当前待答不匹配 → 409（不写消息、不入队）
+    coord_svc.validate_question_id_for_answer(goal, session.id == default.id, body.question_id)
+    question_id = (body.question_id or "").strip() or None
+    # 先结束请求事务：后续可能启动后台回合或由其它连接写库
+    db.commit()
     attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     rt = chat_runtime.hub.get(coord_svc.get_hub_key(goal.id, session))
     if rt is None or rt.is_closed():
@@ -2901,7 +2907,7 @@ def coordinator_message_queue(goal_id: int, body: MessageBody, session_id: int |
     )
     db.add(msg)
     db.commit()
-    active, queued = rt.enqueue(text, msg.id, attachments=attachments or None)
+    active, queued = rt.enqueue(text, msg.id, attachments=attachments or None, question_id=question_id)
     if not active:
         msg.status = ""
         db.commit()
@@ -2922,12 +2928,16 @@ def coordinator_message_steer(goal_id: int, body: MessageBody, session_id: int |
     from app.services import coordinator as coord_svc
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
+    default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
     session = coord_svc.get_session_or_404(db, goal, session_id)
-    # 先结束请求事务：后续由其它连接写库 / 后台线程读取，避免 SQLite 写锁互等
-    db.commit()
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    # 携带 question_id 回答提问：与默认会话当前待答不匹配 → 409（不写消息、不入队、不打断）
+    coord_svc.validate_question_id_for_answer(goal, session.id == default.id, body.question_id)
+    question_id = (body.question_id or "").strip() or None
+    # 先结束请求事务：后续由其它连接写库 / 后台线程读取，避免 SQLite 写锁互等
+    db.commit()
     attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     rt = chat_runtime.hub.get(coord_svc.get_hub_key(goal.id, session))
     if rt is None or rt.is_closed():
@@ -2939,7 +2949,7 @@ def coordinator_message_steer(goal_id: int, body: MessageBody, session_id: int |
     db.add(msg)
     db.commit()
     # 先入队再置插队标记：保证标记置位时队列里已有这条消息（队列为空=已被撤回，检查点不误打断）
-    ok, _queued = rt.enqueue(text, msg.id, attachments=attachments or None)
+    ok, _queued = rt.enqueue(text, msg.id, attachments=attachments or None, question_id=question_id)
     if not ok or not rt.request_steer():
         msg.status = ""
         db.commit()
@@ -3038,6 +3048,7 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
     from app.services import coordinator as coord_svc
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
+    default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
     session = coord_svc.get_session_or_404(db, goal, session_id)
     if session.is_default:
         coord_svc._register_legacy_hub(goal.id, session.id)
@@ -3046,6 +3057,9 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    # 携带 question_id 回答提问：与默认会话当前待答不匹配 → 409（不写消息、不启动回合）
+    coord_svc.validate_question_id_for_answer(goal, sid == default.id, body.question_id)
+    question_id = (body.question_id or "").strip() or None
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
     if agent_svc.agent_roles_enabled(settings):
@@ -3070,13 +3084,15 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
         )
         db.add(msg)
         db.commit()
-        ok, _queued = active_rt.enqueue(text, msg.id, attachments=attachments or None)
+        ok, _queued = active_rt.enqueue(text, msg.id, attachments=attachments or None, question_id=question_id)
         if ok:
             return chat_runtime.sse_response(active_rt)
+    initial_params = lambda: chat_runtime.coordinator_initial_params(  # noqa: E731
+        goal.id, text, sid, attachments=attachments or None, question_id=question_id,
+    )
     rt, _action = chat_runtime.hub.submit_or_enqueue(
-        key, chat_runtime.coordinator_turn, ctx,
-        lambda: chat_runtime.coordinator_initial_params(goal.id, text, sid, attachments=attachments or None),
-        enqueue_text=text,
+        key, chat_runtime.coordinator_turn, ctx, initial_params,
+        enqueue_text=text, enqueue_question_id=question_id,
     )
     return chat_runtime.sse_response(rt)
 

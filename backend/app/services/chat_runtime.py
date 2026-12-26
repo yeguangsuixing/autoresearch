@@ -48,6 +48,8 @@ class TurnRuntime:
         self.pending: deque[str] = deque()
         self.pending_ids: deque[int | None] = deque()
         self.pending_atts: deque[list | None] = deque()
+        # 对应的提问 id（用户回答某条 ask_user 时携带，用于过期原因判定）
+        self.pending_qids: deque[str | None] = deque()
         self.closed = False
         self.finished = False
         self.worker_done = threading.Event()
@@ -72,23 +74,25 @@ class TurnRuntime:
         return self.closed
 
     def enqueue(self, text: str, msg_id: int | None = None,
-                attachments: list | None = None) -> tuple[bool, int]:
+                attachments: list | None = None, question_id: str | None = None) -> tuple[bool, int]:
         with self.cond:
             if self.closed:
                 return False, 0
             self.pending.append(text)
             self.pending_ids.append(msg_id)
             self.pending_atts.append(list(attachments) if attachments else None)
+            self.pending_qids.append(str(question_id or "").strip() or None)
             return True, len(self.pending)
 
     def _take_locked(self) -> list[dict]:
         entries = [
-            {"msg_id": mid, "text": text, "attachments": atts}
-            for mid, text, atts in zip(self.pending_ids, self.pending, self.pending_atts)
+            {"msg_id": mid, "text": text, "attachments": atts, "question_id": qid}
+            for mid, text, atts, qid in zip(self.pending_ids, self.pending, self.pending_atts, self.pending_qids)
         ]
         self.pending.clear()
         self.pending_ids.clear()
         self.pending_atts.clear()
+        self.pending_qids.clear()
         return entries
 
     def drain(self) -> list[str]:
@@ -116,6 +120,7 @@ class TurnRuntime:
                 self.pending.clear()
                 self.pending_ids.clear()
                 self.pending_atts.clear()
+                self.pending_qids.clear()
                 self.closed = True
                 return []
             if self.pending:
@@ -128,6 +133,7 @@ class TurnRuntime:
             self.pending.extendleft(reversed(items))
             self.pending_ids.extendleft([None] * len(items))
             self.pending_atts.extendleft([None] * len(items))
+            self.pending_qids.extendleft([None] * len(items))
 
     def prepend_entries(self, entries: list[dict]) -> None:
         with self.cond:
@@ -136,6 +142,7 @@ class TurnRuntime:
                 self.pending_ids.appendleft(entry.get("msg_id"))
                 atts = entry.get("attachments")
                 self.pending_atts.appendleft(list(atts) if atts else None)
+                self.pending_qids.appendleft(str(entry.get("question_id") or "").strip() or None)
 
     def cancel_queued(self, msg_id: int | None = None, *, text: str | None = None) -> bool:
         """撤回仍在内存队列里、尚未被取走的用户消息（按 msg_id，缺省按文本匹配最新一条）。
@@ -146,6 +153,7 @@ class TurnRuntime:
             texts = list(self.pending)
             ids = list(self.pending_ids)
             atts = list(self.pending_atts)
+            qids = list(self.pending_qids)
             idx = -1
             if msg_id is not None:
                 for i, value in enumerate(ids):
@@ -162,9 +170,11 @@ class TurnRuntime:
             texts.pop(idx)
             ids.pop(idx)
             atts.pop(idx)
+            qids.pop(idx)
             self.pending = deque(texts)
             self.pending_ids = deque(ids)
             self.pending_atts = deque(atts)
+            self.pending_qids = deque(qids)
             return True
 
     def pending_snapshot(self) -> list[str]:
@@ -174,8 +184,8 @@ class TurnRuntime:
     def pending_entries_snapshot(self) -> list[dict]:
         with self.cond:
             return [
-                {"msg_id": mid, "text": text, "attachments": atts}
-                for mid, text, atts in zip(self.pending_ids, self.pending, self.pending_atts)
+                {"msg_id": mid, "text": text, "attachments": atts, "question_id": qid}
+                for mid, text, atts, qid in zip(self.pending_ids, self.pending, self.pending_atts, self.pending_qids)
             ]
 
     def request_stop(self, info: dict | None = None) -> bool:
@@ -250,15 +260,16 @@ class ChatRuntimeHub:
         return rt.request_steer()
 
     def enqueue(self, key: tuple[str, int], text: str, msg_id: int | None = None,
-                attachments: list | None = None) -> tuple[bool, int]:
+                attachments: list | None = None, question_id: str | None = None) -> tuple[bool, int]:
         """排队一条用户消息；没有进行中的回合时返回 (False, 0) 且不排队。"""
         rt = self.get(key)
         if rt is None:
             return False, 0
-        return rt.enqueue(text, msg_id, attachments)
+        return rt.enqueue(text, msg_id, attachments, question_id)
 
     def submit_or_enqueue(self, key: tuple[str, int], make_turn, ctx: dict, make_initial_params,
-                          *, enqueue_text: str | None = None, seed_events: list[dict] | None = None
+                          *, enqueue_text: str | None = None, seed_events: list[dict] | None = None,
+                          enqueue_question_id: str | None = None
                           ) -> tuple[TurnRuntime, str]:
         """没有回合则创建并启动后台回合（"created"）；已有回合时：
         有 enqueue_text 则排入该回合并复用（"enqueued"），否则返回 ("busy")。
@@ -282,7 +293,7 @@ class ChatRuntimeHub:
                 return rt, "created"
             if not rt.is_closed():
                 if enqueue_text:
-                    ok, _n = rt.enqueue(enqueue_text)
+                    ok, _n = rt.enqueue(enqueue_text, question_id=enqueue_question_id)
                     if ok:
                         return rt, "enqueued"
                     continue
@@ -325,7 +336,7 @@ class ChatRuntimeHub:
                 except Exception:  # noqa: BLE001
                     log.exception("persist leftover queued messages failed")
             params = {
-                "text": leftovers[0]["text"], "answer": None, "question_id": None,
+                "text": leftovers[0]["text"], "answer": None, "question_id": leftovers[0].get("question_id"),
                 "attachments": leftovers[0].get("attachments"),
                 "reuse_message_id": leftovers[0].get("msg_id"),
             }
@@ -712,7 +723,7 @@ def draft_turn(rt: TurnRuntime, ctx: dict, params: dict):
 
 
 def coordinator_initial_params(goal_id: int, text: str, session_id: int | None = None,
-                               attachments: list | None = None) -> dict:
+                               attachments: list | None = None, question_id: str | None = None) -> dict:
     """新回合的初始参数：用户消息先在待写列表中登记（按会话），刷新后立即可见。"""
     from app.services import coordinator as coord_svc
 
@@ -720,6 +731,7 @@ def coordinator_initial_params(goal_id: int, text: str, session_id: int | None =
         "text": text,
         "tokens": [coord_svc._pending_add(goal_id, "user", text, session_id=session_id, attachments=attachments)],
         "attachments": attachments or None,
+        "question_id": question_id or None,
     }
 
 
@@ -801,7 +813,10 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
         )
         for entry in params.get("queued") or []:
             if isinstance(entry, dict):
-                rt.enqueue(str(entry.get("text") or ""), entry.get("msg_id"), entry.get("attachments"))
+                rt.enqueue(
+                    str(entry.get("text") or ""), entry.get("msg_id"), entry.get("attachments"),
+                    entry.get("question_id"),
+                )
             elif isinstance(entry, (list, tuple)) and len(entry) == 2:
                 msg_id, item = entry
                 rt.enqueue(str(item), msg_id if isinstance(msg_id, int) else None)
@@ -854,6 +869,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id, session_id=session_id,
                 attachments=params.get("attachments") or None, app_state=app_state,
+                question_id=params.get("question_id") or None,
             ):
                 # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
                 db2.commit()

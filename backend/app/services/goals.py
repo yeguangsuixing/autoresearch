@@ -82,6 +82,18 @@ def _log(goal: Goal, text: str) -> None:
     goal.log = log
 
 
+def _expire_terminal_pending(db: Session, goal: Goal) -> None:
+    """目标进入终态 / 归档：作废仍挂着的待答问题（reason=terminal）；失败不影响状态变更。"""
+    if not isinstance(getattr(goal, "pending_question", None), dict):
+        return
+    try:
+        from app.services import coordinator as coord_svc
+
+        coord_svc.expire_pending_question(db, goal.id, reason="terminal", commit=False, goal=goal)
+    except Exception:  # noqa: BLE001
+        log.warning("expire pending question for terminal goal %s failed", getattr(goal, "id", None), exc_info=True)
+
+
 def _publish(firm_id: int, kind: str, goal_id: int, extra: dict | None = None) -> None:
     bus.publish(firm_id, {"type": kind, "goal_id": goal_id, **(extra or {})})
 
@@ -307,6 +319,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     db.flush()
     if previous:
         previous.state = "已修订"
+        _expire_terminal_pending(db, previous)
         _log(previous, "已创建修订目标")
         goal.version = previous.version + 1
     _log(goal, "创建目标（待开始）")
@@ -640,6 +653,7 @@ def terminate_goal(db: Session, user: User, goal_id: int, *, runtime=None) -> Go
                                 e.finished_at = utcnow()
                                 stopped += 1
                         g.state = "已终止"
+                        _expire_terminal_pending(db2, g)
                         _clear_stop_fallback(g)
                         _log(g, f"用户终止研究并保存中断记录（{stopped} 个在途实验）")
                         db2.add(AuditLog(firm_id=g.firm_id, user_id=uid, action="goal.terminate",
@@ -1587,6 +1601,7 @@ def archive_goal(db: Session, user: User, goal_id: int) -> dict:
         raise HTTPException(status_code=409, detail="目标仍在研究中，请先终止研究后再归档")
     from app.db.base import utcnow
     goal.archived_at = utcnow()
+    _expire_terminal_pending(db, goal)
     _log(goal, "目标已归档：实验、报告与知识库只读保留")
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="goal.archive",
                     detail={"goal_id": goal.id, "name": goal.name, "at": str(goal.archived_at)}))
