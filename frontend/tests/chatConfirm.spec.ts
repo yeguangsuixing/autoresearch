@@ -108,7 +108,7 @@ afterEach(() => {
 })
 
 describe('ChatView 确认提交（后端异步执行 + 轮询）', () => {
-  it('提交后锁定页面，轮询到 confirmed 后提示成功并跳转项目页', async () => {
+  it('提交后锁定页面，轮询到 confirmed 后提示成功并留在对话页展示已确认', async () => {
     vi.mocked(api.post).mockResolvedValue({ status: 'confirming', draft_id: 1 })
     const wrapper = await mountChat(draftDto())
 
@@ -150,6 +150,12 @@ describe('ChatView 确认提交（后端异步执行 + 轮询）', () => {
     await vi.advanceTimersByTimeAsync(1000)
     await tick()
     expect(ElMessage.success).toHaveBeenCalledWith('项目创建成功')
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="chat-confirmed-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-confirm"]').text()).toBe('已确认')
+    expect(wrapper.find('[data-testid="chat-confirm"]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-testid="chat-enter-project"]').trigger('click')
+    await tick()
     expect(routerPush).toHaveBeenCalledWith('/projects/42')
   })
 
@@ -195,7 +201,8 @@ describe('ChatView 确认提交（后端异步执行 + 轮询）', () => {
     await vi.advanceTimersByTimeAsync(1000)
     await tick()
     expect(ElMessage.success).toHaveBeenCalledWith('项目已更新为新配置版本')
-    expect(routerPush).toHaveBeenCalledWith('/projects/9')
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="chat-confirmed-banner"]').exists()).toBe(true)
   })
 
   it('加载时已有 confirm_error 则展示错误', async () => {
@@ -204,12 +211,16 @@ describe('ChatView 确认提交（后端异步执行 + 轮询）', () => {
     expect(wrapper.find('[data-testid="chat-input"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('兼容旧同步响应：POST 直接返回项目 id 时立即跳转', async () => {
+  it('兼容旧同步响应：POST 直接返回项目 id 时展示已确认（留在对话页）', async () => {
     vi.mocked(api.post).mockResolvedValue({ id: 7, name: '声学项目' })
     const wrapper = await mountChat(draftDto())
     await wrapper.find('[data-testid="chat-confirm"]').trigger('click')
     await tick()
     expect(ElMessage.success).toHaveBeenCalledWith('项目创建成功')
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="chat-confirmed-banner"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="chat-enter-project"]').trigger('click')
+    await tick()
     expect(routerPush).toHaveBeenCalledWith('/projects/7')
   })
 

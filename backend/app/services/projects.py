@@ -197,7 +197,7 @@ def project_breed_envs(db: Session, project: Project) -> list[TrainingEnv]:
     return training_env.valid_envs_for_owner(db, project.owner_id, project.breed_env_ids)
 
 
-def project_dto(db: Session, project: Project, user: User, with_goals: bool = True) -> dict:
+def project_dto(db: Session, project: Project, user: User, with_goals: bool = True, with_messages: bool = True) -> dict:
     ver = current_version(db, project)
     owner = project.owner_id == user.id
     ds = copy.deepcopy(ver.dataset)
@@ -241,6 +241,21 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
     }
     if with_goals:
         dto["goals"] = [goal_summary(db, g) for g in goals]
+    if with_messages and owner:
+        rows = db.scalars(
+            select(ProjectMessage).where(ProjectMessage.project_id == project.id).order_by(ProjectMessage.id)
+        ).all()
+        dto["messages"] = [
+            {
+                "id": m.id,
+                "role": m.role,
+                "content": m.content or "",
+                "created_at": local_str(m.created_at),
+            }
+            for m in rows
+        ]
+    else:
+        dto["messages"] = []
     return dto
 
 
@@ -291,6 +306,7 @@ def _draft_messages_dto(messages, fallback_created_at: str | None = None) -> lis
             # 排队占位消息（等待 drain 进本轮请求）不在历史里展示，由排队接口/SSe 另行呈现
             continue
         item = dict(m)
+        item.pop("from_history", None)
         if item.get("role") == "assistant":
             segs = item.get("segments")
             item["segments"] = [dict(seg) for seg in segs if isinstance(seg, dict)] if isinstance(segs, list) else []
@@ -382,6 +398,37 @@ def _user(content: str) -> dict:
     return {"role": "user", "content": content}
 
 
+def _project_conversation_seed(db: Session, project_id: int, limit: int = 80) -> list:
+    """项目历史对话 → 修改草稿开场历史消息（仅 user/assistant 非空正文；标记 from_history 避免确认时重复写入）。"""
+    rows = db.scalars(
+        select(ProjectMessage).where(ProjectMessage.project_id == project_id).order_by(ProjectMessage.id)
+    ).all()
+    out: list = []
+    for m in rows:
+        if m.role not in ("user", "assistant"):
+            continue
+        content = (m.content or "").strip()
+        if not content:
+            continue
+        item = {"role": m.role, "content": content, "from_history": True}
+        ts = local_str(m.created_at)
+        if ts:
+            item["created_at"] = ts
+        out.append(item)
+    if limit and len(out) > limit:
+        out = out[-limit:]
+    return out
+
+
+def _modify_draft_seed_messages(db: Session, project_id: int, created_at: str) -> list:
+    history = _project_conversation_seed(db, project_id)
+    return history + [{
+        "role": "assistant",
+        "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。",
+        "created_at": created_at,
+    }]
+
+
 def create_draft(db: Session, user: User, kind: str, project_id: int | None = None) -> ConversationDraft:
     if user.firm_id is None:
         raise HTTPException(status_code=403, detail="平台管理员不能创建项目草稿")
@@ -408,11 +455,7 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         values = list(ver.info)
         rows = copy.deepcopy(ver.dataset["rows"])
         tests = copy.deepcopy(ver.tests)
-        messages = [{
-            "role": "assistant",
-            "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。",
-            "created_at": created_at,
-        }]
+        messages = _modify_draft_seed_messages(db, project_id, created_at)
         index = -1
         env_id = project.env_id  # 保留项目已有的训练环境绑定
         test_env_id = project.test_env_id  # 保留项目已有的测试环境绑定
@@ -1562,8 +1605,13 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
             # 训练 / 测试环境已更换且本次没有新契约：旧契约不再适用
             project.contract = None
     for m in d.messages:
+        if not isinstance(m, dict) or m.get("from_history"):
+            continue
+        content = m.get("content", "")
+        if m.get("role", "assistant") == "assistant" and not str(content or "").strip():
+            continue
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
-                              role=m.get("role", "assistant"), content=m.get("content", "")))
+                              role=m.get("role", "assistant"), content=content))
     d.status = "confirmed"
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.create" if d.kind == "new" else "project.modify",
                     detail={"project_id": project.id, "version": ver.version, "dataset_version": ver.dataset["ver"]}))
