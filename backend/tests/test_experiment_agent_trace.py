@@ -870,6 +870,10 @@ def test_llm_error_incident_log_keeps_full_context_and_redacts_secret(
 
     files = sorted(incident_dir.glob("incident_*.json"))
     assert len(files) == 1
+    # 页面可见的停止原因 / AgentRun 错误文案里带上日志路径，便于直接定位
+    assert "现场日志：" in out["run"].error and files[0].name in out["run"].error
+    trace_data = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    assert "现场日志：" in trace_data["error"] and files[0].name in trace_data["error"]
     raw = files[0].read_text(encoding="utf-8")
     assert "demo-only" not in raw
     data = json.loads(raw)

@@ -1965,12 +1965,21 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
                     session, goal, exp, idea=idea, settings=settings, transport=transport
                 )
             except Exception as exc:  # noqa: BLE001 Agent 调用异常不阻断派发
-                err = str(exc)[:200]
+                err_text = str(exc)
+                incident_path = getattr(exc, "orbit_incident_log", None)
+                if incident_path:
+                    try:
+                        from app.services import llm_incidents
+
+                        err_text = llm_incidents.with_log_path(err_text, incident_path)
+                    except Exception:  # noqa: BLE001
+                        pass
+                err = err_text[:400]
                 exp.workspace_note = f"实验工作目录改动失败：{err}"
                 _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}：{err}", dedupe=True)
             else:
                 if ws_run is not None and ws_run.status == "error":
-                    err = (ws_run.error or "未知错误")[:200]
+                    err = (ws_run.error or "未知错误")[:400]
                     exp.workspace_note = f"实验工作目录改动失败（{ws_run.model}）：{err}"
                     _goal_log_insert(goal, f"实验工作目录改动失败 #{serial}（{ws_run.model}）· {err}", dedupe=True)
                 elif ws_result is not None:

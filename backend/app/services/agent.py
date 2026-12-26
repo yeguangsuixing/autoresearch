@@ -53,6 +53,7 @@ from app.services import (
     controls,
     experiment_trace,
     history_summary,
+    llm_incidents,
     llm_trace,
     mcp,
     prompts,
@@ -5733,10 +5734,13 @@ def experiment_workspace_agent(
                     observer_factory=_compaction_observer,
                 )
             except Exception as exc:  # noqa: BLE001 压缩失败不中断实验：记一条 error 事件后继续
-                _record_incident("experiment_workspace_compaction", exc)
+                incident_path = _record_incident("experiment_workspace_compaction", exc)
                 reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:300]
+                content = f"上下文自动压缩失败：{reason}"
+                if incident_path:
+                    content += f"（现场日志：{incident_path}）"
                 experiment_trace.append_event(
-                    db, exp.id, "error", content=f"上下文自动压缩失败：{reason}", meta={"stage": "compaction"}
+                    db, exp.id, "error", content=content, meta={"stage": "compaction"}
                 )
                 break
             if folded is None:
@@ -5885,9 +5889,11 @@ def experiment_workspace_agent(
                 "tools": tools,
                 "recent_trace_events": recent_events,
             }
-            llm_incidents.record_incident(surface, exc, context=context)
+            path = llm_incidents.record_incident(surface, exc, context=context)
+            return str(path) if path else None
         except Exception:  # noqa: BLE001 记录现场失败绝不影响主流程
             log.exception("record experiment workspace agent incident failed (surface=%s)", surface)
+            return None
 
     def _raise_if_stopped() -> None:
         if experiment_trace.stop_requested(exp.id):
@@ -6108,7 +6114,7 @@ def experiment_workspace_agent(
             summary += f"；{expired} 条排队消息不再发送"
         experiment_trace.clear_stop_signal(exp.id)
     except LLMError as exc:
-        _record_incident("experiment_workspace_agent", exc)
+        incident_path = _record_incident("experiment_workspace_agent", exc)
         if experiment_trace.stop_requested(exp.id):
             # 停止后上游可能以空回复 / 中断错误结束：按用户主动停止处理，不记为失败
             stopped = True
@@ -6136,10 +6142,16 @@ def experiment_workspace_agent(
                 summary += f"；{expired} 条排队消息不再发送"
             experiment_trace.clear_stop_signal(exp.id)
         else:
-            error = exc.message[:400]
+            error = llm_incidents.with_log_path(exc.message, incident_path)
     except Exception as exc:  # noqa: BLE001 未预期异常：标记会话失败后按原行为抛出
-        _record_incident("experiment_workspace_agent_unexpected", exc)
-        reason = (getattr(exc, "message", None) or str(exc) or "未知错误")[:400]
+        incident_path = _record_incident("experiment_workspace_agent_unexpected", exc)
+        reason = llm_incidents.with_log_path(
+            (getattr(exc, "message", None) or str(exc) or "未知错误"), incident_path,
+        )
+        try:
+            setattr(exc, "orbit_incident_log", incident_path)
+        except Exception:  # noqa: BLE001
+            pass
         experiment_trace.finish_session(
             db,
             exp.id,
@@ -6443,7 +6455,7 @@ def experiment_agent_report(
                 report_messages = build_messages(int(opts["context_tokens"]))
             except Exception:  # noqa: BLE001
                 report_messages = []
-            llm_incidents.record_incident(
+            incident_path = llm_incidents.record_incident(
                 "experiment_report_agent", exc,
                 context={
                     "project": {
@@ -6468,6 +6480,7 @@ def experiment_agent_report(
                     "messages": report_messages,
                 },
             )
+            error = llm_incidents.with_log_path(exc.message, str(incident_path) if incident_path else None)
         except Exception:  # noqa: BLE001
             log.exception("record experiment report agent incident failed")
     latency_ms = int((time.perf_counter() - started) * 1000)
