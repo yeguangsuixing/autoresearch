@@ -1116,7 +1116,11 @@ async function handleQuickAnswer(payload: any) {
   const path = kind === 'goal'
     ? `/goals/${targetId}/coordinator/messages/stream`
     : `/projects/chat-drafts/${targetId}/messages/stream`
-  const body = kind === 'goal' ? { text: answer } : { text: answer, answer, question_id: payload?.questionId || undefined }
+  // 协调者快捷回答：/pending-questions 填了 question_id（pending.id）时带上，供后端精确匹配提问（过期返回 409）
+  const questionId = String(payload?.questionId || '').trim()
+  const body = kind === 'goal'
+    ? (questionId ? { text: answer, question_id: questionId } : { text: answer })
+    : { text: answer, answer, question_id: payload?.questionId || undefined }
   const res = await consumeStreamQuiet(path, body)
   if (res.ok) {
     ElMessage.success(kind === 'goal' ? '已回复协调者' : '已提交回答，Agent 已继续')
@@ -1189,6 +1193,8 @@ async function handleQuickSend(payload: any) {
     if (target.pending && target.questionId) body = { text, answer: text, question_id: target.questionId }
   } else if (kind === 'goal') {
     path = `/goals/${id}/coordinator/messages/stream`
+    // 目标正处于待回答提问：快捷发送视为对当前提问的回答，带上 question_id 精确匹配（过期返回 409）
+    if (target.pending && target.questionId) body = { text, question_id: String(target.questionId) }
   } else {
     return
   }
