@@ -713,12 +713,6 @@
             <small class="muted">诊断</small>
             <p style="margin: 2px 0">{{ strategy.diagnosis }}</p>
           </div>
-          <div v-if="strategy.hypotheses?.length" data-testid="strategy-hypotheses">
-            <small class="muted">研究假设</small>
-            <ul style="margin: 2px 0 6px 18px; padding: 0">
-              <li v-for="(h, i) in strategy.hypotheses" :key="i">{{ h }}</li>
-            </ul>
-          </div>
           <template v-if="strategyGoal">
             <div class="strategy-goal-head">
               <b>目标评估与思路 · {{ goal.name }}</b>

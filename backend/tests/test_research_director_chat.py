@@ -700,7 +700,6 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
         "goal_id": g1["id"],
         "summary": long_summary,
         "diagnosis": "诊断内容",
-        "hypotheses": ["跨实验假设一", "跨实验假设二"],
         "next_steps": ["项目后续动作一"],
         "goals": [
             {
@@ -741,7 +740,9 @@ def test_director_write_strategy_creates_first_version(client, h_admin1, app):
     assert row.user_id == _me(client, h_admin1)["id"]
     assert row.result["summary"] == "战" * 300  # normalize_strategy 截断
     assert row.result["diagnosis"] == "诊断内容"
-    assert row.result["hypotheses"] == ["跨实验假设一", "跨实验假设二"]
+    # 假设单一事实源：write_strategy 传入的旧字段 hypotheses 被忽略（不写入、不报错），假设统一记在假设账本
+    assert "hypotheses" not in row.result
+    assert "跨实验假设一" not in json.dumps(row.result, ensure_ascii=False)
     assert row.result["next_steps"] == ["项目后续动作一"]
     goals = row.result["goals"]
     assert [x["goal_id"] for x in goals] == [g1["id"]]
@@ -793,7 +794,8 @@ def test_director_write_strategy_merges_partial_update(client, h_admin1, app):
     res = rows_a[-1].result
     assert res["summary"] == "新摘要"
     assert res["diagnosis"] == "近期方向重复诊断"  # 未提供沿用旧值
-    assert res["hypotheses"] == ["跨实验假设甲"]
+    # 旧战略数据里的 hypotheses 不再合并进新版本（旧数据读取仍兼容），假设统一记在假设账本
+    assert "hypotheses" not in res
     assert res["next_steps"] == ["整理各目标优先方向"]
     goals = res["goals"]
     # 目标级写入的 goals 只包含目标甲
@@ -1108,7 +1110,9 @@ def test_director_goal_scoped_strategy_read_write(client, h_admin1, app):
     assert [r.version for r in rows_a] == [1, 2]
     res = rows_a[-1].result
     assert res["summary"] == "目标甲新摘要" and res["diagnosis"] == "近期方向重复诊断"
-    assert res["hypotheses"] == ["跨实验假设甲"]
+    # 旧数据 hypotheses 不合并进新版本；v1 旧行仍保留原值（读取兼容）
+    assert "hypotheses" not in res
+    assert rows_a[0].result["hypotheses"] == ["跨实验假设甲"]
     assert [g["goal_id"] for g in res["goals"]] == [aid]
     assert res["goals"][0]["assessment"] == "目标现状评估"
     assert res["goals"][0]["focus"] == "目标甲新聚焦"

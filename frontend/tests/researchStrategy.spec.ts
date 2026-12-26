@@ -106,14 +106,14 @@ function strategy(overrides: Record<string, any> = {}): any {
     model: 'gpt-test',
     summary: '项目整体战略摘要',
     diagnosis: '当前瓶颈在数据增强',
-    hypotheses: ['假设一：增强数据有效', '假设二：正则化有帮助'],
+    // 假设单一事实源：新战略不再带 hypotheses 自由文本（旧数据字段仅作历史兼容，前端不渲染）
     goals: [
       {
         goal_id: 4,
         assessment: '本目标评估内容',
         focus: '本目标重点方向',
         ideas: [
-          { title: '目标四方向一', direction: '数据', kind: 1, change: '增加数据增强', hypothesis: '增强假设', rationale: '有实验依据', risk: '可能过拟合' },
+          { title: '目标四方向一', direction: '数据', kind: 1, change: '增加数据增强', hypothesis: 'H2', rationale: '有实验依据', risk: '可能过拟合' },
         ],
         avoid: ['避免过大学习率'],
         next_steps: ['先跑基线对比'],
@@ -241,12 +241,13 @@ describe('ResearchView 模型训练专家战略', () => {
     expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('项目整体战略摘要')
     expect(wrapper.find('[data-testid="strategy-diagnosis"]').text()).toContain('诊断')
     expect(wrapper.find('[data-testid="strategy-diagnosis"]').text()).toContain('当前瓶颈在数据增强')
-    expect(wrapper.find('[data-testid="strategy-hypotheses"]').text()).toContain('假设一：增强数据有效')
-    expect(wrapper.find('[data-testid="strategy-hypotheses"]').text()).toContain('假设二：正则化有帮助')
+    // 战略卡片不再渲染 hypotheses 自由文本（假设统一在假设账本卡片展示）；idea.hypothesis 只显示账本 code
+    expect(wrapper.find('[data-testid="strategy-hypotheses"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="strategy-assessment"]').text()).toContain('本目标评估内容')
     expect(wrapper.find('[data-testid="strategy-focus"]').text()).toContain('本目标重点方向')
     expect(wrapper.find('[data-testid="strategy-idea"]').text()).toContain('目标四方向一')
     expect(wrapper.find('[data-testid="strategy-idea"]').text()).toContain('增加数据增强')
+    expect(wrapper.find('[data-testid="strategy-idea"]').text()).toContain('假设：H2')
     expect(wrapper.find('[data-testid="strategy-idea"]').text()).toContain('有实验依据')
     expect(wrapper.find('[data-testid="strategy-idea"]').text()).toContain('可能过拟合')
     expect(wrapper.find('[data-testid="strategy-avoid"]').text()).toContain('应避免')

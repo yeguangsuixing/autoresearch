@@ -38,6 +38,7 @@ from app.models import (
     ExperimentAgentEvent,
     ExperimentAgentSession,
     Goal,
+    Hypothesis,
     KnowledgeEntry,
     Project,
     ProjectConfigVersion,
@@ -94,13 +95,12 @@ PLAN_JSON_RULE = "你必须只输出一个合法的 JSON 对象，不要输出�
 PLAN_SCHEMA_HINT = """请以协调者身份，基于以上上下文给出下一阶段研究规划。输出 JSON 对象，字段如下：
 {
   "summary": "一句话方向判断（不超过 80 字）",
-  "hypotheses": ["可检验假设，2–4 条"],
   "ideas": [
-    {"title": "方向名（不超过 12 字）", "direction": "从可选方向中选一个", "change": "唯一实验改动（具体、可执行）", "hypothesis": "已有假设 code 如 H2，或空字符串表示新想法（可选）", "rationale": "依据（引用上面某次实验或经验）", "risk": "风险与回退"}
+    {"title": "方向名（不超过 12 字）", "direction": "从可选方向中选一个", "change": "唯一实验改动（具体、可执行）", "hypothesis": "引用的假设账本 code（如 H2），或空字符串表示新想法（可选）", "rationale": "依据（引用上面某次实验或经验）", "risk": "风险与回退"}
   ],
   "next_steps": ["后续动作，1–3 条"]
 }
-要求：ideas 给 3–6 条；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
+要求：ideas 给 3–6 条；可检验假设不写进计划，统一用 add_hypothesis 登记到假设账本，idea 的 hypothesis 填账本 code（如 H2）或留空表示新想法；每条 idea 的 direction 必须从以下列表中选择：{directions}。"""
 
 PLANNABLE_STATES = ("待开始", "研究中", "已暂停", "干预中")
 
@@ -1156,6 +1156,7 @@ def _plan_context(
     cfg=None,
     opts=None,
 ) -> dict:
+    from app.services import coordinator_tools
     from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
     project = goal.project
@@ -1199,6 +1200,8 @@ def _plan_context(
         "最近实验说明": "仅最近 5 条明细；全部实验的经验教训见「全部历史实验总结」",
         "最近经验": [{"编号": k.code, "类型": k.kind, "内容": (k.content or "")[:160]} for k in knowledge],
         "最近经验说明": "仅最近 10 条明细；全部知识条目已纳入「全部历史实验总结」",
+        "hypotheses_overview": coordinator_tools.compact_hypotheses_text(db, goal),
+        "假设账本说明": "本目标研究假设账本：假设与结论以账本为准，计划里不写假设自由文本，idea.hypothesis 填账本 code（如 H2）或留空。",
         "人工指导": goal.guide or "",
         "数据版本": f"D{goal.dataset.get('ver', 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
@@ -1289,8 +1292,7 @@ def normalize_plan(data, domain: int) -> dict:
     if not isinstance(data, dict):
         raise LLMError("规划结果不是 JSON 对象")
     summary = str(data.get("summary") or "").strip()[:300]
-    raw_hyp = data.get("hypotheses")
-    hypotheses = [str(h).strip()[:300] for h in raw_hyp if str(h).strip()][:6] if isinstance(raw_hyp, list) else []
+    # 假设单一事实源：计划不再保存 hypotheses 自由文本（统一记在假设账本），旧输入中的字段直接丢弃
     raw_ideas = data.get("ideas")
     ideas: list[dict] = []
     if isinstance(raw_ideas, list):
@@ -1330,7 +1332,7 @@ def normalize_plan(data, domain: int) -> dict:
         raise LLMError("模型返回的规划中没有可用的 ideas")
     raw_next = data.get("next_steps")
     next_steps = [str(s).strip()[:300] for s in raw_next if str(s).strip()][:5] if isinstance(raw_next, list) else []
-    return {"summary": summary, "hypotheses": hypotheses, "ideas": ideas, "next_steps": next_steps}
+    return {"summary": summary, "ideas": ideas, "next_steps": next_steps}
 
 
 _plan_jobs: dict[int, dict] = {}
@@ -4279,6 +4281,44 @@ def _timeout_dispatch_message(exc: LLMError, first: float, second: float) -> str
     )
 
 
+def _hypothesis_snapshot_ctx(snapshot) -> dict:
+    """把实验上的假设快照（hypothesis_snapshot）整理成上下文块：code / statement / predicted。"""
+    if not isinstance(snapshot, dict):
+        return {}
+    statement = str(snapshot.get("statement") or "").strip()
+    code = str(snapshot.get("code") or "").strip()
+    if not statement and not code:
+        return {}
+    predicted = snapshot.get("predicted")
+    predicted = predicted if isinstance(predicted, dict) and predicted.get("metric") else None
+    return {
+        "来源": "派发/关联实验时写入的假设快照（hypothesis_snapshot，只读）",
+        "code": code,
+        "statement": statement,
+        "predicted": predicted,
+    }
+
+
+def _dispatch_hypothesis_role(db: Session, goal: Goal, serial: int) -> dict:
+    """本次派发所验证的假设：该序号实验已有假设快照/关联时取快照中的 statement 与 predicted，否则返回空（由账本摘要兜底）。"""
+    exp = db.scalar(select(Experiment).where(Experiment.goal_id == goal.id, Experiment.serial == serial))
+    if exp is None:
+        return {}
+    snapshot = getattr(exp, "hypothesis_snapshot", None)
+    if isinstance(snapshot, dict):
+        out = _hypothesis_snapshot_ctx(snapshot)
+        if out:
+            return out
+    hyp_id = getattr(exp, "hypothesis_id", None)
+    if hyp_id:
+        hyp = db.get(Hypothesis, hyp_id)
+        if hyp is not None and int(getattr(hyp, "goal_id", 0) or 0) == int(goal.id):
+            from app.services import hypothesis_eval
+
+            return _hypothesis_snapshot_ctx(hypothesis_eval.snapshot_for_hypothesis(hyp))
+    return {}
+
+
 def coordinator_dispatch(
     db: Session,
     goal: Goal,
@@ -4340,7 +4380,6 @@ def coordinator_dispatch(
             ),
             "项目摘要": strategy.get("summary") or "",
             "项目诊断": strategy.get("diagnosis") or "",
-            "跨实验假设": (strategy.get("hypotheses") or [])[:4],
             "本目标现状": goal_strategy.get("assessment") or "",
             "下一阶段聚焦": goal_strategy.get("focus") or "",
             "候选方向": [
@@ -4357,13 +4396,16 @@ def coordinator_dispatch(
         plan_ctx = {
             "来源": f"本目标计划（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
             "摘要": plan_res.get("summary") or "",
-            "假设": (plan_res.get("hypotheses") or [])[:4],
             "候选方向": [
                 f"{i.get('title', '')}：{i.get('change', '')}"
+                + (f"（假设 {str(i.get('hypothesis')).strip()}）" if str(i.get("hypothesis") or "").strip() else "")
                 for i in (plan_res.get("ideas") or []) if isinstance(i, dict)
             ][:6],
             "后续动作": (plan_res.get("next_steps") or [])[:5],
         }
+    from app.services import coordinator_tools
+
+    hypothesis_role = _dispatch_hypothesis_role(db, goal, serial)
     ctx = {
         "项目": project.name,
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
@@ -4390,6 +4432,12 @@ def coordinator_dispatch(
         "最近经验说明": "仅最近 5 条明细；全部知识条目已纳入「全部历史实验总结」",
         "研究战略": strategy_ctx,
         "本目标计划": plan_ctx,
+        "hypotheses_overview": coordinator_tools.compact_hypotheses_text(db, goal),
+        "假设账本说明": (
+            "本目标研究假设账本（紧凑视图）：假设与结论一律以此为准；新想法先看账本，"
+            "需要登记用 add_hypothesis（协调者在对话中登记）；候选方向的 hypothesis 字段只填账本 code（如 H2）或留空，"
+            "不要写假设自由文本。"
+        ),
         "人工指导": goal.guide or "",
         "本次任务": {
             "实验": serial,
@@ -4400,6 +4448,8 @@ def coordinator_dispatch(
             "数据版本": f"D{goal.dataset.get('ver', 1)}",
         },
     }
+    if hypothesis_role:
+        ctx["本实验验证的假设"] = hypothesis_role
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
@@ -5289,6 +5339,10 @@ def experiment_workspace_agent(
             else ("与运行环境相同" if remote_mode else "未配置")
         ),
     }
+    # 假设单一事实源：实验派发/关联时写入 hypothesis_snapshot 的假设（statement 与 predicted）作为本次验证目标
+    hyp_ctx = _hypothesis_snapshot_ctx(getattr(exp, "hypothesis_snapshot", None))
+    if hyp_ctx:
+        ctx["本实验验证的假设"] = hyp_ctx
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint

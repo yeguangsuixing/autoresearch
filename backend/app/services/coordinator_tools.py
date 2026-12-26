@@ -35,7 +35,8 @@ PLAN_IDEA = {
     "type": "object",
     "properties": {
         "title": TEXT, "change": TEXT, "direction": TEXT,
-        "hypothesis": TEXT, "rationale": TEXT, "risk": TEXT,
+        "hypothesis": {**TEXT, "description": "可选：引用的假设账本 code（如 H2）；留空表示新想法，由协调者用 add_hypothesis 登记到假设账本"},
+        "rationale": TEXT, "risk": TEXT,
     },
     "required": ["title", "change"],
     "additionalProperties": False,
@@ -138,19 +139,19 @@ TOOLS = [
           {"serial": NUMBER, "before": NUMBER}),
     _tool("get_agent_messages", "按实验序号查询最近 Agent 消息；before 为事件序号上界（不含）",
           {"serial": NUMBER, "before": NUMBER}, ["serial"]),
-    _tool("read_strategy", "只读读取项目模型训练专家最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断/跨实验假设，以及本目标的现状评估、下一阶段聚焦、候选思路、应避免事项与后续动作", {}),
+    _tool("read_strategy", "只读读取项目模型训练专家最新研究战略（项目级候选池，协调者不能修改）：项目摘要/诊断，以及本目标的现状评估、下一阶段聚焦、候选思路（可能引用假设账本 code）、应避免事项与后续动作；研究假设见假设账本（list_hypotheses）", {}),
     _tool("read_plan", "读取当前目标的研究计划（协调者自己维护；与只读的研究战略分开）", {}),
     _tool(
         "write_plan",
         "写入/更新当前目标的研究计划（协调者自己维护的作战计划与候选方向）。研究战略属于项目模型训练专家、协调者只读，不能用本工具修改；"
+        "假设不再写在计划里：用 add_hypothesis 登记到假设账本，idea.hypothesis 填账本 code（如 H2）或留空表示新想法。"
         "summary 说明本目标当前作战思路，ideas 是下一步候选方向（title 为方向名，change 为具体改动，"
-        "hypothesis 可填已有假设 code 如 H2 或空字符串表示新想法，其余可选），"
-        "hypotheses 为可检验假设，next_steps 为后续动作；"
-        "候选方向与已证伪假设相似时返回 warnings 提示（计划本身不改写），请据此换方向",
+        "hypothesis 可选填已有假设 code 如 H2 或空字符串表示新想法，其余可选），"
+        "next_steps 为后续动作；"
+        "候选方向与已证伪假设相似、或 idea.hypothesis 填的 code 不在假设账本中时返回 warnings 提示（计划本身不改写），请据此调整",
         {
             "summary": TEXT,
             "ideas": {"type": "array", "items": PLAN_IDEA, "minItems": 1, "maxItems": 8},
-            "hypotheses": {"type": "array", "items": TEXT, "maxItems": 6},
             "next_steps": {"type": "array", "items": TEXT, "maxItems": 5},
         },
         ["summary", "ideas"],
@@ -314,7 +315,7 @@ def _plan_payload(db, goal):
     run = latest_ok_plan(db, goal.id)
     if run is None or not isinstance(run.result, dict):
         return {
-            "exists": False, "summary": "", "hypotheses": [], "ideas": [], "next_steps": [],
+            "exists": False, "summary": "", "ideas": [], "next_steps": [],
             "hint": "尚未写入计划：用 write_plan 写入本目标计划；研究战略请用 read_strategy 读取",
         }
     res = run.result
@@ -324,11 +325,28 @@ def _plan_payload(db, goal):
         "updated_at": local_str(run.created_at) or "",
         "model": run.model or "",
         "summary": res.get("summary") or "",
-        "hypotheses": res.get("hypotheses") or [],
         "ideas": res.get("ideas") or [],
         "next_steps": res.get("next_steps") or [],
         "warnings": res.get("warnings") or [],
     }
+
+
+def _hypothesis_code_warnings(db, goal, ideas) -> list[str]:
+    """检查 idea.hypothesis 填写的假设 code 是否在账本中；不存在时给出提醒（不拒绝写入计划）。"""
+    rows = db.scalars(select(Hypothesis.code).where(Hypothesis.goal_id == goal.id)).all()
+    codes = {str(c or "").strip().upper() for c in rows if str(c or "").strip()}
+    warnings: list[str] = []
+    for idea in ideas or []:
+        if not isinstance(idea, dict):
+            continue
+        raw = str(idea.get("hypothesis") or "").strip()
+        if not raw or raw.upper() in codes:
+            continue
+        title = str(idea.get("title") or idea.get("change") or "").strip()[:40]
+        warnings.append(
+            f"idea「{title}」的 hypothesis={raw[:40]} 不在假设账本中，请先 add_hypothesis 登记（或清空该字段表示新想法）"
+        )
+    return warnings
 
 
 def _todo_dto(todo: CoordinatorTodo) -> dict:
@@ -1655,6 +1673,9 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
     try:
         db.expire_all()
         goal = goals.get_owned_goal(db, user, goal_id)
+        if name == "write_plan" and isinstance(args, dict) and "hypotheses" in args:
+            # 假设单一事实源：假设统一记在假设账本；旧提示词/模型仍传计划 hypotheses 时忽略（不写入、不报错）
+            args = {k: v for k, v in args.items() if k != "hypotheses"}
         if name not in FIELDS or args.keys() - FIELDS[name].keys():
             raise ValueError("未知工具或参数")
         if name in ("spawn_subagent", "get_subagent", "list_subagents", "stop_subagent"):
@@ -1810,15 +1831,16 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             plan = agent_svc.normalize_plan(
                 {
                     "summary": summary,
-                    "hypotheses": args.get("hypotheses"),
                     "ideas": raw_ideas,
                     "next_steps": args.get("next_steps"),
                 },
                 goal.project.domain,
             )
             purpose = str(args.get("purpose") or "")
-            # 负结果闭环：idea 与已证伪假设相似时给出警告（不改写 plan 本身，warnings 随 plan 保留）
-            plan_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
+            # 负结果闭环：idea 与已证伪假设相似 / idea.hypothesis 不在账本中时给出警告（不改写 plan 本身，warnings 随 plan 保留）
+            refuted_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
+            code_warnings = _hypothesis_code_warnings(db, goal, plan["ideas"])
+            plan_warnings = [*refuted_warnings, *code_warnings]
             run = AgentRun(
                 firm_id=goal.firm_id,
                 goal_id=goal.id,
@@ -1842,7 +1864,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
                 summary=(
                     f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）"
-                    + (f" · {len(plan_warnings)} 条与已证伪假设相似" if plan_warnings else "")
+                    + (f" · {len(refuted_warnings)} 条与已证伪假设相似" if refuted_warnings else "")
+                    + (f" · {len(code_warnings)} 条 hypothesis 不在假设账本" if code_warnings else "")
                 ),
                 detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"]),
                         "warnings": plan_warnings},
@@ -1851,8 +1874,17 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             db.commit()
             goals._publish(firm_id, "goal.plan", goal.id)
             summary = f"计划已更新（{len(plan['ideas'])} 条候选方向）"
-            if plan_warnings:
-                summary += f"；注意：{len(plan_warnings)} 条候选方向与已证伪假设相似，请改用其它方向"
+            if refuted_warnings:
+                summary += f"；注意：{len(refuted_warnings)} 条候选方向与已证伪假设相似，请改用其它方向"
+            if code_warnings:
+                summary += (
+                    f"；注意：{len(code_warnings)} 条候选方向的 hypothesis 不在假设账本中，"
+                    "请先 add_hypothesis 登记或清空该字段"
+                )
+                for w in code_warnings:
+                    m = re.search(r"hypothesis=([^\s]+)", w)
+                    if m:
+                        summary += f"（{m.group(1)}）"
             return (
                 True,
                 summary,

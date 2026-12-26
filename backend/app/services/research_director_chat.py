@@ -73,7 +73,7 @@ SUMMARY_SHARE = 0.30
 
 DIRECTOR_CHAT_ROLE_RULE = (
     "你的角色是「项目级模型训练专家」，负责模型训练实验的设计、诊断与改进，"
-    "从更高维度与用户讨论训练方向、跨实验假设、是否陷入局部最优或重复循环、"
+    "从更高维度与用户讨论训练方向、假设账本中的假设与结论、是否陷入局部最优或重复循环、"
     "目标之间的取舍与资源分配。\n"
     "你应具备：扎实的机器学习/深度学习基础和真实训练经验，熟悉数据质量、模型架构、损失函数、"
     "优化器与学习率调度、正则化、训练稳定性、过拟合与欠拟合、数据泄漏、指标与评估设计；"
@@ -86,7 +86,9 @@ DIRECTOR_CHAT_ROLE_RULE = (
     "read_strategy、list_goals、get_goal_experiments。\n"
     "你还可以调用 write_strategy 写入一版新的目标研究战略（生成新版本）；仅在用户明确要求或同意更新研究战略时调用，"
     "调用前先 read_strategy 了解最新战略，只传需要修改的字段或目标（未传的沿用最新版本，"
-    "某目标的 ideas 传入会整体替换该目标候选思路），写入后告知用户新版本号。\n"
+    "某目标的 ideas 传入会整体替换该目标候选思路），写入后告知用户新版本号。"
+    "write_strategy 不支持写假设（没有 hypotheses 字段）：假设与结论以目标假设账本为准，"
+    "idea.hypothesis 只填账本 code（如 H2）或留空。\n"
     "read_strategy / write_strategy 必须针对某个目标：默认针对当前查看目标（可用 goal_id 显式指定其他目标）；"
     "目标级写入只修改该目标的研究战略，goals 数组只包含该目标；"
     "若既没有当前查看目标也未提供 goal_id，工具会报错，应先向用户确认目标。"
@@ -147,7 +149,7 @@ def _tool(name: str, description: str, fields: dict, required=()) -> dict:
 TOOLS = [
     _tool(
         "read_strategy",
-        "只读读取指定目标的研究战略（完整结果：摘要、诊断、跨实验假设、该目标评估/聚焦/候选思路/应避免事项/后续动作、后续动作）。"
+        "只读读取指定目标的研究战略（完整结果：摘要、诊断、该目标评估/聚焦/候选思路/应避免事项/后续动作、后续动作；研究假设不写在战略里，见上下文「假设账本」）。"
         "默认读取当前查看目标的研究战略，可用 goal_id 指定其他目标；若既没有当前查看目标也未传 goal_id 则报错",
         {"goal_id": NUMBER},
     ),
@@ -157,12 +159,13 @@ TOOLS = [
         "默认写入当前查看目标的研究战略，可用 goal_id 指定其他目标；只修改该目标的研究战略，"
         "goals 数组只能包含该目标；若既没有当前查看目标也未传 goal_id 则报错。"
         "建议先调用 read_strategy 了解最新战略；只需传要修改的字段或目标，未传的字段/目标沿用最新版本；"
-        "某目标的 ideas 传入时会整体替换该目标的候选思路。仅在用户明确要求更新研究战略时调用，不要擅自改写",
+        "某目标的 ideas 传入时会整体替换该目标的候选思路；idea.hypothesis 填假设账本 code（如 H2）或留空表示新想法。"
+        "假设不写进战略（战略没有 hypotheses 字段），假设与结论以目标假设账本为准。"
+        "仅在用户明确要求更新研究战略时调用，不要擅自改写",
         {
             "goal_id": NUMBER,
             "summary": TEXT,
             "diagnosis": TEXT,
-            "hypotheses": {"type": "array", "items": TEXT},
             "next_steps": {"type": "array", "items": TEXT},
             "goals": {"type": "array", "items": GOAL_PATCH},
         },
@@ -313,10 +316,15 @@ def execute(
             if row is None:
                 return True, "该目标尚未生成研究战略", ""
             data = research_director.strategy_dto(row)
+            # 假设单一事实源：旧数据里的 hypotheses 不喂给模型（假设见上下文「假设账本」）
+            data.pop("hypotheses", None)
             return True, f"目标「{goal.name}」最新研究战略 v{data.get('version')}", json_dumps(data)
         if name == "write_strategy":
             goal = _effective_goal(db, project, args, current_goal_id)
-            patch = {k: v for k, v in args.items() if k not in ("purpose", "goal_id")}
+            # 假设单一事实源：旧提示词/模型仍传 hypotheses 时忽略（不写入、不报错）
+            patch = {
+                k: v for k, v in args.items() if k not in ("purpose", "goal_id", "hypotheses")
+            }
             cfg = agent._cfg(db, project.owner_id)
             row = research_director.write_strategy_version(
                 db,
@@ -438,7 +446,6 @@ def build_context(
             "目标ID": current_goal.id,
             "摘要": clip_text(str(latest.get("summary") or ""), 300),
             "诊断": clip_text(str(latest.get("diagnosis") or ""), 500),
-            "跨实验假设": [clip_text(str(h), 120) for h in (latest.get("hypotheses") or [])[:6]],
             "各目标": [
                 {
                     "goal_id": g.get("goal_id"),
@@ -476,6 +483,8 @@ def build_context(
         "也可提示用户在目标详情页点击「模型训练专家生成战略」。"
         "上下文「假设账本」是当前查看目标的研究假设账本（open/testing 全列，已结论的只列最近 10 条并附已证伪摘要），"
         "提出新方向前先对照它，不要重复提出已证伪或已结论的假设。"
+        "研究战略不再包含 hypotheses 自由文本（假设与结论一律以假设账本为准）；"
+        "战略候选思路的 hypothesis 字段只填账本 code（如 H2）或留空表示新想法，由协调者登记到假设账本。"
     )
     return ctx
 
