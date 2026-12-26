@@ -1022,6 +1022,50 @@ def parse_prompt_snapshot(text: str) -> list[dict]:
     ]
 
 
+def _legacy_context_parts(row, events, tools, ctx: dict) -> list[dict]:
+    """旧会话的分段占比回填：system / tools / 任务上下文 / 压缩摘要可由落库字段直接估算，剩余归入对话消息。"""
+    from app.services.context import estimate_tokens
+
+    total = int(ctx.get("total") or 0)
+    used = max(0, int(ctx.get("used") or 0))
+    system_t = estimate_tokens(str(getattr(row, "system_prompt", "") or "")) + 64
+    tools_t = estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    context_t = estimate_tokens(str(getattr(row, "user_prompt", "") or ""))
+    summary_t = 0
+    for ev in events or []:
+        if str(getattr(ev, "type", "") or "") != "compaction":
+            continue
+        data = ev.data if isinstance(ev.data, dict) else {}
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        summary = str(meta.get("summary") or "")
+        if summary:
+            summary_t = max(summary_t, estimate_tokens(summary))
+    messages_t = max(0, used - system_t - tools_t - context_t - summary_t)
+    raw = {
+        "system": system_t,
+        "tools": tools_t,
+        "context": context_t,
+        "summary": summary_t,
+        "messages": messages_t,
+    }
+    labels = (
+        ("system", "System Prompt"),
+        ("tools", "工具定义"),
+        ("context", "任务上下文"),
+        ("summary", "压缩摘要"),
+        ("messages", "对话消息"),
+    )
+    return [
+        {
+            "key": key,
+            "label": label,
+            "tokens": int(raw[key]),
+            "percent": round(int(raw[key]) / total * 100, 1) if total > 0 else 0.0,
+        }
+        for key, label in labels
+    ]
+
+
 def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     """组装 GET /experiments/{exp_id}/agent-trace 的返回体（字段契约固定，键始终存在）。"""
     defaults = _default_context(db, goal, settings)
@@ -1056,9 +1100,14 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
             "runtime": {},
             "events": [],
         }
+    stored_tools = [t for t in (row.tools or []) if isinstance(t, dict)]
+    tools = stored_tools or _current_workspace_tools()
     ctx = dict(defaults)
-    if isinstance(row.context, dict):
-        ctx.update({k: v for k, v in row.context.items() if k in defaults})
+    row_ctx = row.context if isinstance(row.context, dict) else {}
+    ctx.update({k: v for k, v in row_ctx.items() if k in defaults})
+    if not (isinstance(row_ctx.get("parts"), list) and row_ctx.get("parts")) and int(ctx.get("used") or 0) > 0:
+        # 旧会话未记录分段占比：按已保存的 system / user / tools 与事件估算，尽量与新版口径一致
+        ctx["parts"] = _legacy_context_parts(row, events, tools, ctx)
     status = str(row.status or "none")
     rounds = sum(1 for ev in events if str(ev.type or "") == "assistant")
     tool_calls = sum(1 for ev in events if str(ev.type or "") == "tool_call")
@@ -1068,8 +1117,6 @@ def trace_dto(db: Session, goal, exp, settings=None) -> dict:
     if runtime.get("duration_ms") in (None, "") and row.started_at is not None:
         end = row.finished_at or utcnow()
         runtime["duration_ms"] = int(max(0.0, (end - row.started_at).total_seconds() * 1000))
-    stored_tools = [t for t in (row.tools or []) if isinstance(t, dict)]
-    tools = stored_tools or _current_workspace_tools()
     return {
         "experiment_id": exp.id,
         "serial": exp.serial,

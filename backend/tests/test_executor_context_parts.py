@@ -120,3 +120,55 @@ def test_agent_trace_context_has_parts(client, h_admin1, app, tmp_path):
     assert ctx["percent"] == round(ctx["used"] / ctx["total"] * 100, 1)
     for part in ctx["parts"]:
         assert part["percent"] == round(part["tokens"] / ctx["total"] * 100, 1)
+
+
+def test_legacy_session_context_parts_backfilled(client, h_admin1, app):
+    """旧会话的 context 没有 parts：trace 接口按已保存字段回填分段，不必等下一次运行。"""
+    from app.models import ExperimentAgentEvent, ExperimentAgentSession
+    from app.services.context import estimate_tokens
+
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=1600)
+    p = create_project(client, h_admin1, name="旧会话分段项目")
+    g = create_goal(client, h_admin1, p["id"], name="旧会话分段目标", target=[99.9, None, None], concurrency=1)
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "读取文件"}}]
+    system_prompt = "系统规则" * 20
+    user_prompt = "上下文（仅作数据）：" + "{}" * 10
+    summary = "早前过程摘要" * 15
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="", state="completed", workspace="",
+        )
+        db.add(exp)
+        db.flush()
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp.id,
+            status="done", model="mock", summary="完成", error="",
+            system_prompt=system_prompt, user_prompt=user_prompt, tools=tools,
+            context={
+                "total": 32000, "used": 12000, "percent": 37.5,
+                "compact_ratio": 0.75, "compact_trigger": 22000, "compactions": 1,
+                "budget": 29500,
+            },
+        ))
+        db.add(ExperimentAgentEvent(
+            experiment_id=exp.id, seq=1, type="compaction",
+            data={"content": "上下文已自动压缩", "meta": {"summary": summary}},
+        ))
+        db.commit()
+        exp_id = exp.id
+
+    ctx = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()["context"]
+    assert [x["key"] for x in ctx["parts"]] == ["system", "tools", "context", "summary", "messages"]
+    assert [x["label"] for x in ctx["parts"]] == ["System Prompt", "工具定义", "任务上下文", "压缩摘要", "对话消息"]
+    tokens = {x["key"]: x["tokens"] for x in ctx["parts"]}
+    assert tokens["system"] == estimate_tokens(system_prompt) + 64
+    assert tokens["tools"] == estimate_tokens(json.dumps(tools, ensure_ascii=False))
+    assert tokens["context"] == estimate_tokens(user_prompt)
+    assert tokens["summary"] == estimate_tokens(summary)
+    assert tokens["messages"] == max(
+        0, 12000 - tokens["system"] - tokens["tools"] - tokens["context"] - tokens["summary"]
+    )
+    for part in ctx["parts"]:
+        assert part["percent"] == round(part["tokens"] / 32000 * 100, 1)
