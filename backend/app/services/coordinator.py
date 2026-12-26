@@ -89,6 +89,7 @@ from app.services.context import (
 )
 from app.services.metric_schema import (
     condition_text,
+    goal_requirement_texts,
     goal_task_type,
     optimization_hint,
     task_type_label,
@@ -648,7 +649,7 @@ def _system_text(system_prompt, templates, stopped, limit, guide=""):
         + COORDINATOR_TOOL_RULE
         + "\n\n"
         + HISTORY_SUMMARY_CHAT_RULE
-        + "\n\n你的角色是「目标协调者」，负责本目标的实验协调、总结与派发决策。"
+        + "\n\n你负责本目标的实验协调、总结与派发决策。"
         + f"\n\n【{prompts.ROLES[COORDINATOR_ROLE]}】角色说明（模板）：\n{templates[COORDINATOR_ROLE]}"
     )
     system_text += prompts.guide_hard_block(guide)
@@ -1230,19 +1231,28 @@ def _build_context(
         }
 
     state = controls.effective_state(goal.id, goal.state)
+    best_values = goal.best or []
+    best_map = {
+        names[i]: (
+            best_values[i]
+            if i < len(best_values) and isinstance(best_values[i], (int, float)) and not isinstance(best_values[i], bool)
+            else "未测量（待首个实验）"
+        )
+        for i in range(len(names))
+    }
     ctx = {
         "目标": {
-            "名称": goal.name, "当前状态": state, "指标": names, "目标阈值": goal.target,
-            "当前最佳": [v if isinstance(v, (int, float)) and not isinstance(v, bool) else "未测量（待首个实验）" for v in (goal.best or [])],
-            "指标方向": [metric_direction(goal, i) for i in range(len(names))],
+            "名称": goal.name, "当前状态": state,
+            "当前最佳": best_map,
+            "指标方向": {names[i]: metric_direction(goal, i) for i in range(len(names))},
             "项目类型": task_type_label(goal_task_type(goal)),
-            "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-            "测试集类型": [
-                {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
-            ],
+            "目标条件": goal_requirement_texts(goal),
             "最佳方案": f"EXP-{goal.top}" if goal.top else "基线", "并发": goal.n,
             "设备槽位": goal.slots or f"CPU × {goal.n}", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
-            "数据版本": f"D{goal.dataset.get('ver', 1)}", "测试集": [t[0] for t in (goal.tests or []) if t],
+            "数据版本": f"D{goal.dataset.get('ver', 1)}",
+            "测试集": [
+                {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
+            ],
             "人工指导": goal.guide or "", "项目": project.name,
             "研究任务": project.info[1] if len(project.info or []) > 1 else "",
         },
@@ -1253,23 +1263,16 @@ def _build_context(
         "知识库（最新）": kb_items,
         "知识库说明": "仅最新 10 条明细；全部知识条目已纳入「全部历史实验总结」",
         "模型训练专家战略": strategy_ctx,
-        "模型训练专家战略说明": (
-            "研究战略由项目页的模型训练专家生成，只读；协调者不能修改，用户要求调整时提示用户到项目页重新生成。无战略时为空。"
-        ),
+        "模型训练专家战略说明": "只读（用 read_strategy 读取）；无战略时为空。",
         "本目标计划": plan_ctx,
         "本目标计划说明": (
-            "本目标计划由协调者自己维护：可用 write_plan 写入/更新、read_plan 读取；"
-            "它与只读的研究战略相互独立，无计划时为空。计划只含摘要、候选方向（idea.hypothesis 可填假设账本 code）与下一步，"
+            "用 write_plan 写入/更新、read_plan 读取；只含摘要、候选方向（idea.hypothesis 可填假设账本 code）与下一步，"
             "不写假设自由文本；假设与结论以 hypotheses_overview 假设账本为准。"
         ),
         "hypotheses_overview": coordinator_tools.compact_hypotheses_text(db, goal),
         "假设账本说明": (
-            "本目标研究假设账本（紧凑视图，超过 1500 字会截断）：open/testing 全列，已结论的只列最近 10 条，"
-            "并附最近已证伪假设摘要避免重复；每条假设带 evidence（验证实验数/有无对照/自动推荐），"
-            "关联实验带自动判定 verdict（[满足]/[不满足]/[无法判定]），标 (需补证据) 的假设须先用 "
-            "start_experiment(hypothesis_code=...) 补重复实验或 control 对照，证据充分后再 conclude_hypothesis；"
-            "完整内容用 list_hypotheses 查看，"
-            "写操作使用 add_hypothesis / link_experiment / conclude_hypothesis / update_hypothesis。"
+            "紧凑视图（超过 1500 字会截断）：open/testing 全列，已结论仅列最近 10 条；"
+            "完整内容与写操作见 list_hypotheses / add_hypothesis / link_experiment / conclude_hypothesis / update_hypothesis 工具说明。"
         ),
         "最新日志": (goal.log or [])[:15],
         "环境": env_ctx,
@@ -1292,24 +1295,15 @@ def _build_context(
 
 def _offline_summary(ctx: dict) -> str:
     g = ctx["目标"]
-    names = g["指标"] or []
     lines = [f"**目标「{g['名称']}」当前状态：{g['当前状态']}**", ""]
-    parts = []
-    directions = g.get("指标方向") or []
-    for i, n in enumerate(names):
-        tv = g["目标阈值"][i] if i < len(g["目标阈值"]) else None
-        bv = g["当前最佳"][i] if i < len(g["当前最佳"]) else None
-        if bv is None:
-            bv = "未测量"
-        direction = directions[i] if i < len(directions) else ("le" if i == 2 else "ge")
-        if tv is not None:
-            parts.append(f"{n} {'≤' if direction == 'le' else '≥'} {tv}（当前最佳 {bv}）")
-        else:
-            parts.append(f"{n} 当前最佳 {bv}")
-    if parts:
-        lines.append("指标：" + "；".join(parts))
+    best = g.get("当前最佳") or {}
+    if isinstance(best, dict) and best:
+        parts = [f"{name} {value}" for name, value in best.items()]
+        lines.append("当前最佳：" + "；".join(parts))
+    elif isinstance(best, list) and best:
+        lines.append("当前最佳：" + "；".join(str(v) for v in best))
     if g.get("目标条件"):
-        lines.append("目标条件：" + "；".join(g["目标条件"]))
+        lines.append("目标条件：" + "；".join(str(x) for x in g["目标条件"]))
     if g.get("优化策略"):
         lines.append("优化策略：" + g["优化策略"])
     lines.append(

@@ -82,6 +82,7 @@ from app.services.context import (
 from app.services.metric_schema import (
     condition_text,
     goal_metric_defs,
+    goal_requirement_texts,
     goal_task_type,
     is_custom_metric_task,
     optimization_hint,
@@ -713,24 +714,17 @@ WORKSPACE_TOOL_RULE = """你在实验工作目录中工作（实验在远端训�
 - 实验工作目录（唯一可写）：{workspace}
 - 训练工程目录（只读参考）：{source}
 - 同项目其他实验工作目录（只读参考）：{siblings}
-- 所有工具（list_files / read_file / search_files / write_file / edit_file / run_bash）都必须通过 env 参数选择执行环境，由平台经 SSH 在对应远端环境执行；Agent 自身不连接远程主机，不能读写平台本机或用户本地路径。
-- env="training"（默认）：训练环境（运行环境）。实验工作目录可写；训练工程参考目录与同项目其他实验目录只读；run_bash 在训练环境自动加载环境激活命令执行，默认工作目录为实验工作目录。
-- env="test"：独立测试环境，只读测试集；仅支持 list_files / read_file / search_files，不支持 write_file / edit_file / run_bash；未单独配置测试环境时会返回提示，测试集在训练环境机器上时请用 env="training" 并给出测试集路径。
-- 用 list_files / read_file / search_files 查看工作目录、参考目录与同项目其他实验目录；用 write_file / edit_file 在工作目录内新建或修改文件。
-- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
-- run_bash：在训练环境执行 shell 命令（非交互 bash，已自动加载激活命令），默认工作目录为实验工作目录。可用来运行测试、查看环境、安装依赖或批量处理文件；只允许修改实验工作目录（{workspace}）内的文件，不要修改训练工程目录（{source}）、测试集、指标脚本、训练数据或系统其他文件，也不要执行有破坏性的命令。
-- 若尚未配置并绑定运行环境，所有文件与命令工具都不可用（会返回提示）：请提示用户先在平台配置并绑定训练环境（configure_training_env / bind_training_env）后再操作，不要尝试读取平台本机或用户本地路径。
-- 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「运行单元测试验证改动」。
-- 只做与本次实验改动相关的修改；不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）。
-- 测试集只读：不要修改测试集；若配置了独立测试环境，可用 env="test" 只读查看测试集目录（write_file / edit_file / run_bash 不支持 env="test"）。
-- 改代码完成后必须二选一：确认当前实验工作目录可以训练时调用 submit_training（可在 note 说明风险或只完成部分改动）；不能训练时调用 abort_preparation 并写明原因。不要既提交又放弃，也不要什么都不说就结束。
+- 可参考同项目其他实验工作目录（{siblings}）的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改或写入。
+- 文件与命令工具的用途、参数与远端环境限制见 tools 字段：均经平台 SSH 在远端环境执行，不能读写平台本机或用户本地路径（env="training" 训练环境：实验工作目录可写、参考目录只读；env="test" 独立测试环境：只读测试集，不支持写入与 run_bash）。
+- 未配置运行环境时工具不可用：请提示用户先配置并绑定训练环境（configure_training_env / bind_training_env），不要尝试平台本机或用户本地路径。
+- 只做与本次实验改动相关的修改：不要修改测试集、指标脚本或训练数据；不要修改训练工程目录（它是只读参考）；不要写实验工作目录之外的文件，不要执行破坏性命令。
+- 工作目录改动完成后必须二选一：可以训练时调用 submit_training（可在 note 说明风险或只完成部分改动）；不能训练时调用 abort_preparation 并写明原因。不要既提交又放弃，也不要什么都不说就结束。
 - 只有「当前改动无法训练」才是放弃理由（关键改动无法落地、依赖缺失、验证脚本无法通过等）；「指标可能不好」不是放弃理由，指标由训练结束后的评估决定。
 - 完成后用中文简要总结：改了哪些文件、每个文件改了什么、与假设的关系。"""
 
 REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
-- 你在一台远端训练机上操作：{env}。实验工作目录（唯一可写）：{workspace}；训练工程目录（只读参考）：{source}；同项目其他实验工作目录（只读参考）：{siblings}。所有文件工具与 run_bash 都由平台经 SSH 在该远端机器上执行（env="training"，默认）；Agent 自身不连接远程主机，不能读写平台本机或用户本地路径。run_bash 使用非交互 bash 并已自动加载环境激活命令。env="test" 时在独立测试环境只读访问测试集（仅 list_files / read_file / search_files）。
-- 可以参考同项目其他实验的工作目录（{siblings}）：读它们的代码、配置、日志、指标与失败记录，借鉴已验证或已失败的做法；这些目录只读，不能修改，也不能把本次改动写到那里。
-- 在工作目录内修改代码/配置后，可以用 run_bash 运行命令检查（如语法检查、查看文件、短时间试运行）；不要执行长时间训练或常驻命令。
+- 运行环境：{env}。文件工具与 run_bash 均经平台 SSH 在远端环境执行：env="training"（默认）在训练环境；env="test" 在独立测试环境只读测试集。
+- 在工作目录内修改代码/配置后，可用 run_bash 做语法检查、查看文件、短时间试运行；不要执行长时间训练或常驻命令。
 - 必须探索训练工程：先 list_files 列出训练工程目录，读 README、训练脚本、配置文件、日志与输出代码，找出训练过程/结果把哪些指标写到了哪里、格式如何（常见来源如 train.log、metrics.jsonl、results*.csv、epoch 打印行等，由你自行判断）。
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
   {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
@@ -738,8 +732,7 @@ REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 {test_contract}
 - orbit_metrics.py 必须轻量、只读现有日志/输出文件：不要训练、不要依赖 GPU 或重型库、不要联网；训练进行中与训练结束后都可以运行。
 - 日志/输出文件不存在或指标尚未产出时，脚本应输出空（或只输出已有的指标项）且退出码为 0，不要抛异常或报错退出。
-- 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。
-- 除本次实验改动与 orbit_metrics.py 外，不要修改训练工程目录（只读参考）或其他文件。"""
+- 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。"""
 
 DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验改动，只输出如下 JSON：
 {
@@ -1178,9 +1171,7 @@ def _plan_context(
         "领域": domain_label(domain),
         "项目类型": task_type_label(goal_task_type(goal)),
         "可选方向": list(IDEAS[domain]),
-        "指标": metric_names(goal),
-        "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+        "目标条件": goal_requirement_texts(goal),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "实验统计": {
             "累计派发": goal.serial,
@@ -4413,9 +4404,7 @@ def coordinator_dispatch(
         "领域": domain_label(domain),
         "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
-        "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-        "指标": metric_names(goal),
+        "目标条件": goal_requirement_texts(goal),
         "可选方向": list(IDEAS[domain]),
         "当前最佳": {"来源实验": goal.top or "基线", "指标": fmt_metrics(goal, goal.best) if goal.best else ""},
         "全部历史实验总结": summary,
@@ -5321,24 +5310,14 @@ def experiment_workspace_agent(
         "研究任务": project.info[1] if len(project.info or []) > 1 else "",
         "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
-        "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-        "指标": metric_names(goal),
+        "目标条件": goal_requirement_texts(goal),
         "实验": exp.serial,
         "方向": direction,
         "唯一改动": idea.get("change") or "",
         "假设": idea.get("hypothesis") or "",
         "风险与回退": idea.get("risk") or "",
-        "实验工作目录": workspace_text,
-        "训练工程目录（只读参考）": source_label,
         "工作目录初始内容": entries[:60],
-        "任务书摘要": clip_text(exp.prompt_snapshot or "", 800),
         "测试集": test_sets,
-        "测试环境": (
-            f"{test_env.name} · {test_env.username}@{test_env.host}"
-            if test_env is not None
-            else ("与运行环境相同" if remote_mode else "未配置")
-        ),
     }
     # 假设单一事实源：实验派发/关联时写入 hypothesis_snapshot 的假设（statement 与 predicted）作为本次验证目标
     hyp_ctx = _hypothesis_snapshot_ctx(getattr(exp, "hypothesis_snapshot", None))
@@ -5347,10 +5326,6 @@ def experiment_workspace_agent(
     hint = optimization_hint(goal)
     if hint:
         ctx["优化策略"] = hint
-    if remote_mode:
-        ctx["运行环境"] = f"{env.name} · {env.username}@{env.host}"
-    else:
-        ctx["运行环境"] = "未配置（请先配置并绑定训练环境）"
     try:
         ws_summary = history_summary.history_summary_payload(
             db, goal, settings=settings, transport=transport, up_to_serial=max(0, int(exp.serial) - 1),
@@ -5403,21 +5378,13 @@ def experiment_workspace_agent(
         + HISTORY_SUMMARY_EXECUTION_RULE
         + "\n\n"
         + rule
-        + f"\n\n你的角色是「{prompts.ROLE_LABELS[2]}」。"
         + f"\n\n【{prompts.ROLES[2]}】角色说明（模板）：\n{templates[2]}"
     )
     system_text += prompts.guide_hard_block(goal.guide)
     if remote_mode:
-        user_tail = (
-            "请按「唯一改动」在工作目录中修改代码或配置，并在实验工作目录根下创建/更新 orbit_metrics.py（按系统说明输出指标 JSON），"
-            "完成后用 run_bash 运行 `python orbit_metrics.py` 验证，最后用中文总结改了哪些文件、每个文件改了什么。"
-        )
+        user_tail = "请按「唯一改动」在实验工作目录中完成本次准备，并按系统说明提交或放弃训练。"
     else:
-        user_tail = (
-            "当前尚未配置运行环境，文件与命令工具不可用；请提示用户先配置并绑定训练环境"
-            "（configure_training_env / bind_training_env）后再操作，不要尝试读取平台本机或用户本地磁盘。"
-            "如需回复，请用中文简要说明当前状态。"
-        )
+        user_tail = "请按系统说明处理，并用中文简要说明当前状态。"
     # ---- 执行过程 trace / 上下文自动压缩（触发比例与保留条数来自全局 Agent 配置） ----
     ctx_total = int(opts.get("context_tokens") or 0)
     if ctx_total < 0:
@@ -6361,9 +6328,7 @@ def experiment_agent_report(
         "项目": project.name,
         "项目类型": task_type_label(goal_task_type(goal)),
         "目标": goal.name,
-        "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
-        "指标": names,
+        "目标条件": goal_requirement_texts(goal),
         "实验": exp.serial,
         "方向": IDEAS[domain][exp.kind],
         "执行者": exp.slot,

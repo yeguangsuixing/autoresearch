@@ -177,6 +177,22 @@ def optimization_hint(goal) -> str | None:
     return WAKE_OPTIMIZATION_HINT
 
 
+def goal_requirement_texts(goal) -> list[str]:
+    """目标要求文本（唯一口径）：有按测试集条件时以条件为准；无条件时回退到非空的整体指标目标阈值。"""
+    texts = [condition_text(c) for c in (getattr(goal, "conditions", None) or []) if isinstance(c, dict)]
+    if texts:
+        return texts
+    defs = goal_metric_defs(goal)
+    out: list[str] = []
+    for i, value in enumerate(getattr(goal, "target", None) or []):
+        if value is None or i >= len(defs):
+            continue
+        d = defs[i]
+        op = "≤" if d.get("direction") == "le" else "≥"
+        out.append(f"{d['name']} {op} {fmt_metric_value(d, value)}")
+    return out
+
+
 def goal_metric_defs(goal) -> list[dict]:
     """目标自己的指标定义：按目标配置版本冻结，不读项目当前定义。"""
     return version_metric_defs(getattr(goal, "config_version", None), getattr(goal, "project", None))

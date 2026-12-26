@@ -25,6 +25,7 @@ from app.services.metric_schema import (
     fmt_metric_value,
     fmt_number,
     goal_metric_defs,
+    goal_requirement_texts,
     goal_task_type,
     is_custom_metric_task,
     normalize_task_type,
@@ -1182,9 +1183,9 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
     if not direction:
         direction = "未指定方向" if real else IDEAS[project.domain][kind]
     ctx = {
-        "项目": project.name, "目标": goal.name, "指标": goal.target, "指标名称": metric_names(goal),
+        "项目": project.name, "目标": goal.name,
         "项目类型": task_type_label(tt),
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+        "目标条件": goal_requirement_texts(goal),
         "测试集类型": [
             {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or [])
         ],
@@ -1192,7 +1193,7 @@ def task_prompt_context(goal: Goal, serial: int, slot: int, kind: int, device: s
         "报告快照": _report_config_snapshot(goal, project),
         "实验": serial, "执行者": slot, "方向": direction, "设备": device,
         "训练配方": dataset, "测试集": goal.tests, "来源": goal.top,
-        "继承": "Recipe + Checkpoint" if warm_flag else "Recipe", "经验": last,
+        "继承": "Recipe + Checkpoint" if warm_flag else "Recipe",
         "最近动态": last,
     }
     # 全量历史实验总结（真实与模拟模式都生效）：优先复用协调者派发/规划生成的缓存

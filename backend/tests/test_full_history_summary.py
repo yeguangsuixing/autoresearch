@@ -508,7 +508,7 @@ def test_task_prompt_context_includes_full_history(client, h_admin1, app):
             goal, 16, 1, 0, "CPU", dict(goal.dataset or {}), False, real=False
         )
         assert ctx["最近动态"] == "最近动态-第16次派发前"
-        assert ctx["经验"] == "最近动态-第16次派发前"
+        assert "经验" not in ctx  # 与最近动态重复，已去掉
         full = ctx["全部历史实验总结"]
         assert full["覆盖实验数"] == 15
         assert full["生成方式"] == "rule"
