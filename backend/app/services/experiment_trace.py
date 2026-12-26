@@ -497,6 +497,16 @@ def _resume_failure(session_factory, experiment_id: int, reason: str) -> None:
         log.exception("finalize failed resume session #%s failed", experiment_id)
 
 
+def _abort_preparing_experiment(session_factory, experiment_id: int, reason: str) -> None:
+    """续跑执行者 Agent 未提交训练时，把仍处于 preparing 的实验按准备失败收口并通知协调者。"""
+    try:
+        from app.services import dispatch_jobs
+
+        dispatch_jobs._abort(session_factory, experiment_id, reason, stage="resume")
+    except Exception:  # noqa: BLE001 收口失败只记日志，不能影响启动流程
+        log.exception("abort preparing experiment after resume failed #%s", experiment_id)
+
+
 def _resume_worker(session_factory, experiment_id: int, settings, transport) -> None:
     """在独立会话里执行一次续跑轮次；无论成功失败都释放进程内占用。"""
     try:
@@ -534,28 +544,66 @@ def _resume_worker(session_factory, experiment_id: int, settings, transport) -> 
                     kind="resume_skipped",
                     log_text="服务重启 · 实验 #{serial} 的 Agent 续跑已跳过（未启用模型）",
                 )
+                _abort_preparing_experiment(
+                    session_factory, experiment_id,
+                    "服务重启：Agent 未启用或未配置模型，续跑未能继续，本次实验未提交训练",
+                )
                 return
             idea = dict(exp.idea) if isinstance(exp.idea, dict) else None
             result, run = agent_svc.experiment_workspace_agent(
                 db, goal, exp, idea=idea, settings=settings, transport=transport, resume=True,
             )
-            if result is None and run is None:
-                # 开关或配置在续跑前失效：Agent 未真正执行，避免会话停留在 resuming
-                db.expire_all()
-                fresh = db.scalar(
-                    select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
-                )
-                if fresh is not None and fresh.status in SESSION_OPEN_STATUSES:
-                    _finalize_session(
-                        db,
-                        fresh,
-                        status="interrupted",
-                        note="服务重启：Agent 续跑未能启动（开关已关闭或模型未配置），可在实验报告里重派",
-                        kind="resume_skipped",
+            if not result:
+                # 未真正执行（开关关闭 / 未配置模型）或执行失败：收尾会话并把仍在准备的实验标为未提交
+                if run is None:
+                    db.expire_all()
+                    fresh = db.scalar(
+                        select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
                     )
+                    if fresh is not None and fresh.status in SESSION_OPEN_STATUSES:
+                        _finalize_session(
+                            db,
+                            fresh,
+                            status="interrupted",
+                            note="服务重启：Agent 续跑未能启动（开关已关闭或模型未配置），可在实验报告里重派",
+                            kind="resume_skipped",
+                        )
+                    reason = "服务重启：Agent 未启用或未配置模型，续跑未能继续，本次实验未提交训练"
+                else:
+                    err = str(getattr(run, "error", "") or "").strip()
+                    reason = f"服务重启续跑失败：{(err or '执行者 Agent 执行失败')[:200]}"
+                _abort_preparing_experiment(session_factory, experiment_id, reason)
+                return
+            summary = str(result.get("summary") or "").strip()
+            if summary:
+                with session_factory() as db2:
+                    exp2 = db2.get(Experiment, experiment_id)
+                    if exp2 is not None:
+                        exp2.workspace_note = summary[:2000]
+                        db2.commit()
+            decision = str(result.get("decision") or "")
+            if decision == "submit":
+                from app.services import dispatch_jobs
+
+                dispatch_jobs.finish_preparation(
+                    session_factory, experiment_id, idea,
+                    note=str(result.get("note") or "").strip()[:600],
+                    settings=settings, transport=transport,
+                )
+                return
+            reason = str(result.get("reason") or "").strip()
+            if not reason:
+                reason = (
+                    "执行者 Agent 未给出提交或放弃的决定（平台默认不提交训练）"
+                    if decision != "abort" else "执行者 Agent 决定放弃本次准备"
+                )
+            _abort_preparing_experiment(session_factory, experiment_id, reason)
     except Exception as exc:  # noqa: BLE001 续跑异常统一收尾，不影响服务启动
         log.exception("experiment agent resume failed #%s", experiment_id)
         _resume_failure(session_factory, experiment_id, str(exc) or "未知错误")
+        _abort_preparing_experiment(
+            session_factory, experiment_id, f"服务重启续跑失败：{(str(exc) or '未知错误')[:200]}"
+        )
     finally:
         _release_resume_slot(experiment_id)
 

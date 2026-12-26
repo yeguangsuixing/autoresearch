@@ -71,7 +71,6 @@ def test_startup_marks_unsubmitted_real_experiment_unstarted(client, h_admin1, a
     _, goal = _goal(client, h_admin1, "真训重启项目")
     _set_goal_state(app, goal["id"], "研究中")
     exp_id = _add_exp(app, goal["id"], state="running", t=0, length=100, env_id=1, launch_state="preparing")
-    _add_running_session(app, goal["id"], exp_id)
 
     with app.state.session_factory() as db:
         stats = sim.reconcile_experiments_on_startup(db, settings=app.state.settings)
@@ -81,11 +80,31 @@ def test_startup_marks_unsubmitted_real_experiment_unstarted(client, h_admin1, a
         assert "未启动" in (exp.note or "")
         assert exp.metrics is None and exp.test_metrics is None and exp.finished_at is not None
 
-        assert experiment_trace.reconcile_interrupted_sessions(db) == 1
+
+def test_startup_keeps_real_preparing_experiment_with_resumable_agent_session(client, h_admin1, app):
+    """执行者 Agent 仍在准备且会话可续跑时，启动对账不提前把实验标成未启动。"""
+    _, goal = _goal(client, h_admin1, "真训续跑项目")
+    _set_goal_state(app, goal["id"], "研究中")
+    exp_id = _add_exp(app, goal["id"], state="running", t=0, length=100, env_id=1, launch_state="preparing")
+    _add_running_session(app, goal["id"], exp_id)
+
+    with app.state.session_factory() as db:
+        stats = sim.reconcile_experiments_on_startup(db, settings=app.state.settings)
+        assert stats["unstarted"] == 0
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "running" and exp.launch_state == "preparing"
+        assert experiment_trace.reconcile_interrupted_sessions(db) == 0
         row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp_id))
-        assert row.status == "interrupted" and "未启动" in row.summary and row.finished_at is not None
-        events = db.scalars(select(ExperimentAgentEvent).where(ExperimentAgentEvent.experiment_id == exp_id)).all()
-        assert any(e.type == "status" and "不再续跑" in str((e.data or {}).get("content") or "") for e in events)
+        assert row.status == "running"
+
+    dispatched: list[int] = []
+    stats = experiment_trace.resume_interrupted_sessions(
+        app.state.session_factory, settings=app.state.settings, dispatch=dispatched.append,
+    )
+    assert stats["resumed"] == 1 and dispatched == [exp_id]
+    with app.state.session_factory() as db2:
+        row = db2.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp_id))
+        assert row.status == "resuming"
 
 
 def test_startup_keeps_remote_live_experiment(client, h_admin1, app):
