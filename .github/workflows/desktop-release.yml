@@ -6,12 +6,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'desktop-updates/latest.yml'
-      - 'desktop-updates/*.exe'
-      - 'desktop-updates/*.blockmap'
-      - 'desktop-updates/*.dmg'
-      - 'desktop-updates/*.AppImage'
-      - 'desktop-updates/*.deb'
+      - 'desktop-updates/**'
   workflow_dispatch:
 
 permissions:
