@@ -78,6 +78,21 @@ export function filesFromTransfer(transfer: any): File[] {
   return out
 }
 
+export const CHAT_ATTACHMENT_DRAFT_PREFIX = 'orbit.attachmentDraft.'
+
+/** 待发送附件的本地保存 key（按对话类型 + 对象/会话 id） */
+export function chatAttachmentDraftKey(kind: string, id: number | string): string {
+  return `${CHAT_ATTACHMENT_DRAFT_PREFIX}${kind}.${id}`
+}
+
+export interface UseChatAttachmentsOptions {
+  /**
+   * 待发送附件的本地持久化 key：窗口最小化/关闭导致组件卸载后重新挂载时恢复待发送附件；
+   * 发送成功或手动移除/清空后同步清掉对应存储。不传则仅保存在组件内存中。
+   */
+  persistKey?: () => string | null | undefined
+}
+
 export interface UseChatAttachments {
   /** 已上传成功、待随下一条消息发送的附件 */
   pending: Ref<ChatAttachment[]>
@@ -117,8 +132,39 @@ async function toastError(msg: string): Promise<void> {
  * - 上传中计数、失败时用 ElMessage.error 显示后端 detail；
  * - 发送时用 attachmentIds 组成 `attachments: [...]`，发送成功后 clear()。
  */
-export function useChatAttachments(): UseChatAttachments {
-  const pending = ref<ChatAttachment[]>([])
+function readStoredAttachments(key: string): ChatAttachment[] {
+  if (!key) return []
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((it: any) => it && typeof it === 'object' && Number.isFinite(Number(it.id))) as ChatAttachment[]
+  } catch {
+    return []
+  }
+}
+
+function writeStoredAttachments(key: string, list: ChatAttachment[]): void {
+  if (!key) return
+  try {
+    if (typeof localStorage === 'undefined') return
+    if (list.length) localStorage.setItem(key, JSON.stringify(list))
+    else localStorage.removeItem(key)
+  } catch {
+    /* 存储不可用（隐私模式/配额）时静默降级 */
+  }
+}
+
+export function useChatAttachments(options: UseChatAttachmentsOptions = {}): UseChatAttachments {
+  const persistKey = () => {
+    try {
+      return String(options.persistKey?.() || '')
+    } catch {
+      return ''
+    }
+  }
+  const pending = ref<ChatAttachment[]>(readStoredAttachments(persistKey()))
   const uploadingCount = ref(0)
   const uploadError = ref('')
   const dragging = ref(false)
@@ -169,6 +215,7 @@ export function useChatAttachments(): UseChatAttachments {
         }
         uploadError.value = ''
         pending.value = [...pending.value, att]
+        writeStoredAttachments(persistKey(), pending.value)
         added.push(att)
       } catch (e) {
         if (disposed || myEpoch !== epoch) continue
@@ -182,12 +229,14 @@ export function useChatAttachments(): UseChatAttachments {
 
   function removeAttachment(id: number) {
     pending.value = pending.value.filter((a) => Number(a.id) !== Number(id))
+    writeStoredAttachments(persistKey(), pending.value)
   }
 
   function clear() {
     pending.value = []
     uploadError.value = ''
     dragging.value = false
+    writeStoredAttachments(persistKey(), [])
   }
 
   function onFileChange(e: Event) {
