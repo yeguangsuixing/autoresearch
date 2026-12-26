@@ -15,6 +15,7 @@ vi.mock('../src/api/client', () => ({
   requestExperimentAgentCompact: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   compactCoordinator: vi.fn(),
   compactDirector: vi.fn(),
   getCoordinatorSummary: vi.fn(),
@@ -277,7 +278,8 @@ describe('协调者浮动窗口空间收纳', () => {
     expect(wrapper.find('[data-testid="goal-chat-queue-hint"]').exists()).toBe(false)
     const input = wrapper.find('[data-testid="goal-chat-input"]')
     const placeholder = input.attributes('placeholder') || ''
-    expect(placeholder).toContain('生成中可继续发送')
+    expect(placeholder).toContain('生成中发送会立即插队：中止当前生成并马上带上你的新消息开始新一轮')
+    expect(placeholder).not.toContain('下一次模型请求前')
     expect(placeholder).toContain('Enter 发送 / Shift+Enter 换行')
     expect(input.text()).toBe('')
     wrapper.unmount()

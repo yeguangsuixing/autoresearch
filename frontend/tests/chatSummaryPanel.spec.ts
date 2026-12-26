@@ -15,6 +15,7 @@ vi.mock('../src/api/client', () => ({
   requestExperimentAgentCompact: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   compactCoordinator: vi.fn(),
   compactDirector: vi.fn(),
   exportCoordinatorChat: vi.fn(),

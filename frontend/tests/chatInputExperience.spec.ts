@@ -38,6 +38,7 @@ vi.mock('../src/api/client', () => ({
   exportDirectorChat: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   getToken: vi.fn(() => ''),
   setToken: vi.fn(),
   getGoalHypotheses: vi.fn().mockResolvedValue({ hypotheses: [], counts: { total: 0, open: 0, testing: 0, supported: 0, refuted: 0, inconclusive: 0, dropped: 0 } }),
