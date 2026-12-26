@@ -244,7 +244,7 @@ async function mountDirector(messages: any[] = directorMessages) {
   return wrapper
 }
 
-async function mountCoordinator(messages: any[] = coordinatorMessages) {
+async function mountCoordinator(messages: any[] = coordinatorMessages, extraStubs: Record<string, any> = {}) {
   coordinatorMessages = JSON.parse(JSON.stringify(messages))
   vi.mocked(api.get).mockImplementation((url: string) => {
     if (url.startsWith('/goals/4/coordinator/messages')) {
@@ -257,7 +257,7 @@ async function mountCoordinator(messages: any[] = coordinatorMessages) {
   })
   const wrapper = mount(CoordinatorChatPanel, {
     props: { goalId: 4, sessionId: 1, projectId: 7, sessionTitle: '与协调者对话', isDefault: false, goalMine: true },
-    global: { stubs },
+    global: { stubs: { ...stubs, ...extraStubs } },
   })
   wrappers.push(wrapper)
   await flushPromises()
@@ -955,5 +955,60 @@ describe('C. 附件选择、上传与预览', () => {
     first.unmount()
     const second = await mountCoordinator([])
     expect(second.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
+  })
+})
+
+
+/* ================================================================== */
+/* 协调者流式上下文统计实时刷新                                          */
+/* ================================================================== */
+
+function liveContextUsage(used: number, total = 256000): any {
+  const parts = [
+    { key: 'system', label: 'System Prompt', tokens: 1000, percent: 0.4 },
+    { key: 'tools', label: '工具定义', tokens: 3000, percent: 1.2 },
+    { key: 'context', label: '目标上下文', tokens: 500, percent: 0.2 },
+    { key: 'summary', label: '压缩摘要', tokens: 0, percent: 0 },
+    { key: 'messages', label: '对话消息', tokens: used - 4500, percent: 0 },
+  ]
+  return {
+    configured: true,
+    total,
+    used,
+    percent: Math.round((used / total) * 1000) / 10,
+    free: Math.max(0, total - used),
+    over: used > total,
+    thinking_tokens: 0,
+    budget: 200000,
+    error: '',
+    calc: null,
+    compact_ratio: 0.8,
+    compact_trigger: 160000,
+    parts,
+  }
+}
+
+describe('协调者流式上下文统计', () => {
+  it('context 事件随工具调用实时刷新上下文占用，无需等整轮结束', async () => {
+    const { stream, emit } = streamCapture()
+    const wrapper = await mountCoordinator([], { ContextMeter: false })
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('查看进展')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-metrics"]').exists()).toBe(false)
+
+    emit({ type: 'tool_call', id: 'c1', name: 'read_guidance', arguments: {} })
+    emit({ type: 'tool_result', id: 'c1', name: 'read_guidance', ok: true, summary: '已读取' })
+    emit({ type: 'context', context: liveContextUsage(25600) })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-metrics"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-context-collapsed"]').attributes('aria-label')).toContain('10%')
+
+    emit({ type: 'context', context: liveContextUsage(128000) })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chat-context-collapsed"]').attributes('aria-label')).toContain('50%')
+
+    stream.resolve()
+    await flushPromises()
   })
 })

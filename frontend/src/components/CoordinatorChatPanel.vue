@@ -2268,6 +2268,9 @@ function handleChatStreamEvent(ev: any, gid: number): { done?: boolean; doneMsg?
     if (['add_todo', 'list_todos', 'update_todo'].includes(String(ev.name || '')) && chatTodosOpen.value) {
       void loadChatTodos({ silent: true })
     }
+  } else if (ev.type === 'context') {
+    // 流式工具循环实时推送的本轮上下文占用（含工具调用与工具结果），不必等整轮结束刷新
+    if (ev.context && typeof ev.context === 'object') chatContext.value = ev.context as ContextUsage
   } else if (ev.type === 'compaction' || ev.type === 'feedback') {
     const label = ev.type === 'compaction' ? '上下文压缩' : '实验反馈'
     chatNotes.value = [...chatNotes.value.slice(-9), { text: label + ' · ' + (ev.text || ev.content || ev.summary || '已收到'), created_at: evTime || localChatTime() }]

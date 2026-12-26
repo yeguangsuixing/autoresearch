@@ -37,7 +37,7 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.providers.llm import LLMError
+from app.providers.llm import LLMError, content_text
 from app.services import (
     agent_loop_guard,
     chat_turns,
@@ -2007,6 +2007,48 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
     mcp_secret = getattr(settings, "fernet_secret", None)
     tools = _chat_tools_for(db, owner_id, mcp_secret, settings=settings)
+    _display_limit, _display_err = display_budget(
+        int(opts["context_tokens"]), PROTOCOL_OVERHEAD + output_reserve(max_out, thinking),
+    )
+    live_budget = _display_limit if _display_limit > 0 else limit
+    last_context_sig: tuple | None = None
+
+    def _live_context_event() -> dict | None:
+        """按本轮实际发送给模型的消息估算上下文占用（含工具调用与工具结果）。
+
+        与 GET /coordinator/messages 的持久化口径不同：本轮工具循环里的 assistant
+        tool_calls 与 tool 结果在请求模型前真实占用上下文，结束后不会持久化重发。
+        仅在占用变化时生成事件，随 SSE 推给前端实时刷新上下文统计。
+        """
+        nonlocal last_context_sig
+        message_tokens = 0
+        for _m in messages[2:]:
+            if not isinstance(_m, dict):
+                continue
+            message_tokens += estimate_tokens(content_text(_m.get("content", ""))) + 6
+            _tcs = _m.get("tool_calls") or []
+            if _tcs:
+                message_tokens += estimate_tokens(json.dumps(_tcs, ensure_ascii=False))
+        message_tokens = max(0, message_tokens - estimate_tokens(stored_summary_text))
+        usage = _context_usage(
+            total=int(opts["context_tokens"]),
+            budget=live_budget,
+            ratio=float(opts.get("compact_ratio") or 0.8),
+            system_text=system_text,
+            context_text=ctx_text,
+            message_tokens=message_tokens,
+            summary_text=stored_summary_text,
+            thinking_tokens=thinking,
+            max_output=max_out,
+            budget_error=_display_err,
+            tools=tools,
+        )
+        sig = (usage["used"], tuple(p["tokens"] for p in usage["parts"]))
+        if sig == last_context_sig:
+            return None
+        last_context_sig = sig
+        return {"type": "context", "context": usage}
+
     max_rounds = int(opts.get("max_tool_rounds") or 0)
     rounds = 0
     answer = ""
@@ -2068,6 +2110,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 overflow = _overflow
             if overflow:
                 raise LLMError(overflow)
+            _ctx_ev = _live_context_event()
+            if _ctx_ev is not None:
+                yield _ctx_ev
             prompt_segments = llm_trace.build_coordinator_prompt_segments(
                 messages=messages, system_text=system_text, ctx=ctx, tools=tools, history=history,
                 compaction_summary=stored_summary_text, initial_count=initial_message_count,
@@ -2221,6 +2266,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     "args": args, "output": detail,
                     "created_at": local_str(utcnow()),
                 }
+                _ctx_ev = _live_context_event()
+                if _ctx_ev is not None:
+                    yield _ctx_ev
                 if name == "ask_user" and ok:
                     pending = ask_question_pending(body, purpose)
                     if pending is not None:
