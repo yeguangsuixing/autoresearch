@@ -347,19 +347,35 @@ describe('ChatView 新建并绑定运行环境', () => {
     }
     const wrapper = await mountChat(state)
 
-    expect(wrapper.find('[data-testid="chat-agent-info"]').exists()).toBe(true)
+    // 默认全部收起：把空间留给对话内容
+    expect(wrapper.find('[data-testid="chat-agent-tools"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-agent-system-prompt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-compression"]').exists()).toBe(false)
+    // 顶部按钮行：搜索 / 工具 / 提示词 / 压缩
+    for (const id of ['chat-search-toggle', 'chat-tools-toggle', 'chat-prompt-toggle', 'chat-compression-toggle']) {
+      expect(wrapper.find(`[data-testid="${id}"]`).exists()).toBe(true)
+    }
+    await wrapper.find('[data-testid="chat-tools-toggle"]').trigger('click')
     const tools = wrapper.find('[data-testid="chat-agent-tools"]')
     expect(tools.text()).toContain('可用工具（2）')
     expect(tools.find('.tool-title').text()).toBe('询问用户')
     expect(tools.text()).toContain('ask_user')
 
+    // 顶部面板互斥：打开「提示词」后「工具」收起
+    await wrapper.find('[data-testid="chat-prompt-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="chat-agent-tools"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="chat-agent-system-prompt-text"]').text()).toContain('你是项目筹备助手')
 
+    await wrapper.find('[data-testid="chat-compression-toggle"]').trigger('click')
     const comp = wrapper.find('[data-testid="chat-compression"]')
     expect(comp.exists()).toBe(true)
     expect(comp.find('[data-testid="chat-compression-status"]').text()).toContain('精简 12 条')
     await comp.find('[data-testid="chat-compression-summary"] summary').trigger('click')
     expect(comp.find('[data-testid="chat-compression-summary-text"]').text()).toContain('已确认项目名称')
+    // 压缩面板带「立即压缩」按钮；再次点击顶部按钮收起
+    expect(comp.find('[data-testid="chat-compact-btn"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="chat-compression-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="chat-compression"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -23,7 +23,45 @@
 
     <div class="chat-layout" style="margin-top: 12px">
       <section class="chat-box">
-        <div v-if="draft.messages && draft.messages.length" class="chat-search" data-testid="chat-search">
+        <div class="chat-header-actions chat-box-actions" data-testid="chat-draft-header-actions">
+          <button
+            type="button"
+            class="small chat-header-btn"
+            data-testid="chat-search-toggle"
+            :aria-expanded="draftSearchOpen"
+            :disabled="!draft.messages || !draft.messages.length"
+            :title="draft.messages && draft.messages.length ? (draftSearchOpen ? '收起对话搜索' : '搜索对话内容') : '暂无消息可搜索'"
+            @click="toggleDraftPanel('search')"
+          >搜索</button>
+          <button
+            type="button"
+            class="small chat-header-btn"
+            data-testid="chat-tools-toggle"
+            :aria-expanded="draftToolsOpen"
+            :disabled="!draftTools.length"
+            :title="draftTools.length ? (draftToolsOpen ? '收起工具清单' : '查看可用工具清单') : '暂无可用工具'"
+            @click="toggleDraftPanel('tools')"
+          >工具</button>
+          <button
+            type="button"
+            class="small chat-header-btn"
+            data-testid="chat-prompt-toggle"
+            :aria-expanded="draftPromptOpen"
+            :disabled="!draftSystemPrompt.trim()"
+            :title="draftSystemPrompt.trim() ? (draftPromptOpen ? '收起系统提示词' : '查看系统提示词') : '暂无系统提示词'"
+            @click="toggleDraftPanel('prompt')"
+          >提示词</button>
+          <button
+            type="button"
+            class="small chat-header-btn"
+            data-testid="chat-compression-toggle"
+            :aria-expanded="draftCompressionOpen"
+            :disabled="!draftCompression && !draft.context"
+            :title="!draftCompression && !draft.context ? '暂无压缩信息' : (draftCompressionOpen ? '收起压缩情况' : '查看压缩情况')"
+            @click="toggleDraftPanel('compression')"
+          >压缩</button>
+        </div>
+        <div v-if="draft.messages && draft.messages.length && draftSearchOpen" class="chat-search" data-testid="chat-search">
           <div class="chat-search-bar">
             <input
               v-model="searchInput"
@@ -50,7 +88,54 @@
         </div>
 
         <div ref="threadRef" class="thread" data-testid="chat-thread" @click="copyCodeFromClick">
-          <div v-if="draft.context_summary" class="msg" data-testid="chat-compact-note">
+          <div v-if="draftToolsOpen && draftTools.length" class="chat-info chat-info-panel" data-testid="chat-agent-tools">
+          <div class="chat-info-head">
+            <span>可用工具（{{ draftTools.length }}） · 工具清单</span>
+            <button type="button" class="small" title="收起工具清单" @click="toggleDraftPanel('tools')">收起</button>
+          </div>
+          <ToolList :tools="draftTools" />
+        </div>
+        <div v-if="draftPromptOpen && draftSystemPrompt.trim()" class="chat-info chat-info-panel" data-testid="chat-agent-system-prompt">
+          <div class="chat-info-head">
+            <span>系统提示词</span>
+            <button type="button" class="small" title="收起系统提示词" @click="toggleDraftPanel('prompt')">收起</button>
+          </div>
+          <pre data-testid="chat-agent-system-prompt-text">{{ draftSystemPrompt }}</pre>
+        </div>
+        <div v-if="draftCompressionOpen && (draftCompression || draft.context)" class="chat-compression" data-testid="chat-compression">
+          <div class="chat-compression-head">
+            <b>压缩情况</b>
+            <span
+              v-if="draftCompression"
+              class="chat-compression-status"
+              :class="[
+                { compacted: draftCompression.compacted },
+                'context-level-' + draftContextWarning.level,
+              ]"
+              :title="draftContextWarning.text || undefined"
+              data-testid="chat-compression-status"
+            >{{ draftCompressionText }}</span>
+            <span v-else class="muted" data-testid="chat-compression-status">暂无压缩信息</span>
+            <button
+              type="button"
+              class="small"
+              data-testid="chat-compact-btn"
+              :disabled="compacting || !draft.context"
+              title="把较早的消息压缩为摘要，保留最近若干条原文"
+              @click="confirmCompactDraftContext"
+            >{{ compacting ? '压缩中…' : '立即压缩' }}</button>
+          </div>
+          <details
+            v-if="draftCompression && (draftCompression.compacted || draftCompressionSummary)"
+            class="chat-compression-details"
+            data-testid="chat-compression-summary"
+          >
+            <summary>查看压缩摘要</summary>
+            <pre v-if="draftCompressionSummary" data-testid="chat-compression-summary-text">{{ draftCompressionSummary }}</pre>
+            <small v-else class="muted" data-testid="chat-compression-summary-empty">暂无压缩摘要正文</small>
+          </details>
+        </div>
+        <div v-if="draft.context_summary" class="msg" data-testid="chat-compact-note">
             <div class="who">✂ 上下文压缩</div>
             <div class="bubble">
               <small class="muted">较早的 {{ draft.summary_upto }} 条消息已自动压缩为摘要，原文仍保留在下方记录中：</small>
@@ -356,49 +441,18 @@
         <p v-if="editError && !editSaving && editingMsgIndex === null" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error" style="margin-top: 8px">{{ editError }}</p>
 
         <div class="composer">
-          <div class="row" style="justify-content: space-between">
-            <div class="row">
-              <button class="small" type="button" data-testid="chat-code-btn" :disabled="pageLocked" @click="insertCode">代码块</button>
-              <small>Markdown · Enter 发送 / Shift+Enter 换行</small>
-            </div>
-            <small v-if="draft.index >= 0">当前：{{ fields[draft.index] }}</small>
-          </div>
-          <div v-if="draftTools.length || draftSystemPrompt" class="chat-agent-info" data-testid="chat-agent-info">
-            <details v-if="draftTools.length" data-testid="chat-agent-tools">
-              <summary>可用工具（{{ draftTools.length }}） · 工具清单</summary>
-              <ToolList :tools="draftTools" />
-            </details>
-            <details v-if="draftSystemPrompt" data-testid="chat-agent-system-prompt">
-              <summary>系统提示词</summary>
-              <pre data-testid="chat-agent-system-prompt-text">{{ draftSystemPrompt }}</pre>
-            </details>
-          </div>
-          <ContextMeter :usage="draft.context" :compacting="compacting" :disabled="sending || pageLocked" @compact="compactContext" />
-          <div v-if="draftCompression" class="chat-compression" data-testid="chat-compression">
-            <div class="chat-compression-head">
-              <b>压缩情况</b>
-              <span
-                class="chat-compression-status"
-                :class="[
-                  { compacted: draftCompression.compacted },
-                  'context-level-' + draftContextWarning.level,
-                ]"
-                :title="draftContextWarning.text || undefined"
-                data-testid="chat-compression-status"
-              >{{ draftCompressionText }}</span>
-            </div>
-            <details
-              v-if="draftCompression.compacted || draftCompressionSummary"
-              class="chat-compression-details"
-              data-testid="chat-compression-summary"
-            >
-              <summary>查看压缩摘要</summary>
-              <pre v-if="draftCompressionSummary" data-testid="chat-compression-summary-text">{{ draftCompressionSummary }}</pre>
-              <small v-else class="muted" data-testid="chat-compression-summary-empty">暂无压缩摘要正文</small>
-            </details>
-          </div>
           <p v-if="compactError" class="failure-box" role="alert" data-testid="chat-compact-error">{{ compactError }}</p>
-          <small v-if="sending" class="queue-hint" data-testid="chat-queue-hint">生成中可继续发送，消息会在下一次模型请求前带上</small>
+          <ContextMeter
+            v-if="draft.context"
+            :usage="draft.context"
+            :collapsed="!draftContextOpen"
+            :compacting="compacting"
+            :disabled="sending || pageLocked"
+            confirm-compact
+            compact-test-id="chat-compact-btn"
+            @compact="compactContext"
+            @toggle="draftContextOpen = !draftContextOpen"
+          />
           <ChatInputOverlays
             :mention-open="chatMentionOpen"
             :mention-items="chatMentionItems"
@@ -451,16 +505,16 @@
               v-model="input"
               data-testid="chat-input"
               rows="3"
-              placeholder="输入消息，或粘贴配置 / 代码…"
+              placeholder="输入消息，或粘贴配置 / 代码…（Markdown · Enter 发送 / Shift+Enter 换行；生成中可继续发送，消息会在下一次模型请求前带上；回复由真实 Agent 流式生成，支持工具调用与提问）"
               style="margin-top: 6px"
               :disabled="pageLocked"
               @keydown="onKeydown"
               @paste="onKeydownPaste"
             />
           </div>
-          <div class="between" style="margin-top: 6px">
-            <small>已配置模型时由真实 Agent 流式回复（支持工具调用与 Question Tool 提问）；调用失败会直接显示具体错误，不降级为模板。Prompt 注入快照可在右侧查看。</small>
+          <div class="composer-action-row-right" style="margin-top: 6px">
             <div class="composer-action-row">
+              <button class="small" type="button" data-testid="chat-code-btn" :disabled="pageLocked" @click="insertCode">代码块</button>
               <button
                 v-if="sending || draft.generating"
                 type="button"
@@ -826,6 +880,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
 import type { ChatAttachment, ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
@@ -955,6 +1010,48 @@ const draftCompressionText = computed(() => {
 })
 // 与 ContextMeter 同源：接近/达到阈值时给「压缩情况」状态同样风格的配色，不重复堆叠提示文案
 const draftContextWarning = computed(() => resolveContextWarning(draft.value?.context))
+
+/* ---------- 顶部按钮收纳的对话面板（参考协调者对话框：默认全部收起） ---------- */
+const draftToolsOpen = ref(false)
+const draftPromptOpen = ref(false)
+const draftCompressionOpen = ref(false)
+const draftSearchOpen = ref(false)
+/** 底部上下文默认只显示颜色条，点击后展开完整明细 */
+const draftContextOpen = ref(false)
+
+type DraftPanelKey = 'tools' | 'prompt' | 'compression' | 'search'
+
+/** 顶部面板互斥展开：打开一个时收起其他，避免面板叠加侵占对话空间 */
+function toggleDraftPanel(key: DraftPanelKey) {
+  const panels = {
+    tools: draftToolsOpen,
+    prompt: draftPromptOpen,
+    compression: draftCompressionOpen,
+    search: draftSearchOpen,
+  }
+  const target = panels[key]
+  const next = !target.value
+  for (const panel of Object.values(panels)) panel.value = false
+  if (key === 'search') searchQuery.value = ''
+  target.value = next
+  // 收起搜索时保留输入，重新打开后按原输入恢复匹配结果
+  if (key === 'search' && next && searchInput.value.trim()) applySearch()
+}
+
+/** 顶部压缩面板的「立即压缩」：先确认，再复用 compactContext */
+async function confirmCompactDraftContext() {
+  if (compacting.value || sending.value || !draft.value || pageLocked.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将把较早对话压缩为摘要，原文仍保留在历史记录中。',
+      '立即压缩',
+      { confirmButtonText: '立即压缩', cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    return
+  }
+  await compactContext()
+}
 const lastPrompt = ref('')
 const rowsOpen = ref(false)
 const testOpen = ref(false)
@@ -2924,6 +3021,18 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/* 草稿对话：顶部按钮行 + 收纳面板（与协调者对话框一致） */
+.chat-box-actions { margin-bottom: 8px; }
+.chat-header-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 62vw; overflow-x: auto; padding-bottom: 1px; scrollbar-width: thin; }
+.chat-header-actions::-webkit-scrollbar { height: 4px; }
+.chat-header-btn { flex: 0 0 auto; white-space: nowrap; padding: 1px 6px; font-size: 11.5px; line-height: 1.6; }
+.chat-info-panel { margin: 0 0 8px; padding: 6px 12px; background: #f5f8fd; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.chat-info-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #32588c; }
+.chat-info-head .small { flex: 0 0 auto; }
+.chat-info-panel pre { max-height: 30vh; overflow: auto; margin: 6px 0; line-height: 1.65; white-space: pre-wrap; font: 12px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.chat-compression.chat-info-panel { padding: 7px 12px; background: #fbfdff; border: 1px solid #e2e9f4; border-radius: 10px; font-size: 12px; color: #42546c; }
+.composer-action-row-right { display: flex; justify-content: flex-end; }
+
 /* ---------- 对话内搜索 ---------- */
 .chat-search { margin-bottom: 6px; flex: 0 0 auto; }
 .chat-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

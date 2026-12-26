@@ -130,7 +130,15 @@ function currentItems(wrapper: any) {
   return messageItems(wrapper).filter((e: any) => e.classes().includes('chat-search-current'))
 }
 
+async function openSearch(wrapper: any) {
+  const toggle = wrapper.find('[data-testid="chat-search-toggle"]')
+  expect(toggle.exists()).toBe(true)
+  await toggle.trigger('click')
+  await flushPromises()
+}
+
 async function typeAndSearch(wrapper: any, query: string) {
+  if (!wrapper.find('[data-testid="chat-search-input"]').exists()) await openSearch(wrapper)
   const input = wrapper.find('[data-testid="chat-search-input"]')
   await input.setValue(query)
   await input.trigger('keydown', { key: 'Enter' })
@@ -163,12 +171,16 @@ afterEach(() => {
 })
 
 describe('ChatView 草稿对话内搜索', () => {
-  it('无消息时不显示搜索栏，有消息时显示输入框与占位符', async () => {
+  it('搜索默认收起：无消息时按钮禁用，有消息时点顶部按钮才显示输入框与占位符', async () => {
     const empty = await mountChat(draftDto({ messages: [] }))
     expect(empty.find('[data-testid="chat-search"]').exists()).toBe(false)
+    expect(empty.find('[data-testid="chat-search-toggle"]').attributes('disabled')).toBeDefined()
     wrappers.pop()!.unmount()
 
     const wrapper = await mountChat(draftDto({ messages: searchMessages() }))
+    expect(wrapper.find('[data-testid="chat-search"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-search-toggle"]').attributes('disabled')).toBeUndefined()
+    await openSearch(wrapper)
     const search = wrapper.find('[data-testid="chat-search"]')
     expect(search.exists()).toBe(true)
     const input = wrapper.find('[data-testid="chat-search-input"]')
@@ -319,6 +331,7 @@ describe('ChatView 草稿对话内搜索', () => {
 
   it('输入后经过防抖自动执行搜索，无需回车', async () => {
     const wrapper = await mountChat(draftDto({ messages: searchMessages() }))
+    await openSearch(wrapper)
     vi.useFakeTimers()
     const input = wrapper.find('[data-testid="chat-search-input"]')
     await input.setValue('训练')
