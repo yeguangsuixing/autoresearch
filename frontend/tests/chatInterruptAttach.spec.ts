@@ -900,4 +900,55 @@ describe('C. 附件选择、上传与预览', () => {
     )
     expect(wrapper.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
   })
+
+  it('协调者：窗口最小化卸载面板后重新打开，待发送附件会恢复；手动移除后不再恢复', async () => {
+    vi.mocked(uploadChatFile).mockResolvedValue(imageAtt(62, 'keep.png'))
+    const first = await mountCoordinator([])
+    await pickFiles(first.find('[data-testid="goal-chat-attach-input"]'), [makeFile('keep.png', 'image/png')])
+    expect(first.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').text()).toContain('keep.png')
+    // 最小化会卸载窗口内面板
+    first.unmount()
+
+    const second = await mountCoordinator([])
+    const chips = second.find('[data-testid="goal-chat-attach-dropzone"]').findAll('[data-testid="chat-attachment-chip"]')
+    expect(chips.length).toBe(1)
+    expect(chips[0].text()).toContain('keep.png')
+
+    // 用户手动移除后，下次打开不再恢复
+    await chips[0].find('[data-testid="chat-attachment-remove"]').trigger('click')
+    await flushPromises()
+    second.unmount()
+    const third = await mountCoordinator([])
+    expect(third.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
+  })
+
+  it('协调者：不同会话的待发送附件互不影响', async () => {
+    vi.mocked(uploadChatFile).mockResolvedValue(textAtt(63, 'only-s1.md'))
+    const first = await mountCoordinator([])
+    await pickFiles(first.find('[data-testid="goal-chat-attach-input"]'), [makeFile('only-s1.md', 'text/markdown')])
+    first.unmount()
+    // 同一会话重新打开可恢复
+    const same = await mountCoordinator([])
+    expect(same.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').text()).toContain('only-s1.md')
+    same.unmount()
+    // 另一个会话不恢复
+    const other = mount(CoordinatorChatPanel, {
+      props: { goalId: 4, sessionId: 2, projectId: 7, sessionTitle: '新会话', isDefault: false, goalMine: true },
+      global: { stubs },
+    })
+    wrappers.push(other)
+    await flushPromises()
+    expect(other.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
+  })
+
+  it('协调者：附件随消息发送成功后，窗口重开不再恢复已发送附件', async () => {
+    vi.mocked(uploadChatFile).mockResolvedValue(imageAtt(64, 'sent.png'))
+    const first = await mountCoordinator([])
+    await pickFiles(first.find('[data-testid="goal-chat-attach-input"]'), [makeFile('sent.png', 'image/png')])
+    await first.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    first.unmount()
+    const second = await mountCoordinator([])
+    expect(second.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
+  })
 })

@@ -158,7 +158,7 @@
       <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
     </section>
 
-    <details class="panel goal-plan-panel goal-hypotheses-panel" data-testid="goal-hypotheses-card" open>
+    <details class="card goal-plan-panel goal-hypotheses-panel" data-testid="goal-hypotheses-card" open>
       <summary class="goal-hypo-summary" data-testid="goal-hypotheses-summary">
         <b>◈ 假设账本</b>
         <small class="muted" data-testid="goal-hypotheses-counts">{{ hypothesisCountsText }}</small>
@@ -250,7 +250,7 @@
             </p>
           </li>
         </ul>
-        <p v-else class="muted" data-testid="goal-hypotheses-empty">{{ hypothesesLoading ? '加载中…' : '尚无假设' }}</p>
+        <p v-else class="muted" data-testid="goal-hypotheses-empty">{{ hypothesesLoading && !hypothesesLoaded ? '加载中…' : '尚无假设' }}</p>
         <button
           v-if="concludedHypotheses.length"
           type="button"
@@ -2069,6 +2069,7 @@ const HYPOTHESIS_COLLAPSED_CONCLUDED = 3
 const hypotheses = ref<GoalHypothesis[]>([])
 const hypothesisCounts = ref<HypothesisCounts>(emptyHypothesisCounts())
 const hypothesesLoading = ref(false)
+const hypothesesLoaded = ref(false)
 const hypothesesError = ref('')
 const hypothesesExpanded = ref(false)
 let hypothesisReqSeq = 0
@@ -2375,7 +2376,8 @@ async function loadGoalHypotheses(force = false) {
   if (!force && hypothesisReqInFlightGid === gid) return
   const seq = ++hypothesisReqSeq
   hypothesisReqInFlightGid = gid
-  hypothesesLoading.value = true
+  // 首次加载 / 用户重试才显示加载态；后台轮询刷新不切加载态，避免空账本在「尚无假设」与「加载中…」之间闪烁
+  if (force || !hypothesesLoaded.value) hypothesesLoading.value = true
   try {
     const res = (await getGoalHypotheses(gid)) as GoalHypothesesResponse | null | undefined
     if (seq !== hypothesisReqSeq) return
@@ -2384,6 +2386,7 @@ async function loadGoalHypotheses(force = false) {
     const list: GoalHypothesis[] = Array.isArray(res?.hypotheses) ? (res!.hypotheses as GoalHypothesis[]) : []
     hypotheses.value = list
     hypothesisCounts.value = normalizeHypothesisCounts(res?.counts, list)
+    hypothesesLoaded.value = true
     hypothesesError.value = ''
   } catch (e) {
     if (seq !== hypothesisReqSeq) return
@@ -2404,6 +2407,7 @@ function resetGoalHypothesesState() {
   hypotheses.value = []
   hypothesisCounts.value = emptyHypothesisCounts()
   hypothesesLoading.value = false
+  hypothesesLoaded.value = false
   hypothesesError.value = ''
   hypothesesExpanded.value = false
   concludeOpen.value = false
@@ -4157,7 +4161,10 @@ async function confirmTerminate() {
 .goal-todo-content { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; }
 .goal-todo-time { flex: none; margin-inline-start: auto; font-size: 11.5px; }
 
-/* 假设账本面板：与待办面板一致的浅色卡片；条目默认折叠已结论项 */
+/* 假设账本卡片：独立的 .card（白底 16px 圆角描边阴影，与其它页面卡片一致）；条目默认折叠已结论项 */
+.goal-hypotheses-panel {
+  border-left: 3px solid #5b8def;
+}
 .goal-hypo-summary {
   display: flex;
   align-items: baseline;
@@ -4179,9 +4186,9 @@ async function confirmTerminate() {
 }
 .goal-hypo-item {
   border: 1px solid #e6edf7;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #fbfdff;
-  padding: 7px 10px;
+  padding: 8px 11px;
   min-width: 0;
 }
 .goal-hypo-head {

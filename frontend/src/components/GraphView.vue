@@ -1,5 +1,5 @@
 <template>
-  <div ref="containerRef" class="graph-wrap" :class="mini ? 'mini' : 'tall'">
+  <div ref="containerRef" class="graph-wrap" :class="mini ? 'mini' : layout.nodes.length ? 'tall' : 'compact'">
     <svg
       ref="svgRef"
       :data-testid="mini ? 'mini-graph-svg' : 'graph-svg'"
