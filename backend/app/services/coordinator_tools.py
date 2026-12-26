@@ -662,7 +662,6 @@ def _record_todo_event(db, goal, action, summary, detail):
     )
 
 
-@with_goal_lock
 def _add_todo(db, user, goal_id, args):
     """向目标待办清单添加一条待办（goal 级共享，跨会话可见）。"""
     db.expire_all()
@@ -702,7 +701,6 @@ def _add_todo(db, user, goal_id, args):
     )
 
 
-@with_goal_lock
 def _update_todo(db, user, goal_id, args):
     """更新待办状态/内容：todo_id 必须存在于本目标，否则报错（跨目标 todo_id 一律拒绝）。"""
     db.expire_all()
@@ -1071,7 +1069,6 @@ def _create_hypothesis(
     return hyp, False
 
 
-@with_goal_lock
 def _add_hypothesis(db, user, goal_id, args):
     """向目标假设账本登记一条假设；规范化后 statement 重复时返回已有 id。"""
     db.expire_all()
@@ -1143,7 +1140,6 @@ def _get_hypothesis(db, goal, raw_id) -> Hypothesis:
     return hyp
 
 
-@with_goal_lock
 def _update_hypothesis(db, user, goal_id, args):
     """修订假设内容：仅 status∈{open, testing} 且尚未关联任何实验时允许。"""
     db.expire_all()
@@ -1209,7 +1205,6 @@ def _update_hypothesis(db, user, goal_id, args):
     )
 
 
-@with_goal_lock
 def _link_experiment(db, user, goal_id, args):
     """把本目标的一条实验挂到假设下；假设 open → testing。"""
     db.expire_all()
@@ -1343,7 +1338,6 @@ def _conclude_hypothesis_row(
     return hyp, warning, str(evidence_count), derived, derived_duplicate
 
 
-@with_goal_lock
 def _conclude_hypothesis(db, user, goal_id, args):
     """给假设下结论；supported/refuted 需要证据充分（≥2 个已完成验证实验且有 control 对照），
     证据不足直接拒绝（提示补实验或改用 inconclusive）；inconclusive/dropped 不受限；可派生新假设。"""

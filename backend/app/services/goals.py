@@ -48,7 +48,9 @@ from app.services.sim import (
     is_unstarted,
     metric_names,
     pause_for_contract,
-    tick_goal,
+    tick_goal_fill_and_finish,
+    tick_goal_local,
+    tick_goal_remote,
 )
 from app.services.test_sets import test_kind, test_parts
 
@@ -1347,24 +1349,59 @@ def check_stop_fallbacks(db: Session, settings) -> int:
     return sent
 
 
-@with_goal_lock
+TICK_ACTIVE_STATES = ("研究中", "已暂停", "干预中", "达标收尾")
+
+
 def run_tick(db: Session, firm_id: int | None = None, *, settings=None, transport=None) -> list[int]:
+    """调度主循环：本地短阶段持 goal_lock；远端 SSH 轮询在锁外执行；补位/收尾再持短锁。
+
+    目标锁只保护数据库状态变更，不再覆盖 SSH 轮询期间，避免「登记假设」等无关写工具
+    被某一轮远端轮询长时间阻塞。
+    """
     changed: list[int] = []
-    q = select(Goal).where(Goal.state.in_(["研究中", "已暂停", "干预中", "达标收尾"]))
+    q = select(Goal).where(Goal.state.in_(list(TICK_ACTIVE_STATES)))
     if firm_id is not None:
         q = q.where(Goal.firm_id == firm_id)
-    goals = db.scalars(q).all()
-    for goal in goals:
-        if controls.pending_action(goal.id):
+    goal_ids = [g.id for g in db.scalars(q).all()]
+    db.commit()  # 结束读取事务，避免在锁外阶段持有旧快照
+    for gid in goal_ids:
+        if controls.pending_action(gid):
             # 有暂停 / 恢复 / 终止操作排队时让出目标锁，优先执行用户操作
             continue
-        if tick_goal(db, goal, settings=settings, transport=transport):
-            changed.append(goal.id)
-    db.commit()
-    for gid in changed:
+        local_changed = False
+        env_ids: list[int] = []
+        with goal_lock:
+            db.expire_all()
+            goal = db.get(Goal, gid)
+            if goal is None or goal.state not in TICK_ACTIVE_STATES or controls.pending_action(gid):
+                continue
+            local_changed, env_ids = tick_goal_local(db, goal, settings=settings, transport=transport)
+            db.commit()  # 锁内短事务：释放 SQLite 写锁后再进入远端 I/O
+        if local_changed:
+            changed.append(gid)
+        if env_ids:
+            # 远端 SSH 轮询在锁外执行；poll_goal 在 SSH 返回后会结束事务并刷新状态再应用结果
+            db.expire_all()
+            goal = db.get(Goal, gid)
+            if goal is not None and goal.state in TICK_ACTIVE_STATES:
+                if tick_goal_remote(db, goal, env_ids, settings=settings, transport=transport):
+                    changed.append(gid)
+                db.commit()
+        with goal_lock:
+            db.expire_all()
+            goal = db.get(Goal, gid)
+            if goal is None or goal.state not in TICK_ACTIVE_STATES or controls.pending_action(gid):
+                continue
+            if tick_goal_fill_and_finish(
+                db, goal, settings=settings, transport=transport, commit_before_model=True,
+            ):
+                changed.append(gid)
+            db.commit()
+    for gid in dict.fromkeys(changed):
         g = db.get(Goal, gid)
-        _publish(g.firm_id, "goal.updated", g.id)
-    return changed
+        if g is not None:
+            _publish(g.firm_id, "goal.updated", g.id)
+    return list(dict.fromkeys(changed))
 
 
 def goal_detail(db: Session, user: User, goal_id: int) -> dict:

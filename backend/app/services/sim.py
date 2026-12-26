@@ -2183,10 +2183,14 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
     return stats
 
 
-def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) -> bool:
+def tick_goal_local(session: Session, goal: Goal, *, settings=None, transport=None) -> tuple[bool, list[int]]:
+    """tick 的本地短阶段：推进模拟实验、处理已删除环境，返回 (changed, 需要远端轮询的环境 id)。
+
+    不访问网络、不调用模型；调用方负责持 goal_lock 并在返回后立即提交事务。
+    """
     if controls.pending_action(goal.id) in ("pause", "terminate"):
         # 已排队暂停 / 终止：本轮不再推进或派发
-        return False
+        return False, []
     changed = False
     project = goal.project
     exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
@@ -2213,34 +2217,76 @@ def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) ->
         if exp.t >= exp.length:
             finish_experiment(session, goal, exp, exps, settings=settings, transport=transport)
     real_env_ids = sorted({int(e.env_id) for e in exps if e.state == "running" and e.env_id})
-    if real_env_ids:
-        from app.models import TrainingEnv
-        from app.services import remote_exec
+    if not real_env_ids:
+        return changed, []
+    from app.models import TrainingEnv
 
-        for env_id in real_env_ids:
-            running = [e for e in exps if e.state == "running" and e.env_id == env_id]
-            if not running:
-                continue
-            env = session.get(TrainingEnv, env_id)
-            if env is None:
-                for e in running:
-                    finish_experiment(
-                        session, goal, e, exps, settings=settings, transport=transport,
-                        metrics=None, real=True, note=f"训练环境 #{env_id} 已被删除，无法继续跟踪远端实验",
-                    )
+    poll_env_ids: list[int] = []
+    for env_id in real_env_ids:
+        running = [e for e in exps if e.state == "running" and e.env_id == env_id]
+        if not running:
+            continue
+        env = session.get(TrainingEnv, env_id)
+        if env is None:
+            for e in running:
+                finish_experiment(
+                    session, goal, e, exps, settings=settings, transport=transport,
+                    metrics=None, real=True, note=f"训练环境 #{env_id} 已被删除，无法继续跟踪远端实验",
+                )
+            changed = True
+            continue
+        poll_env_ids.append(env_id)
+    return changed, poll_env_ids
+
+
+def tick_goal_remote(session: Session, goal: Goal, env_ids: list[int], *, settings=None, transport=None) -> bool:
+    """tick 的远端轮询阶段：不在 goal_lock 内执行，避免 SSH 期间阻塞其他目标操作。"""
+    if not env_ids:
+        return False
+    from app.services import remote_exec
+
+    changed = False
+    project = goal.project
+    exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+    for env_id in env_ids:
+        running = [e for e in exps if e.state == "running" and e.env_id == env_id]
+        if not running:
+            continue
+        env = session.get(TrainingEnv, env_id)
+        if env is None:
+            continue
+        try:
+            if remote_exec.poll_goal(session, settings, goal, exps, project, env, transport=transport):
                 changed = True
-                continue
-            try:
-                if remote_exec.poll_goal(session, settings, goal, exps, project, env, transport=transport):
-                    changed = True
-            except Exception:  # noqa: BLE001 轮询异常不能打断调度线程
-                log.exception("goal %s 远端轮询异常", goal.id)
+        except Exception:  # noqa: BLE001 轮询异常不能打断调度线程
+            log.exception("goal %s 远端轮询异常", goal.id)
+    return changed
+
+
+def tick_goal_fill_and_finish(
+    session: Session, goal: Goal, *, settings=None, transport=None, commit_before_model: bool = False,
+) -> bool:
+    """tick 的补位/收尾阶段：补位派发（可先提交事务再调模型）与达标收尾状态转换。"""
+    changed = False
     before_log = list(goal.log or [])
-    if fill_goal(session, goal, settings=settings, transport=transport) > 0 or before_log != (goal.log or []):
+    if fill_goal(
+        session, goal, settings=settings, transport=transport, commit_before_model=commit_before_model,
+    ) > 0 or before_log != (goal.log or []):
         changed = True
+    exps = session.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
     if not any(e.state == "running" for e in exps) and goal.state == "达标收尾":
         goal.state = "已达成"
         _expire_terminal_pending(session, goal)
+        changed = True
+    return changed
+
+
+def tick_goal(session: Session, goal: Goal, *, settings=None, transport=None) -> bool:
+    """兼容入口：按顺序执行本地阶段、远端轮询、补位与收尾（直接调用方/测试用）。"""
+    changed, env_ids = tick_goal_local(session, goal, settings=settings, transport=transport)
+    if tick_goal_remote(session, goal, env_ids, settings=settings, transport=transport):
+        changed = True
+    if tick_goal_fill_and_finish(session, goal, settings=settings, transport=transport):
         changed = True
     return changed
 

@@ -1013,6 +1013,15 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
         result = remote_ssh.run(target, script, timeout=_command_timeout(eff_settings))
     except Exception as exc:  # noqa: BLE001 远端执行 / 连接失败
         return _note_poll_failure(goal, key, exc, interval)
+    # 远端轮询在 goal_lock 外执行：SSH 返回后结束旧事务并刷新状态，避免把用户刚停止/终止的
+    # 实验按过期快照继续应用结果。
+    try:
+        session.commit()
+        session.expire_all()
+        if goal.state in ("已终止", "已修订", "已达成"):
+            return False
+    except Exception:  # noqa: BLE001 目标/实验已被删除或会话失效：放弃本轮应用
+        return False
     try:
         from sqlalchemy.orm import object_session
 
@@ -1104,6 +1113,8 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                     best_name = str(best_row.path or "").rsplit("/", 1)[-1] or None
                     if all(v is not None for v in best_values):
                         values, missing = [float(v) for v in best_values], []
+                # _select_best_checkpoint 可能 flush 过 checkpoint 候选；进入较慢的测试环境评估前先提交并释放写事务
+                session.commit()
                 test_eval = _evaluate_on_test_env(session, goal, exp, project, best_name, settings)
                 if test_eval is not None:
                     merged = dict(exp.remote_metrics or {})
