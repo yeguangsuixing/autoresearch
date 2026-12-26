@@ -11,6 +11,7 @@ import type {
   ExperimentAgentCompactResult,
   EnvGpuUsage,
   ExperimentAgentSteerResult,
+  ExperimentDTO,
   GpuHoursResult,
   GoalDetail,
   GoalHypothesis,
@@ -157,6 +158,13 @@ export const api = {
 
 export function listTrainingEnvs(): Promise<{ items: TrainingEnv[] }> {
   return api.get<{ items: TrainingEnv[] }>('/training-envs')
+}
+
+/** 并排对比多个实验（顺序与 ids 一致，最多 8 个） */
+export function compareExperiments(ids: number[]): Promise<{ items: ExperimentDTO[] }> {
+  const q = new URLSearchParams()
+  q.set('ids', ids.join(','))
+  return api.get<{ items: ExperimentDTO[] }>(`/experiments/compare?${q.toString()}`)
 }
 
 /** 实时 GPU 利用率与显存占用（单个训练环境，后端缓存 10 秒） */

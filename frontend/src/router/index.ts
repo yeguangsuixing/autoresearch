@@ -9,6 +9,7 @@ const routes = [
   { path: '/environments', name: 'environments', component: () => import('../views/EnvironmentsView.vue'), meta: { title: '运行环境' } },
   { path: '/chat/:draftId', name: 'chat', component: () => import('../views/ChatView.vue'), meta: { title: '项目工作区' } },
   { path: '/goals/:id', name: 'goal', component: () => import('../views/ResearchView.vue'), meta: { title: '研究详情' } },
+  { path: '/goals/:id/compare', name: 'goal-compare', component: () => import('../views/ExperimentCompareView.vue'), meta: { title: '实验并排对比' } },
   { path: '/storage', name: 'storage', component: () => import('../views/StorageView.vue'), meta: { title: '存储管理' } },
   { path: '/ops', name: 'ops', component: () => import('../views/OpsView.vue'), meta: { title: '运维平台' } },
   { path: '/quality', name: 'quality', component: () => import('../views/QualityView.vue'), meta: { title: '质量观测' } },

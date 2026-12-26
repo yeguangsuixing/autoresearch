@@ -439,6 +439,7 @@
                 <option value="best">最佳演化路径（最近 16 次刷新）</option>
                 <option value="recent">最近 70 个实验 + 运行中</option>
               </select>
+              <button class="small" data-testid="graph-compare-btn" @click="openCompare">实验对比</button>
               <span class="zoom-group" role="group" aria-label="图谱缩放">
                 <button class="icon-btn" data-testid="graph-zoom-out" title="缩小" aria-label="缩小" @click="graphRef?.zoomOut()">
                   <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
@@ -3532,6 +3533,19 @@ function onSelect(n: GraphNode) {
     return
   }
   if (n.exp_id) openReport(n.exp_id)
+}
+
+function openCompare() {
+  const g = goal.value
+  if (!g) return
+  const ids: number[] = []
+  if (g.top_exp_id) ids.push(g.top_exp_id)
+  for (const x of g.live || []) {
+    if (x.id && !ids.includes(x.id)) ids.push(x.id)
+  }
+  const query: Record<string, string> = {}
+  if (ids.length) query.ids = ids.join(',')
+  void router.push({ path: `/goals/${g.id}/compare`, query })
 }
 
 function openReport(expId: number | null | undefined) {

@@ -251,6 +251,14 @@ export interface ExperimentDTO {
   /** 远端训练开始 / 结束时间（报告 experiment 区块可能返回） */
   remote_started_at?: string | null
   remote_finished_at?: string | null
+  /** 按测试集的实测指标：{测试集名: {指标键: 数值}} */
+  test_metrics?: Record<string, Record<string, number>> | null
+  /** 目标条件核对结果（evaluate_conditions 输出） */
+  condition_results?: any[]
+  conditions_passed?: number
+  conditions_total?: number
+  created_at?: string | null
+  finished_at?: string | null
   prompt_snapshot: string
 }
 

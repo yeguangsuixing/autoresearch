@@ -3368,6 +3368,47 @@ def _get_exp(db: Session, user: User, exp_id: int):
     return goal, exp
 
 
+@router.get("/experiments/compare")
+def compare_experiments(ids: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """并排对比多个实验（逗号分隔的实验 ID，最多 8 个；仅返回当前用户有权访问的实验）。
+
+    顺序与 ids 一致；每个实验带 goal_id / goal_name / project_name，供前端按列展示指标、
+    测试集指标与条件核对结果。
+    """
+    id_list: list[int] = []
+    for part in str(ids or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="ids 需为逗号分隔的实验 ID")
+        if value <= 0:
+            raise HTTPException(status_code=422, detail="ids 需为逗号分隔的实验 ID")
+        if value not in id_list:
+            id_list.append(value)
+    if not id_list:
+        raise HTTPException(status_code=422, detail="请至少选择一个实验")
+    if len(id_list) > 8:
+        raise HTTPException(status_code=422, detail="最多同时对比 8 个实验")
+    cache: dict[int, tuple[Goal, dict]] = {}
+    items: list[dict] = []
+    for exp_id in id_list:
+        goal, exp = _get_exp(db, user, exp_id)
+        if goal.id not in cache:
+            exps = goal_svc._exps(db, goal)
+            cache[goal.id] = (goal, {e.serial: e for e in exps})
+        goal, by_serial = cache[goal.id]
+        dto = experiment_to_dto(goal, exp, by_serial)
+        dto["goal_id"] = goal.id
+        dto["goal_name"] = goal.name
+        dto["project_id"] = goal.project_id
+        dto["project_name"] = goal.project.name
+        items.append(dto)
+    return {"items": items}
+
+
 @router.get("/experiments/{exp_id}")
 def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal, exp = _get_exp(db, user, exp_id)
