@@ -30,6 +30,19 @@
       .status { margin-top: 14px; font-size: 13px; min-height: 20px; color: #52657d; }
       .status.ok { color: #1c7c54; }
       .status.err { color: #b23b32; }
+      .diag { margin-top: 12px; border: 1px solid #dbe4f0; border-radius: 10px; background: #fff; padding: 8px 10px; font-size: 12px; color: #33485f; display: none; }
+      .diag.show { display: block; }
+      .diag-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+      .diag-head b { font-size: 13px; }
+      .diag-head span { color: #64778f; margin-right: auto; }
+      .diag-head button { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+      .diag-ok { color: #1c7c54; }
+      .diag-bad { color: #b23b32; }
+      .diag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-height: 190px; overflow: auto; }
+      .diag-list li { display: flex; gap: 6px; line-height: 1.5; }
+      .diag-list .mark { flex: none; width: 14px; font-weight: 700; }
+      .diag-list .label { flex: none; color: #44586f; }
+      .diag-list .detail { color: #64778f; overflow-wrap: anywhere; }
     </style>
   </head>
   <body>
@@ -46,6 +59,14 @@
       <button id="btn-save" class="primary" type="button">保存并进入</button>
     </div>
     <div id="status" class="status"></div>
+    <div id="diag" class="diag" data-testid="setup-diag">
+      <div class="diag-head">
+        <b id="diag-title">连接诊断</b>
+        <span id="diag-meta"></span>
+        <button id="btn-diag" type="button" data-testid="setup-diag-run">运行诊断</button>
+      </div>
+      <ul id="diag-list" class="diag-list"></ul>
+    </div>
     <script>
       const input = document.getElementById('server-url')
       const statusEl = document.getElementById('status')
@@ -64,6 +85,51 @@
         return v.replace(/\/+$/, '')
       }
 
+      const diagEl = document.getElementById('diag')
+      const diagTitle = document.getElementById('diag-title')
+      const diagMeta = document.getElementById('diag-meta')
+      const diagList = document.getElementById('diag-list')
+      const btnDiag = document.getElementById('btn-diag')
+
+      async function runDiagnosis() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnDiag.disabled = true
+        btnDiag.textContent = '诊断中…'
+        try {
+          const res = await api.diagnoseServer(url)
+          diagEl.classList.add('show')
+          diagTitle.textContent = res && res.ok ? '连接诊断通过' : '连接诊断发现问题'
+          diagTitle.className = res && res.ok ? 'diag-ok' : 'diag-bad'
+          diagMeta.textContent = (res && res.serverUrl ? res.serverUrl + ' · ' : '') + ((res && res.elapsedMs) || 0) + 'ms'
+          diagList.textContent = ''
+          const checks = (res && res.checks) || []
+          for (const c of checks) {
+            const li = document.createElement('li')
+            const mark = document.createElement('span')
+            mark.className = 'mark ' + (c.ok ? 'diag-ok' : 'diag-bad')
+            mark.textContent = c.ok ? '✓' : '✗'
+            const label = document.createElement('span')
+            label.className = 'label'
+            label.textContent = c.label + '：'
+            const detail = document.createElement('span')
+            detail.className = 'detail'
+            detail.textContent = c.detail || ''
+            li.appendChild(mark)
+            li.appendChild(label)
+            li.appendChild(detail)
+            diagList.appendChild(li)
+          }
+        } catch (e) {
+          setStatus('诊断失败：' + (e && e.message || e), 'err')
+        } finally {
+          btnDiag.disabled = false
+          btnDiag.textContent = '运行诊断'
+        }
+      }
+
+      btnDiag.addEventListener('click', () => void runDiagnosis())
+
       async function doTest() {
         const url = normalize()
         if (!url) return setStatus('请先填写服务器地址', 'err')
@@ -73,7 +139,12 @@
           const res = await api.testServer(url)
           if (res && res.ok) {
             input.value = res.url || url
-            setStatus('连接成功：已找到 Orbit 服务器', 'ok')
+            const parts = ['连接成功：已找到 Orbit 服务器']
+            if (res.latencyMs !== undefined) parts.push(`延迟 ${res.latencyMs}ms`)
+            if (res.apiVersion) parts.push(`API v${res.apiVersion}`)
+            if (res.serverTime) parts.push(`服务器时间 ${res.serverTime}`)
+            setStatus(parts.join(' · '), 'ok')
+            void runDiagnosis()
           } else {
             setStatus((res && res.error) || '连接失败', 'err')
           }

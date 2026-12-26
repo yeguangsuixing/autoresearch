@@ -58,6 +58,7 @@
       .dot { width: 7px; height: 7px; border-radius: 50%; background: #b9c4d3; flex: none; }
       .dot.ok { background: #1f9d63; }
       .dot.off { background: #d6453c; }
+      .dot.warn { background: #e0a020; }
       .icon-btn {
         border: 1px solid transparent;
         background: transparent;
@@ -125,6 +126,10 @@
       .quick-opts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
       .quick-opt { border: 1px solid #c9d9f8; background: #f5f9ff; color: #2455cc; border-radius: 999px; padding: 2px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .quick-opt:hover { background: var(--brand); border-color: var(--brand); color: #fff; }
+      .conn-warn { border-color: #f3c2bf; background: #fff1ef; color: #9a2f29; }
+      .conn-warn button { background: #c13b33; border-color: #c13b33; }
+      .conn-warn button:hover { background: #a8322a; }
+      .conn-warn button:disabled { opacity: .6; }
       .link-mini { margin-left: 6px; border: 1px solid #c9d9f8; background: #fff; color: var(--brand); border-radius: 6px; padding: 1px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
       .link-mini:hover { background: var(--brand-soft); }
       .mon-goal { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 6px 8px; cursor: pointer; }
@@ -198,6 +203,11 @@
         <div class="stat running" id="stat-running" data-testid="tray-running-count">
           <b id="num-running">0</b><span>生成中对话</span>
         </div>
+      </div>
+
+      <div class="upd-banner conn-warn" id="conn-banner" data-testid="tray-connection" style="display: none">
+        <span id="conn-text" style="flex: 1"></span>
+        <button type="button" id="btn-diagnose" data-testid="tray-diagnose">诊断</button>
       </div>
 
       <div class="upd-banner" id="upd-banner" data-testid="tray-updater" style="display: none">
@@ -345,14 +355,33 @@
         $('stat-pending').classList.toggle('active', state.pending.length > 0)
         $('stat-running').classList.toggle('active', Number(badge.running || 0) > 0)
         const host = data.serverHost || data.serverUrl || ''
-        $('host-text').textContent = host || '未配置服务器'
-        $('host').title = data.serverUrl || '连接服务器'
+        const conn = data.connection || {}
+        $('host-text').textContent = !host
+          ? '未配置服务器'
+          : conn.status === 'offline' ? host + ' · 已断开'
+            : conn.status === 'reconnecting' ? host + ' · 重连中' : host
+        $('host').title = (data.serverUrl || '连接服务器') + (conn.text ? '（' + conn.text + '）' : '')
         const dot = $('server-dot')
-        dot.className = 'dot' + (data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : '')
+        dot.className = 'dot' + (conn.status === 'offline'
+          ? ' off'
+          : conn.status === 'reconnecting'
+            ? ' warn'
+            : data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : '')
         renderPending(state.pending)
         renderNotifications(state.notifications)
         renderUpdater(data.updater || {})
         renderMonitor(data.monitor || null)
+        renderConnection(data.connection || null)
+      }
+
+      function renderConnection(conn) {
+        const banner = $('conn-banner')
+        if (!conn || conn.status === 'online' || !conn.text) {
+          banner.style.display = 'none'
+          return
+        }
+        banner.style.display = 'flex'
+        $('conn-text').textContent = conn.text
       }
 
       function renderMonitor(mon) {
@@ -451,6 +480,19 @@
       $('btn-hide').addEventListener('click', () => api && api.trayAction('hide'))
       $('btn-quit').addEventListener('click', () => api && api.trayAction('quit'))
       $('btn-install').addEventListener('click', () => api && api.trayAction('install-update'))
+      $('btn-diagnose').addEventListener('click', async () => {
+        if (!api) return
+        const btn = $('btn-diagnose')
+        btn.disabled = true
+        try {
+          const res = await api.trayAction('diagnose')
+          if (res && res.checks) {
+            const lines = res.checks.map((c) => (c.ok ? '✓ ' : '✗ ') + c.label + '：' + c.detail)
+            $('conn-text').textContent = (res.ok ? '诊断通过：' : '诊断完成：') + lines.join('  ')
+          }
+        } catch { /* ignore */ }
+        btn.disabled = false
+      })
       $('btn-monitor').addEventListener('click', (e) => {
         e.stopPropagation()
         if (api) api.trayAction('open-monitor')

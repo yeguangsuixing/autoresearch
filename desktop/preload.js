@@ -60,6 +60,10 @@ const api = {
     }
   },
   onOpenNotifications: (fn) => addListener('orbit:open-notifications', fn),
+  // 连接状态（SSE 断线重连/健康探测结果）
+  setConnectionState: (state) => ipcRenderer.invoke('orbit:set-connection', state),
+  diagnoseServer: (url) => ipcRenderer.invoke('orbit:diagnose-server', url),
+  onConnectionChanged: (fn) => addListener('orbit:connection-changed', fn),
   setUnread: (count, items) => ipcRenderer.send('orbit:set-unread', count, items),
   setRunning: (count) => ipcRenderer.invoke('orbit:set-running', count),
   syncPending: (items) => ipcRenderer.invoke('orbit:sync-pending', items),

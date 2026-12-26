@@ -26,6 +26,19 @@
       @click="dismissUpdate"
     >稍后</button>
   </div>
+  <div
+    v-if="connectionStatus === 'offline' || connectionStatus === 'reconnecting'"
+    class="conn-banner"
+    data-testid="connection-banner"
+  >
+    <span>{{ connectionBannerText }}</span>
+    <button
+      class="small"
+      data-testid="connection-retry"
+      :disabled="connectionChecking"
+      @click="retryConnection"
+    >{{ connectionChecking ? '检测中…' : '立即重试' }}</button>
+  </div>
   <div v-if="isPublic" class="public-shell">
     <router-view />
   </div>
@@ -438,6 +451,125 @@ const activeMenu = computed(() => {
 
 let stopSse: (() => void) | null = null
 
+/* ---------- 连接状态：SSE 断线退避重连 + 健康探测 + 断线横幅 ---------- */
+
+const connectionStatus = ref<'unknown' | 'online' | 'reconnecting' | 'offline'>('unknown')
+const connectionAttempts = ref(0)
+const connectionSince = ref(0)
+const connectionChecking = ref(false)
+let connectionTimer: number | undefined
+let connectionPingSeq = 0
+let connectionLostTimer: number | undefined
+
+const connectionBannerText = computed(() => {
+  if (connectionStatus.value === 'offline') {
+    return connectionAttempts.value > 1
+      ? `与服务器的连接已断开，正在自动重连（第 ${connectionAttempts.value} 次）…`
+      : '与服务器的连接已断开，正在自动重连…'
+  }
+  if (connectionStatus.value === 'reconnecting') return '与服务器的连接不稳定，正在重连…'
+  return ''
+})
+
+function pushConnectionToDesktop() {
+  const desk = (window as any).orbitDesktop
+  const status = connectionStatus.value === 'unknown' ? 'online' : connectionStatus.value
+  if (desk && typeof desk.setConnectionState === 'function') {
+    try {
+      void Promise.resolve(desk.setConnectionState({
+        status,
+        attempts: connectionAttempts.value,
+        since: connectionSince.value,
+      })).catch(() => {})
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function pingServerHealth(): Promise<boolean> {
+  const ctrl = new AbortController()
+  const timer = window.setTimeout(() => ctrl.abort(), 5000)
+  try {
+    const res = await fetch(getApiBase() + '/api/v1/monitor/health', { cache: 'no-store', signal: ctrl.signal })
+    return res.ok
+  } catch {
+    return false
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+function startConnectionWatch() {
+  if (connectionTimer) return
+  connectionTimer = window.setInterval(() => {
+    void checkConnection('watch')
+  }, 5000)
+}
+
+function stopConnectionWatch() {
+  if (connectionTimer) {
+    window.clearInterval(connectionTimer)
+    connectionTimer = undefined
+  }
+}
+
+async function checkConnection(_reason = 'manual') {
+  if (connectionChecking.value) return
+  connectionChecking.value = true
+  const seq = ++connectionPingSeq
+  const ok = await pingServerHealth()
+  if (seq !== connectionPingSeq) return
+  connectionChecking.value = false
+  if (ok) {
+    const wasDown = connectionStatus.value === 'offline' || connectionStatus.value === 'reconnecting'
+    connectionStatus.value = 'online'
+    connectionAttempts.value = 0
+    connectionSince.value = 0
+    stopConnectionWatch()
+    pushConnectionToDesktop()
+    if (wasDown && auth.token) ElMessage.success('已重新连接服务器')
+  } else {
+    connectionStatus.value = 'offline'
+    if (!connectionSince.value) connectionSince.value = Date.now()
+    pushConnectionToDesktop()
+    startConnectionWatch()
+  }
+}
+
+/** SSE 连接状态变化：断开时进入重连提示并由健康探测确认是否离线；恢复后回到在线 */
+function onSseState(connected: boolean) {
+  ui.sseConnected = connected
+  if (connected) {
+    const wasDown = connectionStatus.value === 'offline' || connectionStatus.value === 'reconnecting'
+    connectionStatus.value = 'online'
+    connectionAttempts.value = 0
+    connectionSince.value = 0
+    stopConnectionWatch()
+    pushConnectionToDesktop()
+    if (wasDown) ElMessage.success('已重新连接服务器')
+    return
+  }
+  if (!auth.token || isPublic.value) return
+  connectionAttempts.value += 1
+  if (connectionStatus.value === 'online' || connectionStatus.value === 'unknown') {
+    connectionStatus.value = 'reconnecting'
+  }
+  if (!connectionSince.value) connectionSince.value = Date.now()
+  pushConnectionToDesktop()
+  startConnectionWatch()
+  if (connectionLostTimer) window.clearTimeout(connectionLostTimer)
+  connectionLostTimer = window.setTimeout(() => {
+    connectionLostTimer = undefined
+    void checkConnection('sse-lost')
+  }, 1500)
+}
+
+function retryConnection() {
+  if (auth.token && auth.user && auth.user.firm_id !== null) startSse()
+  void checkConnection('manual')
+}
+
 function startSse() {
   stopSse?.()
   stopSse = null
@@ -445,7 +577,11 @@ function startSse() {
   stopSse = connectEvents(
     auth.token,
     (ev) => window.dispatchEvent(new CustomEvent('orbit:event', { detail: ev })),
-    (connected) => (ui.sseConnected = connected),
+    (connected) => onSseState(connected),
+    (attempt) => {
+      connectionAttempts.value = Math.max(connectionAttempts.value, attempt)
+      pushConnectionToDesktop()
+    },
   )
 }
 
@@ -1417,6 +1553,20 @@ onMounted(async () => {
       void loadNotifications({ silent: notifLoaded.value })
     })
   }
+  // 桌面端连接状态变化（如主进程健康探测判定离线/恢复）：同步断线横幅
+  if (deskNav && typeof deskNav.onConnectionChanged === 'function') {
+    deskNav.onConnectionChanged((st: any) => {
+      if (!st || !st.status) return
+      connectionStatus.value = st.status
+      if (st.status === 'online') {
+        connectionAttempts.value = 0
+        connectionSince.value = 0
+      } else {
+        if (Number(st.attempts) > connectionAttempts.value) connectionAttempts.value = Number(st.attempts)
+        connectionSince.value = Number(st.since) || connectionSince.value || Date.now()
+      }
+    })
+  }
   // 恢复桌面端通知偏好并同步一次（以主进程 config.notifyPrefs 为准）
   loadNotifyPrefs()
   if (deskNav && typeof deskNav.setNotifyPrefs === 'function') {
@@ -1448,7 +1598,30 @@ onMounted(async () => {
   syncPending()
   syncNotifications()
   syncMonitor()
+  // 启动时做一次健康检查（离线时显示断线横幅）；恢复上次停留页面（仅登录态、当前在首页时）
+  void checkConnection('boot')
+  if (auth.token && route.path === '/' && !isPublic.value) {
+    try {
+      const saved = localStorage.getItem('orbit.lastRoute') || ''
+      if (saved && saved !== '/' && saved !== '/login' && saved.startsWith('/')) await router.replace(saved)
+    } catch {
+      /* ignore */
+    }
+  }
 })
+
+// 记录最后停留的非公开页面路径，断线重连/重启后回到原页面
+watch(
+  () => route.fullPath,
+  (path) => {
+    if (!path || isPublic.value || path.startsWith('/login')) return
+    try {
+      localStorage.setItem('orbit.lastRoute', path)
+    } catch {
+      /* ignore */
+    }
+  },
+)
 
 // 登录 / 退出 / 恢复会话 / 切换身份 / 进入或离开公开页时重新同步提醒状态
 watch(
@@ -1495,6 +1668,11 @@ onBeforeUnmount(() => {
   notifSeq++
   stopMonitorPolling()
   monitorKey = ''
+  stopConnectionWatch()
+  if (connectionLostTimer) {
+    window.clearTimeout(connectionLostTimer)
+    connectionLostTimer = undefined
+  }
 })
 
 async function switchIdentity(id: number) {

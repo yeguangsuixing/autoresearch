@@ -49,6 +49,7 @@
       .dot { width: 7px; height: 7px; border-radius: 50%; background: #94a6bd; flex: none; }
       .dot.ok { background: #3ddc97; }
       .dot.off { background: #ff6b5f; }
+      .dot.warn { background: #f0b429; }
       .updated { margin-left: auto; font-size: 11px; color: #b8cbe6; white-space: nowrap; }
       header button {
         -webkit-app-region: no-drag;
@@ -330,7 +331,13 @@
         const updated = data.generated_at || data.updatedAt || ''
         $('updated').textContent = updated ? '更新 ' + String(updated).slice(11, 19) : '等待数据…'
         const dot = $('server-dot')
-        dot.className = 'dot' + (data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : ' ok')
+        const conn = data.connection || {}
+        dot.className = 'dot' + (conn.status === 'offline'
+          ? ' off'
+          : conn.status === 'reconnecting'
+            ? ' warn'
+            : data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : ' ok')
+        dot.title = conn.text || ('服务器连接：' + (data.serverHost || data.serverUrl || '未配置'))
         const list = $('goals-list')
         list.textContent = ''
         $('goals-note').textContent = goals.length ? '共 ' + goals.length + ' 个' : ''

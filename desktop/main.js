@@ -124,12 +124,22 @@ async function testServer(url) {
   if (!target) return { ok: false, error: '地址格式不正确（需 http:// 或 https:// 开头）' }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 6000)
+  const started = Date.now()
   try {
-    const res = await net.fetch(target + '/healthz', { signal: controller.signal })
+    const res = await net.fetch(target + '/healthz', { signal: controller.signal, cache: 'no-store' })
     if (!res.ok) return { ok: false, error: `服务器返回 HTTP ${res.status}` }
-    return { ok: true, url: target }
+    let health = null
+    try { health = await res.json() } catch { /* old server may not return json */ }
+    return {
+      ok: true,
+      url: target,
+      latencyMs: Date.now() - started,
+      service: health?.service || '',
+      apiVersion: health?.api_version || '',
+      serverTime: health?.time || '',
+    }
   } catch (e) {
-    return { ok: false, error: '无法连接服务器：' + (e?.message || String(e)) }
+    return { ok: false, error: '无法连接服务器：' + (e?.message || String(e)), latencyMs: Date.now() - started }
   } finally {
     clearTimeout(timer)
   }
@@ -504,6 +514,11 @@ let lastGoalActionPayload = null
 let notifyPrefs = normalizeNotifyPrefs({})
 let notifBuffer = []
 let notifBufferTimer = null
+// 连接状态：由渲染进程（SSE + 健康探测）同步；连续失败达阈值时发断线系统通知并保持托盘红点
+let connectionState = { status: 'online', attempts: 0, since: 0 }
+let connectionDownNotified = false
+let lastDiagnosis = null
+let lastReconnectNotifyAt = 0
 // 上次点击待回答问题并跳转时的信号（供快捷键复用）
 let pendingJumpCount = 0
 
@@ -539,6 +554,8 @@ function updateBadge() {
   const mStats = monitorData && monitorData.stats ? monitorData.stats : {}
   const runningExps = Number(mStats.running_experiments) || 0
   const parts = []
+  if (connectionState.status === 'offline') parts.push('服务器连接中断')
+  else if (connectionState.status === 'reconnecting') parts.push('服务器重连中')
   if (pending > 0) parts.push(`${pending} 个待回答`)
   if (runningExps > 0) parts.push(`${runningExps} 个实验运行中`)
   if (unread > 0) parts.push(`${unread} 条未读`)
@@ -560,7 +577,7 @@ function updateBadge() {
   } catch {
     /* 平台不支持角标时忽略 */
   }
-  setTrayAlert(pending > 0 || unread > 0)
+  setTrayAlert(pending > 0 || unread > 0 || connectionState.status === 'offline')
 }
 
 // ---------- 待回答问题列表 / 托盘动态菜单 ----------
@@ -745,9 +762,11 @@ function createSetupWindow() {
     return
   }
   setupWindow = new BrowserWindow({
-    width: 560,
-    height: 420,
-    resizable: false,
+    width: 620,
+    height: 600,
+    minWidth: 560,
+    minHeight: 420,
+    resizable: true,
     title: `${APP_NAME} · 连接服务器`,
     autoHideMenuBar: true,
     icon: iconPath(),
@@ -766,6 +785,44 @@ function createSetupWindow() {
           `({ title: document.title, hasInput: Boolean(document.getElementById('server-url')), hasApi: Boolean(window.orbitDesktop) })`,
         )
         console.log('SMOKE_SETUP_RESULT ' + JSON.stringify(info))
+        if (process.env.ORBIT_SMOKE_SETUP_DIAG) {
+          // 设置窗口诊断面板冒烟：填入地址、点击运行诊断、读取诊断条目并截图
+          try {
+            await setupWindow.webContents.executeJavaScript(
+              `(async () => {
+                const inp = document.getElementById('server-url')
+                inp.value = ${JSON.stringify(process.env.ORBIT_SMOKE_SETUP_DIAG)}
+                document.getElementById('btn-diag').click()
+                for (let i = 0; i < 40; i += 1) {
+                  const ul = document.getElementById('diag-list')
+                  if (ul && ul.children.length > 0 && !document.getElementById('btn-diag').disabled) break
+                  await new Promise((r) => setTimeout(r, 150))
+                }
+                return true
+              })()`,
+            )
+            await new Promise((r) => setTimeout(r, 250))
+            const diagInfo = await setupWindow.webContents.executeJavaScript(
+              `(() => ({
+                title: document.getElementById('diag-title').textContent,
+                meta: document.getElementById('diag-meta').textContent,
+                items: Array.from(document.querySelectorAll('#diag-list li')).map((li) => li.innerText.replace(/\\s+/g, ' ').trim()),
+                status: document.getElementById('status').textContent,
+                viewport: { width: window.innerWidth, height: window.innerHeight },
+                bodyScroll: { scrollHeight: document.documentElement.scrollHeight, clientHeight: document.documentElement.clientHeight },
+              }))()`,
+            )
+            console.log('SMOKE_SETUP_DIAG_RESULT ' + JSON.stringify(diagInfo))
+            if (process.env.ORBIT_SMOKE_SETUP_DIAG_SHOT) {
+              const img = await setupWindow.webContents.capturePage()
+              fs.writeFileSync(process.env.ORBIT_SMOKE_SETUP_DIAG_SHOT, img.toPNG())
+            }
+          } catch (e) {
+            console.error('SMOKE_SETUP_DIAG_ERROR ' + (e?.message || e))
+          }
+          setTimeout(() => { app.isQuitting = true; app.exit(0) }, 300)
+          return
+        }
         const saveUrl = process.env.ORBIT_SMOKE_SAVE
         if (saveUrl) {
           // 自动化冒烟：在设置窗口调用 saveServer，随后由主窗口的 smoke 输出并退出
@@ -995,7 +1052,7 @@ function createMainWindow() {
             console.error('SMOKE_BADGE_ERROR ' + (e?.message || e))
           }
         }
-        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR) {
+        if (process.env.ORBIT_SMOKE_TRAY_PANEL || process.env.ORBIT_SMOKE_UPDATER || process.env.ORBIT_SMOKE_MONITOR || process.env.ORBIT_SMOKE_DIAGNOSE) {
           // 由托盘面板 / 自动更新 / 监控小窗冒烟输出并退出；先标记主窗口冒烟完成，避免提前退出导致渲染帧被销毁
           mainSmokeDone = true
           return
@@ -1088,12 +1145,173 @@ async function refreshTrayServerHealth() {
   return lastServerOk
 }
 
+// ---------- 连接状态 / 诊断 ----------
+function connectionBannerText() {
+  if (connectionState.status !== 'offline') {
+    return connectionState.status === 'reconnecting' ? '与服务器的连接不稳定，正在重连…' : ''
+  }
+  return connectionState.attempts > 1
+    ? `与服务器的连接已断开，正在自动重连（第 ${connectionState.attempts} 次）…`
+    : '与服务器的连接已断开，正在自动重连…'
+}
+
+function pushConnectionState() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('orbit:connection-changed', {
+        status: connectionState.status,
+        attempts: connectionState.attempts,
+        since: connectionState.since,
+        text: connectionBannerText(),
+      })
+    } catch {
+      /* ignore */
+    }
+  }
+  updateBadge()
+  buildTrayMenu()
+  pushTrayPanelState()
+}
+
+function setConnectionState(next) {
+  const prev = connectionState.status
+  const status = ['online', 'reconnecting', 'offline'].includes(next?.status) ? next.status : 'online'
+  connectionState = {
+    status,
+    attempts: Math.max(0, Math.floor(Number(next?.attempts) || 0)),
+    since: Math.max(0, Math.floor(Number(next?.since) || 0)),
+  }
+  const offlineSince = connectionState.since ? Date.now() - connectionState.since : 0
+  if (status === 'offline') {
+    if (!connectionDownNotified && offlineSince >= 8000) {
+      connectionDownNotified = true
+      lastReconnectNotifyAt = Date.now()
+      flashAndNotify('与 Orbit 服务器的连接已断开', `${serverHostOf(config.serverUrl || '') || '服务器'} 暂时不可达，正在自动重连。`, '', {
+        flash: false,
+        onClick: () => { void diagnoseServer() },
+      })
+    }
+  } else if (prev === 'offline' && status === 'online') {
+    connectionDownNotified = false
+    if (lastReconnectNotifyAt) {
+      flashAndNotify('已重新连接 Orbit 服务器', serverHostOf(config.serverUrl || '') || '连接已恢复', '', { flash: false })
+      lastReconnectNotifyAt = 0
+    }
+  } else if (status === 'online') {
+    connectionDownNotified = false
+  }
+  pushConnectionState()
+  return { ...connectionState }
+}
+
+/** 连接诊断：依次检查 健康接口 / 登录鉴权 / API 版本 / SSE / 更新源 / CORS 响应头 */
+async function diagnoseServer(urlOverride) {
+  const override = urlOverride ? normalizeServerUrl(urlOverride) : ''
+  const base = override || serverOrigin()
+  const started = Date.now()
+  const checks = []
+  const push = (key, label, ok, detail) => checks.push({ key, label, ok, detail: String(detail || '').slice(0, 200) })
+  if (!base) {
+    lastDiagnosis = { ok: false, at: new Date().toISOString(), detail: '尚未配置服务器地址', checks: [] }
+    return lastDiagnosis
+  }
+  const fetchJson = async (url, opts = {}) => {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 5000)
+    try {
+      const res = await net.fetch(url, { cache: 'no-store', signal: ctrl.signal, headers: opts.headers || {} })
+      let body = null
+      try { body = await res.json() } catch { body = null }
+      return { ok: res.ok, status: res.status, body, headers: res.headers, error: '' }
+    } catch (e) {
+      return { ok: false, status: 0, body: null, headers: null, error: String(e?.message || e) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  // 1. 可达性 + 根 /healthz（带上桌面端来源 Origin，同时验证服务端 CORS 是否放行 app://bundle）
+  const health = await fetchJson(base + '/healthz', { headers: { Origin: 'app://bundle' } })
+  push('reachable', '服务器可达', health.status > 0, health.status > 0 ? `${health.status} · ${Date.now() - started}ms` : health.error)
+  const healthOk = health.ok && health.body && health.body.ok === true
+  push('health', '健康接口 /healthz', healthOk, healthOk
+    ? `${health.body.service || 'orbit'} · API v${health.body.api_version || '?'}${health.body.time ? ' · ' + health.body.time : ''}`
+    : `HTTP ${health.status || '失败'}${health.error ? ' ' + health.error : ''}`)
+  // 2. CORS 预检头（桌面端来源 app://bundle）
+  const cors = health.headers ? health.headers.get('access-control-allow-origin') : null
+  push('cors', '跨域访问（CORS）', Boolean(cors), cors ? `Access-Control-Allow-Origin: ${cors}` : '未返回 CORS 响应头，桌面端请求可能被拦截')
+  // 3. 登录鉴权：未带令牌访问需登录接口应返回 401
+  const authProbe = await fetchJson(base + '/api/v1/notifications/unread-count')
+  push('auth', '登录鉴权接口', authProbe.status === 401 || authProbe.status === 200,
+    authProbe.status === 401 ? '未登录返回 401（正常）' : `HTTP ${authProbe.status || authProbe.error}`)
+  // 4. 版本策略 + API 版本
+  const meta = await fetchJson(base + '/api/v1/meta/build')
+  const apiVersion = meta.body && meta.body.api_version
+  push('meta', '版本握手 /meta/build', meta.ok && Boolean(meta.body),
+    meta.ok ? `UI ${meta.body?.build || '?'} · API v${apiVersion || '?'}` : `HTTP ${meta.status || meta.error}`)
+  push('api-version', 'API 版本兼容', meta.ok && (!apiVersion || String(apiVersion) === '1'),
+    apiVersion ? `服务端 v${apiVersion}，桌面端要求 v1` : (meta.ok ? '服务端未声明 api_version（旧版本）' : '无法获取版本策略'))
+  // 5. SSE 事件流：能否建立连接（读到 connected 事件）
+  let sseOk = false
+  let sseDetail = ''
+  try {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 4000)
+    const res = await net.fetch(base + '/api/v1/events/stream?token=probe', { cache: 'no-store', signal: ctrl.signal })
+    sseDetail = res.status === 401 ? '需有效令牌（连接正常）' : `HTTP ${res.status}`
+    sseOk = res.status === 401 || res.status === 200
+    try { await res.body?.cancel() } catch { /* ignore */ }
+    clearTimeout(timer)
+  } catch (e) {
+    sseDetail = String(e?.message || e)
+  }
+  push('sse', '实时事件流（SSE）', sseOk, sseDetail)
+  // 6. 更新源（静默自动更新）
+  if (!meta.ok) {
+    push('update-feed', '自动更新源', false, '无法获取版本策略')
+  } else if (meta.body && (meta.body.desktop?.update_url || meta.body.desktop?.download_url)) {
+    const updateUrl = meta.body.desktop.update_url || ''
+    if (updateUrl) {
+      const latest = await fetchJson(updateUrl + 'latest.yml')
+      push('update-feed', '自动更新源 latest.yml', latest.ok, latest.ok ? `HTTP 200 · ${updateUrl}` : `HTTP ${latest.status || latest.error} · ${updateUrl}`)
+    } else {
+      push('update-feed', '自动更新源', false, '服务端未提供 update_url，无法静默自动更新')
+    }
+  } else {
+    push('update-feed', '自动更新源', true, '服务端未配置更新源（仅手动下载）')
+  }
+  const hardFail = checks.some((c) => ['reachable', 'health', 'auth'].includes(c.key) && !c.ok)
+  const softFail = checks.some((c) => ['cors', 'sse', 'update-feed', 'api-version'].includes(c.key) && !c.ok)
+  lastDiagnosis = {
+    ok: !hardFail && !softFail,
+    at: new Date().toISOString(),
+    serverUrl: base,
+    elapsedMs: Date.now() - started,
+    checks,
+  }
+  return lastDiagnosis
+}
+
+async function showDiagnosisDialog() {
+  const result = await diagnoseServer()
+  const lines = result.checks.map((c) => `${c.ok ? '✓' : '✗'} ${c.label}：${c.detail}`).join('\n')
+  const detail = (`服务器：${result.serverUrl || '未配置'}\n耗时：${result.elapsedMs || 0}ms\n\n${lines || result.detail || ''}`).slice(0, 2000)
+  dialog.showMessageBox(mainWindow || undefined, {
+    type: result.ok ? 'info' : 'warning',
+    title: '连接诊断',
+    message: result.ok ? '连接诊断通过' : '连接诊断发现问题',
+    detail,
+    buttons: ['知道了'],
+  })
+  return result
+}
+
 function trayPanelState() {
   const mon = monitorPayload()
   return {
     serverUrl: config.serverUrl || '',
     serverHost: serverHostOf(config.serverUrl || ''),
-    serverOk: lastServerOk,
+    serverOk: connectionState.status === 'offline' ? false : lastServerOk,
+    connection: { ...connectionState, text: connectionBannerText() },
     badge: { ...badgeState },
     updater: updaterSnapshot(),
     monitor: {
@@ -1165,6 +1383,7 @@ function positionTrayPanel() {
   }
   const extra = Math.min(6, pendingItemsForTray.length) * 62 + Math.min(6, unreadNotificationsForTray.length) * 62 + quickExtra
   const updaterExtra = (updaterState.status === 'downloaded' || updaterState.status === 'downloading' || updaterState.status === 'checking') ? 46 : 0
+  const connExtra = connectionState.status !== 'online' ? 46 : 0
   let monitorExtra = 0
   if (monitorData && monitorData.stats && (Number(monitorData.stats.running_experiments) || 0) > 0) {
     const goals = Array.isArray(monitorData.goals) ? monitorData.goals.slice(0, 3) : []
@@ -1172,7 +1391,7 @@ function positionTrayPanel() {
     for (const g of goals) exps += Math.min(3, Array.isArray(g.experiments) ? g.experiments.length : 0)
     monitorExtra = 44 + goals.length * 30 + exps * 22
   }
-  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra + updaterExtra + monitorExtra)
+  const height = Math.min(TRAY_PANEL_HEIGHT, 380 + extra + updaterExtra + monitorExtra + connExtra)
   const pos = computeTrayPanelPosition(trayBounds, { width: TRAY_PANEL_WIDTH, height }, workArea)
   trayPanelWindow.setBounds({ x: pos.x, y: pos.y, width: TRAY_PANEL_WIDTH, height })
 }
@@ -1350,7 +1569,8 @@ function monitorPayload() {
     updatedAt: monitorUpdatedAt || '',
     serverUrl: config.serverUrl || '',
     serverHost: serverHostOf(config.serverUrl || ''),
-    serverOk: lastServerOk,
+    serverOk: connectionState.status === 'offline' ? false : lastServerOk,
+    connection: { ...connectionState, text: connectionBannerText() },
     stats: {
       running_experiments: Number(stats.running_experiments) || 0,
       active_goals: Number(stats.active_goals) || 0,
@@ -1683,9 +1903,17 @@ function buildTrayMenu() {
     { label: '显示主窗口', click: () => showMainWindow() },
     { label: '重新加载', click: () => mainWindow && mainWindow.webContents.reload() },
     updateMenuEntry(),
+    { label: '连接诊断…', click: () => { void showDiagnosisDialog() } },
     { label: '切换服务器…', click: () => createSetupWindow() },
     { type: 'separator' },
   ]
+  if (connectionState.status !== 'online') {
+    template.unshift({
+      label: connectionState.status === 'offline' ? '服务器连接中断，正在自动重连…' : '正在重连服务器…',
+      enabled: false,
+    })
+    template.splice(1, 0, { type: 'separator' })
+  }
   if (badgeState.pending > 0 && pendingItemsForTray.length) {
     template.push({ label: `待回答的问题（${badgeState.pending}）`, enabled: false })
     for (const item of pendingItemsForTray.slice(0, 8)) {
@@ -1719,6 +1947,7 @@ function buildAppMenu() {
       submenu: [
         { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => mainWindow && mainWindow.webContents.reload() },
         { label: '检查更新', click: () => { void manualCheckUpdates() } },
+        { label: '连接诊断…', click: () => { void showDiagnosisDialog() } },
         { label: '切换服务器…', click: () => createSetupWindow() },
         { type: 'separator' },
         { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => quitApplication() },
@@ -1961,6 +2190,10 @@ ipcMain.on('orbit:notify', (_event, payload) => {
   }
 })
 
+ipcMain.handle('orbit:set-connection', async (_event, state) => setConnectionState(state))
+ipcMain.handle('orbit:diagnose-server', async (_event, url) => diagnoseServer(url))
+ipcMain.handle('orbit:connection-state', async () => ({ ...connectionState, text: connectionBannerText() }))
+
 ipcMain.handle('orbit:set-notify-prefs', async (_event, prefs) => {
   notifyPrefs = normalizeNotifyPrefs(prefs)
   saveConfig({ notifyPrefs })
@@ -2110,6 +2343,9 @@ ipcMain.handle('orbit:monitor-action', async (_event, action, payload) => {
   if (act === 'toggle') {
     toggleMonitorWindow()
     return true
+  }
+  if (act === 'diagnose') {
+    return diagnoseServer()
   }
   if (act === 'goal-action') {
     const p = payload || {}
@@ -2317,6 +2553,22 @@ app.whenReady().then(async () => {
       app.exit(0)
     }
     setTimeout(poll, 250)
+  }
+  // 连接诊断冒烟：对当前配置服务器执行完整诊断并输出结果
+  if (SMOKE_TEST && process.env.ORBIT_SMOKE_DIAGNOSE) {
+    setTimeout(async () => {
+      try {
+        const res = await diagnoseServer()
+        console.log('SMOKE_DIAGNOSE_RESULT ' + JSON.stringify(res))
+      } catch (e) {
+        console.error('SMOKE_DIAGNOSE_ERROR ' + (e?.message || e))
+      }
+      for (let i = 0; i < 30 && !mainSmokeDone; i += 1) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      app.isQuitting = true
+      app.exit(0)
+    }, 500)
   }
   // 通知偏好冒烟：验证过滤规则（分类开关 / 免打扰 / 静音目标 / 聚合窗口）
   if (SMOKE_TEST && process.env.ORBIT_SMOKE_NOTIFY_PREFS) {

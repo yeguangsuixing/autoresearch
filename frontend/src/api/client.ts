@@ -22,6 +22,7 @@ import type {
   TrainingEnvOverlayResult,
   TrainingEnvTestResult,
 } from './types'
+import { nextReconnectDelay } from '../utils/reconnect'
 
 const TOKEN_KEY = 'orbit_token'
 
@@ -475,15 +476,24 @@ export function updateSubagentSettings(goalId: number, maxParallel: number | nul
   return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })
 }
 
-export function connectEvents(token: string, onEvent: (ev: any) => void, onState?: (connected: boolean) => void): () => void {
+export function connectEvents(
+  token: string,
+  onEvent: (ev: any) => void,
+  onState?: (connected: boolean) => void,
+  onReconnect?: (attempt: number, delayMs: number) => void,
+): () => void {
   if (!token) return () => {}
   let es: EventSource | null = null
   let stopped = false
   let reconnectTimer: number | undefined
+  let attempt = 0
   const open = () => {
     if (stopped) return
     es = new EventSource(`${getApiBase()}/api/v1/events/stream?token=${encodeURIComponent(token)}`)
-    es.onopen = () => onState?.(true)
+    es.onopen = () => {
+      attempt = 0
+      onState?.(true)
+    }
     es.onmessage = (e) => {
       try {
         onEvent(JSON.parse(e.data))
@@ -494,7 +504,13 @@ export function connectEvents(token: string, onEvent: (ev: any) => void, onState
     es.onerror = () => {
       onState?.(false)
       es?.close()
-      if (!stopped) reconnectTimer = window.setTimeout(open, 2000)
+      if (!stopped) {
+        // 断线重连退避：1s → 2s → 4s → 8s → 16s → 30s 封顶，恢复后重置
+        const delay = nextReconnectDelay(attempt)
+        attempt += 1
+        onReconnect?.(attempt, delay)
+        reconnectTimer = window.setTimeout(open, delay)
+      }
     }
   }
   open()

@@ -203,6 +203,15 @@ node_modules\electron\dist\electron.exe . --smoke
 - 偏好保存在 `config.notifyPrefs`（`%APPDATA%/orbit-desktop/config.json`），渲染进程通过 `orbitDesktop.getNotifyPrefs()/setNotifyPrefs(prefs)` 读写；前端 `src/utils/notifyPrefs.ts` 与主进程 `desktop/notify-prefs.js` 使用同一套过滤规则（渲染进程先过滤再发送，主进程用同一规则兜底并负责聚合，避免重复或穿透规则）。
 - 入口：顶栏通知中心头部「通知设置」；冒烟 `ORBIT_SMOKE_NOTIFY_PREFS=1` 输出各类过滤判定结果，纯函数单测 `node scripts/test-notify-prefs.js`。
 
+## 断线与离线体验
+
+- **SSE 退避重连**：事件流断开后按 1s → 2s → 4s → 8s → 16s → 30s 退避重连（`src/utils/reconnect.ts`），恢复后重置；断线时前端顶部显示「与服务器的连接已断开，正在自动重连…」横幅并提供「立即重试」。
+- **健康探测确认离线**：SSE 断开 1.5 秒后探测 `GET /api/v1/monitor/health`，失败则判定离线并每 5 秒重试；恢复后自动横幅消失并提示「已重新连接服务器」。
+- **桌面端联动**：渲染进程通过 `orbitDesktop.setConnectionState({status, attempts, since})` 同步到主进程；离线 8 秒以上发系统通知「与 Orbit 服务器的连接已断开」，恢复后通知「已重新连接」；托盘提示追加「服务器连接中断/重连中」、托盘图标与快捷面板服务器状态圆点变红或变黄，面板顶部显示断线横幅与「诊断」按钮（`tray-connection` / `tray-diagnose`）。
+- **连接诊断**：`diagnoseServer()` 依次检查服务器可达（耗时）、`/healthz`（服务名/API 版本/服务器时间）、CORS 响应头、登录鉴权接口（未登录应 401）、`/meta/build` 版本握手与 API 版本兼容、SSE 可达、自动更新源 `latest.yml`。入口：文件菜单/托盘菜单「连接诊断…」（弹窗）、托盘面板「诊断」、设置窗口「测试连接」后的诊断面板（`setup.html` 内嵌结果列表，`orbitDesktop.diagnoseServer(url)` 支持指定地址）。
+- **恢复上次页面**：登录后若当前在首页且 `localStorage['orbit.lastRoute']` 保存了非首页路径，自动回到上次停留页面；断线期间不主动清空页面与输入。
+- 冒烟：`ORBIT_SMOKE_DIAGNOSE=1` 输出 `SMOKE_DIAGNOSE_RESULT`（对不可达地址应 `ok: false`）；`ORBIT_SMOKE_SETUP_DIAG=http://127.0.0.1:8000` 在设置窗口执行诊断并输出 `SMOKE_SETUP_DIAG_RESULT`（8 项检查全 ✓）。
+
 ## 静默自动下载与安装
 
 桌面端集成 `electron-updater`（generic provider），新版本在后台静默下载、空闲时自动重启静默安装：
