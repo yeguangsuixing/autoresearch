@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
@@ -139,9 +140,11 @@ function deferred<T>() {
 
 let wrappers: any[] = []
 
-function mountView() {
+async function mountView() {
   const wrapper = mount(ResearchView, { global: { stubs } })
   wrappers.push(wrapper)
+  await flushPromises()
+  await openCoordinatorWindow(wrapper)
   return wrapper
 }
 
@@ -169,13 +172,13 @@ afterEach(() => {
 describe('ResearchView 子 Agent 并发上限配置', () => {
   it('非属主不显示子 Agent 并发上限配置区块', async () => {
     currentGoal = goalDetail({ mine: false })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-subagent-limit-panel"]').exists()).toBe(false)
   })
 
   it('字段缺省时显示默认生效值 3；后端返回后同步展示生效值与运行中数量', async () => {
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const panel = wrapper.find('[data-testid="goal-subagent-limit-panel"]')
     expect(panel.exists()).toBe(true)
@@ -187,7 +190,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
     wrapper.unmount()
 
     currentGoal = goalDetail({ subagent_max_parallel: 6, subagent_running: 2 })
-    const wrapper2 = mountView()
+    const wrapper2 = await mountView()
     await flushPromises()
     expect((wrapper2.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('6')
     expect(wrapper2.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('6')
@@ -196,7 +199,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
 
   it('目标轮询刷新时同步显示后端返回的 subagent_max_parallel', async () => {
     currentGoal = goalDetail({ subagent_max_parallel: 3 })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('3')
 
@@ -208,7 +211,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
   })
 
   it('越界或非整数输入在发送前提示，不调用保存接口', async () => {
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const input = wrapper.find('[data-testid="goal-subagent-limit-input"]')
     const save = wrapper.find('[data-testid="goal-subagent-limit-save"]')
@@ -226,7 +229,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
 
   it('保存调用 PUT subagent-settings，成功提示并更新生效值', async () => {
     vi.mocked(api.put).mockResolvedValue({ max_parallel: 5 } as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await wrapper.find('[data-testid="goal-subagent-limit-input"]').setValue('5')
@@ -242,7 +245,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
 
   it('保存失败展示后端错误信息，生效值保持不变', async () => {
     vi.mocked(api.put).mockRejectedValue(new Error('只有目标所有者可以修改'))
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     await wrapper.find('[data-testid="goal-subagent-limit-input"]').setValue('8')
@@ -259,7 +262,7 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
   it('保存中禁用输入与按钮，完成后恢复', async () => {
     const putD = deferred<{ max_parallel: number }>()
     vi.mocked(api.put).mockReturnValue(putD.promise as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const input = wrapper.find('[data-testid="goal-subagent-limit-input"]')
@@ -328,7 +331,7 @@ describe('ResearchView 协调者工具卡片打开子 Agent 弹窗', () => {
     subagents['9'] = subagentDetail({ id: 9 })
     eventsBySubagent['9'] = { items: [{ seq: 1, type: 'text', data: { text: '子任务输出' }, created_at: '2026-12-24 10:00:01' }], status: 'done', summary: '已完成' }
 
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const openBtn = wrapper.find('[data-testid="goal-chat-subagent-open"]')
@@ -360,7 +363,7 @@ describe('ResearchView 协调者工具卡片打开子 Agent 弹窗', () => {
       notices: [],
       agent_ready: true,
     }
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const buttons = wrapper.findAll('[data-testid="goal-chat-subagent-open"]')
@@ -377,7 +380,7 @@ describe('ResearchView 协调者工具卡片打开子 Agent 弹窗', () => {
       notices: [],
       agent_ready: true,
     }
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const buttons = wrapper.findAll('[data-testid="goal-chat-subagent-open"]')
     expect(buttons.length).toBe(2)
@@ -404,7 +407,7 @@ describe('ResearchView 协调者工具卡片打开子 Agent 弹窗', () => {
     subagents['21'] = subagentDetail({ id: 21, title: '子任务A', status: 'running', summary: '' })
     eventsBySubagent['21'] = { items: [], status: 'running', summary: '' }
 
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const list = wrapper.find('[data-testid="goal-chat-subagent-list"]')

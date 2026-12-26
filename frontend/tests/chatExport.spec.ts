@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
@@ -249,8 +250,11 @@ function mockResearchApi(historyHandler: () => Promise<any>) {
   })
 }
 
-function mountResearch() {
-  return mount(ResearchView, { global: { stubs } })
+async function mountResearch() {
+  const wrapper = mount(ResearchView, { global: { stubs } })
+  await flushPromises()
+  await openCoordinatorWindow(wrapper)
+  return wrapper
 }
 
 function exportResult(overrides: Record<string, any> = {}): any {
@@ -260,7 +264,7 @@ function exportResult(overrides: Record<string, any> = {}): any {
 describe('协调者对话导出（ResearchView）', () => {
   it('空对话时导出按钮禁用；有消息时可点击', async () => {
     mockResearchApi(() => Promise.resolve(chatHistory([])))
-    const empty = mountResearch()
+    const empty = await mountResearch()
     await flushPromises()
     const emptyBtn = empty.find('[data-testid="goal-chat-export"]')
     expect(emptyBtn.exists()).toBe(true)
@@ -269,7 +273,7 @@ describe('协调者对话导出（ResearchView）', () => {
     empty.unmount()
 
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     const btn = wrapper.find('[data-testid="goal-chat-export"]')
     expect(btn.attributes('disabled')).toBeUndefined()
@@ -280,7 +284,7 @@ describe('协调者对话导出（ResearchView）', () => {
   it('点击成功：调用 exportCoordinatorChat(goalId)、下载文件并提示成功，保留消息与搜索状态', async () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     vi.mocked(exportCoordinatorChat).mockResolvedValue(exportResult())
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-search-toggle"]').trigger('click')
 
@@ -308,7 +312,7 @@ describe('协调者对话导出（ResearchView）', () => {
   it('后端未返回文件名时使用默认文件名', async () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     vi.mocked(exportCoordinatorChat).mockResolvedValue(exportResult({ filename: '' }))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-export"]').trigger('click')
     await flushPromises()
@@ -319,7 +323,7 @@ describe('协调者对话导出（ResearchView）', () => {
   it('失败（500/403/网络错误与 detail）显示错误条，不下载不提示成功', async () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     vi.mocked(exportCoordinatorChat).mockRejectedValueOnce(new ApiError(403, '仅目标创建者可导出对话'))
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-export"]').trigger('click')
     await flushPromises()
@@ -341,7 +345,7 @@ describe('协调者对话导出（ResearchView）', () => {
     mockResearchApi(() => Promise.resolve(chatHistory(coordinatorMessages())))
     const pending = deferred<any>()
     vi.mocked(exportCoordinatorChat).mockReturnValue(pending.promise)
-    const wrapper = mountResearch()
+    const wrapper = await mountResearch()
     await flushPromises()
 
     const btn = wrapper.find('[data-testid="goal-chat-export"]')

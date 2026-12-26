@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
@@ -186,8 +187,11 @@ function mockApi(historyHandler: () => Promise<any> = () => Promise.resolve({ me
   })
 }
 
-function mountView() {
-  return mount(ResearchView, { global: { stubs } })
+async function mountView() {
+  const wrapper = mount(ResearchView, { global: { stubs } })
+  await flushPromises()
+  await openCoordinatorWindow(wrapper)
+  return wrapper
 }
 
 function llmDialogComponent(wrapper: any) {
@@ -234,7 +238,7 @@ afterEach(() => {
 describe('ResearchView 消息 LLM 请求查看', () => {
   it('每条用户/助手消息下方都有查看 LLM 请求图标，时间仍保留', async () => {
     mockApi()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
     expect(msgs).toHaveLength(4)
@@ -252,7 +256,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('点击消息信息图标以 messageId 调用接口并打开弹窗展示请求', async () => {
     mockApi()
     vi.mocked(getCoordinatorLlmRequests).mockResolvedValue({ requests: [llmRequest({ message_id: 2 })] } as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
     await msgs[1].find('[data-testid="goal-chat-llm-info"]').trigger('click')
@@ -275,7 +279,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
 
   it('点击用户消息的信息图标使用该用户消息 id', async () => {
     mockApi()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[0].find('[data-testid="goal-chat-llm-info"]').trigger('click')
     await flushPromises()
@@ -286,7 +290,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('消息没有请求记录时展示空态', async () => {
     mockApi()
     vi.mocked(getCoordinatorLlmRequests).mockResolvedValue({ requests: [] } as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[1].find('[data-testid="goal-chat-llm-info"]').trigger('click')
     await flushPromises()
@@ -298,7 +302,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('加载失败时展示错误信息', async () => {
     mockApi()
     vi.mocked(getCoordinatorLlmRequests).mockRejectedValue(new Error('接口 500'))
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[1].find('[data-testid="goal-chat-llm-info"]').trigger('click')
     await flushPromises()
@@ -315,7 +319,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
       notices: [],
       agent_ready: true,
     }))
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[1].find('[data-testid="goal-chat-llm-info"]').trigger('click')
     await flushPromises()
@@ -327,7 +331,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('未落库消息（id=null）生成中时用 latest=1 查询', async () => {
     mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
     const stream = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('正在发送的问题')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
@@ -349,7 +353,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('流式气泡信息按钮以 latest=1 打开，并轮询填充响应后停止', async () => {
     mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
     const stream = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('现在进展如何？')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
@@ -399,7 +403,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
   it('关闭弹窗后立即停止轮询', async () => {
     mockApi(() => Promise.resolve({ messages: [], notices: [], agent_ready: true }))
     const stream = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('问题')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
@@ -432,7 +436,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
         llmRequest({ id: 12, round_no: 1, attempt_no: 2, status: 'success', response_body: { content: '重试后的回答' } }),
       ],
     } as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[1].find('[data-testid="goal-chat-llm-info"]').trigger('click')
     await flushPromises()
@@ -456,7 +460,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
       if (params.messageId === 2) return second.promise
       return Promise.resolve({ requests: [] })
     }) as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     const msgs = wrapper.findAll('[data-testid="goal-chat-msg"]')
@@ -482,7 +486,7 @@ describe('ResearchView 消息 LLM 请求查看', () => {
 describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('仅最后一条用户消息显示编辑铅笔，其余消息不显示', async () => {
     mockApi()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const pencils = wrapper.findAll('[data-testid="goal-chat-edit"]')
     expect(pencils).toHaveLength(1)
@@ -497,7 +501,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('生成中隐藏编辑铅笔', async () => {
     mockApi()
     captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.findAll('[data-testid="goal-chat-edit"]')).toHaveLength(1)
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('新问题')
@@ -510,7 +514,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
 
   it('点击铅笔切换为内联编辑器并预填当前内容，点击取消恢复气泡', async () => {
     mockApi()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const target = () => wrapper.findAll('[data-testid="goal-chat-msg"]')[2]
     await target().find('[data-testid="goal-chat-edit"]').trigger('click')
@@ -533,7 +537,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
 
   it('空文本时禁用保存按钮', async () => {
     mockApi()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
     const save = () => wrapper.find('[data-testid="goal-chat-edit-save"]')
@@ -548,7 +552,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('保存调用 edit-resend SSE，乐观更新消息内容并移除旧助手回复', async () => {
     mockApi()
     const cap = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-edit-input"]').setValue('修改后的问题')
@@ -595,7 +599,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
       })
     })
     const cap = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     expect(chatCalls).toBe(1)
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
@@ -623,7 +627,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
       return Promise.resolve({ messages: defaultMessages(), notices: [], agent_ready: true })
     })
     const cap = captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const before = chatCalls
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
@@ -649,7 +653,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('SSE 传输异常同样显示编辑错误并可重试', async () => {
     mockApi()
     vi.mocked(streamRequest).mockRejectedValue(new Error('网络中断'))
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-edit-input"]').setValue('异常问题')
@@ -663,7 +667,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
   it('双击保存只发起一次 edit-resend 请求', async () => {
     mockApi()
     captureStream()
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-edit-input"]').setValue('防重复提交')
@@ -679,7 +683,7 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
     mockApi()
     captureStream()
     vi.mocked(getCoordinatorLlmRequests).mockResolvedValue({ requests: [llmRequest({ message_id: 3, response_body: { content: '新回答' } })] } as any)
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     await wrapper.findAll('[data-testid="goal-chat-msg"]')[2].find('[data-testid="goal-chat-edit"]').trigger('click')
     await wrapper.find('[data-testid="goal-chat-edit-input"]').setValue('编辑后')

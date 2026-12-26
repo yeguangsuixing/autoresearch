@@ -2783,7 +2783,7 @@ function sessionPreview(s: CoordinatorSession): string {
   return text.length > 80 ? text.slice(0, 80) + '…' : text
 }
 
-/** 注册（或更新）会话窗口：默认打开，bounds 由 FloatingWindow 自己维护 */
+/** 注册（或更新）会话窗口：默认隐藏（进入页面不自动弹窗），由入口按钮 / 会话列表 / 新建会话显式打开；bounds 由 FloatingWindow 自己维护 */
 function registerChatWindow(s: CoordinatorSession, open = true) {
   const gid = goal.value?.id
   if (!gid) return
@@ -2795,7 +2795,7 @@ function registerChatWindow(s: CoordinatorSession, open = true) {
     width: CHAT_WINDOW_WIDTH,
     height: CHAT_WINDOW_HEIGHT,
   })
-  if (open) windows.setOpen(winId, true)
+  windows.setOpen(winId, open)
 }
 
 /** 入口按钮 / 会话列表 / 顶栏图标：打开或从最小化恢复，并置于最前 */
@@ -2913,7 +2913,7 @@ async function loadChatSessions(opts: { force?: boolean; silent?: boolean } = {}
   }
 }
 
-/** 初始化当前目标的协调者会话：先 GET sessions，再打开默认会话窗口（面板挂载后按需加载其消息） */
+/** 初始化当前目标的协调者会话：先 GET sessions，再注册默认会话窗口但保持隐藏（点击入口/会话才打开） */
 async function setupGoalChatSessions(gid: number) {
   teardownGoalChatWindows()
   chatWindowTargetId = gid
@@ -2921,7 +2921,7 @@ async function setupGoalChatSessions(gid: number) {
   if (goal.value?.id !== gid || chatWindowTargetId !== gid) return
   const all = list || chatSessions.value
   const def = all.find(isDefaultSession) || all[0]
-  if (def) registerChatWindow(def, true)
+  if (def) registerChatWindow(def, false)
   startChatSessionsPolling()
 }
 
