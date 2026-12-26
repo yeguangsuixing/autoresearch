@@ -765,12 +765,13 @@ def test_experiment_workspace_agent_separate_test_env_readonly(client, h_admin1,
     assert result["files"] == ["orbit_metrics.py"]
     assert state["n"] == len(steps)
 
-    # 提示词：独立测试环境说明 + 上下文中的测试集（含描述）与测试环境
+    # 提示词：系统说明里的独立测试环境说明 + 上下文中的测试集（含描述）；测试环境地址只在系统提示词出现一次
     prompt0 = prompts[0]
     assert "独立测试环境说明" in prompt0 and "测试集只读" in prompt0
     assert "测试机" in prompt0 and "10.0.0.6" in prompt0
     assert "噪声场景" in prompt0 and TEST_SET_DESC in prompt0
-    assert "测试机 · tester@10.0.0.6" in prompt0
+    assert "测试机（tester@10.0.0.6" in prompt0
+    assert prompt0.count("tester@10.0.0.6") == 1
     assert "测试集只读" in prompt0
 
     # env=test 只读工具走测试环境
