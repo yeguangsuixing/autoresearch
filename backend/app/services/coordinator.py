@@ -99,7 +99,7 @@ from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
 
-COORDINATOR_ROLE = 4
+COORDINATOR_ROLE = 3
 HISTORY_LIMIT = 40
 # 工具调用详情（参数/输出）单条截断，避免会话消息过大
 TOOL_DETAIL_LIMIT = 2000

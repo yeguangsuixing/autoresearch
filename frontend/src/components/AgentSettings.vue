@@ -177,7 +177,7 @@
         </details>
       </section>
       <div class="between prompt-footnote">
-        <small>五套模板分别用于：新建项目、修改项目、新建目标、协调者派发实验、协调者对话。</small>
+        <small>四套模板分别用于：新建项目、修改项目、协调者派发实验、协调者对话。</small>
         <button type="button" class="link small" @click="tab = 'config'">← 返回 Agent 配置</button>
       </div>
     </div>
@@ -545,8 +545,8 @@ const form = reactive({
   ...DEFAULTS,
 })
 const roles = ref<string[]>([])
-const templates = ref<string[]>(['', '', '', '', ''])
-const defaults = ref<string[]>(['', '', '', '', ''])
+const templates = ref<string[]>(['', '', '', ''])
+const defaults = ref<string[]>(['', '', '', ''])
 const selectedRole = ref(0)
 const previewText = ref('')
 const notice = ref('')
@@ -613,8 +613,8 @@ function apply(data: any) {
   form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
   form.max_tool_rounds = data.max_tool_rounds ?? DEFAULTS.max_tool_rounds
   roles.value = data.roles || []
-  templates.value = [...(data.templates || ['', '', '', '', ''])]
-  defaults.value = [...(data.defaults || ['', '', '', '', ''])]
+  templates.value = [...(data.templates || ['', '', '', ''])]
+  defaults.value = [...(data.defaults || ['', '', '', ''])]
   detectPreset(form.base_url)
 }
 

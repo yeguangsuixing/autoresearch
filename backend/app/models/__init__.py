@@ -76,7 +76,7 @@ class PromptTemplate(Base):
     __table_args__ = (UniqueConstraint("user_id", "role", name="uq_prompt_user_role"),)
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    role = Column(Integer, nullable=False)  # 0 new, 1 modify, 2 goal, 3 dispatch
+    role = Column(Integer, nullable=False)  # 0 new, 1 modify, 2 dispatch, 3 coordinator
     content = Column(Text, nullable=False)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     user = relationship("User", back_populates="prompt_templates")
