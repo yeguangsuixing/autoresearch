@@ -1,0 +1,263 @@
+import { nextReconnectDelay } from '../utils/reconnect'
+
+const TOKEN_KEY = 'orbit_token'
+
+/**
+ * API 基地址（默认空 = 同源相对路径，网页版/E2E 行为不变）。
+ * - 桌面端（Electron）加载远程服务器页面时由主进程注入 `window.__ORBIT_API_BASE__`
+ * - 也可在构建时用 `VITE_API_BASE` 覆盖
+ */
+export function getApiBase(): string {
+  const injected = (window as any).__ORBIT_API_BASE__
+  if (typeof injected === 'string' && injected) return injected.replace(/\/+$/, '')
+  const env = (import.meta as any).env?.VITE_API_BASE
+  if (typeof env === 'string' && env) return env.replace(/\/+$/, '')
+  return ''
+}
+
+/**
+ * 登录令牌存储：桌面端优先使用主进程安全存储（Electron safeStorage，经 orbitDesktop 同步读取），
+ * 网页版或安全存储不可用时回退 localStorage。
+ */
+function desktopTokenBridge(): any {
+  const desk = (window as any).orbitDesktop
+  return desk && typeof desk.getToken === 'function' ? desk : null
+}
+
+export function getToken(): string {
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      const secure = desk.getToken()
+      if (typeof secure === 'string' && secure) return secure
+    } catch {
+      /* ignore */
+    }
+  }
+  return localStorage.getItem(TOKEN_KEY) || ''
+}
+
+export function setToken(token: string): void {
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      desk.setToken(token || '')
+    } catch {
+      /* ignore */
+    }
+  }
+  // 桌面端安全存储可用时不再把令牌落盘到 localStorage；否则（网页版/回退）照旧
+  const storedInDesktop = Boolean(token && desk && typeof desk.isTokenStored === 'function' && desk.isTokenStored())
+  if (token) {
+    if (!storedInDesktop) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
+}
+
+export class ApiError extends Error {
+  status: number
+  detail: any
+  constructor(status: number, detail: any) {
+    const text = typeof detail === 'string' ? detail : JSON.stringify(detail)
+    super(text)
+    this.status = status
+    this.detail = detail
+  }
+}
+
+export async function request<T = any>(method: string, path: string, body?: any, opts: { auth?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const token = getToken()
+  if (opts.auth !== false && token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch(getApiBase() + '/api/v1' + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: opts.signal,
+  })
+  let data: any = null
+  const ct = res.headers.get('content-type') || ''
+  if (ct.includes('application/json')) {
+    data = await res.json().catch(() => null)
+  } else {
+    data = await res.text().catch(() => '')
+  }
+  if (!res.ok) {
+    const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
+    if (res.status === 401 && path !== '/auth/login') {
+      setToken('')
+      window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
+    }
+    throw new ApiError(res.status, detail || res.statusText)
+  }
+  return data as T
+}
+
+export const api = {
+  get: <T = any>(path: string, opts?: { signal?: AbortSignal }) => request<T>('GET', path, undefined, opts),
+  post: <T = any>(path: string, body?: any) => request<T>('POST', path, body ?? {}),
+  put: <T = any>(path: string, body?: any) => request<T>('PUT', path, body ?? {}),
+  patch: <T = any>(path: string, body?: any) => request<T>('PATCH', path, body ?? {}),
+  del: <T = any>(path: string) => request<T>('DELETE', path),
+}
+
+async function throwStreamError(res: Response): Promise<never> {
+  let detail: any = res.statusText
+  const ct = res.headers.get('content-type') || ''
+  try {
+    if (ct.includes('application/json')) {
+      const data = await res.json()
+      detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data
+    } else {
+      detail = (await res.text()) || res.statusText
+    }
+  } catch {
+    /* keep statusText */
+  }
+  if (res.status === 401) {
+    setToken('')
+    window.dispatchEvent(new CustomEvent('orbit:unauthorized'))
+  }
+  throw new ApiError(res.status, detail || res.statusText)
+}
+
+async function consumeSSE(res: Response, onEvent: (ev: any) => void, signal?: AbortSignal): Promise<void> {
+  if (!res.body) return
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  const handleBlock = (block: string) => {
+    for (const line of block.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('data:')) continue
+      const raw = trimmed.slice(5).trim()
+      if (!raw || raw === '[DONE]') continue
+      try {
+        onEvent(JSON.parse(raw))
+      } catch {
+        /* ignore malformed event */
+      }
+    }
+  }
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        try {
+          await reader.cancel()
+        } catch {
+          /* ignore */
+        }
+        return
+      }
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const parts = buf.split(/\r?\n\r?\n/)
+      buf = parts.pop() || ''
+      for (const part of parts) handleBlock(part)
+    }
+    if (buf.trim()) handleBlock(buf)
+  } catch (e) {
+    if (signal?.aborted) return
+    throw e
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * POST 请求并按 SSE（`data: {...}\n\n`）逐条回调事件。
+ * 用于 Agent 对话的流式文本 / 工具调用 / Question Tool 事件。
+ */
+export async function streamRequest(path: string, body: any, onEvent: (ev: any) => void, opts: { signal?: AbortSignal } = {}): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
+  if (!res.ok) await throwStreamError(res)
+  await consumeSSE(res, onEvent, opts.signal)
+}
+
+/**
+ * GET 请求并按 SSE 逐条回调事件。
+ * 用于页面刷新后重新接入后台正在进行的 Agent 生成（重放已有事件并继续实时接收）。
+ */
+export async function streamGet(path: string, onEvent: (ev: any) => void, opts: { signal?: AbortSignal } = {}): Promise<void> {
+  const headers: Record<string, string> = { Accept: 'text/event-stream' }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
+  if (!res.ok) await throwStreamError(res)
+  await consumeSSE(res, onEvent, opts.signal)
+}
+
+/* ---------- 对话附件上传 / 鉴权取图 API ---------- */
+
+/** 附件上传失败时从 ApiError 等错误里取出可读文案（后端 detail 优先） */
+export function apiErrorDetail(e: any, fallback = '操作失败'): string {
+  if (!e) return fallback
+  const detail = e.detail
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  if (detail && typeof detail === 'object') {
+    try {
+      return JSON.stringify(detail)
+    } catch {
+      /* fallthrough */
+    }
+  }
+  if (typeof e === 'string' && e.trim()) return e
+  if (e instanceof Error && e.message) return e.message
+  return fallback
+}
+
+export function connectEvents(
+  token: string,
+  onEvent: (ev: any) => void,
+  onState?: (connected: boolean) => void,
+  onReconnect?: (attempt: number, delayMs: number) => void,
+): () => void {
+  if (!token) return () => {}
+  let es: EventSource | null = null
+  let stopped = false
+  let reconnectTimer: number | undefined
+  let attempt = 0
+  const open = () => {
+    if (stopped) return
+    es = new EventSource(`${getApiBase()}/api/v1/events/stream?token=${encodeURIComponent(token)}`)
+    es.onopen = () => {
+      attempt = 0
+      onState?.(true)
+    }
+    es.onmessage = (e) => {
+      try {
+        onEvent(JSON.parse(e.data))
+      } catch {
+        /* ignore malformed */
+      }
+    }
+    es.onerror = () => {
+      onState?.(false)
+      es?.close()
+      if (!stopped) {
+        // 断线重连退避：1s → 2s → 4s → 8s → 16s → 30s 封顶，恢复后重置
+        const delay = nextReconnectDelay(attempt)
+        attempt += 1
+        onReconnect?.(attempt, delay)
+        reconnectTimer = window.setTimeout(open, delay)
+      }
+    }
+  }
+  open()
+  return () => {
+    stopped = true
+    if (reconnectTimer) window.clearTimeout(reconnectTimer)
+    es?.close()
+  }
+}

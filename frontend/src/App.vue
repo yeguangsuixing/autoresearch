@@ -383,6 +383,7 @@ import type {
 import AgentSettings from './components/AgentSettings.vue'
 import ChangePasswordDialog from './components/ChangePasswordDialog.vue'
 import { useAuthStore } from './stores/auth'
+import { activeMenuForPath, buildNavMenu } from './utils/navMenu'
 import { useSettingsStore } from './stores/settings'
 import { useUiStore } from './stores/ui'
 import { useWindowsStore } from './stores/windows'
@@ -455,40 +456,8 @@ async function openDockWindow(id: string) {
 }
 
 const isPublic = computed(() => Boolean(route.meta.public))
-const opsItem = { key: 'ops', icon: '🛠', label: '运维平台' }
-const qualityItem = { key: 'quality', icon: '◉', label: '质量观测' }
-const evolutionItem = { key: 'evolution', icon: '♻', label: '自进化提案' }
-const wikiItem = { key: 'wiki', icon: '📖', label: '接入文档' }
-const menu = computed(() => {
-  const user = auth.user
-  if (!user) return []
-  if (user.is_platform_admin) return [opsItem, qualityItem, evolutionItem, wikiItem, { key: 'admin', icon: '◎', label: '账号管理' }]
-  const items = [
-    { key: 'overview', icon: '▦', label: '全局总览' },
-    { key: 'projects', icon: '▤', label: '项目中心' },
-    { key: 'environments', icon: '⚙', label: '运行环境' },
-    { key: 'evals', icon: '🧪', label: '评测集与基准' },
-    { key: 'research', icon: '◈', label: '研究详情' },
-    { key: 'storage', icon: '◫', label: '存储管理' },
-  ]
-  items.push(wikiItem)
-  if (user.is_admin) items.push(opsItem, qualityItem, evolutionItem, { key: 'admin', icon: '◎', label: '账号管理' })
-  return items
-})
-const activeMenu = computed(() => {
-  if (route.path.startsWith('/projects') || route.path.startsWith('/chat')) return 'projects'
-  if (route.path.startsWith('/goals')) return 'research'
-  if (route.path === '/environments') return 'environments'
-  if (route.path.startsWith('/evals')) return 'evals'
-  if (route.path === '/storage') return 'storage'
-  if (route.path.startsWith('/ops')) return 'ops'
-  if (route.path.startsWith('/quality')) return 'quality'
-  if (route.path.startsWith('/evolution')) return 'evolution'
-  if (route.path === '/wiki') return 'wiki'
-  if (route.path === '/admin') return 'admin'
-  if (route.path === '/') return 'overview'
-  return ''
-})
+const menu = computed(() => buildNavMenu(auth.user))
+const activeMenu = computed(() => activeMenuForPath(route.path))
 
 let stopSse: (() => void) | null = null
 

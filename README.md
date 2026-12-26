@@ -180,7 +180,11 @@ npm run build
 cd ..\e2e
 ..\backend\.venv\Scripts\python.exe -m pytest -q test_fullstack.py
 ..\backend\.venv\Scripts\python.exe -m pytest -q -n 4 test_fullstack.py
+# CI 冒烟用例（登录/导航/评测集与基准/用量与 GPU/实验对比，约 30 秒）
+..\backend\.venv\Scripts\python.exe -m pytest -q -n 2 test_smoke.py
 ```
+
+CI 的 `e2e` job 会自动安装后端开发依赖（含 Playwright）、构建 `frontend/dist`、安装 Chromium 并运行 `e2e/test_smoke.py`；本地已装 Chrome/Chromium 时无需额外下载浏览器，也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。
 
 可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。E2E 截图输出到 `e2e/test-results/`（并发时按 worker 分子目录）。
 
