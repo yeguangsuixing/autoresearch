@@ -69,9 +69,15 @@ def reset_role(db: Session, user_id: int, role: int) -> list[str]:
     return save_templates(db, user_id, templates)
 
 
+LEGACY_SHARED_RULE = "你是研究助手。记录每次实验的指标与经验，明确区分实测结果和假设。"
+
+
 def system_rule(db: Session, user_id: int) -> str:
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user_id))
-    return cfg.system_prompt if cfg and cfg.system_prompt else SHARED_RULE
+    # 历史配置里可能仍保存着旧版默认公共 Prompt；未自定义的用户自动采用新默认值
+    if cfg and cfg.system_prompt and cfg.system_prompt.strip() != LEGACY_SHARED_RULE:
+        return cfg.system_prompt
+    return SHARED_RULE
 
 
 def assemble(system: str, role_idx: int, template: str, ctx: dict) -> str:
