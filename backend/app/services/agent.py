@@ -47,6 +47,7 @@ from app.models import (
 from app.providers.llm import EmptyContentError, LLMClient, LLMError, content_text, is_context_length_error
 from app.services import (
     chat_turns,
+    context_pruning,
     contract,
     controls,
     experiment_trace,
@@ -860,7 +861,7 @@ def make_client(
 DEFAULT_OPTIONS = {
     # 摘要/压缩专用模型：None 表示沿用主模型
     "compact_model": None,
-    "compact_ratio": 0.75,
+    "compact_ratio": 0.8,
     "compact_keep_messages": 8,
     "temperature": 0.4,
     "max_output_tokens": 1600,
@@ -3616,9 +3617,9 @@ def draft_agent_turn(
         rec = llm_trace.RequestRecorder(
             log_session_factory, db, firm_id=log_firm_id, scope_type=llm_trace.DRAFT_SCOPE,
             scope_id=draft.id, kind="compaction", message_id=current_message_id, turn_id=turn_id,
-            round_no=compacted_rounds + 1, prompt_segments=segs,
+            round_no=compacted_rounds + 1, prompt_segments=segs, user_id=user.id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
-            provider=provider_name(c_base), base_url=c_base,
+            provider=provider_name(c_base), base_url=c_base, tool_name="compact",
         )
         return rec.observer
 
@@ -3660,6 +3661,9 @@ def draft_agent_turn(
         history = _api_history(draft, db=db, settings=settings)
         upto = max(0, min(int(draft.summary_upto or 0), len(history)))
         history = history[upto:]
+        # 动态上下文裁剪：去重旧工具调用、省略被后续读取/写入覆盖的写入内容参数、清理较早失败输出
+        history, _pruned = context_pruning.prune_tool_context(history)
+        history, _san = context_pruning.sanitize_messages(history)
         kept: list[dict] = []
         for m in reversed(history):
             cost = (
@@ -5650,9 +5654,9 @@ def experiment_workspace_agent(
         rec = llm_trace.RequestRecorder(
             log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
             scope_id=exp.id, kind="compaction", message_id=current_message_id, turn_id=None,
-            round_no=rounds, prompt_segments=segs,
+            round_no=rounds, prompt_segments=segs, user_id=goal.project.owner_id,
             model=str(getattr(compaction_llm, "model", "") or log_model),
-            provider=provider_name(c_base), base_url=c_base,
+            provider=provider_name(c_base), base_url=c_base, tool_name="compact",
         )
         return rec.observer
 
@@ -5774,6 +5778,12 @@ def experiment_workspace_agent(
             _inject_queued()
             manual = experiment_trace.claim_compact_request(db, exp.id)
             _compact_if_needed(force=manual)
+            # 动态上下文裁剪：只裁剪模型可见的旧工具结果/写入参数，减少 token 占用
+            messages, _pruned = context_pruning.prune_tool_context(messages)
+            # 会话序列自恢复：补齐缺失 tool 结果、删空消息，防止上游 API 拒绝
+            messages, _san = context_pruning.sanitize_messages(messages)
+            if any(_pruned.values()):
+                _update_ctx()
             # 硬校验：压缩之后仍超窗先截断最大的工具输出一次，仍超再报错、不发起模型请求
             if ctx_total > 0:
                 overflow = context_overflow_message(
@@ -5818,6 +5828,7 @@ def experiment_workspace_agent(
                 log_session_factory, db, firm_id=goal.firm_id, scope_type=llm_trace.EXPERIMENT_AGENT_SCOPE,
                 scope_id=exp.id, kind="chat", message_id=current_message_id, turn_id=None, round_no=rounds,
                 prompt_segments=prompt_segments, model=log_model, provider=log_provider, base_url=log_base_url,
+                user_id=goal.project.owner_id,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,

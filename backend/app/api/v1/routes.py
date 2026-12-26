@@ -1238,7 +1238,7 @@ def compact_draft(draft_id: int, request: Request, user: User = Depends(get_curr
         rec = llm_trace.RequestRecorder(
             log_session_factory, None, firm_id=d.firm_id, scope_type=llm_trace.DRAFT_SCOPE,
             scope_id=d.id, kind="compaction", message_id=None, turn_id=None, round_no=1,
-            prompt_segments=segs,
+            prompt_segments=segs, user_id=user.id,
             model=str(getattr(compaction_llm, "model", "") or getattr(_cfg, "model", "") or ""),
             provider=agent_svc.provider_name(c_base), base_url=c_base,
         )
@@ -2356,6 +2356,44 @@ def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user
     return _fresh_goal_detail(db, user, goal_id)
 
 
+@router.post("/goals/{goal_id}/coordinator/compact/stream")
+def coordinator_compact_stream(goal_id: int, request: Request, session_id: int | None = None,
+                               user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """手动压缩协调者对话（流式）：SSE 推送 compaction_delta / compaction / compaction_done。
+
+    压缩在后台回合运行时执行；压缩期间新发的消息进入排队，压缩完成后自动请求模型。按会话。
+    """
+    from app.services import agent as agent_svc
+    from app.services import coordinator as coord_svc
+
+    goal = goal_svc.get_owned_goal(db, user, goal_id)
+    session = coord_svc.get_session_or_404(db, goal, session_id)
+    if session.is_default:
+        coord_svc._register_legacy_hub(goal.id, session.id)
+    sid = session.id
+    db.commit()
+    if chat_runtime.hub.is_active(coord_svc.get_hub_key(goal.id, session)):
+        raise HTTPException(status_code=409, detail="协调者对话正在生成中，请稍后再试")
+    settings = request.app.state.settings
+    transport = getattr(request.app.state, "llm_transport", None)
+    found = agent_svc.get_agent_client(
+        db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
+    )
+    if not found:
+        raise HTTPException(status_code=409, detail="未配置可用的模型，无法压缩对话上下文")
+    ctx = {
+        "app_state": request.app.state, "user_id": user.id, "goal_id": goal.id, "session_id": sid,
+        "settings": settings, "transport": transport,
+    }
+    rt, action = chat_runtime.hub.submit_or_enqueue(
+        coord_svc.get_hub_key(goal.id, session), chat_runtime.coordinator_compact_then_turn, ctx,
+        lambda: {"compact": True},
+    )
+    if action == "busy":
+        raise HTTPException(status_code=409, detail="协调者对话正在生成中，请稍后再试")
+    return chat_runtime.sse_response(rt)
+
+
 @router.post("/goals/{goal_id}/coordinator/compact")
 def coordinator_compact(goal_id: int, request: Request, session_id: int | None = None,
                         user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -3244,12 +3282,16 @@ def get_review(exp_id: int, scope: str = "actual", q: str = "", file: int = 0, p
 
 @router.get("/meta/build", include_in_schema=False)
 def meta_build(request: Request):
-    """前端构建标识：前端每 30 秒比对，变化时提示刷新（不自动打断页面）。"""
-    from app.services.build_info import frontend_build
+    """前端构建标识 + 桌面端版本策略。
+
+    前端每 30 秒比对 build，变化时提示刷新（不自动打断页面）；
+    桌面端比对内置界面 build 与自身版本，决定回退服务器界面或提示升级。
+    """
+    from app.services.build_info import meta_payload
 
     settings = getattr(request.app.state, "settings", None)
     dist = getattr(settings, "frontend_dist", "") or None
-    return frontend_build(dist)
+    return meta_payload(dist, settings, base_url=str(request.base_url))
 
 
 @router.post("/sim/tick")
@@ -3265,6 +3307,29 @@ def sim_tick(request: Request, user: User = Depends(get_current_user), db: Sessi
         transport=getattr(request.app.state, "llm_transport", None),
     )
     return {"changed": changed}
+
+
+@router.get("/monitor/health")
+def monitor_health():
+    """桌面端连接诊断用（无需登录）：服务可达性、版本与服务器时间。"""
+    from app.db.base import local_str, utcnow
+    from app.services.build_info import API_VERSION
+
+    return {
+        "ok": True,
+        "service": "orbit-backend",
+        "api_version": API_VERSION,
+        "time": local_str(utcnow()),
+        "server_time_utc": utcnow().isoformat() + "Z",
+    }
+
+
+@router.get("/monitor/active")
+def monitor_active(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """桌面端实验监控小窗/托盘轮询：活跃目标、运行中实验、槽位占用与近期失败实验。"""
+    from app.services import desktop_monitor
+
+    return desktop_monitor.active_monitor(db, user)
 
 
 @router.get("/overview")
@@ -3528,6 +3593,85 @@ def quality_self_improve_jobs(
 
     ops.require_ops_admin(user)
     return si_svc.list_jobs(db, user, limit=limit)
+
+
+@router.get("/ops/usage")
+def ops_usage_stats(
+    user_id: int | None = None,
+    scope_type: str | None = None,
+    scope_id: int | None = None,
+    kind: str | None = None,
+    model: str | None = None,
+    goal_id: int | None = None,
+    project_id: int | None = None,
+    tool_name: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    time_bucket: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """多维 LLM token 用量与成本统计（运维/管理员）。
+
+    可按 user/scope_type/kind/model/goal/project/tool_name/status 过滤，
+    指定时间范围（since/until，ISO 格式），并用 group_by（逗号分隔，如
+    "model,kind"）与 time_bucket（hour/day/week/month）做分组聚合。
+    平台管理员可见全部；企业管理员仅见本企业数据。
+    """
+    ops.require_ops_admin(user)
+    from datetime import datetime as dt
+
+    from app.services import usage_ledger
+
+    since_dt = dt.fromisoformat(since) if since else None
+    until_dt = dt.fromisoformat(until) if until else None
+    group_dims = [g.strip() for g in (group_by or "").split(",") if g.strip()]
+    if user.role != "platform_admin" and not getattr(user, "is_platform_admin", False):
+        # 企业管理员按本企业过滤
+        return usage_ledger.aggregate_usage(
+            db, firm_id=user.firm_id, user_id=user_id, scope_type=scope_type,
+            scope_id=scope_id, kind=kind, model=model, goal_id=goal_id,
+            project_id=project_id, tool_name=tool_name, status=status,
+            since=since_dt, until=until_dt, group_by=group_dims, time_bucket=time_bucket,
+        )
+    return usage_ledger.aggregate_usage(
+        db, user_id=user_id, scope_type=scope_type, scope_id=scope_id,
+        kind=kind, model=model, goal_id=goal_id, project_id=project_id,
+        tool_name=tool_name, status=status, since=since_dt, until=until_dt,
+        group_by=group_dims, time_bucket=time_bucket,
+    )
+
+
+@router.get("/me/usage")
+def me_usage_stats(
+    scope_type: str | None = None,
+    scope_id: int | None = None,
+    kind: str | None = None,
+    model: str | None = None,
+    goal_id: int | None = None,
+    project_id: int | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    time_bucket: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """当前用户自己的 LLM token 用量与成本统计（多维度过滤与分组）。"""
+    from datetime import datetime as dt
+
+    from app.services import usage_ledger
+
+    since_dt = dt.fromisoformat(since) if since else None
+    until_dt = dt.fromisoformat(until) if until else None
+    group_dims = [g.strip() for g in (group_by or "").split(",") if g.strip()]
+    return usage_ledger.aggregate_usage(
+        db, user_id=user.id, scope_type=scope_type, scope_id=scope_id,
+        kind=kind, model=model, goal_id=goal_id, project_id=project_id,
+        since=since_dt, until=until_dt, group_by=group_dims, time_bucket=time_bucket,
+    )
 
 
 @router.get("/admin/firms")

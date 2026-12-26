@@ -25,7 +25,7 @@ TOOL_OUTPUT_SUPPRESSED = "[输出因上下文窗口不足已抑制]"
 # 上下文用量预警阈值（百分比）
 CONTEXT_WARNING_PERCENT = 70
 CONTEXT_CRITICAL_PERCENT = 90
-DEFAULT_COMPACT_RATIO = 0.75
+DEFAULT_COMPACT_RATIO = 0.8
 
 
 def estimate_tokens(text: str) -> int:

@@ -33,16 +33,62 @@ import type {
   TrainingEnvTestResult,
   WebToolsStatus,
 } from './types'
+import { nextReconnectDelay } from '../utils/reconnect'
 
 const TOKEN_KEY = 'orbit_token'
 
+/**
+ * API 基地址（默认空 = 同源相对路径，网页版/E2E 行为不变）。
+ * - 桌面端（Electron）加载远程服务器页面时由主进程注入 `window.__ORBIT_API_BASE__`
+ * - 也可在构建时用 `VITE_API_BASE` 覆盖
+ */
+export function getApiBase(): string {
+  const injected = (window as any).__ORBIT_API_BASE__
+  if (typeof injected === 'string' && injected) return injected.replace(/\/+$/, '')
+  const env = (import.meta as any).env?.VITE_API_BASE
+  if (typeof env === 'string' && env) return env.replace(/\/+$/, '')
+  return ''
+}
+
+/**
+ * 登录令牌存储：桌面端优先使用主进程安全存储（Electron safeStorage，经 orbitDesktop 同步读取），
+ * 网页版或安全存储不可用时回退 localStorage。
+ */
+function desktopTokenBridge(): any {
+  const desk = (window as any).orbitDesktop
+  return desk && typeof desk.getToken === 'function' ? desk : null
+}
+
 export function getToken(): string {
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      const secure = desk.getToken()
+      if (typeof secure === 'string' && secure) return secure
+    } catch {
+      /* ignore */
+    }
+  }
   return localStorage.getItem(TOKEN_KEY) || ''
 }
 
 export function setToken(token: string): void {
-  if (token) localStorage.setItem(TOKEN_KEY, token)
-  else localStorage.removeItem(TOKEN_KEY)
+  const desk = desktopTokenBridge()
+  if (desk) {
+    try {
+      desk.setToken(token || '')
+    } catch {
+      /* ignore */
+    }
+  }
+  // 桌面端安全存储可用时不再把令牌落盘到 localStorage；否则（网页版/回退）照旧
+  const storedInDesktop = Boolean(token && desk && typeof desk.isTokenStored === 'function' && desk.isTokenStored())
+  if (token) {
+    if (!storedInDesktop) localStorage.setItem(TOKEN_KEY, token)
+    else localStorage.removeItem(TOKEN_KEY)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
 }
 
 export class ApiError extends Error {
@@ -61,7 +107,7 @@ export async function request<T = any>(method: string, path: string, body?: any,
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const token = getToken()
   if (opts.auth !== false && token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, {
+  const res = await fetch(getApiBase() + '/api/v1' + path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -244,7 +290,7 @@ export async function streamRequest(path: string, body: any, onEvent: (ev: any) 
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
@@ -257,7 +303,7 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
+  const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
@@ -810,15 +856,24 @@ export function updateSubagentSettings(goalId: number, maxParallel: number | nul
   return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })
 }
 
-export function connectEvents(token: string, onEvent: (ev: any) => void, onState?: (connected: boolean) => void): () => void {
+export function connectEvents(
+  token: string,
+  onEvent: (ev: any) => void,
+  onState?: (connected: boolean) => void,
+  onReconnect?: (attempt: number, delayMs: number) => void,
+): () => void {
   if (!token) return () => {}
   let es: EventSource | null = null
   let stopped = false
   let reconnectTimer: number | undefined
+  let attempt = 0
   const open = () => {
     if (stopped) return
-    es = new EventSource(`/api/v1/events/stream?token=${encodeURIComponent(token)}`)
-    es.onopen = () => onState?.(true)
+    es = new EventSource(`${getApiBase()}/api/v1/events/stream?token=${encodeURIComponent(token)}`)
+    es.onopen = () => {
+      attempt = 0
+      onState?.(true)
+    }
     es.onmessage = (e) => {
       try {
         onEvent(JSON.parse(e.data))
@@ -829,7 +884,13 @@ export function connectEvents(token: string, onEvent: (ev: any) => void, onState
     es.onerror = () => {
       onState?.(false)
       es?.close()
-      if (!stopped) reconnectTimer = window.setTimeout(open, 2000)
+      if (!stopped) {
+        // 断线重连退避：1s → 2s → 4s → 8s → 16s → 30s 封顶，恢复后重置
+        const delay = nextReconnectDelay(attempt)
+        attempt += 1
+        onReconnect?.(attempt, delay)
+        reconnectTimer = window.setTimeout(open, delay)
+      }
     }
   }
   open()

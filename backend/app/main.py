@@ -315,7 +315,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz", include_in_schema=False)
     def root_health():
-        return {"ok": True}
+        # 带上服务名、API 版本与时间，供桌面端连接诊断/断线提示展示
+        from app.db.base import local_str, utcnow
+        from app.services.build_info import API_VERSION
+
+        return {
+            "ok": True,
+            "service": "orbit-backend",
+            "api_version": API_VERSION,
+            "app_version": app.version,
+            "time": local_str(utcnow()),
+        }
+
+    # 桌面端自动更新包目录（latest.yml + 安装包 + blockmap）：配置 ORBIT_DESKTOP_UPDATE_DIR 后只读托管
+    desktop_update_dir = str(getattr(settings, "desktop_update_dir", "") or "").strip()
+    if desktop_update_dir and Path(desktop_update_dir).is_dir():
+        app.mount("/desktop-updates", StaticFiles(directory=desktop_update_dir), name="desktop-updates")
 
     dist = _resolve_dist(settings)
     index_file = dist / "index.html"

@@ -114,6 +114,7 @@ def test_aggregates_draft_and_goal_with_fields(app, client, h_admin1):
         "target_id": draft_id,
         "title": "草稿甲",
         "questions": [{"text": "草稿问题一", "options": ["基准", "唤醒"]}],
+        "question_id": "p2",
         "purpose": "确认评估口径",
         "created_at": "2026-01-02 11:00:00",
         "status_label": "待确认",

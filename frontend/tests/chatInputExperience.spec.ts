@@ -497,17 +497,27 @@ describe('对话输入：/ 命令面板', () => {
     expect(api.post).not.toHaveBeenCalled()
   })
 
-  it('/compact 调用协调者压缩接口（mock 断言）', async () => {
-    vi.mocked(compactCoordinator).mockResolvedValue({ compression: { compacted: true } } as any)
+  it('/compact 调用协调者流式压缩接口（mock 断言）', async () => {
+    const stream = deferred<void>()
+    vi.mocked(streamRequest).mockImplementation(((path: string, _body: any, cb: (ev: any) => void) => {
+      cb({ type: 'compaction', manual: true, compacted: true, summary: '较早对话摘要', compression: { compacted: true } })
+      cb({ type: 'compaction_done', compacted: true, continuing: false })
+      cb({ type: 'done', compacted: true })
+      return stream.promise
+    }) as any)
     const wrapper = await mountCoordinator()
     const input = wrapper.find('[data-testid="goal-chat-input"]')
     await input.setValue('/compact')
     await flushPromises()
 
     await press(input, 'Enter')
-    expect(compactCoordinator).toHaveBeenCalledWith(4, 1)
+    await flushPromises()
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/goals/4/coordinator/compact/stream?session_id=1')
+    expect(compactCoordinator).not.toHaveBeenCalled()
     expect((input.element as HTMLTextAreaElement).value).toBe('')
-    expect(streamRequest).not.toHaveBeenCalled()
+    stream.resolve()
+    await flushPromises()
   })
 
   it('/export 调用导出接口', async () => {

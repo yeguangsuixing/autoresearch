@@ -32,7 +32,7 @@ from app.services.context import (
     input_tokens_estimate,
     truncate_largest_tool_messages,
 )
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 
 OVERFLOW = "上下文仍超出窗口"
 COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
@@ -593,7 +593,7 @@ def test_coordinator_compaction_keeps_pending_question_in_summary_and_prompt(app
         body = json.loads(request.content)
         if _is_compaction(body):
             compaction_calls.append(body)
-            return httpx.Response(200, json=chat_body("摘要：实验准备中。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要：实验准备中。")))
         main_calls.append(body)
         return _sse_response(*_sse_text("自动检查完成"))
 

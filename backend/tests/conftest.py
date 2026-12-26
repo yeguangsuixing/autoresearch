@@ -73,6 +73,8 @@ def settings(tmp_path):
         upload_dir=str(tmp_path / "uploads"),
         # 默认关闭四处真实 Agent 角色，测试不访问外网；test_agent_llm.py 里单独打开并用 MockTransport 模拟
         llm_agents_enabled=False,
+        # 后台预生成摘要会起线程并额外调用压缩模型：默认关闭，避免测试断言受后台线程干扰
+        compact_precompute=False,
         # 测试里若意外走到真实 SSH，用极短超时快速失败，避免每个用例白等 8-16 秒；
         # 需要模拟远端的用例统一使用 fake_remote / fake transport，不受影响
         ssh_connect_timeout_seconds=0.2,
@@ -134,6 +136,18 @@ def h_admin2(client):
 @pytest.fixture
 def h_platform(client):
     return login(client, "platform@test.local")
+
+
+def template_summary(body: str) -> str:
+    """构造符合滚动摘要模板（6 个编号小节）的摘要文本，供测试 mock 压缩响应使用。"""
+    return (
+        "1. 未解决的用户请求：无\n"
+        "2. 最终目标：见摘要正文\n"
+        f"3. 已完成工作：{body}\n"
+        "4. 剩余任务与阻塞：无\n"
+        "5. 显式约束：无\n"
+        "6. 关键状态：无"
+    )
 
 
 def configure_agent(client, headers, *, model="orbit-demo", prompt="你是测试公共规则。", templates=None, context_tokens=32000, **options):

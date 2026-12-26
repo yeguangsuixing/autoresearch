@@ -426,7 +426,11 @@
           <time :datetime="note.created_at || undefined" data-testid="goal-chat-note-time">{{ fmtDateTime(note.created_at) || '时间未知' }}</time>
           <span class="chat-note-text">{{ note.text }}</span>
         </div>
-        <div v-if="chatSending" class="turn-stream" data-testid="goal-chat-streaming">
+        <div v-if="chatCompactStreamText || chatCompacting" class="turn-stream" data-testid="goal-compact-stream">
+          <div class="who">✂ 上下文压缩中…</div>
+          <div class="bubble streaming" v-html="renderMd(chatCompactStreamText || '正在整理较早的对话…')" />
+        </div>
+        <div v-if="chatSending && !chatCompacting" class="turn-stream" data-testid="goal-chat-streaming">
           <div class="who">◉ 协调者 · 实时生成中…<time v-if="chatStreamStartedAt" :datetime="chatStreamStartedAt" data-testid="goal-chat-streaming-time">{{ fmtDateTime(chatStreamStartedAt) }}</time>
             <button
               type="button"
@@ -612,7 +616,7 @@
                 :disabled="!chatInput.trim() && !pendingAttachList.length"
                 @click="sendChat"
               >
-                {{ chatSending ? '排队发送 ↑' : '发送 ↑' }}
+                {{ chatSending || chatCompacting ? '排队发送 ↑' : '发送 ↑' }}
               </button>
             </div>
           </div>
@@ -1201,6 +1205,9 @@ const {
   stop: () => stopCoordinatorFromInput(),
 })
 const chatSending = ref(false)
+// 桌面端：协调者对话生成中向主进程上报（阻止系统睡眠 / 托盘显示生成状态）
+const runningKey = computed(() => `goal:${String(props.goalId || 0)}:${String(props.sessionId ?? 0)}`)
+watch(chatSending, (v) => ui.setRunningChat(runningKey.value, v), { immediate: true })
 const chatStopping = ref(false)
 const stopOpen = ref(false)
 const stopCode = ref('direction')
@@ -1222,6 +1229,8 @@ const chatError = ref('')
 /** 手动压缩协调者上下文的状态与错误提示 */
 const chatCompacting = ref(false)
 const chatCompactError = ref('')
+/** 手动压缩的流式摘要（打字机输出） */
+const chatCompactStreamText = ref('')
 /** 对话导出 Markdown 状态：导出中禁用按钮防重复点击，失败显示错误条且不影响消息 */
 const chatExporting = ref(false)
 const chatExportError = ref('')
@@ -1893,30 +1902,90 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
   }
 }
 
-/** 手动压缩当前会话的较早上下文：成功后刷新上下文用量（不打断正在进行的流式） */
+/** 手动压缩当前会话较早的上下文（流式）：摘要打字机输出；压缩期间新消息排队，完成后自动请求模型 */
 async function compactCoordinatorContext() {
   const gid = runGid
-  if (!gid || chatCompacting.value) return
+  if (!gid || chatCompacting.value || chatSending.value) return
+  chatRunSeq += 1
+  const run = chatRunSeq
+  chatActiveRun = run
+  chatReconnectAbort?.abort()
+  chatReconnectAbort = null
+  chatStreamActive = false
   chatCompacting.value = true
   chatCompactError.value = ''
+  chatCompactStreamText.value = ''
+  chatError.value = ''
+  let compacted = false
+  let skipped = false
+  let continued = false
+  let emittedError = false
   try {
-    const res = await requestCompact(gid, props.sessionId)
-    if (!stillCurrent(gid)) return
-    const compression = res?.compression
-    if (compression && compression.compacted === false) {
-      ElMessage.info('没有可压缩的较早对话')
-    } else {
-      ElMessage.success('已压缩较早的上下文')
-    }
-    if (!chatSending.value) {
-      await loadChat({ force: true, silent: true, skipReattach: true })
-    }
-    // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
-    if (chatSummaryOpen.value && stillCurrent(gid)) void loadChatSummary()
+    await streamRequest(coordinatorUrl(gid, props.sessionId, '/coordinator/compact/stream'), {}, (ev: any) => {
+      if (chatActiveRun !== run) return
+      if (!stillCurrent(gid)) return
+      if (ev.type === 'compaction_delta') {
+        chatCompactStreamText.value += String(ev.delta || '')
+        scrollChat()
+        return
+      }
+      if (ev.type === 'compaction') {
+        if (ev.compacted === false) {
+          skipped = true
+          chatCompactStreamText.value = ''
+        } else {
+          compacted = true
+          // 最终摘要（模板重试后的结果 + 平台确定性追加的实时状态块）覆盖打字机草稿
+          chatCompactStreamText.value = String(ev.summary || chatCompactStreamText.value || '')
+        }
+        scrollChat()
+        return
+      }
+      if (ev.type === 'compaction_done') {
+        chatCompactStreamText.value = ''
+        chatCompacting.value = false
+        if (ev.continuing) {
+          continued = true
+          chatSending.value = true
+          chatStopping.value = false
+          chatStreamSegments.value = []
+          chatStreamStartedAt.value = localChatTime()
+          scrollChat()
+        }
+        return
+      }
+      if (ev.type === 'error') {
+        if (continued || chatSending.value) {
+          const r = handleChatStreamEvent(ev, gid)
+          if (r.error) chatError.value = r.error
+        } else {
+          emittedError = true
+          chatCompactError.value = String(ev.error || '上下文压缩失败')
+        }
+        return
+      }
+      if (ev.type === 'done' && !continued) return
+      handleChatStreamEvent(ev, gid)
+    })
   } catch (e) {
-    if (stillCurrent(gid)) chatCompactError.value = errText(e)
+    if (chatActiveRun === run && !emittedError) chatCompactError.value = errText(e)
   } finally {
-    if (!unmounted) chatCompacting.value = false
+    if (chatActiveRun === run) {
+      chatActiveRun = 0
+      chatCompacting.value = false
+      chatCompactStreamText.value = ''
+      chatSending.value = false
+      chatStreamSegments.value = []
+      chatStreamStartedAt.value = ''
+      await loadChat({ force: true, silent: true, skipReattach: true, allowWhileSending: true })
+      if (unmounted) return
+      // 压缩成功后摘要已变化：摘要面板打开时顺带刷新，避免展示旧摘要
+      if (chatSummaryOpen.value && stillCurrent(gid)) void loadChatSummary()
+      if (!chatCompactError.value && !chatError.value) {
+        if (skipped) ElMessage.info('没有可压缩的较早对话')
+        else if (compacted) ElMessage.success('已压缩较早的上下文')
+      }
+    }
   }
 }
 
@@ -2150,7 +2219,7 @@ async function sendChat() {
   // 直接作答/发新消息都视为已回应提问：本地先清空，后端在新一轮入口也会清空
   if (chatQuestion.value) clearChatQuestion()
   emit('activity')
-  if (chatSending.value) {
+  if (chatSending.value || chatCompacting.value) {
     if (!text) return
     await queueChatMessage(text, attachments, echoAttachments)
     return
@@ -2489,6 +2558,7 @@ function resetChatState() {
   chatError.value = ''
   chatCompacting.value = false
   chatCompactError.value = ''
+  chatCompactStreamText.value = ''
   chatExporting.value = false
   chatExportError.value = ''
   chatSummaryOpen.value = false
@@ -2579,6 +2649,7 @@ onBeforeUnmount(() => {
   cancelQueuedBusyKey.value = null
   cancelQueuedError.value = ''
   clearPendingAttachments()
+  ui.setRunningChat(runningKey.value, false)
   emit('generating', false)
 })
 

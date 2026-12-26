@@ -307,7 +307,7 @@ def test_presets_and_connection_test(client, h_admin1, install_llm):
     assert saved["context_tokens"] == 8192 and saved["context_ready"] is True and saved["usage_ready"] is True
     # 未传的高级参数回显默认值
     assert saved["temperature"] == 0.4 and saved["max_output_tokens"] == 1600
-    assert saved["compact_ratio"] == 0.75 and saved["compact_keep_messages"] == 8
+    assert saved["compact_ratio"] == 0.8 and saved["compact_keep_messages"] == 8
     assert saved["timeout_seconds"] == 5.0 and saved["max_retries"] == 0
     assert saved["thinking_mode"] == "default"
     assert saved["workspace_root"] == ""

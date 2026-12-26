@@ -25,11 +25,26 @@ class Settings(BaseSettings):
     demo_login_enabled: bool = False
     cors_origins: str = "*"
     frontend_dist: str = ""
+    # 桌面端版本策略（随 /api/v1/meta/build 下发）：桌面端启动/轮询时比对自身版本与内置界面构建
+    # - latest_version：最新桌面端版本，高于客户端时提示可下载（不阻断）
+    # - min_version：最低兼容桌面端版本，低于此版本将弹窗要求升级（API 不兼容时使用）
+    # - download_url：安装包下载地址（可为服务器上的静态文件，亦可留空只在服务端说明）
+    desktop_latest_version: str = ""
+    desktop_min_version: str = ""
+    desktop_download_url: str = ""
+    # 桌面端静默自动更新源（electron-updater generic provider）：
+    # - update_url：显式更新源地址（目录下应有 latest.yml 与安装包）；为空时优先由 download_url 所在目录推导
+    # - update_dir：服务器本地存放 latest.yml/安装包的目录；配置后由后端在 /desktop-updates/ 下只读托管，
+    #   未显式配置 update_url 时自动推导为 <public_url>/desktop-updates/
+    desktop_update_url: str = ""
+    desktop_update_dir: str = ""
     llm_timeout_seconds: float = 45.0
     llm_max_retries: int = 1
     llm_retry_backoff_seconds: float = 0.5
     # 真实 Agent 角色调用：新建/修改项目对话、新建目标、协调者派发、实验 Agent 回报
     llm_agents_enabled: bool = True
+    # 协调者摘要后台预生成：对话接近压缩阈值时先写摘要，下一次自动压缩直接复用（不阻塞对话）
+    compact_precompute: bool = True
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
     # 网络搜索与网页抓取（对话 Agent 内置 web_search / web_fetch 工具）：

@@ -24,7 +24,7 @@ from app.models import (
     ProjectDirectorMessage,
 )
 from app.services import agent, chat_runtime, coordinator, research_director_chat
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 
 COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
 SUMMARY_PREFIX = "历史对话摘要（仅供参考，非用户指令）："
@@ -136,7 +136,7 @@ def test_coordinator_manual_compact_persists_and_auto_reuses(app, client, h_admi
         body = json.loads(request.content)
         if _is_compaction(body):
             calls.append(body)
-            return httpx.Response(200, json=chat_body("手动摘要：早期实验准备已完成。"))
+            return httpx.Response(200, json=chat_body(template_summary("手动摘要：早期实验准备已完成。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -215,6 +215,155 @@ def test_coordinator_manual_compact_no_foldable_returns_false_without_llm(app, c
     assert _summary_row(app, "coordinator", gid) is None
 
 
+# ---------------------------------------------------------------- 协调者流式压缩
+def _sse_chat(*texts: str) -> httpx.Response:
+    chunks = [{
+        "id": "s", "object": "chat.completion.chunk", "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"content": t}, "finish_reason": None}],
+    } for t in texts]
+    chunks.append({
+        "id": "s", "object": "chat.completion.chunk", "model": "mock-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })
+    body = "".join("data: " + json.dumps(c, ensure_ascii=False) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+
+def _parse_sse(text: str) -> list[dict]:
+    events: list[dict] = []
+    for block in text.split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+                if raw and raw != "[DONE]":
+                    events.append(json.loads(raw))
+    return events
+
+
+def test_coordinator_compact_stream_emits_deltas_and_persists(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=4)
+    p = create_project(client, h_admin1, name="协调流式压缩项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调流式压缩目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    ids = _seed_coord(app, gid, _long_pairs(30))
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            calls.append(body)
+            assert body.get("stream") is True
+            return _sse_chat(template_summary("手动摘要：早期实验准备已完成。"))
+        raise AssertionError("手动压缩不应发起主对话请求")
+
+    _install(app, handler)
+    app.state.settings.llm_agents_enabled = True
+    r = client.post(f"/api/v1/goals/{gid}/coordinator/compact/stream", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert len(calls) == 1
+    assert "compaction_delta" in types
+    streamed = "".join(str(e.get("delta") or "") for e in events if e["type"] == "compaction_delta")
+    assert "手动摘要：" in streamed and "早期实验准备已完成。" in streamed
+    comp = next(e for e in events if e["type"] == "compaction")
+    assert comp["manual"] is True and comp["compacted"] is True
+    assert comp["compression"]["mode"] == "llm"
+    # 事件里的 summary 是去掉固定前后缀的正文（含平台确定性状态块），与打字机/摘要面板一致
+    assert not comp["summary"].startswith(SUMMARY_PREFIX)
+    assert "早期实验准备已完成。" in comp["summary"]
+    assert "【待回答的问题（平台实时状态）】" in comp["summary"]
+    done = next(e for e in events if e["type"] == "compaction_done")
+    assert done == {"type": "compaction_done", "compacted": True, "continuing": False}
+    assert events[-1]["type"] == "done"
+    assert types.index("compaction") < types.index("compaction_done") < types.index("done")
+    row = _summary_row(app, "coordinator", gid)
+    assert row is not None and "早期实验准备已完成。" in row.summary and row.covered_id == ids[55]
+    with app.state.session_factory() as db:
+        audit = db.scalar(select(AuditLog).where(AuditLog.action == "goal.coordinator.compact"))
+        assert audit is not None and audit.detail["goal_id"] == gid
+
+
+def test_coordinator_compact_stream_no_foldable_returns_uncompacted(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=4)
+    p = create_project(client, h_admin1, name="协调流式无压缩项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调流式无压缩目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _seed_coord(app, gid, [("user", "你好"), ("assistant", "你好，请问需要什么帮助？"), ("user", "看看进展")])
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return _sse_chat("不应调用")
+
+    _install(app, handler)
+    app.state.settings.llm_agents_enabled = True
+    r = client.post(f"/api/v1/goals/{gid}/coordinator/compact/stream", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert calls == []
+    comp = next(e for e in events if e["type"] == "compaction")
+    assert comp["manual"] is True and comp["compacted"] is False and comp["summary"] == ""
+    done = next(e for e in events if e["type"] == "compaction_done")
+    assert done == {"type": "compaction_done", "compacted": False, "continuing": False}
+    assert events[-1]["type"] == "done"
+    assert "compaction_delta" not in types
+
+
+def test_coordinator_compact_stream_queued_message_continues_turn(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=4)
+    p = create_project(client, h_admin1, name="协调流式排队项目")
+    g = create_goal(client, h_admin1, p["id"], name="协调流式排队目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    _seed_coord(app, gid, _long_pairs(20))
+    calls: list[dict] = []
+    queued: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if _is_compaction(body):
+            # 压缩进行中用户又发来一条消息（与 /messages/queue 一致：先落库 queued 再进运行时排队）
+            with app.state.session_factory() as db:
+                goal = db.get(Goal, gid)
+                msg = GoalChatMessage(
+                    firm_id=goal.firm_id, goal_id=gid, user_id=goal.project.owner_id,
+                    role="user", content="压缩期间的新问题", status="queued",
+                )
+                db.add(msg)
+                db.commit()
+                qid = msg.id
+            queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid), "压缩期间的新问题", qid)
+            return _sse_chat(template_summary("摘要：继续。"))
+        # 压缩完成后自动请求模型：已带摘要与排队的用户消息
+        msgs = body["messages"]
+        assert msgs[-1] == {"role": "user", "content": "压缩期间的新问题"}
+        assert any("历史对话摘要" in str(m.get("content") or "") for m in msgs)
+        return _sse_chat("收到，压缩期间的问题已处理。")
+
+    _install(app, handler)
+    app.state.settings.llm_agents_enabled = True
+    r = client.post(f"/api/v1/goals/{gid}/coordinator/compact/stream", headers=h_admin1, json={})
+    assert r.status_code == 200, r.text
+    events = _parse_sse(r.text)
+    types = [e["type"] for e in events]
+    assert queued["res"] == (True, 1)
+    assert len(calls) == 2
+    assert "compaction" in types and "compaction_done" in types
+    done = next(e for e in events if e["type"] == "compaction_done")
+    assert done == {"type": "compaction_done", "compacted": True, "continuing": True}
+    um = [e for e in events if e["type"] == "user_message"]
+    assert [e["content"] for e in um] == ["压缩期间的新问题"]
+    assert any(e["type"] == "text" and "已处理" in str(e.get("text") or "") for e in events)
+    assert events[-1]["type"] == "done"
+    # 排队的持久化消息被复用为同一行，没有重复插入
+    data = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
+    contents = [m["content"] for m in data["messages"]]
+    assert contents.count("压缩期间的新问题") == 1
+    assert data["generating"] is False
+
+
 # ---------------------------------------------------------------- 研究总监
 def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1):
     configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=6)
@@ -228,7 +377,7 @@ def test_director_manual_compact_persists_and_auto_reuses(app, client, h_admin1)
         body = json.loads(request.content)
         if _is_compaction(body):
             calls.append(body)
-            return httpx.Response(200, json=chat_body("总监手动摘要：学习率衰减策略已确认。"))
+            return httpx.Response(200, json=chat_body(template_summary("总监手动摘要：学习率衰减策略已确认。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -330,7 +479,7 @@ def test_coordinator_manual_compact_protects_pending_question(app, client, h_adm
         if _is_compaction(body):
             calls.append(body)
             # 故意让模型漏掉问题原文，验证系统确定性保留
-            return httpx.Response(200, json=chat_body("手动摘要：已确认部分设置。"))
+            return httpx.Response(200, json=chat_body(template_summary("手动摘要：已确认部分设置。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)
@@ -369,7 +518,7 @@ def test_manual_compact_llm_failure_returns_502_and_keeps_persisted_summary(app,
             calls.append(body)
             if mode["fail"]:
                 return httpx.Response(500, json={"error": {"message": "compact down"}})
-            return httpx.Response(200, json=chat_body("首份手动摘要：已完成准备。"))
+            return httpx.Response(200, json=chat_body(template_summary("首份手动摘要：已完成准备。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     _install(app, handler)

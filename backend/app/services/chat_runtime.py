@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.db.base import local_str, utcnow
 from app.models import (
+    AuditLog,
     ConversationDraft,
     Goal,
     GoalChatMessage,
@@ -28,7 +29,7 @@ from app.models import (
     User,
 )
 from app.providers.llm import LLMError
-from app.services import chat_turns, dialog_notices
+from app.services import chat_turns, dialog_notices, history_compaction
 
 log = logging.getLogger("orbit")
 
@@ -302,6 +303,7 @@ class ChatRuntimeHub:
             params = {
                 "text": leftovers[0]["text"], "answer": None, "question_id": None,
                 "attachments": leftovers[0].get("attachments"),
+                "reuse_message_id": leftovers[0].get("msg_id"),
             }
             if leftovers[1:]:
                 rt.prepend_entries(leftovers[1:])
@@ -384,8 +386,42 @@ def _notify_dialog_issue(app_state, chain: str, *, kind: str | None = None, erro
 
 
 def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None, draft_id=None) -> None:
-    """从流式事件识别对话异常：error 事件按文案分类，done 事件带 truncated 标记时补发截断通知。"""
+    """从流式事件识别对话异常与待回答问题。
+
+    - error 事件按文案分类发通知；
+    - done 事件带 truncated 标记时补发截断通知；
+    - question 事件（Agent 调用 ask_user 结束本轮）广播 chat.question，让前端/桌面端立即刷新待回答提醒。
+    """
     if not isinstance(ev, dict):
+        return
+    if ev.get("type") == "question":
+        try:
+            from app.core.events import bus
+
+            firm_id = None
+            try:
+                if goal_id is not None:
+                    from app.models import Goal
+
+                    with app_state.session_factory() as db:
+                        goal = db.get(Goal, goal_id)
+                        firm_id = goal.firm_id if goal is not None else None
+                elif draft_id is not None:
+                    from app.models import ConversationDraft
+
+                    with app_state.session_factory() as db:
+                        draft = db.get(ConversationDraft, draft_id)
+                        firm_id = draft.firm_id if draft is not None else None
+            except Exception:  # noqa: BLE001 查不到企业就不广播
+                firm_id = None
+            if firm_id is not None:
+                bus.publish(firm_id, {
+                    "type": "chat.question", "kind": chain,
+                    "goal_id": goal_id, "draft_id": draft_id,
+                    "questions": len(ev.get("questions") or []),
+                })
+        except Exception:  # noqa: BLE001 广播失败不影响对话主流程
+            pass
         return
     if ev.get("type") == "error":
         _notify_dialog_issue(
@@ -397,6 +433,88 @@ def _note_turn_event(app_state, chain: str, ev, *, goal_id=None, project_id=None
             app_state, chain, kind=dialog_notices.KIND_TRUNCATED,
             goal_id=goal_id, project_id=project_id, draft_id=draft_id,
         )
+
+
+# ---------- 压缩后退化监控 ----------
+# 参考 oh-my-opencode preemptive-compaction-degradation-monitor：
+# 压缩后连续多个助手回合没有输出正文（只调工具/只给提问），说明摘要丢关键信息或模型被
+# 截短的上下文搞糊涂了；达到阈值时发通知并自动重跑一次手动压缩恢复。
+POST_COMPACTION_MONITOR_TURNS = 5
+POST_COMPACTION_NO_TEXT_THRESHOLD = 3
+
+_degradation_lock = threading.Lock()
+# goal_id -> {"covered_id": int|None, "turns": int, "no_text": int}
+_degradation_state: dict[int, dict] = {}
+
+
+def note_turn_outcome(app_state, goal_id: int, *, has_text: bool) -> bool:
+    """记录一个助手回合的产出情况，返回 True 表示检测到压缩后退化需要恢复。
+
+    以持久化摘要的 covered_id 变化识别"刚发生过压缩"：covered_id 变化时重置监控窗口；
+    窗口内（最近 ``POST_COMPACTION_MONITOR_TURNS`` 回合）无正文连续达到
+    ``POST_COMPACTION_NO_TEXT_THRESHOLD`` 次即触发。窗口走完或出现正常正文均退出监控。
+    """
+    if goal_id is None:
+        return False
+    covered_id = None
+    try:
+        with app_state.session_factory() as db:
+            persisted = history_compaction.load_summary(db, "coordinator", goal_id)
+            if persisted:
+                covered_id = persisted.get("covered_id")
+    except Exception:  # noqa: BLE001 摘要读取失败不阻塞监控
+        return False
+    goal_key = int(goal_id)
+    with _degradation_lock:
+        state = _degradation_state.get(goal_key)
+        if state is not None and state.get("covered_id") != covered_id:
+            # 摘要边界变化：刚发生过压缩，重置窗口
+            state = None
+        if state is None and covered_id is None:
+            # 从未有持久化摘要：无从谈起"压缩后"，不监控
+            return False
+        if state is None:
+            if covered_id is None:
+                return False
+            # 首次观察到持久化摘要：进入监控窗口
+            state = {"covered_id": covered_id, "turns": 0, "no_text": 0}
+            _degradation_state[goal_key] = state
+        state["turns"] = int(state.get("turns", 0)) + 1
+        if has_text:
+            state["no_text"] = 0
+        else:
+            state["no_text"] = int(state.get("no_text", 0)) + 1
+        if (
+            state["no_text"] >= POST_COMPACTION_NO_TEXT_THRESHOLD
+            and state["turns"] <= POST_COMPACTION_MONITOR_TURNS
+        ):
+            _degradation_state.pop(goal_key, None)
+            return True
+        if state["turns"] > POST_COMPACTION_MONITOR_TURNS:
+            _degradation_state.pop(goal_key, None)
+    return False
+
+
+def notify_degradation(app_state, goal_id: int) -> None:
+    """压缩后退化通知：单独开会话写用户通知，失败只记日志。"""
+    try:
+        for attempt in range(3):
+            try:
+                with app_state.session_factory() as db:
+                    goal = db.get(Goal, goal_id) if goal_id else None
+                    dialog_notices.notify_degradation(
+                        db, goal=goal, user_id=None, firm_id=None,
+                    )
+                    db.commit()
+                    return
+            except OperationalError:
+                if attempt >= 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:  # noqa: BLE001 通知失败不影响对话主流程
+        log.warning("压缩后退化通知写入失败", exc_info=True)
+
+
 
 
 # ---------- SSE ----------
@@ -581,6 +699,51 @@ def coordinator_initial_params(goal_id: int, text: str, session_id: int | None =
     }
 
 
+def _maybe_schedule_precompute(app_state, db, goal_id: int, user, ctx: dict) -> None:
+    """回合前判断是否需要后台预生成摘要：历史接近条数阈值且尚无有效摘要时启动。"""
+    settings = ctx.get("settings")
+    if settings is None or not bool(getattr(settings, "compact_precompute", False)):
+        return
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    try:
+        goal = goal_svc.get_owned_goal(db, user, goal_id)
+        found = coord_svc.require_agent_client(db, goal.project.owner_id, settings, ctx.get("transport"))
+        if found is None:
+            return
+        opts = found[2]
+        limit = coord_svc.context_budget(
+            int(opts["context_tokens"]),
+            900 + coord_svc.output_reserve(int(opts.get("max_output_tokens") or 0), 0),
+        )
+        session_id = ctx.get("session_id")
+        default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
+        sid = default.id if session_id is None else int(session_id)
+        scope_type, scope_id = coord_svc._coordinator_summary_scope(goal.id, sid, default.id)
+        history = coord_svc.conversation_history(db, goal, session_id=sid)
+        # 只在接近条数上限但还没超时预生成；超限/超预算时本轮压缩会实时处理
+        if len(history) < max(12, coord_svc.HISTORY_LIMIT - 8) or len(history) > coord_svc.HISTORY_LIMIT:
+            return
+        budget = coord_svc.history_budget_for_goal(db, goal, goal.project.owner_id, limit, settings=settings)
+        if coord_svc.messages_tokens(history) > budget:
+            return
+        persisted = history_compaction.load_summary(db, scope_type, scope_id)
+        if persisted:
+            valid_kind, boundary_idx = history_compaction.resolve_boundary(
+                history, persisted.get("covered_id"), str(persisted.get("covered_hash") or ""),
+            )
+            # 已有有效摘要（预生成或手动压缩）时不再重复预生成
+            if valid_kind == "covered" and boundary_idx >= 0:
+                return
+        coordinator_precompute(app_state, goal.id, {
+            "user_id": user.id, "goal_id": goal.id, "session_id": sid,
+            "settings": settings, "transport": ctx.get("transport"),
+        })
+    except Exception:  # noqa: BLE001 预生成判定失败不影响本轮
+        return
+
+
 def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     from app.services import coordinator as coord_svc
 
@@ -589,7 +752,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
     session_id = ctx.get("session_id")
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
-    edit_message_id = params.get("edit_message_id")
+    # reuse_message_id：hub 收尾时从排队的持久化消息中取出的首条，复用它而不是再插一条用户消息
+    edit_message_id = params.get("edit_message_id") or params.get("reuse_message_id")
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
@@ -628,6 +792,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 )
 
         rt.persist_queued = persist_pairs
+        _maybe_schedule_precompute(app_state, db2, goal_id, u, ctx)
 
         def drain() -> list[str]:
             pairs = rt.drain_with_ids()
@@ -650,6 +815,7 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             return entries
 
         try:
+            turn_had_text = False
             for ev in coord_svc.stream_chat(
                 db2, u, goal_id, text, settings=ctx.get("settings"), transport=ctx.get("transport"),
                 session_factory=app_state.session_factory, drain=drain, claim_done=claim,
@@ -667,6 +833,8 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 # 事件用独立会话写入；先提交本会话未落库的改动，避免 SQLite 写事务自锁
                 db2.commit()
                 rec.record(ev)
+                if ev.get("type") == "text" and str(ev.get("text") or "").strip():
+                    turn_had_text = True
                 _note_turn_event(app_state, "coordinator", ev, goal_id=goal_id)
                 yield ev
         except HTTPException as exc:
@@ -694,6 +862,174 @@ def coordinator_turn(rt: TurnRuntime, ctx: dict, params: dict):
             yield {"type": "error", "error": _turn_error_text(exc)}
             return
         rec.finish()
+        # 压缩后退化监控：压缩后窗口内连续多轮无正文时通知并自动重跑一次压缩恢复
+        try:
+            if note_turn_outcome(app_state, goal_id, has_text=turn_had_text):
+                notify_degradation(app_state, goal_id)
+                with app_state.session_factory() as rdb:
+                    rg = rdb.get(Goal, goal_id)
+                    ru = rdb.get(User, ctx["user_id"])
+                    if rg is not None and ru is not None:
+                        coord_svc.compact_chat(
+                            rdb, ru, goal_id, ctx.get("settings"), ctx.get("transport"), from_hub=True,
+                        )
+                        rdb.commit()
+        except Exception:  # noqa: BLE001 恢复失败不影响本轮结果
+            log.debug("post-compaction degradation recovery failed", exc_info=True)
+
+
+_precompute_lock = threading.Lock()
+_precompute_running: set[str] = set()
+
+
+def _coordinator_precompute_try(goal_id: int, session_id: int | None = None) -> bool:
+    """后台预生成摘要的并发去重（同一目标/会话同时只跑一个）。"""
+    key = f"precompute:coordinator:{goal_id}"
+    sub_key = f"{key}:{session_id}" if session_id is not None else key
+    with _precompute_lock:
+        if key in _precompute_running or sub_key in _precompute_running:
+            return False
+        _precompute_running.add(key)
+        if sub_key != key:
+            _precompute_running.add(sub_key)
+        return True
+
+
+def _coordinator_precompute_release(goal_id: int, session_id: int | None = None) -> None:
+    key = f"precompute:coordinator:{goal_id}"
+    sub_key = f"{key}:{session_id}" if session_id is not None else key
+    with _precompute_lock:
+        _precompute_running.discard(key)
+        _precompute_running.discard(sub_key)
+
+
+def coordinator_precompute(app_state, goal_id: int, ctx: dict) -> bool:
+    """启动协调者后台预生成摘要（独立守护线程，不占用正常对话的 hub，不阻塞本轮）。
+
+    同一目标/会话已有预生成在跑时返回 False；失败静默（下次自动压缩照常实时生成）。
+    """
+    session_id = ctx.get("session_id")
+    if not _coordinator_precompute_try(goal_id, session_id):
+        return False
+
+    def run() -> None:
+        try:
+            _coordinator_precompute(app_state, goal_id, ctx)
+        except Exception:  # noqa: BLE001 预生成失败不影响对话
+            log.debug("coordinator summary precompute failed", exc_info=True)
+        finally:
+            _coordinator_precompute_release(goal_id, session_id)
+
+    threading.Thread(
+        target=run, daemon=True, name=f"precompute-coordinator-{goal_id}-{session_id}",
+    ).start()
+    return True
+
+
+def _coordinator_precompute(app_state, goal_id: int, ctx: dict) -> None:
+    """后台预生成协调者滚动摘要：不推送用户可见事件；失败静默（下次压缩照常实时生成）。"""
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    with app_state.session_factory() as db2:
+        u = db2.get(User, ctx["user_id"])
+        goal = goal_svc.get_owned_goal(db2, u, goal_id)
+        session_id = ctx.get("session_id")
+        history = coord_svc.conversation_history(db2, goal, session_id=session_id)
+        # 只预生成较老消息的摘要（保留最近 8 条原文）；太短的历史无需预生成
+        if len(history) < 16:
+            return
+        older = history[:-8]
+        if len(older) < 4:
+            return
+        coord_svc.compact_chat(
+            db2, u, goal.id, ctx.get("settings"), ctx.get("transport"),
+            session_id=session_id, from_hub=True, precompute_older=older,
+        )
+
+
+def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
+    """协调者手动压缩回合：流式推送摘要，压缩完成后处理压缩期间排队的消息。
+
+    ``compact`` 模式下在 hub 占位，SSE 推送 compaction_delta / compaction /
+    compaction_done；压缩期间用户新发的消息进入 rt 排队，压缩完成后取第一条
+    作为新的协调者回合（其余重新排队），由 coordinator_turn 在请求模型前带上。
+    压缩结束后才排队的消息由 hub 以普通 params 再次调用本函数，转交 coordinator_turn。
+    """
+    if not params.get("compact"):
+        yield from coordinator_turn(rt, ctx, params)
+        return
+    from app.services import coordinator as coord_svc
+    from app.services import goals as goal_svc
+
+    app_state = ctx["app_state"]
+    goal_id = ctx["goal_id"]
+    event: dict = {}
+    with app_state.session_factory() as db2:
+        u = db2.get(User, ctx["user_id"])
+        try:
+            goal = goal_svc.get_owned_goal(db2, u, goal_id)
+            session_id = ctx.get("session_id")
+            info = coord_svc.compact_chat(
+                db2, u, goal.id, ctx.get("settings"), ctx.get("transport"),
+                session_id=session_id,
+                on_delta=lambda delta: rt.publish({"type": "compaction_delta", "delta": delta}),
+                from_hub=True,
+            )
+            if info.get("compacted"):
+                db2.add(AuditLog(
+                    firm_id=goal.firm_id, user_id=u.id, action="goal.coordinator.compact",
+                    detail={
+                        "goal_id": goal.id, "session_id": session_id,
+                        "dropped_messages": info.get("dropped_messages"),
+                        "kept_messages": info.get("kept_messages"), "covered_id": info.get("covered_id"),
+                        "mode": info.get("mode"),
+                    },
+                ))
+                db2.commit()
+                event = {
+                    "type": "compaction", "manual": True, "compacted": True,
+                    # 正文去掉「历史对话摘要（仅供参考…）」固定前后缀：打字机与摘要面板展示一致
+                    "summary": history_compaction.summary_body_of(str(info.get("summary") or "")),
+                    "compression": info,
+                }
+            else:
+                event = {
+                    "type": "compaction", "manual": True, "compacted": False, "summary": "",
+                    "message": info.get("message") or "没有可压缩的较早对话", "compression": info,
+                }
+        except HTTPException as exc:
+            db2.rollback()
+            yield {"type": "error", "error": str(exc.detail)}
+            return
+        except LLMError as exc:
+            db2.rollback()
+            yield {"type": "error", "error": f"对话压缩失败：{exc.message}"}
+            return
+        except Exception as exc:  # noqa: BLE001
+            db2.rollback()
+            yield {"type": "error", "error": _turn_error_text(exc)}
+            return
+    yield event
+    if not event.get("compacted"):
+        yield {"type": "compaction_done", "compacted": False, "continuing": False}
+        yield {"type": "done", "compacted": False, "compression": event.get("compression")}
+        return
+    pairs = rt.drain_with_ids()
+    pending = [(mid, str(text).strip()) for mid, text in pairs if str(text).strip()]
+    if not pending:
+        yield {"type": "compaction_done", "compacted": True, "continuing": False}
+        yield {"type": "done", "compacted": True, "compression": event.get("compression")}
+        return
+    first_id, first_text = pending[0]
+    yield {"type": "compaction_done", "compacted": True, "continuing": True}
+    yield {"type": "user_message", "content": first_text}
+    yield from coordinator_turn(rt, ctx, {
+        "text": first_text,
+        "edit_message_id": first_id if isinstance(first_id, int) else None,
+        "queued": pending[1:],
+        "tokens": [],
+    })
 
 
 def director_initial_params(project_id: int, text: str, goal_id: int | None = None,

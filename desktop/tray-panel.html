@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit · 快捷面板</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #16283f;
+        --muted: #64778f;
+        --line: #dde6f2;
+        --soft: #f4f7fc;
+        --brand: #2f6fe4;
+        --brand-soft: #eaf1ff;
+        --warn: #b25a08;
+        --warn-soft: #fff4e6;
+        --danger: #b0322c;
+        --danger-soft: #ffecea;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+        color: var(--ink);
+        background: #f7f9fd;
+        font-size: 13px;
+        line-height: 1.5;
+        overflow: hidden;
+        border: 1px solid #cfdaea;
+        border-radius: 12px;
+        display: flex;
+        flex-direction: column;
+        user-select: none;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 14px 10px;
+        background: linear-gradient(180deg, #fff, #f3f7fe);
+        border-bottom: 1px solid var(--line);
+      }
+      .brand { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; }
+      .brand-mark { color: var(--brand); font-size: 16px; }
+      .host {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .dot { width: 7px; height: 7px; border-radius: 50%; background: #b9c4d3; flex: none; }
+      .dot.ok { background: #1f9d63; }
+      .dot.off { background: #d6453c; }
+      .dot.warn { background: #e0a020; }
+      .icon-btn {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        border-radius: 7px;
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        font-size: 14px;
+        line-height: 1;
+        cursor: pointer;
+        flex: none;
+      }
+      .icon-btn:hover { background: var(--brand-soft); color: var(--brand); border-color: #c9d9f8; }
+      main { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+      .stat {
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 10px;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+      }
+      .stat b { font-size: 18px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+      .stat span { color: var(--muted); font-size: 11px; }
+      .stat.pending b { color: #c65412; }
+      .stat.unread b { color: var(--brand); }
+      .stat.running b { color: #1b7f58; }
+      .stat.active { border-color: #f0bf8d; background: #fff9f2; }
+      section { display: flex; flex-direction: column; gap: 6px; }
+      .sec-head { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: .02em; }
+      .sec-head .count { margin-left: auto; font-weight: 500; }
+      .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+      .item {
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 10px;
+        padding: 8px 10px;
+        cursor: pointer;
+        min-width: 0;
+        transition: background .12s, border-color .12s;
+      }
+      .item:hover { background: var(--brand-soft); border-color: #c5d7f8; }
+      .item.pending { border-left: 3px solid #e08a1e; }
+      .item.sev-warning { border-left: 3px solid #e08a1e; }
+      .item.sev-critical { border-left: 3px solid #d63a32; }
+      .item-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+      .item-title { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+      .item-tag {
+        flex: none; font-size: 10.5px; border-radius: 5px; padding: 0 5px;
+        background: var(--warn-soft); color: var(--warn); font-weight: 600;
+      }
+      .item-tag.sev-critical { background: var(--danger-soft); color: var(--danger); }
+      .item-tag.sev-info { background: var(--brand-soft); color: #2455cc; }
+      .item-body { color: #44586f; font-size: 12px; margin-top: 2px; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      .item-meta { color: var(--muted); font-size: 11px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .hint { color: var(--muted); font-size: 12px; text-align: center; padding: 10px 8px; border: 1px dashed var(--line); border-radius: 10px; background: #fbfcfe; }
+      .upd-banner { display: flex; align-items: center; gap: 8px; border: 1px solid #c9d9f8; background: var(--brand-soft); border-radius: 10px; padding: 7px 9px; font-size: 12px; color: #234a9f; }
+      .upd-banner span { flex: 1; min-width: 0; }
+      .upd-banner button { border: 1px solid var(--brand); background: var(--brand); color: #fff; border-radius: 7px; padding: 4px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; flex: none; }
+      .upd-banner button:hover { background: #245fc9; }
+      .quick-opts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+      .quick-opt { border: 1px solid #c9d9f8; background: #f5f9ff; color: #2455cc; border-radius: 999px; padding: 2px 9px; font-size: 11.5px; cursor: pointer; font-family: inherit; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .quick-opt:hover { background: var(--brand); border-color: var(--brand); color: #fff; }
+      .conn-warn { border-color: #f3c2bf; background: #fff1ef; color: #9a2f29; }
+      .conn-warn button { background: #c13b33; border-color: #c13b33; }
+      .conn-warn button:hover { background: #a8322a; }
+      .conn-warn button:disabled { opacity: .6; }
+      .link-mini { margin-left: 6px; border: 1px solid #c9d9f8; background: #fff; color: var(--brand); border-radius: 6px; padding: 1px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
+      .link-mini:hover { background: var(--brand-soft); }
+      .mon-goal { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 6px 8px; cursor: pointer; }
+      .mon-goal:hover { background: #f7faff; border-color: #c5d7f8; }
+      .mon-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+      .mon-name { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+      .mon-meta { color: var(--muted); font-size: 11px; white-space: nowrap; flex: none; }
+      .mon-exp { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: #44586f; }
+      .mon-exp .bar { flex: 1; min-width: 30px; height: 6px; border-radius: 999px; background: #e8eef8; overflow: hidden; }
+      .mon-exp .bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #4d8df5, #2f6fe4); }
+      .mon-exp .ser { font-variant-numeric: tabular-nums; width: 48px; flex: none; }
+      .mon-exp .stg { color: var(--muted); flex: none; }
+      .mon-exp .pct { width: 30px; text-align: right; font-variant-numeric: tabular-nums; flex: none; }
+      .nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+      .nav button {
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 9px;
+        padding: 7px 4px;
+        font-size: 12px;
+        color: var(--ink);
+        cursor: pointer;
+        font-family: inherit;
+      }
+      .nav button:hover { background: var(--brand-soft); border-color: #c5d7f8; color: var(--brand); }
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        border-top: 1px solid var(--line);
+        background: #fff;
+      }
+      footer button {
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+        color: var(--ink);
+        cursor: pointer;
+        font-family: inherit;
+      }
+      footer button:hover { background: var(--brand-soft); border-color: #c5d7f8; color: var(--brand); }
+      footer button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+      footer button.primary:hover { background: #245fc9; color: #fff; }
+      footer .spacer { flex: 1; }
+      footer button.danger:hover { background: var(--danger-soft); border-color: #f0c2be; color: var(--danger); }
+      ::-webkit-scrollbar { width: 8px; }
+      ::-webkit-scrollbar-thumb { background: #cfdaea; border-radius: 8px; }
+      ::-webkit-scrollbar-track { background: transparent; }
+    </style>
+  </head>
+  <body data-testid="tray-panel">
+    <header>
+      <div class="brand"><span class="brand-mark">◉</span><span>Orbit</span></div>
+      <span class="host" id="host" data-testid="tray-host" title="连接服务器">
+        <span class="dot" id="server-dot"></span><span id="host-text">未配置服务器</span>
+      </span>
+      <button class="icon-btn" id="btn-refresh" data-testid="tray-refresh" title="刷新状态">⟳</button>
+      <button class="icon-btn" id="btn-hide" data-testid="tray-hide" title="隐藏面板（Esc）">✕</button>
+    </header>
+    <main>
+      <div class="stats">
+        <div class="stat pending" id="stat-pending" data-testid="tray-pending-count">
+          <b id="num-pending">0</b><span>待回答问题</span>
+        </div>
+        <div class="stat unread" id="stat-unread" data-testid="tray-unread-count">
+          <b id="num-unread">0</b><span>未读通知</span>
+        </div>
+        <div class="stat running" id="stat-running" data-testid="tray-running-count">
+          <b id="num-running">0</b><span>生成中对话</span>
+        </div>
+      </div>
+
+      <div class="upd-banner conn-warn" id="conn-banner" data-testid="tray-connection" style="display: none">
+        <span id="conn-text" style="flex: 1"></span>
+        <button type="button" id="btn-diagnose" data-testid="tray-diagnose">诊断</button>
+      </div>
+
+      <div class="upd-banner" id="upd-banner" data-testid="tray-updater" style="display: none">
+        <span id="upd-text"></span>
+        <button type="button" id="btn-install" data-testid="tray-install-update" style="display: none">重启安装</button>
+      </div>
+
+      <section id="monitor-section" data-testid="tray-monitor" style="display: none">
+        <div class="sec-head">实验监控<span class="count" id="monitor-note"></span>
+          <button type="button" class="link-mini" id="btn-monitor" data-testid="tray-open-monitor" title="打开置顶监控小窗">置顶小窗</button>
+        </div>
+        <div id="monitor-goals" style="display: flex; flex-direction: column; gap: 6px"></div>
+      </section>
+
+      <section>
+        <div class="sec-head">待回答问题<span class="count" id="pending-note"></span></div>
+        <ul class="list" id="pending-list"></ul>
+        <div class="hint" id="pending-empty">当前没有待回答问题</div>
+      </section>
+
+      <section>
+        <div class="sec-head">未读通知<span class="count" id="notif-note"></span></div>
+        <ul class="list" id="notif-list"></ul>
+        <div class="hint" id="notif-empty">当前没有未读通知</div>
+      </section>
+
+      <section>
+        <div class="sec-head">快速入口</div>
+        <div class="nav">
+          <button type="button" data-path="/" data-testid="tray-nav-home">首页</button>
+          <button type="button" data-path="/projects" data-testid="tray-nav-projects">项目中心</button>
+          <button type="button" data-path="/environments" data-testid="tray-nav-env">运行环境</button>
+          <button type="button" data-path="/storage" data-testid="tray-nav-storage">存储管理</button>
+          <button type="button" data-path="/ops" data-testid="tray-nav-ops">运维平台</button>
+          <button type="button" data-path="/wiki" data-testid="tray-nav-wiki">接入文档</button>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <button type="button" class="primary" id="btn-show" data-testid="tray-show-main">显示主窗口</button>
+      <button type="button" id="btn-update" data-testid="tray-check-update">检查更新</button>
+      <span class="spacer"></span>
+      <button type="button" class="danger" id="btn-quit" data-testid="tray-quit">退出</button>
+    </footer>
+    <script>
+      const api = window.orbitDesktop
+      const $ = (id) => document.getElementById(id)
+      const state = { pending: [], notifications: [] }
+
+      function truncate(text, max) {
+        const s = String(text || '').replace(/\s+/g, ' ').trim()
+        return s.length > max ? s.slice(0, max - 1) + '…' : s
+      }
+
+      function el(tag, cls, text) {
+        const node = document.createElement(tag)
+        if (cls) node.className = cls
+        if (text !== undefined && text !== null) node.textContent = text
+        return node
+      }
+
+      function renderPending(items) {
+        const list = $('pending-list')
+        list.textContent = ''
+        const total = items.length
+        $('pending-note').textContent = total ? `共 ${total} 条` : ''
+        $('pending-empty').style.display = total ? 'none' : 'block'
+        for (const item of items) {
+          const li = el('li', 'item pending')
+          li.dataset.testid = 'tray-pending-item'
+          li.title = '点击打开并回答'
+          const head = el('div', 'item-head')
+          head.appendChild(el('span', 'item-title', item.title || '待回答问题'))
+          head.appendChild(el('span', 'item-tag', item.kind === 'goal' ? '协调者' : '草稿'))
+          li.appendChild(head)
+          if (item.question) li.appendChild(el('div', 'item-body', item.question))
+          if (Array.isArray(item.options) && item.options.length) {
+            li.appendChild(el('div', 'item-meta', '可选：' + item.options.slice(0, 4).join(' / ')))
+          }
+          // 可快捷回答（单问题且有选项）：直接点选项提交，不用打开主窗口
+          if (item.quickAnswer && Array.isArray(item.options) && item.options.length) {
+            const row = el('div', 'quick-opts')
+            for (const opt of item.options.slice(0, 4)) {
+              const btn = el('button', 'quick-opt', opt)
+              btn.type = 'button'
+              btn.dataset.testid = 'tray-quick-option'
+              btn.title = '直接回复：' + opt
+              btn.addEventListener('click', (ev) => {
+                ev.stopPropagation()
+                if (api) {
+                  Promise.resolve(api.trayAction('quick-answer', {
+                    kind: item.kind, targetId: item.targetId, questionId: item.questionId || '',
+                    questionText: item.questionText || item.question || '', answer: opt,
+                  })).catch(() => {})
+                }
+              })
+              row.appendChild(btn)
+            }
+            li.appendChild(row)
+          }
+          li.addEventListener('click', () => {
+            if (api) api.trayAction('open-pending', item)
+          })
+          list.appendChild(li)
+        }
+      }
+
+      function severityLabel(sev) {
+        return sev === 'critical' ? '严重' : sev === 'warning' ? '警告' : '提示'
+      }
+
+      function renderNotifications(items) {
+        const list = $('notif-list')
+        list.textContent = ''
+        const unread = items.filter((n) => n.state !== 'read')
+        const show = unread.slice(0, 6)
+        $('notif-note').textContent = unread.length ? `共 ${unread.length} 条` : ''
+        $('notif-empty').style.display = show.length ? 'none' : 'block'
+        for (const n of show) {
+          const sev = n.severity === 'critical' ? 'critical' : n.severity === 'warning' ? 'warning' : 'info'
+          const li = el('li', 'item sev-' + sev)
+          li.dataset.testid = 'tray-notification-item'
+          li.title = '点击打开并标记已读'
+          const head = el('div', 'item-head')
+          head.appendChild(el('span', 'item-title', n.title || 'Orbit 通知'))
+          head.appendChild(el('span', 'item-tag sev-' + sev, severityLabel(sev)))
+          li.appendChild(head)
+          if (n.body) li.appendChild(el('div', 'item-body', n.body))
+          if (n.created_at) li.appendChild(el('div', 'item-meta', n.created_at))
+          li.addEventListener('click', () => {
+            if (api) api.trayAction('open-notification', n)
+          })
+          list.appendChild(li)
+        }
+      }
+
+      function render(s) {
+        const data = s && typeof s === 'object' ? s : {}
+        const badge = data.badge || {}
+        state.pending = Array.isArray(data.pending) ? data.pending : []
+        state.notifications = Array.isArray(data.notifications) ? data.notifications : []
+        $('num-pending').textContent = String(Number(badge.pending || state.pending.length) || 0)
+        $('num-unread').textContent = String(Number(badge.unread) || 0)
+        $('num-running').textContent = String(Number(badge.running) || 0)
+        $('stat-pending').classList.toggle('active', state.pending.length > 0)
+        $('stat-running').classList.toggle('active', Number(badge.running || 0) > 0)
+        const host = data.serverHost || data.serverUrl || ''
+        const conn = data.connection || {}
+        $('host-text').textContent = !host
+          ? '未配置服务器'
+          : conn.status === 'offline' ? host + ' · 已断开'
+            : conn.status === 'reconnecting' ? host + ' · 重连中' : host
+        $('host').title = (data.serverUrl || '连接服务器') + (conn.text ? '（' + conn.text + '）' : '')
+        const dot = $('server-dot')
+        dot.className = 'dot' + (conn.status === 'offline'
+          ? ' off'
+          : conn.status === 'reconnecting'
+            ? ' warn'
+            : data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : '')
+        renderPending(state.pending)
+        renderNotifications(state.notifications)
+        renderUpdater(data.updater || {})
+        renderMonitor(data.monitor || null)
+        renderConnection(data.connection || null)
+      }
+
+      function renderConnection(conn) {
+        const banner = $('conn-banner')
+        if (!conn || conn.status === 'online' || !conn.text) {
+          banner.style.display = 'none'
+          return
+        }
+        banner.style.display = 'flex'
+        $('conn-text').textContent = conn.text
+      }
+
+      function renderMonitor(mon) {
+        const sec = $('monitor-section')
+        const box = $('monitor-goals')
+        if (!mon || typeof mon !== 'object') {
+          sec.style.display = 'none'
+          return
+        }
+        const stats = mon.stats || {}
+        const goals = Array.isArray(mon.goals) ? mon.goals : []
+        const running = Number(stats.running_experiments) || 0
+        if (!running && !goals.length) {
+          sec.style.display = 'none'
+          return
+        }
+        sec.style.display = 'flex'
+        $('monitor-note').textContent = running + ' 个实验运行中 · 槽位 ' + (Number(stats.slots_used) || 0) + '/' + (Number(stats.slots_total) || 0)
+        box.textContent = ''
+        for (const g of goals) {
+          const card = el('div', 'mon-goal')
+          card.dataset.testid = 'tray-monitor-goal'
+          const head = el('div', 'mon-head')
+          head.appendChild(el('span', 'mon-name', g.name || ('目标 #' + g.id)))
+          if (g.pending_question) head.appendChild(el('span', 'item-tag', '待回答'))
+          head.appendChild(el('span', 'mon-meta', (g.state || '') + ' · ' + (Number(g.live_count) || 0) + '/' + (Number(g.slots_total) || 0)))
+          card.appendChild(head)
+          for (const exp of (Array.isArray(g.experiments) ? g.experiments : [])) {
+            const row = el('div', 'mon-exp')
+            row.appendChild(el('span', 'ser', 'EXP-' + exp.serial))
+            const bar = el('span', 'bar')
+            const fill = el('i')
+            fill.style.width = Math.max(0, Math.min(100, Number(exp.progress) || 0)) + '%'
+            bar.appendChild(fill)
+            row.appendChild(bar)
+            row.appendChild(el('span', 'pct', (Number(exp.progress) || 0) + '%'))
+            row.appendChild(el('span', 'stg', exp.stage || ''))
+            card.appendChild(row)
+          }
+          card.addEventListener('click', () => {
+            if (api) api.trayAction('open-path', '/goals/' + g.id)
+          })
+          box.appendChild(card)
+        }
+      }
+
+      function renderUpdater(u) {
+        const banner = $('upd-banner')
+        const text = $('upd-text')
+        const install = $('btn-install')
+        const st = String(u.status || 'idle')
+        if (st === 'downloading') {
+          banner.style.display = 'flex'
+          text.textContent = '正在后台静默下载新版本 ' + (u.version || '') + '（' + Math.round(Number(u.percent) || 0) + '%）'
+          install.style.display = 'none'
+        } else if (st === 'downloaded') {
+          banner.style.display = 'flex'
+          text.textContent = '新版本 ' + (u.version || '') + ' 已就绪，退出时自动静默安装'
+          install.style.display = ''
+        } else if (st === 'checking') {
+          banner.style.display = 'flex'
+          text.textContent = '正在检查桌面端更新…'
+          install.style.display = 'none'
+        } else {
+          banner.style.display = 'none'
+          install.style.display = 'none'
+        }
+        const quitBtn = $('btn-quit')
+        if (quitBtn) {
+          quitBtn.textContent = st === 'downloaded' ? '退出并安装' : '退出'
+        }
+      }
+
+      async function refresh() {
+        if (!api) return
+        try {
+          if (typeof api.trayAction === 'function') {
+            await api.trayAction('refresh')
+          }
+          if (typeof api.getTrayState === 'function') {
+            render(await api.getTrayState())
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      document.querySelectorAll('.nav button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (api) api.trayAction('open-path', btn.dataset.path || '/')
+        })
+      })
+      $('btn-show').addEventListener('click', () => api && api.trayAction('show-main'))
+      $('btn-update').addEventListener('click', () => api && api.trayAction('check-update'))
+      $('btn-refresh').addEventListener('click', () => void refresh())
+      $('btn-hide').addEventListener('click', () => api && api.trayAction('hide'))
+      $('btn-quit').addEventListener('click', () => api && api.trayAction('quit'))
+      $('btn-install').addEventListener('click', () => api && api.trayAction('install-update'))
+      $('btn-diagnose').addEventListener('click', async () => {
+        if (!api) return
+        const btn = $('btn-diagnose')
+        btn.disabled = true
+        try {
+          const res = await api.trayAction('diagnose')
+          if (res && res.checks) {
+            const lines = res.checks.map((c) => (c.ok ? '✓ ' : '✗ ') + c.label + '：' + c.detail)
+            $('conn-text').textContent = (res.ok ? '诊断通过：' : '诊断完成：') + lines.join('  ')
+          }
+        } catch { /* ignore */ }
+        btn.disabled = false
+      })
+      $('btn-monitor').addEventListener('click', (e) => {
+        e.stopPropagation()
+        if (api) api.trayAction('open-monitor')
+      })
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') api && api.trayAction('hide')
+      })
+
+      if (api && typeof api.onTrayState === 'function') {
+        api.onTrayState((s) => render(s))
+      }
+      if (api && typeof api.getTrayState === 'function') {
+        api.getTrayState().then(render).catch(() => {})
+      }
+    </script>
+  </body>
+</html>

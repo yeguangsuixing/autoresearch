@@ -561,6 +561,15 @@ const compression = ref<DirectorCompression | null>(null)
 const agentReady = ref<boolean | null>(null)
 const canSend = ref(false)
 const generating = ref(false)
+// 桌面端：项目总监对话生成中向主进程上报（阻止系统睡眠 / 托盘显示生成状态）
+const runningKey = `director:${props.projectId}`
+watch(generating, (v) => {
+  try {
+    useUiStore().setRunningChat(runningKey, v)
+  } catch {
+    /* 未安装 Pinia 的单测环境忽略 */
+  }
+}, { immediate: true })
 const loading = ref(false)
 const streaming = ref(false)
 const streamMode = ref<'post' | 'reconnect' | ''>('')
@@ -1980,6 +1989,11 @@ async function attachStream(pid: number) {
 }
 
 onBeforeUnmount(() => {
+  try {
+    useUiStore().setRunningChat(runningKey, false)
+  } catch {
+    /* 未安装 Pinia 时忽略 */
+  }
   loadSeq += 1
   runSeq += 1
   activeRun = 0

@@ -1,0 +1,93 @@
+{
+  "name": "orbit-desktop",
+  "version": "0.5.0",
+  "description": "Orbit 自主研究平台桌面端（本地界面 + 连接远程服务器）",
+  "main": "main.js",
+  "private": true,
+  "author": "Orbit",
+  "license": "UNLICENSED",
+  "scripts": {
+    "sync-ui": "node scripts/sync-ui.js",
+    "publish-app-update": "node scripts/write-app-update.js",
+    "gen-update-feed": "node scripts/gen-update-feed.js",
+    "test": "node scripts/test-version-policy.js && node scripts/test-tray-layout.js && node scripts/test-update-feed.js && node scripts/test-notify-prefs.js",
+    "start": "electron .",
+    "dev": "npm run sync-ui && electron .",
+    "dist": "npm run sync-ui && electron-builder",
+    "dist:win": "npm run sync-ui && electron-builder --win && npm run publish-app-update",
+    "dist:mac": "npm run sync-ui && electron-builder --mac",
+    "dist:linux": "npm run sync-ui && electron-builder --linux"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.orbit.desktop",
+    "productName": "Orbit",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "setup.html",
+      "tray-panel.html",
+      "monitor.html",
+      "quick-input.html",
+      "tray-layout.js",
+      "update-feed.js",
+      "notify-prefs.js",
+      "assets/**/*",
+      "ui/**/*",
+      "package.json"
+    ],
+    "extraMetadata": {
+      "main": "main.js"
+    },
+    "extraResources": [
+      {
+        "from": "resources/app-update.yml",
+        "to": "app-update.yml"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Orbit"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.png"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office",
+      "icon": "assets/icon.png"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

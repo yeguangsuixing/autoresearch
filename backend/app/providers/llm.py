@@ -440,6 +440,7 @@ class LLMClient:
         calls: dict[int, dict] = {}
         model = self.model
         finish_reason = None
+        usage: dict = {}
         saw_data = False
         for raw_line in resp.iter_lines():
             line = raw_line.decode("utf-8", "replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
@@ -464,6 +465,9 @@ class LLMClient:
                 raise LLMError(f"流式响应错误：{str(msg)[:300]}")
             if chunk.get("model"):
                 model = str(chunk["model"])
+            # 捕获流末尾的 usage 统计（stream_options.include_usage 与不支持的网关均兼容）
+            if chunk.get("usage") and isinstance(chunk["usage"], dict):
+                usage = chunk["usage"]
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 continue
@@ -526,6 +530,7 @@ class LLMClient:
             "reasoning": reasoning,
             "model": model,
             "finish_reason": finish_reason,
+            "usage": usage,
         }
 
     def _stream_once(self, url: str, payload: dict):
@@ -566,6 +571,8 @@ class LLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
+            # 主动请求上游在流末尾回传 usage 统计（OpenAI 兼容；不支持该字段的中转站会忽略）
+            "stream_options": {"include_usage": True},
         }
         if tools:
             payload["tools"] = tools

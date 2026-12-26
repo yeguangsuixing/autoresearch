@@ -42,7 +42,7 @@ vi.mock('vue-router', () => ({
 
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, compactCoordinator, compactDirector } from '../src/api/client'
+import { api, compactCoordinator, compactDirector, streamRequest } from '../src/api/client'
 import ContextMeter from '../src/components/ContextMeter.vue'
 import DirectorChatPanel from '../src/components/DirectorChatPanel.vue'
 import ResearchView from '../src/views/ResearchView.vue'
@@ -269,8 +269,15 @@ describe('ContextMeter 手动压缩按钮', () => {
   })
 })
 
+function mockCompactStream(events: any[]) {
+  vi.mocked(streamRequest).mockImplementation(((_path: string, _body: any, cb: (ev: any) => void) => {
+    for (const ev of events) cb(ev)
+    return Promise.resolve()
+  }) as any)
+}
+
 describe('ResearchView 协调者手动压缩', () => {
-  it('点击立即压缩→确认→调用 compactCoordinator(goalId)→刷新上下文并提示成功', async () => {
+  it('点击立即压缩→确认→走流式接口→打字机呈现摘要→刷新上下文并提示成功', async () => {
     let msgCalls = 0
     const usageBefore = usage({ used: 500, percent: 50 })
     const usageAfter = usage({ used: 250, percent: 25 })
@@ -285,7 +292,12 @@ describe('ResearchView 协调者手动压缩', () => {
       })
     })
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
-    vi.mocked(compactCoordinator).mockResolvedValue({ compression: compression() } as any)
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
@@ -295,20 +307,75 @@ describe('ResearchView 协调者手动压缩', () => {
 
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
-    await flushPromises()
-
     expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
     expect(String(vi.mocked(ElMessageBox.confirm).mock.calls[0][0])).toContain('原文仍保留在历史记录中')
-    expect(compactCoordinator).toHaveBeenCalledTimes(1)
-    expect(compactCoordinator).toHaveBeenCalledWith(4)
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/goals/4/coordinator/compact/stream')
+    expect(compactCoordinator).not.toHaveBeenCalled()
+
+    // 流式摘要逐段打字机输出到对话框
+    onEvent!({ type: 'compaction_delta', delta: '较早' })
+    onEvent!({ type: 'compaction_delta', delta: '对话摘要' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-compact-stream"]').text()).toContain('较早对话摘要')
+
+    onEvent!({ type: 'compaction', manual: true, compacted: true, summary: '较早对话摘要', compression: compression() })
+    onEvent!({ type: 'compaction_done', compacted: true, continuing: false })
+    onEvent!({ type: 'done', compacted: true })
+    stream.resolve()
+    await flushPromises()
+    await flushPromises()
+
     expect(msgCalls).toBe(2)
     expect(wrapper.find('[data-testid="chat-context-summary"]').text()).toContain('已用 250 / 1000')
     expect(vi.mocked(ElMessage.success)).toHaveBeenCalledWith('已压缩较早的上下文')
     expect(wrapper.find('[data-testid="goal-compact-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-compact-stream"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('取消确认时不调用 compactCoordinator', async () => {
+  it('compaction 事件的最终摘要覆盖打字机草稿（模板重试/平台状态块）', async () => {
+    mockCoordinatorApi(() =>
+      Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
+    )
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
+    await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
+    await flushPromises()
+
+    onEvent!({ type: 'compaction_delta', delta: '缺小节的草稿' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-compact-stream"]').text()).toContain('缺小节的草稿')
+
+    onEvent!({
+      type: 'compaction', manual: true, compacted: true,
+      summary: '1. 未解决的用户请求：无\n3. 已完成工作：最终摘要\n【待回答的问题（平台实时状态）】',
+      compression: compression(),
+    })
+    await flushPromises()
+    const text = wrapper.find('[data-testid="goal-compact-stream"]').text()
+    expect(text).toContain('最终摘要')
+    expect(text).toContain('【待回答的问题（平台实时状态）】')
+    expect(text).not.toContain('缺小节的草稿')
+
+    onEvent!({ type: 'compaction_done', compacted: true, continuing: false })
+    onEvent!({ type: 'done', compacted: true })
+    stream.resolve()
+    await flushPromises()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('取消确认时不调用压缩接口', async () => {
     mockCoordinatorApi(() =>
       Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
     )
@@ -321,6 +388,7 @@ describe('ResearchView 协调者手动压缩', () => {
     await flushPromises()
     await flushPromises()
 
+    expect(streamRequest).not.toHaveBeenCalled()
     expect(compactCoordinator).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="goal-compact-error"]').exists()).toBe(false)
     wrapper.unmount()
@@ -331,8 +399,12 @@ describe('ResearchView 协调者手动压缩', () => {
       Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
     )
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
-    const pending = deferred<any>()
-    vi.mocked(compactCoordinator).mockReturnValue(pending.promise)
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
@@ -346,13 +418,53 @@ describe('ResearchView 协调者手动压缩', () => {
     expect(btn.attributes('disabled')).toBeDefined()
     await btn.trigger('click')
     await flushPromises()
-    expect(compactCoordinator).toHaveBeenCalledTimes(1)
+    expect(streamRequest).toHaveBeenCalledTimes(1)
 
-    pending.resolve({ compression: compression() })
+    onEvent!({ type: 'compaction_delta', delta: '摘要' })
+    onEvent!({ type: 'compaction', manual: true, compacted: true, summary: '摘要' })
+    onEvent!({ type: 'compaction_done', compacted: true, continuing: false })
+    onEvent!({ type: 'done', compacted: true })
+    stream.resolve()
     await flushPromises()
     await flushPromises()
     expect(wrapper.find('[data-testid="context-compact-btn"]').text()).toBe('立即压缩')
     expect(wrapper.find('[data-testid="context-compact-btn"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('压缩期间发送消息进入排队，不改发普通流式请求', async () => {
+    mockCoordinatorApi(() =>
+      Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
+    )
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
+    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 } as any)
+    const stream = deferred<void>()
+    let onEvent: ((ev: any) => void) | null = null
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      onEvent = cb
+      return stream.promise
+    }) as any)
+
+    const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
+    await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
+    await flushPromises()
+    onEvent!({ type: 'compaction_delta', delta: '摘要' })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('压缩期间的新消息')
+    await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/goals/4/coordinator/messages/queue', { text: '压缩期间的新消息' })
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+
+    onEvent!({ type: 'compaction', manual: true, compacted: true, summary: '摘要' })
+    onEvent!({ type: 'compaction_done', compacted: true, continuing: false })
+    onEvent!({ type: 'done', compacted: true })
+    stream.resolve()
+    await flushPromises()
+    await flushPromises()
     wrapper.unmount()
   })
 
@@ -361,7 +473,7 @@ describe('ResearchView 协调者手动压缩', () => {
       Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
     )
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
-    vi.mocked(compactCoordinator).mockRejectedValueOnce(new Error('压缩模型调用失败：上游 502'))
+    vi.mocked(streamRequest).mockRejectedValueOnce(new Error('压缩模型调用失败：上游 502'))
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()
@@ -375,7 +487,7 @@ describe('ResearchView 协调者手动压缩', () => {
     expect(vi.mocked(ElMessage.success)).not.toHaveBeenCalled()
 
     // 409：对话正在生成，后端的 detail 需展示在同一错误条
-    vi.mocked(compactCoordinator).mockRejectedValueOnce(new Error('协调者对话正在生成中，请稍后再试'))
+    vi.mocked(streamRequest).mockRejectedValueOnce(new Error('协调者对话正在生成中，请稍后再试'))
     await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
     await flushPromises()
     await flushPromises()
@@ -384,12 +496,34 @@ describe('ResearchView 协调者手动压缩', () => {
     wrapper.unmount()
   })
 
+  it('流内 error 事件（压缩阶段）展示错误条且不提示成功', async () => {
+    mockCoordinatorApi(() =>
+      Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
+    )
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
+    mockCompactStream([{ type: 'compaction_delta', delta: '部分' }, { type: 'error', error: '对话压缩失败：上游超时' }])
+
+    const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="chat-context-collapsed"]').trigger('click')
+    await wrapper.find('[data-testid="context-compact-btn"]').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-compact-error"]').text()).toContain('对话压缩失败：上游超时')
+    expect(vi.mocked(ElMessage.success)).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('无可压缩内容（compacted=false）提示且不报错', async () => {
     mockCoordinatorApi(() =>
       Promise.resolve({ messages: history().messages, notices: [], agent_ready: true, context: usage(), compression: compression({ compacted: false }) }),
     )
     vi.mocked(ElMessageBox.confirm).mockResolvedValue('confirm' as any)
-    vi.mocked(compactCoordinator).mockResolvedValue({ compression: compression({ compacted: false }) } as any)
+    mockCompactStream([
+      { type: 'compaction', manual: true, compacted: false, message: '没有可压缩的较早对话' },
+      { type: 'compaction_done', compacted: false, continuing: false },
+      { type: 'done', compacted: false },
+    ])
 
     const wrapper = mount(ResearchView, { global: { stubs: viewStubs } })
     await flushPromises()

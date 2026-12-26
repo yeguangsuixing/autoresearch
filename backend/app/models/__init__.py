@@ -1050,3 +1050,50 @@ class SelfImproveJob(Base):
     error = Column(Text, nullable=False, default="")
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
+
+
+class TokenUsageRecord(Base):
+    """LLM token 用量账本：每次模型请求（成功或部分成功）一行的标准化用量记录。
+
+    维度：firm_id/user_id（谁）、scope_type/scope_id（哪条链路 / 哪个目标或项目）、
+    kind（chat / compaction / plan / dispatch / workspace / report 等用途）、
+    model/provider/base_url（哪个模型）、tool_name（触发的工具，可空）、message_id/turn_id（回溯）。
+    数值：prompt/completion/reasoning/total tokens + estimated 标志（上游缺失时本地估算）。
+    成本：input_cost/output_cost/total_cost 按定价表计算（USD），pricing_version 记录定价快照。
+    新表由 create_all 自动创建，不需要 alembic。
+    """
+
+    __tablename__ = "token_usage_records"
+    __table_args__ = (
+        Index("ix_token_usage_dims", "firm_id", "user_id", "scope_type", "model"),
+        Index("ix_token_usage_created", "created_at"),
+        Index("ix_token_usage_scope", "scope_type", "scope_id"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, nullable=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    # 链路与用途：scope_type ∈ coordinator/director/draft/experiment_agent/subagent/notice 等
+    scope_type = Column(String(30), nullable=False)
+    scope_id = Column(Integer, nullable=True)
+    kind = Column(String(30), nullable=False, default="chat")
+    goal_id = Column(Integer, nullable=True, index=True)
+    project_id = Column(Integer, nullable=True, index=True)
+    model = Column(String(160), nullable=False, default="")
+    provider = Column(String(60), nullable=False, default="")
+    base_url = Column(String(300), nullable=False, default="")
+    tool_name = Column(String(120), nullable=True)
+    message_id = Column(Integer, nullable=True)
+    turn_id = Column(Integer, nullable=True)
+    attempt_no = Column(Integer, nullable=False, default=1)
+    status = Column(String(20), nullable=False, default="success")
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    reasoning_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    estimated = Column(Integer, nullable=False, default=0)  # 0 = 上游准确值, 1 = 本地估算
+    input_cost = Column(Float, nullable=False, default=0.0)   # USD
+    output_cost = Column(Float, nullable=False, default=0.0)  # USD
+    total_cost = Column(Float, nullable=False, default=0.0)   # USD
+    pricing_version = Column(String(40), nullable=False, default="")
+    duration_ms = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=utcnow, index=True)

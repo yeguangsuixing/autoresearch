@@ -1,4 +1,4 @@
-﻿"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
+"""上下文压缩改进 P1：协调者 / 研究总监 LLM 滚动摘要持久化、工具输出动态截断、70% 预警字段。"""
 
 from __future__ import annotations
 
@@ -12,13 +12,24 @@ from app.models import (
     AgentConfig,
     ChatHistorySummary,
     ConversationDraft,
+    Experiment,
     Goal,
     GoalChatMessage,
     Project,
     ProjectDirectorMessage,
+    SubagentSession,
     User,
 )
-from app.services import agent, coordinator, history_compaction, remote_ssh, remote_tools, research_director_chat
+from app.services import (
+    agent,
+    chat_runtime,
+    coordinator,
+    history_compaction,
+    remote_ssh,
+    remote_tools,
+    research_director_chat,
+    scheduled_messages,
+)
 from app.services.agent import (
     MAX_TOOL_OUTPUT,
     draft_context_usage,
@@ -34,7 +45,7 @@ from app.services.context import (
     remaining_context_tokens,
 )
 from app.services.remote_tools import RemoteScope
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 from tests.test_experiment_agent_trace import (
     DISPATCH_IDEA,
     FakeRemote,
@@ -196,8 +207,14 @@ def test_coordinator_llm_summary_persist_and_reuse(app, client, h_admin1):
     seeded = _long_pairs(40)
     ids = _seed_coord(app, gid, seeded)
 
-    # 预期折叠边界：与旧确定性规则同口径
-    budget = max(128, (32000 - 900 - 512) // 6)
+    # 预期折叠边界：与本轮实际历史预算同口径（按剩余输入空间计算）
+    limit = 32000 - 900 - 512
+    with app.state.session_factory() as db:
+        _goal = db.get(Goal, gid)
+        budget = coordinator.history_budget_for_goal(
+            db, _goal, _goal.project.owner_id, limit, settings=app.state.settings,
+        )
+    assert budget > max(128, limit // 6)  # 固定内容少时历史拿到更多空间
     _msgs, base_info = coordinator.compact_history_info(
         [{"role": r, "content": c} for r, c in seeded], budget,
     )
@@ -211,7 +228,7 @@ def test_coordinator_llm_summary_persist_and_reuse(app, client, h_admin1):
         body = json.loads(request.content)
         if _is_compaction(body):
             compaction_calls.append(body)
-            return httpx.Response(200, json=chat_body("摘要V1：目标为最优准确率；已完成准备。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要V1：目标为最优准确率；已完成准备。")))
         main_calls.append(body)
         return _sse_response(*_sse_text("收到，继续。"))
 
@@ -268,7 +285,7 @@ def test_coordinator_llm_summary_persist_and_reuse(app, client, h_admin1):
             body = json.loads(request.content)
             if _is_compaction(body):
                 compaction_calls.append(body)
-                return httpx.Response(200, json=chat_body("摘要V2：第二轮新增已完成。"))
+                return httpx.Response(200, json=chat_body(template_summary("摘要V2：第二轮新增已完成。")))
             main_calls.append(body)
             return _sse_response(*_sse_text("继续处理。"))
 
@@ -343,7 +360,7 @@ def test_coordinator_failed_merge_keeps_persisted_summary(app, client, h_admin1)
         if _is_compaction(body):
             if mode["fail_compact"]:
                 return httpx.Response(500, json={"error": {"message": "merge failed"}})
-            return httpx.Response(200, json=chat_body("摘要V1：第一份。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要V1：第一份。")))
         return _sse_response(*_sse_text("好的。"))
 
     app.state.settings.llm_agents_enabled = True
@@ -381,7 +398,7 @@ def test_coordinator_boundary_invalidated_after_reset(app, client, h_admin1):
         body = json.loads(request.content)
         if _is_compaction(body):
             prompts.append(body["messages"][1]["content"])
-            return httpx.Response(200, json=chat_body(f"摘要R{len(prompts)}：重建。"))
+            return httpx.Response(200, json=chat_body(template_summary(f"摘要R{len(prompts)}：重建。")))
         return _sse_response(*_sse_text("好的。"))
 
     app.state.settings.llm_agents_enabled = True
@@ -413,7 +430,11 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
     pid = p["id"]
     seeded = _long_pairs(12)
     ids = _seed_director(app, pid, seeded)
-    budget = max(128, (8000 - 900 - 512) // 6)
+    with app.state.session_factory() as db:
+        _project = db.get(Project, pid)
+        budget = research_director_chat.history_budget_for_project(
+            db, _project, _project.owner_id, 8000 - 900 - 512, settings=app.state.settings,
+        )
     _summary, _recent, base = research_director_chat._compact_history(
         [{"role": r, "content": c} for r, c in seeded], budget,
     )
@@ -426,7 +447,7 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
         body = json.loads(request.content)
         if _is_compaction(body):
             compaction_calls.append(body)
-            return httpx.Response(200, json=chat_body("总监摘要V1：继续验证学习率衰减。" * 30))
+            return httpx.Response(200, json=chat_body(template_summary("总监摘要V1：继续验证学习率衰减。" * 30)))
         main_calls.append(body)
         return _sse_response(*_sse_text("收到。"))
 
@@ -464,13 +485,19 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
                 hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
                 client=client, cfg=cfg, opts=opts, allow_llm=True,
             )
-            assert len(compaction_calls) == before + 1
-            assert info_roll["mode"] == "llm"
+            # 本轮新增的 2 条消息可能仍落在保留区内（token 预算未被占满）：此时直接复用持久化摘要，
+            # 只有折叠点越过摘要边界时才滚动合并（见下方新增一批消息的用例）
+            calls_after_first = len(compaction_calls)
+            assert info_roll["mode"] in ("llm", "reused")
+            if info_roll["mode"] == "llm":
+                assert calls_after_first == before + 1
+            else:
+                assert calls_after_first == before
             _msg, _recent, info_reuse = research_director_chat._compact_history(
                 hist, budget, scope_type="director", scope_id=pid, db=db, firm_id=project.firm_id,
                 client=client, cfg=cfg, opts=opts, allow_llm=True,
             )
-            assert len(compaction_calls) == before + 1
+            assert len(compaction_calls) == calls_after_first
             assert info_reuse["mode"] == "reused" and info_reuse["summary_source"] == "persisted"
             assert "总监摘要V1" in info_reuse["summary"]
             # GET 快照只读复用持久化摘要
@@ -487,15 +514,16 @@ def test_director_llm_summary_persist_reuse_and_roll(app, client, h_admin1):
             body = json.loads(request.content)
             if _is_compaction(body):
                 compaction_calls.append(body)
-                return httpx.Response(200, json=chat_body("总监摘要V2：新增消息已合并。"))
+                return httpx.Response(200, json=chat_body(template_summary("总监摘要V2：新增消息已合并。")))
             main_calls.append(body)
             return _sse_response(*_sse_text("继续。"))
 
         app.state.llm_transport = httpx.MockTransport(handler2)
+        before_events = len(compaction_calls)
         events3 = _director_events(app, pid, "继续")
         assert events3[-1]["type"] == "done", events3[-1]
-        assert len(compaction_calls) == 3
-        prompt2 = compaction_calls[2]["messages"][1]["content"]
+        assert len(compaction_calls) == before_events + 1
+        prompt2 = compaction_calls[-1]["messages"][1]["content"]
         assert "【已有摘要】" in prompt2 and "总监摘要V1" in prompt2
         assert "总监新增" in prompt2 and "旧背景0轮" not in prompt2
         prev_seg = prompt2.split("【已有摘要】\n", 1)[1].split("\n\n【需要压缩的对话】", 1)[0]
@@ -775,3 +803,463 @@ def test_draft_and_coordinator_usage_warning_fields(app, client, h_admin1):
         assert res["percent"] == target
         assert res["warning_level"] == level and res["warning"] is warn
         assert res["warning_threshold"] == 70
+
+
+# ---------------------------------------------------------------- 摘要额度与规则
+def test_summary_budget_defaults_to_4096():
+    assert history_compaction.SUMMARY_MAX_TOKENS == 4096
+    # 大历史：用足 4096 上限
+    assert history_compaction.summary_budget_tokens(42250) == 4096
+    # 小历史：取 history_budget // 3，至少 64
+    assert history_compaction.summary_budget_tokens(3000) == 1000
+    assert history_compaction.summary_budget_tokens(100) == 64
+
+
+def test_generate_summary_prompt_has_update_rules_and_length_detection():
+    from app.providers.llm import LLMError
+
+    captured: list[dict] = []
+
+    # 直接构造一个假 LLMClient，避免依赖真实网络
+    class FakeLLM:
+        def chat(self, messages, **kwargs):
+            captured.append({"messages": messages, "max_tokens": kwargs.get("max_tokens"), "kind": "chat"})
+            return {"content": template_summary("摘要正文"), "finish_reason": "stop"}
+
+        def chat_stream(self, messages, **kwargs):
+            captured.append({"messages": messages, "max_tokens": kwargs.get("max_tokens"), "kind": "stream"})
+            yield ("text", "流式")
+            yield ("done", {"content": template_summary("流式摘要"), "finish_reason": "stop"})
+
+    older = [{"role": "user", "content": "请帮我检查最近的实验"}, {"role": "assistant", "content": "已检查完毕"}]
+    opts = {"context_tokens": 256000, "max_output_tokens": 1600, "compact_model": None}
+    # 使用 mock 掉 _compaction_client，避免真实客户端构造
+    import app.services.agent as agent_mod
+
+    orig = agent_mod._compaction_client
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        out = history_compaction.generate_summary(
+            FakeLLM(), opts, older, "已有旧摘要内容",
+            history_budget=42250, status_hint="coordinator", pending_note="待答问题",
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert out == template_summary("摘要正文")
+    call = captured[0]
+    assert call["max_tokens"] == 4096
+    prompt = call["messages"][1]["content"]
+    for section in ("未解决的用户请求", "最终目标", "已完成工作", "剩余任务与阻塞", "显式约束", "关键状态", "续接要求"):
+        assert section in prompt
+    assert "【更新要求】" in prompt
+    assert "保留仍然成立的信息" in prompt and "已解决" in prompt
+    assert "不要复述" in prompt and "不要提及“压缩”" in prompt
+    assert "单行短条目" in prompt
+    assert "不超过约 4096 tokens" in prompt
+    assert "【已有摘要】" in prompt and "已有旧摘要内容" in prompt
+    assert "【当前待用户回答的问题" in prompt and "待答问题" in prompt
+
+    # 无上一份摘要时不出现更新要求块
+    captured.clear()
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        history_compaction.generate_summary(
+            FakeLLM(), opts, older, "",
+            history_budget=42250, status_hint="coordinator",
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert "【更新要求】" not in captured[0]["messages"][1]["content"]
+    assert "【已有摘要】" not in captured[0]["messages"][1]["content"]
+
+    # 流式路径：缺少小节时补一次模板提醒重试；重试成功则返回重试摘要
+    class RetryThenTemplateLLM:
+        def __init__(self):
+            self.stream_calls = 0
+            self.chat_calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.chat_calls += 1
+            raise AssertionError("stream path should call chat_stream")
+
+        def chat_stream(self, messages, **kwargs):
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                yield ("text", "缺小节的草稿")
+                yield ("done", {"content": "缺小节的草稿", "finish_reason": "stop"})
+                return
+            assert messages[-1]["content"] == history_compaction.SUMMARY_TEMPLATE_NUDGE
+            yield ("text", template_summary("重试后摘要"))
+            yield ("done", {"content": template_summary("重试后摘要"), "finish_reason": "stop"})
+
+    retry_deltas: list[str] = []
+    retry_llm = RetryThenTemplateLLM()
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        out = history_compaction.generate_summary(
+            retry_llm, opts, older, "",
+            history_budget=42250, status_hint="coordinator",
+            on_delta=retry_deltas.append,
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert retry_llm.stream_calls == 2 and retry_llm.chat_calls == 0
+    assert out == template_summary("重试后摘要")
+    assert retry_deltas == ["缺小节的草稿"]  # 重试不重复流向打字机
+
+    # 流式路径：finish_reason=length 视为截断并抛错
+    class LengthLLM:
+        def chat_stream(self, messages, **kwargs):
+            yield ("text", "摘要正文")
+            yield ("done", {"content": "摘要正文", "finish_reason": "length"})
+
+        def chat(self, messages, **kwargs):
+            raise AssertionError("stream path should not call chat")
+
+    deltas: list[str] = []
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        with pytest.raises(LLMError) as exc_info:
+            history_compaction.generate_summary(
+                LengthLLM(), opts, older, "",
+                history_budget=42250, status_hint="coordinator",
+                on_delta=deltas.append,
+            )
+    finally:
+        agent_mod._compaction_client = orig
+    assert "截断" in str(exc_info.value.message)
+    assert deltas == ["摘要正文"]
+
+    # 非流式路径：finish_reason=length 同样抛错
+    class LengthChatLLM:
+        def chat(self, messages, **kwargs):
+            return {"content": "半截摘要", "finish_reason": "length"}
+
+    agent_mod._compaction_client = lambda llm, model: llm
+    try:
+        with pytest.raises(LLMError):
+            history_compaction.generate_summary(
+                LengthChatLLM(), opts, older, "",
+                history_budget=42250, status_hint="coordinator",
+            )
+    finally:
+        agent_mod._compaction_client = orig
+
+
+# ---------------------------------------------------------------- 第 2 档：token 制保留与剩余预算
+def test_history_budget_by_remaining_space():
+    # 固定内容少：历史拿到剩余空间
+    assert history_compaction.history_budget_for(100000, fixed_tokens=5000) == 100000 - 5000 - 2000
+    # 固定内容多：保底 limit // 6
+    assert history_compaction.history_budget_for(10000, fixed_tokens=9000) == max(128, 10000 // 6)
+    # 窗口 0：128
+    assert history_compaction.history_budget_for(0, fixed_tokens=100) == 128
+    # 默认保留 token 预算
+    assert history_compaction.DEFAULT_KEEP_TOKENS == 12000
+    assert history_compaction.keep_tokens_limit({}) == 12000
+    assert history_compaction.keep_tokens_limit({"compact_keep_tokens": 8000}) == 8000
+    # 协调者 / 总监的 history_budget_for 封顶 limit * 0.65
+    assert coordinator.history_budget_for(100000, "", "") == 65000
+    assert research_director_chat.history_budget_for(100000, "", "") == 65000
+    # 固定内容占比大时退回 limit // 6 保底
+    assert coordinator.history_budget_for(8000, "系" * 5000, "") == max(128, 8000 // 6)
+
+
+def test_compact_now_keeps_recent_by_tokens():
+    history = []
+    for i in range(10):
+        history.append({"id": i * 2 + 1, "role": "user", "content": f"第{i}轮用户消息" + "内容说明" * 30})
+        history.append({"id": i * 2 + 2, "role": "assistant", "content": f"第{i}轮回复" + "回复说明" * 30})
+    # 只保留最近 2 条（token 预算很小）
+    assert history_compaction._kept_recent_count(history, 8, 10) == history_compaction.KEEP_FLOOR_MESSAGES == 2
+    # 预算充足：最多 8 条
+    assert history_compaction._kept_recent_count(history, 8, 10**6) == 8
+    # 条数上限：keep=2 时即使预算很大也只保留 2 条
+    assert history_compaction._kept_recent_count(history, 2, 10**6) == 2
+    # 单条超长：至少保留最新 2 条
+    long_hist = [
+        {"id": 1, "role": "user", "content": "旧" * 100},
+        {"id": 2, "role": "assistant", "content": "长" * 5000},
+        {"id": 3, "role": "user", "content": "最近" * 100},
+    ]
+    assert history_compaction._kept_recent_count(long_hist, 8, 100) == 2
+
+
+def test_compact_rolling_token_keep_limit_default():
+    msgs = [
+        {"id": i + 1, "role": "user" if i % 2 == 0 else "assistant",
+         "content": ("长" * 1200) if i == 4 else f"消息{i}" + "内容" * 10}
+        for i in range(8)
+    ]
+    out, info = history_compaction.compact_rolling(
+        msgs, 1000, cost_fn=lambda m: sum(estimate_tokens(x["content"]) + 6 for x in m),
+        history_limit=40, scope_type="", allow_llm=False,
+    )
+    assert info["compacted"] is True
+    assert info["kept_messages"] > 0 and info["dropped_messages"] > 0
+    assert len(out) == 1 + info["kept_messages"]
+    # 条数上限提高到 40
+    assert coordinator.HISTORY_LIMIT == 40 and research_director_chat.HISTORY_LIMIT == 40
+    # 默认自动压缩触发比例 0.80
+    assert agent.DEFAULT_OPTIONS["compact_ratio"] == 0.8
+    assert context_compaction_ratio_default() == 0.8
+
+
+def context_compaction_ratio_default() -> float:
+    from app.services.context import DEFAULT_COMPACT_RATIO
+    return DEFAULT_COMPACT_RATIO
+
+
+# ---------------------------------------------------------------- 第 3 档：状态块外置 + 模板校验
+def test_summary_template_check_and_nudge_failure():
+    from app.providers.llm import LLMError
+
+    opts = {"context_tokens": 256000, "max_output_tokens": 1600, "compact_model": None}
+    older = [{"role": "user", "content": "检查实验"}, {"role": "assistant", "content": "好的"}]
+
+    class FreeTextLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            return {"content": "没有小节的自由摘要", "finish_reason": "stop"}
+
+    import app.services.agent as agent_mod
+
+    orig = agent_mod._compaction_client
+    llm = FreeTextLLM()
+    agent_mod._compaction_client = lambda x, model: x
+    try:
+        with pytest.raises(LLMError) as exc_info:
+            history_compaction.generate_summary(llm, opts, older, "", history_budget=42250, status_hint="coordinator")
+    finally:
+        agent_mod._compaction_client = orig
+    assert llm.calls == 2  # 首次 + 一次模板提醒重试
+    assert "未按模板输出" in str(exc_info.value.message)
+    assert history_compaction.summary_template_ok(template_summary("x")) is True
+    assert history_compaction.summary_template_missing("只有第一小节 未解决的用户请求") == [
+        "最终目标", "已完成工作", "剩余任务与阻塞", "显式约束", "关键状态",
+    ]
+
+
+def test_format_active_state_and_state_note_for_coordinator(app, client, h_admin1):
+    note = history_compaction.format_active_state(
+        [{"serial": 3, "state": "running", "slot": 2, "device": "GPU 1"}],
+        [{"id": 7, "status": "running", "title": "分析训练曲线"}],
+    )
+    assert "实验 #3：running（槽 2，GPU 1）" in note
+    assert "子 Agent 7：running（分析训练曲线）" in note
+    assert history_compaction.format_active_state([], []) == ""
+
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512, compact_keep_messages=4)
+    p = create_project(client, h_admin1, name="状态块项目")
+    g = create_goal(client, h_admin1, p["id"], name="状态块目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=gid, serial=1, kind=0, parent=0, refs_list=[],
+            slot=1, device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=False, state="running",
+        ))
+        db.add(SubagentSession(
+            goal_id=gid, project_id=goal.project_id, user_id=goal.project.owner_id,
+            title="子调查", objective="查文件", mode="background", status="running", summary="",
+        ))
+        db.commit()
+        note = coordinator.state_note_for(db, goal)
+    assert "实验 #1：running（槽 1，CPU）" in note
+    assert "子 Agent" in note and "子调查" in note
+    assert "待回答问题：无" in note
+    assert "进行中的定时提醒" in note and "- 无" in note
+
+
+def test_state_note_includes_pending_scheduled_reminders(app, client, h_admin1):
+    """state_note_for 包含待触发定时消息（编号/剩余秒数/内容），压缩后不丢失提醒。"""
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="定时提醒状态项目")
+    g = create_goal(client, h_admin1, p["id"], name="定时提醒状态目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        scheduled_messages.schedule(db, goal, "检查实验 #3 的进度", delay_seconds=600)
+        scheduled_messages.schedule(db, goal, "回看训练曲线", delay_seconds=1800)
+        db.commit()
+        note = coordinator.state_note_for(db, goal)
+    assert "进行中的定时提醒" in note
+    assert "定时消息 #1" in note and "检查实验 #3 的进度" in note
+    assert "定时消息 #2" in note and "回看训练曲线" in note
+    assert "不要重复设置" in note
+    # 无待触发提醒时输出「无」占位
+    with app.state.session_factory() as db:
+        import sqlalchemy as sa
+
+        from app.models import CoordinatorScheduledMessage as CSM
+        db.execute(sa.delete(CSM).where(CSM.goal_id == gid))
+        db.commit()
+        goal = db.get(Goal, gid)
+        note2 = coordinator.state_note_for(db, goal)
+    assert "进行中的定时提醒" in note2 and "- 无" in note2
+
+
+def test_post_compaction_degradation_monitor(app, client, h_admin1):
+    """压缩后窗口内连续无正文触发退化通知并自动重跑压缩；出现正文或有真实对话可退出。"""
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="退化监控项目")
+    g = create_goal(client, h_admin1, p["id"], name="退化监控目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+
+    # 直接驱动监控状态机：先持久化一份摘要（模拟刚发生压缩），再累计无正文回合
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="初始摘要", covered_id=100, covered_hash="h", model="m",
+        )
+    fired = []
+    for i in range(chat_runtime.POST_COMPACTION_NO_TEXT_THRESHOLD):
+        fired.append(chat_runtime.note_turn_outcome(app.state, gid, has_text=False))
+    assert fired == [False, False, True]
+    # 触发后窗口已清零：下一轮不再触发
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+
+    # 有正文的回合不累计无正文计数，窗口走完后自动退出
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="新摘要", covered_id=200, covered_hash="h2", model="m",
+        )
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=True) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is False
+    # 第5个回合达到连续3次无正文 → 退化触发（有正文那次重置计数后重新累计）
+    assert chat_runtime.note_turn_outcome(app.state, gid, has_text=False) is True
+
+    # covered_id 变化（新一次压缩）：窗口重置
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        history_compaction.save_summary(
+            db, firm_id=goal.firm_id, scope_type="coordinator", scope_id=gid,
+            summary="再压缩摘要", covered_id=300, covered_hash="h3", model="m",
+        )
+    results = []
+    for _ in range(chat_runtime.POST_COMPACTION_NO_TEXT_THRESHOLD):
+        results.append(chat_runtime.note_turn_outcome(app.state, gid, has_text=False))
+    assert results[-1] is True and results[0] is False
+
+    # 退化通知可写入且带正确 kind
+    from app.models import UserNotification
+    from app.services import dialog_notices
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        nid = dialog_notices.notify_degradation(db, goal=goal)
+        db.commit()
+    assert nid is not None
+    with app.state.session_factory() as db:
+        notif = db.get(UserNotification, nid)
+        assert notif.kind == dialog_notices.KIND_DEGRADED
+        assert "没有正文" in notif.title
+
+
+def test_rolling_compaction_state_block_and_template_retry(app, client, h_admin1):
+    """自动压缩：缺小节 → NUDGE 重试；摘要末尾确定性注入实时状态块（不依赖模型记得写）。"""
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="模板重试项目")
+    g = create_goal(client, h_admin1, p["id"], name="模板重试目标", target=[99.9, None, None], concurrency=1)
+    gid = g["id"]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=gid, serial=1, kind=0, parent=0, refs_list=[],
+            slot=1, device="CPU", dataset={}, tests=[], prompt_snapshot="", warm=False, state="running",
+        ))
+        for i in range(60):
+            db.add(GoalChatMessage(
+                firm_id=goal.firm_id, goal_id=gid, user_id=goal.project.owner_id,
+                role="user" if i % 2 == 0 else "assistant",
+                content=f"旧背景{i}：" + "甲乙丙丁" * 20,
+            ))
+        db.commit()
+
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if _is_compaction(body):
+            calls.append(body)
+            if body["messages"][-1].get("content") == history_compaction.SUMMARY_TEMPLATE_NUDGE:
+                return httpx.Response(200, json=chat_body(template_summary("重试后的模板摘要")))
+            return httpx.Response(200, json=chat_body("缺小节的自由摘要"))
+        return _sse_response(*_sse_text("好的。"))
+
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        events = _coord_events(app, gid, "请继续")
+        assert events[-1]["type"] == "done", events[-1]
+        assert len(calls) == 2
+        assert calls[1]["messages"][-1]["content"] == history_compaction.SUMMARY_TEMPLATE_NUDGE
+        prompt = calls[0]["messages"][1]["content"]
+        assert "【平台实时状态" in prompt and "实验 #1：running" in prompt
+        with app.state.session_factory() as db:
+            row = db.scalar(select(ChatHistorySummary).where(
+                ChatHistorySummary.scope_type == "coordinator", ChatHistorySummary.scope_id == gid,
+            ))
+        assert row is not None and "重试后的模板摘要" in row.summary
+        # 平台实时状态块由系统确定性追加（不依赖模型写对）
+        assert "实验 #1：running（槽 1，CPU）" in row.summary
+        assert "【待回答的问题（平台实时状态）】" in row.summary
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+
+def test_rolling_compaction_template_invalid_falls_back_to_digest(app):
+    """重试后仍缺少小节：回退确定性摘录（mode=digest）且不写持久化摘要。"""
+    import app.services.agent as agent_mod
+
+    opts = {"context_tokens": 8000, "max_output_tokens": 512, "compact_model": None}
+    older = [{"role": "user", "content": f"消息{i}" + "内容" * 20} for i in range(20)]
+
+    class AlwaysFreeTextLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            return {"content": "没有小节的自由文本", "finish_reason": "stop"}
+
+    llm = AlwaysFreeTextLLM()
+    orig = agent_mod._compaction_client
+    agent_mod._compaction_client = lambda x, model: x
+    try:
+        messages, info = history_compaction.compact_rolling(
+            older, 500,
+            cost_fn=lambda m: sum(estimate_tokens(str(x.get("content") or "")) + 6 for x in m),
+            history_limit=40, scope_type="coordinator", allow_llm=True, client=llm, opts=opts,
+        )
+    finally:
+        agent_mod._compaction_client = orig
+    assert llm.calls == 2  # 首次 + 一次 NUDGE 重试
+    assert info["compacted"] is True and info["mode"] == "digest" and info["summary_source"] == "digest"
+    assert messages[0]["content"].startswith(history_compaction.DIGEST_PREFIX)
+
+
+def test_director_state_note_for(app, client, h_admin1):
+    configure_agent(client, h_admin1, context_tokens=32000, max_output_tokens=512)
+    p = create_project(client, h_admin1, name="总监状态块项目")
+    g = create_goal(client, h_admin1, p["id"], name="总监状态目标", target=[99.9, None, None], concurrency=1)
+    with app.state.session_factory() as db:
+        project = db.get(Project, p["id"])
+        goal = db.get(Goal, g["id"])
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=2, kind=0, parent=0, refs_list=[],
+            slot=1, device="GPU 0", dataset={}, tests=[], prompt_snapshot="", warm=False, state="running",
+        ))
+        goal.pending_question = {"questions": [{"question": "是否继续？"}], "purpose": "确认"}
+        db.commit()
+        note = research_director_chat.state_note_for(db, project)
+    assert "目标「总监状态目标」实验 #2：running（槽 1，GPU 0）" in note
+    assert "目标「总监状态目标」有待回答问题" in note

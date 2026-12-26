@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit · 实验监控</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #16283f;
+        --muted: #64778f;
+        --line: #dde6f2;
+        --brand: #2f6fe4;
+        --brand-soft: #eaf1ff;
+        --ok: #1f9d63;
+        --ok-soft: #e8f7ef;
+        --warn: #b25a08;
+        --warn-soft: #fff4e6;
+        --danger: #b0322c;
+        --danger-soft: #ffecea;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+        color: var(--ink);
+        background: #f7f9fd;
+        font-size: 12.5px;
+        line-height: 1.45;
+        overflow: hidden;
+        border: 1px solid #cfdaea;
+        border-radius: 12px;
+        display: flex;
+        flex-direction: column;
+        user-select: none;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 10px 12px;
+        background: linear-gradient(180deg, #162b49, #1c3559);
+        color: #fff;
+        -webkit-app-region: drag;
+        flex: none;
+      }
+      .brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; font-size: 13.5px; }
+      .brand-mark { color: #7fb0ff; font-size: 16px; }
+      .dot { width: 7px; height: 7px; border-radius: 50%; background: #94a6bd; flex: none; }
+      .dot.ok { background: #3ddc97; }
+      .dot.off { background: #ff6b5f; }
+      .dot.warn { background: #f0b429; }
+      .updated { margin-left: auto; font-size: 11px; color: #b8cbe6; white-space: nowrap; }
+      header button {
+        -webkit-app-region: no-drag;
+        border: 1px solid rgba(255, 255, 255, .25);
+        background: rgba(255, 255, 255, .1);
+        color: #fff;
+        border-radius: 7px;
+        height: 24px;
+        min-width: 26px;
+        padding: 0 7px;
+        font-size: 12px;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      header button:hover { background: rgba(255, 255, 255, .22); }
+      main { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+      .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+      .stat { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 7px 8px; min-width: 0; }
+      .stat b { display: block; font-size: 17px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+      .stat span { display: block; color: var(--muted); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .stat.run b { color: var(--ok); }
+      .stat.pending b { color: #c65412; }
+      .stat.fail b { color: var(--danger); }
+      .goal { border: 1px solid var(--line); background: #fff; border-radius: 11px; overflow: hidden; }
+      .goal-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 10px;
+        border-bottom: 1px solid #edf2f9;
+        cursor: pointer;
+        min-width: 0;
+      }
+      .goal-head:hover { background: var(--brand-soft); }
+      .goal-name { font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+      .chip {
+        flex: none; font-size: 10.5px; border-radius: 5px; padding: 0 5px; line-height: 17px;
+        background: var(--brand-soft); color: #2455cc; font-weight: 600; white-space: nowrap;
+      }
+      .chip.state { background: var(--ok-soft); color: #167a4d; }
+      .chip.pending { background: var(--warn-soft); color: var(--warn); }
+      .chip.real { background: #eef2ff; color: #4a55c9; }
+      .goal-meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+      .goal-act { flex: none; font-size: 11px; border: 1px solid #c9d9f8; background: #f5f9ff; color: #2455cc; border-radius: 999px; padding: 1px 8px; cursor: pointer; font-family: inherit; }
+      .goal-act:hover:not(:disabled) { background: var(--brand); border-color: var(--brand); color: #fff; }
+      .goal-act:disabled { opacity: .55; cursor: default; }
+      .exp {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 7px 10px;
+        border-bottom: 1px solid #f2f5fa;
+        cursor: pointer;
+        min-width: 0;
+      }
+      .exp:last-child { border-bottom: none; }
+      .exp:hover { background: #f7faff; }
+      .exp-id { font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+      .exp-dev { color: var(--muted); font-size: 11px; flex: none; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bar { flex: 1; min-width: 40px; height: 7px; border-radius: 999px; background: #e8eef8; overflow: hidden; }
+      .bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #4d8df5, #2f6fe4); }
+      .bar.done i { background: #9fb4d1; }
+      .exp-pct { flex: none; width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: #3f5670; font-size: 11.5px; }
+      .exp-stage { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
+      .exp-bottom { padding: 0 10px 7px 10px; display: flex; gap: 8px; color: var(--muted); font-size: 11px; }
+      .exp-bottom .metrics { color: #3a4f68; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+      .exp-bottom .elapsed { flex: none; white-space: nowrap; }
+      .sec-head { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; font-weight: 600; padding: 0 2px; }
+      .sec-head .count { margin-left: auto; font-weight: 500; }
+      .fail { border: 1px solid #f3d3cf; background: #fff8f7; border-left: 3px solid #d63a32; border-radius: 9px; padding: 7px 9px; cursor: pointer; }
+      .fail:hover { background: var(--danger-soft); }
+      .fail .fail-head { display: flex; align-items: baseline; gap: 6px; }
+      .fail b { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+      .fail .fail-tag { color: var(--danger); font-weight: 600; font-size: 11px; flex: none; }
+      .fail .fail-meta { color: var(--muted); font-size: 11px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .hint { color: var(--muted); font-size: 12px; text-align: center; padding: 22px 12px; border: 1px dashed var(--line); border-radius: 10px; background: #fbfcfe; line-height: 1.7; }
+      footer { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); background: #fff; flex: none; }
+      footer button { border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 5px 10px; font-size: 12px; color: var(--ink); cursor: pointer; font-family: inherit; }
+      footer button:hover { background: var(--brand-soft); border-color: #c5d7f8; color: var(--brand); }
+      footer button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+      footer button.primary:hover { background: #245fc9; color: #fff; }
+      footer .spacer { flex: 1; }
+      ::-webkit-scrollbar { width: 8px; }
+      ::-webkit-scrollbar-thumb { background: #cfdaea; border-radius: 8px; }
+      ::-webkit-scrollbar-track { background: transparent; }
+    </style>
+  </head>
+  <body data-testid="monitor-window">
+    <header>
+      <div class="brand"><span class="brand-mark">◉</span><span>实验监控</span></div>
+      <span class="dot" id="server-dot" title="服务器连接"></span>
+      <span class="updated" id="updated" data-testid="monitor-updated">等待数据…</span>
+      <button type="button" id="btn-refresh" data-testid="monitor-refresh" title="刷新">⟳</button>
+      <button type="button" id="btn-main" data-testid="monitor-main" title="显示主窗口">主窗口</button>
+      <button type="button" id="btn-close" data-testid="monitor-close" title="隐藏监控小窗">✕</button>
+    </header>
+    <main>
+      <div class="stats">
+        <div class="stat run"><b id="s-running" data-testid="monitor-running">0</b><span>运行中实验</span></div>
+        <div class="stat"><b id="s-goals">0</b><span>活跃目标</span></div>
+        <div class="stat"><b id="s-slots">0/0</b><span>槽位占用</span></div>
+        <div class="stat pending"><b id="s-pending">0</b><span>待回答问题</span></div>
+      </div>
+      <div class="sec-head">活跃目标<span class="count" id="goals-note"></span></div>
+      <div id="goals-list" style="display: flex; flex-direction: column; gap: 8px"></div>
+      <div class="hint" id="empty-hint" data-testid="monitor-empty">
+        当前没有运行中的实验<br />
+        目标进入「研究中」后，这里会显示实验进度、槽位占用与最佳指标
+      </div>
+      <div id="fail-section" style="display: none; flex-direction: column; gap: 6px">
+        <div class="sec-head">近 24 小时失败/中断<span class="count" id="fail-note"></span></div>
+        <div id="fail-list" style="display: flex; flex-direction: column; gap: 6px"></div>
+      </div>
+    </main>
+    <footer>
+      <button type="button" class="primary" id="btn-open-main" data-testid="monitor-open-main">显示主窗口</button>
+      <button type="button" id="btn-refresh2">刷新</button>
+      <span class="spacer"></span>
+      <span style="color: #64778f; font-size: 11px">置顶 · 点击目标可打开</span>
+    </footer>
+    <script>
+      const api = window.orbitDesktop
+      const $ = (id) => document.getElementById(id)
+      let lastState = {}
+
+      function el(tag, cls, text) {
+        const node = document.createElement(tag)
+        if (cls) node.className = cls
+        if (text !== undefined && text !== null) node.textContent = text
+        return node
+      }
+
+      function truncate(text, max) {
+        const s = String(text || '').replace(/\s+/g, ' ').trim()
+        return s.length > max ? s.slice(0, max - 1) + '…' : s
+      }
+
+      function fmtElapsed(sec) {
+        const s = Math.max(0, Number(sec) || 0)
+        if (s < 60) return s + 's'
+        if (s < 3600) return Math.floor(s / 60) + 'm'
+        const h = Math.floor(s / 3600)
+        const m = Math.floor((s % 3600) / 60)
+        return h + 'h ' + m + 'm'
+      }
+
+      function fmtMetrics(metrics, names) {
+        if (!metrics || typeof metrics !== 'object') return ''
+        const keys = Object.keys(metrics)
+        if (!keys.length) return ''
+        return keys.slice(0, 3).map((k, i) => {
+          const label = Array.isArray(names) && names[i] ? names[i] : k
+          const v = metrics[k]
+          const num = typeof v === 'number' ? (Math.abs(v) < 10 ? v.toFixed(3) : v.toFixed(2)) : String(v)
+          return label + ' ' + num
+        }).join(' · ')
+      }
+
+      function openGoal(goalId) {
+        if (api && typeof api.monitorAction === 'function') {
+          api.monitorAction('open-path', '/goals/' + goalId)
+        }
+      }
+
+      function renderGoal(goal) {
+        const card = el('div', 'goal')
+        card.dataset.testid = 'monitor-goal'
+        const head = el('div', 'goal-head')
+        head.title = '点击打开目标'
+        head.appendChild(el('span', 'goal-name', goal.name || ('目标 #' + goal.id)))
+        head.appendChild(el('span', 'chip state', goal.state || '研究中'))
+        if (goal.pending_question) head.appendChild(el('span', 'chip pending', '待回答'))
+        const metaParts = []
+        if (goal.project_name) metaParts.push(goal.project_name)
+        metaParts.push('槽位 ' + (Number(goal.slots_used) || 0) + '/' + (Number(goal.slots_total) || 0))
+        if (goal.best && goal.best.value !== undefined && goal.best.value !== null) {
+          const v = Number(goal.best.value)
+          metaParts.push((goal.best.name || '最佳') + ' ' + (Number.isFinite(v) ? (Math.abs(v) < 10 ? v.toFixed(2) : v.toFixed(1)) : goal.best.value))
+        }
+        head.appendChild(el('span', 'goal-meta', truncate(metaParts.join(' · '), 34)))
+        // 目标所有者可直接暂停派发 / 恢复研究（其他操作仍点击打开目标页）
+        if (goal.mine && (goal.state === '研究中' || goal.state === '已暂停')) {
+          const pauseBtn = el('button', 'goal-act', goal.state === '研究中' ? '暂停' : '恢复')
+          pauseBtn.type = 'button'
+          pauseBtn.dataset.testid = 'monitor-goal-action'
+          pauseBtn.title = goal.state === '研究中' ? '暂停派发（在途实验继续完成）' : '恢复研究并继续派发'
+          if (goal.state === '已暂停' && Number(goal.held_slots) > 0) {
+            pauseBtn.disabled = true
+            pauseBtn.title = '存在冻结槽位，请到目标页恢复'
+          }
+          pauseBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation()
+            if (!api) return
+            const op = goal.state === '研究中' ? 'pause' : 'resume'
+            pauseBtn.disabled = true
+            Promise.resolve(api.monitorAction('goal-action', { goalId: goal.id, action: op })).then((r) => {
+              if (r && r.ok) {
+                pauseBtn.textContent = op === 'pause' ? '暂停中…' : '恢复中…'
+              } else {
+                pauseBtn.disabled = false
+                pauseBtn.textContent = op === 'pause' ? '暂停' : '恢复'
+                pauseBtn.title = (r && r.error) || '操作未发送'
+              }
+            }).catch(() => {
+              pauseBtn.disabled = false
+            })
+          })
+          head.appendChild(pauseBtn)
+        }
+        head.addEventListener('click', () => openGoal(goal.id))
+        card.appendChild(head)
+
+        const exps = Array.isArray(goal.experiments) ? goal.experiments : []
+        for (const exp of exps) {
+          const row = el('div', 'exp')
+          row.dataset.testid = 'monitor-exp'
+          row.title = '点击打开目标'
+          row.appendChild(el('span', 'exp-id', 'EXP-' + exp.serial))
+          row.appendChild(el('span', 'exp-dev', exp.device || ('槽位 ' + (exp.slot + 1))))
+          if (exp.mode === 'real') row.appendChild(el('span', 'chip real', exp.env_name || '真实'))
+          const bar = el('span', 'bar')
+          const fill = el('i')
+          fill.style.width = Math.max(0, Math.min(100, Number(exp.progress) || 0)) + '%'
+          bar.appendChild(fill)
+          row.appendChild(bar)
+          row.appendChild(el('span', 'exp-pct', (Number(exp.progress) || 0) + '%'))
+          row.appendChild(el('span', 'exp-stage', exp.stage || ''))
+          row.addEventListener('click', () => openGoal(goal.id))
+          card.appendChild(row)
+          const bottom = el('div', 'exp-bottom')
+          bottom.appendChild(el('span', 'metrics', fmtMetrics(exp.metrics, goal.metric_names) || '暂无指标'))
+          bottom.appendChild(el('span', 'elapsed', '已运行 ' + fmtElapsed(exp.elapsed_seconds)))
+          card.appendChild(bottom)
+        }
+        if (!exps.length) {
+          const none = el('div', 'exp')
+          none.style.cursor = 'default'
+          none.appendChild(el('span', 'exp-stage', '当前没有运行中的实验，等待调度或协调者总结中'))
+          card.appendChild(none)
+        }
+        return card
+      }
+
+      function renderFailures(items) {
+        const sec = $('fail-section')
+        const list = $('fail-list')
+        list.textContent = ''
+        if (!items.length) {
+          sec.style.display = 'none'
+          return
+        }
+        sec.style.display = 'flex'
+        $('fail-note').textContent = '共 ' + items.length + ' 条'
+        for (const f of items) {
+          const card = el('div', 'fail')
+          card.dataset.testid = 'monitor-failure'
+          const head = el('div', 'fail-head')
+          head.appendChild(el('b', '', 'EXP-' + f.serial + ' · ' + (f.goal_name || ('目标 #' + f.goal_id))))
+          head.appendChild(el('span', 'fail-tag', f.result || '失败'))
+          card.appendChild(head)
+          const meta = [f.device || '', f.note || '', f.finished_at || ''].filter(Boolean).join(' · ')
+          card.appendChild(el('div', 'fail-meta', truncate(meta, 60)))
+          card.addEventListener('click', () => openGoal(f.goal_id))
+          list.appendChild(card)
+        }
+      }
+
+      function render(state) {
+        const data = state && typeof state === 'object' ? state : {}
+        lastState = data
+        const stats = data.stats || {}
+        const running = Number(stats.running_experiments) || 0
+        const goals = Array.isArray(data.goals) ? data.goals : []
+        const failures = Array.isArray(data.recent_failures) ? data.recent_failures : []
+        $('s-running').textContent = String(running)
+        $('s-goals').textContent = String(Number(stats.active_goals) || goals.length || 0)
+        $('s-slots').textContent = (Number(stats.slots_used) || 0) + '/' + (Number(stats.slots_total) || 0)
+        $('s-pending').textContent = String(Number(stats.pending_questions) || 0)
+        const updated = data.generated_at || data.updatedAt || ''
+        $('updated').textContent = updated ? '更新 ' + String(updated).slice(11, 19) : '等待数据…'
+        const dot = $('server-dot')
+        const conn = data.connection || {}
+        dot.className = 'dot' + (conn.status === 'offline'
+          ? ' off'
+          : conn.status === 'reconnecting'
+            ? ' warn'
+            : data.serverOk === true ? ' ok' : data.serverOk === false ? ' off' : ' ok')
+        dot.title = conn.text || ('服务器连接：' + (data.serverHost || data.serverUrl || '未配置'))
+        const list = $('goals-list')
+        list.textContent = ''
+        $('goals-note').textContent = goals.length ? '共 ' + goals.length + ' 个' : ''
+        $('empty-hint').style.display = goals.length ? 'none' : 'block'
+        for (const g of goals) list.appendChild(renderGoal(g))
+        renderFailures(failures)
+      }
+
+      async function refresh() {
+        if (!api) return
+        try {
+          if (typeof api.monitorAction === 'function') {
+            const s = await api.monitorAction('refresh')
+            if (s) render(s)
+          }
+        } catch { /* ignore */ }
+      }
+
+      $('btn-refresh').addEventListener('click', () => void refresh())
+      $('btn-refresh2').addEventListener('click', () => void refresh())
+      $('btn-main').addEventListener('click', () => api && api.monitorAction('show-main'))
+      $('btn-open-main').addEventListener('click', () => api && api.monitorAction('show-main'))
+      $('btn-close').addEventListener('click', () => api && api.monitorAction('hide'))
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') api && api.monitorAction('hide')
+      })
+      if (api && typeof api.onMonitorState === 'function') api.onMonitorState((s) => render(s))
+      if (api && typeof api.getMonitorState === 'function') api.getMonitorState().then(render).catch(() => {})
+    </script>
+  </body>
+</html>

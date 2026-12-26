@@ -28,16 +28,19 @@ from app.models import (
     AgentRun,
     ChatHistorySummary,
     CoordinatorNotice,
+    Experiment,
     Goal,
     GoalChatMessage,
     GoalChatSession,
     KnowledgeEntry,
+    SubagentSession,
     TrainingEnv,
     User,
 )
 from app.providers.llm import LLMError
 from app.services import (
     chat_turns,
+    context_pruning,
     controls,
     coordinator_tools,
     history_compaction,
@@ -48,6 +51,7 @@ from app.services import (
     remote_exec,
     remote_tools,
     research_director,
+    scheduled_messages,
     training_env,
     uploads,
     web_search,
@@ -96,7 +100,7 @@ from app.services.test_sets import test_kind, test_parts
 log = logging.getLogger("orbit")
 
 COORDINATOR_ROLE = 4
-HISTORY_LIMIT = 20
+HISTORY_LIMIT = 40
 # 工具调用详情（参数/输出）单条截断，避免会话消息过大
 TOOL_DETAIL_LIMIT = 2000
 
@@ -774,22 +778,22 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
                 if m.get("role") in ("user", "assistant", "developer") and str(m.get("content") or "").strip()
             ]
             scope_type, scope_id = _coordinator_summary_scope(goal.id, sid, default.id)
-            compacted, compression = compact_history_info(
-                plain, max(128, limit // 6),
-                scope_type=scope_type, scope_id=scope_id, db=db, firm_id=goal.firm_id,
-                allow_llm=False, status_hint="coordinator",
-            )
-            summary_text = str(compression.get("summary") or "")
-            message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
             try:
                 context_text = _context_text_cached(db, goal, goal.project.owner_id, limit, settings)
             except Exception:  # noqa: BLE001 - 上下文探测失败不应影响对话本身
                 context_text = ""
+            compacted, compression = compact_history_info(
+                plain, history_budget_for(limit, prompt, context_text),
+                scope_type=scope_type, scope_id=scope_id, db=db, firm_id=goal.firm_id,
+                allow_llm=False, status_hint="coordinator", opts=opts,
+            )
+            summary_text = str(compression.get("summary") or "")
+            message_tokens = max(0, messages_tokens(compacted) - estimate_tokens(summary_text))
             result["compression"] = compression
             result["context"] = _context_usage(
                 total=int(opts["context_tokens"]),
                 budget=limit,
-                ratio=float(opts.get("compact_ratio") or 0.75),
+                ratio=float(opts.get("compact_ratio") or 0.8),
                 system_text=prompt,
                 context_text=context_text,
                 message_tokens=message_tokens,
@@ -834,6 +838,11 @@ def _save_items(wdb: Session, firm_id: int, goal_id: int, user_id: int, items: l
     if run_fields:
         wdb.add(AgentRun(firm_id=firm_id, goal_id=goal_id, user_id=user_id, kind="chat", **run_fields))
     wdb.commit()
+    # 提交后广播：对话消息（含待回答问题）已落库，前端可立即刷新
+    try:
+        bus.publish(firm_id, {"type": "goal.chat", "goal_id": goal_id})
+    except Exception:  # noqa: BLE001 广播失败不影响落库
+        pass
 
 
 def _notify_save_failed(session_factory, db: Session | None, *, firm_id: int, goal_id: int,
@@ -1344,6 +1353,35 @@ _CONTEXT_PART_LABELS = [
 ]
 
 
+def history_budget_for(limit: int, system_text: str, context_text: str, *, max_ratio: float = 0.65) -> int:
+    """协调者对话历史预算：按剩余输入预算计算，并封顶 limit * max_ratio。
+
+    固定内容（system + 工具定义 + 目标上下文）每轮注入，历史是唯一可折叠部分；
+    封顶避免历史挤占系统提示/上下文与输出预留，小窗口下也保持压缩可触发。
+    """
+    fixed = (
+        estimate_tokens(system_text)
+        + estimate_tokens(json.dumps(CHAT_TOOLS, ensure_ascii=False))
+        + estimate_tokens(context_text)
+    )
+    base = history_compaction.history_budget_for(limit, fixed_tokens=fixed)
+    cap = max(max(128, limit // 6), int(limit * max_ratio))
+    return min(base, max(128, cap))
+
+
+def history_budget_for_goal(db: Session, goal: Goal, owner_id: int, limit: int, settings=None) -> int:
+    """协调者该目标本轮对话历史预算（按剩余输入空间计算，封顶 limit*0.65）；探测失败退回旧口径。"""
+    try:
+        prompt = _system_text(
+            prompts.system_rule(db, owner_id), prompts.get_templates(db, owner_id),
+            goal.last_stop_at, limit, goal.guide,
+        )
+        context_text = _context_text_cached(db, goal, owner_id, limit, settings)
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        return max(128, int(limit or 0) // 6)
+    return history_budget_for(limit, prompt, context_text)
+
+
 def _context_text_cached(db: Session, goal: Goal, owner_id: int, limit: int, settings=None) -> str:
     """协调者本轮会看到的「目标上下文」文本；按目标 60 秒缓存，避免轮询重建。"""
     key = (goal.id, int(limit))
@@ -1426,12 +1464,16 @@ def compact_history_info(
     history: list[dict], budget: int, *, scope_type: str | None = None, scope_id: int | None = None,
     db: Session | None = None, firm_id: int = 0, client=None, cfg=None, opts: dict | None = None,
     allow_llm: bool = False, status_hint: str = "coordinator", pending_note: str = "",
+    keep_tokens: int | None = None, state_note: str = "",
 ) -> tuple[list[dict], dict]:
     """按预算裁剪较早对话并给出压缩情况（与模型实际收到的历史一致）。
 
     传入 scope 与 db 时复用/更新持久化滚动摘要（allow_llm=False 只读摘要不调用模型）；
-    否则按原有确定性摘录规则处理。
+    否则按原有确定性摘录规则处理。``keep_tokens`` 为最近原文保留的 token 预算
+    （缺省取 opts.compact_keep_tokens / 默认 12000）。
     """
+    if keep_tokens is None:
+        keep_tokens = history_compaction.keep_tokens_limit(opts)
     return history_compaction.compact_rolling(
         history, budget,
         cost_fn=messages_tokens,
@@ -1446,6 +1488,8 @@ def compact_history_info(
         allow_llm=allow_llm,
         status_hint=status_hint,
         pending_note=pending_note,
+        keep_tokens=keep_tokens,
+        state_note=state_note,
     )
 
 
@@ -1504,9 +1548,63 @@ def _pending_ask_message_id(db: Session, goal_id: int, session_id: int | None = 
     return None
 
 
+def state_note_for(db: Session, goal: Goal) -> str:
+    """压缩时注入的确定性实时状态块：进行中的实验 serial/状态、活跃子 Agent id、待回答问题、定时提醒。
+
+    平台直接查询生成，压缩后追加在摘要末尾（不依赖模型摘要原文是否记得写对）；
+    探测失败返回空串，不影响压缩本身。
+    """
+    try:
+        exps = db.scalars(
+            select(Experiment).where(
+                Experiment.goal_id == goal.id, Experiment.state.in_(("running", "interrupted")),
+            ).order_by(Experiment.serial)
+        ).all()
+        subs = db.scalars(
+            select(SubagentSession).where(
+                SubagentSession.goal_id == goal.id, SubagentSession.status.in_(("running", "interrupted")),
+            ).order_by(SubagentSession.id)
+        ).all()
+        reminders = scheduled_messages.pending_reminders(db, goal.id)
+    except Exception:  # noqa: BLE001 状态查询失败不阻塞压缩
+        return ""
+    blocks: list[str] = []
+    exp_items = [
+        {"serial": e.serial, "state": e.state, "slot": e.slot, "device": e.device} for e in exps
+    ]
+    sub_items = [{"id": s.id, "status": s.status, "title": s.title or s.objective or ""} for s in subs]
+    active = history_compaction.format_active_state(exp_items, sub_items)
+    if active:
+        blocks.append(active)
+    if isinstance(goal.pending_question, dict):
+        ask_id = _pending_ask_message_id(db, goal.id)
+        blocks.append(
+            "【待回答的问题（平台实时状态）】\n- 待回答问题：有"
+            + (f"，提问消息 #{ask_id}" if ask_id else "，提问消息 id 未知")
+        )
+    else:
+        blocks.append("【待回答的问题（平台实时状态）】\n- 待回答问题：无")
+    if reminders:
+        lines = [
+            f"- 定时消息 #{r['id']}：约 {r['in_seconds']} 秒后触发，内容：{r['message']}"
+            for r in reminders
+        ]
+        blocks.append(
+            "【进行中的定时提醒（平台实时状态，到点平台会自动投递，不要重复设置或自行代替）】\n"
+            + "\n".join(lines)
+        )
+    else:
+        blocks.append("【进行中的定时提醒（平台实时状态）】\n- 无")
+    return "\n\n".join(blocks)
+
+
 def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None,
-                 session_id: int | None = None) -> dict:
-    """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。"""
+                 session_id: int | None = None, *, on_delta=None, from_hub: bool = False,
+                 precompute_older: list[dict] | None = None) -> dict:
+    """手动压缩协调者对话：强制把最近 compact_keep_messages 条之外的较早消息折叠进滚动摘要。
+
+    on_delta 传入时改用流式摘要调用并逐段回调增量；from_hub 表示已在对话运行时
+    （压缩回合自身占用 hub）内执行，跳过「对话进行中」检查。"""
     from app.services import agent, chat_runtime
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
@@ -1514,7 +1612,7 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
     db.commit()
     session = get_session_or_404(db, goal, session_id)
     sid = session.id
-    if chat_runtime.hub.is_active(_hub_key(goal.id, sid)):
+    if not from_hub and chat_runtime.hub.is_active(_hub_key(goal.id, sid)):
         raise HTTPException(status_code=409, detail="对话进行中，稍后再试")
     found = agent.get_agent_client(
         db, goal.project.owner_id, settings, transport, timeout=20.0, max_retries=0,
@@ -1541,6 +1639,37 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
     )
     limit = budget if budget > 0 else 8000
     scope_type, scope_id = _coordinator_summary_scope(goal.id, sid, default.id)
+    # 与自动压缩同口径：历史预算按剩余输入空间计算
+    try:
+        system_text = _system_text(
+            prompts.system_rule(db, goal.project.owner_id), prompts.get_templates(db, goal.project.owner_id),
+            goal.last_stop_at, limit, goal.guide,
+        )
+        context_text = _context_text_cached(db, goal, goal.project.owner_id, limit, settings)
+        history_budget = history_budget_for(limit, system_text, context_text)
+    except Exception:  # noqa: BLE001 固定内容探测失败时退回旧口径
+        history_budget = max(128, limit // 6)
+    if precompute_older is not None:
+        # 后台预生成摘要：只为较老消息生成并持久化，供之后真实压缩直接复用（mode=reused）
+        return history_compaction.compact_now(
+            precompute_older,
+            keep=0,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            db=db,
+            firm_id=goal.firm_id,
+            client=client,
+            cfg=cfg,
+            opts=opts,
+            history_budget=history_budget,
+            status_hint="coordinator",
+            pending_note=pending_note,
+            pending=pending,
+            protect_message_id=protect_id,
+            on_delta=None,
+            keep_tokens=1,
+            state_note=state_note_for(db, goal),
+        )
     return history_compaction.compact_now(
         history,
         keep=keep,
@@ -1551,11 +1680,14 @@ def compact_chat(db: Session, user: User, goal_id: int, settings, transport=None
         client=client,
         cfg=cfg,
         opts=opts,
-        history_budget=max(128, limit // 6),
+        history_budget=history_budget,
         status_hint="coordinator",
         pending_note=pending_note,
         pending=pending,
         protect_message_id=protect_id,
+        on_delta=on_delta,
+        keep_tokens=history_compaction.keep_tokens_limit(opts),
+        state_note=state_note_for(db, goal),
     )
 
 
@@ -1841,13 +1973,6 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         [{"role": r.role, "reasoning": r.reasoning} for r in reversed(history_rows)]
     )
     limit = context_budget(int(opts["context_tokens"]), 900 + output_reserve(max_out, thinking))
-    scope_type, scope_id = _coordinator_summary_scope(gid, sid, default.id)
-    history, _coord_compression = compact_history_info(
-        history, max(128, limit // 6),
-        scope_type=scope_type, scope_id=scope_id, db=db, firm_id=firm_id,
-        client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
-        pending_note=pending_note,
-    )
     system_text = _system_text(system_prompt, templates, ctx.get("最近一次用户停止"), limit, goal.guide)
     ctx_view = dict(ctx)
     ctx_view["全部历史实验总结"] = history_summary.clip_summary_payload(
@@ -1855,6 +1980,14 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     )
     ctx_share = 0.55 if ctx_view.get("全部历史实验总结") else 0.35
     ctx_text = fit_context(ctx_view, max(200, int(limit * ctx_share)))
+    state_note = state_note_for(db, goal)
+    scope_type, scope_id = _coordinator_summary_scope(gid, sid, default.id)
+    history, _coord_compression = compact_history_info(
+        history, history_budget_for(limit, system_text, ctx_text),
+        scope_type=scope_type, scope_id=scope_id, db=db, firm_id=firm_id,
+        client=client, cfg=found_cfg or cfg, opts=opts, allow_llm=True, status_hint="coordinator",
+        pending_note=pending_note, state_note=state_note,
+    )
     messages: list[dict] = [
         {"role": "system", "content": system_text},
         {
@@ -1870,7 +2003,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     if resume and resume.get("has_output"):
         messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
     initial_message_count = len(messages)
-    stored_summary = history_compaction.load_summary(db, "coordinator", gid)
+    stored_summary = history_compaction.load_summary(db, scope_type, scope_id)
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
     mcp_secret = getattr(settings, "fernet_secret", None)
     tools = _chat_tools_for(db, owner_id, mcp_secret, settings=settings)
@@ -1905,6 +2038,20 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             content = ""
             round_reasoning = ""
             final = None
+            # 工具归因：本轮请求若由上一轮某个工具结果触发（尾部为 tool 消息），
+            # 用该工具名作为本次请求账本的 tool_name；用户消息触发的请求为 None
+            request_tool_name = None
+            for _m in reversed(messages):
+                if not isinstance(_m, dict):
+                    continue
+                _r = _m.get("role")
+                if _r == "tool":
+                    request_tool_name = str(_m.get("name") or "") or None
+                    break
+                if _r in ("user", "assistant"):
+                    break
+            # 会话序列自恢复：补齐缺失 tool 结果、删除空/孤立消息，防止上游 API 拒绝
+            messages, _san = context_pruning.sanitize_messages(messages)
             # 硬校验：输入 + 协议开销 + 输出预留不得超过窗口；超窗先截断最大的工具输出一次，仍超再报错
             _window = int(opts["context_tokens"])
             _reserve = output_reserve(max_out, thinking)
@@ -1928,6 +2075,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,
                 kind="chat", message_id=message_id, turn_id=turn_id, round_no=rounds,
                 prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
+                user_id=owner_id, tool_name=request_tool_name,
             )
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
@@ -2013,6 +2161,15 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     int(opts.get("context_tokens") or 0), messages, tools, output_reserve(max_out, thinking),
                 )
                 clipped = clip_tool_output(out, remaining, MAX_TOOL_OUTPUT)
+                # 上下文焦虑管理（参考 oh-my-opencode context-window-monitor）：
+                # 用量超过预警阈值时在工具结果末尾追加提醒，避免模型在窗口紧张时仓促收尾
+                _window_cfg = int(opts.get("context_tokens") or 0)
+                if remaining is not None and _window_cfg > 0:
+                    _used_pct = (_window_cfg - remaining) / _window_cfg * 100
+                    if _used_pct >= 90:
+                        clipped += "\n\n[平台提醒：上下文占用已达严重级别（≥90%），下一轮将自动压缩历史；请尽快给出阶段性结论，不要开启新的长任务。]"
+                    elif _used_pct >= 70:
+                        clipped += "\n\n[平台提醒：上下文占用已超过 70%，仍有余量；请高效利用后续工具调用，优先完成当前目标。]"
                 detail = clipped[:TOOL_DETAIL_LIMIT]
                 tool_item = {
                     "name": name, "ok": ok, "summary": summary[:160], "purpose": purpose,

@@ -17,7 +17,7 @@ import httpx
 from app.models import ChatHistorySummary, Goal, GoalChatMessage, Project, ProjectDirectorMessage
 from app.services import history_compaction
 from app.services.context import estimate_tokens
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 
 COMPACT_SYSTEM = "你是对话压缩助手，只输出摘要正文。"
 EMPTY_KEYS = {"has_summary", "summary", "covered_id", "model", "updated_at", "summary_tokens"}
@@ -163,7 +163,7 @@ def test_coordinator_summary_after_manual_compact(app, client, h_admin1):
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if _is_compaction(body):
-            return httpx.Response(200, json=chat_body("手动摘要：早期实验准备已完成。"))
+            return httpx.Response(200, json=chat_body(template_summary("手动摘要：早期实验准备已完成。")))
         raise AssertionError("手动压缩不应发起主对话请求")
 
     app.state.llm_transport = httpx.MockTransport(handler)
@@ -183,9 +183,10 @@ def test_coordinator_summary_after_manual_compact(app, client, h_admin1):
     data = r.json()
     assert set(data) == EMPTY_KEYS
     assert data["has_summary"] is True
-    # 存储正文不带 SUMMARY_PREFIX 包裹
-    assert data["summary"] == "手动摘要：早期实验准备已完成。"
+    # 存储正文不带 SUMMARY_PREFIX 包裹；正文包含模型摘要与平台确定性状态块
+    assert data["summary"].startswith(template_summary("手动摘要：早期实验准备已完成。"))
     assert history_compaction.SUMMARY_PREFIX not in data["summary"]
+    assert "【待回答的问题（平台实时状态）】" in data["summary"]
     assert data["covered_id"] == ids[25]
     assert data["model"] == "orbit-demo"
     assert data["summary_tokens"] == estimate_tokens(data["summary"]) > 0

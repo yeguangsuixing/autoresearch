@@ -160,12 +160,16 @@ def collect_pending_questions(db: Session, user: User, *, limit: int = MAX_ITEMS
         questions, purpose, pending_created = normalize_pending(draft.pending_question)
         if not questions:
             continue
+        raw_pending = draft.pending_question if isinstance(draft.pending_question, dict) else {}
+        # 草稿回答 ask_user 需要 question_id（即 pending_question.id / question_id），供桌面端快捷回答直接提交
+        question_id = str(raw_pending.get("id") or raw_pending.get("question_id") or "")
         fallback = getattr(draft, "updated_at", None) or getattr(draft, "created_at", None)
         entries.append({
             "kind": "draft",
             "target_id": draft.id,
             "title": _draft_title(draft, project_name),
             "questions": questions,
+            "question_id": question_id,
             "purpose": purpose,
             "created_at": _created_text(pending_created, fallback),
             "status_label": DRAFT_STATUS_LABELS.get(draft.status or "", "待确认"),
@@ -200,6 +204,7 @@ def collect_pending_questions(db: Session, user: User, *, limit: int = MAX_ITEMS
             "target_id": goal.id,
             "title": _goal_title(goal, project_name),
             "questions": questions,
+            "question_id": "",
             "purpose": purpose,
             "created_at": _created_text(pending_created, fallback),
             "status_label": (goal.state or "").strip() or None,

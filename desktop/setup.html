@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit · 连接服务器</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; padding: 28px 32px; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        color: #1c2f4a; background: #f5f8fd; min-height: 100vh;
+      }
+      h1 { font-size: 20px; margin: 0 0 6px; }
+      p.lead { color: #52657d; font-size: 13px; margin: 0 0 18px; line-height: 1.6; }
+      label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+      input {
+        width: 100%; padding: 9px 12px; border: 1px solid #c9d6e8; border-radius: 8px;
+        font-size: 14px; font-family: inherit; background: #fff; outline: none;
+      }
+      input:focus { border-color: #4f7fe0; box-shadow: 0 0 0 2px #4f7fe033; }
+      small.hint { display: block; color: #6b7c93; font-size: 12px; margin-top: 6px; }
+      .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+      button {
+        padding: 8px 16px; border-radius: 8px; font-size: 13px; cursor: pointer;
+        border: 1px solid #c9d6e8; background: #fff; color: #1c2f4a;
+      }
+      button.primary { background: #2f6fe4; border-color: #2f6fe4; color: #fff; }
+      button:disabled { opacity: 0.55; cursor: default; }
+      .status { margin-top: 14px; font-size: 13px; min-height: 20px; color: #52657d; }
+      .status.ok { color: #1c7c54; }
+      .status.err { color: #b23b32; }
+      .diag { margin-top: 12px; border: 1px solid #dbe4f0; border-radius: 10px; background: #fff; padding: 8px 10px; font-size: 12px; color: #33485f; display: none; }
+      .diag.show { display: block; }
+      .diag-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+      .diag-head b { font-size: 13px; }
+      .diag-head span { color: #64778f; margin-right: auto; }
+      .diag-head button { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+      .diag-ok { color: #1c7c54; }
+      .diag-bad { color: #b23b32; }
+      .diag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-height: 190px; overflow: auto; }
+      .diag-list li { display: flex; gap: 6px; line-height: 1.5; }
+      .diag-list .mark { flex: none; width: 14px; font-weight: 700; }
+      .diag-list .label { flex: none; color: #44586f; }
+      .diag-list .detail { color: #64778f; overflow-wrap: anywhere; }
+      .recent { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+      .recent button { padding: 3px 10px; font-size: 12px; border-radius: 999px; background: #f3f7fe; border-color: #c9d9f8; color: #2455cc; }
+      .recent button:hover { background: #e3eeff; }
+      .tls { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #52657d; margin-top: 10px; font-weight: 400; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <h1>连接 Orbit 服务器</h1>
+    <p class="lead">
+      桌面端界面在本机运行，数据与 Agent 都连接远程服务器。请输入 Orbit 服务器地址
+      （例如 <code>http://192.168.1.10:8000</code> 或 <code>https://orbit.example.com</code>）。
+    </p>
+    <label for="server-url">服务器地址</label>
+    <input id="server-url" type="url" placeholder="http://127.0.0.1:8000" spellcheck="false" />
+    <div id="recent" class="recent" data-testid="setup-recent"></div>
+    <label class="tls">
+      <input id="allow-insecure" type="checkbox" data-testid="setup-insecure-tls" />
+      <span>忽略自签名 HTTPS 证书错误（仅内网自建证书时使用；保存后立即生效）</span>
+    </label>
+    <small class="hint">地址需能在本机浏览器中正常打开 Orbit 页面；保存后会自动测试连通性。</small>
+    <div class="actions">
+      <button id="btn-test" type="button">测试连接</button>
+      <button id="btn-save" class="primary" type="button">保存并进入</button>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="diag" class="diag" data-testid="setup-diag">
+      <div class="diag-head">
+        <b id="diag-title">连接诊断</b>
+        <span id="diag-meta"></span>
+        <button id="btn-diag" type="button" data-testid="setup-diag-run">运行诊断</button>
+      </div>
+      <ul id="diag-list" class="diag-list"></ul>
+    </div>
+    <script>
+      const input = document.getElementById('server-url')
+      const statusEl = document.getElementById('status')
+      const btnTest = document.getElementById('btn-test')
+      const btnSave = document.getElementById('btn-save')
+      const api = window.orbitDesktop
+
+      function setStatus(text, cls) {
+        statusEl.textContent = text
+        statusEl.className = 'status' + (cls ? ' ' + cls : '')
+      }
+
+      function normalize() {
+        let v = (input.value || '').trim()
+        if (v && !/^[a-z]+:\/\//i.test(v)) v = 'http://' + v
+        return v.replace(/\/+$/, '')
+      }
+
+      const diagEl = document.getElementById('diag')
+      const diagTitle = document.getElementById('diag-title')
+      const diagMeta = document.getElementById('diag-meta')
+      const diagList = document.getElementById('diag-list')
+      const btnDiag = document.getElementById('btn-diag')
+
+      async function runDiagnosis() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnDiag.disabled = true
+        btnDiag.textContent = '诊断中…'
+        try {
+          const res = await api.diagnoseServer(url)
+          diagEl.classList.add('show')
+          diagTitle.textContent = res && res.ok ? '连接诊断通过' : '连接诊断发现问题'
+          diagTitle.className = res && res.ok ? 'diag-ok' : 'diag-bad'
+          diagMeta.textContent = (res && res.serverUrl ? res.serverUrl + ' · ' : '') + ((res && res.elapsedMs) || 0) + 'ms'
+          diagList.textContent = ''
+          const checks = (res && res.checks) || []
+          for (const c of checks) {
+            const li = document.createElement('li')
+            const mark = document.createElement('span')
+            mark.className = 'mark ' + (c.ok ? 'diag-ok' : 'diag-bad')
+            mark.textContent = c.ok ? '✓' : '✗'
+            const label = document.createElement('span')
+            label.className = 'label'
+            label.textContent = c.label + '：'
+            const detail = document.createElement('span')
+            detail.className = 'detail'
+            detail.textContent = c.detail || ''
+            li.appendChild(mark)
+            li.appendChild(label)
+            li.appendChild(detail)
+            diagList.appendChild(li)
+          }
+        } catch (e) {
+          setStatus('诊断失败：' + (e && e.message || e), 'err')
+        } finally {
+          btnDiag.disabled = false
+          btnDiag.textContent = '运行诊断'
+        }
+      }
+
+      btnDiag.addEventListener('click', () => void runDiagnosis())
+
+      async function doTest() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnTest.disabled = true
+        setStatus('正在测试连接…')
+        try {
+          const res = await api.testServer(url)
+          if (res && res.ok) {
+            input.value = res.url || url
+            const parts = ['连接成功：已找到 Orbit 服务器']
+            if (res.latencyMs !== undefined) parts.push(`延迟 ${res.latencyMs}ms`)
+            if (res.apiVersion) parts.push(`API v${res.apiVersion}`)
+            if (res.serverTime) parts.push(`服务器时间 ${res.serverTime}`)
+            setStatus(parts.join(' · '), 'ok')
+            void runDiagnosis()
+          } else {
+            setStatus((res && res.error) || '连接失败', 'err')
+          }
+        } catch (e) {
+          setStatus('测试失败：' + (e?.message || e), 'err')
+        } finally {
+          btnTest.disabled = false
+        }
+      }
+
+      async function doSave() {
+        const url = normalize()
+        if (!url) return setStatus('请先填写服务器地址', 'err')
+        btnSave.disabled = true
+        setStatus('正在保存…')
+        try {
+          const res = await api.saveServer(url)
+          if (!res || !res.ok) {
+            setStatus((res && res.error) || '保存失败', 'err')
+            btnSave.disabled = false
+          }
+        } catch (e) {
+          setStatus('保存失败：' + (e?.message || e), 'err')
+          btnSave.disabled = false
+        }
+      }
+
+      btnTest.addEventListener('click', doTest)
+      btnSave.addEventListener('click', doSave)
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') doSave()
+      })
+
+      const recentEl = document.getElementById('recent')
+      const insecureEl = document.getElementById('allow-insecure')
+
+      function renderRecent(list) {
+        recentEl.textContent = ''
+        for (const s of list || []) {
+          if (!s || !s.url) continue
+          const btn = document.createElement('button')
+          btn.type = 'button'
+          btn.textContent = (s.name || '') + ' · ' + s.url.replace(/^https?:\/\//, '')
+          btn.title = s.url + (s.current ? '（当前）' : '（点击切换）')
+          btn.dataset.testid = 'setup-recent-item'
+          btn.addEventListener('click', async () => {
+            if (s.current) return
+            btn.disabled = true
+            try {
+              const res = await api.switchServer(s.url)
+              if (res && res.ok) {
+                setStatus('已切换到 ' + s.url + '，将重新加载并需要重新登录', 'ok')
+              } else {
+                setStatus((res && res.error) || '切换失败', 'err')
+                btn.disabled = false
+              }
+            } catch (e) {
+              setStatus('切换失败：' + (e && e.message || e), 'err')
+              btn.disabled = false
+            }
+          })
+          recentEl.appendChild(btn)
+        }
+      }
+
+      insecureEl.addEventListener('change', async () => {
+        try {
+          const res = await api.setInsecureTls(insecureEl.checked)
+          setStatus(res && res.allowInsecureTls ? '已开启：忽略自签名 HTTPS 证书错误' : '已关闭：恢复系统证书校验', 'ok')
+        } catch (e) {
+          setStatus('设置失败：' + (e && e.message || e), 'err')
+        }
+      })
+
+      ;(async () => {
+        try {
+          const cfg = api && typeof api.getConfig === 'function' ? api.getConfig() : {}
+          if (cfg && cfg.serverUrl) {
+            input.value = cfg.serverUrl
+            input.select()
+          }
+          insecureEl.checked = Boolean(cfg && cfg.allowInsecureTls)
+        } catch {
+          /* ignore */
+        }
+        try {
+          const res = await api.listServers()
+          renderRecent((res && res.servers) || [])
+        } catch {
+          /* ignore */
+        }
+        input.focus()
+      })()
+    </script>
+  </body>
+</html>

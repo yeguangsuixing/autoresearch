@@ -120,6 +120,8 @@ def emit(
     )
     db.add(row)
     db.flush()
+    # 事务提交后经 SSE 推送通知事件，桌面端/网页端无需等下一轮 30 秒轮询
+    _queue_notify_event(db, row)
     try:
         from app.services import notification_webhook
 
@@ -127,6 +129,66 @@ def emit(
     except Exception:  # noqa: BLE001 Webhook 入队失败不能影响业务通知事务
         pass
     return row.id
+
+
+_outbox_hooked = False
+
+
+def _ensure_outbox_hook() -> None:
+    """在 SQLAlchemy Session 上注册一次 after_commit 钩子，把本次事务内 emit 的通知广播到企业事件流。
+
+    用 after_commit 而不是 emit 当场 publish：emit 只 flush 不提交，若事务回滚或尚未提交，
+    提前推送会让客户端拉到尚未可见的通知。多线程/多进程下每个进程各自注册一次即可。
+    """
+    global _outbox_hooked
+    if _outbox_hooked:
+        return
+    try:
+        from sqlalchemy import event
+        from sqlalchemy.orm import Session
+
+        @event.listens_for(Session, "after_commit")
+        def _flush_notify_outbox(session) -> None:  # noqa: ANN001
+            items = session.info.pop("_orbit_notify_outbox", None) or []
+            if not items:
+                return
+            try:
+                from app.core.events import bus
+
+                for item in items:
+                    payload = dict(item)
+                    firm_id = payload.pop("firm_id", None)
+                    if firm_id:
+                        bus.publish(firm_id, {"type": "notification", **payload})
+            except Exception:  # noqa: BLE001 SSE 广播失败不影响业务
+                pass
+
+        @event.listens_for(Session, "after_rollback")
+        def _drop_notify_outbox(session) -> None:  # noqa: ANN001
+            session.info.pop("_orbit_notify_outbox", None)
+
+        _outbox_hooked = True
+    except Exception:  # noqa: BLE001 注册失败只影响实时推送，仍有轮询兜底
+        _outbox_hooked = True
+
+
+def _queue_notify_event(db: Session, row: UserNotification) -> None:
+    try:
+        _ensure_outbox_hook()
+        db.info.setdefault("_orbit_notify_outbox", []).append({
+            "firm_id": row.firm_id,
+            "user_id": row.user_id,
+            "id": row.id,
+            "kind": row.kind,
+            "severity": row.severity,
+            "title": row.title,
+            "body": row.body,
+            "target_type": row.target_type,
+            "target_id": row.target_id,
+            "link_path": row.link_path,
+        })
+    except Exception:  # noqa: BLE001 队列写入失败不影响主流程
+        pass
 
 
 def _project_of(db: Session, project) -> Project | None:

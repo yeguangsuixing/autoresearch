@@ -29,7 +29,7 @@ from app.services.agent import (
     _compact_workspace_messages,
     get_agent_client,
 )
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 from tests.test_full_history_summary import _make_goal, _seed_history
 
 
@@ -158,7 +158,7 @@ def test_coordinator_manual_compact_request_disables_thinking_in_chat_template_k
         body = json.loads(request.content)
         seen.append(body)
         assert str((body.get("messages") or [{}])[0].get("content") or "") == COMPACT_SYSTEM
-        return httpx.Response(200, json=chat_body("手动摘要：协调者早期准备已完成。"))
+        return httpx.Response(200, json=chat_body(template_summary("手动摘要：协调者早期准备已完成。")))
 
     _roles_on(app, handler)
     r = client.post(f"/api/v1/goals/{g['id']}/coordinator/compact", headers=h_admin1, json={})
@@ -184,7 +184,7 @@ def test_director_manual_compact_request_disables_thinking_in_chat_template_kwar
         body = json.loads(request.content)
         seen.append(body)
         assert str((body.get("messages") or [{}])[0].get("content") or "") == COMPACT_SYSTEM
-        return httpx.Response(200, json=chat_body("总监手动摘要：学习率衰减策略已确认。"))
+        return httpx.Response(200, json=chat_body(template_summary("总监手动摘要：学习率衰减策略已确认。")))
 
     _roles_on(app, handler)
     r = client.post(f"/api/v1/projects/{p['id']}/director-chat/compact", headers=h_admin1, json={})

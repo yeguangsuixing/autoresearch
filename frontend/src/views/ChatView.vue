@@ -826,6 +826,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import MarkdownIt from 'markdown-it'
+import { getActivePinia } from 'pinia'
+import { useUiStore } from '../stores/ui'
 import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
 import type { ChatAttachment, ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
@@ -853,6 +856,8 @@ import ChatInputOverlays from '../components/ChatInputOverlays.vue'
 
 const route = useRoute()
 const router = useRouter()
+const ui = getActivePinia() ? useUiStore() : null
+const md = MarkdownIt({ html: false, breaks: true })
 const fields = ['项目名称', '研究任务', '运行环境', '数据与划分', '指标', '执行与约束']
 const ROW_SOURCES = ['本地目录', 'Agent 生成', '公网下载']
 
@@ -929,6 +934,9 @@ const sending = ref(false)
 const confirming = ref(false)
 /** 提交中锁定整个草稿页：本地确认/轮询中，或后端草稿处于 confirming 状态 */
 const pageLocked = computed(() => confirming.value || draft.value?.status === 'confirming' || draft.value?.confirming === true)
+// 桌面端：生成中向主进程上报，用于阻止系统睡眠/托盘显示生成状态
+const runningKey = computed(() => `draft:${String(route.params.draftId || 'current')}`)
+watch(sending, (v) => ui?.setRunningChat(runningKey.value, v), { immediate: true })
 // 确认提交为后端异步执行：轮询草稿状态直到 confirmed / 失败 / 超时
 const CONFIRM_POLL_INTERVAL_MS = 1000
 const CONFIRM_POLL_TIMEOUT_MS = 5 * 60 * 1000
@@ -2908,6 +2916,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   invalidateExport()
+  ui?.setRunningChat(runningKey.value, false)
   stopConfirmPolling()
   stopThinkingTimer()
   streamRunSeq += 1

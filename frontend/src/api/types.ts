@@ -1362,6 +1362,8 @@ export interface PendingQuestionItem {
   target_id: number
   title: string
   questions: PendingQuestion[]
+  /** 草稿 ask_user 的 question_id（回答时回传，目标协调者为空串） */
+  question_id?: string
   purpose?: string | null
   created_at: string | null
   status_label?: string

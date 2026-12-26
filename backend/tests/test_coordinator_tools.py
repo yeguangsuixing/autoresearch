@@ -84,14 +84,19 @@ def test_ask_user_tool(app, client, h_admin1, monkeypatch):
 
 
 def test_compact():
-    history = [{"role": "user", "content": str(i)} for i in range(40)]
+    # 条数超过 HISTORY_LIMIT（安全上限）时触发折叠
+    history = [{"role": "user", "content": str(i)} for i in range(coordinator.HISTORY_LIMIT + 10)]
     output = coordinator.compact_history(history, 500)
     assert len(output) < len(history) and output[-1] == history[-1]
     out2, info = coordinator.compact_history_info(history, 500)
     assert out2 == output
     assert info["compacted"] is True
-    assert info["dropped_messages"] > 0 and info["kept_messages"] >= 0
+    assert info["dropped_messages"] > 0 and info["kept_messages"] > 0
     assert info["total_messages"] == len(history) and info["summary"]
+    # 预算内且未超过安全条数上限时不压缩
+    small = [{"role": "user", "content": str(i)} for i in range(10)]
+    out3, info3 = coordinator.compact_history_info(small, 500)
+    assert out3 == small and info3["compacted"] is False
 
 
 def test_stop_owner_only(app, client, h_admin1, h_admin2, h_member1, monkeypatch):

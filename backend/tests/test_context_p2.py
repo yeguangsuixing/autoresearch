@@ -21,7 +21,7 @@ from app.services.agent import (
     _experiment_compaction_state,
     _split_exp_agent_summary,
 )
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 from tests.test_experiment_agent_trace import (
     DISPATCH_IDEA,
     FakeRemote,
@@ -257,7 +257,7 @@ def test_coordinator_compaction_uses_compact_model_and_continuation_constraints(
         body = json.loads(request.content)
         if str((body.get("messages") or [{}])[0].get("content") or "") == COMPACT_SYSTEM:
             compaction_calls.append(body)
-            return httpx.Response(200, json=chat_body("摘要V1：进行中实验 #3（serial=3），子 Agent sa-1（subagent_id=sa-1）。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要V1：进行中实验 #3（serial=3），子 Agent sa-1（subagent_id=sa-1）。")))
         main_calls.append(body)
         return _sse_response(*_sse_text("收到，继续。"))
 
@@ -395,7 +395,7 @@ def test_experiment_compaction_uses_compact_model_state_and_continues(client, h_
         system = str(body["messages"][0].get("content") or "")
         if system == COMPACT_SYSTEM:
             compaction_requests.append(body)
-            return httpx.Response(200, json=chat_body("摘要：已完成初步修改。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要：已完成初步修改。")))
         assert body.get("tools")
         workspace_requests.append(body)
         n = len(workspace_requests)
@@ -459,7 +459,7 @@ def test_draft_auto_compaction_uses_compact_model_and_continues(client, h_admin1
         body = json.loads(request.content)
         calls.append(body)
         if "对话压缩助手" in str(body["messages"][0].get("content") or ""):
-            return httpx.Response(200, json=chat_body("摘要：用户已确认项目名称为声学实验项目 A。"))
+            return httpx.Response(200, json=chat_body(template_summary("摘要：用户已确认项目名称为声学实验项目 A。")))
         return _sse_response(*_sse_text("收到，继续。"))
 
     app.state.llm_transport = httpx.MockTransport(handler)

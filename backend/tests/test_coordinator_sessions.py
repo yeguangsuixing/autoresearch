@@ -18,7 +18,7 @@ from app.models import (
     GoalChatMessage,
 )
 from app.services import agent, chat_runtime, chat_turns, coordinator, history_compaction, notices
-from tests.conftest import configure_agent, create_goal, create_project
+from tests.conftest import configure_agent, create_goal, create_project, template_summary
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text
 
 
@@ -443,8 +443,8 @@ def test_summary_and_compact_isolated_per_session(client, h_admin1, app):
         body = json.loads(request.content)
         calls.append(body)
         prompt = json.dumps(body, ensure_ascii=False)
-        text = "摘要-默认" if "默认标记" in prompt else ("摘要-B" if "B标记" in prompt else "摘要-未知")
-        return _sse_chat(text)
+        body_text = "摘要-默认" if "默认标记" in prompt else ("摘要-B" if "B标记" in prompt else "摘要-未知")
+        return _sse_chat(template_summary(body_text))
 
     app.state.llm_transport = httpx.MockTransport(handler)
     app.state.settings.llm_agents_enabled = True
