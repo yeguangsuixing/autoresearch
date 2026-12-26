@@ -292,23 +292,173 @@
         </div>
       </section>
     </template>
-  </div>
+
+    <!-- 网络搜索（系统级配置，管理员） -->
+    <template v-if="tab === 'search'">
+      <section class="panel">
+        <div class="between">
+          <h2 style="margin: 0">网络搜索</h2>
+          <button class="small" data-testid="ops-search-refresh" :disabled="searchLoading" @click="reloadSearchTab">刷新</button>
+        </div>
+        <p class="muted ops-search-note" data-testid="ops-search-note">
+          系统级搜索配置保存后立即生效、优先于环境变量；个人账号 / 内网 Wiki 凭据在「Agent 设置 → 内网站点」由每个用户自行配置。
+        </p>
+
+        <p v-if="searchError" class="failure-box" role="alert" data-testid="ops-search-error">{{ searchError }}</p>
+        <p v-if="searchLoading && !searchConfig" class="empty" data-testid="ops-search-loading">加载中…</p>
+
+        <div v-if="searchConfig" class="kv ops-search-status" data-testid="ops-search-status">
+          <div>
+            <span>当前状态</span>
+            <span><span :class="['tag', searchConfig.enabled ? 'run' : 'gray']" data-testid="ops-search-state">{{ searchConfig.enabled ? '已启用' : '未启用' }}</span></span>
+          </div>
+          <div><span>生效 provider</span><span data-testid="ops-search-effective-provider">{{ searchEffectiveProvider }}</span></div>
+          <div><span>配置来源</span><span data-testid="ops-search-source">{{ searchSourceText }}</span></div>
+          <div><span>已注入工具</span><span data-testid="ops-search-tools">{{ searchToolsText }}</span></div>
+          <div><span>已配置内网站点</span><span data-testid="ops-search-intranet-count">{{ searchConfig.intranet_sites_count }}</span></div>
+          <div><span>API Key</span><span data-testid="ops-search-key-state">{{ searchConfig.api_key_set ? '已配置' : '未配置' }}</span></div>
+        </div>
+        <p v-if="searchConfig?.message" class="muted" data-testid="ops-search-message">{{ searchConfig.message }}</p>
+
+        <h3 class="ops-h3">搜索引擎配置</h3>
+        <form autocomplete="off" novalidate data-testid="ops-search-form" @submit.prevent="saveSearchConfig">
+          <div class="form-grid">
+            <label>
+              搜索引擎 Provider
+              <select v-model="searchForm.provider" data-testid="ops-search-provider">
+                <option value="">不启用</option>
+                <option value="searxng">SearXNG</option>
+                <option value="tavily">Tavily</option>
+                <option value="brave">Brave</option>
+              </select>
+              <small class="muted">选择「不启用」并保存将关闭网络搜索；Tavily / Brave 使用云端 API，需要 API Key。</small>
+            </label>
+            <label v-if="searchForm.provider === 'searxng'">
+              SearXNG Base URL
+              <input v-model.trim="searchForm.base_url" type="url" data-testid="ops-search-base-url" placeholder="https://searx.example.com" />
+              <small class="muted">自建 SearXNG 实例地址，需以 http:// 或 https:// 开头。</small>
+            </label>
+            <label>
+              API Key
+              <span v-if="searchConfig?.api_key_set" class="tag run ops-key-badge" data-testid="ops-search-key-badge">已配置 Key</span>
+              <input
+                v-model="searchForm.api_key"
+                type="password"
+                autocomplete="new-password"
+                data-testid="ops-search-api-key"
+                :placeholder="searchConfig?.api_key_set ? '留空表示不修改已保存的 Key' : '填写 API Key（SearXNG 通常无需填写）'"
+              />
+              <small class="muted">留空表示不修改已保存的 Key；Key 只保存不显示。</small>
+            </label>
+            <label>
+              超时（秒）
+              <input v-model.number="searchForm.timeout_seconds" type="number" min="1" max="120" step="1" data-testid="ops-search-timeout" />
+              <small class="muted">单次搜索请求超时，1–120 秒。</small>
+            </label>
+          </div>
+          <div class="row ops-search-options">
+            <label class="ops-check">
+              <input v-model="searchForm.allow_private" type="checkbox" data-testid="ops-search-allow-private" />
+              允许抓取内网 / 回环地址
+            </label>
+            <small class="muted" data-testid="ops-search-allow-private-hint">开启后可访问内网与 127.0.0.1 等服务，存在 SSRF 风险，请确认内网可信并谨慎开启。</small>
+          </div>
+          <div v-if="searchConfig?.api_key_set" class="row ops-search-options">
+            <label class="ops-check">
+              <input v-model="searchForm.clear_api_key" type="checkbox" data-testid="ops-search-clear-key" />
+              清除已保存的 Key（回退到环境变量）
+            </label>
+            <small class="muted">勾选后保存会删除系统设置中已保存的 API Key。</small>
+          </div>
+          <div class="row ops-actions">
+            <button type="submit" class="primary" data-testid="ops-search-save" :disabled="searchSaving">{{ searchSaving ? '保存中…' : '保存配置' }}</button>
+            <button type="button" class="danger" data-testid="ops-search-reset" :disabled="searchResetting || searchSaving" @click="resetSearchConfig">{{ searchResetting ? '清除中…' : '清除系统配置（回退环境变量）' }}</button>
+            <button type="button" data-testid="ops-search-test" :disabled="searchTesting" @click="runSearchTest">{{ searchTesting ? '测试中…' : '测试搜索' }}</button>
+            <input
+              v-model.trim="searchForm.test_query"
+              type="text"
+              data-testid="ops-search-query"
+              class="ops-search-query"
+              placeholder="测试搜索词（可选）"
+              aria-label="测试搜索词"
+            />
+          </div>
+          <p v-if="searchFormError" class="failure-box" role="alert" data-testid="ops-search-form-error">{{ searchFormError }}</p>
+          <div v-if="searchTestResult" class="ops-search-result" role="status" data-testid="ops-search-test-result">
+            <p :class="searchTestResult.ok ? 'ok-text' : 'error-text'" style="margin: 0">
+              {{ searchTestResult.ok ? '测试成功' : '测试失败' }}：{{ searchTestResult.message || (searchTestResult.ok ? '搜索可用' : '搜索不可用') }}
+            </p>
+            <ol v-if="searchTestResult.sample?.length" class="ops-search-samples" data-testid="ops-search-test-samples">
+              <li v-for="(s, i) in searchTestResult.sample.slice(0, 3)" :key="i">
+                <strong data-testid="ops-search-sample-title">{{ s.title || '（无标题）' }}</strong>
+                <span class="muted ops-sample-url" data-testid="ops-search-sample-url">{{ s.url }}</span>
+              </li>
+            </ol>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel" data-testid="ops-intranet-sites">
+        <div class="between">
+          <h2 style="margin: 0">内网站点（只读）</h2>
+          <button class="small" data-testid="ops-intranet-refresh" :disabled="opsSitesLoading" @click="loadOpsIntranetSites">刷新</button>
+        </div>
+        <p class="muted" data-testid="ops-intranet-note">
+          内网站点与鉴权由每个用户在个人 Agent 设置中自行配置，运维仅查看；此处不显示任何凭据。
+        </p>
+        <p v-if="opsSitesError" class="failure-box" role="alert" data-testid="ops-intranet-error">{{ opsSitesError }}</p>
+        <p v-if="opsSitesLoading && !opsSites.length" class="empty" data-testid="ops-intranet-loading">加载中…</p>
+        <p v-else-if="!opsSitesError && !opsSites.length" class="empty" data-testid="ops-intranet-empty">暂无用户配置的内网站点</p>
+        <div v-else-if="opsSites.length" class="scroll" style="margin-top: 8px">
+          <table data-testid="ops-intranet-table">
+            <thead>
+              <tr><th>名称</th><th>Base URL</th><th>类型</th><th>鉴权方式</th><th>所属用户</th><th>状态</th><th>创建时间</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in opsSites" :key="s.id" data-testid="ops-intranet-row">
+                <td :data-testid="'ops-intranet-name-' + s.id">{{ s.name }}</td>
+                <td class="ops-nowrap" :data-testid="'ops-intranet-url-' + s.id">{{ s.base_url }}</td>
+                <td><span class="tag" :data-testid="'ops-intranet-kind-' + s.id">{{ opsSiteKindLabel(s.kind) }}</span></td>
+                <td :data-testid="'ops-intranet-auth-' + s.id">{{ opsSiteAuthSummary(s) }}</td>
+                <td :data-testid="'ops-intranet-owner-' + s.id">{{ opsSiteOwner(s) }}</td>
+                <td><span class="tag" :class="s.enabled === false ? 'gray' : 'run'" :data-testid="'ops-intranet-status-' + s.id">{{ s.enabled === false ? '停用' : '启用' }}</span></td>
+                <td class="ops-nowrap">{{ s.created_at || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>  </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { api } from '../api/client'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
+import {
+  api,
+  deleteOpsSearchConfig,
+  getOpsSearchConfig,
+  listOpsIntranetSites,
+  testOpsSearchConfig,
+  updateOpsSearchConfig,
+  type SearchConfigPayload,
+  type SearchConfigTestPayload,
+} from '../api/client'
 import type {
   AdminAuditLog,
   OpsCategory,
   OpsEventItem,
   OpsEventList,
+  OpsIntranetSite,
   OpsOverview,
   OpsStatus,
+  SearchConfig,
+  SearchConfigTestResult,
 } from '../api/types'
 import { errText } from '../utils/format'
 
-type OpsTab = 'background' | 'overview' | 'audit'
+type OpsTab = 'background' | 'overview' | 'audit' | 'search'
 
 const PAGE_SIZE = 50
 const AUTO_REFRESH_MS = 15000
@@ -317,6 +467,7 @@ const tabs: Array<{ key: OpsTab; label: string }> = [
   { key: 'background', label: '后台活动审计' },
   { key: 'overview', label: '运维概览' },
   { key: 'audit', label: '操作审计' },
+  { key: 'search', label: '网络搜索' },
 ]
 
 const tab = ref<OpsTab>('background')
@@ -332,7 +483,8 @@ function switchTab(key: OpsTab) {
 function reloadActive() {
   if (tab.value === 'background') void loadEvents()
   else if (tab.value === 'overview') void loadOverview()
-  else void loadAudit()
+  else if (tab.value === 'audit') void loadAudit()
+  else loadSearchTab()
 }
 
 watch(tab, reloadActive)
@@ -615,6 +767,293 @@ async function loadAudit() {
   }
 }
 
+
+/* ---------- 网络搜索（系统级配置，管理员） ---------- */
+
+const SEARCH_PROVIDER_LABELS: Record<string, string> = { searxng: 'SearXNG', tavily: 'Tavily', brave: 'Brave' }
+const SEARCH_SOURCE_LABELS: Record<string, string> = { system: '系统设置', env: '环境变量', none: '未配置' }
+const SEARCH_DEFAULT_TIMEOUT = 15
+
+const searchConfig = ref<SearchConfig | null>(null)
+const searchLoading = ref(false)
+const searchError = ref('')
+const searchSaving = ref(false)
+const searchResetting = ref(false)
+const searchTesting = ref(false)
+const searchFormError = ref('')
+const searchTestResult = ref<SearchConfigTestResult | null>(null)
+const searchForm = reactive({
+  provider: '',
+  base_url: '',
+  api_key: '',
+  clear_api_key: false,
+  timeout_seconds: SEARCH_DEFAULT_TIMEOUT,
+  allow_private: false,
+  test_query: '',
+})
+let searchSeq = 0
+
+const opsSites = ref<OpsIntranetSite[]>([])
+const opsSitesLoading = ref(false)
+const opsSitesError = ref('')
+let opsSitesSeq = 0
+
+function searchProviderLabel(provider: any): string {
+  const key = String(provider ?? '').trim().toLowerCase()
+  return SEARCH_PROVIDER_LABELS[key] || ''
+}
+
+function searchSourceLabel(src: any): string {
+  const key = String(src ?? '').trim().toLowerCase()
+  return SEARCH_SOURCE_LABELS[key] || '未配置'
+}
+
+function normalizeSearchConfig(raw: any): SearchConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const src = raw.source && typeof raw.source === 'object' ? raw.source : {}
+  const providerKey = String(raw.provider ?? '').trim().toLowerCase()
+  const timeout = Number(raw.timeout_seconds)
+  return {
+    provider: SEARCH_PROVIDER_LABELS[providerKey] ? providerKey : '',
+    base_url: String(raw.base_url ?? ''),
+    timeout_seconds: Number.isFinite(timeout) && timeout > 0 ? timeout : SEARCH_DEFAULT_TIMEOUT,
+    allow_private: !!raw.allow_private,
+    api_key_set: !!raw.api_key_set,
+    enabled: !!raw.enabled,
+    tools: Array.isArray(raw.tools) ? raw.tools.map((t: any) => String(t ?? '').trim()).filter(Boolean) : [],
+    source: {
+      provider: String(src.provider ?? 'none'),
+      base_url: String(src.base_url ?? 'none'),
+      api_key: String(src.api_key ?? 'none'),
+      allow_private: String(src.allow_private ?? 'none'),
+    },
+    intranet_sites_count: Number(raw.intranet_sites_count) || 0,
+    message: raw.message == null ? '' : String(raw.message),
+  }
+}
+
+/** 用后端返回的配置回填表单（API Key 永不回显，每次清空输入） */
+function applySearchForm(cfg: SearchConfig) {
+  searchForm.provider = cfg.provider
+  searchForm.base_url = cfg.base_url
+  searchForm.api_key = ''
+  searchForm.clear_api_key = false
+  searchForm.timeout_seconds = cfg.timeout_seconds
+  searchForm.allow_private = cfg.allow_private
+}
+
+const searchEffectiveProvider = computed(() => {
+  const cfg = searchConfig.value
+  if (!cfg || !cfg.provider) return '未配置'
+  return searchProviderLabel(cfg.provider) || String(cfg.provider)
+})
+
+const searchSourceText = computed(() => {
+  const cfg = searchConfig.value
+  if (!cfg) return '未配置'
+  const entries: Array<[string, string]> = [
+    ['provider', cfg.source.provider],
+    ['base_url', cfg.source.base_url],
+    ['api_key', cfg.source.api_key],
+    ['allow_private', cfg.source.allow_private],
+  ]
+  const labels = entries.map(([, v]) => searchSourceLabel(v))
+  if (labels.every((l) => l === '未配置')) return '未配置'
+  if (new Set(labels).size === 1) return labels[0]
+  return entries.map(([k, v]) => k + '：' + searchSourceLabel(v)).join(' · ')
+})
+
+const searchToolsText = computed(() => {
+  const tools = searchConfig.value?.tools || []
+  return tools.length ? tools.join('、') : '—'
+})
+
+async function loadSearchConfig() {
+  const seq = ++searchSeq
+  searchLoading.value = true
+  searchError.value = ''
+  try {
+    const res = await getOpsSearchConfig()
+    if (seq !== searchSeq) return
+    const cfg = normalizeSearchConfig(res)
+    searchConfig.value = cfg
+    if (cfg) applySearchForm(cfg)
+  } catch (e) {
+    if (seq !== searchSeq) return
+    searchError.value = friendlyError(e)
+  } finally {
+    if (seq === searchSeq) searchLoading.value = false
+  }
+}
+
+async function loadOpsIntranetSites() {
+  const seq = ++opsSitesSeq
+  opsSitesLoading.value = true
+  opsSitesError.value = ''
+  try {
+    const list = await listOpsIntranetSites()
+    if (seq !== opsSitesSeq) return
+    opsSites.value = Array.isArray(list) ? list : []
+  } catch (e) {
+    if (seq !== opsSitesSeq) return
+    opsSitesError.value = friendlyError(e)
+  } finally {
+    if (seq === opsSitesSeq) opsSitesLoading.value = false
+  }
+}
+
+function loadSearchTab() {
+  void loadSearchConfig()
+  void loadOpsIntranetSites()
+}
+
+function reloadSearchTab() {
+  searchFormError.value = ''
+  loadSearchTab()
+}
+
+function validateSearchForm(): string {
+  if (searchForm.provider === 'searxng') {
+    const url = searchForm.base_url.trim()
+    if (!url) return '使用 SearXNG 时需要填写 Base URL。'
+    if (!/^https?:\/\//i.test(url)) return 'Base URL 需以 http:// 或 https:// 开头。'
+  }
+  if (searchForm.api_key && searchForm.clear_api_key) {
+    return '不能同时填写新的 API Key 并勾选「清除已保存的 Key」。'
+  }
+  const timeout = Number(searchForm.timeout_seconds)
+  if (!Number.isFinite(timeout) || timeout < 1 || timeout > 120 || !Number.isInteger(timeout)) {
+    return '超时时间需为 1–120 之间的整数（秒）。'
+  }
+  return ''
+}
+
+/**
+ * 保存请求体：
+ * - provider 始终发送（'' 表示不启用）；
+ * - base_url 始终发送：SearXNG 为填写的地址，其余 provider 发送空串以清掉旧的 SearXNG 地址；
+ * - api_key 仅在填写时发送；留空且勾选 clear_api_key 时发送 clear_api_key: true；均无则不改动已保存的 Key。
+ */
+function buildSearchPayload(): SearchConfigPayload {
+  const provider = searchForm.provider
+  const payload: SearchConfigPayload = {
+    provider,
+    base_url: provider === 'searxng' ? searchForm.base_url.trim() : '',
+    timeout_seconds: Math.round(Number(searchForm.timeout_seconds)),
+    allow_private: !!searchForm.allow_private,
+  }
+  if (searchForm.api_key) payload.api_key = searchForm.api_key
+  else if (searchForm.clear_api_key) payload.clear_api_key = true
+  return payload
+}
+
+async function saveSearchConfig() {
+  searchFormError.value = ''
+  searchTestResult.value = null
+  const msg = validateSearchForm()
+  if (msg) {
+    searchFormError.value = msg
+    return
+  }
+  const payload = buildSearchPayload()
+  searchSaving.value = true
+  try {
+    const res = await updateOpsSearchConfig(payload)
+    const cfg = normalizeSearchConfig(res)
+    if (cfg) {
+      searchConfig.value = cfg
+      applySearchForm(cfg)
+    }
+    ElMessage.success('网络搜索配置已保存')
+    // 保存后刷新状态与内网站点列表
+    await Promise.all([loadSearchConfig(), loadOpsIntranetSites()])
+  } catch (e) {
+    searchFormError.value = friendlyError(e)
+  } finally {
+    searchSaving.value = false
+  }
+}
+async function resetSearchConfig() {
+  searchFormError.value = ''
+  searchTestResult.value = null
+  try {
+    await ElMessageBox.confirm('确定清除运维平台保存的系统级网络搜索配置？清除后将回退到环境变量（如有）。', '清除系统配置', {
+      type: 'warning',
+      confirmButtonText: '清除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  searchResetting.value = true
+  try {
+    const res = await deleteOpsSearchConfig()
+    const cfg = normalizeSearchConfig(res)
+    if (cfg) {
+      searchConfig.value = cfg
+      applySearchForm(cfg)
+    }
+    ElMessage.success('已清除系统配置，回退到环境变量')
+    await Promise.all([loadSearchConfig(), loadOpsIntranetSites()])
+  } catch (e) {
+    searchFormError.value = friendlyError(e)
+  } finally {
+    searchResetting.value = false
+  }
+}
+
+/**
+ * 测试搜索：传递当前表单值（未保存），空值不发送以回退到后端当前生效配置。
+ * 返回 ok / message 与搜索样例（页面最多展示前 3 条标题与 URL）。
+ */
+async function runSearchTest() {
+  searchFormError.value = ''
+  searchTestResult.value = null
+  if (searchForm.provider === 'searxng') {
+    const url = searchForm.base_url.trim()
+    if (!url) {
+      searchFormError.value = '请先填写 SearXNG Base URL 再测试搜索。'
+      return
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      searchFormError.value = 'Base URL 需以 http:// 或 https:// 开头。'
+      return
+    }
+  }
+  const payload: SearchConfigTestPayload = {}
+  if (searchForm.provider) payload.provider = searchForm.provider
+  if (searchForm.provider === 'searxng') payload.base_url = searchForm.base_url.trim()
+  if (searchForm.api_key) payload.api_key = searchForm.api_key
+  const q = searchForm.test_query.trim()
+  if (q) payload.query = q
+  searchTesting.value = true
+  try {
+    searchTestResult.value = await testOpsSearchConfig(payload)
+  } catch (e) {
+    searchFormError.value = friendlyError(e)
+  } finally {
+    searchTesting.value = false
+  }
+}
+
+function opsSiteKindLabel(kind: any): string {
+  return String(kind ?? '').trim().toLowerCase() === 'web' ? '网页' : 'MediaWiki'
+}
+
+function opsSiteAuthSummary(site: OpsIntranetSite): string {
+  const summary = String(site.auth_summary ?? '').trim()
+  if (summary) return summary
+  const t = String(site.auth_type ?? '').trim().toLowerCase()
+  if (t === 'header') return 'Header'
+  if (t === 'cookie') return 'Cookie'
+  if (t === 'basic') return '账号密码'
+  return '无需鉴权'
+}
+
+function opsSiteOwner(site: OpsIntranetSite): string {
+  const parts = [String(site.owner_name ?? '').trim(), String(site.owner_email ?? '').trim()].filter(Boolean)
+  return parts.length ? parts.join(' / ') : '—'
+}
 onMounted(() => {
   void loadEvents()
 })
@@ -694,5 +1133,54 @@ onBeforeUnmount(() => {
 }
 .ops-count-bad {
   color: #b0322c;
+}
+.ops-search-note {
+  margin: 8px 0 10px;
+  line-height: 1.6;
+}
+.ops-h3 {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  color: #22344e;
+}
+.ops-search-options {
+  margin-top: 8px;
+}
+.ops-search-options .muted {
+  line-height: 1.5;
+}
+.ops-key-badge {
+  margin-left: 6px;
+}
+.ops-search-query {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.ops-search-result {
+  margin-top: 8px;
+  border: 1px solid #e2e9f4;
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: #f9fbff;
+}
+.ok-text {
+  color: #0b7a58;
+}
+.error-text {
+  color: #b0322c;
+}
+.ops-search-samples {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  font-size: 12px;
+  color: #33475f;
+}
+.ops-search-samples li {
+  margin: 4px 0;
+  word-break: break-word;
+}
+.ops-sample-url {
+  margin-left: 6px;
+  word-break: break-all;
 }
 </style>

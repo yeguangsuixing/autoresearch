@@ -1291,6 +1291,70 @@ export interface AdminAuditLog {
   created_at: string
 }
 
+/* ---------- 运维平台：网络搜索系统配置（/ops/search-config，管理员） ---------- */
+
+/** 配置来源：system = 运维平台系统设置；env = 环境变量；none = 未配置 */
+export type SearchConfigSource = 'system' | 'env' | 'none'
+
+/** 各配置项的实际来源（系统设置优先于环境变量） */
+export interface SearchConfigSourceMap {
+  provider: SearchConfigSource | string
+  base_url: SearchConfigSource | string
+  api_key: SearchConfigSource | string
+  allow_private: SearchConfigSource | string
+}
+
+/** GET / PUT / DELETE /ops/search-config 响应（不含 api_key 明文） */
+export interface SearchConfig {
+  /** 搜索引擎：''（不启用）/ searxng / tavily / brave */
+  provider: '' | 'searxng' | 'tavily' | 'brave' | string
+  base_url: string
+  timeout_seconds: number
+  allow_private: boolean
+  /** 系统设置（或环境变量）中是否已保存 API Key；明文永不返回 */
+  api_key_set: boolean
+  enabled: boolean
+  /** 当前生效并会注入 Agent 的工具名，如 web_search / web_fetch / intranet_search */
+  tools: string[]
+  source: SearchConfigSourceMap
+  /** 各用户已配置的内网站点数量 */
+  intranet_sites_count: number
+  message?: string
+}
+
+/** 测试搜索返回的样例条目（最多展示前 3 条） */
+export interface SearchConfigTestSample {
+  title: string
+  url: string
+}
+
+/** POST /ops/search-config/test 响应 */
+export interface SearchConfigTestResult {
+  ok: boolean
+  message: string
+  sample?: SearchConfigTestSample[]
+}
+
+/** GET /ops/search-config/intranet-sites 条目（只读，运维查看，不含任何凭据） */
+export interface OpsIntranetSite {
+  id: number | string
+  name: string
+  base_url: string
+  kind: 'mediawiki' | 'web' | string
+  auth_type: 'none' | 'header' | 'cookie' | 'basic' | string
+  /** 后端给出的鉴权摘要（只含类型与凭据名称，不含值） */
+  auth_summary: string
+  enabled: boolean
+  owner_name: string
+  owner_email: string
+  created_at?: string | null
+}
+
+/** GET /ops/search-config/intranet-sites 响应 */
+export interface OpsIntranetSiteListResult {
+  sites: OpsIntranetSite[]
+}
+
 /* ---------- 协调者子 Agent（GET /goals/{goal_id}/subagents） ---------- */
 
 /** 子 Agent 运行模式：wait=等待结果返回；background=后台运行 */

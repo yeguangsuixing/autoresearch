@@ -155,7 +155,7 @@
         <p class="web-search-desc" data-testid="web-search-intranet-note">
           配置了内网站点时，`intranet_search` 会注入 Agent<template v-if="webToolsIntranetCount">（当前已配置 {{ webToolsIntranetCount }} 个内网站点）</template>；内网站点在「MCP 接入」页签的「内网站点 / 内网 Wiki」中配置。
         </p>
-        <small class="muted">由部署环境变量统一配置，此处只读。</small>
+        <small class="muted" data-testid="web-search-source-note">搜索引擎由运维平台 → 网络搜索统一配置；内网站点与您的账号凭据在本页下方维护。</small>
       </section>
     </div>
 
