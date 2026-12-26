@@ -7,27 +7,67 @@ honours HTTP_PROXY / HTTPS_PROXY from the environment by default.
 """
 
 import json
+import random
 import re
 import time
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
 DEFAULT_TIMEOUT = 45.0
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+# 单次退避等待上限与上游 Retry-After 的封顶（秒）
+MAX_BACKOFF_SECONDS = 30.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def parse_retry_after(value) -> float | None:
+    """解析 Retry-After 响应头（秒数或 HTTP 日期），返回需要等待的秒数；无法解析返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(text)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        return max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def retry_delay_seconds(attempt: int, base: float, *, retry_after: float | None = None,
+                        cap: float = MAX_BACKOFF_SECONDS) -> float:
+    """指数退避 + 抖动（0~25%）。
+
+    attempt 从 0 开始：base、2×base、4×base… 封顶 cap；上游返回 Retry-After 时至少等待
+    其要求的秒数（封顶 MAX_RETRY_AFTER_SECONDS）。base 为 0 且无 Retry-After 时返回 0。
+    """
+    delay = max(0.0, float(base or 0.0)) * (2 ** max(0, int(attempt)))
+    delay = min(delay, max(0.0, float(cap)))
+    if retry_after is not None and retry_after > 0:
+        delay = max(delay, min(float(retry_after), MAX_RETRY_AFTER_SECONDS))
+    if delay <= 0:
+        return 0.0
+    return delay + random.uniform(0.0, delay * 0.25)
 
 
 class LLMError(Exception):
     """Raised when the upstream model service fails or returns an unusable body."""
 
     def __init__(self, message: str, *, status: int | None = None, retryable: bool = False,
-                 details: dict | None = None):
+                 details: dict | None = None, retry_after: float | None = None):
         super().__init__(message)
         self.message = message
         self.status = status
         self.retryable = retryable
+        self.retry_after = retry_after
         # 保留完整失败现场（请求体、响应状态/头/体、每次重试记录等），供事故日志分析；不包含 API Key。
         self.details: dict = dict(details or {})
 
@@ -376,6 +416,8 @@ class LLMClient:
         extra_body: dict | None = None,
         transport: httpx.BaseTransport | None = None,
         http_client: httpx.Client | None = None,
+        fallback_models: list[str] | None = None,
+        max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
     ):
         self.base_url = (base_url or "").strip()
         self.api_key = api_key or ""
@@ -383,9 +425,41 @@ class LLMClient:
         self.timeout = float(timeout or DEFAULT_TIMEOUT)
         self.max_retries = max(0, int(max_retries))
         self.backoff_seconds = max(0.0, float(backoff_seconds))
+        self.max_backoff_seconds = max(0.0, float(max_backoff_seconds))
         self.extra_body = dict(extra_body or {})
         self.transport = transport
         self.http_client = http_client
+        # 备用模型（同一端点与 API Key）：主模型重试耗尽仍失败时按顺序降级尝试
+        self.fallback_models = self._normalize_models(self.model, fallback_models)
+
+    @staticmethod
+    def _normalize_models(primary: str, fallbacks) -> list[str]:
+        out: list[str] = []
+        for item in [primary, *(fallbacks or [])]:
+            name = str(item or "").strip()
+            if name and name not in out:
+                out.append(name)
+        return out
+
+    def model_candidates(self) -> list[str]:
+        return list(self.fallback_models or ([self.model] if self.model else []))
+
+    def _delay(self, attempt: int, error: "LLMError | None") -> float:
+        retry_after = getattr(error, "retry_after", None) if error is not None else None
+        if not self.backoff_seconds and not retry_after:
+            return 0.0
+        return retry_delay_seconds(attempt, self.backoff_seconds, retry_after=retry_after,
+                                   cap=self.max_backoff_seconds)
+
+    def _should_fallback(self, cand_idx: int, candidates: list[str], error: "LLMError | None") -> bool:
+        """是否应降级到下一个备用模型：仅对可重试错误（429/5xx/超时/空回复等）降级，上下文超限不降级。"""
+        if error is None or cand_idx + 1 >= len(candidates):
+            return False
+        if not error.retryable:
+            return False
+        if is_context_length_error(error):
+            return False
+        return True
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -422,14 +496,22 @@ class LLMClient:
         if self.extra_body:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
+        candidates = self.model_candidates() or [self.model]
         last_error: LLMError | None = None
         attempts: list[dict] = []
-        for attempt in range(self.max_retries + 1):
-            attempt_no = attempt + 1
+        attempt_total = 0
+        cand_idx = 0
+        attempt = 0
+        while True:
+            candidate = candidates[cand_idx]
+            payload["model"] = candidate
+            attempt_total += 1
+            attempt_no = attempt_total
             attempt_started_at = _utc_iso()
             started_at = time.perf_counter()
             _emit_observer(observer, "attempt_start", {
-                "attempt": attempt_no, "url": url, "headers": redact_headers(self._headers()),
+                "attempt": attempt_no, "model": candidate, "url": url,
+                "headers": redact_headers(self._headers()),
                 "payload": payload, "stream": False,
             })
             try:
@@ -449,7 +531,7 @@ class LLMClient:
             else:
                 if resp.status_code < 400:
                     try:
-                        parsed = self._parse(resp)
+                        parsed = self._parse(resp, candidate)
                     except LLMError as exc:
                         last_error = exc
                         try:
@@ -461,36 +543,52 @@ class LLMClient:
                             pass
                     else:
                         _emit_observer(observer, "attempt_end", {
-                            "attempt": attempt_no, "ok": True, "response": parsed,
+                            "attempt": attempt_no, "model": candidate, "ok": True, "response": parsed,
                             "duration_ms": int((time.perf_counter() - started_at) * 1000),
                         })
                         return parsed
                 else:
+                    retry_after = parse_retry_after(resp.headers.get("retry-after"))
                     last_error = LLMError(
                         f"HTTP {resp.status_code}：{_error_text(resp)}",
                         status=resp.status_code,
                         retryable=resp.status_code in RETRYABLE_STATUS,
-                        details={"kind": "http_error", "response": _response_snapshot(resp), "url": url},
+                        retry_after=retry_after,
+                        details={"kind": "http_error", "response": _response_snapshot(resp), "url": url,
+                                 "retry_after": retry_after},
                     )
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             attempts.append(_attempt_summary(attempt_no, attempt_started_at, duration_ms, last_error))
             _emit_observer(observer, "attempt_error", {
-                "attempt": attempt_no, "ok": False, "error": last_error.message,
+                "attempt": attempt_no, "model": candidate, "ok": False, "error": last_error.message,
                 "status": getattr(last_error, "status", None),
                 "retryable": bool(getattr(last_error, "retryable", False)),
                 "partial": False,
                 "duration_ms": duration_ms,
             })
             if attempt < self.max_retries and last_error.retryable:
-                if self.backoff_seconds:
-                    time.sleep(self.backoff_seconds * (attempt + 1))
+                delay = self._delay(attempt, last_error)
+                if delay:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            if self._should_fallback(cand_idx, candidates, last_error):
+                cand_idx += 1
+                attempt = 0
+                _emit_observer(observer, "fallback", {
+                    "attempt": attempt_total, "from": candidate, "to": candidates[cand_idx],
+                    "status": getattr(last_error, "status", None), "error": last_error.message,
+                })
                 continue
             break
         assert last_error is not None
         details = dict(last_error.details or {})
         details.setdefault("kind", "error")
+        details["model"] = candidates[cand_idx]
+        if cand_idx > 0:
+            details["models_tried"] = candidates[: cand_idx + 1]
         details["request"] = _request_details(
-            self.base_url, self.model, url, payload, stream=False, headers=self._headers(),
+            self.base_url, candidates[cand_idx], url, payload, stream=False, headers=self._headers(),
         )
         details["attempts"] = attempts
         if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
@@ -498,7 +596,8 @@ class LLMClient:
         last_error.details = details
         raise last_error
 
-    def _yield_json_completion(self, data):
+    def _yield_json_completion(self, data, model: str | None = None):
+        active_model = model or self.model
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             raise LLMError(
@@ -529,7 +628,7 @@ class LLMClient:
             raise empty_content_error(
                 choices[0].get("finish_reason"),
                 details={
-                    "kind": "empty_content", "model": str(data.get("model") or self.model),
+                    "kind": "empty_content", "model": str(data.get("model") or active_model),
                     "finish_reason": choices[0].get("finish_reason"), "usage": data.get("usage") or {},
                     "response_json": data,
                 },
@@ -542,11 +641,12 @@ class LLMClient:
             "content": text,
             "tool_calls": tool_calls,
             "reasoning": reasoning,
-            "model": str(data.get("model") or self.model),
+            "model": str(data.get("model") or active_model),
             "finish_reason": choices[0].get("finish_reason"),
         }
 
-    def _consume_stream(self, resp: httpx.Response):
+    def _consume_stream(self, resp: httpx.Response, model: str | None = None):
+        active_model = model or self.model
         """解析一次流式响应：逐段产出 ("text", delta)，最后产出 ("done", 汇总)。
 
         兼容 SSE（text/event-stream）与部分中转站忽略 stream=true 直接返回 JSON 的情况。
@@ -562,7 +662,9 @@ class LLMClient:
                 f"HTTP {resp.status_code}：{_error_text(resp)}",
                 status=resp.status_code,
                 retryable=resp.status_code in RETRYABLE_STATUS,
-                details={"kind": "http_error", "response": _response_snapshot(resp)},
+                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                details={"kind": "http_error", "response": _response_snapshot(resp),
+                         "retry_after": parse_retry_after(resp.headers.get("retry-after"))},
             )
         ctype = (resp.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
@@ -573,12 +675,12 @@ class LLMClient:
                     "响应不是合法 JSON：" + (resp.text or "")[:120],
                     details={"kind": "invalid_json", "response": _response_snapshot(resp)},
                 )
-            yield from self._yield_json_completion(data)
+            yield from self._yield_json_completion(data, active_model)
             return
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         calls: dict[int, dict] = {}
-        model = self.model
+        model = active_model
         finish_reason = None
         usage: dict = {}
         saw_data = False
@@ -657,7 +759,7 @@ class LLMClient:
             except Exception:
                 data = None
             if isinstance(data, dict) and data.get("choices"):
-                yield from self._yield_json_completion(data)
+                yield from self._yield_json_completion(data, active_model)
                 return
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
@@ -701,7 +803,7 @@ class LLMClient:
             ctx = client.stream("POST", url, json=payload, headers=headers)
         try:
             with ctx as resp:
-                yield from self._consume_stream(resp)
+                yield from self._consume_stream(resp, payload.get("model"))
         finally:
             if client is not None:
                 client.close()
@@ -719,7 +821,7 @@ class LLMClient:
         """流式调用（支持 function calling）。
 
         逐段产出 ("text", delta)；结束时产出 ("done", {"content", "tool_calls", "model", "finish_reason"})；
-        失败抛出 LLMError（只对尚未输出任何文本且可重试的错误重试）。
+        失败抛出 LLMError（只对尚未输出任何文本且可重试的错误重试；重试耗尽后按配置降级备用模型）。
         """
         payload: dict = {
             "model": self.model,
@@ -736,22 +838,31 @@ class LLMClient:
         if self.extra_body:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
+        candidates = self.model_candidates() or [self.model]
+        max_attempts = len(candidates) * (self.max_retries + 1)
         last_error: LLMError | None = None
         attempts: list[dict] = []
         # Count only requests actually made after the first empty completion.
         first_empty: int | None = None
-        for attempt in range(self.max_retries + 1):
-            attempt_no = attempt + 1
+        attempt_total = 0
+        cand_idx = 0
+        attempt = 0
+        while True:
+            candidate = candidates[cand_idx]
+            payload["model"] = candidate
+            attempt_total += 1
+            attempt_no = attempt_total
+            attempt_index = attempt_total - 1
             attempt_started_at = _utc_iso()
             started_at = time.perf_counter()
             if first_empty is not None and on_empty_retry:
-                on_empty_retry("start", attempt - first_empty, self.max_retries - first_empty, "")
+                on_empty_retry("start", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
             started = False
             stream_headers = self._headers()
             stream_headers["Accept"] = "text/event-stream"
             _emit_observer(observer, "attempt_start", {
-                "attempt": attempt_no, "url": url, "headers": redact_headers(stream_headers),
-                "payload": payload, "stream": True,
+                "attempt": attempt_no, "model": candidate, "url": url,
+                "headers": redact_headers(stream_headers), "payload": payload, "stream": True,
             })
             try:
                 for kind, data in self._stream_once(url, payload):
@@ -766,9 +877,9 @@ class LLMClient:
                             yield "text", data
                     elif kind == "done":
                         if first_empty is not None and on_empty_retry:
-                            on_empty_retry("success", attempt - first_empty, self.max_retries - first_empty, "")
+                            on_empty_retry("success", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
                         _emit_observer(observer, "attempt_end", {
-                            "attempt": attempt_no, "ok": True, "response": data,
+                            "attempt": attempt_no, "model": candidate, "ok": True, "response": data,
                             "duration_ms": int((time.perf_counter() - started_at) * 1000),
                         })
                         yield "done", data
@@ -796,39 +907,55 @@ class LLMClient:
                 attempt_no, attempt_started_at, duration_ms, last_error, partial=bool(started),
             ))
             _emit_observer(observer, "attempt_error", {
-                "attempt": attempt_no, "ok": False, "error": last_error.message,
+                "attempt": attempt_no, "model": candidate, "ok": False, "error": last_error.message,
                 "status": getattr(last_error, "status", None),
                 "retryable": bool(getattr(last_error, "retryable", False)),
                 "partial": bool(started),
                 "duration_ms": duration_ms,
             })
-            stop = started or attempt >= self.max_retries or not last_error.retryable
+            retry_same = (not started) and attempt < self.max_retries and last_error.retryable
+            fallback = (not started) and not retry_same and self._should_fallback(cand_idx, candidates, last_error)
+            stop = started or not (retry_same or fallback)
             empty = isinstance(last_error, EmptyContentError)
             if empty and first_empty is None:
-                first_empty = attempt
+                first_empty = attempt_index
             if first_empty is not None and on_empty_retry:
-                count = attempt - first_empty
+                count = attempt_index - first_empty
                 outcome = "empty" if empty else "error"
                 terminal = ""
                 if stop:
                     if count == 0:
                         terminal = "skipped"
-                    elif attempt >= self.max_retries and last_error.retryable and not started:
+                    elif attempt_index >= max_attempts - 1 and last_error.retryable and not started:
                         terminal = "exhausted"
                     else:
                         terminal = "stopped"
-                on_empty_retry(outcome, count, self.max_retries - first_empty, terminal)
+                on_empty_retry(outcome, count, (max_attempts - 1) - first_empty, terminal)
             if stop:
                 break
-            if self.backoff_seconds:
-                time.sleep(self.backoff_seconds * (attempt + 1))
+            if retry_same:
+                delay = self._delay(attempt, last_error)
+                if delay:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            # 降级到下一个备用模型
+            cand_idx += 1
+            attempt = 0
+            _emit_observer(observer, "fallback", {
+                "attempt": attempt_total, "from": candidate, "to": candidates[cand_idx],
+                "status": getattr(last_error, "status", None), "error": last_error.message,
+            })
         assert last_error is not None
         details = dict(last_error.details or {})
         details.setdefault("kind", "error")
+        details["model"] = candidates[cand_idx]
+        if cand_idx > 0:
+            details["models_tried"] = candidates[: cand_idx + 1]
         stream_accept = dict(self._headers())
         stream_accept["Accept"] = "text/event-stream"
         details["request"] = _request_details(
-            self.base_url, self.model, url, payload, stream=True, headers=stream_accept,
+            self.base_url, candidates[cand_idx], url, payload, stream=True, headers=stream_accept,
         )
         details["attempts"] = attempts
         if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
@@ -836,7 +963,8 @@ class LLMClient:
         last_error.details = details
         raise last_error
 
-    def _parse(self, resp: httpx.Response) -> dict:
+    def _parse(self, resp: httpx.Response, model: str | None = None) -> dict:
+        active_model = model or self.model
         try:
             data = resp.json()
         except Exception:
@@ -863,7 +991,7 @@ class LLMClient:
             raise empty_content_error(
                 choices[0].get("finish_reason"),
                 details={
-                    "kind": "empty_content", "model": str(data.get("model") or self.model),
+                    "kind": "empty_content", "model": str(data.get("model") or active_model),
                     "finish_reason": choices[0].get("finish_reason"),
                     "usage": data.get("usage") or {}, "response": _response_snapshot(resp),
                 },
@@ -871,7 +999,7 @@ class LLMClient:
         return {
             "content": text,
             "reasoning": delta_reasoning(message),
-            "model": str(data.get("model") or self.model),
+            "model": str(data.get("model") or active_model),
             "usage": data.get("usage") or {},
             "finish_reason": choices[0].get("finish_reason"),
         }

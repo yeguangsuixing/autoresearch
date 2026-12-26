@@ -250,7 +250,8 @@ def _llm_prompt_proposal(db: Session, user, settings, transport, evidence: dict)
         if agent_svc.missing_config_detail(cfg, opts):
             return None
         base_url, model, api_key = agent_svc.resolve_credentials(db, user, settings)
-        client = agent_svc.make_client(settings, base_url, api_key, model, transport=transport)
+        client = agent_svc.make_client(settings, base_url, api_key, model, transport=transport,
+                                        fallback_models=opts.get("fallback_models"))
         system = (
             "你是 AutoResearch 平台的自进化优化器。根据最近的质量信号，提出一条可以追加到"
             "“协调者系统提示词”末尾的补充规则，用于减少用户纠偏/对话失败。"
@@ -409,7 +410,8 @@ def replay_proposal(db: Session, user, proposal_id: int, settings, transport=Non
     if missing:
         raise HTTPException(status_code=409, detail=missing)
     base_url, model, api_key = agent_svc.resolve_credentials(db, user, settings)
-    client = agent_svc.make_client(settings, base_url, api_key, model, transport=transport)
+    client = agent_svc.make_client(settings, base_url, api_key, model, transport=transport,
+                                        fallback_models=opts.get("fallback_models"))
     limit = max(1, min(20, _int(limit or getattr(settings, "evolution_max_replay_cases", 8)) or 8))
     samples = _replay_samples(db, user, limit)
     results: list[dict] = []

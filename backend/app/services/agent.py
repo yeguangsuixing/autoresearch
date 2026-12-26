@@ -864,6 +864,7 @@ def make_client(
     *,
     timeout: float | None = None,
     max_retries: int | None = None,
+    fallback_models: list[str] | None = None,
 ) -> LLMClient:
     return LLMClient(
         base_url,
@@ -873,12 +874,15 @@ def make_client(
         max_retries=settings.llm_max_retries if max_retries is None else max_retries,
         backoff_seconds=settings.llm_retry_backoff_seconds,
         transport=transport,
+        fallback_models=fallback_models or None,
     )
 
 
 DEFAULT_OPTIONS = {
     # 摘要/压缩专用模型：None 表示沿用主模型
     "compact_model": None,
+    # 备用模型列表：主模型重试耗尽后按顺序降级，空列表表示不降级
+    "fallback_models": [],
     "compact_ratio": 0.8,
     "compact_keep_messages": 8,
     "temperature": 0.4,
@@ -896,10 +900,29 @@ def agent_roles_enabled(settings) -> bool:
     return bool(settings is not None and getattr(settings, "llm_agents_enabled", True))
 
 
+def parse_fallback_models(value, *, primary: str | None = None, limit: int = 5) -> list[str]:
+    """解析备用模型列表（逗号 / 中文逗号 / 分号 / 换行分隔），去重并排除主模型，最多 limit 个。"""
+    if isinstance(value, (list, tuple)):
+        parts = [str(v or "") for v in value]
+    else:
+        parts = re.split(r"[,，;；\n]+", str(value or ""))
+    out: list[str] = []
+    primary_name = str(primary or "").strip()
+    for part in parts:
+        name = part.strip()
+        if not name or name == primary_name or name in out:
+            continue
+        out.append(name[:160])
+        if len(out) >= limit:
+            break
+    return out
+
+
 def option_defaults(settings) -> dict:
     return {
         "context_tokens": None,
         "compact_model": DEFAULT_OPTIONS["compact_model"],
+        "fallback_models": list(DEFAULT_OPTIONS["fallback_models"]),
         "compact_ratio": DEFAULT_OPTIONS["compact_ratio"],
         "compact_keep_messages": DEFAULT_OPTIONS["compact_keep_messages"],
         "temperature": DEFAULT_OPTIONS["temperature"],
@@ -920,6 +943,9 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
         opts["context_tokens"] = int(cfg.context_tokens)
     compact_model = str(getattr(cfg, "compact_model", "") or "").strip()
     opts["compact_model"] = compact_model or None
+    opts["fallback_models"] = parse_fallback_models(
+        getattr(cfg, "fallback_models", None), primary=str(getattr(cfg, "model", "") or ""),
+    )
     if cfg.compact_ratio is not None:
         opts["compact_ratio"] = float(cfg.compact_ratio)
     if cfg.compact_keep_messages is not None:
@@ -974,6 +1000,7 @@ def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, tim
         backoff_seconds=settings.llm_retry_backoff_seconds,
         extra_body=_thinking_extra(cfg),
         transport=transport,
+        fallback_models=opts.get("fallback_models") or None,
     )
 
 
@@ -3085,6 +3112,10 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         return llm
     model = str(compact_model or "").strip() or llm.model
     extra = _disable_thinking_body(getattr(llm, "extra_body", {}))
+    # 压缩模型失败时可降级：优先回到主模型，其次主模型配置的备用模型
+    fallback = list(getattr(llm, "fallback_models", None) or [])
+    if model != llm.model:
+        fallback = [llm.model, *fallback]
     return LLMClient(
         llm.base_url, llm.api_key, model,
         timeout=llm.timeout,
@@ -3093,6 +3124,7 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         extra_body=extra,
         transport=getattr(llm, "transport", None),
         http_client=getattr(llm, "http_client", None),
+        fallback_models=fallback or None,
     )
 
 

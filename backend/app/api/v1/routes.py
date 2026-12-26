@@ -184,6 +184,8 @@ class AgentConfigBody(BaseModel):
     context_tokens: int | None = None
     # 摘要/压缩专用模型（不填保持原值；空字符串表示清空，回退主模型）
     compact_model: str | None = None
+    # 备用模型（逗号分隔；不填保持原值；空字符串表示清空，不降级）
+    fallback_models: str | None = None
     # 可选调用参数（不填时用默认值，保存后回显）
     compact_ratio: float | None = None
     compact_keep_messages: int | None = None
@@ -623,6 +625,7 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
     opts = agent_svc.resolve_options(cfg, request.app.state.settings)
     option_fields = {
         "compact_model": opts.get("compact_model"),
+        "fallback_models": ", ".join(opts.get("fallback_models") or []),
         "compact_ratio": opts["compact_ratio"],
         "compact_keep_messages": opts["compact_keep_messages"],
         "temperature": opts["temperature"],
@@ -691,6 +694,12 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         if len(compact_model) > 200:
             raise HTTPException(status_code=422, detail="摘要模型名称不能超过 200 个字符")
         compact_model = compact_model or None
+    fallback_raw: str | None = None
+    if body.fallback_models is not None:
+        fallback_raw = body.fallback_models
+        for part in str(fallback_raw).replace("，", ",").replace(";", ",").replace("；", ",").replace("\n", ",").split(","):
+            if len(part.strip()) > 160:
+                raise HTTPException(status_code=422, detail="备用模型名称不能超过 160 个字符")
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
     if cfg is None and not key_value:
@@ -728,6 +737,9 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         cfg.workspace_root = workspace_root
     if body.compact_model is not None:
         cfg.compact_model = compact_model
+    if body.fallback_models is not None:
+        parsed_fallbacks = agent_svc.parse_fallback_models(fallback_raw, primary=cfg.model)
+        cfg.fallback_models = ", ".join(parsed_fallbacks) or None
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
     prompts.get_templates(db, user.id)

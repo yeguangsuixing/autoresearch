@@ -47,6 +47,18 @@
           <small class="muted">用于上下文压缩与历史摘要，留空则沿用主模型</small>
         </label>
         <label>
+          备用模型（可选）
+          <input
+            id="opt-fallback-models"
+            v-model="form.fallback_models"
+            data-testid="opt-fallback-models"
+            type="text"
+            maxlength="600"
+            placeholder="逗号分隔，例如 qwen-plus, deepseek-chat"
+          />
+          <small class="muted">主模型遇到 429 / 5xx 等失败并重试耗尽后，按顺序降级到这些模型（同一端点与 API Key，最多 5 个）</small>
+        </label>
+        <label>
           API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
           <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，请填写服务商控制台生成的密钥'" autocomplete="new-password" />
         </label>
@@ -606,6 +618,7 @@ const DEFAULTS = {
   thinking_mode: 'default',
   max_tool_rounds: 0,
   compact_model: '',
+  fallback_models: '',
 }
 const form = reactive({
   base_url: '',
@@ -670,6 +683,7 @@ function apply(data: any) {
   form.base_url = data.base_url || ''
   form.model = data.model || ''
   form.compact_model = data.compact_model || ''
+  form.fallback_models = data.fallback_models || ''
   form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
   form.context_tokens = data.context_tokens ?? null
@@ -758,6 +772,16 @@ async function saveConfig() {
     error.value = '摘要模型名称不能超过 200 个字符。'
     return
   }
+  const fallbackModels = Array.from(new Set(
+    String(form.fallback_models ?? '')
+      .split(/[,，;；\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ))
+  if (fallbackModels.some((m) => m.length > 160)) {
+    error.value = '备用模型名称不能超过 160 个字符。'
+    return
+  }
   if (!settings.data?.has_api_key && !form.api_key) {
     error.value = '首次配置需要填写 API Key。'
     return
@@ -780,6 +804,7 @@ async function saveConfig() {
       thinking_mode: form.thinking_mode,
       max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
       compact_model: compactModel ? compactModel : null,
+      fallback_models: fallbackModels.length ? fallbackModels.join(', ') : null,
     })
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')

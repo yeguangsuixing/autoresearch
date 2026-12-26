@@ -49,6 +49,8 @@ class AgentConfig(Base):
     model = Column(String(160), nullable=False)
     # 摘要/压缩专用模型（可空）：为空时沿用主模型 model；同一端点与 API Key
     compact_model = Column(String(200), nullable=True)
+    # 备用模型（逗号分隔，可空）：主模型 429/5xx 等重试耗尽后按顺序降级；同一端点与 API Key
+    fallback_models = Column(String(600), nullable=True)
     api_key_enc = Column(Text, nullable=False)
     system_prompt = Column(Text, nullable=False)
     # 模型上下文窗口（tokens，由用户在配置界面填写，不用隐藏默认值）与调用参数

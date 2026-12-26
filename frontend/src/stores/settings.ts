@@ -31,6 +31,8 @@ export interface AgentConfigState {
   max_tool_rounds?: number
   /** 摘要模型（可选）：用于上下文压缩与历史摘要，null 表示沿用主模型 */
   compact_model?: string | null
+  /** 备用模型（可选）：逗号分隔，主模型重试耗尽后按顺序降级 */
+  fallback_models?: string | null
 }
 
 export interface AgentConfigPayload {
@@ -50,6 +52,8 @@ export interface AgentConfigPayload {
   max_tool_rounds?: number
   /** 摘要模型（可选）：null 表示沿用主模型 */
   compact_model?: string | null
+  /** 备用模型（可选）：逗号分隔，空字符串表示清空 */
+  fallback_models?: string | null
 }
 
 export const useSettingsStore = defineStore('settings', () => {

@@ -186,6 +186,59 @@ describe('AgentSettings 摘要模型', () => {
   })
 })
 
+describe('AgentSettings 备用模型', () => {
+  it('输入框带说明、placeholder 与 600 字符上限', async () => {
+    const wrapper = await mountReady()
+    const input = wrapper.find('[data-testid="opt-fallback-models"]')
+    expect(input.exists()).toBe(true)
+    expect(input.attributes('placeholder')).toBe('逗号分隔，例如 qwen-plus, deepseek-chat')
+    expect(input.attributes('maxlength')).toBe('600')
+    expect(wrapper.text()).toContain('主模型遇到 429 / 5xx 等失败并重试耗尽后')
+  })
+
+  it('加载时回填后端返回的 fallback_models', async () => {
+    const wrapper = await mountReady(state({ fallback_models: 'qwen-plus, deepseek-chat' }))
+    const input = wrapper.find('[data-testid="opt-fallback-models"]')
+    expect((input.element as HTMLInputElement).value).toBe('qwen-plus, deepseek-chat')
+  })
+
+  it('fallback_models 缺失时回填空串', async () => {
+    const cfg = state()
+    delete (cfg as any).fallback_models
+    const wrapper = await mountReady(cfg)
+    const input = wrapper.find('[data-testid="opt-fallback-models"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+  })
+
+  it('保存空值（含纯空白）时发送 null', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-fallback-models"]').setValue('  ,  ')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/me/agent-config', expect.objectContaining({ fallback_models: null }))
+  })
+
+  it('多个模型按中英文逗号拆分、去空白并规范化保存', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-fallback-models"]').setValue(' qwen-plus ，deepseek-chat; qwen-plus ')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(
+      '/me/agent-config',
+      expect.objectContaining({ fallback_models: 'qwen-plus, deepseek-chat' }),
+    )
+  })
+
+  it('单个模型名超过 160 字符时阻止保存并提示', async () => {
+    const wrapper = await mountReady()
+    await wrapper.find('[data-testid="opt-fallback-models"]').setValue('m'.repeat(161))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="settings-error"]').text()).toContain('备用模型名称不能超过 160 个字符')
+  })
+})
+
 describe('AgentSettings 压缩默认值', () => {
   it('默认自动压缩触发比例为 0.80（与后端 DEFAULT_OPTIONS 一致）', async () => {
     const cfg = state()
