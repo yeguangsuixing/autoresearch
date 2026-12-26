@@ -878,7 +878,7 @@ def _clip_chars(text: str, limit: int) -> str:
 
 
 def compact_hypotheses_text(db, goal) -> str:
-    """协调者/总监上下文用的紧凑假设账本（≤1500 字）。
+    """协调者/模型训练专家上下文用的紧凑假设账本（≤1500 字）。
 
     open/testing 全列；已结论的只列最近 10 条；另列最近若干已证伪 statement 摘要，避免重复提出。
     """

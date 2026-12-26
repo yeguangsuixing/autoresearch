@@ -48,7 +48,7 @@ def test_goal_validation_and_start_requires_agent(client, h_admin1):
     assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
     assert client.post(f"/api/v1/goals/{g['id']}/pause", headers=h_admin1).status_code == 409
     assert client.post(f"/api/v1/goals/{g['id']}/resume", headers=h_admin1).status_code == 409
-    configure_agent(client, h_admin1, templates=["A0", "A1", "A2", "派发模板-自定义", "对话模板-自定义"])
+    configure_agent(client, h_admin1, templates=["A0", "A1", "派发模板-自定义", "对话模板-自定义"])
     r = _start(client, h_admin1, g["id"])
     assert r.status_code == 200
     body = r.json()

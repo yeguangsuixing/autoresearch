@@ -75,7 +75,7 @@ function llmRequest(overrides: Record<string, any> = {}): any {
     prompt_segments: [
       { key: 'system_prompt', label: '系统提示词', source: 'system_prompt', text: '你是项目模型训练专家。', empty: false },
     ],
-    response_body: { content: '总监回答', finish_reason: 'stop', model: 'gpt-test' },
+    response_body: { content: '模型训练专家回答', finish_reason: 'stop', model: 'gpt-test' },
     error: '',
     duration_ms: 600,
     created_at: '2026-12-25 10:00:00',
@@ -178,7 +178,7 @@ describe('DirectorChatPanel 消息 LLM 请求查看', () => {
 
   it('点击助手消息信息图标以 messageId 调用接口并打开弹窗展示请求', async () => {
     vi.mocked(getDirectorLlmRequests).mockResolvedValue({
-      requests: [llmRequest({ message_id: 2, response_body: { content: '总监回答' } })],
+      requests: [llmRequest({ message_id: 2, response_body: { content: '模型训练专家回答' } })],
       turn_id: 1,
       message_id: 2,
       active: false,
@@ -192,12 +192,12 @@ describe('DirectorChatPanel 消息 LLM 请求查看', () => {
     expect(getDirectorLlmRequests).toHaveBeenCalledTimes(1)
     expect(getDirectorLlmRequests).toHaveBeenCalledWith(7, { messageId: 2 })
     expect(wrapper.find('[data-testid="llm-request-dialog"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="dialog-title"]').text()).toContain('研究总监 · 查看 LLM 请求')
+    expect(wrapper.find('[data-testid="dialog-title"]').text()).toContain('模型训练专家 · 查看 LLM 请求')
     expect(wrapper.find('[data-testid="llm-request-card-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="llm-request-headers-0"]').text()).toContain('Bearer ***')
     expect(wrapper.find('[data-testid="llm-request-body-0"]').text()).toContain('gpt-test')
     expect(wrapper.find('[data-testid="llm-request-segment-0-0"]').text()).toContain('系统提示词')
-    expect(wrapper.find('[data-testid="llm-request-response-content-0"]').text()).toBe('总监回答')
+    expect(wrapper.find('[data-testid="llm-request-response-content-0"]').text()).toBe('模型训练专家回答')
     // 已落库消息无实时提示、不再轮询
     expect(wrapper.find('[data-testid="llm-request-live-hint"]').exists()).toBe(false)
     vi.advanceTimersByTime(3000)

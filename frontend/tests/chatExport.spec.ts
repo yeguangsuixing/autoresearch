@@ -389,10 +389,10 @@ function mountPanel(projectId = 7, extra: Record<string, any> = {}) {
   })
 }
 
-describe('研究总监对话导出（DirectorChatPanel）', () => {
+describe('模型训练专家对话导出（DirectorChatPanel）', () => {
   it('成功：调用 exportDirectorChat(projectId)、下载并提示，保留消息', async () => {
     vi.mocked(api.get).mockResolvedValue(directorHistory())
-    vi.mocked(exportDirectorChat).mockResolvedValue(exportResult({ filename: 'project-7-director-chat.md', content: '# 总监对话' }))
+    vi.mocked(exportDirectorChat).mockResolvedValue(exportResult({ filename: 'project-7-director-chat.md', content: '# 模型训练专家对话' }))
     const wrapper = mountPanel(7)
     await flushPromises()
 
@@ -408,7 +408,7 @@ describe('研究总监对话导出（DirectorChatPanel）', () => {
     expect(exportDirectorChat).toHaveBeenCalledWith(7)
     expect(clickedDownload).toEqual(['project-7-director-chat.md'])
     const blob = createObjectURLSpy.mock.calls[0][0] as Blob
-    expect(await readBlob(blob)).toBe('# 总监对话')
+    expect(await readBlob(blob)).toBe('# 模型训练专家对话')
     expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:chat-export-1')
     expect(ElMessage.success).toHaveBeenCalledWith('已导出对话')
     expect(wrapper.find('[data-testid="director-chat-export-error"]').exists()).toBe(false)

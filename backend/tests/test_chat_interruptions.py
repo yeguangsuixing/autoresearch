@@ -1,7 +1,7 @@
 """对话停止 / 撤回排队消息测试。
 
-覆盖：草稿 / 总监 / 实验 Agent 的停止（空闲幂等、进行中停止、ChatTurn=stopped / SSE stopped 事件、
-非 owner 拒绝），草稿 / 协调者 / 总监 / 实验 Agent 的排队消息撤回（成功、已消费 409、不存在 404、
+覆盖：草稿 / 模型训练专家 / 实验 Agent 的停止（空闲幂等、进行中停止、ChatTurn=stopped / SSE stopped 事件、
+非 owner 拒绝），草稿 / 协调者 / 模型训练专家 / 实验 Agent 的排队消息撤回（成功、已消费 409、不存在 404、
 撤回后不再出现在后续 drain / 上下文中），以及实验 Agent 既有 agent-messages/{seq}/cancel 回归。
 """
 
@@ -210,10 +210,10 @@ def test_draft_stop_preserves_queued_message_without_continuing(client, h_admin1
     assert not any(e.get("type") == "user_message" and e.get("content") == "排队补充" for e in _events_of(rt))
 
 
-# ---------------------------------------------------------------- 3) 总监停止
+# ---------------------------------------------------------------- 3) 模型训练专家停止
 def test_director_stop_idle_and_permissions(client, h_admin1, h_member1, h_admin2, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监停止项目")
+    p = create_project(client, h_admin1, name="模型训练专家停止项目")
     pid = p["id"]
     url = f"/api/v1/projects/{pid}/director-chat/stop"
     assert client.post(url, headers=h_admin1, json={}).json()["active"] is False
@@ -226,7 +226,7 @@ def test_director_stop_idle_and_permissions(client, h_admin1, h_member1, h_admin
 
 def test_director_stop_active_turn_marks_stopped(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监停止进行中项目")
+    p = create_project(client, h_admin1, name="模型训练专家停止进行中项目")
     pid = p["id"]
     gate, release = threading.Event(), threading.Event()
 
@@ -541,10 +541,10 @@ def test_coordinator_queue_cancel_removes_from_queue_and_context(client, h_admin
         rt.finish()
 
 
-# ---------------------------------------------------------------- 7) 排队消息撤回：总监
+# ---------------------------------------------------------------- 7) 排队消息撤回：模型训练专家
 def test_director_queue_cancel_removes_message_and_409_404(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监撤回项目")
+    p = create_project(client, h_admin1, name="模型训练专家撤回项目")
     pid = p["id"]
     key = ("director", pid)
     rt = _register_rt(key)

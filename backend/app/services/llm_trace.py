@@ -797,7 +797,7 @@ def build_experiment_agent_compaction_segments(
     return segments
 
 
-# ---------- 项目研究总监（project director）对话 ----------
+# ---------- 项目模型训练专家（project director）对话 ----------
 DIRECTOR_CONTEXT_SECTIONS = [
     ("project", "项目信息", "项目", "项目名称"),
     ("research_task", "研究任务", "研究任务", "项目的研究任务描述"),
@@ -820,14 +820,14 @@ def build_director_prompt_segments(
     *, messages: list[dict], system_text: str, ctx: dict | None, tools=None, history=None,
     compaction_summary: str = "", initial_count: int | None = None,
 ) -> list[dict]:
-    """构造项目研究总监（模型训练专家）本轮提示词各部分的来源说明。
+    """构造项目模型训练专家本轮提示词各部分的来源说明。
 
-    - ``system_prompt``：个人 Agent 系统规则 + 研究总监角色规则。
+    - ``system_prompt``：个人 Agent 系统规则 + 模型训练专家角色规则。
     - ``context``：项目级状态快照（项目信息、全部目标详情/摘要/停滞统计、当前查看目标、最新研究战略等）。
     - ``compaction_summary``：滚动压缩摘要（较早对话被折叠后的摘要消息，未压缩时为空）。
     - ``history``：本轮之前保留的历史对话消息（见请求体 messages）。
     - ``user_message``：用户在界面输入的本轮消息。
-    - ``tools``：研究总监可调用的工具定义清单。
+    - ``tools``：模型训练专家可调用的工具定义清单。
     - ``tool_results``：本轮工具循环追加的工具返回（第 2 轮起才出现）。
     """
     ctx = ctx if isinstance(ctx, dict) else {}
@@ -836,7 +836,7 @@ def build_director_prompt_segments(
     segments.append(_segment(
         "system_prompt", "System Prompt（系统提示词）", "system_prompt", 0,
         _clip_text(system_text) if system_text.strip() else EMPTY_SEGMENT_TEXT,
-        not system_text.strip(), "来自个人 Agent 设置的系统规则与项目研究总监角色说明",
+        not system_text.strip(), "来自个人 Agent 设置的系统规则与项目模型训练专家角色说明",
     ))
 
     for key, label, src_key, note in DIRECTOR_CONTEXT_SECTIONS:

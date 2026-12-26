@@ -142,7 +142,7 @@
           <span :class="['tag', webTools.enabled ? 'run' : 'idle']" data-testid="web-search-badge">{{ webToolsBadge }}</span>
         </div>
         <p v-if="webTools.enabled" class="web-search-desc" data-testid="web-search-desc">
-          {{ webToolsToolsText }} 已注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent；搜索结果属于外部数据。
+          {{ webToolsToolsText }} 已注入项目草稿对话、协调者对话、模型训练专家对话、实验工作区 Agent；搜索结果属于外部数据。
         </p>
         <p v-else class="web-search-desc" data-testid="web-search-desc">{{ webToolsMessage }}</p>
         <p class="web-search-desc" data-testid="web-search-intranet-note">
@@ -177,7 +177,7 @@
         </details>
       </section>
       <div class="between prompt-footnote">
-        <small>五套模板分别用于：新建项目、修改项目、新建目标、协调者派发实验、协调者对话。</small>
+        <small>四套模板分别用于：新建项目、修改项目、协调者派发实验、协调者对话。</small>
         <button type="button" class="link small" @click="tab = 'config'">← 返回 Agent 配置</button>
       </div>
     </div>
@@ -188,7 +188,7 @@
           <button type="button" class="small primary" data-testid="mcp-add" @click="openMcpDialog(null)">添加 MCP 服务器</button>
         </div>
         <small class="muted" data-testid="mcp-intro">
-          MCP 工具会自动注入项目草稿对话、协调者对话、研究总监对话、实验工作区 Agent；工具输出视为外部数据；凭据只保存不显示。
+          MCP 工具会自动注入项目草稿对话、协调者对话、模型训练专家对话、实验工作区 Agent；工具输出视为外部数据；凭据只保存不显示。
         </small>
       </section>
       <div v-if="mcpLoading" class="empty" data-testid="mcp-loading">加载中…</div>
@@ -545,8 +545,8 @@ const form = reactive({
   ...DEFAULTS,
 })
 const roles = ref<string[]>([])
-const templates = ref<string[]>(['', '', '', '', ''])
-const defaults = ref<string[]>(['', '', '', '', ''])
+const templates = ref<string[]>(['', '', '', ''])
+const defaults = ref<string[]>(['', '', '', ''])
 const selectedRole = ref(0)
 const previewText = ref('')
 const notice = ref('')
@@ -613,8 +613,8 @@ function apply(data: any) {
   form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
   form.max_tool_rounds = data.max_tool_rounds ?? DEFAULTS.max_tool_rounds
   roles.value = data.roles || []
-  templates.value = [...(data.templates || ['', '', '', '', ''])]
-  defaults.value = [...(data.defaults || ['', '', '', '', ''])]
+  templates.value = [...(data.templates || ['', '', '', ''])]
+  defaults.value = [...(data.defaults || ['', '', '', ''])]
   detectPreset(form.base_url)
 }
 

@@ -95,7 +95,7 @@ node scripts/test-version-policy.js
   - 后端在 `ask_user` 产生待回答问题时广播 `chat.question` / `goal.chat` SSE 事件，正在运行的桌面端可立即刷新，不必等 30 秒轮询。
 - **托盘与角标**：托盘提示实时显示「N 个待回答 · M 条未读 · K 个对话生成中」；非 Windows 平台同时设置 Dock/任务栏数字角标（`app.setBadgeCount`）。
 - **后台不掉线**：主窗口设置 `backgroundThrottling: false`，最小化/隐藏到托盘时仍保持 SSE 连接、通知与待回答轮询；切到后台时前端还会主动刷新一次未读与待回答。首次关闭窗口隐藏到托盘时提示一次「仍在后台运行」。
-- **对话生成中阻止睡眠**：草稿对话、目标协调者对话、项目总监对话生成期间向主进程上报 `setRunning`，主进程用 `powerSaveBlocker('prevent-app-suspension')` 阻止系统进入睡眠，全部结束后自动恢复。
+- **对话生成中阻止睡眠**：草稿对话、目标协调者对话、模型训练专家对话生成期间向主进程上报 `setRunning`，主进程用 `powerSaveBlocker('prevent-app-suspension')` 阻止系统进入睡眠，全部结束后自动恢复。
 - **全局快捷键**：`Ctrl+Shift+O`（macOS 为 `Cmd+Shift+O`）在任意应用中呼出/隐藏 Orbit 主窗口。
 - **窗口菜单**：「窗口」菜单提供「关闭窗口时最小化到托盘」与「开机自动启动」开关（开机自启在打包后的安装版生效）；窗口缩放比例会记忆到配置。
 - **首次隐藏提示**：首次点关闭隐藏到托盘时发一条静默系统通知，说明应用仍在后台运行。
@@ -154,15 +154,16 @@ node_modules\electron\dist\electron.exe . --smoke
 5. **旧服务器兼容**：服务器未返回 `desktop` 字段时按「仅比较 build」处理；`build` 为 `unknown`（未构建前端）时不触发提示。
 6. **手动检查**：菜单「文件 → 检查更新」、托盘菜单「检查更新」可立即重新拉取策略。
 
-服务端策略通过环境变量（或 `.env`）配置：
+服务端策略通过环境变量（或 `.env`）配置（更新源目录固定为仓库根下的 `desktop-updates/`）：
 
 ```powershell
-ORBIT_DESKTOP_LATEST_VERSION=0.2.0
-ORBIT_DESKTOP_MIN_VERSION=0.2.0
-ORBIT_DESKTOP_DOWNLOAD_URL=https://orbit.example.com/desktop/Orbit-Setup-0.2.0.exe
+ORBIT_DESKTOP_UPDATE_DIR=<仓库根>/desktop-updates
+# 可选覆盖项（默认都从更新目录 latest.yml 自动推导）
+# ORBIT_DESKTOP_MIN_VERSION=0.2.0
+# ORBIT_DESKTOP_DOWNLOAD_URL=https://orbit.example.com/desktop/Orbit-Setup-0.5.0.exe
 ```
 
-发版流程：构建并发布新版桌面端后，把安装包上传到 `ORBIT_DESKTOP_DOWNLOAD_URL`，并更新 `LATEST_VERSION`（如有不兼容 API 变更再提高到 `MIN_VERSION`）；服务端其余升级不需要改动桌面端策略。`0.1.0` 及更早版本没有版本握手逻辑，需要手动升级一次到带握手的版本，之后即可享受自动提示与界面回退。
+发版流程：`npm run dist:win` 打包，再执行 `npm run publish-release-dir` 把新安装包写入仓库 `desktop-updates/`（自动生成 `latest.yml` 并按「最近 5 个小版本 / 最多 3 个大版本」清理旧包），随后提交并推送仓库即可；服务端 `git pull` 后重启即在固定路径拿到更新源，不需要手工拷贝安装包或维护最新版本号。如遇不兼容 API 变更，再把 `ORBIT_DESKTOP_MIN_VERSION` 提高。`0.1.0` 及更早版本没有版本握手逻辑，需要手动升级一次到带握手的版本，之后即可享受自动提示与界面回退。
 
 ## 实验监控置顶小窗
 
@@ -235,7 +236,7 @@ node_modules\electron\dist\electron.exe . --smoke
 - **Windows**：NSIS x64 安装包；未配置代码签名证书时 SmartScreen 会提示，正式分发前应在 `build.win` 配置证书（`certificateFile`/`certificatePassword` 或 `sign` 钩子），并给自动更新源使用 HTTPS。
 - **macOS**：`npm run dist:mac` 构建 dmg；分发前需要 Apple Developer ID 签名与公证（`notarize`），令牌安全存储走 Keychain（safeStorage），托盘/全局快捷键行为与 Windows 一致（菜单栏图标、dock 角标）。
 - **Linux**：`npm run dist:linux` 构建 AppImage/deb；托盘图标依赖桌面环境（`tray.getBounds` 不可用时快捷面板自动贴右下角），令牌安全存储回退为 `basic_text`（建议本地登录密钥环）；AppImage 需要 `--no-sandbox` 或 SUID 沙箱配置。
-- 更新源与服务端托管保持跨平台一致；发布新版本后运行 `npm run gen-update-feed` 并替换服务端更新目录即可（最新版本号与下载地址自动从 `latest.yml` 推导）。
+- 更新源与服务端托管保持跨平台一致；Windows 安装包发布到仓库 `desktop-updates/`（Git LFS），macOS/Linux 安装包同样放在该目录（`.gitattributes` 已覆盖 dmg/AppImage/deb/zip）；最新版本号与下载地址自动从 `latest.yml` 推导。
 
 ## 静默自动下载与安装
 
@@ -249,17 +250,31 @@ node_modules\electron\dist\electron.exe . --smoke
   - 关闭该开关时：退出应用（托盘退出 / 菜单退出 / 快捷键退出）时自动静默安装（`autoInstallOnAppQuit` + 退出入口调用 `quitAndInstall`），也可点击横幅/通知/托盘面板上的「立即重启安装」。
 - **状态展示**：前端横幅显示下载进度/已下载待重启并提供「立即重启安装」按钮；托盘菜单显示「正在下载更新 x%…」或「重启并安装 x.y.z」，退出项变为「退出并安装 x.y.z」；托盘快捷面板顶部显示更新横幅与「重启安装」按钮；窗口「帮助 → 检查桌面端更新」可手动检查并弹出结果。
 - **打包配置**：`desktop/resources/app-update.yml` 作为占位配置（`provider: generic, url: ''`）随 `extraResources` 打进安装包 `resources/app-update.yml`，实际更新源运行时由 `setFeedURL` 覆盖；`npm run dist:win` 打包后自动执行 `scripts/write-app-update.js` 补写解包目录的 `app-update.yml`。
-- **生成更新源目录**：`npm run gen-update-feed -- --src "release/Orbit Setup 0.4.0.exe" --out release/desktop-updates` 会生成 `latest.yml`（version / files[].url / sha512 / size / path / releaseDate），并复制安装包与 `.blockmap`。把整个目录放到服务端 `ORBIT_DESKTOP_UPDATE_DIR` 指向的位置（或任意静态服务器）即可。
+- **更新源目录固定在仓库 `desktop-updates/`**：安装包本体（`.exe`，约 122 MB，用 Git LFS 跟踪）和 `.blockmap` 随仓库提交，`latest.yml` 是仓库里的普通文本文件。服务端只需配置 `ORBIT_DESKTOP_UPDATE_DIR=<仓库>/desktop-updates`，部署时 `git pull` 即同步新版本，无需手工拷贝安装包。
+- **保留策略**：`npm run publish-release-dir` 发布会自动清理旧版本，**最多保留最近 5 个小版本（版本总数 ≤ 5），且最多保留最近 3 个大版本**（例如 4.x / 3.x / 2.x 各版本保留，1.x 全部清理）。`latest.yml` 始终指向当前发布的最新版本；`ORBIT_DESKTOP_LATEST_VERSION` 不再需要手工配置。发布时若待发布版本低于目录中已有最新版本会中止，避免误发旧版本。
 
 服务端示例配置：
 
 ```powershell
-ORBIT_DESKTOP_UPDATE_DIR=E:\projects\autoresearch\desktop-updates
-# 可选：仅当未配置更新目录或目录里没有 latest.yml 时才需要手工指定
-# ORBIT_DESKTOP_LATEST_VERSION=0.5.0
+# Windows
+set ORBIT_DESKTOP_UPDATE_DIR=E:\projects\autoresearch\desktop-updates
+# Linux（部署目录为仓库根）
+export ORBIT_DESKTOP_UPDATE_DIR=/opt/autoresearch/desktop-updates
 ```
 
-发版流程：`npm run dist:win` → `npm run gen-update-feed` → 将 `release/desktop-updates/` 复制到服务端更新目录（`latest.yml` 即最新版本与安装包地址的来源）；已安装 0.4.0+ 的桌面端会在下次检查时自动后台下载并在空闲/退出时静默安装，无需用户操作。
+发版流程：
+
+```powershell
+cd desktop
+# 1. 发布新版本号并打包（package.json 的 version 或 --config.extraMetadata.version 更新版本号）
+npm run dist:win
+# 2. 把 release/ 下的最新安装包发布到仓库 desktop-updates/（自动生成 latest.yml 并按保留策略清理旧版本）
+npm run publish-release-dir -- --src "release/Orbit Setup 0.6.0.exe"
+# 3. 提交并推送安装包与 latest.yml（首次会通过 Git LFS 上传大文件）
+git add desktop-updates && git commit -m "发布桌面端 0.6.0" && git push
+```
+
+部署服务器 `git pull` 后重启后端即可（更新源目录路径不变）；已安装 0.4.0+ 的桌面端会在下次检查时自动后台下载并在空闲/退出时静默安装，无需用户操作。服务端需能访问 GitHub（或通过其他方式同步仓库），`git pull` 才能拿到 LFS 安装包。
 
 自动更新冒烟（本地静态更新源 + 打包后的 `Orbit.exe`）：
 

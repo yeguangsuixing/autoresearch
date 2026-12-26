@@ -282,7 +282,7 @@ def test_draft_export_and_history_include_attachment_filename(client, h_admin1):
     assert "diagram.png" in r.json()["content"]
 
 
-# ---------------------------------------------------------------- 4) 协调者 / 总监：图片附件
+# ---------------------------------------------------------------- 4) 协调者 / 模型训练专家：图片附件
 def test_coordinator_message_with_image_attachment(client, h_admin1, app):
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="协调附件项目")
@@ -319,7 +319,7 @@ def test_coordinator_message_with_image_attachment(client, h_admin1, app):
 
 def test_director_message_with_image_attachment(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监附件项目")
+    p = create_project(client, h_admin1, name="模型训练专家附件项目")
     pid = p["id"]
     up = _upload_ok(client, h_admin1, "curve.png")
     captured = []

@@ -118,7 +118,7 @@ def test_summary_endpoints_empty_shape(app, client, h_admin1):
 
 
 def test_director_summary_after_save(app, client, h_admin1):
-    p = create_project(client, h_admin1, name="总监摘要项目")
+    p = create_project(client, h_admin1, name="模型训练专家摘要项目")
     pid = p["id"]
     ids = _seed_director(app, pid, 2)
     summary = "第一行摘要\n第二行：已完成准备，下一步派发实验。"
@@ -138,7 +138,7 @@ def test_director_summary_after_save(app, client, h_admin1):
     assert len(data["updated_at"]) == 19 and data["updated_at"][4] == "-" and data["updated_at"][10] == " "
 
     # updated_at 与其它 DTO 一致：库内 naive UTC -> 东八区本地时间字符串
-    p2 = create_project(client, h_admin1, name="总监摘要本地时间项目")
+    p2 = create_project(client, h_admin1, name="模型训练专家摘要本地时间项目")
     pid2 = p2["id"]
     with app.state.session_factory() as db:
         project = db.get(Project, pid2)
@@ -206,7 +206,7 @@ def test_summary_scopes_are_independent(app, client, h_admin1):
     _save(app, firm_id=_firm_of_project(app, pid), scope_type="coordinator", scope_id=pid,
           summary="错配的协调摘要", covered_id=101, model="m-coord")
     _save(app, firm_id=_firm_of_goal(app, gid), scope_type="director", scope_id=gid,
-          summary="错配的总监摘要", covered_id=202, model="m-dir")
+          summary="错配的模型训练专家摘要", covered_id=202, model="m-dir")
     assert client.get(f"/api/v1/goals/{gid}/coordinator/summary", headers=h_admin1).json() == _empty_shape()
     assert client.get(f"/api/v1/projects/{pid}/director-chat/summary", headers=h_admin1).json() == _empty_shape()
 
@@ -214,11 +214,11 @@ def test_summary_scopes_are_independent(app, client, h_admin1):
     _save(app, firm_id=_firm_of_goal(app, gid), scope_type="coordinator", scope_id=gid,
           summary="协调者自己的摘要", covered_id=303, model="m1")
     _save(app, firm_id=_firm_of_project(app, pid), scope_type="director", scope_id=pid,
-          summary="总监自己的摘要", covered_id=404, model="m2")
+          summary="模型训练专家自己的摘要", covered_id=404, model="m2")
     coord = client.get(f"/api/v1/goals/{gid}/coordinator/summary", headers=h_admin1).json()
     direct = client.get(f"/api/v1/projects/{pid}/director-chat/summary", headers=h_admin1).json()
     assert coord["summary"] == "协调者自己的摘要" and coord["covered_id"] == 303 and coord["model"] == "m1"
-    assert direct["summary"] == "总监自己的摘要" and direct["covered_id"] == 404 and direct["model"] == "m2"
+    assert direct["summary"] == "模型训练专家自己的摘要" and direct["covered_id"] == 404 and direct["model"] == "m2"
 
 
 def test_summary_permissions_and_not_found(app, client, h_admin1, h_admin2, h_member1):

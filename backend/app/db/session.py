@@ -88,6 +88,7 @@ def init_schema(engine):
         _add_missing_columns(engine)
     _add_missing_indexes(engine)
     _backfill_version_metric_names(engine)
+    _migrate_prompt_template_roles(engine)
 
 
 def _add_missing_indexes(engine) -> None:
@@ -173,3 +174,28 @@ def _backfill_version_metric_names(engine) -> None:
             ))
     except Exception:  # noqa: BLE001  旧库/无表时忽略，启动不应失败
         pass
+
+
+def _migrate_prompt_template_roles(engine) -> None:
+    """场景模板角色编号迁移：删掉从未被使用的「新建目标」后，旧编号
+    0 新建项目 / 1 修改项目 / 2 新建目标 / 3 派发 / 4 协调者对话
+    改为 0 新建项目 / 1 修改项目 / 2 派发 / 3 协调者对话（旧 2 号行删除）。
+    仅当旧布局仍在（存在 role=4 行）时才迁移，避免二次启动把新 2 号（派发）误删。
+    """
+    from sqlalchemy import inspect, text
+
+    try:
+        if "prompt_templates" not in set(inspect(engine).get_table_names()):
+            return
+        with engine.begin() as conn:
+            has_old_4 = conn.execute(
+                text("SELECT COUNT(*) FROM prompt_templates WHERE role = 4")
+            ).scalar()
+            if not has_old_4:
+                return  # 已是新布局（0/1/2/3，无 4 号行），无需迁移
+            conn.execute(text("DELETE FROM prompt_templates WHERE role = 2"))
+            conn.execute(text("UPDATE prompt_templates SET role = 9 WHERE role = 3"))
+            conn.execute(text("UPDATE prompt_templates SET role = 3 WHERE role = 4"))
+            conn.execute(text("UPDATE prompt_templates SET role = 2 WHERE role = 9"))
+    except Exception:  # noqa: BLE001  旧库/无表时忽略，启动不应失败
+        log.warning("migrate prompt_template roles failed", exc_info=True)

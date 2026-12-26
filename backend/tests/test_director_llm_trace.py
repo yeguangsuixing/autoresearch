@@ -1,4 +1,4 @@
-"""项目研究总监（模型训练专家）对话的 LLM 请求日志、提示词出处与编辑重发测试。"""
+"""项目模型训练专家对话的 LLM 请求日志、提示词出处与编辑重发测试。"""
 
 import json
 import time
@@ -109,7 +109,7 @@ def _add_strategy(app, project, goal_ids, *, summary="目标战略摘要"):
         db.commit()
 
 
-def _one_turn(client, h_admin1, app, name="总监日志项目", reply="第一轮答复", goal_id=None):
+def _one_turn(client, h_admin1, app, name="模型训练专家日志项目", reply="第一轮答复", goal_id=None):
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name=name)
     pid = p["id"]
@@ -132,7 +132,7 @@ def _one_turn(client, h_admin1, app, name="总监日志项目", reply="第一轮
 # ---------------------------------------------------------------- 1) 提示词出处
 def test_build_director_prompt_segments_basic():
     ctx = {
-        "项目": "总监项目", "研究任务": "优化图像分类准确率", "领域": "图像分类",
+        "项目": "模型训练专家项目", "研究任务": "优化图像分类准确率", "领域": "图像分类",
         "可选方向": ["学习率", "数据增强"], "项目档案": ["任务：图像分类"], "目标数": 1,
         "目标": [{"目标ID": 1, "名称": "目标A"}], "上一版战略摘要": None,
         "目标摘要": [{"名称": "目标A"}], "目标停滞统计": {"1": {"停滞": False}},
@@ -154,7 +154,7 @@ def test_build_director_prompt_segments_basic():
     for key, _label, src_key, _note in llm_trace.DIRECTOR_CONTEXT_SECTIONS:
         assert key in by_key, key
         assert by_key[key]["source"] == "context" and by_key[key]["message_index"] == 1
-    assert by_key["project"]["label"] == "项目信息" and "总监项目" in by_key["project"]["text"]
+    assert by_key["project"]["label"] == "项目信息" and "模型训练专家项目" in by_key["project"]["text"]
     assert by_key["current_goal"]["empty"] is True and by_key["current_goal"]["text"] == "（空）"
     assert by_key["latest_strategy"]["empty"] is True
     assert by_key["prev_strategy_digest"]["empty"] is True
@@ -171,7 +171,7 @@ def test_build_director_prompt_segments_basic():
 def test_build_director_prompt_segments_filled_other_and_truncate():
     long_task = "长" * 5000
     ctx = {
-        "项目": "总监项目", "研究任务": long_task, "目标": [], "当前查看目标": {"名称": "目标A"},
+        "项目": "模型训练专家项目", "研究任务": long_task, "目标": [], "当前查看目标": {"名称": "目标A"},
         "最新研究战略": {"版本": 2}, "自定义字段": {"值": "额外"}, "上一版战略摘要": "",
     }
     history = [{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "旧回答"}]
@@ -218,7 +218,7 @@ def test_build_director_prompt_segments_tool_results_round_two():
 # ---------------------------------------------------------------- 2) 流式对话日志
 def test_director_stream_logs_single_round(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监单轮项目")
+    p = create_project(client, h_admin1, name="模型训练专家单轮项目")
     pid = p["id"]
     calls = []
 
@@ -258,7 +258,7 @@ def test_director_stream_logs_single_round(client, h_admin1, app):
     assert segs["current_goal"]["empty"] is True and segs["latest_strategy"]["empty"] is True
     assert segs["compaction_summary"]["empty"] is True
     assert segs["history"]["empty"] is True
-    assert segs["project"]["empty"] is False and "总监单轮项目" in segs["project"]["text"]
+    assert segs["project"]["empty"] is False and "模型训练专家单轮项目" in segs["project"]["text"]
     assert segs["goals"]["empty"] is True  # 该项目尚无目标
     assert segs["user_message"]["text"] == "当前方向如何？"
     assert segs["tools"]["empty"] is False
@@ -275,7 +275,7 @@ def test_director_stream_logs_single_round(client, h_admin1, app):
 
 def test_director_logs_context_with_current_goal_and_strategy(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监目标上下文项目")
+    p = create_project(client, h_admin1, name="模型训练专家目标上下文项目")
     pid = p["id"]
     g = create_goal(client, h_admin1, pid, name="目标甲", target=[99.0, None, None], concurrency=1)
     _add_strategy(app, p, [g["id"]])
@@ -297,7 +297,7 @@ def test_director_logs_context_with_current_goal_and_strategy(client, h_admin1, 
 
 def test_director_multi_round_logs_round_numbers_and_tool_results(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监多轮项目")
+    p = create_project(client, h_admin1, name="模型训练专家多轮项目")
     pid = p["id"]
     calls = []
 
@@ -329,7 +329,7 @@ def test_director_multi_round_logs_round_numbers_and_tool_results(client, h_admi
 
 def test_director_retry_logs_attempts(client, h_admin1, app):
     configure_agent(client, h_admin1, max_retries=1)
-    p = create_project(client, h_admin1, name="总监重试项目")
+    p = create_project(client, h_admin1, name="模型训练专家重试项目")
     pid = p["id"]
     calls = []
 
@@ -356,7 +356,7 @@ def test_director_retry_logs_attempts(client, h_admin1, app):
 
 def test_director_error_attempt_logged(client, h_admin1, app):
     configure_agent(client, h_admin1, max_retries=0)
-    p = create_project(client, h_admin1, name="总监错误项目")
+    p = create_project(client, h_admin1, name="模型训练专家错误项目")
     pid = p["id"]
 
     def handler(request):
@@ -375,7 +375,7 @@ def test_director_error_attempt_logged(client, h_admin1, app):
 
 def test_director_stream_chat_without_turn_id_still_logs(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监直接调用项目")
+    p = create_project(client, h_admin1, name="模型训练专家直接调用项目")
     pid = p["id"]
     with app.state.session_factory() as db:
         user = db.scalar(select(User).where(User.email == "admin1@test.local"))
@@ -398,7 +398,7 @@ def test_director_stream_chat_without_turn_id_still_logs(client, h_admin1, app):
 
 def test_director_compaction_call_logged(client, h_admin1, app):
     configure_agent(client, h_admin1, context_tokens=8000, max_output_tokens=200)
-    p = create_project(client, h_admin1, name="总监压缩项目")
+    p = create_project(client, h_admin1, name="模型训练专家压缩项目")
     pid = p["id"]
     with app.state.session_factory() as db:
         for i in range(26):
@@ -440,7 +440,7 @@ def test_director_compaction_call_logged(client, h_admin1, app):
 
 # ---------------------------------------------------------------- 3) 查询 API
 def test_api_director_llm_requests_by_user_message_id(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监查询用户消息项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家查询用户消息项目")
     r = client.get(
         f"/api/v1/projects/{pid}/director/llm-requests?message_id={user_msg['id']}", headers=h_admin1,
     )
@@ -455,7 +455,7 @@ def test_api_director_llm_requests_by_user_message_id(client, h_admin1, app):
 
 
 def test_api_director_llm_requests_by_assistant_message_id(client, h_admin1, app):
-    pid, user_msg, assistant_msg = _one_turn(client, h_admin1, app, name="总监查询助手消息项目")
+    pid, user_msg, assistant_msg = _one_turn(client, h_admin1, app, name="模型训练专家查询助手消息项目")
     data = client.get(
         f"/api/v1/projects/{pid}/director/llm-requests?message_id={assistant_msg['id']}", headers=h_admin1,
     ).json()
@@ -466,7 +466,7 @@ def test_api_director_llm_requests_by_assistant_message_id(client, h_admin1, app
 
 
 def test_api_director_llm_requests_latest_default_and_flag(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监最新日志项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家最新日志项目")
     for path in (f"/api/v1/projects/{pid}/director/llm-requests",
                  f"/api/v1/projects/{pid}/director/llm-requests?latest=1"):
         data = client.get(path, headers=h_admin1).json()
@@ -477,7 +477,7 @@ def test_api_director_llm_requests_latest_default_and_flag(client, h_admin1, app
 
 def test_api_director_llm_requests_kind_filter_and_goal_id_ignored(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监类型过滤项目")
+    p = create_project(client, h_admin1, name="模型训练专家类型过滤项目")
     pid = p["id"]
     g = create_goal(client, h_admin1, pid, name="过滤目标", target=[96.0, None, None], concurrency=1)
 
@@ -514,7 +514,7 @@ def test_api_director_llm_requests_kind_filter_and_goal_id_ignored(client, h_adm
 
 
 def test_api_director_llm_requests_old_message_empty_and_auth(client, h_admin1, h_admin2, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监旧消息项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家旧消息项目")
     # 助手消息无 turn_id 时回退到上一条用户消息所属轮次
     with app.state.session_factory() as db:
         legacy = ProjectDirectorMessage(
@@ -548,7 +548,7 @@ def test_api_director_llm_requests_old_message_empty_and_auth(client, h_admin1, 
 
 
 def test_api_director_llm_requests_member_forbidden(client, h_admin1, h_member1, app):
-    pid, _user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监成员权限项目")
+    pid, _user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家成员权限项目")
     assert client.patch(
         f"/api/v1/projects/{pid}/share", headers=h_admin1, json={"share": True},
     ).status_code == 200
@@ -558,7 +558,7 @@ def test_api_director_llm_requests_member_forbidden(client, h_admin1, h_member1,
 
 
 def test_api_director_llm_requests_active_when_running_or_hub_active(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监活跃状态项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家活跃状态项目")
     rt = chat_runtime.TurnRuntime(("director", pid))
     with chat_runtime.hub._lock:
         chat_runtime.hub._active[("director", pid)] = rt
@@ -578,7 +578,7 @@ def test_api_director_llm_requests_active_when_running_or_hub_active(client, h_a
 # ---------------------------------------------------------------- 4) 编辑最后一条用户消息并重跑
 def test_director_edit_resend_updates_content_deletes_reply_and_old_logs(client, h_admin1, app):
     configure_agent(client, h_admin1)
-    p = create_project(client, h_admin1, name="总监编辑重发项目")
+    p = create_project(client, h_admin1, name="模型训练专家编辑重发项目")
     pid = p["id"]
     g = create_goal(client, h_admin1, pid, name="编辑目标", target=[97.0, None, None], concurrency=1)
     calls = []
@@ -637,7 +637,7 @@ def test_director_edit_resend_updates_content_deletes_reply_and_old_logs(client,
 
 
 def test_director_edit_resend_409_for_non_last_user_message(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监非最后消息项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家非最后消息项目")
     with app.state.session_factory() as db:
         db.add(ProjectDirectorMessage(
             firm_id=1, project_id=pid, user_id=1, role="user", content="更新的消息",
@@ -651,7 +651,7 @@ def test_director_edit_resend_409_for_non_last_user_message(client, h_admin1, ap
 
 
 def test_director_edit_resend_409_while_active(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监生成中编辑项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家生成中编辑项目")
     rt = chat_runtime.TurnRuntime(("director", pid))
     with chat_runtime.hub._lock:
         chat_runtime.hub._active[("director", pid)] = rt
@@ -669,7 +669,7 @@ def test_director_edit_resend_409_while_active(client, h_admin1, app):
 
 def test_director_edit_resend_validation_errors(client, h_admin1, h_admin2, h_member1, app):
     configure_agent(client, h_admin1)
-    pid, user_msg, assistant_msg = _one_turn(client, h_admin1, app, name="总监校验项目")
+    pid, user_msg, assistant_msg = _one_turn(client, h_admin1, app, name="模型训练专家校验项目")
     uid = user_msg["id"]
     url = f"/api/v1/projects/{pid}/director/messages/{uid}/edit-resend"
     assert client.post(url, headers=h_admin1, json={"text": "  "}).status_code == 422
@@ -690,7 +690,7 @@ def test_director_edit_resend_validation_errors(client, h_admin1, h_admin2, h_me
 
 
 def test_director_edit_resend_409_when_agent_config_missing(client, h_admin1, app):
-    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="总监缺配置项目")
+    pid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="模型训练专家缺配置项目")
     admin1_id = _me(client, h_admin1)["id"]
     with app.state.session_factory() as db:
         db.execute(delete(AgentConfig).where(AgentConfig.user_id == admin1_id))

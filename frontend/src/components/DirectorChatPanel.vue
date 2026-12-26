@@ -431,7 +431,7 @@
             rows="2"
             class="director-textarea-with-attach"
             :disabled="!canSend"
-            placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？（每个项目共享一份总监对话记录；生成中可继续发送；Markdown · Enter 发送 / Shift+Enter 换行）"
+            placeholder="向模型训练专家提问，例如：这个项目为什么连续多次没有提升？下一步研究策略应该怎么调整？（每个项目共享一份模型训练专家对话记录；生成中可继续发送；Markdown · Enter 发送 / Shift+Enter 换行）"
             @keydown="onKeydown"
             @paste="onDirectorPaste"
           />
@@ -561,7 +561,7 @@ const compression = ref<DirectorCompression | null>(null)
 const agentReady = ref<boolean | null>(null)
 const canSend = ref(false)
 const generating = ref(false)
-// 桌面端：项目总监对话生成中向主进程上报（阻止系统睡眠 / 托盘显示生成状态）
+// 桌面端：模型训练专家对话生成中向主进程上报（阻止系统睡眠 / 托盘显示生成状态）
 const runningKey = `director:${props.projectId}`
 watch(generating, (v) => {
   try {
@@ -659,7 +659,7 @@ async function resolveDirectorQueuedId(
   return null
 }
 
-/** 撤回仍在排队中的总监消息（messageId 为 ProjectDirectorMessage.id） */
+/** 撤回仍在排队中的模型训练专家消息（messageId 为 ProjectDirectorMessage.id） */
 async function cancelQueuedDirector(item: { msg: DirectorMessage; index: number }) {
   const pid = props.projectId
   const key = queuedDirectorKey(item)
@@ -701,7 +701,7 @@ async function cancelQueuedDirector(item: { msg: DirectorMessage; index: number 
 }
 /* ---------- 输入框体验原语：草稿 / 历史 / / 命令 / Esc 停止（无实验提及数据源，@ 不弹面板） ---------- */
 
-/** 研究总监对话停止当前回合（预留接口 POST /projects/{id}/director-chat/stop；404/405 优雅降级） */
+/** 模型训练专家对话停止当前回合（预留接口 POST /projects/{id}/director-chat/stop；404/405 优雅降级） */
 async function stopDirectorFromInput() {
   const pid = props.projectId
   if (!pid) return
@@ -733,7 +733,7 @@ async function stopDirectorFromInput() {
 }
 
 const directorChatCommands: ChatCommand[] = [
-  { name: 'compact', description: '压缩较早的研究总监对话上下文', run: () => compactContext() },
+  { name: 'compact', description: '压缩较早的模型训练专家对话上下文', run: () => compactContext() },
   { name: 'export', description: '导出对话为 Markdown', run: () => exportChat() },
   { name: 'stop', description: '停止当前回合生成', run: () => stopDirectorFromInput() },
 ]
@@ -760,7 +760,7 @@ const {
   id: () => props.projectId,
   input,
   textarea: inputRef,
-  // 研究总监面板暂无可靠的提及数据源：输入 @ 不弹面板
+  // 模型训练专家面板暂无可靠的提及数据源：输入 @ 不弹面板
   mentions: () => [],
   commands: directorChatCommands,
   send: () => send(),
@@ -792,7 +792,7 @@ const summary = ref<ChatSummaryInfo | null>(null)
 const summaryMeta = computed(() => summaryMetaText(summary.value))
 let summarySeq = 0
 
-/** 拉取当前项目的总监滚动摘要；seq/项目校验确保过期响应被忽略 */
+/** 拉取当前项目的模型训练专家滚动摘要；seq/项目校验确保过期响应被忽略 */
 async function loadSummary() {
   const pid = props.projectId
   const seq = ++summarySeq
@@ -955,10 +955,10 @@ function openMessageLlmRequests(msg: DirectorMessage) {
   if (!pid) return
   if (msg.id === null || msg.id === undefined) {
     if (directorTurnActive()) openLlmDialog('本轮 LLM 请求', pid, { latest: true })
-    else openLlmDialog('研究总监 · 查看 LLM 请求', pid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    else openLlmDialog('模型训练专家 · 查看 LLM 请求', pid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
     return
   }
-  openLlmDialog('研究总监 · 查看 LLM 请求', pid, { messageId: msg.id })
+  openLlmDialog('模型训练专家 · 查看 LLM 请求', pid, { messageId: msg.id })
 }
 
 /** 流式气泡上的“查看本次请求”：查询最近一轮 / 进行中的请求 */
@@ -1484,7 +1484,7 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
   }
 }
 
-/** 手动压缩研究总监对话的较早上下文：成功后刷新上下文用量（保留对话消息） */
+/** 手动压缩模型训练专家对话的较早上下文：成功后刷新上下文用量（保留对话消息） */
 async function compactContext() {
   const pid = props.projectId
   if (!pid || !canSend.value || compacting.value) return
@@ -1511,7 +1511,7 @@ async function compactContext() {
   }
 }
 
-/** 导出研究总监对话为 Markdown：需项目权限，下载文件并提示，不修改消息/搜索/流式状态 */
+/** 导出模型训练专家对话为 Markdown：需项目权限，下载文件并提示，不修改消息/搜索/流式状态 */
 async function exportChat() {
   const pid = props.projectId
   if (!pid || exporting.value || !canExportDirector.value) return
@@ -1742,7 +1742,7 @@ interface DirectorStreamOutcome {
 }
 
 /**
- * 研究总监对话的 POST SSE 流共享执行器（发送新消息 / 编辑最后一条用户消息后重发）：
+ * 模型训练专家对话的 POST SSE 流共享执行器（发送新消息 / 编辑最后一条用户消息后重发）：
  * 统一处理流式事件、生成态、错误回填与结束后刷新历史。
  */
 async function runDirectorStream(

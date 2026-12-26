@@ -317,7 +317,7 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   await consumeSSE(res, onEvent, opts.signal)
 }
 
-/* ---------- 手动压缩 API（协调者 / 研究总监） ---------- */
+/* ---------- 手动压缩 API（协调者 / 模型训练专家） ---------- */
 
 /** 协调者对话接口的可选 session_id 查询串（默认会话可不带） */
 function sessionQuery(sessionId?: number | null): string {
@@ -333,12 +333,12 @@ export function compactCoordinator(goalId: number, sessionId?: number | null): P
   return api.post<CompactResult>(`/goals/${goalId}/coordinator/compact${q ? '?' + q : ''}`, {})
 }
 
-/** 手动压缩项目研究总监对话的较早上下文（仅项目属主） */
+/** 手动压缩项目模型训练专家对话的较早上下文（仅项目属主） */
 export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
 }
 
-/* ---------- 停止当前对话回合 API（草稿 / 研究总监） ---------- */
+/* ---------- 停止当前对话回合 API（草稿 / 模型训练专家） ---------- */
 
 /** 停止请求体：与后端协调者 stop 的 StopBody 保持一致（均带默认值，可只传 {}） */
 export interface ChatStopPayload {
@@ -350,7 +350,7 @@ export interface ChatStopPayload {
 export interface ChatStopResult {
   ok: boolean
   active?: boolean
-  /** 已接受停止请求、正在等待当前步骤结束（草稿 / 总监 / 实验 Agent 返回） */
+  /** 已接受停止请求、正在等待当前步骤结束（草稿 / 模型训练专家 / 实验 Agent 返回） */
   stopping?: boolean
   stopped_subagents?: number
   reason_code?: string
@@ -359,11 +359,11 @@ export interface ChatStopResult {
   [key: string]: any
 }
 
-/** 撤回排队消息的结果（草稿 / 协调者 / 总监统一返回同构字段） */
+/** 撤回排队消息的结果（草稿 / 协调者 / 模型训练专家统一返回同构字段） */
 export interface QueueCancelResult {
   ok: boolean
   cancelled?: boolean
-  /** 草稿为 draft.messages 下标；协调者 / 总监为消息 id */
+  /** 草稿为 draft.messages 下标；协调者 / 模型训练专家为消息 id */
   id?: number
   status?: string
 }
@@ -382,7 +382,7 @@ export function stopDraftChat(draftId: number, payload: ChatStopPayload = {}): P
 }
 
 /**
- * 停止项目研究总监对话当前回合（预留约定）。
+ * 停止项目模型训练专家对话当前回合（预留约定）。
  * 后端尚未实现时返回 404 / 405，调用方应优雅降级（保持生成态并提示暂不支持停止）。
  */
 export function stopDirectorChat(projectId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
@@ -407,7 +407,7 @@ export function stopExperimentAgent(expId: number, payload: ChatStopPayload = {}
   })
 }
 
-/* ---------- 排队消息撤回 API（草稿 / 研究总监 / 协调者） ---------- */
+/* ---------- 排队消息撤回 API（草稿 / 模型训练专家 / 协调者） ---------- */
 
 /**
  * 撤回草稿对话仍在排队中的用户消息。
@@ -417,7 +417,7 @@ export function cancelDraftQueuedMessage(draftId: number, messageId: number): Pr
   return api.del<QueueCancelResult>(`/projects/chat-drafts/${draftId}/messages/${messageId}/queue`)
 }
 
-/** 撤回研究总监对话仍在排队中的用户消息（messageId 为消息 id；已被消费返回 409） */
+/** 撤回模型训练专家对话仍在排队中的用户消息（messageId 为消息 id；已被消费返回 409） */
 export function cancelDirectorQueuedMessage(projectId: number, messageId: number): Promise<QueueCancelResult> {
   return api.del<QueueCancelResult>(`/projects/${projectId}/director/messages/${messageId}/queue`)
 }
@@ -668,7 +668,7 @@ export function deleteCoordinatorSession(goalId: number, sessionId: number): Pro
   return api.del<{ ok: boolean }>(`/goals/${goalId}/coordinator/sessions/${sessionId}`)
 }
 
-/* ---------- 对话导出 Markdown API（协调者 / 研究总监） ---------- */
+/* ---------- 对话导出 Markdown API（协调者 / 模型训练专家） ---------- */
 
 /** 导出目标协调者对话为 Markdown（仅目标属主 / 有权限者） */
 export function exportCoordinatorChat(goalId: number, sessionId?: number | null): Promise<ChatExportResult> {
@@ -676,12 +676,12 @@ export function exportCoordinatorChat(goalId: number, sessionId?: number | null)
   return api.get<ChatExportResult>(`/goals/${goalId}/coordinator/export${q ? '?' + q : ''}`)
 }
 
-/** 导出项目研究总监对话为 Markdown（仅项目属主 / 有权限者） */
+/** 导出项目模型训练专家对话为 Markdown（仅项目属主 / 有权限者） */
 export function exportDirectorChat(projectId: number): Promise<ChatExportResult> {
   return api.get<ChatExportResult>(`/projects/${projectId}/director-chat/export`)
 }
 
-/* ---------- 对话滚动摘要查询 API（协调者 / 研究总监） ---------- */
+/* ---------- 对话滚动摘要查询 API（协调者 / 模型训练专家） ---------- */
 
 /** 获取目标协调者对话当前的滚动压缩摘要 */
 export function getCoordinatorSummary(goalId: number, sessionId?: number | null): Promise<ChatSummaryInfo> {
@@ -689,7 +689,7 @@ export function getCoordinatorSummary(goalId: number, sessionId?: number | null)
   return api.get<ChatSummaryInfo>(`/goals/${goalId}/coordinator/summary${q ? '?' + q : ''}`)
 }
 
-/** 获取项目研究总监对话当前的滚动压缩摘要 */
+/** 获取项目模型训练专家对话当前的滚动压缩摘要 */
 export function getDirectorSummary(projectId: number): Promise<ChatSummaryInfo> {
   return api.get<ChatSummaryInfo>(`/projects/${projectId}/director-chat/summary`)
 }
@@ -718,10 +718,10 @@ export function getCoordinatorLlmRequests(
   return api.get<LlmRequestsResult>(`/goals/${goalId}/coordinator/llm-requests${query ? '?' + query : ''}`)
 }
 
-/* ---------- 研究总监 LLM 请求记录 API ---------- */
+/* ---------- 模型训练专家 LLM 请求记录 API ---------- */
 
 /**
- * 查询项目研究总监（模型训练专家）对话的 LLM 请求记录。
+ * 查询项目模型训练专家对话的 LLM 请求记录。
  * - messageId：某条消息对应的全部请求（用户消息按该轮；助手消息按 turn_id）
  * - latest：最近一轮/进行中的请求（用于流式气泡）
  * - kind：按请求类型筛选（如 chat / compaction）
