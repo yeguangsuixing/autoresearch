@@ -907,9 +907,10 @@ function createSetupWindow() {
     setupWindow.focus()
     return
   }
+  const setupHeight = process.env.ORBIT_SMOKE_SETUP_DIAG ? 680 : 600
   setupWindow = new BrowserWindow({
     width: 620,
-    height: 600,
+    height: setupHeight,
     minWidth: 560,
     minHeight: 420,
     resizable: true,
