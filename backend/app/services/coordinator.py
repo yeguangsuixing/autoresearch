@@ -122,6 +122,22 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。"""
 
+COORDINATOR_RESTART_NOTICE = (
+    "【平台通知 · 重启恢复会话】\n"
+    "服务重启导致上一轮中断，平台已自动恢复本轮对话并继续执行原用户请求；这不是用户新发来的消息。"
+    "请基于上方已恢复的助手内容与工具结果继续完成任务，并注意：\n"
+    "1. 已有明确结果的工具调用不要重复执行（尤其是 start_experiment、stop_experiment、write_plan 等有副作用或写入操作）。\n"
+    "2. 若某个工具调用只恢复为“执行中断、未得到结果”，平台无法确认它是否已经生效："
+    "先用 get_experiments、get_agent_messages 等只读工具核实当前目标状态与在途实验/序号，再决定是否重试，"
+    "严禁盲目重复派发或重复写入。\n"
+    "3. 重启期间目标、实验、槽位、环境或平台事件可能已发生变化；做关键决策前重新读取最新状态，"
+    "不要依赖中断前的旧快照，也不要把平台重启误判为模型或工具失败。\n"
+    "4. 继续完成原用户请求的剩余步骤，不要重做已完成的步骤；若已有待处理的平台通知或用户排队消息，"
+    "优先按平台后续投递处理。\n"
+    "5. 只依据已恢复内容与重新查询到的真实结果作答；不要编造中断期间发生的事件、工具结果或状态。"
+    "若无法安全续跑或发现状态异常，如实向用户说明并给出下一步建议。"
+)
+
 HISTORY_SUMMARY_CHAT_RULE = (
     "回答进展、经验教训与下一步问题时，必须先阅读上下文中的「全部历史实验总结」"
     "（覆盖该目标全部已完成实验，含成功、失败、中断与无指标实验），结合它归纳全部历史经验，"
@@ -2041,8 +2057,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
         *[dict(m) for m in ((resume or {}).get("messages") or [])],
         {"role": "user", "content": _user_content(text, user_items[0].get("attachments"))},
     ]
-    if resume and resume.get("has_output"):
-        messages.append({"role": "user", "content": chat_turns.RESUME_HINT})
+    if resume is not None:
+        # 重启恢复：无论中断前是否已有已落盘输出，都向协调者注入平台通知与注意事项
+        messages.append({"role": "user", "content": COORDINATOR_RESTART_NOTICE})
     initial_message_count = len(messages)
     stored_summary = history_compaction.load_summary(db, scope_type, scope_id)
     stored_summary_text = str((stored_summary or {}).get("summary") or "") if isinstance(stored_summary, dict) else ""
@@ -2160,6 +2177,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             prompt_segments = llm_trace.build_coordinator_prompt_segments(
                 messages=messages, system_text=system_text, ctx=ctx, tools=tools, history=history,
                 compaction_summary=stored_summary_text, initial_count=initial_message_count,
+                resume_hint=COORDINATOR_RESTART_NOTICE if resume is not None else "",
             )
             recorder = llm_trace.RequestRecorder(
                 session_factory, db, firm_id=firm_id, scope_type="coordinator", scope_id=gid,

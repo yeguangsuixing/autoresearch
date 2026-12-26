@@ -426,6 +426,27 @@ def test_build_coordinator_prompt_segments_basic():
     assert "tool_results" not in by_key
 
 
+
+def test_build_coordinator_prompt_segments_resume_hint():
+    hint = "【平台通知 · 重启恢复会话】\n服务重启导致上一轮中断，请先核实状态。"
+    messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "上下文"},
+        {"role": "user", "content": "实际提问"},
+        {"role": "user", "content": hint},
+    ]
+    segs = llm_trace.build_coordinator_prompt_segments(
+        messages=messages, system_text="SYS", ctx={}, tools=[], history=[],
+        initial_count=3, resume_hint=hint,
+    )
+    by_key = {s["key"]: s for s in segs}
+    assert by_key["resume_hint"]["empty"] is False
+    assert by_key["resume_hint"]["message_index"] == 3
+    assert "【平台通知 · 重启恢复会话】" in by_key["resume_hint"]["text"]
+    assert by_key["user_message"]["message_index"] == 2
+    assert by_key["user_message"]["text"] == "实际提问"
+
+
 def test_build_coordinator_prompt_segments_guidance_last_stop_and_other():
     ctx = {
         "目标": {"名称": "目标B", "人工指导": "必须保持准确率"},
