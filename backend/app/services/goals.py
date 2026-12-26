@@ -1726,9 +1726,30 @@ def update_goal_meta(db: Session, user: User, goal_id: int, payload: dict) -> di
                 "target": list(goal.target or []), "conditions": list(goal.conditions or []),
                 "at": str(utcnow())},
     ))
+    # 通知协调者：研究中立即排队触发一轮复核；其它状态仅留记录（恢复研究后不补发旧通知）
+    db.add(CoordinatorNotice(
+        goal_id=goal.id,
+        firm_id=goal.firm_id,
+        state="排队中" if goal.state == "研究中" else "仅记录",
+        text=_goal_edit_notice_text(goal, changed),
+    ))
     db.commit()
     _publish(project.firm_id, "goal.updated", goal.id)
     return goal_detail(db, user, goal.id)
+
+
+def _goal_edit_notice_text(goal: Goal, changed: list[str]) -> str:
+    """所有者修改目标名称 / 指标目标值 / 目标条件后发给协调者的通知正文。"""
+    parts: list[str] = []
+    if "名称" in changed:
+        parts.append(f"新名称「{goal.name}」")
+    if "指标值" in changed or "目标条件" in changed:
+        requirement = desc(goal) or "（未设置）"
+        parts.append(f"当前目标要求：{requirement}")
+    return (
+        "所有者修改了目标（" + "、".join(changed) + "）：" + "；".join(parts) + "。"
+        "请按最新目标要求复核当前计划与后续派发；与在途实验或约束冲突时及时调整并在后续回复中说明。"
+    )
 
 
 def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:

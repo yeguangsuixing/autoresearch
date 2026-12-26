@@ -218,6 +218,25 @@ describe('目标详情页顶部：目标条件达成概览', () => {
     wrapper.unmount()
   })
 
+  it('顶部副标题不再重复指标情况（最佳方案 / 尚无基线实验），只保留描述、测试集与数据快照', async () => {
+    mockApi(goalDetail({ desc: '验证真实训练链路', top: 3, condition_results: conditionResultsFixture() }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const subtitle = wrapper.find('[data-testid="goal-subtitle"]')
+    expect(subtitle.exists()).toBe(true)
+    const text = subtitle.text()
+    expect(text).toContain('验证真实训练链路')
+    expect(text).toContain('测试集锁定：测试集A')
+    expect(text).toContain('数据快照 D1')
+    expect(text).not.toContain('最佳方案')
+    expect(text).not.toContain('尚无基线实验')
+    expect(text).not.toContain('基线')
+    // 概览卡片里仍保留当前最佳实验信息
+    expect(wrapper.find('[data-testid="goal-cond-overview-summary"]').text()).toContain('当前最佳实验 EXP-3')
+    wrapper.unmount()
+  })
+
   it('goal-live-count 迁移到协调者标题，文本仍为 live_count/n', async () => {
     mockApi(goalDetail({ n: 5, live_count: 0 }))
     const wrapper = mount(ResearchView, { global: { stubs } })
