@@ -381,6 +381,7 @@
           icon="◉"
           :min-width="520"
           :min-height="420"
+          allow-outside
         >
           <template #header-actions>
             <div class="chat-header-actions">
@@ -2748,6 +2749,7 @@ function registerChatWindow(s: CoordinatorSession, open = true) {
     path: `/goals/${gid}`,
     width: CHAT_WINDOW_WIDTH,
     height: CHAT_WINDOW_HEIGHT,
+    allowOutside: true,
   })
   windows.setOpen(winId, open)
 }

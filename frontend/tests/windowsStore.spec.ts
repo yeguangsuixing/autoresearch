@@ -77,6 +77,21 @@ describe('windows store', () => {
     expect(clampBounds({ x: -5, y: -5, width: 600, height: 400 }, 600, 400)).toEqual({ x: 0, y: 0, width: 600, height: 400 })
   })
 
+  it('allowOutside：允许坐标移出视口并保留标题栏，刷新后保持', () => {
+    const first = freshStore()
+    first.register('chat', { title: '协调者对话', allowOutside: true })
+    first.setBounds('chat', { x: 2000, y: 2000, width: 600, height: 400 })
+    expect(first.items.chat.bounds).toEqual({ x: 936, y: 730, width: 600, height: 400 })
+    first.setBounds('chat', { x: -2000, y: -2000, width: 600, height: 400 })
+    expect(first.items.chat.bounds).toEqual({ x: -512, y: 0, width: 600, height: 400 })
+    expect(persisted().chat.allowOutside).toBe(true)
+
+    const second = freshStore()
+    second.register('chat', { title: '协调者对话', allowOutside: true })
+    expect(second.items.chat.bounds.x).toBe(-512)
+    expect(second.items.chat.allowOutside).toBe(true)
+  })
+
   it('minimize / restore：restoreSeq 递增、恢复为打开并置顶', () => {
     const store = freshStore()
     store.register('a', { title: 'A' })

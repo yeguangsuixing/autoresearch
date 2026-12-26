@@ -67,6 +67,7 @@ const props = withDefaults(
     resizable?: boolean
     draggable?: boolean
     closeOnEsc?: boolean
+    allowOutside?: boolean
   }>(),
   {
     icon: '',
@@ -75,12 +76,16 @@ const props = withDefaults(
     resizable: true,
     draggable: true,
     closeOnEsc: false,
+    allowOutside: false,
   },
 )
 
 const emit = defineEmits<{ close: []; minimize: [] }>()
 
 const RESIZE_DIRS = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const
+/** allowOutside 时最少保留在视口内的标题栏宽度 / 高度 */
+const OUTSIDE_KEEP_X = 88
+const OUTSIDE_KEEP_Y = 38
 type ResizeDir = (typeof RESIZE_DIRS)[number]
 
 const store = useWindowsStore()
@@ -99,6 +104,14 @@ function fitBounds(bounds: FloatingBounds): FloatingBounds {
   const vh = viewportHeight.value
   let width = Math.min(Math.max(bounds.width, props.minWidth), Math.max(props.minWidth, vw))
   let height = Math.min(Math.max(bounds.height, props.minHeight), Math.max(props.minHeight, vh))
+  if (props.allowOutside) {
+    // 允许拖出视口边界：横向保留一小段标题栏，纵向保留整个标题栏，便于拖回
+    const keepX = Math.min(OUTSIDE_KEEP_X, width)
+    const keepY = Math.min(OUTSIDE_KEEP_Y, height)
+    let x = Math.min(Math.max(bounds.x, -(width - keepX)), Math.max(0, vw - keepX))
+    let y = Math.min(Math.max(bounds.y, 0), Math.max(0, vh - keepY))
+    return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }
+  }
   let x = Math.min(Math.max(bounds.x, 0), Math.max(0, vw - width))
   let y = Math.min(Math.max(bounds.y, 0), Math.max(0, vh - height))
   return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }
@@ -292,6 +305,10 @@ function composeResize(state: ResizeState, dx: number, dy: number): FloatingBoun
     if (state.dir.includes('n')) y = origin.y + origin.height - props.minHeight
     height = props.minHeight
   }
+  if (props.allowOutside) {
+    // 允许窗口部分移出视口，但仍保留最少可见标题栏
+    return fitBounds({ x, y, width, height })
+  }
   // 保持整个窗口落在视口内；标题栏始终可见。
   if (x < 0) {
     width += x
@@ -404,7 +421,7 @@ function onViewportResize() {
 onMounted(() => {
   // 独立使用时兜底注册，父组件也可以提前 register。
   if (!store.items[props.id]) {
-    store.register(props.id, { title: props.title, icon: props.icon || undefined })
+    store.register(props.id, { title: props.title, icon: props.icon || undefined, allowOutside: props.allowOutside })
   }
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onViewportResize)

@@ -26,6 +26,7 @@ function mountWindow(opts: { id?: string; width?: number; height?: number; bound
     icon: '💬',
     width: opts.width ?? 600,
     height: opts.height ?? 400,
+    allowOutside: opts.props?.allowOutside === true,
   })
   if (opts.bounds) store.setBounds(id, opts.bounds)
   const wrapper = mount(FloatingWindow, {
@@ -142,6 +143,19 @@ describe('FloatingWindow', () => {
     const { wrapper, store, id } = mountWindow({ bounds: { x: 100, y: 100, width: 600, height: 400 } })
     drag(wrapper, [200, 150], [5000, 5000])
     expect(store.items[id].bounds).toEqual({ x: 424, y: 368, width: 600, height: 400 })
+  })
+
+  it('allowOutside 时可拖出视口边界，同时保留最少可见标题栏', () => {
+    const { wrapper, store, id } = mountWindow({ props: { allowOutside: true }, bounds: { x: 100, y: 100, width: 600, height: 400 } })
+    drag(wrapper, [200, 150], [5000, 5000])
+    // 1024x768 视口：右侧仅保留 88px、底部保留 38px 标题栏
+    expect(store.items[id].bounds).toEqual({ x: 936, y: 730, width: 600, height: 400 })
+    expect(store.items[id].bounds.x + 600).toBeGreaterThan(1024)
+
+    drag(wrapper, [200, 150], [-5000, -5000])
+    // 左侧可移出视口，仍保留 88px 可见；顶部不低于 0 保证标题栏可拖回
+    expect(store.items[id].bounds).toEqual({ x: -512, y: 0, width: 600, height: 400 })
+    expect(store.items[id].bounds.x).toBeLessThan(0)
   })
 
   it('右下角缩放手柄改变宽高，并遵守 minWidth / minHeight', async () => {
