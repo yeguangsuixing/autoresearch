@@ -1907,6 +1907,7 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     chatCompression.value = res.compression ?? null
     // 待回答问题：优先取后端 pending_question，刷新后仍能恢复弹窗/横幅；旧数据回退到历史工具调用
     setChatQuestion(res.pending_question ?? pendingQuestionFromHistory(chatMessages.value))
+    lastChatScrollTop = 0
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -2614,6 +2615,7 @@ function resetChatState() {
   clearChatQuestion()
   chatQuestionSubmitting.value = false
   followChat.value = true
+  lastChatScrollTop = 0
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
   chatLoadedOnce.value = false
   chatNotes.value = []
