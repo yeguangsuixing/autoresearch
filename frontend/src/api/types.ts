@@ -300,6 +300,8 @@ export interface GoalDetail {
   project_tests?: TestItem[]
   project_dataset_version?: number
   project_metric_keys?: number[]
+  /** 目标创建时配置版本启用的指标下标（编辑目标只展示/提交这些指标） */
+  goal_metric_keys?: number[]
   /** 项目基线指标（部分响应附带）；首个实验完成前为全 null */
   base_metrics?: (number | null)[] | null
   agent_runs?: AgentRun[]

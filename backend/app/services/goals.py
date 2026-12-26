@@ -1377,6 +1377,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         for e in hist if e.metrics
     ]
     cur_ver = proj.current_version(db, project)
+    goal_ver = goal.config_version if goal.config_version is not None else cur_ver
     tt = goal_task_type(goal)
     defs = goal_metric_defs(goal)
     top_exp = by_serial.get(goal.top) if goal.top else None
@@ -1448,6 +1449,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "project_tests": cur_ver.tests,
         "project_dataset_version": cur_ver.dataset.get("ver", 1),
         "project_metric_keys": cur_ver.metric_keys,
+        "goal_metric_keys": list(goal_ver.metric_keys or []) if goal_ver is not None else list(cur_ver.metric_keys or []),
         "agent_runs": agent_runs,
         "latest_plan": latest_plan,
     }
@@ -1691,7 +1693,8 @@ def update_goal_meta(db: Session, user: User, goal_id: int, payload: dict) -> di
             if value < 0:
                 raise HTTPException(status_code=422, detail="目标值不能为负")
             target.append(value)
-        if any(t is not None and i not in project.metric_keys for i, t in enumerate(target)):
+        allowed_keys = list(ver.metric_keys or [])
+        if any(t is not None and i not in allowed_keys for i, t in enumerate(target)):
             raise HTTPException(status_code=422, detail="目标指标必须在项目已定义指标中")
         if target != list(goal.target or []):
             goal.target = target
