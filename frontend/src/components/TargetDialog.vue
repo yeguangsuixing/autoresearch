@@ -114,6 +114,20 @@
               <small class="muted">上限 {{ cpuMax }}<template v-if="canUseGpu">；可设 0 表示只用 GPU</template></small>
             </span>
           </label>
+          <label v-if="canUseGpu" class="res-field">
+            <span class="res-label">每实验 GPU 数</span>
+            <span class="res-control" title="一个实验同时占用几张不同 GPU；1 表示单卡实验">
+              <input
+                v-model.number="gpusPerExperiment"
+                class="res-input"
+                type="number"
+                min="1"
+                max="16"
+                data-testid="target-gpus-per-experiment"
+              />
+              <small class="muted">多卡按组占用槽位</small>
+            </span>
+          </label>
           <label class="res-field">
             <span class="res-label">每方向重复次数</span>
             <span class="res-control" title="同一改动连续跑 N 次，结论按组内中位数判定；1 表示与旧行为一致">
@@ -214,6 +228,7 @@ const requirements = ref<ReqDraft[]>([])
 const selectedTests = ref<string[]>([])
 const cpuSlots = ref(0)
 const repeats = ref(1)
+const gpusPerExperiment = ref(1)
 const gpuUse = reactive<Record<number, boolean>>({})
 const gpuLimit = reactive<Record<number, number>>({})
 const saving = ref(false)
@@ -293,8 +308,11 @@ const slotPlan = computed(() => {
   return { cpu, gpus, gpuTotal, total: cpu + gpuTotal }
 })
 
+const effectiveGpuCap = computed(() => isSsh.value
+  ? Math.min(50, slotMax.value * Math.max(1, Math.floor(Number(gpusPerExperiment.value) || 1)))
+  : 0)
 const overCpu = computed(() => isSsh.value && slotPlan.value.cpu > cpuMax.value)
-const overGpu = computed(() => isSsh.value && slotPlan.value.gpuTotal > slotMax.value)
+const overGpu = computed(() => isSsh.value && slotPlan.value.gpuTotal > effectiveGpuCap.value)
 
 const totalText = computed(() => {
   const { cpu, gpus, total } = slotPlan.value
@@ -303,8 +321,13 @@ const totalText = computed(() => {
   for (const g of gpus) parts.push(`GPU ${g.index}×${g.count}`)
   const detail = parts.length ? parts.join('，') : '未选择设备'
   let s = `合计 ${total} 个槽位（${detail}）`
+  const gp = Math.max(1, Math.floor(Number(gpusPerExperiment.value) || 1))
+  if (gp > 1) {
+    const groups = Math.floor(slotPlan.value.gpuTotal / gp)
+    s += ` · 每实验 ${gp} GPU，最多 ${groups} 组并发`
+  }
   if (overCpu.value) s += ` · 超过运行环境上限 ${cpuMax.value}`
-  if (overGpu.value) s += ` · 超过运行环境上限 ${slotMax.value}`
+  if (overGpu.value) s += ` · 超过运行环境上限 ${effectiveGpuCap.value}`
   return s
 })
 
@@ -550,6 +573,7 @@ function initResource(prev: PreviousGoal | null | undefined) {
     gpuLimit[g.index] = defLimit
   }
   repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
+  gpusPerExperiment.value = prev ? Math.max(1, Math.min(16, Math.floor(Number((prev as any).gpus_per_experiment ?? 1) || 1))) : 1
   const prevSlots = prev && Array.isArray(prev.slots) && prev.slots.length ? prev.slots : null
   if (prevSlots) {
     // 混合槽位回填：CPU 槽位数 = "CPU" 出现次数；每张 GPU 槽位数 = "GPU <n>" 出现次数
@@ -699,6 +723,15 @@ async function submit() {
   const ssh = isSsh.value
   const payload: any = { name: name.value, target, tests, repeats: Math.max(1, Math.min(5, Number(repeats.value) || 1)) }
   if (condPayload.length) payload.conditions = condPayload
+  let gpusPer = 1
+  if (canUseGpu.value) {
+    const rawGp = Number(gpusPerExperiment.value)
+    if (!Number.isFinite(rawGp) || !Number.isInteger(rawGp) || rawGp < 1 || rawGp > 16) {
+      error.value = '每实验 GPU 数必须是 1–16 的整数'
+      return
+    }
+    gpusPer = rawGp
+  }
 
   // 统一提交混合槽位数组（元素为 "CPU" 或 "GPU <n>"，可重复）
   let cpuCount = 0
@@ -733,8 +766,8 @@ async function submit() {
       gpuTotal += raw
     }
   }
-  if (ssh && gpuTotal > slotMax.value) {
-    error.value = `GPU 并发槽位不能超过运行环境上限 ${slotMax.value}`
+  if (ssh && gpuTotal > effectiveGpuCap.value) {
+    error.value = `GPU 并发槽位不能超过运行环境上限 ${effectiveGpuCap.value}`
     return
   }
   const totalSlots = cpuCount + gpuTotal
@@ -742,6 +775,17 @@ async function submit() {
     error.value = '请至少设置 1 个 CPU 槽位或 1 个 GPU 槽位'
     return
   }
+  if (gpusPer > 1) {
+    if (cpuCount > 0) {
+      error.value = `每实验使用 ${gpusPer} 张 GPU 时不能设置 CPU 槽位`
+      return
+    }
+    if (gpuTotal < gpusPer) {
+      error.value = `每实验需要 ${gpusPer} 张 GPU，请至少配置 ${gpusPer} 个 GPU 槽位`
+      return
+    }
+  }
+  payload.gpus_per_experiment = gpusPer
   gpuCounts.sort((a, b) => a.index - b.index)
   payload.slots = [
     ...Array.from({ length: cpuCount }, () => 'CPU'),

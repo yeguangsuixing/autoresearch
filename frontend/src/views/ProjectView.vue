@@ -473,6 +473,27 @@
       <p v-else class="muted" style="margin: 8px 0 0" data-testid="project-contract-empty">
         尚未校验。{{ project.mine ? '点击「校验契约」检查参考训练工程。' : '项目属主可执行校验。' }}
       </p>
+      <div v-if="project.mine" class="run-command-box" data-testid="project-run-command">
+        <label>
+          <span>默认训练启动命令（可选）</span>
+          <input
+            v-model="runCommandDraft"
+            data-testid="project-run-command-input"
+            placeholder="留空使用平台默认；例如 torchrun --nproc_per_node={gpu_count} train.py --seed {seed}"
+            maxlength="1000"
+          />
+        </label>
+        <div class="row" style="gap: 6px; align-items: center">
+          <button
+            type="button"
+            class="small"
+            data-testid="project-run-command-save"
+            :disabled="runCommandSaving || runCommandDraft.trim() === (project.run_command || '')"
+            @click="saveRunCommand"
+          >{{ runCommandSaving ? '保存中…' : '保存命令' }}</button>
+          <small class="muted">支持占位符 {seed} {device} {script} {serial} {config} {gpu_count} {gpu_ids} {devices} {cuda_visible_devices}；已有 run.sh 时优先使用 run.sh。</small>
+        </div>
+      </div>
     </section>
 
     <section class="panel" data-testid="project-conversations-section">
@@ -981,6 +1002,13 @@ const testCheck = ref<ProjectTestsCheck | null>(null)
 const testCheckError = ref('')
 const contractChecking = ref(false)
 const contractError = ref('')
+const runCommandDraft = ref('')
+const runCommandSaving = ref(false)
+watch(
+  () => project.value?.run_command,
+  (value) => { runCommandDraft.value = String(value || '') },
+  { immediate: true },
+)
 const projectContract = computed<ProjectContract | null>(() => project.value?.contract ?? null)
 const contractStatusLabel = computed(() => {
   const c = projectContract.value
@@ -1993,6 +2021,23 @@ async function cancelBreedingTask(t: DataBreedingTask) {
   }
 }
 
+async function saveRunCommand() {
+  if (!project.value || runCommandSaving.value) return
+  runCommandSaving.value = true
+  try {
+    const res = await api.put<Project>(`/projects/${project.value.id}/run-command`, {
+      command: runCommandDraft.value.trim(),
+    })
+    project.value = res
+    runCommandDraft.value = String(res.run_command || '')
+    ElMessage.success('训练启动命令已保存')
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    runCommandSaving.value = false
+  }
+}
+
 async function checkContract() {
   if (!project.value || contractChecking.value) return
   contractChecking.value = true
@@ -2473,4 +2518,8 @@ watch(
   background: #eef2f8;
   color: #52657d;
 }
+
+.run-command-box { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.run-command-box label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #42546c; }
+.run-command-box input { width: 100%; padding: 5px 8px; border: 1px solid #d9e2ee; border-radius: 8px; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: #fff; box-sizing: border-box; }
 </style>

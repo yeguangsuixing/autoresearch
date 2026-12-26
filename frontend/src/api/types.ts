@@ -105,6 +105,10 @@ export interface GoalSummary {
   n: number
   /** 混合槽位数组：每个元素是一个槽位，取值 "CPU" 或 "GPU <n>"，可重复（如 ["CPU","CPU","GPU 0","GPU 0"]）；null 表示旧数据（goal.n 个纯 CPU 槽位）。goal.n 始终等于槽位数 */
   slots: string[] | null
+  /** 每实验占用 GPU 数（默认 1） */
+  gpus_per_experiment?: number
+  /** 可同时运行的实验组数（K>1 时按槽位 // K） */
+  effective_concurrency?: number
   tests: TestItem[]
   live_count: number
   hist_count: number
@@ -179,6 +183,8 @@ export interface Project {
   breed_envs?: TrainingEnvRef[]
   /** 最近一次训练契约校验结果；null / 缺省表示尚未校验 */
   contract?: ProjectContract | null
+  /** 项目级默认训练启动命令模板（可选，支持 GPU 占位符） */
+  run_command?: string
   /** 项目类型：vision / acoustic / generic / wake_word / asr */
   task_type?: string
   /** 项目类型中文标签（视觉/声学/通用/语音唤醒/语音识别） */
@@ -206,6 +212,11 @@ export interface ExperimentDTO {
   refs: number[]
   slot: number
   device: string
+  /** 多 GPU 实验占用的槽位组（缺省按 [slot]） */
+  slot_indices?: number[]
+  /** 多 GPU 实验占用的设备组（缺省按 [device]） */
+  devices?: string[]
+  gpu_count?: number
   state: string
   result: string | null
   live: boolean
@@ -246,7 +257,7 @@ export interface ExperimentDTO {
 export interface GoalDetail {
   /** 加槽时可选的设备列表：CPU 目标也包含 CPU 项，另含已探测 GPU 全量及现有槽位去重设备；旧数据可能缺省 */
   slot_options?: { device: string; index: number | null; name: string; label: string; slots: number; kind?: 'cpu' | 'gpu' }[]
-  slot_history?: { id: number; serial: number; slot: number; device: string | null; start: string | null; end: string | null; state: string; result: string | null }[]
+  slot_history?: { id: number; serial: number; slot: number; device: string | null; slot_indices?: number[]; devices?: string[]; start: string | null; end: string | null; state: string; result: string | null }[]
   coordinator_events?: { id: number | string; text: string; created_at: string; serial: number | null }[]
   id: number
   archived?: boolean
@@ -263,6 +274,10 @@ export interface GoalDetail {
   n: number
   /** 混合槽位数组：每个元素是一个槽位，取值 "CPU" 或 "GPU <n>"，可重复（如 ["CPU","CPU","GPU 0","GPU 0"]）；null 表示旧数据（goal.n 个纯 CPU 槽位）。goal.n 始终等于槽位数 */
   slots: string[] | null
+  /** 每实验占用 GPU 数（默认 1） */
+  gpus_per_experiment?: number
+  /** 可同时运行的实验组数 */
+  effective_concurrency?: number
   tests: TestItem[]
   dataset: { ver: number; rows: (string | number)[][] }
   dataset_version: number

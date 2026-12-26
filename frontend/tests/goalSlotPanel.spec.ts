@@ -243,4 +243,30 @@ describe('GoalSlotPanel', () => {
     await flushPromises()
     expect(wrapper.emitted('adjust')).toBeUndefined()
   })
+
+  it('多 GPU 目标按槽位组映射运行中实验并支持修改每实验 GPU 数', async () => {
+    const wrapper = render({
+      n: 4,
+      slots: ['GPU 0', 'GPU 1', 'GPU 2', 'GPU 3'],
+      gpus_per_experiment: 2,
+      effective_concurrency: 2,
+      live: [{ id: 9, serial: 3, slot: 1, slot_indices: [1, 2], devices: ['GPU 0', 'GPU 1'], device: 'GPU 0', stage: '训练中', progress: 30 }],
+    })
+    expect(wrapper.text()).toContain('每实验 2 GPU')
+    expect(wrapper.text()).toContain('可并发 2 组')
+    const cards = wrapper.findAll('.slot-card')
+    expect(cards).toHaveLength(4)
+    expect(cards[0].text()).toContain('EXP-3')
+    expect(cards[1].text()).toContain('EXP-3')
+    expect(cards[1].text()).toContain('GPU 1')
+    expect(cards[2].text()).toContain('空闲')
+    expect(wrapper.find('[data-testid="goal-gpus-per-experiment"]').attributes('disabled')).toBeDefined()
+
+    const editable = render({ n: 4, slots: ['GPU 0', 'GPU 1', 'GPU 2', 'GPU 3'], gpus_per_experiment: 1, effective_concurrency: 4, live: [] })
+    const sel = editable.find('[data-testid="goal-gpus-per-experiment"]')
+    expect(sel.exists()).toBe(true)
+    await sel.setValue('2')
+    expect(editable.emitted('change-gpus')?.[0]).toEqual([2])
+  })
+
 })

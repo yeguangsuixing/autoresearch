@@ -258,6 +258,8 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
             "progress": 100 if exp.state != "running" else min(100, round(100 * int(exp.t or 0) / max(1, int(exp.length or 1)))),
             "device": exp.device,
             "slot": exp.slot,
+            "slot_indices": getattr(exp, "slot_indices", None) or [exp.slot],
+            "devices": getattr(exp, "devices", None) or [exp.device],
             "created_at": _iso(exp.created_at),
             "finished_at": _iso(exp.finished_at),
             "workspace": exp.workspace,

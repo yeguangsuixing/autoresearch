@@ -494,7 +494,7 @@
                   {{ x.stage }} · {{ x.progress }}%
                   <span class="bar"><span :style="{ width: x.progress + '%' }" /></span>
                 </div>
-                <small>{{ x.device }} · 槽 {{ x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
+                <small>{{ x.devices && x.devices.length ? x.devices.join(' + ') : x.device }} · 槽 {{ x.slot_indices && x.slot_indices.length ? x.slot_indices.join('、') : x.slot }}{{ x.warm ? ' · 复用 Checkpoint' : '' }}</small>
                 <small v-if="x.workspace" class="ws-line" :title="x.workspace">工作目录：{{ x.workspace }}</small>
                 <small v-if="x.workspace_note" class="ws-line" :title="x.workspace_note">改动：{{ x.workspace_note }}</small>
                 <div class="chip-actions">
@@ -664,7 +664,7 @@
         <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
       </section>
       <section>
-        <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.n }}</span> 并发</h3>
+        <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.effective_concurrency ?? goal.n }}</span> 并发<template v-if="(goal.gpus_per_experiment ?? 1) > 1"> · 每实验 {{ goal.gpus_per_experiment }} GPU</template></h3>
         <p class="muted" style="margin: 2px 0 4px; font-size: 12px">最近一次派发决定</p>
         <p style="margin: 4px 0" data-testid="coordinator-latest-log">{{ goal.log[0] || '尚未派发任务' }}</p>
         <small class="muted" style="display: block; margin-top: 6px">每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
@@ -893,6 +893,7 @@
         @unfreeze="onUnfreezeSlot"
         @freeze="onFreezeSlot"
         @adjust="changeConcurrency"
+        @change-gpus="changeGpusPerExperiment"
       />
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
@@ -3276,6 +3277,22 @@ async function startResearch() {
     } else {
       error.value = msg
     }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function changeGpusPerExperiment(value: number) {
+  if (!goal.value || busy.value) return
+  busy.value = true
+  try {
+    goal.value = await api.put<GoalDetail>(`/goals/${goal.value.id}/gpus-per-experiment`, {
+      gpus_per_experiment: value,
+    })
+    await loadGraph()
+    ElMessage.success(`每实验 GPU 数已调整为 ${value}`)
+  } catch (e) {
+    error.value = errText(e)
   } finally {
     busy.value = false
   }

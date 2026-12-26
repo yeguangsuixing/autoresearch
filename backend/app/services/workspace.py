@@ -156,17 +156,24 @@ def _test_contract_lines(project: Project, goal: Goal) -> list[str]:
 
 def write_manifest(workspace: Path, *, project: Project, goal: Goal, exp: Experiment, idea: dict | None,
                    seed: dict, source: Path | None) -> None:
-    from app.services.sim import IDEAS, metric_names
+    from app.services.sim import IDEAS, experiment_device_text, experiment_devices, metric_names
 
     domain = int(project.domain or 0)
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
+    devices = experiment_devices(exp)
+    gpu_ids = [d.split()[1] for d in devices if len(d.split()) >= 2 and d.split()[0].upper() == "GPU" and d.split()[1].isdigit()]
+    gpu_lines = (
+        [f"- GPU 分配：{'、'.join(devices)}（CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}，共 {len(gpu_ids)} 张 GPU）"]
+        if gpu_ids else []
+    )
     lines = [
         f"# 实验工作目录 · EXP-{exp.serial:06d}",
         "",
         f"- 项目：{project.name}",
         f"- 研究目标：{goal.name}",
-        f"- 实验：EXP-{exp.serial:06d}（执行者 Agent-{exp.slot} · 设备 {exp.device}）",
+        f"- 实验：EXP-{exp.serial:06d}（执行者 Agent-{exp.slot} · 设备 {experiment_device_text(exp)}）",
+        *gpu_lines,
         f"- 方向：{direction}",
         f"- 唯一改动：{idea.get('change') or '（未指定，见任务书）'}",
         f"- 假设：{idea.get('hypothesis') or '—'}",
@@ -301,17 +308,24 @@ def _parse_seed_output(stdout: str) -> dict:
 
 def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea: dict | None, seed: dict,
                          source: str, env: TrainingEnv, remote_dir: str) -> str:
-    from app.services.sim import IDEAS, metric_names
+    from app.services.sim import IDEAS, experiment_device_text, experiment_devices, metric_names
 
     domain = int(project.domain or 0)
     direction = IDEAS[domain][exp.kind] if 0 <= exp.kind < len(IDEAS[domain]) else ""
     idea = idea if isinstance(idea, dict) else {}
+    devices = experiment_devices(exp)
+    gpu_ids = [d.split()[1] for d in devices if len(d.split()) >= 2 and d.split()[0].upper() == "GPU" and d.split()[1].isdigit()]
+    gpu_lines = (
+        [f"- GPU 分配：{'、'.join(devices)}（CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}，共 {len(gpu_ids)} 张 GPU）"]
+        if gpu_ids else []
+    )
     lines = [
         f"# 实验工作目录 · EXP-{exp.serial:06d}（远端训练环境）",
         "",
         f"- 项目：{project.name}",
         f"- 研究目标：{goal.name}",
-        f"- 实验：EXP-{exp.serial:06d}（执行者 Agent-{exp.slot} · 设备 {exp.device}）",
+        f"- 实验：EXP-{exp.serial:06d}（执行者 Agent-{exp.slot} · 设备 {experiment_device_text(exp)}）",
+        *gpu_lines,
         f"- 方向：{direction}",
         f"- 唯一改动：{idea.get('change') or '（未指定，见任务书）'}",
         f"- 假设：{idea.get('hypothesis') or '—'}",
@@ -354,11 +368,20 @@ def remote_manifest_text(*, project: Project, goal: Goal, exp: Experiment, idea:
         lines.append(f"- 跳过了 {seed['skipped_big']} 个超过 {MAX_SEED_FILE_BYTES // 1024} KB 的文件。")
     from app.services.metric_schema import is_custom_metric_task, project_task_type
 
+    gpu_training_lines = []
+    if gpu_ids:
+        gpu_training_lines = [
+            f"- 本实验分配 {len(gpu_ids)} 张 GPU（{ '、'.join(devices) }）；平台启动前会注入 `CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}`、"
+            f"`ORBIT_GPU_IDS={','.join(gpu_ids)}`、`ORBIT_GPU_COUNT={len(gpu_ids)}`。",
+            "- 多卡训练请按项目支持的方式启动（如 `torchrun --nproc_per_node=" + str(len(gpu_ids)) + " ...`）；"
+            "平台默认训练启动命令未覆盖多卡时，请编写 `run.sh` 或由项目配置「默认训练启动命令」模板。",
+        ]
     lines.extend([
         "",
         "## 训练与指标采集",
         "- 平台提交后台训练时：若本目录根下已存在 `run.sh`（例如你为本实验编写的启动脚本），平台会保留并直接 `bash run.sh` 启动，不会覆盖；否则平台才生成默认 `run.sh`。",
         "- 若自定义 `run.sh`：必须在脚本中写入 `orbit.pid`（当前 shell 进程 PID）、正常/异常退出时写入 `orbit.exit`（退出码），并将训练输出重定向到 `train.log`；同时自行保证所需的运行环境激活。",
+        *gpu_training_lines,
     ])
     if is_custom_metric_task(project_task_type(project)):
         lines.append("- 实验结束后平台执行 `python orbit_metrics.py` 采集指标：按测试集逐行输出 JSON 对象（见上文指标契约）。")

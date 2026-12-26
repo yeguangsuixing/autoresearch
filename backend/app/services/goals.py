@@ -43,10 +43,16 @@ from app.services.sim import (
     coordinator_events,
     desc,
     direction_name,
+    experiment_device_text,
+    experiment_devices,
+    experiment_slot_indices,
     experiment_to_dto,
     fill_goal,
+    goal_effective_concurrency,
+    goal_gpu_count,
     is_unstarted,
     metric_names,
+    occupied_slots,
     pause_for_contract,
     tick_goal_fill_and_finish,
     tick_goal_local,
@@ -262,6 +268,18 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     if env is not None and env.owner_id != project.owner_id:
         env = None
     opts = training_env.resource_options(env)
+    raw_gpus_per = payload.get("gpus_per_experiment")
+    if raw_gpus_per is None or raw_gpus_per == "":
+        gpus_per_experiment = 1
+    else:
+        if isinstance(raw_gpus_per, bool):
+            raise HTTPException(status_code=422, detail="每实验 GPU 数必须是整数")
+        try:
+            gpus_per_experiment = int(raw_gpus_per)
+        except Exception:
+            raise HTTPException(status_code=422, detail="每实验 GPU 数必须是整数")
+    if gpus_per_experiment < 1 or gpus_per_experiment > 16:
+        raise HTTPException(status_code=422, detail="每实验 GPU 数需在 1–16 之间")
     raw_slots = payload.get("slots")
     if raw_slots:
         if not isinstance(raw_slots, list):
@@ -278,8 +296,9 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
                 for d in gpu_labels:
                     if (_gpu_slot_index(d) or 0) >= probed_count:
                         raise HTTPException(status_code=422, detail="所选 GPU 不在运行环境可用 GPU 范围内")
-                if gpu_count > opts["slot_max"]:
-                    raise HTTPException(status_code=422, detail=f"GPU 并发槽位不能超过运行环境上限 {opts['slot_max']}")
+                slot_cap = _gpu_slot_cap(opts, gpus_per_experiment)
+                if gpu_count > slot_cap:
+                    raise HTTPException(status_code=422, detail=f"GPU 并发槽位不能超过运行环境上限 {slot_cap}")
             if cpu_count > opts["cpu_max"]:
                 raise HTTPException(status_code=422, detail=f"CPU 槽位数不能超过运行环境上限 {opts['cpu_max']}")
         elif len(slots) > 50:
@@ -299,6 +318,13 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
                 raise HTTPException(status_code=422, detail=f"并发数不能超过运行环境上限 {opts['cpu_max']}")
         elif n < 1 or n > 50:
             raise HTTPException(status_code=422, detail="并发数需在 1–50 之间")
+    if gpus_per_experiment > 1:
+        if not slots:
+            raise HTTPException(status_code=422, detail="每实验使用多个 GPU 时必须配置 GPU 槽位")
+        if any(_is_cpu_device(s) for s in slots):
+            raise HTTPException(status_code=422, detail="每实验使用多个 GPU 时槽位只能包含 GPU")
+        if len(slots) < gpus_per_experiment:
+            raise HTTPException(status_code=422, detail=f"槽位数量至少为每实验 GPU 数 {gpus_per_experiment}")
     # 新项目基线为与指标数量等长的 None 列表（未测量）；此处原样继承，保持 best 含 null。
     initial_best = list(project.base_metrics or [])
     if len(initial_best) != len(defs):
@@ -312,6 +338,7 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id, repeats=repeats,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
+        gpus_per_experiment=gpus_per_experiment,
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
@@ -326,7 +353,8 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         goal.version = previous.version + 1
     _log(goal, "创建目标（待开始）")
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
-                    detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions, "slots": slots, "from": from_goal_id}))
+                    detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions,
+                "slots": slots, "gpus_per_experiment": gpus_per_experiment, "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
@@ -726,6 +754,11 @@ def _gpu_slot_max(opts: dict) -> int:
     return int(opts.get("slot_max") or 50)
 
 
+def _gpu_slot_cap(opts: dict, gpu_per: int = 1) -> int:
+    """GPU 槽位数量上限：单卡时等于 slot_max；多卡时为 slot_max 组 × 每实验 GPU 数（总槽位不超过 50）。"""
+    return min(50, max(1, _gpu_slot_max(opts)) * max(1, int(gpu_per or 1)))
+
+
 def _probed_gpu_indexes(opts: dict) -> list[int]:
     return [
         g["index"] for g in (opts.get("gpus") or [])
@@ -776,7 +809,8 @@ def _slot_options(goal: Goal, opts: dict) -> list[dict]:
     counts: dict[str, int] = {}
     for label in slots:
         counts[label] = counts.get(label, 0) + 1
-    out: list[dict] = [{
+    multi_gpu = goal_gpu_count(goal) > 1
+    out: list[dict] = [] if multi_gpu else [{
         "device": "CPU", "index": None, "name": "", "label": "CPU",
         "slots": counts.get("CPU", 0), "kind": "cpu",
     }]
@@ -833,10 +867,14 @@ def _gpu_append_device(slots: list[str], opts: dict) -> str:
     return f"GPU {min(candidates, key=lambda i: counts[i])}"
 
 
-def _auto_append_slots(slots: list[str], opts: dict, count: int) -> list[str]:
-    """无 device 时自动追加 count 个槽位：有 GPU 可加优先 GPU（受 slot_max 限制），到上限后剩余加到 CPU（受 cpu_max 限制）。"""
+def _auto_append_slots(slots: list[str], opts: dict, count: int, *, gpu_only: bool = False,
+                       gpu_slot_cap: int | None = None) -> list[str]:
+    """无 device 时自动追加 count 个槽位：有 GPU 可加优先 GPU（受 slot_max 限制），到上限后剩余加到 CPU（受 cpu_max 限制）。
+
+    gpu_only=True（多 GPU 目标）时只允许追加 GPU，不能落到 CPU 槽位。
+    """
     probed = _probed_gpu_indexes(opts)
-    slot_max = _gpu_slot_max(opts)
+    slot_max = _gpu_slot_cap(opts) if gpu_slot_cap is None else int(gpu_slot_cap)
     cpu_max = _cpu_slot_max(opts)
     added: list[str] = []
     for _ in range(count):
@@ -848,6 +886,11 @@ def _auto_append_slots(slots: list[str], opts: dict, count: int) -> list[str]:
             slots.append(picked)
             added.append(picked)
             continue
+        if gpu_only:
+            raise HTTPException(
+                status_code=409,
+                detail=f"每实验需要多张 GPU，槽位只能增加 GPU；GPU 槽位数已达运行环境上限 {slot_max}（当前 {gpu_count} 个）",
+            )
         if cpu_count < cpu_max:
             slots.append("CPU")
             added.append("CPU")
@@ -884,8 +927,10 @@ def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
             detail=f"槽位 {'、'.join(str(s) for s in frozen)} 处于冻结状态，请先解冻后再减少槽位",
         )
     busy = sorted({
-        e.slot for e in _exps(db, goal)
-        if e.state == "running" and isinstance(e.slot, int) and e.slot > new_n
+        s for e in _exps(db, goal)
+        if e.state == "running"
+        for s in experiment_slot_indices(e)
+        if s > new_n
     })
     if busy:
         raise HTTPException(
@@ -960,14 +1005,21 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | 
         except Exception:
             raise HTTPException(status_code=422, detail="槽位变化量必须是整数")
     device = None
+    gpu_per = goal_gpu_count(goal)
     if device_present:
         device = _normalize_device(payload["device"])
         if new != cur + 1:
             raise HTTPException(status_code=422, detail="指定设备时一次只能增加一个槽位")
+        if gpu_per > 1 and _is_cpu_device(device):
+            raise HTTPException(status_code=422, detail=f"本目标每实验需要 {gpu_per} 张 GPU，槽位只能添加 GPU")
     if new == cur:
         return None
-    if new < 1:
-        raise HTTPException(status_code=422, detail="至少保留 1 个槽位")
+    min_slots = gpu_per if gpu_per > 1 else 1
+    if new < min_slots:
+        raise HTTPException(
+            status_code=422,
+            detail=f"每实验需要 {gpu_per} 张 GPU，至少保留 {min_slots} 个槽位" if gpu_per > 1 else "至少保留 1 个槽位",
+        )
     if new > cur:
         # 上限只约束「增加」：环境上限被下调到低于当前槽位数时，仍允许逐步减少
         if device is not None:
@@ -981,7 +1033,7 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | 
                     )
                 slots.append("CPU")
             else:
-                slot_max = _gpu_slot_max(opts)
+                slot_max = _gpu_slot_cap(opts, gpu_per)
                 gpu_count = _gpu_slot_count(slots)
                 if gpu_count + 1 > slot_max:
                     raise HTTPException(
@@ -992,7 +1044,9 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | 
                 slots.append(device)
             added = [device]
         else:
-            added = _auto_append_slots(slots, opts, new - cur)
+            added = _auto_append_slots(
+                slots, opts, new - cur, gpu_only=gpu_per > 1, gpu_slot_cap=_gpu_slot_cap(opts, gpu_per),
+            )
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
         return {"old": cur, "new": new, "slots": slots, "slot_mode": True, "added": added, "removed": []}
     _gpu_removed_slots_guard(db, goal, new)
@@ -1077,11 +1131,15 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     logical_slots = new_slots if new_slots is not None else ["CPU"] * new
     # 先登记【槽位调整】通知，再改写 goal.slots / goal.n：notices.collect 依据 db.info 标记跳过
     # 同一目标的通用「目标状态…并发…冻结…」通知；若 state/held 同时变化，collect 仍照常写通用通知
+    notice_text = _slot_change_text(slot_mode, old, new, logical_slots, added, removed)
+    k = goal_gpu_count(goal)
+    if k > 1:
+        notice_text += f"；每实验占用 {k} GPU，最多可并发 {goal_effective_concurrency(goal)} 组实验"
     db.add(CoordinatorNotice(
         goal_id=goal.id,
         firm_id=goal.firm_id,
         state="排队中" if goal.state == "研究中" else "仅记录",
-        text=_slot_change_text(slot_mode, old, new, logical_slots, added, removed),
+        text=notice_text,
     ))
     db.info[notices_svc.SLOT_NOTICE_MARK] = goal.id
     try:
@@ -1093,6 +1151,63 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     _publish(goal.firm_id, "goal.updated", goal.id)
     _publish(goal.firm_id, "goal.slots.changed", goal.id,
              _slot_change_event(old, new, logical_slots, added, removed))
+    return goal
+
+
+@with_goal_lock
+def set_gpus_per_experiment(db: Session, user: User, goal_id: int, raw_value) -> Goal:
+    """修改目标「每实验 GPU 数」；多卡要求槽位全部为 GPU 且数量足够，运行中实验存在时禁止改动。"""
+    db.expire_all()
+    goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
+    if goal.state not in ("待开始", "研究中", "已暂停"):
+        raise _transition_error(goal, "修改每实验 GPU 数")
+    if isinstance(raw_value, bool):
+        raise HTTPException(status_code=422, detail="每实验 GPU 数必须是整数")
+    try:
+        new_k = int(raw_value)
+    except Exception:
+        raise HTTPException(status_code=422, detail="每实验 GPU 数必须是整数")
+    if new_k < 1 or new_k > 16:
+        raise HTTPException(status_code=422, detail="每实验 GPU 数需在 1–16 之间")
+    old_k = goal_gpu_count(goal)
+    if new_k == old_k:
+        return goal
+    slots = _goal_slots(goal)
+    if new_k > 1:
+        if not goal.slots:
+            raise HTTPException(status_code=422, detail="每实验使用多个 GPU 时必须配置 GPU 槽位")
+        if any(_is_cpu_device(s) for s in slots):
+            raise HTTPException(status_code=422, detail="每实验使用多个 GPU 时槽位只能包含 GPU")
+        if len(slots) < new_k:
+            raise HTTPException(status_code=422, detail=f"槽位数量至少为每实验 GPU 数 {new_k}")
+    if any(e.state == "running" for e in _exps(db, goal)):
+        raise HTTPException(status_code=409, detail="有运行中的实验时不能修改每实验 GPU 数，请先等待实验结束或暂停/停止后再改")
+    goal.gpus_per_experiment = new_k
+    effective = goal_effective_concurrency(goal)
+    _log(goal, f"调整每实验 GPU 数 {old_k} → {new_k}（当前共 {len(slots)} 个槽位，最多可并发 {effective} 组实验）")
+    db.add(CoordinatorNotice(
+        goal_id=goal.id,
+        firm_id=goal.firm_id,
+        state="排队中" if goal.state == "研究中" else "仅记录",
+        text=(
+            f"【槽位调整】所有者将每实验 GPU 数调整为 {new_k} 张（当前共 {len(slots)} 个槽位，"
+            f"最多可并发 {effective} 组实验）；请按新的资源规格派发实验"
+        ),
+    ))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.gpus_per_experiment",
+        detail={"goal_id": goal.id, "old": old_k, "new": new_k},
+    ))
+    db.commit()
+    db.refresh(goal)
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    _publish(goal.firm_id, "goal.slots.changed", goal.id, {
+        "gpus_per_experiment": new_k,
+        "effective_concurrency": effective,
+        "slots": list(goal.slots or []),
+        "n": goal.n,
+    })
     return goal
 
 
@@ -1228,12 +1343,15 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             e.result = "中断"
             e.note = f"人工干预 · 停于 {pct}% · 不计入最佳" + (f" · 原因：{reason}" if reason else "")
             e.finished_at = utcnow()
-            if freeze and e.slot not in held:
-                held.append(e.slot)
+            if freeze:
+                for s_idx in experiment_slot_indices(e):
+                    if s_idx not in held:
+                        held.append(s_idx)
         goal.held = sorted(held)
         if freeze and len(goal.held) >= goal.n:
             goal.state = "干预中"
-        slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(sorted({e.slot for e in targets}))
+        released_slots = sorted({s_idx for e in targets for s_idx in experiment_slot_indices(e)})
+        slots_text = f"冻结槽位 {goal.held}" if freeze else "释放槽位 " + str(released_slots)
         _log(goal, f"人工干预 · 停止 {'、'.join('#%d' % e.serial for e in targets)} · {slots_text}" + (f" · 原因：{reason}" if reason else "") + (f" · 指导：{guide}" if guide else ""))
         if payload.get("refill", False):
             fill_goal(db, goal, settings=settings, transport=transport, raise_on_agent_error=True, respect_hold=False)
@@ -1242,9 +1360,8 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             if seconds > 0:
                 # 停止后兜底：10 分钟内协调者从未派发新实验且槽位/目标状态未变时提醒它总结。
                 live = [e for e in exps if e.state == "running"]
-                live_slots = {e.slot for e in live}
-                held = set(goal.held or [])
-                free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in held]
+                used_slots = occupied_slots(live, goal.held)
+                free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in used_slots]
                 now = utcnow()
                 goal.stop_fallback_until = now + timedelta(seconds=seconds)
                 goal.stop_fallback_state = {
@@ -1268,8 +1385,9 @@ def _intervene_sync(db: Session, user: User, goal_id: int, payload: dict, *, set
             e.result = "中断"
             e.note = f"人工干预 · 停于 {pct}% · 不计入最佳"
             e.finished_at = utcnow()
-            if e.slot not in held:
-                held.append(e.slot)
+            for s_idx in experiment_slot_indices(e):
+                if s_idx not in held:
+                    held.append(s_idx)
         goal.held = sorted(held)
         goal.state = "干预中"
         _clear_stop_fallback(goal)
@@ -1316,9 +1434,9 @@ def check_stop_fallbacks(db: Session, settings) -> int:
         serials = list(state.get("serials") or [])
         live = db.scalars(select(Experiment).where(
             Experiment.goal_id == goal.id, Experiment.state == "running")).all()
-        live_slots = {e.slot for e in live}
         held = sorted(goal.held or [])
-        free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in live_slots and s not in set(held)]
+        used_slots = occupied_slots(live, held)
+        free_slots = [s for s in range(1, max(goal.n, 0) + 1) if s not in used_slots]
         current = {
             "serials": serials,
             "free_slots": free_slots,
@@ -1420,8 +1538,9 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         devices.setdefault(d, {"device": d, "slots": 0, "running": 0})
         devices[d]["slots"] += 1
     for e in live:
-        devices.setdefault(e.device, {"device": e.device, "slots": 0, "running": 0})
-        devices[e.device]["running"] += 1
+        for dev in experiment_devices(e):
+            devices.setdefault(dev, {"device": dev, "slots": 0, "running": 0})
+            devices[dev]["running"] += 1
     trend = [
         {"serial": e.serial, "metrics": e.metrics, "result": e.result, "test_metrics": e.test_metrics,
          "mode": "real" if e.env_id else "sim", "env_id": e.env_id}
@@ -1460,7 +1579,10 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "archived_at": local_str(goal.archived_at),
         "task_type": tt, "task_type_label": task_type_label(tt), "metric_defs": defs,
         "conditions": conditions, "condition_results": condition_results, "best_test_metrics": tm_top,
-        "state": state, "n": goal.n, "slots": goal.slots, "tests": goal.tests,
+        "state": state, "n": goal.n, "slots": goal.slots,
+        "gpus_per_experiment": goal_gpu_count(goal),
+        "effective_concurrency": goal_effective_concurrency(goal),
+        "tests": goal.tests,
         "repeats": int(goal.repeats or 1),
         "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
         "dataset_version": goal.dataset.get("ver", 1),
@@ -1489,7 +1611,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "coordinator_events": (timeline(db, goal) if owner else []) + coordinator_events(exps),
         "slot_history": [
-            {"id": e.id, "serial": e.serial, "slot": e.slot, "device": e.device,
+            {"id": e.id, "serial": e.serial, "slot": e.slot, "device": experiment_device_text(e),
+             "slot_indices": experiment_slot_indices(e), "devices": experiment_devices(e),
              "start": local_str(e.created_at), "end": local_str(e.finished_at),
              "state": e.state, "result": e.result}
             for e in exps

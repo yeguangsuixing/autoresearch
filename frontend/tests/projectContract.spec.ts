@@ -168,4 +168,19 @@ describe('ProjectView 训练契约', () => {
     expect(wrapper.find('[data-testid="project-contract-empty"]').text()).toContain('尚未校验')
     expect(wrapper.findAll('[data-testid="project-contract-check"]')).toHaveLength(0)
   })
+
+  it('可保存项目默认训练启动命令', async () => {
+    const template = 'torchrun --nproc_per_node={gpu_count} train.py --seed {seed}'
+    vi.mocked(api.put).mockResolvedValue(project({ run_command: template }) as any)
+    const wrapper = mountProject(project({ mine: true }))
+    await flushPromises()
+    const input = wrapper.find('[data-testid="project-run-command-input"]')
+    expect(input.exists()).toBe(true)
+    await input.setValue(template)
+    await flushPromises()
+    await wrapper.find('[data-testid="project-run-command-save"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/projects/1/run-command', { command: template })
+  })
+
 })

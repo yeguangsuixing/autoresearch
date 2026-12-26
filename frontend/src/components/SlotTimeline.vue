@@ -15,12 +15,16 @@ function duration(ms: number) {
   const s = Math.floor(ms / 1000)
   return (s >= 3600 ? Math.floor(s/3600)+'时' : '') + (s >= 60 ? Math.floor(s/60)%60+'分' : '') + s%60+'秒'
 }
-const spans = computed(() => (props.goal.slot_history ?? []).map(x => {
+const spans = computed(() => (props.goal.slot_history ?? []).flatMap(x => {
   const a = Date.parse(x.start || '')
   const live = x.state === 'running'
   const b = live ? now.value : Date.parse(x.end || '')
-  return { ...x, a, b, live }
-}).filter(x => Number.isFinite(x.a) && Number.isFinite(x.b) && x.b >= x.a && x.slot > 0))
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return []
+  const idxs = Array.isArray(x.slot_indices) && x.slot_indices.length ? x.slot_indices : [x.slot]
+  const slotList = idxs.filter((n: number) => n > 0)
+  return slotList.map((slot: number) => ({ ...x, slot, slotList, a, b, live }))
+}))
+const legendMulti = computed(() => (props.goal.slot_history ?? []).some(x => (x.slot_indices?.length ?? 0) > 1))
 const bounds = computed(() => {
   const end = spans.value.reduce((m,x) => Math.max(m,x.b), 0) || now.value
   const start = hours.value ? end - hours.value * 3600000 : Math.min(end-1000, spans.value.reduce((m,x)=>Math.min(m,x.a),end))
@@ -88,7 +92,7 @@ const rows = computed(() => {
       const left = Math.max(0,(x.a-start)/(end-start)*100)
       const width = (x.b-start)/(end-start)*100-left
       const state = x.live ? '运行中' : x.state==='interrupted' ? '中断' : x.result || x.state
-      const label = 'EXP-'+x.serial+' · '+(x.device || '设备未记录')+' · '+state+' · '+duration(x.b-x.a)
+      const label = 'EXP-'+x.serial+' · '+(x.device || '设备未记录')+(x.slotList.length > 1 ? ' · 占槽 '+x.slotList.join('、') : '')+' · '+state+' · '+duration(x.b-x.a)
       return {...x, label, left, width, tone:x.live?'active':/中断|失败|error|fail/.test(state)?'stop':'done',
         title:label+'\n'+time(x.a)+' → '+(x.live?'现在':time(x.b))}
     })
@@ -107,7 +111,7 @@ const rows = computed(() => {
       <button v-if="cursor!==null" type="button" @click="cursor=null">回到最新</button>
       <small>滚轮缩放 · 左右拖动查看历史</small>
       <span>🟢 运行中　🔵 已结束　🟠 失败或中断</span>
-      <small>按派发至结束计时 · 截至最近活动 · 东八区</small>
+      <small>按派发至结束计时 · 截至最近活动 · 东八区<template v-if="legendMulti"> · 多 GPU 实验在所占槽位各绘制一段</template></small>
     </div>
     <div v-if="spans.length" class="chart" :class="{pannable:hours}" @wheel="zoomTime" @pointerdown="startPan" @pointermove="movePan" @pointerup="stopPan" @pointercancel="stopPan" @lostpointercapture.self="stopPan" @click.capture="guard">
       <div class="line axis"><span>槽号</span><div class="ticks"><span v-for="n in [0,1,2]" :key="n">{{ time(axis.start+(axis.end-axis.start)*n/2) }}</span></div></div>
