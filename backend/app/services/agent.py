@@ -604,11 +604,11 @@ DRAFT_TOOLS = [
 
 
 def _draft_tools_for(db: Session, user_id: int, secret: str | None = None, settings=None) -> list[dict]:
-    """草稿对话本轮可用工具：内置 DRAFT_TOOLS + 用户启用的 MCP 工具 + 已配置的网络搜索工具。"""
+    """草稿对话本轮可用工具：内置 DRAFT_TOOLS + 用户启用的 MCP 工具 + 网络搜索工具（公网 provider / 用户启用的内网站点）。"""
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, user_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings))
+    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, user_id)))
     return [*DRAFT_TOOLS, *extra] if extra else DRAFT_TOOLS
 
 
@@ -705,11 +705,11 @@ WORKSPACE_TOOLS = [
 
 
 def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
-    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具。"""
+    """实验工作区 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具（含属主启用的内网站点）。"""
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings))
+    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, owner_id)))
     return [*WORKSPACE_TOOLS, *extra] if extra else WORKSPACE_TOOLS
 
 
@@ -3866,9 +3866,11 @@ def draft_agent_turn(
                 purpose = _tool_purpose(args)
                 tools_used.append(name)
                 if web_search.is_web_tool(name):
-                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
+                    # 网络搜索 / 内网搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务、内网站点或抓取网页（不经过远端 SSH）
                     yield _tool_call_event(tc, name, args, purpose)
-                    ok, summary, data = web_search.dispatch(name, args, settings)
+                    ok, summary, data = web_search.dispatch(
+                        name, args, settings, db=db, user_id=int(draft.user_id), secret=mcp_secret,
+                    )
                     content = (summary + "\n\n" + data) if ok and data else (data or summary)
                     msgs.append({
                         "role": "tool",
@@ -5890,8 +5892,10 @@ def experiment_workspace_agent(
                 )
                 output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
                 if web_search.is_web_tool(name):
-                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
-                    ok, note, body = web_search.dispatch(name, args, settings)
+                    # 网络搜索 / 内网搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务、内网站点或抓取网页（不经过远端 SSH）
+                    ok, note, body = web_search.dispatch(
+                        name, args, settings, db=db, user_id=user_id, secret=mcp_secret,
+                    )
                 elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, note, body = mcp.dispatch(db, user_id, name, args, secret=mcp_secret)

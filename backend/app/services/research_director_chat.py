@@ -600,7 +600,7 @@ def _director_tools(db: Session, owner_id: int, secret: str | None = None, setti
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
-    extra.extend(web_search.web_tools_for(settings))
+    extra.extend(web_search.web_tools_for(settings, web_search.intranet_sites_for_user(db, owner_id)))
     return [*TOOLS, *extra] if extra else TOOLS
 
 
@@ -1280,8 +1280,10 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
                        "purpose": purpose, "created_at": call_ts}
                 if web_search.is_web_tool(name):
-                    # 网络搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务或抓取网页（不经过远端 SSH）
-                    ok, summary, body = web_search.dispatch(name, args, settings)
+                    # 网络搜索 / 内网搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务、内网站点或抓取网页（不经过远端 SSH）
+                    ok, summary, body = web_search.dispatch(
+                        name, args, settings, db=db, user_id=owner_id, secret=mcp_secret,
+                    )
                 elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用用户配置的 MCP 服务器（不经过远端 SSH）
                     ok, summary, body = mcp.dispatch(db, owner_id, name, args, secret=mcp_secret)

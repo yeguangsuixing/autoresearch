@@ -981,6 +981,30 @@ class MCPServer(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class IntranetSite(Base):
+    """用户配置的内网站点（内网网页 / Wiki 搜索与抓取，有的站点需要鉴权、有的不需要）。
+
+    - kind：``mediawiki``（MediaWiki API 搜索）| ``web``（内网网页搜索页 / SearXNG 形态）；
+    - auth_type：``none`` | ``header`` | ``cookie`` | ``basic``；
+    - headers_enc 存 Fernet 加密后的 JSON 数组 ``[{"name": ..., "value": ...}]``，只存密文：
+      header / cookie 存请求头（如 Authorization / X-Api-Key / Cookie），basic 存 ``user`` + ``password``（或 Authorization），
+      任何 DTO 只返回 header_names / auth_summary，日志与工具结果不出现凭据值；
+    - 新表由 create_all 自动创建（旧库启动时同样 create_all 建新表）。
+    """
+
+    __tablename__ = "intranet_sites"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    base_url = Column(String(1000), nullable=False)
+    kind = Column(String(30), nullable=False, default="web")
+    auth_type = Column(String(20), nullable=False, default="none")
+    headers_enc = Column(Text, nullable=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class UploadedFile(Base):
     """对话附件上传记录（图片 / 纯文本）。文件本体存 ``backend/uploads/<firm_id>/<uuid><ext>``。
 
