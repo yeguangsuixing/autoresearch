@@ -754,3 +754,32 @@ def test_locked_error_message_is_actionable():
     assert "数据库繁忙" in msg and "稍后重试" in msg and "PostgreSQL" in msg
     assert "内部错误" not in msg
     assert chat_runtime._turn_error_text(Exception("boom")).startswith("内部错误：boom")
+
+
+def test_coordinator_loop_guard_blocks_repeated_calls_and_stops(client, h_admin1, app, monkeypatch, tmp_path):
+    """协调者连续重复同一工具调用（purpose 变化不影响签名）时，第 3 次阻止、第 5 次中止。"""
+    monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(tmp_path / "coord_loop_incidents"))
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "协调循环守卫项目")
+    gid = g["id"]
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        n = len(calls)
+        return _sse_response(*_sse_tool(
+            "read_project_config", {"purpose": f"查看档案 {n}"}, call_id=f"c{n}",
+        ))
+
+    with _roles_on(app, handler):
+        events = _post_coord_stream(client, h_admin1, gid, {"text": "查看项目档案"})
+    assert events[-1]["type"] == "error"
+    assert "工具调用循环" in events[-1]["error"]
+    assert "现场日志：" in events[-1]["error"]
+    assert len(calls) == 5
+    tool_results = [e for e in events if e["type"] == "tool_result"]
+    assert len(tool_results) == 4
+    assert any("Loop Guard" in str(e.get("summary") or e.get("output") or "") for e in tool_results)
+    # 第 1 轮正常、第 2 轮带警告、第 3/4 轮被阻止；第 5 轮中止，没有生成 done
+    assert not any(e["type"] == "done" for e in events)
+

@@ -39,6 +39,7 @@ from app.models import (
 )
 from app.providers.llm import LLMError
 from app.services import (
+    agent_loop_guard,
     chat_turns,
     context_pruning,
     controls,
@@ -2027,6 +2028,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
     tools_used: list[dict] = [
         dict(t) for t in ((resume or {}).get("tools") or []) if isinstance(t, dict)
     ]
+    loop_guard = agent_loop_guard.LoopGuard(surface="coordinator")
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             rounds += 1
@@ -2082,21 +2084,38 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 prompt_segments=prompt_segments, model=model, provider=provider, base_url=base_url,
                 user_id=owner_id, tool_name=request_tool_name,
             )
+            stream_guard = agent_loop_guard.StreamRepetitionGuard()
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_out,
                 observer=recorder.observer,
             ):
                 if kind == "reasoning":
+                    _loop_info = stream_guard.feed("reasoning", payload)
+                    if _loop_info:
+                        raise agent_loop_guard.LoopGuardStop(
+                            agent_loop_guard.stream_stop_decision("reasoning", _loop_info)
+                        )
                     round_reasoning += payload
                     seg_ts = _seg_append(segments, "reasoning", payload)
                     yield {"type": "reasoning", "delta": payload, "created_at": seg_ts}
                     _raise_if_stopped()
                 elif kind == "text":
+                    _loop_info = stream_guard.feed("text", payload)
+                    if _loop_info:
+                        raise agent_loop_guard.LoopGuardStop(
+                            agent_loop_guard.stream_stop_decision("text", _loop_info)
+                        )
                     content += payload
                     seg_ts = _seg_append(segments, "text", payload)
                     yield {"type": "text", "text": payload, "created_at": seg_ts}
                     _raise_if_stopped()
                 elif kind == "done":
+                    for _loop_ch in ("reasoning", "text"):
+                        _loop_info = stream_guard.finish(_loop_ch)
+                        if _loop_info:
+                            raise agent_loop_guard.LoopGuardStop(
+                                agent_loop_guard.stream_stop_decision(_loop_ch, _loop_info)
+                            )
                     final = payload
             if final is None:
                 raise LLMError("模型响应意外结束")
@@ -2138,12 +2157,17 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 name = str(tc.get("name") or "").strip()
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 args = _parse_tool_args(str(tc.get("arguments") or "{}"))
+                loop_decision = loop_guard.observe_tool_call(name, args)
+                if loop_decision.action == "stop":
+                    raise agent_loop_guard.LoopGuardStop(loop_decision)
                 purpose = _tool_purpose(args)
                 call_ts = local_str(utcnow())
                 yield {"type": "tool_call", "id": call_id, "name": name, "arguments": args,
                        "purpose": purpose, "created_at": call_ts}
                 _raise_if_stopped()
-                if web_search.is_web_tool(name):
+                if loop_decision.action == "block":
+                    ok, summary, body = False, loop_decision.message, ""
+                elif web_search.is_web_tool(name):
                     # 网络搜索 / 内网搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务、内网站点或抓取网页（不经过远端 SSH）
                     ok, summary, body = web_search.dispatch(
                         name, args, settings, db=db, user_id=owner_id, secret=mcp_secret,
@@ -2164,6 +2188,14 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
                 out = (summary + "\n\n" + body) if body else summary
+                result_warning = loop_guard.record_tool_result(loop_decision.signature, bool(ok), out)
+                if loop_decision.action == "warn":
+                    result_warning = (
+                        (result_warning + "\n" + loop_decision.message).strip()
+                        if result_warning else loop_decision.message
+                    )
+                if result_warning:
+                    out = out + "\n\n" + result_warning
                 remaining = remaining_context_tokens(
                     int(opts.get("context_tokens") or 0), messages, tools, output_reserve(max_out, thinking),
                 )
@@ -2286,6 +2318,48 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
             "type": "done",
             "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
             "message": stopped_msg,
+        }
+        return
+    except agent_loop_guard.LoopGuardStop as exc:
+        # 保留用户消息（含已排队的用户消息），便于稍后重试；助手回复不写入
+        queued_err = _drain_entries()
+        for entry in queued_err:
+            _append_user_entry(entry)
+            yield _user_message_event(entry)
+        _schedule_save(
+            session_factory, db, firm_id=firm_id, goal_id=gid, user_id=owner_id,
+            items=_user_entries_items(), pending_tokens=pending_tokens, save_user_messages=save_user_messages,
+            turn_id=turn_id, session_id=sid,
+        )
+        err_text = str(exc)
+        try:
+            from app.services import llm_incidents
+
+            path = llm_incidents.record_incident(
+                "coordinator_loop_guard", exc,
+                context={
+                    "project": {"id": project.id, "name": project.name, "owner_id": owner_id},
+                    "goal": {"id": goal.id, "name": goal.name, "state": goal.state, "n": goal.n},
+                    "agent": {
+                        "model": model, "provider": provider, "base_url": base_url, "options": opts,
+                    },
+                    "run": {
+                        "rounds": rounds, "messages_count": len(messages), "tools_count": len(tools),
+                        "content_tail": str(content or "")[-2000:],
+                        "reasoning_length": len(round_reasoning or ""),
+                        "decision": getattr(getattr(exc, "decision", None), "details", {}),
+                    },
+                    "messages": messages,
+                    "tools": tools,
+                },
+            )
+            if path:
+                err_text = llm_incidents.with_log_path(err_text, str(path))
+        except Exception:  # noqa: BLE001
+            log.exception("record coordinator loop guard incident failed")
+        yield {
+            "type": "error", "error": err_text,
+            "user_message": {"id": None, "role": "user", "content": text, "tools": [], "created_at": local_str(utcnow())},
         }
         return
     except LLMError as exc:

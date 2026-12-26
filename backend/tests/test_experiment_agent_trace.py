@@ -936,3 +936,66 @@ def test_empty_content_incident_log_keeps_finish_reason_and_attempts(
     assert data["attempts"] and data["attempts"][0]["kind"] == "empty_content"
     assert "EmptyContentError" in data["traceback"]
     assert data["context"]["goal"]["id"] == goal_id and data["context"]["experiment"]["id"] == exp_id
+
+
+def test_workspace_agent_loop_guard_blocks_repeated_calls_and_stops(
+    client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
+):
+    """执行者 Agent 连续重复同一工具调用（仅改 purpose）时应先警告、再阻止，第 5 次中止。"""
+    incident_dir = tmp_path / "loop_guard_incidents"
+    monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(incident_dir))
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        n = len(calls)
+        return _sse_response(*_sse_tool(
+            "run_bash", {"command": "echo hello-loop", "purpose": f"第 {n} 次查看"},
+            call_id=f"c{n}",
+        ))
+
+    install_llm(handler)
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert "run" in out, repr(out.get("error"))
+    assert out["run"].status == "error"
+    assert "工具调用循环" in out["run"].error
+    assert "现场日志：" in out["run"].error
+    assert len(calls) == 5
+    # 第 3、4 次被阻止，第 5 次 stop；只有前两次真正执行工具
+    assert sum(1 for c in fake_remote.calls if c[0] == "run") == 2
+
+    trace = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    assert trace["status"] == "error"
+    assert "工具调用循环" in trace["error"]
+    tool_results = [e for e in trace["events"] if e["type"] == "tool_result"]
+    assert len(tool_results) == 4
+    assert any("Loop Guard" in str(e.get("output") or "") for e in tool_results)
+
+
+def test_workspace_agent_stream_repetition_guard_stops_looping_text(
+    client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
+):
+    """单次响应内正文反复重复同一段落时，流式守卫应中止本轮。"""
+    monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(tmp_path / "stream_loop_incidents"))
+    goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
+    monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        unit = "Let me check the config file once more. "
+        return _sse_response(*_sse_text(unit * 100))
+
+    install_llm(handler)
+    out = {}
+    _run_workspace_agent(app, goal_id, exp_id, DISPATCH_IDEA, out)
+    assert "run" in out, repr(out.get("error"))
+    assert out["run"].status == "error"
+    assert "重复" in out["run"].error
+    assert len(calls) == 1
+    trace = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
+    assert trace["status"] == "error"
+

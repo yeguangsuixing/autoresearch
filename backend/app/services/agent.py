@@ -47,6 +47,7 @@ from app.models import (
 )
 from app.providers.llm import EmptyContentError, LLMClient, LLMError, content_text, is_context_length_error
 from app.services import (
+    agent_loop_guard,
     chat_turns,
     context_pruning,
     contract,
@@ -5899,6 +5900,7 @@ def experiment_workspace_agent(
         if experiment_trace.stop_requested(exp.id):
             raise ExperimentAgentStopped(experiment_trace.stop_info(exp.id))
 
+    loop_guard = agent_loop_guard.LoopGuard(surface="experiment_workspace_agent")
     try:
         while max_rounds <= 0 or rounds < max_rounds:
             if remote_mode and remote_scope is None:
@@ -5964,6 +5966,7 @@ def experiment_workspace_agent(
             )
             last_recorder = recorder
             last_prompt_segments = prompt_segments
+            stream_guard = agent_loop_guard.StreamRepetitionGuard()
             for kind, payload in client.chat_stream(
                 messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                 on_empty_retry=_trace_empty_retry, observer=recorder.observer,
@@ -5972,11 +5975,27 @@ def experiment_workspace_agent(
                     reasoning += payload
                     final_reasoning = reasoning
                     stream_trace.push("reasoning", reasoning)
+                    _loop_info = stream_guard.feed("reasoning", payload)
+                    if _loop_info:
+                        raise agent_loop_guard.LoopGuardStop(
+                            agent_loop_guard.stream_stop_decision("reasoning", _loop_info)
+                        )
                 elif kind == "text":
                     content += payload
                     final_content = content
                     stream_trace.push("text", content)
+                    _loop_info = stream_guard.feed("text", payload)
+                    if _loop_info:
+                        raise agent_loop_guard.LoopGuardStop(
+                            agent_loop_guard.stream_stop_decision("text", _loop_info)
+                        )
                 elif kind == "done":
+                    for _loop_ch in ("reasoning", "text"):
+                        _loop_info = stream_guard.finish(_loop_ch)
+                        if _loop_info:
+                            raise agent_loop_guard.LoopGuardStop(
+                                agent_loop_guard.stream_stop_decision(_loop_ch, _loop_info)
+                            )
                     final = payload
                 _raise_if_stopped()
             if final is None:
@@ -6026,6 +6045,9 @@ def experiment_workspace_agent(
                 call_id = str(tc.get("id") or f"call_{rounds}_{i + 1}")
                 raw_args = str(tc.get("arguments") or "{}")
                 args = _parse_tool_args(raw_args)
+                loop_decision = loop_guard.observe_tool_call(name, args)
+                if loop_decision.action == "stop":
+                    raise agent_loop_guard.LoopGuardStop(loop_decision)
                 trace_args, trace_meta = _trace_tool_args(raw_args)
                 experiment_trace.append_event(
                     db, exp.id, "tool_call", call_id=call_id, name=name, args=trace_args, meta=trace_meta
@@ -6034,7 +6056,9 @@ def experiment_workspace_agent(
                     ctx_total, messages, tools, _ctx_reserve(),
                 )
                 output_limit = dynamic_tool_budget(remaining, MAX_TOOL_OUTPUT)
-                if web_search.is_web_tool(name):
+                if loop_decision.action == "block":
+                    ok, note, body = False, loop_decision.message, ""
+                elif web_search.is_web_tool(name):
                     # 网络搜索 / 内网搜索 / 网页抓取：平台本机用 httpx 调用外部搜索服务、内网站点或抓取网页（不经过远端 SSH）
                     ok, note, body = web_search.dispatch(
                         name, args, settings, db=db, user_id=user_id, secret=mcp_secret,
@@ -6060,6 +6084,14 @@ def experiment_workspace_agent(
                     if rel and rel not in files_changed:
                         files_changed.append(rel)
                 out = (note + "\n\n" + body) if body else note
+                result_warning = loop_guard.record_tool_result(loop_decision.signature, bool(ok), out)
+                if loop_decision.action == "warn":
+                    result_warning = (
+                        (result_warning + "\n" + loop_decision.message).strip()
+                        if result_warning else loop_decision.message
+                    )
+                if result_warning:
+                    out = out + "\n\n" + result_warning
                 experiment_trace.append_event(
                     db,
                     exp.id,
@@ -6113,6 +6145,9 @@ def experiment_workspace_agent(
         if expired:
             summary += f"；{expired} 条排队消息不再发送"
         experiment_trace.clear_stop_signal(exp.id)
+    except agent_loop_guard.LoopGuardStop as exc:
+        incident_path = _record_incident("experiment_workspace_agent_loop_guard", exc)
+        error = llm_incidents.with_log_path(str(exc), incident_path)
     except LLMError as exc:
         incident_path = _record_incident("experiment_workspace_agent", exc)
         if experiment_trace.stop_requested(exp.id):
