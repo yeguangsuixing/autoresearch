@@ -7,6 +7,8 @@ vi.mock('../src/api/client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
   getOpsUsage: vi.fn(),
   getMeUsage: vi.fn(),
+  getOpsGpuLive: vi.fn(),
+  getOpsGpuHours: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
   connectEvents: vi.fn(() => () => {}),
@@ -34,7 +36,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: pushMock }),
 }))
 
-import { api, getOpsUsage } from '../src/api/client'
+import { api, getOpsGpuHours, getOpsGpuLive, getOpsUsage } from '../src/api/client'
 import App from '../src/App.vue'
 import OpsView from '../src/views/OpsView.vue'
 import { useAuthStore } from '../src/stores/auth'
@@ -682,5 +684,79 @@ describe('OpsView 用量与成本', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="ops-usage-error"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="ops-usage-error"]').text()).toContain('需要管理员权限')
+  })
+})
+
+
+describe('OpsView GPU 统计', () => {
+  function gpuLiveResp() {
+    return {
+      envs: [{
+        env_id: 1, env_name: 'A100 训练机', ok: true, error: '', checked_at: '2026-01-01T00:00:00Z',
+        gpus: [{ index: 0, name: 'NVIDIA A100', utilization_gpu: 87, memory_used_mb: 21500, memory_total_mb: 81920, memory_used_pct: 26.2 }],
+        summary: { count: 1, avg_utilization: 87, max_utilization: 87, memory_used_mb: 21500, memory_total_mb: 81920, memory_used_pct: 26.2 },
+      }],
+    } as any
+  }
+
+  function gpuHoursResp(overrides: Record<string, any> = {}) {
+    return {
+      group_by: 'day',
+      since: null,
+      until: null,
+      totals: { gpu_hours: 6.5, experiments: 3, gpus: 4, running_experiments: 1, running_gpus: 1, ...(overrides.totals || {}) },
+      groups: overrides.groups || [
+        { bucket: '2026-01-10', label: '2026-01-10', gpu_hours: 5, experiments: 2, gpus: 3 },
+        { bucket: '2026-01-11', label: '2026-01-11', gpu_hours: 1.5, experiments: 1, gpus: 1 },
+      ],
+    } as any
+  }
+
+  it('切换到 GPU 统计页签请求实时利用率与 GPU·小时并渲染', async () => {
+    vi.mocked(getOpsGpuLive).mockResolvedValue(gpuLiveResp())
+    vi.mocked(getOpsGpuHours).mockResolvedValue(gpuHoursResp())
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-gpu"]').trigger('click')
+    await flushPromises()
+
+    expect(getOpsGpuLive).toHaveBeenCalledTimes(1)
+    expect(getOpsGpuHours).toHaveBeenCalledTimes(1)
+    expect((vi.mocked(getOpsGpuHours).mock.calls[0][0] as any).group_by).toBe('day')
+
+    expect(wrapper.find('[data-testid="ops-gpu-env"]').text()).toContain('A100 训练机')
+    expect(wrapper.find('[data-testid="ops-gpu-row"]').text()).toContain('87%')
+    expect(wrapper.find('[data-testid="ops-gpu-hours-value"]').text()).toBe('6.5')
+    expect(wrapper.find('[data-testid="ops-gpu-hours-running"]').text()).toBe('1 / 1')
+    const rows = wrapper.findAll('[data-testid="ops-gpu-hours-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('2026-01-10')
+  })
+
+  it('切换分组维度重新请求 GPU·小时', async () => {
+    vi.mocked(getOpsGpuLive).mockResolvedValue({ envs: [] } as any)
+    vi.mocked(getOpsGpuHours).mockResolvedValue(gpuHoursResp({
+      groups: [{ bucket: '1', label: 'GPU 项目', gpu_hours: 6.5, experiments: 3, gpus: 4 }],
+    }))
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-gpu"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-gpu-group"]').setValue('project')
+    await flushPromises()
+    expect((vi.mocked(getOpsGpuHours).mock.calls.at(-1) as any)[0].group_by).toBe('project')
+    expect(wrapper.findAll('[data-testid="ops-gpu-hours-row"]')[0].text()).toContain('GPU 项目')
+    expect(wrapper.find('[data-testid="ops-gpu-live-empty"]').exists()).toBe(true)
+  })
+
+  it('请求失败显示错误信息', async () => {
+    vi.mocked(getOpsGpuLive).mockRejectedValue(new Error('需要管理员权限'))
+    vi.mocked(getOpsGpuHours).mockRejectedValue(new Error('需要管理员权限'))
+    const wrapper = mountOps()
+    await flushPromises()
+    await wrapper.find('[data-testid="ops-tab-gpu"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ops-gpu-live-error"]').text()).toContain('需要管理员权限')
+    expect(wrapper.find('[data-testid="ops-gpu-hours-error"]').text()).toContain('需要管理员权限')
   })
 })

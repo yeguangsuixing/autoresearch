@@ -1874,3 +1874,57 @@ export interface GoalHypothesesResponse {
   hypotheses: GoalHypothesis[]
   counts: HypothesisCounts
 }
+
+// ---------- GPU 实时利用率与 GPU·小时统计 ----------
+export interface EnvGpuInfo {
+  index: number
+  name: string
+  utilization_gpu: number | null
+  memory_used_mb: number | null
+  memory_total_mb: number | null
+  memory_used_pct: number | null
+}
+
+export interface EnvGpuSummary {
+  count: number
+  avg_utilization: number | null
+  max_utilization: number | null
+  memory_used_mb: number | null
+  memory_total_mb: number | null
+  memory_used_pct: number | null
+}
+
+export interface EnvGpuUsage {
+  env_id: number | null
+  env_name: string
+  ok: boolean
+  error: string
+  checked_at: string
+  gpus: EnvGpuInfo[]
+  summary: EnvGpuSummary
+  owner_id?: number
+}
+
+export interface GpuHoursGroup {
+  bucket: string
+  label: string
+  gpu_hours: number
+  experiments: number
+  gpus: number
+}
+
+export interface GpuHoursTotals {
+  gpu_hours: number
+  experiments: number
+  gpus: number
+  running_experiments: number
+  running_gpus: number
+}
+
+export interface GpuHoursResult {
+  group_by: string
+  since: string | null
+  until: string | null
+  totals: GpuHoursTotals
+  groups: GpuHoursGroup[]
+}

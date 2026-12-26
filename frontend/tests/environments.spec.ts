@@ -10,6 +10,9 @@ vi.mock('../src/api/client', () => ({
   updateTrainingEnv: vi.fn(),
   deleteTrainingEnv: vi.fn(),
   testTrainingEnv: vi.fn(),
+  getTrainingEnvGpu: vi.fn(),
+  checkEnvOverlay: vi.fn(),
+  installEnvOverlay: vi.fn(),
 }))
 
 vi.mock('element-plus/es/components/message/index', () => ({
@@ -19,6 +22,7 @@ vi.mock('element-plus/es/components/message/index', () => ({
 import {
   createTrainingEnv,
   deleteTrainingEnv,
+  getTrainingEnvGpu,
   listTrainingEnvs,
   testTrainingEnv,
   updateTrainingEnv,
@@ -191,5 +195,56 @@ describe('EnvironmentsView 测试连接入口', () => {
     expect(wrapper.find('[data-testid="env-test-result-status"]').text()).toContain('连接失败')
     expect(wrapper.find('[data-testid="env-test-result-message"]').text()).toContain('SSH 连接被拒绝')
     expect(deleteTrainingEnv).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('EnvironmentsView GPU 实时利用率', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(listTrainingEnvs).mockResolvedValue({ items: [ENV] })
+  })
+
+  it('点击查看 GPU 后请求 /training-envs/{id}/gpu 并渲染利用率与显存', async () => {
+    vi.mocked(getTrainingEnvGpu).mockResolvedValue({
+      env_id: 7,
+      env_name: 'A100 训练机',
+      ok: true,
+      error: '',
+      checked_at: '2026-01-01T00:00:00Z',
+      gpus: [{
+        index: 0, name: 'NVIDIA A100', utilization_gpu: 87,
+        memory_used_mb: 21500, memory_total_mb: 81920, memory_used_pct: 26.2,
+      }],
+      summary: {
+        count: 1, avg_utilization: 87, max_utilization: 87,
+        memory_used_mb: 21500, memory_total_mb: 81920, memory_used_pct: 26.2,
+      },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(getTrainingEnvGpu).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="env-gpu-summary"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="env-gpu-toggle"]').trigger('click')
+    await flushPromises()
+    expect(getTrainingEnvGpu).toHaveBeenCalledWith(7)
+    expect(wrapper.find('[data-testid="env-gpu-summary"]').text()).toContain('平均利用率 87%')
+    const row = wrapper.find('[data-testid="env-gpu-row"]')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('GPU 0 · NVIDIA A100')
+    expect(row.text()).toContain('87%')
+    expect(row.text()).toContain('21.0 GB / 80.0 GB')
+    wrapper.unmount()
+  })
+
+  it('查询失败时显示错误信息', async () => {
+    vi.mocked(getTrainingEnvGpu).mockRejectedValue(new Error('SSH 连接失败'))
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="env-gpu-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="env-gpu-error"]').text()).toContain('SSH 连接失败')
+    wrapper.unmount()
   })
 })

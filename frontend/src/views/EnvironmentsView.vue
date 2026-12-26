@@ -94,6 +94,40 @@
             {{ e.overlay.detail }}
           </small>
         </div>
+        <div class="env-gpu" data-testid="env-gpu">
+          <div class="env-gpu-head">
+            <span class="env-gpu-title">GPU 实时利用率</span>
+            <button class="small" data-testid="env-gpu-toggle" @click="toggleGpu(e)">
+              {{ gpuOpen[e.id] ? '收起' : '查看 GPU' }}
+            </button>
+            <button
+              v-if="gpuOpen[e.id]"
+              class="small"
+              data-testid="env-gpu-refresh"
+              :disabled="gpuLoading[e.id]"
+              @click="loadGpu(e)"
+            >
+              刷新
+            </button>
+          </div>
+          <template v-if="gpuOpen[e.id]">
+            <p v-if="gpuLoading[e.id] && !gpuUsage[e.id]" class="muted" data-testid="env-gpu-loading">加载中…</p>
+            <p v-else-if="gpuUsage[e.id]?.error" class="env-gpu-error" data-testid="env-gpu-error">{{ gpuUsage[e.id]?.error }}</p>
+            <template v-else-if="gpuUsage[e.id]?.ok">
+              <div class="env-gpu-summary" data-testid="env-gpu-summary">
+                共 {{ gpuUsage[e.id].summary.count }} 张 · 平均利用率 {{ gpuUsage[e.id].summary.avg_utilization ?? '—' }}% · 显存
+                {{ fmtMb(gpuUsage[e.id].summary.memory_used_mb) }} / {{ fmtMb(gpuUsage[e.id].summary.memory_total_mb) }}
+              </div>
+              <div v-for="g in gpuUsage[e.id].gpus" :key="g.index" class="env-gpu-row" data-testid="env-gpu-row">
+                <span class="env-gpu-name">GPU {{ g.index }} · {{ g.name }}</span>
+                <span class="env-gpu-bar"><i :style="{ width: `${g.utilization_gpu ?? 0}%` }" /></span>
+                <span class="env-gpu-val">{{ g.utilization_gpu ?? '—' }}%</span>
+                <span class="env-gpu-mem">{{ fmtMb(g.memory_used_mb) }} / {{ fmtMb(g.memory_total_mb) }}</span>
+              </div>
+              <small class="muted">更新于 {{ fmtTime(gpuUsage[e.id].checked_at) }}（展开时每 30 秒自动刷新）</small>
+            </template>
+          </template>
+        </div>
         <div class="env-last">
           <small>
             最近测试：{{ e.last_check_at ? fmtTime(e.last_check_at) : '未测试' }}
@@ -178,10 +212,10 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { checkEnvOverlay, deleteTrainingEnv, installEnvOverlay, listTrainingEnvs } from '../api/client'
-import type { TrainingEnv, TrainingEnvOverlay, TrainingEnvOverlayStatus } from '../api/types'
+import { checkEnvOverlay, deleteTrainingEnv, getTrainingEnvGpu, installEnvOverlay, listTrainingEnvs } from '../api/client'
+import type { EnvGpuUsage, TrainingEnv, TrainingEnvOverlay, TrainingEnvOverlayStatus } from '../api/types'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { errText } from '../utils/format'
 
@@ -268,6 +302,65 @@ function fmtTime(s: string | null): string {
   if (Number.isNaN(d.getTime())) return s
   return d.toLocaleString('zh-CN', { hour12: false })
 }
+
+const gpuOpen = ref<Record<number, boolean>>({})
+const gpuUsage = ref<Record<number, EnvGpuUsage>>({})
+const gpuLoading = ref<Record<number, boolean>>({})
+const gpuTimers: Record<number, number> = {}
+const GPU_REFRESH_MS = 30000
+
+function fmtMb(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—'
+  if (v >= 1024) return `${(v / 1024).toFixed(1)} GB`
+  return `${Math.round(v)} MB`
+}
+
+async function loadGpu(e: TrainingEnv) {
+  if (gpuLoading.value[e.id]) return
+  gpuLoading.value = { ...gpuLoading.value, [e.id]: true }
+  try {
+    const res = await getTrainingEnvGpu(e.id)
+    gpuUsage.value = { ...gpuUsage.value, [e.id]: res }
+  } catch (err) {
+    gpuUsage.value = {
+      ...gpuUsage.value,
+      [e.id]: {
+        env_id: e.id, env_name: e.name, ok: false, error: errText(err),
+        checked_at: new Date().toISOString(), gpus: [],
+        summary: { count: 0, avg_utilization: null, max_utilization: null, memory_used_mb: null, memory_total_mb: null, memory_used_pct: null },
+      },
+    }
+  } finally {
+    gpuLoading.value = { ...gpuLoading.value, [e.id]: false }
+  }
+}
+
+function stopGpuTimer(id: number) {
+  const t = gpuTimers[id]
+  if (t) {
+    window.clearInterval(t)
+    delete gpuTimers[id]
+  }
+}
+
+function toggleGpu(e: TrainingEnv) {
+  const id = e.id
+  if (gpuOpen.value[id]) {
+    gpuOpen.value = { ...gpuOpen.value, [id]: false }
+    stopGpuTimer(id)
+    return
+  }
+  gpuOpen.value = { ...gpuOpen.value, [id]: true }
+  void loadGpu(e)
+  stopGpuTimer(id)
+  gpuTimers[id] = window.setInterval(() => {
+    if (gpuOpen.value[id]) void loadGpu(e)
+  }, GPU_REFRESH_MS)
+}
+
+onBeforeUnmount(() => {
+  Object.keys(gpuTimers).forEach((k) => stopGpuTimer(Number(k)))
+})
 
 function shortFp(fp: string | null): string {
   if (!fp) return '未记录'
@@ -432,6 +525,66 @@ onMounted(load)
 .icon-btn.danger:hover {
   color: #c0392b;
   background: #fdeeee;
+}
+.env-gpu {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e4ebf5;
+}
+.env-gpu-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.env-gpu-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #36465d;
+  margin-right: 2px;
+}
+.env-gpu-summary {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #36465d;
+}
+.env-gpu-error {
+  margin: 6px 0 0;
+  color: #b0322c;
+  font-size: 12px;
+}
+.env-gpu-row {
+  display: grid;
+  grid-template-columns: 1fr 90px 46px auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.env-gpu-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.env-gpu-bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: #e8eef7;
+  overflow: hidden;
+}
+.env-gpu-bar i {
+  display: block;
+  height: 100%;
+  background: #3b82f6;
+}
+.env-gpu-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.env-gpu-mem {
+  color: #6b7a90;
+  font-variant-numeric: tabular-nums;
 }
 .env-overlay {
   margin-top: 8px;

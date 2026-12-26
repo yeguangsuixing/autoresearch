@@ -9,7 +9,9 @@ import type {
   DraftChatExportResult,
   ExperimentAgentCancelResult,
   ExperimentAgentCompactResult,
+  EnvGpuUsage,
   ExperimentAgentSteerResult,
+  GpuHoursResult,
   GoalDetail,
   GoalHypothesis,
   GoalHypothesesResponse,
@@ -155,6 +157,11 @@ export const api = {
 
 export function listTrainingEnvs(): Promise<{ items: TrainingEnv[] }> {
   return api.get<{ items: TrainingEnv[] }>('/training-envs')
+}
+
+/** 实时 GPU 利用率与显存占用（单个训练环境，后端缓存 10 秒） */
+export function getTrainingEnvGpu(envId: number): Promise<EnvGpuUsage> {
+  return api.get<EnvGpuUsage>(`/training-envs/${envId}/gpu`)
 }
 
 export function createTrainingEnv(payload: TrainingEnvInput): Promise<TrainingEnv> {
@@ -1110,6 +1117,33 @@ function _usageQueryString(q: UsageQuery): string {
 /** 平台维度 LLM token 用量与成本统计（管理员；企业管理员仅本企业） */
 export function getOpsUsage(query: UsageQuery = {}): Promise<UsageAggregate> {
   return api.get<UsageAggregate>(`/ops/usage${_usageQueryString(query)}`)
+}
+
+/** 运维：所有（或本企业）训练环境的实时 GPU 利用率 */
+export function getOpsGpuLive(): Promise<{ envs: EnvGpuUsage[] }> {
+  return api.get<{ envs: EnvGpuUsage[] }>('/ops/gpu/live')
+}
+
+export interface GpuHoursQuery {
+  since?: string
+  until?: string
+  group_by?: string
+  project_id?: number
+  goal_id?: number
+  env_id?: number
+}
+
+/** 运维：GPU·小时统计（按天 / 项目 / 目标 / 环境分组） */
+export function getOpsGpuHours(query: GpuHoursQuery = {}): Promise<GpuHoursResult> {
+  const q = new URLSearchParams()
+  if (query.since) q.set('since', query.since)
+  if (query.until) q.set('until', query.until)
+  if (query.group_by) q.set('group_by', query.group_by)
+  if (query.project_id !== undefined) q.set('project_id', String(query.project_id))
+  if (query.goal_id !== undefined) q.set('goal_id', String(query.goal_id))
+  if (query.env_id !== undefined) q.set('env_id', String(query.env_id))
+  const qs = q.toString()
+  return api.get<GpuHoursResult>(`/ops/gpu/hours${qs ? '?' + qs : ''}`)
 }
 
 /** 当前用户自己的 LLM token 用量与成本统计 */

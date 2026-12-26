@@ -546,7 +546,106 @@
           </div>
         </section>
       </template>
-    </template>  </div>
+    </template>
+
+    <!-- GPU 统计 -->
+    <template v-if="tab === 'gpu'">
+      <div class="between">
+        <p class="muted" style="margin: 0">实时 GPU 利用率来自各训练环境的 nvidia-smi；GPU·小时按实验占用 GPU 数与运行时长统计。</p>
+        <button class="small" data-testid="ops-gpu-refresh" :disabled="gpuLiveLoading || gpuHoursLoading" @click="loadGpuTab">刷新</button>
+      </div>
+      <p v-if="gpuLiveError" class="failure-box" role="alert" data-testid="ops-gpu-live-error">{{ gpuLiveError }}</p>
+      <p v-if="gpuLiveLoading && !gpuLive.length" class="empty" data-testid="ops-gpu-live-loading">加载中…</p>
+      <section v-if="gpuLive.length" class="panel" data-testid="ops-gpu-live">
+        <h2 style="margin: 0 0 8px">实时 GPU 利用率</h2>
+        <div v-for="env in gpuLive" :key="env.env_id ?? env.env_name" class="ops-gpu-env" data-testid="ops-gpu-env">
+          <div class="between">
+            <b>{{ env.env_name || `环境 #${env.env_id}` }}</b>
+            <span class="tag" :class="env.ok ? 'run' : 'fail'" data-testid="ops-gpu-env-status">
+              {{ env.ok ? `${env.summary.count} 张 GPU` : '查询失败' }}
+            </span>
+          </div>
+          <p v-if="!env.ok" class="muted" data-testid="ops-gpu-env-error">{{ env.error || '无法获取 GPU 信息' }}</p>
+          <template v-else>
+            <div v-for="g in env.gpus" :key="g.index" class="ops-gpu-row" data-testid="ops-gpu-row">
+              <span class="ops-gpu-name">GPU {{ g.index }} · {{ g.name }}</span>
+              <span class="ops-gpu-bar"><i :style="{ width: `${g.utilization_gpu ?? 0}%` }" /></span>
+              <span class="ops-gpu-val">{{ g.utilization_gpu ?? '—' }}%</span>
+              <span class="ops-gpu-mem">{{ gpuFmtMb(g.memory_used_mb) }} / {{ gpuFmtMb(g.memory_total_mb) }}</span>
+            </div>
+            <small class="muted">平均利用率 {{ env.summary.avg_utilization ?? '—' }}% · 更新于 {{ env.checked_at }}</small>
+          </template>
+        </div>
+      </section>
+      <p v-else-if="!gpuLiveLoading && !gpuLiveError" class="empty" data-testid="ops-gpu-live-empty">暂无训练环境</p>
+
+      <div class="form-grid ops-filters">
+        <label>
+          时间范围
+          <select v-model="gpuForm.range" data-testid="ops-gpu-range" @change="loadGpuHours">
+            <option value="24h">最近 24 小时</option>
+            <option value="7d">最近 7 天</option>
+            <option value="30d">最近 30 天</option>
+            <option value="all">全部</option>
+          </select>
+        </label>
+        <label>
+          分组维度
+          <select v-model="gpuForm.group_by" data-testid="ops-gpu-group" @change="loadGpuHours">
+            <option value="day">按天</option>
+            <option value="project">按项目</option>
+            <option value="goal">按目标</option>
+            <option value="env">按环境</option>
+          </select>
+        </label>
+      </div>
+      <p v-if="gpuHoursError" class="failure-box" role="alert" data-testid="ops-gpu-hours-error">{{ gpuHoursError }}</p>
+      <p v-if="gpuHoursLoading && !gpuHours" class="empty" data-testid="ops-gpu-hours-loading">加载中…</p>
+      <template v-if="gpuHours">
+        <div class="stats ops-stats" data-testid="ops-gpu-hours-totals">
+          <div>
+            <small class="muted">GPU·小时</small>
+            <b data-testid="ops-gpu-hours-value">{{ gpuHours.totals.gpu_hours }}</b>
+          </div>
+          <div>
+            <small class="muted">实验数</small>
+            <b data-testid="ops-gpu-hours-experiments">{{ gpuHours.totals.experiments }}</b>
+          </div>
+          <div>
+            <small class="muted">累计占用 GPU</small>
+            <b>{{ gpuHours.totals.gpus }}</b>
+          </div>
+          <div>
+            <small class="muted">运行中实验 / GPU</small>
+            <b data-testid="ops-gpu-hours-running">{{ gpuHours.totals.running_experiments }} / {{ gpuHours.totals.running_gpus }}</b>
+          </div>
+        </div>
+        <section class="panel">
+          <div class="scroll">
+            <table data-testid="ops-gpu-hours-table">
+              <thead>
+                <tr>
+                  <th>{{ gpuGroupLabel(gpuForm.group_by) }}</th>
+                  <th>GPU·小时</th>
+                  <th>实验数</th>
+                  <th>GPU 数</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(g, idx) in gpuHours.groups" :key="idx" data-testid="ops-gpu-hours-row">
+                  <td>{{ g.label }}</td>
+                  <td>{{ g.gpu_hours }}</td>
+                  <td>{{ g.experiments }}</td>
+                  <td>{{ g.gpus }}</td>
+                </tr>
+                <tr v-if="!gpuHours.groups.length"><td colspan="4" class="muted">暂无 GPU 实验数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </template>
+    </template>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -556,6 +655,8 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
   api,
   deleteOpsSearchConfig,
+  getOpsGpuHours,
+  getOpsGpuLive,
   getOpsUsage,
   getOpsSearchConfig,
   listOpsIntranetSites,
@@ -566,6 +667,8 @@ import {
 } from '../api/client'
 import type {
   AdminAuditLog,
+  EnvGpuUsage,
+  GpuHoursResult,
   OpsCategory,
   OpsEventItem,
   OpsEventList,
@@ -578,7 +681,7 @@ import type {
 } from '../api/types'
 import { errText } from '../utils/format'
 
-type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage'
+type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage' | 'gpu'
 
 const PAGE_SIZE = 50
 const AUTO_REFRESH_MS = 15000
@@ -589,6 +692,7 @@ const tabs: Array<{ key: OpsTab; label: string }> = [
   { key: 'audit', label: '操作审计' },
   { key: 'search', label: '网络搜索' },
   { key: 'usage', label: '用量与成本' },
+  { key: 'gpu', label: 'GPU 统计' },
 ]
 
 const tab = ref<OpsTab>('background')
@@ -606,6 +710,7 @@ function reloadActive() {
   else if (tab.value === 'overview') void loadOverview()
   else if (tab.value === 'audit') void loadAudit()
   else if (tab.value === 'usage') void loadUsage()
+  else if (tab.value === 'gpu') void loadGpuTab()
   else loadSearchTab()
 }
 
@@ -880,6 +985,78 @@ function resetUsageFilters() {
   usageForm.kind = ''
   usageForm.group_by = 'model'
   void loadUsage()
+}
+
+/* ---------- GPU 统计 ---------- */
+
+const gpuLive = ref<EnvGpuUsage[]>([])
+const gpuLiveLoading = ref(false)
+const gpuLiveError = ref('')
+const gpuHours = ref<GpuHoursResult | null>(null)
+const gpuHoursLoading = ref(false)
+const gpuHoursError = ref('')
+const gpuForm = reactive({ range: '7d', group_by: 'day' })
+let gpuLiveSeq = 0
+let gpuHoursSeq = 0
+
+function gpuFmtMb(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—'
+  if (v >= 1024) return `${(v / 1024).toFixed(1)} GB`
+  return `${Math.round(v)} MB`
+}
+
+function gpuGroupLabel(dim: string): string {
+  if (dim === 'day') return '日期'
+  if (dim === 'project') return '项目'
+  if (dim === 'goal') return '目标'
+  if (dim === 'env') return '运行环境'
+  return '分组'
+}
+
+function gpuRangeSince(): string {
+  const now = Date.now()
+  if (gpuForm.range === '24h') return new Date(now - 24 * 3600 * 1000).toISOString()
+  if (gpuForm.range === '7d') return new Date(now - 7 * 24 * 3600 * 1000).toISOString()
+  if (gpuForm.range === '30d') return new Date(now - 30 * 24 * 3600 * 1000).toISOString()
+  return ''
+}
+
+async function loadGpuLive() {
+  const seq = ++gpuLiveSeq
+  gpuLiveLoading.value = true
+  gpuLiveError.value = ''
+  try {
+    const res = await getOpsGpuLive()
+    if (seq !== gpuLiveSeq) return
+    gpuLive.value = Array.isArray(res?.envs) ? res.envs : []
+  } catch (e) {
+    if (seq !== gpuLiveSeq) return
+    gpuLiveError.value = friendlyError(e)
+  } finally {
+    if (seq === gpuLiveSeq) gpuLiveLoading.value = false
+  }
+}
+
+async function loadGpuHours() {
+  const seq = ++gpuHoursSeq
+  gpuHoursLoading.value = true
+  gpuHoursError.value = ''
+  try {
+    const since = gpuRangeSince()
+    const res = await getOpsGpuHours({ since: since || undefined, group_by: gpuForm.group_by })
+    if (seq !== gpuHoursSeq) return
+    gpuHours.value = res
+  } catch (e) {
+    if (seq !== gpuHoursSeq) return
+    gpuHoursError.value = friendlyError(e)
+  } finally {
+    if (seq === gpuHoursSeq) gpuHoursLoading.value = false
+  }
+}
+
+function loadGpuTab() {
+  void loadGpuLive()
+  void loadGpuHours()
 }
 
 /* ---------- 运维概览 ---------- */
@@ -1332,6 +1509,46 @@ onBeforeUnmount(() => {
   max-height: 420px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+.ops-gpu-env {
+  padding: 8px 0;
+  border-top: 1px dashed #e4ebf5;
+}
+.ops-gpu-env:first-of-type {
+  border-top: none;
+}
+.ops-gpu-row {
+  display: grid;
+  grid-template-columns: 1fr 120px 48px auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.ops-gpu-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ops-gpu-bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: #e8eef7;
+  overflow: hidden;
+}
+.ops-gpu-bar i {
+  display: block;
+  height: 100%;
+  background: #3b82f6;
+}
+.ops-gpu-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ops-gpu-mem {
+  color: #6b7a90;
+  font-variant-numeric: tabular-nums;
 }
 .ops-stats {
   grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));

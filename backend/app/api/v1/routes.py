@@ -4083,6 +4083,44 @@ def ops_usage_stats(
     )
 
 
+@router.get("/ops/gpu/live")
+def ops_gpu_live(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """实时 GPU 利用率：平台管理员看全部训练环境，企业管理员看本企业。"""
+    ops.require_ops_admin(user)
+    from app.services import gpu_stats
+
+    firm_id = None if ops._is_platform_admin(user) else user.firm_id
+    return {"envs": gpu_stats.live_usage_for_firm(
+        db, firm_id=firm_id, secret=request.app.state.settings.fernet_secret,
+    )}
+
+
+@router.get("/ops/gpu/hours")
+def ops_gpu_hours(
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str = "day",
+    project_id: int | None = None,
+    goal_id: int | None = None,
+    env_id: int | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """GPU·小时统计（按天 / 项目 / 目标 / 环境分组）。"""
+    ops.require_ops_admin(user)
+    from datetime import datetime as dt
+
+    from app.services import gpu_stats
+
+    since_dt = dt.fromisoformat(since) if since else None
+    until_dt = dt.fromisoformat(until) if until else None
+    firm_id = None if ops._is_platform_admin(user) else user.firm_id
+    return gpu_stats.gpu_hours_stats(
+        db, firm_id=firm_id, since=since_dt, until=until_dt, group_by=group_by,
+        project_id=project_id, goal_id=goal_id, env_id=env_id,
+    )
+
+
 @router.get("/me/usage")
 def me_usage_stats(
     scope_type: str | None = None,
@@ -4252,6 +4290,15 @@ def delete_training_env(env_id: int, user: User = Depends(get_current_user), db:
 def test_training_env(env_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     env = training_env_svc.get_env(db, user.id, env_id)
     return training_env_svc.test_connection(db, env, secret=request.app.state.settings.fernet_secret)
+
+
+@router.get("/training-envs/{env_id}/gpu")
+def training_env_gpu_usage(env_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """实时 GPU 利用率与显存占用（仅环境所有者；结果缓存 10 秒）。"""
+    env = training_env_svc.get_env(db, user.id, env_id)
+    from app.services import gpu_stats
+
+    return gpu_stats.live_usage(env, secret=request.app.state.settings.fernet_secret)
 
 
 class OverlayInstallBody(BaseModel):
