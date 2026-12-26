@@ -213,13 +213,16 @@ TOOLS = [
     _tool("cancel_data_breeding", "取消排队中或运行中的数据繁衍任务", {"task_id": NUMBER}, ["task_id"]),
     _tool(
         "spawn_subagent",
-        "启动一个只读研究子 Agent（只能只读查询本目标与训练环境文件，不能修改任何东西，不能提问或再派子 Agent）。"
-        "objective 必填，写清调研目标与需要的结论；title 可选。mode=wait（默认）：需要结果才能继续决策时使用，"
+        "启动一个研究子 Agent。默认只读（只能只读查询本目标与训练环境文件，不能修改任何东西，不能提问或再派子 Agent）；"
+        "如协调者需要子 Agent 修改训练环境允许范围内的文件，可显式传 writable=true 授权写权限（可使用 write_file / edit_file / run_bash，"
+        "仅限训练环境允许范围，仍不能修改测试集、项目/目标/实验/指导/计划，不能启停实验、提问或再派子 Agent）。"
+        "objective 必填，写清调研/修改目标与需要的结论；title 可选。mode=wait（默认）：需要结果才能继续决策时使用，"
         "阻塞等待子 Agent 完成并直接返回结构化摘要（最多等待 600 秒，超时返回仍在运行的 subagent_id，之后可用 get_subagent 查询；"
         "等待期间父对话停止会打断并停止该子 Agent）；mode=background：耗时或独立的调研/分析任务，立即返回 subagent_id，"
         "完成后平台会发【子 Agent 完成】通知，再用 get_subagent 获取详情。每个目标有并发上限（默认 3，可在设置中调整），"
         "达到上限会直接拒绝且不排队。",
-        {"objective": TEXT, "title": TEXT, "mode": {"type": "string", "enum": ["wait", "background"]}},
+        {"objective": TEXT, "title": TEXT, "mode": {"type": "string", "enum": ["wait", "background"]},
+         "writable": {"type": "boolean", "description": "是否授权写权限，默认 false（只读研究助手）；true 时允许使用 write_file / edit_file / run_bash 修改训练环境允许范围内的文件"}},
         ["objective"],
     ),
     _tool(
@@ -1851,8 +1854,14 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 mode = str(args.get("mode") or "wait").strip()
                 if mode not in ("wait", "background"):
                     raise ValueError("mode 只能是 wait 或 background")
+                writable = args.get("writable", False)
+                if writable is None:
+                    writable = False
+                if not isinstance(writable, bool):
+                    raise ValueError("writable 必须是布尔值")
                 return subagents.spawn_tool(
                     db, user, goal_id, objective, title or "", mode,
+                    writable=writable,
                     settings=settings, transport=transport, stop_requested=stop_requested,
                     session_factory=session_factory,
                 )

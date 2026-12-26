@@ -59,7 +59,6 @@ from app.services import (
     web_search,
 )
 from app.services import goals as goal_svc
-from app.services.progress import progress_label
 from app.services.agent import (
     FILE_READ_TOOLS,
     MAX_TOOL_OUTPUT,
@@ -97,6 +96,7 @@ from app.services.metric_schema import (
     task_type_label,
     test_kind_label,
 )
+from app.services.progress import progress_label
 from app.services.sim import IDEAS, direction_name, metric_direction, metric_names
 from app.services.test_sets import test_kind, test_parts
 
@@ -119,7 +119,7 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 研究假设账本：每次 write_plan 前先 list_hypotheses 了解已有假设与结论；新的可检验想法用 add_hypothesis 登记（不要写进计划），write_plan 的 idea 可带 hypothesis 填账本 code（如 H2）或留空表示新想法；派发实验后用 link_experiment 关联（对照组标 relation=control），start_experiment 传 hypothesis_code 会自动建立关联；实验有结论后用 conclude_hypothesis 记录。账本标「(需补证据)」或 recommended=needs_more_data 时，必须先用 start_experiment(hypothesis_code=...) 补同方向重复实验或安排对照，证据充分后再下结论；supported/refuted 证据不足会被拒绝，改用 inconclusive 或补实验。证伪的假设保留在账本中，不要再重复提出同一方向。
 - 启动实验前平台会检查项目训练契约；未校验/未通过时不会派发且目标自动暂停。此时告诉所有者先到项目编辑页修复信息/契约脚本并重新校验，然后点击「恢复派发」，不要反复调用 start_experiment。
 - 信息不足、需要所有者确认方向或做取舍时，用 ask_user 提问并结束本轮等待回答，不要自行假设。实验明显异常、反复失败、偏离约束、长时间无进展或资源浪费时，可自行调用 stop_experiment 停止（给 serial 与具体 reason）；也可自行决定冻结或解冻槽位，不必等待用户确认；冻结/解冻都不影响正在运行的实验。停止不会冻结槽位，槽位可被后续实验复用。
-- 需要独立只读调研/分析时用 spawn_subagent（wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
+- 需要独立调研/分析时用 spawn_subagent（默认只读研究助手；如确需子 Agent 修改训练环境允许范围内的文件，可在 spawn_subagent 显式传 writable=true 授权写权限；wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
 - 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），test 测试环境只读、不支持 run_bash。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。"""

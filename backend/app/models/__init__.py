@@ -868,7 +868,7 @@ class ChatTurnEvent(Base):
 
 
 class SubagentSession(Base):
-    """协调者派出的只读研究子 Agent 会话。"""
+    """协调者派出的研究子 Agent 会话（默认只读；可由协调者授权可写）。"""
 
     __tablename__ = "subagent_sessions"
     __table_args__ = (
@@ -882,6 +882,8 @@ class SubagentSession(Base):
     title = Column(String(200), nullable=False, default="")
     objective = Column(Text, nullable=False, default="")
     mode = Column(String(20), nullable=False, default="wait")  # wait | background
+    # 是否由协调者授权可写（True 时允许 write_file / edit_file / run_bash 修改训练环境允许范围内的文件）
+    writable = Column(Boolean, nullable=False, default=False)
     # running | interrupted | done | failed | stopped
     status = Column(String(20), nullable=False, default="running")
     summary = Column(Text, nullable=False, default="")

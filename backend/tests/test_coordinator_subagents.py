@@ -16,7 +16,16 @@ from app.models import (
     SubagentSession,
     User,
 )
-from app.services import agent, chat_runtime, coordinator_tools, notices, subagents
+from app.services import (
+    agent,
+    chat_runtime,
+    coordinator,
+    coordinator_tools,
+    notices,
+    remote_ssh,
+    remote_tools,
+    subagents,
+)
 from tests.conftest import configure_agent, create_goal, create_project
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool
 
@@ -439,6 +448,7 @@ def test_subagent_whitelist_rejects_forbidden_tools(client, h_admin1, app):
         db.commit()
     forbidden = [
         ("run_bash", {"purpose": "执行命令", "command": "echo hi", "env": "training"}),
+        ("write_file", {"purpose": "写文件", "path": "x.txt", "content": "hi", "env": "training"}),
         ("write_guidance", {"purpose": "写指导", "guide": "被篡改"}),
         ("start_experiment", {"purpose": "派实验"}),
         ("spawn_subagent", {"purpose": "嵌套", "objective": "x", "mode": "background"}),
@@ -453,6 +463,7 @@ def test_subagent_whitelist_rejects_forbidden_tools(client, h_admin1, app):
             names = [t["function"]["name"] for t in body.get("tools", [])]
             seen_tools.append(names)
             assert "run_bash" not in names
+            assert "write_file" not in names and "edit_file" not in names
             assert "write_guidance" not in names and "write_plan" not in names
             assert "start_experiment" not in names and "stop_experiment" not in names
             assert "ask_user" not in names
@@ -495,6 +506,136 @@ def test_subagent_whitelist_rejects_forbidden_tools(client, h_admin1, app):
     assert any("write_guidance" in e["data"]["summary"] for e in results)
     assert any("start_experiment" in e["data"]["summary"] for e in results)
     assert any("嵌套" in e["data"]["summary"] or "spawn_subagent" in e["data"]["summary"] for e in results)
+
+
+def test_writable_subagent_authorized_by_coordinator(client, h_admin1, app):
+    """协调者显式传 writable=true 授权后，子 Agent 可使用训练环境写工具；默认仍为只读。"""
+    configure_agent(client, h_admin1)
+    _, g = _setup(client, h_admin1, "可写子Agent")
+    gid = g["id"]
+    seen: list[dict] = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        system_text = str(body["messages"][0].get("content") or "")
+        if "可写研究助手（子 Agent）" in system_text:
+            names = [t["function"]["name"] for t in body.get("tools", [])]
+            seen.append({"names": names, "system": system_text})
+            if len(seen) == 1:
+                return _sse_response(*_sse_tool(
+                    "run_bash",
+                    {"purpose": "验证可写子 Agent 工具", "command": "echo hi", "env": "training"},
+                    call_id="wr1",
+                ))
+            return _sse_response(*_sse_text(SUMMARY_TEXT))
+        return _sse_response(*_sse_text("coord"))
+
+    _install_llm(app, handler)
+    try:
+        ok, msg, body = _run_execute(
+            app, client, h_admin1, gid, "spawn_subagent",
+            {"purpose": "授权写权限测试", "objective": "完成可写任务", "mode": "wait", "writable": True},
+        )
+        assert ok is True and "已完成" in msg
+        payload = json.loads(body)
+        assert payload["writable"] is True and payload["status"] == "done"
+        sid = payload["subagent_id"]
+        _wait_hub_idle()
+    finally:
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
+
+    assert seen, "子 Agent 未收到可写系统提示"
+    names = seen[0]["names"]
+    assert "write_file" in names and "edit_file" in names and "run_bash" in names
+    assert "read_file" in names and "get_experiments" in names
+    assert "只读研究助手（子 Agent）" not in seen[0]["system"]
+    detail = client.get(f"/api/v1/goals/{gid}/subagents/{sid}", headers=h_admin1).json()
+    assert detail["writable"] is True
+    events = subagents.load_events(app.state.session_factory, sid)
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert results and results[0]["data"]["name"] == "run_bash"
+    # 未配置运行环境时仍按统一错误提示，而不是只读拒绝
+    assert "只读" not in results[0]["data"]["summary"]
+    assert "运行环境不可用" in results[0]["data"]["summary"]
+
+
+
+
+def test_subagent_runtime_tools_writable_scope_and_default_readonly(app, monkeypatch):
+    """运行时按授权决定工具集合与写权限：默认只读拒绝 run_bash/写工具；writable=True 仅训练环境可写、测试集只读。"""
+    from types import SimpleNamespace
+
+    class _FakeRemote:
+        def __init__(self):
+            self.write_calls = []
+            self.run_calls = []
+
+        def stat(self, target, path):
+            return None
+
+        def write_file(self, target, path, content):
+            self.write_calls.append((target.host, path, content))
+
+        def run(self, target, script, timeout=30.0, max_output=200_000):
+            self.run_calls.append((target.host, script))
+            return SimpleNamespace(exit_code=0, stdout="ok\n", stderr="")
+
+    fake = _FakeRemote()
+    for _name in ("stat", "write_file", "run"):
+        monkeypatch.setattr(remote_ssh, _name, getattr(fake, _name))
+    # 训练环境：训练目录可写，测试集不在训练写根；测试环境只读
+    train_target = remote_ssh.RemoteTarget(host="10.0.0.5", port=22, username="u", auth_type="password", password="p", cache_key="t")
+    test_target = remote_ssh.RemoteTarget(host="10.0.0.6", port=22, username="u", auth_type="password", password="p", cache_key="t2")
+    scopes = coordinator.CoordinatorEnvScopes(
+        training_scope=remote_tools.RemoteScope(
+            train_target, read_roots=["/data/ref-project", "/data/test_noise"], write_roots=["/data/ref-project"],
+            base="/data/ref-project", activate_cmd="source env.sh",
+        ),
+        test_scope=remote_tools.RemoteScope(
+            test_target, read_roots=["/data/test_noise"], write_roots=[], base="/data/test_noise",
+        ),
+    )
+    sf = app.state.session_factory
+    with sf() as db:
+        uid = db.scalar(select(User.id).limit(1))
+
+    # 默认只读：拒绝 run_bash / write_file
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "run_bash", {"command": "echo hi"}, scopes=scopes, writable=False,
+    )
+    assert ok is False and "禁止调用 run_bash" in summary
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "write_file", {"path": "a.txt", "content": "x"}, scopes=scopes, writable=False,
+    )
+    assert ok is False and "write_file" in summary and "只读" in summary
+
+    # 授权可写：训练环境可写
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "write_file", {"path": "a.txt", "content": "x"}, scopes=scopes, writable=True,
+    )
+    assert ok is True and fake.write_calls == [("10.0.0.5", "/data/ref-project/a.txt", "x")]
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "write_file", {"path": "a.txt", "content": "x", "env": "test"}, scopes=scopes, writable=True,
+    )
+    assert ok is False and "训练环境" in summary
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "write_file", {"path": "/data/test_noise/a.txt", "content": "x"}, scopes=scopes, writable=True,
+    )
+    assert ok is False and "只读" in summary
+    ok, summary, _ = subagents._run_subagent_tool(
+        sf, uid, 1, "run_bash", {"command": "echo hi"}, scopes=scopes, writable=True,
+    )
+    assert ok is True and fake.run_calls and fake.run_calls[0][0] == "10.0.0.5"
+
+    # 工具集合按授权变化
+    readonly_names = {t["function"]["name"] for t in subagents.subagent_tools()}
+    writable_names = {t["function"]["name"] for t in subagents.subagent_tools(writable=True)}
+    assert "run_bash" not in readonly_names and "write_file" not in readonly_names
+    assert {"write_file", "edit_file", "run_bash"} <= writable_names
+    assert "write_guidance" not in writable_names and "start_experiment" not in writable_names
+    assert "可写研究助手（子 Agent）" in subagents._subagent_system_text("base", 100000, writable=True)
+    assert "只读研究助手（子 Agent）" in subagents._subagent_system_text("base", 100000, writable=False)
 
 
 # ---------- 重启续跑 ----------
