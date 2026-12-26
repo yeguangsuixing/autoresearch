@@ -933,6 +933,23 @@ export interface ChatMessage {
   status?: string | null
   /** 用户消息的附件描述列表（图片缩略图 / 文本文件名 chip） */
   attachments?: ChatAttachment[] | null
+  /** 助手消息被插队打断（后续轮次的 assistant 消息标记，旧数据缺省） */
+  steered?: boolean
+  /** 助手消息未输出完整即结束（被插队打断：partial 正文保留） */
+  partial?: boolean
+  /** 后端附加元信息（如 meta.steered = true 标记被插队打断的轮次） */
+  meta?: Record<string, any> | null
+}
+
+/** POST /goals/{id}/coordinator/messages/steer 响应（运行中插队：中止当前生成并立即开始新一轮） */
+export interface CoordinatorSteerResult {
+  ok: boolean
+  steered: boolean
+  active: boolean
+  /** 新写入（queued 状态）的用户消息 id */
+  message_id: number
+  session_id: number
+  queued?: boolean
 }
 
 /** 项目筹备草稿中的单条对话消息（GET /projects/chat-drafts/{id}） */

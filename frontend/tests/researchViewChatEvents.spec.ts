@@ -15,6 +15,7 @@ vi.mock('../src/api/client', () => ({
   requestExperimentAgentCompact: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   compactCoordinator: vi.fn(),
   compactDirector: vi.fn(),
   getCoordinatorSummary: vi.fn(),
@@ -42,7 +43,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
-import { api, streamRequest } from '../src/api/client'
+import { api, steerCoordinatorMessage, streamRequest } from '../src/api/client'
 import ResearchView from '../src/views/ResearchView.vue'
 
 function goalDetail(id = 4, overrides: Record<string, any> = {}): any {
@@ -151,6 +152,7 @@ beforeEach(() => {
   route.params.id = '4'
   setActivePinia(createPinia())
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  vi.mocked(steerCoordinatorMessage).mockResolvedValue({ ok: true, steered: true, active: true, message_id: 21, session_id: 1, queued: true })
 })
 
 afterEach(() => {
@@ -535,14 +537,18 @@ describe('ResearchView 协调者对话中的平台事件', () => {
       onEvent = cb
       return stream.promise
     }) as any)
-    vi.mocked(api.post).mockImplementation(((url: string) => {
-      if (url === '/goals/4/coordinator/messages/queue') return Promise.resolve({ ok: true, active: true, queued: 1 })
-      return Promise.resolve({})
+    let steerHistory: any[] = []
+    vi.mocked(steerCoordinatorMessage).mockImplementation((async (_gid: number, _sid: any, payload: any) => {
+      // 插队成功后后端立即把新消息以 queued 状态写入历史
+      steerHistory = [
+        { id: 21, role: 'user', content: payload.text, tools: [], status: 'queued', created_at: '2026-12-23 10:00:00' },
+      ]
+      return { ok: true, steered: true, active: true, message_id: 21, session_id: 1, queued: true }
     }) as any)
     vi.mocked(api.get).mockImplementation((url: string) => {
       if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
       if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
-      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url === '/goals/4/coordinator/messages') return Promise.resolve({ messages: steerHistory, notices: [], agent_ready: true })
       if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
       return Promise.reject(new Error('unexpected ' + url))
     })
@@ -566,11 +572,11 @@ describe('ResearchView 协调者对话中的平台事件', () => {
     const firstMsg = wrapper.find('[data-testid="goal-chat-msg"]')
     expect(firstMsg.find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:00:00')
 
-    // 生成中发送第二条进入排队，排队消息也展示完整日期时间
+    // 生成中发送第二条直接插队（队列区展示「已插队」），插队消息也展示完整日期时间
     await wrapper.find('[data-testid="goal-chat-input"]').setValue('第二问')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
-    const queuedMsg = wrapper.findAll('[data-testid="goal-chat-msg"]').find((m) => m.text().includes('排队中'))
+    const queuedMsg = wrapper.findAll('[data-testid="goal-chat-msg"]').find((m) => m.text().includes('已插队'))
     expect(queuedMsg).toBeTruthy()
     expect(queuedMsg!.find('[data-testid="goal-chat-queued"]').exists()).toBe(true)
     expect(queuedMsg!.find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:00:00')
@@ -786,8 +792,8 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
     expect(queued).toHaveLength(2)
     expect(queued[0].text()).toContain('早到的排队甲')
     expect(queued[1].text()).toContain('晚到的排队乙')
-    expect(queued[0].find('.who').text()).toContain('我 · 排队中')
-    expect(queued[0].find('[data-testid="goal-chat-queued"]').text()).toBe('下一次模型请求前发送')
+    expect(queued[0].find('.who').text()).toContain('我 · 已插队')
+    expect(queued[0].find('[data-testid="goal-chat-queued"]').text()).toBe('已插队 · 即将发送')
     expect(queued[0].find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:04:00')
     expect(queued[1].find('[data-testid="goal-chat-msg-time"]').text()).toBe('2026-12-23 10:04:30')
     wrapper.unmount()
@@ -800,16 +806,29 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
       onEvent = cb
       return stream.promise
     }) as any)
-    vi.mocked(api.post).mockResolvedValue({ ok: true, active: true, queued: 1 })
+    vi.mocked(api.post).mockResolvedValue({ ok: true, steered: true, active: true, message_id: 31, session_id: 1, queued: true })
+    let steerHistory: any[] = []
+    vi.mocked(steerCoordinatorMessage).mockImplementation((async (_gid: number, _sid: any, payload: any) => {
+      // 插队接口成功：后端把新消息以 queued 状态写入历史，随后的历史刷新会带回
+      steerHistory = [
+        { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
+        { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:05:00' },
+        { id: 30, role: 'user', content: '第三问', tools: [], created_at: '2026-12-23 10:06:00' },
+        { id: 31, role: 'user', content: payload.text, tools: [], status: 'queued', created_at: '2026-12-23 10:06:00' },
+      ]
+      return { ok: true, steered: true, active: true, message_id: 31, session_id: 1, queued: true }
+    }) as any)
     vi.mocked(api.get).mockImplementation((url: string) => {
       if (url === '/goals/4') return Promise.resolve(goalDetail(4, { mine: true }))
       if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
       if (url === '/goals/4/coordinator/messages')
         return Promise.resolve({
-          messages: [
-            { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
-            { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:05:00' },
-          ],
+          messages: steerHistory.length
+            ? steerHistory
+            : [
+                { id: 1, role: 'user', content: '第一问', tools: [], created_at: '2026-12-23 10:00:00' },
+                { id: 2, role: 'assistant', content: '协调者回答', tools: [], created_at: '2026-12-23 10:05:00' },
+              ],
           notices: [],
           agent_ready: true,
         })
@@ -826,7 +845,7 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(true)
 
-    await wrapper.find('[data-testid="goal-chat-input"]').setValue('排队问')
+    await wrapper.find('[data-testid="goal-chat-input"]').setValue('插队问')
     await wrapper.find('[data-testid="goal-chat-send"]').trigger('click')
     await flushPromises()
 
@@ -845,7 +864,7 @@ describe('ResearchView 排队消息固定显示在对话框最底部', () => {
       'goal-chat-msg',
     ])
     const queuedList = wrapper.find('[data-testid="goal-chat-queued-list"]')
-    expect(queuedList.text()).toContain('排队问')
+    expect(queuedList.text()).toContain('插队问')
     expect(queuedList.find('[data-testid="goal-chat-queued"]').exists()).toBe(true)
 
     onEvent!({ type: 'done', message: { id: 9, role: 'assistant', content: '结束', tools: [], created_at: '2026-12-23 11:00:07' } })

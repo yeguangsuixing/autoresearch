@@ -15,6 +15,7 @@ vi.mock('../src/api/client', () => ({
   requestExperimentAgentCompact: vi.fn(),
   streamGet: vi.fn(),
   streamRequest: vi.fn(),
+  steerCoordinatorMessage: vi.fn(),
   compactCoordinator: vi.fn(),
   compactDirector: vi.fn(),
   getCoordinatorSummary: vi.fn(),
@@ -570,7 +571,8 @@ describe('ResearchView 最后一条用户消息编辑重发', () => {
     expect(wrapper.find('[data-testid="goal-chat-streaming"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-chat-queue-hint"]').exists()).toBe(false)
     const composerInput = wrapper.find('[data-testid="goal-chat-input"]')
-    expect(composerInput.attributes('placeholder')).toContain('生成中可继续发送')
+    expect(composerInput.attributes('placeholder')).toContain('插队')
+    expect(composerInput.attributes('placeholder')).toContain('中止当前生成')
     expect(wrapper.findAll('[data-testid="goal-chat-edit"]')).toHaveLength(0)
 
     cap.emit({ type: 'text', text: '新的回复' })
