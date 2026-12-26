@@ -5,7 +5,7 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.events import bus
@@ -250,15 +250,19 @@ def goal_summary(db: Session, goal) -> dict:
     from app.services.sim import desc
 
     pending = controls.pending_action(goal.id)
-    exps = db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all()
-    live = [e for e in exps if e.state == "running"]
-    hist = [e for e in exps if e.state != "running"]
+    # 只统计运行中 / 历史实验数量：按 state 聚合计数，避免把该目标全部实验整行（含日志/指标 JSON）读进内存
+    # （大目标上万条实验时整行加载会让 GET /projects、项目详情等接口耗时到秒级）
+    state_counts = db.execute(
+        select(Experiment.state, func.count()).where(Experiment.goal_id == goal.id).group_by(Experiment.state)
+    ).all()
+    live_count = sum(int(cnt) for state, cnt in state_counts if state == "running")
+    hist_count = sum(int(cnt) for state, cnt in state_counts if state != "running")
     return {
         "id": goal.id, "project_id": goal.project_id, "name": goal.name,
         "state": controls.apply_pending(goal.state, pending),
         "archived": goal.archived_at is not None,
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
-        "slots": goal.slots, "tests": goal.tests, "live_count": len(live), "hist_count": len(hist),
+        "slots": goal.slots, "tests": goal.tests, "live_count": live_count, "hist_count": hist_count,
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,
         "guide": goal.guide or "",
         "conditions": goal.conditions or [],

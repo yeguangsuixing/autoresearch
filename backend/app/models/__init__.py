@@ -317,7 +317,11 @@ class Experiment(Base):
     repeat_index = Column(Integer, nullable=True)  # 组内第几次重复（0 起）
     group_serial = Column(Integer, nullable=True)  # 同组首个实验的序号，用于聚合判定
     __tablename__ = "experiments"
-    __table_args__ = (UniqueConstraint("goal_id", "serial", name="uq_goal_serial"),)
+    __table_args__ = (
+        UniqueConstraint("goal_id", "serial", name="uq_goal_serial"),
+        # 目标列表 / 概览按状态聚合实验计数（goal_summary）；大目标上万条实验时避免扫描整表
+        Index("ix_experiments_goal_state", "goal_id", "state"),
+    )
     id = Column(Integer, primary_key=True)
     firm_id = Column(Integer, nullable=False)
     goal_id = Column(Integer, ForeignKey("goals.id"), nullable=False)

@@ -103,6 +103,10 @@ def _add_missing_indexes(engine) -> None:
                 "CREATE INDEX IF NOT EXISTS ix_agent_runs_goal_kind_id "
                 "ON agent_runs (goal_id, kind, id)"
             ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_experiments_goal_state "
+                "ON experiments (goal_id, state)"
+            ))
     except Exception:  # noqa: BLE001  旧库无表或建索引失败时忽略，启动不应失败
         log.warning("ensure index ix_agent_runs_goal_kind_id failed", exc_info=True)
 
@@ -121,8 +125,6 @@ def _add_missing_columns(engine):
             present = {c["name"] for c in inspector.get_columns(table.name)}
             for col in table.columns:
                 if col.name in present or col.primary_key:
-                    continue
-                if col.default is not None and not col.default.is_scalar:
                     continue
                 col_type = col.type.compile(engine.dialect)
                 table_name = preparer.quote(table.name)
