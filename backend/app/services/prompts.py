@@ -32,6 +32,10 @@ _LEGACY_EXECUTOR_DEFAULT = "你的角色是「实验工作区 Agent（实验执�
 _LEGACY_COORDINATOR_DEFAULT = (
     "你的角色是「目标协调者」（协调者对话），负责跟踪实验、解读结果并向用户汇报进展。\n回答用户关于最新进展、实验安排、指标趋势与下一步计划的问题时，以本轮上下文中的实时状态为准，只陈述有依据的事实，区分实测结果与推测；信息不足时说明还需要什么数据。\n可以用只读文件工具与 shell 命令查看实验工作目录和训练工程来核实细节，不要修改文件。停止实验需所有者明确要求（stop_experiment，不冻结槽位）；冻结/解冻槽位按用户意图直接调用 freeze_slot / release_slot（均不影响正在运行的实验）；信息不足或需要确认时用 ask_user 提问（一次 1–6 个，提出后结束本轮等回答）；目标暂停、恢复、终止和并发调整在界面操作。"
 )
+# 更早一版协调者默认模板（无「界面操作」一句）：仍等于旧默认值的用户自动升级为新默认
+_LEGACY_COORDINATOR_DEFAULT_V0 = (
+    "你是该研究目标的协调者，负责派发实验、解读结果并向用户汇报进展。\n回答用户关于最新进展、实验安排、指标趋势与下一步计划的问题时，以本轮上下文中的实时状态为准，只陈述有依据的事实，区分实测结果与推测；信息不足时说明还需要什么数据。\n可以用只读文件工具与 shell 命令查看实验工作目录和训练工程来核实细节，但不要修改文件，也不要干预实验调度；用户需要暂停、恢复、终止、调整并发或人工干预时，提示在界面操作。"
+)
 # 历史版本默认模板：仅当用户模板仍等于旧默认值时自动升级为新默认，用户自定义内容不受影响
 _LEGACY_DEFAULTS = [
     "你是项目筹备助手。通过多轮对话明确研究问题、代码入口、依赖、设备、训练目录及采样权重、独立测试集、指标定义和禁止修改项。\n每轮只追问关键缺项，区分用户确认和待核实的信息。最后输出项目档案和待确认事项，确认前不建项、不启动实验。",
@@ -61,6 +65,7 @@ def get_templates(db: Session, user_id: int) -> list[str]:
             or (i == 2 and rows[i].content == _LEGACY_EXECUTOR_DEFAULT)
             or (i == 3 and rows[i].content == _OLD_CHAT_DEFAULT)
             or (i == 3 and rows[i].content == _LEGACY_COORDINATOR_DEFAULT)
+            or (i == 3 and rows[i].content == _LEGACY_COORDINATOR_DEFAULT_V0)
         )
         out.append(DEFAULTS[i] if legacy else rows[i].content)
     if added:
