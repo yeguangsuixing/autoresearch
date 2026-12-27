@@ -1,4 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
@@ -586,6 +588,7 @@ describe('B. 排队消息撤回', () => {
     expect(bubble.exists()).toBe(true)
     const btn = bubble.find('[data-testid="btn-cancel-queued"]')
     expect(btn.exists()).toBe(true)
+    expect(btn.classes()).toContain('btn-cancel-queued')
     await btn.trigger('click')
     await flushPromises()
     expect(api.del).toHaveBeenCalledWith('/projects/chat-drafts/1/messages/0/queue')
@@ -915,6 +918,45 @@ describe('C. 附件选择、上传与预览', () => {
     first.unmount()
     const second = await mountCoordinator([])
     expect(second.find('[data-testid="goal-chat-attach-dropzone"] [data-testid="chat-attachment-chip"]').exists()).toBe(false)
+  })
+
+  it('草稿：附件区元素带 composer-attach-zone / composer-input-row / attach-btn / attach-input 类', async () => {
+    const wrapper = await mountChat()
+    const zone = wrapper.find('[data-testid="chat-attach-dropzone"]')
+    expect(zone.exists()).toBe(true)
+    expect(zone.classes()).toContain('composer-attach-zone')
+
+    const attachBtn = wrapper.find('[data-testid="btn-chat-attach"]')
+    expect(attachBtn.classes()).toContain('attach-btn')
+    const attachInput = wrapper.find('[data-testid="chat-attach-input"]')
+    expect(attachInput.classes()).toContain('attach-input')
+    expect((attachInput.element.parentElement as HTMLElement).classList.contains('attach-btn')).toBe(true)
+    expect(wrapper.find('.composer-input-row').exists()).toBe(true)
+    expect(wrapper.find('.composer-action-row').exists()).toBe(true)
+  })
+
+  it('ChatView.vue：附件 / 撤回相关 CSS 位于 <style scoped> 块内，</style> 之后没有游离 CSS', () => {
+    // vitest 以 frontend 为工作目录运行（tests → ../src/views/ChatView.vue）
+    const sfc = readFileSync(resolve(process.cwd(), 'src/views/ChatView.vue'), 'utf8')
+    const open = sfc.indexOf('<style scoped>')
+    const close = sfc.lastIndexOf('</style>')
+    expect(open).toBeGreaterThan(-1)
+    expect(close).toBeGreaterThan(open)
+    // 文件末尾不能有落在 </style> 之外的游离 CSS
+    expect(sfc.slice(close + '</style>'.length).trim()).toBe('')
+    const css = sfc.slice(open, close)
+    for (const sel of [
+      '.composer-attach-zone',
+      '.composer-attachments',
+      '.attach-uploading',
+      '.composer-input-row',
+      '.attach-btn',
+      '.attach-input',
+      '.composer-action-row',
+      '.btn-cancel-queued',
+    ]) {
+      expect(css, sel).toContain(sel + ' ')
+    }
   })
 })
 

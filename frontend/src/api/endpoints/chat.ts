@@ -1,5 +1,5 @@
-import type { ChatAttachment, ChatExportResult, ChatSummaryInfo, CompactResult, CoordinatorSession, CoordinatorSessionsResult, CoordinatorSteerResult, DraftChatExportResult, ExperimentAgentCancelResult, ExperimentAgentCompactResult, ExperimentAgentSteerResult, GoalDetail, GoalHypothesesResponse, GoalHypothesis, HypothesisStatus, LlmRequestsResult, PendingQuestionsResult, ReportExportResult, Subagent, SubagentEventsResult, SubagentListResult, SubagentSettingsResult } from '../types'
-import { ApiError, api, getToken, request, setToken } from '../core'
+import type { ChatAttachment, ChatExportResult, ChatSummaryInfo, CompactResult, CoordinatorSteerResult, DraftChatExportResult, ExperimentAgentCancelResult, ExperimentAgentCompactResult, ExperimentAgentSteerResult, GoalDetail, GoalHypothesesResponse, GoalHypothesis, HypothesisStatus, LlmRequestsResult, ReportExportResult } from '../types'
+import { ApiError, api, getApiBase, getToken, setToken } from '../core'
 
 /* ---------- 手动压缩 API（协调者 / 模型训练专家） ---------- */
 
@@ -22,7 +22,7 @@ export function compactDirector(projectId: number): Promise<CompactResult> {
   return api.post<CompactResult>(`/projects/${projectId}/director-chat/compact`, {})
 }
 
-/* ---------- 停止当前对话回合 API（草稿 / 模型训练专家） ---------- */
+/* ---------- 停止当前对话回合 API（执行者 Agent） ---------- */
 
 /** 停止请求体：与后端协调者 stop 的 StopBody 保持一致（均带默认值，可只传 {}） */
 export interface ChatStopPayload {
@@ -43,41 +43,6 @@ export interface ChatStopResult {
   [key: string]: any
 }
 
-/** 撤回排队消息的结果（草稿 / 协调者 / 模型训练专家统一返回同构字段） */
-export interface QueueCancelResult {
-  ok: boolean
-  cancelled?: boolean
-  /** 草稿为 draft.messages 下标；协调者 / 模型训练专家为消息 id */
-  id?: number
-  status?: string
-}
-
-/**
- * 停止项目草稿对话当前回合（预留约定）。
- * 后端尚未实现时返回 404 / 405，调用方应优雅降级（保持生成态并提示暂不支持停止）。
- */
-export function stopDraftChat(draftId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
-  return api.post<ChatStopResult>(`/projects/chat-drafts/${draftId}/stop`, {
-    reason_code: 'other',
-    reason_label: '用户主动停止',
-    note: '',
-    ...payload,
-  })
-}
-
-/**
- * 停止项目模型训练专家对话当前回合（预留约定）。
- * 后端尚未实现时返回 404 / 405，调用方应优雅降级（保持生成态并提示暂不支持停止）。
- */
-export function stopDirectorChat(projectId: number, payload: ChatStopPayload = {}): Promise<ChatStopResult> {
-  return api.post<ChatStopResult>(`/projects/${projectId}/director-chat/stop`, {
-    reason_code: 'other',
-    reason_label: '用户主动停止',
-    note: '',
-    ...payload,
-  })
-}
-
 /**
  * 停止运行中的执行者 Agent（协作式取消：在当前流式片段 / 工具轮次之间生效）。
  * 幂等：未运行时返回 200 + active=false；after stop, trace.status=stopped、不再继续下一工具 / 轮次。
@@ -89,31 +54,6 @@ export function stopExperimentAgent(expId: number, payload: ChatStopPayload = {}
     note: '',
     ...payload,
   })
-}
-
-/* ---------- 排队消息撤回 API（草稿 / 模型训练专家 / 协调者） ---------- */
-
-/**
- * 撤回草稿对话仍在排队中的用户消息。
- * messageId 为 draft.messages 的 0 基下标；已被消费返回 409，不存在返回 404。
- */
-export function cancelDraftQueuedMessage(draftId: number, messageId: number): Promise<QueueCancelResult> {
-  return api.del<QueueCancelResult>(`/projects/chat-drafts/${draftId}/messages/${messageId}/queue`)
-}
-
-/** 撤回模型训练专家对话仍在排队中的用户消息（messageId 为消息 id；已被消费返回 409） */
-export function cancelDirectorQueuedMessage(projectId: number, messageId: number): Promise<QueueCancelResult> {
-  return api.del<QueueCancelResult>(`/projects/${projectId}/director/messages/${messageId}/queue`)
-}
-
-/** 撤回协调者对话仍在排队中的用户消息（messageId 为消息 id；按会话隔离，已消费返回 409） */
-export function cancelCoordinatorQueuedMessage(
-  goalId: number,
-  messageId: number,
-  sessionId?: number | null,
-): Promise<QueueCancelResult> {
-  const q = sessionQuery(sessionId)
-  return api.del<QueueCancelResult>(`/goals/${goalId}/coordinator/messages/${messageId}/queue${q ? '?' + q : ''}`)
 }
 
 /**
@@ -145,7 +85,7 @@ export async function uploadChatFile(file: File): Promise<ChatAttachment> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch('/api/v1/uploads', { method: 'POST', headers, body: form })
+  const res = await fetch(getApiBase() + '/api/v1/uploads', { method: 'POST', headers, body: form })
   let data: any = null
   const ct = res.headers.get('content-type') || ''
   if (ct.includes('application/json')) {
@@ -325,32 +265,6 @@ export function concludeGoalHypothesis(
   })
 }
 
-/* ---------- 协调者对话多会话 API ---------- */
-
-/** 列出目标协调者对话的全部会话（含默认会话） */
-export function listCoordinatorSessions(goalId: number): Promise<CoordinatorSessionsResult> {
-  return api.get<CoordinatorSessionsResult>(`/goals/${goalId}/coordinator/sessions`)
-}
-
-/** 新建协调者对话会话（不传标题时由服务端自动命名） */
-export function createCoordinatorSession(goalId: number, title?: string): Promise<{ session: CoordinatorSession }> {
-  const body: { title?: string } = {}
-  if (title !== undefined && title !== null && String(title).trim()) body.title = String(title).trim().slice(0, 120)
-  return api.post<{ session: CoordinatorSession }>(`/goals/${goalId}/coordinator/sessions`, body)
-}
-
-/** 重命名协调者对话会话（标题最多 120 字） */
-export function renameCoordinatorSession(goalId: number, sessionId: number, title: string): Promise<{ session: CoordinatorSession }> {
-  return api.patch<{ session: CoordinatorSession }>(`/goals/${goalId}/coordinator/sessions/${sessionId}`, {
-    title: String(title || '').trim().slice(0, 120),
-  })
-}
-
-/** 删除协调者对话会话（默认会话 / 运行中会话后端返回 409） */
-export function deleteCoordinatorSession(goalId: number, sessionId: number): Promise<{ ok: boolean }> {
-  return api.del<{ ok: boolean }>(`/goals/${goalId}/coordinator/sessions/${sessionId}`)
-}
-
 /* ---------- 对话导出 Markdown API（协调者 / 模型训练专家） ---------- */
 
 /** 导出目标协调者对话为 Markdown（仅目标属主 / 有权限者） */
@@ -496,36 +410,7 @@ export function requestExperimentAgentCompact(expId: number): Promise<Experiment
   return api.post<ExperimentAgentCompactResult>(`/experiments/${expId}/agent-compact`, {})
 }
 
-/* ---------- 待回答问题全局提醒 API ---------- */
-
-/** 列出当前登录用户权限内等待回答的问题（草稿与目标；需登录） */
-export function listPendingQuestions(): Promise<PendingQuestionsResult> {
-  return api.get<PendingQuestionsResult>('/pending-questions')
-}
-
 /* ---------- 协调者子 Agent API ---------- */
-
-/** 列出目标的子 Agent（按创建倒序） */
-export function listSubagents(goalId: number, limit = 50): Promise<SubagentListResult> {
-  return api.get<SubagentListResult>(`/goals/${goalId}/subagents?limit=${encodeURIComponent(String(limit))}`)
-}
-
-/** 子 Agent 详情 */
-export function getSubagent(goalId: number, subagentId: number): Promise<Subagent> {
-  return api.get<Subagent>(`/goals/${goalId}/subagents/${subagentId}`)
-}
-
-/** 增量拉取子 Agent 事件（after_seq 之后的事件），同时返回最新状态与摘要 */
-export function getSubagentEvents(goalId: number, subagentId: number, afterSeq = 0): Promise<SubagentEventsResult> {
-  return api.get<SubagentEventsResult>(
-    `/goals/${goalId}/subagents/${subagentId}/events?after_seq=${encodeURIComponent(String(afterSeq))}`,
-  )
-}
-
-/** 停止子 Agent */
-export function stopSubagent(goalId: number, subagentId: number): Promise<Subagent> {
-  return api.post<Subagent>(`/goals/${goalId}/subagents/${subagentId}/stop`, {})
-}
 
 /** 导出子 Agent 执行记录为 Markdown（默认 markdown 格式） */
 export function exportSubagent(goalId: number, subagentId: number, format = 'markdown'): Promise<ChatExportResult> {
@@ -553,9 +438,4 @@ export function getSubagentLlmRequests(
   return api.get<LlmRequestsResult>(
     `/goals/${goalId}/subagents/${subagentId}/llm-requests${query ? '?' + query : ''}`,
   )
-}
-
-/** 更新目标子 Agent 并发上限（max_parallel 为 null 表示恢复默认） */
-export function updateSubagentSettings(goalId: number, maxParallel: number | null): Promise<SubagentSettingsResult> {
-  return api.put<SubagentSettingsResult>(`/goals/${goalId}/subagent-settings`, { max_parallel: maxParallel })
 }
