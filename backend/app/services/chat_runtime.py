@@ -344,38 +344,7 @@ class ChatRuntimeHub:
                 rt.prepend_entries(leftovers[1:])
 
 
-class _CompatHub(ChatRuntimeHub):
-    """向后兼容的 hub：旧的 ("coordinator", goal_id) 键映射到默认会话键 ("coordinator", goal_id, default_session_id)。"""
-
-    def _norm(self, key):
-        if isinstance(key, tuple) and len(key) == 2 and key[0] == "coordinator":
-            from app.services import coordinator as coord_svc
-
-            return coord_svc.resolve_hub_key(key)
-        return key
-
-    def get(self, key):
-        norm = self._norm(key)
-        rt = super().get(norm)
-        if rt is None and norm != key:
-            rt = super().get(key)
-        if rt is None and isinstance(norm, tuple) and len(norm) == 3 and norm[0] == "coordinator":
-            # 兼容直接以旧键 ("coordinator", goal_id) 注册在 _active 中的路径（仅默认会话）
-            from app.services import coordinator as coord_svc
-
-            cached = coord_svc._LEGACY_HUB_KEYS.get(int(norm[1]))
-            if cached is not None and int(cached[1]) == int(norm[2]):
-                rt = super().get(("coordinator", int(norm[1])))
-        return rt
-
-    def submit_or_enqueue(self, key, make_turn, ctx, make_initial_params, **kwargs):
-        norm = self._norm(key)
-        if "session_id" not in ctx and isinstance(norm, tuple) and len(norm) == 3 and norm[0] == "coordinator":
-            ctx = {**ctx, "session_id": norm[2]}
-        return super().submit_or_enqueue(norm, make_turn, ctx, make_initial_params, **kwargs)
-
-
-hub = _CompatHub()
+hub = ChatRuntimeHub()
 
 
 def _notify_dialog_issue(app_state, chain: str, *, kind: str | None = None, error: str = "",
@@ -619,12 +588,25 @@ def _resumed_stream(rt: TurnRuntime | None, replay: list[dict]):
 
 
 def reconnect_response(app_state, kind: str, target_id: int, *, session_id: int | None = None) -> StreamingResponse:
-    """GET stream：hub 无存活回合时按数据库轮次状态回放或返回 idle。
+    """GET stream: replay DB state or return idle when hub has no active turn.
 
-    协调者多会话：session_id 给出时按 (coordinator, goal_id, session_id) 查 hub 与该会话的最近轮次；
-    缺省沿用旧键 (coordinator, goal_id)（仅旧数据轮次/旧键注册的 hub）。
+    Coordinator multi-session: hub lookup and latest turn use
+    (coordinator, goal_id, session_id) for the given session.
     """
-    if kind == "coordinator" and session_id is not None:
+    if kind == "coordinator":
+        if session_id is None:
+            from app.services import coordinator as coord_svc
+
+            try:
+                with app_state.session_factory() as db:
+                    goal = db.get(Goal, target_id)
+                    if goal is not None:
+                        session_id = coord_svc.ensure_default_session(db, goal.id, goal.firm_id).id
+                        db.commit()
+            except Exception:  # noqa: BLE001
+                log.exception("resolve default coordinator session failed (%s)", target_id)
+        if session_id is None:
+            return idle_response()
         key: tuple = ("coordinator", target_id, session_id)
     else:
         key = (kind, target_id)

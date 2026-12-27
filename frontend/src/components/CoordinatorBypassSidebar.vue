@@ -99,6 +99,7 @@ import MessageBubble from './MessageBubble.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import { renderMarkdown } from '../utils/markdown'
 import { errText, fmtDateTime } from '../utils/format'
+import { usePolling } from '../utils/usePolling'
 
 interface BypassAnchor {
   id: number
@@ -148,8 +149,16 @@ const contextNote = ref('')
 const copiedId = ref<number | string | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 let abort: AbortController | null = null
-let pollTimer: number | null = null
 let unmounted = false
+/** 答复生成中每 1.5s 拉一次会话；拿到非生成状态后自动停止 */
+const poll = usePolling(
+  async () => {
+    if (unmounted) return
+    await reloadThread()
+    if (!(thread.value?.generating && !sending.value)) poll.stop()
+  },
+  { interval: 1500, immediate: false },
+)
 
 const anchorRoleLabel = computed(() => (props.anchor.role === 'user' ? '用户' : '协调者'))
 const previewText = computed(() => {
@@ -212,18 +221,11 @@ async function reloadThread() {
 
 function schedulePoll() {
   clearPoll()
-  pollTimer = window.setTimeout(async () => {
-    if (unmounted) return
-    await reloadThread()
-    if (thread.value?.generating && !sending.value) schedulePoll()
-  }, 1500)
+  poll.start()
 }
 
 function clearPoll() {
-  if (pollTimer !== null) {
-    window.clearTimeout(pollTimer)
-    pollTimer = null
-  }
+  poll.stop()
 }
 
 function scrollToBottom() {

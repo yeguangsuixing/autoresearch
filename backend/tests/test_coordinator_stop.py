@@ -58,10 +58,14 @@ def test_stop_without_active_turn_reports_inactive(client, h_admin1):
     assert r.json()["reason_code"] == "other" and r.json()["reason_label"] == "用户主动停止"
 
 
-def test_stop_endpoint_flags_active_turn(client, h_admin1):
+def test_stop_endpoint_flags_active_turn(client, h_admin1, app):
     configure_agent(client, h_admin1)
     _, g = _goal(client, h_admin1, "停止进行中项目")
-    key = ("coordinator", g["id"])
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        sid = coordinator.ensure_default_session(db, g["id"], goal.firm_id).id
+        db.commit()
+    key = ("coordinator", g["id"], sid)
     rt = chat_runtime.TurnRuntime(key)
     with chat_runtime.hub._lock:
         chat_runtime.hub._active[key] = rt
@@ -85,7 +89,7 @@ def test_stop_endpoint_flags_active_turn(client, h_admin1):
 
 
 def test_claim_done_drops_queue_after_stop():
-    rt = chat_runtime.TurnRuntime(("coordinator", 1))
+    rt = chat_runtime.TurnRuntime(("coordinator", 1, 1))
     assert rt.enqueue("排队消息") == (True, 1)
     assert rt.request_stop({"reason_code": "manual"}) is True
     assert rt.claim_done() == []

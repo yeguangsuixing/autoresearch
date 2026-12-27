@@ -317,6 +317,7 @@ def test_coordinator_precompute_thread_persists_without_events(app, client, h_ad
     gid = g["id"]
     with app.state.session_factory() as db:
         goal = db.get(Goal, gid)
+        sid = coordinator.ensure_default_session(db, gid, goal.firm_id).id
         for i in range(40):
             db.add(GoalChatMessage(
                 firm_id=goal.firm_id, goal_id=gid, user_id=goal.project.owner_id,
@@ -355,7 +356,7 @@ def test_coordinator_precompute_thread_persists_without_events(app, client, h_ad
         # 并发去重：同一目标正在预生成时再次启动返回 False
         assert chat_runtime.coordinator_precompute(app.state, gid, ctx) is False
         # 不占用正常对话 hub
-        assert chat_runtime.hub.is_active(("coordinator", gid)) is False
+        assert chat_runtime.hub.is_active(("coordinator", gid, sid)) is False
         deadline = time.time() + 8.0
         row = None
         while time.time() < deadline:

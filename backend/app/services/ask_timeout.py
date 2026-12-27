@@ -135,7 +135,8 @@ def scan(app_state, *, now=None) -> int:
             if minutes <= 0:
                 continue
             gid = goal.id
-            if chat_runtime.hub.is_active(("coordinator", gid)):
+            default_session = coordinator_svc.ensure_default_session(db, goal.id, goal.firm_id)
+            if chat_runtime.hub.is_active(coordinator_svc._hub_key(gid, default_session.id)):
                 continue
             if coordinator_svc._pending_list(gid):
                 continue
