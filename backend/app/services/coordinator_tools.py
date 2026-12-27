@@ -360,10 +360,13 @@ def _plan_payload(db, goal):
             "exists": False, "summary": "", "ideas": [], "next_steps": [],
             "hint": "尚未写入计划：用 write_plan 写入本目标计划；研究战略请用 read_strategy 读取",
         }
+    from app.services.agent import plan_version_of
+
     res = run.result
     return {
         "exists": True,
         "run_id": run.id,
+        "version": plan_version_of(db, run),
         "updated_at": local_str(run.created_at) or "",
         "model": run.model or "",
         "summary": res.get("summary") or "",
@@ -2012,12 +2015,14 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             refuted_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
             code_warnings = _hypothesis_code_warnings(db, goal, plan["ideas"])
             plan_warnings = [*refuted_warnings, *code_warnings]
+            plan_version = agent_svc.next_plan_version(db, goal.id)
             run = AgentRun(
                 firm_id=goal.firm_id,
                 goal_id=goal.id,
                 user_id=user.id,
                 kind="plan",
                 status="ok",
+                plan_version=plan_version,
                 provider=agent_svc.provider_name(cfg.base_url),
                 base_url=cfg.base_url,
                 model=cfg.model,
@@ -2034,7 +2039,7 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
                 firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
                 summary=(
-                    f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）"
+                    f"协调者更新研究计划 v{plan_version}（{len(plan['ideas'])} 条候选方向）"
                     + (f" · {len(refuted_warnings)} 条与已证伪假设相似" if refuted_warnings else "")
                     + (f" · {len(code_warnings)} 条 hypothesis 不在假设账本" if code_warnings else "")
                 ),
@@ -2044,7 +2049,7 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             firm_id = goal.firm_id
             db.commit()
             goals._publish(firm_id, "goal.plan", goal.id)
-            summary = f"计划已更新（{len(plan['ideas'])} 条候选方向）"
+            summary = f"计划已更新（v{plan_version} · {len(plan['ideas'])} 条候选方向）"
             if refuted_warnings:
                 summary += f"；注意：{len(refuted_warnings)} 条候选方向与已证伪假设相似，请改用其它方向"
             if code_warnings:
@@ -2060,7 +2065,8 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
                 True,
                 summary,
                 json.dumps(
-                    {"run_id": run.id, "updated_at": local_str(run.created_at) or "",
+                    {"run_id": run.id, "version": plan_version,
+                     "updated_at": local_str(run.created_at) or "",
                      "ideas": len(plan["ideas"]), "warnings": plan_warnings},
                     ensure_ascii=False,
                 ),

@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from app.core.events import bus
@@ -1051,8 +1051,10 @@ def _plan_context(
     plan_run = latest_ok_plan(db, goal.id)
     if plan_run is not None and isinstance(plan_run.result, dict):
         plan_res = plan_run.result
+        pv = plan_version_of(db, plan_run)
         ctx["本目标计划"] = {
-            "来源": f"协调者计划（更新于 {local_str(plan_run.created_at) or ''}）",
+            "来源": f"协调者计划 v{pv}（更新于 {local_str(plan_run.created_at) or ''}）",
+            "版本": pv,
             "摘要": plan_res.get("summary") or "",
             "候选方向": [
                 f"{i.get('title', '')}：{i.get('change', '')}"
@@ -1287,6 +1289,7 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
         goal_id=goal.id,
         user_id=user.id,
         kind="plan",
+        plan_version=None if error else next_plan_version(db, goal.id),
         provider=provider_name(cfg.base_url),
         base_url=cfg.base_url,
         model=cfg.model,
@@ -1343,6 +1346,7 @@ def run_dto(run: AgentRun, owner: bool) -> dict:
         "goal_id": run.goal_id,
         "kind": run.kind,
         "status": run.status,
+        "plan_version": run.plan_version if run.kind == "plan" and run.status == "ok" else None,
         "provider": run.provider,
         "base_url": run.base_url if owner else "",
         "model": run.model,
@@ -1356,12 +1360,38 @@ def run_dto(run: AgentRun, owner: bool) -> dict:
 
 
 def recent_runs(db: Session, goal_id: int, limit: int = 5) -> list[AgentRun]:
+    """目标最近计划运行记录（kind=plan，含失败记录），按写入倒序。"""
     return db.scalars(
         select(AgentRun)
         .where(AgentRun.goal_id == goal_id, AgentRun.kind == "plan")
         .order_by(AgentRun.id.desc())
         .limit(limit)
     ).all()
+
+
+def next_plan_version(db: Session, goal_id: int) -> int:
+    """目标内下一版计划号：现有成功计划最大版本 + 1（无历史时从 1 开始）。"""
+    current = db.scalar(
+        select(func.max(AgentRun.plan_version)).where(
+            AgentRun.goal_id == goal_id, AgentRun.kind == "plan", AgentRun.status == "ok"
+        )
+    )
+    return int(current or 0) + 1
+
+
+def plan_version_of(db: Session, run: AgentRun | None) -> int | None:
+    """计划运行记录的版本号；旧记录（plan_version 为空）按目标内成功计划 id 顺序兜底推导。"""
+    if run is None or run.kind != "plan" or run.status != "ok":
+        return None
+    if run.plan_version:
+        return int(run.plan_version)
+    count = db.scalar(
+        select(func.count()).select_from(AgentRun).where(
+            AgentRun.goal_id == run.goal_id, AgentRun.kind == "plan",
+            AgentRun.status == "ok", AgentRun.id <= run.id,
+        )
+    )
+    return int(count or 0) or None
 
 
 def latest_ok_plan(db: Session, goal_id: int) -> AgentRun | None:
@@ -1371,6 +1401,34 @@ def latest_ok_plan(db: Session, goal_id: int) -> AgentRun | None:
         .order_by(AgentRun.id.desc())
         .limit(1)
     )
+
+
+def list_plan_versions(db: Session, user: User, goal_id: int, limit: int = 50) -> dict:
+    """目标计划版本历史（仅成功写入的版本，最新在前）。"""
+    from app.services.goals import get_goal_or_404
+
+    goal = get_goal_or_404(db, user, goal_id)
+    owner = goal.project.owner_id == user.id
+    limit = max(1, min(100, int(limit or 50)))
+    ok_base = select(AgentRun).where(
+        AgentRun.goal_id == goal.id, AgentRun.kind == "plan", AgentRun.status == "ok"
+    )
+    runs = db.scalars(ok_base.order_by(AgentRun.id.desc()).limit(limit)).all()
+    total = int(db.scalar(select(func.count()).select_from(AgentRun).where(
+        AgentRun.goal_id == goal.id, AgentRun.kind == "plan", AgentRun.status == "ok"
+    )) or 0)
+    items: list[dict] = []
+    for r in runs:
+        dto = run_dto(r, owner)
+        dto["plan_version"] = plan_version_of(db, r)
+        items.append(dto)
+    return {
+        "goal_id": goal.id,
+        "owner": owner,
+        "total": total,
+        "latest_version": items[0]["plan_version"] if items else None,
+        "items": items,
+    }
 
 
 def plan_ideas(db: Session, goal_id: int) -> list[dict]:
@@ -3945,8 +4003,10 @@ def coordinator_dispatch(
     plan_ctx: dict = {}
     if plan_run is not None and isinstance(plan_run.result, dict):
         plan_res = plan_run.result
+        pv = plan_version_of(db, plan_run)
         plan_ctx = {
-            "来源": f"本目标计划（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
+            "来源": f"本目标计划 v{pv}（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
+            "版本": pv,
             "摘要": plan_res.get("summary") or "",
             "候选方向": [
                 f"{i.get('title', '')}：{i.get('change', '')}"

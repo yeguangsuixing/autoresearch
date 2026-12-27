@@ -168,3 +168,11 @@ def goal_agent_runs(goal_id: int, limit: int = 10, user: User = Depends(get_curr
     from app.services import agent as agent_svc
 
     return agent_svc.list_runs(db, user, goal_id, limit)
+
+
+@router.get("/goals/{goal_id}/plans")
+def goal_plan_versions(goal_id: int, limit: int = 50, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """目标计划版本历史（仅成功写入的版本，最新在前；含版本号、摘要、候选方向、下一步）。"""
+    from app.services import agent as agent_svc
+
+    return agent_svc.list_plan_versions(db, user, goal_id, limit)

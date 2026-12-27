@@ -372,6 +372,8 @@ export interface AgentRun {
   goal_id: number
   kind: string
   status: string
+  /** 计划版本号（仅 kind=plan 且 status=ok 有意义；目标内成功写入的第几版，从 1 递增） */
+  plan_version?: number | null
   provider: string
   base_url: string
   model: string
@@ -381,6 +383,15 @@ export interface AgentRun {
   created_at: string
   prompt: string
   response: string
+}
+
+/** 目标计划版本历史（GET /goals/{id}/plans）：仅成功写入的版本，最新在前 */
+export interface PlanVersionHistory {
+  goal_id: number
+  owner: boolean
+  total: number
+  latest_version: number | null
+  items: AgentRun[]
 }
 
 export interface AgentPreset {
