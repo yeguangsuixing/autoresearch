@@ -1,0 +1,142 @@
+"""认证、健康检查、数据库信息与修改密码（/healthz、/auth/*、/system/database）。
+
+由 ``app/api/v1/routes.py`` 按领域拆分而来；URL、方法、请求模型与响应结构保持不变。
+"""
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.core.deps import get_current_user, get_db
+from app.core.security import (
+    create_access_token,
+    verify_password,
+)
+from app.db.seed import DEMO_PASSWORD, DEMO_USER_BY_EMAIL
+from app.models import (
+    Firm,
+    User,
+)
+from app.services import storage
+
+router = APIRouter()
+
+
+class LoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    old_password: str
+    new_password: str
+
+
+def _user_dto(db: Session, user: User) -> dict:
+    firm = db.get(Firm, user.firm_id) if user.firm_id else None
+    return {
+        "id": user.id, "name": user.name, "email": user.email, "role": user.role,
+        "firm_id": user.firm_id, "firm_name": firm.name if firm else ("平台" if user.role == "platform_admin" else ""),
+        "is_admin": user.role == "firm_admin", "is_platform_admin": user.role == "platform_admin",
+    }
+
+
+# ---------- auth ----------
+
+
+@router.get("/healthz")
+def healthz():
+    return {"ok": True, "service": "orbit-backend"}
+
+
+@router.get("/auth/demo-accounts")
+def demo_accounts(request: Request, db: Session = Depends(get_db)):
+    """仅返回显式演示账号（严格白名单）。
+
+    开关：``seed_demo`` 或 ``demo_login_enabled`` 任一开启即可；后者不会写入演示数据。
+    只返回密码仍为演示密码的账号，避免把改过密码的真实账号当成快捷登录入口。
+    """
+    settings = getattr(request.app.state, "settings", None)
+    if settings is None:
+        return []
+    if not (getattr(settings, "seed_demo", False) or getattr(settings, "demo_login_enabled", False)):
+        return []
+    users = db.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
+    firms = {f.id: f.name for f in db.scalars(select(Firm)).all()}
+    out = []
+    for u in users:
+        meta = DEMO_USER_BY_EMAIL.get(u.email)
+        if meta is None:
+            continue
+        if meta["firm"] is None:
+            if u.firm_id is not None or u.role != "platform_admin":
+                continue
+            firm_name = "平台"
+        else:
+            if u.role != meta["role"] or firms.get(u.firm_id) != meta["firm"]:
+                continue
+            firm_name = firms.get(u.firm_id, "")
+        from app.core.security import verify_password as _verify
+
+        if not _verify(DEMO_PASSWORD, u.password_hash):
+            continue
+        out.append({
+            "id": u.id, "name": u.name, "email": u.email, "role": u.role,
+            "firm_id": u.firm_id, "firm_name": firm_name,
+            "role_name": "平台管理员" if u.role == "platform_admin" else ("企业管理员" if u.role == "firm_admin" else "成员"),
+            "demo_password": DEMO_PASSWORD,
+            "is_demo": True,
+        })
+    return out
+
+
+@router.post("/auth/login")
+def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
+    email = body.email.strip().lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if not user or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    token = create_access_token(user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes)
+    return {"token": token, "user": _user_dto(db, user)}
+
+
+@router.get("/auth/me")
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _user_dto(db, user)
+
+
+# ---------- system ----------
+
+
+@router.get("/system/database")
+def system_database(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """接入文档：当前后端数据库类型、驱动、版本与库名（登录用户均可读取）。"""
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    dialect = bind.dialect.name
+    database = engine.url.database or ""
+    if dialect == "sqlite":
+        # SQLite 的 database 是文件路径，只返回文件名（内存库保留 :memory:）
+        database = database.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    version = None
+    try:
+        if dialect == "postgresql":
+            version = db.execute(text("SELECT version()")).scalar()
+        elif dialect == "sqlite":
+            version = db.execute(text("SELECT sqlite_version()")).scalar()
+    except Exception:  # noqa: BLE001  版本查询失败不阻断接口，返回 null
+        version = None
+    return {
+        "dialect": dialect,
+        "driver": bind.dialect.driver,
+        "version": version,
+        "database": database,
+    }
+
+
+@router.put("/auth/password")
+def change_password(body: ChangePasswordBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """登录用户修改自己的密码（需验证原密码）。"""
+    storage.change_own_password(db, user, body.old_password, body.new_password)
+    return {"ok": True}
