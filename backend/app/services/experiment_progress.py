@@ -160,12 +160,12 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
     executor_mode = str(getattr(exp, "execution_mode", "") or "") == "executor"
     preparing = live and launch == "preparing"
     submitted = launch == "submitted"
+    interrupted = state == "interrupted"
+    completed = state == "completed"
     sim_run = launch == "sim" or (
         sim_mode and launch not in ("preparing", "aborted") and (live or completed or interrupted)
     )
     unstarted = sim.is_unstarted(exp)
-    interrupted = state == "interrupted"
-    completed = state == "completed"
     failed_result = completed and result in ("失败", "中断")
     success = completed and not failed_result
     prep_aborted = interrupted and launch == "aborted"

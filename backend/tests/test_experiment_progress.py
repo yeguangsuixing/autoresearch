@@ -278,3 +278,42 @@ def test_progress_diagram_messages_and_permissions(client, h_admin1, h_admin2, a
     # 未登录 401
     r = client.get(f"/api/v1/experiments/{exp_id}/progress-diagram")
     assert r.status_code == 401
+
+def test_progress_diagram_sim_legacy_and_live(client, h_admin1, app):
+    configure_agent(client, h_admin1, context_tokens=32000)
+    project = create_project(client, h_admin1, name="进度图模拟项目")
+    goal_dto = _create_goal(client, h_admin1, project["id"], name="进度图模拟目标", execution_mode=None)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        names = sim.metric_names(goal)
+        goal.state = "研究中"
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="任务书", state="running",
+            launch_state=None, execution_mode="platform", t=10, length=20,
+        )
+        db.add(exp)
+        db.commit()
+        goal_id, exp_id = goal.id, exp.id
+    dto = _get(client, h_admin1, exp_id)
+    assert dto["outcome"] == "running"
+    assert dto["experiment"]["mode"] == "sim"
+    assert dto["current_stage"]["key"] == "training"
+    assert _stage_map(dto)["training"]["status"] == "current"
+
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.state = "completed"
+        exp.result = "刷新最佳"
+        exp.metrics = [90.0 + i for i in range(len(names))]
+        exp.note = "模拟完成"
+        exp.finished_at = utcnow()
+        exp.t = exp.length
+        db.commit()
+    dto2 = _get(client, h_admin1, exp_id)
+    assert dto2["outcome"] == "success"
+    assert dto2["current_stage"]["key"] == "summary"
+    stages2 = _stage_map(dto2)
+    for key in ("dispatch", "agent", "submit", "training", "metrics", "summary"):
+        assert stages2[key]["status"] == "done", key
+
