@@ -114,155 +114,11 @@
     </details>
     <div v-if="error" class="failure-box" role="alert" data-testid="goal-error" style="margin-top: 10px">{{ error }}</div>
 
-    <div id="goal-overview" class="cond-overview goal-cond-overview" data-testid="goal-cond-overview">
-      <div class="row cond-overview-head">
-        <b>◈ 目标条件达成概览</b>
-        <small class="muted" data-testid="goal-cond-overview-summary">{{ condOverviewSummary }}</small>
-      </div>
-      <div v-if="conditionRows.length" class="cond-overview-list">
-        <div
-          v-for="(r, i) in conditionRows"
-          :key="r.id || i"
-          class="cond-chip"
-          :class="conditionChipClass(r)"
-          :data-testid="`goal-cond-chip-${i}`"
-          :title="condText(r)"
-        >
-          <b>{{ condText(r) }}</b>
-          <span class="cond-actual">当前最佳 {{ formatConditionActualValue(r, metricDefs) }}</span>
-          <span v-if="r.best_serial" class="muted">EXP-{{ r.best_serial }}</span>
-          <span class="cond-state" :class="conditionStateClass(r)">{{ conditionIcon(r) }}</span>
-        </div>
-      </div>
-      <small v-else class="muted" data-testid="goal-cond-overview-empty">本目标未设置按测试集条件</small>
-    </div>
+    <GoalConditionOverview :goal="goal" :condition-rows="conditionRows" :has-best="hasBest" :metric-defs="metricDefs" />
 
-    <section class="panel goal-plan-panel" data-testid="goal-plan-card">
-      <div class="row" style="justify-content: space-between; align-items: baseline; gap: 8px">
-        <b>◈ 协调者计划</b>
-        <small v-if="latestPlan" class="muted" data-testid="goal-plan-meta">{{ planMeta }}</small>
-      </div>
-      <template v-if="latestPlan">
-        <p class="goal-plan-summary" data-testid="goal-plan-summary">{{ planSummary || '（协调者未填写计划摘要）' }}</p>
-        <details v-if="planIdeas.length" class="goal-plan-ideas" data-testid="goal-plan-ideas">
-          <summary>候选方向（{{ planIdeas.length }}）</summary>
-          <ul>
-            <li v-for="(idea, i) in planIdeas" :key="i" data-testid="goal-plan-idea">
-              <b>{{ idea.title }}</b><span v-if="idea.change && idea.change !== idea.title">：{{ idea.change }}</span>
-            </li>
-          </ul>
-        </details>
-        <div v-if="planNextSteps.length" class="goal-plan-next" data-testid="goal-plan-next">
-          <small class="muted">下一步</small>
-          <ol><li v-for="(step, i) in planNextSteps" :key="i">{{ step }}</li></ol>
-        </div>
-      </template>
-      <p v-else class="muted" data-testid="goal-plan-empty">协调者尚未写入计划</p>
-    </section>
+    <GoalPlanCard :latest-plan="latestPlan" />
 
-    <details class="card goal-plan-panel goal-hypotheses-panel" data-testid="goal-hypotheses-card" open>
-      <summary class="goal-hypo-summary" data-testid="goal-hypotheses-summary">
-        <b>◈ 假设账本</b>
-        <small class="muted" data-testid="goal-hypotheses-counts">{{ hypothesisCountsText }}</small>
-      </summary>
-      <button
-        v-if="hypothesesError"
-        type="button"
-        class="link goal-hypo-retry"
-        data-testid="goal-hypotheses-retry"
-        :title="hypothesesError"
-        @click="loadGoalHypotheses(true)"
-      >假设账本加载失败 · 重试</button>
-      <template v-else>
-        <ul v-if="visibleHypotheses.length" class="goal-hypo-list" data-testid="goal-hypotheses-list">
-          <li
-            v-for="h in visibleHypotheses"
-            :key="h.id"
-            :data-testid="'goal-hypothesis-item-' + h.id"
-            class="goal-hypo-item"
-            :class="'is-' + h.status"
-          >
-            <div class="goal-hypo-head">
-              <span class="goal-hypo-code" :data-testid="'goal-hypothesis-code-' + h.id">{{ h.code }}</span>
-              <span
-                class="hypo-badge"
-                :class="hypothesisStatusClass(h.status)"
-                :data-testid="'goal-hypothesis-status-' + h.id"
-              >{{ hypothesisStatusLabel(h.status) }}</span>
-              <span
-                v-if="showHypothesisVerdictBadge(h)"
-                class="hypo-badge goal-hypo-verdict"
-                :class="hypothesisRecommendedClass(h)"
-                :data-testid="'goal-hypothesis-verdict-' + h.id"
-                title="自动判定"
-              >{{ hypothesisRecommendedLabel(h) }}</span>
-              <span class="goal-hypo-statement" :data-testid="'goal-hypothesis-statement-' + h.id">{{ h.statement }}</span>
-              <button
-                v-if="goal.mine && isHypothesisActive(h.status)"
-                type="button"
-                class="small goal-hypo-conclude-btn"
-                :data-testid="'goal-hypothesis-conclude-' + h.id"
-                :aria-label="'裁断假设 ' + h.code"
-                @click="openConcludeDialog(h)"
-              >裁断</button>
-            </div>
-            <p
-              v-if="hypothesisPredictedText(h)"
-              class="goal-hypo-predicted"
-              :data-testid="'goal-hypothesis-predicted-' + h.id"
-            >{{ hypothesisPredictedText(h) }}</p>
-            <div v-if="h.evidence" class="goal-hypo-evidence-row">
-              <span
-                class="goal-hypo-evidence"
-                :data-testid="'goal-hypothesis-evidence-' + h.id"
-              >{{ hypothesisEvidenceText(h) }}</span>
-              <span
-                v-if="hypothesisNeedsMoreData(h)"
-                class="goal-hypo-need-more"
-              >需补证据：再跑同方向重复或补对照组</span>
-            </div>
-            <p
-              v-if="hypothesisEvidenceWarning(h)"
-              class="goal-hypo-evidence-warning"
-              :data-testid="'goal-hypothesis-evidence-warning-' + h.id"
-            >{{ hypothesisEvidenceWarning(h) }}</p>
-            <div v-if="h.experiments && h.experiments.length" class="goal-hypo-experiments">
-              <button
-                v-for="ex in h.experiments"
-                :key="ex.serial + '-' + ex.relation"
-                type="button"
-                class="goal-hypo-exp-chip"
-                :data-testid="`goal-hypothesis-exp-${h.id}-${ex.serial}-${ex.relation}`"
-                :title="experimentChipTitle(ex)"
-                @click="openReportBySerial(ex.serial)"
-              >EXP-{{ ex.serial }} ×{{ ex.relation }}<span
-                v-if="experimentVerdictKey(ex.verdict)"
-                class="goal-hypo-exp-verdict"
-                :class="experimentVerdictClass(ex.verdict)"
-                :data-testid="`goal-hypothesis-exp-verdict-${h.id}-${ex.serial}`"
-              >{{ experimentVerdictLabel(ex.verdict) }}</span></button>
-            </div>
-            <p
-              v-if="h.conclusion"
-              class="goal-hypo-conclusion"
-              :data-testid="'goal-hypothesis-conclusion-' + h.id"
-            >
-              结论：{{ h.conclusion }}
-              <time v-if="h.concluded_at" class="muted" :data-testid="'goal-hypothesis-concluded-at-' + h.id">{{ fmtDateTime(h.concluded_at) }}</time>
-            </p>
-          </li>
-        </ul>
-        <p v-else class="muted" data-testid="goal-hypotheses-empty">{{ hypothesesLoading && !hypothesesLoaded ? '加载中…' : '尚无假设' }}</p>
-        <button
-          v-if="concludedHypotheses.length"
-          type="button"
-          class="link goal-hypo-toggle"
-          data-testid="goal-hypotheses-toggle"
-          :aria-expanded="hypothesesExpanded ? 'true' : 'false'"
-          @click="hypothesesExpanded = !hypothesesExpanded"
-        >{{ hypothesesExpanded ? '收起已结论' : `展开全部（${concludedHypotheses.length} 条已结论）` }}</button>
-      </template>
-    </details>
+    <GoalHypothesesCard ref="hypothesesCardRef" :goal="goal" :metric-defs="metricDefs" @open-report="openReportBySerial" />
 
     <section id="goal-workbench" class="panel workbench" data-testid="goal-workbench">
       <div class="goal-chat-entry" data-testid="goal-chat-entry">
@@ -672,199 +528,20 @@
       </section>
     </div>
 
-    <section id="goal-strategy" class="panel goal-strategy-panel" data-testid="goal-strategy-panel" style="margin-top: 14px">
-      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0">◈ 研究战略</h3>
-        <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap">
-          <small class="muted">模型训练专家结合本目标历史实验与方向台账生成；后续派发会参考其中的方向与避免事项。</small>
-          <button class="small" data-testid="goal-director-open" @click="openDirectorWindow">与模型训练专家对话</button>
-        </div>
-      </div>
-        <div v-if="goal.mine" class="row" style="margin: 8px 0">
-          <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="runStrategy">
-            {{ strategyGenerating ? `模型训练专家生成中… ${strategyElapsed}s` : '模型训练专家生成战略' }}
-          </button>
-          <small class="muted">结合本目标的历史实验总结、方向台账与停滞情况，生成本目标下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
-        </div>
-        <p v-if="strategyError" class="error-text" role="alert" data-testid="strategy-error" style="margin: 4px 0; color: #b0322c">{{ strategyError }}</p>
-        <div v-if="strategyStagnation?.stagnant" class="strategy-stagnant" data-testid="strategy-stagnant" role="status">
-          已连续 {{ strategyStagnation.streak }} 次实验未刷新最佳（阈值 {{ strategyStagnation.threshold }}），建议让模型训练专家复盘。
-        </div>
-        <div v-if="strategy" class="strategy-board" data-testid="research-strategy">
-          <div class="strategy-head">
-            <b>本目标研究战略</b>
-            <span class="tag run">v{{ strategy.version }}</span>
-            <span v-if="strategy.model" class="tag run">{{ strategy.model }}</span>
-            <small class="muted">{{ strategy.latency_ms }} ms · {{ strategy.created_at }}</small>
-          </div>
-          <p style="margin: 6px 0" data-testid="strategy-summary">{{ strategy.summary }}</p>
-          <div v-if="strategy.diagnosis" class="strategy-diagnosis" data-testid="strategy-diagnosis">
-            <small class="muted">诊断</small>
-            <p style="margin: 2px 0">{{ strategy.diagnosis }}</p>
-          </div>
-          <template v-if="strategyGoal">
-            <div class="strategy-goal-head">
-              <b>目标评估与思路 · {{ goal.name }}</b>
-            </div>
-            <p v-if="strategyGoal.assessment" style="margin: 4px 0" data-testid="strategy-assessment">
-              <small class="muted">评估：</small>{{ strategyGoal.assessment }}
-            </p>
-            <p v-if="strategyGoal.focus" style="margin: 4px 0" data-testid="strategy-focus">
-              <small class="muted">重点：</small>{{ strategyGoal.focus }}
-            </p>
-            <div v-if="strategyGoal.ideas?.length" class="strategy-board-grid" data-testid="strategy-ideas">
-              <div v-for="(idea, i) in strategyGoal.ideas" :key="i" class="strategy-idea" data-testid="strategy-idea">
-                <b>{{ i + 1 }}. {{ idea.title }}</b>
-                <span v-if="idea.direction" class="tag best">{{ idea.direction }}</span>
-                <div style="font-size: 12px; color: #42546c">{{ idea.change }}</div>
-                <small v-if="idea.hypothesis" class="muted">假设：{{ idea.hypothesis }}</small>
-                <small v-if="idea.rationale" class="muted">依据：{{ idea.rationale }}</small>
-                <small v-if="idea.risk" class="muted"> · 风险：{{ idea.risk }}</small>
-              </div>
-            </div>
-            <div v-if="strategyGoal.avoid?.length" class="strategy-avoid" data-testid="strategy-avoid">
-              <small class="muted">应避免</small>
-              <ul style="margin: 2px 0 4px 18px; padding: 0">
-                <li v-for="(a, i) in strategyGoal.avoid" :key="i">{{ a }}</li>
-              </ul>
-            </div>
-            <small v-if="strategyGoal.next_steps?.length" class="muted" data-testid="strategy-goal-next-steps">本目标后续动作：{{ strategyGoal.next_steps.join('；') }}</small>
-          </template>
-          <small v-if="strategy.next_steps?.length" class="muted" data-testid="strategy-next-steps" style="display: block; margin-top: 4px">后续动作：{{ strategy.next_steps.join('；') }}</small>
-        </div>
-        <div v-else-if="strategyLastError" class="strategy-last-error" data-testid="strategy-last-error" role="alert">
-          上次生成失败：{{ strategyLastError }}
-        </div>
-        <p v-else class="muted" data-testid="strategy-empty" style="margin: 6px 0">
-          尚未生成本目标研究战略。模型训练专家会结合本目标的历史实验总结与方向台账生成下一阶段战略，后续派发会参考其中的方向与避免事项
-        </p>
-    </section>
+    <GoalStrategyPanel
+      :goal="goal"
+      :strategy="strategy"
+      :strategy-goal="strategyGoal"
+      :strategy-stagnation="strategyStagnation"
+      :strategy-last-error="strategyLastError"
+      :strategy-generating="strategyGenerating"
+      :strategy-elapsed="strategyElapsed"
+      :strategy-error="strategyError"
+      @generate="runStrategy"
+      @open-director="openDirectorWindow"
+    />
 
-    <section id="goal-events" class="panel goal-events-panel" data-testid="goal-events-panel" style="margin-top: 14px">
-      <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0" data-testid="coordinator-events">◈ 协调时间线与活动审计 · {{ goalEventsView === 'audit' ? auditTotal : (goal.coordinator_events?.length || 0) }}</h3>
-        <small class="muted">时间线看研究过程，审计看后台动作与错误</small>
-      </div>
-      <div class="goal-events-views" role="tablist" aria-label="时间线与运维审计" data-testid="goal-events-views">
-        <button
-          type="button"
-          class="small goal-events-view"
-          role="tab"
-          :aria-selected="goalEventsView === 'timeline'"
-          :class="{ on: goalEventsView === 'timeline' }"
-          data-testid="goal-events-view-timeline"
-          @click="showGoalEventsView('timeline')"
-        >时间线</button>
-        <button
-          v-if="goal.mine"
-          type="button"
-          class="small goal-events-view"
-          role="tab"
-          :aria-selected="goalEventsView === 'audit'"
-          :class="{ on: goalEventsView === 'audit' }"
-          data-testid="goal-events-view-audit"
-          @click="showGoalEventsView('audit')"
-        >运维审计</button>
-      </div>
-      <div v-show="goalEventsView === 'timeline'" class="goal-events-timeline" role="tabpanel" data-testid="goal-events-timeline">
-        <small class="muted" style="display: block; margin-top: 8px">实验生命周期、平台通知与协调动作</small>
-        <div v-if="goal.coordinator_events?.length" class="event-filters" data-testid="event-filters">
-          <button
-            v-for="f in EVENT_FILTERS"
-            :key="f.key"
-            type="button"
-            class="event-filter"
-            :class="{ on: eventFilter === f.key }"
-            :data-testid="'event-filter-' + f.key"
-            @click="eventFilter = f.key"
-          >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
-        </div>
-        <ol v-if="eventGroups.length" data-testid="event-list">
-          <li v-for="g in eventGroups" :key="g.key" class="event-item">
-            <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
-              <summary>
-                <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
-                <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
-              </summary>
-              <ul>
-                <li v-for="event in g.events" :key="event.id">
-                  <small v-if="event.created_at" class="muted">{{ event.created_at }}</small>
-                  <div>{{ eventText(event) }}</div>
-                </li>
-              </ul>
-            </details>
-            <template v-else-if="g.events[0]">
-              <small v-if="g.events[0].created_at || g.events[0].serial != null" class="muted">
-                <template v-if="g.events[0].created_at">{{ g.events[0].created_at }}</template>
-                <b v-if="g.events[0].serial != null">· 实验 #{{ g.events[0].serial }}</b>
-              </small>
-              <div>{{ eventText(g.events[0]) }}</div>
-            </template>
-          </li>
-        </ol>
-        <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
-      </div>
-      <div
-        v-if="goal.mine"
-        v-show="goalEventsView === 'audit'"
-        id="goal-audit"
-        class="goal-audit-panel"
-        role="tabpanel"
-        data-testid="goal-audit-panel"
-      >
-        <div class="between" style="align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 8px">
-          <h3 style="margin: 0" data-testid="goal-audit-title">◈ 后台动作与错误 · {{ auditTotal }} 条</h3>
-          <small class="muted">含状态、耗时与错误详情，可搜索</small>
-        </div>
-        <div class="row" style="margin-top: 10px; gap: 8px; flex-wrap: wrap">
-          <input
-            v-model="auditQuery"
-            type="text"
-            placeholder="搜索动作或摘要"
-            data-testid="goal-audit-search"
-            style="flex: 1; min-width: 200px"
-            @keyup.enter="loadAudit(true)"
-          />
-          <button class="small" :class="{ on: auditStatus === '' }" data-testid="goal-audit-status-all" @click="setAuditStatus('')">全部</button>
-          <button class="small" :class="{ on: auditStatus === 'ok' }" data-testid="goal-audit-status-ok" @click="setAuditStatus('ok')">成功</button>
-          <button class="small" :class="{ on: auditStatus === 'error' }" data-testid="goal-audit-status-error" @click="setAuditStatus('error')">失败</button>
-          <button class="small" :class="{ on: auditStatus === 'info' }" data-testid="goal-audit-status-info" @click="setAuditStatus('info')">信息</button>
-          <button class="small" data-testid="goal-audit-refresh" :disabled="auditLoading" @click="loadAudit(true)">
-            {{ auditLoading ? '加载中…' : '刷新' }}
-          </button>
-        </div>
-        <p v-if="auditError" class="failure-box" role="alert" data-testid="goal-audit-error">{{ auditError }}</p>
-        <p v-else-if="auditLoading && !auditEvents.length" class="empty" data-testid="goal-audit-loading">加载中…</p>
-        <p v-else-if="!auditEvents.length" class="empty" data-testid="goal-audit-empty">
-          {{ auditQuery.trim() || auditStatus ? '没有匹配的后台活动' : '该目标暂无后台活动记录' }}
-        </p>
-        <div v-else class="scroll" style="margin-top: 8px; max-height: 360px">
-          <table data-testid="goal-audit-table">
-            <thead><tr><th>时间</th><th>类别</th><th>动作</th><th>状态</th><th>摘要</th></tr></thead>
-            <tbody>
-              <tr v-for="a in auditEvents" :key="a.id" :data-testid="'goal-audit-row-' + a.id">
-                <td class="audit-nowrap">{{ a.created_at }}</td>
-                <td class="audit-nowrap">{{ a.category_label || a.category }}</td>
-                <td class="audit-nowrap">{{ a.action }}</td>
-                <td><span class="tag" :class="a.status === 'error' ? 'fail' : a.status === 'ok' ? 'run' : 'gray'">{{ a.status_label || a.status }}</span></td>
-                <td class="audit-summary">
-                  <div>{{ a.summary }}</div>
-                  <details v-if="auditDetailText(a)" class="audit-detail">
-                    <summary>详情</summary>
-                    <pre>{{ auditDetailText(a) }}</pre>
-                  </details>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-if="auditTotal > AUDIT_PAGE" class="row" style="margin-top: 8px; gap: 8px; justify-content: flex-end">
-          <button class="small" data-testid="goal-audit-prev" :disabled="auditOffset <= 0 || auditLoading" @click="loadAudit(false, -AUDIT_PAGE)">‹ 上一页</button>
-          <small class="muted">第 {{ Math.floor(auditOffset / AUDIT_PAGE) + 1 }} / {{ Math.ceil(auditTotal / AUDIT_PAGE) }} 页</small>
-          <button class="small" data-testid="goal-audit-next" :disabled="auditOffset + AUDIT_PAGE >= auditTotal || auditLoading" @click="loadAudit(false, AUDIT_PAGE)">下一页 ›</button>
-        </div>
-      </div>
-    </section>
+    <GoalEventsPanel ref="eventsPanelRef" :goal="goal" />
 
     <FloatingWindow
       id="goal-director"
@@ -900,159 +577,14 @@
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
 
-    <section v-if="goal.mine" class="panel goal-selfcheck-panel" data-testid="goal-selfcheck-panel" style="margin-top: 14px">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px">
-        <div>
-          <strong>◈ 协调者自动自检</strong>
-          <div class="muted" style="margin-top: 4px">协调者对话空闲超过 30 分钟时，平台自动发送一条自检消息，让协调者检查实验是否正常、是否需要停止或新派实验。</div>
-        </div>
-        <button
-          type="button"
-          class="small"
-          :class="{ on: selfcheckOn }"
-          data-testid="goal-selfcheck-toggle"
-          :disabled="selfcheckSaving"
-          :aria-pressed="selfcheckOn"
-          @click="toggleSelfcheck"
-        >{{ selfcheckOn ? '已开启' : '已关闭' }}</button>
-      </div>
-      <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
-    </section>
-
-    <section v-if="goal.mine" class="panel goal-ask-timeout-panel" data-testid="goal-ask-timeout-panel" style="margin-top: 14px">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
-        <div>
-          <strong>◈ 提问超时自动继续</strong>
-          <div class="muted" style="margin-top: 4px">
-            协调者通过提问工具提问后，超过设定时间无人回答，平台会告知协调者「提问超时」并让它按自己的思路自助继续，避免阻塞实验；设为 0 表示关闭（一直等待人工回答）。当前生效：<b data-testid="goal-ask-timeout-effective">{{ askTimeoutText }}</b>
-          </div>
-        </div>
-        <div class="row" style="gap: 8px; align-items: center">
-          <input
-            v-model="askTimeoutInput"
-            type="number"
-            min="0"
-            max="1440"
-            step="1"
-            inputmode="numeric"
-            style="width: 96px"
-            data-testid="goal-ask-timeout-input"
-            :disabled="askTimeoutSaving"
-            @change="loadAskTimeoutPreview"
-            @keyup.enter="saveAskTimeout"
-          />
-          <small class="muted">分钟</small>
-          <button
-            type="button"
-            class="small primary"
-            data-testid="goal-ask-timeout-save"
-            :disabled="askTimeoutSaving"
-            @click="saveAskTimeout"
-          >{{ askTimeoutSaving ? '保存中…' : '保存' }}</button>
-        </div>
-      </div>
-      <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
-      <details class="ask-timeout-preview" data-testid="goal-ask-timeout-preview" style="margin-top: 8px">
-        <summary>超时后发给 Agent 的 Prompt 预览</summary>
-        <small class="muted">示例问题「是否继续派发第 10 个实验？」，实际会替换为协调者当时提出的问题与已等待分钟数。</small>
-        <p v-if="askTimeoutPreviewLoading && !askTimeoutPreviewText" class="muted">加载预览中…</p>
-        <pre v-else-if="askTimeoutPreviewEnabled" data-testid="goal-ask-timeout-preview-text">{{ askTimeoutPreviewText }}</pre>
-        <p v-else class="muted" data-testid="goal-ask-timeout-preview-disabled">已关闭（0 分钟）：超时后不会发送任何消息，协调者会一直等待人工回答。</p>
-      </details>
-    </section>
-
-    <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
-        <div>
-          <strong>◈ 子 Agent 并发上限</strong>
-          <div class="muted" style="margin-top: 4px">
-            协调者可同时运行的子 Agent 数量上限（1–10，默认 {{ SUBAGENT_LIMIT_DEFAULT }}）。当前生效：<b data-testid="goal-subagent-limit-effective">{{ subagentLimitEffective }}</b><template v-if="subagentRunningText"> · {{ subagentRunningText }}</template>
-          </div>
-        </div>
-        <div class="row" style="gap: 8px; align-items: center">
-          <input
-            v-model="subagentLimitInput"
-            type="number"
-            min="1"
-            max="10"
-            step="1"
-            inputmode="numeric"
-            style="width: 84px"
-            data-testid="goal-subagent-limit-input"
-            :disabled="subagentLimitSaving"
-            @keyup.enter="saveSubagentLimit"
-          />
-          <button
-            type="button"
-            class="small primary"
-            data-testid="goal-subagent-limit-save"
-            :disabled="subagentLimitSaving"
-            @click="saveSubagentLimit"
-          >{{ subagentLimitSaving ? '保存中…' : '保存' }}</button>
-        </div>
-      </div>
-      <p v-if="subagentLimitError" class="failure-box" role="alert" data-testid="goal-subagent-limit-error" style="margin-top: 8px">{{ subagentLimitError }}</p>
-    </section>
-
-    <section v-if="goal.mine" class="panel goal-subagents-panel" data-testid="goal-subagents-panel" style="margin-top: 14px">
-      <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
-        <div>
-          <strong>◈ 子 Agent</strong>
-          <div class="muted" style="margin-top: 4px" data-testid="goal-subagents-summary">{{ subagentListSummary }}</div>
-        </div>
-        <button
-          type="button"
-          class="small"
-          data-testid="goal-subagents-refresh"
-          :disabled="subagentListLoading"
-          @click="loadSubagentList()"
-        >{{ subagentListLoading ? '刷新中…' : '刷新' }}</button>
-      </div>
-
-      <div v-if="subagentListError" class="failure-box subagent-list-alert" role="alert" data-testid="goal-subagents-error" style="margin-top: 8px">
-        <span>加载失败：{{ subagentListError }}</span>
-        <button type="button" class="small" data-testid="goal-subagents-reload" :disabled="subagentListLoading" @click="loadSubagentList()">
-          {{ subagentListLoading ? '加载中…' : '重试' }}
-        </button>
-      </div>
-
-      <div v-if="subagentListLoading && !subagentList.length" class="empty" data-testid="goal-subagents-loading" style="margin-top: 8px">加载子 Agent 中…</div>
-      <div v-else-if="!subagentListError && !subagentList.length" class="empty" data-testid="goal-subagents-empty" style="margin-top: 8px">还没有子 Agent</div>
-      <div v-else-if="subagentList.length" class="subagent-list" data-testid="goal-subagents-list" style="margin-top: 8px">
-        <div
-          v-for="s in subagentList"
-          :key="s.id"
-          class="subagent-list-item"
-          :class="{ active: isSubagentActive(s) }"
-          data-testid="goal-subagent-item"
-          :data-id="s.id"
-          :data-status="s.status"
-        >
-          <button type="button" class="subagent-list-open" data-testid="goal-subagent-open" @click="openSubagent(s.id)">
-            <span class="subagent-list-head">
-              <b class="subagent-list-id">#{{ s.id }}</b>
-              <span class="subagent-list-title" data-testid="goal-subagent-title">{{ subagentDisplayTitle(s) }}</span>
-              <span v-if="subagentModeLabel(s.mode)" class="subagent-list-tag subagent-list-mode" data-testid="goal-subagent-mode">{{ subagentModeLabel(s.mode) }}</span>
-              <span class="subagent-list-tag" :class="subagentPermissionClass(s.writable)" data-testid="goal-subagent-permission">{{ subagentPermissionLabel(s.writable) }}</span>
-              <span class="subagent-list-tag" :class="subagentStatusClass(s.status)" data-testid="goal-subagent-status">{{ subagentStatusLabel(s.status) }}</span>
-            </span>
-            <span class="subagent-list-meta">
-              <small v-if="subagentListTime(s)" class="muted" data-testid="goal-subagent-time">{{ subagentListTime(s) }}</small>
-              <small v-if="isSubagentActive(s) && s.events_count !== undefined && s.events_count !== null" class="muted" data-testid="goal-subagent-events">{{ s.events_count }} 条事件</small>
-            </span>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <template v-if="goal.mine && (goal.state === '待开始' || canArchive)">
-      <hr style="border: 0; border-top: 1px solid #e6edf7; margin: 24px 0 10px" />
-      <div class="row goal-danger-actions" data-testid="goal-danger-actions">
-        <small class="muted">危险操作：删除或归档目标不可撤销</small>
-        <button v-if="goal.state === '待开始'" class="danger" data-testid="btn-delete-goal" :disabled="busy" @click="deleteGoal">删除目标</button>
-        <button v-if="canArchive" class="small" data-testid="btn-archive-goal" :disabled="busy" @click="archiveGoal">归档目标</button>
-      </div>
-    </template>
+    <GoalSettingsPanel
+      ref="settingsPanelRef"
+      :goal="goal"
+      :busy="busy"
+      @open-subagent="openSubagent"
+      @delete="deleteGoal"
+      @archive="archiveGoal"
+    />
 
     <ReportDrawer v-model="reportOpen" :experiment-id="reportExp" :metric-defs="metricDefs" @open-review="openReview" @redispatch="onRedispatch" />
     <ExperimentAgentDialog v-model="agentOpen" :experiment-id="agentExp" :serial="agentSerial" />
@@ -1112,68 +644,6 @@
     </table>
   </el-dialog>
 
-  <el-dialog
-    v-model="concludeOpen"
-    :title="concludeTarget ? `裁断假设 ${concludeTarget.code}` : '裁断假设'"
-    width="min(520px, 96vw)"
-    data-testid="hypothesis-conclude-dialog"
-    @closed="resetConcludeForm"
-  >
-    <div v-if="concludeTarget" class="goal-hypo-conclude-body">
-      <p class="goal-hypo-conclude-statement" data-testid="hypothesis-conclude-statement">{{ concludeTarget.statement }}</p>
-      <p
-        v-if="concludeEvidenceText"
-        class="goal-hypo-conclude-evidence"
-        data-testid="hypothesis-conclude-evidence"
-      ><b>自动证据：</b>{{ concludeEvidenceText }}</p>
-      <fieldset class="goal-hypo-conclude-status" data-testid="hypothesis-conclude-status">
-        <legend>裁断状态</legend>
-        <label v-for="opt in CONCLUDE_STATUS_OPTIONS" :key="opt.value">
-          <input
-            v-model="concludeStatus"
-            type="radio"
-            name="hypothesis-conclude-status"
-            :value="opt.value"
-            :data-testid="'hypothesis-conclude-status-' + opt.value"
-            :disabled="concludeSaving"
-          />
-          <span>{{ opt.label }}</span>
-        </label>
-      </fieldset>
-      <label class="goal-hypo-conclude-reason">
-        <span>结论依据（必填，最多 {{ HYPOTHESIS_CONCLUSION_MAX }} 字）</span>
-        <textarea
-          v-model="concludeConclusion"
-          rows="4"
-          :maxlength="HYPOTHESIS_CONCLUSION_MAX"
-          data-testid="hypothesis-conclude-input"
-          :disabled="concludeSaving"
-          placeholder="说明支持或否定该假设的实验证据与理由"
-        />
-      </label>
-      <div class="row" style="justify-content: flex-end">
-        <small class="muted" data-testid="hypothesis-conclude-count">{{ concludeConclusion.trim().length }}/{{ HYPOTHESIS_CONCLUSION_MAX }}</small>
-      </div>
-      <p
-        v-if="concludeEvidenceWarning"
-        class="goal-hypo-conclude-warning"
-        data-testid="hypothesis-conclude-warning"
-      >{{ concludeEvidenceWarning }}</p>
-      <p v-if="concludeError" class="failure-box" role="alert" data-testid="hypothesis-conclude-error">{{ concludeError }}</p>
-      <div class="row" style="justify-content: flex-end">
-        <button type="button" class="small" data-testid="hypothesis-conclude-cancel" :disabled="concludeSaving" @click="concludeOpen = false">
-          取消
-        </button>
-        <button
-          type="button"
-          class="primary"
-          data-testid="hypothesis-conclude-save"
-          :disabled="!canSaveConclude"
-          @click="saveConclude"
-        >{{ concludeSaving ? '保存中…' : '保存' }}</button>
-      </div>
-    </div>
-  </el-dialog>
   </div>
   <div v-else class="empty">{{ loading ? '加载研究中…' : error || '目标不存在或不可见' }}</div>
 </template>
@@ -1189,39 +659,8 @@ import 'element-plus/theme-chalk/el-dropdown-menu.css'
 import 'element-plus/theme-chalk/el-dropdown-item.css'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, concludeGoalHypothesis, getGoalHypotheses, interveneGoal } from '../api/client'
-import type { AgentPlan, ChatMessage, GoalDetail, GoalHypothesis, GoalHypothesesResponse, GraphData, GraphNode, HypothesisCounts, HypothesisEvidenceRecommendation, HypothesisStatus, HypothesisVerdict, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult, SubagentListResult } from '../api/types'
-import {
-  CONCLUDE_STATUS_OPTIONS,
-  EXPERIMENT_VERDICT_META,
-  HYPOTHESIS_COLLAPSED_CONCLUDED,
-  HYPOTHESIS_CONCLUSION_MAX,
-  HYPOTHESIS_RECOMMENDED_META,
-  HYPOTHESIS_STATUS_META,
-  computeHypothesisCounts,
-  emptyHypothesisCounts,
-  experimentChipTitle,
-  experimentVerdictClass,
-  experimentVerdictKey,
-  experimentVerdictLabel,
-  hasHypothesisVerdictSignal,
-  hypothesisCodeNum,
-  hypothesisEvidenceText,
-  hypothesisEvidenceWarning,
-  hypothesisNeedsMoreData,
-  hypothesisRecommended,
-  hypothesisRecommendedClass,
-  hypothesisRecommendedLabel,
-  hypothesisStatusClass,
-  hypothesisStatusLabel,
-  hypothesisTimeValue,
-  isHypothesisActive,
-  normalizeHypothesisCounts,
-  showHypothesisVerdictBadge,
-} from '../utils/hypothesisView'
-import type { ExperimentVerdictKey } from '../utils/hypothesisView'
-import { eventKindOf, eventText } from '../utils/researchEvents'
-import type { EventItem, EventKind } from '../utils/researchEvents'
+import { api, interveneGoal } from '../api/client'
+import type { ChatMessage, GoalDetail, GraphData, GraphNode, Project, ProjectStrategy, ProjectStrategyOverview, StrategyGoal, StrategyJobStatus, StrategyStagnation, Subagent, CoordinatorSession, CoordinatorSessionsResult } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import ExperimentAgentDialog from '../components/ExperimentAgentDialog.vue'
 import FloatingWindow from '../components/FloatingWindow.vue'
@@ -1234,6 +673,12 @@ import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import GoalSlotPanel from '../components/GoalSlotPanel.vue'
+import GoalHypothesesCard from '../components/GoalHypothesesCard.vue'
+import GoalConditionOverview from '../components/GoalConditionOverview.vue'
+import GoalPlanCard from '../components/GoalPlanCard.vue'
+import GoalEventsPanel from '../components/GoalEventsPanel.vue'
+import GoalSettingsPanel from '../components/GoalSettingsPanel.vue'
+import GoalStrategyPanel from '../components/GoalStrategyPanel.vue'
 import SlotTimeline from '../components/SlotTimeline.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { useAuthStore } from '../stores/auth'
@@ -1242,16 +687,6 @@ import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
-import {
-  isSubagentActive,
-  sortSubagents,
-  subagentDisplayTitle,
-  subagentModeLabel,
-  subagentPermissionClass,
-  subagentPermissionLabel,
-  subagentStatusClass,
-  subagentStatusLabel,
-} from '../utils/subagent'
 import ToolList from '../components/ToolList.vue'
 import CoordinatorChatPanel from '../components/CoordinatorChatPanel.vue'
 import {
@@ -1267,7 +702,6 @@ import {
   formatConditionActualValue,
   formatMetricText,
   formatMetricValue,
-  metricDefByKey,
   metricOp,
 } from '../utils/metricFormat'
 
@@ -1278,285 +712,14 @@ const auth = useAuthStore()
 const windows = useWindowsStore()
 
 const goal = ref<GoalDetail | null>(null)
+/** 假设账本子组件（GoalHypothesesCard）：父页面在 loadGoal/切换目标时驱动其刷新/清空 */
+const hypothesesCardRef = ref<InstanceType<typeof GoalHypothesesCard> | null>(null)
+/** 时间线与活动审计子组件（GoalEventsPanel）：页内导航切换视图、切换目标时重置 */
+const eventsPanelRef = ref<InstanceType<typeof GoalEventsPanel> | null>(null)
+/** 设置区子组件（GoalSettingsPanel）：子 Agent 列表刷新/清空与危险操作 */
+const settingsPanelRef = ref<InstanceType<typeof GoalSettingsPanel> | null>(null)
 
-const selfcheckSaving = ref(false)
-const selfcheckError = ref('')
-const selfcheckOn = computed(() => goal.value?.selfcheck_enabled !== false)
 
-async function toggleSelfcheck() {
-  const g = goal.value
-  if (!g || selfcheckSaving.value) return
-  const prev = g.selfcheck_enabled
-  const next = !selfcheckOn.value
-  selfcheckError.value = ''
-  selfcheckSaving.value = true
-  g.selfcheck_enabled = next
-  try {
-    const res = await api.put<GoalDetail>(`/goals/${g.id}/selfcheck`, { enabled: next })
-    const saved = res && typeof res === 'object' && 'selfcheck_enabled' in res ? res.selfcheck_enabled !== false : next
-    if (goal.value?.id === g.id) g.selfcheck_enabled = saved
-  } catch (e) {
-    g.selfcheck_enabled = prev
-    selfcheckError.value = errText(e)
-  } finally {
-    selfcheckSaving.value = false
-  }
-}
-
-/* ---------- 提问超时自动继续 ---------- */
-
-const ASK_TIMEOUT_DEFAULT = 10
-const ASK_TIMEOUT_MAX = 1440
-const askTimeoutInput = ref(String(ASK_TIMEOUT_DEFAULT))
-const askTimeoutSaving = ref(false)
-const askTimeoutError = ref('')
-
-function normalizeAskTimeout(value: any): number {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return ASK_TIMEOUT_DEFAULT
-  const i = Math.trunc(n)
-  return i >= 0 && i <= ASK_TIMEOUT_MAX ? i : ASK_TIMEOUT_DEFAULT
-}
-
-const askTimeoutEffective = computed(() => normalizeAskTimeout(goal.value?.ask_timeout_minutes))
-const askTimeoutText = computed(() => (askTimeoutEffective.value > 0 ? `${askTimeoutEffective.value} 分钟` : '已关闭'))
-
-const askTimeoutPreviewText = ref('')
-const askTimeoutPreviewEnabled = ref(true)
-const askTimeoutPreviewLoading = ref(false)
-let askTimeoutPreviewSeq = 0
-
-async function loadAskTimeoutPreview() {
-  const g = goal.value
-  if (!g) return
-  const raw = String(askTimeoutInput.value ?? '').trim()
-  const n = Number(raw)
-  const minutes = raw && Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= ASK_TIMEOUT_MAX ? n : askTimeoutEffective.value
-  const seq = ++askTimeoutPreviewSeq
-  if (minutes <= 0) {
-    askTimeoutPreviewEnabled.value = false
-    askTimeoutPreviewText.value = ''
-    return
-  }
-  askTimeoutPreviewLoading.value = true
-  try {
-    const res = await api.get<{ minutes: number; enabled: boolean; text: string }>(`/goals/${g.id}/ask-timeout/preview?minutes=${minutes}`)
-    if (seq !== askTimeoutPreviewSeq) return
-    askTimeoutPreviewEnabled.value = res?.enabled !== false
-    askTimeoutPreviewText.value = String(res?.text || '')
-  } catch {
-    if (seq !== askTimeoutPreviewSeq) return
-    // 预览失败不影响配置保存，保留已有文本
-  } finally {
-    if (seq === askTimeoutPreviewSeq) askTimeoutPreviewLoading.value = false
-  }
-}
-
-watch(
-  () => goal.value?.ask_timeout_minutes,
-  (val) => {
-    askTimeoutInput.value = String(normalizeAskTimeout(val))
-    void loadAskTimeoutPreview()
-  },
-  { immediate: true },
-)
-watch(
-  () => goal.value?.id,
-  (id, prev) => {
-    if (id === prev) return
-    askTimeoutError.value = ''
-    askTimeoutInput.value = String(normalizeAskTimeout(goal.value?.ask_timeout_minutes))
-    void loadAskTimeoutPreview()
-  },
-)
-
-async function saveAskTimeout() {
-  const g = goal.value
-  if (!g || askTimeoutSaving.value) return
-  const raw = String(askTimeoutInput.value ?? '').trim()
-  const n = Number(raw)
-  if (!raw || !Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > ASK_TIMEOUT_MAX) {
-    askTimeoutError.value = `超时时间需为 0–${ASK_TIMEOUT_MAX} 之间的整数分钟（0 表示关闭）`
-    return
-  }
-  askTimeoutError.value = ''
-  askTimeoutSaving.value = true
-  try {
-    const res = await api.put<GoalDetail>(`/goals/${g.id}/ask-timeout`, { minutes: n })
-    const saved = normalizeAskTimeout(res && typeof res === 'object' && 'ask_timeout_minutes' in res ? res.ask_timeout_minutes : n)
-    askTimeoutInput.value = String(saved)
-    if (goal.value?.id === g.id) goal.value.ask_timeout_minutes = saved
-    void loadAskTimeoutPreview()
-    ElMessage.success(saved > 0 ? `提问超时已设为 ${saved} 分钟` : '提问超时已关闭')
-  } catch (e) {
-    askTimeoutError.value = errText(e)
-  } finally {
-    askTimeoutSaving.value = false
-  }
-}
-
-/* ---------- 子 Agent 并发上限配置 ---------- */
-
-const SUBAGENT_LIMIT_DEFAULT = 3
-const SUBAGENT_LIMIT_MIN = 1
-const SUBAGENT_LIMIT_MAX = 10
-const subagentLimitInput = ref(String(SUBAGENT_LIMIT_DEFAULT))
-const subagentLimitSaving = ref(false)
-const subagentLimitError = ref('')
-
-function normalizeSubagentLimit(value: any): number {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return SUBAGENT_LIMIT_DEFAULT
-  const i = Math.trunc(n)
-  return i >= SUBAGENT_LIMIT_MIN && i <= SUBAGENT_LIMIT_MAX ? i : SUBAGENT_LIMIT_DEFAULT
-}
-
-/** 当前生效的子 Agent 并发上限（后端未返回时按默认 3 展示） */
-const subagentLimitEffective = computed(() => normalizeSubagentLimit(goal.value?.subagent_max_parallel))
-
-const subagentRunningText = computed(() => {
-  const raw = goal.value?.subagent_running
-  if (raw === null || raw === undefined) return ''
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? `运行中 ${n} 个` : ''
-})
-
-// 目标刷新时同步后端返回的生效值；仅在值变化时回填输入框，避免周期刷新覆盖用户正在编辑的内容
-watch(
-  () => goal.value?.subagent_max_parallel,
-  (val) => {
-    subagentLimitInput.value = String(normalizeSubagentLimit(val))
-  },
-  { immediate: true },
-)
-watch(
-  () => goal.value?.id,
-  (id, prev) => {
-    if (id === prev) return
-    subagentLimitError.value = ''
-    subagentLimitInput.value = String(normalizeSubagentLimit(goal.value?.subagent_max_parallel))
-  },
-)
-
-async function saveSubagentLimit() {
-  const g = goal.value
-  if (!g || subagentLimitSaving.value) return
-  const raw = String(subagentLimitInput.value ?? '').trim()
-  const n = Number(raw)
-  if (!raw || !Number.isFinite(n) || !Number.isInteger(n) || n < SUBAGENT_LIMIT_MIN || n > SUBAGENT_LIMIT_MAX) {
-    subagentLimitError.value = `子 Agent 并发上限需为 ${SUBAGENT_LIMIT_MIN}–${SUBAGENT_LIMIT_MAX} 之间的整数`
-    return
-  }
-  subagentLimitError.value = ''
-  subagentLimitSaving.value = true
-  try {
-    const res = await api.put<{ max_parallel: number }>(`/goals/${g.id}/subagent-settings`, { max_parallel: n })
-    const savedRaw = Number(res?.max_parallel)
-    const saved = Number.isFinite(savedRaw) && savedRaw >= SUBAGENT_LIMIT_MIN && savedRaw <= SUBAGENT_LIMIT_MAX ? savedRaw : n
-    subagentLimitInput.value = String(saved)
-    if (goal.value?.id === g.id) goal.value.subagent_max_parallel = saved
-    ElMessage.success('子 Agent 并发上限已保存')
-  } catch (e) {
-    subagentLimitError.value = errText(e)
-  } finally {
-    subagentLimitSaving.value = false
-  }
-}
-
-/* ---------- 协调者工具卡片：子 Agent 入口 ---------- */
-
-const subagentOpen = ref(false)
-const subagentId = ref<number | null>(null)
-
-function openSubagent(id: number | null | undefined) {
-  const n = Number(id)
-  if (!Number.isInteger(n) || n <= 0) return
-  subagentId.value = n
-  subagentOpen.value = true
-}
-
-/* ---------- 目标详情页：子 Agent 列表面板 ---------- */
-
-const SUBAGENT_LIST_LIMIT = 20
-const SUBAGENT_LIST_POLL_MS = 5000
-const subagentList = ref<Subagent[]>([])
-const subagentListLoading = ref(false)
-const subagentListError = ref('')
-let subagentListTimer: number | undefined
-let subagentListSeq = 0
-let subagentListInFlightGid = 0
-let subagentListUnmounted = false
-
-const subagentListRunningCount = computed(() => subagentList.value.filter((s) => String(s.status || '').trim() === 'running').length)
-const subagentListSummary = computed(() => `运行中 ${subagentListRunningCount.value} · 最近 ${subagentList.value.length} 个`)
-
-function subagentListTime(s: Subagent): string {
-  const t = fmtDateTime(s.last_event_at || s.updated_at || s.created_at)
-  return t ? `最近 ${t}` : ''
-}
-
-function stopSubagentListTimer() {
-  if (subagentListTimer !== undefined) {
-    window.clearTimeout(subagentListTimer)
-    subagentListTimer = undefined
-  }
-}
-
-function resetSubagentListState() {
-  stopSubagentListTimer()
-  subagentListSeq += 1
-  subagentListInFlightGid = 0
-  subagentList.value = []
-  subagentListLoading.value = false
-  subagentListError.value = ''
-}
-
-function scheduleSubagentListPoll() {
-  stopSubagentListTimer()
-  if (subagentListUnmounted) return
-  const g = goal.value
-  if (!g || !g.mine) return
-  if (!subagentList.value.some((s) => isSubagentActive(s))) return
-  const gid = g.id
-  subagentListTimer = window.setTimeout(() => {
-    subagentListTimer = undefined
-    if (subagentListUnmounted || goal.value?.id !== gid || !goal.value.mine) return
-    void loadSubagentList(true)
-  }, SUBAGENT_LIST_POLL_MS)
-}
-
-async function loadSubagentList(silent = false) {
-  const g = goal.value
-  if (!g || !g.mine || !g.id) return
-  const gid = g.id
-  if (Number(route.params.id) !== gid) return
-  if (subagentListInFlightGid === gid) return
-  const seq = ++subagentListSeq
-  subagentListInFlightGid = gid
-  if (!silent || !subagentList.value.length) subagentListLoading.value = true
-  try {
-    const res = await api.get<SubagentListResult>(`/goals/${gid}/subagents?limit=${SUBAGENT_LIST_LIMIT}`)
-    if (seq !== subagentListSeq || goal.value?.id !== gid || !goal.value.mine) return
-    const raw = Array.isArray(res?.items) ? res.items : []
-    subagentList.value = sortSubagents(raw as Subagent[])
-    subagentListError.value = ''
-  } catch (e) {
-    if (seq !== subagentListSeq || goal.value?.id !== gid) return
-    // 保留上次已有列表，仅展示错误条
-    subagentListError.value = errText(e)
-  } finally {
-    if (subagentListInFlightGid === gid) subagentListInFlightGid = 0
-    if (seq === subagentListSeq) {
-      subagentListLoading.value = false
-      if (goal.value?.id === gid && goal.value.mine) scheduleSubagentListPoll()
-    }
-  }
-}
-
-const canArchive = computed(() => {
-  const g = goal.value
-  return !!g && !g.archived && ['已终止', '已达成', '受阻'].includes(g.state)
-})
 
 /** 编辑目标：属主、未归档、且处于可编辑状态（待开始/研究中/已暂停）；测试集在弹窗内只读 */
 const canEditGoal = computed(() => {
@@ -1646,67 +809,6 @@ const tabs = [
   { key: 'report', label: '研究报告' },
 ]
 
-const AUDIT_PAGE = 20
-const auditEvents = ref<any[]>([])
-const auditTotal = ref(0)
-const auditOffset = ref(0)
-const auditStatus = ref('')
-const auditQuery = ref('')
-const auditLoading = ref(false)
-const auditError = ref('')
-let auditSeq = 0
-type GoalEventsView = 'timeline' | 'audit'
-const goalEventsView = ref<GoalEventsView>('timeline')
-let auditLoaded = false
-
-function showGoalEventsView(view: GoalEventsView) {
-  if (view === 'audit' && !goal.value?.mine) return
-  goalEventsView.value = view
-  // 审计视图按需加载：只有第一次切入时才请求
-  if (view === 'audit' && !auditLoaded) {
-    auditLoaded = true
-    void loadAudit(true)
-  }
-}
-
-function setAuditStatus(status: string) {
-  auditStatus.value = status
-  void loadAudit(true)
-}
-
-function auditDetailText(a: any): string {
-  const detail = a?.detail
-  if (!detail || (typeof detail === 'object' && !Object.keys(detail).length)) return ''
-  try {
-    return JSON.stringify(detail, null, 2).slice(0, 2000)
-  } catch {
-    return String(detail)
-  }
-}
-
-async function loadAudit(reset = false, delta = 0) {
-  if (!goal.value?.mine) return
-  const seq = ++auditSeq
-  if (reset) auditOffset.value = 0
-  else auditOffset.value = Math.max(0, auditOffset.value + delta)
-  auditLoading.value = true
-  auditError.value = ''
-  try {
-    const params = new URLSearchParams({ limit: String(AUDIT_PAGE), offset: String(auditOffset.value) })
-    if (auditStatus.value) params.set('status', auditStatus.value)
-    if (auditQuery.value.trim()) params.set('q', auditQuery.value.trim())
-    const res = await api.get(`/goals/${goal.value.id}/audit?${params.toString()}`)
-    if (seq !== auditSeq) return
-    auditEvents.value = Array.isArray(res?.items) ? res.items : []
-    auditTotal.value = Number(res?.total) || 0
-    auditOffset.value = Number(res?.offset) || 0
-  } catch (e) {
-    if (seq !== auditSeq) return
-    auditError.value = errText(e)
-  } finally {
-    if (seq === auditSeq) auditLoading.value = false
-  }
-}
 const loading = ref(true)
 const graphLoading = ref(false)
 const busy = ref(false)
@@ -1738,6 +840,18 @@ const datasetOpen = ref(false)
 const reviseOpen = ref(false)
 const editOpen = ref(false)
 const baselineOpen = ref(false)
+
+/* ---------- 协调者工具卡片：子 Agent 入口 ---------- */
+
+const subagentOpen = ref(false)
+const subagentId = ref<number | null>(null)
+
+function openSubagent(id: number | null | undefined) {
+  const n = Number(id)
+  if (!Number.isInteger(n) || n <= 0) return
+  subagentId.value = n
+  subagentOpen.value = true
+}
 
 /* ---------- 约束限制编辑（仅目标属主；可留空，留空保存即清除） ---------- */
 const guideOpen = ref(false)
@@ -1917,21 +1031,6 @@ const conditionRows = computed<any[]>(() => {
   })
 })
 
-function condText(c: any): string {
-  if (!c) return ''
-  if (c.text) return String(c.text)
-  const def = metricDefByKey(metricDefs.value, c.metric)
-  return conditionSummary({ ...c, metric_label: c.metric_label || def?.label || def?.name || c.metric })
-}
-
-/** 顶部「目标条件达成概览」右侧汇总：已满足条件数 + 基线实验 */
-const satisfiedConditionCount = computed(() => conditionRows.value.filter((r: any) => conditionStateClass(r) === 'cond-ok').length)
-const condOverviewSummary = computed(() => {
-  const rows = conditionRows.value
-  const baseline = hasBest.value ? `当前最佳实验 EXP-${goal.value?.top}` : '尚无基线实验'
-  if (!rows.length) return baseline
-  return `已满足 ${satisfiedConditionCount.value}/${rows.length} 条件 · ${baseline}`
-})
 
 const testMetricRows = computed(() =>
   Object.entries(bestTestMetrics.value).map(([test, values]) => ({ test, values: values || {} })),
@@ -1985,8 +1084,8 @@ function jumpTo(id: string) {
     openDirectorWindow()
     return
   }
-  if (id === 'goal-audit') showGoalEventsView('audit')
-  else if (id === 'goal-events') showGoalEventsView('timeline')
+  if (id === 'goal-audit') eventsPanelRef.value?.showView('audit')
+  else if (id === 'goal-events') eventsPanelRef.value?.showView('timeline')
   const anchorId = id === 'goal-audit' || id === 'goal-events' ? 'goal-events' : id
   const el = document.getElementById(anchorId)
   if (el && typeof el.scrollIntoView === 'function') {
@@ -2009,151 +1108,7 @@ const guidePreview = computed(() => {
 
 /* ---------- 协调者计划（只读；write_plan 通过 goal.plan 事件触发刷新） ---------- */
 const latestPlan = computed(() => goal.value?.latest_plan || null)
-const planResult = computed(() => (latestPlan.value?.result || {}) as Partial<AgentPlan>)
-const planSummary = computed(() => String(planResult.value.summary || ''))
-const planIdeas = computed(() => (Array.isArray(planResult.value.ideas) ? planResult.value.ideas : []))
-const planNextSteps = computed(() => (Array.isArray(planResult.value.next_steps) ? planResult.value.next_steps : []))
-const planMeta = computed(() => {
-  const p = latestPlan.value
-  if (!p) return ''
-  const at = p.created_at ? fmtDateTime(p.created_at) : ''
-  return [at ? `更新于 ${at}` : '', p.model ? `模型 ${p.model}` : ''].filter(Boolean).join(' · ')
-})
 
-/* ---------- 研究假设账本（只读卡片 + owner 人工裁断；数据来自 /goals/{id}/hypotheses） ---------- */
-
-
-
-
-
-const hypotheses = ref<GoalHypothesis[]>([])
-const hypothesisCounts = ref<HypothesisCounts>(emptyHypothesisCounts())
-const hypothesesLoading = ref(false)
-const hypothesesLoaded = ref(false)
-const hypothesesError = ref('')
-const hypothesesExpanded = ref(false)
-let hypothesisReqSeq = 0
-let hypothesisReqInFlightGid = 0
-
-
-
-
-
-
-
-
-
-/** 列表排序：按 H 编号自然序；无编号的排在最后并按 id 兜底 */
-const sortedHypotheses = computed(() =>
-  [...hypotheses.value].sort((a, b) => {
-    const na = hypothesisCodeNum(a)
-    const nb = hypothesisCodeNum(b)
-    if (na !== nb) return na - nb
-    return Number(a.id) - Number(b.id)
-  }),
-)
-
-const concludedHypotheses = computed(() => sortedHypotheses.value.filter((h) => !isHypothesisActive(h.status)))
-
-/** 默认显示 open/testing + 最近 3 条已结论；展开后显示全部 */
-const visibleHypotheses = computed(() => {
-  if (hypothesesExpanded.value) return sortedHypotheses.value
-  const recent = [...concludedHypotheses.value]
-    .sort((a, b) => hypothesisTimeValue(b) - hypothesisTimeValue(a))
-    .slice(0, HYPOTHESIS_COLLAPSED_CONCLUDED)
-  const recentIds = new Set(recent.map((h) => h.id))
-  return sortedHypotheses.value.filter((h) => isHypothesisActive(h.status) || recentIds.has(h.id))
-})
-
-/** 头部统计：验证中 · 已证实 · 已证伪 · 待验证等非零项 + 总数；空账本显示「尚无假设」 */
-const hypothesisCountsText = computed(() => {
-  const c = hypothesisCounts.value || emptyHypothesisCounts()
-  const total = Math.max(Number(c.total) || 0, hypotheses.value.length)
-  if (!total) return '尚无假设'
-  const parts: string[] = []
-  const add = (n: any, label: string) => {
-    const v = Number(n) || 0
-    if (v > 0) parts.push(`${label} ${v}`)
-  }
-  add(c.testing, '验证中')
-  add(c.supported, '已证实')
-  add(c.refuted, '已证伪')
-  add(c.inconclusive, '暂不确定')
-  add(c.dropped, '已放弃')
-  add(c.open, '待验证')
-  parts.push(`共 ${total} 条`)
-  return parts.join(' · ')
-})
-
-/** 预测条件展示：预测：指标 op 阈值 @测试集 */
-function hypothesisPredictedText(h: GoalHypothesis): string {
-  const p = h?.predicted
-  if (!p) return ''
-  const def = metricDefByKey(metricDefs.value, p.metric)
-  const metric = String(def?.label || def?.name || p.metric || '').trim()
-  const rawOp = String(p.op ?? '').trim()
-  const opMap: Record<string, string> = { ge: '≥', gte: '≥', '>=': '≥', le: '≤', lte: '≤', '<=': '≤', gt: '>', lt: '<', eq: '=', '==': '=' }
-  const op = opMap[rawOp.toLowerCase()] || rawOp
-  let target = ''
-  if (p.target !== null && p.target !== undefined && String(p.target) !== '') {
-    target = def ? formatMetricValue(def, Number(p.target)) : String(p.target)
-  }
-  const testSet = String(p.test_set ?? '').trim()
-  const head = [metric, op, target].filter((x) => String(x).length > 0).join(' ')
-  return `预测：${head}${testSet ? ' @' + testSet : ''}`.trim()
-}
-
-/* ---------- 假设账本二期：自动判定与证据展示 ---------- */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/** 人工裁断证据不足的提醒（不阻止保存）：仅当用户选择已证实/已证伪且自动证据不足以支撑 */
-const concludeEvidenceWarning = computed(() => {
-  const h = concludeTarget.value
-  if (!h) return ''
-  const s = concludeStatus.value
-  if (s !== 'supported' && s !== 'refuted') return ''
-  const ev = h.evidence
-  if (!ev) return ''
-  const repeats = Number.isFinite(Number(ev.repeats)) ? Math.max(0, Number(ev.repeats)) : 0
-  const hasControl = !!ev.has_control
-  const lacks = ev.recommended === 'needs_more_data' || repeats < 2 || !hasControl
-  if (!lacks) return ''
-  const reasons: string[] = []
-  if (repeats < 2) reasons.push(`仅 ${repeats} 个验证实验`)
-  if (!hasControl) reasons.push('缺对照')
-  return `证据不足（${reasons.join(' / ') || '自动证据不足'}），人工裁断将以你的判断为准`
-})
-
-/** 裁断弹窗自动证据小结：推荐结论 + 验证 N 次 · 有无对照 · 达标 x / 未达 y */
-const concludeEvidenceText = computed(() => {
-  const h = concludeTarget.value
-  const ev = h?.evidence
-  if (!ev) return ''
-  const n = Number.isFinite(Number(ev.repeats)) ? Math.max(0, Number(ev.repeats)) : 0
-  const met = Number.isFinite(Number(ev.met_count)) ? Math.max(0, Number(ev.met_count)) : 0
-  const notMet = Number.isFinite(Number(ev.not_met_count)) ? Math.max(0, Number(ev.not_met_count)) : 0
-  const rec = hypothesisRecommendedLabel(h)
-  const parts = [
-    `验证 ${n} 次`,
-    ev.has_control ? '有对照' : '无对照',
-    `达标 ${met} / 未达 ${notMet}`,
-  ]
-  return `${rec ? rec + ' · ' : ''}${parts.join(' · ')}`
-})
 
 /* ---------- 实验关联 chip：按 serial 找到实验 id 后打开报告；当前视图未包含时补查一次图谱 ---------- */
 function findExperimentIdBySerial(serial: number): number | null {
@@ -2195,175 +1150,6 @@ async function openReportBySerial(serial: number | null | undefined) {
   }
   ElMessage.error(`未找到 EXP-${s} 对应的实验报告`)
 }
-
-async function loadGoalHypotheses(force = false) {
-  const gid = Number(route.params.id)
-  if (!gid) return
-  // 同一目标的请求已有在飞时跳过（轮询场景不堆积）；force（初始化/切换目标/重试）允许强制刷新
-  if (!force && hypothesisReqInFlightGid === gid) return
-  const seq = ++hypothesisReqSeq
-  hypothesisReqInFlightGid = gid
-  // 首次加载 / 用户重试才显示加载态；后台轮询刷新不切加载态，避免空账本在「尚无假设」与「加载中…」之间闪烁
-  if (force || !hypothesesLoaded.value) hypothesesLoading.value = true
-  try {
-    const res = (await getGoalHypotheses(gid)) as GoalHypothesesResponse | null | undefined
-    if (seq !== hypothesisReqSeq) return
-    if (Number(route.params.id) !== gid) return
-    if (goal.value && goal.value.id !== gid) return
-    const list: GoalHypothesis[] = Array.isArray(res?.hypotheses) ? (res!.hypotheses as GoalHypothesis[]) : []
-    hypotheses.value = list
-    hypothesisCounts.value = normalizeHypothesisCounts(res?.counts, list)
-    hypothesesLoaded.value = true
-    hypothesesError.value = ''
-  } catch (e) {
-    if (seq !== hypothesisReqSeq) return
-    if (Number(route.params.id) !== gid) return
-    // 假设账本失败不阻断目标详情，仅在卡片内提示重试
-    hypothesesError.value = errText(e)
-  } finally {
-    if (seq === hypothesisReqSeq) {
-      hypothesisReqInFlightGid = 0
-      hypothesesLoading.value = false
-    }
-  }
-}
-
-function resetGoalHypothesesState() {
-  hypothesisReqSeq += 1
-  hypothesisReqInFlightGid = 0
-  hypotheses.value = []
-  hypothesisCounts.value = emptyHypothesisCounts()
-  hypothesesLoading.value = false
-  hypothesesLoaded.value = false
-  hypothesesError.value = ''
-  hypothesesExpanded.value = false
-  concludeOpen.value = false
-  concludeTarget.value = null
-  concludeStatus.value = ''
-  concludeConclusion.value = ''
-  concludeSaving.value = false
-  concludeError.value = ''
-}
-
-/** 裁断成功后用返回 DTO 更新对应条目并重算 counts */
-function applyHypothesisUpdate(updated: GoalHypothesis | null | undefined, target: GoalHypothesis) {
-  const next = hypotheses.value.slice()
-  const idx = next.findIndex((x) => x && x.id === target.id)
-  const merged: GoalHypothesis = updated && typeof updated === 'object' ? { ...target, ...updated } : target
-  // 裁断响应未携带 evidence_warning（旧后端/明确为空）时清掉旧提示，避免残留
-  if (updated && typeof updated === 'object' && !String(updated.evidence_warning ?? '').trim()) {
-    delete (merged as any).evidence_warning
-  }
-  if (idx >= 0) next[idx] = merged
-  else next.push(merged)
-  hypotheses.value = next
-  hypothesisCounts.value = computeHypothesisCounts(next)
-}
-
-const concludeOpen = ref(false)
-const concludeTarget = ref<GoalHypothesis | null>(null)
-const concludeStatus = ref<HypothesisStatus | ''>('')
-const concludeConclusion = ref('')
-const concludeSaving = ref(false)
-const concludeError = ref('')
-
-const canSaveConclude = computed(
-  () =>
-    !concludeSaving.value &&
-    !!concludeStatus.value &&
-    concludeConclusion.value.trim().length > 0 &&
-    concludeConclusion.value.trim().length <= HYPOTHESIS_CONCLUSION_MAX,
-)
-
-function openConcludeDialog(h: GoalHypothesis) {
-  if (!goal.value?.mine) return
-  concludeTarget.value = h
-  concludeStatus.value = ''
-  concludeConclusion.value = ''
-  concludeError.value = ''
-  concludeSaving.value = false
-  concludeOpen.value = true
-}
-
-function resetConcludeForm() {
-  if (concludeSaving.value) return
-  concludeTarget.value = null
-  concludeStatus.value = ''
-  concludeConclusion.value = ''
-  concludeError.value = ''
-}
-
-async function saveConclude() {
-  const g = goal.value
-  const h = concludeTarget.value
-  if (!g || !h || !canSaveConclude.value) return
-  const gid = g.id
-  const status = concludeStatus.value as HypothesisStatus
-  const conclusion = concludeConclusion.value.trim()
-  concludeSaving.value = true
-  concludeError.value = ''
-  try {
-    const updated = await concludeGoalHypothesis(gid, h.id, { status, conclusion })
-    if (goal.value?.id !== gid) return
-    applyHypothesisUpdate(updated, h)
-    concludeOpen.value = false
-    ElMessage.success('已记录假设裁断')
-  } catch (e) {
-    concludeError.value = errText(e)
-  } finally {
-    concludeSaving.value = false
-  }
-}
-
-/* ---------- 协调事件：筛选与按实验分组 ---------- */
-
-const EVENT_FILTERS: { key: EventKind; label: string }[] = [
-  { key: 'all', label: '全部' },
-  { key: 'experiment', label: '实验' },
-  { key: 'tool', label: '派发' },
-  { key: 'platform', label: '平台' },
-  { key: 'log', label: '协调动作' },
-  { key: 'warn', label: '仅异常' },
-]
-const eventFilter = ref<EventKind>('all')
-
-
-const allEvents = computed<EventItem[]>(() => {
-  const base = goal.value?.coordinator_events || []
-  const logs = (goal.value?.log || []).map((text, i) => {
-    const m = /#(\d+)/.exec(String(text || ''))
-    return {
-      id: 'log-' + i,
-      text: String(text || ''),
-      serial: m ? Number(m[1]) : null,
-      created_at: '',
-    } as EventItem
-  })
-  return [...base, ...logs]
-})
-
-
-const eventCounts = computed<Record<string, number>>(() => {
-  const counts: Record<string, number> = { all: allEvents.value.length, experiment: 0, platform: 0, tool: 0, log: 0, warn: 0 }
-  for (const e of allEvents.value) counts[eventKindOf(e)] += 1
-  return counts
-})
-
-const filteredEvents = computed<EventItem[]>(() => {
-  if (eventFilter.value === 'all') return allEvents.value
-  return allEvents.value.filter((e) => eventKindOf(e) === eventFilter.value)
-})
-
-const eventGroups = computed<{ key: string; serial: number | null; events: EventItem[] }[]>(() => {
-  const out: { key: string; serial: number | null; events: EventItem[] }[] = []
-  for (const e of filteredEvents.value) {
-    const serial = e.serial ?? null
-    const last = out[out.length - 1]
-    if (serial != null && last && last.serial === serial) last.events.push(e)
-    else out.push({ key: String(e.id), serial, events: [e] })
-  }
-  return out
-})
 
 
 /* ---------- 协调者对话：多会话窗口 ---------- */
@@ -2818,7 +1604,7 @@ async function deleteChatSession(s: CoordinatorSession) {
 }
 
 function onChatRefreshSubagents() {
-  if (goal.value?.mine) void loadSubagentList(true)
+  if (goal.value?.mine) void settingsPanelRef.value?.loadSubagentList(true)
 }
 
 function onChatQuestionOpen(winId: string) {
@@ -2995,7 +1781,8 @@ async function loadGoal(initial = false) {
   goalReqInFlightSeq = seq
   goalReqInFlightGid = gid
   // 与目标详情并行拉取假设账本；其失败独立处理（卡片内重试），不阻断目标详情
-  void loadGoalHypotheses(initial)
+  // （首次挂载/切换目标时由 GoalHypothesesCard 自行在挂载后拉取；这里只驱动已挂载且目标一致的卡片）
+  if (goal.value && goal.value.id === gid) void hypothesesCardRef.value?.refresh(initial)
   try {
     const res = await api.get<GoalDetail>(`/goals/${gid}`)
     if (seq !== goalReqSeq) return
@@ -3072,30 +1859,22 @@ async function init() {
   projectBaseMetrics.value = null
   // 切换目标 / 重新初始化：注销旧目标的协调者会话窗口并清理在飞请求（随后由 setupGoalChatSessions 重建）
   teardownGoalChatWindows()
-  auditEvents.value = []
-  auditTotal.value = 0
-  auditOffset.value = 0
-  auditStatus.value = ''
-  auditQuery.value = ''
-  auditError.value = ''
-  auditSeq += 1
-  goalEventsView.value = 'timeline'
-  auditLoaded = false
+  eventsPanelRef.value?.reset()
   agentOpen.value = false
   agentExp.value = null
   agentSerial.value = null
   tab.value = 'graph'
   mode.value = 'focus'
-  resetSubagentListState()
+  settingsPanelRef.value?.resetSubagentList()
   subagentOpen.value = false
   subagentId.value = null
   // 切换目标：清空旧目标的假设账本，避免串目标
-  resetGoalHypothesesState()
+  hypothesesCardRef.value?.reset()
   await loadGoal(true)
   if (goal.value) void setupGoalChatSessions(goal.value.id)
   if (goal.value) syncDirectorWindow()
-  if (goal.value?.mine) {
-    void loadSubagentList()
+  if (goal.value?.mine && goal.value.id === Number(route.params.id)) {
+    void settingsPanelRef.value?.loadSubagentList()
   }
   void loadStrategy()
   await loadGraph()
@@ -3501,16 +2280,11 @@ watch(
   () => subagentOpen.value,
   (open, prev) => {
     // 子 Agent 弹窗关闭后刷新一次列表（可能刚停止/完成）
-    if (prev && !open && goal.value?.mine) void loadSubagentList(true)
+    if (prev && !open && goal.value?.mine) void settingsPanelRef.value?.loadSubagentList(true)
   },
 )
 
 onBeforeUnmount(() => {
-  subagentListUnmounted = true
-  stopSubagentListTimer()
-  subagentListSeq += 1
-  hypothesisReqSeq += 1
-  hypothesisReqInFlightGid = 0
   stopStrategyPolling()
   if (timer) window.clearInterval(timer)
   window.removeEventListener('orbit:event', onEvent)
@@ -3646,34 +2420,16 @@ async function confirmTerminate() {
   transition: border-color .15s, color .15s, background .15s;
 }
 .goal-nav button:hover { border-color: #b9d2f5; color: #1d4f9e; background: #f6faff; }
-.goal-events-views { display: flex; gap: 6px; margin-top: 8px; }
-.goal-events-view.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
 /* 锚点跳转时给顶栏与页内导航留出空间 */
 #goal-overview, #goal-workbench, #goal-events, #goal-audit, #goal-slots {
   scroll-margin-top: calc(var(--topbar-h, 56px) + 52px);
 }
-.goal-strategy-panel .strategy-board { margin-top: 10px; }
-.goal-events-panel ol { max-height: 320px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
-.goal-ask-timeout-panel .ask-timeout-preview summary { cursor: pointer; color: #32588c; font-size: 12.5px; }
-.goal-ask-timeout-panel .ask-timeout-preview pre { margin: 6px 0 0; padding: 8px 10px; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.6; max-height: 260px; overflow: auto; }
-.goal-audit-panel .audit-nowrap { white-space: nowrap; }
-.goal-audit-panel .audit-summary { min-width: 220px; }
-.goal-audit-panel .audit-detail { margin-top: 4px; }
-.goal-audit-panel .audit-detail summary { cursor: pointer; color: #32588c; font-size: 12px; }
-.goal-audit-panel .audit-detail pre { margin: 4px 0 0; max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; }
-.goal-audit-panel button.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
-.goal-events-panel .event-group ul { max-height: none; overflow: visible; }
 .director-entry b { font-size: 14px; }
 [id^="goal-"] { scroll-margin-top: 70px; }
 
 /* 方向指导折叠与编辑 */
 .goal-guide-edit { flex: 0 0 auto; }
 .goal-plan-panel { margin-top: 10px; }
-.goal-plan-summary { margin: 8px 0 6px; color: #2c4a70; white-space: pre-wrap; }
-.goal-plan-ideas > summary { cursor: pointer; color: #32588c; font-size: 12.5px; }
-.goal-plan-ideas ul, .goal-plan-next ol { margin: 6px 0 0; padding-left: 20px; color: #395576; }
-.goal-plan-ideas li, .goal-plan-next li { margin: 3px 0; }
-.goal-plan-next { margin-top: 8px; }
 
 .goal-guide { display: block; padding: 9px 13px; }
 .goal-guide-hint { margin: 5px 0 7px; font-size: 12px; color: #6b7c93; line-height: 1.55; }
@@ -3702,30 +2458,6 @@ async function confirmTerminate() {
 .goal-guide[open] .goal-guide-preview { display: none; }
 .goal-guide[open] > summary { margin-bottom: 6px; }
 
-/* 协调事件筛选与分组 */
-.event-filters { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
-.event-filter {
-  border: 1px solid #dfe8f4;
-  background: #fff;
-  color: #4a5f7d;
-  border-radius: 999px;
-  padding: 1px 9px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.event-filter.on { background: #e8f1ff; border-color: #bcd6ff; color: #1d4f9e; font-weight: 600; }
-.event-filter-count { margin-left: 4px; font-size: 11px; opacity: .72; }
-.event-group {
-  border: 1px solid #e6edf7;
-  border-radius: 8px;
-  background: #fbfdff;
-  padding: 5px 8px;
-  margin: 3px 0;
-}
-.event-group > summary { cursor: pointer; color: #3a5e8c; font-size: 12.5px; }
-.event-group ul { list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; border-left: 2px solid #e8eef8; }
-.event-group li { padding: 2px 0; }
-
 .events { margin-top: 14px; font-size: 13px; }
 .events summary { cursor: pointer; font-weight: 600; }
 .events ol { max-height: 190px; overflow: auto; padding-left: 20px; color: #395576; margin: 6px 0 0; }
@@ -3736,16 +2468,6 @@ async function confirmTerminate() {
   max-height: 220px;
   overflow: auto;
 }
-.strategy-board { margin-top: 8px; padding: 10px 12px; border: 1px solid #dbe6f6; border-radius: 10px; background: #fafcff; }
-.strategy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
-.strategy-goal-head { margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d8e4fb; color: #1c2b44; }
-.strategy-board-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
-.strategy-idea { margin: 6px 0; padding: 6px 8px; border: 1px solid #e3eaf4; border-radius: 8px; background: #fff; }
-.strategy-idea small { display: block; }
-.strategy-diagnosis { margin: 6px 0; padding: 6px 8px; border-left: 3px solid #9db7e6; background: #f4f8ff; border-radius: 6px; }
-.strategy-avoid { margin: 6px 0; padding: 6px 8px; border-left: 3px solid #e0b36a; background: #fffaf0; border-radius: 6px; }
-.strategy-stagnant { margin: 6px 0; padding: 6px 10px; border: 1px solid #f0c27a; border-radius: 9px; background: #fff5e0; color: #8a4b00; font-size: 12.5px; }
-.strategy-last-error { margin: 6px 0; padding: 6px 10px; border: 1px solid #f3c9c4; border-radius: 9px; background: #fff4f3; color: #b0322c; font-size: 12.5px; }
 @media (max-width: 1080px) {
   .conversation:not(.chat-expanded) .events[open] > ol,
   .conversation:not(.chat-expanded) .events[open] > small { max-height: 50vh; }
@@ -3766,80 +2488,6 @@ async function confirmTerminate() {
   background: #eef4ff;
 }
 
-.cond-overview {
-  margin: 6px 0 8px;
-  padding: 8px 10px;
-  border: 1px solid #d9e5f4;
-  background: #fafcff;
-  border-radius: 10px;
-}
-.cond-overview-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-}
-.cond-chip {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  padding: 4px 9px;
-  border-radius: 9px;
-  border: 1px solid #d9e5f4;
-  background: #fff;
-  max-width: 100%;
-}
-.cond-chip b {
-  font-weight: 600;
-  color: #1c2b44;
-}
-.cond-chip .cond-actual {
-  color: #42546c;
-}
-.cond-chip-ok {
-  border-color: #bfe8d8;
-  background: #f0fbf6;
-}
-.cond-chip-fail {
-  border-color: #f3c9c4;
-  background: #fff4f3;
-}
-.cond-chip-missing {
-  border-color: #dde5ef;
-  background: #f6f8fb;
-  color: #7a8aa0;
-}
-/* 目标详情页顶部区块：比图谱侧栏需要更大留白、全宽展示，chips 允许换行不产生横向溢出 */
-.goal-cond-overview {
-  margin: 10px 0 12px;
-  padding: 10px 12px;
-  min-width: 0;
-  max-width: 100%;
-}
-.goal-cond-overview .cond-overview-head {
-  justify-content: space-between;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-}
-.goal-cond-overview .cond-overview-head small {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.goal-cond-overview .cond-overview-list {
-  gap: 8px;
-}
-.goal-cond-overview .cond-chip {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-@media (max-width: 720px) {
-  .goal-cond-overview .cond-chip {
-    width: 100%;
-  }
-}
 .cond-state {
   font-weight: 700;
 }
@@ -3888,9 +2536,6 @@ async function confirmTerminate() {
   word-break: break-word;
   overflow-wrap: anywhere;
   vertical-align: top;
-}
-.goal-danger-actions {
-  margin-top: 0;
 }
 @media (max-width: 480px) {
   .cond-table th,
@@ -3979,202 +2624,6 @@ async function confirmTerminate() {
   gap: 6px;
   justify-content: flex-end;
 }
-</style>
-
-<style scoped>
-/* 假设账本卡片：独立的 .card（白底 16px 圆角描边阴影，与其它页面卡片一致）；条目默认折叠已结论项 */
-.goal-hypotheses-panel {
-  border-left: 3px solid #5b8def;
-}
-.goal-hypo-summary {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  cursor: pointer;
-  list-style: none;
-}
-.goal-hypo-summary::-webkit-details-marker { display: none; }
-.goal-hypo-retry { margin-top: 6px; font-size: 12px; color: #b64a4a; }
-.goal-hypo-list {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.goal-hypo-item {
-  border: 1px solid #e6edf7;
-  border-radius: 10px;
-  background: #fbfdff;
-  padding: 8px 11px;
-  min-width: 0;
-}
-.goal-hypo-head {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.goal-hypo-code {
-  flex: none;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 700;
-  font-size: 12.5px;
-  color: #24456f;
-}
-.goal-hypo-statement {
-  flex: 1 1 200px;
-  min-width: 0;
-  font-size: 13px;
-  line-height: 1.55;
-  color: #2b3d56;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-conclude-btn { flex: none; margin-inline-start: auto; }
-.goal-hypo-predicted {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: #506684;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-experiments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 5px;
-}
-.goal-hypo-exp-chip {
-  border: 1px solid #dbe6f7;
-  background: #f3f7fe;
-  color: #2e5a9e;
-  border-radius: 999px;
-  padding: 1px 8px;
-  font-size: 11.5px;
-  line-height: 1.6;
-  cursor: pointer;
-}
-.goal-hypo-exp-chip:hover { border-color: #b9d2f5; background: #e8f1ff; }
-.goal-hypo-exp-verdict {
-  display: inline-block;
-  margin-left: 4px;
-  padding: 0 5px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-}
-.exp-verdict-met { background: #e6f6ee; color: #0b7a58; border-color: #b5e2cd; }
-.exp-verdict-not-met { background: #fdecec; color: #b42323; border-color: #f3c2c2; }
-.exp-verdict-inconclusive { background: #eef2f7; color: #5b6b80; border-color: #dfe6ef; }
-.goal-hypo-evidence-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 8px;
-  margin-top: 4px;
-  min-width: 0;
-}
-.goal-hypo-evidence {
-  font-size: 11.5px;
-  color: #506684;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-need-more {
-  font-size: 11.5px;
-  color: #b45309;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-evidence-warning {
-  margin: 4px 0 0;
-  font-size: 11.5px;
-  color: #b45309;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-conclusion {
-  margin: 5px 0 0;
-  font-size: 12.5px;
-  color: #3d4f66;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-conclusion time { margin-left: 6px; font-size: 11.5px; }
-.goal-hypo-toggle { margin-top: 6px; font-size: 12px; }
-
-.hypo-badge {
-  flex: none;
-  display: inline-block;
-  border-radius: 999px;
-  padding: 0 7px;
-  font-size: 11.5px;
-  line-height: 1.7;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-.hypo-badge-muted { background: #eef2f7; color: #5b6b80; border-color: #dfe6ef; }
-.hypo-badge-blue { background: #e8f1ff; color: #1d4f9e; border-color: #bcd6ff; }
-.hypo-badge-ok { background: #e6f6ee; color: #0b7a58; border-color: #b5e2cd; }
-.hypo-badge-fail { background: #fdecec; color: #b42323; border-color: #f3c2c2; }
-.hypo-badge-warn { background: #fff4dd; color: #9a5b06; border-color: #f0c27a; }
-.hypo-badge-dropped { background: #eef2f7; color: #8a97a8; border-color: #dfe6ef; text-decoration: line-through; }
-
-.goal-hypo-conclude-body { display: flex; flex-direction: column; gap: 8px; }
-.goal-hypo-conclude-statement { margin: 0; font-size: 13px; color: #2b3d56; line-height: 1.55; }
-.goal-hypo-conclude-status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  margin: 0;
-  padding: 6px 10px 8px;
-  border: 1px solid #e2e9f4;
-  border-radius: 8px;
-}
-.goal-hypo-conclude-status legend { font-size: 12px; color: #6b7c93; padding: 0 4px; }
-.goal-hypo-conclude-status label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer; }
-.goal-hypo-conclude-reason { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #506684; }
-.goal-hypo-conclude-reason textarea {
-  width: 100%;
-  box-sizing: border-box;
-  resize: vertical;
-  font: inherit;
-  font-size: 13px;
-  padding: 6px 8px;
-  border: 1px solid #d5dfee;
-  border-radius: 6px;
-}
-.goal-hypo-conclude-evidence {
-  margin: 0;
-  padding: 6px 10px;
-  border: 1px solid #e2e9f4;
-  border-radius: 8px;
-  background: #f8fafd;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #3d4f66;
-  overflow-wrap: anywhere;
-}
-.goal-hypo-conclude-warning {
-  margin: 0;
-  padding: 6px 10px;
-  border: 1px solid #f0c27a;
-  border-radius: 8px;
-  background: #fff4dd;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #9a5b06;
-  overflow-wrap: anywhere;
-}
-@media (max-width: 640px) {
-  .goal-hypo-summary { flex-direction: column; align-items: flex-start; gap: 2px; }
-  .goal-hypo-statement { flex-basis: 100%; }
-  .goal-hypo-conclude-btn { margin-inline-start: 0; }
-}
-</style>
-
-<style scoped>
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -4196,9 +2645,6 @@ async function confirmTerminate() {
 }
 .icon-btn:disabled { opacity: .5; cursor: default; }
 .zoom-group { display: inline-flex; align-items: center; gap: 4px; }
-</style>
-
-<style scoped>
 .guide-md-body {
   margin-top: 4px;
   font-size: 13px;
