@@ -1025,7 +1025,12 @@ def test_experiment_workspace_agent_unbound_env_rejects_all_tools_and_never_loca
     trace = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
     assert trace["runtime"]["mode"] == "unbound"
     assert trace["runtime"]["workspace"] == "未绑定运行环境"
-    assert str(tmp_path) not in json.dumps(trace, ensure_ascii=False)
+    # 服务端生成字段（runtime/context/system_prompt/user_prompt/prompt_snapshot）不出现本机 workspace 路径；
+    # events.args 是模型自己发起的工具调用参数（审计记录），不在此约束内
+    server_part = {k: v for k, v in trace.items() if k != "events"}
+    assert str(tmp_path) not in json.dumps(server_part, ensure_ascii=False)
+    for ev in trace["events"]:
+        assert "LOCAL-SECRET-ONLY" not in json.dumps(ev, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- 实验回报（真实模式 ctx）

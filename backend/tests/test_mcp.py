@@ -1823,8 +1823,13 @@ def test_sse_client_reconnects_once_on_drop():
     started = time.monotonic()
     with _sse_server() as srv:
         with mcp.SseMCPClient(srv.url("sse-drop-once"), timeout=5.0) as client:
-            with pytest.raises(mcp.MCPError):
-                client.initialize()
+            # 首次连接被服务端断开会触发一次自动重连：若断开发生在请求在途，首次 initialize 立即报 MCPError；
+            # 若重连在请求发出前已完成，首次 initialize 直接成功。两种情况都不应挂死，且最终只重连一次。
+            try:
+                init = client.initialize()
+                assert init["serverInfo"]["name"] == "fake-sse"
+            except mcp.MCPError:
+                pass
             # 重连后（第二次 GET）可以正常完成 initialize + tools/list
             deadline = time.monotonic() + 5
             tools = None

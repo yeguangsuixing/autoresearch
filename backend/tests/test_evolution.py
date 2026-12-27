@@ -9,6 +9,7 @@ import pytest
 
 from app.db.base import utcnow
 from app.models import AgentConfig, ChatTurn, ChatTurnEvent, LLMRequestLog, QualityEvent, User
+from app.services.self_improve import git_bin
 from tests.conftest import configure_agent, create_goal, create_project
 
 
@@ -288,7 +289,7 @@ def _make_repo(tmp_path) -> str:
     (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
 
     def run(*args):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+        subprocess.run([git_bin(), "-C", str(repo), *args], check=True, capture_output=True, text=True)
 
     run("init", "-b", "main")
     run("config", "user.email", "test@local")
@@ -341,10 +342,10 @@ def test_self_improve_applies_patch_in_worktree(client, h_admin1, app, tmp_path)
         assert fh.read() == "hello\nworld\n"
     with open(repo + "/hello.txt", encoding="utf-8") as fh:
         assert fh.read() == "hello\n"
-    branch_out = subprocess.run(["git", "-C", repo, "branch", "--list", job["branch"]],
+    branch_out = subprocess.run([git_bin(), "-C", repo, "branch", "--list", job["branch"]],
                                 capture_output=True, text=True).stdout
     assert job["branch"] in branch_out
-    head = subprocess.run(["git", "-C", repo, "rev-parse", "main"],
+    head = subprocess.run([git_bin(), "-C", repo, "rev-parse", "main"],
                           capture_output=True, text=True).stdout.strip()
     assert head != job["commit_sha"]
     jobs = client.get("/api/v1/quality/self-improve/jobs", headers=h_admin1).json()["items"]

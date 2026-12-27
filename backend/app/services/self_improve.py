@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -27,10 +28,47 @@ from app.services import improvement as improvement_svc
 log = logging.getLogger("orbit")
 
 DEFAULT_TIMEOUT = 600
+_GIT_BIN: str | None = None
+
+
+def git_bin() -> str:
+    """解析可用的 git 可执行文件。
+
+    优先 ORBIT_GIT_BIN；其次 PATH 中的 git（确认 `git --version` 可用）；再回退常见安装路径。
+    用于规避 macOS 上 xcode-select 指向缺失 Xcode 时 /usr/bin/git 包装脚本不可用的问题。
+    """
+    global _GIT_BIN
+    if _GIT_BIN:
+        return _GIT_BIN
+    candidates: list[str] = []
+    env_bin = str(os.environ.get("ORBIT_GIT_BIN") or "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+    which = shutil.which("git")
+    if which:
+        candidates.append(which)
+    candidates += [
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+        r"C:\Program Files\Git\cmd\git.exe",
+    ]
+    for cand in candidates:
+        try:
+            proc = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0:
+                _GIT_BIN = cand
+                return cand
+        except Exception:  # noqa: BLE001
+            continue
+    _GIT_BIN = "git"
+    return _GIT_BIN
 
 
 def _run_cmd(args: list[str], cwd: str | None = None, timeout: int = DEFAULT_TIMEOUT) -> tuple[int, str]:
     """执行外部命令并合并 stdout/stderr；失败不抛异常，返回 (returncode, output)。"""
+    if args and args[0] == "git":
+        args = [git_bin(), *args[1:]]
     try:
         proc = subprocess.run(
             args, cwd=cwd, capture_output=True, text=True, timeout=timeout,

@@ -980,8 +980,12 @@ def _build_context(
                 "执行者 Agent 监督" if str(getattr(e, "execution_mode", "") or "") == "executor" else "平台托管"
             ),
         }
-        if e.remote_dir or e.workspace:
-            item["工作目录"] = e.remote_dir or e.workspace
+        # 只展示远端工作目录；未配置运行环境的实验不暴露平台本机 workspace 路径
+        wd = str(e.remote_dir or "").strip()
+        if not wd and getattr(e, "env_id", None):
+            wd = str(e.workspace or "").strip()
+        if wd:
+            item["工作目录"] = wd
         if e.workspace_note:
             item["改动摘要"] = clip_text(e.workspace_note, 200)
         live_items.append(item)
@@ -1098,7 +1102,12 @@ def _build_context(
     # 实验远端工作目录（仅非空 POSIX 远端路径；不检查平台本机是否存在）
     exp_dirs: list[tuple[object, str]] = []
     for e in sorted(exps, key=lambda e: e.serial, reverse=True):
-        d = str(getattr(e, "remote_dir", None) or getattr(e, "workspace", None) or "").strip()
+        # 只把远端路径写入环境块：无 env_id 的模拟实验 workspace 是平台本机目录，不能暴露
+        d = str(
+            getattr(e, "remote_dir", None)
+            or (getattr(e, "workspace", None) if getattr(e, "env_id", None) else "")
+            or ""
+        ).strip()
         if d.startswith("/"):
             exp_dirs.append((e, d))
 

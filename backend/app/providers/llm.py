@@ -782,7 +782,7 @@ class LLMClient:
         assert last_error is not None
         details = dict(last_error.details or {})
         details.setdefault("kind", "error")
-        details["model"] = candidates[cand_idx]
+        details.setdefault("model", candidates[cand_idx])
         if cand_idx > 0:
             details["models_tried"] = candidates[: cand_idx + 1]
         request_headers = self._headers()
