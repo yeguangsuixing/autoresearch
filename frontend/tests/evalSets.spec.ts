@@ -2,21 +2,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  listEvalSets: vi.fn(),
-  getEvalSet: vi.fn(),
-  createEvalSet: vi.fn(),
-  updateEvalSet: vi.fn(),
-  deleteEvalSet: vi.fn(),
-  listBenchmarks: vi.fn(),
-  createBenchmark: vi.fn(),
-  updateBenchmark: vi.fn(),
-  deleteBenchmark: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },

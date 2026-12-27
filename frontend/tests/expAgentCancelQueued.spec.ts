@@ -3,23 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { ExperimentAgentTrace } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportExperimentAgent: vi.fn(),
-  exportExperimentReport: vi.fn(),
-  cancelExperimentAgentMessage: vi.fn(),
-  requestExperimentAgentCompact: vi.fn(),
-  getExperimentAgentLlmRequests: vi.fn(),
-  ApiError: class ApiError extends Error {
-    status: number
-    detail: any
-    constructor(status: number, detail: any) {
-      super(typeof detail === 'string' ? detail : JSON.stringify(detail))
-      this.status = status
-      this.detail = detail
-    }
-  },
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 import { ApiError, api, cancelExperimentAgentMessage } from '../src/api/client'
 import ExperimentAgentDialog from '../src/components/ExperimentAgentDialog.vue'

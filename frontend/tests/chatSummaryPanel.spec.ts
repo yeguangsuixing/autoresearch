@@ -4,44 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  interveneGoal: vi.fn(),
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportExperimentAgent: vi.fn(),
-  exportSubagent: vi.fn(),
-  getSubagentLlmRequests: vi.fn(),
-  exportExperimentReport: vi.fn(),
-  cancelExperimentAgentMessage: vi.fn(),
-  requestExperimentAgentCompact: vi.fn(),
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  steerCoordinatorMessage: vi.fn(),
-  compactCoordinator: vi.fn(),
-  compactDirector: vi.fn(),
-  exportCoordinatorChat: vi.fn(),
-  exportDirectorChat: vi.fn(),
-  getCoordinatorSummary: vi.fn(),
-  getCoordinatorLlmRequests: vi.fn(),
-  getDirectorSummary: vi.fn(),
-  getDirectorLlmRequests: vi.fn(),
-  getToken: vi.fn(() => ''),
-  setToken: vi.fn(),
-  getGoalHypotheses: vi.fn().mockResolvedValue({ hypotheses: [], counts: { total: 0, open: 0, testing: 0, supported: 0, refuted: 0, inconclusive: 0, dropped: 0 } }),
-  concludeGoalHypothesis: vi.fn(),
-  ApiError: class ApiError extends Error {
-    status: number
-    detail: any
-    constructor(status: number, detail: any) {
-      super(typeof detail === 'string' ? detail : JSON.stringify(detail))
-      this.status = status
-      this.detail = detail
-    }
-  },
-}))
+vi.mock('../src/api/client', async () =>
+  (await import('./helpers/mockApiClient')).apiClientMock({
+    getGoalHypotheses: vi.fn().mockResolvedValue({ hypotheses: [], counts: { total: 0, open: 0, testing: 0, supported: 0, refuted: 0, inconclusive: 0, dropped: 0 } }),
+  }),
+)
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },

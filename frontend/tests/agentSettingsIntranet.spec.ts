@@ -3,9 +3,13 @@ import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => {
-  const api = { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() }
+vi.mock('../src/api/client', async () => {
+  const { apiClientMock } = await import('./helpers/mockApiClient')
+  const mock = apiClientMock()
+  const api = mock.api
+  // 端点函数转发到 mock.api.get/post/...，保留对 api 调用参数的断言；其余导出由公共工厂补齐
   return {
+    ...mock,
     api,
     getWebTools: () => api.get('/me/web-tools'),
     listMcpServers: () => api.get('/me/mcp-servers'),
@@ -22,9 +26,7 @@ vi.mock('../src/api/client', () => {
     probeIntranetSite: (payload: any) => api.post('/me/intranet-sites/probe', payload),
   }
 })
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },
 }))

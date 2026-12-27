@@ -2,27 +2,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  listTrainingEnvs: vi.fn(),
-  createTrainingEnv: vi.fn(),
-  updateTrainingEnv: vi.fn(),
-  deleteTrainingEnv: vi.fn(),
-  testTrainingEnv: vi.fn(),
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  bindProjectEnv: vi.fn(),
-  bindProjectTestEnv: vi.fn(),
-  bindProjectBreedEnvs: vi.fn(),
-  bindDraftBreedEnvs: vi.fn(),
-  validateDraftContract: vi.fn(),
-  getDraftLlmRequests: vi.fn(),
-  exportDraftChat: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },
 }))

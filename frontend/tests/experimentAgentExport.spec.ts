@@ -3,27 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { ExperimentAgentTrace } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportExperimentAgent: vi.fn(),
-  exportExperimentReport: vi.fn(),
-  cancelExperimentAgentMessage: vi.fn(),
-  requestExperimentAgentCompact: vi.fn(),
-  getExperimentAgentLlmRequests: vi.fn(),
-  ApiError: class ApiError extends Error {
-    status: number
-    detail: any
-    constructor(status: number, detail: any) {
-      super(typeof detail === 'string' ? detail : JSON.stringify(detail))
-      this.status = status
-      this.detail = detail
-    }
-  },
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ApiError, api, exportExperimentAgent } from '../src/api/client'

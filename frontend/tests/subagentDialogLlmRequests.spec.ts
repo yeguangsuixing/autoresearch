@@ -3,11 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { Subagent, SubagentEvent, SubagentEventsResult } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportSubagent: vi.fn(),
-  getSubagentLlmRequests: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 import { api, getSubagentLlmRequests } from '../src/api/client'
 import SubagentDialog from '../src/components/SubagentDialog.vue'

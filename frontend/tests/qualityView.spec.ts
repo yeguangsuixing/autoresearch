@@ -1,14 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  connectEvents: vi.fn(() => () => {}),
-  getToken: vi.fn(() => ''),
-  setToken: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 const pushMock = vi.fn()
 vi.mock('vue-router', () => ({

@@ -2,10 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn() },
-  compareExperiments: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 const route = reactive({
   path: '/goals/5/compare',
