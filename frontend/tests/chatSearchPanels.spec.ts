@@ -199,6 +199,7 @@ beforeEach(() => {
   })
   route.params.id = '4'
   setActivePinia(createPinia())
+  // 协调者对话面板的 1.5s / 5s 周期刷新由 usePolling（setTimeout 链）驱动；搜索去抖仍用真实 setTimeout
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
 })
 
@@ -366,6 +367,9 @@ describe('协调者对话内搜索（ResearchView）', () => {
   })
 
   it('消息刷新后重新计算匹配，当前匹配越界回退到第一条；清除输入不保留旧匹配', async () => {
+    // 本用例依赖 5 秒静默刷新（usePolling 走 setTimeout 链）；beforeEach 的假定时器只伪造了 setInterval，先还原再切到完整假定时器
+    vi.useRealTimers()
+    vi.useFakeTimers()
     let calls = 0
     mockResearchApi(() => {
       calls += 1

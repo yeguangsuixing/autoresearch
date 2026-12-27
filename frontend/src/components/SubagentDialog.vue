@@ -290,6 +290,7 @@ import { downloadTextFile } from '../utils/download'
 import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
 import { useMessageCopy } from '../utils/useMessageCopy'
+import { usePolling } from '../utils/usePolling'
 import { errText, fmtDateTime } from '../utils/format'
 import { subagentModeLabel, subagentPermissionClass, subagentPermissionLabel, subagentStatusClass, subagentStatusLabel } from '../utils/subagent'
 import { toolLabel } from '../utils/toolLabels'
@@ -331,7 +332,6 @@ const exporting = ref(false)
 const exportError = ref('')
 const outputOpenMap = ref<Record<string, boolean>>({})
 const timelineRef = ref<HTMLElement | null>(null)
-let pollTimer: number | undefined
 let loadSeq = 0
 let lastSeq = 0
 let exportEpoch = 0
@@ -794,26 +794,30 @@ function searchKindLabel(item: TimelineItem | undefined): string {
 
 /* ---------- 加载 / 轮询 / 竞态保护 ---------- */
 
-function stopPolling() {
-  if (pollTimer !== undefined) {
-    window.clearTimeout(pollTimer)
-    pollTimer = undefined
-  }
-}
-
 function isCurrent(gid: number, sid: number): boolean {
   return props.modelValue && props.goalId === gid && props.subagentId === sid
 }
 
+/** 运行中每 2 秒增量拉取事件（immediate=false：首次拉取完成或停止操作后启动，首次触发在 2 秒后；卸载时自动停止） */
+const eventsPoll = usePolling(
+  () => {
+    const gid = props.goalId
+    const sid = props.subagentId
+    if (gid && sid && isCurrent(gid, sid)) return pollOnce(gid, sid)
+  },
+  { interval: POLL_MS, immediate: false },
+)
+
+function stopPolling() {
+  eventsPoll.stop()
+}
+
 function schedulePoll() {
-  stopPolling()
+  eventsPoll.stop()
   const gid = props.goalId
   const sid = props.subagentId
   if (!props.modelValue || !gid || !sid || !isActive.value) return
-  pollTimer = window.setTimeout(() => {
-    pollTimer = undefined
-    if (isCurrent(gid, sid)) void pollOnce(gid, sid)
-  }, POLL_MS)
+  eventsPoll.start()
 }
 
 function applyEventsResult(res: any) {
@@ -1039,7 +1043,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  stopPolling()
+  // eventsPoll 随组件作用域自动停止；这里作废在飞的加载 / 导出响应
   loadSeq += 1
   exportEpoch += 1
 })

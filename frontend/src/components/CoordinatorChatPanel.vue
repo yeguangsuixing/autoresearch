@@ -809,6 +809,8 @@ import ToolList from './ToolList.vue'
 import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
 import { useMessageCopy } from '../utils/useMessageCopy'
+import { useLatestRequest } from '../utils/useLatestRequest'
+import { usePolling } from '../utils/usePolling'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
@@ -1818,12 +1820,12 @@ async function submitChatQuestion() {
   }
 }
 
-let chatTimer: number | undefined
-/** 平台事件/聊天记录的周期刷新：5 秒一次，请求在飞时跳过，避免慢响应堆叠 */
+/** 待确认消息的快速刷新：1.5 秒一次，文档隐藏 / 发送中 / 无 pending 消息时跳过 */
+const CHAT_PENDING_POLL_MS = 1500
+/** 平台事件/聊天记录的周期刷新：5 秒一次，文档隐藏 / 发送中 / 请求在飞时跳过，避免慢响应堆叠 */
 const CHAT_REFRESH_MS = 5000
-let chatRefreshTimer: number | undefined
-let chatReqSeq = 0
-let chatReqInFlight = false
+/** 对话历史请求：序号 + 在飞保护（非强制请求在飞时跳过；强制请求取代旧请求并丢弃旧响应） */
+const chatReq = useLatestRequest<CoordinatorHistory>()
 let chatRunSeq = 0
 let chatActiveRun = 0
 let chatStreamActive = false
@@ -1990,19 +1992,30 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
     return
   }
   if (chatSending.value && !opts.force) return
-  // 周期刷新等非强制请求：已有请求在飞时直接跳过；强制刷新（发送结束/切换目标）允许立即发出并由序号丢弃旧响应
-  if (!opts.force && chatReqInFlight) return
-  const seq = ++chatReqSeq
-  chatReqInFlight = true
+  // 周期刷新等非强制请求：已有请求在飞时直接跳过；强制刷新（发送结束/切换目标）允许立即发出并由序号丢弃旧响应。
+  // 序号 / 在飞 / 过期响应丢弃 / 卸载作废统一由 useLatestRequest 处理
+  if (!opts.force && chatReq.isInFlight()) return
   // 非静默加载（首次进入/切换目标/用户重试）：进入加载态并清除旧错误；静默轮询不打断当前显示
   if (!opts.silent) {
     chatLoading.value = true
     chatLoadError.value = ''
   }
-  try {
-    const res = await api.get<CoordinatorHistory>(coordinatorUrl(gid, props.sessionId, '/coordinator/messages'))
-    if (seq !== chatReqSeq) return
-    if (!stillCurrent(gid)) return
+  let stale = false
+  const result = await chatReq.runDetailed(async () => {
+    try {
+      const res = await api.get<CoordinatorHistory>(coordinatorUrl(gid, props.sessionId, '/coordinator/messages'))
+      if (!stillCurrent(gid)) stale = true
+      return res
+    } catch (e) {
+      if (!stillCurrent(gid)) stale = true
+      throw e
+    }
+  })
+  if (result.status === 'ok') {
+    // 最新请求已结束：对应原 finally 中的 loading 收尾
+    chatLoading.value = false
+    if (stale || !stillCurrent(gid)) return
+    const res = result.value
     // 生成中默认不刷新（避免半截流覆盖当前显示）；插队交接（旧流结束、新一轮仍在后台生成）时允许刷新历史
     if (chatSending.value && !opts.allowWhileSending && !opts.allowWhileDetached) return
     chatLoadError.value = ''
@@ -2039,19 +2052,18 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
       void attachChatStream(gid)
     }
-  } catch (e) {
-    if (seq !== chatReqSeq) return
-    if (!stillCurrent(gid)) return
-    const msg = errText(e)
+    return
+  }
+  if (result.status === 'error') {
+    chatLoading.value = false
+    if (stale || !stillCurrent(gid)) return
+    const msg = errText(result.error)
     // 失败记录为加载错误，不能当成“没有对话”；静默轮询失败也记录，便于恢复后清除
     chatLoadError.value = msg
     if (!opts.silent) chatError.value = msg
-  } finally {
-    if (seq === chatReqSeq) {
-      chatReqInFlight = false
-      chatLoading.value = false
-    }
+    return
   }
+  // skipped（同键在飞跳过）/ stale（被取代或取消）：不触碰加载态与错误（由在飞请求或 reset 收尾）
 }
 
 /** 手动压缩当前会话较早的上下文（流式）：摘要打字机输出；压缩期间新消息排队，完成后自动请求模型 */
@@ -2186,6 +2198,21 @@ function refreshChatSilently() {
   if (!props.goalId || document.hidden || chatSending.value) return
   void loadChat({ silent: true })
 }
+
+// 两个周期轮询均为 immediate=false：首次触发分别在 1.5s / 5s 后（与旧 setInterval 节奏一致）；
+// 文档隐藏 / 发送中仍由 fn 内判断并跳过（不改变旧的「隐藏时跳过、下个周期再试」语义），卸载时自动 stop。
+const chatPendingPoll = usePolling(
+  () => {
+    if (!document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) {
+      void loadChat()
+    }
+  },
+  { interval: CHAT_PENDING_POLL_MS, immediate: false },
+)
+const chatRefreshPoll = usePolling(() => refreshChatSilently(), {
+  interval: CHAT_REFRESH_MS,
+  immediate: false,
+})
 
 function onChatKeydown(e: KeyboardEvent) {
   // 统一交给 useChatInput：弹层拦截 → Esc 退出历史/停止 → ↑↓ 历史 → Enter 发送（Shift+Enter 换行、isComposing 保护）
@@ -2878,8 +2905,7 @@ function resetChatState() {
   chatActiveRun = 0
   chatStreamActive = false
   chatStreamActiveFlag.value = false
-  chatReqSeq += 1
-  chatReqInFlight = false
+  chatReq.cancel()
   chatSending.value = false
   chatStopping.value = false
   stopOpen.value = false
@@ -2977,20 +3003,14 @@ onMounted(() => {
   void nextTick(syncHeaderAria)
   // 窗口打开/恢复即挂载面板：立即拉取当前会话历史（关闭/最小化会卸载，重新打开时按需补拉）
   void loadChat({ force: true })
-  chatTimer = window.setInterval(() => {
-    if (!document.hidden && !chatSending.value && chatMessages.value.some((m) => m.pending)) loadChat()
-  }, 1500)
-  chatRefreshTimer = window.setInterval(() => {
-    refreshChatSilently()
-  }, CHAT_REFRESH_MS)
+  chatPendingPoll.start()
+  chatRefreshPoll.start()
 })
 
 onBeforeUnmount(() => {
   unmounted = true
-  if (chatTimer) window.clearInterval(chatTimer)
-  if (chatRefreshTimer) window.clearInterval(chatRefreshTimer)
-  chatReqSeq += 1
-  chatReqInFlight = false
+  // 两个周期轮询由 usePolling 随组件作用域自动 stop；这里只作废在飞的历史请求
+  chatReq.cancel()
   chatRunSeq += 1
   chatActiveRun = 0
   chatStreamActive = false

@@ -687,6 +687,9 @@ import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
+import { useLatestRequest } from '../utils/useLatestRequest'
+import { useOrbitEvent } from '../utils/useOrbitEvent'
+import { usePolling } from '../utils/usePolling'
 import ToolList from '../components/ToolList.vue'
 import CoordinatorChatPanel from '../components/CoordinatorChatPanel.vue'
 import {
@@ -1183,10 +1186,16 @@ const chatOpenWindowIds = ref<string[]>([])
 const chatGeneratingMap = ref<Record<string, boolean>>({})
 /** 面板实例引用（按 `目标:窗口id` 记录），切换目标时用于清理在飞请求 */
 const chatPanelRefs = new Map<string, { resetChatState?: () => void; bindContext?: () => void }>()
-/** 会话列表请求序号与在飞键：切换目标 / 卸载后丢弃过期响应 */
-let chatSessionsSeq = 0
-let chatSessionsInFlightKey = ''
-let chatSessionsTimer: number | undefined
+/** 会话列表请求：序号 + 在飞保护（同一时刻只允许一个在飞；切换目标 / 卸载时 cancel 丢弃过期响应） */
+const chatSessionsReq = useLatestRequest<CoordinatorSessionsResult>()
+/** 会话列表 10 秒周期刷新（immediate=false：首次触发在 10 秒后；文档隐藏时跳过；离开页面自动停止） */
+const chatSessionsPoll = usePolling(
+  () => {
+    if (document.hidden) return
+    loadChatSessions({ silent: true })
+  },
+  { interval: CHAT_SESSIONS_POLL_MS, immediate: false },
+)
 /** 当前会话窗口归属的目标 id（用于隔离不同目标的窗口 key 与在飞状态） */
 let chatWindowTargetId: number | null = null
 // 窗口恢复 / 页面级刷新（orbit:event goal.chat）的序号：按窗口 id 分别递增，只通知对应窗口的对话面板
@@ -1379,8 +1388,7 @@ function unregisterGoalChatWindows() {
 
 /** 切换目标 / 离开页面：注销旧目标的窗口、清理会话状态 */
 function teardownGoalChatWindows() {
-  chatSessionsSeq += 1
-  chatSessionsInFlightKey = ''
+  chatSessionsReq.cancel()
   stopChatSessionsPolling()
   unregisterGoalChatWindows()
   chatWindowTargetId = null
@@ -1398,18 +1406,11 @@ function teardownGoalChatWindows() {
 }
 
 function stopChatSessionsPolling() {
-  if (chatSessionsTimer !== undefined) {
-    window.clearInterval(chatSessionsTimer)
-    chatSessionsTimer = undefined
-  }
+  chatSessionsPoll.stop()
 }
 
 function startChatSessionsPolling() {
-  stopChatSessionsPolling()
-  chatSessionsTimer = window.setInterval(() => {
-    if (document.hidden) return
-    void loadChatSessions({ silent: true })
-  }, CHAT_SESSIONS_POLL_MS)
+  chatSessionsPoll.restart()
 }
 
 function fallbackDefaultSession(): CoordinatorSession {
@@ -1433,14 +1434,20 @@ function fallbackDefaultSession(): CoordinatorSession {
 async function loadChatSessions(opts: { force?: boolean; silent?: boolean } = {}): Promise<CoordinatorSession[] | null> {
   const gid = goal.value?.id
   if (!gid) return null
-  const key = `${gid}:${chatWindowTargetId ?? ''}`
-  if (!opts.force && chatSessionsInFlightKey === key) return null
-  const seq = ++chatSessionsSeq
-  chatSessionsInFlightKey = key
+  // 非强制请求同一目标同窗口在飞时跳过；强制请求允许取代在飞请求并丢弃旧响应（force 时不参与同键去重）
+  if (!opts.force && chatSessionsReq.isInFlight()) return null
   if (!opts.silent || !chatSessions.value.length) chatSessionsLoading.value = true
-  try {
-    const res = await api.get<CoordinatorSessionsResult>(`/goals/${gid}/coordinator/sessions`)
-    if (seq !== chatSessionsSeq || goal.value?.id !== gid) return null
+  // 序号 / 过期响应丢弃 / 卸载作废统一由 useLatestRequest 处理
+  const result = await chatSessionsReq.runDetailed(
+    () => api.get<CoordinatorSessionsResult>(`/goals/${gid}/coordinator/sessions`),
+    opts.force ? { key: null } : {},
+  )
+  // 被跳过 / 被取代 / 被取消（切换目标、离开页面）：不触碰当前状态（loading 由在飞请求或 teardown 收尾）
+  if (result.status !== 'ok' && result.status !== 'error') return null
+  chatSessionsLoading.value = false
+  if (result.status === 'ok') {
+    const res = result.value
+    if (goal.value?.id !== gid) return null
     const list = Array.isArray(res?.sessions) ? res.sessions.slice() : []
     if (!list.some(isDefaultSession)) {
       // 默认会话始终存在：旧响应未返回默认会话时补一个占位默认会话，保证入口与默认窗口可用
@@ -1453,18 +1460,12 @@ async function loadChatSessions(opts: { force?: boolean; silent?: boolean } = {}
     chatSessionsLoaded.value = true
     chatSessionsError.value = ''
     return list
-  } catch (e) {
-    if (seq !== chatSessionsSeq || goal.value?.id !== gid) return null
-    if (!opts.silent) chatSessionsError.value = errText(e)
-    // 会话接口不可用（旧后端 / 网络错误）：仍保证默认会话可用，避免入口与默认窗口消失
-    if (!chatSessions.value.length) chatSessions.value = [fallbackDefaultSession()]
-    return null
-  } finally {
-    if (seq === chatSessionsSeq) {
-      chatSessionsInFlightKey = ''
-      chatSessionsLoading.value = false
-    }
   }
+  if (goal.value?.id !== gid) return null
+  if (!opts.silent) chatSessionsError.value = errText(result.error)
+  // 会话接口不可用（旧后端 / 网络错误）：仍保证默认会话可用，避免入口与默认窗口消失
+  if (!chatSessions.value.length) chatSessions.value = [fallbackDefaultSession()]
+  return null
 }
 
 /** 初始化当前目标的协调者会话：先 GET sessions，再注册默认会话窗口但保持隐藏（点击入口/会话才打开） */
@@ -1614,7 +1615,7 @@ function onChatQuestionOpen(winId: string) {
 
 /** 用户在本会话有新动作（发送 / 排队）：尽早刷新会话列表里的预览与更新时间 */
 function onChatActivity() {
-  if (chatSessionsLoaded.value && !chatSessionsInFlightKey) void loadChatSessions({ silent: true })
+  if (chatSessionsLoaded.value && !chatSessionsReq.isInFlight()) void loadChatSessions({ silent: true })
 }
 
 function onChatGenerating(winId: string, gen: boolean) {
@@ -2231,8 +2232,7 @@ async function onRedispatch() {
   await loadGraph()
 }
 
-function onEvent(ev: Event) {
-  const detail = (ev as CustomEvent).detail
+function onOrbitEvent(detail: any) {
   if (!goal.value) return
   if (detail?.type === 'project.strategy' && detail?.project_id === goal.value.project_id) {
     // 仅刷新当前目标的战略；未携带 goal_id 的事件也视为相关
@@ -2254,6 +2254,9 @@ function onEvent(ev: Event) {
   if (detail?.type === 'goal.chat') chatRefreshTick.value += 1
 }
 
+// 页面级 orbit:event（goal.updated / goal.chat 等）：订阅并在卸载时自动解绑
+useOrbitEvent(onOrbitEvent)
+
 onMounted(() => {
   init()
   timer = window.setInterval(() => {
@@ -2262,7 +2265,6 @@ onMounted(() => {
       loadGraph()
     }
   }, 2200)
-  window.addEventListener('orbit:event', onEvent)
 })
 
 watch(
@@ -2287,7 +2289,6 @@ watch(
 onBeforeUnmount(() => {
   stopStrategyPolling()
   if (timer) window.clearInterval(timer)
-  window.removeEventListener('orbit:event', onEvent)
   teardownGoalChatWindows()
   windows.unregister(GOAL_DIRECTOR_WINDOW_ID)
 })

@@ -684,6 +684,8 @@ import { downloadTextFile } from '../utils/download'
 import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
 import { useMessageCopy } from '../utils/useMessageCopy'
+import { useLatestRequest } from '../utils/useLatestRequest'
+import { usePolling } from '../utils/usePolling'
 import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
@@ -736,10 +738,10 @@ const editText = ref('')
 const editError = ref('')
 const editSaving = ref(false)
 
-let pollTimer: number | undefined
 let copyTimer: number | undefined
 let sectionCopyTimer: number | undefined
-let loadSeq = 0
+/** agent-trace 加载（含轮询）的请求序号：切换实验 / 卸载后丢弃过期响应 */
+const traceReq = useLatestRequest<ExperimentAgentTrace>()
 let sendSeq = 0
 /** 重置/切换实验时递增，用于忽略过期的撤回结果 */
 let cancelEpoch = 0
@@ -2032,11 +2034,17 @@ function normalizeTrace(raw: any, id: number): ExperimentAgentTrace {
   }
 }
 
+/** 运行中每 1 秒拉取 agent-trace（immediate=false：首次加载 / 插队 / 停止受理后由 startPoll() 启动，首次触发在 1 秒后；卸载时自动停止） */
+const tracePoll = usePolling(
+  () => {
+    // 返回 load() 的 Promise：慢请求时等本次结束再排下一次，不堆叠请求
+    if (props.modelValue && props.experimentId) return load()
+  },
+  { interval: POLL_MS, immediate: false },
+)
+
 function stopPolling() {
-  if (pollTimer !== undefined) {
-    window.clearTimeout(pollTimer)
-    pollTimer = undefined
-  }
+  tracePoll.stop()
 }
 
 function schedulePoll() {
@@ -2044,16 +2052,12 @@ function schedulePoll() {
   const t = trace.value
   if (!props.modelValue || !t) return
   if (!(t.active || t.status === 'running')) return
-  const id = props.experimentId
-  pollTimer = window.setTimeout(() => {
-    pollTimer = undefined
-    if (props.modelValue && props.experimentId === id) void load()
-  }, POLL_MS)
+  tracePoll.start()
 }
 
 function resetState() {
   stopPolling()
-  loadSeq += 1
+  traceReq.cancel()
   sendSeq += 1
   trace.value = null
   loading.value = false
@@ -2098,15 +2102,18 @@ function resetState() {
 async function load() {
   const id = props.experimentId
   if (!props.modelValue || !id) return
-  const seq = ++loadSeq
   const el = threadRef.value
   const stick = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120
   if (!trace.value || trace.value.experiment_id !== id) loading.value = true
-  try {
-    const res = await api.get<ExperimentAgentTrace>(`/experiments/${id}/agent-trace`)
-    if (seq !== loadSeq) return
-    if (!props.modelValue || props.experimentId !== id) return
-    trace.value = normalizeTrace(res, id)
+  const result = await traceReq.runDetailed(() =>
+    api.get<ExperimentAgentTrace>(`/experiments/${id}/agent-trace`),
+  )
+  // stale（被切换实验/卸载 cancel 或被更新的加载取代）：不触碰状态也不排下一轮
+  if (result.status !== 'ok' && result.status !== 'error') return
+  loading.value = false
+  if (!props.modelValue || props.experimentId !== id) return
+  if (result.status === 'ok') {
+    trace.value = normalizeTrace(result.value, id)
     loadError.value = ''
     if (stick) {
       nextTick(() => {
@@ -2117,14 +2124,10 @@ async function load() {
       })
     }
     schedulePoll()
-  } catch (e) {
-    if (seq !== loadSeq) return
-    if (!props.modelValue || props.experimentId !== id) return
-    loadError.value = errText(e)
-    stopPolling()
-  } finally {
-    if (seq === loadSeq) loading.value = false
+    return
   }
+  loadError.value = errText(result.error)
+  stopPolling()
 }
 
 // 轮询到会话已停止（status=stopped 且非运行）或重新进入运行态时，恢复停止按钮
@@ -2149,10 +2152,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  stopPolling()
+  // tracePoll 随组件作用域自动停止；这里作废在飞的 trace 请求
+  traceReq.cancel()
   if (copyTimer !== undefined) window.clearTimeout(copyTimer)
   if (sectionCopyTimer !== undefined) window.clearTimeout(sectionCopyTimer)
-  loadSeq += 1
   sendSeq += 1
   cancelEpoch += 1
   compactEpoch += 1

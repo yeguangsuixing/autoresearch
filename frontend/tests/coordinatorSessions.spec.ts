@@ -501,7 +501,8 @@ describe('目标详情页协调者对话多会话', () => {
   })
 
   it('会话列表每 10 秒刷新一次且页面隐藏时跳过；仅更新列表数据，不重新拉取对话消息', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    // 会话列表 10s 轮询由 usePolling（setTimeout 链）驱动
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
     let version = 1
     mockApi({
       sessions: () =>
