@@ -965,6 +965,7 @@ import MessageBubble from '../components/MessageBubble.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
 import { renderMarkdown } from '../utils/markdown'
+import { usePolling } from '../utils/usePolling'
 
 const route = useRoute()
 const router = useRouter()
@@ -1441,10 +1442,14 @@ const breedingTaskParams = ref('')
 const breedingCreating = ref(false)
 const breedingCreateError = ref('')
 
-let breedingPollTimer: number | null = null
 let breedingFetchInFlight = false
 let breedingSeq = 0
 let breedingDisposed = false
+/** 数据繁衍轮询：存在进行中任务时每 3 秒一次（首次在 3 秒后，由 scheduleBreedingPoll 启动） */
+const breedingPoll = usePolling(() => pollBreeding(), {
+  interval: BREEDING_POLL_MS,
+  immediate: false,
+})
 
 function defaultBreedingConfig(): BreedingConfig {
   return {
@@ -1772,33 +1777,27 @@ function parseBreedingNonNegInt(value: number | string): number | null {
 }
 
 function stopBreedingPoll() {
-  if (breedingPollTimer !== null) {
-    window.clearTimeout(breedingPollTimer)
-    breedingPollTimer = null
-  }
+  breedingPoll.stop()
 }
 
 function scheduleBreedingPoll() {
   stopBreedingPoll()
   if (breedingDisposed) return
   if (!breedingHasActive.value) return
-  breedingPollTimer = window.setTimeout(() => {
-    breedingPollTimer = null
-    void pollBreeding()
-  }, BREEDING_POLL_MS)
+  breedingPoll.start()
 }
 
 async function pollBreeding() {
-  if (breedingDisposed) return
-  if (!breedingHasActive.value) return
-  if (typeof document !== 'undefined' && document.hidden) {
-    scheduleBreedingPoll()
+  if (breedingDisposed) {
+    breedingPoll.stop()
     return
   }
-  if (breedingFetchInFlight) {
-    scheduleBreedingPoll()
+  if (!breedingHasActive.value) {
+    breedingPoll.stop()
     return
   }
+  if (typeof document !== 'undefined' && document.hidden) return
+  if (breedingFetchInFlight) return
   await loadBreeding({ fromPoll: true })
 }
 
