@@ -148,27 +148,33 @@
             </div>
           </div>
 
-          <template v-for="(m, i) in draft.messages" :key="i">
+          <div v-if="draftMsgHiddenCount" class="chat-load-earlier">
+            <button type="button" class="small" data-testid="draft-chat-load-earlier" @click="loadEarlierChat">
+              加载更早 {{ draftMsgLoadEarlierStep }} 条
+            </button>
+          </div>
+
+          <template v-for="(m, i) in draftVisibleMessages" :key="'msg-' + chatMsgIndex(i)">
             <div
               v-if="m.role === 'user'"
               class="msg me"
               :class="{
-                'chat-search-hit': searchMatchedIndexes.has(i),
-                'chat-search-current': searchCurrentMessageIndex === i,
+                'chat-search-hit': searchMatchedIndexes.has(chatMsgIndex(i)),
+                'chat-search-current': searchCurrentMessageIndex === chatMsgIndex(i),
               }"
-              :data-chat-index="i"
+              :data-chat-index="chatMsgIndex(i)"
             >
               <div class="who">我<span v-if="chatStatusLabel(m)" class="queued-chip" data-testid="chat-status-chip">{{ chatStatusLabel(m) }}</span><button
-                v-if="m.status === 'queued' && !isEditingMessage(i)"
+                v-if="m.status === 'queued' && !isEditingMessage(chatMsgIndex(i))"
                 type="button"
                 class="small msg-action-btn btn-cancel-queued"
                 data-testid="btn-cancel-queued"
                 aria-label="撤回排队消息"
                 title="撤回这条还没发送的排队消息"
-                :disabled="cancelQueuedBusyId === -(i + 1)"
-                @click="cancelQueuedMessage({ id: -(i + 1), index: i, content: String(m.content || '') })"
-              >{{ cancelQueuedBusyId === -(i + 1) ? '撤回中…' : '撤回' }}</button><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
-              <div v-if="isEditingMessage(i)" class="msg-edit">
+                :disabled="cancelQueuedBusyId === -(chatMsgIndex(i) + 1)"
+                @click="cancelQueuedMessage({ id: -(chatMsgIndex(i) + 1), index: chatMsgIndex(i), content: String(m.content || '') })"
+              >{{ cancelQueuedBusyId === -(chatMsgIndex(i) + 1) ? '撤回中…' : '撤回' }}</button><time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
+              <div v-if="isEditingMessage(chatMsgIndex(i))" class="msg-edit">
                 <textarea
                   v-model="editText"
                   class="msg-edit-input"
@@ -210,24 +216,24 @@
                   data-testid="draft-chat-copy"
                   aria-label="复制"
                   title="复制"
-                  @click="copyMessage('msg-' + i, messageCopyText(m))"
-                >{{ copyLabel('msg-' + i) }}</button>
+                  @click="copyMessage('msg-' + chatMsgIndex(i), messageCopyText(m))"
+                >{{ copyLabel('msg-' + chatMsgIndex(i)) }}</button>
                 <button
                   type="button"
                   class="msg-action-btn"
                   data-testid="draft-chat-llm-info"
                   aria-label="查看 LLM 请求"
                   title="查看这条消息对应的 LLM 请求"
-                  @click="openMessageLlmRequests(m, i)"
+                  @click="openMessageLlmRequests(m, chatMsgIndex(i))"
                 >ℹ</button>
                 <button
-                  v-if="canEditMessage(m, i)"
+                  v-if="canEditMessage(m, chatMsgIndex(i))"
                   type="button"
                   class="msg-action-btn msg-edit-btn"
                   data-testid="draft-chat-edit"
                   aria-label="编辑并重新发送"
                   title="编辑这条消息并重新发送"
-                  @click="startEditMessage(m, i)"
+                  @click="startEditMessage(m, chatMsgIndex(i))"
                 >✎</button>
               </div>
             </div>
@@ -236,10 +242,10 @@
               class="chat-system-note"
               :class="{
                 pending: m.pending,
-                'chat-search-hit': searchMatchedIndexes.has(i),
-                'chat-search-current': searchCurrentMessageIndex === i,
+                'chat-search-hit': searchMatchedIndexes.has(chatMsgIndex(i)),
+                'chat-search-current': searchCurrentMessageIndex === chatMsgIndex(i),
               }"
-              :data-chat-index="i"
+              :data-chat-index="chatMsgIndex(i)"
               data-testid="chat-system-note"
             >
               <time :datetime="m.created_at || undefined" data-testid="chat-system-note-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time>
@@ -249,10 +255,10 @@
               v-else-if="m.role === 'tool'"
               class="tool-row"
               :class="{
-                'chat-search-hit': searchMatchedIndexes.has(i),
-                'chat-search-current': searchCurrentMessageIndex === i,
+                'chat-search-hit': searchMatchedIndexes.has(chatMsgIndex(i)),
+                'chat-search-current': searchCurrentMessageIndex === chatMsgIndex(i),
               }"
-              :data-chat-index="i"
+              :data-chat-index="chatMsgIndex(i)"
             >
               <div class="ask-block">
                 <div class="tool-card" :class="{ warn: m.ui?.ok === false }" data-testid="chat-tool-card">
@@ -262,18 +268,18 @@
                   <span v-if="m.ui?.purpose" class="tool-purpose" data-testid="chat-tool-purpose">{{ m.ui.purpose }}</span>
                   <span class="tool-summary">{{ m.ui?.summary || m.content }}</span>
                   <button
-                    v-if="toolAskDetail(i)?.questions.length"
+                    v-if="toolAskDetail(chatMsgIndex(i))?.questions.length"
                     type="button"
                     class="small ask-toggle"
-                    :data-testid="toolAskToggleTestId(i)"
-                    :aria-expanded="isAskExpanded(toolAskKey(m, i))"
-                    @click="toggleAsk(toolAskKey(m, i))"
-                  >{{ isAskExpanded(toolAskKey(m, i)) ? '收起' : '展开问题' }}</button>
+                    :data-testid="toolAskToggleTestId(chatMsgIndex(i))"
+                    :aria-expanded="isAskExpanded(toolAskKey(m, chatMsgIndex(i)))"
+                    @click="toggleAsk(toolAskKey(m, chatMsgIndex(i)))"
+                  >{{ isAskExpanded(toolAskKey(m, chatMsgIndex(i))) ? '收起' : '展开问题' }}</button>
                 </div>
                 <AskDetail
-                  v-if="toolAskDetail(i)?.questions.length && isAskExpanded(toolAskKey(m, i))"
-                  :purpose="toolAskDetail(i)?.purpose || ''"
-                  :questions="toolAskDetail(i)?.questions || []"
+                  v-if="toolAskDetail(chatMsgIndex(i))?.questions.length && isAskExpanded(toolAskKey(m, chatMsgIndex(i)))"
+                  :purpose="toolAskDetail(chatMsgIndex(i))?.purpose || ''"
+                  :questions="toolAskDetail(chatMsgIndex(i))?.questions || []"
                   data-testid="chat-tool-ask-detail"
                 />
               </div>
@@ -282,10 +288,10 @@
               v-else-if="m.role === 'assistant' && (m.content || m.tool_calls?.length || m.reasoning || m.segments?.length)"
               class="msg"
               :class="{
-                'chat-search-hit': searchMatchedIndexes.has(i),
-                'chat-search-current': searchCurrentMessageIndex === i,
+                'chat-search-hit': searchMatchedIndexes.has(chatMsgIndex(i)),
+                'chat-search-current': searchCurrentMessageIndex === chatMsgIndex(i),
               }"
-              :data-chat-index="i"
+              :data-chat-index="chatMsgIndex(i)"
             >
               <div class="who">{{ m.agent?.model ? `◉ Orbit · Agent · ${m.agent.model}` : '◉ Orbit · Agent' }}<time :datetime="m.created_at || undefined" data-testid="chat-msg-time">{{ fmtDateTime(m.created_at) || '时间未知' }}</time></div>
               <template v-if="m.segments && m.segments.length">
@@ -330,18 +336,18 @@
                       <span v-if="callPurpose(tc)" class="tool-purpose" data-testid="chat-tool-purpose">{{ callPurpose(tc) }}</span>
                       <span class="tool-summary">{{ toolArgsSummary(tc) }}</span>
                       <button
-                        v-if="askEntry(i, tc, ti).questions.length"
+                        v-if="askEntry(chatMsgIndex(i), tc, ti).questions.length"
                         type="button"
                         class="small ask-toggle"
-                        :data-testid="askEntry(i, tc, ti).toggleTestId"
-                        :aria-expanded="isAskExpanded(askCallKey(i, tc, ti))"
-                        @click="toggleAsk(askCallKey(i, tc, ti))"
-                      >{{ isAskExpanded(askCallKey(i, tc, ti)) ? '收起' : '展开详情' }}</button>
+                        :data-testid="askEntry(chatMsgIndex(i), tc, ti).toggleTestId"
+                        :aria-expanded="isAskExpanded(askCallKey(chatMsgIndex(i), tc, ti))"
+                        @click="toggleAsk(askCallKey(chatMsgIndex(i), tc, ti))"
+                      >{{ isAskExpanded(askCallKey(chatMsgIndex(i), tc, ti)) ? '收起' : '展开详情' }}</button>
                     </div>
                     <AskDetail
-                      v-if="askEntry(i, tc, ti).questions.length && isAskExpanded(askCallKey(i, tc, ti))"
-                      :purpose="askEntry(i, tc, ti).purpose"
-                      :questions="askEntry(i, tc, ti).questions"
+                      v-if="askEntry(chatMsgIndex(i), tc, ti).questions.length && isAskExpanded(askCallKey(chatMsgIndex(i), tc, ti))"
+                      :purpose="askEntry(chatMsgIndex(i), tc, ti).purpose"
+                      :questions="askEntry(chatMsgIndex(i), tc, ti).questions"
                       data-testid="chat-ask-detail"
                     />
                   </div>
@@ -359,15 +365,15 @@
                   data-testid="draft-chat-copy"
                   aria-label="复制"
                   title="复制"
-                  @click="copyMessage('msg-' + i, messageCopyText(m))"
-                >{{ copyLabel('msg-' + i) }}</button>
+                  @click="copyMessage('msg-' + chatMsgIndex(i), messageCopyText(m))"
+                >{{ copyLabel('msg-' + chatMsgIndex(i)) }}</button>
                 <button
                   type="button"
                   class="msg-action-btn"
                   data-testid="draft-chat-llm-info"
                   aria-label="查看 LLM 请求"
                   title="查看这条消息对应的 LLM 请求"
-                  @click="openMessageLlmRequests(m, i)"
+                  @click="openMessageLlmRequests(m, chatMsgIndex(i))"
                 >ℹ</button>
               </div>
             </div>
@@ -394,7 +400,7 @@
               <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
               <div v-else-if="seg.type === 'text'" class="bubble-wrap">
                 <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-                <div class="bubble streaming" v-html="renderMd(seg.text || '')" />
+                <div class="bubble streaming" v-html="mdHtml(seg, seg.text || '', true)" />
               </div>
               <div v-else-if="seg.type === 'tool'" class="tool-row">
                 <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="chat-stream-tool">
@@ -914,6 +920,8 @@ import { parseAskPayload, type AskQuestion } from '../utils/question'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useMessageWindow } from '../utils/useMessageWindow'
+import { useStreamMarkdown } from '../utils/useStreamMarkdown'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
 import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
 import ChatAttachmentChips from '../components/ChatAttachmentChips.vue'
@@ -1497,6 +1505,8 @@ const pendingNotice = computed(() => (sending.value || question.value ? null : d
 function renderMd(text: string) {
   return renderMarkdown(text || '')
 }
+/** 流式气泡的节流 Markdown 渲染：高频 delta 合并为每个窗口最多一次 md.render（历史消息仍走缓存的 renderMd） */
+const { mdHtml, dropStreamMarkdown } = useStreamMarkdown()
 const { copyMessage, copyLabel } = useMessageCopy()
 
 
@@ -1826,6 +1836,38 @@ const {
   clear: clearSearch,
 } = useChatSearch(searchItems, scrollToSearchMatch)
 
+/* ---------- 长对话渲染窗口：默认只渲染最近 60 条，每次「加载更早」向前补 40 条；搜索时渲染全部 ---------- */
+
+const draftMsgWindow = useMessageWindow<any>(() => draft.value?.messages, {
+  forceAll: () => Boolean(searchQuery.value),
+})
+const draftVisibleMessages = draftMsgWindow.visible
+const draftMsgHiddenCount = draftMsgWindow.hiddenCount
+const draftMsgLoadEarlierStep = draftMsgWindow.loadEarlierStep
+/** 当前可见窗口在 draft.messages 中的起始下标：模板中的窗口内下标加它才是消息在完整列表里的真实下标 */
+const draftMsgOffset = computed(() =>
+  Math.max(0, (Array.isArray(draft.value?.messages) ? draft.value.messages.length : 0) - draftVisibleMessages.value.length),
+)
+
+/** 窗口内下标 → draft.messages 真实下标（后端 message_id / 搜索命中 / 编辑状态都基于真实下标） */
+function chatMsgIndex(winIndex: number): number {
+  return draftMsgOffset.value + winIndex
+}
+
+/** 向前补渲染更早的消息，并保持当前阅读位置不跳动 */
+function loadEarlierChat() {
+  if (!draftMsgWindow.hasHidden.value) return
+  const el = threadRef.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  draftMsgWindow.loadEarlier()
+  nextTick(() => {
+    const node = threadRef.value
+    if (!node) return
+    node.scrollTop = node.scrollHeight - prevHeight + prevTop
+  })
+}
+
 function searchKindLabel(m: any): string {
   if (!m || typeof m !== 'object') return '消息'
   const role = String(m.role || '')
@@ -2044,6 +2086,7 @@ async function load() {
   if (!Number.isFinite(requestedDraftId) || !draft.value || draft.value.id !== requestedDraftId) {
     followChat.value = true
     resetChatScrollTracking()
+    draftMsgWindow.reset()
   }
   try {
     draft.value = mergeDraftSystemNotes(draft.value, await api.get(`/projects/chat-drafts/${route.params.draftId}`))
@@ -2101,6 +2144,7 @@ function resetStreamState() {
   stopThinkingTimer()
   pendingUser.value = ''
   pendingUserAttachments.value = []
+  for (const seg of streamSegments.value) dropStreamMarkdown(seg)
   streamSegments.value = []
   streamStartedAt.value = ''
   queuedUsers.value = []
@@ -2961,6 +3005,8 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/* 长对话：默认只渲染最近 60 条时，顶部「加载更早」按钮 */
+.chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
 /* 草稿对话：顶部按钮行 + 收纳面板（与协调者对话框一致） */
 .chat-box-actions { margin-bottom: 8px; }
 .chat-header-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 62vw; overflow-x: auto; padding-bottom: 1px; scrollbar-width: thin; }

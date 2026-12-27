@@ -309,15 +309,20 @@
         <div v-if="loading && !trace" class="empty">加载执行记录中…</div>
         <div v-else-if="!loadError && !timeline.length" class="empty" data-testid="exp-agent-empty">该实验暂无 Agent 执行记录</div>
         <div v-else-if="timeline.length" ref="threadRef" class="exp-agent-thread" data-testid="exp-agent-thread" @click="copyCodeFromClick">
+          <div v-if="timelineHiddenCount" class="chat-load-earlier">
+            <button type="button" class="small" data-testid="exp-agent-load-earlier" @click="loadEarlierTimeline">
+              加载更早 {{ timelineLoadEarlierStep }} 条
+            </button>
+          </div>
           <div
-            v-for="(item, i) in timeline"
+            v-for="(item, i) in visibleTimeline"
             :key="item.key"
             class="exp-agent-event"
             :class="{
-              'exp-search-hit': searchMatchedIndexes.has(i),
-              'exp-search-current': searchCurrentMessageIndex === i,
+              'exp-search-hit': searchMatchedIndexes.has(timelineIndex(i)),
+              'exp-search-current': searchCurrentMessageIndex === timelineIndex(i),
             }"
-            :data-exp-index="i"
+            :data-exp-index="timelineIndex(i)"
             data-testid="exp-agent-event"
             :data-type="item.kind"
             :data-sender="eventSender(item)"
@@ -676,6 +681,7 @@ import { toolLabel as sharedToolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useMessageWindow } from '../utils/useMessageWindow'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
 import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
 import ChatAttachmentChips from './ChatAttachmentChips.vue'
@@ -1798,8 +1804,78 @@ function timelineSearchItem(item: TimelineItem): TimelineSearchMessage {
 
 const searchItems = computed<TimelineSearchMessage[]>(() => timeline.value.map(timelineSearchItem))
 
-/** 滚动到当前匹配条目；若为工具且输出折叠，顺带展开其 <details> */
+const {
+  input: searchInput,
+  query: searchQuery,
+  matches: searchMatches,
+  currentIndex: searchCurrentIndex,
+  currentMessageIndex: searchCurrentMessageIndex,
+  matchedIndexes: searchMatchedIndexes,
+  countText: searchCountText,
+  apply: applySearch,
+  step: stepSearch,
+  jump: jumpSearch,
+  clear: clearSearch,
+} = useChatSearch(searchItems, scrollToSearchMatch)
+
+/* ---------- 长时间线渲染窗口：默认只渲染最近 60 条，每次「加载更早」向前补 40 条；搜索时渲染全部 ---------- */
+
+const timelineWindow = useMessageWindow<TimelineItem>(() => timeline.value, {
+  forceAll: () => Boolean(searchQuery.value),
+})
+const visibleTimeline = timelineWindow.visible
+const timelineHiddenCount = timelineWindow.hiddenCount
+const timelineLoadEarlierStep = timelineWindow.loadEarlierStep
+/** 当前可见窗口在完整 timeline 中的起始下标：模板里的窗口内下标加它才是真实下标 */
+const timelineOffset = computed(() => Math.max(0, timeline.value.length - visibleTimeline.value.length))
+
+/** 窗口内下标 → timeline 真实下标（搜索命中 / 定位 data-exp-index 都按真实下标） */
+function timelineIndex(winIndex: number): number {
+  return timelineOffset.value + winIndex
+}
+
+/** 向前补渲染更早的事件，并保持当前阅读位置不跳动 */
+function loadEarlierTimeline() {
+  if (!timelineWindow.hasHidden.value) return
+  const el = threadRef.value
+  const prevHeight = el ? el.scrollHeight : 0
+  const prevTop = el ? el.scrollTop : 0
+  timelineWindow.loadEarlier()
+  nextTick(() => {
+    const node = threadRef.value
+    if (!node) return
+    node.scrollTop = node.scrollHeight - prevHeight + prevTop
+  })
+}
+
+/** 搜索跳转到「已被窗口隐藏」的条目时，先扩窗渲染出来，等 DOM 就绪后再定位 */
+const pendingSearchScrollTarget = ref<number | null>(null)
+watch(visibleTimeline, (list) => {
+  const target = pendingSearchScrollTarget.value
+  if (target === null) return
+  const start = timelineOffset.value
+  if (target >= start && target < start + list.length) {
+    pendingSearchScrollTarget.value = null
+    void nextTick(() => scrollToTimelineMatch(target))
+  }
+})
+
 function scrollToSearchMatch(index: number) {
+  const targetIndex = Number(index)
+  if (!Number.isFinite(targetIndex)) return
+  const start = timelineOffset.value
+  if (timelineHiddenCount.value > 0 && targetIndex < start) {
+    pendingSearchScrollTarget.value = targetIndex
+    while (timelineWindow.loadEarlier()) {
+      const nextStart = Math.max(0, timeline.value.length - timelineWindow.visible.value.length)
+      if (nextStart <= targetIndex) break
+    }
+    return
+  }
+  scrollToTimelineMatch(targetIndex)
+}
+
+function scrollToTimelineMatch(index: number) {
   const root = threadRef.value
   if (!root) return
   let el: Element | null = null
@@ -1820,20 +1896,6 @@ function scrollToSearchMatch(index: number) {
   const details = target.querySelector('details.exp-agent-tool-details') as HTMLDetailsElement | null
   if (details && !details.open) details.open = true
 }
-
-const {
-  input: searchInput,
-  query: searchQuery,
-  matches: searchMatches,
-  currentIndex: searchCurrentIndex,
-  currentMessageIndex: searchCurrentMessageIndex,
-  matchedIndexes: searchMatchedIndexes,
-  countText: searchCountText,
-  apply: applySearch,
-  step: stepSearch,
-  jump: jumpSearch,
-  clear: clearSearch,
-} = useChatSearch(searchItems, scrollToSearchMatch)
 
 function searchKindLabel(item: TimelineItem | undefined): string {
   if (!item) return ''
@@ -2087,6 +2149,9 @@ function resetState() {
   editText.value = ''
   editError.value = ''
   editSaving.value = false
+  // 关闭 / 切换实验：时间线渲染窗口回到初始最近 60 条
+  timelineWindow.reset()
+  pendingSearchScrollTarget.value = null
   // 关闭 / 切换实验时清空搜索，避免旧查询带到新实验
   clearSearch()
   if (copyTimer !== undefined) {
@@ -2469,6 +2534,8 @@ onBeforeUnmount(() => {
   background: linear-gradient(180deg, #f8faff, #f5f8fd);
   box-sizing: border-box;
 }
+.exp-agent-thread .chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
+.exp-agent-thread .exp-agent-event { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .exp-agent-tool {
   border: 1px solid #d8e4fb;
   background: #f3f7ff;
