@@ -17,6 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 from sqlalchemy import select
 
+from app.db.base import utcnow
 from app.models import Experiment, ExperimentAgentSession, Goal, TrainingEnv
 
 log = logging.getLogger("orbit")
@@ -187,7 +188,13 @@ def _run(session_factory, experiment_id: int, settings, transport, resume: bool)
 
 
 def _finalize_fallback(session_factory, experiment_id: int, settings, transport, result: dict | None) -> None:
-    """监督会话结束后的平台兜底：训练已退出 / 消失且实验仍 running 时按默认规则收口。"""
+    """监督会话结束后的平台收口 / 兜底：
+
+    - 执行者决定 finish：训练已退出 / 消失时按默认规则收口，并采用执行者选定的 checkpoint 与回报；
+      训练仍在进行（异常结束会话）时由平台轮询继续，退出后兜底收口；
+    - 执行者决定 abort：终止远端进程并按失败收口（无有效指标、不计入最佳）；
+    - 未给出决定：训练已退出 / 消失时按平台默认规则兜底收口。
+    """
     try:
         with session_factory() as db:
             exp = db.get(Experiment, experiment_id)
@@ -196,19 +203,53 @@ def _finalize_fallback(session_factory, experiment_id: int, settings, transport,
             goal = db.get(Goal, exp.goal_id)
             if goal is None:
                 return
+            res = result if isinstance(result, dict) else {}
+            decision = str(res.get("decision") or "")
+            env = db.get(TrainingEnv, exp.env_id) if exp.env_id else None
+            from app.services import remote_exec
+
+            if decision == "abort":
+                if env is not None:
+                    remote_exec.kill_remote_experiment(exp, env, settings=settings)
+                if exp.remote_finished_at is None:
+                    exp.remote_finished_at = utcnow()
+                reason = str(res.get("reason") or "").strip()[:500] or "训练异常"
+                from app.services import sim as sim_svc
+
+                exps = db.scalars(
+                    select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)
+                ).all()
+                text = f"执行者监督决定终止并放弃本实验：{reason}"
+                extra = str(res.get("note") or "").strip()[:300]
+                if extra:
+                    text += f"（监督备注：{extra}）"
+                sim_svc.finish_experiment(
+                    db, goal, exp, exps, settings=settings, transport=transport,
+                    metrics=None, real=True, note=text,
+                )
+                db.commit()
+                try:
+                    from app.services import goals as goals_svc
+
+                    goals_svc._publish(goal.firm_id, "goal.updated", goal.id)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             vanished = str(getattr(exp, "remote_status", "") or "") == "vanished"
             if getattr(exp, "remote_exit", None) is None and not vanished:
                 # 训练仍在进行：监督会话已结束（或未启动），继续由平台轮询，退出后自动收口
                 return
-            from app.services import remote_exec
-
-            env = db.get(TrainingEnv, exp.env_id) if exp.env_id else None
-            note = ""
-            if isinstance(result, dict):
-                note = str(result.get("note") or "").strip()[:600]
+            note = str(res.get("note") or "").strip()[:600]
+            chosen_checkpoint = str(res.get("checkpoint") or "").strip() or None
+            report_payload = None
+            if decision == "finish":
+                candidate = {k: str(res.get(k) or "") for k in ("report", "lesson", "next_step", "implementation_summary")}
+                if candidate.get("report") or candidate.get("lesson"):
+                    report_payload = candidate
             remote_exec.finalize_remote_experiment(
                 db, settings, goal, exp, goal.project, env,
                 transport=transport, note=note, vanished=vanished,
+                chosen_checkpoint=chosen_checkpoint, report_payload=report_payload,
             )
             db.commit()
             try:

@@ -835,8 +835,80 @@ def _evaluate_on_test_env(session: Session, goal: Goal, exp: Experiment, project
     }
 
 
-def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, target, remote_dir: str):
-    """按目标主指标选 best（方向感知），并把指标最优/loss 最低复制成训练机上的 best.pt / loss-best.pt。"""
+def _safe_checkpoint_name(name) -> str:
+    """校验 checkpoint 文件名：仅接受实验目录内的 .pt/.pth/.ckpt 文件名，拒绝路径穿越。"""
+    import fnmatch
+
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not base or base in (".", "..") or ".." in base:
+        return ""
+    if len(base) > 200:
+        return ""
+    if not any(fnmatch.fnmatch(base, pat) for pat in EVAL_CHECKPOINT_GLOBS):
+        return ""
+    return base
+
+
+def _ensure_checkpoint_evaluated(session: Session, goal: Goal, exp: Experiment, target, env: TrainingEnv,
+                                 remote_dir: str, name: str):
+    """校验执行者指定的 checkpoint 并确保有 dev 评估记录：存在未评估时由平台补评一次并落库 Checkpoint。
+
+    返回 Checkpoint 行；文件不存在或评估失败返回 None（调用方回退平台默认选优）。
+    """
+    safe = _safe_checkpoint_name(name)
+    if not safe or not remote_dir:
+        return None
+    path = remote_dir.rstrip("/") + "/" + safe
+    existing = session.scalar(
+        select(Checkpoint).where(Checkpoint.experiment_id == exp.id, Checkpoint.path == path)
+    )
+    if existing is not None and isinstance(existing.metrics, dict) and existing.metrics:
+        return existing
+    try:
+        info = remote_ssh.stat(target, path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("校验执行者指定 checkpoint 失败 %s：%s", path, exc)
+        return None
+    if not info or info.get("is_dir"):
+        return None
+    metrics, epoch, loss, step, ok = _eval_checkpoint(target, env, remote_dir, safe)
+    if not ok:
+        return None
+    meta = _training_checkpoint_meta(target, remote_dir)
+    meta_info = meta.get(safe) if isinstance(meta.get(safe), dict) else {}
+    if epoch is None:
+        epoch = meta_info.get("epoch")
+    if step is None:
+        step = meta_info.get("step")
+    if loss is None:
+        loss = meta_info.get("loss")
+    if existing is not None:
+        existing.metrics = metrics
+        existing.epoch = epoch
+        existing.step = step
+        existing.loss = loss
+        existing.evaluated_at = utcnow()
+        return existing
+    row = Checkpoint(
+        firm_id=goal.firm_id, experiment_id=exp.id, path=path,
+        size_mb=round(int(info.get("size") or 0) / (1024 * 1024), 3), protected=False,
+        epoch=epoch, step=step, loss=loss, metrics=metrics, role="other", evaluated_at=utcnow(),
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, target, remote_dir: str,
+                            *, preferred: str | None = None):
+    """按目标主指标选 best（方向感知），并把指标最优/loss 最低复制成训练机上的 best.pt / loss-best.pt。
+
+    ``preferred`` 为执行者监督模式指定的 checkpoint 路径：校验有主指标数值时优先采用（不再按指标自动选优），
+    否则回退按指标自动选优。
+    """
     from app.services import sim as sim_svc
 
     session.flush()  # 确保本轮刚评估出的 checkpoint 参与选优（会话 autoflush 关闭）
@@ -857,7 +929,10 @@ def _select_best_checkpoint(session: Session, goal: Goal, exp: Experiment, targe
     if not candidates:
         return None
     direction = sim_svc.metric_direction(goal, 0)
-    best = (max if direction == "ge" else min)(candidates, key=metric_value)
+    preferred_row = None
+    if preferred:
+        preferred_row = next((r for r in candidates if str(r.path or "") == str(preferred)), None)
+    best = preferred_row if preferred_row is not None else (max if direction == "ge" else min)(candidates, key=metric_value)
     loss_rows = [r for r in candidates if isinstance(r.loss, (int, float))]
     loss_best = min(loss_rows, key=lambda r: float(r.loss)) if loss_rows else None
 
@@ -1178,7 +1253,8 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
                     _apply_metrics(exp, points, now)
                     changed = True
 
-        if info.get("eval"):
+        if info.get("eval") and str(getattr(exp, "execution_mode", "") or "") != "executor":
+            # 执行者监督模式：由执行者在评估阶段用 run_eval 决定评估哪些 checkpoint（平台只提供扫描/评估工具）
             key = _metrics_key(goal, exp)
             if now_mono - _ckpt_scan_at.get(key, 0.0) >= CHECKPOINT_SCAN_INTERVAL_SECONDS:
                 _ckpt_scan_at[key] = now_mono
@@ -1265,17 +1341,29 @@ def _supervision_active(exp: Experiment) -> bool:
 
 def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Experiment, project: Project,
                                env: TrainingEnv | None, *, transport=None, note: str = "",
-                               vanished: bool = False, target=None) -> bool:
+                               vanished: bool = False, target=None, chosen_checkpoint: str | None = None,
+                               report_payload: dict | None = None) -> bool:
     """收口一个远端已结束（退出或消失）的真实实验：评估 checkpoint、选优、测试集评估并落库。
 
     平台轮询（poll_goal）与执行者监督（executor_supervisor）共用：调用前应已写入 remote_exit /
     remote_status / remote_log / remote_metrics；``note`` 为执行者监督补充说明，会拼进实验备注。
+
+    执行者监督模式（execution_mode=executor）：
+    - 平台不自动扫描评估 checkpoint，由执行者在训练/评估阶段用 run_eval 决定评估哪些；
+      收口时 ``chosen_checkpoint`` 为执行者选定采用的 checkpoint（校验存在，未评估则由平台补评 dev 后落库）；
+      若执行者既未指定也未评估任何 checkpoint，平台回退自动扫描评估（兜底）。
+    - ``report_payload``（report/lesson/next_step）为执行者写出的实验回报，平台校验并落库为实验回报；
+      缺省时回退平台默认回报 Agent。
     返回是否已收口（实验不是 running 或缺少退出信息时不处理）。
     """
     from app.services.sim import finish_experiment
 
     if exp.state != "running":
         return False
+    supervised = str(getattr(exp, "execution_mode", "") or "") == "executor"
+    report_arg = report_payload if isinstance(report_payload, dict) and (
+        str(report_payload.get("report") or "").strip() or str(report_payload.get("lesson") or "").strip()
+    ) else None
     extra = f"；执行者监督备注：{note[:300]}" if note else ""
     exps = session.scalars(
         select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)
@@ -1290,7 +1378,7 @@ def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Expe
             exp.remote_finished_at = utcnow()
         finish_experiment(
             session, goal, exp, exps, settings=settings, transport=transport,
-            metrics=None, real=True, note=text + extra,
+            metrics=None, real=True, note=text + extra, executor_report=report_arg,
         )
         return True
     exit_code = exp.remote_exit
@@ -1303,12 +1391,39 @@ def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Expe
             log.warning("收口远端实验 #%s 时读取运行环境失败：%s", getattr(exp, "serial", None), exc)
             target = None
     if int(exit_code) == 0:
-        if target is not None:
+        chosen_row = None
+        if supervised:
+            chosen_name = _safe_checkpoint_name(chosen_checkpoint or "")
+            if target is not None and chosen_name:
+                chosen_row = _ensure_checkpoint_evaluated(
+                    session, goal, exp, target, env, remote_dir, chosen_name,
+                )
+                if chosen_row is None:
+                    log.warning(
+                        "执行者选定的 checkpoint %s 无法校验或评估，回退平台默认选优 #%s",
+                        chosen_name, getattr(exp, "serial", None),
+                    )
+            if target is not None and chosen_row is None:
+                existing_ckpt = session.scalar(
+                    select(Checkpoint.id).where(Checkpoint.experiment_id == exp.id).limit(1)
+                )
+                if existing_ckpt is None:
+                    # 执行者既未指定也未评估任何 checkpoint：平台兜底扫描评估
+                    for _ in range(5):
+                        if not _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
+                            break
+        elif target is not None:
             for _ in range(5):
                 if not _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
                     break
         values, missing, tm = _exit_metrics(project, goal, exp)
-        best = _select_best_checkpoint(session, goal, exp, target, remote_dir) if target is not None else None
+        best = (
+            _select_best_checkpoint(
+                session, goal, exp, target, remote_dir,
+                preferred=(chosen_row.path if chosen_row is not None else None),
+            )
+            if target is not None else None
+        )
         best_name = None
         if best is not None:
             best_values, _best_missing, best_row = best
@@ -1322,12 +1437,22 @@ def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Expe
             merged = dict(exp.remote_metrics or {})
             merged["test_env"] = test_eval
             exp.remote_metrics = merged
+        if supervised:
+            merged = dict(exp.remote_metrics or {})
+            sup_info = dict(merged.get("supervision")) if isinstance(merged.get("supervision"), dict) else {}
+            sup_info.update({
+                "checkpoint": best_name,
+                "chosen_by_executor": bool(chosen_row is not None),
+                "report_by_executor": bool(report_arg is not None),
+            })
+            merged["supervision"] = sup_info
+            exp.remote_metrics = merged
         if not missing:
             if target is not None:
                 register_checkpoints(session, goal, exp, target, remote_dir)
             finish_experiment(
                 session, goal, exp, exps, settings=settings, transport=transport,
-                metrics=values, test_metrics=tm, real=True,
+                metrics=values, test_metrics=tm, real=True, executor_report=report_arg,
             )
         else:
             tail = _last_log_line(exp.remote_log)
@@ -1336,7 +1461,7 @@ def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Expe
                 text += f"；日志末尾：{tail}"
             finish_experiment(
                 session, goal, exp, exps, settings=settings, transport=transport,
-                metrics=None, real=True, note=text + extra,
+                metrics=None, real=True, note=text + extra, executor_report=report_arg,
             )
     else:
         tail = _last_log_line(exp.remote_log)
@@ -1345,7 +1470,7 @@ def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Expe
             text += f"；日志末尾：{tail}"
         finish_experiment(
             session, goal, exp, exps, settings=settings, transport=transport,
-            metrics=None, real=True, note=text + extra,
+            metrics=None, real=True, note=text + extra, executor_report=report_arg,
         )
     if extra and exp.state == "completed" and exp.note and extra not in str(exp.note):
         exp.note = f"{exp.note}{extra}"

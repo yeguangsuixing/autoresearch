@@ -742,14 +742,30 @@ FINISH_EXPERIMENT_TOOL = {
         "name": "finish_experiment",
         "description": (
             "结束本实验并正式收口（仅执行者监督模式训练/评估阶段可用）：平台按已采集指标与评估记录判定结果、"
-            "选最佳 checkpoint、更新最佳并触发协调者；训练已结束（正常退出或失败）且已完成必要的评估后调用。"
+            "选定最佳 checkpoint（checkpoint 可选：指定采用的已评估 checkpoint，未指定时按已评估指标选优）、"
+            "更新最佳并触发协调者；训练已结束（正常退出或失败）且已完成必要的评估后调用。"
+            "请同时用 report / lesson / next_step 写出实验回报与经验（平台校验后写入实验报告与知识库），"
             "note 说明结果要点（如最佳指标、最佳 checkpoint、异常与建议）。调用后本会话结束。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "purpose": TOOL_PURPOSE_PROP,
+                "checkpoint": {
+                    "type": "string", "maxLength": 200,
+                    "description": "可选：采用的最佳 checkpoint 文件名（如 epoch-2.pt / step-000500.pt；应先经 run_eval 评估）",
+                },
                 "note": {"type": "string", "maxLength": 600, "description": "可选：收口说明（最佳指标/checkpoint、异常与建议）"},
+                "report": {
+                    "type": "string", "maxLength": 3000,
+                    "description": "实验回报正文（中文 180–400 字）：假设是否成立、实际改动、评估结果对比、结论与后续建议；失败时写明失败原因。只引用真实数据",
+                },
+                "lesson": {"type": "string", "maxLength": 200, "description": "可写入知识库的一句话经验（不超过 80 字）"},
+                "next_step": {"type": "string", "maxLength": 300, "description": "给协调者的下一步建议（一句话）"},
+                "implementation_summary": {
+                    "type": "string", "maxLength": 3000,
+                    "description": "可选：方案与改动总结（关键改动如何实现、与计划的偏差；以执行记录为准，证据不足留空）",
+                },
             },
             "required": [],
             "additionalProperties": False,
@@ -5135,6 +5151,27 @@ def _supervision_status(db: Session, exp: Experiment, goal: Goal, settings=None)
     }
 
 
+def _executor_check_checkpoint(db: Session, goal: Goal, exp: Experiment, settings, name: str) -> tuple[bool, str, str]:
+    """校验执行者在 finish_experiment 指定的 checkpoint：必须是实验目录内存在的 .pt/.pth/.ckpt 文件名。"""
+    safe = remote_exec._safe_checkpoint_name(name)
+    if not safe:
+        return False, "checkpoint 必须是实验远端目录内的 .pt/.pth/.ckpt 文件名（如 epoch-3.pt / step-000500.pt），请先用 list_checkpoints 确认文件名", ""
+    env = db.get(TrainingEnv, exp.env_id) if getattr(exp, "env_id", None) else None
+    if env is None or env.owner_id != goal.project.owner_id:
+        return False, "未绑定运行环境，无法校验 checkpoint", ""
+    remote_dir = exp.remote_dir or exp.workspace or ""
+    if not remote_dir:
+        return False, "实验远端目录未知，无法校验 checkpoint", ""
+    try:
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+        info = remote_ssh.stat(target, remote_dir.rstrip("/") + "/" + safe)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"校验 checkpoint 失败：{_error_text(exc)}", ""
+    if not info or info.get("is_dir"):
+        return False, f"训练目录中不存在 checkpoint：{safe}（请先用 list_checkpoints 确认现有文件名，或省略 checkpoint 由平台按已评估记录选优）", ""
+    return True, "", safe
+
+
 def _executor_training_status_tool(db: Session, goal: Goal, exp: Experiment, settings=None, *,
                                    log_lines: int = 30) -> tuple[bool, str, str]:
     st = _supervision_status(db, exp, goal, settings)
@@ -5263,8 +5300,21 @@ def _supervision_decision(name: str, args: dict) -> tuple[bool, str, dict | None
     args = args if isinstance(args, dict) else {}
     if name == "finish_experiment":
         note = str(args.get("note") or "").strip()[:600]
-        text = "已确认实验可以收口，由平台按已采集指标与评估记录判定结果" + (f"（说明：{note}）" if note else "")
-        return True, text, {"decision": "finish", "note": note}
+        checkpoint = str(args.get("checkpoint") or "").strip()[:200]
+        report = str(args.get("report") or "").strip()[:3000]
+        lesson = str(args.get("lesson") or "").strip()[:200]
+        next_step = str(args.get("next_step") or "").strip()[:300]
+        impl = str(args.get("implementation_summary") or "").strip()[:3000]
+        text = "已确认实验可以收口，由平台按已采集指标与评估记录判定结果"
+        if checkpoint:
+            text += f"（采用 checkpoint {checkpoint}）"
+        if note:
+            text += f"（说明：{note}）"
+        return True, text, {
+            "decision": "finish", "note": note, "checkpoint": checkpoint,
+            "report": report, "lesson": lesson, "next_step": next_step,
+            "implementation_summary": impl,
+        }
     reason = str(args.get("reason") or "").strip()[:600]
     if not reason:
         return False, "abort_experiment 需要 reason：请写明放弃并终止实验的具体依据", None
@@ -5399,12 +5449,18 @@ SUPERVISION_RULE = """执行者 Agent 监督模式（本实验 execution_mode=ex
   训练进程退出（或连续两次轮询未发现进程）时平台会发来提醒，由你检查状态、评估 checkpoint 并决定收口。
 - 可用工具（仅在训练/评估阶段提供）：get_training_status（查进程/进度/日志末尾/指标/已评估 checkpoint）、
   list_checkpoints（列 checkpoint 与已评估指标）、run_eval(checkpoint, split=dev|test)（对指定 checkpoint 评估）、
-  finish_experiment（收口，按平台已采集指标与评估记录判定结果并通知协调者）、abort_experiment（明确异常时终止并放弃）。
+  finish_experiment（收口，按平台已采集指标与评估记录判定结果、选定最佳 checkpoint 并通知协调者）、
+  abort_experiment（明确异常时终止并放弃）。
+- 评估与 checkpoint 由你决定：平台不会自动扫描评估全部 checkpoint（仅在训练进行时持续采集日志/指标作为事实源）。
+  可用 list_checkpoints 了解已保存的 checkpoint（通常为 step 间隔保存的多个），用 run_eval 挑选评估最相关的
+  1~3 个（优先最新的若干与训练早期作对照；dev 指标用于选优，需测试集评估且已同步到测试环境时可 split=test）。
+  finish_experiment 时用 checkpoint 指定你选定采用的 checkpoint 文件名（应已评估；未指定或缺省时平台按已评估记录选优）。
+- 收口回报由你写：finish_experiment 时用 report / lesson / next_step（可选 implementation_summary）写出实验回报与经验
+  （只引用真实数据；失败时写明失败原因），平台校验后写入实验报告与知识库，不再另调平台报告 Agent。
 - 训练进行中：可以调用 get_training_status 查看状态；健康训练无需频繁查询，也不要长时间阻塞或空转。
   若出现明确异常（反复崩溃、报错无法继续、明显发散）才考虑 abort_experiment 并写明依据；
-  收到「训练进程已退出」提醒后：先用 get_training_status 看退出码与指标；有 checkpoint 时按需评估最相关的
-  1~3 个（dev；需要测试集评估且已同步到测试环境时可 split=test），再 finish_experiment 收口；训练失败时也可直接
-  finish_experiment 说明失败原因；实验已终止则不要再提交/收口。
+  收到「训练进程已退出」提醒后：先用 get_training_status 看退出码与指标；有 checkpoint 时按需评估后再
+  finish_experiment 收口；训练失败时也可直接 finish_experiment 说明失败原因；实验已终止则不要再提交/收口。
 - 不要修改训练代码或重新创建 run.sh 来「重跑」；重启训练不属于本阶段。不要修改训练工程、测试集与指标脚本。
 - 协调者/用户仍可给你发消息（平台纠偏），请核对当前状态后处理。"""
 
@@ -7238,8 +7294,18 @@ def experiment_workspace_agent(
                                         "请直接总结结束，不要再调用收口工具"
                                     ), ""
                                 else:
-                                    decision = dict(payload)
-                                    decided = True
+                                    _cp_name = str(payload.get("checkpoint") or "").strip()
+                                    if _cp_name:
+                                        _cp_ok, _cp_msg, _cp_safe = _executor_check_checkpoint(db, goal, exp, settings, _cp_name)
+                                        if not _cp_ok:
+                                            ok, note, body = False, _cp_msg, ""
+                                        else:
+                                            payload["checkpoint"] = _cp_safe
+                                            decision = dict(payload)
+                                            decided = True
+                                    else:
+                                        decision = dict(payload)
+                                        decided = True
                             else:
                                 decision = dict(payload)
                                 decided = True
@@ -7490,6 +7556,12 @@ def experiment_workspace_agent(
             "note": str(decision.get("note") or ""),
             "reason": reason_out,
         }
+        if supervise_active and decision_out == "finish":
+            result["checkpoint"] = str(decision.get("checkpoint") or "")
+            result["report"] = str(decision.get("report") or "")
+            result["lesson"] = str(decision.get("lesson") or "")
+            result["next_step"] = str(decision.get("next_step") or "")
+            result["implementation_summary"] = str(decision.get("implementation_summary") or "")
         if stopped:
             result["stopped"] = True
             result.update({

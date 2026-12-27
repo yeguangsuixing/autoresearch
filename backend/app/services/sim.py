@@ -952,9 +952,27 @@ def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: l
     return True
 
 
+def _validated_executor_report(payload: dict | None) -> dict | None:
+    """校验执行者监督模式写出的实验回报（report / lesson / next_step / implementation_summary）。
+
+    只保留非空字段并截断长度；report 与 lesson 都为空返回 None（调用方回退平台默认回报）。
+    """
+    if not isinstance(payload, dict):
+        return None
+    report = str(payload.get("report") or "").strip()[:3000]
+    lesson = str(payload.get("lesson") or "").strip()[:200]
+    if not report and not lesson:
+        return None
+    out = {"report": report, "lesson": lesson, "next_step": str(payload.get("next_step") or "").strip()[:300]}
+    summary = str(payload.get("implementation_summary") or "").strip()
+    if summary:
+        out["implementation_summary"] = summary[:3000]
+    return out
+
+
 def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment] | None = None, hist_count: int | None = None,
                       *, settings=None, transport=None, metrics=None, test_metrics=None, real: bool = False,
-                      note: str | None = None) -> None:
+                      note: str | None = None, executor_report: dict | None = None) -> None:
     """完成一次实验（模拟或真实模式）。
 
     - 模拟模式（real=False，默认）：指标由确定性模拟公式生成，行为与旧版完全一致（唤醒 / 识别项目按新指标生成
@@ -962,6 +980,8 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     - 真实模式（real=True）：``metrics`` 为远端采集到的真实项目指标（长度与项目指标数一致，None 表示失败），
       ``test_metrics`` 为按测试集采集的指标（{测试集名: {指标键: 值}}），``note`` 可传入真实失败原因；
       Checkpoint 仅在远端 best.pt 真实存在时创建。
+    - ``executor_report``：执行者监督模式写出的实验回报（report/lesson/next_step），平台校验后落库为实验回报；
+      未提供或校验不通过时回退平台默认的报告 Agent。
     """
     project = goal.project
     a = project.domain
@@ -1069,9 +1089,25 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     if real and exp.remote_finished_at is None:
         exp.remote_finished_at = exp.finished_at
     exp.refs_list = compute_refs(goal, exp, exps)
-    # 执行者 Agent（真实模型）在实验结束后写回报与经验；调用失败时记录错误（不降级为确定性模板经验）
+    # 执行者 Agent（真实模型）在实验结束后写回报与经验；调用失败时记录错误（不降级为确定性模板经验）。
+    # 执行者监督模式（executor_report）：执行者在 finish_experiment 中已写出回报，平台校验后直接落库，
+    # 不再额外调用平台报告 Agent；校验不通过时回退默认报告 Agent。
     report, report_run = None, None
-    if settings is not None:
+    validated_report = _validated_executor_report(executor_report)
+    if validated_report is not None:
+        from app.models import AgentRun
+
+        session.flush() if exp.id is None else None
+        report = validated_report
+        report_run = AgentRun(
+            firm_id=goal.firm_id, goal_id=goal.id, user_id=project.owner_id, kind="experiment",
+            provider="executor", base_url="", model="执行者 Agent 监督", status="ok",
+            prompt="", response=validated_report.get("report") or validated_report.get("lesson") or "",
+            result={"serial": exp.serial, "status": status, "source": "executor", **validated_report},
+            error="", latency_ms=0, created_at=utcnow(),
+        )
+        session.add(report_run)
+    elif settings is not None:
         from app.services.agent import experiment_agent_report
 
         report, report_run = experiment_agent_report(
@@ -1096,6 +1132,9 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
     if report and report.get("lesson"):
         lesson_txt = report["lesson"]
+    elif validated_report is not None and not validated_report.get("lesson"):
+        # 执行者监督回报未给出 lesson：如实记录结果摘要（不再额外调用报告 Agent）
+        lesson_txt = exp.note or lesson_txt
     elif report_error and report_run is not None:
         # 不再退回模板经验：知识库条目如实写明模型回报失败及原因
         lesson_txt = f"执行者 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"

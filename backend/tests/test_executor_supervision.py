@@ -17,7 +17,9 @@ import pytest
 from sqlalchemy import select
 
 from app.db.base import utcnow
-from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, TrainingEnv
+from app.models import (
+    AgentRun, Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession, Goal, KnowledgeEntry, TrainingEnv,
+)
 from app.providers.llm import LLMClient
 from app.services import agent as agent_svc
 from app.services import executor_supervisor, experiment_trace, remote_exec, remote_ssh, sim
@@ -495,3 +497,251 @@ def test_supervisor_wait_wakes_on_user_message(client, h_admin1, app, fake_remot
     with app.state.session_factory() as db:
         exp = db.get(Experiment, exp_id)
         assert exp.state == "running"
+
+
+# ---------------------------------------------------------------- 8) 执行者监督模式：平台不自动扫描评估 checkpoint
+def test_executor_mode_poll_skips_auto_checkpoint_eval(client, h_admin1, app, fake_remote, monkeypatch):
+    goal_id, exp_id, remote_dir = _create_exp(app, client, h_admin1, name="评估控制项目")
+    fake_remote.poll_line = "exit=missing\npid=4321\nalive=1\nlogsize=0\nmetrics=0\neval=1\n"
+    calls: list[str] = []
+    monkeypatch.setattr(
+        remote_exec, "_sync_checkpoints",
+        lambda *a, **k: calls.append("sync") or False,
+    )
+    remote_exec.reset_poll_state()
+    remote_exec._ckpt_scan_at.clear()
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        exp = db.get(Experiment, exp_id)
+        env = db.get(TrainingEnv, exp.env_id)
+        remote_exec.poll_goal(db, app.state.settings, goal, [exp], goal.project, env, transport=None)
+        db.commit()
+        assert calls == [], "executor 模式平台不应自动评估 checkpoint"
+
+    # 平台托管模式保持原有自动评估行为
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.execution_mode = "platform"
+        db.commit()
+    remote_exec.reset_poll_state()
+    remote_exec._ckpt_scan_at.clear()
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        exp = db.get(Experiment, exp_id)
+        env = db.get(TrainingEnv, exp.env_id)
+        remote_exec.poll_goal(db, app.state.settings, goal, [exp], goal.project, env, transport=None)
+        db.commit()
+        assert len(calls) == 1
+
+
+# ---------------------------------------------------------------- 9) 执行者选定 checkpoint + 写回报，平台校验并落库
+def test_finalize_uses_executor_checkpoint_and_report(client, h_admin1, app, fake_remote, monkeypatch):
+    configure_agent(client, h_admin1, context_tokens=32000)
+    project = create_project(client, h_admin1, name="执行者选优项目")
+    env = _bind_env(client, h_admin1, project["id"])
+    goal_dto = _create_goal(client, h_admin1, project["id"], name="执行者选优目标", execution_mode="executor")
+    remote_dir = f"/data/orbit/p{project['id']}/g{goal_dto['id']}/exp-000001"
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        names = sim.metric_names(goal)
+        latest = {name: 90.0 + i for i, name in enumerate(names)}
+        goal.state = "研究中"
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="任务书", state="running",
+            env_id=env["id"], remote_dir=remote_dir, workspace=remote_dir,
+            launch_state="submitted", execution_mode="executor",
+            remote_status="exited", remote_exit=0, remote_started_at=utcnow(),
+            remote_metrics={
+                "latest": latest,
+                "points": [{"name": names[0], "value": latest[names[0]], "epoch": 2, "total_epochs": 2}],
+                "progress": {"unit": "epoch", "value": 2, "total": 2, "percent": 100},
+            },
+            remote_log="epoch 2 done\n",
+        )
+        db.add(exp)
+        db.commit()
+        goal_id, exp_id = goal.id, exp.id
+    fake_remote.files[f"{remote_dir}/epoch-1.pt"] = b"c1"
+    fake_remote.files[f"{remote_dir}/epoch-2.pt"] = b"c2"
+    fake_remote.poll_line = "exit=0\npid=4321\nalive=0\nlogsize=12\nmetrics=1\neval=1\n"
+
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        names = sim.metric_names(goal)
+        # 预先评估一个指标更高的 checkpoint epoch-1.pt（平台选优会选它）
+        db.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp_id, path=f"{remote_dir}/epoch-1.pt",
+            size_mb=0.1, protected=False, epoch=1, loss=0.9,
+            metrics={n: 99.0 - i for i, n in enumerate(names)}, role="other", evaluated_at=utcnow(),
+        ))
+        db.commit()
+    monkeypatch.setattr(remote_exec, "_training_checkpoint_meta", lambda target, d: {})
+    eval_names: list[str] = []
+
+    def fake_eval(target, env_, d, name):
+        eval_names.append(name)
+        with app.state.session_factory() as db:
+            g = db.get(Goal, goal_id)
+            ns = sim.metric_names(g)
+        return ({n: 95.0 - i for i, n in enumerate(ns)}, 2, 0.5, None, True)
+
+    monkeypatch.setattr(remote_exec, "_eval_checkpoint", fake_eval)
+    sync_calls: list[str] = []
+    monkeypatch.setattr(remote_exec, "_sync_checkpoints", lambda *a, **k: sync_calls.append("sync") or False)
+
+    def forbid_report(*a, **k):
+        raise AssertionError("执行者已写回报，不应再调用平台报告 Agent")
+
+    monkeypatch.setattr(agent_svc, "experiment_agent_report", forbid_report)
+    result = {
+        "decision": "finish",
+        "checkpoint": "epoch-2.pt",
+        "note": "采用 epoch-2.pt",
+        "report": "假设成立：epoch-2 指标 95.0，略低于 epoch-1 的 99.0，但泛化更稳。",
+        "lesson": "较晚 checkpoint 泛化更稳",
+        "next_step": "基于 epoch-2 调整学习率再做一轮",
+        "implementation_summary": "按计划完成改动，未偏离。",
+    }
+    executor_supervisor._finalize_fallback(app.state.session_factory, exp_id, app.state.settings, None, result)
+
+    assert eval_names == ["epoch-2.pt"], "未评估的执行者指定 checkpoint 应由平台补评落库"
+    assert sync_calls == [], "执行者已指定 checkpoint 时平台不应自动扫描其它 checkpoint"
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "completed" and exp.metrics and exp.metrics[0] == 95.0
+        assert "执行者监督备注" in (exp.note or "") and "epoch-2.pt" in (exp.note or "")
+        sup = (exp.remote_metrics or {}).get("supervision") or {}
+        assert sup.get("checkpoint") == "epoch-2.pt"
+        assert sup.get("chosen_by_executor") is True and sup.get("report_by_executor") is True
+        rows = {r.path.rsplit("/", 1)[-1]: r for r in db.scalars(
+            select(Checkpoint).where(Checkpoint.experiment_id == exp_id)
+        ).all()}
+        assert rows["epoch-2.pt"].role == "metric_best" and rows["epoch-2.pt"].protected
+        assert rows["epoch-1.pt"].role == "other"
+        runs = db.scalars(select(AgentRun).where(
+            AgentRun.goal_id == goal_id, AgentRun.kind == "experiment", AgentRun.status == "ok",
+        )).all()
+        assert len(runs) == 1
+        res = runs[0].result or {}
+        assert res.get("source") == "executor" and res.get("report") == result["report"]
+        assert res.get("lesson") == result["lesson"] and res.get("next_step") == result["next_step"]
+        assert res.get("implementation_summary") == result["implementation_summary"]
+        k = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.experiment_id == exp_id)).all()
+        assert len(k) == 1 and k[0].content == result["lesson"]
+        # 报告抽屉读取的 latest_experiment_report 也能拿到执行者回报
+        from app.services.agent import latest_experiment_report
+
+        latest = latest_experiment_report(db, goal_id, exp.serial)
+        assert latest and latest["report"] == result["report"]
+        assert latest["implementation_summary"] == result["implementation_summary"]
+
+
+# ---------------------------------------------------------------- 10) finish 工具校验 checkpoint / 接受回报字段
+def test_finish_tool_validates_checkpoint_and_accepts_report(client, h_admin1, app, fake_remote, monkeypatch):
+    goal_id, exp_id, remote_dir = _create_exp(app, client, h_admin1, name="收口参数校验项目")
+    fake_remote.files[f"{remote_dir}/epoch-2.pt"] = b"ckpt"
+    fake_remote.poll_line = "exit=0\npid=4321\nalive=0\nlogsize=12\nmetrics=1\neval=1\n"
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.remote_exit = 0
+        exp.remote_status = "exited"
+        db.commit()
+
+    def handler(idx, messages):
+        if idx == 0:
+            yield _done("", tool_calls=[_tc("f1", "finish_experiment", {
+                "checkpoint": "epoch-99.pt", "report": "回报正文", "lesson": "经验",
+            })])
+            return
+        if idx == 1:
+            yield _done("", tool_calls=[_tc("f2", "finish_experiment", {
+                "checkpoint": "epoch-2.pt",
+                "note": "采用 epoch-2",
+                "report": "回报正文：指标 94.0，结论成立。",
+                "lesson": "晚一点保存的 checkpoint 泛化更好",
+                "next_step": "继续调参",
+                "implementation_summary": "按计划完成",
+            })])
+            return
+        yield _done("不应再请求")
+
+    _fake_stream(monkeypatch, handler)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, goal_id)
+            exp = db.get(Experiment, exp_id)
+            result, run = experiment_supervisor_agent(
+                db, goal, exp, settings=app.state.settings, transport=None, resume=False,
+            )
+            db.commit()
+    finally:
+        app.state.settings.llm_agents_enabled = False
+    assert result is not None and result["decision"] == "finish"
+    assert result["checkpoint"] == "epoch-2.pt"
+    assert result["report"].startswith("回报正文") and result["lesson"] and result["next_step"]
+    events = _events(app, exp_id)
+    finish_results = [
+        e for e in events
+        if e.type == "tool_result" and e.data.get("name") == "finish_experiment"
+    ]
+    assert len(finish_results) == 2
+    assert finish_results[0].data.get("ok") is False and "不存在 checkpoint" in finish_results[0].data.get("output", "")
+    assert finish_results[1].data.get("ok") is True
+
+
+# ---------------------------------------------------------------- 11) abort_experiment：终止远端并按失败收口
+def test_abort_experiment_kills_remote_and_finalizes_failure(client, h_admin1, app, fake_remote, monkeypatch):
+    goal_id, exp_id, remote_dir = _create_exp(app, client, h_admin1, name="监督放弃项目")
+    monkeypatch.setattr(agent_svc, "experiment_agent_report", lambda *a, **k: (None, None))
+    executor_supervisor._finalize_fallback(
+        app.state.session_factory, exp_id, app.state.settings, None,
+        {"decision": "abort", "reason": "loss NaN 无法收敛"},
+    )
+    kill_cmds = [cmd for kind, cmd in fake_remote.calls if kind == "run" and "orbit.cancelled" in str(cmd)]
+    assert kill_cmds, "abort 应先终止远端训练进程"
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "completed" and exp.result == "失败"
+        assert exp.metrics is None and exp.test_metrics is None
+        assert "执行者监督决定终止并放弃" in (exp.note or "") and "loss NaN" in (exp.note or "")
+        assert exp.remote_status == "cancelled"
+
+
+# ---------------------------------------------------------------- 12) 执行者未评估任何 checkpoint：平台兜底扫描
+def test_finalize_platform_fallback_when_executor_evaluated_nothing(client, h_admin1, app, fake_remote, monkeypatch):
+    configure_agent(client, h_admin1, context_tokens=32000)
+    project = create_project(client, h_admin1, name="执行者未评估项目")
+    env = _bind_env(client, h_admin1, project["id"])
+    goal_dto = _create_goal(client, h_admin1, project["id"], name="执行者未评估目标", execution_mode="executor")
+    remote_dir = f"/data/orbit/p{project['id']}/g{goal_dto['id']}/exp-000001"
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_dto["id"])
+        names = sim.metric_names(goal)
+        latest = {name: 91.0 + i for i, name in enumerate(names)}
+        goal.state = "研究中"
+        exp = Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=1, kind=0, slot=1, device="CPU",
+            dataset={}, tests=[], prompt_snapshot="任务书", state="running",
+            env_id=env["id"], remote_dir=remote_dir, workspace=remote_dir,
+            launch_state="submitted", execution_mode="executor",
+            remote_status="exited", remote_exit=0, remote_started_at=utcnow(),
+            remote_metrics={"latest": latest},
+            remote_log="done\n",
+        )
+        db.add(exp)
+        db.commit()
+        goal_id, exp_id = goal.id, exp.id
+    fake_remote.poll_line = "exit=0\npid=4321\nalive=0\nlogsize=5\nmetrics=1\neval=1\n"
+    sync_calls: list[str] = []
+    monkeypatch.setattr(remote_exec, "_sync_checkpoints", lambda *a, **k: sync_calls.append("sync") or False)
+    monkeypatch.setattr(agent_svc, "experiment_agent_report", lambda *a, **k: (None, None))
+    result = {"decision": "finish", "note": "", "report": "", "lesson": ""}
+    executor_supervisor._finalize_fallback(app.state.session_factory, exp_id, app.state.settings, None, result)
+    assert sync_calls, "执行者未评估且未指定 checkpoint 时应由平台兜底扫描评估"
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "completed" and exp.metrics and exp.metrics[0] == 91.0
+        sup = (exp.remote_metrics or {}).get("supervision") or {}
+        assert sup.get("chosen_by_executor") is False and sup.get("report_by_executor") is False
