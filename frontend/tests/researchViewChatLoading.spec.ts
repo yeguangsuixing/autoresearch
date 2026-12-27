@@ -131,7 +131,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   route.params.id = '4'
   setActivePinia(createPinia())
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  // 对话面板的 5s 静默刷新由 usePolling（setTimeout 链）驱动
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
 })
 
 afterEach(() => {

@@ -155,12 +155,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { GoalDetail, Subagent, SubagentListResult } from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
+import { useLatestRequest } from '../utils/useLatestRequest'
+import { usePolling } from '../utils/usePolling'
 import {
   isSubagentActive,
   sortSubagents,
@@ -383,10 +385,18 @@ const SUBAGENT_LIST_POLL_MS = 5000
 const subagentList = ref<Subagent[]>([])
 const subagentListLoading = ref(false)
 const subagentListError = ref('')
-let subagentListTimer: number | undefined
-let subagentListSeq = 0
-let subagentListInFlightGid = 0
-let subagentListUnmounted = false
+/** 子 Agent 列表请求：同目标在飞时跳过；切换目标/卸载时取消并丢弃过期响应 */
+const subagentListReq = useLatestRequest<{ res: SubagentListResult }>({
+  inFlightKey: () => {
+    const g = props.goal
+    return g && g.mine ? String(g.id) : null
+  },
+})
+/** 存在运行中子 Agent 时每 5 秒轮询（immediate=false：加载完成后由 sync 启动，首次触发在 5 秒后） */
+const subagentListPoll = usePolling(() => loadSubagentList(true), {
+  interval: SUBAGENT_LIST_POLL_MS,
+  immediate: false,
+})
 
 const subagentListRunningCount = computed(() => subagentList.value.filter((s) => String(s.status || '').trim() === 'running').length)
 const subagentListSummary = computed(() => `运行中 ${subagentListRunningCount.value} · 最近 ${subagentList.value.length} 个`)
@@ -396,34 +406,22 @@ function subagentListTime(s: Subagent): string {
   return t ? `最近 ${t}` : ''
 }
 
-function stopSubagentListTimer() {
-  if (subagentListTimer !== undefined) {
-    window.clearTimeout(subagentListTimer)
-    subagentListTimer = undefined
+/** 按当前列表同步轮询状态：有活跃项则重新按 5 秒计时，否则停止 */
+function syncSubagentListPoll() {
+  const g = props.goal
+  if (!g || !g.mine || !subagentList.value.some((s) => isSubagentActive(s))) {
+    subagentListPoll.stop()
+    return
   }
+  subagentListPoll.restart()
 }
 
 function resetSubagentListState() {
-  stopSubagentListTimer()
-  subagentListSeq += 1
-  subagentListInFlightGid = 0
+  subagentListPoll.stop()
+  subagentListReq.cancel()
   subagentList.value = []
   subagentListLoading.value = false
   subagentListError.value = ''
-}
-
-function scheduleSubagentListPoll() {
-  stopSubagentListTimer()
-  if (subagentListUnmounted) return
-  const g = props.goal
-  if (!g || !g.mine) return
-  if (!subagentList.value.some((s) => isSubagentActive(s))) return
-  const gid = g.id
-  subagentListTimer = window.setTimeout(() => {
-    subagentListTimer = undefined
-    if (subagentListUnmounted || props.goal?.id !== gid || !props.goal.mine) return
-    void loadSubagentList(true)
-  }, SUBAGENT_LIST_POLL_MS)
 }
 
 async function loadSubagentList(silent = false) {
@@ -431,26 +429,33 @@ async function loadSubagentList(silent = false) {
   if (!g || !g.mine || !g.id) return
   const gid = g.id
   if (Number(route.params.id) !== gid) return
-  if (subagentListInFlightGid === gid) return
-  const seq = ++subagentListSeq
-  subagentListInFlightGid = gid
-  if (!silent || !subagentList.value.length) subagentListLoading.value = true
+  const showLoading = !silent || !subagentList.value.length
   try {
-    const res = await api.get<SubagentListResult>(`/goals/${gid}/subagents?limit=${SUBAGENT_LIST_LIMIT}`)
-    if (seq !== subagentListSeq || props.goal?.id !== gid || !props.goal.mine) return
-    const raw = Array.isArray(res?.items) ? res.items : []
+    const out = await subagentListReq.run(async () => {
+      if (showLoading) subagentListLoading.value = true
+      const res = await api.get<SubagentListResult>(`/goals/${gid}/subagents?limit=${SUBAGENT_LIST_LIMIT}`)
+      return { res }
+    })
+    // null = 同目标已有请求在飞被跳过 / 已被取消或被新请求取代：不触碰状态，交由在飞请求或 reset 收尾
+    if (!out) return
+    if (props.goal?.id !== gid || !props.goal.mine) {
+      subagentListLoading.value = false
+      return
+    }
+    const raw = Array.isArray(out.res?.items) ? out.res.items : []
     subagentList.value = sortSubagents(raw as Subagent[])
     subagentListError.value = ''
+    subagentListLoading.value = false
+    syncSubagentListPoll()
   } catch (e) {
-    if (seq !== subagentListSeq || props.goal?.id !== gid) return
+    if (props.goal?.id !== gid) {
+      subagentListLoading.value = false
+      return
+    }
     // 保留上次已有列表，仅展示错误条
     subagentListError.value = errText(e)
-  } finally {
-    if (subagentListInFlightGid === gid) subagentListInFlightGid = 0
-    if (seq === subagentListSeq) {
-      subagentListLoading.value = false
-      if (props.goal?.id === gid && props.goal.mine) scheduleSubagentListPoll()
-    }
+    subagentListLoading.value = false
+    syncSubagentListPoll()
   }
 }
 
@@ -460,14 +465,9 @@ const canArchive = computed(() => {
 })
 
 // 首次挂载（含切换目标后重新挂载）由面板自行拉取当前目标的子 Agent 列表
+// 卸载时 usePolling / useLatestRequest 随组件作用域自动 stop / cancel
 onMounted(() => {
   if (props.goal?.mine) void loadSubagentList()
-})
-
-onBeforeUnmount(() => {
-  subagentListUnmounted = true
-  stopSubagentListTimer()
-  subagentListSeq += 1
 })
 
 defineExpose({

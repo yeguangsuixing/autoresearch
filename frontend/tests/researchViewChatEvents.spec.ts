@@ -131,7 +131,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   route.params.id = '4'
   setActivePinia(createPinia())
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  // 对话面板的 1.5s / 5s 周期刷新由 usePolling（setTimeout 链）驱动
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
   vi.mocked(steerCoordinatorMessage).mockResolvedValue({ ok: true, steered: true, active: true, message_id: 21, session_id: 1, queued: true })
 })
 
