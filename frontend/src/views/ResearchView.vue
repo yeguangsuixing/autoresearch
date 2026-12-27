@@ -116,7 +116,7 @@
 
     <GoalConditionOverview :goal="goal" :condition-rows="conditionRows" :has-best="hasBest" :metric-defs="metricDefs" />
 
-    <GoalPlanCard :latest-plan="latestPlan" />
+    <GoalPlanCard :latest-plan="latestPlan" :goal-id="goal?.id ?? null" />
 
     <GoalHypothesesCard ref="hypothesesCardRef" :goal="goal" :metric-defs="metricDefs" @open-report="openReportBySerial" />
 

@@ -298,3 +298,107 @@ def test_thinking_compat_entries_delegate_to_central_helpers():
     expected = disable_thinking_body(source)
     assert llm_config._disable_thinking_body(source) == expected
     assert agent_svc._disable_thinking_body(source) == expected
+
+
+# ---------------------------------------------------------------- HTTP 连接复用
+def test_llm_client_reuses_single_httpx_client_across_chat_and_stream(monkeypatch):
+    """同一 LLMClient 多次 chat()（含 chat_stream）复用一个底层 httpx.Client，close 不被调用。"""
+    from app.providers import llm as llm_module
+
+    created: list[httpx.Client] = []
+    closed: list[httpx.Client] = []
+    real_init = httpx.Client.__init__
+    real_client_cls = llm_module.httpx.Client
+
+    class TrackingClient(real_client_cls):
+        def __init__(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            created.append(self)
+
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    monkeypatch.setattr(llm_module.httpx, "Client", TrackingClient)
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        body = json.loads(request.content or b"{}")
+        if body.get("stream"):
+            return sse_response(text_chunk("你好"), stop_chunk())
+        return httpx.Response(200, json=chat_body("ok"))
+
+    transport = httpx.MockTransport(handler)
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=0, transport=transport)
+    messages = [{"role": "user", "content": "hi"}]
+    first = client.chat(messages)
+    streamed = list(client.chat_stream(messages))
+    second = client.chat(messages)
+    underlying = client._get_client()
+
+    assert first["content"] == "ok"
+    assert streamed[-1][0] == "done" and streamed[-1][1]["content"] == "你好"
+    assert second["content"] == "ok"
+    assert len(calls) == 3
+    # 只创建一个底层 httpx.Client，三次请求（非流式 + 流式 + 非流式）共用它
+    assert len(created) == 1
+    assert underlying is created[0]
+    assert closed == []
+    # 超时集中在复用的 client 上：read=timeout，connect=min(timeout, 10)
+    assert underlying.timeout.read == 45.0
+    assert underlying.timeout.connect == 10.0
+    # 显式 close() 后连接关闭，且再次请求会自动重建（不返回已关闭的 client）
+    client.close()
+    assert closed == [underlying]
+    assert underlying.is_closed
+    assert client._client is None
+    assert client.chat(messages)["content"] == "ok"
+    assert len(created) == 2 and client._get_client() is created[1]
+    client.close()
+    client.close()  # 可重复调用
+    assert closed == [underlying, created[1]]
+
+
+def test_llm_client_default_uses_process_shared_http_client_pool(monkeypatch):
+    """未注入 transport 时走进程级共享池：不同 LLMClient 实例复用同一个 httpx.Client。"""
+    from app.providers import llm as llm_module
+
+    pool = llm_module._SHARED_HTTP_CLIENTS
+    pool.clear()
+    real_client = llm_module.httpx.Client
+    built: list[httpx.Client] = []
+
+    def fake_client(*args, **kwargs):
+        obj = real_client(*args, **kwargs)
+        built.append(obj)
+        return obj
+
+    try:
+        monkeypatch.setattr(llm_module.httpx, "Client", fake_client)
+        first = LLMClient("https://x.example/v1", "k", "m", timeout=45.0, max_retries=0)
+        second = LLMClient("https://x.example/v1", "k2", "m2", timeout=45.0, max_retries=0)
+        shared_first = first._get_client()
+        shared_second = second._get_client()
+        assert shared_first is shared_second
+        assert built == [shared_first]
+        # 不同 timeout 配置不共用（连接池超时参数不同）
+        other = LLMClient("https://x.example/v1", "k", "m", timeout=12.0, max_retries=0)
+        other_client = other._get_client()
+        assert other_client is not shared_first
+        assert other.timeout == 12.0 and other_client.timeout.connect == 10.0
+        # 实例 close() 不关闭共享池里的客户端（后续请求继续复用）
+        first.close()
+        assert not shared_first.is_closed
+        assert second._get_client() is shared_first
+        assert len(pool) == 2
+        # 池清空（如服务 shutdown）后，旧 LLMClient 再次请求自动重建客户端
+        llm_module.close_shared_http_clients()
+        assert len(pool) == 0 and shared_first.is_closed and other_client.is_closed
+        rebuilt = other._get_client()
+        assert rebuilt is not shared_first and rebuilt is not other_client and not rebuilt.is_closed
+        assert rebuilt is not shared_first and not rebuilt.is_closed
+        assert len(pool) == 1
+    finally:
+        pool.clear()
