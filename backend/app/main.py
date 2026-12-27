@@ -385,6 +385,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 runner.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await runner
+            # 调度停止后再关闭进程级共享的 LLM HTTP 连接池（keep-alive 复用），避免退出时残留连接
+            try:
+                from app.providers.llm import close_shared_http_clients
+
+                close_shared_http_clients()
+            except Exception:  # noqa: BLE001 清理失败不能阻止服务关闭
+                log.exception("close shared llm http clients failed")
 
     app = FastAPI(title="Orbit API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
