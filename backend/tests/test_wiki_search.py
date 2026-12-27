@@ -33,7 +33,7 @@ def test_load_docs_returns_all_wiki_docs():
     docs = wiki.load_docs()
     assert len(docs) >= 5
     ids = {d["id"] for d in docs}
-    assert {"overview", "webhook", "notifications-api", "database", "upgrade"} <= ids
+    assert {"overview", "webhook", "notifications-api", "evolution", "database", "upgrade"} <= ids
     for doc in docs:
         for key in ("id", "title", "section", "text", "headings"):
             assert key in doc
@@ -60,7 +60,7 @@ def test_sections_lists_all_sections():
     sections = wiki.sections()
     ids = [s["id"] for s in sections]
     assert ids[:2] == ["overview", "webhook"]
-    assert {"overview", "webhook", "notifications-api", "database", "upgrade"} <= set(ids)
+    assert {"overview", "webhook", "notifications-api", "evolution", "database", "upgrade"} <= set(ids)
     for section in sections:
         assert section["doc_count"] >= 1 and section["title"]
 

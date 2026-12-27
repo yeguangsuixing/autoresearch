@@ -3,11 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
+const { pushSpy } = vi.hoisted(() => ({ pushSpy: vi.fn() }))
+
 vi.mock('vue-router', () => ({
+  routerKey: Symbol.for('router'),
   useRoute: () => ({ path: '/evolution', params: {}, meta: {} }),
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: pushSpy }),
 }))
 
+import { routerKey } from 'vue-router'
 import { api } from '../src/api/client'
 import EvolutionView from '../src/views/EvolutionView.vue'
 
@@ -118,5 +122,32 @@ describe('EvolutionView', () => {
     const wrapper = mount(EvolutionView)
     await flushPromises()
     expect(wrapper.find('[data-testid="evolution-error"]').text()).toContain('质量信号')
+  })
+
+  it('shows a Chinese label for the proposal source while keeping the raw value', async () => {
+    mockGet()
+    const wrapper = mount(EvolutionView)
+    await flushPromises()
+    const heuristic = wrapper.find('[data-testid="proposal-1"] [data-testid="proposal-source"]').text()
+    expect(heuristic).toContain('规则启发式')
+    expect(heuristic).toContain('heuristic')
+    const llm = wrapper.find('[data-testid="proposal-2"] [data-testid="proposal-source"]').text()
+    expect(llm).toContain('大模型生成')
+    expect(llm).toContain('llm')
+    const manual = wrapper.find('[data-testid="proposal-3"] [data-testid="proposal-source"]').text()
+    expect(manual).toContain('人工提交')
+    expect(manual).toContain('manual')
+  })
+
+  it('navigates to the evolution wiki section from the guide button', async () => {
+    mockGet()
+    pushSpy.mockClear()
+    const wrapper = mount(EvolutionView, {
+      global: { provide: { [routerKey]: {} } },
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="evolution-guide"]').trigger('click')
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+    expect(pushSpy).toHaveBeenCalledWith('/wiki#evolution')
   })
 })

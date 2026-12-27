@@ -6,6 +6,7 @@
         <p class="muted">
           把 Orbit 的通知接到你的 IM、工单系统或自动化平台。站内铃铛始终可用，Webhook 是可选的外发通道。
           页面末尾还包含数据库（PostgreSQL）的切换、迁移与回退说明，以及从旧版本升级到当前 main 的环境升级指南。
+          本页也说明自进化提案机制：质量信号如何变成提示词 / 工具 / 工作流 / 代码补丁提案，以及离线回放、人工审批与隔离验证。
         </p>
       </div>
       <div v-if="showSearch" class="wiki-search-toolbar" data-testid="wiki-search-bar">
@@ -46,6 +47,7 @@
         <a href="#status">状态与测试</a>
         <a href="#troubleshooting">排错</a>
         <a href="#notifications-api">站内通知 API</a>
+        <a href="#evolution">自进化提案</a>
         <a href="#database">数据库（PostgreSQL）</a>
         <a href="#upgrade">环境升级</a>
       </nav>
@@ -421,6 +423,126 @@
         <code>target_type</code>、<code>target_id</code>、<code>link_path</code>、<code>state</code>、
         <code>created_at</code>、<code>read_at</code>。
       </p>
+    </section>
+
+    <section id="evolution" class="panel" data-testid="wiki-evolution">
+      <h2>自进化提案</h2>
+      <p>
+        自进化提案把「质量观测」里记录的问题，变成可以评审、可以回放的改进建议。提案分四层：
+        <code>prompt</code>（提示词优化）、<code>tool</code>（工具候选）、<code>workflow</code>（工作流候选）、
+        <code>code</code>（代码补丁）。新提案一律先进入 <code>draft</code>（待审），由运维管理员人工接受或拒绝，
+        再单独执行「应用」或「应用并验证」。系统只产出提案，不会自动改动线上行为。
+      </p>
+
+      <h4 id="这是什么">这是什么</h4>
+      <p>
+        每条提案是一份「假设 + 建议内容 + 证据」：<code>title</code>（标题）、<code>hypothesis</code>（假设）、
+        <code>patch</code>（建议内容，提示词类为不超过 200 字的中文规则）、<code>evidence</code>（证据 JSON）、
+        <code>eval</code>（回放结果）与 <code>source</code>（来源）。它回答的是「最近哪些地方反复出问题，以及可以怎么改」，
+        而不是直接替你改配置。
+      </p>
+
+      <h4 id="信号从哪里来">信号从哪里来</h4>
+      <p>
+        默认统计最近 <b>168 小时</b>（7 天）的质量信号，可通过 <code>hours</code> 参数调整，范围 1–720 小时。共四类来源：
+      </p>
+      <ul>
+        <li><b>对话轮次失败</b>：协调者对话轮次 <code>ChatTurn</code> 的 <code>status=error</code>。</li>
+        <li><b>用户编辑重发</b>：<code>QualityEvent</code> 中 <code>kind=edit_resend</code> 的记录。</li>
+        <li><b>工具调用失败</b>：<code>ChatTurnEvent</code> 的 <code>tool_call</code> / <code>tool_result</code> 事件里 <code>ok=false</code>。</li>
+        <li><b>派发失败</b>：<code>QualityEvent</code> 中 <code>kind=dispatch_failed</code> 的记录。</li>
+      </ul>
+      <p class="muted wiki-chain">
+        窗口内一条信号都没有时，生成接口返回 <code>422</code> 并提示信号不足，而不是凭空生成提案。
+      </p>
+
+      <h4 id="四层提案-提示词-工具-工作流-代码补丁">四层提案分别做什么</h4>
+      <div class="wiki-cols">
+        <div>
+          <p><b><code>prompt</code> 提示词优化</b>：针对反复失败或被改写重发的问题，产出一条可追加到个人 Agent 系统提示词末尾的补充规则。</p>
+          <p><b><code>tool</code> 工具候选</b>：按失败的工具调用统计，给出值得补充或加固的工具方向。</p>
+        </div>
+        <div>
+          <p><b><code>workflow</code> 工作流候选</b>：按派发失败与对话轮次失败统计，给出流程编排上的改进方向。</p>
+          <p><b><code>code</code> 代码补丁</b>：针对代码缺陷的补丁提案，只能在独立 worktree 里隔离验证，不会自动合并。</p>
+        </div>
+      </div>
+
+      <h4 id="生成提案时会调用大模型吗">生成提案时会调用大模型吗</h4>
+      <p>
+        <b>只有 prompt 层会调用大模型</b>，且使用当前用户自己的 Agent 模型配置与凭据（支持回退模型）。
+        system 提示要求模型输出 JSON <code>{title, hypothesis, patch}</code>，<code>patch</code> 为不超过 200 字的中文规则；
+        调用参数为 <code>temperature=0.2</code>、<code>max_tokens=600</code>。
+        模型未配置、调用失败或返回格式异常时，自动退回规则模板（<code>heuristic</code>），生成不会因此中断。
+      </p>
+      <p>
+        <code>tool</code> / <code>workflow</code> 两层完全由规则统计生成，<b>不调用大模型</b>。
+        <b><code>code</code> 层没有自动生成器</b>：只能通过 <code>POST /quality/proposals</code> 由人工或外部 Agent 提交。
+      </p>
+
+      <h4 id="离线回放评测怎么读">离线回放评测怎么读</h4>
+      <p>
+        回放只针对 <b>prompt 层</b>：取历史真实协调者请求（第一轮、第一次尝试、且 messages 含 system），
+        把补丁拼到 system 末尾，以 <code>temperature=0</code> 重跑，再与原始响应比较。指标只有三个：
+      </p>
+      <ul>
+        <li><code>ok_rate</code>：是否有非空文本或工具调用，占比越高越稳。</li>
+        <li><code>avg_chars</code>：平均输出字符数，用来看规则是否把回答压得过短。</li>
+        <li><code>tool_call_rate</code>：触发工具调用的比例，过高或过低都值得复核。</li>
+      </ul>
+      <p class="muted">
+        默认取 8 条样本、上限 20 条，结果写入提案的 <code>eval</code> 字段。指标衡量的是「能否正常产出」，
+        不代表业务正确率，回放结果只作为人工判断的参考。
+      </p>
+
+      <h4 id="人工审批与状态流转">人工审批与状态流转</h4>
+      <ul>
+        <li><code>draft</code>（待审）：新生成提案的默认状态。</li>
+        <li><code>accepted</code>（已接受）/ <code>rejected</code>（已拒绝）：管理员执行 accept / reject 后的状态。</li>
+        <li><code>applied</code>（已应用）：应用成功后进入该状态，已应用的提案不能再改状态。</li>
+      </ul>
+      <p>
+        prompt 提案的「应用」会把补丁追加到<b>当前用户个人</b> Agent 的系统提示词末尾，并带 <code>【自进化补充规则 #id】</code>
+        标记，重复应用是幂等的；团队共享配置不受影响。同租户、同层、同标题已存在 <code>draft</code> 时直接复用，不会重复创建。
+        所有 <code>/quality/*</code> 提案接口都要求运维管理员权限，并按租户隔离。
+      </p>
+
+      <h4 id="代码补丁如何隔离验证">代码补丁如何隔离验证</h4>
+      <p>
+        code 层提案的「应用并验证」在<b>独立 git worktree 与分支</b> <code>rsi/proposal-&lt;id&gt;</code> 上进行：
+        先 <code>git apply --check</code> 确认补丁可打，再 <code>git apply</code>；若配置了测试命令，就在该 worktree 内执行。
+        全部通过后只提交一个本地 commit，<b>绝不自动 push / merge</b>，留给人工审查。
+      </p>
+      <p class="muted">
+        未配置 <code>ORBIT_EVOLUTION_REPO_ROOT</code> 时该操作直接拒绝执行（<code>409</code>）；
+        测试命令由 <code>ORBIT_EVOLUTION_TEST_COMMAND</code> 指定，未配置则只做补丁应用检查。
+      </p>
+
+      <h4 id="页面上的-source-标签">页面上的 source 标签含义</h4>
+      <p>source 表示提案是怎么来的，页面上显示为「中文（英文原值）」：</p>
+      <ul>
+        <li><code>llm</code>：大模型生成（仅 prompt 层）。</li>
+        <li><code>heuristic</code>：规则启发式生成，包括大模型不可用时的兜底。</li>
+        <li><code>manual</code>：人工或外部 Agent 通过接口提交。</li>
+        <li><code>signal</code>：默认信号来源标记。</li>
+      </ul>
+
+      <h4 id="典型使用步骤">典型使用步骤</h4>
+      <ol>
+        <li>在「质量观测」（<code>/quality</code>）看失败与重发的分布，确认问题集中在哪一类。</li>
+        <li>在「自进化提案」（<code>/evolution</code>）按层生成：prompt 层直接生成，tool / workflow 按统计生成，code 层需人工提交。</li>
+        <li>对 prompt 提案跑一次离线回放，比较 <code>ok_rate</code>、<code>avg_chars</code>、<code>tool_call_rate</code>。</li>
+        <li>认可方向就接受（accept），不认可就拒绝（reject），避免脏提案进入应用环节。</li>
+        <li>应用：prompt 提案写回个人提示词；code 提案在 worktree 中验证，通过后自行 review 那个本地 commit。</li>
+      </ol>
+
+      <h4 id="当前边界与限制">当前边界与限制</h4>
+      <ul>
+        <li>证据面窄：只统计对话失败、编辑重发、工具失败与派发失败四类信号，用户满意度、人工评分等尚未纳入。</li>
+        <li>回放指标粗：只有 <code>ok_rate</code> / <code>avg_chars</code> / <code>tool_call_rate</code>，样本默认 8 条，衡量产出是否正常而非业务正确。</li>
+        <li>应用范围小：prompt 提案只作用于当前用户个人的 Agent 提示词，不修改团队共享配置。</li>
+        <li>code 层需外部提交且只做隔离验证，系统不会自动 push、merge 或回滚。</li>
+      </ul>
     </section>
 
     <section id="database" class="panel">
@@ -894,6 +1016,16 @@ onMounted(() => {
     const section = routeQueryParam('section')
     if (section) searchSection.value = section
     void runSearch()
+  }
+  // 支持 /wiki#evolution 等锚点直达：等页面渲染完再滚动；route 可能为 null（无路由模式）
+  const hash = String(route?.hash || '').replace(/^#/, '')
+  if (hash) {
+    void nextTick(() => {
+      const target = document.getElementById(hash)
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    })
   }
 })
 

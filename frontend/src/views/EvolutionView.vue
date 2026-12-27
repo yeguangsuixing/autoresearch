@@ -15,6 +15,7 @@
           生成工具候选
         </button>
         <button class="small" data-testid="evolution-refresh" :disabled="busy" @click="loadProposals">刷新</button>
+        <button class="small" data-testid="evolution-guide" @click="openGuide">自进化说明</button>
       </div>
     </div>
 
@@ -32,7 +33,7 @@
             <span class="tag gray" data-testid="proposal-layer">{{ p.layer_label || p.layer }}</span>
             <strong>{{ p.title }}</strong>
             <span class="tag" :class="statusClass(p.status)" data-testid="proposal-status">{{ statusLabel(p.status) }}</span>
-            <span class="muted small">#{{ p.id }} · {{ p.source }} · {{ p.created_at }}</span>
+            <span class="muted small" data-testid="proposal-source">#{{ p.id }} · {{ sourceLabel(p.source) }} · {{ p.created_at }}</span>
           </div>
           <div class="row" style="gap: 6px; flex-wrap: wrap">
             <button v-if="p.layer === 'prompt'" class="small" data-testid="proposal-replay" :disabled="busy" @click="replay(p)">
@@ -83,7 +84,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { getCurrentInstance, onMounted, ref } from 'vue'
+import { routerKey, useRouter } from 'vue-router'
 import { api } from '../api/client'
 
 interface Proposal {
@@ -117,12 +119,36 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+
+// 组件可能在不带 router 插件的单测中被 mount：
+// 先看 provides 里有没有 routerKey，拿不到就不改路由。
+const __inst = getCurrentInstance()
+const __provides = ((__inst as any)?.provides || {}) as Record<symbol, unknown>
+const router: any = __provides[routerKey] ? useRouter() : null
+
+function openGuide() {
+  if (!router) return
+  void router.push('/wiki#evolution')
+}
+
 let seq = 0
 
 function friendlyError(e: any): string {
   const detail = e?.detail ?? e?.message
   if (typeof detail === 'string') return detail
   return '操作失败'
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  llm: '大模型生成',
+  heuristic: '规则启发式',
+  manual: '人工提交',
+  signal: '质量信号',
+}
+function sourceLabel(s: string): string {
+  if (!s) return s || ''
+  const label = SOURCE_LABELS[s]
+  return label ? `${label}（${s}）` : s
 }
 
 const STATUS_LABELS: Record<string, string> = {

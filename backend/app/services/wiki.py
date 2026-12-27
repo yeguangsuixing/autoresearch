@@ -54,7 +54,7 @@ READ_MAX_CHARS = 8000
 RESULT_MAX_CHARS = 12000
 
 # 主 section 顺序（与前端 WikiView 的目录顺序一致；不在该表中的 section 排在最后，按 id 排序）
-SECTION_ORDER = ("overview", "webhook", "status", "troubleshooting", "notifications-api", "database", "upgrade")
+SECTION_ORDER = ("overview", "webhook", "status", "troubleshooting", "notifications-api", "evolution", "database", "upgrade")
 
 _META_RE = re.compile(r"^\s*<!--\s*(.*?)\s*-->\s*$", re.DOTALL)
 _META_FIELD_RE = re.compile(r"(title|section|summary)\s*:\s*(.*?)(?=\s*\|\s*(?:title|section|summary)\s*:|$)", re.DOTALL)

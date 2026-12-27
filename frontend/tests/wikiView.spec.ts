@@ -28,6 +28,7 @@ vi.mock('vue-router', async (importOriginal) => {
 })
 
 import { api } from '../src/api/client'
+import { routeLocationKey } from 'vue-router'
 import router from '../src/router'
 import App from '../src/App.vue'
 import WikiView from '../src/views/WikiView.vue'
@@ -314,5 +315,57 @@ describe('WikiView 文档内容', () => {
     expect(String(writeText.mock.calls[0][0])).toContain('ORBIT_NOTIFY_WEBHOOK_URL')
     expect(copyBtn.text()).toContain('已复制')
     wrapper.unmount()
+  })
+})
+
+describe('WikiView 自进化提案章节', () => {
+  it('目录含 #evolution 锚点，页面存在自进化提案章节且位置在通知 API 与数据库之间', async () => {
+    mockGet.mockResolvedValue(status())
+
+    const wrapper = mountWiki()
+    await flushPromises()
+
+    const toc = wrapper.find('nav.wiki-toc a[href="#evolution"]')
+    expect(toc.exists()).toBe(true)
+    expect(toc.text()).toContain('自进化提案')
+
+    const section = wrapper.find('[data-testid="wiki-evolution"]')
+    expect(section.exists()).toBe(true)
+    expect(section.element.tagName).toBe('SECTION')
+    expect(section.attributes('id')).toBe('evolution')
+    expect(section.find('h2').text()).toContain('自进化提案')
+
+    const html = wrapper.html()
+    expect(html.indexOf('id="notifications-api"')).toBeLessThan(html.indexOf('id="evolution"'))
+    expect(html.indexOf('id="evolution"')).toBeLessThan(html.indexOf('id="database"'))
+
+    const text = section.text()
+    expect(text).toContain('heuristic')
+    expect(text).toContain('rsi/proposal-')
+    expect(text).toContain('ORBIT_EVOLUTION_REPO_ROOT')
+    wrapper.unmount()
+  })
+
+  it('通过 /wiki#evolution 直达时滚动到自进化章节', async () => {
+    mockGet.mockResolvedValue(status())
+    ;(route as any).hash = '#evolution'
+    // 需挂到 document 上，document.getElementById 才能命中章节元素
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView')
+
+    const wrapper = mount(WikiView, {
+      attachTo: host,
+      // WikiView 只在 provides 里有 routeLocationKey 时才调用 useRoute()，这里显式提供
+      global: { provide: { [routeLocationKey as any]: route } as any },
+    })
+    await flushPromises()
+
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+    expect(scrollSpy.mock.instances).toContain(wrapper.find('section#evolution').element)
+    scrollSpy.mockRestore()
+    delete (route as any).hash
+    wrapper.unmount()
+    host.remove()
   })
 })
