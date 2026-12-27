@@ -269,6 +269,44 @@ def test_prep_submit_keeps_executor_session_open(client, h_admin1, app, fake_rem
     assert "执行者 Agent 监督（executor）" in joined
 
 
+
+def test_prep_prompt_platform_mode_mentions_platform(client, h_admin1, app, fake_remote, monkeypatch):
+    """平台托管模式下，准备阶段执行者 prompt 明确告知提交后由平台自动评估收口、无需参与训练/评估。"""
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="平台托管提示项目", launch_state="preparing",
+        remote_status=None, remote_started_at=None, execution_mode="platform",
+    )
+    fake_remote.dirs.add("/data/ref-project")
+    captured = []
+
+    def handler(idx, messages):
+        captured.append(messages)
+        if idx == 0:
+            yield _done("", tool_calls=[_tc("p1", "abort_preparation", {"reason": "仅验证平台托管提示"})])
+            return
+        yield _done("不应再请求")
+
+    _fake_stream(monkeypatch, handler)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, goal_id)
+            exp = db.get(Experiment, exp_id)
+            result, run = experiment_workspace_agent(
+                db, goal, exp, idea=DISPATCH_IDEA, settings=app.state.settings, transport=None,
+            )
+            db.commit()
+    finally:
+        app.state.settings.llm_agents_enabled = False
+    assert captured, "应至少调用一次模型"
+    sys_text = "\n".join(str(m.get("content") or "") for m in captured[0] if m.get("role") == "system")
+    assert "本实验执行方式（派发时快照）：平台托管（platform）" in sys_text
+    assert "平台轮询训练并在训练结束后自动评估 checkpoint" in sys_text
+    assert "训练/评估阶段不需要你参与" in sys_text
+    assert "执行者 Agent 监督模式（本实验 execution_mode=executor）" not in sys_text
+    joined = "\n".join(str(m.get("content") or "") for m in captured[0])
+    assert "平台托管（platform）" in joined
+
 # ---------------------------------------------------------------- 3) 监督会话：查状态 / 列 checkpoint / 评估 / 收口
 def test_supervisor_tools_and_finalize(client, h_admin1, app, fake_remote, monkeypatch):
     configure_agent(client, h_admin1, context_tokens=32000)
