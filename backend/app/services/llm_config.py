@@ -17,7 +17,14 @@ from sqlalchemy.orm import Session
 
 from app.core.security import decrypt_secret
 from app.models import AgentConfig, AuditLog, User
-from app.providers.llm import LLMClient, LLMError, content_text, is_context_length_error
+from app.providers.llm import (
+    LLMClient,
+    LLMError,
+    content_text,
+    disable_thinking_body,
+    is_context_length_error,
+    thinking_extra,
+)
 
 # 内网主机名后缀：允许对这些主机使用 http://（局域网部署、Docker 网络等）
 PRIVATE_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home", ".localdomain", ".intranet", ".corp")
@@ -314,8 +321,13 @@ def thinking_mode_of(cfg: AgentConfig | None) -> str:
 
 
 def _thinking_extra(cfg: AgentConfig | None) -> dict | None:
-    val = getattr(cfg, "enable_thinking", None) if cfg is not None else None
-    return None if val is None else {"enable_thinking": bool(val)}
+    """兼容入口：Agent 配置的 enable_thinking → 请求体扩展（实现集中在 providers.llm.thinking_extra）。"""
+    return thinking_extra(cfg)
+
+
+def _disable_thinking_body(extra_body: dict | None) -> dict:
+    """兼容入口：关闭深度思考的请求体扩展（实现集中在 providers.llm.disable_thinking_body）。"""
+    return disable_thinking_body(extra_body)
 
 
 def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, timeout: float | None = None, max_retries: int | None = None, role: str | None = None) -> LLMClient:
@@ -329,7 +341,7 @@ def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, tim
         timeout=opts["timeout_seconds"] if timeout is None else timeout,
         max_retries=opts["max_retries"] if max_retries is None else max_retries,
         backoff_seconds=settings.llm_retry_backoff_seconds,
-        extra_body=_thinking_extra(cfg),
+        extra_body=thinking_extra(cfg),
         transport=transport,
         fallback_models=[m for m in fallback if m and m != model] or None,
     )
@@ -479,7 +491,7 @@ def test_connection(
     cfg = _cfg(db, user.id)
     opts = resolve_options(cfg, settings) if cfg else option_defaults(settings)
     mode = thinking_mode if thinking_mode is not None else thinking_mode_of(cfg)
-    extra_body = None if mode == "default" else {"enable_thinking": mode == "on"}
+    extra_body = thinking_extra(mode)
     client = LLMClient(
         url, key, mdl,
         timeout=opts["timeout_seconds"], max_retries=opts["max_retries"],

@@ -89,6 +89,7 @@ from app.services.llm_config import (  # noqa: F401
     _call_json,
     _call_text,
     _cfg,
+    _disable_thinking_body,
     _is_local_or_private_host,
     _prompt_text,
     _thinking_extra,
@@ -2514,24 +2515,6 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict, settings=N
         messages,
         _draft_tools_for(db, user_id, getattr(settings, "fernet_secret", None), settings=settings),
     ) + 64
-
-
-def _disable_thinking_body(extra_body: dict | None) -> dict:
-    """构造“关闭深度思考”的请求体扩展字段。
-
-    同时写顶层 enable_thinking 与嵌套 chat_template_kwargs.enable_thinking：
-    部分 OpenAI 兼容网关只识别 chat_template_kwargs 里的开关，会忽略顶层字段，
-    只发顶层时模型仍开启深度思考，思考内容挤占输出会导致压缩摘要为空/失败。
-    已有的 chat_template_kwargs 其它模板变量（如 thinking 等）原样保留；
-    不修改传入字典及其嵌套对象。
-    """
-    body = dict(extra_body or {})
-    body["enable_thinking"] = False
-    raw_ctk = body.get("chat_template_kwargs")
-    ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
-    ctk["enable_thinking"] = False
-    body["chat_template_kwargs"] = ctk
-    return body
 
 
 def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMClient:
