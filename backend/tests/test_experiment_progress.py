@@ -15,6 +15,7 @@ from app.models import (
     ExperimentAgentSession,
     Goal,
     KnowledgeEntry,
+    SubagentSession,
 )
 from app.services import experiment_trace, sim
 from tests.conftest import configure_agent, create_project
@@ -319,6 +320,96 @@ def test_progress_diagram_sim_legacy_and_live(client, h_admin1, app):
     # 历史模拟实验未记录执行者会话与工作区：对应阶段如实标记跳过
     assert stages2["agent"]["status"] == "skipped"
     assert stages2["metrics"]["summary"].startswith("模拟结果指标已生成")
+
+
+# ---------------------------------------------------------------- 协调者子 Agent（按目标维度）
+def test_progress_diagram_subagents_appear_in_sequence(client, h_admin1, app):
+    """协调者派出的子代理（等待结果 / 后台通知 / 失败 / 停止）在时序图中体现：角色列、派发、返回或完成通知。"""
+    from datetime import timedelta
+
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="进度图子代理项目", launch_state="submitted",
+    )
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        exp = db.get(Experiment, exp_id)
+        # 把训练开始时间放到子代理之后，让子代理事件落在「执行者准备改动」阶段内
+        exp.remote_started_at = exp.created_at + timedelta(seconds=60)
+        exp.finished_at = exp.created_at + timedelta(seconds=120)
+        base = exp.created_at + timedelta(seconds=1)
+        db.add_all([
+            SubagentSession(
+                goal_id=goal_id, project_id=goal.project_id, title="调研基线指标",
+                objective="查看最近 5 个实验的准确率与经验", mode="wait", writable=False,
+                status="done", summary="准确率缓慢提升，建议聚焦数据增强",
+                created_at=base, started_at=base, finished_at=base + timedelta(seconds=3),
+            ),
+            SubagentSession(
+                goal_id=goal_id, project_id=goal.project_id, title="后台核对训练日志",
+                objective="只读查看训练日志中的异常", mode="background", writable=False,
+                status="done", summary="无异常",
+                created_at=base + timedelta(seconds=1), started_at=base + timedelta(seconds=1),
+                finished_at=base + timedelta(seconds=4),
+            ),
+            SubagentSession(
+                goal_id=goal_id, project_id=goal.project_id, title="失败任务",
+                objective="读取不存在的文件", mode="wait", writable=False,
+                status="failed", error="文件不存在",
+                created_at=base + timedelta(seconds=2), started_at=base + timedelta(seconds=2),
+                finished_at=base + timedelta(seconds=2),
+            ),
+            SubagentSession(
+                goal_id=goal_id, project_id=goal.project_id, title="被停止任务",
+                objective="长时间检索", mode="wait", writable=False,
+                status="stopped",
+                created_at=base + timedelta(seconds=2), started_at=base + timedelta(seconds=2),
+                finished_at=base + timedelta(seconds=3),
+            ),
+            # 生命周期之外：不应出现在该实验的时序图里
+            SubagentSession(
+                goal_id=goal_id, project_id=goal.project_id, title="更早的子代理",
+                objective="历史任务", mode="wait", writable=False,
+                status="done", summary="旧任务",
+                created_at=base - timedelta(minutes=30), started_at=base - timedelta(minutes=30),
+                finished_at=base - timedelta(minutes=29),
+            ),
+        ])
+        db.commit()
+        rows = db.scalars(select(SubagentSession).where(SubagentSession.goal_id == goal_id).order_by(SubagentSession.id)).all()
+        sid_wait, sid_bg, sid_fail, sid_stop, sid_old = [r.id for r in rows]
+
+    dto = _get(client, h_admin1, exp_id)
+    seq = dto["sequence"]
+    actor_keys = [a["key"] for a in seq["actors"]]
+    # 默认 6 个角色保持不变，子代理列插在协调者之后
+    assert actor_keys[:2] == ["user", "coordinator"]
+    assert actor_keys[2] == f"subagent-{sid_wait}" and actor_keys[3] == f"subagent-{sid_bg}"
+    assert actor_keys[-4:] == ["platform", "executor", "remote", "test"]
+    assert f"subagent-{sid_old}" not in actor_keys
+    by_label = {a["key"]: a for a in seq["actors"]}
+    assert by_label[f"subagent-{sid_wait}"]["label"] == f"子代理#{sid_wait}"
+
+    events = seq["events"]
+    msgs = [e["msg"] for e in events]
+    froms = {(e["from"], e["to"], e["kind"]) for e in events}
+    # 派发（协调者 → 子代理）
+    assert any(f"spawn_subagent #{sid_wait}" in m and "等待结果 · 只读" in m for m in msgs)
+    assert any(f"spawn_subagent #{sid_bg}" in m and "后台运行" in m for m in msgs)
+    assert ("coordinator", f"subagent-{sid_wait}", "request") in froms
+    # 子代理自身动作卡片
+    assert (f"subagent-{sid_wait}", f"subagent-{sid_wait}", "internal") in froms
+    # 等待结果：虚线返回摘要；后台：平台事件【子 Agent 完成】
+    assert (f"subagent-{sid_wait}", "coordinator", "reply") in froms
+    assert ("platform", "coordinator", "notice") in froms
+    assert any(f"子 Agent 完成" in m and f"#{sid_bg}" in m for m in msgs)
+    # 失败 / 停止
+    assert (f"subagent-{sid_fail}", "coordinator", "abort") in froms
+    assert ("coordinator", f"subagent-{sid_stop}", "abort") in froms
+    # 生命周期外的子代理不出现
+    assert not any(f"#{sid_old}" in m for m in msgs)
+    # 子代理事件按时间归入对应阶段（子代理发生在训练开始前、工作区已建之后 → agent 阶段）
+    sub_events = [e for e in events if str(e["from"]).startswith("subagent-") or str(e["to"]).startswith("subagent-")]
+    assert sub_events and all(e["stage"] == "agent" for e in sub_events)
 
 
 # ---------------------------------------------------------------- 时序图数据（sequence）

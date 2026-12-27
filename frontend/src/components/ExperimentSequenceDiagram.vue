@@ -20,10 +20,11 @@
         <div class="seq-head" :style="gridStyle">
           <div class="seq-corner">时间</div>
           <div
-            v-for="a in actors" :key="a.key" class="seq-actor" :class="'actor-' + a.key"
+            v-for="a in actors" :key="a.key" class="seq-actor"
+            :class="['actor-' + a.key, a.kind ? 'actor-kind-' + a.kind : '']"
             :data-testid="'seq-actor-' + a.key" :title="a.full"
           >
-            <span class="seq-actor-icon" aria-hidden="true">{{ actorIcon(a.key) }}</span>
+            <span class="seq-actor-icon" aria-hidden="true">{{ actorIcon(a) }}</span>
             <b>{{ a.label }}</b>
             <small>{{ a.full }}</small>
           </div>
@@ -33,7 +34,7 @@
           <div class="seq-lifelines" aria-hidden="true">
             <i
               v-for="(a, i) in actors" :key="'life-' + a.key" class="seq-lifeline"
-              :class="'actor-' + a.key" :style="lifelineStyle(i)"
+              :class="['actor-' + a.key, a.kind ? 'actor-kind-' + a.kind : '']" :style="lifelineStyle(i)"
             />
           </div>
 
@@ -63,7 +64,7 @@
 
                 <template v-if="isSelf(ev)">
                   <div
-                    class="seq-self" :class="['actor-' + ev.from, { 'is-live': ev.live }]" :style="selfStyle(ev)"
+                    class="seq-self" :class="['actor-' + ev.from, actorKindClass(ev.from), { 'is-live': ev.live }]" :style="selfStyle(ev)"
                     :data-testid="'seq-self-' + ev.id"
                   >
                     <span class="seq-self-tag">
@@ -118,6 +119,7 @@ interface SeqActor {
   key: string
   label: string
   full: string
+  kind?: string
 }
 interface SeqEvent {
   id: string
@@ -202,8 +204,13 @@ function actorIndex(key: string): number {
 function actorLabel(key: string): string {
   return actors.value.find((a) => a.key === key)?.label || key
 }
-function actorIcon(key: string): string {
-  return ACTOR_ICONS[key] || '●'
+function actorIcon(a: SeqActor): string {
+  if (a.kind === 'subagent') return '🧑‍🔬'
+  return ACTOR_ICONS[a.key] || '●'
+}
+function actorKindClass(key: string): string {
+  const a = actors.value.find((x) => x.key === key)
+  return a?.kind ? 'actor-kind-' + a.kind : ''
 }
 function lifelineStyle(i: number): Record<string, string> {
   const n = Math.max(1, actors.value.length)
@@ -316,6 +323,7 @@ function placeholderText(stage: SeqStage): string {
 .seq-actor.actor-executor { border-bottom-color: #d98a1c; }
 .seq-actor.actor-remote { border-bottom-color: #0e8a9c; }
 .seq-actor.actor-test { border-bottom-color: #c0563b; }
+.seq-actor.actor-kind-subagent { border-bottom-color: #b0569a; }
 
 .seq-body { position: relative; }
 .seq-lifelines { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
@@ -329,6 +337,7 @@ function placeholderText(stage: SeqStage): string {
 .seq-lifeline.actor-executor { border-left-color: rgba(217, 138, 28, .4); }
 .seq-lifeline.actor-remote { border-left-color: rgba(14, 138, 156, .35); }
 .seq-lifeline.actor-test { border-left-color: rgba(192, 86, 59, .35); }
+.seq-lifeline.actor-kind-subagent { border-left-color: rgba(176, 86, 154, .38); }
 
 .seq-stage-row {
   position: relative; z-index: 1;
@@ -433,6 +442,8 @@ function placeholderText(stage: SeqStage): string {
 .seq-self.actor-remote { border-color: #0e8a9c; background: #f0fbfd; }
 .seq-self.actor-remote .seq-self-tag { color: #0b6d7c; }
 .seq-self.actor-test { border-color: #c0563b; background: #fff5f1; }
+.seq-self.actor-kind-subagent { border-color: #b0569a; background: #fdf4fb; }
+.seq-self.actor-kind-subagent .seq-self-tag { color: #8a3f78; }
 .seq-self.is-live { box-shadow: 0 0 0 2px rgba(224, 138, 30, .16); }
 
 .seq-live-dot {

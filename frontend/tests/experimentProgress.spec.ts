@@ -323,3 +323,54 @@ describe('ExperimentSequenceDiagram 箭头方向与角色列', () => {
     expect(w.get('[data-testid="seq-stage-training"]').classes()).toContain('is-current')
   })
 })
+
+describe('ExperimentSequenceDiagram 协调者子代理角色', () => {
+  it('子代理作为独立角色列展示：派生在协调者之后，含派发、返回摘要与实时箭头', async () => {
+    const actors = [
+      ACTORS[0],
+      ACTORS[1],
+      { key: 'subagent-7', label: '子代理#7', full: '协调者子 Agent #7', kind: 'subagent' },
+      ACTORS[2],
+      ACTORS[3],
+      ACTORS[4],
+      ACTORS[5],
+    ]
+    const data: any = {
+      stages: [
+        { key: 'dispatch', title: '派发创建', status: 'done', status_label: '已完成', summary: 'ok', time: '' },
+        { key: 'summary', title: '总结沉淀', status: 'current', status_label: '进行中', summary: '收尾', time: '' },
+      ],
+      current_stage: { key: 'summary' },
+      sequence: {
+        actors,
+        count: 4,
+        live_count: 1,
+        events: [
+          { id: 'e1', from: 'coordinator', to: 'subagent-7', msg: 'spawn_subagent #7「调研基线」', ts: '2026-12-27 10:00:01', kind: 'request', stage: 'dispatch', live: false },
+          { id: 'e2', from: 'subagent-7', to: 'subagent-7', msg: '子 Agent #7「调研基线」调研中', ts: '2026-12-27 10:00:01', kind: 'internal', stage: 'dispatch', live: false },
+          { id: 'e3', from: 'subagent-7', to: 'coordinator', msg: '子 Agent #7「调研基线」返回调研摘要：准确率提升', ts: '2026-12-27 10:00:09', kind: 'reply', stage: 'summary', live: false },
+          { id: 'e4', from: 'subagent-7', to: 'coordinator', msg: '子代理运行中（实时）', ts: '', kind: 'live', stage: 'summary', live: true },
+        ],
+      },
+    }
+    const w = mount(ExperimentSequenceDiagram, { props: { data } })
+    wrappers.push(w)
+    expect(w.findAll('.seq-actor')).toHaveLength(7)
+    const head = w.get('[data-testid="seq-actor-subagent-7"]')
+    expect(head.text()).toContain('子代理#7')
+    expect(head.text()).toContain('🧑‍🔬')
+    expect(head.classes()).toContain('actor-kind-subagent')
+    const arrow = w.get('[data-testid="seq-arrow-e1"]')
+    expect(arrow.text()).toContain('协调者 → 子代理#7')
+    expect(arrow.text()).toContain('spawn_subagent #7')
+    expect(w.get('[data-testid="seq-self-e2"]').text()).toContain('子代理#7 · 自身动作')
+    expect(w.get('[data-testid="seq-self-e2"]').classes()).toContain('actor-kind-subagent')
+    const back = w.get('[data-testid="seq-arrow-e3"]')
+    expect(back.text()).toContain('子代理#7 → 协调者')
+    expect(back.find('.seq-line').classes()).toContain('dashed')
+    const live = w.get('[data-testid="seq-arrow-e4"]')
+    expect(live.find('.seq-line').classes()).toContain('live')
+    expect(live.text()).toContain('实时')
+  })
+})
+

@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -18,6 +18,7 @@ from app.models import (
     ExperimentAgentSession,
     Goal,
     KnowledgeEntry,
+    SubagentSession,
 )
 from app.services import experiment_trace, sim
 from app.services.progress import progress_info
@@ -160,6 +161,52 @@ def _report_and_knowledge(db: Session, goal: Goal, exp: Experiment):
     return report, knowledge
 
 
+def _load_subagents(db: Session, goal: Goal, exp: Experiment, now) -> list:
+    """本实验生命周期内活跃的协调者子 Agent 会话（按目标维度读取，读取失败不影响进度图）。"""
+    try:
+        rows = list(
+            db.scalars(
+                select(SubagentSession)
+                .where(SubagentSession.goal_id == goal.id)
+                .order_by(SubagentSession.id)
+            ).all()
+        )
+    except Exception:  # noqa: BLE001 子代理表缺失 / 查询失败
+        return []
+    floor = exp.created_at if isinstance(exp.created_at, datetime) else None
+    ceiling = exp.finished_at if isinstance(exp.finished_at, datetime) else now
+    if floor is None or not isinstance(ceiling, datetime):
+        return []
+    out = []
+    for s in rows:
+        created = s.created_at
+        if not isinstance(created, datetime):
+            continue
+        if (floor - timedelta(seconds=2)) <= created <= (ceiling + timedelta(seconds=10)):
+            out.append(s)
+    return out
+
+
+def _stage_for_dt(ts, exp) -> str:
+    """按实验关键时间点把任意时间归入 7 个阶段之一（用于子代理等目标级事件）。"""
+    if not isinstance(ts, datetime):
+        return "dispatch"
+    created = exp.created_at
+    if isinstance(created, datetime) and ts <= created:
+        return "dispatch"
+    if isinstance(exp.finished_at, datetime) and ts >= exp.finished_at:
+        return "summary"
+    rs = exp.remote_started_at
+    rf = exp.remote_finished_at
+    if isinstance(rs, datetime) and ts >= rs:
+        if isinstance(rf, datetime) and ts >= rf:
+            return "metrics"
+        return "training"
+    if exp.workspace:
+        return "agent"
+    return "dispatch"
+
+
 def _parse_dt(value):
     """把本地时间字符串解析为本地（naive）datetime；无法解析返回 None。"""
     text = str(value or "").strip()
@@ -269,6 +316,9 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
             })
         elif kind == "preparation_decision" and prep_decision is None:
             prep_decision = dict(meta)
+
+    subagents = _load_subagents(db, goal, exp, now)
+    subagent_ids = {int(s.id) for s in subagents}
 
     checkpoints = list(
         db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id).order_by(Checkpoint.id)).all()
@@ -782,6 +832,7 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
         idea_title=idea_title, idea_change=idea_change, direction=direction,
         remote_metrics=remote_metrics, outcome_label_hint=None, user_events=user_events,
         status_events=status_events, now=now, fail_key=fail_key, summary_in_progress=summary_in_progress,
+        subagents=subagents,
     )
     sequence = _finish_sequence(seq_events, exp=exp, goal=goal, live=live, supervise_active=supervise_active,
                                 training_started=training_started, sim_mode=sim_mode, exit_seen=exit_seen,
@@ -931,25 +982,27 @@ def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, pr
                            supervise_waiting, phase, rounds, tool_calls, compactions, coord_msgs, exec_msgs,
                            prep_decision, checkpoints, report, knowledge, supervision, latest_metrics, test_eval,
                            pinfo, names, idea_title, idea_change, direction, remote_metrics,
-                           outcome_label_hint, user_events, status_events, now, fail_key="", summary_in_progress=False) -> list[dict]:
+                           outcome_label_hint, user_events, status_events, now, fail_key="", summary_in_progress=False,
+                           subagents=None) -> list[dict]:
     """把实验的真实记录整理为时序图事件（from/to/msg/kind/ts/seq/order）。时间未知的事件用 order 排序。"""
     items: list[dict] = []
 
-    def add(frm, to, msg, ts=None, kind="message", seq=None, order=0):
-        if order <= 0:
-            stage = "dispatch"
-        elif order == 1:
-            stage = "workspace"
-        elif order <= 5:
-            stage = "agent"
-        elif order <= 8:
-            stage = "submit"
-        elif order <= 13 or 20 <= order <= 22:
-            stage = "training"
-        elif order <= 19:
-            stage = "metrics"
-        else:
-            stage = "summary"
+    def add(frm, to, msg, ts=None, kind="message", seq=None, order=0, stage=None):
+        if not stage:
+            if order <= 0:
+                stage = "dispatch"
+            elif order == 1:
+                stage = "workspace"
+            elif order <= 5:
+                stage = "agent"
+            elif order <= 8:
+                stage = "submit"
+            elif order <= 13 or 20 <= order <= 22:
+                stage = "training"
+            elif order <= 19:
+                stage = "metrics"
+            else:
+                stage = "summary"
         items.append({
             "from": frm, "to": to, "msg": _short(msg, 180), "ts": _str_time_local(ts) if not isinstance(ts, str) else ts,
             "kind": kind, "seq": seq, "order": order, "stage": stage,
@@ -1145,6 +1198,50 @@ def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, pr
             finished or None, "notice", order=31)
         add("platform", "user", "用户通知：实验准备失败", finished or None, "notice", order=32)
 
+    # 协调者子 Agent（按目标维度，覆盖本实验生命周期）：派发 → 子代理自身调研 → 返回摘要 / 完成通知
+    for _s in (subagents or []):
+        _sid = int(_s.id)
+        _actor = f"subagent-{_sid}"
+        _title = str(_s.title or "").strip() or "未命名任务"
+        _mode = str(_s.mode or "wait")
+        _mode_label = "后台运行" if _mode == "background" else "等待结果"
+        _writable = "可写" if getattr(_s, "writable", False) else "只读"
+        _created = _s.created_at
+        _finished = _s.finished_at or _created
+        _start_ts = _str_time_local(_created)
+        _finish_ts = _str_time_local(_finished)
+        _objective = str(_s.objective or "").strip()
+        _start_stage = _stage_for_dt(_created, exp)
+        _finish_stage = _stage_for_dt(_finished, exp)
+        add("coordinator", _actor,
+            f"spawn_subagent #{_sid}「{_title}」（{_mode_label} · {_writable}）：{_short(_objective or '—', 88)}",
+            _start_ts, "request", order=0, stage=_start_stage)
+        _status = str(_s.status or "")
+        _running = _status in ("running", "interrupted")
+        add(_actor, _actor,
+            f"子 Agent #{_sid}「{_title}」{'调研中' if _status == 'running' else ('等待续跑' if _status == 'interrupted' else '调研')}"
+            f"（{_mode_label} · {_writable}）",
+            None if (_running and live) else _start_ts, "internal", order=1, stage=_start_stage)
+        if _status == "done":
+            _summary_text = str(_s.summary or "").strip() or "—"
+            if _mode == "background":
+                add("platform", "coordinator",
+                    f"平台事件【子 Agent 完成】：子 Agent #{_sid}「{_title}」摘要要点：{_short(_summary_text, 96)}",
+                    _finish_ts, "notice", order=4, stage=_finish_stage)
+            else:
+                add(_actor, "coordinator",
+                    f"子 Agent #{_sid}「{_title}」返回调研摘要：{_short(_summary_text, 104)}",
+                    _finish_ts, "reply", order=4, stage=_finish_stage)
+        elif _status == "failed":
+            add(_actor, "coordinator", f"子 Agent #{_sid}「{_title}」失败：{_short(_s.error or '未知错误', 100)}",
+                _finish_ts, "abort", order=4, stage=_finish_stage)
+        elif _status == "stopped":
+            add("coordinator", _actor, f"stop_subagent #{_sid}「{_title}」：已停止",
+                _finish_ts, "abort", order=4, stage=_finish_stage)
+        elif _status == "interrupted" and not live:
+            add(_actor, "coordinator", f"子 Agent #{_sid}「{_title}」执行中断，未返回摘要",
+                _finish_ts, "abort", order=4, stage=_finish_stage)
+
     return items
 
 
@@ -1230,8 +1327,23 @@ def _finish_sequence(items: list[dict], *, exp, goal, live, supervise_active, tr
         deduped.append(ev)
     for i, ev in enumerate(deduped):
         ev["id"] = f"seq-{i + 1}"
+    used_sub_keys: set[str] = set()
+    for ev in deduped:
+        for key in (str(ev.get("from") or ""), str(ev.get("to") or "")):
+            if key.startswith("subagent-"):
+                used_sub_keys.add(key)
+    dynamic_actors: list[dict] = []
+    for key in sorted(used_sub_keys, key=lambda k: int(k.split("-", 1)[1]) if k.split("-", 1)[1].isdigit() else 0):
+        sid = key.split("-", 1)[1]
+        dynamic_actors.append({
+            "key": key, "label": f"子代理#{sid}", "full": f"协调者子 Agent #{sid}",
+            "kind": "subagent", "dynamic": True,
+        })
+    actors = list(SEQ_ACTORS)
+    if dynamic_actors:
+        actors = [SEQ_ACTORS[0], SEQ_ACTORS[1]] + dynamic_actors + list(SEQ_ACTORS[2:])
     return {
-        "actors": SEQ_ACTORS,
+        "actors": actors,
         "events": deduped,
         "count": len(deduped),
         "live_count": sum(1 for ev in deduped if ev.get("live")),
