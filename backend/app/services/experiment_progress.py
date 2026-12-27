@@ -160,7 +160,9 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
     executor_mode = str(getattr(exp, "execution_mode", "") or "") == "executor"
     preparing = live and launch == "preparing"
     submitted = launch == "submitted"
-    sim_run = launch == "sim" or (sim_mode and live and not preparing)
+    sim_run = launch == "sim" or (
+        sim_mode and launch not in ("preparing", "aborted") and (live or completed or interrupted)
+    )
     unstarted = sim.is_unstarted(exp)
     interrupted = state == "interrupted"
     completed = state == "completed"
@@ -467,6 +469,9 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
     elif fail_key in ("workspace", "agent") and terminal:
         submit_status = "skipped"
         submit_summary = "未到达"
+    elif terminal:
+        submit_status = "skipped"
+        submit_summary = "未进入提交阶段"
     else:
         submit_status = "pending"
         submit_summary = "等待执行者 Agent 完成准备并提交"
