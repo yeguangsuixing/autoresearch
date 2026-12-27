@@ -242,7 +242,7 @@
           <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
           <div v-else-if="seg.type === 'text'" class="bubble-wrap">
             <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="director-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-            <div class="bubble streaming" data-testid="director-chat-stream-text" v-html="renderMd(seg.text || '')" />
+            <div class="bubble streaming" data-testid="director-chat-stream-text" v-html="mdHtml(seg, seg.text || '', true)" />
           </div>
           <div v-else-if="seg.type === 'tool'" class="tool-row">
             <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="director-chat-stream-tool">
@@ -494,6 +494,7 @@ import { renderMarkdown } from '../utils/markdown'
 import { useMessageCopy } from '../utils/useMessageCopy'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useStreamMarkdown } from '../utils/useStreamMarkdown'
 import { useChatInput, type ChatCommand } from '../utils/useChatInput'
 import ChatInputOverlays from './ChatInputOverlays.vue'
 import { downloadTextFile } from '../utils/download'
@@ -1070,6 +1071,8 @@ let pendingQueuedAttachments: { ids: number[]; echo: ChatAttachment[] } = { ids:
 function renderMd(text: string) {
   return renderMarkdown(text || '')
 }
+/** 流式气泡的节流 Markdown 渲染（历史消息仍走缓存的 renderMd） */
+const { mdHtml } = useStreamMarkdown()
 const { copyMessage, copyLabel } = useMessageCopy()
 
 

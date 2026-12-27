@@ -523,7 +523,7 @@
             <ReasoningBlock v-if="seg.type === 'reasoning'" :text="seg.text || ''" :time="seg.created_at" streaming />
             <div v-else-if="seg.type === 'text'" class="bubble-wrap">
               <time class="seg-time" :datetime="seg.created_at || undefined" data-testid="goal-chat-stream-content-time">{{ fmtDateTime(seg.created_at) || '时间未知' }}</time>
-              <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="renderMd(seg.text || '')" />
+              <div class="bubble streaming" data-testid="goal-chat-stream-text" v-html="mdHtml(seg, seg.text || '', true)" />
             </div>
             <div v-else-if="seg.type === 'tool'" class="tool-row">
               <div class="tool-card" :class="{ warn: seg.status === 'warn' }" data-testid="goal-chat-stream-tool">
@@ -819,6 +819,7 @@ import { useFollowScroll } from '../composables/useFollowScroll'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
+import { useStreamMarkdown } from '../utils/useStreamMarkdown'
 import { useChatInput, type ChatCommand, type ChatMention } from '../utils/useChatInput'
 import { CHAT_ATTACHMENT_ACCEPT, chatAttachmentDraftKey, useChatAttachments } from '../utils/useChatAttachments'
 import ChatAttachmentChips from './ChatAttachmentChips.vue'
@@ -990,6 +991,8 @@ interface StreamChatSegment extends ChatSegment {
 function renderMd(text: string) {
   return renderMarkdown(text || '')
 }
+/** 流式气泡的节流 Markdown 渲染（历史消息仍走缓存的 renderMd） */
+const { mdHtml } = useStreamMarkdown()
 const { copyMessage, copyLabel } = useMessageCopy()
 
 

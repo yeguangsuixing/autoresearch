@@ -1,4 +1,4 @@
-import type { ChatAttachment, ChatExportResult, ChatSummaryInfo, CompactResult, CoordinatorSteerResult, DraftChatExportResult, ExperimentAgentCancelResult, ExperimentAgentCompactResult, ExperimentAgentSteerResult, GoalDetail, GoalHypothesesResponse, GoalHypothesis, HypothesisStatus, LlmRequestsResult, ReportExportResult } from '../types'
+import type { ChatAttachment, ChatExportResult, ChatSummaryInfo, CompactResult, CoordinatorSteerResult, DraftChatExportResult, ExperimentAgentCancelResult, ExperimentAgentCompactResult, ExperimentAgentSteerResult, GoalDetail, GoalHypothesesResponse, GoalHypothesis, HypothesisStatus, LlmRequestsResult, PlanVersionHistory, ReportExportResult } from '../types'
 import { ApiError, api, getApiBase, getToken, setToken } from '../core'
 
 /* ---------- 手动压缩 API（协调者 / 模型训练专家） ---------- */
@@ -251,6 +251,11 @@ export function getGoalHypotheses(goalId: number, status?: HypothesisStatus | ''
   if (status) qs.set('status', status)
   const q = qs.toString()
   return api.get<GoalHypothesesResponse>(`/goals/${goalId}/hypotheses${q ? '?' + q : ''}`)
+}
+
+/** 目标计划版本历史（仅成功写入的版本，最新在前） */
+export function listGoalPlans(goalId: number, limit = 50): Promise<PlanVersionHistory> {
+  return api.get<PlanVersionHistory>(`/goals/${goalId}/plans?limit=${limit}`)
 }
 
 /** 人工裁断假设（仅目标 owner）：提交结论状态与依据，返回更新后的假设 DTO */

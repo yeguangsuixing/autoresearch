@@ -83,6 +83,7 @@ from app.services.draft_agent import (
     _workspace_tools_for,
     latest_ok_plan,
     normalize_plan,
+    plan_version_of,
 )
 from app.services.llm_config import (
     _prompt_text,
@@ -233,8 +234,10 @@ def coordinator_dispatch(
     plan_ctx: dict = {}
     if plan_run is not None and isinstance(plan_run.result, dict):
         plan_res = plan_run.result
+        pv = plan_version_of(db, plan_run)
         plan_ctx = {
-            "来源": f"本目标计划（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
+            "来源": f"本目标计划 v{pv}（协调者维护，更新于 {local_str(plan_run.created_at) or ''}）",
+            "版本": pv,
             "摘要": plan_res.get("summary") or "",
             "候选方向": [
                 f"{i.get('title', '')}：{i.get('change', '')}"
