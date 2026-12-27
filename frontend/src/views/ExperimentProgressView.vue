@@ -48,12 +48,13 @@
     <div v-else-if="error" class="failure-box" role="alert" data-testid="ep-error">{{ error }}</div>
 
     <template v-else-if="dto">
+      <ExperimentSequenceDiagram :data="dto" />
       <section class="ep-stages" data-testid="ep-stages">
         <div
           v-for="(s, i) in dto.stages"
           :key="s.key"
           class="ep-stage"
-          :class="['status-' + s.status, { 'is-current': i === dto.current_stage.index && (dto.outcome === 'running' || s.status === 'done' || dto.outcome === 'success') && i === dto.current_stage.index }]"
+          :class="['status-' + s.status, { 'is-current': i === dto.current_stage.index }]"
           :data-testid="'ep-stage-' + s.key"
           :data-status="s.status"
         >
@@ -65,36 +66,6 @@
           <small class="ep-stage-summary">{{ s.summary }}</small>
         </div>
       </section>
-
-      <section v-if="laneGroups.length" class="ep-board" data-testid="ep-board">
-        <div class="ep-board-head">
-          <b>各阶段角色泳道与消息 / 事件</b>
-          <div class="ep-legend">
-            <span class="ep-legend-item" v-for="lane in dto.lanes" :key="lane.key">
-              <i class="ep-dot" :class="'lane-' + lane.key" />{{ lane.label }}
-            </span>
-          </div>
-        </div>
-        <div v-for="g in laneGroups" :key="g.key" class="ep-group" :data-testid="'ep-group-' + g.key">
-          <div class="ep-group-head">
-            <b>{{ g.title }}</b>
-            <span class="tag" :class="stageTagClass(g.stage.status)">{{ g.stage.status_label }}</span>
-            <small class="muted">{{ g.stage.summary }}</small>
-          </div>
-          <ol v-if="g.items.length" class="ep-lane-items">
-            <li v-for="(it, idx) in g.items" :key="g.key + '-' + idx" class="ep-item" :class="['lane-' + it.lane, 'tone-' + it.tone]" :data-lane="it.lane" :data-tone="it.tone">
-              <div class="ep-item-head">
-                <span class="ep-item-lane">{{ laneLabel(it.lane) }}</span>
-                <b class="ep-item-title">{{ it.title }}</b>
-                <small v-if="it.time" class="muted">{{ it.time }}</small>
-              </div>
-              <div v-if="it.text" class="ep-item-text">{{ it.text }}</div>
-            </li>
-          </ol>
-          <small v-else class="muted ep-empty">本阶段暂无消息 / 事件</small>
-        </div>
-      </section>
-      <p v-else class="empty">本实验尚无角色消息 / 事件记录（等待协调者派发或执行者会话启动）。</p>
     </template>
   </div>
 </template>
@@ -103,15 +74,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client'
+import ExperimentSequenceDiagram from '../components/ExperimentSequenceDiagram.vue'
 
-interface ProgressItem {
-  lane: string
-  title: string
-  text: string
-  time: string
-  tone: string
-  badge: string
-}
 interface ProgressStage {
   key: string
   title: string
@@ -120,7 +84,6 @@ interface ProgressStage {
   status_label: string
   summary: string
   time: string
-  items: ProgressItem[]
   note: string
 }
 interface ProgressDto {
@@ -146,11 +109,15 @@ interface ProgressDto {
     unstarted: boolean
     progress: { label?: string; percent?: number }
     elapsed_label: string
-    result_text?: string
   }
-  lanes: { key: string; label: string }[]
   stages: ProgressStage[]
   current_stage: { key: string; index: number; title: string; status: string; status_label: string; summary: string; label: string }
+  sequence?: {
+    actors: { key: string; label: string; full: string }[]
+    events: { id: string; from: string; to: string; msg: string; ts: string; kind: string; stage?: string; live?: boolean }[]
+    count: number
+    live_count: number
+  }
   outcome: 'running' | 'success' | 'failed' | 'interrupted'
   outcome_label: string
   server_time: string
@@ -181,25 +148,6 @@ const currentTagClass = computed(() => {
   if (st === 'current') return 'run'
   return 'gray'
 })
-
-const laneGroups = computed(() => {
-  const d = dto.value
-  if (!d) return []
-  return d.stages
-    .map((stage) => ({ key: stage.key, title: stage.title, stage, items: stage.items || [] }))
-    .filter((g) => g.items.length > 0)
-})
-
-function stageTagClass(status: string): string {
-  if (status === 'done') return 'best'
-  if (status === 'failed') return 'fail'
-  if (status === 'current') return 'run'
-  return 'gray'
-}
-
-function laneLabel(key: string): string {
-  return dto.value?.lanes.find((l) => l.key === key)?.label || key
-}
 
 async function refreshNow() {
   const id = expId.value
@@ -279,7 +227,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .exp-progress-page {
-  max-width: 1180px;
+  max-width: 1280px;
   margin: 0 auto;
   padding: 18px 20px 40px;
 }
@@ -315,7 +263,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 16px;
+  margin-top: 14px;
 }
 @media (max-width: 900px) {
   .ep-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -347,45 +295,4 @@ onBeforeUnmount(() => {
 .ep-stage.status-current .ep-stage-status { color: #9a5b00; font-weight: 700; }
 .ep-stage.status-failed .ep-stage-status { color: #b0322c; font-weight: 700; }
 .ep-stage-summary { color: #52657d; font-size: 11px; line-height: 1.35; word-break: break-word; }
-.ep-board {
-  border: 1px solid #e2e9f3;
-  border-radius: 12px;
-  padding: 12px 14px;
-  background: #fbfdff;
-}
-.ep-board-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.ep-legend { display: flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; }
-.ep-legend-item { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #667890; white-space: nowrap; }
-.ep-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #9fb3cc; }
-.ep-dot.lane-user { background: #2f8f6b; }
-.ep-dot.lane-coordinator { background: #7b5cd6; }
-.ep-dot.lane-platform { background: #2f5adb; }
-.ep-dot.lane-executor { background: #d98a1c; }
-.ep-dot.lane-remote { background: #0e8a9c; }
-.ep-dot.lane-test { background: #c0563b; }
-.ep-group { padding: 10px 0; border-top: 1px dashed #e2e9f3; }
-.ep-group:first-of-type { border-top: 0; padding-top: 0; }
-.ep-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-size: 13px; }
-.ep-lane-items { list-style: none; margin: 0; padding: 0 0 0 10px; display: flex; flex-direction: column; gap: 6px; }
-.ep-item {
-  border-left: 3px solid #9fb3cc;
-  padding: 6px 10px;
-  border-radius: 0 8px 8px 0;
-  background: #fff;
-  border-top: 1px solid #eef3fa;
-  border-right: 1px solid #eef3fa;
-  border-bottom: 1px solid #eef3fa;
-}
-.ep-item.lane-user { border-left-color: #2f8f6b; }
-.ep-item.lane-coordinator { border-left-color: #7b5cd6; }
-.ep-item.lane-platform { border-left-color: #2f5adb; }
-.ep-item.lane-executor { border-left-color: #d98a1c; }
-.ep-item.lane-remote { border-left-color: #0e8a9c; }
-.ep-item.lane-test { border-left-color: #c0563b; }
-.ep-item.tone-failed { background: #fff6f5; }
-.ep-item-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.ep-item-lane { font-size: 11px; color: #667890; white-space: nowrap; }
-.ep-item-title { color: #1c2b44; }
-.ep-item-text { margin-top: 3px; font-size: 12px; color: #42546c; white-space: pre-wrap; word-break: break-word; }
-.ep-empty { display: block; margin: 2px 0 0 2px; }
 </style>

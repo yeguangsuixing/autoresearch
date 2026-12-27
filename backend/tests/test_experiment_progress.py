@@ -320,3 +320,144 @@ def test_progress_diagram_sim_legacy_and_live(client, h_admin1, app):
     assert stages2["agent"]["status"] == "skipped"
     assert stages2["metrics"]["summary"].startswith("模拟结果指标已生成")
 
+
+# ---------------------------------------------------------------- 时序图数据（sequence）
+def test_progress_diagram_sequence_real_training(client, h_admin1, app, monkeypatch):
+    """真实训练运行中（executor 监督）：顶部角色顺序固定，事件按阶段/时间排列，含实时箭头。"""
+    goal_id, exp_id, remote_dir = _create_exp(app, client, h_admin1, name="时序图训练项目")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        metric = sim.metric_names(goal)[0]
+        exp = db.get(Experiment, exp_id)
+        exp.remote_status = "running"
+        exp.remote_metrics = {
+            "latest": {metric: 90.5},
+            "points": [{"name": metric, "value": 90.5, "epoch": 3, "total_epochs": 10}],
+            "progress": {"unit": "epoch", "value": 3, "total": 10, "percent": 30},
+        }
+        db.add(ExperimentAgentEvent(
+            experiment_id=exp_id, seq=1, type="assistant",
+            data={"content": "开始监督", "partial": False}, created_at=utcnow(),
+        ))
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp_id,
+            status="running", model="mock-model", context={"percent": 12.5, "used": 4000, "total": 32000},
+            summary="", error="", started_at=utcnow(),
+            runtime={"phase": "supervise", "supervise": True, "supervise_wait": True,
+                     "supervise_done": False, "supervise_ran": True},
+        ))
+        db.commit()
+    dto = _get(client, h_admin1, exp_id)
+    seq = dto["sequence"]
+    assert [a["key"] for a in seq["actors"]] == ["user", "coordinator", "platform", "executor", "remote", "test"]
+    events = seq["events"]
+    pairs = [(e["from"], e["to"]) for e in events]
+    assert ("coordinator", "platform") in pairs  # start_experiment 派发
+    assert ("platform", "executor") in pairs  # 执行者准备 / 监督唤醒
+    assert ("platform", "remote") in pairs  # 提交训练 + 轮询
+    assert ("executor", "platform") in pairs  # 监督会话回执
+    # 所有角色 key 合法
+    valid = {a["key"] for a in seq["actors"]}
+    for e in events:
+        assert e["from"] in valid and e["to"] in valid, e
+        assert e["msg"]
+    # 阶段顺序：派发在前、训练在后；实时箭头排在最后并带阶段
+    stages = [e.get("stage") for e in events]
+    first_training = stages.index("training")
+    assert stages.index("dispatch") < first_training
+    live = [e for e in events if e.get("live")]
+    assert live and events[-1].get("live") is True
+    assert any(e["from"] == "platform" and e["to"] == "remote" and "实时" in e["msg"] for e in live)
+    assert all(e.get("stage") == "training" for e in live)
+    assert seq["live_count"] == len(live)
+
+    # 训练退出后：实时箭头变为「指标评测」阶段（平台评估），退出事件出现
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.remote_exit = 0
+        exp.remote_status = "exited"
+        exp.remote_finished_at = utcnow()
+        db.commit()
+    dto2 = _get(client, h_admin1, exp_id)
+    ev2 = dto2["sequence"]["events"]
+    assert any(e["from"] == "remote" and e["to"] == "platform" and "训练进程结束" in e["msg"] for e in ev2)
+    live2 = [e for e in ev2 if e.get("live")]
+    assert live2 and all(e.get("stage") == "metrics" for e in live2)
+
+
+def test_progress_diagram_sequence_completed_and_messages(client, h_admin1, app):
+    goal_id, exp_id, remote_dir = _create_exp(
+        app, client, h_admin1, name="时序图完成项目", launch_state="submitted",
+    )
+    configure_agent(client, h_admin1, context_tokens=32000)
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        names = sim.metric_names(goal)
+        exp = db.get(Experiment, exp_id)
+        exp.state = "completed"
+        exp.remote_status = "exited"
+        exp.remote_exit = 0
+        exp.finished_at = utcnow()
+        exp.metrics = [93.0 + i for i in range(len(names))]
+        exp.result = "刷新最佳"
+        exp.note = "刷新最佳 · 主指标提升"
+        db.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp_id, path=f"{remote_dir}/epoch-2.pt",
+            size_mb=0.2, protected=True, epoch=2, loss=0.3,
+            metrics={n: 93.0 + i for i, n in enumerate(names)}, role="metric_best", evaluated_at=utcnow(),
+        ))
+        db.add(KnowledgeEntry(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp_id,
+            code="K-01-01", kind="正向经验", content="学习率降低后泛化更好", credibility="中（单次实验，待复验）",
+        ))
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp_id,
+            status="done", model="mock-model", context={}, summary="", error="",
+            started_at=utcnow(), finished_at=utcnow(),
+            runtime={"phase": "none", "supervise": False, "supervise_done": True},
+        ))
+        db.commit()
+    # 协调者纠偏消息：直接写入 queued 用户事件（sender=coordinator），会话已结束也能记录
+    with app.state.session_factory() as db:
+        seq_no = db.scalar(select(ExperimentAgentEvent.seq).where(ExperimentAgentEvent.experiment_id == exp_id))
+        next_no = int(seq_no or 0) + 1
+        db.add(ExperimentAgentEvent(
+            experiment_id=exp_id, seq=next_no, type="user", created_at=utcnow(),
+            data={"content": "请先检查学习率配置", "status": "delivered", "sender": "coordinator"},
+        ))
+        db.commit()
+    dto = _get(client, h_admin1, exp_id)
+    seq = dto["sequence"]
+    events = seq["events"]
+    assert not any(e.get("live") for e in events)  # 已结束：没有实时箭头
+    pairs = [(e["from"], e["to"]) for e in events]
+    assert ("coordinator", "executor") in pairs  # 协调者纠偏消息
+    # executor 模式：执行者调用 run_eval，测试环境返回 dev 指标
+    assert ("executor", "test") in pairs or ("platform", "test") in pairs
+    assert ("test", "executor") in pairs or ("test", "platform") in pairs
+    assert ("platform", "coordinator") in pairs  # 平台事件 → 协调者
+    assert ("platform", "user") in pairs  # 用户通知
+    # 时间顺序：按阶段排序后 dispatch 在最前、summary 在最后
+    assert events[0]["stage"] == "dispatch"
+    assert events[-1]["stage"] == "summary"
+    # 所有事件 id 唯一且递增
+    ids = [e["id"] for e in events]
+    assert len(ids) == len(set(ids))
+    assert ids == sorted(ids, key=lambda x: int(x.split("-")[1]))
+
+
+def test_progress_diagram_sequence_interrupted(client, h_admin1, app):
+    _goal_id, exp_id, _ = _create_exp(app, client, h_admin1, name="时序图中断项目", launch_state="submitted")
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        exp.state = "interrupted"
+        exp.result = "中断"
+        exp.finished_at = utcnow()
+        exp.note = "人工干预 · 停于 40% · 不计入最佳"
+        db.commit()
+    dto = _get(client, h_admin1, exp_id)
+    events = dto["sequence"]["events"]
+    assert any(e["from"] == "user" and e["to"] == "platform" and "停止" in e["msg"] for e in events)
+    assert any(e["from"] == "platform" and e["to"] == "remote" and "kill_remote_experiment" in e["msg"] for e in events)
+    assert any(e["from"] == "platform" and e["to"] == "user" for e in events)
+    assert not any(e.get("live") for e in events)

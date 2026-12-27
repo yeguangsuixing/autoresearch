@@ -31,6 +31,17 @@ LANES = [
     {"key": "test", "label": "独立测试环境"},
 ]
 
+# 时序图顶部角色（列）与左右位置：用户 → 协调者 → 执行者 → 平台 → 远端 → 测试环境
+SEQ_ACTORS = [
+    {"key": "user", "label": "用户", "full": "用户 / 所有者"},
+    {"key": "coordinator", "label": "协调者", "full": "协调者 Agent"},
+    {"key": "platform", "label": "平台", "full": "平台调度与服务"},
+    {"key": "executor", "label": "执行者", "full": "执行者 Agent"},
+    {"key": "remote", "label": "远端", "full": "远端训练环境 / 模拟引擎"},
+    {"key": "test", "label": "测试环境", "full": "独立测试环境"},
+]
+SEQ_ORDER = {a["key"]: i for i, a in enumerate(SEQ_ACTORS)}
+
 STATUS_LABELS = {
     "done": "已完成",
     "current": "进行中",
@@ -147,6 +158,30 @@ def _report_and_knowledge(db: Session, goal: Goal, exp: Experiment):
         select(KnowledgeEntry).where(KnowledgeEntry.experiment_id == exp.id).order_by(KnowledgeEntry.id.desc()).limit(1)
     )
     return report, knowledge
+
+
+def _parse_dt(value):
+    """把本地时间字符串解析为本地（naive）datetime；无法解析返回 None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("T", " ").replace("Z", "")[:19])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _seq_index(seq: int | None, total: int) -> int:
+    """无时间戳的事件在时间轴上的插入位置：按 Agent 事件序号比例映射到 1..total-1。"""
+    if total <= 1:
+        return 1
+    try:
+        n = int(seq or 0)
+    except Exception:  # noqa: BLE001
+        n = 0
+    if n <= 0:
+        return 1
+    return max(1, min(total - 1, 1 + int(round((total - 2) * min(1.0, n / max(1.0, (total - 1) * 1.0))))))
 
 
 def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dict:
@@ -732,6 +767,32 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
     stages = [dispatch_stage, workspace_stage, agent_stage, submit_stage, train_stage, metrics_stage, summary_stage]
     stage_by_key = {s["key"]: s for s in stages}
 
+    # ---------------- 时序图数据（顶部角色 + 按时间排序的交互箭头） ----------------
+    seq_events = _build_sequence_events(
+        goal=goal, exp=exp, real=real, sim_mode=sim_mode, executor_mode=executor_mode,
+        live=live, preparing=preparing, training_started=training_started, exit_seen=exit_seen,
+        interrupted=interrupted, completed=completed, failed_result=failed_result, success=success,
+        outcome=("running" if live else ("success" if success else ("failed" if failed_result else "interrupted"))),
+        note=note, ws_note=ws_note, remote_status=remote_status, remote_exit=remote_exit,
+        session=session, runtime=runtime, session_open=session_open, supervise_active=supervise_active,
+        supervise_waiting=supervise_waiting, phase=phase, rounds=rounds, tool_calls=tool_calls,
+        compactions=compactions, coord_msgs=coord_msgs, exec_msgs=exec_msgs, prep_decision=prep_decision,
+        checkpoints=checkpoints, report=report, knowledge=knowledge, supervision=supervision,
+        latest_metrics=latest_metrics, test_eval=test_eval, pinfo=pinfo, names=names,
+        idea_title=idea_title, idea_change=idea_change, direction=direction,
+        remote_metrics=remote_metrics, outcome_label_hint=None, user_events=user_events,
+        status_events=status_events, now=now, fail_key=fail_key,
+    )
+    sequence = _finish_sequence(seq_events, exp=exp, goal=goal, live=live, supervise_active=supervise_active,
+                                training_started=training_started, sim_mode=sim_mode, exit_seen=exit_seen,
+                                preparing=preparing, real=real, executor_mode=executor_mode, outcome=(
+                                    "running" if live else ("success" if success else ("failed" if failed_result else "interrupted"))),
+                                pinfo=pinfo, remote_status=remote_status, remote_exit=remote_exit,
+                                session=session, runtime=runtime, checkpoints=checkpoints, names=names,
+                                supervise_waiting=supervise_waiting, summary_in_progress=summary_in_progress,
+                                finished_at=exp.finished_at, remote_started_at=exp.remote_started_at,
+                                remote_check_at=exp.remote_check_at)
+
     # ---------------- 当前阶段 ----------------
     if live:
         if preparing:
@@ -858,6 +919,317 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
         },
         "outcome": outcome,
         "outcome_label": current_label,
+        "sequence": sequence,
         "server_time": _str_time_local(now),
         "poll_hint_ms": 2000,
     }
+
+
+def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, preparing, training_started,
+                           exit_seen, interrupted, completed, failed_result, success, outcome, note, ws_note,
+                           remote_status, remote_exit, session, runtime, session_open, supervise_active,
+                           supervise_waiting, phase, rounds, tool_calls, compactions, coord_msgs, exec_msgs,
+                           prep_decision, checkpoints, report, knowledge, supervision, latest_metrics, test_eval,
+                           pinfo, names, idea_title, idea_change, direction, remote_metrics,
+                           outcome_label_hint, user_events, status_events, now, fail_key="") -> list[dict]:
+    """把实验的真实记录整理为时序图事件（from/to/msg/kind/ts/seq/order）。时间未知的事件用 order 排序。"""
+    items: list[dict] = []
+
+    def add(frm, to, msg, ts=None, kind="message", seq=None, order=0):
+        if order <= 0:
+            stage = "dispatch"
+        elif order == 1:
+            stage = "workspace"
+        elif order <= 5:
+            stage = "agent"
+        elif order <= 8:
+            stage = "submit"
+        elif order <= 13 or 20 <= order <= 22:
+            stage = "training"
+        elif order <= 19:
+            stage = "metrics"
+        else:
+            stage = "summary"
+        items.append({
+            "from": frm, "to": to, "msg": _short(msg, 180), "ts": _str_time_local(ts) if not isinstance(ts, str) else ts,
+            "kind": kind, "seq": seq, "order": order, "stage": stage,
+        })
+
+    created = _str_time_local(exp.created_at)
+    remote_started = _str_time_local(exp.remote_started_at)
+    finished = _str_time_local(exp.finished_at)
+    remote_finished = _str_time_local(exp.remote_finished_at)
+    check_at = _str_time_local(exp.remote_check_at)
+
+    # 阶段 0：派发创建
+    add("user", "platform", "启动目标「" + str(goal.name) + "」（开始研究）", created, "request", order=0)
+    if idea_title or idea_change or direction:
+        add("coordinator", "platform",
+            "start_experiment 派发：方向「" + str(idea_title or direction or "—") + "」"
+            + (f" · 唯一改动：{idea_change}" if idea_change else ""),
+            created, "request", order=0)
+    add("platform", "platform",
+        f"创建实验 EXP-{exp.serial}（{'真实训练' if real else '模拟'} · {'执行者监督' if executor_mode else '平台托管'} · 槽位 {sim.experiment_device_text(exp)}）",
+        created, "internal", order=0)
+
+    # 阶段 1：准备工作区 / 执行者准备
+    if exp.workspace:
+        add("platform", "remote" if real else "platform",
+            f"创建实验工作目录 {exp.workspace}" + (f"（{str(exp.workspace_stats.get('mode'))}）" if isinstance(exp.workspace_stats, dict) and exp.workspace_stats.get("mode") else ""),
+            created, "request", order=1)
+    prep_ts = _str_time_local(session.started_at) if session is not None and session.started_at is not None else None
+    if session is not None:
+        parts = []
+        if rounds:
+            parts.append(f"{rounds} 轮")
+        if tool_calls:
+            parts.append(f"{tool_calls} 次工具调用")
+        if compactions:
+            parts.append(f"压缩 {compactions} 次")
+        ctx_pct = (session.context or {}).get("percent") if isinstance(session.context, dict) else None
+        detail = " · ".join(parts) + (f" · 上下文 {ctx_pct}%" if ctx_pct is not None else "")
+        msg = "执行者 Agent 准备改动" + (f"（{detail}）" if detail else "")
+        if ws_note:
+            msg += f"：{ws_note}"
+        add("platform", "executor", msg, prep_ts, "request", order=2)
+    for m in coord_msgs:
+        add("coordinator", "executor", f"send_experiment_message（{m.get('status') or '已入队'}）：{m.get('text')}",
+            m.get("time"), "message", seq=m.get("seq"), order=3)
+    for m in exec_msgs:
+        kind = "question" if m.get("kind") == "question" else "report"
+        add("executor", "coordinator",
+            f"message_coordinator({kind})：{m.get('text')}", m.get("time"), kind, order=4)
+    if prep_decision:
+        dec = str(prep_decision.get("decision") or "")
+        if dec == "submit":
+            add("executor", "platform", "submit_training：" + (str(prep_decision.get("note") or "确认当前工作区可训练")),
+                _str_time_local(session.finished_at) if session is not None and session.finished_at is not None else None,
+                "decision", order=5)
+        elif dec == "abort":
+            add("executor", "platform", "abort_preparation：" + str(prep_decision.get("reason") or ws_note or "当前工作区不可训练"),
+                _str_time_local(session.finished_at) if session is not None and session.finished_at is not None else None,
+                "abort", order=5)
+
+    # 阶段 2：提交训练
+    if training_started:
+        if real:
+            add("platform", "remote", "提交远端训练：写 run.sh 并 setsid nohup 启动", remote_started, "request", order=6)
+            add("remote", "platform", f"训练已启动（状态 {remote_status or 'submitted'}）", remote_started, "reply", order=7)
+        else:
+            add("platform", "platform", "进入模拟推进（无远端训练）", remote_started or created, "internal", order=6)
+        if remote_started or not real:
+            add("platform", "coordinator", f"平台事件【准备完成】实验 #{exp.serial} " + ("已提交远端训练" if real else "已开始模拟推进"),
+                remote_started or created, "notice", order=8)
+
+    # 阶段 3：训练进行中
+    progress_text = str(pinfo.get("label") or "—")
+    if real and training_started:
+        if live and not exit_seen:
+            add("platform", "remote", f"轮询训练状态（{remote_status or 'submitted'} · 进度 {progress_text}）",
+                check_at or remote_started, "reply", order=10)
+            if latest_metrics:
+                add("remote", "platform", "orbit_metrics.py 返回最新指标：" + (_metrics_text(names, [latest_metrics.get(n) for n in names]) or _short(str(latest_metrics), 100)),
+                    check_at, "reply", order=11)
+        elif exit_seen:
+            add("remote", "platform", f"训练进程结束（退出码 {remote_exit if remote_exit is not None else '未知'}，状态 {remote_status or 'exited'}）",
+                remote_finished or finished, "reply", order=10)
+        elif interrupt_needed(interrupted, training_started):
+            add("remote", "platform", f"训练被停止（进度 {progress_text}）", finished, "reply", order=10)
+    if sim_mode and training_started:
+        add("platform", "platform", f"模拟训练推进（进度 {progress_text}）", None, "internal", order=10)
+
+    # 执行者监督（executor 模式）
+    if executor_mode and training_started:
+        if supervise_active:
+            add("platform", "executor", "唤醒监督会话：训练已提交 / 正在运行，保持会话在线"
+                + ("（等待训练进展 / 新消息）" if supervise_waiting else ""),
+                _str_time_local(session.started_at) if session is not None and session.started_at is not None else None,
+                "request", order=12)
+            add("executor", "platform", f"监督会话回执：{rounds} 轮 · {tool_calls} 次工具调用（get_training_status 等）",
+                check_at or None, "reply", order=13)
+        elif session is not None and phase == "supervise":
+            add("platform", "executor", "监督会话已结束，训练与收口由平台继续兜底",
+                _str_time_local(session.finished_at) if session.finished_at is not None else None, "notice", order=12)
+
+    # 阶段 4：指标评测 / 收口
+    if real and training_started and exit_seen and not failed_result:
+        if executor_mode:
+            chosen = str(supervision.get("checkpoint") or "")
+            if checkpoints:
+                ck_summary = "、".join(
+                    f"{str(c.path or '').rsplit('/', 1)[-1]}（{_fmt_num(c.loss if c.loss is not None else '—')}）"
+                    for c in checkpoints[:5]
+                )
+                add("executor", "test" if any(c.metrics for c in checkpoints) else "remote",
+                    "run_eval 评估 checkpoint：" + ck_summary, None, "request", order=14)
+                add("test" if any(c.metrics for c in checkpoints) else "remote", "executor",
+                    "返回 dev 指标：" + "；".join(
+                        f"{str(c.path or '').rsplit('/', 1)[-1]} {_metrics_text(names, [c.metrics.get(n) for n in names])}"
+                        for c in checkpoints[:3] if isinstance(c.metrics, dict)
+                    ),
+                    None, "reply", order=15)
+            if supervision.get("chosen_by_executor") and chosen:
+                add("executor", "platform", f"指定收口 checkpoint：{chosen}", finished or None, "decision", order=16)
+            executed_report = bool(supervision.get("report_by_executor")) or (
+                isinstance(report, dict) and "执行者 Agent 监督" in str(report.get("model") or "")
+            )
+            if executed_report and isinstance(report, dict):
+                add("executor", "platform",
+                    f"finish_experiment：{_short(report.get('report') or report.get('implementation_summary') or '已确认收口', 120)}",
+                    finished or None, "decision", order=17)
+        else:
+            if checkpoints:
+                add("platform", "test", f"评估 checkpoint（orbit_eval --split dev，{len(checkpoints)} 个）", None, "request", order=14)
+                add("test", "platform", "返回 dev 指标：" + "；".join(
+                    f"{str(c.path or '').rsplit('/', 1)[-1]} {_metrics_text(names, [c.metrics.get(n) for n in names])}"
+                    for c in checkpoints[:3] if isinstance(c.metrics, dict)
+                ), None, "reply", order=15)
+            if not executor_mode and (report or knowledge):
+                add("platform", "platform", "平台报告 Agent 写实验回报与知识条目", finished or None, "internal", order=17)
+        if test_eval:
+            add("platform", "test", f"测试环境评估最佳 checkpoint {test_eval.get('checkpoint') or 'best.pt'}（--split test）",
+                test_eval.get("at"), "request", order=18)
+            te_status = str(test_eval.get("status") or "")
+            if te_status == "ok":
+                add("test", "platform", "test 指标：" + (_metrics_text(names, [test_eval.get("metrics", {}).get(n) for n in names]) or _short(str(test_eval.get("metrics") or {}), 100)),
+                    test_eval.get("at"), "reply", order=19)
+            else:
+                add("test", "platform", "test 评估未完成：" + _short(test_eval.get("error") or te_status, 100),
+                    test_eval.get("at"), "abort", order=19)
+    # 失败 / 中断 / 终止相关
+    if fail_key == "workspace":
+        add("platform", "remote" if real else "platform",
+            "准备工作区失败：" + (note or ws_note or "实验工作目录未创建"), finished or created, "abort", order=1)
+    elif fail_key == "submit":
+        add("platform", "platform",
+            "提交训练失败：" + (note or ws_note or "任务书生成 / 远端训练提交失败"), finished or None, "abort", order=8)
+    elif fail_key == "agent" and not prep_decision:
+        add("executor", "platform",
+            "准备阶段中断 / 失败：" + (note or ws_note or "执行者 Agent 未完成准备"), finished or None, "abort", order=5)
+    elif fail_key == "metrics":
+        add("platform", "platform",
+            "指标评测失败：" + (note or "缺少指标"), finished or None, "abort", order=19)
+    if failed_result and note:
+        if "执行者监督决定终止并放弃" in note or (executor_mode and "监督" in note and "abort" in note):
+            add("executor", "remote", "abort_experiment：终止训练进程并放弃本实验（kill 进程组）", finished or None, "abort", order=20)
+    if interrupted:
+        add("user", "platform", "人工停止 / 终止实验：" + (_short(note or "停止实验", 100)), finished, "request", order=21)
+        if real and training_started:
+            add("platform", "remote", "kill_remote_experiment 终止远端训练进程组", finished, "request", order=22)
+    if (preparing or (interrupted and not training_started)) and not training_started:
+        pass
+
+    # 阶段 7：总结沉淀与通知
+    if real and training_started and exit_seen and not failed_result and not executor_mode:
+        pass
+    if completed or interrupted:
+        add("platform", "platform",
+            f"结果判定与归档：{exp.result or exp.state}" + (f" · {_short(note or ws_note, 100)}" if (note or ws_note) else ""),
+            finished or None, "internal", order=30)
+        add("platform", "coordinator",
+            f"平台事件：实验 #{exp.serial} · {exp.state} · 远端状态 {remote_status or '未上报'} → 协调者总结并决定下一步",
+            finished or None, "notice", order=31)
+        if outcome == "success":
+            add("platform", "user", "用户通知：experiment_best + experiment_done（刷新最佳）" if exp.result == "刷新最佳" else "用户通知：experiment_done（实验完成）",
+                finished or None, "notice", order=32)
+        elif outcome == "failed":
+            add("platform", "user", "用户通知：train_failed（训练失败）", finished or None, "notice", order=32)
+        else:
+            add("platform", "user", "用户通知：实验中断", finished or None, "notice", order=32)
+    if not training_started and (preparing or (interrupted and not training_started)):
+        add("platform", "coordinator", f"平台事件：实验 #{exp.serial} 准备失败 / 中断" + (f" · {_short(note or ws_note, 100)}" if (note or ws_note) else ""),
+            finished or None, "notice", order=31)
+        add("platform", "user", "用户通知：实验准备失败", finished or None, "notice", order=32)
+
+    return items
+
+
+def interrupt_needed(interrupted: bool, training_started: bool) -> bool:
+    return bool(interrupted and training_started)
+
+
+def _finish_sequence(items: list[dict], *, exp, goal, live, supervise_active, training_started, sim_mode,
+                     exit_seen, preparing, real, executor_mode, outcome, pinfo, remote_status, remote_exit,
+                     session, runtime, checkpoints, names, supervise_waiting, summary_in_progress,
+                     finished_at, remote_started_at, remote_check_at) -> dict:
+    """排序（时间优先，其次阶段顺序 / 事件序号）并补充当前进行中的箭头与阶段标注。"""
+    exp_id = int(exp.id)
+    stage_rank = {"dispatch": 0, "workspace": 1, "agent": 2, "submit": 3,
+                  "training": 4, "metrics": 5, "summary": 6}
+    for i, ev in enumerate(items):
+        ev["id"] = f"seq-{i + 1}"
+    ordered = sorted(
+        enumerate(items),
+        key=lambda pair: (
+            stage_rank.get(str(pair[1].get("stage") or ""), 9),
+            _parse_dt(pair[1].get("ts")) or datetime(1970, 1, 1),
+            pair[1].get("order", 0),
+            pair[1].get("seq") or 0,
+            pair[0],
+        ),
+    )
+    events = [ev for _i, ev in ordered]
+    # 无时间戳的事件尽量放在对应阶段的首尾
+    for ev in events:
+        ts = str(ev.get("ts") or "")
+        if not ts:
+            ev["ts"] = ""
+    # 当前进行中的箭头（随进度实时变化）
+    if live:
+        progress_text = str(pinfo.get("label") or "—")
+        live_stage = "summary" if (sim_mode and summary_in_progress) else "training"
+        if preparing:
+            live_stage = "agent"
+
+        def add_live(frm, to, msg):
+            events.append({"from": frm, "to": to, "msg": msg, "ts": "", "kind": "live", "seq": 0,
+                           "order": 99, "stage": live_stage})
+
+        if preparing:
+            add_live("platform", "executor", "执行者 Agent 正在准备改动（实时）")
+        elif real and training_started and exit_seen:
+            # 训练进程已退出：进入指标评测阶段（执行者监督评估 / 平台默认评估）
+            live_stage = "metrics"
+            if executor_mode and supervise_active:
+                add_live("executor", "remote", "监督会话评估 checkpoint 并决定收口（实时）")
+            else:
+                add_live("platform", "test", "平台评估 checkpoint 与测试集（实时）")
+        elif executor_mode and supervise_active:
+            if supervise_waiting:
+                add_live("executor", "platform", "监督会话等待训练进展 / 新消息（实时）")
+                add_live("platform", "remote", f"平台轮询远端训练状态（{remote_status or 'running'} · 进度 {progress_text}，实时）")
+            else:
+                add_live("executor", "platform", f"监督会话在线，跟踪训练状态（进度 {progress_text}，实时）")
+        elif real and training_started and not exit_seen:
+            add_live("platform", "remote", f"平台轮询远端训练状态（{remote_status or 'running'} · 进度 {progress_text}，实时）")
+        elif sim_mode and training_started:
+            if summary_in_progress:
+                add_live("platform", "coordinator", "实验收口中，即将通知协调者（实时）")
+            else:
+                add_live("platform", "platform", f"模拟训练推进中（进度 {progress_text}，实时）")
+        elif real and exit_seen:
+            live_stage = "metrics"
+            if executor_mode and supervise_active:
+                add_live("executor", "remote", "监督会话评估 checkpoint 并决定收口（实时）")
+            else:
+                add_live("platform", "test", "平台评估 checkpoint 与测试集（实时）")
+    for ev in events:
+        ev["live"] = ev.get("kind") == "live"
+    # 去重相邻重复箭头
+    deduped: list[dict] = []
+    seen = set()
+    for ev in events:
+        key = (ev["from"], ev["to"], ev["msg"], ev.get("ts") or "")
+        if key in seen and not ev.get("live"):
+            continue
+        seen.add(key)
+        deduped.append(ev)
+    for i, ev in enumerate(deduped):
+        ev["id"] = f"seq-{i + 1}"
+    return {
+        "actors": SEQ_ACTORS,
+        "events": deduped,
+        "count": len(deduped),
+        "live_count": sum(1 for ev in deduped if ev.get("live")),
+    }
+

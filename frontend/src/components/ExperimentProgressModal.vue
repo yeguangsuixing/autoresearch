@@ -69,41 +69,7 @@
           </div>
         </section>
 
-        <section v-if="laneGroups.length" class="epm-board" data-testid="epm-board">
-          <div class="epm-board-head">
-            <b>各阶段角色泳道与消息 / 事件</b>
-            <div class="epm-legend">
-              <span class="epm-legend-item" v-for="lane in dto.lanes" :key="lane.key">
-                <i class="epm-dot" :class="'lane-' + lane.key" />{{ lane.label }}
-              </span>
-            </div>
-          </div>
-          <div v-for="g in laneGroups" :key="g.key" class="epm-group" :data-testid="'epm-group-' + g.key">
-            <div class="epm-group-head">
-              <b>{{ g.title }}</b>
-              <span class="tag" :class="stageTagClass(g.stage.status)">{{ g.stage.status_label }}</span>
-              <small class="muted">{{ g.stage.summary }}</small>
-            </div>
-            <ol class="epm-lane-items">
-              <li
-                v-for="(it, idx) in g.items"
-                :key="g.key + '-' + idx"
-                class="epm-item"
-                :class="['lane-' + it.lane, 'tone-' + it.tone]"
-                :data-lane="it.lane"
-                :data-tone="it.tone"
-              >
-                <div class="epm-item-head">
-                  <span class="epm-item-lane">{{ laneLabel(it.lane) }}</span>
-                  <b class="epm-item-title">{{ it.title }}</b>
-                  <small v-if="it.time" class="muted">{{ it.time }}</small>
-                </div>
-                <div v-if="it.text" class="epm-item-text">{{ it.text }}</div>
-              </li>
-            </ol>
-          </div>
-        </section>
-        <p v-else class="empty">本实验尚无角色消息 / 事件记录（等待协调者派发或执行者会话启动）。</p>
+        <ExperimentSequenceDiagram :data="dto" />
       </template>
     </div>
   </el-dialog>
@@ -112,6 +78,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api/client'
+import ExperimentSequenceDiagram from './ExperimentSequenceDiagram.vue'
 
 interface ProgressItem {
   lane: string
@@ -148,6 +115,12 @@ interface ProgressDto {
   lanes: { key: string; label: string }[]
   stages: ProgressStage[]
   current_stage: { key: string; index: number; title: string; status: string; status_label: string; summary: string; label: string }
+  sequence?: {
+    actors: { key: string; label: string; full: string }[]
+    events: { id: string; from: string; to: string; msg: string; ts: string; kind: string; stage?: string; live?: boolean }[]
+    count: number
+    live_count: number
+  }
   outcome: 'running' | 'success' | 'failed' | 'interrupted'
   outcome_label: string
   server_time: string
@@ -180,25 +153,6 @@ const currentTagClass = computed(() => {
   if (st === 'current') return 'run'
   return 'gray'
 })
-
-const laneGroups = computed(() => {
-  const d = dto.value
-  if (!d) return []
-  return d.stages
-    .map((stage) => ({ key: stage.key, title: stage.title, stage, items: stage.items || [] }))
-    .filter((g) => g.items.length > 0)
-})
-
-function stageTagClass(status: string): string {
-  if (status === 'done') return 'best'
-  if (status === 'failed') return 'fail'
-  if (status === 'current') return 'run'
-  return 'gray'
-}
-
-function laneLabel(key: string): string {
-  return dto.value?.lanes.find((l) => l.key === key)?.label || key
-}
 
 async function refreshNow() {
   const id = props.experimentId
