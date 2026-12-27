@@ -4,7 +4,7 @@ import pytest
 
 from app.core.config import Settings
 from app.models import AgentConfig
-from app.services import agent
+from app.services import agent, llm_config
 
 
 def _payload(**overrides):
@@ -73,14 +73,14 @@ def _sim_cfg(**overrides):
 def _capture_sim_client(monkeypatch, cfg):
     captured = {}
 
-    monkeypatch.setattr(agent, "_cfg", lambda db, user_id: cfg)
+    monkeypatch.setattr(llm_config, "_cfg", lambda db, user_id: cfg)
 
-    def fake_build(settings, cfg, opts, transport=None, *, timeout=None, max_retries=None):
+    def fake_build(settings, cfg, opts, transport=None, *, timeout=None, max_retries=None, role=None):
         captured["timeout"] = timeout
         captured["max_retries"] = max_retries
         return object()
 
-    monkeypatch.setattr(agent, "_build_client", fake_build)
+    monkeypatch.setattr(llm_config, "_build_client", fake_build)
     return captured
 
 

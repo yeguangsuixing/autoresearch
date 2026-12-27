@@ -178,18 +178,25 @@ def _timeout_dispatch(monkeypatch, replies: list):
             raise data
         return data, {"content": json.dumps(data, ensure_ascii=False)}, messages
 
+    # _call_json 由 agent.py 重新导出，coordinator_dispatch 内的裸名调用解析的是 agent 模块命名空间
     monkeypatch.setattr(agent_svc, "_call_json", fake_call)
     return calls
 
 
 def _capture_build_timeouts(monkeypatch) -> list[float | None]:
     timeouts: list[float | None] = []
-    real_build = agent_svc._build_client
+    from app.services import llm_config
 
-    def fake_build(settings, cfg, opts, transport=None, *, timeout=None, max_retries=None):
+    real_build = llm_config._build_client
+
+    def fake_build(settings, cfg, opts, transport=None, *, timeout=None, max_retries=None, role=None):
         timeouts.append(timeout)
-        return real_build(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries)
+        return real_build(
+            settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries, role=role,
+        )
 
+    # sim_agent（llm_config 模块内）与 coordinator_dispatch 的重试分支（agent 模块内）各自解析本模块命名空间
+    monkeypatch.setattr(llm_config, "_build_client", fake_build)
     monkeypatch.setattr(agent_svc, "_build_client", fake_build)
     return timeouts
 
