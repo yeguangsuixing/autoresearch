@@ -121,6 +121,7 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     releaseUploadBlobUrls: vi.fn(),
     interveneGoal: vi.fn(),
     getGoalHypotheses: vi.fn(),
+    listGoalPlans: vi.fn(),
     concludeGoalHypothesis: vi.fn(),
     exportCoordinatorChat: vi.fn(),
     exportDirectorChat: vi.fn(),

@@ -89,6 +89,33 @@ def init_schema(engine):
     _add_missing_indexes(engine)
     _backfill_version_metric_names(engine)
     _migrate_prompt_template_roles(engine)
+    _backfill_plan_versions(engine)
+
+
+def _backfill_plan_versions(engine) -> None:
+    """旧库补列后，为历史成功计划（kind=plan, status=ok）按目标内 id 顺序回填计划版本号（1 起步）。
+
+    已有 plan_version 的行保持不动；只补 NULL 行，按同目标同版本区间内排在前面的有效行数计数。
+    """
+    from sqlalchemy import inspect, text
+
+    try:
+        inspector = inspect(engine)
+        if "agent_runs" not in set(inspector.get_table_names()):
+            return
+        cols = {c["name"] for c in inspector.get_columns("agent_runs")}
+        if "plan_version" not in cols:
+            return
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE agent_runs SET plan_version = ("
+                "SELECT COUNT(*) FROM agent_runs r2 "
+                "WHERE r2.goal_id = agent_runs.goal_id AND r2.kind = 'plan' "
+                "AND r2.status = 'ok' AND r2.id <= agent_runs.id) "
+                "WHERE kind = 'plan' AND status = 'ok' AND plan_version IS NULL"
+            ))
+    except Exception:  # noqa: BLE001  回填失败不影响启动
+        log.warning("backfill agent_runs.plan_version failed", exc_info=True)
 
 
 def _add_missing_indexes(engine) -> None:

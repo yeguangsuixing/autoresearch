@@ -6,11 +6,13 @@ Moonshot or a local Ollama instance. Network access goes through httpx, which
 honours HTTP_PROXY / HTTPS_PROXY from the environment by default.
 """
 
+import atexit
 import json
 import random
 import re
+import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -22,6 +24,85 @@ RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # 单次退避等待上限与上游 Retry-After 的封顶（秒）
 MAX_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 60.0
+# 共享连接池（进程级）的客户端数量上限：按 timeout 配置分组，
+# 每组的 httpx.Client 被多个 LLMClient 实例复用，避免每次请求重建 TCP/TLS 连接
+HTTP_CLIENT_POOL_LIMIT = 8
+
+
+def _close_quietly(client) -> None:
+    try:
+        client.close()
+    except Exception:  # noqa: BLE001 关闭失败不影响调用方
+        pass
+
+
+class _SharedHTTPClientPool:
+    """进程级 httpx.Client 缓存：按 timeout 配置复用 keep-alive 连接池。
+
+    LLMClient 实例在 Agent 调用里是“每次请求新建、用完丢弃”的（llm_config.sim_agent /
+    get_agent_client 等），实例级复用意义有限；因此默认创建的 httpx.Client 统一放进进程级
+    缓存，使同一 timeout 配置的多次 LLM 请求复用同一个连接池（httpx 连接池按
+    scheme/host/port 分桶，同一 base_url 的 TCP/TLS 连接得以保持）。
+
+    - 只缓存默认构造（transport is None）的客户端；注入的 transport（如测试的
+      MockTransport）始终由各 LLMClient 自建、close() 时关闭，不会跨实例共享；
+    - 线程安全；容量满了按最久未用淘汰并关闭；进程退出时 atexit 统一关闭。
+    """
+
+    def __init__(self, limit: int = HTTP_CLIENT_POOL_LIMIT):
+        self._limit = max(1, int(limit))
+        self._lock = threading.Lock()
+        self._clients: OrderedDict[tuple, httpx.Client] = OrderedDict()
+
+    @staticmethod
+    def _key(timeout: httpx.Timeout | None) -> tuple:
+        # httpx.Timeout 字段均可哈希（float | None），作为缓存键稳定
+        if timeout is None:
+            return (None,)
+        return tuple(getattr(timeout, name) for name in ("connect", "read", "write", "pool"))
+
+    def acquire(self, client_factory: Callable[[], httpx.Client],
+                timeout: httpx.Timeout | None) -> httpx.Client:
+        key = self._key(timeout)
+        evicted: httpx.Client | None = None
+        with self._lock:
+            client = self._clients.get(key)
+            if client is not None and not getattr(client, "is_closed", False):
+                self._clients.move_to_end(key)
+                return client
+            client = client_factory()
+            self._clients[key] = client
+            self._clients.move_to_end(key)
+            while len(self._clients) > self._limit:
+                _, evicted = self._clients.popitem(last=False)
+        if evicted is not None:
+            _close_quietly(evicted)
+        return client
+
+    def clear(self) -> None:
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            _close_quietly(client)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+
+# 进程级共享连接池；LLMClient.close() 仅释放实例自建/注入的 transport 客户端，
+# 不会关闭共享池里的客户端（供后续请求继续复用）
+_SHARED_HTTP_CLIENTS = _SharedHTTPClientPool()
+atexit.register(_SHARED_HTTP_CLIENTS.clear)
+
+
+def close_shared_http_clients() -> None:
+    """关闭并清空进程级共享 httpx.Client 缓存（服务 shutdown / 测试清理用）。
+
+    之后仍有请求时 LLMClient 会按需重新创建客户端，不影响后续调用。
+    """
+    _SHARED_HTTP_CLIENTS.clear()
 
 
 def parse_retry_after(value) -> float | None:
@@ -469,8 +550,58 @@ class LLMClient:
         self.extra_body = dict(extra_body or {})
         self.transport = transport
         self.http_client = http_client
+        # 惰性创建的实例私有 httpx.Client（仅注入 transport 时使用）；默认走进程级共享池
+        self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
         # 备用模型（同一端点与 API Key）：主模型重试耗尽仍失败时按顺序降级尝试
         self.fallback_models = self._normalize_models(self.model, fallback_models)
+
+    def _timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
+
+    def _shared_enabled(self) -> bool:
+        return self.transport is None
+
+    def _get_client(self) -> httpx.Client:
+        """返回用于发送请求的 httpx.Client（线程安全、惰性创建）。
+
+        - 显式传入 http_client：原样使用；
+        - 注入 transport（测试 MockTransport / 自定义）：实例私有客户端，close() 时释放；
+        - 默认：进程级共享池，按 timeout 配置复用同一个 keep-alive 连接池，close() 不关闭共享客户端。
+        """
+        if self.http_client is not None:
+            return self.http_client
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    timeout = self._timeout()
+                    if self._shared_enabled():
+                        # 进程级共享池：被关闭（如服务 shutdown / clear）后 acquire 会自动重建
+                        return _SHARED_HTTP_CLIENTS.acquire(
+                            lambda: httpx.Client(timeout=timeout, transport=None, trust_env=True),
+                            timeout,
+                        )
+                    self._client = httpx.Client(timeout=timeout, transport=self.transport, trust_env=True)
+        return self._client
+
+    def close(self) -> None:
+        """释放实例私有资源（注入 transport 时自建的 httpx.Client）。
+
+        共享池里的客户端不会在这里关闭（其他 LLMClient 实例仍在复用），进程退出时统一回收；
+        可重复调用；close() 之后再次发起请求会自动重建客户端（或重新取用共享池）。
+        """
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            _close_quietly(client)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     @staticmethod
     def _normalize_models(primary: str, fallbacks) -> list[str]:
@@ -509,11 +640,11 @@ class LLMClient:
         }
 
     def _post(self, url: str, payload: dict) -> httpx.Response:
-        timeout = httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
+        timeout = self._timeout()
         if self.http_client is not None:
             return self.http_client.post(url, json=payload, headers=self._headers(), timeout=timeout)
-        with httpx.Client(timeout=timeout, transport=self.transport, trust_env=True) as client:
-            return client.post(url, json=payload, headers=self._headers())
+        # 复用同一个 httpx.Client（共享连接池 / 实例私有），响应读完后连接自动回到池里
+        return self._get_client().post(url, json=payload, headers=self._headers(), timeout=timeout)
 
     def _run_attempts(
         self,
@@ -934,21 +1065,16 @@ class LLMClient:
         }
 
     def _stream_once(self, url: str, payload: dict):
-        timeout = httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
+        timeout = self._timeout()
         headers = self._headers()
         headers["Accept"] = "text/event-stream"
-        client: httpx.Client | None = None
         if self.http_client is not None:
             ctx = self.http_client.stream("POST", url, json=payload, headers=headers, timeout=timeout)
         else:
-            client = httpx.Client(timeout=timeout, transport=self.transport, trust_env=True)
-            ctx = client.stream("POST", url, json=payload, headers=headers)
-        try:
-            with ctx as resp:
-                yield from self._consume_stream(resp, payload.get("model"))
-        finally:
-            if client is not None:
-                client.close()
+            # 复用同一个 httpx.Client（共享连接池 / 实例私有）；响应上下文退出后连接回到池里
+            ctx = self._get_client().stream("POST", url, json=payload, headers=headers)
+        with ctx as resp:
+            yield from self._consume_stream(resp, payload.get("model"))
 
     def chat_stream(
         self,
