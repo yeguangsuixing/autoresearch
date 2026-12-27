@@ -22,7 +22,7 @@ from app.models import (
 )
 from app.providers.llm import LLMClient
 from app.services import agent as agent_svc
-from app.services import executor_supervisor, experiment_trace, remote_exec, remote_ssh, sim
+from app.services import coordinator, executor_supervisor, experiment_trace, remote_exec, remote_ssh, sim
 from app.services.agent import experiment_supervisor_agent, experiment_workspace_agent
 from tests.conftest import configure_agent, create_project
 from tests.test_experiment_agent_trace import DISPATCH_IDEA, FakeRemote
@@ -201,6 +201,32 @@ def test_goal_execution_mode_api_and_experiment_snapshot(client, h_admin1, app):
         exp2 = sim.create_experiment_row(db, g2, idea={"change": "调参"}, slot=1, real=False)
         assert exp2.execution_mode == "platform"
 
+    # 协调者 prompt 与上下文携带执行方式，便于说明两种模式并引导用户在界面切换/查看对比图
+    rule = coordinator.COORDINATOR_TOOL_RULE
+    for kw in ("实验「执行方式」", "平台托管（platform", "执行者 Agent 监督（executor", "对比图", "实验槽位"):
+        assert kw in rule, kw
+    with app.state.session_factory() as db:
+        g = db.get(Goal, goal["id"])
+        assert g is not None
+        g.execution_mode = "executor"
+        db.commit()
+        ctx, _scope = coordinator._build_context(db, g, g.project.owner_id, settings=app.state.settings)
+        assert ctx["目标"]["执行方式"].startswith("执行者 Agent 监督")
+        assert "执行者 Agent 检查状态" in ctx["目标"]["执行方式说明"]
+        probe = sim.create_experiment_row(db, g, idea={"change": "调参"}, slot=1, real=False)
+        probe.state = "running"
+        probe.execution_mode = "executor"
+        db.commit()
+        ctx2, _scope = coordinator._build_context(db, g, g.project.owner_id, settings=app.state.settings)
+        assert any(it.get("执行方式") == "执行者 Agent 监督" for it in ctx2["在途实验"])
+        g.execution_mode = "platform"
+        db.commit()
+        ctx3, _scope = coordinator._build_context(db, g, g.project.owner_id, settings=app.state.settings)
+        assert ctx3["目标"]["执行方式"].startswith("平台托管")
+        assert "自动扫描评估 checkpoint" in ctx3["目标"]["执行方式说明"]
+    summary = coordinator._offline_summary(ctx3)
+    assert "执行方式：平台托管（platform）" in summary
+
 
 # ---------------------------------------------------------------- 2) 准备阶段提交后会话保持
 def test_prep_submit_keeps_executor_session_open(client, h_admin1, app, fake_remote, monkeypatch):
@@ -210,7 +236,10 @@ def test_prep_submit_keeps_executor_session_open(client, h_admin1, app, fake_rem
     )
     fake_remote.dirs.add("/data/ref-project")
 
+    captured = []
+
     def handler(idx, messages):
+        captured.append(messages)
         if idx == 0:
             yield _done("", tool_calls=[_tc("c1", "submit_training", {"note": "准备完毕"})])
             return
@@ -232,6 +261,12 @@ def test_prep_submit_keeps_executor_session_open(client, h_admin1, app, fake_rem
     assert result["decision"] == "submit" and result["keep_open"] is True
     sess = _session(app, exp_id)
     assert sess.status == "running" and sess.finished_at is None
+    sys_text = "\n".join(str(m.get("content") or "") for m in captured[0] if m.get("role") == "system")
+    assert "本实验执行方式（派发时快照）：执行者 Agent 监督（executor）" in sys_text
+    assert "与协调者/用户沟通" in sys_text and "message_coordinator" in sys_text
+    assert "属于用户在界面操作" in sys_text
+    joined = "\n".join(str(m.get("content") or "") for m in captured[0])
+    assert "执行者 Agent 监督（executor）" in joined
 
 
 # ---------------------------------------------------------------- 3) 监督会话：查状态 / 列 checkpoint / 评估 / 收口
@@ -283,7 +318,10 @@ def test_supervisor_tools_and_finalize(client, h_admin1, app, fake_remote, monke
     monkeypatch.setattr(remote_exec, "_sync_checkpoints", lambda *a, **k: False)
     monkeypatch.setattr(agent_svc, "experiment_agent_report", lambda *a, **k: ({"report": "ok", "lesson": "ok"}, None))
 
+    sup_captured = []
+
     def handler(idx, messages):
+        sup_captured.append(messages)
         yield _done("", tool_calls=[
             _tc("t1", "get_training_status", {"log_lines": 5}),
             _tc("t2", "list_checkpoints", {}),
@@ -306,6 +344,13 @@ def test_supervisor_tools_and_finalize(client, h_admin1, app, fake_remote, monke
         app.state.settings.llm_agents_enabled = False
     assert result is not None and run is not None and run.status == "ok"
     assert result["decision"] == "finish" and "epoch-2" in result["note"]
+    sup_sys = "\n".join(str(m.get("content") or "") for m in sup_captured[0] if m.get("role") == "system")
+    assert "执行者 Agent 监督模式（本实验 execution_mode=executor）" in sup_sys
+    assert "你本人就是本实验的「执行者 Agent」" in sup_sys
+    assert "finish_experiment 写出真实、可引用的实验回报" in sup_sys
+    assert "与协调者/用户沟通" in sup_sys
+    sup_joined = "\n".join(str(m.get("content") or "") for m in sup_captured[0])
+    assert "本实验由执行者 Agent 监督训练与评估" in sup_joined
     assert seen_eval.get("name") == "epoch-2.pt"
     events = _events(app, exp_id)
     by_name = {e.data.get("name"): e for e in events if e.type == "tool_result"}

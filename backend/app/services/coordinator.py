@@ -122,7 +122,22 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 需要独立调研/分析时用 spawn_subagent（默认只读研究助手；如确需子 Agent 修改训练环境允许范围内的文件，可在 spawn_subagent 显式传 writable=true 授权写权限；wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
 - 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），test 测试环境只读、不支持 run_bash。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
-- 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。"""
+- 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。
+- 实验「执行方式」（目标上的 execution_mode，见上下文「目标 → 执行方式」；创建/修订后快照到每个实验，只对之后派发的实验生效）：
+  * 平台托管（platform，默认）：平台轮询训练状态、日志与指标，训练结束后自动扫描并评估 checkpoint、
+    写实验报告与知识条目并收口；实验没有训练/评估阶段的执行者会话，不需要你纠偏或等执行者回报
+    （准备阶段提交训练后执行者会话即结束）；收到「【准备完成】」「实验 #N 完成」等平台事件即可在对话中
+    向用户汇报进展与结果。
+  * 执行者 Agent 监督（executor）：训练期间执行者会话保持在线；训练结束后由执行者 Agent 检查状态、
+    评估 checkpoint 并决定收口（平台继续轮询并保留兜底收口）；执行者可能发来「【执行者 Agent 回执】」
+    或「【执行者 Agent 提问】」（提问时执行者已暂停等待你的回复，用 send_experiment_message 回复），
+    需要时可按上方规则纠偏。
+  * 所有者可在目标页「实验槽位」面板调整执行方式（会收到「【执行方式调整】」平台事件），或请在
+    新建/修订目标时选择；调整只对之后派发的实验生效，已在运行的实验按派发时的快照执行。
+  * 用户问到两种执行方式的区别、什么时候用哪种，或需要切换时：说明平台托管适合改动明确、希望无人值守
+    批量跑完的常规实验，执行者 Agent 监督适合需要结合训练日志/指标做判断（异常早停、挑 checkpoint 评估、
+    写实验回报与实施总结）的实验；告诉用户在目标页「执行方式」下拉框旁打开「对比图」查看两种模式的
+    时序图对比与选择建议（新建/修订目标弹窗中同样有「对比图」）；界面只读无法直接切换时，请所有者操作。"""
 
 COORDINATOR_RESTART_NOTICE = (
     "【平台通知 · 重启恢复会话】\n"
@@ -1024,6 +1039,9 @@ def _build_context(
             "设备": " + ".join(exp_devs) or e.device,
             "槽位": exp_slots[0] if len(exp_slots) == 1 else exp_slots,
             "进度": progress_label(e), "阶段": _stage(e),
+            "执行方式": (
+                "执行者 Agent 监督" if str(getattr(e, "execution_mode", "") or "") == "executor" else "平台托管"
+            ),
         }
         if e.remote_dir or e.workspace:
             item["工作目录"] = e.remote_dir or e.workspace
@@ -1034,6 +1052,9 @@ def _build_context(
     recent_items = []
     for e in hist[:10]:
         item = {"实验": f"#{e.serial}", "方向": direction_name(goal, e, db), "结果": e.result or ""}
+        item["执行方式"] = (
+            "执行者 Agent 监督" if str(getattr(e, "execution_mode", "") or "") == "executor" else "平台托管"
+        )
         if e.metrics:
             item["指标"] = {names[i]: e.metrics[i] for i in range(min(len(names), len(e.metrics)))}
         if e.note:
@@ -1292,6 +1313,15 @@ def _build_context(
             "测试集": [
                 {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
             ],
+            "执行方式": (
+                "执行者 Agent 监督（executor）" if str(getattr(goal, "execution_mode", "") or "") == "executor"
+                else "平台托管（platform）"
+            ),
+            "执行方式说明": (
+                "训练期间执行者会话保持在线，训练结束后由执行者 Agent 检查状态、评估 checkpoint 并决定收口"
+                if str(getattr(goal, "execution_mode", "") or "") == "executor"
+                else "平台轮询训练，训练结束后自动扫描评估 checkpoint、写报告与知识条目并收口"
+            ),
             "人工指导": goal.guide or "", "项目": project.name,
             "研究任务": project.info[1] if len(project.info or []) > 1 else "",
         },
@@ -1345,6 +1375,8 @@ def _offline_summary(ctx: dict) -> str:
         lines.append("目标条件：" + "；".join(str(x) for x in g["目标条件"]))
     if g.get("优化策略"):
         lines.append("优化策略：" + g["优化策略"])
+    if g.get("执行方式"):
+        lines.append("执行方式：" + str(g["执行方式"]))
     lines.append(
         f"已派发 {g['已派发实验总数']} 个实验，最佳方案：{g['最佳方案']}，并发 {g['并发']}，设备槽位：{g['设备槽位']}。"
     )

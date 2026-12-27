@@ -5462,7 +5462,12 @@ SUPERVISION_RULE = """执行者 Agent 监督模式（本实验 execution_mode=ex
   收到「训练进程已退出」提醒后：先用 get_training_status 看退出码与指标；有 checkpoint 时按需评估后再
   finish_experiment 收口；训练失败时也可直接 finish_experiment 说明失败原因；实验已终止则不要再提交/收口。
 - 不要修改训练代码或重新创建 run.sh 来「重跑」；重启训练不属于本阶段。不要修改训练工程、测试集与指标脚本。
-- 协调者/用户仍可给你发消息（平台纠偏），请核对当前状态后处理。"""
+- 协调者/用户仍可给你发消息（平台纠偏），请核对当前状态后处理。
+- 你本人就是本实验的「执行者 Agent」：在监督阶段直接判断训练是否正常、评估哪些 checkpoint、何时收口；
+  收口时用 finish_experiment 写出真实、可引用的实验回报（指标、最佳 checkpoint、结论与下一步）供协调者与
+  用户阅读；遇到需要协调者确认方向、取舍或风险、无法自行决定的问题，用 message_coordinator(kind="question")，
+  汇报进展用 message_coordinator(kind="report")，不要频繁发送；若用户直接问你在做什么，简要说明当前处于
+  训练/评估/收口哪一步。"""
 
 
 def _queued_message_content(text: str, sender: str = "user") -> str:
@@ -6088,6 +6093,11 @@ def experiment_workspace_agent(
         "风险与回退": idea.get("risk") or "",
         "工作目录初始内容": entries[:60],
         "测试集": test_sets,
+        "执行方式": (
+            "执行者 Agent 监督（executor）"
+            if str(getattr(exp, "execution_mode", "") or "") == "executor"
+            else "平台托管（platform）"
+        ),
     }
     # 假设单一事实源：实验派发/关联时写入 hypothesis_snapshot 的假设（statement 与 predicted）作为本次验证目标
     hyp_ctx = _hypothesis_snapshot_ctx(getattr(exp, "hypothesis_snapshot", None))
@@ -6159,6 +6169,26 @@ def experiment_workspace_agent(
             f"（{shown_paths}）；禁止修改测试集，write_file / edit_file / run_bash 不支持在测试环境执行；"
             "训练代码与实验改动仍通过 env=\"training\"（默认）在运行环境完成。"
         )
+    prep_mode_rule = (
+        ""
+        if supervise_active
+        else (
+            "本实验执行方式（派发时快照）："
+            + (
+                "执行者 Agent 监督（executor）：提交训练后你的会话保持在线并进入监督阶段，"
+                "由你跟踪训练、评估 checkpoint 并调用 finish_experiment / abort_experiment 收口（详见监督规则）。"
+                if str(getattr(exp, "execution_mode", "") or "") == "executor"
+                else "平台托管（platform）：你完成准备并提交训练后，平台轮询训练并在训练结束后自动评估 checkpoint、"
+                "写实验报告与知识条目并收口；训练/评估阶段不需要你参与，也不要再操作本实验。"
+            )
+        )
+    )
+    comm_rule = (
+        "与协调者/用户沟通：需要向协调者汇报进展、纠偏落实或说明情况时用 message_coordinator(kind=\"report\", text=...)；"
+        "需要协调者确认方向/取舍/风险或无法自行决定的问题时用 message_coordinator(kind=\"question\", text=...)；"
+        "目标暂停/恢复/终止、并发与执行方式调整、冻结/解冻槽位等属于用户在界面操作，不要声称已替用户操作；"
+        "对用户说明进展或建议时用中文、只引用真实数据，不编造结果。"
+    )
     system_text = (
         system_prompt
         + "\n\n"
@@ -6169,6 +6199,9 @@ def experiment_workspace_agent(
         + COORDINATOR_MESSAGE_RULE
         + "\n\n"
         + EXECUTOR_COORDINATOR_MESSAGE_RULE
+        + "\n\n"
+        + comm_rule
+        + ((f"\n\n{prep_mode_rule}") if prep_mode_rule else "")
         + ((f"\n\n{SUPERVISION_RULE}") if supervise_active else "")
         + f"\n\n【{prompts.ROLES[2]}】角色说明（模板）：\n{templates[2]}"
     )
