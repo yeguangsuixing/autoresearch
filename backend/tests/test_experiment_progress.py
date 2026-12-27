@@ -400,8 +400,9 @@ def test_progress_diagram_subagents_appear_in_sequence(client, h_admin1, app):
     assert (f"subagent-{sid_wait}", f"subagent-{sid_wait}", "internal") in froms
     # 等待结果：虚线返回摘要；后台：平台事件【子 Agent 完成】
     assert (f"subagent-{sid_wait}", "coordinator", "reply") in froms
-    assert ("platform", "coordinator", "notice") in froms
-    assert any(f"子 Agent 完成" in m and f"#{sid_bg}" in m for m in msgs)
+    # 后台子代理完成同样从子代理出发指向协调者（消息里注明平台事件【子 Agent 完成】）
+    assert (f"subagent-{sid_bg}", "coordinator", "reply") in froms
+    assert any("子 Agent 完成" in m and f"#{sid_bg}" in m for m in msgs)
     # 失败 / 停止
     assert (f"subagent-{sid_fail}", "coordinator", "abort") in froms
     assert ("coordinator", f"subagent-{sid_stop}", "abort") in froms

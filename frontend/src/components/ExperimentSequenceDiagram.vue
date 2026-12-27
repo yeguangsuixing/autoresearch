@@ -7,6 +7,9 @@
           自上而下按时间顺序展示：每个时间点哪个角色在做什么、向其他角色发出什么消息/调用；实线=消息或调用，虚线=返回/结果，卡片=角色自身动作
         </small>
       </div>
+      <small v-if="actors.length > 7" class="seq-scroll-hint" data-testid="seq-scroll-hint">
+        共 {{ actors.length }} 个角色（含 {{ actors.length - 6 }} 个子代理），表格可左右滑动查看全部角色与箭头
+      </small>
       <div class="seq-legend" aria-label="图例">
         <span class="seq-legend-item"><i class="seq-legend-line solid" />消息 / 调用</span>
         <span class="seq-legend-item"><i class="seq-legend-line dashed" />返回 / 结果</span>
@@ -299,7 +302,15 @@ function placeholderText(stage: SeqStage): string {
 .seq-legend-box { display: inline-block; width: 14px; height: 9px; border: 1.5px solid #7b5cd6; border-radius: 3px; background: #f5f2ff; }
 .seq-legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e08a1e; box-shadow: 0 0 0 2px rgba(224, 138, 30, .22); }
 
-.seq-scroll { overflow-x: auto; padding-bottom: 2px; }
+.seq-scroll-hint { font-size: 11px; color: #9a5b00; background: #fff6e5; border: 1px solid #f0c98e; border-radius: 6px; padding: 2px 8px; white-space: nowrap; }
+.seq-scroll {
+  overflow-x: auto; padding-bottom: 6px;
+  scrollbar-width: thin; scrollbar-color: #9fb3cc #eef3fa;
+}
+.seq-scroll::-webkit-scrollbar { height: 10px; }
+.seq-scroll::-webkit-scrollbar-track { background: #eef3fa; border-radius: 6px; }
+.seq-scroll::-webkit-scrollbar-thumb { background: #9fb3cc; border-radius: 6px; }
+.seq-scroll::-webkit-scrollbar-thumb:hover { background: #7f97b5; }
 .seq-inner { width: 100%; }
 
 .seq-head,

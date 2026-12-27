@@ -374,3 +374,41 @@ describe('ExperimentSequenceDiagram 协调者子代理角色', () => {
   })
 })
 
+describe('ExperimentSequenceDiagram 多子代理横向滚动', () => {
+  it('2 个子代理时角色列增至 8 列，显示横滑提示与加宽容器', () => {
+    const actors = [
+      ACTORS[0],
+      ACTORS[1],
+      { key: 'subagent-1', label: '子代理#1', full: '协调者子 Agent #1', kind: 'subagent' },
+      { key: 'subagent-2', label: '子代理#2', full: '协调者子 Agent #2', kind: 'subagent' },
+      ACTORS[2],
+      ACTORS[3],
+      ACTORS[4],
+      ACTORS[5],
+    ]
+    const data: any = {
+      stages: [
+        { key: 'dispatch', title: '派发创建', status: 'done', status_label: '已完成', summary: 'ok', time: '' },
+      ],
+      current_stage: { key: 'dispatch' },
+      sequence: {
+        actors,
+        count: 2,
+        live_count: 0,
+        events: [
+          { id: 'e1', from: 'coordinator', to: 'subagent-1', msg: 'spawn_subagent #1', ts: '2026-12-27 10:00:01', kind: 'request', stage: 'dispatch', live: false },
+          { id: 'e2', from: 'subagent-2', to: 'coordinator', msg: '返回摘要', ts: '2026-12-27 10:00:09', kind: 'reply', stage: 'dispatch', live: false },
+        ],
+      },
+    }
+    const w = mount(ExperimentSequenceDiagram, { props: { data } })
+    wrappers.push(w)
+    expect(w.findAll('.seq-actor')).toHaveLength(8)
+    expect(w.get('[data-testid="seq-scroll-hint"]').text()).toContain('共 8 个角色（含 2 个子代理）')
+    expect(w.get('.seq-inner').attributes('style')).toContain('min-width: 1272px')
+    const back = w.get('[data-testid="seq-arrow-e2"]')
+    expect(back.text()).toContain('子代理#2 → 协调者')
+    expect(back.classes()).toContain('reverse')
+  })
+})
+

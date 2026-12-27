@@ -1225,9 +1225,10 @@ def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, pr
         if _status == "done":
             _summary_text = str(_s.summary or "").strip() or "—"
             if _mode == "background":
-                add("platform", "coordinator",
-                    f"平台事件【子 Agent 完成】：子 Agent #{_sid}「{_title}」摘要要点：{_short(_summary_text, 96)}",
-                    _finish_ts, "notice", order=4, stage=_finish_stage)
+                # 后台子 Agent 由平台转达完成通知，但时序图中统一画成「子代理 → 协调者」的返回箭头
+                add(_actor, "coordinator",
+                    f"子 Agent #{_sid}「{_title}」完成（后台运行，平台事件【子 Agent 完成】）：{_short(_summary_text, 96)}",
+                    _finish_ts, "reply", order=4, stage=_finish_stage)
             else:
                 add(_actor, "coordinator",
                     f"子 Agent #{_sid}「{_title}」返回调研摘要：{_short(_summary_text, 104)}",
