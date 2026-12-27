@@ -29,12 +29,24 @@ class ExperimentAgentMessageBody(BaseModel):
 
 
 def _get_exp(db: Session, user: User, exp_id: int):
+    """读取实验（要求目标可见）。"""
     from app.models import Experiment
 
     exp = db.get(Experiment, exp_id)
     if not exp:
         raise HTTPException(status_code=404, detail="实验不存在")
     goal = goal_svc.get_goal_or_404(db, user, exp.goal_id)
+    return goal, exp
+
+
+def _get_owned_exp(db: Session, user: User, exp_id: int):
+    """写入 / 控制实验（发送消息、插队、停止、压缩、取消、重发）：仅目标项目创建者可执行。"""
+    from app.models import Experiment
+
+    exp = db.get(Experiment, exp_id)
+    if not exp:
+        raise HTTPException(status_code=404, detail="实验不存在")
+    goal = goal_svc.get_owned_goal(db, user, exp.goal_id)
     return goal, exp
 
 
@@ -172,7 +184,7 @@ def post_experiment_agent_message(
     """运行中的执行者 Agent 发送补充消息（入队，由 Agent 循环在下一轮注入）。"""
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     text = (body.text or "").strip()
     attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     if not text and not attachments:
@@ -193,7 +205,7 @@ def steer_experiment_agent_message(
     """
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     text = (body.text or "").strip()
     attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     if not text and not attachments:
@@ -213,7 +225,7 @@ def stop_experiment_agent(
     """
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     db.commit()
     info = _stop_info(body)
     res = experiment_trace.request_stop(
@@ -246,7 +258,7 @@ def cancel_experiment_agent_message(
     """撤回一条尚在排队的补充消息（仅 status=queued 可撤回，由 _get_exp 做权限口径）。"""
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     result = experiment_trace.cancel_queued_message(db, exp.id, seq)
     if result.get("ok"):
         return {"ok": True, "seq": result["seq"], "status": "cancelled"}
@@ -270,7 +282,7 @@ def edit_resend_experiment_agent_message(
     """编辑最后一条用户消息并重新运行执行者 Agent：更新内容、删除其后的旧事件与旧日志后重发。"""
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=422, detail="消息不能为空")
@@ -302,7 +314,7 @@ def request_experiment_agent_compact(
     """手动请求压缩运行中执行者 Agent 的上下文（下一轮模型请求前执行）。"""
     from app.services import experiment_trace
 
-    goal, exp = _get_exp(db, user, exp_id)
+    goal, exp = _get_owned_exp(db, user, exp_id)
     seq = experiment_trace.request_compact(db, exp.id)
     if seq is None:
         raise HTTPException(status_code=409, detail="执行者 Agent 未在运行，无法手动压缩")

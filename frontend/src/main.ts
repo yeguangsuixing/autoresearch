@@ -15,10 +15,13 @@ import App from './App.vue'
 import router from './router'
 import './styles/main.css'
 import { initMermaidBlocks } from './utils/mermaidRender'
+import { installClientErrorReporting } from './utils/clientErrors'
 
 const app = createApp(App)
 // 全局扫描 v-html 内容里的 mermaid 占位块（各对话框 / 流式气泡 / 报告 / 约束描述等）
 initMermaidBlocks()
+// 前端运行时错误上报：写入运维事件（错误热点）、60 秒内同消息去重
+installClientErrorReporting()
 app.use(createPinia())
 app.use(router)
 app.component('ElDialog', ElDialog)

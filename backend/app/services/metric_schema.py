@@ -179,7 +179,7 @@ def optimization_hint(goal) -> str | None:
 
 def goal_requirement_texts(goal) -> list[str]:
     """目标要求文本（唯一口径）：有按测试集条件时以条件为准；无条件时回退到非空的整体指标目标阈值。"""
-    texts = [condition_text(c) for c in (getattr(goal, "conditions", None) or []) if isinstance(c, dict)]
+    texts = [condition_text(c) for c in safe_conditions(getattr(goal, "conditions", None))]
     if texts:
         return texts
     defs = goal_metric_defs(goal)
@@ -294,7 +294,16 @@ def fmt_threshold(defn: dict, value) -> str:
 
 
 # ---------------------------------------------------------------- 条件文本与评估
+def safe_conditions(raw) -> list[dict]:
+    """脏数据防御：只保留 dict 形式的目标条件（旧库/手工改库可能把 conditions 写成非数组或混入非对象项）。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [c for c in raw if isinstance(c, dict)]
+
+
 def condition_text(cond: dict) -> str:
+    if not isinstance(cond, dict):
+        return ""
     tests = cond.get("tests") if isinstance(cond.get("tests"), list) else []
     names = "、".join(str(t) for t in tests)
     label = str(cond.get("metric_label") or cond.get("metric") or "")
@@ -318,7 +327,7 @@ def evaluate_conditions(conditions, test_metrics) -> list[dict]:
     """按测试集实测值评估目标条件；缺数据时 actual=None, missing=True, satisfied=False。"""
     out: list[dict] = []
     tm = test_metrics if isinstance(test_metrics, dict) else {}
-    for cond in conditions or []:
+    for cond in safe_conditions(conditions):
         if not isinstance(cond, dict):
             continue
         metric = cond.get("metric")

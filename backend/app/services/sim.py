@@ -37,6 +37,7 @@ from app.services.metric_schema import (
     task_type_label,
     task_type_metric_count,
     test_kind_label,
+    safe_conditions,
     version_task_type,
 )
 from app.services.test_sets import test_kind, test_parts
@@ -227,7 +228,7 @@ def fmt_metrics(goal: Goal, values) -> str:
 
 def desc(goal: Goal) -> str:
     tt = goal_task_type(goal)
-    conditions = goal.conditions or []
+    conditions = safe_conditions(goal.conditions)
     legacy_texts = getattr(goal, "condition_texts", None) or []
     names = metric_names(goal)
     if not is_custom_metric_task(tt):

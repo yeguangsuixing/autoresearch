@@ -72,7 +72,7 @@ jobs:
         run: python -m playwright install --with-deps chromium
       - name: E2E smoke
         working-directory: e2e
-        run: python -m pytest -q -n 2 test_smoke.py
+        run: python -m pytest -q -n 2 test_smoke.py test_routes_smoke.py test_key_flows.py
       - name: Upload E2E artifacts
         if: failure()
         uses: actions/upload-artifact@v4

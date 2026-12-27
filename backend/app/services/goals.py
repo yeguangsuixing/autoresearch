@@ -35,6 +35,7 @@ from app.services.metric_schema import (
     goal_metric_defs,
     goal_task_type,
     task_type_label,
+    safe_conditions,
     version_metric_defs,
     version_task_type,
 )
@@ -1654,7 +1655,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     defs = goal_metric_defs(goal)
     top_exp = by_serial.get(goal.top) if goal.top else None
     tm_top = top_exp.test_metrics if top_exp is not None else None
-    conditions = goal.conditions or []
+    conditions = safe_conditions(goal.conditions)
     condition_results = evaluate_conditions(conditions, tm_top) if conditions else []
     env = db.get(TrainingEnv, project.env_id) if project.env_id else None
     if env is not None and env.owner_id != project.owner_id:
@@ -1676,6 +1677,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     if latest_plan is not None:
         latest_plan["plan_version"] = plan_version_of(db, plan_run)
     state = controls.apply_pending(goal.state, pending)
+    # 脏数据防御：goal.dataset 理论上始终是 {"ver", "rows"}，旧库/手工改库可能写成其它类型
+    dataset_ver = goal.dataset.get("ver", 1) if isinstance(goal.dataset, dict) else 1
     return {
         "id": goal.id, "name": goal.name, "project_id": project.id, "project_name": project.name, "domain": a,
         "metric_names": metric_names(goal), "labels": metric_names(goal), "target": goal.target, "desc": desc(goal),
@@ -1689,8 +1692,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "effective_concurrency": goal_effective_concurrency(goal),
         "tests": goal.tests,
         "repeats": int(goal.repeats or 1),
-        "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": goal.dataset.get("ver", 1), "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
-        "dataset_version": goal.dataset.get("ver", 1),
+        "dataset": copy.deepcopy(goal.dataset) if owner else {"ver": dataset_ver, "rows": [["（共享项目隐藏目录）", "", "", "", 0, ""]]},
+        "dataset_version": dataset_ver,
         "best": goal.best, "top": goal.top, "top_exp_id": goal.top and by_serial[goal.top].id if goal.top in by_serial else None,
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
         "from_goal_id": goal.from_goal_id,

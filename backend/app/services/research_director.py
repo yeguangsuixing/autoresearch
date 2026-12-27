@@ -23,7 +23,7 @@ from app.providers.llm import LLMError
 from app.services import agent, history_summary, prompts
 from app.services import projects as proj_svc
 from app.services.context import clip_text, fit_context
-from app.services.metric_schema import condition_text, goal_task_type, task_type_label
+from app.services.metric_schema import condition_text, goal_task_type, safe_conditions, task_type_label
 from app.services.sim import IDEAS, direction_name, domain_label, fmt_metrics, metric_names
 
 log = logging.getLogger("orbit")
@@ -241,13 +241,13 @@ def _goal_context(
         "状态": goal.state,
         "指标": metric_names(goal),
         "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+        "目标条件": [condition_text(c) for c in safe_conditions(goal.conditions)],
         "当前最佳": {
             "来源实验": goal.top or "基线",
             "指标": fmt_metrics(goal, goal.best) if goal.best else "",
         },
         "人工指导": goal.guide or "",
-        "数据版本": f"D{goal.dataset.get('ver', 1)}",
+        "数据版本": f"D{(goal.dataset.get('ver', 1) if isinstance(goal.dataset, dict) else 1)}",
         "项目类型": task_type_label(goal_task_type(goal)),
         "实验统计": {
             "累计派发": goal.serial,
@@ -1036,7 +1036,9 @@ def project_strategy_overview(
     db: Session, user: User, project_id: int, *, goal_id: int
 ) -> dict:
     """目标研究战略总览：最新 ok、最近一次运行（含 error）、最近 5 次历史、该目标停滞统计与任务状态。"""
-    goal_id = _require_goal_id(goal_id)
+    if type(goal_id) is not int or goal_id < 1:
+        # 非法 goal_id 按「目标不存在」处理，避免未捕获的 ValueError 变成 500
+        raise HTTPException(status_code=404, detail="目标不存在")
     project = proj_svc.get_project_or_404(db, user, project_id)
     goal = get_project_goal_or_404(db, project, goal_id)
     rows = _strategy_rows(db, project.id, goal.id, 5)

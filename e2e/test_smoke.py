@@ -115,10 +115,9 @@ def test_experiment_compare_page(session, base_url):
 
     session.page.goto(session.base_url + f"/goals/{goal_id}/compare")
     session.tid("compare-view").wait_for(timeout=15000)
-    session.tid(f"compare-pick-{ids[0]}").wait_for(timeout=15000)
-    session.tid(f"compare-pick-{ids[0]}").click()
-    session.tid(f"compare-pick-{ids[1]}").click()
+    session.page.goto(session.base_url + f"/goals/{goal_id}/compare?ids={ids[0]},{ids[1]}")
     session.tid(f"compare-col-{ids[0]}").wait_for(timeout=15000)
+    session.tid(f"compare-col-{ids[1]}").wait_for(timeout=15000)
     assert session.page.locator('[data-testid^="compare-col-"]').count() == 2
     session.tid("compare-row-result").wait_for()
     assert "EXP-" in session.page.locator('[data-testid="compare-table"]').inner_text()

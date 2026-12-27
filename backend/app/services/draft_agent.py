@@ -559,7 +559,7 @@ def _plan_context(
         "hypotheses_overview": coordinator_tools.compact_hypotheses_text(db, goal),
         "假设账本说明": "本目标研究假设账本：假设与结论以账本为准，计划里不写假设自由文本，idea.hypothesis 填账本 code（如 H2）或留空。",
         "人工指导": goal.guide or "",
-        "数据版本": f"D{goal.dataset.get('ver', 1)}",
+        "数据版本": f"D{(goal.dataset.get('ver', 1) if isinstance(goal.dataset, dict) else 1)}",
         "设备": goal.slots or f"CPU × {goal.n}",
         **({"每实验 GPU 数": int(goal.gpus_per_experiment or 1)} if int(goal.gpus_per_experiment or 1) > 1 else {}),
     }
@@ -813,23 +813,26 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
     except LLMError as exc:
         error = exc.message[:400]
     latency_ms = int((time.perf_counter() - started) * 1000)
-    run = AgentRun(
-        firm_id=goal.firm_id,
-        goal_id=goal.id,
-        user_id=user.id,
-        kind="plan",
-        plan_version=None if error else next_plan_version(db, goal.id),
-        provider=provider_name(cfg.base_url),
-        base_url=cfg.base_url,
-        model=cfg.model,
-        status="ok" if not error else "error",
-        prompt=prompt_text[:20000],
-        response=response_text[:20000],
-        result=plan if not error else {},
-        error=error,
-        latency_ms=latency_ms,
-    )
-    db.add(run)
+    from app.services.locks import goal_lock
+
+    with goal_lock:
+        run = AgentRun(
+            firm_id=goal.firm_id,
+            goal_id=goal.id,
+            user_id=user.id,
+            kind="plan",
+            plan_version=None if error else next_plan_version(db, goal.id),
+            provider=provider_name(cfg.base_url),
+            base_url=cfg.base_url,
+            model=cfg.model,
+            status="ok" if not error else "error",
+            prompt=prompt_text[:20000],
+            response=response_text[:20000],
+            result=plan if not error else {},
+            error=error,
+            latency_ms=latency_ms,
+        )
+        db.add(run)
     log = list(goal.log or [])
     if error:
         log.insert(0, f"Agent 规划失败（{cfg.model}）· {error[:120]}")

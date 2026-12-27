@@ -1,7 +1,13 @@
 from app.models import Experiment, Goal
 from app.services.dirs_data import DIRS
 from app.services.experiment_trace import actual_changes
-from app.services.metric_schema import condition_text, evaluate_conditions, goal_metric_defs, goal_task_type
+from app.services.metric_schema import (
+    condition_text,
+    evaluate_conditions,
+    goal_metric_defs,
+    goal_task_type,
+    safe_conditions,
+)
 from app.services.sim import IDEAS, fmt_value
 
 
@@ -17,7 +23,7 @@ def _condition_node_payload(results: list[dict]) -> list[dict]:
 
 
 def _condition_overview(goal: Goal, exps: list[Experiment]) -> list[dict]:
-    conds = goal.conditions or []
+    conds = safe_conditions(goal.conditions)
     if not conds:
         return []
     completed = [e for e in exps if e.state != "running" and e.result not in ("失败", "中断")]
@@ -52,7 +58,7 @@ def _condition_overview(goal: Goal, exps: list[Experiment]) -> list[dict]:
 
 def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
     a = goal.project.domain
-    conds = goal.conditions or []
+    conds = safe_conditions(goal.conditions)
     asc = sorted([e for e in exps if e.state != "running"], key=lambda e: e.serial)
     live = [e for e in exps if e.state == "running"]
     top_exp = next((e for e in exps if e.serial == goal.top), None)

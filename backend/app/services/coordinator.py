@@ -1250,7 +1250,7 @@ def _build_context(
             ),
             "设备槽位": goal.slots or f"CPU × {goal.n}", "冻结槽位": goal.held or [], "已派发实验总数": goal.serial,
             **({"每实验 GPU 数": int(goal.gpus_per_experiment or 1)} if int(goal.gpus_per_experiment or 1) > 1 else {}),
-            "数据版本": f"D{goal.dataset.get('ver', 1)}",
+            "数据版本": f"D{(goal.dataset.get('ver', 1) if isinstance(goal.dataset, dict) else 1)}",
             "测试集": [
                 {"名称": test_parts(t)[0], "类型": test_kind_label(test_kind(t))} for t in (goal.tests or []) if t
             ],

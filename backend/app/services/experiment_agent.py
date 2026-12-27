@@ -286,7 +286,7 @@ def coordinator_dispatch(
             "设备": device,
             "来源": goal.top or "基线",
             "继承": "Recipe + Checkpoint" if warm_flag else "Recipe",
-            "数据版本": f"D{goal.dataset.get('ver', 1)}",
+            "数据版本": f"D{(goal.dataset.get('ver', 1) if isinstance(goal.dataset, dict) else 1)}",
         },
     }
     if hypothesis_role:

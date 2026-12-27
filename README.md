@@ -184,7 +184,7 @@ cd ..\e2e
 ..\backend\.venv\Scripts\python.exe -m pytest -q -n 2 test_smoke.py
 ```
 
-CI 的 `e2e` job 会自动安装后端开发依赖（含 Playwright）、构建 `frontend/dist`、安装 Chromium 并运行 `e2e/test_smoke.py`；本地已装 Chrome/Chromium 时无需额外下载浏览器，也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。
+CI 的 `e2e` job 会自动安装后端开发依赖（含 Playwright）、构建 `frontend/dist`、安装 Chromium 并运行 `e2e/test_smoke.py`、`e2e/test_routes_smoke.py`（遍历全部前端路由检查控制台/接口错误）与 `e2e/test_key_flows.py`；后端新增 `test_permission_matrix.py`（权限矩阵）、`test_restart_chaos.py`（重启混沌）、`test_concurrency_races.py`、`test_input_edges.py`、`test_dirty_data_resilience.py`、`test_frontend_api_contract.py` 等回归测试；本地可运行 `python tools/chaos_soak.py --rounds 5` 做重启+随机操作长跑；本地已装 Chrome/Chromium 时无需额外下载浏览器，也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。
 
 可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定浏览器路径。E2E 截图输出到 `e2e/test-results/`（并发时按 worker 分子目录）。
 

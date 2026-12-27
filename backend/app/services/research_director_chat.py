@@ -61,7 +61,7 @@ from app.services.context import (
     remaining_context_tokens,
     thinking_tokens_of,
 )
-from app.services.metric_schema import condition_text
+from app.services.metric_schema import condition_text, safe_conditions
 from app.services.sim import direction_name, fmt_metrics, metric_names
 
 log = logging.getLogger("orbit")
@@ -266,7 +266,7 @@ def _goal_summary(db: Session, goal: Goal) -> dict:
         "状态": goal.state,
         "指标": names,
         "目标阈值": goal.target,
-        "目标条件": [condition_text(c) for c in (goal.conditions or [])],
+        "目标条件": [condition_text(c) for c in safe_conditions(goal.conditions)],
         "当前最佳": {
             "来源实验": goal.top or "基线",
             "指标": fmt_metrics(goal, goal.best) if goal.best else "",

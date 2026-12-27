@@ -4,12 +4,14 @@
 """
 
 from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.models import (
     Goal,
+    OpsEvent,
     User,
 )
 from app.services import projects as proj_svc
@@ -140,3 +142,48 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
                 } for e in hist if e.metrics][-60:],
             })
     return {"stats": totals, "goals": out}
+
+
+class ClientErrorBody(BaseModel):
+    """前端运行时错误上报（窗口 unhandledrejection / error 或接口 5xx）：只记运维事件，便于错误热点聚合。"""
+
+    message: str = ""
+    source: str = ""
+    path: str = ""
+    stack: str = ""
+    status: int | None = None
+    url: str = ""
+
+
+@router.post("/client-errors")
+def report_client_error(body: ClientErrorBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """记录一条前端运行时错误到运维事件（category=system, action=client.error）；同窗口内同错误去重节流。"""
+    from app.services import ops as ops_svc
+
+    message = str(body.message or "").strip()[:300] or "未知前端错误"
+    source = str(body.source or "").strip()[:40] or "error"
+    path = str(body.path or "").strip()[:200]
+    url = str(body.url or "").strip()[:300]
+    stack = str(body.stack or "").strip()[:1000]
+    recent = db.scalar(
+        select(OpsEvent.id)
+        .where(
+            OpsEvent.firm_id == user.firm_id,
+            OpsEvent.category == "system",
+            OpsEvent.action == "client.error",
+            OpsEvent.summary.like(f"%{message[:80]}%"),
+        )
+        .order_by(OpsEvent.id.desc())
+        .limit(1)
+    )
+    recorded = False
+    if recent is None:
+        recorded = ops_svc.record_event(
+            db, category="system", action="client.error", actor="user",
+            status="error", firm_id=user.firm_id,
+            summary=f"前端错误 · {source} · {path or '/'} · {message[:120]}",
+            detail={"message": message, "source": source, "path": path, "status": body.status,
+                    "url": url, "stack": stack, "user_id": user.id},
+        ) is not None
+        db.commit()
+    return {"ok": True, "recorded": recorded}

@@ -81,39 +81,44 @@ def _write_plan(db, user, goal, args):
     refuted_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
     code_warnings = _hypothesis_code_warnings(db, goal, plan["ideas"])
     plan_warnings = [*refuted_warnings, *code_warnings]
-    plan_version = agent_svc.next_plan_version(db, goal.id)
-    run = AgentRun(
-        firm_id=goal.firm_id,
-        goal_id=goal.id,
-        user_id=user.id,
-        kind="plan",
-        status="ok",
-        plan_version=plan_version,
-        provider=agent_svc.provider_name(cfg.base_url),
-        base_url=cfg.base_url,
-        model=cfg.model,
-        prompt=("[协调者 write_plan] " + purpose)[:20000],
-        response=json.dumps(plan, ensure_ascii=False),
-        result={**plan, "warnings": plan_warnings},
-        error="",
-        latency_ms=0,
-    )
-    db.add(run)
-    from app.services import ops as ops_svc
+    # 并发写计划（协调者多次回合/并发工具调用）时，版本号分配与写入必须在进程内互斥，
+    # 否则多个请求会读到同一个「当前最大版本」并写出重复版本号。
+    from app.services.locks import goal_lock
 
-    ops_svc.record_event(
-        db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
-        firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
-        summary=(
-            f"协调者更新研究计划 v{plan_version}（{len(plan['ideas'])} 条候选方向）"
-            + (f" · {len(refuted_warnings)} 条与已证伪假设相似" if refuted_warnings else "")
-            + (f" · {len(code_warnings)} 条 hypothesis 不在假设账本" if code_warnings else "")
-        ),
-        detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"]),
-                "warnings": plan_warnings},
-    )
-    firm_id = goal.firm_id
-    db.commit()
+    with goal_lock:
+        plan_version = agent_svc.next_plan_version(db, goal.id)
+        run = AgentRun(
+            firm_id=goal.firm_id,
+            goal_id=goal.id,
+            user_id=user.id,
+            kind="plan",
+            status="ok",
+            plan_version=plan_version,
+            provider=agent_svc.provider_name(cfg.base_url),
+            base_url=cfg.base_url,
+            model=cfg.model,
+            prompt=("[协调者 write_plan] " + purpose)[:20000],
+            response=json.dumps(plan, ensure_ascii=False),
+            result={**plan, "warnings": plan_warnings},
+            error="",
+            latency_ms=0,
+        )
+        db.add(run)
+        from app.services import ops as ops_svc
+
+        ops_svc.record_event(
+            db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
+            firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
+            summary=(
+                f"协调者更新研究计划 v{plan_version}（{len(plan['ideas'])} 条候选方向）"
+                + (f" · {len(refuted_warnings)} 条与已证伪假设相似" if refuted_warnings else "")
+                + (f" · {len(code_warnings)} 条 hypothesis 不在假设账本" if code_warnings else "")
+            ),
+            detail={"goal_id": goal.id, "run_id": run.id, "idea_count": len(plan["ideas"]),
+                    "warnings": plan_warnings},
+        )
+        firm_id = goal.firm_id
+        db.commit()
     goals._publish(firm_id, "goal.plan", goal.id)
     summary = f"计划已更新（v{plan_version} · {len(plan['ideas'])} 条候选方向）"
     if refuted_warnings:
