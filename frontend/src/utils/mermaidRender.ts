@@ -6,6 +6,8 @@
  * - 应用启动时调用一次 `initMermaidBlocks()`：在 document 上安装事件委托（查看/收起源码）
  *   与 MutationObserver，任何通过 v-html 插入的 mermaid 块（各对话框、流式气泡、报告、约束等）
  *   都会自动渲染；
+ * - MutationObserver 只把新增的 Element 轻量入队（叶子节点无子元素直接跳过），
+ *   同一帧内合并到一次 requestAnimationFrame（不可用时退回 setTimeout 16ms）里按文档顺序批量扫描；
  * - 组件内也可主动调用 `renderMermaidIn(root)`。
  */
 import { escapeHtml } from './htmlEscape'
@@ -56,8 +58,14 @@ type MermaidLike = {
 let mermaidPromise: Promise<MermaidLike> | null = null
 let renderSeq = 0
 let observerInstalled = false
+/** 已安装的全局 MutationObserver（销毁 / 测试重置时断开） */
+let observer: MutationObserver | null = null
 let mutationQueued = false
+/** 待扫描节点：同一帧内的新增 Element 去重收集（Set 按插入顺序，祖先通常先入列） */
 const pendingRoots = new Set<Node>()
+/** 调度句柄：rAF 返回的帧 id 或 setTimeout 的 timer id（二者不会同时在用） */
+let scheduledFrame: number | null = null
+let scheduledTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 按需加载 mermaid 并初始化与系统统一的主题 */
 export function loadMermaid(): Promise<MermaidLike> {
@@ -144,7 +152,7 @@ export async function renderMermaidBlock(el: HTMLElement): Promise<void> {
 export function renderMermaidIn(root: ParentNode | null | undefined): void {
   if (!root) return
   let els: NodeListOf<HTMLElement> | HTMLElement[]
-  if (root instanceof Element && root.matches?.('[data-mermaid-block]')) {
+  if (typeof Element !== 'undefined' && root instanceof Element && root.matches?.('[data-mermaid-block]')) {
     els = [root as HTMLElement]
   } else {
     els = (root.querySelectorAll?.('[data-mermaid-block]') || []) as NodeListOf<HTMLElement>
@@ -156,18 +164,72 @@ export function renderMermaidIn(root: ParentNode | null | undefined): void {
   }
 }
 
+const MERMAID_SELECTOR = '[data-mermaid-block]'
+
+/**
+ * 把新增节点加入待扫描集合，并在下一帧统一处理（同一帧内只调度一次）。
+ * 入队本身不做查询：matches / querySelectorAll 延迟到帧回调里执行，
+ * 避免流式输出每个 delta 都在 MutationObserver 回调里同步遍历新增子树。
+ */
 function queueScan(root: Node): void {
   pendingRoots.add(root)
   if (mutationQueued) return
   mutationQueued = true
+  // 用句柄判空而不是依赖时间：测试里 rAF 可能被替换成「立即执行」的桩函数
   const run = () => {
-    mutationQueued = false
-    const roots = Array.from(pendingRoots)
-    pendingRoots.clear()
-    for (const r of roots) renderMermaidIn(r as any)
+    scheduledFrame = null
+    scheduledTimer = null
+    flushPendingScans()
   }
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-  else setTimeout(run, 16)
+  if (typeof requestAnimationFrame === 'function') {
+    const frame = requestAnimationFrame(run)
+    // rAF 同步执行（桩函数）时 run 里已置回 null，此时不能再写回句柄
+    if (mutationQueued) scheduledFrame = frame
+  } else {
+    const timer = setTimeout(run, 16)
+    if (mutationQueued) scheduledTimer = timer
+  }
+}
+
+/** 帧回调：一次性处理本帧收集到的全部新增节点（已被祖先覆盖 / 已脱离文档的节点跳过） */
+function flushPendingScans(): void {
+  mutationQueued = false
+  const roots = Array.from(pendingRoots)
+  pendingRoots.clear()
+  if (!roots.length) return
+  // 本批次已处理（扫描过整棵子树）的根节点：后入列的后代节点直接跳过，避免重复查找
+  const covered = new WeakSet<Element>()
+  for (const node of roots) {
+    if (node.nodeType !== 1) continue
+    const el = node as Element
+    if (typeof el.isConnected === 'boolean' && !el.isConnected) continue
+    if (isCoveredByAncestor(el, covered)) continue
+    covered.add(el)
+    scanElementForMermaid(el)
+  }
+}
+
+/** 节点自身或某个祖先已在本批次被扫描过 */
+function isCoveredByAncestor(node: Element, covered: WeakSet<Element>): boolean {
+  let cur: Element | null = node
+  while (cur) {
+    if (covered.has(cur)) return true
+    cur = cur.parentElement
+  }
+  return false
+}
+
+/** 扫描一个新增元素：它本身可能是占位块，也可能是占位块的祖先 */
+function scanElementForMermaid(el: Element): void {
+  const blocks: Element[] = el.matches?.(MERMAID_SELECTOR)
+    ? [el]
+    : Array.from(el.querySelectorAll?.(MERMAID_SELECTOR) || [])
+  for (const block of blocks) {
+    // 已渲染 / 渲染中的块直接跳过（同一节点重复 mutation 不会重复渲染）
+    const state = block.getAttribute('data-mermaid-state') || ''
+    if (state === 'done' || state === 'rendering') continue
+    void renderMermaidBlock(block as HTMLElement)
+  }
 }
 
 function onDocumentClick(event: MouseEvent): void {
@@ -185,16 +247,16 @@ function onDocumentClick(event: MouseEvent): void {
 
 function onMutations(mutations: MutationRecord[]): void {
   for (const m of mutations) {
-    if (m.type === 'attributes') {
-      // data-mermaid-state 变化由本模块触发，无需再次扫描
-      continue
-    }
-    for (const node of Array.from(m.addedNodes || [])) {
+    // 只观察了 childList：文本节点增删（流式文本更新）不需要扫描，只收集新增 Element
+    if (m.type !== 'childList') continue
+    const added = m.addedNodes
+    for (let i = 0; i < added.length; i++) {
+      const node = added[i]
       if (node.nodeType !== 1) continue
-      const el = node as HTMLElement
-      if (el.matches?.('[data-mermaid-block]') || el.querySelector?.('[data-mermaid-block]')) {
-        queueScan(el)
-      }
+      const el = node as Element
+      // 轻量预筛（O(1)）：既不是占位块、又没有子元素的叶子节点不可能包含 mermaid，无需入队
+      if (!el.matches?.(MERMAID_SELECTOR) && !el.firstElementChild) continue
+      queueScan(el)
     }
   }
 }
@@ -207,21 +269,41 @@ export function initMermaidBlocks(): void {
   document.addEventListener('click', onDocumentClick)
   if (typeof MutationObserver !== 'undefined') {
     try {
-      const mo = new MutationObserver(onMutations)
-      mo.observe(document.body, { childList: true, subtree: true })
+      observer = new MutationObserver(onMutations)
+      observer.observe(document.body, { childList: true, subtree: true })
     } catch {
+      observer = null
       /* 观察器不可用时退化为仅对已有节点渲染 */
     }
   }
   renderMermaidIn(document)
 }
 
-/** 仅用于测试清理 */
+/** 断开全局观察者 / 取消尚未执行的帧扫描（仅用于测试清理或显式销毁） */
 export function resetMermaidBlocksForTest(): void {
   mermaidPromise = null
   renderSeq = 0
   observerInstalled = false
   mutationQueued = false
   pendingRoots.clear()
+  if (observer) {
+    try {
+      observer.disconnect()
+    } catch {
+      /* 忽略断开失败 */
+    }
+    observer = null
+  }
+  if (scheduledFrame !== null && typeof cancelAnimationFrame === 'function') {
+    try {
+      cancelAnimationFrame(scheduledFrame)
+    } catch {
+      /* 忽略取消失败 */
+    }
+  }
+  if (scheduledTimer !== null) clearTimeout(scheduledTimer)
+  scheduledFrame = null
+  scheduledTimer = null
+  if (typeof document !== 'undefined') document.removeEventListener('click', onDocumentClick)
   void SVG_NS
 }

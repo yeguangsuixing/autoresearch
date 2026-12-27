@@ -66,9 +66,16 @@ class InterventionBody(BaseModel):
     guide: str | None = None
 
 
-def _goal_create_response(db: Session, user: User, goal) -> dict:
+def _goal_json(data: dict) -> Response:
+    """目标详情等大 dict 直接 json.dumps 返回 Response，跳过 FastAPI 对无 response_model 端点
+    逐元素递归 jsonable_encoder（上万条记录时占用大部分耗时）；返回内容与默认序列化语义一致。"""
+    body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return Response(content=body.encode("utf-8"), media_type="application/json")
+
+
+def _goal_create_response(db: Session, user: User, goal) -> Response:
     """建目标 / 修订的响应：返回目标详情。"""
-    return goal_svc.goal_detail(db, user, goal.id)
+    return _goal_json(goal_svc.goal_detail(db, user, goal.id))
 
 
 # ---------- goals & research ----------
@@ -94,17 +101,14 @@ def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Dep
 
 @router.get("/goals/{goal_id}")
 def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # 目标详情是纯 dict/JSON 结构（slot_history / trend 全量返回，大目标 1.7MB+）：
-    # 直接 json.dumps 返回 Response，跳过 FastAPI 对无 response_model 端点逐元素递归
-    # jsonable_encoder（上万条记录时占用大部分耗时）；返回内容与默认序列化保持一致。
-    body = json.dumps(goal_svc.goal_detail(db, user, goal_id), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return Response(content=body.encode("utf-8"), media_type="application/json")
+    # 目标详情是纯 dict/JSON 结构（slot_history / trend 全量返回，大目标 1.7MB+），走 _goal_json 旁路。
+    return _goal_json(goal_svc.goal_detail(db, user, goal_id))
 
 
 @router.patch("/goals/{goal_id}")
 def update_goal(goal_id: int, body: GoalUpdateBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """修改目标名称 / 指标值 / 条件；测试集选择锁定，与现状不一致时 422。"""
-    return goal_svc.update_goal_meta(db, user, goal_id, body.model_dump(exclude_unset=True))
+    return _goal_json(goal_svc.update_goal_meta(db, user, goal_id, body.model_dump(exclude_unset=True)))
 
 
 @router.post("/goals/{goal_id}/start")
@@ -113,7 +117,7 @@ def start_goal(goal_id: int, request: Request, user: User = Depends(get_current_
         db, user, goal_id,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _goal_json(goal_svc.goal_detail(db, user, goal_id))
 
 
 def _fresh_goal_detail(db: Session, user: User, goal_id: int) -> dict:
@@ -130,7 +134,7 @@ def pause_goal(goal_id: int, request: Request, user: User = Depends(get_current_
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
         runtime=request.app.state,
     )
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))
 
 
 @router.post("/goals/{goal_id}/resume")
@@ -140,13 +144,13 @@ def resume_goal(goal_id: int, request: Request, user: User = Depends(get_current
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
         runtime=request.app.state,
     )
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))
 
 
 @router.post("/goals/{goal_id}/terminate")
 def terminate_goal(goal_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal_svc.terminate_goal(db, user, goal_id, runtime=request.app.state)
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))
 
 
 @router.delete("/goals/{goal_id}")
@@ -156,7 +160,7 @@ def delete_goal(goal_id: int, user: User = Depends(get_current_user), db: Sessio
 
 @router.post("/goals/{goal_id}/archive")
 def archive_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return goal_svc.archive_goal(db, user, goal_id)
+    return _goal_json(goal_svc.archive_goal(db, user, goal_id))
 
 
 class AskTimeoutBody(BaseModel):
@@ -166,7 +170,7 @@ class AskTimeoutBody(BaseModel):
 @router.put("/goals/{goal_id}/selfcheck")
 def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """开启/关闭目标的协调者 30 分钟自动自检。"""
-    return goal_svc.set_selfcheck(db, user, goal_id, body.enabled)
+    return _goal_json(goal_svc.set_selfcheck(db, user, goal_id, body.enabled))
 
 
 @router.get("/goals/{goal_id}/ask-timeout/preview")
@@ -186,7 +190,7 @@ def preview_goal_ask_timeout(goal_id: int, minutes: int | None = None, user: Use
 @router.put("/goals/{goal_id}/ask-timeout")
 def set_goal_ask_timeout(goal_id: int, body: AskTimeoutBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """设置协调者提问（ask_user）超时自动继续的分钟数：0 关闭，null 恢复默认 10。"""
-    return goal_svc.set_ask_timeout(db, user, goal_id, body.minutes)
+    return _goal_json(goal_svc.set_ask_timeout(db, user, goal_id, body.minutes))
 
 
 @router.patch("/goals/{goal_id}/concurrency")
@@ -204,19 +208,19 @@ def concurrency(goal_id: int, body: ConcurrencyBody, request: Request, user: Use
         db, user, goal_id, payload,
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
     )
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _goal_json(goal_svc.goal_detail(db, user, goal_id))
 
 
 @router.put("/goals/{goal_id}/gpus-per-experiment")
 def set_gpus_per_experiment(goal_id: int, body: GpusPerExperimentBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal_svc.set_gpus_per_experiment(db, user, goal_id, body.gpus_per_experiment)
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _goal_json(goal_svc.goal_detail(db, user, goal_id))
 
 
 @router.put("/goals/{goal_id}/execution-mode")
 def set_execution_mode(goal_id: int, body: ExecutionModeBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal_svc.set_execution_mode(db, user, goal_id, body.execution_mode)
-    return goal_svc.goal_detail(db, user, goal_id)
+    return _goal_json(goal_svc.goal_detail(db, user, goal_id))
 
 
 @router.post("/goals/{goal_id}/interventions")
@@ -226,7 +230,7 @@ def intervention(goal_id: int, body: InterventionBody, request: Request, user: U
         settings=request.app.state.settings, transport=getattr(request.app.state, "llm_transport", None),
         runtime=request.app.state,
     )
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))
 
 
 class FreezeSlotBody(BaseModel):
@@ -237,11 +241,11 @@ class FreezeSlotBody(BaseModel):
 def freeze_slot(goal_id: int, slot: int, body: FreezeSlotBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动冻结单个槽位（只停止后续派发，不停止正在运行的实验）。"""
     goal_svc.freeze_slot(db, user, goal_id, slot, reason=body.reason)
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))
 
 
 @router.post("/goals/{goal_id}/slots/{slot}/unfreeze")
 def unfreeze_slot(goal_id: int, slot: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """手动解冻单个槽位（只释放冻结，不停止实验）。"""
     goal_svc.unfreeze_slot(db, user, goal_id, slot)
-    return _fresh_goal_detail(db, user, goal_id)
+    return _goal_json(_fresh_goal_detail(db, user, goal_id))

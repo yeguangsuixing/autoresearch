@@ -79,6 +79,8 @@ export function createMessageWindow(options: { initial?: number; step?: number }
 export interface MessageWindow<T> {
   /** 当前应渲染的条目（默认最近 N 条；forceAll 时全部） */
   visible: ComputedRef<T[]>
+  /** 当前允许渲染的条数（从列表末尾往前数）；调用方可在已有历史被新条目挤出时调大它以保留已加载的历史 */
+  visibleCount: Ref<number>
   hiddenCount: ComputedRef<number>
   loadEarlierStep: ComputedRef<number>
   hasHidden: ComputedRef<boolean>
@@ -110,7 +112,7 @@ export function useMessageWindow<T>(
     return state.loadEarlier(total.value, !!toValue(options.forceAll))
   }
 
-  return { visible, hiddenCount, loadEarlierStep, hasHidden, loadEarlier, reset: state.reset }
+  return { visible, visibleCount: state.visibleCount, hiddenCount, loadEarlierStep, hasHidden, loadEarlier, reset: state.reset }
 }
 
 function normalizeList<T>(value: T[] | null | undefined): T[] {
