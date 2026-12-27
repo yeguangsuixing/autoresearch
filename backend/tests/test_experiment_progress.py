@@ -314,6 +314,9 @@ def test_progress_diagram_sim_legacy_and_live(client, h_admin1, app):
     assert dto2["outcome"] == "success"
     assert dto2["current_stage"]["key"] == "summary"
     stages2 = _stage_map(dto2)
-    for key in ("dispatch", "agent", "submit", "training", "metrics", "summary"):
+    for key in ("dispatch", "submit", "training", "metrics", "summary"):
         assert stages2[key]["status"] == "done", key
+    # 历史模拟实验未记录执行者会话与工作区：对应阶段如实标记跳过
+    assert stages2["agent"]["status"] == "skipped"
+    assert stages2["metrics"]["summary"].startswith("模拟结果指标已生成")
 

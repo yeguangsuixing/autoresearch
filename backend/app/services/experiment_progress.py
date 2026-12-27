@@ -433,7 +433,7 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
     elif fail_key == "submit" and terminal:
         agent_status = "done" if session is not None else "skipped"
     elif training_started or completed or (interrupted and training_started):
-        agent_status = "done"
+        agent_status = "done" if (session is not None or prep_decision or ws_note) else "skipped"
     elif live:
         agent_status = "done" if session is not None and launch != "preparing" else "pending"
     else:
@@ -544,12 +544,18 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
                 ))
             elif training_started and live:
                 train_items.append(_item("platform", "执行者监督线程待启动", "调度 tick 将启动监督会话", tone="info"))
-        train_items.append(_item(
-            "platform", "平台轮询（事实源）",
-            ("采集 train.log 与 orbit_metrics.py；等待执行者监督会话评估收口" if executor_mode
-             else "采集 train.log 与 orbit_metrics.py；自动扫描评估 checkpoint"),
-            time=exp.remote_check_at, tone="info" if train_status != "failed" else "failed",
-        ))
+        if sim_mode:
+            train_items.append(_item(
+                "platform", "平台推进（模拟）", "由模拟引擎推进并在结束时生成结果指标",
+                time=exp.remote_check_at, tone="info" if train_status != "failed" else "failed",
+            ))
+        else:
+            train_items.append(_item(
+                "platform", "平台轮询（事实源）",
+                ("采集 train.log 与 orbit_metrics.py；等待执行者监督会话评估收口" if executor_mode
+                 else "采集 train.log 与 orbit_metrics.py；自动扫描评估 checkpoint"),
+                time=exp.remote_check_at, tone="info" if train_status != "failed" else "failed",
+            ))
         if interrupted and training_started:
             train_items.append(_item("user", "人工停止 / 终止", note or "实验被停止或终止", time=exp.finished_at, tone="failed"))
     elif fail_key in ("workspace", "agent", "submit"):
@@ -596,10 +602,18 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
             ck_text.append(f"{cname}{marker_text} · loss {_fmt_num(c.loss)}{cmetric}{role_text}")
         if len(checkpoints) > 6:
             ck_text.append(f"…共 {len(checkpoints)} 个")
-        metric_items.append(_item(
-            "test", f"orbit_eval --split dev（{len(checkpoints)} 个）", "\n".join(ck_text),
-            tone="done" if metrics_status in ("done", "current") else "info",
-        ))
+        if sim_mode:
+            metric_items.append(_item(
+                "platform", "模拟最佳 checkpoint",
+                "、".join(str(c.path or "").rsplit("/", 1)[-1] for c in checkpoints[:6]),
+                time=checkpoints[0].evaluated_at if checkpoints else None,
+                tone="done" if metrics_status in ("done", "current") else "info",
+            ))
+        else:
+            metric_items.append(_item(
+                "test", f"orbit_eval --split dev（{len(checkpoints)} 个）", "\n".join(ck_text),
+                tone="done" if metrics_status in ("done", "current") else "info",
+            ))
     if executor_mode:
         eval_hint = (
             f"由执行者按需评估（已评估 {len(checkpoints)} 个）"
@@ -638,7 +652,10 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
         ))
 
     if metrics_status == "done":
-        metrics_summary = f"已评估 {ckpt_count} 个 checkpoint" + (f" · 采用 {best_ckpt}" if best_ckpt else "")
+        if sim_mode:
+            metrics_summary = "模拟结果指标已生成" + (f" · 最佳 {best_ckpt}" if best_ckpt else "")
+        else:
+            metrics_summary = f"已评估 {ckpt_count} 个 checkpoint" + (f" · 采用 {best_ckpt}" if best_ckpt else "")
     elif metrics_status == "current":
         metrics_summary = (
             "执行者 Agent 评估 checkpoint 并决定收口" if executor_mode else "评估 checkpoint 与测试集收口中"
