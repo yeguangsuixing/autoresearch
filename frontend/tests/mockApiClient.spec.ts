@@ -99,6 +99,10 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'getOpsGpuLive',
   'getOpsUsage',
   'listOpsIntranetSites',
+  // endpoints/wiki.ts
+  'getWikiDoc',
+  'getWikiSections',
+  'searchWiki',
 ]
 
 describe('helpers/mockApiClient', () => {

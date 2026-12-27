@@ -8,6 +8,38 @@
           页面末尾还包含数据库（PostgreSQL）的切换、迁移与回退说明，以及从旧版本升级到当前 main 的环境升级指南。
         </p>
       </div>
+      <div v-if="showSearch" class="wiki-search-toolbar" data-testid="wiki-search-bar">
+        <input
+          v-model="searchQuery"
+          type="search"
+          class="wiki-search-input"
+          data-testid="wiki-search-input"
+          placeholder="搜索接入文档，例如：Webhook 事件类型、PostgreSQL 迁移"
+          aria-label="搜索接入文档"
+          @input="onSearchInput"
+          @keydown="onSearchKeydown"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          class="small"
+          data-testid="wiki-search-clear"
+          @click="handleClear"
+        >清除</button>
+        <select
+          v-if="sections.length > 0"
+          v-model="searchSection"
+          class="wiki-search-section"
+          data-testid="wiki-search-section"
+          aria-label="按章节筛选"
+          @change="onSectionChange"
+        >
+          <option value="">全部章节</option>
+          <option v-for="section in sections" :key="section.id" :value="section.id">
+            {{ section.title }}
+          </option>
+        </select>
+      </div>
       <nav class="wiki-toc" aria-label="本页目录">
         <a href="#overview">概览</a>
         <a href="#webhook">Webhook 接入</a>
@@ -17,6 +49,37 @@
         <a href="#database">数据库（PostgreSQL）</a>
         <a href="#upgrade">环境升级</a>
       </nav>
+    </div>
+
+    <div
+      v-if="searchPanelVisible"
+      class="panel wiki-search-panel"
+      data-testid="wiki-search-results"
+    >
+      <div v-if="searchLoading" class="wiki-search-loading" data-testid="wiki-search-loading">搜索中…</div>
+      <div v-else-if="searchError" class="wiki-search-error" data-testid="wiki-search-error">
+        <span>搜索失败：{{ searchError }}</span>
+        <button class="small" type="button" data-testid="wiki-search-retry" @click="runSearch">重试</button>
+      </div>
+      <div v-else-if="searchExecuted && searchResults.length === 0" class="wiki-search-empty" data-testid="wiki-search-empty">
+        没有找到匹配的文档，试试更短的关键词
+      </div>
+      <div v-else-if="searchResults.length > 0" class="wiki-search-list">
+        <div
+          v-for="(result, idx) in searchResults"
+          :key="String(result.id) + '-' + idx"
+          data-testid="wiki-search-result"
+          class="wiki-search-result-item"
+          :class="{ 'wiki-search-active': selectedIndex === idx }"
+          @click="gotoResult(result)"
+        >
+          <div class="wiki-search-result-meta">
+            <span class="tag wiki-search-badge">{{ sectionTitle(result.section) }}</span>
+            <span class="wiki-search-title">{{ result.title }}</span>
+          </div>
+          <div class="wiki-search-snippet" v-html="renderSnippet(result.snippet)"></div>
+        </div>
+      </div>
     </div>
 
     <section id="overview" class="panel">
@@ -672,11 +735,27 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { api } from '../api/client'
-import type { NotifyWebhookStatus, NotifyWebhookTestResult, SystemDatabaseInfo } from '../api/types'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { routeLocationKey, routerKey, useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus/es/components/message/index'
+import { api, getWikiSections, searchWiki } from '../api/client'
+import type {
+  NotifyWebhookStatus,
+  NotifyWebhookTestResult,
+  SystemDatabaseInfo,
+  WikiSearchResult,
+  WikiSection,
+} from '../api/types'
 import { errText, fmtDateTime } from '../utils/format'
 import CodeBlock from '../components/CodeBlock.vue'
+
+// 页面可能被单独 mount（未装真实 router 插件，或部分单测只 mock 了 useRoute/useRouter 而未 provide），
+// 此时直接调用 useRoute/useRouter 会产生 "injection not found" 告警；先检查 provides 再调用，
+// 拿不到就降级为无路由模式（不支持 ?q= 直达与地址栏同步，其余功能不受影响）。
+const __inst = getCurrentInstance()
+const __provides = ((__inst as any)?.provides || {}) as Record<symbol, unknown>
+const route: any = __provides[routeLocationKey] ? useRoute() : null
+const router: any = __provides[routerKey] ? useRouter() : null
 
 const status = ref<NotifyWebhookStatus | null>(null)
 const statusLoading = ref(false)
@@ -759,6 +838,18 @@ const dbLoading = ref(false)
 const dbError = ref('')
 let dbSeq = 0
 
+/* ---------- Wiki 本地检索状态 ---------- */
+const showSearch = ref(true)
+const searchPanelVisible = ref(false)
+const searchQuery = ref('')
+const searchResults = ref<WikiSearchResult[]>([])
+const selectedIndex = ref(-1)
+const searchLoading = ref(false)
+const searchError = ref('')
+const searchExecuted = ref(false)
+const searchSection = ref('')
+const sections = ref<WikiSection[]>([])
+
 const dbDialect = computed(() => String(db.value?.dialect || '').toLowerCase())
 
 const dbDialectLabel = computed(() => {
@@ -795,7 +886,274 @@ async function loadDatabase() {
 onMounted(() => {
   loadStatus()
   loadDatabase()
+  void loadSections()
+  // 支持 /wiki?q=xxx（可选 &section=yyy）直达：进入页面后自动执行一次搜索
+  const q = routeQueryQ()
+  if (q) {
+    searchQuery.value = q
+    const section = routeQueryParam('section')
+    if (section) searchSection.value = section
+    void runSearch()
+  }
 })
+
+// 同一页面内通过链接 / 前进后退切换 ?q= 时同步搜索
+watch(routeQueryQ, (q) => {
+  if (!q || q === searchQuery.value.trim()) return
+  cancelSearchDebounce()
+  searchQuery.value = q
+  void runSearch()
+})
+
+onBeforeUnmount(() => {
+  cancelSearchDebounce()
+  clearHitTimer()
+})
+
+/* ---------- Wiki 本地检索 ---------- */
+
+let searchDebounceTimer: number | null = null
+let searchSeq = 0
+let hitTimer: number | null = null
+
+function cancelSearchDebounce(): void {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+}
+
+function clearHitTimer(): void {
+  if (hitTimer !== null) {
+    window.clearTimeout(hitTimer)
+    hitTimer = null
+  }
+}
+
+function onSearchInput(e: Event): void {
+  const target = e.target as HTMLInputElement
+  searchQuery.value = target.value
+  cancelSearchDebounce()
+  if (!searchQuery.value.trim()) {
+    clearSearchPanel()
+    return
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null
+    void runSearch()
+  }, 250)
+}
+
+function onSearchKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    cancelSearchDebounce()
+    if (selectedIndex.value >= 0 && searchResults.value[selectedIndex.value]) {
+      void gotoResult(searchResults.value[selectedIndex.value])
+    } else {
+      void runSearch()
+    }
+  } else if (e.key === 'Escape') {
+    handleClear()
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    if (searchResults.value.length > 0) {
+      selectedIndex.value = Math.min(selectedIndex.value + 1, searchResults.value.length - 1)
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    if (searchResults.value.length > 0) {
+      selectedIndex.value = Math.max(selectedIndex.value - 1, 0)
+    }
+  }
+}
+
+function clearSearchPanel(): void {
+  cancelSearchDebounce()
+  // 使进行中的请求结果作废
+  searchSeq += 1
+  searchQuery.value = ''
+  searchResults.value = []
+  searchLoading.value = false
+  searchError.value = ''
+  searchExecuted.value = false
+  searchPanelVisible.value = false
+  selectedIndex.value = -1
+  replaceQuery({})
+}
+
+function handleClear(): void {
+  clearSearchPanel()
+  const input = document.querySelector<HTMLInputElement>('[data-testid="wiki-search-input"]')
+  if (input) input.focus()
+}
+
+async function loadSections(): Promise<void> {
+  try {
+    const res = await getWikiSections()
+    sections.value = Array.isArray(res?.sections) ? res.sections : []
+    showSearch.value = true
+  } catch (e: any) {
+    // 旧后端无接口（404/405）时保留页面正文，但隐藏检索条，不向用户报错
+    if (e?.status === 404 || e?.status === 405) showSearch.value = false
+  }
+}
+
+async function runSearch(): Promise<void> {
+  const q = searchQuery.value.trim()
+  if (!q) return
+  const seq = ++searchSeq
+  searchPanelVisible.value = true
+  searchLoading.value = true
+  searchError.value = ''
+  searchExecuted.value = true
+  searchResults.value = []
+  selectedIndex.value = -1
+  try {
+    const res = await searchWiki(q, {
+      limit: 10,
+      section: searchSection.value || undefined,
+    })
+    if (seq !== searchSeq) return
+    searchResults.value = Array.isArray(res?.results) ? res.results : []
+    searchLoading.value = false
+    replaceQuery({ q, ...(searchSection.value ? { section: searchSection.value } : {}) })
+  } catch (e: any) {
+    if (seq !== searchSeq) return
+    searchLoading.value = false
+    const status = e?.status
+    if (status === 404 || status === 405) {
+      // 旧后端不支持 Wiki 检索接口：隐藏搜索条与面板，页面其余内容不受影响
+      showSearch.value = false
+      searchPanelVisible.value = false
+      searchExecuted.value = false
+      searchError.value = ''
+      return
+    }
+    searchError.value = errText(e) || '搜索失败'
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 片段高亮：先把纯文本整体转义，再在转义后的文本上按关键词插入 <mark>。
+ * 关键词同样先转义（例如 `&` 在转义文本里是 `&amp;`），避免误匹配实体内部。
+ */
+function renderSnippet(snippet: string): string {
+  const escaped = escapeHtml(snippet || '')
+  const q = searchQuery.value.trim()
+  if (!q) return escaped
+  const words = Array.from(new Set(q.split(/\s+/).filter(Boolean)))
+    .map((w) => escapeHtml(w))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+  let out = escaped
+  for (const word of words) {
+    const re = new RegExp(`(${escapeRegExp(word)})`, 'gi')
+    out = out.replace(re, '<mark>$1</mark>')
+  }
+  return out
+}
+
+function sectionTitle(sectionId: string): string {
+  const sec = sections.value.find((s) => s.id === sectionId)
+  return sec ? sec.title : sectionId
+}
+
+function onSectionChange(e?: Event): void {
+  // 原生 select 上 v-model 的 change 监听晚于 @change 触发，这里直接从事件目标读取新值
+  const el = (e?.target as HTMLSelectElement | null) || null
+  if (el && typeof el.value === 'string') searchSection.value = el.value
+  if (searchQuery.value.trim()) {
+    cancelSearchDebounce()
+    void runSearch()
+  }
+}
+
+/** 读取路由 query 里的 q（字符串或字符串数组；其它情况视为空） */
+function routeQueryParam(key: 'q' | 'section'): string {
+  const raw = route?.query?.[key]
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function routeQueryQ(): string {
+  return routeQueryParam('q')
+}
+
+/** 写回 URL 的 ?q=（只更新地址栏 query，不触发路由跳转/重复搜索） */
+function replaceQuery(query: Record<string, string>): void {
+  const r = router
+  if (typeof r?.replace !== 'function') return
+  // 已一致时跳过，避免无意义的导航（以及重复触发路由 watch）
+  const current = r.currentRoute?.value?.query
+  if (current && typeof current === 'object') {
+    const same =
+      Object.keys(query).length === Object.keys(current).length &&
+      Object.entries(query).every(([k, v]) => String(current[k] ?? '') === v)
+    if (same) return
+  }
+  try {
+    const ret = r.replace({ path: '/wiki', query })
+    if (ret && typeof ret.catch === 'function') ret.catch(() => {})
+  } catch {
+    /* 路由不可用时忽略：仅影响地址栏同步 */
+  }
+}
+
+/**
+ * 跳转到结果对应的页面位置：
+ * - 先按 anchor 定位（后端约定 anchor 不带 `#` 前缀；若带了前导 `#` 会被剥离后再定位）；
+ * - 找不到 anchor 时退化到章节 section，并提示用户位置已变化；
+ * - 两者都不存在时不滚动，同样提示用户未能定位。
+ * 目标元素短暂加上 `wiki-search-hit` 高亮（2 秒后移除）。
+ */
+async function gotoResult(result: WikiSearchResult): Promise<void> {
+  await nextTick()
+  const rawAnchor = String(result.anchor || '').replace(/^#/, '')
+  const anchorEl = rawAnchor ? document.getElementById(rawAnchor) : null
+  const sectionEl = result.section ? document.getElementById(result.section) : null
+  const target = anchorEl || sectionEl
+  if (target) {
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    clearHitTimer()
+    target.classList.add('wiki-search-hit')
+    hitTimer = window.setTimeout(() => {
+      hitTimer = null
+      target.classList.remove('wiki-search-hit')
+    }, 2000)
+  }
+  if (!anchorEl) {
+    ElMessage.info(
+      sectionEl
+        ? '该章节位置已变化，已定位到章节顶部'
+        : '该章节位置已变化，未能在当前页面找到对应位置',
+    )
+  }
+  // 跳转后收起结果面板
+  cancelSearchDebounce()
+  searchSeq += 1
+  searchQuery.value = ''
+  searchPanelVisible.value = false
+  searchLoading.value = false
+  searchError.value = ''
+  searchResults.value = []
+  searchExecuted.value = false
+  selectedIndex.value = -1
+  if (routeQueryQ()) replaceQuery({})
+}
 
 const criticalEvents = [
   'train_failed',
@@ -1098,6 +1456,107 @@ pg_dump -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
   margin: 2px 0 0;
   max-width: 720px;
 }
+.wiki-search-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px dashed #d8e2f0;
+  border-radius: 12px;
+  background: #fbfdff;
+}
+.wiki-search-input {
+  flex: 1;
+  min-width: 180px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid #ced9e8;
+  border-radius: 8px;
+  color: #22344e;
+  background: #fff;
+}
+.wiki-search-input:focus {
+  outline: 2px solid rgba(64, 129, 221, .2);
+  border-color: #70a2e5;
+}
+.wiki-search-section {
+  height: 34px;
+  min-width: 130px;
+  padding: 0 8px;
+  border: 1px solid #ced9e8;
+  border-radius: 8px;
+  color: #22344e;
+  background: #fff;
+}
+.wiki-search-panel {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px dashed #d8e2f0;
+  background: #fbfdff;
+}
+.wiki-search-list {
+  display: grid;
+  gap: 8px;
+}
+.wiki-search-result-item {
+  padding: 10px 12px;
+  border: 1px solid #e1e9f4;
+  border-radius: 9px;
+  background: #fff;
+  cursor: pointer;
+}
+.wiki-search-result-item:hover,
+.wiki-search-result-item.wiki-search-active {
+  border-color: #8bb4e8;
+  background: #f4f8ff;
+}
+.wiki-search-result-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wiki-search-badge {
+  flex: 0 0 auto;
+  margin-left: 0;
+}
+.wiki-search-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.wiki-search-snippet {
+  margin-top: 5px;
+  color: #52657d;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.wiki-search-snippet mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: #fff0a8;
+  color: inherit;
+}
+.wiki-search-loading,
+.wiki-search-empty,
+.wiki-search-error {
+  padding: 8px 0;
+  font-size: 12.5px;
+}
+.wiki-search-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #b0322c;
+}
+.wiki-search-hit {
+  animation: wiki-search-hit-flash 2s ease;
+}
+@keyframes wiki-search-hit-flash {
+  0%, 100% { box-shadow: none; }
+  15%, 55% { box-shadow: 0 0 0 4px rgba(255, 218, 92, .5); background-color: #fffdf0; }
+}
+
 .wiki-toc {
   display: flex;
   flex-wrap: wrap;
@@ -1267,6 +1726,20 @@ pg_dump -h 127.0.0.1 -p 15433 -U orbit -d orbit \\
 @media (max-width: 900px) {
   .wiki-head {
     align-items: flex-start;
+  }
+}
+@media (max-width: 767px) {
+  .wiki-search-toolbar {
+    flex-wrap: wrap;
+  }
+  .wiki-search-input {
+    flex-basis: 100%;
+  }
+  .wiki-search-section {
+    flex: 1;
+  }
+  .wiki-search-panel {
+    width: 100%;
   }
 }
 </style>

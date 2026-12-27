@@ -948,10 +948,14 @@ def test_mcp_disabled_users_get_only_builtin_tools(client, h_admin1, app):
     member_id = _user_id(app, "member1@test.local")
     with app.state.session_factory() as db:
         assert mcp.mcp_tools_for_user(db, member_id) == []
-    assert agent_svc._draft_tools_for(None, member_id) is agent_svc.DRAFT_TOOLS
-    assert agent_svc._workspace_tools_for(None, member_id) is agent_svc.WORKSPACE_TOOLS
-    assert coordinator._chat_tools_for(None, member_id) is coordinator.CHAT_TOOLS
-    assert research_director_chat._director_tools(None, member_id) is research_director_chat.TOOLS
+    # 平台内置 Wiki 工具（wiki_search / wiki_read）始终追加，不依赖 MCP / 网络搜索配置
+    wiki_names = ["wiki_search", "wiki_read"]
+    assert _tool_names(agent_svc._draft_tools_for(None, member_id)) == [*_tool_names(agent_svc.DRAFT_TOOLS), *wiki_names]
+    assert _tool_names(agent_svc._workspace_tools_for(None, member_id)) == [*_tool_names(agent_svc.WORKSPACE_TOOLS), *wiki_names]
+    assert _tool_names(coordinator._chat_tools_for(None, member_id)) == [*_tool_names(coordinator.CHAT_TOOLS), *wiki_names]
+    assert _tool_names(research_director_chat._director_tools(None, member_id)) == [
+        *_tool_names(research_director_chat.TOOLS), *wiki_names,
+    ]
 
 
 def test_mcp_token_estimates_include_mcp_tools(client, h_admin1, app):

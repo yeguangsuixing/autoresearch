@@ -57,6 +57,7 @@ from app.services import (
     training_env,
     uploads,
     web_search,
+    wiki,
 )
 from app.services import goals as goal_svc
 from app.services.agent import (
@@ -122,6 +123,7 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 需要独立调研/分析时用 spawn_subagent（默认只读研究助手；如确需子 Agent 修改训练环境允许范围内的文件，可在 spawn_subagent 显式传 writable=true 授权写权限；wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
 - 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），test 测试环境只读、不支持 run_bash。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
+- 平台内置 Wiki（`/wiki` 接入文档）用 `wiki_search` 检索，属于平台自带文档，不是联网搜索；需要全文时用 `wiki_read`，不依赖搜索 provider。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。
 - 实验「执行方式」（目标上的 execution_mode，见上下文「目标 → 执行方式」；创建/修订后快照到每个实验，只对之后派发的实验生效）：
   * 平台托管（platform，默认）：平台轮询训练状态、日志与指标，训练结束后自动扫描并评估 checkpoint、
@@ -607,7 +609,7 @@ CHAT_TOOLS = [
 
 
 def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
-    """协调者本轮可用工具：内置 CHAT_TOOLS + 项目属主启用的 MCP 工具 + 已配置的网络搜索工具。
+    """协调者本轮可用工具：内置 CHAT_TOOLS + 项目属主启用的 MCP 工具 + 已配置的网络搜索工具 + 平台内置 Wiki。
 
     对话回合与平台事件触发的通知回合都走 stream_chat，使用同一份动态工具清单。
     """
@@ -617,6 +619,7 @@ def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None, setti
     extra.extend(web_search.web_tools_for(
         settings, web_search.intranet_sites_for_user(db, owner_id), db=db, secret=secret,
     ))
+    extra.extend(wiki.tool_definitions())
     return [*CHAT_TOOLS, *extra] if extra else CHAT_TOOLS
 
 
@@ -2587,6 +2590,9 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     ok, summary, body = web_search.dispatch(
                         name, args, settings, db=db, user_id=owner_id, secret=mcp_secret,
                     )
+                elif wiki.is_wiki_tool(name):
+                    # 平台内置 Wiki（/wiki 接入文档）纯本地检索，不联网、不依赖搜索 provider
+                    ok, summary, body = wiki.run_wiki_tool(name, args)
                 elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, summary, body = mcp.dispatch(db, owner_id, name, args, secret=mcp_secret)

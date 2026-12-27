@@ -162,6 +162,10 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     getOpsGpuHours: vi.fn(),
     getMeUsage: vi.fn(),
     listOpsIntranetSites: vi.fn(),
+    // ---- endpoints/wiki.ts ----
+    searchWiki: vi.fn(),
+    getWikiSections: vi.fn(),
+    getWikiDoc: vi.fn(),
   }
 
   for (const [key, value] of Object.entries(overrides)) {

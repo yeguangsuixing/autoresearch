@@ -32,6 +32,7 @@ from .routers import (
     system,
     training_envs,
     uploads,
+    wiki,
 )
 from .routers._common import _draft_env as _draft_env
 from .routers._common import _draft_response as _draft_response
@@ -140,3 +141,4 @@ router.include_router(admin.router)
 router.include_router(events.router)
 router.include_router(training_envs.router)
 router.include_router(eval_sets.router)
+router.include_router(wiki.router)

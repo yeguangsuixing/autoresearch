@@ -34,7 +34,7 @@ from app.models import (
 )
 from app.providers.llm import LLMError
 from app.services import agent as agent_svc
-from app.services import chat_runtime, chat_turns, llm_trace, prompts
+from app.services import chat_runtime, chat_turns, llm_trace, prompts, wiki
 from app.services.context import (
     clip_text,
     clip_tool_output,
@@ -72,6 +72,8 @@ READONLY_COORDINATOR_TOOLS = (
     "read_project_config",
     "list_data_breeding",
     "list_hypotheses",
+    "wiki_search",
+    "wiki_read",
 )
 ENV_READ_TOOLS = ("list_files", "read_file", "search_files")
 # 仅协调者授权 writable=true 时，子 Agent 才可使用的训练环境可写工具
@@ -506,6 +508,7 @@ def subagent_tools(writable: bool = False) -> list[dict]:
         fn = tool.get("function") or {}
         if str(fn.get("name") or "") in READONLY_COORDINATOR_TOOLS:
             out.append(tool)
+    out.extend(wiki.tool_definitions())
     for tool in coordinator_svc._coordinator_file_tools():
         fn = tool.get("function") or {}
         name = str(fn.get("name") or "")
@@ -534,6 +537,8 @@ def _run_subagent_tool(db_factory, user_id: int, goal_id: int, name: str, args: 
     from app.services import coordinator as coordinator_svc
     from app.services import coordinator_tools, remote_tools
 
+    if wiki.is_wiki_tool(name):
+        return wiki.run_wiki_tool(name, args)
     if name in READONLY_COORDINATOR_TOOLS:
         with db_factory() as db:
             user = db.get(User, user_id)

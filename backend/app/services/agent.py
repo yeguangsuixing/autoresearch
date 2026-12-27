@@ -59,6 +59,7 @@ from app.services import (
     remote_tools,
     training_env,
     web_search,
+    wiki,
 )
 from app.services.context import (
     PROTOCOL_OVERHEAD,
@@ -641,6 +642,7 @@ def _draft_tools_for(db: Session, user_id: int, secret: str | None = None, setti
     extra.extend(web_search.web_tools_for(
         settings, web_search.intranet_sites_for_user(db, user_id), db=db, secret=secret,
     ))
+    extra.extend(wiki.tool_definitions())
     return [*DRAFT_TOOLS, *extra] if extra else DRAFT_TOOLS
 
 
@@ -898,6 +900,7 @@ def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, 
     extra.extend(web_search.web_tools_for(
         settings, web_search.intranet_sites_for_user(db, owner_id), db=db, secret=secret,
     ))
+    extra.extend(wiki.tool_definitions())
     if supervise:
         base = [*WORKSPACE_TOOLS, *SUPERVISION_TOOLS]
         return [*base, *extra] if extra else base
@@ -3394,6 +3397,19 @@ def draft_agent_turn(
                         "name": name,
                         "content": content[:MAX_TOOL_OUTPUT],
                         "ui": {"name": name, "label": web_search.tool_label(name), "ok": ok,
+                               "summary": summary[:160], "purpose": purpose},
+                    })
+                    yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
+                elif wiki.is_wiki_tool(name):
+                    yield _tool_call_event(tc, name, args, purpose)
+                    ok, summary, data = wiki.run_wiki_tool(name, args)
+                    content = (summary + "\n\n" + data) if ok and data else (data or summary)
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": content[:MAX_TOOL_OUTPUT],
+                        "ui": {"name": name, "label": wiki.tool_label(name), "ok": ok,
                                "summary": summary[:160], "purpose": purpose},
                     })
                     yield _tool_result_event(tc, name, ok=ok, summary=summary, purpose=purpose)
@@ -6468,6 +6484,9 @@ def experiment_workspace_agent(
                     ok, note, body = web_search.dispatch(
                         name, args, settings, db=db, user_id=user_id, secret=mcp_secret,
                     )
+                elif wiki.is_wiki_tool(name):
+                    # 平台内置 Wiki（/wiki 接入文档）纯本地检索，不联网、不依赖搜索 provider
+                    ok, note, body = wiki.run_wiki_tool(name, args)
                 elif mcp.is_mcp_tool(name):
                     # MCP 工具：平台本机经 Streamable HTTP 调用项目属主配置的 MCP 服务器（不经过远端 SSH）
                     ok, note, body = mcp.dispatch(db, user_id, name, args, secret=mcp_secret)

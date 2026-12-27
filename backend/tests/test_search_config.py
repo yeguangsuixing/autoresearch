@@ -612,8 +612,10 @@ def test_me_web_tools_and_agent_tools_use_system_config(client, h_admin1, h_memb
             names = _tool_names(fn(db, member_id, s.fernet_secret, settings=s))
             assert "web_search" in names and "intranet_search" in names, names
             assert "web_fetch" in names and marker in names
-        # 不传 db（拿不到系统设置与站点）→ 按环境变量（未配置）→ 不注入
-        assert _tool_names(agent_svc._draft_tools_for(None, member_id, settings=s)) == _tool_names(agent_svc.DRAFT_TOOLS)
+        # 不传 db（拿不到系统设置与站点）→ 按环境变量（未配置）→ 不注入 web 工具（仅始终可用的平台 Wiki 工具）
+        assert _tool_names(agent_svc._draft_tools_for(None, member_id, settings=s)) == [
+            *_tool_names(agent_svc.DRAFT_TOOLS), "wiki_search", "wiki_read",
+        ]
         # web_tools_for 直接传 db 也生效
         assert _tool_names(web_search.web_tools_for(s, db=db, secret=s.fernet_secret)) == ["web_search", "web_fetch"]
         assert web_search.web_tools_for(s) == []

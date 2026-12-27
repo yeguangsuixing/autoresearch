@@ -835,10 +835,14 @@ def test_not_configured_loops_do_not_inject_web_tools(client, h_admin1, app):
 def test_tool_list_helpers_without_db(client, h_admin1, app):
     """不依赖数据库的工具清单函数：配置前返回静态常量，配置后追加 web 工具（保留 MCP 接法）。"""
     member_id = _user_id(app, "member1@test.local")
-    assert agent_svc._draft_tools_for(None, member_id) is agent_svc.DRAFT_TOOLS
-    assert agent_svc._workspace_tools_for(None, member_id) is agent_svc.WORKSPACE_TOOLS
-    assert coordinator._chat_tools_for(None, member_id) is coordinator.CHAT_TOOLS
-    assert research_director_chat._director_tools(None, member_id) is research_director_chat.TOOLS
+    # 平台内置 Wiki 工具（wiki_search / wiki_read）始终追加，不依赖网络搜索配置
+    wiki_names = ["wiki_search", "wiki_read"]
+    assert _tool_names(agent_svc._draft_tools_for(None, member_id)) == [*_tool_names(agent_svc.DRAFT_TOOLS), *wiki_names]
+    assert _tool_names(agent_svc._workspace_tools_for(None, member_id)) == [*_tool_names(agent_svc.WORKSPACE_TOOLS), *wiki_names]
+    assert _tool_names(coordinator._chat_tools_for(None, member_id)) == [*_tool_names(coordinator.CHAT_TOOLS), *wiki_names]
+    assert _tool_names(research_director_chat._director_tools(None, member_id)) == [
+        *_tool_names(research_director_chat.TOOLS), *wiki_names,
+    ]
 
     cfg = _searxng(app.state.settings)
     for fn, base, marker in (
