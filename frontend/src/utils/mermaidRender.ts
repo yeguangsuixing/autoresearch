@@ -8,7 +8,7 @@
  *   都会自动渲染；
  * - 组件内也可主动调用 `renderMermaidIn(root)`。
  */
-import { escapeHtml } from './markdown'
+import { escapeHtml } from './htmlEscape'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
