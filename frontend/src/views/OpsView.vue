@@ -680,6 +680,7 @@ import type {
   UsageAggregate,
 } from '../api/types'
 import { errText } from '../utils/format'
+import { usePolling } from '../utils/usePolling'
 
 type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage' | 'gpu'
 
@@ -757,7 +758,13 @@ const expanded = ref<Set<number>>(new Set())
 const autoRefresh = ref(false)
 
 let eventsSeq = 0
-let autoTimer: number | undefined
+/** 后台活动自动刷新：开启且停留在后台活动页时每 15 秒刷新一次（首次在 15 秒后） */
+const autoPoll = usePolling(
+  () => {
+    void loadEvents()
+  },
+  { interval: AUTO_REFRESH_MS, immediate: false },
+)
 
 function idText(v: number | string | '' | null | undefined): string {
   const s = String(v ?? '').trim()
@@ -888,14 +895,9 @@ function relatedText(ev: OpsEventItem): string {
 }
 
 function syncAutoTimer() {
-  if (autoTimer !== undefined) {
-    window.clearInterval(autoTimer)
-    autoTimer = undefined
-  }
+  autoPoll.stop()
   if (!autoRefresh.value || tab.value !== 'background') return
-  autoTimer = window.setInterval(() => {
-    void loadEvents()
-  }, AUTO_REFRESH_MS)
+  autoPoll.start()
 }
 
 watch([autoRefresh, tab], syncAutoTimer)
@@ -1445,10 +1447,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (autoTimer !== undefined) {
-    window.clearInterval(autoTimer)
-    autoTimer = undefined
-  }
+  autoPoll.stop()
 })
 </script>
 

@@ -88,6 +88,7 @@ def _drop_rt(key) -> None:
 def _start_turn(app, client, headers, gid, sid, text):
     ctx = {
         "app_state": app.state, "user_id": _me(client, headers)["id"], "goal_id": gid,
+        "session_id": sid,
         "settings": app.state.settings, "transport": getattr(app.state, "llm_transport", None),
     }
     return chat_runtime.hub.submit_or_enqueue(

@@ -309,72 +309,8 @@ def _coordinator_summary_scope(goal_id: int, session_id: int, default_session_id
     return f"coordinator:{int(session_id)}", int(goal_id)
 
 
-# 旧调用方（未传 session_id 的测试 / 服务）仍用旧键 ("coordinator", goal_id)：映射到默认会话键。
-# 映射按数据库引擎隔离（测试里每个用例一个库），避免跨库复用 id。
-_LEGACY_HUB_KEYS: dict[int, tuple[int, int]] = {}
-
-
-def _engine_tag(db: Session | None = None) -> int:
-    try:
-        if db is not None:
-            bind = db.get_bind()
-            engine = getattr(bind, "engine", bind)
-            return id(engine)
-        from app.db import session as db_session
-
-        factory = db_session.get_latest_session_factory()
-        if factory is None:
-            return 0
-        bind = getattr(factory, "kw", {}).get("bind")
-        engine = getattr(bind, "engine", bind)
-        return id(engine) if engine is not None else id(factory)
-    except Exception:  # noqa: BLE001
-        return 0
-
-
-def _register_legacy_hub(goal_id: int, default_id: int) -> None:
-    _LEGACY_HUB_KEYS[int(goal_id)] = (_engine_tag(), int(default_id))
-
-
-def legacy_hub_key(goal_id: int, default_id: int) -> tuple:
-    _register_legacy_hub(goal_id, default_id)
-    return ("coordinator", int(goal_id))
-
-
 def get_hub_key(goal_id: int, session: GoalChatSession) -> tuple:
     return _hub_key(goal_id, session.id)
-
-
-def resolve_hub_key(key: tuple, db: Session | None = None) -> tuple:
-    """把旧键 ("coordinator", goal_id) 归一化为 ("coordinator", goal_id, default_session_id)。"""
-    if isinstance(key, tuple) and len(key) == 2 and key[0] == "coordinator":
-        goal_id = int(key[1])
-        tag = _engine_tag(db)
-        cached = _LEGACY_HUB_KEYS.get(goal_id)
-        sid = cached[1] if cached is not None and cached[0] == tag else None
-        if sid is None:
-            try:
-                from app.db import session as db_session
-
-                if db is not None:
-                    goal = db.get(Goal, goal_id)
-                    if goal is not None:
-                        sid = ensure_default_session(db, goal.id, goal.firm_id).id
-                        _LEGACY_HUB_KEYS[goal_id] = (_engine_tag(db), sid)
-                else:
-                    factory = db_session.get_latest_session_factory()
-                    if factory is not None:
-                        with factory() as own:
-                            goal = own.get(Goal, goal_id)
-                            if goal is not None:
-                                sid = ensure_default_session(own, goal.id, goal.firm_id).id
-                                _LEGACY_HUB_KEYS[goal_id] = (_engine_tag(own), sid)
-                                own.commit()
-            except Exception:  # noqa: BLE001 兼容路径失败时保持旧键
-                sid = None
-        if sid is not None:
-            return _hub_key(goal_id, sid)
-    return key
 
 
 def ensure_default_session(db: Session, goal_id: int, firm_id: int) -> GoalChatSession:
@@ -385,7 +321,6 @@ def ensure_default_session(db: Session, goal_id: int, firm_id: int) -> GoalChatS
         ).order_by(GoalChatSession.id).limit(1)
     )
     if row is not None:
-        _register_legacy_hub(goal_id, row.id)
         return row
     now = utcnow()
     row = GoalChatSession(
@@ -394,7 +329,6 @@ def ensure_default_session(db: Session, goal_id: int, firm_id: int) -> GoalChatS
     )
     db.add(row)
     db.flush()
-    _register_legacy_hub(goal_id, row.id)
     return row
 
 

@@ -218,6 +218,7 @@ import { checkEnvOverlay, deleteTrainingEnv, getTrainingEnvGpu, installEnvOverla
 import type { EnvGpuUsage, TrainingEnv, TrainingEnvOverlay, TrainingEnvOverlayStatus } from '../api/types'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { errText } from '../utils/format'
+import { usePolling, type PollingController } from '../utils/usePolling'
 
 function workspaceModeLabel(mode?: string | null): string {
   const key = (mode || 'auto').toLowerCase()
@@ -306,7 +307,7 @@ function fmtTime(s: string | null): string {
 const gpuOpen = ref<Record<number, boolean>>({})
 const gpuUsage = ref<Record<number, EnvGpuUsage>>({})
 const gpuLoading = ref<Record<number, boolean>>({})
-const gpuTimers: Record<number, number> = {}
+const gpuPolls = new Map<number, PollingController>()
 const GPU_REFRESH_MS = 30000
 
 function fmtMb(v: number | null | undefined): string {
@@ -336,10 +337,10 @@ async function loadGpu(e: TrainingEnv) {
 }
 
 function stopGpuTimer(id: number) {
-  const t = gpuTimers[id]
-  if (t) {
-    window.clearInterval(t)
-    delete gpuTimers[id]
+  const p = gpuPolls.get(id)
+  if (p) {
+    p.stop()
+    gpuPolls.delete(id)
   }
 }
 
@@ -353,13 +354,18 @@ function toggleGpu(e: TrainingEnv) {
   gpuOpen.value = { ...gpuOpen.value, [id]: true }
   void loadGpu(e)
   stopGpuTimer(id)
-  gpuTimers[id] = window.setInterval(() => {
-    if (gpuOpen.value[id]) void loadGpu(e)
-  }, GPU_REFRESH_MS)
+  const p = usePolling(
+    () => {
+      if (gpuOpen.value[id]) void loadGpu(e)
+    },
+    { interval: GPU_REFRESH_MS, immediate: false },
+  )
+  gpuPolls.set(id, p)
+  p.start()
 }
 
 onBeforeUnmount(() => {
-  Object.keys(gpuTimers).forEach((k) => stopGpuTimer(Number(k)))
+  Array.from(gpuPolls.keys()).forEach((k) => stopGpuTimer(k))
 })
 
 function shortFp(fp: string | null): string {

@@ -302,7 +302,7 @@ describe('OpsView 后台活动审计', () => {
   })
 
   it('自动刷新按 15 秒重载当前筛选与 offset，卸载后清理定时器', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
     mockGet((path) => (path.startsWith('/ops/events') ? eventList({ total: 120, offset: 0 }) : {}))
     const wrapper = mountOps()
     await flushPromises()

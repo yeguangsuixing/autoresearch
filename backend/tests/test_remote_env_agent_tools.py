@@ -57,10 +57,22 @@ def settings(tmp_path):
         fernet_secret="test-fernet-secret-0123456789",
         frontend_dist=str(tmp_path / "no-dist"),
         workspace_dir=str(tmp_path / "workspaces"),
+        upload_dir=str(tmp_path / "uploads"),
         llm_timeout_seconds=5.0,
         llm_max_retries=0,
         llm_retry_backoff_seconds=0.0,
         llm_agents_enabled=False,
+        # 后台预生成摘要会起线程并额外调用压缩模型：测试中关闭，避免后台线程干扰或退出挂起
+        compact_precompute=False,
+        # 后台存储采样会与对话事件写入争抢 SQLite 写锁：测试中关闭
+        storage_sampler_enabled=False,
+        # 若意外走到真实 SSH，用极短超时快速失败，避免挂起等待连接/认证/命令超时
+        ssh_connect_timeout_seconds=0.2,
+        ssh_banner_timeout_seconds=0.2,
+        ssh_auth_timeout_seconds=0.2,
+        ssh_command_timeout_seconds=1.0,
+        ssh_poll_interval_seconds=0.05,
+        remote_launch_timeout_seconds=5.0,
     )
 
 

@@ -79,6 +79,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api/client'
 import ExperimentSequenceDiagram from './ExperimentSequenceDiagram.vue'
+import { usePolling, type PollingController } from '../utils/usePolling'
 
 interface ProgressItem {
   lane: string
@@ -143,7 +144,7 @@ const loading = ref(false)
 const error = ref('')
 const updatedAt = ref('')
 const autoRefresh = ref(true)
-let timer: number | undefined
+let poller: PollingController | null = null
 let inFlight = false
 
 const currentTagClass = computed(() => {
@@ -174,14 +175,18 @@ async function refreshNow() {
 }
 
 function restartTimer() {
-  if (timer) window.clearInterval(timer)
-  timer = undefined
+  poller?.stop()
+  poller = null
   if (!props.modelValue || !autoRefresh.value || !props.experimentId) return
   const live = dto.value?.experiment.live
   const interval = live ? Math.max(1000, dto.value?.poll_hint_ms || 2000) : 15000
-  timer = window.setInterval(() => {
-    if (!document.hidden) void refreshNow()
-  }, interval)
+  poller = usePolling(
+    () => {
+      if (!document.hidden) void refreshNow()
+    },
+    { interval, immediate: false },
+  )
+  poller.start()
 }
 
 function toggleAuto() {
@@ -238,7 +243,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  if (timer) window.clearInterval(timer)
+  poller?.stop()
+  poller = null
   window.removeEventListener('orbit:event', onPlatformEvent)
 })
 </script>

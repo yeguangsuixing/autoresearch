@@ -334,7 +334,11 @@ def test_coordinator_compact_stream_queued_message_continues_turn(app, client, h
                 db.add(msg)
                 db.commit()
                 qid = msg.id
-            queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid), "压缩期间的新问题", qid)
+            with app.state.session_factory() as db:
+                goal = db.get(Goal, gid)
+                sid = coordinator.ensure_default_session(db, gid, goal.firm_id).id
+                db.commit()
+            queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid, sid), "压缩期间的新问题", qid)
             return _sse_chat(template_summary("摘要：继续。"))
         # 压缩完成后自动请求模型：已带摘要与排队的用户消息
         msgs = body["messages"]
