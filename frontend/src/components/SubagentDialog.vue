@@ -269,7 +269,7 @@
     </div>
 
     <LlmRequestDialog
-      v-model="llmDialogOpen"
+      v-model:modelValue="llmDialogVisible"
       :title="llmDialogTitle"
       :loading="llmDialogLoading"
       :error="llmDialogError"
@@ -283,7 +283,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, exportSubagent, getSubagentLlmRequests } from '../api/client'
-import type { LlmRequestLog, LlmRequestsResult, Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
+import type { Subagent, SubagentEvent, SubagentEventsResult } from '../api/types'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
 import { downloadTextFile } from '../utils/download'
@@ -295,6 +295,7 @@ import { subagentModeLabel, subagentPermissionClass, subagentPermissionLabel, su
 import { toolLabel } from '../utils/toolLabels'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
+import { useLlmRequestDialog } from '../composables/useLlmRequestDialog'
 import MessageBubble from './MessageBubble.vue'
 
 const props = withDefaults(
@@ -316,7 +317,6 @@ const visible = computed({
 })
 
 const POLL_MS = 2000
-const LLM_POLL_MS = 1500
 const OUTPUT_CLIP = 240
 const { copyMessage, copyLabel } = useMessageCopy()
 
@@ -331,25 +331,10 @@ const exporting = ref(false)
 const exportError = ref('')
 const outputOpenMap = ref<Record<string, boolean>>({})
 const timelineRef = ref<HTMLElement | null>(null)
-/** LLM 请求弹窗状态（复用 LlmRequestDialog） */
-const llmDialogOpen = ref(false)
-const llmDialogTitle = ref('LLM 请求')
-const llmDialogLoading = ref(false)
-const llmDialogError = ref('')
-const llmDialogRequests = ref<LlmRequestLog[]>([])
-const llmDialogLive = ref(false)
-const llmDialogEmptyText = ref('')
-
 let pollTimer: number | undefined
 let loadSeq = 0
 let lastSeq = 0
 let exportEpoch = 0
-let llmPollTimer: number | undefined
-let llmDialogToken = 0
-/** 当前弹窗的请求函数（已绑定打开时的子 Agent 与查询参数），null 表示空态 */
-let llmQuery: (() => Promise<LlmRequestsResult>) | null = null
-let llmDialogGid: number | null = null
-let llmDialogSid: number | null = null
 
 /* ---------- 状态 / 展示 ---------- */
 
@@ -857,16 +842,7 @@ function resetState() {
   exportError.value = ''
   outputOpenMap.value = {}
   // 关闭 / 切换子 Agent 时关闭 LLM 请求弹窗并清除其轮询
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogOpen.value = false
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmDialogRequests.value = []
-  llmDialogError.value = ''
-  llmQuery = null
-  llmDialogGid = null
-  llmDialogSid = null
+  resetLlmDialog()
   // 关闭 / 切换子 Agent 时清空搜索，避免旧查询带到新子 Agent
   clearSearch()
   lastSeq = 0
@@ -961,104 +937,24 @@ async function stop() {
 }
 
 /* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
-
-function clearLlmPollTimer() {
-  if (llmPollTimer !== undefined) {
-    window.clearTimeout(llmPollTimer)
-    llmPollTimer = undefined
-  }
-}
-
-function llmRequestsRunning(list: LlmRequestLog[]): boolean {
-  return list.some((r) => !!r && String(r.status || '') === 'running')
-}
-
-/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
-function openLlmDialog(
-  title: string,
-  query: { messageId?: number; latest?: boolean } | null,
-  emptyText = '',
-) {
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  const token = llmDialogToken
-  const gid = props.goalId
-  const sid = props.subagentId
-  llmDialogOpen.value = true
-  llmDialogTitle.value = title
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = emptyText
-  if (!gid || !sid || !query) {
-    llmQuery = null
-    llmDialogGid = null
-    llmDialogSid = null
-    llmDialogLoading.value = false
-    llmDialogLive.value = false
-    return
-  }
-  llmDialogGid = gid
-  llmDialogSid = sid
-  llmQuery = () => getSubagentLlmRequests(gid, sid, query)
-  llmDialogLoading.value = true
-  llmDialogLive.value = isActive.value
-  void fetchLlmRequests(token, false)
-}
-
-function llmContextCurrent(token: number): boolean {
-  if (token !== llmDialogToken || !llmDialogOpen.value) return false
-  return props.goalId === llmDialogGid && props.subagentId === llmDialogSid
-}
-
-/** 仍在运行 / 有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
-function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
-  clearLlmPollTimer()
-  if (!llmContextCurrent(token) || !llmQuery) return
-  if (!(resActive || running || isActive.value)) {
-    llmDialogLive.value = false
-    return
-  }
-  llmPollTimer = window.setTimeout(() => {
-    llmPollTimer = undefined
-    if (!llmContextCurrent(token)) return
-    void fetchLlmRequests(token, true)
-  }, LLM_POLL_MS)
-}
-
-async function fetchLlmRequests(token: number, isPoll: boolean) {
-  const query = llmQuery
-  if (!query) return
-  if (!isPoll) {
-    llmDialogLoading.value = true
-    llmDialogError.value = ''
-  }
-  try {
-    const res = await query()
-    if (!llmContextCurrent(token)) return
-    const list = Array.isArray(res?.requests) ? res.requests : []
-    llmDialogRequests.value = list
-    llmDialogError.value = ''
-    llmDialogLoading.value = false
-    const running = llmRequestsRunning(list)
-    const resActive = !!res?.active
-    llmDialogLive.value = resActive || running || isActive.value
-    scheduleLlmPoll(token, resActive, running)
-  } catch (e) {
-    if (!llmContextCurrent(token)) return
-    if (!isPoll) {
-      llmDialogError.value = errText(e)
-      llmDialogLoading.value = false
-      llmDialogLive.value = false
-      return
-    }
-    // 轮询失败：保留已有记录；仍在运行中则继续重试，否则停止
-    if (llmDialogLive.value && (isActive.value || llmRequestsRunning(llmDialogRequests.value))) {
-      scheduleLlmPoll(token, false, true)
-    } else {
-      llmDialogLive.value = false
-    }
-  }
-}
+// 弹窗状态、首次拉取、1.5s 轮询、令牌防过期、关闭/卸载清理统一由 useLlmRequestDialog 负责
+const {
+  dialogOpen: llmDialogOpen,
+  dialogVisible: llmDialogVisible,
+  title: llmDialogTitle,
+  loading: llmDialogLoading,
+  error: llmDialogError,
+  requests: llmDialogRequests,
+  live: llmDialogLive,
+  emptyText: llmDialogEmptyText,
+  open: openLlmDialog,
+  reset: resetLlmDialog,
+} = useLlmRequestDialog({
+  fetcher: null,
+  // 打开时绑定 goalId/subagentId：切换子 Agent 后忽略在飞响应、不再轮询，弹窗仍打开时自动重置
+  context: computed<string>(() => `${props.goalId ?? ''}:${props.subagentId ?? ''}`),
+  isLive: () => isActive.value,
+})
 
 function hasEventSeq(ev?: SubagentEvent | null): boolean {
   if (!ev) return false
@@ -1068,35 +964,40 @@ function hasEventSeq(ev?: SubagentEvent | null): boolean {
 
 /** 打开某条事件对应的 LLM 请求：有 seq 按 seq 查询；无 seq 时运行中查最近一轮，否则空态 */
 function openEventLlmRequests(ev?: SubagentEvent | null) {
-  if (!props.goalId || !props.subagentId) return
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!gid || !sid) return
+  const base = { context: `${gid}:${sid}` }
   if (!hasEventSeq(ev)) {
     const title = '子 Agent · 当前请求的 LLM 请求'
-    if (isActive.value) openLlmDialog(title, { latest: true })
-    else openLlmDialog(title, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    if (isActive.value) {
+      openLlmDialog({ ...base, title, query: { latest: true }, fetcher: () => getSubagentLlmRequests(gid, sid, { latest: true }) })
+    } else {
+      openLlmDialog({ ...base, title, query: null, emptyText: '这条消息尚未保存，暂无对应的 LLM 请求记录' })
+    }
     return
   }
   const seq = Number(ev!.seq)
-  openLlmDialog(`子 Agent · 第 ${seq} 步的 LLM 请求`, { messageId: seq })
+  openLlmDialog({
+    ...base,
+    title: `子 Agent · 第 ${seq} 步的 LLM 请求`,
+    query: { messageId: seq },
+    fetcher: () => getSubagentLlmRequests(gid, sid, { messageId: seq }),
+  })
 }
 
 /** 运行中提示条上的“查看本次请求”：查询最近一轮 / 运行中的请求 */
 function openLatestLlmRequests() {
-  if (!props.goalId || !props.subagentId) return
-  openLlmDialog('子 Agent · 本轮 LLM 请求', { latest: true })
+  const gid = props.goalId
+  const sid = props.subagentId
+  if (!gid || !sid) return
+  openLlmDialog({
+    title: '子 Agent · 本轮 LLM 请求',
+    context: `${gid}:${sid}`,
+    query: { latest: true },
+    fetcher: () => getSubagentLlmRequests(gid, sid, { latest: true }),
+  })
 }
-
-// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
-watch(llmDialogOpen, (open) => {
-  if (open) return
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmQuery = null
-  llmDialogGid = null
-  llmDialogSid = null
-})
-
 /* ---------- 导出 Markdown ---------- */
 
 /** 导出子 Agent 执行记录为 Markdown：下载文件并提示，不修改时间线/轮询状态 */
@@ -1139,8 +1040,6 @@ watch(
 
 onBeforeUnmount(() => {
   stopPolling()
-  clearLlmPollTimer()
-  llmDialogToken += 1
   loadSeq += 1
   exportEpoch += 1
 })
