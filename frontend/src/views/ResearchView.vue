@@ -687,6 +687,7 @@ import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
 import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
+import { graphDataSignature } from '../utils/graphSignature'
 import { useLatestRequest } from '../utils/useLatestRequest'
 import { useOrbitEvent } from '../utils/useOrbitEvent'
 import { usePolling } from '../utils/usePolling'
@@ -904,6 +905,7 @@ let goalReqInFlightGid = 0
 let graphReqSeq = 0
 let graphReqInFlightSeq = 0
 let graphReqInFlightGid = 0
+let graphReqInFlightMode = ''
 
 /**
  * 当前目标结果的实际运行模式，只依据实验/趋势项自带的 mode 判定：
@@ -1810,16 +1812,25 @@ async function loadGoal(initial = false) {
 async function loadGraph() {
   if (!goal.value) return
   const gid = goal.value.id
-  // 同一目标的图谱请求已有在飞时直接跳过；切换目标后（gid 不同）允许立即发出新请求并丢弃旧响应
-  if (graphReqInFlightSeq && graphReqInFlightGid === gid) return
+  // 本次请求的图谱模式在发起时固化：模式下拉切换后，被取代的旧请求由序号丢弃，
+  // 而不会用旧模式的响应去和新模式下的 graph 做比较（mode 本身是签名的一部分）
+  const reqMode = mode.value
+  // 同一目标 + 同一模式的图谱请求已有在飞时直接跳过（轮询/事件不叠加）；
+  // 切换目标（gid 不同）或切换模式（mode 不同）允许立即发出新请求并丢弃旧响应
+  if (graphReqInFlightSeq && graphReqInFlightGid === gid && graphReqInFlightMode === reqMode) return
   const seq = ++graphReqSeq
   graphReqInFlightSeq = seq
   graphReqInFlightGid = gid
+  graphReqInFlightMode = reqMode
   graphLoading.value = true
   try {
-    const res = await api.get<GraphData>(`/goals/${gid}/graph?mode=${mode.value}`)
+    const res = await api.get<GraphData>(`/goals/${gid}/graph?mode=${reqMode}`)
     if (seq !== graphReqSeq) return
-    if (Number(route.params.id) === gid && goal.value?.id === gid) graph.value = res
+    if (Number(route.params.id) === gid && goal.value?.id === gid && graphDataSignature(res) !== graphDataSignature(graph.value)) {
+      // 仅在数据签名变化时替换 graph 引用：GraphView 的 layout computed 依赖 props.data 引用，
+      // 轮询/事件返回完全相同的图谱时保留原对象，跳过 layoutGraph 与整棵 SVG 的重渲染（并保留缩放/选中状态）
+      graph.value = res
+    }
   } catch (e) {
     if (seq !== graphReqSeq) return
     if (Number(route.params.id) === gid) ElMessage.error(errText(e))
@@ -1827,6 +1838,7 @@ async function loadGraph() {
     if (graphReqInFlightSeq === seq) {
       graphReqInFlightSeq = 0
       graphReqInFlightGid = 0
+      graphReqInFlightMode = ''
       graphLoading.value = false
     }
   }
