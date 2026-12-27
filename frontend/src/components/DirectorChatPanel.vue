@@ -462,7 +462,7 @@
     </p>
 
     <LlmRequestDialog
-      v-model="llmDialogOpen"
+      v-model:modelValue="llmDialogVisible"
       :title="llmDialogTitle"
       :loading="llmDialogLoading"
       :error="llmDialogError"
@@ -479,8 +479,10 @@ import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDi
 import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
+import { useLlmRequestDialog } from '../composables/useLlmRequestDialog'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
+import { localChatTime, messageCopyText, streamSegKey, toolArgsJson } from '../utils/chatHelpers'
 import { toolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
@@ -837,34 +839,10 @@ function retrySummary() {
 }
 
 /* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
-
+// 弹窗状态、首次拉取、1.5s 轮询、令牌防过期、关闭/卸载清理统一由 useLlmRequestDialog 负责
 interface DirectorLlmQuery {
   messageId?: number
   latest?: boolean
-}
-
-const LLM_POLL_MS = 1500
-const llmDialogOpen = ref(false)
-const llmDialogTitle = ref('LLM 请求')
-const llmDialogLoading = ref(false)
-const llmDialogError = ref('')
-const llmDialogRequests = ref<LlmRequestLog[]>([])
-const llmDialogLive = ref(false)
-const llmDialogEmptyText = ref('')
-let llmPollTimer: number | undefined
-let llmDialogToken = 0
-let llmQuery: DirectorLlmQuery | null = null
-let llmDialogPid: number | null = null
-
-function clearLlmPollTimer() {
-  if (llmPollTimer !== undefined) {
-    window.clearTimeout(llmPollTimer)
-    llmPollTimer = undefined
-  }
-}
-
-function llmRequestsRunning(list: LlmRequestLog[]): boolean {
-  return list.some((r) => !!r && String(r.status || '') === 'running')
 }
 
 /** 当前是否处于生成中（流式气泡或后台仍在生成） */
@@ -872,113 +850,59 @@ function directorTurnActive(): boolean {
   return streaming.value || generating.value
 }
 
-/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
-function openLlmDialog(title: string, pid: number, query: DirectorLlmQuery | null, emptyText = '') {
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  const token = llmDialogToken
-  llmDialogOpen.value = true
-  llmDialogTitle.value = title
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = emptyText
-  llmQuery = query
-  llmDialogPid = query ? pid : null
-  if (!query || !pid) {
-    llmDialogLoading.value = false
-    llmDialogLive.value = false
-    return
-  }
-  llmDialogLoading.value = true
-  llmDialogLive.value = !!query.latest && directorTurnActive()
-  void fetchLlmRequests(token, false)
-}
-
-function llmDialogShouldBeLive(resActive: boolean, running: boolean): boolean {
-  return resActive || running || directorTurnActive()
-}
-
-/** 仍在生成/有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
-function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
-  clearLlmPollTimer()
-  if (!llmDialogOpen.value || token !== llmDialogToken || !llmQuery) return
-  if (!(resActive || running || directorTurnActive())) {
-    llmDialogLive.value = false
-    return
-  }
-  llmPollTimer = window.setTimeout(() => {
-    llmPollTimer = undefined
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    void fetchLlmRequests(token, true)
-  }, LLM_POLL_MS)
-}
-
-async function fetchLlmRequests(token: number, isPoll: boolean) {
-  const query = llmQuery
-  const pid = llmDialogPid
-  if (!query || !pid) return
-  if (!isPoll) {
-    llmDialogLoading.value = true
-    llmDialogError.value = ''
-  }
-  try {
-    const res = await getDirectorLlmRequests(pid, query)
-    if (token !== llmDialogToken || !llmDialogOpen.value || props.projectId !== pid) return
-    const list = Array.isArray(res?.requests) ? res.requests : []
-    llmDialogRequests.value = list
-    llmDialogError.value = ''
-    llmDialogLoading.value = false
-    const running = llmRequestsRunning(list)
-    const resActive = !!res?.active
-    llmDialogLive.value = llmDialogShouldBeLive(resActive, running)
-    scheduleLlmPoll(token, resActive, running)
-  } catch (e) {
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    if (!isPoll) {
-      llmDialogError.value = errText(e)
-      llmDialogLoading.value = false
-      llmDialogLive.value = false
-      return
-    }
-    // 轮询失败：保留已有记录；仍在生成中则继续重试，否则停止
-    if (llmDialogLive.value && (directorTurnActive() || llmRequestsRunning(llmDialogRequests.value))) {
-      scheduleLlmPoll(token, false, true)
-    } else {
-      llmDialogLive.value = false
-    }
-  }
-}
+const {
+  dialogOpen: llmDialogOpen,
+  dialogVisible: llmDialogVisible,
+  title: llmDialogTitle,
+  loading: llmDialogLoading,
+  error: llmDialogError,
+  requests: llmDialogRequests,
+  live: llmDialogLive,
+  emptyText: llmDialogEmptyText,
+  open: openLlmDialog,
+  close: closeLlmDialog,
+  reset: resetLlmDialog,
+} = useLlmRequestDialog({
+  fetcher: null,
+  // 打开时绑定 pid/projectId：切换项目后忽略在飞响应、不再轮询，弹窗仍打开时自动重置
+  context: computed<number | null>(() => props.projectId ?? null),
+  isLive: directorTurnActive,
+  initialLive: (q: DirectorLlmQuery | null) => !!q?.latest && directorTurnActive(),
+})
 
 /** 打开某条消息对应的 LLM 请求：已落库按 messageId 查询；未落库时生成中查最近一轮，否则空态 */
 function openMessageLlmRequests(msg: DirectorMessage) {
   const pid = props.projectId
   if (!pid) return
+  const base = { context: pid as number | null }
   if (msg.id === null || msg.id === undefined) {
-    if (directorTurnActive()) openLlmDialog('本轮 LLM 请求', pid, { latest: true })
-    else openLlmDialog('模型训练专家 · 查看 LLM 请求', pid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    if (directorTurnActive()) {
+      openLlmDialog({ ...base, title: '本轮 LLM 请求', query: { latest: true }, fetcher: () => getDirectorLlmRequests(pid, { latest: true }) })
+    } else {
+      openLlmDialog({
+        ...base,
+        title: '模型训练专家 · 查看 LLM 请求',
+        query: null,
+        emptyText: '这条消息尚未保存，暂无对应的 LLM 请求记录',
+      })
+    }
     return
   }
-  openLlmDialog('模型训练专家 · 查看 LLM 请求', pid, { messageId: msg.id })
+  const messageId = msg.id
+  openLlmDialog({
+    ...base,
+    title: '模型训练专家 · 查看 LLM 请求',
+    query: { messageId },
+    fetcher: () => getDirectorLlmRequests(pid, { messageId }),
+  })
 }
 
 /** 流式气泡上的“查看本次请求”：查询最近一轮 / 进行中的请求 */
 function openStreamingLlmRequests() {
   const pid = props.projectId
   if (!pid) return
-  openLlmDialog('本轮 LLM 请求', pid, { latest: true })
+  openLlmDialog({ title: '本轮 LLM 请求', context: pid, query: { latest: true }, fetcher: () => getDirectorLlmRequests(pid, { latest: true }) })
 }
-
-// 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新
-watch(llmDialogOpen, (open) => {
-  if (open) return
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmQuery = null
-  llmDialogPid = null
-})
-
 /* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
 
 const editingMsgId = ref<number | null>(null)
@@ -1143,32 +1067,12 @@ function renderMd(text: string) {
 }
 const { copyMessage, copyLabel } = useMessageCopy()
 
-/** 整条消息复制的纯文本正文：仅取正文文本段，不包含推理与工具调用 */
-function messageCopyText(msg: DirectorMessage | null | undefined): string {
-  if (!msg) return ''
-  if (msg.role === 'assistant' && Array.isArray(msg.segments) && msg.segments.length) {
-    return msg.segments
-      .filter((seg) => seg && seg.type === 'text' && String(seg.text || '').trim())
-      .map((seg) => String(seg.text || ''))
-      .join('\n\n')
-  }
-  return String(msg.content || '')
-}
+
 
 function messageCopyKey(msg: DirectorMessage, index: number): string {
   return 'dmsg-' + (msg.id ?? 'local-' + index)
 }
 
-function toolArgsJson(t: { args?: any; argsText?: string }): string {
-  if (t.args && typeof t.args === 'object' && Object.keys(t.args).length) {
-    try {
-      return JSON.stringify(t.args, null, 2).slice(0, 4000)
-    } catch {
-      return ''
-    }
-  }
-  return String(t.argsText || '').slice(0, 4000)
-}
 
 function toolName(name: string) {
   return toolLabel(name)
@@ -1197,14 +1101,6 @@ function describeToolArgs(ev: any): string {
   return ''
 }
 
-function localTime() {
-  const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
-}
-
-function streamSegKey(seg: StreamSegment, i: number) {
-  return `${seg.type}-${seg.id || i}-${i}`
-}
 
 /** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
 function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
@@ -1213,9 +1109,9 @@ function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?
   const last = list[list.length - 1]
   if (last && last.type === type) {
     last.text = String(last.text || '') + delta
-    if (!last.created_at) last.created_at = createdAt || localTime()
+    if (!last.created_at) last.created_at = createdAt || localChatTime()
   } else {
-    list.push({ type, text: delta, created_at: createdAt || localTime() })
+    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
   }
 }
 
@@ -1317,7 +1213,7 @@ const queuedMessages = computed<{ msg: DirectorMessage; index: number }[]>(() =>
 /** 在专家对话流里插入带日期的本地系统提示（不落库，刷新后由调用方补回） */
 function appendSystemNote(content: string, createdAt?: string) {
   if (!content) return
-  const at = createdAt || localTime()
+  const at = createdAt || localChatTime()
   if (messages.value.some((m) => m.role === 'system' && String(m.content || '') === content && String(m.created_at || '') === at)) return
   messages.value = [...messages.value, { id: null, role: 'system', content, tools: [], created_at: at, pending: true }]
 }
@@ -1358,7 +1254,7 @@ function markUserDelivered(content: string, createdAt?: string) {
     return
   }
   if (content) {
-    messages.value = [...messages.value, { id: null, created_at: createdAt || localTime(), role: 'user', content, tools: [], pending: false }]
+    messages.value = [...messages.value, { id: null, created_at: createdAt || localChatTime(), role: 'user', content, tools: [], pending: false }]
   }
 }
 
@@ -1382,7 +1278,7 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
       summary: '',
       purpose: String(ev.purpose || ev.arguments?.purpose || '').trim(),
       args: ev.arguments && typeof ev.arguments === 'object' ? ev.arguments : undefined,
-      created_at: evTime || localTime(),
+      created_at: evTime || localChatTime(),
     })
     scrollToBottom()
   } else if (ev.type === 'tool_result') {
@@ -1397,7 +1293,7 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
         status: 'running',
         summary: '',
         args: ev.args && typeof ev.args === 'object' ? ev.args : undefined,
-        created_at: evTime || localTime(),
+        created_at: evTime || localChatTime(),
       }
       streamSegments.value.push(t)
     }
@@ -1443,7 +1339,7 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
     appendSystemNote(String(ev.text || '服务重启，正在继续上一轮'), evTime)
     streaming.value = true
     generating.value = true
-    streamStartedAt.value = streamStartedAt.value || localTime()
+    streamStartedAt.value = streamStartedAt.value || localChatTime()
     scrollToBottom()
   } else if (ev.type === 'interrupted') {
     // 服务重启导致本轮中断：刷新已落库内容后再结束生成态
@@ -1589,16 +1485,7 @@ function resetState() {
   editText.value = ''
   editError.value = ''
   editSaving.value = false
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogOpen.value = false
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = ''
-  llmQuery = null
-  llmDialogPid = null
+  resetLlmDialog()
   queueBusy.value = false
   pendingQueued = ''
   pendingQueuedAttachments = { ids: [], echo: [] }
@@ -1676,7 +1563,7 @@ async function queueMessage(text: string, attachments: number[] = [], echoAttach
         ...messages.value,
         {
           id: null,
-          created_at: localTime(),
+          created_at: localChatTime(),
           role: 'user',
           content: text,
           tools: [],
@@ -1720,7 +1607,7 @@ function preserveAssistantReply(failed: string, doneMsg: any, fallbackText: stri
     ...messages.value,
     {
       id: doneMsg?.id ?? null,
-      created_at: doneMsg?.created_at || localTime(),
+      created_at: doneMsg?.created_at || localChatTime(),
       role: 'assistant',
       content,
       reasoning: typeof doneMsg?.reasoning === 'string' ? doneMsg.reasoning : '',
@@ -1785,7 +1672,7 @@ async function runDirectorStream(
   generating.value = true
   error.value = ''
   streamSegments.value = []
-  streamStartedAt.value = localTime()
+  streamStartedAt.value = localChatTime()
   // 用户主动发送/编辑重发：恢复自动跟随
   follow.value = true
   opts.prepare?.()
@@ -1794,7 +1681,7 @@ async function runDirectorStream(
       ...messages.value,
       {
         id: null,
-        created_at: localTime(),
+        created_at: localChatTime(),
         role: 'user',
         content: opts.appendUserText,
         tools: [],
@@ -1851,7 +1738,7 @@ async function runDirectorStream(
     clearQueuedFlags()
   }
   await finishTurn(pid, failed, doneMsg, doneContext, doneCompression, fallbackText)
-  if (eofNoDone && props.projectId === pid) appendSystemNote('连接中断，已刷新历史', localTime())
+  if (eofNoDone && props.projectId === pid) appendSystemNote('连接中断，已刷新历史', localChatTime())
   return { failed, doneMsg, interrupted, eofNoDone }
 }
 
@@ -1958,7 +1845,7 @@ async function attachStream(pid: number) {
   generating.value = true
   error.value = ''
   streamSegments.value = []
-  streamStartedAt.value = localTime()
+  streamStartedAt.value = localChatTime()
   const ctrl = new AbortController()
   reconnectAbort = ctrl
   const base = messages.value.slice()
@@ -2025,8 +1912,7 @@ onBeforeUnmount(() => {
   postAbort = null
   reconnectAbort?.abort()
   reconnectAbort = null
-  clearLlmPollTimer()
-  llmDialogToken += 1
+  closeLlmDialog()
 })
 </script>
 

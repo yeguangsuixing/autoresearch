@@ -753,7 +753,7 @@
     </el-dialog>
 
     <LlmRequestDialog
-      v-model="llmDialogOpen"
+      v-model:modelValue="llmDialogVisible"
       :title="llmDialogTitle"
       :loading="llmDialogLoading"
       :error="llmDialogError"
@@ -801,6 +801,7 @@ import { api, compactCoordinator, exportCoordinatorChat, getCoordinatorLlmReques
 import type { ChatAttachment, ChatCompression, ChatMessage, ChatSegment, ChatSummaryInfo, ContextUsage, CoordinatorHistory, CoordinatorNotice, LlmRequestLog } from '../api/types'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
+import { llmRequestsRunning, useLlmRequestDialog } from '../composables/useLlmRequestDialog'
 import ReasoningBlock from './ReasoningBlock.vue'
 import MessageBubble from './MessageBubble.vue'
 import CoordinatorBypassSidebar from './CoordinatorBypassSidebar.vue'
@@ -811,6 +812,7 @@ import { useMessageCopy } from '../utils/useMessageCopy'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
+import { localChatTime, messageCopyText, streamSegKey, toolArgsJson } from '../utils/chatHelpers'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
@@ -863,11 +865,6 @@ const emit = defineEmits<{
 
 const ui = useUiStore()
 
-/** 把正数 sessionId 归一化为可透传的参数；默认会话缺失 id（0）时不带 session_id（后端按默认会话处理） */
-function sessionArg(sid?: number | null): number | undefined {
-  const n = Number(sid)
-  return sid !== undefined && sid !== null && Number.isFinite(n) && n > 0 ? n : undefined
-}
 
 /** 协调者对话/流式接口 URL：带 session_id 查询参数（默认会话无已知 id 时省略） */
 function coordinatorUrl(gid: number, sid: number | null | undefined, path: string): string {
@@ -992,17 +989,7 @@ function renderMd(text: string) {
 }
 const { copyMessage, copyLabel } = useMessageCopy()
 
-/** 整条消息复制的纯文本正文：仅取正文文本段，不包含推理与工具调用 */
-function messageCopyText(msg: ChatMessage | null | undefined): string {
-  if (!msg) return ''
-  if (msg.role === 'assistant' && Array.isArray(msg.segments) && msg.segments.length) {
-    return msg.segments
-      .filter((seg) => seg && seg.type === 'text' && String(seg.text || '').trim())
-      .map((seg) => String(seg.text || ''))
-      .join('\n\n')
-  }
-  return String(msg.content || '')
-}
+
 const chatPrompt = ref('')
 const chatTools = ref<NonNullable<CoordinatorHistory['available_tools']>>([])
 const chatContext = ref<ContextUsage | null>(null)
@@ -1410,143 +1397,51 @@ function retryChatSummary() {
 }
 
 /* ---------- 消息 / 流式气泡对应的 LLM 请求记录弹窗 ---------- */
-
+// 弹窗状态、首次拉取、1.5s 轮询、令牌防过期、关闭/卸载清理统一由 useLlmRequestDialog 负责
 interface LlmRequestsQuery {
   messageId?: number
   latest?: boolean
   kind?: string
 }
 
-const llmDialogOpen = ref(false)
-const llmDialogTitle = ref('LLM 请求')
-const llmDialogLoading = ref(false)
-const llmDialogError = ref('')
-const llmDialogRequests = ref<LlmRequestLog[]>([])
-const llmDialogLive = ref(false)
-const llmDialogEmptyText = ref('')
-let llmPollTimer: number | undefined
-let llmDialogToken = 0
-let llmDialogQuery: LlmRequestsQuery | null = null
-let llmDialogGid: number | null = null
-let llmDialogSid: number | null | undefined
-/** 弹窗关闭时的回调（组件卸载时清掉在飞轮询与令牌） */
-let llmDialogClosedHook: (() => void) | null = null
-
-function clearLlmPollTimer() {
-  if (llmPollTimer !== undefined) {
-    window.clearTimeout(llmPollTimer)
-    llmPollTimer = undefined
-  }
-}
-
-/** 关闭弹窗：清除轮询与在飞响应令牌，停止实时更新 */
-function closeLlmDialog() {
-  llmDialogOpen.value = false
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmDialogQuery = null
-  llmDialogGid = null
-  llmDialogSid = undefined
-  llmDialogClosedHook?.()
-}
-
-function llmRequestsRunning(list: LlmRequestLog[]): boolean {
-  return list.some((r) => !!r && String(r.status || '') === 'running')
-}
-
-/** 打开弹窗并加载指定查询的请求记录；query 为 null 时直接显示空态 */
-function openLlmDialog(title: string, gid: number, query: LlmRequestsQuery | null | undefined, emptyText = '') {
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  const token = llmDialogToken
-  llmDialogOpen.value = true
-  llmDialogTitle.value = title
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = emptyText
-  llmDialogQuery = query || null
-  llmDialogGid = query ? gid : null
-  llmDialogSid = props.sessionId
-  if (!query) {
-    llmDialogLoading.value = false
-    llmDialogLive.value = false
-    return
-  }
-  llmDialogLoading.value = true
-  llmDialogLive.value = !query.kind && !!query.latest && chatSending.value
-  void fetchLlmRequests(token, false)
-}
-
-function llmDialogShouldBeLive(query: LlmRequestsQuery, resActive: boolean, running: boolean): boolean {
-  // 按 kind 筛选的查询不做实时提示
-  if (query.kind) return false
-  return resActive || running || chatSending.value
-}
-
-/** 仍在生成/有请求进行中时安排下一次轮询；返回后不再刷新时停止并熄灭实时提示 */
-function scheduleLlmPoll(token: number, resActive: boolean, running: boolean) {
-  clearLlmPollTimer()
-  const query = llmDialogQuery
-  if (!llmDialogOpen.value || token !== llmDialogToken || !query) return
-  const sendingDrives = !query.kind && chatSending.value
-  if (!(resActive || running || sendingDrives)) {
-    llmDialogLive.value = false
-    return
-  }
-  llmPollTimer = window.setTimeout(() => {
-    llmPollTimer = undefined
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    void fetchLlmRequests(token, true)
-  }, 1500)
-}
-
-async function fetchLlmRequests(token: number, isPoll: boolean) {
-  const query = llmDialogQuery
-  const gid = llmDialogGid
-  const sid = llmDialogSid
-  if (!query || !gid) return
-  if (!isPoll) {
-    llmDialogLoading.value = true
-    llmDialogError.value = ''
-  }
-  try {
-    const res = await requestLlmRequests(gid, query, sid)
-    if (token !== llmDialogToken || !llmDialogOpen.value || props.goalId !== gid || props.sessionId !== sid) return
-    const list = Array.isArray(res?.requests) ? res.requests : []
-    llmDialogRequests.value = list
-    llmDialogError.value = ''
-    llmDialogLoading.value = false
-    const running = llmRequestsRunning(list)
-    const resActive = !!res?.active
-    llmDialogLive.value = llmDialogShouldBeLive(query, resActive, running)
-    scheduleLlmPoll(token, resActive, running)
-  } catch (e) {
-    if (token !== llmDialogToken || !llmDialogOpen.value) return
-    if (!isPoll) {
-      llmDialogError.value = errText(e)
-      llmDialogLoading.value = false
-      llmDialogLive.value = false
-      return
-    }
-    // 轮询失败：保留已有记录；仍在生成中则继续重试，否则停止
-    if (llmDialogLive.value && (chatSending.value || llmRequestsRunning(llmDialogRequests.value))) {
-      scheduleLlmPoll(token, false, true)
-    } else {
-      llmDialogLive.value = false
-    }
-  }
-}
-
-function requestSummary(gid: number, sid: number | null | undefined): Promise<ChatSummaryInfo> {
-  const sidArg = sessionArg(sid)
-  return sidArg !== undefined ? getCoordinatorSummary(gid, sidArg) : getCoordinatorSummary(gid)
+/** 协调者会话标识是否为默认会话（默认会话不带 session_id） */
+function sessionArg(sid?: number | null): number | undefined {
+  const n = Number(sid)
+  return sid !== undefined && sid !== null && Number.isFinite(n) && n > 0 ? n : undefined
 }
 
 function requestLlmRequests(gid: number, query: LlmRequestsQuery, sid: number | null | undefined) {
   const sidArg = sessionArg(sid)
   return sidArg !== undefined ? getCoordinatorLlmRequests(gid, query, sidArg) : getCoordinatorLlmRequests(gid, query)
+}
+
+const {
+  dialogOpen: llmDialogOpen,
+  dialogVisible: llmDialogVisible,
+  title: llmDialogTitle,
+  loading: llmDialogLoading,
+  error: llmDialogError,
+  requests: llmDialogRequests,
+  live: llmDialogLive,
+  emptyText: llmDialogEmptyText,
+  open: openLlmDialog,
+  close: closeLlmDialog,
+  reset: resetLlmDialog,
+} = useLlmRequestDialog({
+  fetcher: null,
+  context: computed(() => `${props.goalId}:${props.sessionId ?? ''}`),
+  isLive: () => chatSending.value,
+  // 按 kind 筛选的查询不做实时提示；只有 latest 查询在生成中时打开才立即点亮
+  initialLive: (q: LlmRequestsQuery | null) => !q?.kind && !!q?.latest && chatSending.value,
+  resultsShouldBeLive: (res, running, q: LlmRequestsQuery | null) =>
+    q?.kind ? false : !!res.active || running || chatSending.value,
+  // 轮询判定不看 kind：active 或 running 仍驱动轮询
+  shouldPoll: (res, running) => !!res.active || running || chatSending.value,
+})
+
+function requestSummary(gid: number, sid: number | null | undefined): Promise<ChatSummaryInfo> {
+  const sidArg = sessionArg(sid)
+  return sidArg !== undefined ? getCoordinatorSummary(gid, sidArg) : getCoordinatorSummary(gid)
 }
 
 function requestCompact(gid: number, sid: number | null | undefined) {
@@ -1562,34 +1457,31 @@ function requestExport(gid: number, sid: number | null | undefined) {
 function openMessageLlmRequests(msg: ChatMessage) {
   const gid = props.goalId
   if (!gid) return
+  const sid = props.sessionId
   const title = `消息 LLM 请求 · ${chatWho(msg)}`
+  const base = { title, context: `${gid}:${sid ?? ''}` }
   if (msg.id === null || msg.id === undefined) {
     // 乐观/待保存消息：生成中查最近一轮，否则直接空态
-    if (chatSending.value) openLlmDialog(title, gid, { latest: true })
-    else openLlmDialog(title, gid, null, '这条消息尚未保存，暂无对应的 LLM 请求记录')
+    if (chatSending.value) openLlmDialog({ ...base, query: { latest: true }, fetcher: () => requestLlmRequests(gid, { latest: true }, sid) })
+    else openLlmDialog({ ...base, query: null, emptyText: '这条消息尚未保存，暂无对应的 LLM 请求记录' })
     return
   }
-  openLlmDialog(title, gid, { messageId: msg.id })
+  const query: LlmRequestsQuery = { messageId: msg.id }
+  openLlmDialog({ ...base, query, fetcher: () => requestLlmRequests(gid, query, sid) })
 }
 
 function openStreamingLlmRequests() {
   const gid = props.goalId
   if (!gid) return
-  openLlmDialog('本轮 LLM 请求', gid, { latest: true })
+  const sid = props.sessionId
+  const query: LlmRequestsQuery = { latest: true }
+  openLlmDialog({
+    title: '本轮 LLM 请求',
+    query,
+    context: `${gid}:${sid ?? ''}`,
+    fetcher: () => requestLlmRequests(gid, query, sid),
+  })
 }
-
-// 弹窗被关闭（点关闭 / 遮罩 / Esc）：清除轮询与在飞响应令牌，停止实时更新
-watch(llmDialogOpen, (open) => {
-  if (open) return
-  clearLlmPollTimer()
-  llmDialogToken += 1
-  llmDialogLive.value = false
-  llmDialogLoading.value = false
-  llmDialogQuery = null
-  llmDialogGid = null
-  llmDialogSid = undefined
-})
-
 /* ---------- 最后一条用户消息的原地编辑与重新发送 ---------- */
 
 const editingMsgId = ref<number | null>(null)
@@ -1961,16 +1853,6 @@ function stillCurrent(gid: number): boolean {
   return true
 }
 
-function toolArgsJson(t: { args?: any; argsText?: string }): string {
-  if (t.args && typeof t.args === 'object' && Object.keys(t.args).length) {
-    try {
-      return JSON.stringify(t.args, null, 2).slice(0, 4000)
-    } catch {
-      return ''
-    }
-  }
-  return String(t.argsText || '').slice(0, 4000)
-}
 
 function chatToolName(name: string) {
   return toolLabel(name)
@@ -2086,14 +1968,6 @@ function followToLatestChat() {
   scrollChat()
 }
 
-function localChatTime() {
-  const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ')
-}
-
-function streamSegKey(seg: StreamChatSegment, i: number) {
-  return `${seg.type}-${seg.id || i}-${i}`
-}
 
 /** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
 function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
@@ -3048,10 +2922,7 @@ function resetChatState() {
   chatSummaryError.value = ''
   chatSummary.value = null
   chatSummarySeq += 1
-  closeLlmDialog()
-  llmDialogError.value = ''
-  llmDialogRequests.value = []
-  llmDialogEmptyText.value = ''
+  resetLlmDialog()
   editingMsgId.value = null
   editText.value = ''
   editError.value = ''
