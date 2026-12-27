@@ -38,9 +38,15 @@
           @click="eventFilter = f.key"
         >{{ f.label }}<span v-if="eventCounts[f.key] != null" class="event-filter-count">{{ eventCounts[f.key] }}</span></button>
       </div>
-      <ol v-if="eventGroups.length" data-testid="event-list">
-        <li v-for="g in eventGroups" :key="g.key" class="event-item">
-          <details v-if="g.serial != null && g.events.length > 1" class="event-group" open :data-testid="'event-group-' + g.serial">
+      <ol v-if="eventWindowGroups.length" data-testid="event-list">
+        <li v-for="g in eventWindowGroups" :key="g.key" class="event-item">
+          <details
+            v-if="g.serial != null && g.events.length > 1"
+            class="event-group"
+            :open="!isGroupCollapsed(g)"
+            :data-testid="'event-group-' + g.serial"
+            @toggle="onEventGroupToggle(g, $event)"
+          >
             <summary>
               <b>实验 #{{ g.serial }}</b> · {{ g.events.length }} 条
               <small v-if="g.events[g.events.length - 1].created_at" class="muted">{{ g.events[g.events.length - 1].created_at }}</small>
@@ -62,6 +68,11 @@
         </li>
       </ol>
       <small v-else class="muted">{{ goal.coordinator_events?.length ? '当前筛选下没有事件' : '暂无协调事件' }}</small>
+      <div v-if="eventWindowHidden" class="goal-events-load-earlier">
+        <button type="button" class="small" data-testid="goal-events-load-earlier" @click="loadEarlierEventWindow">
+          加载更早 {{ eventWindowLoadEarlierStep }} 条（剩余 {{ eventWindowHidden }} 条）
+        </button>
+      </div>
     </div>
     <div
       v-if="goal.mine"
@@ -155,8 +166,18 @@ const {
   EVENT_FILTERS,
   eventFilter,
   eventCounts,
-  eventGroups,
+  eventWindowGroups,
+  eventWindowHidden,
+  eventWindowLoadEarlierStep,
+  loadEarlierEvents,
+  isGroupCollapsed,
+  onEventGroupToggle,
 } = useGoalEvents(computed(() => props.goal))
+
+/** 事件列表「加载更早」：再向前补渲染 GOAL_EVENTS_WINDOW_STEP 条 */
+function loadEarlierEventWindow(): void {
+  loadEarlierEvents()
+}
 
 defineExpose({
   /** 页内导航切换时间线 / 运维审计视图（'audit' 仅属主可用） */
@@ -201,6 +222,7 @@ defineExpose({
   margin: 3px 0;
 }
 .event-group > summary { cursor: pointer; color: #3a5e8c; font-size: 12.5px; }
+.goal-events-load-earlier { display: flex; justify-content: center; margin: 6px 0 2px; }
 .event-group ul { list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; border-left: 2px solid #e8eef8; }
 .event-group li { padding: 2px 0; }
 </style>
