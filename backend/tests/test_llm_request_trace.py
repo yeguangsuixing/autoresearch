@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 
 from app.core.config import Settings
-from app.models import AgentConfig, ChatTurn, GoalChatMessage, LLMRequestLog, User
+from app.models import AgentConfig, ChatTurn, Goal, GoalChatMessage, LLMRequestLog, User
 from app.providers.llm import LLMClient, redact_headers
 from app.services import chat_runtime, llm_trace
 from app.services import coordinator as coord_svc
@@ -758,9 +758,14 @@ def test_api_llm_requests_old_message_empty_and_auth(client, h_admin1, h_admin2,
 
 def test_api_llm_requests_active_when_running_or_hub_active(client, h_admin1, app):
     gid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="活跃状态项目")
-    rt = chat_runtime.TurnRuntime(("coordinator", gid))
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        sid = coord_svc.ensure_default_session(db, gid, goal.firm_id).id
+        db.commit()
+    key = ("coordinator", gid, sid)
+    rt = chat_runtime.TurnRuntime(key)
     with chat_runtime.hub._lock:
-        chat_runtime.hub._active[("coordinator", gid)] = rt
+        chat_runtime.hub._active[key] = rt
     try:
         data = client.get(f"/api/v1/goals/{gid}/coordinator/llm-requests", headers=h_admin1).json()
         assert data["active"] is True
@@ -771,7 +776,7 @@ def test_api_llm_requests_active_when_running_or_hub_active(client, h_admin1, ap
     finally:
         rt.finish()
         with chat_runtime.hub._lock:
-            chat_runtime.hub._active.pop(("coordinator", gid), None)
+            chat_runtime.hub._active.pop(key, None)
 
 
 # ---------------------------------------------------------------- 7) 编辑最后一条用户消息并重跑
@@ -841,9 +846,14 @@ def test_edit_resend_409_for_non_last_user_message(client, h_admin1, app):
 
 def test_edit_resend_409_while_active(client, h_admin1, app):
     gid, user_msg, _assistant = _one_turn(client, h_admin1, app, name="生成中编辑项目")
-    rt = chat_runtime.TurnRuntime(("coordinator", gid))
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, gid)
+        sid = coord_svc.ensure_default_session(db, gid, goal.firm_id).id
+        db.commit()
+    key = ("coordinator", gid, sid)
+    rt = chat_runtime.TurnRuntime(key)
     with chat_runtime.hub._lock:
-        chat_runtime.hub._active[("coordinator", gid)] = rt
+        chat_runtime.hub._active[key] = rt
     try:
         r = client.post(
             f"/api/v1/goals/{gid}/coordinator/messages/{user_msg['id']}/edit-resend",
@@ -853,7 +863,7 @@ def test_edit_resend_409_while_active(client, h_admin1, app):
     finally:
         rt.finish()
         with chat_runtime.hub._lock:
-            chat_runtime.hub._active.pop(("coordinator", gid), None)
+            chat_runtime.hub._active.pop(key, None)
 
 
 def test_edit_resend_validation_errors(client, h_admin1, h_admin2, app):

@@ -49,8 +49,6 @@ def coordinator_compact_stream(goal_id: int, request: Request, session_id: int |
 
     goal = goal_svc.get_owned_goal(db, user, goal_id)
     session = coord_svc.get_session_or_404(db, goal, session_id)
-    if session.is_default:
-        coord_svc._register_legacy_hub(goal.id, session.id)
     sid = session.id
     db.commit()
     if chat_runtime.hub.is_active(coord_svc.get_hub_key(goal.id, session)):
@@ -489,8 +487,6 @@ def coordinator_message_stream(goal_id: int, body: MessageBody, request: Request
     goal = goal_svc.get_owned_goal(db, user, goal_id)
     default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
     session = coord_svc.get_session_or_404(db, goal, session_id)
-    if session.is_default:
-        coord_svc._register_legacy_hub(goal.id, session.id)
     sid = session.id
     key = coord_svc.get_hub_key(goal.id, session)
     text = (body.text or "").strip()
@@ -638,8 +634,6 @@ def coordinator_message_edit_resend(
     default = coord_svc.ensure_default_session(db, goal.id, goal.firm_id)
     db.commit()
     session = coord_svc.get_session_or_404(db, goal, session_id)
-    if session.is_default:
-        coord_svc._register_legacy_hub(goal.id, session.id)
     sid = session.id
     text = (body.text or "").strip()
     if not text:

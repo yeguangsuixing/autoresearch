@@ -7,8 +7,9 @@ import httpx
 import pytest
 
 from app.core.config import Settings
-from app.models import Project
+from app.models import Goal, Project
 from app.services import chat_runtime
+from app.services import coordinator as coord_svc
 from tests.conftest import configure_agent, create_goal, create_project, mark_contract_ok
 from tests.test_agent_llm import _parse_sse, _sse_response, _sse_text, _sse_tool
 
@@ -87,14 +88,24 @@ def _start_draft_turn(app, client, headers, draft_id, text, *, answer=None, ques
     )
 
 
+def _default_sid(app, goal_id):
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        sid = coord_svc.ensure_default_session(db, goal_id, goal.firm_id).id
+        db.commit()
+        return sid
+
+
 def _start_coordinator_turn(app, client, headers, goal_id, text):
+    sid = _default_sid(app, goal_id)
     ctx = {
         "app_state": app.state, "user_id": _me(client, headers)["id"], "goal_id": goal_id,
+        "session_id": sid,
         "settings": app.state.settings, "transport": getattr(app.state, "llm_transport", None),
     }
     return chat_runtime.hub.submit_or_enqueue(
-        ("coordinator", goal_id), chat_runtime.coordinator_turn, ctx,
-        lambda: chat_runtime.coordinator_initial_params(goal_id, text), enqueue_text=text,
+        ("coordinator", goal_id, sid), chat_runtime.coordinator_turn, ctx,
+        lambda: chat_runtime.coordinator_initial_params(goal_id, text, sid), enqueue_text=text,
     )
 
 
@@ -497,6 +508,7 @@ def test_coordinator_queued_message_during_tool_round(client, h_admin1, app, mon
     g = create_goal(client, h_admin1, p["id"], name="协调排队工具项目目标", target=[99.9, None, None], concurrency=1)
     assert client.post(f"/api/v1/goals/{g['id']}/start", headers=h_admin1).status_code == 200
     gid = g["id"]
+    sid = _default_sid(app, gid)
     calls = []
     queued = {}
 
@@ -504,7 +516,7 @@ def test_coordinator_queued_message_during_tool_round(client, h_admin1, app, mon
         body = json.loads(request.content)
         calls.append(body)
         if len(calls) == 1:
-            queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid), "顺便看看磁盘空间")
+            queued["res"] = chat_runtime.hub.enqueue(("coordinator", gid, sid), "顺便看看磁盘空间")
             return _sse_response(*_sse_tool("run_bash", {"command": "echo hello-queue", "purpose": "查看输出"}, call_id="c1"))
         msgs = body["messages"]
         idx = next(i for i, m in enumerate(msgs) if m["role"] == "tool" and m.get("tool_call_id") == "c1")
@@ -535,20 +547,21 @@ def test_coordinator_queued_message_during_tool_round(client, h_admin1, app, mon
         assert "hello-queue" in (tool_result.get("output") or "")
         data = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
         assert data["generating"] is False
-        assert chat_runtime.hub.get(("coordinator", gid)) is None
+        assert chat_runtime.hub.get(("coordinator", gid, sid)) is None
 
 
 def test_coordinator_queued_message_during_final_answer_continues(client, h_admin1, app):
     configure_agent(client, h_admin1)
     _, g = _goal(client, h_admin1, "协调排队续写项目")
     gid = g["id"]
+    sid = _default_sid(app, gid)
     calls = []
 
     def handler(request):
         body = json.loads(request.content)
         calls.append(body)
         if len(calls) == 1:
-            chat_runtime.hub.enqueue(("coordinator", gid), "继续补充")
+            chat_runtime.hub.enqueue(("coordinator", gid, sid), "继续补充")
             return _sse_response(*_sse_text("第一段"))
         msgs = body["messages"]
         assert msgs[-2] == {"role": "assistant", "content": "第一段"}
@@ -576,11 +589,12 @@ def test_coordinator_error_persists_user_messages_including_queued(client, h_adm
     configure_agent(client, h_admin1)
     _, g = _goal(client, h_admin1, "协调错误项目")
     gid = g["id"]
+    sid = _default_sid(app, gid)
     calls = []
 
     def handler(request):
         calls.append(json.loads(request.content))
-        chat_runtime.hub.enqueue(("coordinator", gid), "出错时排队的补充")
+        chat_runtime.hub.enqueue(("coordinator", gid, sid), "出错时排队的补充")
         return httpx.Response(500, json={"error": {"message": "upstream down"}})
 
     with _roles_on(app, handler):
@@ -595,7 +609,7 @@ def test_coordinator_error_persists_user_messages_including_queued(client, h_adm
         assert [m["content"] for m in msgs] == ["第一问", "出错时排队的补充"]
         data = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
         assert data["generating"] is False
-        assert chat_runtime.hub.get(("coordinator", gid)) is None
+        assert chat_runtime.hub.get(("coordinator", gid, sid)) is None
 
 
 # ---------- 协调者对话：后台执行、重连、权限与单飞 ----------
@@ -603,6 +617,7 @@ def test_coordinator_background_survives_disconnect_and_reconnect(client, h_admi
     configure_agent(client, h_admin1)
     _, g = _goal(client, h_admin1, "协调后台项目")
     gid = g["id"]
+    sid = _default_sid(app, gid)
     gate1, release1 = threading.Event(), threading.Event()
     gate2, release2 = threading.Event(), threading.Event()
     calls = []
@@ -643,7 +658,7 @@ def test_coordinator_background_survives_disconnect_and_reconnect(client, h_admi
         t = threading.Thread(target=consume)
         t.start()
         time.sleep(0.1)
-        assert chat_runtime.hub.is_active(("coordinator", gid))
+        assert chat_runtime.hub.is_active(("coordinator", gid, sid))
         release2.set()
         t.join(10)
         assert out["status"] == 200
@@ -660,7 +675,7 @@ def test_coordinator_background_survives_disconnect_and_reconnect(client, h_admi
         assert msgs[1]["tools"] and msgs[1]["tools"][0]["name"] == "run_bash"
         final = client.get(f"/api/v1/goals/{gid}/coordinator/messages", headers=h_admin1).json()
         assert final["generating"] is False
-        assert chat_runtime.hub.get(("coordinator", gid)) is None
+        assert chat_runtime.hub.get(("coordinator", gid, sid)) is None
         idle = client.get(f"/api/v1/goals/{gid}/coordinator/stream", headers=h_admin1)
         assert idle.status_code == 200 and _parse_sse(idle.text) == [{"type": "idle"}]
 

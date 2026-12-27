@@ -9,7 +9,12 @@ from sqlalchemy import select
 
 from app.db.base import local_str, utcnow
 from app.models import (
-    ChatTurn, ChatTurnEvent, ConversationDraft, GoalChatMessage, LLMRequestLog,
+    ChatTurn,
+    ChatTurnEvent,
+    ConversationDraft,
+    Goal,
+    GoalChatMessage,
+    LLMRequestLog,
     ProjectDirectorMessage,
 )
 from app.services import chat_runtime, chat_turns
@@ -64,13 +69,18 @@ def _goal(client, headers, name):
 
 
 def _start_coordinator(app, client, headers, goal_id, text):
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        sid = coord_svc.ensure_default_session(db, goal_id, goal.firm_id).id
+        db.commit()
     ctx = {
         "app_state": app.state, "user_id": _me(client, headers)["id"], "goal_id": goal_id,
+        "session_id": sid,
         "settings": app.state.settings, "transport": getattr(app.state, "llm_transport", None),
     }
     return chat_runtime.hub.submit_or_enqueue(
-        ("coordinator", goal_id), chat_runtime.coordinator_turn, ctx,
-        lambda: chat_runtime.coordinator_initial_params(goal_id, text), enqueue_text=text,
+        ("coordinator", goal_id, sid), chat_runtime.coordinator_turn, ctx,
+        lambda: chat_runtime.coordinator_initial_params(goal_id, text, sid), enqueue_text=text,
     )
 
 
