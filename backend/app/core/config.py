@@ -25,6 +25,17 @@ class Settings(BaseSettings):
     demo_login_enabled: bool = False
     cors_origins: str = "*"
     frontend_dist: str = ""
+    # 响应 gzip 压缩（GZipMiddleware）：只压缩不小于 gzip_minimum_bytes 的可压缩类型响应
+    # （text/*、JSON、JavaScript/CSS 等；SSE 事件流 text/event-stream、图片、视频、字体与已压缩归档不压缩）。
+    # gzip_compress_level 为 1-9：默认 6（实测 750KB 级 JS 产物 6 与 9 体积几乎一致，6 快约 1/3）。
+    # 桌面端安装包 (.exe/.blockmap) 是已压缩二进制，不按文本类型压缩。
+    gzip_enabled: bool = True
+    gzip_minimum_bytes: int = 1024
+    gzip_compress_level: int = 6
+    # anyio 默认线程池容量：同步路由与 run_in_threadpool / anyio.to_thread.run_sync 共用，uvicorn 默认只有 40；
+    # Agent 调度与实验轮询里有大量 time.sleep 的同步调用，慢请求占满线程池会让静态资源与 /healthz 一起排队。
+    # 应用启动（ASGI lifespan）时生效，<=0 表示保持 anyio 默认值。
+    threadpool_tokens: int = 120
     # 桌面端版本策略（随 /api/v1/meta/build 下发）：桌面端启动/轮询时比对自身版本与内置界面构建
     # - latest_version：最新桌面端版本，高于客户端时提示可下载（不阻断）；
     #   配置 desktop_update_dir 时优先从其中 latest.yml 自动读取，无需手工维护

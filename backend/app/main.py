@@ -9,6 +9,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import Response
+from starlette.types import Scope
 
 from app.api.v1.routes import router
 from app.core.config import Settings, get_settings
@@ -285,6 +288,59 @@ def _build_scheduler(settings: Settings) -> SchedulerRegistry:
     return registry
 
 
+# /assets 下是 Vite 构建产物（文件名带内容哈希），可长缓存且 immutable；index.html 仍保持 no-cache（见下方 spa 路由）
+ASSETS_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+
+def _configure_thread_pool(tokens: int) -> int:
+    """调大当前事件循环内 anyio 默认线程池的并发上限，返回生效值。
+
+    FastAPI 的同步路由（run_in_threadpool）与 StaticFiles 的文件操作都跑在 anyio 默认线程池里，
+    uvicorn 默认上限只有 40；Agent 对话 / 实验里大量 time.sleep 轮询占满线程池后，首页、静态资源与
+    /healthz 也会跟着排队。anyio 4.x 的默认 limiter 按事件循环（RunVar）懒创建，因此必须在运行中的
+    事件循环内（lifespan 启动阶段）设置，不能在导入期设置。tokens <= 0 时保持 anyio 默认值。
+    """
+    import anyio.to_thread
+
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    if tokens > 0:
+        limiter.total_tokens = int(tokens)
+    return int(limiter.total_tokens)
+
+
+class ImmutableStaticFiles(StaticFiles):
+    """/assets 等带内容哈希的静态资源目录：为 200 与 304 响应注入长效缓存头，并声明 Vary: Accept-Encoding。
+
+    Starlette 自带 StaticFiles 不接受 headers 参数、也不写 Cache-Control；覆写 file_response
+    （常规文件 200 与 304 Not Modified 分支的共同出口）即可统一注入。
+
+    Vary: Accept-Encoding 由外层 GZipMiddleware 自行追加（Starlette 1.x 对不小于阈值的可压缩响应，
+    压缩与未压缩两个分支都会加，IdentityResponder 同样会加）；只有中间件不管的情况——304（无响应体）
+    与小于阈值的文件——才由本类补上，避免重复追加。
+    """
+
+    def __init__(
+        self,
+        *args,
+        gzip_middleware: bool = True,
+        gzip_minimum_bytes: int = 1024,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        # 该挂载外层是否启用了 GZipMiddleware 及压缩阈值：由 create_app 按 settings 传入
+        self.gzip_middleware = gzip_middleware
+        self.gzip_minimum_bytes = gzip_minimum_bytes
+
+    def file_response(self, full_path, stat_result, scope: Scope, status_code: int = 200) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        response.headers["Cache-Control"] = ASSETS_CACHE_CONTROL
+        if self.gzip_middleware and (
+            response.status_code == 304 or stat_result.st_size < self.gzip_minimum_bytes
+        ):
+            response.headers.add_vary_header("Accept-Encoding")
+        return response
+
+
 def _resolve_dist(settings: Settings) -> Path:
     if settings.frontend_dist:
         return Path(settings.frontend_dist)
@@ -360,6 +416,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # 扩容 anyio 默认线程池（须在运行中的事件循环内设置，见 _configure_thread_pool）
+        try:
+            applied = _configure_thread_pool(settings.threadpool_tokens)
+            _app.state.threadpool_tokens = applied
+            log.info("anyio default thread pool size: %s", applied)
+        except Exception:  # noqa: BLE001 扩容失败只影响并发上限，不能阻止服务启动
+            log.exception("configure anyio thread pool failed")
         # 服务重启后续跑中断的对话轮次与只读子 Agent（后台线程执行，不阻塞启动）
         try:
             from app.services import chat_runtime, subagents
@@ -394,6 +457,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     scheduler_registry.bind(app)
     app.state.scheduler_status = scheduler_registry.status()
     origins = [o.strip() for o in settings.cors_origins.split(",")] if settings.cors_origins else ["*"]
+    if settings.gzip_enabled:
+        # add_middleware 后添加的在外层：先加 GZipMiddleware、再加 CORSMiddleware，
+        # 实际执行顺序为 CORS -> GZip -> 路由，304 与错误响应也会带 CORS 头。
+        # 默认排除列表已含 text/event-stream：SSE 响应既不压缩也不追加 Vary: Accept-Encoding（逐帧原样透传）。
+        app.add_middleware(
+            GZipMiddleware,
+            minimum_size=settings.gzip_minimum_bytes,
+            compresslevel=settings.gzip_compress_level,
+        )
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
     app.include_router(router, prefix="/api/v1")
 
@@ -421,7 +493,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if index_file.exists():
         assets = dist / "assets"
         if assets.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+            # 带内容哈希的构建产物：长缓存 + immutable（见 ImmutableStaticFiles）
+            app.mount(
+                "/assets",
+                ImmutableStaticFiles(
+                    directory=str(assets),
+                    gzip_middleware=settings.gzip_enabled,
+                    gzip_minimum_bytes=settings.gzip_minimum_bytes,
+                ),
+                name="assets",
+            )
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa(full_path: str):
