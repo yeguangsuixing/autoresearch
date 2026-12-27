@@ -395,6 +395,7 @@ import {
   notifyTargetOf,
   type NotificationPrefs,
 } from './utils/notifyPrefs'
+import { usePolling } from './utils/usePolling'
 
 const pwdOpen = ref(false)
 const topbarRef = ref<HTMLElement | null>(null)
@@ -500,9 +501,15 @@ const connectionStatus = ref<'unknown' | 'online' | 'reconnecting' | 'offline'>(
 const connectionAttempts = ref(0)
 const connectionSince = ref(0)
 const connectionChecking = ref(false)
-let connectionTimer: number | undefined
 let connectionPingSeq = 0
 let connectionLostTimer: number | undefined
+/** 断线时每 5 秒探活一次（首次触发在 5 秒后，与旧 setInterval 一致） */
+const connectionWatchPoll = usePolling(
+  () => {
+    void checkConnection('watch')
+  },
+  { interval: 5000, immediate: false },
+)
 
 const connectionBannerText = computed(() => {
   if (connectionStatus.value === 'offline') {
@@ -544,17 +551,12 @@ async function pingServerHealth(): Promise<boolean> {
 }
 
 function startConnectionWatch() {
-  if (connectionTimer) return
-  connectionTimer = window.setInterval(() => {
-    void checkConnection('watch')
-  }, 5000)
+  if (connectionWatchPoll.isRunning()) return
+  connectionWatchPoll.start()
 }
 
 function stopConnectionWatch() {
-  if (connectionTimer) {
-    window.clearInterval(connectionTimer)
-    connectionTimer = undefined
-  }
+  connectionWatchPoll.stop()
 }
 
 async function checkConnection(_reason = 'manual') {
@@ -655,8 +657,14 @@ const pendingError = ref('')
 const pendingWrap = ref<HTMLElement | null>(null)
 let pendingSeq = 0
 let pendingKey = ''
-let pendingTimer: number | undefined
 let pendingDebounceTimer: number | undefined
+/** 待回答问题每 30 秒静默轮询（首次在 30 秒后；syncPending 会先立即加载一次） */
+const pendingPoll = usePolling(
+  () => {
+    void loadPendingQuestions({ silent: true })
+  },
+  { interval: PENDING_POLL_MS, immediate: false },
+)
 
 /** 与 SSE 条件一致：公开页、未登录或平台管理员（firm_id 为 null）不请求 */
 function pendingEligibleKey(): string {
@@ -674,10 +682,7 @@ function pendingTargetPath(item: PendingQuestionItem): string {
 }
 
 function stopPendingPolling() {
-  if (pendingTimer) {
-    window.clearInterval(pendingTimer)
-    pendingTimer = undefined
-  }
+  pendingPoll.stop()
   if (pendingDebounceTimer) {
     window.clearTimeout(pendingDebounceTimer)
     pendingDebounceTimer = undefined
@@ -765,9 +770,7 @@ function syncPending() {
   pendingError.value = ''
   if (!key) return
   void loadPendingQuestions()
-  pendingTimer = window.setInterval(() => {
-    void loadPendingQuestions({ silent: true })
-  }, PENDING_POLL_MS)
+  pendingPoll.start()
 }
 
 function togglePending() {
@@ -804,8 +807,14 @@ function isPendingRelevant(detail: any): boolean {
 const MONITOR_POLL_MS = 10000
 const MONITOR_EVENT_DEBOUNCE_MS = 600
 let monitorKey = ''
-let monitorTimer: number | undefined
 let monitorEventTimer: number | undefined
+/** 桌面端实验监控每 10 秒同步（首次在 10 秒后；syncMonitor 会先立即加载一次） */
+const monitorPoll = usePolling(
+  () => {
+    void loadMonitor()
+  },
+  { interval: MONITOR_POLL_MS, immediate: false },
+)
 
 function monitorEligibleKey(): string {
   if (isPublic.value) return ''
@@ -829,10 +838,7 @@ async function loadMonitor() {
 }
 
 function stopMonitorPolling() {
-  if (monitorTimer) {
-    window.clearInterval(monitorTimer)
-    monitorTimer = undefined
-  }
+  monitorPoll.stop()
   if (monitorEventTimer) {
     window.clearTimeout(monitorEventTimer)
     monitorEventTimer = undefined
@@ -857,9 +863,7 @@ function syncMonitor() {
     return
   }
   void loadMonitor()
-  monitorTimer = window.setInterval(() => {
-    void loadMonitor()
-  }, MONITOR_POLL_MS)
+  monitorPoll.start()
 }
 
 function scheduleMonitorRefresh() {
@@ -981,8 +985,15 @@ function clearMutedTargets() {
 const notifWrap = ref<HTMLElement | null>(null)
 let notifSeq = 0
 let notifKey = ''
-let notifTimer: number | undefined
 let notifDebounceTimer: number | undefined
+/** 未读数每 30 秒静默轮询；页面在后台时跳过本次（首次在 30 秒后；syncNotifications 会先立即加载一次） */
+const notifPoll = usePolling(
+  () => {
+    if (document.hidden) return
+    void loadNotifUnread()
+  },
+  { interval: NOTIF_POLL_MS, immediate: false },
+)
 
 /** 与 SSE 条件一致：公开页、未登录或平台管理员（firm_id 为 null）不请求 */
 function notifEligibleKey(): string {
@@ -1015,10 +1026,7 @@ function notificationTargetPath(item: UserNotification): string {
 }
 
 function stopNotifPolling() {
-  if (notifTimer) {
-    window.clearInterval(notifTimer)
-    notifTimer = undefined
-  }
+  notifPoll.stop()
   if (notifDebounceTimer) {
     window.clearTimeout(notifDebounceTimer)
     notifDebounceTimer = undefined
@@ -1261,11 +1269,7 @@ function syncNotifications() {
   if (!key) return
   void loadNotifUnread()
   void loadNotifications()
-  notifTimer = window.setInterval(() => {
-    // 页面在后台时不轮询，省掉无意义请求
-    if (document.hidden) return
-    void loadNotifUnread()
-  }, NOTIF_POLL_MS)
+  notifPoll.start()
 }
 
 function toggleNotifications() {
@@ -1404,7 +1408,13 @@ const desktopUpdate = ref<{
   currentVersion?: string
 } | null>(null)
 let currentBuild = ''
-let buildTimer: number | undefined
+/** 版本/构建检查每 30 秒一次（首次在 30 秒后；onMounted 会先立即检查一次） */
+const buildPoll = usePolling(
+  () => {
+    void checkBuild()
+  },
+  { interval: 30000, immediate: false },
+)
 /** 静默自动更新状态（由主进程 electron-updater 推送）：status: checking / downloading / downloaded / idle / error */
 const updaterState = ref<{
   enabled?: boolean
@@ -1650,7 +1660,7 @@ onMounted(async () => {
   document.addEventListener('mousedown', onNotifDocClick)
   window.addEventListener('keydown', onNotifDocKeydown)
   void checkBuild()
-  buildTimer = window.setInterval(checkBuild, 30000)
+  buildPoll.start()
   document.addEventListener('visibilitychange', onVisibilityChange)
   // 桌面端：点击系统通知后主进程通知页面跳转
   const deskNav = (window as any).orbitDesktop
@@ -1811,7 +1821,7 @@ onBeforeUnmount(() => {
   topbarObserver = null
   window.removeEventListener('resize', syncTopbarHeight)
   window.removeEventListener('resize', onNavViewportResize)
-  if (buildTimer) window.clearInterval(buildTimer)
+  buildPoll.stop()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
   window.removeEventListener('orbit:unauthorized', onUnauthorized)

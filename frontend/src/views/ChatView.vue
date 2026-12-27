@@ -903,7 +903,9 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
-import { localChatTime, messageCopyText, streamSegKey, toolArgsJson as segArgsJson } from '../utils/chatHelpers'
+import { localChatTime, messageCopyText, streamSegKey, toolArgsJson as segArgsJson, appendStreamDelta } from '../utils/chatHelpers'
+import { useFollowScroll } from '../composables/useFollowScroll'
+import { usePolling } from '../utils/usePolling'
 import { downloadTextFile } from '../utils/download'
 import { copyCodeFromClick } from '../utils/clipboard'
 import { renderMarkdown } from '../utils/markdown'
@@ -1007,8 +1009,18 @@ watch(sending, (v) => ui?.setRunningChat(runningKey.value, v), { immediate: true
 const CONFIRM_POLL_INTERVAL_MS = 1000
 const CONFIRM_POLL_TIMEOUT_MS = 5 * 60 * 1000
 const CONFIRM_POLL_MAX_FAILURES = 5
-let confirmPollTimer: number | undefined
+/** 当前确认轮询目标（每次 startConfirmPolling 重置；null 表示无轮询目标） */
+interface ConfirmPollTarget {
+  draftId: number
+  kind: string
+  seq: number
+  startedAt: number
+  failures: number
+}
+let confirmPollTarget: ConfirmPollTarget | null = null
 let confirmPollSeq = 0
+/** 确认状态轮询器：immediate=false 保持既有「启动 1 秒后首次查询」的节奏，由 usePolling 负责定时器链 */
+const confirmPoller = usePolling(runConfirmTick, { interval: CONFIRM_POLL_INTERVAL_MS, immediate: false })
 const compacting = ref(false)
 const compactError = ref('')
 const draftTools = computed<any[]>(() => (Array.isArray(draft.value?.available_tools) ? draft.value.available_tools : []))
@@ -1546,19 +1558,6 @@ async function finishChatInterrupted(draftId: number, content: string, createdAt
 }
 
 
-/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
-function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
-  if (!delta) return
-  const list = streamSegments.value
-  const last = list[list.length - 1]
-  if (last && last.type === type) {
-    last.text = String(last.text || '') + delta
-    if (!last.created_at) last.created_at = createdAt || localChatTime()
-  } else {
-    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
-  }
-}
-
 function toolName(name: string, args?: any) {
   if (name === 'update_profile') return '更新项目档案'
   if (name === 'read_profile') return '读取项目档案'
@@ -1902,35 +1901,15 @@ function reopenQuestion() {
   openQuestionFromPending()
 }
 
-const followChat = ref(true)
-let lastChatScrollTop = 0
-function trackChatScroll() {
-  const el = threadRef.value
-  if (!el) return
-  const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 120px 恢复跟随
-  if (top < lastChatScrollTop - 1) followChat.value = false
-  else followChat.value = distance < 120
-  lastChatScrollTop = top
-}
-/** 用户滚轮上滑：立即放开自动跟随，避免思考流式更新把滚动位置抢回底部 */
-function releaseFollowOnUserWheel(e: WheelEvent) {
-  if (e.deltaY < 0) followChat.value = false
-}
-function followToLatest() {
-  followChat.value = true
-  void scrollBottom()
-}
-
-async function scrollBottom() {
-  if (!followChat.value) return
-  await nextTick()
-  if (!followChat.value) return
-  const el = threadRef.value
-  if (el) el.scrollTop = el.scrollHeight
-}
-
+// 跟随到底部的滚动状态机（滚动监听 / 滚轮放开跟随 / 滚到底部）统一由 useFollowScroll 提供
+const {
+  follow: followChat,
+  trackScroll: trackChatScroll,
+  onUserWheel: releaseFollowOnUserWheel,
+  scrollToBottom: scrollBottom,
+  followToLatest,
+  resetScrollTracking: resetChatScrollTracking,
+} = useFollowScroll(threadRef, { threshold: 120 })
 async function loadEnvs() {
   envsError.value = ''
   try {
@@ -2064,7 +2043,7 @@ async function load() {
   const requestedDraftId = Number(route.params.draftId)
   if (!Number.isFinite(requestedDraftId) || !draft.value || draft.value.id !== requestedDraftId) {
     followChat.value = true
-    lastChatScrollTop = 0
+    resetChatScrollTracking()
   }
   try {
     draft.value = mergeDraftSystemNotes(draft.value, await api.get(`/projects/chat-drafts/${route.params.draftId}`))
@@ -2150,10 +2129,10 @@ function handleStreamEvent(ev: any, onError?: (msg: string) => void): { interrup
   if (!draft.value) return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    appendStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
+    appendStreamDelta(streamSegments.value, 'reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollBottom()
   } else if (ev.type === 'text') {
-    appendStreamDelta('text', String(ev.delta ?? ev.text ?? ''), evTime)
+    appendStreamDelta(streamSegments.value, 'text', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollBottom()
   } else if (ev.type === 'user_message') {
     markUserDelivered(String(ev.content || ''), Array.isArray(ev.attachments) ? ev.attachments : undefined)
@@ -2667,10 +2646,8 @@ async function checkDraftContract() {
 
 function stopConfirmPolling() {
   confirmPollSeq += 1
-  if (confirmPollTimer !== undefined) {
-    window.clearTimeout(confirmPollTimer)
-    confirmPollTimer = undefined
-  }
+  confirmPollTarget = null
+  confirmPoller.stop()
 }
 
 function successText(kind: string): string {
@@ -2708,59 +2685,68 @@ function applyDraftSnapshot(d: any) {
   if (!draft.value.context && prevContext) draft.value.context = prevContext
 }
 
+/** 一次确认状态轮询：由 usePolling 按间隔链式调度，返回后自动排下一次 */
+async function runConfirmTick(): Promise<void> {
+  const target = confirmPollTarget
+  if (!target) return
+  const { draftId, seq } = target
+  if (seq !== confirmPollSeq) return
+  if (!draft.value || draft.value.id !== draftId) {
+    // 草稿已切换/关闭：与旧实现一致，不再继续轮询
+    confirmPoller.stop()
+    return
+  }
+  let d: any
+  try {
+    d = await api.get(`/projects/chat-drafts/${draftId}`)
+  } catch {
+    if (seq !== confirmPollSeq) return
+    target.failures += 1
+    if (target.failures >= CONFIRM_POLL_MAX_FAILURES || Date.now() - target.startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
+      finishConfirmFailure('提交状态查询失败，请刷新页面确认')
+    }
+    return
+  }
+  if (seq !== confirmPollSeq) return
+  target.failures = 0
+  applyDraftSnapshot(d)
+  const status = d?.status
+  const isConfirming = status === 'confirming' || d?.confirming === true
+  const projectId = d?.confirm_project_id
+  const confirmErr = String(d?.confirm_error || '').trim()
+  if (status === 'confirmed' || (!isConfirming && projectId !== null && projectId !== undefined && !confirmErr)) {
+    finishConfirmSuccess(Number(projectId), target.kind || String(d?.kind || draft.value?.kind || 'new'))
+    return
+  }
+  if (!isConfirming) {
+    if (confirmErr) {
+      finishConfirmFailure(confirmErr)
+    } else {
+      finishConfirmFailure('提交状态异常，请刷新页面确认')
+    }
+    return
+  }
+  if (Date.now() - target.startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
+    finishConfirmFailure('提交状态查询失败，请刷新页面确认')
+  }
+}
+
 /**
- * 后端异步确认期间轮询 GET 草稿：
+ * 后端异步确认期间轮询 GET 草稿（由 usePolling 调度，首次查询在 1 秒后）：
  * - status=confirmed / confirming=false 且带 confirm_project_id：成功
  * - confirming=false 且 confirm_error 非空：失败并解锁
  * - 网络错误可容忍若干次；连续失败或超时 5 分钟后解锁并提示刷新
  */
 function startConfirmPolling(draftId: number, kind?: string) {
   stopConfirmPolling()
-  const seq = confirmPollSeq
-  const startedAt = Date.now()
-  let failures = 0
-  const tick = async () => {
-    if (seq !== confirmPollSeq) return
-    if (!draft.value || draft.value.id !== draftId) return
-    let d: any
-    try {
-      d = await api.get(`/projects/chat-drafts/${draftId}`)
-    } catch {
-      if (seq !== confirmPollSeq) return
-      failures += 1
-      if (failures >= CONFIRM_POLL_MAX_FAILURES || Date.now() - startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
-        finishConfirmFailure('提交状态查询失败，请刷新页面确认')
-        return
-      }
-      confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
-      return
-    }
-    if (seq !== confirmPollSeq) return
-    failures = 0
-    applyDraftSnapshot(d)
-    const status = d?.status
-    const isConfirming = status === 'confirming' || d?.confirming === true
-    const projectId = d?.confirm_project_id
-    const confirmErr = String(d?.confirm_error || '').trim()
-    if (status === 'confirmed' || (!isConfirming && projectId !== null && projectId !== undefined && !confirmErr)) {
-      finishConfirmSuccess(Number(projectId), kind || String(d?.kind || draft.value?.kind || 'new'))
-      return
-    }
-    if (!isConfirming) {
-      if (confirmErr) {
-        finishConfirmFailure(confirmErr)
-      } else {
-        finishConfirmFailure('提交状态异常，请刷新页面确认')
-      }
-      return
-    }
-    if (Date.now() - startedAt >= CONFIRM_POLL_TIMEOUT_MS) {
-      finishConfirmFailure('提交状态查询失败，请刷新页面确认')
-      return
-    }
-    confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
+  confirmPollTarget = {
+    draftId,
+    kind: kind || '',
+    seq: confirmPollSeq,
+    startedAt: Date.now(),
+    failures: 0,
   }
-  confirmPollTimer = window.setTimeout(tick, CONFIRM_POLL_INTERVAL_MS)
+  confirmPoller.start()
 }
 
 async function confirm() {

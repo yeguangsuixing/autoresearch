@@ -814,7 +814,8 @@ import { usePolling } from '../utils/usePolling'
 import { resolveContextWarning } from '../utils/contextWarning'
 import { downloadTextFile } from '../utils/download'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
-import { localChatTime, messageCopyText, streamSegKey, toolArgsJson } from '../utils/chatHelpers'
+import { localChatTime, messageCopyText, streamSegKey, toolArgsJson, appendStreamDelta } from '../utils/chatHelpers'
+import { useFollowScroll } from '../composables/useFollowScroll'
 import { parseAskPayload, parseAskQuestions } from '../utils/question'
 import { splitHighlight } from '../utils/chatSearch'
 import { useChatSearch } from '../utils/useChatSearch'
@@ -1931,57 +1932,22 @@ function loadEarlierChat() {
   })
 }
 
-const followChat = ref(true)
 interface ChatNote { text: string; created_at: string; kind?: 'steered' }
 const chatNotes = ref<ChatNote[]>([])
-let lastChatScrollTop = 0
-function trackChatScroll() {
-  const el = chatThreadRef.value
-  if (!el) return
-  const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含拖动滚动条、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
-  if (top < lastChatScrollTop - 1) followChat.value = false
-  else followChat.value = distance < 80
-  lastChatScrollTop = top
-}
-
-/** 用户滚轮 / 触摸上滑：只要离开底部附近就立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
-function releaseFollowOnUserScroll() {
-  if (!followChat.value) return
-  followChat.value = false
-}
-function onUserWheel(e: WheelEvent) {
-  if (e.deltaY < 0) releaseFollowOnUserScroll()
-}
-
-function scrollChat() {
-  if (!followChat.value) return
-  nextTick(() => {
-    // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
-    if (!followChat.value) return
-    if (chatThreadRef.value) chatThreadRef.value.scrollTop = chatThreadRef.value.scrollHeight
-  })
-}
-
-/** 从"回到最新"按钮恢复跟随：滚到底部后继续自动跟随新消息 */
-function followToLatestChat() {
-  followChat.value = true
-  scrollChat()
-}
+// 跟随到底部的滚动状态机（滚动监听 / 滚轮放开跟随 / 滚到底部）统一由 useFollowScroll 提供
+const {
+  follow: followChat,
+  trackScroll: trackChatScroll,
+  onUserWheel,
+  scrollToBottom: scrollChat,
+  followToLatest: followToLatestChat,
+  resetScrollTracking: resetChatScrollTracking,
+} = useFollowScroll(chatThreadRef, { threshold: 80 })
 
 
 /** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
 function appendChatStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
-  if (!delta) return
-  const list = chatStreamSegments.value
-  const last = list[list.length - 1]
-  if (last && last.type === type) {
-    last.text = String(last.text || '') + delta
-    if (!last.created_at) last.created_at = createdAt || localChatTime()
-  } else {
-    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
-  }
+  appendStreamDelta(chatStreamSegments.value, type, delta, createdAt)
 }
 
 async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?: boolean; allowWhileSending?: boolean; allowWhileDetached?: boolean } = {}) {
@@ -2046,7 +2012,7 @@ async function loadChat(opts: { force?: boolean; skipReattach?: boolean; silent?
       lastExpiredQuestion.value = null
       setChatQuestion(pendingQuestionFromHistory(chatMessages.value))
     }
-    lastChatScrollTop = 0
+    resetChatScrollTracking()
     scrollChat()
     if (res.generating && !opts.skipReattach && !chatStreamActive) {
       // 页面刷新/重新打开时后台仍在响应：接入重连流显示实时进度
@@ -2962,7 +2928,7 @@ function resetChatState() {
   lastExpiredQuestion.value = null
   chatQuestionSubmitting.value = false
   followChat.value = true
-  lastChatScrollTop = 0
+  resetChatScrollTracking()
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
   chatLoadedOnce.value = false
   chatNotes.value = []
