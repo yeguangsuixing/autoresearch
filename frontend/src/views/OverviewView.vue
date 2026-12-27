@@ -86,6 +86,7 @@ import ReviewDialog from '../components/ReviewDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { errText, allMetricsBlank, stateClass } from '../utils/format'
 import { formatMetricText, formatMetricValue, metricOp } from '../utils/metricFormat'
+import { usePolling } from '../utils/usePolling'
 
 /** 当前最佳是否已有实测值（全 null 表示尚无基线实验） */
 function hasBest(g: any): boolean {
@@ -143,7 +144,6 @@ const reviewExp = ref(0)
 const baselineOpen = ref(false)
 const baselineGoal = ref<OverviewGoal | null>(null)
 const POLL_INTERVAL_MS = 2500
-let timer: number | undefined
 let firstLoaded = false
 let loadSeq = 0
 let activeController: AbortController | null = null
@@ -151,36 +151,18 @@ let inFlight = false
 let pendingReload = false
 let disposed = false
 
-function clearTimer() {
-  if (timer !== undefined) {
-    window.clearTimeout(timer)
-    timer = undefined
-  }
-}
-
 function pollingAllowed(): boolean {
   return !document.hidden && !reportOpen.value && !reviewOpen.value
 }
 
-function scheduleNext() {
-  clearTimer()
-  if (disposed) return
-  timer = window.setTimeout(poll, POLL_INTERVAL_MS)
-}
-
-function poll() {
-  timer = undefined
-  if (disposed) return
-  if (!pollingAllowed()) {
-    scheduleNext()
-    return
-  }
-  if (inFlight) {
-    pendingReload = true
-    return
-  }
-  void load(false)
-}
+/** 串行轮询：上一轮完成后再等 2.5s 发起下一轮；弹窗打开或页面隐藏时跳过本次 */
+const poller = usePolling(
+  async () => {
+    if (disposed || !pollingAllowed()) return
+    await load(false)
+  },
+  { interval: POLL_INTERVAL_MS, immediate: false },
+)
 
 const emptyGraph = (id: number): GraphData => ({
   goal_id: id, mode: 'focus', nodes: [], edges: [], hist_count: 0, live_count: 0, ghost_count: 0, node_count: 0, hidden_count: 0,
@@ -194,6 +176,7 @@ async function load(initial = false, force = false) {
     activeController?.abort()
     activeController = null
     inFlight = false
+    poller.stop()
   } else if (inFlight) {
     pendingReload = true
     return
@@ -202,7 +185,6 @@ async function load(initial = false, force = false) {
   const ctrl = new AbortController()
   activeController = ctrl
   inFlight = true
-  clearTimer()
   try {
     const res = await api.get(`/overview?scope=${scope.value}`, { signal: ctrl.signal })
     if (seq !== loadSeq || disposed) return
@@ -240,9 +222,9 @@ async function load(initial = false, force = false) {
       if (pendingReload) {
         pendingReload = false
         if (pollingAllowed()) void load(false)
-        else scheduleNext()
-      } else {
-        scheduleNext()
+        else if (!poller.isRunning()) poller.start()
+      } else if (!poller.isRunning()) {
+        poller.start()
       }
     }
   }
@@ -292,7 +274,7 @@ function onEvent(ev: Event) {
   const detail = (ev as CustomEvent).detail
   if (detail?.type === 'goal.updated' || detail?.type === 'project.updated') {
     if (inFlight) pendingReload = true
-    else void load(false)
+    else poller.trigger()
   }
 }
 
@@ -319,7 +301,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
-  clearTimer()
+  poller.stop()
   activeController?.abort()
   activeController = null
   inFlight = false
