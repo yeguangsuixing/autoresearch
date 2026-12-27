@@ -11,7 +11,7 @@ import random
 import re
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -124,6 +124,46 @@ def chat_url(base_url: str) -> str:
     if base.endswith("/chat/completions"):
         return base
     return base + "/chat/completions"
+
+
+def thinking_extra(mode_or_cfg) -> dict | None:
+    """生成“深度思考开关”的请求体扩展字段（全后端唯一实现）。
+
+    接受以下入参：
+    - 模式字符串 "default" / "on" / "off"（见 llm_config.thinking_mode_of）；
+    - 带 ``enable_thinking`` 属性的 Agent 配置对象（None=模型默认，True=开启，False=关闭）；
+    - None 或布尔值。
+    default（或未配置）返回 None，表示不向请求体写入该字段。
+    """
+    if isinstance(mode_or_cfg, str):
+        mode = mode_or_cfg.strip().lower()
+        if mode == "on":
+            return {"enable_thinking": True}
+        if mode == "off":
+            return {"enable_thinking": False}
+        return None
+    if isinstance(mode_or_cfg, bool):
+        return {"enable_thinking": mode_or_cfg}
+    val = getattr(mode_or_cfg, "enable_thinking", None)
+    return None if val is None else {"enable_thinking": bool(val)}
+
+
+def disable_thinking_body(extra_body: dict | None) -> dict:
+    """构造“关闭深度思考”的请求体扩展字段。
+
+    同时写顶层 enable_thinking 与嵌套 chat_template_kwargs.enable_thinking：
+    部分 OpenAI 兼容网关只识别 chat_template_kwargs 里的开关，会忽略顶层字段，
+    只发顶层时模型仍开启深度思考，思考内容挤占输出会导致压缩摘要为空/失败。
+    已有的 chat_template_kwargs 其它模板变量（如 thinking 等）原样保留；
+    不修改传入字典及其嵌套对象。
+    """
+    body = dict(extra_body or {})
+    body["enable_thinking"] = False
+    raw_ctk = body.get("chat_template_kwargs")
+    ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+    ctk["enable_thinking"] = False
+    body["chat_template_kwargs"] = ctk
+    return body
 
 
 def redact_headers(headers: dict | None) -> dict:
@@ -475,6 +515,195 @@ class LLMClient:
         with httpx.Client(timeout=timeout, transport=self.transport, trust_env=True) as client:
             return client.post(url, json=payload, headers=self._headers())
 
+    def _run_attempts(
+        self,
+        *,
+        url: str,
+        payload: dict,
+        observer: Callable[[str, dict], None] | None,
+        stream: bool,
+        attempt_fn: Callable[[str], Iterator[tuple[str, object]]],
+        on_empty_retry: Callable[[str, int, int, str], None] | None = None,
+    ):
+        """chat() / chat_stream() 共用的外层尝试框架（重试 / 退避 / 降级 / 观测 / 错误现场）。
+
+        - 每次模型最多尝试 ``max_retries + 1`` 次，仅对 retryable 错误重试；
+        - 主模型重试耗尽后按 ``fallback_models`` 顺序降级（上下文超限等不降级）；
+        - 发出 attempt_start / attempt_error（成功时 attempt_end）/ fallback 观测事件，
+          并记录每次失败摘要（attempts）与最终 LLMError 的完整 details；
+        - ``attempt_fn(candidate)`` 执行单次请求：成功产出 ("done", 结果)，
+          流式场景可先产出若干 ("reasoning", 增量) / ("text", 增量)；失败抛 LLMError。
+
+        作为生成器转发出流式增量与最终结果；全部失败时抛出组装好 details 的 LLMError。
+        """
+        candidates = self.model_candidates() or [self.model]
+        max_attempts = len(candidates) * (self.max_retries + 1)
+        accept = "text/event-stream" if stream else "application/json"
+        last_error: LLMError | None = None
+        attempts: list[dict] = []
+        # 仅流式空回复重试回调使用：以首次空回复的尝试下标为基准计数
+        first_empty: int | None = None
+        attempt_total = 0
+        cand_idx = 0
+        attempt = 0
+        while True:
+            candidate = candidates[cand_idx]
+            payload["model"] = candidate
+            attempt_total += 1
+            attempt_no = attempt_total
+            attempt_index = attempt_total - 1
+            attempt_started_at = _utc_iso()
+            started_at = time.perf_counter()
+            if first_empty is not None and on_empty_retry:
+                on_empty_retry("start", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
+            headers = self._headers()
+            headers["Accept"] = accept
+            _emit_observer(observer, "attempt_start", {
+                "attempt": attempt_no, "model": candidate, "url": url,
+                "headers": redact_headers(headers), "payload": payload, "stream": stream,
+            })
+            started = False
+            try:
+                for kind, data in attempt_fn(candidate):
+                    if kind == "reasoning":
+                        if data:
+                            # 已向调用方推送过思考内容：后续失败不再重试，避免重复推送
+                            started = True
+                            yield "reasoning", data
+                    elif kind == "text":
+                        if data:
+                            started = True
+                            yield "text", data
+                    elif kind == "done":
+                        if first_empty is not None and on_empty_retry:
+                            on_empty_retry(
+                                "success", attempt_index - first_empty, (max_attempts - 1) - first_empty, "",
+                            )
+                        _emit_observer(observer, "attempt_end", {
+                            "attempt": attempt_no, "model": candidate, "ok": True, "response": data,
+                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                        })
+                        yield "done", data
+                return
+            except LLMError as exc:
+                last_error = exc
+                if stream:
+                    last_error.details.setdefault(
+                        "kind", "empty_content" if isinstance(exc, EmptyContentError) else "error",
+                    )
+                    last_error.details.setdefault("url", url)
+            except httpx.TimeoutException as exc:
+                last_error = LLMError(
+                    f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
+                    details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "timeout_seconds": self.timeout, "url": url},
+                )
+            except httpx.HTTPError as exc:
+                last_error = LLMError(
+                    f"网络错误：{exc}", retryable=True,
+                    details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
+                             "url": url},
+                )
+            duration_ms = int((time.perf_counter() - started_at) * 1000)
+            attempts.append(_attempt_summary(
+                attempt_no, attempt_started_at, duration_ms, last_error, partial=bool(started),
+            ))
+            _emit_observer(observer, "attempt_error", {
+                "attempt": attempt_no, "model": candidate, "ok": False, "error": last_error.message,
+                "status": getattr(last_error, "status", None),
+                "retryable": bool(getattr(last_error, "retryable", False)),
+                "partial": bool(started),
+                "duration_ms": duration_ms,
+            })
+            retry_same = (not started) and attempt < self.max_retries and last_error.retryable
+            fallback = (not started) and not retry_same and self._should_fallback(cand_idx, candidates, last_error)
+            stop = started or not (retry_same or fallback)
+            empty = isinstance(last_error, EmptyContentError)
+            if empty and first_empty is None:
+                first_empty = attempt_index
+            if first_empty is not None and on_empty_retry:
+                count = attempt_index - first_empty
+                outcome = "empty" if empty else "error"
+                terminal = ""
+                if stop:
+                    if count == 0:
+                        terminal = "skipped"
+                    elif attempt_index >= max_attempts - 1 and last_error.retryable and not started:
+                        terminal = "exhausted"
+                    else:
+                        terminal = "stopped"
+                on_empty_retry(outcome, count, (max_attempts - 1) - first_empty, terminal)
+            if stop:
+                break
+            if retry_same:
+                delay = self._delay(attempt, last_error)
+                if delay:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            # 降级到下一个备用模型
+            cand_idx += 1
+            attempt = 0
+            _emit_observer(observer, "fallback", {
+                "attempt": attempt_total, "from": candidate, "to": candidates[cand_idx],
+                "status": getattr(last_error, "status", None), "error": last_error.message,
+            })
+        assert last_error is not None
+        details = dict(last_error.details or {})
+        details.setdefault("kind", "error")
+        details["model"] = candidates[cand_idx]
+        if cand_idx > 0:
+            details["models_tried"] = candidates[: cand_idx + 1]
+        request_headers = self._headers()
+        request_headers["Accept"] = accept
+        details["request"] = _request_details(
+            self.base_url, candidates[cand_idx], url, payload, stream=stream, headers=request_headers,
+        )
+        details["attempts"] = attempts
+        if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
+            details["response"] = attempts[-1]["response"]
+        last_error.details = details
+        raise last_error
+
+    def _chat_once(self, url: str, payload: dict, model: str | None):
+        """单次非流式请求：发请求并解析；失败抛带完整现场的 LLMError。成功产出 ("done", 解析结果)。"""
+        try:
+            resp = self._post(url, payload)
+        except httpx.TimeoutException as exc:
+            raise LLMError(
+                f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
+                details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
+                         "timeout_seconds": self.timeout, "url": url},
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMError(
+                f"网络错误：{exc}", retryable=True,
+                details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
+                         "url": url},
+            ) from exc
+        if resp.status_code >= 400:
+            retry_after = parse_retry_after(resp.headers.get("retry-after"))
+            raise LLMError(
+                f"HTTP {resp.status_code}：{_error_text(resp)}",
+                status=resp.status_code,
+                retryable=resp.status_code in RETRYABLE_STATUS,
+                retry_after=retry_after,
+                details={"kind": "http_error", "response": _response_snapshot(resp), "url": url,
+                         "retry_after": retry_after},
+            )
+        try:
+            parsed = self._parse(resp, model)
+        except LLMError as exc:
+            try:
+                exc.details.setdefault("response", _response_snapshot(resp))
+                exc.details.setdefault(
+                    "kind", "empty_content" if isinstance(exc, EmptyContentError) else "parse_error",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        yield "done", parsed
+
     def chat(
         self,
         messages: list[dict],
@@ -496,105 +725,18 @@ class LLMClient:
         if self.extra_body:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
-        candidates = self.model_candidates() or [self.model]
-        last_error: LLMError | None = None
-        attempts: list[dict] = []
-        attempt_total = 0
-        cand_idx = 0
-        attempt = 0
-        while True:
-            candidate = candidates[cand_idx]
-            payload["model"] = candidate
-            attempt_total += 1
-            attempt_no = attempt_total
-            attempt_started_at = _utc_iso()
-            started_at = time.perf_counter()
-            _emit_observer(observer, "attempt_start", {
-                "attempt": attempt_no, "model": candidate, "url": url,
-                "headers": redact_headers(self._headers()),
-                "payload": payload, "stream": False,
-            })
-            try:
-                resp = self._post(url, payload)
-            except httpx.TimeoutException as exc:
-                last_error = LLMError(
-                    f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
-                    details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "timeout_seconds": self.timeout, "url": url},
-                )
-            except httpx.HTTPError as exc:
-                last_error = LLMError(
-                    f"网络错误：{exc}", retryable=True,
-                    details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "url": url},
-                )
-            else:
-                if resp.status_code < 400:
-                    try:
-                        parsed = self._parse(resp, candidate)
-                    except LLMError as exc:
-                        last_error = exc
-                        try:
-                            last_error.details.setdefault("response", _response_snapshot(resp))
-                            last_error.details.setdefault(
-                                "kind", "empty_content" if isinstance(last_error, EmptyContentError) else "parse_error",
-                            )
-                        except Exception:
-                            pass
-                    else:
-                        _emit_observer(observer, "attempt_end", {
-                            "attempt": attempt_no, "model": candidate, "ok": True, "response": parsed,
-                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
-                        })
-                        return parsed
-                else:
-                    retry_after = parse_retry_after(resp.headers.get("retry-after"))
-                    last_error = LLMError(
-                        f"HTTP {resp.status_code}：{_error_text(resp)}",
-                        status=resp.status_code,
-                        retryable=resp.status_code in RETRYABLE_STATUS,
-                        retry_after=retry_after,
-                        details={"kind": "http_error", "response": _response_snapshot(resp), "url": url,
-                                 "retry_after": retry_after},
-                    )
-            duration_ms = int((time.perf_counter() - started_at) * 1000)
-            attempts.append(_attempt_summary(attempt_no, attempt_started_at, duration_ms, last_error))
-            _emit_observer(observer, "attempt_error", {
-                "attempt": attempt_no, "model": candidate, "ok": False, "error": last_error.message,
-                "status": getattr(last_error, "status", None),
-                "retryable": bool(getattr(last_error, "retryable", False)),
-                "partial": False,
-                "duration_ms": duration_ms,
-            })
-            if attempt < self.max_retries and last_error.retryable:
-                delay = self._delay(attempt, last_error)
-                if delay:
-                    time.sleep(delay)
-                attempt += 1
-                continue
-            if self._should_fallback(cand_idx, candidates, last_error):
-                cand_idx += 1
-                attempt = 0
-                _emit_observer(observer, "fallback", {
-                    "attempt": attempt_total, "from": candidate, "to": candidates[cand_idx],
-                    "status": getattr(last_error, "status", None), "error": last_error.message,
-                })
-                continue
-            break
-        assert last_error is not None
-        details = dict(last_error.details or {})
-        details.setdefault("kind", "error")
-        details["model"] = candidates[cand_idx]
-        if cand_idx > 0:
-            details["models_tried"] = candidates[: cand_idx + 1]
-        details["request"] = _request_details(
-            self.base_url, candidates[cand_idx], url, payload, stream=False, headers=self._headers(),
-        )
-        details["attempts"] = attempts
-        if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
-            details["response"] = attempts[-1]["response"]
-        last_error.details = details
-        raise last_error
+        result: dict | None = None
+        for kind, data in self._run_attempts(
+            url=url,
+            payload=payload,
+            observer=observer,
+            stream=False,
+            attempt_fn=lambda candidate: self._chat_once(url, payload, candidate),
+        ):
+            if kind == "done":
+                result = data
+        assert result is not None
+        return result
 
     def _yield_json_completion(self, data, model: str | None = None):
         active_model = model or self.model
@@ -838,130 +980,14 @@ class LLMClient:
         if self.extra_body:
             payload.update(self.extra_body)
         url = chat_url(self.base_url)
-        candidates = self.model_candidates() or [self.model]
-        max_attempts = len(candidates) * (self.max_retries + 1)
-        last_error: LLMError | None = None
-        attempts: list[dict] = []
-        # Count only requests actually made after the first empty completion.
-        first_empty: int | None = None
-        attempt_total = 0
-        cand_idx = 0
-        attempt = 0
-        while True:
-            candidate = candidates[cand_idx]
-            payload["model"] = candidate
-            attempt_total += 1
-            attempt_no = attempt_total
-            attempt_index = attempt_total - 1
-            attempt_started_at = _utc_iso()
-            started_at = time.perf_counter()
-            if first_empty is not None and on_empty_retry:
-                on_empty_retry("start", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
-            started = False
-            stream_headers = self._headers()
-            stream_headers["Accept"] = "text/event-stream"
-            _emit_observer(observer, "attempt_start", {
-                "attempt": attempt_no, "model": candidate, "url": url,
-                "headers": redact_headers(stream_headers), "payload": payload, "stream": True,
-            })
-            try:
-                for kind, data in self._stream_once(url, payload):
-                    if kind == "reasoning":
-                        if data:
-                            # 已向调用方推送过思考内容：后续失败不再重试，避免重复推送
-                            started = True
-                            yield "reasoning", data
-                    elif kind == "text":
-                        if data:
-                            started = True
-                            yield "text", data
-                    elif kind == "done":
-                        if first_empty is not None and on_empty_retry:
-                            on_empty_retry("success", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
-                        _emit_observer(observer, "attempt_end", {
-                            "attempt": attempt_no, "model": candidate, "ok": True, "response": data,
-                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
-                        })
-                        yield "done", data
-                return
-            except LLMError as exc:
-                last_error = exc
-                last_error.details.setdefault(
-                    "kind", "empty_content" if isinstance(exc, EmptyContentError) else "error",
-                )
-                last_error.details.setdefault("url", url)
-            except httpx.TimeoutException as exc:
-                last_error = LLMError(
-                    f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
-                    details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "timeout_seconds": self.timeout, "url": url},
-                )
-            except httpx.HTTPError as exc:
-                last_error = LLMError(
-                    f"网络错误：{exc}", retryable=True,
-                    details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "url": url},
-                )
-            duration_ms = int((time.perf_counter() - started_at) * 1000)
-            attempts.append(_attempt_summary(
-                attempt_no, attempt_started_at, duration_ms, last_error, partial=bool(started),
-            ))
-            _emit_observer(observer, "attempt_error", {
-                "attempt": attempt_no, "model": candidate, "ok": False, "error": last_error.message,
-                "status": getattr(last_error, "status", None),
-                "retryable": bool(getattr(last_error, "retryable", False)),
-                "partial": bool(started),
-                "duration_ms": duration_ms,
-            })
-            retry_same = (not started) and attempt < self.max_retries and last_error.retryable
-            fallback = (not started) and not retry_same and self._should_fallback(cand_idx, candidates, last_error)
-            stop = started or not (retry_same or fallback)
-            empty = isinstance(last_error, EmptyContentError)
-            if empty and first_empty is None:
-                first_empty = attempt_index
-            if first_empty is not None and on_empty_retry:
-                count = attempt_index - first_empty
-                outcome = "empty" if empty else "error"
-                terminal = ""
-                if stop:
-                    if count == 0:
-                        terminal = "skipped"
-                    elif attempt_index >= max_attempts - 1 and last_error.retryable and not started:
-                        terminal = "exhausted"
-                    else:
-                        terminal = "stopped"
-                on_empty_retry(outcome, count, (max_attempts - 1) - first_empty, terminal)
-            if stop:
-                break
-            if retry_same:
-                delay = self._delay(attempt, last_error)
-                if delay:
-                    time.sleep(delay)
-                attempt += 1
-                continue
-            # 降级到下一个备用模型
-            cand_idx += 1
-            attempt = 0
-            _emit_observer(observer, "fallback", {
-                "attempt": attempt_total, "from": candidate, "to": candidates[cand_idx],
-                "status": getattr(last_error, "status", None), "error": last_error.message,
-            })
-        assert last_error is not None
-        details = dict(last_error.details or {})
-        details.setdefault("kind", "error")
-        details["model"] = candidates[cand_idx]
-        if cand_idx > 0:
-            details["models_tried"] = candidates[: cand_idx + 1]
-        stream_accept = dict(self._headers())
-        stream_accept["Accept"] = "text/event-stream"
-        details["request"] = _request_details(
-            self.base_url, candidates[cand_idx], url, payload, stream=True, headers=stream_accept,
+        yield from self._run_attempts(
+            url=url,
+            payload=payload,
+            observer=observer,
+            stream=True,
+            attempt_fn=lambda candidate: self._stream_once(url, payload),
+            on_empty_retry=on_empty_retry,
         )
-        details["attempts"] = attempts
-        if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
-            details["response"] = attempts[-1]["response"]
-        last_error.details = details
-        raise last_error
 
     def _parse(self, resp: httpx.Response, model: str | None = None) -> dict:
         active_model = model or self.model

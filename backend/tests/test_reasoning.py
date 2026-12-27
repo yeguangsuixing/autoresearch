@@ -172,7 +172,7 @@ def test_llm_stream_does_not_retry_after_reasoning_emitted(monkeypatch):
         calls["n"] += 1
         return _sse_response(_chunk({}, finish="stop"))
 
-    def fake_consume(self, resp):
+    def fake_consume(self, resp, model=None):
         yield "reasoning", "先想一步"
         raise LLMError("上游临时失败", retryable=True)
 
