@@ -282,5 +282,18 @@ describe('GoalSlotPanel', () => {
     expect(platform.text()).not.toContain('执行者 Agent 监督')
     await platform.find('[data-testid="goal-execution-mode"]').setValue('platform')
     expect(platform.emitted('change-execution-mode')).toBeUndefined()
+    // 下拉框旁有「对比图」触发按钮，可打开两种执行方式的时序图对比
+    const guideBtn = wrapper.find('[data-testid="goal-execution-mode-guide"]')
+    expect(guideBtn.exists()).toBe(true)
+    await guideBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    const guide = document.body.querySelector('[data-testid="execution-mode-guide"]') as HTMLElement
+    expect(guide).toBeTruthy()
+    expect(guide.querySelector('[data-testid="execution-mode-card-platform"]')).toBeTruthy()
+    expect(guide.querySelector('[data-testid="execution-mode-card-executor"]')).toBeTruthy()
+    ;(guide.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
+    expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).toBeNull()
   })
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import ExecutionModeGuide from './ExecutionModeGuide.vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'
 import 'element-plus/theme-chalk/el-dropdown-menu.css'
@@ -153,6 +154,11 @@ const rows = computed(() => {
             <option value="executor">执行者监督</option>
           </select>
         </label>
+        <ExecutionModeGuide
+          :mode="executionMode"
+          trigger-test-id="goal-execution-mode-guide"
+          trigger-label="对比图"
+        />
         <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
         <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
           <button

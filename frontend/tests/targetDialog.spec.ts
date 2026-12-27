@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import type { MetricDef, Project, ResourceOptions, TestItem } from '../src/api/types'
 import { conditionText, fmtMetric, testKind, testKindLabel } from '../src/utils/format'
 
@@ -820,6 +820,19 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     await wrapper2.find('[data-testid="target-name"]').setValue('监督目标')
     await wrapper2.find('[data-testid="req-value-0"]').setValue('95')
     await wrapper2.find('[data-testid="target-execution-mode"]').setValue('executor')
+    // 下拉框旁有「对比图」触发按钮，打开后当前所选执行者监督卡片高亮
+    const guideBtn = wrapper2.find('[data-testid="target-execution-mode-guide"]')
+    expect(guideBtn.exists()).toBe(true)
+    await guideBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    const guide = document.body.querySelector('[data-testid="execution-mode-guide"]') as HTMLElement
+    expect(guide).toBeTruthy()
+    expect(
+      (guide.querySelector('[data-testid="execution-mode-card-executor"]') as HTMLElement).classList.contains('active'),
+    ).toBe(true)
+    ;(guide.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
     await submitForm(wrapper2)
     expect(vi.mocked(api.post).mock.calls[0][1].execution_mode).toBe('executor')
 

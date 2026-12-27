@@ -135,6 +135,11 @@
                 <option value="platform">平台托管（默认）</option>
                 <option value="executor">执行者 Agent 监督训练/评估</option>
               </select>
+              <ExecutionModeGuide
+                :mode="executionMode"
+                trigger-test-id="target-execution-mode-guide"
+                trigger-label="对比图"
+              />
               <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
             </span>
           </label>
@@ -194,6 +199,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import type { GoalCondition, MetricDef, ResourceOptions, TestItem, TestKindOption } from '../api/types'
+import ExecutionModeGuide from './ExecutionModeGuide.vue'
 import { conditionText, conditionValueText, errText, testKind, testKindLabel } from '../utils/format'
 
 interface ProjectLite {
