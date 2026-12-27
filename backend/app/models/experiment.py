@@ -139,6 +139,9 @@ class AgentRun(Base):
     error = Column(Text, nullable=False, default="")
     latency_ms = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
+    # 计划版本号（仅 kind="plan" 且 status="ok" 的记录有意义）：目标内成功写入的第几版计划，从 1 开始递增；
+    # 旧库启动时由 db/session.py 补列并按 id 顺序回填
+    plan_version = Column(Integer, nullable=True)
 
 
 class ExperimentAgentSession(Base):
