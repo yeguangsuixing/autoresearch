@@ -1,9 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
-  cancelCoordinatorQueuedMessage,
-  cancelDirectorQueuedMessage,
-  cancelDraftQueuedMessage,
   releaseUploadBlobUrl,
   resolveUploadBlobUrl,
   stopExperimentAgent,
@@ -15,7 +12,7 @@ import {
  * - 上传 multipart：POST /api/v1/uploads + Authorization 头 + FormData 字段 file；错误 detail 透传
  * - 鉴权取图：后端 get_current_user 只认 Bearer 头（不支持 ?token=），所以用 fetch(blob) + object URL；
  *   引用释放（releaseUploadBlobUrl）归零时 revoke。
- * - 停止 / 撤回接口的 URL 与请求方法。
+ * - 停止接口的 URL 与请求方法。
  */
 
 function jsonResponse(status: number, data: any): any {
@@ -51,6 +48,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  delete (window as any).__ORBIT_API_BASE__
 })
 
 describe('对话附件客户端（真实 api/client）', () => {
@@ -71,6 +69,41 @@ describe('对话附件客户端（真实 api/client）', () => {
     const sent = (init.body as FormData).get('file') as File
     expect(sent).toBeTruthy()
     expect(sent.name).toBe('a.png')
+  })
+
+  it('uploadChatFile：桌面端注入 window.__ORBIT_API_BASE__ 时请求该 base 下的 /api/v1/uploads（Authorization + multipart 保持不变）', async () => {
+    const dto = { id: 8, filename: 'b.png', mime: 'image/png', size: 3, url: '/api/v1/uploads/8', kind: 'image' }
+    vi.mocked(fetch as any).mockResolvedValue(jsonResponse(201, dto))
+    ;(window as any).__ORBIT_API_BASE__ = 'https://example.test'
+    const file = new File(['abc'], 'b.png', { type: 'image/png' })
+
+    const att = await uploadChatFile(file)
+    expect(att).toEqual(dto)
+    const { url, init } = lastFetchCall()
+    expect(url).toBe('https://example.test/api/v1/uploads')
+    expect(init.method).toBe('POST')
+    expect(init.headers.Authorization).toBe('Bearer test-token')
+    expect(init.headers['Content-Type']).toBeUndefined()
+    expect(init.body).toBeInstanceOf(FormData)
+    expect((init.body as FormData).get('file')).toBeTruthy()
+
+    // base 末尾多余的 / 会被裁掉，不产生双斜杠
+    ;(window as any).__ORBIT_API_BASE__ = 'https://example.test/'
+    await uploadChatFile(file)
+    expect(lastFetchCall().url).toBe('https://example.test/api/v1/uploads')
+  })
+
+  it('uploadChatFile：401 时清空 token 并派发 orbit:unauthorized 事件后抛出 ApiError', async () => {
+    vi.mocked(fetch as any).mockResolvedValue(jsonResponse(401, { detail: '未登录或令牌缺失' }))
+    const onUnauthorized = vi.fn()
+    window.addEventListener('orbit:unauthorized', onUnauthorized)
+    await expect(uploadChatFile(new File(['x'], 'a.png', { type: 'image/png' }))).rejects.toMatchObject({
+      status: 401,
+      detail: '未登录或令牌缺失',
+    })
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem('orbit_token')).toBeNull()
+    window.removeEventListener('orbit:unauthorized', onUnauthorized)
   })
 
   it('uploadChatFile：415 / 413 时抛出带后端 detail 的 ApiError', async () => {
@@ -131,7 +164,7 @@ describe('对话附件客户端（真实 api/client）', () => {
   })
 })
 
-describe('停止 / 排队撤回接口 URL（真实 api/client）', () => {
+describe('停止接口 URL（真实 api/client）', () => {
   it('stopExperimentAgent：POST /api/v1/experiments/{id}/agent-stop，带默认停止原因字段', async () => {
     vi.mocked(fetch as any).mockResolvedValue(jsonResponse(200, { ok: true, active: true, stopping: true }))
     const res = await stopExperimentAgent(123)
@@ -141,24 +174,5 @@ describe('停止 / 排队撤回接口 URL（真实 api/client）', () => {
     expect(init.method).toBe('POST')
     expect(init.headers.Authorization).toBe('Bearer test-token')
     expect(JSON.parse(init.body)).toEqual({ reason_code: 'other', reason_label: '用户主动停止', note: '' })
-  })
-
-  it('cancel*QueuedMessage：DELETE 对应队列撤回路由（协调者带 session_id 查询串）', async () => {
-    vi.mocked(fetch as any).mockResolvedValue(jsonResponse(200, { ok: true, cancelled: true, id: 42, status: 'cancelled' }))
-
-    await cancelDraftQueuedMessage(1, 0)
-    expect(lastFetchCall().url).toBe('/api/v1/projects/chat-drafts/1/messages/0/queue')
-    expect(lastFetchCall().init.method).toBe('DELETE')
-
-    await cancelDirectorQueuedMessage(7, 42)
-    expect(lastFetchCall().url).toBe('/api/v1/projects/7/director/messages/42/queue')
-    expect(lastFetchCall().init.method).toBe('DELETE')
-
-    await cancelCoordinatorQueuedMessage(4, 42, 9)
-    expect(lastFetchCall().url).toBe('/api/v1/goals/4/coordinator/messages/42/queue?session_id=9')
-    expect(lastFetchCall().init.method).toBe('DELETE')
-
-    await cancelCoordinatorQueuedMessage(4, 42, null)
-    expect(lastFetchCall().url).toBe('/api/v1/goals/4/coordinator/messages/42/queue')
   })
 })

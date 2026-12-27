@@ -3335,8 +3335,6 @@ onBeforeUnmount(() => {
   gap: 6px;
   justify-content: flex-end;
 }
-</style>
-
 /* ---------- 对话附件 / 停止按钮 / 排队撤回 ---------- */
 .composer-attach-zone { border-radius: 10px; transition: background .15s, outline-color .15s; }
 .composer-attach-zone.dragging { background: #eef4ff; outline: 2px dashed #8fb0e6; outline-offset: 2px; }
@@ -3352,3 +3350,4 @@ onBeforeUnmount(() => {
 .btn-cancel-queued { padding: 1px 8px; font-size: 11.5px; color: #b23b32; background: #fff1ef; border: 1px solid #f0cfcd; border-radius: 999px; }
 .btn-cancel-queued:hover:not(:disabled) { color: #fff; background: #c9443a; border-color: #c9443a; }
 .btn-cancel-queued:disabled { opacity: .55; cursor: default; }
+</style>
