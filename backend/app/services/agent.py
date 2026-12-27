@@ -11,6 +11,7 @@ off the role integrations are skipped (offline demo / E2E).
 
 import base64
 import fnmatch
+import importlib
 import ipaddress
 import json
 import logging
@@ -34,6 +35,7 @@ from app.models import (
     AgentConfig,
     AgentRun,
     AuditLog,
+    Checkpoint,
     Experiment,
     ExperimentAgentEvent,
     ExperimentAgentSession,
@@ -673,6 +675,117 @@ MESSAGE_COORDINATOR_TOOL = {
     },
 }
 
+GET_TRAINING_STATUS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_training_status",
+        "description": (
+            "查询本实验远端训练的当前状态（仅执行者监督模式训练/评估阶段可用，只读）："
+            "进程是否存活、退出码、当前进度（epoch/step）、日志末尾、主指标最新值与趋势、已评估的 checkpoint。"
+            "训练进行中或刚结束时调用，据此判断训练是否正常、是否需要评估或提前终止。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "log_lines": {"type": "integer", "minimum": 1, "maximum": 100, "description": "返回 train.log 末尾行数（默认 30）"},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+}
+
+LIST_CHECKPOINTS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_checkpoints",
+        "description": (
+            "列出本实验远端训练目录中已保存的 checkpoint（epoch-*.pt / step-*.pt / checkpoint-*.pt / ckpt-*.pt 等），"
+            "并附带已评估的 dev 指标（若已评估）以及 epoch/step/loss 元信息（仅执行者监督模式训练/评估阶段可用，只读）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"purpose": TOOL_PURPOSE_PROP},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+}
+
+RUN_EVAL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "run_eval",
+        "description": (
+            "对指定 checkpoint 发起评估（仅执行者监督模式训练/评估阶段可用）："
+            "split=dev 在训练环境执行 orbit_eval.py --split dev，结果写入本实验已评估 checkpoint 记录；"
+            "split=test 在项目测试环境镜像目录执行 orbit_eval.py --split test（需测试环境已同步该 checkpoint）。"
+            "评估可能耗时数分钟；同一 checkpoint 无需重复评估。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "checkpoint": {"type": "string", "minLength": 1, "maxLength": 200, "description": "checkpoint 文件名，如 step-000500.pt / epoch-3.pt"},
+                "split": {"type": "string", "enum": ["dev", "test"], "description": "dev（默认）：训练环境验证集评估；test：独立测试环境评估"},
+            },
+            "required": ["checkpoint"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+FINISH_EXPERIMENT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "finish_experiment",
+        "description": (
+            "结束本实验并正式收口（仅执行者监督模式训练/评估阶段可用）：平台按已采集指标与评估记录判定结果、"
+            "选最佳 checkpoint、更新最佳并触发协调者；训练已结束（正常退出或失败）且已完成必要的评估后调用。"
+            "note 说明结果要点（如最佳指标、最佳 checkpoint、异常与建议）。调用后本会话结束。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "note": {"type": "string", "maxLength": 600, "description": "可选：收口说明（最佳指标/checkpoint、异常与建议）"},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+}
+
+ABORT_EXPERIMENT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "abort_experiment",
+        "description": (
+            "放弃并终止本实验（仅执行者监督模式训练/评估阶段可用）：终止远端训练进程（若仍在运行），"
+            "实验收口为中断、不计入最佳。仅在训练已明确异常（反复崩溃无法恢复、明显发散/无效、违反约束、时间远超预期）"
+            "且无法通过评估补救时调用；reason 必填并写明依据。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "purpose": TOOL_PURPOSE_PROP,
+                "reason": {"type": "string", "minLength": 1, "maxLength": 600, "description": "必填：放弃实验的具体依据"},
+            },
+            "required": ["reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+SUPERVISION_TOOLS = [
+    GET_TRAINING_STATUS_TOOL,
+    LIST_CHECKPOINTS_TOOL,
+    RUN_EVAL_TOOL,
+    FINISH_EXPERIMENT_TOOL,
+    ABORT_EXPERIMENT_TOOL,
+]
+
 _WORKSPACE_FILE_TOOL_DESCRIPTIONS = {
     "list_files": (
         "列出远端环境目录中的文件与子目录（只读）。用 env 指定环境：training 训练环境（默认，实验工作目录与训练参考工程）/ "
@@ -726,14 +839,18 @@ WORKSPACE_TOOLS = [
 ]
 
 
-def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None) -> list[dict]:
-    """执行者 Agent 本轮可用工具：内置 WORKSPACE_TOOLS + 项目属主启用的 MCP 工具 + 网络搜索工具（含属主启用的内网站点）。"""
+def _workspace_tools_for(db: Session, owner_id: int, secret: str | None = None, settings=None,
+                         supervise: bool = False) -> list[dict]:
+    """执行者 Agent 本轮可用工具：内置 WORKSPACE_TOOLS（监督模式附加训练/评估工具）+ MCP + 网络搜索。"""
     extra: list[dict] = []
     if db is not None:
         extra.extend(mcp.mcp_tools_for_user(db, owner_id, secret=secret))
     extra.extend(web_search.web_tools_for(
         settings, web_search.intranet_sites_for_user(db, owner_id), db=db, secret=secret,
     ))
+    if supervise:
+        base = [*WORKSPACE_TOOLS, *SUPERVISION_TOOLS]
+        return [*base, *extra] if extra else base
     return [*WORKSPACE_TOOLS, *extra] if extra else WORKSPACE_TOOLS
 
 
@@ -4885,6 +5002,275 @@ def _preparation_decision(name: str, args: dict) -> tuple[bool, str, dict | None
     return True, f"已放弃本次准备：{reason}", {"decision": "abort", "reason": reason}
 
 
+
+
+_SUPERVISE_KIND_LABEL = {
+    "supervise_start": "训练已提交，进入监督",
+    "supervise_exited": "训练进程已退出",
+    "supervise_terminated": "实验已终止",
+}
+
+
+def _supervise_event_text(item: dict) -> str:
+    from types import SimpleNamespace
+
+    kind = str(item.get("kind") or "")
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    remote_dir = str(meta.get("remote_dir") or "")
+    serial = meta.get("serial")
+    if kind == "supervise_start":
+        text = str(item.get("content") or "").strip() or "训练已在远端提交并开始运行。"
+        return (
+            f"{SUPERVISE_START_PREFIX}\n{text}\n\n"
+            "请先调用 get_training_status 确认训练状态；训练仍在进行时可等待平台提醒（训练退出或异常终止时平台会通知你），"
+            "不要频繁空转查询。"
+        )
+    if kind == "supervise_exited":
+        exit_code = meta.get("exit_code")
+        text = str(item.get("content") or "").strip()
+        return (
+            f"{SUPERVISE_EXITED_PREFIX}\n{text}\n\n"
+            "请先调用 get_training_status 查看退出码、指标与日志末尾；训练正常结束且有 checkpoint 时，"
+            "按需用 list_checkpoints + run_eval 评估 1~3 个最相关的 checkpoint，再调用 finish_experiment 收口；"
+            "训练失败时也可调用 finish_experiment 说明失败原因（退出码 " + str(exit_code) + "）。"
+        )
+    if kind == "supervise_terminated":
+        text = str(item.get("content") or "").strip()
+        return (
+            f"{SUPERVISE_TERMINATED_PREFIX}\n{text}\n\n"
+            "实验已被平台终止，请不要再提交或收口；如已评估的 checkpoint 有参考价值，可直接总结结束。"
+        )
+    return str(item.get("content") or "")
+
+
+def _supervision_status(db: Session, exp: Experiment, goal: Goal, settings=None) -> dict:
+    """只读查询远端训练的当前状态（get_training_status / 续跑快照共用；不修改数据库）。"""
+    from app.services.progress import progress_info
+    from app.services.sim import metric_names
+
+    env = db.get(TrainingEnv, exp.env_id) if getattr(exp, "env_id", None) else None
+    if env is None or env.owner_id != goal.project.owner_id:
+        return {"state": "no_env", "error": "未绑定运行环境，无法查询远端训练状态"}
+    remote_dir = exp.remote_dir or exp.workspace or ""
+    if not remote_dir:
+        return {"state": "no_dir", "error": "实验远端目录未知"}
+    try:
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+        result = remote_ssh.run(target, remote_exec._build_poll_script([(exp.serial, remote_dir)]), timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "error", "error": f"查询远端训练状态失败：{_error_text(exc)}"}
+    status = remote_exec._parse_poll_output(result.stdout or "")
+    info = status.get(exp.serial)
+    if result.exit_code != 0 or info is None:
+        detail = (result.stderr or result.stdout or "").strip()[:200] or f"退出码 {result.exit_code}"
+        return {"state": "error", "error": f"查询远端训练状态失败：{detail}"}
+    exit_code = info.get("exit")
+    alive = bool(info.get("alive"))
+    if exit_code is not None:
+        state = "exited"
+    elif alive:
+        state = "running"
+    else:
+        state = "not_found" if (exp.remote_started_at is None or (utcnow() - exp.remote_started_at).total_seconds() > 60) else "starting"
+    merged = dict(exp.remote_metrics or {}) if isinstance(exp.remote_metrics, dict) else {}
+    latest = merged.get("latest") if isinstance(merged.get("latest"), dict) else {}
+    points = [p for p in (merged.get("points") or []) if isinstance(p, dict)]
+    names = metric_names(goal)
+    trend: dict = {}
+    for name in names:
+        series = [p for p in points if str(p.get("name") or "") == name]
+        if not series:
+            continue
+        first = series[0].get("value")
+        last = series[-1].get("value")
+        trend[name] = {
+            "count": len(series),
+            "first": first if remote_exec._finite_number(first) else None,
+            "latest": last if remote_exec._finite_number(last) else None,
+            "min": min(float(p["value"]) for p in series if remote_exec._finite_number(p.get("value"))) if any(
+                remote_exec._finite_number(p.get("value")) for p in series
+            ) else None,
+            "max": max(float(p["value"]) for p in series if remote_exec._finite_number(p.get("value"))) if any(
+                remote_exec._finite_number(p.get("value")) for p in series
+            ) else None,
+        }
+    rows = db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id).order_by(Checkpoint.id)).all()
+    evaluated = [
+        {
+            "name": str(r.path or "").rsplit("/", 1)[-1],
+            "epoch": r.epoch,
+            "step": r.step,
+            "loss": r.loss,
+            "metrics": dict(r.metrics or {}) if isinstance(r.metrics, dict) else {},
+            "role": str(r.role or "other"),
+        }
+        for r in rows
+    ]
+    log_lines = []
+    logsize = int(info.get("logsize") or 0)
+    if logsize > 0:
+        try:
+            data = remote_ssh.read_range(target, f"{remote_dir}/train.log", offset=max(0, logsize - 8192), max_bytes=8192)
+            log_lines = (data or b"").decode("utf-8", errors="replace").splitlines()
+        except Exception:  # noqa: BLE001 日志读取失败不阻断状态查询
+            log_lines = []
+    pinfo = progress_info(exp)
+    return {
+        "state": state,
+        "alive": alive,
+        "pid": info.get("pid"),
+        "exit_code": int(exit_code) if exit_code is not None else None,
+        "progress_label": str(pinfo.get("label") or ""),
+        "progress_percent": pinfo.get("percent"),
+        "latest": latest,
+        "trend": trend,
+        "metrics_file": bool(info.get("metrics")),
+        "eval_script": bool(info.get("eval")),
+        "checkpoints_evaluated": evaluated,
+        "log_tail": log_lines,
+        "cancelled": bool(
+            (exp.remote_status == "cancelled")
+        ),
+        "remote_status": str(exp.remote_status or ""),
+    }
+
+
+def _executor_training_status_tool(db: Session, goal: Goal, exp: Experiment, settings=None, *,
+                                   log_lines: int = 30) -> tuple[bool, str, str]:
+    st = _supervision_status(db, exp, goal, settings)
+    if st.get("error"):
+        return False, str(st["error"]), ""
+    tail = list(st.get("log_tail") or [])
+    limit = max(1, min(100, int(log_lines or 30)))
+    st["log_tail"] = tail[-limit:]
+    note = (
+        f"训练状态：{st['state']}，退出码 {st['exit_code'] if st['exit_code'] is not None else '未退出'}，"
+        f"进度 {st['progress_label']}，已评估 checkpoint {len(st['checkpoints_evaluated'])} 个"
+    )
+    return True, note, json.dumps(st, ensure_ascii=False, default=str)
+
+
+def _executor_list_checkpoints_tool(db: Session, goal: Goal, exp: Experiment, settings=None) -> tuple[bool, str, str]:
+    env = db.get(TrainingEnv, exp.env_id) if getattr(exp, "env_id", None) else None
+    if env is None or env.owner_id != goal.project.owner_id:
+        return False, "未绑定运行环境，无法列出 checkpoint", ""
+    remote_dir = exp.remote_dir or exp.workspace or ""
+    if not remote_dir:
+        return False, "实验远端目录未知，无法列出 checkpoint", ""
+    try:
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"读取运行环境凭据失败：{_error_text(exc)}", ""
+    files = remote_exec._list_checkpoints(target, remote_dir)
+    meta = remote_exec._training_checkpoint_meta(target, remote_dir)
+    rows = db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all()
+    evaluated = {str(r.path or "").rsplit("/", 1)[-1]: r for r in rows}
+    items = []
+    for name, size in files:
+        info = meta.get(name) if isinstance(meta.get(name), dict) else {}
+        ev = evaluated.get(name)
+        items.append({
+            "name": name,
+            "size_mb": round(size / (1024 * 1024), 3),
+            "epoch": (ev.epoch if ev is not None and ev.epoch is not None else info.get("epoch")),
+            "step": (ev.step if ev is not None and ev.step is not None else info.get("step")),
+            "loss": (ev.loss if ev is not None and ev.loss is not None else info.get("loss")),
+            "evaluated": ev is not None,
+            "metrics": (dict(ev.metrics or {}) if ev is not None and isinstance(ev.metrics, dict) else {}),
+        })
+    note = f"共 {len(items)} 个 checkpoint（已评估 {sum(1 for x in items if x['evaluated'])} 个）"
+    return True, note, json.dumps({"checkpoints": items, "eval_script": True}, ensure_ascii=False, default=str)
+
+
+def _executor_run_eval_tool(db: Session, goal: Goal, exp: Experiment, settings, args: dict, *,
+                            supervise_active: bool) -> tuple[bool, str, str]:
+    if not supervise_active:
+        return False, "run_eval 仅在执行者监督模式的训练/评估阶段可用", ""
+    name = str((args or {}).get("checkpoint") or "").strip().rsplit("/", 1)[-1]
+    split = str((args or {}).get("split") or "dev").strip().lower() or "dev"
+    if not name or name in (".", ".."):
+        return False, "checkpoint 不能为空", ""
+    if split not in ("dev", "test"):
+        return False, "split 只能为 dev 或 test", ""
+    env = db.get(TrainingEnv, exp.env_id) if getattr(exp, "env_id", None) else None
+    if env is None or env.owner_id != goal.project.owner_id:
+        return False, "未绑定运行环境，无法评估 checkpoint", ""
+    remote_dir = exp.remote_dir or exp.workspace or ""
+    if not remote_dir:
+        return False, "实验远端目录未知，无法评估 checkpoint", ""
+    try:
+        target = training_env.target_for(env, secret=getattr(settings, "fernet_secret", None))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"读取运行环境凭据失败：{_error_text(exc)}", ""
+    path = remote_dir.rstrip("/") + "/" + name
+    info = remote_ssh.stat(target, path)
+    if not info or info.get("is_dir"):
+        return False, f"训练目录中不存在 checkpoint：{name}", ""
+    if split == "dev":
+        existing = db.scalar(
+            select(Checkpoint).where(Checkpoint.experiment_id == exp.id, Checkpoint.path == path)
+        )
+        if existing is not None:
+            return True, f"{name} 已在 dev 评估过，无需重复评估", json.dumps(
+                {"checkpoint": name, "split": "dev", "cached": True, "epoch": existing.epoch,
+                 "step": existing.step, "loss": existing.loss, "metrics": existing.metrics},
+                ensure_ascii=False, default=str,
+            )
+        metrics, epoch, loss, step, ok = remote_exec._eval_checkpoint(target, env, remote_dir, name)
+        if not ok:
+            return False, f"{name} 的 dev 评估失败（检查 orbit_eval.py 是否存在、checkpoint 是否完整）", ""
+        meta = remote_exec._training_checkpoint_meta(target, remote_dir)
+        meta_info = meta.get(name) if isinstance(meta.get(name), dict) else {}
+        if epoch is None:
+            epoch = meta_info.get("epoch")
+        if step is None:
+            step = meta_info.get("step")
+        if loss is None:
+            loss = meta_info.get("loss")
+        db.add(Checkpoint(
+            firm_id=goal.firm_id, experiment_id=exp.id, path=path,
+            size_mb=round(int(info.get("size") or 0) / (1024 * 1024), 3), protected=False,
+            epoch=epoch, step=step, loss=loss, metrics=metrics, role="other", evaluated_at=utcnow(),
+        ))
+        db.commit()
+        return True, f"{name} 的 dev 评估完成", json.dumps(
+            {"checkpoint": name, "split": "dev", "metrics": metrics, "epoch": epoch, "step": step, "loss": loss},
+            ensure_ascii=False, default=str,
+        )
+    # split=test：在项目测试环境镜像目录评估（需 checkpoint 已同步到测试环境）
+    test_env_obj = remote_exec._test_env_of(db, goal.project)
+    if test_env_obj is None or int(test_env_obj.id) == int(env.id):
+        return False, "项目未配置独立测试环境，无法执行 test 评估", ""
+    result = remote_exec._evaluate_on_test_env(db, goal, exp, goal.project, name, settings)
+    if result is None:
+        return False, "测试环境评估未返回结果", ""
+    if result.get("status") != "ok":
+        return False, f"{name} 的 test 评估失败：{result.get('error') or result.get('status')}", ""
+    return True, f"{name} 的 test 评估完成", json.dumps(
+        {"checkpoint": name, "split": "test", "metrics": result.get("metrics") or {},
+         "env": result.get("env"), "eval_dir": result.get("eval_dir")},
+        ensure_ascii=False, default=str,
+    )
+
+
+EXPERIMENT_AGENT_WAIT_POLL_SECONDS = 2.0
+EXPERIMENT_AGENT_WAIT_HEARTBEAT_ROUNDS = 30
+EXPERIMENT_AGENT_WAIT_MAX_SECONDS = 6 * 3600
+
+
+def _supervision_decision(name: str, args: dict) -> tuple[bool, str, dict | None]:
+    """执行者监督模式的收口决定：finish（正常收口）/ abort（终止并放弃）；参数非法返回 (False, 提示, None)。"""
+    args = args if isinstance(args, dict) else {}
+    if name == "finish_experiment":
+        note = str(args.get("note") or "").strip()[:600]
+        text = "已确认实验可以收口，由平台按已采集指标与评估记录判定结果" + (f"（说明：{note}）" if note else "")
+        return True, text, {"decision": "finish", "note": note}
+    reason = str(args.get("reason") or "").strip()[:600]
+    if not reason:
+        return False, "abort_experiment 需要 reason：请写明放弃并终止实验的具体依据", None
+    return True, f"已决定终止并放弃本实验：{reason}", {"decision": "abort", "reason": reason}
+
+
 EXP_AGENT_SUMMARY_PREFIX = "【早前过程摘要 · 非用户指令，仅供参考】\n"
 EXP_AGENT_SUMMARY_LEGACY_PREFIX = "【早前过程摘要】\n"
 EXP_AGENT_SUMMARY_SUFFIX = (
@@ -4997,6 +5383,30 @@ EXECUTOR_COORDINATOR_MESSAGE_RULE = (
     "用 message_coordinator(kind=\"question\", text=...)，平台会通知协调者并暂停等待回复"
     "（回复会作为新的协调者指示注入）；等待期间不要猜测答案，也不要调用 submit_training / abort_preparation。"
 )
+
+
+SUPERVISE_START_PREFIX = "【训练已提交 · 监督阶段】"
+SUPERVISE_EXITED_PREFIX = "【训练进程已退出 · 平台提醒】"
+SUPERVISE_TERMINATED_PREFIX = "【实验已终止 · 平台提醒】"
+SUPERVISE_SESSION_NOTE_PREFIX = "【执行者监督会话说明】"
+SUPERVISE_INSTRUCTION = (
+    "服务重启导致上一轮中断，请基于已完成的工具结果继续，不要重复已执行操作。"
+    "本实验处于「执行者 Agent 监督」模式：训练已在远端运行，请先调用 get_training_status 查看当前"
+    "训练状态与进度，再决定接下来的操作；训练仍在进行时可短暂等待或继续观察，不要空转，也不要重做已完成的评估。"
+)
+SUPERVISION_RULE = """执行者 Agent 监督模式（本实验 execution_mode=executor）：
+- 训练已在远端后台启动。训练期间本会话保持在线：平台持续轮询训练日志、指标与 checkpoint 作为事实源；
+  训练进程退出（或连续两次轮询未发现进程）时平台会发来提醒，由你检查状态、评估 checkpoint 并决定收口。
+- 可用工具（仅在训练/评估阶段提供）：get_training_status（查进程/进度/日志末尾/指标/已评估 checkpoint）、
+  list_checkpoints（列 checkpoint 与已评估指标）、run_eval(checkpoint, split=dev|test)（对指定 checkpoint 评估）、
+  finish_experiment（收口，按平台已采集指标与评估记录判定结果并通知协调者）、abort_experiment（明确异常时终止并放弃）。
+- 训练进行中：可以调用 get_training_status 查看状态；健康训练无需频繁查询，也不要长时间阻塞或空转。
+  若出现明确异常（反复崩溃、报错无法继续、明显发散）才考虑 abort_experiment 并写明依据；
+  收到「训练进程已退出」提醒后：先用 get_training_status 看退出码与指标；有 checkpoint 时按需评估最相关的
+  1~3 个（dev；需要测试集评估且已同步到测试环境时可 split=test），再 finish_experiment 收口；训练失败时也可直接
+  finish_experiment 说明失败原因；实验已终止则不要再提交/收口。
+- 不要修改训练代码或重新创建 run.sh 来「重跑」；重启训练不属于本阶段。不要修改训练工程、测试集与指标脚本。
+- 协调者/用户仍可给你发消息（平台纠偏），请核对当前状态后处理。"""
 
 
 def _queued_message_content(text: str, sender: str = "user") -> str:
@@ -5504,7 +5914,11 @@ def experiment_workspace_agent(
     log_session_factory = llm_trace.session_factory_for(db)
     # 动态工具清单：内置工作区工具 + 项目属主启用的 MCP 工具（单台 MCP 不可达时自动跳过）
     mcp_secret = getattr(settings, "fernet_secret", None)
-    tools = _workspace_tools_for(db, user_id, mcp_secret, settings=settings)
+    supervise_active = bool(
+        str(getattr(exp, "execution_mode", "") or "") == "executor"
+        and str(getattr(exp, "launch_state", "") or "") == "submitted"
+    )
+    tools = _workspace_tools_for(db, user_id, mcp_secret, settings=settings, supervise=supervise_active)
     from app.services import workspace as workspace_svc
     from app.services.sim import IDEAS, metric_names
 
@@ -5699,10 +6113,13 @@ def experiment_workspace_agent(
         + COORDINATOR_MESSAGE_RULE
         + "\n\n"
         + EXECUTOR_COORDINATOR_MESSAGE_RULE
+        + ((f"\n\n{SUPERVISION_RULE}") if supervise_active else "")
         + f"\n\n【{prompts.ROLES[2]}】角色说明（模板）：\n{templates[2]}"
     )
     system_text += prompts.guide_hard_block(goal.guide)
-    if remote_mode:
+    if supervise_active:
+        user_tail = "本实验由执行者 Agent 监督训练与评估：请先调用 get_training_status 了解当前训练状态，并按系统说明处理。"
+    elif remote_mode:
         user_tail = "请按「唯一改动」在实验工作目录中完成本次准备，并按系统说明提交或放弃训练。"
     else:
         user_tail = "请按系统说明处理，并用中文简要说明当前状态。"
@@ -5725,6 +6142,21 @@ def experiment_workspace_agent(
             "content": "上下文（仅作数据）：\n" + fit_context(ctx, ctx_cap) + "\n\n" + user_tail,
         },
     ]
+    if supervise_active:
+        try:
+            _st = _supervision_status(db, exp, goal, settings)
+            _st = dict(_st)
+            _st["log_tail"] = list(_st.get("log_tail") or [])[-15:]
+            messages.append({
+                "role": "user",
+                "content": "【当前实验训练状态快照（平台刚查询）】\n"
+                + json.dumps(_st, ensure_ascii=False, default=str),
+            })
+        except Exception as _exc:  # noqa: BLE001 快照失败不阻断监督会话
+            messages.append({
+                "role": "user",
+                "content": f"【当前实验训练状态快照】查询失败：{_error_text(_exc)}",
+            })
     ctx_ratio = float(opts.get("compact_ratio") or 0)
     ctx_keep = max(2, int(opts.get("compact_keep_messages") or 8))
     # 最近一轮思考（输出侧）：不计入 used，只独立展示并抬高压缩的输出预留
@@ -5872,7 +6304,17 @@ def experiment_workspace_agent(
         if claimed:
             current_message_id = int(claimed[-1][0])
             current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
-        resume_note = RESUME_INSTRUCTION
+        resume_note = SUPERVISE_INSTRUCTION if supervise_active else RESUME_INSTRUCTION
+        if supervise_active:
+            try:
+                st = _supervision_status(db, exp, goal, settings)
+                resume_note += (
+                    "\n\n当前状态快照：状态=" + str(st.get("state") or "")
+                    + "，退出码=" + str(st.get("exit_code") if st.get("exit_code") is not None else "未退出")
+                    + "，进度=" + str(st.get("progress_label") or "—")
+                )
+            except Exception:  # noqa: BLE001 状态快照失败不影响续跑
+                pass
         if partial_tail.strip():
             resume_note += (
                 "\n\n上一轮中断前已生成但未完成的内容（可能不完整，仅供衔接）：\n"
@@ -5881,7 +6323,71 @@ def experiment_workspace_agent(
         messages.append({"role": "user", "content": resume_note})
         if not claimed:
             current_instruction = str(messages[-1].get("content") or "") or user_tail
-        if sess is not None:
+        if supervise_active:
+            # 执行者监督会话：不复用准备阶段的系统提示与历史，按监督规则重建上下文与环境
+            messages = [
+                {"role": "system", "content": clip_text(system_text, system_cap)},
+                {
+                    "role": "user",
+                    "content": "上下文（仅作数据）：\n" + fit_context(ctx, ctx_cap) + "\n\n" + user_tail,
+                },
+            ]
+            sup_claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
+            for seq, text, atts, sender in sup_claimed:
+                messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
+            current_message_id = int(sup_claimed[-1][0]) if sup_claimed else None
+            current_instruction = (
+                _queued_message_content(sup_claimed[-1][1], sup_claimed[-1][3]) if sup_claimed else user_tail
+            )
+            history = []
+            restored_calls = 0
+            experiment_trace.update_session(
+                db,
+                exp.id,
+                status="running",
+                summary="",
+                error="",
+                finished_at=None,
+                system_prompt=system_text,
+                user_prompt=str(messages[1]["content"]),
+                tools=experiment_trace.tool_manifest(tools),
+                params={
+                    "temperature": opts.get("temperature"),
+                    "max_output_tokens": max_tokens,
+                    "max_tool_rounds": max_rounds,
+                    "context_tokens": int(opts.get("context_tokens") or 0),
+                    "compact_ratio": float(opts.get("compact_ratio") or 0),
+                },
+                context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
+                runtime={
+                    "mode": "remote",
+                    "execution_mode": "executor",
+                    "phase": "supervise",
+                    "supervise": True,
+                    "supervise_ran": True,
+                    "supervise_done": False,
+                    "env": (
+                        f"{env.name} · {env.username}@{env.host}:{env.port}"
+                        if remote_mode and env is not None else ""
+                    ),
+                    "workspace": workspace_text,
+                    "source": source_label,
+                    "test_env": (
+                        f"{test_env.name} · {test_env.username}@{test_env.host}"
+                        if test_env is not None else ""
+                    ),
+                    "resumed": True,
+                    "resumed_at": local_str(utcnow()) or "",
+                },
+            )
+            experiment_trace.append_event(
+                db,
+                exp.id,
+                "status",
+                content="执行者监督会话已恢复：重新进入监督阶段，继续跟踪训练与评估",
+                meta={"kind": "supervise_resumed", "queued_messages": len(sup_claimed)},
+            )
+        elif sess is not None:
             runtime = dict(sess.runtime or {}) if isinstance(sess.runtime, dict) else {}
             runtime.update({
                 "resumed": True,
@@ -5894,21 +6400,22 @@ def experiment_workspace_agent(
                 context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
                 runtime=runtime,
             )
-        experiment_trace.append_event(
-            db,
-            exp.id,
-            "status",
-            content=(
-                f"服务重启后自动续跑：已恢复 {restored_calls} 个已完成的工具调用、{len(history)} 条历史消息，"
-                "基于已有结果继续，不会重复执行已执行操作"
-            ),
-            meta={
-                "kind": "resume",
-                "restored_calls": restored_calls,
-                "restored_messages": len(history),
-                "queued_messages": len(claimed),
-            },
-        )
+        if not supervise_active:
+            experiment_trace.append_event(
+                db,
+                exp.id,
+                "status",
+                content=(
+                    f"服务重启后自动续跑：已恢复 {restored_calls} 个已完成的工具调用、{len(history)} 条历史消息，"
+                    "基于已有结果继续，不会重复执行已执行操作"
+                ),
+                meta={
+                    "kind": "resume",
+                    "restored_calls": restored_calls,
+                    "restored_messages": len(history),
+                    "queued_messages": len(claimed),
+                },
+            )
     else:
         if replay_from_seq is not None:
             # 编辑重发：不新建用户事件，由该用户事件及之前的 trace 重建历史后重新执行
@@ -5959,6 +6466,11 @@ def experiment_workspace_agent(
             },
             runtime={
                 "mode": "remote" if remote_mode else "unbound",
+                "execution_mode": "executor" if supervise_active else "platform",
+                "phase": "supervise" if supervise_active else "preparing",
+                "supervise": bool(supervise_active),
+                "supervise_ran": bool(supervise_active),
+                "supervise_done": False,
                 "env": (
                     f"{env.name} · {env.username}@{env.host}:{env.port}"
                     if remote_mode and env is not None else ""
@@ -5975,7 +6487,12 @@ def experiment_workspace_agent(
                 db,
                 exp.id,
                 "user",
-                content=f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}",
+                content=(
+                    f"实验 #{exp.serial} · 执行者监督阶段：训练已提交，平台轮询日志/指标/checkpoint，"
+                    "由执行者 Agent 评估并决定收口"
+                    if supervise_active
+                    else f"实验 #{exp.serial} · 方向 {direction or '—'} · 唯一改动 {idea.get('change') or '—'}"
+                ),
                 status="sent",
             ))
             current_instruction = user_tail
@@ -6026,6 +6543,20 @@ def experiment_workspace_agent(
                     meta={"kind": "coordinator_reply_received", "count": len(claimed)},
                 )
                 return
+            if supervise_active:
+                # 监督阶段提问等待期间：训练退出 / 终止等平台事件同样唤醒会话
+                events = experiment_trace.claim_supervise_events(
+                    db, exp.id, ("supervise_start", "supervise_exited", "supervise_terminated"),
+                )
+                if events:
+                    for item in events:
+                        messages.append({"role": "user", "content": _supervise_event_text(item)})
+                    experiment_trace.append_event(
+                        db, exp.id, "status",
+                        content="提问等待期间收到训练状态更新，继续处理",
+                        meta={"kind": "supervise_event", "events": [e.get("kind") for e in events]},
+                    )
+                    return
             if time.time() >= deadline:
                 experiment_trace.append_event(
                     db, exp.id, "status",
@@ -6034,6 +6565,139 @@ def experiment_workspace_agent(
                 )
                 return
             time.sleep(min(1.0, max(0.05, deadline - time.time())))
+
+    def _supervise_stop_info() -> dict | None:
+        """检查实验 / 目标是否已被停止、中断或终止；返回终止信息（None 表示继续）。"""
+        exp_id_now = int(exp.id)
+        with experiment_trace._independent(db) as s:
+            fresh_exp = s.get(Experiment, exp_id_now)
+            goal_id_now = fresh_exp.goal_id if fresh_exp is not None else None
+            fresh_goal = s.get(Goal, goal_id_now) if goal_id_now else None
+            if fresh_exp is None:
+                return {"reason_code": "terminated", "reason_label": "实验记录已不存在"}
+            if fresh_exp.state != "running":
+                note = str(fresh_exp.note or "").strip()[:120]
+                return {
+                    "reason_code": "terminated",
+                    "reason_label": f"实验已结束（{fresh_exp.state}）" + (f"：{note}" if note else ""),
+                    "note": note,
+                }
+            if fresh_goal is not None and fresh_goal.state in ("已终止", "已修订", "已达成", "干预中"):
+                return {
+                    "reason_code": "terminated",
+                    "reason_label": f"目标已{fresh_goal.state}，实验已停止",
+                }
+        return None
+
+    def _check_supervise_stop() -> None:
+        """监督循环的停止检查：用户停止、实验/目标被终止或中断时抛出 ExperimentAgentStopped。"""
+        if experiment_trace.stop_requested(exp.id):
+            raise ExperimentAgentStopped(experiment_trace.stop_info(exp.id))
+        info = _supervise_stop_info()
+        if info is not None:
+            raise ExperimentAgentStopped(info)
+
+    def _supervise_stopped() -> bool:
+        if experiment_trace.stop_requested(exp.id):
+            return True
+        try:
+            return _supervise_stop_info() is not None
+        except Exception:  # noqa: BLE001 状态读取失败按未停止处理
+            return False
+
+    supervise_ended_notified = False
+
+    def _wait_next_event() -> dict | None:
+        """监督阶段等待：轮询排队消息、监督状态事件（训练退出/终止/进入监督）与停止信号。
+
+        返回 None 表示停止；{"kind": "ended"} 表示训练已结束且已提醒过、仍未收口（退出循环交平台兜底）；
+        其他返回 {"kind": "message"|"supervise", ...} 并已把对应内容注入 messages。
+        """
+        nonlocal current_message_id, current_instruction, supervise_ended_notified
+        experiment_trace.set_running_flag(db, exp.id, "supervise_wait", True)
+        try:
+            experiment_trace.append_event(
+                db, exp.id, "status", content="等待训练进展或新消息…",
+                meta={"kind": "supervise_wait", "phase": "training"},
+            )
+            started_wait = time.time()
+            heartbeat = 0
+            try:
+                while True:
+                    if _supervise_stopped():
+                        return None
+                    claimed = _claimed_items(experiment_trace.claim_queued_entries(db, exp.id))
+                    if claimed:
+                        experiment_trace.clear_steer_signal(exp.id)
+                        for seq, text, atts, sender in claimed:
+                            messages.append({"role": "user", "content": _queued_user_content(seq, text, atts, sender)})
+                        current_message_id = int(claimed[-1][0])
+                        current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
+                        _update_ctx()
+                        experiment_trace.append_event(
+                            db, exp.id, "status", content=f"已收到新的消息（{len(claimed)} 条），继续处理",
+                            meta={"kind": "supervise_message", "count": len(claimed)},
+                        )
+                        return {"kind": "message", "count": len(claimed)}
+                    events = experiment_trace.claim_supervise_events(
+                        db, exp.id, ("supervise_start", "supervise_exited", "supervise_terminated"),
+                    )
+                    if events:
+                        supervise_ended_notified = True
+                        for item in events:
+                            text = _supervise_event_text(item)
+                            messages.append({"role": "user", "content": text})
+                            if item.get("kind") == "supervise_start":
+                                experiment_trace.set_phase(db, exp.id, "supervise")
+                        current_instruction = _supervise_event_text(events[-1])
+                        _update_ctx()
+                        experiment_trace.append_event(
+                            db, exp.id, "status",
+                            content="收到训练状态更新：" + "；".join(_SUPERVISE_KIND_LABEL.get(e["kind"], e["kind"]) for e in events),
+                            meta={"kind": "supervise_event", "events": [e.get("kind") for e in events]},
+                        )
+                        return {"kind": "supervise", "events": events}
+                    ended = False
+                    exit_code = None
+                    remote_status = ""
+                    try:
+                        with experiment_trace._independent(db) as s:
+                            fe = s.get(Experiment, int(exp.id))
+                            if fe is not None:
+                                exit_code = getattr(fe, "remote_exit", None)
+                                remote_status = str(getattr(fe, "remote_status", "") or "")
+                                ended = exit_code is not None or remote_status in ("exited", "vanished")
+                    except Exception:  # noqa: BLE001 状态读取失败按未结束处理
+                        ended = False
+                    if ended:
+                        if supervise_ended_notified:
+                            return {"kind": "ended"}
+                        supervise_ended_notified = True
+                        text = (
+                            f"{SUPERVISE_EXITED_PREFIX}\n"
+                            f"训练进程已结束（退出码 {exit_code if exit_code is not None else '未知'}，"
+                            f"状态 {remote_status or 'exited'}）\n\n"
+                            "请调用 get_training_status 查看退出码、指标与日志末尾，"
+                            "按需评估 checkpoint 后调用 finish_experiment 收口。"
+                        )
+                        messages.append({"role": "user", "content": text})
+                        current_instruction = text
+                        _update_ctx()
+                        return {"kind": "supervise", "events": [{"kind": "supervise_exited"}]}
+                    if time.time() - started_wait > EXPERIMENT_AGENT_WAIT_MAX_SECONDS:
+                        _raise_if_stopped()
+                        heartbeat += 1
+                        messages.append({
+                            "role": "user",
+                            "content": "（监督等待已持续较久：请调用 get_training_status 查看训练状态，如无需进一步操作可继续等待。）",
+                        })
+                        current_instruction = str(messages[-1].get("content") or "")
+                        return {"kind": "heartbeat"}
+                    time.sleep(EXPERIMENT_AGENT_WAIT_POLL_SECONDS)
+            finally:
+                experiment_trace.set_running_flag(db, exp.id, "supervise_wait", False)
+        finally:
+            pass
 
     def _compaction_observer(compaction_llm, prompt, folded_lines, prev_summary, state_lines, pending_lines):
         segs = llm_trace.build_experiment_agent_compaction_segments(
@@ -6249,6 +6913,8 @@ def experiment_workspace_agent(
     def _raise_if_stopped() -> None:
         if experiment_trace.stop_requested(exp.id):
             raise ExperimentAgentStopped(experiment_trace.stop_info(exp.id))
+        if supervise_active:
+            _check_supervise_stop()
 
     def _steer_outcome(executed: int, total: int) -> str:
         """插队打断后的收尾：保留已生成的部分文本 / 工具结果（不过期排队消息），返回前端提示文本。"""
@@ -6289,7 +6955,11 @@ def experiment_workspace_agent(
 
     loop_guard = agent_loop_guard.LoopGuard(surface="experiment_workspace_agent")
     try:
-        while max_rounds <= 0 or rounds < max_rounds:
+        while True:
+            if max_rounds > 0 and rounds >= max_rounds and not supervise_active:
+                # 续跑完成后进入监督阶段（之前按准备阶段轮次上限计数）时不再受轮次上限约束
+                error = f"已达到工具调用轮次上限（{max_rounds}）"
+                break
             if remote_mode and remote_scope is None:
                 error = remote_error or "运行环境不可用，无法访问远端工作目录"
                 break
@@ -6452,6 +7122,17 @@ def experiment_workspace_agent(
                     current_instruction = _queued_message_content(claimed[-1][1], claimed[-1][3])
                     _update_ctx()
                     continue
+                if supervise_active:
+                    # 监督阶段模型本轮没有调用工具：保留发言后等待训练进展 / 新消息 / 停止信号再继续
+                    if reply_text:
+                        messages.append({"role": "assistant", "content": reply_text})
+                    current_message_id = None
+                    waited = _wait_next_event()
+                    if waited is None:
+                        raise ExperimentAgentStopped(_supervise_stop_info() or experiment_trace.stop_info(exp.id) or {"reason_label": "实验已停止"})
+                    if waited.get("kind") == "ended":
+                        break
+                    continue
                 summary = reply_text
                 break
             messages.append({
@@ -6470,6 +7151,7 @@ def experiment_workspace_agent(
             executed_calls = 0
             steered_tools = False
             wait_for_coordinator = False
+            wait_training = False
             for i, tc in enumerate(calls):
                 _raise_if_stopped()
                 if experiment_trace.steer_requested(exp.id):
@@ -6523,11 +7205,44 @@ def experiment_workspace_agent(
                     if ok and isinstance(payload, dict) and payload.get("waiting"):
                         wait_for_coordinator = True
                 elif name in ("submit_training", "abort_preparation"):
-                    ok, note, payload = _preparation_decision(name, args)
-                    body = ""
-                    if ok and payload:
-                        decision = dict(payload)
-                        decided = True
+                    if supervise_active:
+                        ok, note, body = False, "监督阶段不能提交训练或放弃「准备」；请用 finish_experiment 收口，或 abort_experiment 终止并放弃本实验", ""
+                    else:
+                        ok, note, payload = _preparation_decision(name, args)
+                        body = ""
+                        if ok and payload:
+                            decision = dict(payload)
+                            decided = True
+                elif name == "get_training_status":
+                    try:
+                        _log_lines = int(args.get("log_lines") or 30)
+                    except Exception:
+                        _log_lines = 30
+                    ok, note, body = _executor_training_status_tool(db, goal, exp, settings, log_lines=_log_lines)
+                elif name == "list_checkpoints":
+                    ok, note, body = _executor_list_checkpoints_tool(db, goal, exp, settings)
+                elif name == "run_eval":
+                    ok, note, body = _executor_run_eval_tool(db, goal, exp, settings, args, supervise_active=supervise_active)
+                elif name in ("finish_experiment", "abort_experiment"):
+                    if not supervise_active:
+                        ok, note, body = False, f"{name} 仅在执行者监督模式的训练/评估阶段可用；准备阶段请用 submit_training 或 abort_preparation", ""
+                    else:
+                        ok, note, payload = _supervision_decision(name, args)
+                        body = ""
+                        if ok and payload:
+                            if name == "finish_experiment":
+                                _exp_check = _supervise_stop_info()
+                                if _exp_check is not None:
+                                    ok, note, body = False, (
+                                        "实验已被终止或中断（" + str(_exp_check.get("reason_label") or "") + "），不能再收口；"
+                                        "请直接总结结束，不要再调用收口工具"
+                                    ), ""
+                                else:
+                                    decision = dict(payload)
+                                    decided = True
+                            else:
+                                decision = dict(payload)
+                                decided = True
                 elif not remote_mode:
                     ok, note, body = False, WORKSPACE_ENV_NOT_CONFIGURED, ""
                 else:
@@ -6579,9 +7294,16 @@ def experiment_workspace_agent(
                 continue
             if decided:
                 break
+            # 监督阶段：本轮调用过工具（查状态 / 评估）且未收口：不立即再请求模型，等待训练进展 / 新消息 / 停止信号
+            if supervise_active:
+                waited = _wait_next_event()
+                if waited is None:
+                    # 停止 / 终止：按停止收尾
+                    raise ExperimentAgentStopped(_supervise_stop_info() or {"reason_label": "实验已停止"})
+                if waited.get("kind") == "ended":
+                    break
+                continue
             _update_ctx()
-        else:
-            error = f"已达到工具调用轮次上限（{max_rounds}）"
     except ExperimentAgentStopped as exc:
         # 用户主动停止（协作式）：尽量保留已生成的正文与工具结果，落 stopped 状态并结束本会话
         stopped = True
@@ -6664,14 +7386,48 @@ def experiment_workspace_agent(
         experiment_trace.append_event(db, exp.id, "status", content=reason, status="error")
         raise
     decision = decision or {}
-    if not stopped and not error and not summary:
-        if decision.get("decision") == "submit":
-            summary = "已确认当前工作区可训练，提交训练。"
-        elif decision.get("decision") == "abort":
-            summary = f"放弃本次准备：{decision.get('reason') or '当前工作区不能训练'}"
-        else:
-            summary = "已按改动完成文件修改。" if files_changed else ""
-    if stopped:
+    keep_open = False
+    if supervise_active:
+        # 监督阶段：finish=平台收口；abort=终止并放弃；被停止时按 stopped 收尾
+        if stopped:
+            stop_reason = str(stopped_info.get("note") or "") or (
+                f"停止执行者监督：{stopped_info.get('reason_label') or '用户主动停止'}"
+            )
+            stopped_info = {**stopped_info, "note": stop_reason[:300]}
+        if not stopped and not error and not summary:
+            if decision.get("decision") == "finish":
+                summary = "监督完成：已确认实验可收口" + (
+                    f"（{decision.get('note')}）" if decision.get("note") else ""
+                )
+            elif decision.get("decision") == "abort":
+                summary = f"监督决定终止并放弃本实验：{decision.get('reason') or '训练异常'}"
+            else:
+                summary = "监督会话结束，未给出收口决定，训练与收口由平台继续兜底"
+    else:
+        # 准备阶段：executor 模式提交训练后会话保持（训练/评估由执行者接管），否则照常结束会话
+        keep_open = bool(
+            (not stopped) and (not error)
+            and str(decision.get("decision") or "") == "submit"
+            and remote_mode
+            and str(getattr(exp, "execution_mode", "") or "") == "executor"
+        )
+        if not stopped and not error and not summary:
+            if decision.get("decision") == "submit":
+                summary = "已确认当前工作区可训练，提交训练。"
+            elif decision.get("decision") == "abort":
+                summary = f"放弃本次准备：{decision.get('reason') or '当前工作区不能训练'}"
+            else:
+                summary = "已按改动完成文件修改。" if files_changed else ""
+    if keep_open:
+        experiment_trace.update_session(
+            db, exp.id, status="running", summary=summary, error="",
+            context=_ctx_payload(_workspace_rough_tokens(messages, tools)),
+        )
+        experiment_trace.append_event(
+            db, exp.id, "status", content="工作区准备完成，已提交训练；会话保持等待训练/评估阶段（平台轮询兜底）",
+            meta={"kind": "supervision_pending"},
+        )
+    elif stopped:
         final_status = "stopped"
         stop_label = str(stopped_info.get("reason_label") or "用户主动停止")
         stop_note = str(stopped_info.get("note") or "")
@@ -6710,6 +7466,13 @@ def experiment_workspace_agent(
         )
     # 会话结束：清除遗留的插队打断标记，避免影响下一次运行
     experiment_trace.clear_steer_signal(exp.id)
+    if not keep_open:
+        experiment_trace.clear_runtime_flags(db, exp.id, "supervise", "supervise_wait")
+        if supervise_active:
+            try:
+                experiment_trace.expire_supervise_events(db, exp.id, reason="监督会话已结束")
+            except Exception:  # noqa: BLE001 事件清理失败不影响收尾
+                log.exception("expire supervise events failed #%s", exp.id)
     latency_ms = int((time.perf_counter() - started) * 1000)
     result: dict | None = None
     decision_out = str(decision.get("decision") or "")
@@ -6722,6 +7485,8 @@ def experiment_workspace_agent(
         result = {
             "serial": exp.serial, "summary": summary, "files": files_changed, "rounds": rounds,
             "decision": decision_out,
+            "keep_open": bool(keep_open),
+            "execution_mode": "executor" if supervise_active else "platform",
             "note": str(decision.get("note") or ""),
             "reason": reason_out,
         }
@@ -6749,6 +7514,117 @@ def experiment_workspace_agent(
         latency_ms=latency_ms,
     )
     return result, run
+
+
+def experiment_supervisor_agent(
+    db: Session,
+    goal: Goal,
+    exp: Experiment,
+    *,
+    settings,
+    transport=None,
+    resume: bool = True,
+) -> tuple[dict | None, AgentRun | None]:
+    """执行者监督会话入口（execution_mode=executor，训练/评估阶段）。
+
+    与准备阶段共用同一会话与事件流：以 ``resume`` 方式重建历史（已完成的工具调用直接注入结果，
+    不重复执行），系统提示词追加监督规则，并在进入循环前标记监督会话已开始（supervise_done 复位，
+    防止重复投递）。返回 (result, run)：
+    - result 带 decision：finish=执行者确认收口（平台收口）、abort=执行者要求终止并放弃（平台 kill 并按失败收口）、
+      空字符串=监督会话结束但未给出收口决定（训练仍在跑则由平台轮询兜底）；
+    - result 为 None 且 run 为 None：Agent 未启用 / 未配置模型（调用方不再重复尝试）。
+    """
+    if not agent_roles_enabled(settings):
+        return None, None
+    if str(getattr(exp, "execution_mode", "") or "") != "executor":
+        return None, None
+    idea = dict(exp.idea) if isinstance(exp.idea, dict) else None
+    # 监督会话已开始：清除「已结束」标记；后续等待循环负责写入 supervise_done / phase=evaluate
+    experiment_trace.set_running_flag(db, exp.id, "supervise", True)
+    experiment_trace.update_session_runtime(db, exp.id, {"supervise_ran": True, "supervise_done": False})
+    experiment_trace.mark_supervising(exp.id)
+    try:
+        return experiment_workspace_agent(
+            db, goal, exp, idea=idea, settings=settings, transport=transport, resume=resume,
+        )
+    finally:
+        experiment_trace.unmark_supervising(exp.id)
+        try:
+            experiment_trace.update_session_runtime(db, exp.id, {"supervise_done": True, "supervise": False})
+        except Exception:  # noqa: BLE001 收尾失败只记日志
+            log.exception("mark supervise_done failed #%s", getattr(exp, "id", None))
+
+
+def supervision_control(db: Session, experiment_id: int, action: str, *, actor: str = "system",
+                         reason: str = "", settings=None) -> dict:
+    """执行者监督会话的平台控制：wake（唤醒/通知监督会话检查训练状态）/ terminate（实验已被平台终止或中断）。
+
+    - wake 写入一条 queued 的 supervise_start / supervise_exited 状态事件（若已有未领取则复用）；
+    - terminate 置位协作式停止信号（stop_requested），监督循环等待/流式/工具轮次间退出；
+    - 若有监督线程在等待（runtime.supervise_wait）且本进程没有活跃监督线程，则再投递一次监督会话
+      （如服务重启前会话处于监督等待）。
+
+    返回 {"delivered": bool, "event_seq": int, "restarted": bool}。
+    """
+    from app.services import executor_supervisor
+
+    exp = db.get(Experiment, int(experiment_id))
+    if exp is None:
+        return {"delivered": False, "event_seq": 0, "restarted": False}
+    goal = db.get(Goal, exp.goal_id)
+    if goal is None:
+        return {"delivered": False, "event_seq": 0, "restarted": False}
+    row = db.scalar(
+        select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == int(experiment_id))
+    )
+    if row is None or str(row.status or "") not in experiment_trace.SESSION_OPEN_STATUSES:
+        return {"delivered": False, "event_seq": 0, "restarted": False}
+    runtime = row.runtime if isinstance(row.runtime, dict) else {}
+    active = executor_supervisor.is_active(int(experiment_id))
+    if action == "terminate":
+        experiment_trace.request_stop(db, int(experiment_id), reason_code="terminated",
+                                      reason_label=(reason or "实验已终止")[:120], note=(reason or "")[:300])
+        if not active and runtime.get("supervise") and not runtime.get("supervise_done"):
+            executor_supervisor.start_supervision(
+                llm_trace.session_factory_for(db), int(experiment_id), settings=settings, resume=True,
+            )
+        return {"delivered": True, "event_seq": 0, "restarted": not active}
+    # wake：训练已提交 / 训练退出 / 训练消失
+    exited = getattr(exp, "remote_exit", None) is not None or str(getattr(exp, "remote_status", "") or "") == "vanished"
+    kind = "supervise_exited" if exited else "supervise_start"
+    meta = {
+        "serial": exp.serial, "remote_dir": exp.remote_dir or "", "exit_code": exp.remote_exit,
+        "remote_status": exp.remote_status,
+    }
+    if exited:
+        content = (
+            f"实验 #{exp.serial} 训练进程已结束（退出码 {exp.remote_exit if exp.remote_exit is not None else '未知'}，"
+            f"状态 {exp.remote_status or 'exited'}）"
+        )
+    else:
+        content = f"实验 #{exp.serial} 训练已提交并开始运行（远端目录 {exp.remote_dir or '—'}）"
+    pending = db.scalars(
+        select(ExperimentAgentEvent).where(
+            ExperimentAgentEvent.experiment_id == int(experiment_id),
+            ExperimentAgentEvent.type == "status",
+        )
+    ).all()
+    event_seq = 0
+    for ev in pending:
+        data = ev.data if isinstance(ev.data, dict) else {}
+        emeta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        if str(emeta.get("kind") or "") in ("supervise_start", "supervise_exited") and str(data.get("status") or "") == "queued":
+            event_seq = int(ev.seq)
+            break
+    if not event_seq:
+        event_seq = experiment_trace.post_supervise_event(db, int(experiment_id), kind, content, meta)
+    restarted = False
+    if not active and runtime.get("supervise") and not runtime.get("supervise_done"):
+        # 监督线程不在本进程（如刚重启）：按续跑重新投递
+        restarted = executor_supervisor.start_supervision(
+            llm_trace.session_factory_for(db), int(experiment_id), settings=settings, resume=True,
+        )
+    return {"delivered": True, "event_seq": int(event_seq), "restarted": restarted}
 
 
 # ---------- 4) 执行者 Agent：完成后的回报与经验 ----------

@@ -39,6 +39,9 @@ COORDINATOR_MESSAGE_LIMIT = 5
 COORDINATOR_SENDER = "coordinator"
 EXECUTOR_REPORT_PREFIX = "【执行者 Agent 回执】"
 EXECUTOR_QUESTION_PREFIX = "【执行者 Agent 提问】"
+SUPERVISE_SKIP_EVENT = "supervise_skip"
+_SUPERVISE_LOCK = threading.Lock()
+_SUPERVISING: set[int] = set()
 
 # 进程内续跑占用：同一实验已有续跑在执行时直接跳过（数据库侧另有 running→resuming 条件更新兜底）
 _RESUME_SLOTS: set[int] = set()
@@ -54,6 +57,22 @@ _STOP_LOCK = threading.Lock()
 # 工具轮次之间检查并中止当前轮、立刻带着新消息开新一轮。只存在内存中，不落持久化事件（无需重启续跑语义）。
 _STEER_FLAGS: dict[int, threading.Event] = {}
 _STEER_LOCK = threading.Lock()
+
+
+def mark_supervising(experiment_id: int) -> None:
+    """登记本进程内正在运行执行者监督循环的实验（停止 / 中断实验时据此唤醒监督等待）。"""
+    with _SUPERVISE_LOCK:
+        _SUPERVISING.add(int(experiment_id))
+
+
+def unmark_supervising(experiment_id: int) -> None:
+    with _SUPERVISE_LOCK:
+        _SUPERVISING.discard(int(experiment_id))
+
+
+def is_supervising(experiment_id: int) -> bool:
+    with _SUPERVISE_LOCK:
+        return int(experiment_id) in _SUPERVISING
 
 
 def _steer_event(experiment_id: int) -> threading.Event:
@@ -418,6 +437,18 @@ def _resume_verdict(db: Session, row: ExperimentAgentSession) -> tuple[str, str,
         and getattr(exp, "remote_exit", None) is None
     )
     if remote_live or str(getattr(exp, "launch_state", "") or "") == "submitted":
+        if str(getattr(exp, "execution_mode", "") or "") == "executor":
+            if _has_queued_stop_request(db, row.experiment_id):
+                return (
+                    "interrupted",
+                    "stopped",
+                    "服务重启：用户此前已请求停止执行者 Agent，本次执行不再续跑；此前事件已保留",
+                )
+            return (
+                "resume",
+                "resuming",
+                "",
+            )
         return (
             "done",
             "done",
@@ -429,6 +460,12 @@ def _resume_verdict(db: Session, row: ExperimentAgentSession) -> tuple[str, str,
             "done",
             "done",
             "服务重启：Agent 执行已结束；模拟实验由平台继续推进（Agent 改动未生效）",
+        )
+    if str(getattr(exp, "launch_state", "") or "") == "submitted" or getattr(exp, "remote_status", None):
+        return (
+            "done",
+            "done",
+            "服务重启：远端训练已结束，实验由平台继续收口；执行者监督会话已结束",
         )
     if _has_queued_stop_request(db, row.experiment_id):
         return (
@@ -467,6 +504,17 @@ def _finalize_session(
         mark_stop_request_handled(db, row.experiment_id, status="stopped")
     expired = expire_queued_messages(db, row.experiment_id, reason=note[:200])
     expire_compact_requests(db, row.experiment_id, reason=note[:200])
+    try:
+        expire_supervise_events(db, row.experiment_id, reason=note[:200])
+    except Exception:  # noqa: BLE001 清理失败不影响收尾
+        log.exception("expire supervise events failed #%s", row.experiment_id)
+    runtime = dict(row.runtime or {}) if isinstance(row.runtime, dict) else {}
+    if any(k in runtime for k in ("supervise", "supervise_wait")) or str(runtime.get("phase") or "") not in ("", "none"):
+        runtime.pop("supervise", None)
+        runtime.pop("supervise_wait", None)
+        runtime["phase"] = "none"
+        row.runtime = runtime
+        db.commit()
     if expired:
         append_event(
             db,
@@ -577,21 +625,43 @@ def _resume_worker(session_factory, experiment_id: int, settings, transport) -> 
                 )
             except Exception:  # noqa: BLE001 配置读取失败按未就绪处理
                 ready = False
+            submitted_before = str(getattr(exp, "launch_state", "") or "") in ("submitted", "sim")
             if not ready:
-                _finalize_session(
-                    db,
-                    row,
-                    status="interrupted",
-                    note="服务重启：Agent 未启用或未配置模型，续跑已跳过；此前事件已保留，可在实验报告里重派",
-                    kind="resume_skipped",
-                    log_text="服务重启 · 实验 #{serial} 的 Agent 续跑已跳过（未启用模型）",
-                )
-                _abort_preparing_experiment(
-                    session_factory, experiment_id,
-                    "服务重启：Agent 未启用或未配置模型，续跑未能继续，本次实验未提交训练",
-                )
+                if submitted_before:
+                    _finalize_session(
+                        db,
+                        row,
+                        status="done",
+                        note="服务重启：Agent 未启用或未配置模型，执行者监督会话已结束；训练与收口由平台继续跟踪",
+                        kind="startup_done",
+                    )
+                else:
+                    _finalize_session(
+                        db,
+                        row,
+                        status="interrupted",
+                        note="服务重启：Agent 未启用或未配置模型，续跑已跳过；此前事件已保留，可在实验报告里重派",
+                        kind="resume_skipped",
+                        log_text="服务重启 · 实验 #{serial} 的 Agent 续跑已跳过（未启用模型）",
+                    )
+                    _abort_preparing_experiment(
+                        session_factory, experiment_id,
+                        "服务重启：Agent 未启用或未配置模型，续跑未能继续，本次实验未提交训练",
+                    )
                 return
             idea = dict(exp.idea) if isinstance(exp.idea, dict) else None
+            if submitted_before:
+                # 服务重启前训练已提交（执行者监督会话在训练期间保持）：续跑到监督阶段，
+                # 不再走准备阶段的「提交 / 放弃」后续处理；监督结束后的兜底收口由 supervisor 负责
+                from app.services import executor_supervisor
+
+                try:
+                    executor_supervisor.start_supervision(
+                        session_factory, experiment_id, settings=settings, transport=transport, resume=True,
+                    )
+                except Exception:  # noqa: BLE001 监督续跑异常只收尾会话，不按准备失败处理实验
+                    log.exception("experiment agent supervise resume failed #%s", experiment_id)
+                return
             result, run = agent_svc.experiment_workspace_agent(
                 db, goal, exp, idea=idea, settings=settings, transport=transport, resume=True,
             )
@@ -627,11 +697,18 @@ def _resume_worker(session_factory, experiment_id: int, settings, transport) -> 
             if decision == "submit":
                 from app.services import dispatch_jobs
 
-                dispatch_jobs.finish_preparation(
+                ok = dispatch_jobs.finish_preparation(
                     session_factory, experiment_id, idea,
                     note=str(result.get("note") or "").strip()[:600],
                     settings=settings, transport=transport,
                 )
+                if ok and str(getattr(exp, "execution_mode", "") or "") == "executor":
+                    # 续跑提交完成：监督会话保持，交给执行者监督线程接管训练/评估阶段
+                    from app.services import executor_supervisor
+
+                    executor_supervisor.start_supervision(
+                        session_factory, experiment_id, settings=settings, transport=transport, resume=False,
+                    )
                 return
             reason = str(result.get("reason") or "").strip()
             if not reason:
@@ -643,9 +720,17 @@ def _resume_worker(session_factory, experiment_id: int, settings, transport) -> 
     except Exception as exc:  # noqa: BLE001 续跑异常统一收尾，不影响服务启动
         log.exception("experiment agent resume failed #%s", experiment_id)
         _resume_failure(session_factory, experiment_id, str(exc) or "未知错误")
-        _abort_preparing_experiment(
-            session_factory, experiment_id, f"服务重启续跑失败：{(str(exc) or '未知错误')[:200]}"
-        )
+        submitted = False
+        try:
+            with session_factory() as db3:
+                exp3 = db3.get(Experiment, experiment_id)
+                submitted = exp3 is not None and str(getattr(exp3, "launch_state", "") or "") in ("submitted", "sim")
+        except Exception:  # noqa: BLE001
+            submitted = False
+        if not submitted:
+            _abort_preparing_experiment(
+                session_factory, experiment_id, f"服务重启续跑失败：{(str(exc) or '未知错误')[:200]}"
+            )
     finally:
         _release_resume_slot(experiment_id)
 
@@ -687,6 +772,14 @@ def resume_interrupted_sessions(session_factory, *, settings=None, transport=Non
         ).all()
         for row in rows:
             stats["scanned"] += 1
+            try:
+                from app.services import executor_supervisor
+
+                if executor_supervisor.is_active(int(row.experiment_id)):
+                    stats["skipped"] += 1
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
             action, status, note = _resume_verdict(db, row)
             if action == "resume":
                 pending.append(int(row.experiment_id))
@@ -747,7 +840,13 @@ def queue_user_message(
                 if sender != COORDINATOR_SENDER:
                     return None
                 exp = s.get(Experiment, experiment_id)
-                if (
+                supervise_now = (
+                    exp is not None
+                    and str(exp.state or "") == "running"
+                    and str(getattr(exp, "launch_state", "") or "") == "submitted"
+                    and str(getattr(exp, "execution_mode", "") or "") == "executor"
+                )
+                if not supervise_now and (
                     exp is None
                     or str(exp.state or "") != "running"
                     or str(getattr(exp, "launch_state", "") or "") != "preparing"
@@ -853,6 +952,8 @@ def coordinator_message_block_reason(db: Session, experiment_id: int) -> str:
         return ""
     if str(exp.state or "") != "running":
         return f"实验当前状态为 {exp.state}，执行者 Agent 已不在运行"
+    if str(getattr(exp, "launch_state", "") or "") == "submitted" and str(getattr(exp, "execution_mode", "") or "") == "executor":
+        return "执行者 Agent 当前未在运行（监督会话重连中，稍后可再发送）"
     if str(getattr(exp, "launch_state", "") or "") in ("submitted", "sim"):
         return "实验准备阶段已结束（训练已提交或模拟运行中），执行者 Agent 不再接收消息"
     return "执行者 Agent 当前未在运行"
@@ -1179,6 +1280,47 @@ def tool_manifest(tools) -> list[dict]:
             "parameters": params if isinstance(params, dict) else {},
         })
     return out
+
+
+def discard_events_after(db: Session, experiment_id: int, seq: int) -> int:
+    """删除 seq 之后的事件与请求日志，并把该事件恢复为未领取（queued / partial）：用于唤醒消息未能送达时回滚。"""
+
+    def work() -> int:
+        with _independent(db) as s:
+            ev = s.scalar(
+                select(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.seq == int(seq),
+                )
+            )
+            res = s.execute(
+                delete(ExperimentAgentEvent).where(
+                    ExperimentAgentEvent.experiment_id == experiment_id,
+                    ExperimentAgentEvent.seq > int(seq),
+                )
+            )
+            s.execute(
+                delete(LLMRequestLog).where(
+                    LLMRequestLog.scope_type == LLM_SCOPE,
+                    LLMRequestLog.scope_id == experiment_id,
+                    LLMRequestLog.message_id > int(seq),
+                )
+            )
+            removed = int(getattr(res, "rowcount", 0) or 0)
+            if ev is not None:
+                data = dict(ev.data or {}) if isinstance(ev.data, dict) else {}
+                status = str(data.get("status") or "")
+                if status in ("sent", "delivered"):
+                    data["status"] = "queued"
+                    data.pop("delivered_at", None)
+                    ev.data = data
+                elif "partial" in data:
+                    data["partial"] = True
+                    data.pop("partial_meta", None)
+                    ev.data = data
+            s.commit()
+            return removed
+
+    return int(_with_retry(work) or 0)
 
 
 def _event_dto(ev: ExperimentAgentEvent) -> dict:
@@ -1621,6 +1763,176 @@ def _session_open(db: Session, experiment_id: int) -> bool:
         select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
     )
     return row is not None and str(row.status or "") in SESSION_OPEN_STATUSES
+
+
+def set_running_flag(db: Session, experiment_id: int, flag: str, value: bool = True) -> None:
+    """读写 / 清除会话 runtime 中的进程内运行标记（supervise / supervise_wait）。"""
+
+    def work() -> None:
+        with _independent(db) as s:
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None:
+                return
+            runtime = dict(row.runtime or {}) if isinstance(row.runtime, dict) else {}
+            if value:
+                runtime[flag] = True
+            else:
+                runtime.pop(flag, None)
+            row.runtime = runtime
+            s.commit()
+
+    _with_retry(work)
+
+
+def clear_runtime_flags(db: Session, experiment_id: int, *flags: str) -> None:
+    """会话收尾时清除运行标记，并复位执行阶段（phase=none）。"""
+
+    def work() -> None:
+        with _independent(db) as s:
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None:
+                return
+            runtime = dict(row.runtime or {}) if isinstance(row.runtime, dict) else {}
+            changed = False
+            for flag in flags:
+                if flag in runtime:
+                    runtime.pop(flag, None)
+                    changed = True
+            if str(runtime.get("phase") or "") != "none":
+                runtime["phase"] = "none"
+                runtime["phase_update_seq"] = int(row_seq(s, experiment_id) or 0) + 1
+                changed = True
+            if changed:
+                row.runtime = runtime
+                s.commit()
+
+    _with_retry(work)
+
+
+def post_supervise_event(db: Session, experiment_id: int, kind: str, content: str,
+                         meta: dict | None = None, *, status: str = "") -> int:
+    """执行者监督期间由平台写入状态事件（queued），供监督等待循环轮询领取后转换为用户消息。
+
+    kind 取值：supervise_start（训练已提交，进入监督）、
+    supervise_terminated / supervise_exited（训练结束，由监督会话检查状态并决定收口）。
+    """
+    payload: dict = {"content": str(content or ""), "status": "queued", "meta": {"kind": kind, **(meta or {})}}
+    if status:
+        payload["status"] = status
+
+    def work() -> int:
+        with _independent(db) as s:
+            row_seq = _next_seq(s, experiment_id)
+            s.add(
+                ExperimentAgentEvent(
+                    experiment_id=experiment_id,
+                    seq=row_seq,
+                    type="status",
+                    data=payload,
+                    created_at=utcnow(),
+                )
+            )
+            s.commit()
+            return int(row_seq)
+
+    return int(_with_retry(work) or 0)
+
+
+def claim_supervise_events(db: Session, experiment_id: int, kinds: tuple[str, ...]) -> list[dict]:
+    """领取指定类型的 queued 监督状态事件（按 seq 升序置为 delivered），返回 [{seq, kind, content, meta}]。"""
+
+    def work() -> list[dict]:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "status")
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            out: list[dict] = []
+            for r in rows:
+                data = dict(r.data or {}) if isinstance(r.data, dict) else {}
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                kind = str(meta.get("kind") or "")
+                if kind in kinds and str(data.get("status") or "") == "queued":
+                    data["status"] = "delivered"
+                    data["delivered_at"] = local_str(utcnow())
+                    r.data = data
+                    out.append({
+                        "seq": int(r.seq),
+                        "kind": kind,
+                        "content": str(data.get("content") or ""),
+                        "meta": dict(meta),
+                    })
+            if out:
+                s.commit()
+            return out
+
+    return list(_with_retry(work) or [])
+
+
+def expire_supervise_events(db: Session, experiment_id: int, *, reason: str = "") -> int:
+    """把遗留 queued 的监督状态事件标记为 expired（会话收尾时调用）。"""
+
+    def work() -> int:
+        with _independent(db) as s:
+            rows = s.scalars(
+                select(ExperimentAgentEvent)
+                .where(ExperimentAgentEvent.experiment_id == experiment_id, ExperimentAgentEvent.type == "status")
+                .order_by(ExperimentAgentEvent.seq)
+            ).all()
+            count = 0
+            for r in rows:
+                data = dict(r.data or {}) if isinstance(r.data, dict) else {}
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                if str(meta.get("kind") or "") in ("supervise_start", "supervise_terminated", "supervise_exited") \
+                        and str(data.get("status") or "") == "queued":
+                    data["status"] = "expired"
+                    if reason:
+                        data["expire_reason"] = reason[:200]
+                    r.data = data
+                    count += 1
+            if count:
+                s.commit()
+            return count
+
+    return int(_with_retry(work) or 0)
+
+
+def row_seq(s: Session, experiment_id: int) -> int | None:
+    return s.scalar(
+        select(func.max(ExperimentAgentEvent.seq)).where(ExperimentAgentEvent.experiment_id == experiment_id)
+    )
+
+
+def update_session_runtime(db: Session, experiment_id: int, updates: dict, *, phase: str | None = None) -> None:
+    """合并更新会话 runtime 字段；给出 phase 时同步记录 phase_updated_at。"""
+    now_text = local_str(utcnow()) or ""
+
+    def work() -> None:
+        with _independent(db) as s:
+            row = s.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == experiment_id)
+            )
+            if row is None:
+                return
+            runtime = dict(row.runtime or {}) if isinstance(row.runtime, dict) else {}
+            runtime.update(dict(updates or {}))
+            if phase is not None:
+                runtime["phase"] = phase
+                runtime["phase_updated_at"] = now_text
+            row.runtime = runtime
+            s.commit()
+
+    _with_retry(work)
+
+
+def set_phase(db: Session, experiment_id: int, phase: str) -> None:
+    """更新会话 runtime.phase（preparing / training / evaluate / done / none）与阶段更新时间。"""
+    update_session_runtime(db, experiment_id, {}, phase=phase)
 
 
 def _latest_user_seq(db: Session, experiment_id: int, *, before_seq: int | None = None) -> int | None:

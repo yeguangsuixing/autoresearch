@@ -10,7 +10,7 @@ type SlotOption = NonNullable<GoalDetail['slot_options']>[number]
 
 const props = withDefaults(
   defineProps<{
-    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live' | 'gpus_per_experiment' | 'effective_concurrency'>
+    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live' | 'gpus_per_experiment' | 'effective_concurrency'> & { execution_mode?: 'platform' | 'executor' }
     unfreezingSlot?: number | null
     freezingSlot?: number | null
     /** 是否展示并发/槽位步进器（仅所有者且目标处于可调整状态时为 true） */
@@ -28,6 +28,7 @@ const emit = defineEmits<{
   /** 无设备菜单时：{delta:±1}（±1 自动选卡/CPU）；下拉选定设备后：{delta:1, device} */
   (e: 'adjust', delta: number, device?: string): void
   (e: 'change-gpus', value: number): void
+  (e: 'change-execution-mode', value: 'platform' | 'executor'): void
 }>()
 
 /** 目标是否包含任意 GPU 槽位（混合槽位数组如 ["CPU","GPU 0"] 也算）：有 GPU 即按槽位管理并发 */
@@ -42,6 +43,13 @@ const gpusPerOptions = computed(() => {
 function onGpuPerChange(e: Event) {
   const val = Math.floor(Number((e.target as HTMLSelectElement).value) || 1)
   if (val !== gpusPerExperiment.value) emit('change-gpus', val)
+}
+
+/** 执行方式：platform=平台托管（默认）/ executor=执行者 Agent 监督训练与评估（对之后派发的实验生效） */
+const executionMode = computed<'platform' | 'executor'>(() => (props.goal.execution_mode === 'executor' ? 'executor' : 'platform'))
+function onExecutionModeChange(e: Event) {
+  const val = (e.target as HTMLSelectElement).value === 'executor' ? 'executor' : 'platform'
+  if (val !== executionMode.value) emit('change-execution-mode', val)
 }
 
 /** 步进器文案：含 GPU 槽位显示「槽位」，纯 CPU 显示「并发」 */
@@ -119,6 +127,7 @@ const rows = computed(() => {
       <h3>
         实验槽位 · 共 {{ goal.n }} 个
         <template v-if="gpusPerExperiment > 1"> · 每实验 {{ gpusPerExperiment }} GPU · 可并发 {{ effectiveConcurrency }} 组</template>
+        <template v-if="executionMode === 'executor'"> · 执行者 Agent 监督</template>
       </h3>
       <div v-if="canAdjust" class="row slot-stepper-bar" data-testid="slot-stepper">
         <label v-if="hasGpuSlot" class="muted slot-gpu-per" title="修改每实验占用的 GPU 数（存在运行中实验时不可改）">
@@ -130,6 +139,18 @@ const rows = computed(() => {
             @change="onGpuPerChange"
           >
             <option v-for="k in gpusPerOptions" :key="'gp-' + k" :value="k">{{ k }} GPU</option>
+          </select>
+        </label>
+        <label class="muted slot-exec-mode" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">
+          执行
+          <select
+            :value="executionMode"
+            :disabled="busy"
+            data-testid="goal-execution-mode"
+            @change="onExecutionModeChange"
+          >
+            <option value="platform">平台托管</option>
+            <option value="executor">执行者监督</option>
           </select>
         </label>
         <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>

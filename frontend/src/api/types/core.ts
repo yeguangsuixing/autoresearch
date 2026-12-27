@@ -109,6 +109,8 @@ export interface GoalSummary {
   slots: string[] | null
   /** 每实验占用 GPU 数（默认 1） */
   gpus_per_experiment?: number
+  /** 执行方式：platform=平台托管（默认）；executor=执行者 Agent 监督训练与评估 */
+  execution_mode?: 'platform' | 'executor'
   /** 可同时运行的实验组数（K>1 时按槽位 // K） */
   effective_concurrency?: number
   tests: TestItem[]
@@ -286,6 +288,8 @@ export interface GoalDetail {
   slots: string[] | null
   /** 每实验占用 GPU 数（默认 1） */
   gpus_per_experiment?: number
+  /** 执行方式：platform=平台托管（默认）；executor=执行者 Agent 监督训练与评估 */
+  execution_mode?: 'platform' | 'executor'
   /** 可同时运行的实验组数 */
   effective_concurrency?: number
   tests: TestItem[]

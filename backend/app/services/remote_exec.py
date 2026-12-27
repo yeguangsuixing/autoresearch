@@ -1196,52 +1196,16 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
             if exp.remote_finished_at is None:
                 exp.remote_finished_at = now
             exp.remote_status = "exited"
-            if int(exit_code) == 0:
-                if info.get("eval"):
-                    for _ in range(5):
-                        if not _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
-                            break
-                values, missing, tm = _exit_metrics(project, goal, exp)
-                best = _select_best_checkpoint(session, goal, exp, target, remote_dir)
-                best_name = None
-                if best is not None:
-                    best_values, best_missing, best_row = best
-                    best_name = str(best_row.path or "").rsplit("/", 1)[-1] or None
-                    if all(v is not None for v in best_values):
-                        values, missing = [float(v) for v in best_values], []
-                # _select_best_checkpoint 可能 flush 过 checkpoint 候选；进入较慢的测试环境评估前先提交并释放写事务
-                session.commit()
-                test_eval = _evaluate_on_test_env(session, goal, exp, project, best_name, settings)
-                if test_eval is not None:
-                    merged = dict(exp.remote_metrics or {})
-                    merged["test_env"] = test_eval
-                    exp.remote_metrics = merged
-                if not missing:
-                    register_checkpoints(session, goal, exp, target, remote_dir)
-                    finish_experiment(
-                        session, goal, exp, exps, settings=settings, transport=transport,
-                        metrics=values, test_metrics=tm, real=True,
-                    )
-                else:
-                    tail = _last_log_line(exp.remote_log)
-                    note = f"远端训练退出码 0，但缺少指标：{'、'.join(missing)}"
-                    if tail:
-                        note += f"；日志末尾：{tail}"
-                    finish_experiment(
-                        session, goal, exp, exps, settings=settings, transport=transport,
-                        metrics=None, real=True, note=note,
-                    )
+            if _supervision_active(exp):
+                # 执行者监督接管结束阶段：由监督会话检查状态 / 评估 checkpoint 并调用收口；
+                # 监督线程结束/崩溃后本函数会走默认收口兜底
                 changed = True
-            else:
-                tail = _last_log_line(exp.remote_log)
-                note = f"远端训练失败，退出码 {int(exit_code)}"
-                if tail:
-                    note += f"；日志末尾：{tail}"
-                finish_experiment(
-                    session, goal, exp, exps, settings=settings, transport=transport,
-                    metrics=None, real=True, note=note,
-                )
-                changed = True
+                continue
+            finalize_remote_experiment(
+                session, settings, goal, exp, project, env,
+                transport=transport, target=target,
+            )
+            changed = True
             _drop_metrics_rhythm(goal, exp)
             continue
 
@@ -1268,15 +1232,14 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
             # 提交初期尚未生成 orbit.pid 属正常，继续等待
             continue
         if exp.remote_status == "vanished":
-            tail = _last_log_line(exp.remote_log)
-            note = "远端训练进程已消失（无 orbit.exit，连续两次轮询未发现运行中的进程）"
-            if tail:
-                note += f"；日志末尾：{tail}"
             if exp.remote_finished_at is None:
                 exp.remote_finished_at = now
-            finish_experiment(
-                session, goal, exp, exps, settings=settings, transport=transport,
-                metrics=None, real=True, note=note,
+            if _supervision_active(exp):
+                changed = True
+                continue
+            finalize_remote_experiment(
+                session, settings, goal, exp, project, env,
+                transport=transport, vanished=True, target=target,
             )
             _drop_metrics_rhythm(goal, exp)
             changed = True
@@ -1284,6 +1247,109 @@ def poll_goal(session: Session, settings, goal: Goal, exps: list[Experiment], pr
             exp.remote_status = "vanished"
             changed = True
     return changed
+
+
+def _supervision_active(exp: Experiment) -> bool:
+    """执行者监督模式且本进程有活跃监督线程：训练结束阶段交给执行者 Agent，平台不抢先收口。"""
+    if str(getattr(exp, "execution_mode", "") or "") != "executor":
+        return False
+    if exp.id is None:
+        return False
+    try:
+        from app.services import executor_supervisor
+
+        return executor_supervisor.is_active(int(exp.id))
+    except Exception:  # noqa: BLE001 监督模块不可用时退回平台默认收口
+        return False
+
+
+def finalize_remote_experiment(session: Session, settings, goal: Goal, exp: Experiment, project: Project,
+                               env: TrainingEnv | None, *, transport=None, note: str = "",
+                               vanished: bool = False, target=None) -> bool:
+    """收口一个远端已结束（退出或消失）的真实实验：评估 checkpoint、选优、测试集评估并落库。
+
+    平台轮询（poll_goal）与执行者监督（executor_supervisor）共用：调用前应已写入 remote_exit /
+    remote_status / remote_log / remote_metrics；``note`` 为执行者监督补充说明，会拼进实验备注。
+    返回是否已收口（实验不是 running 或缺少退出信息时不处理）。
+    """
+    from app.services.sim import finish_experiment
+
+    if exp.state != "running":
+        return False
+    extra = f"；执行者监督备注：{note[:300]}" if note else ""
+    exps = session.scalars(
+        select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)
+    ).all()
+    remote_dir = exp.remote_dir or ""
+    if vanished:
+        tail = _last_log_line(exp.remote_log)
+        text = "远端训练进程已消失（无 orbit.exit，连续两次轮询未发现运行中的进程）"
+        if tail:
+            text += f"；日志末尾：{tail}"
+        if exp.remote_finished_at is None:
+            exp.remote_finished_at = utcnow()
+        finish_experiment(
+            session, goal, exp, exps, settings=settings, transport=transport,
+            metrics=None, real=True, note=text + extra,
+        )
+        return True
+    exit_code = exp.remote_exit
+    if exit_code is None:
+        return False
+    if target is None and env is not None:
+        try:
+            target = training_env_svc.target_for(env, secret=_secret_of(settings))
+        except Exception as exc:  # noqa: BLE001 凭据不可用时仍可按已有指标收口
+            log.warning("收口远端实验 #%s 时读取运行环境失败：%s", getattr(exp, "serial", None), exc)
+            target = None
+    if int(exit_code) == 0:
+        if target is not None:
+            for _ in range(5):
+                if not _sync_checkpoints(session, goal, exp, target, env, remote_dir, limit=1):
+                    break
+        values, missing, tm = _exit_metrics(project, goal, exp)
+        best = _select_best_checkpoint(session, goal, exp, target, remote_dir) if target is not None else None
+        best_name = None
+        if best is not None:
+            best_values, _best_missing, best_row = best
+            best_name = str(best_row.path or "").rsplit("/", 1)[-1] or None
+            if all(v is not None for v in best_values):
+                values, missing = [float(v) for v in best_values], []
+        # _select_best_checkpoint 可能 flush 过 checkpoint 候选；进入较慢的测试环境评估前先提交并释放写事务
+        session.commit()
+        test_eval = _evaluate_on_test_env(session, goal, exp, project, best_name, settings)
+        if test_eval is not None:
+            merged = dict(exp.remote_metrics or {})
+            merged["test_env"] = test_eval
+            exp.remote_metrics = merged
+        if not missing:
+            if target is not None:
+                register_checkpoints(session, goal, exp, target, remote_dir)
+            finish_experiment(
+                session, goal, exp, exps, settings=settings, transport=transport,
+                metrics=values, test_metrics=tm, real=True,
+            )
+        else:
+            tail = _last_log_line(exp.remote_log)
+            text = f"远端训练退出码 0，但缺少指标：{'、'.join(missing)}"
+            if tail:
+                text += f"；日志末尾：{tail}"
+            finish_experiment(
+                session, goal, exp, exps, settings=settings, transport=transport,
+                metrics=None, real=True, note=text + extra,
+            )
+    else:
+        tail = _last_log_line(exp.remote_log)
+        text = f"远端训练失败，退出码 {int(exit_code)}"
+        if tail:
+            text += f"；日志末尾：{tail}"
+        finish_experiment(
+            session, goal, exp, exps, settings=settings, transport=transport,
+            metrics=None, real=True, note=text + extra,
+        )
+    if extra and exp.state == "completed" and exp.note and extra not in str(exp.note):
+        exp.note = f"{exp.note}{extra}"
+    return True
 
 
 # ---------------------------------------------------------------- 取消 / 终止

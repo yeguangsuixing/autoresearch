@@ -282,6 +282,9 @@ class Goal(Base):
     slots = Column(JSON, nullable=True)  # ["GPU 0", ...]
     # 每个实验占用的 GPU 数（1 表示单卡/现有行为；>1 时需按组原子占用多张不同 GPU）
     gpus_per_experiment = Column(Integer, nullable=True)
+    # 执行方式：platform=平台托管（默认，训练结束后平台轮询自动评估收口）；
+    # executor=执行者 Agent 监督（训练期间会话保持，训练/评估由执行者 Agent 接管，平台保留轮询与兜底收口）
+    execution_mode = Column(String(20), nullable=True)
     tests = Column(JSON, nullable=False, default=list)
     dataset = Column(JSON, nullable=False, default=dict)
     state = Column(String(30), nullable=False, default="待开始")
@@ -370,6 +373,8 @@ class Experiment(Base):
     # 派发中间态：preparing=Agent 正在准备工作区（尚未真正启动）| submitted=远端已提交 | sim=模拟已开始推进
     # None 表示历史数据。服务重启时据此判断实验是「继续」「未启动」还是「无法跟踪」。
     launch_state = Column(String(20), nullable=True)
+    # 派发时快照的执行方式（platform | executor），创建后不受目标后续调整影响
+    execution_mode = Column(String(20), nullable=True)
     # SSH 远端训练（Wave 1 仅占位列，Wave 2 真实执行时写入）
     env_id = Column(Integer, nullable=True)
     remote_dir = Column(String(500), nullable=True)

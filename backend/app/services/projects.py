@@ -290,6 +290,7 @@ def goal_summary(db: Session, goal) -> dict:
         "target": goal.target, "desc": desc(goal), "version": goal.version, "n": goal.n,
         "slots": goal.slots,
         "gpus_per_experiment": goal_gpu_count(goal),
+        "execution_mode": "executor" if str(getattr(goal, "execution_mode", "") or "") == "executor" else "platform",
         "effective_concurrency": goal_effective_concurrency(goal),
         "tests": goal.tests, "live_count": live_count, "hist_count": hist_count,
         "best": goal.best, "top": goal.top, "held": goal.held or [], "from_goal_id": goal.from_goal_id,

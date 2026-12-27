@@ -15,6 +15,14 @@ const TOOL_LABELS: Record<string, string> = {
   send_experiment_message: '给执行者发消息',
   get_experiment_messages: '查看执行者消息记录',
   message_coordinator: '给协调者发消息',
+  // 执行者监督（训练/评估阶段）
+  get_training_status: '查询训练状态',
+  list_checkpoints: '列出 checkpoint',
+  run_eval: '评估 checkpoint',
+  finish_experiment: '收口实验',
+  abort_experiment: '终止并放弃实验',
+  submit_training: '提交训练',
+  abort_preparation: '放弃本次准备',
   // 计划与战略
   read_plan: '读取本目标计划',
   write_plan: '更新研究计划',
@@ -89,6 +97,13 @@ export function toolIcon(name?: string | null): string {
   if (key === 'add_todo' || key === 'list_todos' || key === 'update_todo') return '☑'
   if (key === 'link_experiment') return '🔗'
   if (key === 'conclude_hypothesis') return '⚖'
+  if (key === 'get_training_status') return '⌕'
+  if (key === 'list_checkpoints') return '▤'
+  if (key === 'run_eval') return '✓'
+  if (key === 'finish_experiment') return '⏹'
+  if (key === 'abort_experiment') return '✕'
+  if (key === 'submit_training') return '▶'
+  if (key === 'abort_preparation') return '✕'
   if (key.startsWith('write_') || key.startsWith('update_') || key === 'edit_file') return '✎'
   if (key.startsWith('read_') || key === 'list_goals') return '☰'
   if (key.startsWith('get_') || key === 'search_files') return '⌕'

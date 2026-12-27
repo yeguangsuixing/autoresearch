@@ -269,4 +269,18 @@ describe('GoalSlotPanel', () => {
     expect(editable.emitted('change-gpus')?.[0]).toEqual([2])
   })
 
+
+  it('执行者监督模式：显示监督标记并可切换执行方式（抛出 change-execution-mode）', async () => {
+    const wrapper = render({ execution_mode: 'executor' }, { canAdjust: true })
+    expect(wrapper.text()).toContain('执行者 Agent 监督')
+    const select = wrapper.find('[data-testid="goal-execution-mode"]')
+    expect((select.element as HTMLSelectElement).value).toBe('executor')
+    await select.setValue('platform')
+    expect(wrapper.emitted('change-execution-mode')?.[0]).toEqual(['platform'])
+    // 未变化不改动
+    const platform = render({ execution_mode: 'platform' }, { canAdjust: true })
+    expect(platform.text()).not.toContain('执行者 Agent 监督')
+    await platform.find('[data-testid="goal-execution-mode"]').setValue('platform')
+    expect(platform.emitted('change-execution-mode')).toBeUndefined()
+  })
 })

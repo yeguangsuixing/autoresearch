@@ -129,6 +129,16 @@
             </span>
           </label>
           <label class="res-field">
+            <span class="res-label">执行方式</span>
+            <span class="res-control" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者 Agent 检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">
+              <select v-model="executionMode" class="res-input" data-testid="target-execution-mode">
+                <option value="platform">平台托管（默认）</option>
+                <option value="executor">执行者 Agent 监督训练/评估</option>
+              </select>
+              <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
+            </span>
+          </label>
+          <label class="res-field">
             <span class="res-label">每方向重复次数</span>
             <span class="res-control" title="同一改动连续跑 N 次，结论按组内中位数判定；1 表示与旧行为一致">
               <select v-model.number="repeats" class="res-input" data-testid="target-repeats">
@@ -208,6 +218,7 @@ interface PreviousGoal {
   n: number
   concurrency?: number | null
   conditions?: GoalCondition[]
+  execution_mode?: string | null
 }
 /** 一条目标要求：`overall:{metricIndex}` 或 `${metricKey}|${scope}` */
 interface ReqDraft {
@@ -229,6 +240,7 @@ const selectedTests = ref<string[]>([])
 const cpuSlots = ref(0)
 const repeats = ref(1)
 const gpusPerExperiment = ref(1)
+const executionMode = ref<'platform' | 'executor'>('platform')
 const gpuUse = reactive<Record<number, boolean>>({})
 const gpuLimit = reactive<Record<number, number>>({})
 const saving = ref(false)
@@ -574,6 +586,7 @@ function initResource(prev: PreviousGoal | null | undefined) {
   }
   repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
   gpusPerExperiment.value = prev ? Math.max(1, Math.min(16, Math.floor(Number((prev as any).gpus_per_experiment ?? 1) || 1))) : 1
+  executionMode.value = prev && (prev as any).execution_mode === 'executor' ? 'executor' : 'platform'
   const prevSlots = prev && Array.isArray(prev.slots) && prev.slots.length ? prev.slots : null
   if (prevSlots) {
     // 混合槽位回填：CPU 槽位数 = "CPU" 出现次数；每张 GPU 槽位数 = "GPU <n>" 出现次数
@@ -722,6 +735,7 @@ async function submit() {
 
   const ssh = isSsh.value
   const payload: any = { name: name.value, target, tests, repeats: Math.max(1, Math.min(5, Number(repeats.value) || 1)) }
+  payload.execution_mode = executionMode.value === 'executor' ? 'executor' : 'platform'
   if (condPayload.length) payload.conditions = condPayload
   let gpusPer = 1
   if (canUseGpu.value) {

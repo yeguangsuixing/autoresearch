@@ -112,8 +112,21 @@ def _clear_stop_fallback(goal: Goal) -> None:
     goal.stop_fallback_state = None
 
 
+def _notify_executor_supervision(db: Session, exp: Experiment, settings=None) -> None:
+    """停止 / 中断实验前通知执行者监督会话（协作式退出，不等远端 kill 完成）。"""
+    if str(getattr(exp, "execution_mode", "") or "") != "executor" or exp.id is None:
+        return
+    try:
+        from app.services import agent as agent_svc
+
+        agent_svc.supervision_control(db, exp.id, "terminate", reason="实验被停止或终止", settings=settings)
+    except Exception:  # noqa: BLE001 通知监督会话失败不影响停止流程
+        log.exception("notify executor supervision stop %s failed", getattr(exp, "id", None))
+
+
 def _kill_remote_experiment(db: Session, goal: Goal, exp: Experiment, settings=None) -> None:
     """终止 / 中断远端真实实验时，尽力 kill 远端进程组（模拟实验无操作，不抛异常）。"""
+    _notify_executor_supervision(db, exp, settings)
     if not getattr(exp, "env_id", None) and not getattr(exp, "remote_dir", None):
         return
     from app.models import TrainingEnv
@@ -335,10 +348,18 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
         raise HTTPException(status_code=422, detail="重复次数必须是整数")
     if repeats < 1 or repeats > 5:
         raise HTTPException(status_code=422, detail="重复次数需在 1–5 之间")
+    raw_mode = payload.get("execution_mode")
+    if raw_mode is None or raw_mode == "":
+        raw_mode = getattr(previous, "execution_mode", None) if previous is not None else None
+    mode_value = str(raw_mode or "").strip().lower()
+    if mode_value not in ("", "platform", "executor"):
+        raise HTTPException(status_code=422, detail="执行方式只支持 platform（平台托管）或 executor（执行者 Agent 监督）")
+    execution_mode = "executor" if mode_value == "executor" else "platform"
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id, repeats=repeats,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
         gpus_per_experiment=gpus_per_experiment,
+        execution_mode=execution_mode,
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
@@ -354,7 +375,8 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     _log(goal, "创建目标（待开始）")
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
                     detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions,
-                "slots": slots, "gpus_per_experiment": gpus_per_experiment, "from": from_goal_id}))
+                "slots": slots, "gpus_per_experiment": gpus_per_experiment,
+                "execution_mode": execution_mode, "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
@@ -1211,6 +1233,46 @@ def set_gpus_per_experiment(db: Session, user: User, goal_id: int, raw_value) ->
     return goal
 
 
+def set_execution_mode(db: Session, user: User, goal_id: int, raw_value) -> Goal:
+    """修改目标「执行方式」：platform=平台托管，executor=执行者 Agent 监督（对之后派发的实验生效）。"""
+    db.expire_all()
+    goal = get_owned_goal(db, user, goal_id)
+    _ensure_no_pending(goal)
+    if goal.state not in ("待开始", "研究中", "已暂停"):
+        raise _transition_error(goal, "修改执行方式")
+    value = str(raw_value or "").strip().lower()
+    if value not in ("platform", "executor"):
+        raise HTTPException(status_code=422, detail="执行方式只支持 platform（平台托管）或 executor（执行者 Agent 监督）")
+    old = "executor" if str(getattr(goal, "execution_mode", "") or "") == "executor" else "platform"
+    if value == old:
+        return goal
+    label = {"platform": "平台托管", "executor": "执行者 Agent 监督"}
+    goal.execution_mode = value
+    _log(goal, f"调整执行方式 {label[old]} → {label[value]}（对之后派发的实验生效）")
+    db.add(CoordinatorNotice(
+        goal_id=goal.id,
+        firm_id=goal.firm_id,
+        state="排队中" if goal.state == "研究中" else "仅记录",
+        text=(
+            f"【执行方式调整】所有者将实验执行方式调整为「{label[value]}」；"
+            + (
+                "后续实验在训练期间执行者会话保持在线，训练结束后由执行者 Agent 检查状态、"
+                "评估 checkpoint 并决定收口（平台继续轮询指标/日志并保留兜底收口）。"
+                if value == "executor"
+                else "后续实验由平台轮询并在训练结束后自动评估收口。"
+            )
+        ),
+    ))
+    db.add(AuditLog(
+        firm_id=goal.firm_id, user_id=user.id, action="goal.execution_mode",
+        detail={"goal_id": goal.id, "old": old, "new": value},
+    ))
+    db.commit()
+    db.refresh(goal)
+    _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal
+
+
 def intervene(db: Session, user: User, goal_id: int, payload: dict, *, settings=None, transport=None, runtime=None) -> Goal:
     """人工干预：指导 / 停止实验同步生效；释放冻结槽位（resume）在后台执行并显示「恢复中」。"""
     goal = get_owned_goal(db, user, goal_id)
@@ -1581,6 +1643,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "conditions": conditions, "condition_results": condition_results, "best_test_metrics": tm_top,
         "state": state, "n": goal.n, "slots": goal.slots,
         "gpus_per_experiment": goal_gpu_count(goal),
+        "execution_mode": "executor" if str(getattr(goal, "execution_mode", "") or "") == "executor" else "platform",
         "effective_concurrency": goal_effective_concurrency(goal),
         "tests": goal.tests,
         "repeats": int(goal.repeats or 1),

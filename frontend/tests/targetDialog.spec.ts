@@ -805,4 +805,40 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     ])
     expect(payload.tests.map((t: TestItem) => t[0])).toEqual(['唤醒测试集A', '唤醒测试集B'])
   })
+
+  it('执行方式：默认平台托管，可切换执行者 Agent 监督，修订时回填', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    await wrapper.find('[data-testid="target-name"]').setValue('监督目标')
+    await wrapper.find('[data-testid="req-value-0"]').setValue('95')
+    const select = wrapper.find('[data-testid="target-execution-mode"]')
+    expect((select.element as HTMLSelectElement).value).toBe('platform')
+    await submitForm(wrapper)
+    expect(vi.mocked(api.post).mock.calls[0][1].execution_mode).toBe('platform')
+
+    vi.mocked(api.post).mockClear()
+    const wrapper2 = mountDialog({ project: wakeProject() })
+    await wrapper2.find('[data-testid="target-name"]').setValue('监督目标')
+    await wrapper2.find('[data-testid="req-value-0"]').setValue('95')
+    await wrapper2.find('[data-testid="target-execution-mode"]').setValue('executor')
+    await submitForm(wrapper2)
+    expect(vi.mocked(api.post).mock.calls[0][1].execution_mode).toBe('executor')
+
+    vi.mocked(api.post).mockClear()
+    const prev = {
+      id: 15,
+      name: '旧监督目标',
+      target: [null, null],
+      tests: [WAKE_TESTS[1], WAKE_TESTS[2]],
+      slots: null,
+      n: 2,
+      execution_mode: 'executor',
+      conditions: [
+        { id: 'c1', metric: 'wake_rate', metric_label: '唤醒率', scope: 'avg', tests: ['唤醒测试集A', '唤醒测试集B'], op: 'ge', value: 93, unit: '%' },
+      ],
+    }
+    const wrapper3 = mountDialog({ project: wakeProject(), previousGoal: prev })
+    expect((wrapper3.find('[data-testid="target-execution-mode"]').element as HTMLSelectElement).value).toBe('executor')
+    await submitForm(wrapper3)
+    expect(vi.mocked(api.post).mock.calls[0][1].execution_mode).toBe('executor')
+  })
 })

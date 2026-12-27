@@ -665,7 +665,7 @@
         <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
       </section>
       <section>
-        <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.effective_concurrency ?? goal.n }}</span> 并发<template v-if="(goal.gpus_per_experiment ?? 1) > 1"> · 每实验 {{ goal.gpus_per_experiment }} GPU</template></h3>
+        <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.effective_concurrency ?? goal.n }}</span> 并发<template v-if="(goal.gpus_per_experiment ?? 1) > 1"> · 每实验 {{ goal.gpus_per_experiment }} GPU</template><template v-if="goal.execution_mode === 'executor'"> · 执行方式：执行者 Agent 监督</template></h3>
         <p class="muted" style="margin: 2px 0 4px; font-size: 12px">最近一次派发决定</p>
         <p style="margin: 4px 0" data-testid="coordinator-latest-log">{{ goal.log[0] || '尚未派发任务' }}</p>
         <small class="muted" style="display: block; margin-top: 6px">每次实验结束立即总结、写入知识库并补位派发；点击图谱节点查看完整实验报告。</small>
@@ -895,6 +895,7 @@
         @freeze="onFreezeSlot"
         @adjust="changeConcurrency"
         @change-gpus="changeGpusPerExperiment"
+        @change-execution-mode="changeExecutionMode"
       />
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
@@ -3145,6 +3146,22 @@ async function startResearch() {
     } else {
       error.value = msg
     }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function changeExecutionMode(value: 'platform' | 'executor') {
+  if (!goal.value || busy.value) return
+  busy.value = true
+  try {
+    goal.value = await api.put<GoalDetail>(`/goals/${goal.value.id}/execution-mode`, {
+      execution_mode: value,
+    })
+    await loadGraph()
+    ElMessage.success(`执行方式已调整为「${value === 'executor' ? '执行者监督' : '平台托管'}」`)
+  } catch (e) {
+    error.value = errText(e)
   } finally {
     busy.value = false
   }

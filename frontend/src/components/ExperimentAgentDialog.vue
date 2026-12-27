@@ -10,6 +10,7 @@
       <div class="exp-agent-head">
         <div class="row exp-agent-meta">
           <span :class="statusTagClass" data-testid="exp-agent-status">{{ statusLabel }}</span>
+          <span v-if="superviseRunning && superviseWaiting" class="tag run" data-testid="exp-agent-supervise-wait">等待训练进展</span>
           <span v-if="trace?.model" class="exp-agent-model" data-testid="exp-agent-model">模型 {{ trace.model }}</span>
           <small v-if="startedText" class="muted">开始 {{ startedText }}</small>
           <small v-if="finishedText" class="muted">结束 {{ finishedText }}</small>
@@ -754,9 +755,15 @@ const title = computed(() =>
 
 /* ---------- 状态 / 上下文 ---------- */
 
+const superviseRunning = computed(() => {
+  const t = trace.value
+  return !!t && t.status === 'running' && (t.runtime as any)?.phase === 'supervise'
+})
+const superviseWaiting = computed(() => !!(trace.value?.runtime as any)?.supervise_wait)
+
 const statusLabel = computed(() => {
   const s = trace.value?.status || 'none'
-  if (s === 'running') return '运行中'
+  if (s === 'running') return superviseRunning.value ? '执行者监督中' : '运行中'
   if (s === 'done') return '已完成'
   if (s === 'error') return '失败'
   if (s === 'none') return '无记录'

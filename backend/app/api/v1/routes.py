@@ -332,6 +332,7 @@ class GoalBody(BaseModel):
     slots: list[str] | None = None
     concurrency: int | None = 4
     gpus_per_experiment: int | None = None  # 每实验 GPU 数（默认 1）
+    execution_mode: str | None = None  # platform=平台托管（默认）| executor=执行者 Agent 监督
     repeats: int | None = None  # 同一改动的重复次数（1..5），默认 1
 
 
@@ -353,6 +354,10 @@ class ConcurrencyBody(BaseModel):
 
 class GpusPerExperimentBody(BaseModel):
     gpus_per_experiment: int
+
+
+class ExecutionModeBody(BaseModel):
+    execution_mode: str
 
 
 class RunCommandBody(BaseModel):
@@ -2618,6 +2623,12 @@ def set_gpus_per_experiment(goal_id: int, body: GpusPerExperimentBody, user: Use
     return goal_svc.goal_detail(db, user, goal_id)
 
 
+@router.put("/goals/{goal_id}/execution-mode")
+def set_execution_mode(goal_id: int, body: ExecutionModeBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    goal_svc.set_execution_mode(db, user, goal_id, body.execution_mode)
+    return goal_svc.goal_detail(db, user, goal_id)
+
+
 @router.post("/goals/{goal_id}/interventions")
 def intervention(goal_id: int, body: InterventionBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     goal_svc.intervene(
@@ -3886,6 +3897,7 @@ def overview(scope: str = "all", user: User = Depends(get_current_user), db: Ses
                 "task_type": goal_task_type(g), "task_type_label": task_type_label(goal_task_type(g)),
                 "best": g.best, "top": g.top, "version": g.version, "n": g.n, "slots": g.slots,
                 "gpus_per_experiment": goal_gpu_count(g),
+                "execution_mode": "executor" if str(getattr(g, "execution_mode", "") or "") == "executor" else "platform",
                 "effective_concurrency": goal_effective_concurrency(g),
                 "tests": g.tests, "guide": g.guide or "", "held": g.held or [], "from_goal_id": g.from_goal_id,
                 "owner_id": p.owner_id, "owner_name": p.owner.name if p.owner else "", "mine": p.owner_id == user.id,

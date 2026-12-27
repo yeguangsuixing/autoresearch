@@ -220,6 +220,8 @@ def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *
             db.commit()
 
         _after_submit(session_factory, exp_id, real=real, note=note)
+        if real:
+            _wake_executor_supervision(session_factory, exp_id, settings, transport)
         return True
     except Exception as exc:  # noqa: BLE001 提交阶段任何未预期异常都收口，避免实验卡在 preparing
         log.exception("实验 #%s 提交训练异常", exp_id)
@@ -228,6 +230,27 @@ def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *
         except Exception:  # noqa: BLE001
             log.exception("实验 #%s 准备失败收口也失败", exp_id)
         return False
+
+
+def _wake_executor_supervision(session_factory, experiment_id: int, settings, transport) -> None:
+    """执行者监督模式（execution_mode=executor）：训练提交并开始运行后唤醒执行者监督会话。
+
+    训练期间会话保持：平台写入「训练已提交」状态事件；若监督线程不在本进程（准备阶段由同线程会话保持），
+    由调度 tick 的 executor_supervisor.ensure_supervision 兜底启动监督线程。
+    """
+    try:
+        with session_factory() as db:
+            exp = db.get(Experiment, int(experiment_id))
+            if exp is None or str(getattr(exp, "execution_mode", "") or "") != "executor":
+                return
+            goal = db.get(Goal, exp.goal_id)
+            if goal is None:
+                return
+            from app.services import agent as agent_svc
+
+            agent_svc.supervision_control(db, int(experiment_id), "wake", settings=settings)
+    except Exception:  # noqa: BLE001 唤醒失败由调度 tick 兜底启动监督
+        log.exception("实验 #%s 唤醒执行者监督会话失败", experiment_id)
 
 
 def _prepare(session_factory, experiment_id: int, idea: dict, settings, transport) -> None:

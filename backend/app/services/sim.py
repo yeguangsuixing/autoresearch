@@ -1887,6 +1887,7 @@ def create_experiment_row(session: Session, goal: Goal, project: Project | None 
         tests=json.loads(json.dumps(goal.tests)), prompt_snapshot="", warm=is_warm,
         state="running", t=0, length=(100 if real else length),
         env_id=(real_env.id if real and real_env is not None else None), launch_state="preparing",
+        execution_mode=("executor" if str(getattr(goal, "execution_mode", "") or "") == "executor" else "platform"),
     )
     if repeat_total(goal) > 1:
         if repeat_leader is not None:
@@ -2255,6 +2256,22 @@ def fill_goal(session: Session, goal: Goal, project: Project | None = None, *, s
     return added
 
 
+def _supervision_phase(exp: Experiment) -> str:
+    """执行者监督模式的阶段展示：只有训练中且会话处于监督等待时返回 supervise（其余返回空串）。"""
+    if str(getattr(exp, "execution_mode", "") or "") != "executor":
+        return ""
+    if str(getattr(exp, "launch_state", "") or "") != "submitted":
+        return ""
+    metrics = exp.remote_metrics if isinstance(exp.remote_metrics, dict) else {}
+    if exp.remote_exit is not None or str(exp.remote_status or "") in ("exited", "vanished", "cancelled"):
+        return ""
+    if isinstance(metrics.get("supervision"), dict) and metrics.get("supervision", {}).get("waiting"):
+        return "supervise"
+    if str(metrics.get("phase") or "") == "supervise":
+        return "supervise"
+    return ""
+
+
 def is_unstarted(exp: Experiment) -> bool:
     """实验因服务重启未真正启动（状态中断且备注来自启动对账）。"""
     note = str(exp.note or "")
@@ -2344,6 +2361,33 @@ def reconcile_experiments_on_startup(session: Session, *, settings=None) -> dict
             prev = str(exp.workspace_note or "").strip()
             exp.workspace_note = f"{note}（原记录：{prev}）" if prev else note
             stats["sim_continue"] += 1
+    # 执行者监督模式（executor）：训练进行中且仍处于监督阶段的实验保留运行，由监督会话接管训练/评估
+    for exp in rows:
+        if exp.state != "running":
+            continue
+        if str(getattr(exp, "execution_mode", "") or "") != "executor":
+            continue
+        if str(getattr(exp, "launch_state", "") or "") != "submitted":
+            continue
+        if _has_resumable_agent_session(session, exp):
+            continue
+        from app.models import ExperimentAgentSession as _ExpSession
+
+        row = session.scalar(
+            select(_ExpSession).where(_ExpSession.experiment_id == exp.id)
+        )
+        runtime = (row.runtime if row is not None and isinstance(row.runtime, dict) else {})
+        if str(runtime.get("phase") or "") == "supervise" and not runtime.get("supervise_done"):
+            # 监督会话在重启时未能续跑（例如续跑前进程已退出）：收尾监督会话，由平台轮询兜底
+            if row is not None and str(row.status or "") in ("running", "resuming"):
+                row.status = "done"
+                row.summary = "服务重启：执行者监督未能继续，训练与收口由平台继续跟踪"
+                row.finished_at = utcnow()
+                rt = dict(runtime)
+                rt["supervise_done"] = True
+                rt["phase"] = "none"
+                row.runtime = rt
+            stats["supervise_dropped"] = int(stats.get("supervise_dropped") or 0) + 1
     if any(stats.values()):
         from app.services import ops as ops_svc
 
@@ -2436,6 +2480,18 @@ def tick_goal_remote(session: Session, goal: Goal, env_ids: list[int], *, settin
                 changed = True
         except Exception:  # noqa: BLE001 轮询异常不能打断调度线程
             log.exception("goal %s 远端轮询异常", goal.id)
+    # 执行者监督模式：训练阶段且无活跃监督线程的实验启动监督（提交后唤醒 / 重启后重新投递兜底）
+    try:
+        from app.services import executor_supervisor, llm_trace
+
+        started = executor_supervisor.ensure_supervision(
+            session, goal, exps, session_factory=llm_trace.session_factory_for(session),
+            settings=settings, transport=transport,
+        )
+        if started:
+            changed = True
+    except Exception:  # noqa: BLE001 监督启动失败不影响调度
+        log.exception("goal %s 启动执行者监督失败", goal.id)
     return changed
 
 
@@ -3727,12 +3783,14 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
         "progress_unit": pinfo["unit"], "progress_label": pinfo["label"],
         "stage": stage if live else None, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
+        "supervision_phase": _supervision_phase(exp) if live else "",
         "test_metrics": exp.test_metrics, "condition_results": cond_results,
         "conditions_passed": len([r for r in cond_results if r["satisfied"]]), "conditions_total": len(cond_results),
         "warm": bool(exp.warm) if real else warm(goal, exp, by_serial), "dataset": exp.dataset, "tests": exp.tests,
         "workspace": exp.workspace, "workspace_note": exp.workspace_note,
         "prompt_snapshot": exp.prompt_snapshot, "created_at": local_str(exp.created_at), "finished_at": local_str(exp.finished_at),
         "mode": "real" if real else "sim", "launch_state": exp.launch_state,
+        "execution_mode": "executor" if str(getattr(exp, "execution_mode", "") or "") == "executor" else "platform",
         "remote_status": exp.remote_status, "remote_exit": exp.remote_exit,
         "remote_dir": exp.remote_dir,
     }
