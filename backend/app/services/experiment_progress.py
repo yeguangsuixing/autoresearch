@@ -781,7 +781,7 @@ def progress_dto(db: Session, goal: Goal, exp: Experiment, settings=None) -> dic
         latest_metrics=latest_metrics, test_eval=test_eval, pinfo=pinfo, names=names,
         idea_title=idea_title, idea_change=idea_change, direction=direction,
         remote_metrics=remote_metrics, outcome_label_hint=None, user_events=user_events,
-        status_events=status_events, now=now, fail_key=fail_key,
+        status_events=status_events, now=now, fail_key=fail_key, summary_in_progress=summary_in_progress,
     )
     sequence = _finish_sequence(seq_events, exp=exp, goal=goal, live=live, supervise_active=supervise_active,
                                 training_started=training_started, sim_mode=sim_mode, exit_seen=exit_seen,
@@ -931,7 +931,7 @@ def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, pr
                            supervise_waiting, phase, rounds, tool_calls, compactions, coord_msgs, exec_msgs,
                            prep_decision, checkpoints, report, knowledge, supervision, latest_metrics, test_eval,
                            pinfo, names, idea_title, idea_change, direction, remote_metrics,
-                           outcome_label_hint, user_events, status_events, now, fail_key="") -> list[dict]:
+                           outcome_label_hint, user_events, status_events, now, fail_key="", summary_in_progress=False) -> list[dict]:
     """把实验的真实记录整理为时序图事件（from/to/msg/kind/ts/seq/order）。时间未知的事件用 order 排序。"""
     items: list[dict] = []
 
@@ -1096,6 +1096,10 @@ def _build_sequence_events(*, goal, exp, real, sim_mode, executor_mode, live, pr
             else:
                 add("test", "platform", "test 评估未完成：" + _short(test_eval.get("error") or te_status, 100),
                     test_eval.get("at"), "abort", order=19)
+    if sim_mode and (completed or (live and summary_in_progress)):
+        add("platform", "platform",
+            "生成模拟结果指标：" + (_metrics_text(names, exp.metrics) if isinstance(exp.metrics, list) and exp.metrics else "模拟公式计算结果"),
+            finished or None, "internal", order=16)
     # 失败 / 中断 / 终止相关
     if fail_key == "workspace":
         add("platform", "remote" if real else "platform",
