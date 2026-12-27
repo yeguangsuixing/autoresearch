@@ -9,15 +9,12 @@ there is no fallback to rule/template replies. When ``llm_agents_enabled`` is
 off the role integrations are skipped (offline demo / E2E).
 """
 
-import base64
-import fnmatch
 import importlib
 import ipaddress
 import json
 import logging
 import os
 import re
-import subprocess
 import threading
 import time
 import uuid
@@ -2293,14 +2290,7 @@ def _tool_purpose(args: dict) -> str:
     return str(raw).strip()[:80]
 
 
-# ---------- 本地文件工具（历史兼容 / 单元测试使用） ----------
-# 草稿对话与执行者 Agent 的文件/命令工具一律经平台 SSH 在远端环境执行（见 _draft_remote_tool_for /
-# _dispatch_remote_workspace_tool），执行者 Agent 不再调用这些本地工具，也不访问平台本机文件系统。
-WORKSPACE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
-MAX_FILE_BYTES = 512 * 1024
-MAX_READ_LINES = 200
 MAX_TOOL_OUTPUT = 16000
-MAX_WRITE_BYTES = 256 * 1024
 
 
 def normalize_workspace_root(value: str | None) -> str:
@@ -2315,20 +2305,6 @@ def normalize_workspace_root(value: str | None) -> str:
     if not path.exists() or not path.is_dir():
         raise ValueError("训练工程目录不存在或不是文件夹")
     return str(path)
-
-
-class FileScope:
-    """文件工具可访问的范围：读根目录、写根目录与相对路径基准目录。"""
-
-    def __init__(self, read_roots: list[Path], write_roots: list[Path] | None = None, base: Path | None = None):
-        self.read_roots = [p.resolve() for p in read_roots]
-        self.write_roots = [p.resolve() for p in (write_roots or [])]
-        if base is not None:
-            self.base = base.resolve()
-        elif self.write_roots:
-            self.base = self.write_roots[0]
-        else:
-            self.base = self.read_roots[0] if self.read_roots else None
 
 
 # ---------- 草稿对话：运行环境工具与远端只读文件工具 ----------
@@ -2790,326 +2766,6 @@ def _draft_remote_tool_for(db: Session, draft, settings, name: str, args: dict) 
     if env is None:
         return False, not_configured, ""
     return _draft_remote_tool(env, settings, name, args)
-
-
-def _scope_path(scope: FileScope, rel: str, *, write: bool = False) -> Path:
-    roots = scope.write_roots if write else scope.read_roots
-    rel_text = (rel or "").strip().replace("\\", "/")
-    if not rel_text or rel_text in (".", "./"):
-        if scope.base is not None:
-            return scope.base
-        if roots:
-            return roots[0]
-        raise ValueError("未创建实验工作目录" if write else "未配置训练工程目录")
-    candidate = Path(rel_text)
-    if not candidate.is_absolute():
-        if scope.base is None:
-            raise ValueError(
-                "未创建实验工作目录" if write else "未配置训练工程目录，请使用完整路径或在对话中配置运行环境（configure_training_env）"
-            )
-        candidate = scope.base / candidate
-    try:
-        resolved = candidate.resolve()
-    except Exception as exc:
-        raise ValueError("路径无效") from exc
-    for root in roots:
-        if resolved == root or root in resolved.parents:
-            return resolved
-    if write:
-        for root in scope.read_roots:
-            if resolved == root or root in resolved.parents:
-                raise ValueError("该目录是只读参考（训练工程目录或其他实验工作目录），不能修改；请写入本实验工作目录")
-        raise ValueError("只能修改实验工作目录内的文件")
-    raise ValueError("路径超出允许范围：请使用用户消息中给出的路径，或在对话中配置运行环境（configure_training_env）")
-
-
-def _list_files_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
-    rel = str(args.get("path") or ".")
-    pattern = str(args.get("pattern") or "").strip().lower()
-    try:
-        target = _scope_path(scope, rel)
-    except ValueError as exc:
-        return False, f"列出目录失败：{exc}", ""
-    if not target.exists():
-        return False, f"目录不存在：{rel}", ""
-    if not target.is_dir():
-        return False, f"不是目录：{rel}", ""
-    entries: list[str] = []
-    try:
-        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-        for child in children:
-            if child.name in WORKSPACE_SKIP_DIRS:
-                continue
-            if child.is_dir():
-                entries.append(child.name + "/")
-            else:
-                if pattern and not fnmatch.fnmatch(child.name.lower(), pattern):
-                    continue
-                try:
-                    size = child.stat().st_size
-                except OSError:
-                    size = 0
-                entries.append(f"{child.name} ({size} bytes)")
-            if len(entries) >= 200:
-                entries.append("…（仅显示前 200 项）")
-                break
-    except OSError as exc:
-        return False, f"读取目录失败：{exc}", ""
-    shown = "." if rel in ("", ".", "./") else rel
-    if not entries:
-        return True, f"目录为空：{shown}", "（空目录）"
-    return True, f"列出 {shown}：{len(entries)} 项", "\n".join(entries)
-
-
-def _read_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
-    rel = str(args.get("path") or "").strip()
-    if not rel:
-        return False, "缺少文件路径", ""
-    try:
-        target = _scope_path(scope, rel)
-    except ValueError as exc:
-        return False, f"读取失败：{exc}", ""
-    if not target.exists() or not target.is_file():
-        return False, f"文件不存在：{rel}", ""
-    try:
-        data = target.read_bytes()
-    except OSError as exc:
-        return False, f"读取失败：{exc}", ""
-    if b"\x00" in data[:4096]:
-        return False, f"{rel} 是二进制文件，无法读取", ""
-    truncated = len(data) > MAX_FILE_BYTES
-    lines = data[:MAX_FILE_BYTES].decode("utf-8", errors="replace").splitlines()
-    total = len(lines)
-    try:
-        start = max(1, int(args.get("start_line"))) if args.get("start_line") is not None else 1
-    except Exception:
-        start = 1
-    try:
-        end = int(args.get("end_line")) if args.get("end_line") is not None else start + MAX_READ_LINES - 1
-    except Exception:
-        end = start + MAX_READ_LINES - 1
-    end = max(start, min(total, end, start + MAX_READ_LINES - 1))
-    selected = lines[start - 1:end]
-    body = "\n".join(f"{start + i}: {line}" for i, line in enumerate(selected))
-    if len(body) > MAX_TOOL_OUTPUT:
-        body = body[:MAX_TOOL_OUTPUT] + "\n…（内容过长，已截断）"
-    note = f"读取 {rel} 第 {start}-{end} 行（共 {total} 行" + ("，文件较大仅读取前 512KB" if truncated else "") + "）"
-    return True, note, body or "（空文件）"
-
-
-def _search_files_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
-    query = str(args.get("query") or "").strip()
-    if not query:
-        return False, "缺少搜索关键词", ""
-    rel = str(args.get("path") or ".")
-    pattern = str(args.get("pattern") or "").strip().lower()
-    try:
-        target = _scope_path(scope, rel)
-    except ValueError as exc:
-        return False, f"搜索失败：{exc}", ""
-    if not target.exists():
-        return False, f"路径不存在：{rel}", ""
-    results: list[str] = []
-    scanned = 0
-    needle = query.lower()
-    paths = [target] if target.is_file() else sorted(target.rglob("*"))
-    for path in paths:
-        if not path.is_file():
-            continue
-        if any(part in WORKSPACE_SKIP_DIRS for part in path.parts):
-            continue
-        if pattern and not fnmatch.fnmatch(path.name.lower(), pattern):
-            continue
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                continue
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw[:4096]:
-            continue
-        scanned += 1
-        text = raw.decode("utf-8", errors="replace")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if needle in line.lower():
-                shown = path
-                for root in scope.read_roots:
-                    if path == root or root in path.parents:
-                        try:
-                            shown = path.relative_to(root)
-                            break
-                        except ValueError:
-                            pass
-                results.append(f"{shown}:{lineno}: {line.strip()[:200]}")
-                if len(results) >= 50:
-                    break
-        if len(results) >= 50:
-            break
-    if not results:
-        return True, f"未找到包含「{query}」的内容（扫描 {scanned} 个文件）", ""
-    return True, f"找到 {len(results)} 处匹配（扫描 {scanned} 个文件）", "\n".join(results)
-
-
-def _write_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
-    rel = str(args.get("path") or "").strip()
-    if not rel:
-        return False, "缺少文件路径", ""
-    content = args.get("content")
-    if content is None:
-        return False, "缺少文件内容 content", ""
-    content = str(content)
-    if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
-        return False, f"文件内容过大（上限 {MAX_WRITE_BYTES // 1024} KB）", ""
-    try:
-        target = _scope_path(scope, rel, write=True)
-    except ValueError as exc:
-        return False, f"写入失败：{exc}", ""
-    if target.exists() and target.is_dir():
-        return False, f"目标是目录：{rel}", ""
-    existed = target.exists()
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    except OSError as exc:
-        return False, f"写入失败：{exc}", ""
-    return True, f"{'更新' if existed else '新建'} {rel}（{len(content.splitlines())} 行）", ""
-
-
-def _edit_file_tool(scope: FileScope, args: dict) -> tuple[bool, str, str]:
-    rel = str(args.get("path") or "").strip()
-    old = args.get("old_string")
-    new = args.get("new_string")
-    if not rel:
-        return False, "缺少文件路径", ""
-    if not isinstance(old, str) or not old:
-        return False, "缺少要替换的原文本 old_string", ""
-    if not isinstance(new, str):
-        return False, "缺少替换后的新文本 new_string", ""
-    if old == new:
-        return False, "old_string 与 new_string 相同，无需修改", ""
-    try:
-        target = _scope_path(scope, rel, write=True)
-    except ValueError as exc:
-        return False, f"修改失败：{exc}", ""
-    if not target.exists() or not target.is_file():
-        return False, f"文件不存在：{rel}", ""
-    try:
-        if target.stat().st_size > MAX_FILE_BYTES:
-            return False, f"文件过大（超过 {MAX_FILE_BYTES // 1024} KB），无法用 edit_file 修改，请改用 write_file", ""
-        text = target.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return False, f"读取失败：{exc}", ""
-    count = text.count(old)
-    if count == 0:
-        return False, f"在 {rel} 中未找到要替换的文本（请确认内容与缩进完全一致）", ""
-    replace_all = bool(args.get("replace_all"))
-    if count > 1 and not replace_all:
-        return False, f"在 {rel} 中找到 {count} 处匹配，请提供更长的上下文使其唯一，或设置 replace_all=true", ""
-    updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    try:
-        target.write_text(updated, encoding="utf-8")
-    except OSError as exc:
-        return False, f"写入失败：{exc}", ""
-    return True, f"修改 {rel}：替换 {count if replace_all else 1} 处", ""
-
-
-BASH_DEFAULT_TIMEOUT = 30
-BASH_MAX_TIMEOUT = 120
-
-
-def _decode_bash_output(data: bytes | str | None) -> str:
-    if not data:
-        return ""
-    if isinstance(data, str):
-        return data
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        if os.name == "nt":
-            return data.decode("gbk", errors="replace")
-        return data.decode("utf-8", errors="replace")
-
-
-def _clip_bash_output(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
-    if len(text) <= limit:
-        return text
-    head = limit // 2
-    tail = max(0, limit - head - 40)
-    return text[:head] + "\n…（输出过长，中间已截断）…\n" + (text[-tail:] if tail else "")
-
-
-def _run_bash_tool(scope: FileScope | None, args: dict) -> tuple[bool, str, str]:
-    """在平台后端主机执行 shell 命令：Windows 用 PowerShell，其他系统用 bash。
-
-    限制只写在提示词里（用户要求 Agent 可自由执行）；默认工作目录为当前文件范围基准目录，
-    可显式传 cwd，超时与输出长度有上限。
-    """
-    command = str(args.get("command") or "").strip()
-    if not command:
-        return False, "缺少命令 command", ""
-    timeout = BASH_DEFAULT_TIMEOUT
-    if args.get("timeout_seconds") is not None:
-        try:
-            timeout = int(args["timeout_seconds"])
-        except Exception:
-            timeout = BASH_DEFAULT_TIMEOUT
-    timeout = max(1, min(BASH_MAX_TIMEOUT, timeout))
-    base = scope.base if scope is not None and scope.base is not None else Path.cwd()
-    raw_cwd = str(args.get("cwd") or "").strip()
-    try:
-        cwd = Path(raw_cwd) if raw_cwd else base
-        if not cwd.is_absolute():
-            cwd = base / cwd
-        cwd = cwd.resolve()
-    except Exception as exc:  # noqa: BLE001
-        return False, f"工作目录无效：{exc}", ""
-    if not cwd.is_dir():
-        return False, f"工作目录不存在：{raw_cwd or cwd}", ""
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    if os.name == "nt":
-        wrapped = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "$OutputEncoding = [System.Text.Encoding]::UTF8; " + command
-        )
-        encoded = base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
-        argv = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
-    else:
-        argv = ["/bin/bash", "-lc", command]
-    started = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            argv, cwd=str(cwd), env=env, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = _decode_bash_output(exc.stdout)
-        err = _decode_bash_output(exc.stderr)
-        body = _combine_bash_output(out, err)
-        note = f"命令执行超时（{timeout} 秒），已中止"
-        if body:
-            note += "，已有输出如下"
-        return False, note, _clip_bash_output(body)
-    except OSError as exc:
-        return False, f"命令启动失败：{exc}", ""
-    elapsed = time.perf_counter() - started
-    out = _decode_bash_output(proc.stdout)
-    err = _decode_bash_output(proc.stderr)
-    body = _combine_bash_output(out, err)
-    ok = proc.returncode == 0
-    summary = f"退出码 {proc.returncode}（{elapsed:.1f}s，目录 {cwd}）"
-    if not body.strip():
-        return ok, summary, "（无输出）"
-    return ok, summary, _clip_bash_output(body)
-
-
-def _combine_bash_output(out: str, err: str) -> str:
-    parts: list[str] = []
-    if out.strip():
-        parts.append(out.rstrip())
-    if err.strip():
-        parts.append(("[stderr]\n" if parts else "") + err.rstrip())
-    return "\n".join(parts)
 
 
 def _normalize_question_options(raw) -> list[dict]:
@@ -6070,7 +5726,7 @@ def experiment_workspace_agent(
                     activate_cmd=test_env.activate_cmd,
                 )
     else:
-        # 未绑定运行环境：不读取平台本机 workspace 目录，也不构造本地 FileScope；
+        # 未绑定运行环境：不读取平台本机 workspace 目录，也不构造远端文件范围（RemoteScope）；
         # 所有文件/命令工具统一返回「尚未配置运行环境」提示。
         entries = []
     domain = project.domain

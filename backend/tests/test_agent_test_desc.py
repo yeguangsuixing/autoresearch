@@ -309,18 +309,19 @@ def test_local_file_tool_error_message_no_longer_points_to_agent_settings(
     assert "top-secret" not in tool_contents[0]
 
 
-def test_scope_path_error_messages_do_not_mention_agent_settings(tmp_path):
-    from app.services.agent import FileScope, _scope_path
+def test_remote_scope_path_error_messages_do_not_mention_agent_settings():
+    """远端文件工具的路径越界 / 未配置提示不再指向「Agent 设置」里的本机训练工程目录。"""
+    from app.services import remote_ssh
+    from app.services.remote_tools import RemoteScope, _resolve_path
 
-    root = tmp_path / "root"
-    root.mkdir()
-    outside = tmp_path / "outside.txt"
-    scope = FileScope([root], [], root)
+    target = remote_ssh.RemoteTarget(
+        host="10.0.0.5", port=22, username="trainer", auth_type="password", password="pw",
+    )
+    scope = RemoteScope(target, read_roots=["/data/ref"], base="/data/ref")
     with pytest.raises(ValueError) as ei:
-        _scope_path(scope, str(outside))
+        _resolve_path(scope, "/etc/outside.txt")
     assert "路径超出允许范围" in str(ei.value) and "Agent 设置" not in str(ei.value)
-    assert "configure_training_env" in str(ei.value)
-    empty = FileScope([], [], None)
+    empty = RemoteScope(target)
     with pytest.raises(ValueError) as ei2:
-        _scope_path(empty, "rel/path.txt")
+        _resolve_path(empty, "rel/path.txt")
     assert "未配置训练工程目录" in str(ei2.value) and "Agent 设置" not in str(ei2.value)

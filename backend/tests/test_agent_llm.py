@@ -985,16 +985,14 @@ def test_draft_file_tools_use_remote_ssh_not_local(
     proj.mkdir()
     (proj / "train.py").write_text("LOCAL-SECRET-SHOULD-NOT-BE-READ\n", encoding="utf-8")
     (proj / "config.yaml").write_text("epochs: 10\n", encoding="utf-8")
-    local_calls: list[str] = []
+    from app.services import agent as agent_svc
 
-    def _boom(*args, **kwargs):
-        local_calls.append(repr(args))
-        raise AssertionError("不应读取平台本机文件")
-
-    monkeypatch.setattr("app.services.agent._list_files_tool", _boom)
-    monkeypatch.setattr("app.services.agent._read_file_tool", _boom)
-    monkeypatch.setattr("app.services.agent._search_files_tool", _boom)
-    monkeypatch.setattr("app.services.agent._run_bash_tool", _boom)
+    # 本地文件/命令工具已移除：草稿的文件工具只能经平台 SSH 在远端环境执行
+    for name in (
+        "_list_files_tool", "_read_file_tool", "_search_files_tool",
+        "_write_file_tool", "_edit_file_tool", "_run_bash_tool",
+    ):
+        assert not hasattr(agent_svc, name)
 
     remote_files = {
         "/data/ref-project/train.py": b"def main():\n    print('remote-hello')\n",
@@ -1056,7 +1054,7 @@ def test_draft_file_tools_use_remote_ssh_not_local(
     assert res_u["ok"] is False
     assert "尚未配置运行环境" in res_u["summary"]
     assert "configure_training_env" in res_u["summary"] and "bind_training_env" in res_u["summary"]
-    assert not local_calls and not any(c[0] in ("listdir", "read_file", "run") for c in remote_calls)
+    assert not any(c[0] in ("listdir", "read_file", "run") for c in remote_calls)
 
     # 2) 绑定运行环境后：相对路径经 SSH 在远端参考工程目录执行
     draft = client.post("/api/v1/projects/chat-drafts", headers=h_admin1, json={"kind": "new"}).json()
@@ -1092,7 +1090,6 @@ def test_draft_file_tools_use_remote_ssh_not_local(
     done = events[-1]
     assert done["type"] == "done" and done["draft"]["messages"][-1]["role"] == "assistant"
     assert "main" in done["draft"]["messages"][-1]["content"]
-    assert not local_calls
     remote_kinds = [c[0] for c in remote_calls]
     assert "listdir" in remote_kinds and "read_file" in remote_kinds and "run" in remote_kinds
     assert all(c[1] == "10.0.0.5" for c in remote_calls if len(c) > 1)

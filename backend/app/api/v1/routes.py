@@ -81,15 +81,10 @@ class SessionTitleBody(BaseModel):
 
 
 class StopBody(BaseModel):
-    # 兼容最简 body {"reason": "..."}：reason 未给出时沿用 reason_code / reason_label / note
-    reason: str | None = None
-    reason_code: str | None = None
-    reason_label: str | None = None
-    note: str | None = None
+    """停止请求（协调者 / 草稿 / 模型训练专家 / 执行者 Agent 共用）：可选原因，空 body 也可调用。
 
-
-class SimpleStopBody(BaseModel):
-    """草稿 / 模型训练专家 / 执行者 Agent 的停止请求：可选原因，空 body 也可调用。"""
+    兼容最简 body {"reason": "..."}：reason 未给出时沿用 reason_code / reason_label / note。
+    """
 
     reason: str | None = None
     reason_code: str | None = None
@@ -1629,7 +1624,7 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
 
 @router.post("/projects/chat-drafts/{draft_id}/stop")
 def draft_stop(
-    draft_id: int, request: Request, body: SimpleStopBody | None = None,
+    draft_id: int, request: Request, body: StopBody | None = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     """停止进行中的草稿对话回合（幂等：无进行中回合返回 200 + active=false）。
@@ -2027,7 +2022,7 @@ def director_message_queue(project_id: int, body: MessageBody, user: User = Depe
 
 @router.post("/projects/{project_id}/director-chat/stop")
 def director_chat_stop(
-    project_id: int, request: Request, body: SimpleStopBody | None = None,
+    project_id: int, request: Request, body: StopBody | None = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     """停止进行中的项目级模型训练专家回合（幂等：无进行中回合返回 200 + active=false）。"""
@@ -3067,7 +3062,7 @@ def coordinator_message_queue_cancel(
 
 
 @router.post("/goals/{goal_id}/coordinator/stop")
-def coordinator_stop(goal_id: int, body: StopBody, session_id: int | None = None,
+def coordinator_stop(goal_id: int, body: StopBody | None = None, session_id: int | None = None,
                      user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """停止进行中的协调者回合，并记录原因（供下一轮判断是否需要重新派活）。
 
@@ -3245,7 +3240,7 @@ def coordinator_bypass_message_stream(goal_id: int, thread_id: int, body: Bypass
 
 
 @router.post("/goals/{goal_id}/coordinator/bypass-threads/{thread_id}/stop")
-def coordinator_bypass_thread_stop(goal_id: int, thread_id: int, body: SimpleStopBody | None = None,
+def coordinator_bypass_thread_stop(goal_id: int, thread_id: int, body: StopBody | None = None,
                                    user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services import coordinator_bypass as bypass_svc
 
@@ -3662,7 +3657,7 @@ def steer_experiment_agent_message(
 
 @router.post("/experiments/{exp_id}/agent-stop")
 def stop_experiment_agent(
-    exp_id: int, body: SimpleStopBody | None = None,
+    exp_id: int, body: StopBody | None = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     """请求停止运行中的执行者 Agent（协作式：在当前流式片段 / 工具轮次之间检查取消标记）。

@@ -52,6 +52,11 @@ def test_stop_without_active_turn_reports_inactive(client, h_admin1):
     body = r.json()
     assert body["active"] is False and body["ok"] is True
 
+    # 空 body 也可调用：合并后的 StopBody 全部字段可选，缺省原因回退为「用户主动停止」
+    r = client.post(f"/api/v1/goals/{g['id']}/coordinator/stop", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    assert r.json()["reason_code"] == "other" and r.json()["reason_label"] == "用户主动停止"
+
 
 def test_stop_endpoint_flags_active_turn(client, h_admin1):
     configure_agent(client, h_admin1)

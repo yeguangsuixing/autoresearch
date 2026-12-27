@@ -1,5 +1,4 @@
 import json
-import os
 import threading
 import time
 
@@ -103,30 +102,39 @@ def test_control_operations_return_immediately_with_transition_states(client, h_
 
 
 # ---------- run_bash 工具 ----------
-def test_run_bash_tool_executes_commands(tmp_path):
-    from app.services.agent import DRAFT_TOOLS, WORKSPACE_TOOLS, FileScope, _run_bash_tool
+def test_run_bash_tool_is_registered_and_executes_on_remote(monkeypatch):
+    from app.services import remote_ssh, remote_tools
+    from app.services.agent import DRAFT_TOOLS, WORKSPACE_TOOLS
+    from app.services.remote_tools import RemoteScope
 
     assert any(t["function"]["name"] == "run_bash" for t in DRAFT_TOOLS)
     assert any(t["function"]["name"] == "run_bash" for t in WORKSPACE_TOOLS)
-    scope = FileScope([tmp_path], [], tmp_path)
 
-    ok, summary, body = _run_bash_tool(scope, {"command": "echo hello-orbit"})
+    commands: list[str] = []
+
+    def fake_run(target, command, *, timeout=20.0, max_output=200_000):
+        commands.append(command)
+        return remote_ssh.RemoteResult(0, "hello-orbit\n", "", "")
+
+    monkeypatch.setattr(remote_ssh, "run", fake_run)
+    target = remote_ssh.RemoteTarget(
+        host="10.0.0.5", port=22, username="trainer", auth_type="password",
+        password="pw", cache_key="controls-chat-bash-test",
+    )
+    scope = RemoteScope(
+        target, read_roots=["/data/ref"], write_roots=["/data/work"], base="/data/work",
+    )
+
+    ok, summary, body = remote_tools.run_bash(scope, {"command": "echo hello-orbit"})
     assert ok and "hello-orbit" in body and "退出码 0" in summary
+    assert commands and "cd /data/work || exit 97" in commands[-1] and "echo hello-orbit" in commands[-1]
 
-    ok, summary, body = _run_bash_tool(scope, {"command": "echo probe > probe.txt", "cwd": "."})
-    assert ok and (tmp_path / "probe.txt").is_file()
-
-    ok, summary, body = _run_bash_tool(scope, {"command": "exit 3"})
-    assert not ok and "退出码 3" in summary
-
-    sleep_cmd = "Start-Sleep -Seconds 5" if os.name == "nt" else "sleep 5"
-    ok, summary, body = _run_bash_tool(scope, {"command": sleep_cmd, "timeout_seconds": 1})
-    assert not ok and "超时" in summary
-
-    ok, summary, body = _run_bash_tool(scope, {"command": "  "})
+    # 缺少命令 / 工作目录越界：在本地直接拒绝，不发起远端调用
+    ok, summary, _ = remote_tools.run_bash(scope, {"command": "  "})
     assert not ok and "缺少命令" in summary
-    ok, summary, body = _run_bash_tool(scope, {"command": "echo x", "cwd": "no-such-dir"})
-    assert not ok and "工作目录不存在" in summary
+    ok, summary, _ = remote_tools.run_bash(scope, {"command": "echo x", "cwd": "/etc"})
+    assert not ok and "工作目录无效" in summary
+    assert len(commands) == 1
 
 
 # ---------- 协调者对话 ----------
