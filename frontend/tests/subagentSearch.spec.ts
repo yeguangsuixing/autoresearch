@@ -3,24 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { Subagent, SubagentEvent, SubagentEventsResult } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportSubagent: vi.fn(),
-  getSubagentLlmRequests: vi.fn(),
-  ApiError: class ApiError extends Error {
-    status: number
-    detail: any
-    constructor(status: number, detail: any) {
-      super(typeof detail === 'string' ? detail : JSON.stringify(detail))
-      this.status = status
-      this.detail = detail
-    }
-  },
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 import { api } from '../src/api/client'
 import SubagentDialog from '../src/components/SubagentDialog.vue'

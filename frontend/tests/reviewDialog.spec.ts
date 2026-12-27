@@ -1,9 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 import { api } from '../src/api/client'
 import ReviewDialog from '../src/components/ReviewDialog.vue'

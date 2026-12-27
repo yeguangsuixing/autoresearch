@@ -4,33 +4,9 @@ import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  interveneGoal: vi.fn(),
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportExperimentAgent: vi.fn(),
-  exportSubagent: vi.fn(),
-  getSubagentLlmRequests: vi.fn(),
-  exportExperimentReport: vi.fn(),
-  cancelExperimentAgentMessage: vi.fn(),
-  requestExperimentAgentCompact: vi.fn(),
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  steerCoordinatorMessage: vi.fn(),
-  compactCoordinator: vi.fn(),
-  compactDirector: vi.fn(),
-  getCoordinatorSummary: vi.fn(),
-  getCoordinatorLlmRequests: vi.fn(),
-  getDirectorSummary: vi.fn(),
-  getDirectorLlmRequests: vi.fn(),
-  getToken: vi.fn(() => ''),
-  setToken: vi.fn(),
-  getGoalHypotheses: vi.fn(),
-  concludeGoalHypothesis: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },
 }))

@@ -2,11 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  createTrainingEnv: vi.fn(),
-  updateTrainingEnv: vi.fn(),
-  testTrainingEnv: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 import { createTrainingEnv, updateTrainingEnv } from '../src/api/client'
 import type { TrainingEnv } from '../src/api/types'

@@ -4,20 +4,9 @@ import { defineComponent, h } from 'vue'
 import EnvironmentsView from '../src/views/EnvironmentsView.vue'
 import type { TrainingEnv } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  listTrainingEnvs: vi.fn(),
-  createTrainingEnv: vi.fn(),
-  updateTrainingEnv: vi.fn(),
-  deleteTrainingEnv: vi.fn(),
-  testTrainingEnv: vi.fn(),
-  getTrainingEnvGpu: vi.fn(),
-  checkEnvOverlay: vi.fn(),
-  installEnvOverlay: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 import {
   createTrainingEnv,

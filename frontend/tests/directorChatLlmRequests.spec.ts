@@ -3,19 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  compactDirector: vi.fn(),
-  getCoordinatorSummary: vi.fn(),
-  getCoordinatorLlmRequests: vi.fn(),
-  getDirectorLlmRequests: vi.fn(),
-  getDirectorSummary: vi.fn(),
-  compactCoordinator: vi.fn(),
-  getToken: vi.fn(() => ''),
-  setToken: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
 import { api, getDirectorLlmRequests, streamRequest } from '../src/api/client'
 import DirectorChatPanel from '../src/components/DirectorChatPanel.vue'

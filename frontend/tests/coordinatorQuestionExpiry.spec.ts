@@ -3,30 +3,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h } from 'vue'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  compactCoordinator: vi.fn(),
-  exportCoordinatorChat: vi.fn(),
-  getCoordinatorLlmRequests: vi.fn(),
-  getCoordinatorSummary: vi.fn(),
-  steerCoordinatorMessage: vi.fn(),
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  uploadChatFile: vi.fn(),
-  resolveUploadBlobUrl: vi.fn(() => Promise.resolve('blob:mock')),
-  releaseUploadBlobUrl: vi.fn(),
-  releaseUploadBlobUrls: vi.fn(),
-  apiErrorDetail: vi.fn((e: any, fallback = '操作失败') => {
-    const detail = e && typeof e === 'object' ? e.detail : null
-    if (typeof detail === 'string' && detail.trim()) return detail.trim()
-    if (e instanceof Error && e.message) return e.message
-    return fallback
+vi.mock('../src/api/client', async () =>
+  (await import('./helpers/mockApiClient')).apiClientMock({
+    resolveUploadBlobUrl: vi.fn(() => Promise.resolve('blob:mock')),
+    apiErrorDetail: vi.fn((e: any, fallback = '操作失败') => {
+      const detail = e && typeof e === 'object' ? e.detail : null
+      if (typeof detail === 'string' && detail.trim()) return detail.trim()
+      if (e instanceof Error && e.message) return e.message
+      return fallback
+    }),
   }),
-}))
+)
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn(), prompt: vi.fn() },

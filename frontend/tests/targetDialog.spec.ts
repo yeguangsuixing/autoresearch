@@ -4,13 +4,9 @@ import { defineComponent, h, nextTick } from 'vue'
 import type { MetricDef, Project, ResourceOptions, TestItem } from '../src/api/types'
 import { conditionText, fmtMetric, testKind, testKindLabel } from '../src/utils/format'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 import { api } from '../src/api/client'
 import TargetDialog from '../src/components/TargetDialog.vue'

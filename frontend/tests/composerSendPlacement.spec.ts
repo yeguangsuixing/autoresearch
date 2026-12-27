@@ -2,26 +2,9 @@ import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  streamGet: vi.fn(),
-  streamRequest: vi.fn(),
-  steerCoordinatorMessage: vi.fn(),
-  getToken: vi.fn(() => ''),
-  setToken: vi.fn(),
-  listCoordinatorSessions: vi.fn(),
-  createCoordinatorSession: vi.fn(),
-  renameCoordinatorSession: vi.fn(),
-  deleteCoordinatorSession: vi.fn(),
-  compactCoordinator: vi.fn(),
-  getCoordinatorSummary: vi.fn(),
-  exportCoordinatorChat: vi.fn(),
-  getCoordinatorLlmRequests: vi.fn(),
-}))
+vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 
-vi.mock('element-plus/es/components/message/index', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
-}))
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },
 }))

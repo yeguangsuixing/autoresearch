@@ -3,28 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import type { ChatAttachment, ExperimentAgentTrace } from '../src/api/types'
 
-vi.mock('../src/api/client', () => ({
-  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() },
-  exportExperimentAgent: vi.fn(),
-  exportExperimentReport: vi.fn(),
-  cancelExperimentAgentMessage: vi.fn(),
-  requestExperimentAgentCompact: vi.fn(),
-  getExperimentAgentLlmRequests: vi.fn(),
-  steerExperimentAgentMessage: vi.fn(),
-  stopExperimentAgent: vi.fn(),
-  uploadChatFile: vi.fn(),
-  resolveUploadBlobUrl: vi.fn(() => Promise.resolve('blob:mock')),
-  releaseUploadBlobUrl: vi.fn(),
-  ApiError: class ApiError extends Error {
-    status: number
-    detail: any
-    constructor(status: number, detail: any) {
-      super(typeof detail === 'string' ? detail : JSON.stringify(detail))
-      this.status = status
-      this.detail = detail
-    }
-  },
-}))
+vi.mock('../src/api/client', async () =>
+  (await import('./helpers/mockApiClient')).apiClientMock({
+    resolveUploadBlobUrl: vi.fn(() => Promise.resolve('blob:mock')),
+  }),
+)
 
 import { ApiError, api, resolveUploadBlobUrl, steerExperimentAgentMessage, uploadChatFile } from '../src/api/client'
 import ExperimentAgentDialog from '../src/components/ExperimentAgentDialog.vue'
