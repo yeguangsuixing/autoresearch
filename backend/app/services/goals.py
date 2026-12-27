@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.core.events import bus
 from app.db.base import local_str
@@ -43,7 +43,6 @@ from app.services.sim import (
     coordinator_events,
     desc,
     direction_name,
-    experiment_device_text,
     experiment_devices,
     experiment_slot_indices,
     experiment_to_dto,
@@ -82,6 +81,46 @@ def get_owned_goal(db: Session, user: User, goal_id: int) -> Goal:
 
 def _exps(db: Session, goal: Goal) -> list[Experiment]:
     return db.scalars(select(Experiment).where(Experiment.goal_id == goal.id).order_by(Experiment.serial)).all()
+
+
+# 目标详情 / 图谱 / 实验列表只读场景的轻量列集合：跳过 prompt_snapshot（数 MB）、dataset、tests、
+# idea 等无需整行解码的大 JSON 列，避免 5000+ 条实验每次请求都解析全部 13 个 JSON 列。
+_GOAL_DETAIL_EXP_COLS = (
+    Experiment.id, Experiment.goal_id, Experiment.serial, Experiment.slot, Experiment.device,
+    Experiment.slot_indices, Experiment.devices, Experiment.created_at, Experiment.finished_at,
+    Experiment.state, Experiment.result, Experiment.metrics, Experiment.test_metrics,
+    Experiment.env_id, Experiment.remote_started_at,
+)
+_GRAPH_EXP_COLS = (
+    Experiment.id, Experiment.serial, Experiment.kind, Experiment.parent, Experiment.refs_list,
+    Experiment.state, Experiment.t, Experiment.length, Experiment.warm, Experiment.metrics,
+    Experiment.test_metrics, Experiment.result,
+)
+_EXPS_LIST_COLS = (
+    Experiment.id, Experiment.goal_id, Experiment.serial, Experiment.kind, Experiment.parent,
+    Experiment.state, Experiment.result, Experiment.note, Experiment.metrics, Experiment.test_metrics,
+    Experiment.env_id,
+)
+
+
+def _exps_light(db: Session, goal: Goal, cols: tuple) -> list[Experiment]:
+    """按需加载实验列（load_only）；仅用于确认不会访问未加载列内部只读路径。"""
+    return db.scalars(
+        select(Experiment)
+        .options(load_only(*cols))
+        .where(Experiment.goal_id == goal.id)
+        .order_by(Experiment.serial)
+    ).all()
+
+
+def _load_full_exps(db: Session, exps: list[Experiment]) -> None:
+    """把轻量加载的实验对象原地补全为整行（仅用于运行中 / 当前页等少量实验的 DTO 构造）。"""
+    ids = [e.id for e in exps if e.id is not None]
+    if not ids:
+        return
+    db.scalars(
+        select(Experiment).where(Experiment.id.in_(ids)).execution_options(populate_existing=True)
+    ).all()
 
 
 def _log(goal: Goal, text: str) -> None:
@@ -1588,8 +1627,9 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
     pending = controls.pending_action(goal_id)  # 先读待执行动作，再读数据库状态，避免二者交错造成旧状态
     goal = get_goal_or_404(db, user, goal_id)
     project = goal.project
-    exps = _exps(db, goal)
+    exps = _exps_light(db, goal, _GOAL_DETAIL_EXP_COLS)
     live = [e for e in exps if e.state == "running"]
+    _load_full_exps(db, live)  # experiment_to_dto 需要整行字段；运行中实验数量很少
     hist = [e for e in exps if e.state != "running"]
     by_serial = {e.serial: e for e in exps}
     a = project.domain
@@ -1674,11 +1714,13 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "live": [experiment_to_dto(goal, e, by_serial) for e in sorted(live, key=lambda e: e.slot)],
         "coordinator_events": (timeline(db, goal) if owner else []) + coordinator_events(exps),
         "slot_history": [
-            {"id": e.id, "serial": e.serial, "slot": e.slot, "device": experiment_device_text(e),
-             "slot_indices": experiment_slot_indices(e), "devices": experiment_devices(e),
+            {"id": e.id, "serial": e.serial, "slot": e.slot,
+             "device": " + ".join(devs) or "CPU",
+             "slot_indices": experiment_slot_indices(e), "devices": devs,
              "start": local_str(e.created_at), "end": local_str(e.finished_at),
              "state": e.state, "result": e.result}
             for e in exps
+            for devs in (experiment_devices(e),)
         ],
         "trend": trend, "log": (goal.log or [])[:100],
 
@@ -1696,7 +1738,7 @@ def graph_data(db: Session, user: User, goal_id: int, mode: str) -> dict:
     from app.services.reports import build_graph
 
     goal = get_goal_or_404(db, user, goal_id)
-    return build_graph(goal, _exps(db, goal), mode)
+    return build_graph(goal, _exps_light(db, goal, _GRAPH_EXP_COLS), mode)
 
 
 def experience_data(db: Session, user: User, goal_id: int) -> dict:
@@ -1773,7 +1815,9 @@ def experience_data(db: Session, user: User, goal_id: int) -> dict:
 
 def experiments_list(db: Session, user: User, goal_id: int, status: str | None = None, q: str | None = None, page: int = 1, page_size: int = 20) -> dict:
     goal = get_goal_or_404(db, user, goal_id)
-    exps = _exps(db, goal)
+    # 关键字检索要对真实实验逐条解析 direction_name（需 prompt_snapshot），退回整行加载；
+    # 常规列表只加载过滤/排序/父实验引用所需列，再对当前页与运行中实验补全整行。
+    exps = _exps(db, goal) if q else _exps_light(db, goal, _EXPS_LIST_COLS)
     by_serial = {e.serial: e for e in exps}
     items = [e for e in exps if e.state != "running"]
     if status:
@@ -1787,10 +1831,13 @@ def experiments_list(db: Session, user: User, goal_id: int, status: str | None =
     page = max(1, page)
     page_size = max(1, min(100, page_size))
     page_items = items[(page - 1) * page_size: page * page_size]
+    live = sorted([x for x in exps if x.state == "running"], key=lambda e: e.slot)
+    if not q:
+        _load_full_exps(db, page_items + live)
     return {
         "total": total, "page": page, "page_size": page_size,
         "items": [experiment_to_dto(goal, e, by_serial) for e in page_items],
-        "live": [experiment_to_dto(goal, e, by_serial) for e in sorted([x for x in exps if x.state == "running"], key=lambda e: e.slot)],
+        "live": [experiment_to_dto(goal, e, by_serial) for e in live],
     }
 
 

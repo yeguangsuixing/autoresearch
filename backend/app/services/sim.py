@@ -1539,35 +1539,42 @@ def pause_for_contract(session: Session, goal: Goal, blocker: str) -> bool:
 
 def coordinator_events(exps: list[Experiment], limit: int = 100) -> list[dict]:
     """从唯一的实验生命周期记录投影事件；轮询、重启和重新派发无需维护额外游标。"""
-    rows = []
+    # 只保留 (时间, 实验, 事件类型, 主体文本)；时间格式化与指标摘要 JSON 仅对最终保留的最后 limit 条计算，
+    # 避免大目标（上万条实验 × 每条 3–4 个事件）每次请求都做上 N 次 local_str / json.dumps。
+    rows: list[tuple] = []
 
-    def emit(exp, when, kind, text):
+    def emit(when, exp, kind, text):
         if when is not None:
-            rows.append((when, {"id": f"{exp.id}:{kind}", "serial": exp.serial,
-                                "created_at": local_str(when), "text": f"#{exp.serial} {text}"}))
+            rows.append((when, exp, kind, text))
 
     for exp in exps:
         devs = experiment_devices(exp)
-        idxs = experiment_slot_indices(exp)
         gpu = any(str(d).upper().startswith("GPU") for d in devs)
         dev_text = " + ".join(devs) or str(exp.device or "CPU")
-        slot_text = "、".join(str(i) for i in idxs) or str(exp.slot)
-        emit(exp, exp.created_at, "dispatch", f"派发给 Agent {exp.slot} · {dev_text}")
+        slot_text = None
+        emit(exp.created_at, exp, "dispatch", f"派发给 Agent {exp.slot} · {dev_text}")
         if gpu:
-            emit(exp, exp.created_at, "allocate", f"{dev_text} 占用槽位 {slot_text}")
+            slot_text = "、".join(str(i) for i in experiment_slot_indices(exp)) or str(exp.slot)
+            emit(exp.created_at, exp, "allocate", f"{dev_text} 占用槽位 {slot_text}")
         if exp.remote_started_at:
-            emit(exp, exp.remote_started_at, "started", "实验回报：远端训练已启动")
+            emit(exp.remote_started_at, exp, "started", "实验回报：远端训练已启动")
         if not exp.finished_at or exp.state == "running":
             continue
         if exp.metrics or exp.test_metrics:
-            metrics = json.dumps(exp.metrics or exp.test_metrics, ensure_ascii=False)
-            emit(exp, exp.finished_at, "report", f"实验回报：指标 {metrics[:240]}")
+            emit(exp.finished_at, exp, "report", None)  # 指标摘要延迟到入选后生成
         status = "中止" if exp.state == "interrupted" else "完成"
-        emit(exp, exp.finished_at, "finish", f"实验{status} · {exp.result or exp.state}")
+        emit(exp.finished_at, exp, "finish", f"实验{status} · {exp.result or exp.state}")
         if gpu:
-            emit(exp, exp.finished_at, "release", f"{dev_text} 释放槽位 {slot_text}")
+            emit(exp.finished_at, exp, "release", f"{dev_text} 释放槽位 {slot_text}")
     rows.sort(key=lambda row: row[0])
-    return [event for _, event in rows[-limit:]]
+    out = []
+    for when, exp, kind, text in rows[-limit:]:
+        if text is None:
+            metrics = json.dumps(exp.metrics or exp.test_metrics, ensure_ascii=False)
+            text = f"实验回报：指标 {metrics[:240]}"
+        out.append({"id": f"{exp.id}:{kind}", "serial": exp.serial,
+                    "created_at": local_str(when), "text": f"#{exp.serial} {text}"})
+    return out
 
 
 _decision_wait: dict[int, tuple[tuple, float]] = {}

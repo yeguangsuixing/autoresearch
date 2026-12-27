@@ -3,7 +3,10 @@
 由 ``app/api/v1/routes.py`` 按领域拆分而来；URL、方法、请求模型与响应结构保持不变。
 """
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -91,7 +94,11 @@ def revise_goal(goal_id: int, body: GoalBody, request: Request, user: User = Dep
 
 @router.get("/goals/{goal_id}")
 def get_goal(goal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return goal_svc.goal_detail(db, user, goal_id)
+    # 目标详情是纯 dict/JSON 结构（slot_history / trend 全量返回，大目标 1.7MB+）：
+    # 直接 json.dumps 返回 Response，跳过 FastAPI 对无 response_model 端点逐元素递归
+    # jsonable_encoder（上万条记录时占用大部分耗时）；返回内容与默认序列化保持一致。
+    body = json.dumps(goal_svc.goal_detail(db, user, goal_id), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return Response(content=body.encode("utf-8"), media_type="application/json")
 
 
 @router.patch("/goals/{goal_id}")
