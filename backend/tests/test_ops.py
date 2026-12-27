@@ -234,6 +234,14 @@ def test_ops_overview_counts_and_recent(client, app, h_admin1, h_admin2):
     assert body["server"]["started_at"] and body["server"]["generated_at"]
     assert body["server"]["tick_seconds"] is not None
     assert isinstance(body["server"]["sim_autostart"], bool)
+    # 统一后台调度状态：每个注册任务带运行状态字段
+    scheduler_items = {item["name"]: item for item in body["scheduler"]}
+    assert {
+        "tick", "scheduler_guard", "selfcheck", "ask_timeout", "breeding_poll",
+        "storage_sampler", "notice_webhook", "stop_fallback", "scheduled_messages", "daily_digest",
+    } <= set(scheduler_items)
+    tick_item = scheduler_items["tick"]
+    assert {"name", "interval", "enabled", "last_run_at", "last_error", "runs", "errors", "last_duration_ms"} <= set(tick_item)
 
     # 其他企业看不到上述数据
     other = client.get("/api/v1/ops/overview", headers=h_admin2).json()

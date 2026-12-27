@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     notify_webhook_min_severity: str = "critical"
     # 存储采样间隔（秒）：默认 15 分钟记录一次容量与占用，供历史趋势使用
     storage_sample_seconds: int = 900
+    # 后台存储采样总开关：测试 / 只跑接口时不写采样（另受 PYTEST_CURRENT_TEST 与 ORBIT_DISABLE_STORAGE_SAMPLER 约束）
+    storage_sampler_enabled: bool = True
     # 存储采样保留天数
     storage_sample_days: int = 30
     # SSH 远端训练环境（平台直连远端裸机）连接参数：默认值保持不启用远端时不产生任何影响

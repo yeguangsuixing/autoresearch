@@ -42,7 +42,10 @@ class SearchConfigTestBody(BaseModel):
 def ops_overview(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """运维平台总览：后台任务计数、24 小时事件统计、最近事件与错误、服务与后台任务状态。"""
     ops.require_ops_admin(user)
-    return ops.ops_overview(db, user, getattr(request.app.state, "settings", None))
+    return ops.ops_overview(
+        db, user, getattr(request.app.state, "settings", None),
+        scheduler=getattr(request.app.state, "scheduler", None),
+    )
 
 
 @router.get("/ops/events")

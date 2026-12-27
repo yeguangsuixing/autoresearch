@@ -205,9 +205,8 @@ def test_restart_recovery_relies_only_on_db(client, h_admin1, monkeypatch):
     coordinator._pending_turns.clear()
     coordinator_selfcheck.scan(client.app.state, now=now)
 
-    # 新进程上下文：再次清空内存状态并丢弃缓存的 app.state 节流标记
+    # 新进程上下文：再次清空内存状态（节流已收敛到 SchedulerRegistry 的 interval，app.state 不再缓存扫描时间）
     coordinator._pending_turns.clear()
-    client.app.state.selfcheck_last_scan = 0.0
     assert coordinator_selfcheck.scan(client.app.state, now=now) == 0
 
     # 重启后 scheduler 的 deliver 会投递已持久化的排队自检通知

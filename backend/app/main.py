@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import logging
-import time
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from app.db.session import init_schema, make_engine, make_session_factory
 from app.services import ask_timeout, chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
+from app.services.scheduler import ScheduledTask, SchedulerRegistry
 
 log = logging.getLogger("orbit")
 
@@ -34,72 +35,86 @@ def _tick_once(app: FastAPI) -> None:
         ops_notifications.note_scheduler_tick(db)
 
 
-BREEDING_POLL_INTERVAL_SECONDS = 2.5  # 数据繁衍任务轮询节流：若干次 tick 才访问一次远端
+BREEDING_POLL_INTERVAL_SECONDS = 2.5  # 数据繁衍任务轮询间隔（注册为 scheduler 任务 breeding_poll）
 
 
 def _breeding_poll_once(app: FastAPI) -> None:
-    """节流轮询数据繁衍任务（避免每个 1 秒 tick 都 SSH 一次）。"""
-    now = time.monotonic()
-    last = getattr(app.state, "breeding_last_poll", 0.0)
-    if last and (now - last) < BREEDING_POLL_INTERVAL_SECONDS:
-        return
-    app.state.breeding_last_poll = now
+    """轮询一次数据繁衍任务（旧入口：节流已收敛到 SchedulerRegistry 的 interval）。"""
     with app.state.session_factory() as db:
         data_breeding.poll_tasks(db, app.state.settings)
 
 
-SELFCHECK_POLL_INTERVAL_SECONDS = 15.0  # 协调者定时自检扫描节流：无需每个 tick 都查库
+SELFCHECK_POLL_INTERVAL_SECONDS = 15.0  # 协调者定时自检扫描间隔（注册为 scheduler 任务 selfcheck）
 
 
 def _selfcheck_once(app: FastAPI) -> None:
-    """节流扫描协调者对话是否超时无消息，超时则登记自检通知。"""
-    now = time.monotonic()
-    last = getattr(app.state, "selfcheck_last_scan", 0.0)
-    if last and (now - last) < SELFCHECK_POLL_INTERVAL_SECONDS:
-        return
-    app.state.selfcheck_last_scan = now
+    """扫描协调者对话是否超时无消息，超时则登记自检通知。"""
     created = coordinator_selfcheck.scan(app.state)
     if created:
         log.info("coordinator self-check queued %s notice(s)", created)
 
 
-ASK_TIMEOUT_POLL_INTERVAL_SECONDS = 15.0
+ASK_TIMEOUT_POLL_INTERVAL_SECONDS = 15.0  # 待答提问超时扫描间隔（注册为 scheduler 任务 ask_timeout）
 
 
 def _ask_timeout_once(app: FastAPI) -> None:
-    """节流扫描协调者待答提问是否超时，超时则告知协调者按自己的思路继续。"""
-    now = time.monotonic()
-    last = getattr(app.state, "ask_timeout_last_scan", 0.0)
-    if last and (now - last) < ASK_TIMEOUT_POLL_INTERVAL_SECONDS:
-        return
-    app.state.ask_timeout_last_scan = now
+    """扫描协调者待答提问是否超时，超时则告知协调者按自己的思路继续。"""
     handled = ask_timeout.scan(app.state)
     if handled:
         log.info("ask timeout auto-continue queued %s goal(s)", handled)
 
 
-async def _scheduler(app: FastAPI) -> None:
-    interval = max(0.05, float(app.state.settings.sim_tick_seconds))
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            await asyncio.to_thread(notices.deliver, app.state)
-            await asyncio.to_thread(_tick_once, app)
-        except Exception as exc:
-            log.exception("simulation tick failed")
-            ops_notifications.note_scheduler_error(exc)
-        try:
-            await asyncio.to_thread(_selfcheck_once, app)
-        except Exception:
-            log.exception("coordinator self-check scan failed")
-        try:
-            await asyncio.to_thread(_ask_timeout_once, app)
-        except Exception:
-            log.exception("ask timeout scan failed")
-        try:
-            await asyncio.to_thread(_breeding_poll_once, app)
-        except Exception:
-            log.exception("data breeding poll failed")
+def _tick_with_notices(app: FastAPI) -> None:
+    """调度 tick 任务：先投递站内通知，再推进目标（与原 ``_scheduler`` 中的两段连续执行等价）。"""
+    try:
+        notices.deliver(app.state)
+        _tick_once(app)
+    except Exception:
+        # 心跳错误摘要由 registry 的 on_error（ops_notifications.note_scheduler_error）记录
+        log.exception("simulation tick failed")
+        raise
+
+
+def _selfcheck_task(app: FastAPI) -> None:
+    try:
+        _selfcheck_once(app)
+    except Exception:
+        log.exception("coordinator self-check scan failed")
+        raise
+
+
+def _ask_timeout_task(app: FastAPI) -> None:
+    try:
+        _ask_timeout_once(app)
+    except Exception:
+        log.exception("ask timeout scan failed")
+        raise
+
+
+def _breeding_poll_task(app: FastAPI) -> None:
+    try:
+        _breeding_poll_once(app)
+    except Exception:
+        log.exception("data breeding poll failed")
+        raise
+
+
+def _scheduler_guard_task(app: FastAPI) -> None:
+    try:
+        _check_scheduler_stall(app)
+    except Exception:
+        log.exception("scheduler stall check failed")
+        raise
+
+
+def _storage_sample_task(app: FastAPI) -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        _sample_storage_once(app)
+    except Exception:
+        log.exception("storage sampling failed")
+        raise
 
 
 SCHEDULER_GUARD_INTERVAL_SECONDS = 30.0
@@ -108,16 +123,6 @@ SCHEDULER_GUARD_INTERVAL_SECONDS = 30.0
 def _check_scheduler_stall(app: FastAPI) -> None:
     with app.state.session_factory() as db:
         ops_notifications.check_scheduler_stall(db)
-
-
-async def _scheduler_guard(app: FastAPI) -> None:
-    """独立守护协程：调度循环被阻塞（不是进程退出）时也能发现停摆并通知管理员。"""
-    while True:
-        await asyncio.sleep(SCHEDULER_GUARD_INTERVAL_SECONDS)
-        try:
-            await asyncio.to_thread(_check_scheduler_stall, app)
-        except Exception:
-            log.exception("scheduler stall check failed")
 
 
 def _sample_storage_once(app: FastAPI) -> None:
@@ -129,38 +134,22 @@ def _sample_storage_once(app: FastAPI) -> None:
             log.debug("storage samples created=%s pruned=%s", created, pruned)
 
 
-async def _storage_sampler(app: FastAPI) -> None:
-    """每 storage_sample_seconds（默认 15 分钟）记录一次各运行环境的存储快照。"""
-    import os
-
-    # 测试环境不需要后台采样：它会与对话事件的高频写入争抢 SQLite 写锁，且断言不依赖采样
-    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ORBIT_DISABLE_STORAGE_SAMPLER"):
-        return
-    interval = max(60, int(getattr(app.state.settings, "storage_sample_seconds", 900) or 900))
-    await asyncio.sleep(5)  # 启动后先采一次，页面立刻有基线
-    while True:
-        try:
-            await asyncio.to_thread(_sample_storage_once, app)
-        except Exception:
-            log.exception("storage sampling failed")
-        await asyncio.sleep(interval)
-
-
 NOTICE_WORKER_INTERVAL_SECONDS = 30.0
 DAILY_DIGEST_HOUR = 9
 
 
-def _notice_worker_once(app: FastAPI) -> None:
-    """外发 Webhook 队列；每天本地 09:00 后第一次触发时生成摘要并清理过期通知。"""
+def _dispatch_notification_webhooks(app: FastAPI) -> None:
     try:
         from app.services import notification_webhook
 
         sent = notification_webhook.dispatch_pending(session_factory=app.state.session_factory)
         if sent:
             log.info("dispatched %s user notification(s) to webhook", sent)
-    except Exception:  # noqa: BLE001 外发失败不影响其余定时任务
+    except Exception:  # noqa: BLE001
         log.exception("notification webhook dispatch failed")
-    # 停止实验兜底提醒：与调度是否启用无关，必须放在 sim_autostart 提前返回之前
+
+
+def _run_stop_fallbacks(app: FastAPI) -> None:
     try:
         from app.services import goals as goals_svc
 
@@ -169,9 +158,11 @@ def _notice_worker_once(app: FastAPI) -> None:
             db.commit()
         if sent:
             log.info("sent %s stop fallback notice(s)", sent)
-    except Exception:  # noqa: BLE001 兜底检查失败不影响其余定时任务
+    except Exception:  # noqa: BLE001
         log.exception("stop fallback check failed")
-    # 定时消息：到点把协调者写的提醒投递回本目标对话；与调度是否启用无关，必须放在 sim_autostart 提前返回之前
+
+
+def _fire_scheduled_messages(app: FastAPI) -> None:
     try:
         from app.services import scheduled_messages
 
@@ -180,35 +171,118 @@ def _notice_worker_once(app: FastAPI) -> None:
             db.commit()
         if fired:
             log.info("fired %s scheduled message(s)", fired)
-    except Exception:  # noqa: BLE001 定时消息失败不影响其余定时任务
+    except Exception:  # noqa: BLE001
         log.exception("scheduled message dispatch failed")
-    if not getattr(app.state.settings, "sim_autostart", False):
-        # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
-        return
+
+
+def _run_daily_digest(app: FastAPI) -> None:
     try:
-        local_now = to_local(utcnow())
-        if local_now.hour < DAILY_DIGEST_HOUR:
-            return
-        day = local_now.date().isoformat()
-        if getattr(app.state, "daily_maintenance_day", "") == day:
-            return
-        app.state.daily_maintenance_day = day
         from app.services import daily_digest
 
         stats = daily_digest.run_daily_maintenance(app.state.session_factory)
         log.info("daily maintenance: %s", stats)
-    except Exception:  # noqa: BLE001 摘要 / 清理失败不影响调度器
+    except Exception:  # noqa: BLE001
         log.exception("daily maintenance failed")
 
 
-async def _notice_worker(app: FastAPI) -> None:
-    """每 30 秒处理一次通知外发与每日维护，独立协程，不阻塞 tick。"""
-    while True:
-        await asyncio.sleep(NOTICE_WORKER_INTERVAL_SECONDS)
-        try:
-            await asyncio.to_thread(_notice_worker_once, app)
-        except Exception:  # noqa: BLE001
-            log.exception("notification worker failed")
+def _notice_worker_once(app: FastAPI) -> None:
+    """每 30 秒处理一次通知外发、停止兜底、定时消息与每日维护。
+
+    各步骤保持原有顺序并各自吞掉异常；前三项与调度是否启用无关（即使 ``sim_autostart`` 为
+    False 也会执行），每日摘要在 ``sim_autostart`` 为 False 时跳过。
+    """
+    _dispatch_notification_webhooks(app)
+    _run_stop_fallbacks(app)
+    _fire_scheduled_messages(app)
+    if not getattr(app.state.settings, "sim_autostart", False):
+        # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
+        return
+    if to_local(utcnow()).hour < DAILY_DIGEST_HOUR:
+        return
+    _run_daily_digest(app)
+
+
+def _storage_sampler_enabled(app: FastAPI) -> bool:
+    """存储采样在测试环境与显式关闭时禁用（避免与对话写入争抢 SQLite 锁）。"""
+    settings = getattr(app.state, "settings", None)
+    if settings is not None and not getattr(settings, "storage_sampler_enabled", True):
+        return False
+    return not (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ORBIT_DISABLE_STORAGE_SAMPLER"))
+
+
+def _daily_digest_enabled(app: FastAPI) -> bool:
+    if not getattr(app.state.settings, "sim_autostart", False):
+        # 研究调度未启用时不生成研究摘要（与 _scheduler_guard 的启用条件保持一致）
+        return False
+    return to_local(utcnow()).hour >= DAILY_DIGEST_HOUR
+
+
+def _build_scheduler(settings: Settings) -> SchedulerRegistry:
+    """按 Settings 组装调度任务表（create_app 时注册，lifespan 启动）。"""
+    sim_enabled = lambda app: bool(getattr(app.state.settings, "sim_autostart", False))  # noqa: E731
+    storage_interval = max(60.0, float(getattr(settings, "storage_sample_seconds", 900) or 900))
+    registry = SchedulerRegistry()
+    registry.register(ScheduledTask(
+        name="tick",
+        interval=max(0.05, float(settings.sim_tick_seconds)),
+        run_once=_tick_with_notices,
+        enabled=sim_enabled,
+        on_error=ops_notifications.note_scheduler_error,
+    ))
+    registry.register(ScheduledTask(
+        name="scheduler_guard",
+        interval=SCHEDULER_GUARD_INTERVAL_SECONDS,
+        run_once=_scheduler_guard_task,
+        enabled=sim_enabled,
+    ))
+    registry.register(ScheduledTask(
+        name="selfcheck",
+        interval=SELFCHECK_POLL_INTERVAL_SECONDS,
+        run_once=_selfcheck_task,
+        enabled=sim_enabled,
+    ))
+    registry.register(ScheduledTask(
+        name="ask_timeout",
+        interval=ASK_TIMEOUT_POLL_INTERVAL_SECONDS,
+        run_once=_ask_timeout_task,
+        enabled=sim_enabled,
+    ))
+    registry.register(ScheduledTask(
+        name="breeding_poll",
+        interval=BREEDING_POLL_INTERVAL_SECONDS,
+        run_once=_breeding_poll_task,
+        enabled=sim_enabled,
+    ))
+    registry.register(ScheduledTask(
+        name="storage_sampler",
+        interval=storage_interval,
+        run_once=_storage_sample_task,
+        enabled=_storage_sampler_enabled,
+        initial_delay=5.0,  # 启动后先采一次，页面立刻有基线
+    ))
+    registry.register(ScheduledTask(
+        name="notice_webhook",
+        interval=NOTICE_WORKER_INTERVAL_SECONDS,
+        run_once=_dispatch_notification_webhooks,
+    ))
+    registry.register(ScheduledTask(
+        name="stop_fallback",
+        interval=NOTICE_WORKER_INTERVAL_SECONDS,
+        run_once=_run_stop_fallbacks,
+    ))
+    registry.register(ScheduledTask(
+        name="scheduled_messages",
+        interval=NOTICE_WORKER_INTERVAL_SECONDS,
+        run_once=_fire_scheduled_messages,
+    ))
+    registry.register(ScheduledTask(
+        name="daily_digest",
+        interval=NOTICE_WORKER_INTERVAL_SECONDS,
+        run_once=_run_daily_digest,
+        enabled=_daily_digest_enabled,
+        once_per_day=True,
+    ))
+    return registry
 
 
 def _resolve_dist(settings: Settings) -> Path:
@@ -282,9 +356,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     except Exception:  # noqa: BLE001 通知失败不能阻止服务启动
         log.exception("startup restart summary notice failed")
 
+    scheduler_registry = _build_scheduler(settings)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        tasks: list[asyncio.Task] = []
         # 服务重启后续跑中断的对话轮次与只读子 Agent（后台线程执行，不阻塞启动）
         try:
             from app.services import chat_runtime, subagents
@@ -295,20 +370,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.exception("resume interrupted chat turns failed")
         if settings.sim_autostart:
             ops_notifications.note_scheduler_start()
-            tasks.append(asyncio.create_task(_scheduler(app)))
-            tasks.append(asyncio.create_task(_scheduler_guard(app)))
-        tasks.append(asyncio.create_task(_storage_sampler(app)))
-        tasks.append(asyncio.create_task(_notice_worker(app)))
-        yield
-        for task in tasks:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        # 统一调度：单循环按到期时间串行执行；``sim_autostart`` 关闭时 tick / guard / 扫描类任务
+        # 由各自 enabled() 判定为禁用并跳过，notice_webhook / stop_fallback / scheduled_messages /
+        # storage_sampler 照常运行
+        runner = app.state.scheduler.start(app)
+        app.state.scheduler_status = app.state.scheduler.status(app)
+        try:
+            yield
+        finally:
+            await app.state.scheduler.shutdown()
+            app.state.scheduler_status = app.state.scheduler.status(app)
+            # 调度循环若因意外异常提前退出，关闭时确保不留下未回收的 task
+            if not runner.done():
+                runner.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await runner
 
     app = FastAPI(title="Orbit API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = session_factory
+    app.state.scheduler = scheduler_registry
+    scheduler_registry.bind(app)
+    app.state.scheduler_status = scheduler_registry.status()
     origins = [o.strip() for o in settings.cors_origins.split(",")] if settings.cors_origins else ["*"]
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
     app.include_router(router, prefix="/api/v1")

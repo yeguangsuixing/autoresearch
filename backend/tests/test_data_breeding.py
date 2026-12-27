@@ -747,13 +747,13 @@ def test_scheduler_poll_throttle(app, monkeypatch):
     from app.main import BREEDING_POLL_INTERVAL_SECONDS, _breeding_poll_once
 
     assert BREEDING_POLL_INTERVAL_SECONDS > 0
+    # 节流由 SchedulerRegistry 的任务间隔承担：breeding_poll 注册间隔即 BREEDING_POLL_INTERVAL_SECONDS
+    task = app.state.scheduler.get("breeding_poll")
+    assert task is not None
+    assert task.interval == BREEDING_POLL_INTERVAL_SECONDS
     calls = []
     monkeypatch.setattr(data_breeding, "poll_tasks", lambda db, settings=None: calls.append(1) or False)
-    app.state.breeding_last_poll = 0.0
     _breeding_poll_once(app)
-    _breeding_poll_once(app)
-    assert len(calls) == 1
-    app.state.breeding_last_poll = 0.0
     _breeding_poll_once(app)
     assert len(calls) == 2
 

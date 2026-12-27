@@ -379,7 +379,17 @@ def _strategy_jobs(db: Session, user) -> list[dict]:
     return jobs
 
 
-def ops_overview(db: Session, user, settings=None) -> dict:
+def _scheduler_items(scheduler) -> list[dict]:
+    """统一后台调度的任务状态快照（尽力而为：调度未装配或异常时返回空列表）。"""
+    if scheduler is None:
+        return []
+    try:
+        return [dict(item) for item in scheduler.status()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def ops_overview(db: Session, user, settings=None, scheduler=None) -> dict:
     """运维平台总览：运行中任务计数、24 小时事件统计、最近事件 / 错误、服务与后台任务状态。"""
     now = utcnow()
     cutoff = now - timedelta(hours=24)
@@ -464,6 +474,7 @@ def ops_overview(db: Session, user, settings=None) -> dict:
         "recent_errors": recent_errors,
         "recent_events": recent_events,
         "server": server,
+        "scheduler": _scheduler_items(scheduler),
         "background_jobs": background_jobs,
         "active_jobs": chat_jobs,
         "statuses": EVENT_STATUSES,
