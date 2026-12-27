@@ -15,6 +15,14 @@
           <small v-if="startedText" class="muted">开始 {{ startedText }}</small>
           <small v-if="finishedText" class="muted">结束 {{ finishedText }}</small>
           <button
+            v-if="props.experimentId"
+            type="button"
+            class="exp-agent-export exp-agent-progress-link"
+            data-testid="exp-agent-open-progress"
+            title="打开该实验的进度详情图"
+            @click="progressOpen = true"
+          >进度详情图</button>
+          <button
             v-if="trace"
             type="button"
             class="exp-agent-info-toggle"
@@ -636,6 +644,11 @@
       :empty-text="llmDialogEmptyText"
     />
   </el-dialog>
+  <ExperimentProgressModal
+    v-model="progressOpen"
+    :experiment-id="props.experimentId"
+    :serial="props.serial ?? null"
+  />
 </template>
 
 <script setup lang="ts">
@@ -677,6 +690,7 @@ import ToolList from './ToolList.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
 import MessageBubble from './MessageBubble.vue'
+import ExperimentProgressModal from './ExperimentProgressModal.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -685,6 +699,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+const progressOpen = ref(false)
 
 const visible = computed({
   get: () => props.modelValue,

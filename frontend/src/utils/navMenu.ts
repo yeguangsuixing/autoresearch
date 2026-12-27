@@ -33,6 +33,7 @@ export function buildNavMenu(user: Pick<User, 'is_platform_admin' | 'is_admin'> 
 export function activeMenuForPath(path: string): string {
   if (path.startsWith('/projects') || path.startsWith('/chat')) return 'projects'
   if (path.startsWith('/goals')) return 'research'
+  if (path.startsWith('/experiments')) return 'research'
   if (path === '/environments') return 'environments'
   if (path.startsWith('/evals')) return 'evals'
   if (path === '/storage') return 'storage'

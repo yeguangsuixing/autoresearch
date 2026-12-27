@@ -3552,6 +3552,20 @@ def get_experiment(exp_id: int, user: User = Depends(get_current_user), db: Sess
     return dto
 
 
+@router.get("/experiments/{exp_id}/progress-diagram")
+def get_experiment_progress_diagram(
+    exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """实验进度详情图：单实验生命周期阶段、角色泳道消息/事件与当前阶段标注（实时数据）。
+
+    权限口径与 GET /experiments/{exp_id}/report 一致（他人实验返回 404）。
+    """
+    from app.services import experiment_progress
+
+    goal, exp = _get_exp(db, user, exp_id)
+    return experiment_progress.progress_dto(db, goal, exp, getattr(request.app.state, "settings", None))
+
+
 @router.get("/experiments/{exp_id}/agent-trace")
 def get_experiment_agent_trace(
     exp_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)

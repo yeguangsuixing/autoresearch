@@ -15,6 +15,13 @@
       <template v-else-if="data">
         <div class="ops-head">
           <span class="tag gray">EXP-{{ data.experiment.serial }}</span>
+          <button
+            v-if="props.experimentId"
+            class="small"
+            style="margin-left: auto"
+            data-testid="exp-ops-open-progress"
+            @click="progressOpen = true"
+          >进度详情图</button>
           <span class="tag" :class="stateClass(data.experiment.state)">{{ data.experiment.state }}</span>
           <span class="tag gray">{{ sourceLabel }}</span>
           <span class="muted">
@@ -154,16 +161,23 @@
       </template>
     </div>
   </el-dialog>
+  <ExperimentProgressModal
+    v-model="progressOpen"
+    :experiment-id="props.experimentId"
+    :serial="props.serial ?? null"
+  />
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import ExperimentProgressModal from './ExperimentProgressModal.vue'
 import { fmtDateTime } from '../utils/format'
 import { api } from '../api/client'
 import { errText, stateClass } from '../utils/format'
 
 const props = defineProps<{ modelValue: boolean; experimentId: number | null; serial?: number | null }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+const progressOpen = ref(false)
 
 const visible = computed({ get: () => props.modelValue, set: (v) => emit('update:modelValue', v) })
 const data = ref<any | null>(null)

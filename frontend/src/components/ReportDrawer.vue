@@ -29,6 +29,7 @@
               <span v-if="report.experiment.warm" class="tag best">Recipe + Checkpoint</span>
             </div>
             <div class="report-actions">
+              <button class="small" data-testid="open-progress-diagram" @click="progressOpen = true">进度详情图</button>
               <button class="small" data-testid="open-exp-agent" @click="agentOpen = true">Agent 过程</button>
               <button
                 class="small"
@@ -66,8 +67,6 @@
               实验报告 · {{ report.header.time }} · {{ report.header.live ? '已运行 ' : '耗时 ' }}{{ report.header.duration }} · 来源 {{ report.header.parent_label }}
             </small>
           </div>
-
-          <ExperimentLifecycle :report="report" />
 
           <div v-if="exportError" class="failure-box" role="alert" data-testid="report-export-error" style="margin-top: 8px">
             {{ exportError }}
@@ -382,6 +381,11 @@
       :experiment-id="currentId"
       :serial="report?.header?.serial ?? null"
     />
+    <ExperimentProgressModal
+      v-model="progressOpen"
+      :experiment-id="currentId"
+      :serial="report?.header?.serial ?? null"
+    />
   </teleport>
 </template>
 
@@ -394,7 +398,7 @@ import { copyCodeFromClick } from '../utils/clipboard'
 import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'
-import ExperimentLifecycle from './ExperimentLifecycle.vue'
+import ExperimentProgressModal from './ExperimentProgressModal.vue'
 import { errText, remoteStatusLabel, statusClass } from '../utils/format'
 import { renderMarkdown } from '../utils/markdown'
 import {
@@ -510,6 +514,7 @@ const error = ref('')
 const currentId = ref<number | null>(props.experimentId)
 const agentOpen = ref(false)
 const opsOpen = ref(false)
+const progressOpen = ref(false)
 const panelRef = ref<HTMLElement | null>(null)
 const redispatchOpen = ref(false)
 
