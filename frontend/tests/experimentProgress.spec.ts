@@ -405,6 +405,8 @@ describe('ExperimentSequenceDiagram 多子代理横向滚动', () => {
     wrappers.push(w)
     expect(w.findAll('.seq-actor')).toHaveLength(8)
     expect(w.get('[data-testid="seq-scroll-hint"]').text()).toContain('共 8 个角色（含 2 个子代理）')
+    expect(w.find('[data-testid="seq-scroll-left"]').exists()).toBe(true)
+    expect(w.find('[data-testid="seq-scroll-right"]').exists()).toBe(true)
     expect(w.get('.seq-inner').attributes('style')).toContain('min-width: 1272px')
     const back = w.get('[data-testid="seq-arrow-e2"]')
     expect(back.text()).toContain('子代理#2 → 协调者')
