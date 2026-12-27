@@ -482,7 +482,8 @@ import LlmRequestDialog from './LlmRequestDialog.vue'
 import { useLlmRequestDialog } from '../composables/useLlmRequestDialog'
 import { useUiStore } from '../stores/ui'
 import { errText, fmtDateTime, summaryMetaText } from '../utils/format'
-import { localChatTime, messageCopyText, streamSegKey, toolArgsJson } from '../utils/chatHelpers'
+import { localChatTime, messageCopyText, streamSegKey, toolArgsJson, appendStreamDelta as appendStreamDeltaTo } from '../utils/chatHelpers'
+import { useFollowScroll } from '../composables/useFollowScroll'
 import { toolLabel } from '../utils/toolLabels'
 import { resolveContextWarning } from '../utils/contextWarning'
 import ToolList from './ToolList.vue'
@@ -961,7 +962,11 @@ function cancelEditDirector() {
 
 const queueBusy = ref(false)
 const threadRef = ref<HTMLElement | null>(null)
-const follow = ref(true)
+// 跟随到底部的滚动状态机（滚动监听 / 滚轮放开跟随 / 滚到底部）统一由 useFollowScroll 提供
+const { follow, trackScroll, onUserWheel, scrollToBottom, followToLatest, resetScrollTracking } = useFollowScroll(
+  threadRef,
+  { threshold: 80 },
+)
 
 /** 滚动到对话内搜索的当前匹配消息（测试环境可能没有 scrollIntoView） */
 function scrollToDirectorSearchMatch(index: number) {
@@ -1102,57 +1107,8 @@ function describeToolArgs(ev: any): string {
 }
 
 
-/** 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段 */
-function appendStreamDelta(type: 'reasoning' | 'text', delta: string, createdAt?: string) {
-  if (!delta) return
-  const list = streamSegments.value
-  const last = list[list.length - 1]
-  if (last && last.type === type) {
-    last.text = String(last.text || '') + delta
-    if (!last.created_at) last.created_at = createdAt || localChatTime()
-  } else {
-    list.push({ type, text: delta, created_at: createdAt || localChatTime() })
-  }
-}
-
 function streamTextContent(): string {
   return streamSegments.value.filter((s) => s.type === 'text').map((s) => s.text || '').join('')
-}
-
-let lastScrollTop = 0
-function trackScroll() {
-  const el = threadRef.value
-  if (!el) return
-  const top = el.scrollTop
-  const distance = el.scrollHeight - top - el.clientHeight
-  // 向上滚动（含滚动条拖动、键盘 PageUp）立即放开跟随；距底 < 80px 视为恢复跟随
-  if (top < lastScrollTop - 1) follow.value = false
-  else follow.value = distance < 80
-  lastScrollTop = top
-}
-
-function scrollToBottom() {
-  if (!follow.value) return
-  nextTick(() => {
-    // 异步更新期间用户可能已经向上滚动离开底部：此时不要强行拽回底部
-    if (!follow.value) return
-    if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight
-  })
-}
-
-/** 用户滚轮上滑：离开底部附近立即放开自动跟随（避免流式 chunk 抢回滚动位置） */
-function releaseFollowOnUserScroll() {
-  if (!follow.value) return
-  follow.value = false
-}
-function onUserWheel(e: WheelEvent) {
-  if (e.deltaY < 0) releaseFollowOnUserScroll()
-}
-
-/** 「回到最新」：恢复跟随并滚到底部 */
-function followToLatest() {
-  follow.value = true
-  scrollToBottom()
 }
 
 function openAgentSettings() {
@@ -1262,10 +1218,10 @@ function handleStreamEvent(ev: any, pid: number, skipDoneUser = false): { done?:
   if (props.projectId !== pid || !ev || typeof ev !== 'object') return {}
   const evTime = typeof ev.created_at === 'string' && ev.created_at ? ev.created_at : undefined
   if (ev.type === 'reasoning') {
-    appendStreamDelta('reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
+    appendStreamDeltaTo(streamSegments.value, 'reasoning', String(ev.delta ?? ev.text ?? ''), evTime)
     scrollToBottom()
   } else if (ev.type === 'text') {
-    appendStreamDelta('text', String(ev.text ?? ev.delta ?? ''), evTime)
+    appendStreamDeltaTo(streamSegments.value, 'text', String(ev.text ?? ev.delta ?? ''), evTime)
     scrollToBottom()
   } else if (ev.type === 'tool_call') {
     const id = String(ev.id ?? `tool-${streamSegments.value.length}`)
@@ -1388,7 +1344,7 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
     canSend.value = res?.can_send === true
     generating.value = !!res?.generating
     if (!opts.preserveError) error.value = ''
-    lastScrollTop = 0
+    resetScrollTracking()
     scrollToBottom()
     if (res?.generating && !opts.skipReattach && !streaming.value) {
       void attachStream(pid)
@@ -1494,7 +1450,7 @@ function resetState() {
   cancelQueuedError.value = ''
   clearPendingAttachments()
   follow.value = true
-  lastScrollTop = 0
+  resetScrollTracking()
   chatVisibleCount.value = CHAT_INITIAL_VISIBLE
 }
 

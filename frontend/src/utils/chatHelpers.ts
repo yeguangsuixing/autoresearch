@@ -40,3 +40,32 @@ export function toolArgsJson(t: { args?: any; argsText?: string } | null | undef
   }
   return String(t.argsText || '').slice(0, 4000)
 }
+
+export interface StreamDeltaSegment {
+  type: string
+  text?: string | null
+  created_at?: string | null
+}
+
+/**
+ * 流式片段按真实事件顺序追加：同类型追加文本，切换类型必须新起一段。
+ * 原样抽取自协调者 / 导演 / 草稿对话三个面板各自那份逐字相同的实现，语义不变：
+ * - 空增量忽略；
+ * - 末尾段与本次类型相同则拼接文本，并补齐缺失的 created_at；
+ * - 否则新起一段（created_at 取参数或当前本地时间）。
+ */
+export function appendStreamDelta<S extends StreamDeltaSegment>(
+  list: S[],
+  type: 'reasoning' | 'text',
+  delta: string,
+  createdAt?: string,
+): void {
+  if (!delta) return
+  const last = list[list.length - 1]
+  if (last && last.type === type) {
+    last.text = String(last.text || '') + delta
+    if (!last.created_at) last.created_at = createdAt || localChatTime()
+  } else {
+    list.push({ type, text: delta, created_at: createdAt || localChatTime() } as S)
+  }
+}
