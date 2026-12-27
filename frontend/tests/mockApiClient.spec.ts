@@ -65,6 +65,7 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'getDraftLlmRequests',
   'getExperimentAgentLlmRequests',
   'getGoalHypotheses',
+  'listGoalPlans',
   'getSubagentLlmRequests',
   'interveneGoal',
   'releaseUploadBlobUrl',

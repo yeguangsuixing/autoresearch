@@ -11,7 +11,7 @@ from app.services import goals, hypothesis_eval
 
 def _plan_payload(db, goal):
     """本目标最新一条 ok 计划；无计划时明确返回 exists=False，绝不回退研究战略。"""
-    from app.services.agent import latest_ok_plan
+    from app.services.agent import latest_ok_plan, plan_version_of
 
     run = latest_ok_plan(db, goal.id)
     if run is None or not isinstance(run.result, dict):
@@ -23,6 +23,7 @@ def _plan_payload(db, goal):
     return {
         "exists": True,
         "run_id": run.id,
+        "version": plan_version_of(db, run),
         "updated_at": local_str(run.created_at) or "",
         "model": run.model or "",
         "summary": res.get("summary") or "",
@@ -80,12 +81,14 @@ def _write_plan(db, user, goal, args):
     refuted_warnings = hypothesis_eval.find_refuted_similarity_warnings(db, goal, plan["ideas"])
     code_warnings = _hypothesis_code_warnings(db, goal, plan["ideas"])
     plan_warnings = [*refuted_warnings, *code_warnings]
+    plan_version = agent_svc.next_plan_version(db, goal.id)
     run = AgentRun(
         firm_id=goal.firm_id,
         goal_id=goal.id,
         user_id=user.id,
         kind="plan",
         status="ok",
+        plan_version=plan_version,
         provider=agent_svc.provider_name(cfg.base_url),
         base_url=cfg.base_url,
         model=cfg.model,
@@ -102,7 +105,7 @@ def _write_plan(db, user, goal, args):
         db, category="strategy", action="coordinator.write_plan", status="ok", actor="coordinator",
         firm_id=goal.firm_id, project_id=goal.project_id, goal_id=goal.id,
         summary=(
-            f"协调者更新研究计划（{len(plan['ideas'])} 条候选方向）"
+            f"协调者更新研究计划 v{plan_version}（{len(plan['ideas'])} 条候选方向）"
             + (f" · {len(refuted_warnings)} 条与已证伪假设相似" if refuted_warnings else "")
             + (f" · {len(code_warnings)} 条 hypothesis 不在假设账本" if code_warnings else "")
         ),
@@ -112,7 +115,7 @@ def _write_plan(db, user, goal, args):
     firm_id = goal.firm_id
     db.commit()
     goals._publish(firm_id, "goal.plan", goal.id)
-    summary = f"计划已更新（{len(plan['ideas'])} 条候选方向）"
+    summary = f"计划已更新（v{plan_version} · {len(plan['ideas'])} 条候选方向）"
     if refuted_warnings:
         summary += f"；注意：{len(refuted_warnings)} 条候选方向与已证伪假设相似，请改用其它方向"
     if code_warnings:
@@ -128,7 +131,8 @@ def _write_plan(db, user, goal, args):
         True,
         summary,
         json.dumps(
-            {"run_id": run.id, "updated_at": local_str(run.created_at) or "",
+            {"run_id": run.id, "version": plan_version,
+             "updated_at": local_str(run.created_at) or "",
              "ideas": len(plan["ideas"]), "warnings": plan_warnings},
             ensure_ascii=False,
         ),

@@ -1046,8 +1046,12 @@ def _build_context(
     plan_ctx = None
     if plan_run is not None and isinstance(plan_run.result, dict):
         res = plan_run.result
+        from app.services.agent import plan_version_of
+
+        pv = plan_version_of(db, plan_run)
         plan_ctx = {
-            "来源": "本目标计划（协调者维护，可用 write_plan 更新）",
+            "来源": f"本目标计划 v{pv}（协调者维护，可用 write_plan 更新）",
+            "版本": pv,
             "更新时间": local_str(plan_run.created_at) or "",
             "模型": plan_run.model or "",
             "摘要": str(res.get("summary") or ""),
