@@ -16,11 +16,13 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from app.models import CoordinatorNotice, Experiment, Goal, TrainingEnv
+from sqlalchemy import select
+
+from app.models import CoordinatorNotice, Experiment, ExperimentAgentSession, Goal, TrainingEnv
 from app.services import agent as agent_svc
 from app.services import goals as goals_svc
 from app.services import ops as ops_svc
-from app.services import remote_exec, sim, workspace
+from app.services import experiment_trace, remote_exec, sim, workspace
 from app.services.prompts import build_task_prompt
 
 log = logging.getLogger("orbit")
@@ -235,8 +237,9 @@ def finish_preparation(session_factory, experiment_id: int, idea: dict | None, *
 def _wake_executor_supervision(session_factory, experiment_id: int, settings, transport) -> None:
     """执行者监督模式（execution_mode=executor）：训练提交并开始运行后唤醒执行者监督会话。
 
-    训练期间会话保持：平台写入「训练已提交」状态事件；若监督线程不在本进程（准备阶段由同线程会话保持），
-    由调度 tick 的 executor_supervisor.ensure_supervision 兜底启动监督线程。
+    训练期间会话保持：平台写入「训练已提交」状态事件；准备阶段结束时会话仍处于开启状态，
+    此处立即投递监督线程（按监督规则重建上下文），不再等待调度 tick，避免训练时长较短时
+    监督尚未启动就被平台轮询抢先收口。调度 tick 的 executor_supervisor.ensure_supervision 继续兜底。
     """
     try:
         with session_factory() as db:
@@ -247,8 +250,23 @@ def _wake_executor_supervision(session_factory, experiment_id: int, settings, tr
             if goal is None:
                 return
             from app.services import agent as agent_svc
+            from app.services import executor_supervisor
 
-            agent_svc.supervision_control(db, int(experiment_id), "wake", settings=settings)
+            exp_id = int(experiment_id)
+            agent_svc.supervision_control(db, exp_id, "wake", settings=settings)
+            if executor_supervisor.is_active(exp_id):
+                return
+            row = db.scalar(
+                select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp_id)
+            )
+            if row is None or str(row.status or "") not in experiment_trace.SESSION_OPEN_STATUSES:
+                return
+            runtime = row.runtime if isinstance(row.runtime, dict) else {}
+            if runtime.get("supervise_done") is True:
+                return
+            executor_supervisor.start_supervision(
+                session_factory, exp_id, settings=settings, transport=transport, resume=False,
+            )
     except Exception:  # noqa: BLE001 唤醒失败由调度 tick 兜底启动监督
         log.exception("实验 #%s 唤醒执行者监督会话失败", experiment_id)
 

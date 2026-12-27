@@ -403,6 +403,40 @@ def test_supervision_control_wake_dedupe_and_terminate(client, h_admin1, app, mo
     experiment_trace.clear_stop_signal(exp_id)
 
 
+def test_prep_submit_starts_supervision_immediately(client, h_admin1, app, monkeypatch):
+    """提交远端训练后立即投递监督线程，不等调度 tick（避免短训练被平台轮询抢先收口）。"""
+    from app.services import dispatch_jobs
+
+    goal_id, exp_id, _ = _create_exp(app, client, h_admin1, name="监督即时启动项目")
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, goal_id)
+        db.add(ExperimentAgentSession(
+            firm_id=goal.firm_id, goal_id=goal.id, experiment_id=exp_id, status="running",
+            model="mock", context={}, summary="", error="",
+            runtime={"phase": "preparing", "supervise": False, "supervise_ran": False, "supervise_done": False},
+        ))
+        db.commit()
+
+    started: list[tuple] = []
+    monkeypatch.setattr(
+        executor_supervisor, "start_supervision",
+        lambda factory, eid, settings=None, transport=None, resume=False: started.append((eid, resume)) or True,
+    )
+    dispatch_jobs._wake_executor_supervision(app.state.session_factory, exp_id, app.state.settings, None)
+    assert started == [(exp_id, False)]
+    events = _events(app, exp_id)
+    kinds = [((e.data or {}).get("meta") or {}).get("kind") for e in events if e.type == "status"]
+    assert "supervise_start" in kinds
+
+    # 监督已结束（supervise_done）的实验不重复投递
+    with app.state.session_factory() as db:
+        row = db.scalar(select(ExperimentAgentSession).where(ExperimentAgentSession.experiment_id == exp_id))
+        row.runtime = {**(row.runtime or {}), "supervise_done": True}
+        db.commit()
+    dispatch_jobs._wake_executor_supervision(app.state.session_factory, exp_id, app.state.settings, None)
+    assert started == [(exp_id, False)]
+
+
 # ---------------------------------------------------------------- 6) 重启续跑判断
 def test_resume_verdict_resumes_executor_supervision(client, h_admin1, app, monkeypatch):
     goal_id, exp_id, _ = _create_exp(app, client, h_admin1, name="监督续跑项目")
