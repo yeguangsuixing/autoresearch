@@ -242,7 +242,7 @@
         <label>
           摘要 / 压缩模型（可选）
           <select v-model="formModelPurpose.compact_model_id" data-testid="purpose-compact-model">
-            <option :value="null">沿用默认模型</option>
+            <option :value="null" data-testid="purpose-compact-keep-default">{{ keepDefaultOptionLabel }}</option>
             <option v-for="o in modelOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
           </select>
           <small class="muted">用于上下文压缩与历史摘要；留空沿用默认模型。</small>
@@ -304,7 +304,7 @@
               v-model="formModelRouting.routes[r.key]"
               :data-testid="`opt-role-model-${r.key}`"
             >
-              <option value="">沿用默认模型</option>
+              <option value="" :data-testid="`opt-role-model-keep-default-${r.key}`">{{ keepDefaultOptionLabel }}</option>
               <option v-for="o in modelOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
             </select>
           </label>
@@ -1008,6 +1008,11 @@ function modelLabel(id: string | null | undefined): string {
   const hit = modelOptions.value.find((o) => o.id === id)
   return hit ? hit.label : id
 }
+/** 「沿用默认模型」选项文案：补充当前默认模型的平台与模型名 */
+const keepDefaultOptionLabel = computed<string>(() => {
+  const hit = modelOptions.value.find((o) => o.id === formModelPurpose.default_model_id)
+  return hit ? `沿用默认模型（默认：${hit.providerName} · ${hit.model}）` : '沿用默认模型（默认未配置）'
+})
 const fallbackChoices = computed<ModelOption[]>(() =>
   modelOptions.value.filter(
     (o) =>
@@ -2398,7 +2403,7 @@ async function confirmDeleteIntranet(site: IntranetSite) {
 <style scoped>
 .routing-roles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 8px;
   margin: 4px 0 8px;
 }
