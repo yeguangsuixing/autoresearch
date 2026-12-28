@@ -101,6 +101,39 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
     expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).toBeNull()
   })
 
+  it('箭头线条起止点落在起止角色列中心（与角色按钮/生命线对齐）', async () => {
+    const wrapper = mountGuide('platform')
+    const dialog = await openGuide(wrapper)
+    await nextTick()
+    const cards = dialog.querySelectorAll('.exec-card')
+    for (const card of Array.from(cards)) {
+      const actors = Array.from(card.querySelectorAll('.seq-actor')) as HTMLElement[]
+      const n = actors.length
+      // 角色列数与 .seq 的 --cols 一致；每条箭头都在自身 style 上声明 --line-inset，
+      // 供线条左右内缩到起止角色列中心（跨 k 列时为 100%/(2k) - (6 - 6/k)px）
+      expect((card.querySelector('.seq') as HTMLElement).style.getPropertyValue('--cols')).toBe(String(n))
+      const arrows = Array.from(card.querySelectorAll('.seq-arrow')) as HTMLElement[]
+      expect(arrows.length).toBeGreaterThan(0)
+      for (const arrow of arrows) {
+        const label = arrow.querySelector('.seq-arrow-label')!.textContent || ''
+        expect(arrow.style.getPropertyValue('--line-inset')).toMatch(/calc\(100% \/ (2|4|6) - [\d.]+px\)/)
+        expect(label.length).toBeGreaterThan(0)
+      }
+      // 本弹窗所有消息箭头都跨 2 列：内缩应为 calc(100% / 4 - 3.0000px)
+      for (const arrow of arrows) {
+        expect(arrow.style.getPropertyValue('--line-inset')).toBe('calc(100% / 4 - 3.0000px)')
+      }
+    }
+    // 生命线位置也按角色列中心计算（gap 4px）
+    const lifelines = Array.from(dialog.querySelectorAll('.seq-lifeline')) as HTMLElement[]
+    expect(lifelines.length).toBe(3 + 4)
+    for (const ll of lifelines) {
+      expect(ll.style.left).toMatch(/^calc\(/)
+    }
+    ;(dialog.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
+  })
+
   it('支持自定义触发按钮文案与 data-testid', async () => {
     const wrapper = mount(ExecutionModeGuide, {
       props: { mode: 'executor', triggerLabel: '对比图', triggerTestId: 'goal-execution-mode-guide' },

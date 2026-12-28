@@ -59,6 +59,23 @@ function spanCols(seq: Seq, from: string, to: string): { lo: number; hi: number;
   return { lo: Math.min(fi, ti), hi: Math.max(fi, ti), reverse: fi > ti }
 }
 
+/**
+ * 箭头线条的左右内缩量：让线条精确从起点角色中心画到终点角色中心。
+ * 角色列间 gap=4px，箭头容器左右 padding=4px；跨 k 列时，线条内缩 = 列宽一半 - padding。
+ * 用相对箭头容器内容宽度的 calc 表达（100% / (2k) - (6 - 6/k)px），与容器实际宽度无关。
+ */
+function arrowInset(seq: Seq, from: string, to: string): string {
+  const { lo, hi } = spanCols(seq, from, to)
+  const k = Math.max(1, hi - lo + 1)
+  return `calc(100% / ${2 * k} - ${(6 - 6 / k).toFixed(4)}px)`
+}
+
+/** 生命线水平位置：与角色列中心严格一致（列间 gap=4px） */
+function lifelineLeft(seq: Seq, index: number): string {
+  const n = Math.max(1, seq.actors.length)
+  return `calc((100% - ${(n - 1) * 4}px) / ${n} * ${index + 0.5} + ${index * 4}px)`
+}
+
 const open = ref(false)
 const dialogEl = ref<HTMLElement | null>(null)
 
@@ -144,7 +161,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
                     v-for="(a, i) in PLATFORM_SEQ.actors"
                     :key="'pl-' + a"
                     class="seq-lifeline"
-                    :style="{ left: `calc((100% / ${PLATFORM_SEQ.actors.length}) * ${i + 0.5})` }"
+                    :style="{ left: lifelineLeft(PLATFORM_SEQ, i) }"
                     aria-hidden="true"
                   />
                   <template v-for="(s, i) in PLATFORM_SEQ.steps" :key="'ps-' + i">
@@ -158,6 +175,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
                         :class="['tone-' + (s.tone || 'platform'), { dashed: s.dashed, reverse: spanCols(PLATFORM_SEQ, s.from, s.to).reverse }]"
                         :style="{
                           gridColumn: `${spanCols(PLATFORM_SEQ, s.from, s.to).lo + 1} / ${spanCols(PLATFORM_SEQ, s.from, s.to).hi + 2}`,
+                          '--line-inset': arrowInset(PLATFORM_SEQ, s.from, s.to),
                         }"
                       >
                         <span class="seq-arrow-label">{{ s.text }}</span>
@@ -203,7 +221,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
                     v-for="(a, i) in EXECUTOR_SEQ.actors"
                     :key="'el-' + a"
                     class="seq-lifeline"
-                    :style="{ left: `calc((100% / ${EXECUTOR_SEQ.actors.length}) * ${i + 0.5})` }"
+                    :style="{ left: lifelineLeft(EXECUTOR_SEQ, i) }"
                     aria-hidden="true"
                   />
                   <template v-for="(s, i) in EXECUTOR_SEQ.steps" :key="'es-' + i">
@@ -217,6 +235,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
                         :class="['tone-' + (s.tone || 'agent'), { dashed: s.dashed, reverse: spanCols(EXECUTOR_SEQ, s.from, s.to).reverse }]"
                         :style="{
                           gridColumn: `${spanCols(EXECUTOR_SEQ, s.from, s.to).lo + 1} / ${spanCols(EXECUTOR_SEQ, s.from, s.to).hi + 2}`,
+                          '--line-inset': arrowInset(EXECUTOR_SEQ, s.from, s.to),
                         }"
                       >
                         <span class="seq-arrow-label">{{ s.text }}</span>
@@ -405,6 +424,8 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   position: relative;
   display: block;
   height: 8px;
+  /* 左右内缩到起止角色列中心，箭头尖端正好落在角色按钮/生命线中心 */
+  margin-inline: var(--line-inset, 0);
   border-top: 1.5px solid #3d6bea;
 }
 .seq-arrow-glyph::after {
