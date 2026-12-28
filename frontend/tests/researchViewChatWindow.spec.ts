@@ -296,6 +296,13 @@ describe('ResearchView 协调者对话浮动窗口', () => {
     el.scrollTop = 0
     await thread.trigger('scroll')
     expect(wrapper.find('[data-testid="goal-chat-back-latest"]').exists()).toBe(true)
+    // 「回到最新」单独放在滚动区域下方的独立行为容器内，不在滚动容器里，不侵占滚动条
+    const backBtn = wrapper.find('[data-testid="goal-chat-back-latest"]')
+    const backRow = wrapper.find('[data-testid="goal-chat-back-latest-row"]')
+    expect(backRow.exists()).toBe(true)
+    expect(el.contains(backBtn.element)).toBe(false)
+    expect(backBtn.element.parentElement).toBe(backRow.element)
+    expect(thread.element.nextElementSibling).toBe(backRow.element)
     onEvent!({ type: 'text', text: '第二段增量', created_at: '2026-12-23 11:00:02' })
     await flushPromises()
     expect(el.scrollTop).toBe(0)
