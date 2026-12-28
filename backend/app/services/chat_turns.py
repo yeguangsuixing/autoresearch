@@ -128,7 +128,7 @@ def _user_message_target(db, kind: str, target_id: int):
 
 def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, text: str, *,
                resume_turn_id: int | None = None, edit_message_id: int | None = None,
-               session_id: int | None = None) -> ChatTurn:
+               session_id: int | None = None, review_id: int | None = None) -> ChatTurn:
     """开始（或恢复）一个轮次，并立即把本轮用户消息落库。
 
     同一目标只允许一个 running 轮次：发现遗留的 running 轮次先标记为 interrupted，
@@ -211,7 +211,9 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                     message_id = msg.id
                 else:
                     msg = ProjectDirectorMessage(
-                        firm_id=firm_id, project_id=target_id, user_id=user_id or target.owner_id,
+                        # 平台复盘事件消息（review_id 非空）不属于任何用户：user_id=None；普通消息记发起人
+                        firm_id=firm_id, project_id=target_id,
+                        user_id=None if review_id is not None else (user_id or target.owner_id),
                         role="user", content=text or "", status="running",
                     )
                     db.add(msg)
@@ -235,7 +237,8 @@ def start_turn(session_factory, kind: str, target_id: int, user_id: int | None, 
                     turn_text = text or str(msg_dict.get("content") or "")
                     message_id = int(edit_message_id)
             turn = ChatTurn(
-                firm_id=firm_id, kind=kind, target_id=target_id, user_id=user_id,
+                firm_id=firm_id, kind=kind, target_id=target_id,
+                user_id=None if (kind == "director" and review_id is not None) else user_id,
                 status="running", user_text=turn_text, user_message_id=message_id,
                 started_at=utcnow(), last_seq=0,
                 session_id=session_id if kind == "coordinator" else None,

@@ -61,3 +61,16 @@ export interface DirectorReviewTriggerResult {
 export interface DirectorReviewListResult {
   reviews?: DirectorReview[] | null
 }
+
+/* ---------- 模型训练专家定时复盘设置（GET/PUT /projects/{project_id}/director/review-settings） ---------- */
+
+/** 定时复盘设置：interval_minutes=0 表示关闭定时复盘 */
+export interface DirectorReviewSettings {
+  interval_minutes: number
+}
+
+/** 保存定时复盘设置响应：ok=true 表示已保存 */
+export interface DirectorReviewSettingsSaveResult {
+  ok: boolean
+  interval_minutes: number
+}

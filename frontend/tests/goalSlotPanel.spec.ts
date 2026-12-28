@@ -270,6 +270,28 @@ describe('GoalSlotPanel', () => {
   })
 
 
+  it('历史目标（已终止等）显示步进器与历史提示，但隐藏每实验 GPU 数 / 执行方式 / 冻结解冻按钮', () => {
+    const wrapper = render(
+      {
+        state: '已终止',
+        n: 2,
+        slots: ['GPU 0', 'GPU 1'],
+        gpus_per_experiment: 1,
+        effective_concurrency: 2,
+        held: [2],
+      },
+      { canAdjust: true },
+    )
+    expect(wrapper.find('[data-testid="slot-stepper"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="concurrency-plus"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="slot-history-hint"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="goal-gpus-per-experiment"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-execution-mode"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="freeze-slot-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="unfreeze-slot-2"]').exists()).toBe(false)
+    expect(wrapper.find('.warning').exists()).toBe(false)
+  })
+
   it('执行者监督模式：显示监督标记并可切换执行方式（抛出 change-execution-mode）', async () => {
     const wrapper = render({ execution_mode: 'executor' }, { canAdjust: true })
     expect(wrapper.text()).toContain('执行者 Agent 监督')

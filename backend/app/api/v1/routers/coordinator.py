@@ -536,10 +536,12 @@ class BypassThreadBody(BaseModel):
     anchor_message_id: int
     text: str = ""
     session_id: int | None = None
+    attachments: list[int] | None = None
 
 
 class BypassMessageBody(BaseModel):
     text: str = ""
+    attachments: list[int] | None = None
 
 
 @router.get("/goals/{goal_id}/coordinator/bypass-threads")
@@ -560,16 +562,20 @@ def coordinator_bypass_thread_create(goal_id: int, body: BypassThreadBody, reque
 
     goal = bypass_svc._owned_goal(db, user, goal_id)
     text = (body.text or "").strip()
-    if not text:
+    attachments = body.attachments or None
+    if not text and not attachments:
         raise HTTPException(status_code=422, detail="消息不能为空")
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
     if agent_svc.require_agent_client(db, goal.project.owner_id, settings, transport, role="coordinator") is None:
         raise HTTPException(status_code=409, detail="Agent 未启用")
-    thread, msg = bypass_svc.create_thread(db, user, goal_id, body.anchor_message_id, text)
+    thread, msg = bypass_svc.create_thread(
+        db, user, goal_id, body.anchor_message_id, text, attachments=attachments,
+    )
     rt = bypass_svc.start_turn(
         request.app.state, user_id=user.id, goal_id=goal.id, thread=thread,
         message=msg, text=text, settings=settings, transport=transport,
+        attachments=msg.attachments,
     )
     return chat_runtime.sse_response(rt)
 
@@ -591,7 +597,8 @@ def coordinator_bypass_message_stream(goal_id: int, thread_id: int, body: Bypass
 
     goal = bypass_svc._owned_goal(db, user, goal_id)
     text = (body.text or "").strip()
-    if not text:
+    attachments = body.attachments or None
+    if not text and not attachments:
         raise HTTPException(status_code=422, detail="消息不能为空")
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)
@@ -600,6 +607,7 @@ def coordinator_bypass_message_stream(goal_id: int, thread_id: int, body: Bypass
     rt = bypass_svc.submit_message(
         db, user, goal_id, thread_id, text,
         app_state=request.app.state, settings=settings, transport=transport,
+        attachments=attachments,
     )
     return chat_runtime.sse_response(rt)
 

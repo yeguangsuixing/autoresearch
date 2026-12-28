@@ -20,6 +20,34 @@
         :title="directorExportTitle"
         @click="exportChat"
       >{{ exporting ? '导出中…' : '导出对话' }}</button>
+      <span class="director-review-interval" data-testid="director-review-interval-setting">
+        <label class="director-review-interval-label" for="director-review-interval-input">定时复盘</label>
+        <input
+          id="director-review-interval-input"
+          v-model.number="reviewIntervalInput"
+          class="director-review-interval-input"
+          type="number"
+          min="0"
+          step="1"
+          data-testid="director-review-interval-input"
+          placeholder="每 N 分钟"
+          :disabled="!projectId || reviewIntervalSaving"
+          aria-label="定时复盘间隔（分钟），0 表示不开启复盘"
+          title="定时复盘间隔（分钟）；0 表示不开启复盘"
+          @keydown.enter.prevent="saveReviewInterval"
+        />
+        <span class="director-review-interval-unit">分钟</span>
+        <button
+          type="button"
+          class="small director-review-interval-save"
+          data-testid="director-review-interval-save"
+          :disabled="!projectId || reviewIntervalSaving || !reviewIntervalValid"
+          :title="reviewIntervalTitle"
+          @click="saveReviewInterval"
+        >{{ reviewIntervalSaving ? '保存中…' : '保存' }}</button>
+      </span>
+      <span v-if="reviewIntervalIsZero" class="muted director-review-interval-off" data-testid="director-review-interval-off">0 表示不开启复盘</span>
+      <span v-if="reviewIntervalError" class="failure-box director-review-interval-error" role="alert" data-testid="director-review-interval-error">{{ reviewIntervalError }}</span>
       <button
         type="button"
         class="small director-review-btn"
@@ -28,6 +56,20 @@
         :title="reviewBtnTitle"
         @click="triggerReview"
       >{{ reviewBtnText }}</button>
+      <button
+        type="button"
+        class="small director-generate-strategy-btn"
+        data-testid="btn-research-strategy"
+        :disabled="!projectId || !goalId || strategyGenerating"
+        :title="strategyBtnTitle"
+        @click="generateStrategy"
+      >{{ strategyBtnText }}</button>
+    </div>
+
+    <div v-if="strategyGenerating || strategyStatus || strategyError" class="director-strategy-bar" data-testid="director-strategy-bar">
+      <span v-if="strategyGenerating" class="muted" data-testid="director-strategy-status">生成中…</span>
+      <span v-else-if="strategyStatus" class="muted" data-testid="director-strategy-status">{{ strategyStatus }}</span>
+      <span v-if="strategyError" class="failure-box" role="alert" data-testid="director-strategy-error">{{ strategyError }}</span>
     </div>
 
     <div
@@ -553,8 +595,8 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
-import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, listDirectorReviews, streamGet, streamRequest, triggerDirectorReview } from '../api/client'
-import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, DirectorReview, DirectorReviewFinding, DirectorReviewSuggestion, LlmRequestLog } from '../api/types'
+import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorReviewSettings, getDirectorSummary, listDirectorReviews, saveDirectorReviewSettings, streamGet, streamRequest, triggerDirectorReview } from '../api/client'
+import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, DirectorReview, DirectorReviewFinding, DirectorReviewSuggestion, LlmRequestLog, StrategyJobStatus } from '../api/types'
 import { usePolling } from '../utils/usePolling'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
@@ -635,6 +677,9 @@ const props = defineProps<{
   projectId: number
   goalId?: number
 }>()
+
+/** 模型训练专家生成战略完成（父组件可据此刷新战略面板） */
+const emit = defineEmits<{ (e: 'strategy-generated', goalId: number | null): void }>()
 
 const messages = ref<DirectorMessage[]>([])
 const tools = ref<{ name: string; description?: string | null }[]>([])
@@ -1094,6 +1139,190 @@ async function triggerReview() {
   }
 }
 
+/* ---------- 定时复盘设置（GET/PUT /projects/{pid}/director/review-settings；0 表示不开启复盘） ---------- */
+
+const reviewIntervalInput = ref<number | string>(0)
+const reviewIntervalSaving = ref(false)
+const reviewIntervalError = ref('')
+let reviewIntervalSeq = 0
+
+const reviewIntervalValid = computed(() => {
+  const raw = reviewIntervalInput.value
+  if (raw === '' || raw === null || raw === undefined) return false
+  const n = Number(raw)
+  return Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= 10080
+})
+const reviewIntervalIsZero = computed(() => reviewIntervalValid.value && Number(reviewIntervalInput.value) === 0)
+const reviewIntervalTitle = computed(() => {
+  if (!props.projectId) return '未选择项目'
+  if (!reviewIntervalValid.value) return '请输入非负整数分钟数（0 表示不开启复盘）'
+  return reviewIntervalIsZero.value
+    ? '保存：0 表示不开启定时复盘'
+    : `保存：每 ${Number(reviewIntervalInput.value)} 分钟由模型训练专家自动复盘一次`
+})
+
+async function loadReviewInterval() {
+  const pid = props.projectId
+  const seq = ++reviewIntervalSeq
+  reviewIntervalError.value = ''
+  if (!pid) return
+  try {
+    const res = await getDirectorReviewSettings(pid)
+    if (seq !== reviewIntervalSeq || props.projectId !== pid) return
+    const n = Number(res && (res as any).interval_minutes)
+    reviewIntervalInput.value = Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0
+  } catch (e) {
+    if (seq !== reviewIntervalSeq || props.projectId !== pid) return
+    reviewIntervalError.value = errText(e)
+  }
+}
+
+async function saveReviewInterval() {
+  const pid = props.projectId
+  if (!pid || reviewIntervalSaving.value) return
+  if (!reviewIntervalValid.value) {
+    reviewIntervalError.value = '请输入非负整数分钟数（0 表示不开启复盘）'
+    return
+  }
+  const minutes = Math.trunc(Number(reviewIntervalInput.value))
+  reviewIntervalSaving.value = true
+  reviewIntervalError.value = ''
+  try {
+    const res = await saveDirectorReviewSettings(pid, minutes)
+    if (props.projectId !== pid) return
+    const saved = Number(res && (res as any).interval_minutes)
+    reviewIntervalInput.value = Number.isFinite(saved) && saved >= 0 ? Math.trunc(saved) : minutes
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.success('定时复盘设置已保存')
+  } catch (e) {
+    if (props.projectId === pid) reviewIntervalError.value = errText(e)
+  } finally {
+    reviewIntervalSaving.value = false
+  }
+}
+
+function resetReviewIntervalState() {
+  reviewIntervalSeq += 1
+  reviewIntervalSaving.value = false
+  reviewIntervalError.value = ''
+  reviewIntervalInput.value = 0
+}
+
+/* ---------- 模型训练专家生成战略（POST /projects/{pid}/strategy/generate，后台任务轮询状态） ---------- */
+
+const strategyGenerating = ref(false)
+const strategyStatus = ref('')
+const strategyError = ref('')
+let strategyPollTimer: number | undefined
+let strategyPollSeq = 0
+
+const strategyBtnText = computed(() => (strategyGenerating.value ? '生成中…' : '模型训练专家生成战略'))
+const strategyBtnTitle = computed(() => {
+  if (!props.projectId) return '未选择项目'
+  if (!props.goalId) return '请先在目标详情页查看一个目标后再生成战略'
+  if (strategyGenerating.value) return '正在生成战略，请稍候…'
+  return '让模型训练专家基于对话上下文为该目标生成研究战略'
+})
+
+function stopStrategyPoll() {
+  strategyPollSeq += 1
+  if (strategyPollTimer !== undefined) {
+    window.clearTimeout(strategyPollTimer)
+    strategyPollTimer = undefined
+  }
+}
+
+function scheduleStrategyPoll(delay = 1000) {
+  if (strategyPollTimer !== undefined) window.clearTimeout(strategyPollTimer)
+  strategyPollTimer = window.setTimeout(() => {
+    strategyPollTimer = undefined
+    void pollStrategy()
+  }, delay)
+}
+
+function resetStrategyState() {
+  stopStrategyPoll()
+  strategyGenerating.value = false
+  strategyStatus.value = ''
+  strategyError.value = ''
+}
+
+async function generateStrategy() {
+  const pid = props.projectId
+  const rawGoal = props.goalId
+  const gid = rawGoal !== undefined && rawGoal !== null && Number.isFinite(Number(rawGoal)) && Number(rawGoal) > 0
+    ? Math.trunc(Number(rawGoal))
+    : null
+  if (!pid || !gid || strategyGenerating.value) return
+  stopStrategyPoll()
+  const seq = strategyPollSeq
+  strategyGenerating.value = true
+  strategyStatus.value = ''
+  strategyError.value = ''
+  try {
+    const st = await api.post<StrategyJobStatus>(`/projects/${pid}/strategy/generate`, { goal_id: gid })
+    if (seq !== strategyPollSeq || props.projectId !== pid || currentGoalId() !== gid) return
+    if (st && st.error) {
+      strategyGenerating.value = false
+      strategyError.value = st.error
+      const { ElMessage } = await import('element-plus/es/components/message/index')
+      ElMessage.error(st.error)
+      return
+    }
+    if (st && (st.running || st.already)) {
+      strategyStatus.value = '战略生成中…'
+      scheduleStrategyPoll(1000)
+      return
+    }
+    strategyGenerating.value = false
+    strategyStatus.value = '战略已生成'
+    emit('strategy-generated', gid)
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.success('战略已生成')
+  } catch (e) {
+    if (seq !== strategyPollSeq || props.projectId !== pid || currentGoalId() !== gid) return
+    strategyGenerating.value = false
+    const msg = errText(e)
+    strategyError.value = msg
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    if (Number((e as any)?.status) === 409 || msg.includes('AGENT_NOT_CONFIGURED')) {
+      ElMessage.warning(msg.includes('AGENT_NOT_CONFIGURED') ? '请先完成个人 Agent 配置，再生成研究战略' : msg || '请先完成模型配置，再生成研究战略')
+    } else {
+      ElMessage.error(msg)
+    }
+  }
+}
+
+async function pollStrategy() {
+  const pid = props.projectId
+  const gid = currentGoalId()
+  if (!pid || !gid || !strategyGenerating.value) return
+  const seq = strategyPollSeq
+  try {
+    const st = await api.get<StrategyJobStatus>(`/projects/${pid}/strategy/status?goal_id=${gid}`)
+    if (seq !== strategyPollSeq || props.projectId !== pid || currentGoalId() !== gid) return
+    if (st && st.running) {
+      scheduleStrategyPoll(1000)
+      return
+    }
+    strategyGenerating.value = false
+    strategyStatus.value = ''
+    if (st && st.error) {
+      strategyError.value = st.error
+      const { ElMessage } = await import('element-plus/es/components/message/index')
+      ElMessage.error(st.error)
+      return
+    }
+    strategyStatus.value = '战略已生成'
+    emit('strategy-generated', gid)
+    const { ElMessage } = await import('element-plus/es/components/message/index')
+    ElMessage.success('战略已生成')
+  } catch (e) {
+    if (seq !== strategyPollSeq || props.projectId !== pid || currentGoalId() !== gid) return
+    strategyGenerating.value = false
+    strategyError.value = errText(e)
+  }
+}
 function resetReviewState() {
   reviewSeq += 1
   reviewPoll.stop()
@@ -1716,6 +1945,8 @@ function resetState() {
   cancelQueuedBusyKey.value = null
   cancelQueuedError.value = ''
   resetReviewState()
+  resetReviewIntervalState()
+  resetStrategyState()
   clearPendingAttachments()
   follow.value = true
   resetScrollTracking()
@@ -1730,6 +1961,7 @@ watch(
     if (pid) {
       void loadMessages({ force: true })
       void loadReviews()
+      void loadReviewInterval()
     }
   },
   { immediate: true },
@@ -1739,6 +1971,7 @@ watch(
   () => props.goalId,
   (id, old) => {
     if (id === old) return
+    resetStrategyState()
     if (props.projectId && !streaming.value) void loadMessages({ force: true })
     if (props.projectId) void loadReviews()
   },
@@ -2140,6 +2373,7 @@ onBeforeUnmount(() => {
   postAbort = null
   reconnectAbort?.abort()
   reconnectAbort = null
+  stopStrategyPoll()
   closeLlmDialog()
 })
 </script>
@@ -2255,4 +2489,13 @@ onBeforeUnmount(() => {
 .director-review-history ul { list-style: none; margin: 4px 0 0; padding: 0; }
 .director-review-history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 3px 0; border-top: 1px solid #eef3f9; font-size: 11.5px; }
 .director-review-history-summary { min-width: 0; overflow-wrap: anywhere; }
-</style>
+
+.director-generate-strategy-btn:disabled { opacity: .55; cursor: default; }
+.director-review-interval { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #52657d; flex-wrap: nowrap; }
+.director-review-interval-label { color: #42546c; }
+.director-review-interval-input { width: 76px; padding: 2px 6px; border: 1px solid #d9e2ee; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; box-sizing: border-box; }
+.director-review-interval-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
+.director-review-interval-input:disabled { background: #f1f4f9; color: #8a97a8; }
+.director-review-interval-off { font-size: 11.5px; color: #a15c00; }
+.director-review-interval-error { margin: 0; font-size: 12px; }
+.director-strategy-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }</style>

@@ -788,6 +788,10 @@
           <div class="field-val" :data-testid="'chat-fieldval-' + i">{{ draft.values[i] || '待补充' }}</div>
         </div>
         <hr />
+        <details v-if="draftProjectBrief" style="margin-top: 6px">
+          <summary>项目初始注入 Prompt 快照</summary>
+          <pre class="plain" data-testid="chat-project-brief">{{ draftProjectBrief }}</pre>
+        </details>
         <details v-if="lastPrompt" open>
           <summary>本轮 Prompt 注入快照</summary>
           <pre class="plain" data-testid="chat-last-prompt">{{ lastPrompt }}</pre>
@@ -1061,6 +1065,28 @@ const compacting = ref(false)
 const compactError = ref('')
 const draftTools = computed<any[]>(() => (Array.isArray(draft.value?.available_tools) ? draft.value.available_tools : []))
 const draftSystemPrompt = computed(() => String(draft.value?.system_prompt || ''))
+/**
+ * 项目初始注入 Prompt 快照（原项目详情页展示的 project.brief）：
+ * 修改草稿所属项目当前版本的初始注入 Prompt，只读展示，不进对话输入。
+ */
+const draftProjectBrief = ref('')
+const draftProjectBriefProjectId = computed(() => {
+  const d = draft.value
+  if (!d || d.kind !== 'modify') return 0
+  const pid = Number(d.project_id || 0)
+  return pid > 0 ? pid : 0
+})
+async function loadDraftProjectBrief() {
+  const pid = draftProjectBriefProjectId.value
+  draftProjectBrief.value = ''
+  if (!pid) return
+  try {
+    const p = await api.get<any>(`/projects/${pid}`)
+    if (draftProjectBriefProjectId.value === pid) draftProjectBrief.value = String(p?.brief || '')
+  } catch {
+    // 初始注入 Prompt 快照只是辅助信息，读取失败不影响对话
+  }
+}
 const draftCompression = computed<any>(() => draft.value?.compression || null)
 const draftCompressionSummary = computed(() => String(draftCompression.value?.summary || '').trim())
 const draftCompressionText = computed(() => {
@@ -3110,6 +3136,15 @@ async function saveEditMessage() {
     editText.value = ''
   }
 }
+
+watch(
+  draftProjectBriefProjectId,
+  (pid) => {
+    if (pid) void loadDraftProjectBrief()
+    else draftProjectBrief.value = ''
+  },
+  { immediate: true },
+)
 
 onMounted(() => {
   void load()

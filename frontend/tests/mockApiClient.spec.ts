@@ -109,6 +109,8 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   // endpoints/director.ts
   'triggerDirectorReview',
   'listDirectorReviews',
+  'getDirectorReviewSettings',
+  'saveDirectorReviewSettings',
 ]
 
 describe('helpers/mockApiClient', () => {

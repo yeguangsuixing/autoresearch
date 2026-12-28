@@ -80,6 +80,9 @@ class Project(Base):
     contract = Column(JSON, nullable=True)
     # 项目级默认训练启动命令模板（可选）；支持 {seed}/{device}/{script}/{serial}/{config}/{gpu_count}/{gpu_ids}/{devices}/{cuda_visible_devices}
     run_command = Column(Text, nullable=True)
+    # 模型训练专家定时复盘间隔（分钟）：0 表示关闭定时复盘；NULL 为旧数据，回退到系统设置 director_review_interval_seconds
+    # 仅定义 nullable 无默认值的列，旧库启动时由 _add_missing_columns 自动补列
+    director_review_interval_minutes = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     firm = relationship("Firm", back_populates="projects")

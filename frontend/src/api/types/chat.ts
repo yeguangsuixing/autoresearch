@@ -479,6 +479,42 @@ export interface Subagent {
   updated_at?: string | null
   events_count?: number
   last_event_at?: string | null
+  /** 可用工具清单（后端新契约；旧后端缺省时隐藏工具区块） */
+  tools?: SubagentToolInfo[] | null
+  /** 上下文结构（后端新契约；旧后端缺省时隐藏上下文结构区块） */
+  context?: SubagentContextStructure | null
+}
+
+/** 子 Agent 可用工具条目 */
+export interface SubagentToolInfo {
+  name: string
+  description?: string | null
+}
+
+/** 子 Agent 上下文结构 */
+export interface SubagentContextStructure {
+  tokens?: number
+  system_tokens?: number
+  tools_tokens?: number
+  context_tokens?: number
+  history_tokens?: number
+  limit?: number
+  percent?: number
+  messages?: number | SubagentContextMessage[]
+  included_messages?: number
+  dropped_messages?: number
+  truncated?: boolean
+  parts?: { key?: string; label?: string; tokens?: number; percent?: number }[]
+  message_list?: SubagentContextMessage[]
+  [key: string]: any
+}
+
+export interface SubagentContextMessage {
+  role?: string
+  kind?: string
+  label?: string
+  tokens?: number
+  preview?: string
 }
 
 /** 子 Agent 事件类型（data 为对应 JSON，解析时兼容常见键名） */

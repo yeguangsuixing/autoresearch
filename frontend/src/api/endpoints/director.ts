@@ -1,5 +1,7 @@
 import type {
   DirectorReviewListResult,
+  DirectorReviewSettings,
+  DirectorReviewSettingsSaveResult,
   DirectorReviewTriggerPayload,
   DirectorReviewTriggerResult,
 } from '../types'
@@ -35,4 +37,20 @@ export function listDirectorReviews(
   }
   const query = qs.toString()
   return api.get<DirectorReviewListResult>(`/projects/${projectId}/director/reviews${query ? '?' + query : ''}`)
+}
+/* ---------- 模型训练专家定时复盘设置 ---------- */
+
+/** 查询项目的定时复盘设置（{interval_minutes: N}；0 表示关闭定时复盘） */
+export function getDirectorReviewSettings(projectId: number): Promise<DirectorReviewSettings> {
+  return api.get<DirectorReviewSettings>(`/projects/${projectId}/director/review-settings`)
+}
+
+/** 保存项目的定时复盘设置（interval_minutes=0 表示关闭定时复盘） */
+export function saveDirectorReviewSettings(
+  projectId: number,
+  intervalMinutes: number,
+): Promise<DirectorReviewSettingsSaveResult> {
+  return api.put<DirectorReviewSettingsSaveResult>(`/projects/${projectId}/director/review-settings`, {
+    interval_minutes: intervalMinutes,
+  })
 }

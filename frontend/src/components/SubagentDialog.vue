@@ -6,7 +6,7 @@
     class="subagent-dialog-wrap"
     destroy-on-close
   >
-    <div class="subagent-dialog" data-testid="subagent-dialog">
+    <div class="subagent-dialog subagent-dialog-scroll" data-testid="subagent-dialog">
       <div class="subagent-head">
         <div class="row subagent-meta">
           <b class="subagent-title" data-testid="subagent-title">{{ headTitle }}</b>
@@ -85,6 +85,73 @@
 
           <div v-if="errorText" class="failure-box subagent-alert" role="alert" data-testid="subagent-error">错误：{{ errorText }}</div>
 
+          <section
+            v-if="showToolsSection"
+            class="subagent-info subagent-tools"
+            data-testid="subagent-tools"
+          >
+            <small class="subagent-info-label">可用工具（{{ toolsList.length }}）</small>
+            <ul v-if="toolsList.length" class="subagent-tools-list">
+              <li v-for="(tool, ti) in toolsList" :key="tool.name + '-' + ti" class="subagent-tools-item" data-testid="subagent-tools-item" :data-tool-name="tool.name">
+                <b class="subagent-tools-name">{{ tool.label }}</b>
+                <code v-if="tool.name && tool.label !== tool.name" class="subagent-tools-id">{{ tool.name }}</code>
+                <span v-if="tool.description" class="subagent-tools-desc">{{ tool.description }}</span>
+              </li>
+            </ul>
+            <div v-else class="subagent-tools-empty" data-testid="subagent-tools-empty">暂无工具信息</div>
+            <div v-if="subagent && subagent.writable" class="subagent-tools-note" data-testid="subagent-tools-writable-note">已授权写权限：可在训练环境允许范围内使用写文件 / 执行命令工具</div>
+          </section>
+
+          <section
+            v-if="contextStructure"
+            class="subagent-info subagent-context-structure"
+            data-testid="subagent-context-structure"
+          >
+            <small class="subagent-info-label">上下文结构</small>
+            <div class="subagent-context-summary" data-testid="subagent-context-summary">{{ contextStructure.summary }}</div>
+            <div class="subagent-context-meta" data-testid="subagent-context-meta">
+              <span v-if="contextStructure.messages !== null">消息数 {{ contextStructure.messages }}</span>
+              <span v-if="contextStructure.included !== null">本次送入 {{ contextStructure.included }} 条</span>
+              <span v-if="contextStructure.dropped !== null && contextStructure.dropped > 0">省略较早 {{ contextStructure.dropped }} 条</span>
+              <span v-if="contextStructure.truncated">已截断</span>
+            </div>
+            <div
+              v-if="contextStructure.parts.length"
+              class="subagent-context-bar"
+              role="img"
+              :aria-label="contextStructure.summary"
+              :title="contextStructure.summary"
+            >
+              <span
+                v-for="(part, pi) in contextStructure.parts"
+                :key="part.key + '-' + pi"
+                class="subagent-context-seg"
+                :style="{ width: part.width + '%', background: part.color }"
+                :title="part.title"
+              />
+            </div>
+            <ul v-if="contextStructure.parts.length" class="subagent-context-parts">
+              <li v-for="(part, pi) in contextStructure.parts" :key="part.key + '-' + pi" class="subagent-context-part" data-testid="subagent-context-part" :data-part-key="part.key">
+                <i class="subagent-context-dot" :style="{ background: part.color }" />
+                <span class="subagent-context-label">{{ part.label }}</span>
+                <span class="subagent-context-tokens">{{ part.tokens }} tokens</span>
+                <span class="subagent-context-pct">{{ part.percentLabel }}%</span>
+                <span class="subagent-context-track" aria-hidden="true"><span class="subagent-context-fill" :style="{ width: part.width + '%', background: part.color }" /></span>
+              </li>
+            </ul>
+            <details v-if="contextStructure.messagesList.length" class="subagent-context-details" data-testid="subagent-context-messages">
+              <summary>消息明细（{{ contextStructure.messagesList.length }}）</summary>
+              <ul class="subagent-context-msg-list">
+                <li v-for="(msg, mi) in contextStructure.messagesList" :key="mi" class="subagent-context-msg">
+                  <span class="subagent-context-msg-role">{{ msg.role }}</span>
+                  <span v-if="msg.kind" class="subagent-context-msg-kind">{{ msg.kind }}</span>
+                  <span v-if="msg.label" class="subagent-context-msg-label">{{ msg.label }}</span>
+                  <span class="subagent-context-msg-tokens">{{ msg.tokens }} tokens</span>
+                  <span v-if="msg.preview" class="subagent-context-msg-preview">{{ msg.preview }}</span>
+                </li>
+              </ul>
+            </details>
+          </section>
           <div v-if="timeline.length" class="subagent-search chat-search" data-testid="subagent-search">
             <div class="chat-search-bar">
               <input
@@ -515,7 +582,7 @@ function normalizeEvents(raw: any): SubagentEvent[] {
 function normalizeSubagent(raw: any, gid: number, sid: number): Subagent {
   const r = raw || {}
   const countRaw = Number(r.events_count)
-  return {
+  const out: any = {
     id: Number.isFinite(Number(r.id)) ? Number(r.id) : sid,
     goal_id: Number.isFinite(Number(r.goal_id)) ? Number(r.goal_id) : gid,
     title: String(r.title ?? ''),
@@ -532,6 +599,10 @@ function normalizeSubagent(raw: any, gid: number, sid: number): Subagent {
     events_count: Number.isFinite(countRaw) ? countRaw : undefined,
     last_event_at: r.last_event_at ?? null,
   }
+  // 可选扩展字段（后端新契约）：可用工具清单与上下文结构；旧后端缺省时不写入，界面隐藏对应区块
+  if (Array.isArray(r.tools)) out.tools = r.tools
+  if (r.context && typeof r.context === 'object' && !Array.isArray(r.context)) out.context = r.context
+  return out as Subagent
 }
 
 /* ---------- 时间线（tool_call + tool_result 按 id 合并） ---------- */
@@ -792,6 +863,138 @@ function searchKindLabel(item: TimelineItem | undefined): string {
   }
 }
 
+/* ---------- 可用工具清单（子 Agent 详情 / 事件响应中的 tools 字段；缺省时隐藏） ---------- */
+
+type SubagentToolItem = { name: string; label: string; description: string }
+
+const toolsList = computed<SubagentToolItem[]>(() => {
+  const raw = (subagent.value as any)?.tools
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((t: any) => t && (typeof t === 'string' || typeof t === 'object'))
+    .map((t: any) => {
+      const name = typeof t === 'string' ? t : String(t.name || '').trim()
+      const label = name ? safeToolLabel(name) || name : String(t.label || '').trim()
+      const description = typeof t === 'string' ? '' : String(t.description || '').trim()
+      return { name, label, description }
+    })
+    .filter((t: SubagentToolItem) => !!t.name || !!t.label)
+})
+
+const showToolsSection = computed(() => {
+  const raw = (subagent.value as any)?.tools
+  return Array.isArray(raw) || !!subagent.value?.writable
+})
+
+/* ---------- 上下文结构（subagent.context：tokens / limit / percent / parts / messages；缺省时隐藏） ---------- */
+
+const CONTEXT_PART_COLORS: Record<string, string> = {
+  system: '#6c5ce7',
+  system_prompt: '#6c5ce7',
+  tools: '#f59e0b',
+  context: '#10b981',
+  summary: '#e17055',
+  messages: '#0984e3',
+  history: '#0984e3',
+  user: '#0984e3',
+  assistant: '#0ea5e9',
+  reasoning: '#94a3b8',
+  other: '#94a3b8',
+}
+
+function contextPartKey(part: any, index: number): string {
+  return String(part?.key || part?.label || `part-${index}`)
+}
+
+function contextPartColor(part: any, index: number): string {
+  const key = String(part?.key || '').trim()
+  if (key && CONTEXT_PART_COLORS[key]) return CONTEXT_PART_COLORS[key]
+  const label = String(part?.label || '').trim().toLowerCase()
+  for (const k of Object.keys(CONTEXT_PART_COLORS)) {
+    if (label === k || label.includes(k)) return CONTEXT_PART_COLORS[k]
+  }
+  const palette = ['#6c5ce7', '#f59e0b', '#10b981', '#0984e3', '#e17055', '#0ea5e9', '#94a3b8']
+  return palette[index % palette.length]
+}
+
+const contextStructure = computed(() => {
+  const ctx = (subagent.value as any)?.context
+  if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) return null
+  const partsRaw: any[] = Array.isArray(ctx.parts) ? ctx.parts : []
+  const legacyParts = [
+    ['system', '系统提示词', ctx.system_tokens],
+    ['tools', '工具定义', ctx.tools_tokens],
+    ['context', '上下文', ctx.context_tokens],
+    ['messages', '对话历史', ctx.history_tokens],
+  ]
+  const partsSum = partsRaw.reduce((acc: number, p: any) => {
+    const n = Number(p && p.tokens)
+    return acc + (Number.isFinite(n) && n > 0 ? n : 0)
+  }, 0)
+  const legacySum = legacyParts.reduce((acc: number, row: any) => {
+    const n = Number(row[2])
+    return acc + (Number.isFinite(n) && n > 0 ? n : 0)
+  }, 0)
+  const usedRaw = Number(ctx.tokens ?? ctx.used ?? 0)
+  const used = Number.isFinite(usedRaw) && usedRaw > 0 ? usedRaw : partsSum || legacySum
+  const limit = Number(ctx.limit ?? ctx.total ?? ctx.window ?? 0)
+  const safeUsed = Number.isFinite(used) && used > 0 ? Math.round(used) : 0
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 0
+  const rawPercent = Number(ctx.percent)
+  let percent = Number.isFinite(rawPercent)
+    ? rawPercent
+    : safeLimit > 0
+      ? (safeUsed / safeLimit) * 100
+      : 0
+  percent = Math.max(0, Math.round(percent * 10) / 10)
+  const denom = Math.max(safeLimit, safeUsed, 1)
+  const partsSource: any[] = partsRaw.length
+    ? partsRaw
+    : legacyParts.filter((row: any) => Number.isFinite(Number(row[2])) && Number(row[2]) > 0).map((row: any) => ({ key: row[0], label: row[1], tokens: Number(row[2]) }))
+  const parts = partsSource
+    .filter((p: any) => p && typeof p === 'object')
+    .map((p: any, i: number) => {
+      const tokens = Number(p.tokens)
+      const safeTokens = Number.isFinite(tokens) && tokens > 0 ? Math.round(tokens) : 0
+      const key = contextPartKey(p, i)
+      const label = String(p.label || p.key || `部分 ${i + 1}`)
+      const width = Math.min(100, Math.max(0, Math.round((safeTokens / denom) * 1000) / 10))
+      const pp = Number(p.percent)
+      const partPercent = Number.isFinite(pp) ? pp : safeLimit > 0 ? Math.round((safeTokens / safeLimit) * 1000) / 10 : width
+      return {
+        key,
+        label,
+        tokens: safeTokens,
+        percent: partPercent,
+        percentLabel: String(Math.round(partPercent * 10) / 10),
+        width,
+        color: contextPartColor(p, i),
+        title: `${label}: ${safeTokens} tokens（${Math.round(partPercent)}%）`,
+      }
+    })
+  const contextMessages = Number(ctx.messages ?? ctx.context_messages ?? ctx.included_messages)
+  const messagesVal = Number.isFinite(contextMessages) && contextMessages >= 0 ? Math.round(contextMessages) : null
+  const includedRaw = Number(ctx.included_messages)
+  const included = Number.isFinite(includedRaw) && ctx.included_messages !== undefined ? Math.round(includedRaw) : null
+  const droppedRaw = Number(ctx.dropped_messages)
+  const dropped = Number.isFinite(droppedRaw) && ctx.dropped_messages !== undefined ? Math.round(droppedRaw) : null
+  const truncated = !!ctx.truncated
+  const messagesListRaw: any[] = Array.isArray(ctx.message_list) ? ctx.message_list : Array.isArray(ctx.messages_detail) ? ctx.messages_detail : Array.isArray(ctx.messages) ? ctx.messages : []
+  const messagesList = messagesListRaw
+    .filter((m: any) => m && typeof m === 'object')
+    .slice(0, 50)
+    .map((m: any) => ({
+      role: String(m.role || ''),
+      kind: String(m.kind || ''),
+      label: String(m.label || ''),
+      tokens: Number.isFinite(Number(m.tokens)) ? Math.round(Number(m.tokens)) : 0,
+      preview: String(m.preview || '').slice(0, 120),
+    }))
+  const summary = safeLimit > 0
+    ? `上下文占用 ${safeUsed} / ${safeLimit} tokens（${Math.round(percent)}%）`
+    : `上下文占用 ${safeUsed} tokens`
+  return { used: safeUsed, limit: safeLimit, percent, summary, parts, messages: messagesVal, included, dropped, truncated, messagesList }
+})
 /* ---------- 加载 / 轮询 / 竞态保护 ---------- */
 
 function isCurrent(gid: number, sid: number): boolean {
@@ -823,11 +1026,21 @@ function schedulePoll() {
 function applyEventsResult(res: any) {
   const cur = subagent.value
   if (!cur) return
-  const next: Subagent = { ...cur }
+  const next: any = { ...cur }
   const st = typeof res?.status === 'string' ? res.status.trim() : ''
   if (st) next.status = st
   if (typeof res?.summary === 'string') next.summary = res.summary
   if (typeof res?.error === 'string' && res.error.trim()) next.error = res.error
+  // 事件响应可能直接带 tools / context，或包含一条初始 context 事件（type='context' 或 data.context / data.tools）
+  const metaEv = [...events.value].reverse().find((e: any) => e && (e.type === 'context' || (e.data && typeof e.data === 'object' && (e.data.context || e.data.tools))))
+  const metaData: any = metaEv?.data && typeof metaEv.data === 'object' ? metaEv.data : null
+  const resTools = Array.isArray(res?.tools) ? res.tools : Array.isArray(metaData?.tools) ? metaData.tools : null
+  let resCtx: any = res?.context && typeof res.context === 'object' && !Array.isArray(res.context) ? res.context : null
+  if (!resCtx && metaData) {
+    resCtx = metaData.context && typeof metaData.context === 'object' && !Array.isArray(metaData.context) ? metaData.context : metaEv && metaEv.type === 'context' ? metaData : null
+  }
+  if (resTools) next.tools = resTools
+  if (resCtx) next.context = resCtx
   next.events_count = Math.max(Number(next.events_count) || 0, events.value.length)
   subagent.value = next
 }
@@ -1051,9 +1264,10 @@ onBeforeUnmount(() => {
 
 <style scoped>
 :global(.subagent-dialog-wrap) {
-  height: 90vh;
-  max-height: 90vh;
-  margin-top: 5vh !important;
+  /* 弹窗高度上限：视口较小时按 78vh 收缩，保证对话框正文在内部垂直滚动 */
+  height: clamp(420px, 78vh, 860px);
+  max-height: calc(100vh - 160px);
+  margin-top: 4vh !important;
   margin-bottom: 0 !important;
   display: flex;
   flex-direction: column;
@@ -1077,6 +1291,13 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
+}
+.subagent-dialog.subagent-dialog-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 .subagent-head {
   flex: 0 0 auto;
@@ -1151,12 +1372,16 @@ onBeforeUnmount(() => {
   margin-inline-start: 0;
 }
 .subagent-body {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+  box-sizing: border-box;
 }
 .subagent-info {
   flex: 0 0 auto;
@@ -1209,15 +1434,16 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 .subagent-timeline-wrap {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
 .subagent-timeline {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
   overscroll-behavior: contain;
   padding: 12px 12px 4px;
   border: 1px solid #e2e9f4;
@@ -1478,4 +1704,31 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 4px 8px;
 }
-</style>
+
+.subagent-tools-list { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.subagent-tools-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 2px 0; line-height: 1.55; }
+.subagent-tools-name { color: #1c2f4a; font-size: 12.5px; }
+.subagent-tools-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #52657d; background: #eef4ff; border: 1px solid #d9e6fb; border-radius: 5px; padding: 0 4px; }
+.subagent-tools-desc { color: #52657d; font-size: 12px; overflow-wrap: anywhere; }
+.subagent-tools-empty { color: #6a7c92; font-size: 12px; }
+.subagent-tools-note { margin-top: 4px; color: #8a5a00; font-size: 11.5px; }
+.subagent-context-summary { font-weight: 600; color: #1c2f4a; }
+.subagent-context-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 2px; color: #52657d; font-size: 11.5px; }
+.subagent-context-bar { display: flex; height: 8px; margin-top: 6px; border-radius: 999px; overflow: hidden; background: #e5e7eb; }
+.subagent-context-seg { display: block; height: 100%; flex: 0 0 auto; }
+.subagent-context-parts { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.subagent-context-part { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: 12px; line-height: 1.5; }
+.subagent-context-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; flex: 0 0 9px; }
+.subagent-context-label { font-weight: 600; color: #1c2f4a; }
+.subagent-context-tokens { color: #52657d; font-size: 11.5px; white-space: nowrap; }
+.subagent-context-pct { color: #6a7c92; font-size: 11.5px; white-space: nowrap; }
+.subagent-context-track { flex: 1 1 80px; min-width: 60px; height: 6px; border-radius: 999px; background: #e8edf6; overflow: hidden; }
+.subagent-context-fill { display: block; height: 100%; border-radius: 999px; }
+.subagent-context-details { margin-top: 6px; }
+.subagent-context-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
+.subagent-context-msg-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.subagent-context-msg { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; font-size: 11.5px; color: #52657d; }
+.subagent-context-msg-role { font-weight: 600; color: #33475f; }
+.subagent-context-msg-kind { padding: 0 5px; border-radius: 999px; background: #eef2f8; color: #52657d; font-size: 10.5px; }
+.subagent-context-msg-tokens { white-space: nowrap; }
+.subagent-context-msg-preview { min-width: 0; flex: 1 1 140px; overflow-wrap: anywhere; color: #7a8aa0; }</style>

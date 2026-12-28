@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
-from app.models import Experiment, Goal, Project, TrainingEnv
+from app.models import CoordinatorNotice, Experiment, Goal, Project, TrainingEnv
 from tests.conftest import configure_agent, create_goal, create_project
 
 GPU_PROBE = {
@@ -236,25 +236,42 @@ def test_gpu_add_rejected_beyond_slot_max(client, h_admin1, app):
     assert d["slots"] == ["GPU 0", "GPU 1", "CPU", "CPU"] and d["n"] == 4
 
 
-def test_gpu_adjust_rejected_after_goal_finished(client, h_admin1, app):
+def test_gpu_adjust_allowed_after_goal_finished(client, h_admin1, app):
+    """已结束的历史目标（已终止 / 已达成 / 已修订）仍允许所有者增减槽位；归档后只读拒绝。"""
+    from app.models import CoordinatorNotice
+
     p = create_project(client, h_admin1, name="GPU 收尾项目")
     g = create_goal(client, h_admin1, p["id"], name="GPU 收尾目标", slots=["GPU 0", "GPU 1"])
-    for state in ("已终止", "已达成"):
+    for state in ("已终止", "已达成", "已修订"):
         _set_state(app, g["id"], state)
-        for body in ({"delta": 1}, {"delta": -1}):
-            r = _patch(client, h_admin1, g["id"], body)
-            assert r.status_code == 409, r.text
-            assert "调整槽位" in r.json()["detail"]
+        r = _patch(client, h_admin1, g["id"], {"delta": 1})
+        assert r.status_code == 200, r.text
+        assert r.json()["n"] == 3
+        r = _patch(client, h_admin1, g["id"], {"delta": -1})
+        assert r.status_code == 200, r.text
+        assert r.json()["n"] == 2
     d = _detail(client, h_admin1, g["id"])
     assert d["slots"] == ["GPU 0", "GPU 1"] and d["n"] == 2
+    with app.state.session_factory() as db:
+        notices = list(db.scalars(
+            select(CoordinatorNotice).where(CoordinatorNotice.goal_id == g["id"])
+            .order_by(CoordinatorNotice.id)
+        ).all())
+    slot_notices = [n for n in notices if "【槽位调整】" in n.text]
+    assert slot_notices and all(n.state == "仅记录" for n in slot_notices)
+
+    # 归档后只读：拒绝调整
+    r = client.post(f"/api/v1/goals/{g['id']}/archive", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    r = _patch(client, h_admin1, g["id"], {"delta": 1})
+    assert r.status_code == 409, r.text
+    assert "已归档" in r.json()["detail"]
 
 
 # ---------------------------------------------------------------- 研究中扩容：不补位派发，只通知协调者
 def test_gpu_add_in_research_only_notifies_coordinator(client, h_admin1, app):
     """请求内不跑 fill_goal：新槽位先空闲并写一条【槽位调整】排队通知，由协调者决定是否派发。"""
     from sqlalchemy import select
-
-    from app.models import CoordinatorNotice
 
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="GPU 扩容项目")

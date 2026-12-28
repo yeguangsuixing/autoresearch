@@ -1,5 +1,5 @@
 <template>
-  <el-dialog :model-value="modelValue" :title="previousGoal ? '修订目标 · ' + previousGoal.name : '新建目标 · ' + project?.name" width="min(680px, 96vw)" @update:model-value="emit('update:modelValue', $event)">
+  <el-dialog :model-value="modelValue" :title="previousGoal ? '修订目标 · ' + previousGoal.name : '新建目标 · ' + project?.name" width="min(920px, 96vw)" @update:model-value="emit('update:modelValue', $event)">
     <form v-if="project" @submit.prevent="submit">
       <label>目标名称<input v-model.trim="name" data-testid="target-name" required placeholder="例如：提升分类准确率" /></label>
 
@@ -67,22 +67,6 @@
       </p>
 
       <hr />
-      <p><b>参与评测的独立测试集（至少一项）</b></p>
-      <p class="muted" data-testid="target-tests-note" style="margin: 2px 0 6px">
-        {{ isWakeTask ? '所选独立测试集参与评测；按测试集条件会自动勾选对应测试集。' : '整体指标按这里勾选的独立测试集计算；按测试集条件会自动勾选对应测试集。' }}
-      </p>
-      <div class="row" style="flex-wrap: wrap">
-        <label v-for="(t, i) in project.tests" :key="t[0]" style="margin: 2px 10px 2px 0">
-          <input v-model="selectedTests" type="checkbox" :value="t[0]" :data-testid="'target-test-' + i" />
-          {{ t[0] }}
-          <span v-if="testKind(t)" class="tag gray" :data-testid="'target-test-kind-' + i">{{ testKindLabel(testKind(t), project.test_kind_options) }}</span>
-        </label>
-      </div>
-      <p v-if="project.task_type === 'wake_word' && !hasWakeTests" class="muted" data-testid="target-test-kind-hint" style="margin: 4px 0 0">
-        请先在项目页把测试集标记为唤醒测试集或误唤醒测试集
-      </p>
-
-      <hr />
       <div class="res-card" data-testid="target-resources">
         <div class="res-head">
           <span class="res-badge" aria-hidden="true">
@@ -129,21 +113,6 @@
             </span>
           </label>
           <label class="res-field">
-            <span class="res-label">执行方式</span>
-            <span class="res-control" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者 Agent 检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">
-              <select v-model="executionMode" class="res-input" data-testid="target-execution-mode">
-                <option value="platform">平台托管（默认）</option>
-                <option value="executor">执行者 Agent 监督训练/评估</option>
-              </select>
-              <ExecutionModeGuide
-                :mode="executionMode"
-                trigger-test-id="target-execution-mode-guide"
-                trigger-label="对比图"
-              />
-              <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
-            </span>
-          </label>
-          <label class="res-field">
             <span class="res-label">每方向重复次数</span>
             <span class="res-control" title="同一改动连续跑 N 次，结论按组内中位数判定；1 表示与旧行为一致">
               <select v-model.number="repeats" class="res-input" data-testid="target-repeats">
@@ -181,6 +150,40 @@
           <span class="res-total-dot" aria-hidden="true"></span>
           <span>{{ totalText }}</span>
         </p>
+      </div>
+      <div class="res-card" data-testid="target-execution-mode-card">
+        <div class="res-head">
+          <span class="res-badge" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="15" height="15">
+              <path
+                fill="currentColor"
+                d="M8 1a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm.75 3.5v3.19l2.28 1.36-.75 1.25-3.03-1.82V4.5h1.5Z"
+              />
+            </svg>
+          </span>
+          <div class="res-title">
+            <b>执行方式</b>
+            <small class="muted res-env">与计算资源分开设置：决定训练结束后由谁监督评估并收口</small>
+          </div>
+        </div>
+
+        <div class="res-fields exec-fields">
+          <label class="res-field" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者 Agent 检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">
+            <span class="res-label">执行方式</span>
+            <span class="res-control">
+              <select v-model="executionMode" class="res-input exec-select" data-testid="target-execution-mode">
+                <option value="platform">平台托管（默认）</option>
+                <option value="executor">执行者 Agent 监督训练/评估</option>
+              </select>
+              <ExecutionModeGuide
+                :mode="executionMode"
+                trigger-test-id="target-execution-mode-guide"
+                trigger-label="对比图"
+              />
+              <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
+            </span>
+          </label>
+        </div>
       </div>
       <p v-if="error" class="error-text" role="alert" data-testid="target-error">{{ error }}</p>
       <div class="between dialog-foot">
@@ -242,7 +245,6 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void; (e: 'crea
 
 const name = ref('')
 const requirements = ref<ReqDraft[]>([])
-const selectedTests = ref<string[]>([])
 const cpuSlots = ref(0)
 const repeats = ref(1)
 const gpusPerExperiment = ref(1)
@@ -269,7 +271,6 @@ const metricIndices = computed<number[]>(() => {
   if (keys.length) return [...new Set(keys)].sort((a, b) => a - b)
   return Array.from({ length: n }, (_, i) => i)
 })
-const hasWakeTests = computed(() => (props.project?.tests || []).some((t) => testKind(t) === 'wake' || testKind(t) === 'false_wake'))
 /** 语音唤醒项目：整体唤醒率 / 整体误唤醒次数已由多个唤醒 / 误唤醒测试集的条件覆盖 */
 const isWakeTask = computed(() => String(props.project?.task_type || '') === 'wake_word')
 
@@ -515,13 +516,11 @@ function onReqSingleTestChange(r: ReqDraft, testName: string) {
     return
   }
   r.tests = [testName]
-  if (!selectedTests.value.includes(testName)) selectedTests.value = [...selectedTests.value, testName]
 }
 function toggleReqTest(r: ReqDraft, testName: string, checked: boolean) {
   if (checked) {
     if (reqScope(r) === 'single') r.tests = [testName]
     else if (!r.tests.includes(testName)) r.tests = [...r.tests, testName]
-    if (!selectedTests.value.includes(testName)) selectedTests.value = [...selectedTests.value, testName]
   } else {
     r.tests = r.tests.filter((x) => x !== testName)
   }
@@ -574,9 +573,6 @@ function initRequirements(prev: PreviousGoal | null | undefined) {
       if (!opts.some((o) => o.key === key)) continue
       const tests = Array.isArray(c.tests) ? c.tests.map((x) => String(x)) : []
       requirements.value.push({ key, tests, value: c.value === null || c.value === undefined ? '' : c.value })
-      for (const t of tests) {
-        if (!selectedTests.value.includes(t)) selectedTests.value = [...selectedTests.value, t]
-      }
     }
   }
 }
@@ -630,9 +626,6 @@ watch(  () => [props.modelValue, props.project, props.previousGoal],
     const p = props.project
     const prev = props.previousGoal
     name.value = prev ? prev.name + ' · 修订' : ''
-    selectedTests.value = prev
-      ? (p.tests || []).filter((t) => (prev.tests || []).some((pt) => pt[0] === t[0])).map((t) => t[0])
-      : (p.tests || []).map((t) => t[0])
     initRequirements(prev)
     initResource(prev)
   },
@@ -732,7 +725,16 @@ async function submit() {
     return
   }
 
-  const selectedSet = new Set<string>([...selectedTests.value, ...condTestNames])
+  // 参与评测的独立测试集不再单独勾选：新建目标默认使用项目全部独立测试集；
+  // 修订目标沿用原目标的测试集；按测试集条件引用的测试集始终并入。
+  const selectedSet = new Set<string>(condTestNames)
+  if (props.previousGoal) {
+    for (const pt of props.previousGoal.tests || []) {
+      if (Array.isArray(pt) && pt[0]) selectedSet.add(String(pt[0]))
+    }
+  } else {
+    for (const t of p.tests || []) selectedSet.add(t[0])
+  }
   const tests = (p.tests || []).filter((t) => selectedSet.has(t[0]))
   if (!tests.length) {
     error.value = '请至少选择一个独立测试集'
@@ -899,6 +901,8 @@ async function submit() {
 .res-label { font-size: 12px; color: #5c6f8a; letter-spacing: .01em; }
 .res-control { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .res-control .res-input { width: 92px; }
+.exec-fields { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
+.exec-fields .res-control .res-input { width: auto; min-width: 240px; flex: 1 1 240px; }
 .res-control small { font-size: 11.5px; }
 
 .res-gpus { display: grid; gap: 8px; margin-top: 10px; }

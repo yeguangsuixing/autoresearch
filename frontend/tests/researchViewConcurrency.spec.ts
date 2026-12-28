@@ -312,12 +312,35 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('3')
     wrapper.unmount()
   })
-  it('不属于当前用户或已归档/冻结/已结束的目标不显示步进器', async () => {
+  it('历史目标（已终止/已达成/已修订）所有者仍显示槽位步进器，可增减槽位', async () => {
+    for (const state of ['已终止', '已达成', '已修订']) {
+      vi.mocked(api.patch).mockResolvedValue(goalDetail({ state, n: 3, slots: null }))
+      const wrapper = mountView(goalDetail({ state, n: 2, slots: null }))
+      await flushPromises()
+      expectStepperInSlotPanel(wrapper)
+      expect(wrapper.find('[data-testid="concurrency-plus"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="slot-history-hint"]').exists()).toBe(true)
+      await wrapper.find('[data-testid="concurrency-plus"]').trigger('click')
+      await flushPromises()
+      expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1 })
+      wrapper.unmount()
+    }
+    // 历史目标即使残留冻结槽位也允许增减槽位（不再显示冻结提示/解冻按钮）
+    vi.mocked(api.patch).mockResolvedValue(goalDetail({ state: '已终止', n: 3, slots: null }))
+    const heldWrapper = mountView(goalDetail({ state: '已终止', n: 2, slots: null, held: [1] }))
+    await flushPromises()
+    expectStepperInSlotPanel(heldWrapper)
+    expect(heldWrapper.find('[data-testid="unfreeze-slot-1"]').exists()).toBe(false)
+    heldWrapper.unmount()
+  })
+
+  it('不属于当前用户或已归档/冻结/未结束非历史状态的目标不显示步进器', async () => {
     for (const overrides of [
       { mine: false },
-      { archived: true },
+      { archived: true, state: '已终止' },
       { held: [1] },
       { state: '已完成' },
+      { state: '研究中', held: [1] },
     ]) {
       const wrapper = mountView(goalDetail({ n: 2, slots: null, ...overrides }))
       await flushPromises()

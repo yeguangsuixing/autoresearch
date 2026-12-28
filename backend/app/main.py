@@ -18,6 +18,7 @@ from app.core.config import Settings, get_settings
 from app.db.base import to_local, utcnow
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
+from app.models import Goal, Project
 from app.services import (
     ask_timeout,
     chat_turns,
@@ -27,6 +28,8 @@ from app.services import (
     notices,
     ops_notifications,
 )
+
+# 说明：director_review 复盘以「对话事件 + 模型训练专家 Agent 答复」方式运行，见 app.services.director_review
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 from app.services.scheduler import ScheduledTask, SchedulerRegistry
@@ -79,7 +82,11 @@ DIRECTOR_REVIEW_POLL_INTERVAL_SECONDS = 60.0  # 模型训练专家复盘扫描�
 
 
 def _director_review_scan_once(app: FastAPI) -> int:
-    """扫描需要定时复盘的目标并异步启动（调度线程只扫描与启动，不阻塞 LLM 调用）。"""
+    """扫描需要定时复盘的目标，并把复盘事件推入项目级模型训练专家对话（调度线程只扫描与投递，不阻塞 LLM 调用）。
+
+    每个项目按 director_review_interval_minutes 节流（NULL 回退系统设置 director_review_interval_seconds；
+    0 表示关闭定时复盘，due_goals 会跳过该项目）。
+    """
     settings = app.state.settings
     try:
         interval = max(1, int(getattr(settings, "director_review_interval_seconds", 3600) or 3600))
@@ -90,11 +97,15 @@ def _director_review_scan_once(app: FastAPI) -> int:
     started = 0
     for project_id, goal_id in due:
         try:
-            res = director_review.start_review_async(
-                app.state.session_factory, settings,
-                project_id=project_id, goal_id=goal_id, trigger="scheduled",
-                transport=getattr(app.state, "llm_transport", None),
-            )
+            with app.state.session_factory() as db:
+                project = db.get(Project, project_id)
+                goal = db.get(Goal, goal_id)
+                if project is None or goal is None or goal.project_id != project.id:
+                    continue
+                res = director_review.trigger_review_via_chat(
+                    db, project, goal, trigger="scheduled", settings=settings,
+                    transport=getattr(app.state, "llm_transport", None), app_state=app.state,
+                )
             if res.get("started"):
                 started += 1
         except Exception:  # noqa: BLE001 单个目标失败不影响其它目标

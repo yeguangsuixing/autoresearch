@@ -7,12 +7,7 @@
         <button class="small" data-testid="goal-director-open" @click="emit('open-director')">与模型训练专家对话</button>
       </div>
     </div>
-      <div v-if="goal.mine" class="row" style="margin: 8px 0">
-        <button class="small" data-testid="btn-research-strategy" :disabled="strategyGenerating || !goal.project_id" @click="emit('generate')">
-          {{ strategyGenerating ? `模型训练专家生成中… ${strategyElapsed}s` : '模型训练专家生成战略' }}
-        </button>
-        <small class="muted">结合本目标的历史实验总结、方向台账与停滞情况，生成本目标下一阶段研究战略，后续派发会参考其中的方向与避免事项。</small>
-      </div>
+
       <p v-if="strategyError" class="error-text" role="alert" data-testid="strategy-error" style="margin: 4px 0; color: #b0322c">{{ strategyError }}</p>
       <div v-if="strategyStagnation?.stagnant" class="strategy-stagnant" data-testid="strategy-stagnant" role="status">
         已连续 {{ strategyStagnation.streak }} 次实验未刷新最佳（阈值 {{ strategyStagnation.threshold }}），建议让模型训练专家复盘。
@@ -87,17 +82,11 @@ defineProps<{
   strategyStagnation: StrategyStagnation | null
   /** 上次生成失败原因（仅无 latest 时展示） */
   strategyLastError: string
-  /** 是否正在生成战略 */
-  strategyGenerating: boolean
-  /** 生成已耗时秒数 */
-  strategyElapsed: number
   /** 生成/加载错误文案 */
   strategyError: string
 }>()
 
 const emit = defineEmits<{
-  /** 点击「模型训练专家生成战略」 */
-  (e: 'generate'): void
   /** 点击「与模型训练专家对话」/ 页内导航打开专家窗口 */
   (e: 'open-director'): void
 }>()

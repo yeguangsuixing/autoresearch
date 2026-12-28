@@ -534,10 +534,7 @@
       :strategy-goal="strategyGoal"
       :strategy-stagnation="strategyStagnation"
       :strategy-last-error="strategyLastError"
-      :strategy-generating="strategyGenerating"
-      :strategy-elapsed="strategyElapsed"
       :strategy-error="strategyError"
-      @generate="runStrategy"
       @open-director="openDirectorWindow"
     />
 
@@ -555,6 +552,7 @@
         :key="directorPanelKey"
         :project-id="goal.project_id"
         :goal-id="goal.id"
+        @strategy-generated="onStrategyGenerated"
         @vue:mounted="onDirectorPanelMounted"
         @vue:unmounted="onDirectorPanelUnmounted"
       />
@@ -933,11 +931,15 @@ const hasBaseline = computed(() => !allMetricsBlank(baseline.value))
 /** 当前最佳是否已有任何实测值（全 null 表示尚无基线实验） */
 const hasBest = computed(() => !allMetricsBlank(goal.value?.best))
 
+/** 已结束的历史目标状态：不再派发实验，但所有者仍可增减槽位（如修订后以更多槽位重新开始）；冻结遗留不阻止调整 */
+const FINISHED_GOAL_STATES = ['已终止', '已达成', '已修订']
 /** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器 */
 const canAdjustSlots = computed(() => {
   const g = goal.value
   if (!g) return false
-  return g.mine && !g.archived && !g.held.length && ['待开始', '研究中', '已暂停'].includes(g.state)
+  if (!g.mine || g.archived) return false
+  if (['待开始', '研究中', '已暂停'].includes(g.state)) return !g.held.length
+  return FINISHED_GOAL_STATES.includes(g.state)
 })
 
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
@@ -2071,6 +2073,15 @@ function isStrategyConfigError(e: any): boolean {
   return errText(e).includes('AGENT_NOT_CONFIGURED')
 }
 
+/** 模型训练专家对话头部「生成战略」完成（DirectorChatPanel 内部轮询结束后 emit）：刷新本目标战略概览 */
+function onStrategyGenerated(goalId: number | null) {
+  if (!goal.value) return
+  if (goalId !== null && Number(goal.value.id) !== Number(goalId)) return
+  strategyError.value = ''
+  strategyGenerating.value = false
+  strategyElapsed.value = 0
+  void loadStrategy(true)
+}
 async function runStrategy() {
   if (!goal.value || strategyGenerating.value) return
   const pid = goal.value.project_id

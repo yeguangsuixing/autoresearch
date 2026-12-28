@@ -5,8 +5,7 @@
       <div class="row">
         <span v-if="!project.mine" class="tag gray">共享只读</span>
         <template v-if="project.mine">
-          <button class="small" data-testid="project-edit-chat" @click="editProject">修改</button>
-          <button class="small" data-testid="project-open-conversations" @click="conversationsOpen = true">对话记录<span v-if="projectMessages.length">（{{ projectMessages.length }}）</span></button>
+          <button class="project-edit-btn" data-testid="project-edit-chat" @click="editProject">修改</button>
         </template>
       </div>
     </div>
@@ -296,10 +295,6 @@
           <span class="info-value">{{ project.info[i] || '—' }}</span>
         </div>
       </div>
-      <details v-if="project.brief && project.mine" style="margin-top: 6px">
-        <summary>项目初始注入 Prompt 快照</summary>
-        <pre class="plain">{{ project.brief }}</pre>
-      </details>
     </section>
 
     <section class="panel" data-testid="project-env-section">
@@ -541,33 +536,6 @@
       </div>
     </section>
 
-    <section class="panel" data-testid="project-conversations-section">
-      <div class="between">
-        <h2 style="margin: 0">项目对话记录</h2>
-        <small class="muted">共 {{ projectMessages.length }} 条</small>
-      </div>
-      <p v-if="!projectMessages.length" class="muted" data-testid="project-conversations-empty" style="margin: 8px 0 0">
-        尚无对话记录。点击「修改」与 Agent 对话修改项目，确认后记录会保留在这里。
-      </p>
-      <div v-else class="project-messages" data-testid="project-messages">
-        <template v-for="(m, mi) in recentMessages" :key="m.id || mi">
-          <div v-if="m.role === 'user'" class="msg me">
-            <div class="who">我<time :datetime="m.created_at || undefined">{{ fmtDateTime(m.created_at) || '' }}</time></div>
-            <div class="bubble" v-html="renderMd(m.content)" />
-          </div>
-          <div v-else class="msg">
-            <div class="who">◉ Orbit · Agent<time :datetime="m.created_at || undefined">{{ fmtDateTime(m.created_at) || '' }}</time></div>
-            <MessageBubble :html="renderMd(m.content)" />
-          </div>
-        </template>
-      </div>
-      <div v-if="projectMessages.length > 8" class="row" style="margin-top: 8px; justify-content: center">
-        <button type="button" class="small" data-testid="project-messages-toggle" @click="messagesExpanded = !messagesExpanded">
-          {{ messagesExpanded ? '收起较早记录' : `展开全部 ${projectMessages.length} 条记录` }}
-        </button>
-      </div>
-    </section>
-
     <section class="panel">
       <div class="between">
         <h2 style="margin: 0">目标列表</h2>
@@ -626,24 +594,6 @@
           </button>
         </div>
       </form>
-    </el-dialog>
-    <el-dialog
-      v-model="conversationsOpen"
-      title="项目对话记录"
-      width="min(760px, 96vw)"
-      data-testid="project-conversations-dialog"
-    >
-      <p v-if="!projectMessages.length" class="muted">尚无对话记录。</p>
-      <div v-else class="project-messages" data-testid="project-messages-dialog">
-        <div v-for="m in projectMessages" :key="m.id" class="msg" :class="{ me: m.role === 'user' }">
-          <div class="who">{{ m.role === 'user' ? '我' : '◉ Orbit · Agent' }}<time v-if="m.created_at">{{ fmtDateTime(m.created_at) }}</time></div>
-          <MessageBubble v-if="m.role !== 'user'" :html="renderMd(m.content)" />
-          <div v-else class="bubble" v-html="renderMd(m.content)" />
-        </div>
-      </div>
-      <template #footer>
-        <button type="button" class="small" data-testid="project-conversations-close" @click="conversationsOpen = false">关闭</button>
-      </template>
     </el-dialog>
     <el-dialog
       v-model="testOpen"
@@ -1041,23 +991,14 @@ import type {
   TrainingEnvRef,
 } from '../api/types'
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
-import MessageBubble from '../components/MessageBubble.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
-import { renderMarkdown } from '../utils/markdown'
 import { usePolling } from '../utils/usePolling'
 
 const route = useRoute()
 const router = useRouter()
 const project = ref<Project | null>(null)
 const loading = ref(true)
-const conversationsOpen = ref(false)
-const messagesExpanded = ref(false)
-const projectMessages = computed<any[]>(() => (Array.isArray((project.value as any)?.messages) ? (project.value as any).messages : []))
-const recentMessages = computed(() => (messagesExpanded.value ? projectMessages.value : projectMessages.value.slice(-8)))
-function renderMd(text: string) {
-  return renderMarkdown(text || '')
-}
 const datasetOpen = ref(false)
 const targetOpen = ref(false)
 type GoalFilter = 'active' | 'archived' | 'all'
@@ -2676,6 +2617,12 @@ watch(
   color: #52657d;
 }
 
+.project-edit-btn {
+  padding: 8px 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 500;
+}
 .run-command-box { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .run-command-box label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #42546c; }
 .run-command-box input { width: 100%; padding: 5px 8px; border: 1px solid #d9e2ee; border-radius: 8px; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: #fff; box-sizing: border-box; }

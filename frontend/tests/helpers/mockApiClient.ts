@@ -172,6 +172,8 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     // ---- endpoints/director.ts ----
     triggerDirectorReview: vi.fn(),
     listDirectorReviews: vi.fn(),
+    getDirectorReviewSettings: vi.fn(),
+    saveDirectorReviewSettings: vi.fn(),
   }
 
   for (const [key, value] of Object.entries(overrides)) {

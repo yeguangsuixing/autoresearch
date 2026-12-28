@@ -93,6 +93,9 @@ class SubagentSession(Base):
     writable = Column(Boolean, nullable=False, default=False)
     # running | interrupted | done | failed | stopped
     status = Column(String(20), nullable=False, default="running")
+    # 最近一次模型调用时子 Agent 实际使用的上下文结构（估算）：{tokens, limit, percent, parts, messages,
+    # rounds, used_tokens, ...}；仅在子 Agent 回合内更新，旧库由 _add_missing_columns 自动补列
+    context_info = Column(JSON, nullable=True)
     summary = Column(Text, nullable=False, default="")
     error = Column(Text, nullable=False, default="")
     created_at = Column(DateTime, default=utcnow)
@@ -144,6 +147,9 @@ class DirectorReview(Base):
     notice_id = Column(Integer, nullable=True)
     model = Column(String(160), nullable=False, default="")
     error = Column(Text, nullable=False, default="")
+    # 关联的模型训练专家对话轮次（ChatTurn.id）：复盘以对话事件 + Agent 答复运行，轮次结束时回填结果
+    # 仅可空列，旧库由 _add_missing_columns 自动补列
+    turn_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
 

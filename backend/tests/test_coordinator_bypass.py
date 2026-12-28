@@ -348,3 +348,146 @@ def test_bypass_permissions_and_validation(client, h_admin1, h_member1, h_admin2
     disabled = client.post(url, headers=h_admin1, json={"anchor_message_id": anchor_id, "text": "x"})
     assert disabled.status_code == 409 and "未启用" in disabled.text
     app.state.settings.llm_agents_enabled = True
+
+
+def _upload(client, headers, filename="notes.md", content=b"# hello\n", content_type="text/markdown"):
+    r = client.post(
+        "/api/v1/uploads", headers=headers,
+        files={"file": (filename, content, content_type)},
+    )
+    assert r.status_code in (200, 201), r.text
+    return r.json()
+
+
+def test_bypass_attachments_on_create_and_followup(client, h_admin1, app):
+    configure_agent(client, h_admin1)
+    _, g = _goal(client, h_admin1, "旁路附件项目")
+    gid = g["id"]
+    ids = _seed_messages(app, client, h_admin1, gid, [("user", "锚点：请附上说明")])
+    anchor_id = ids[0]
+    notes = _upload(client, h_admin1, "notes.md", b"# run log\nloss=0.2\n", "text/markdown")
+    script = _upload(client, h_admin1, "train.py", b"print('hi')\n", "application/octet-stream")
+    captured = []
+    handler = _capture_handler(captured, ["第一轮旁路回答", "第二轮旁路回答"])
+
+    with _roles_on(app, handler):
+        r = client.post(
+            f"/api/v1/goals/{gid}/coordinator/bypass-threads", headers=h_admin1,
+            json={"anchor_message_id": anchor_id, "text": "请看附件", "attachments": [notes["id"], script["id"]]},
+        )
+        assert r.status_code == 200, r.text
+        events1 = _parse_sse(r.text)
+        assert events1[-1]["type"] == "done", events1
+        user_ev = next(e for e in events1 if e["type"] == "user_message")
+        assert [a["id"] for a in user_ev["message"]["attachments"]] == [notes["id"], script["id"]]
+        assert user_ev["message"]["attachments"][0]["filename"] == "notes.md"
+        done_msg = events1[-1]["message"]
+        assert done_msg["context"] and done_msg["context"]["tokens"] > 0
+        assert "attachments" not in done_msg
+
+        joined1 = "\n".join(str(m.get("content") or "") for m in captured[0]["messages"])
+        assert "请看附件" in joined1
+        assert "[附件：notes.md、train.py]" in joined1
+        data = client.get(
+            f"/api/v1/goals/{gid}/coordinator/bypass-threads", headers=h_admin1,
+            params={"anchor_message_id": anchor_id},
+        ).json()
+        tid = data["thread"]["id"]
+        assert data["messages"][0]["attachments"][0]["filename"] == "notes.md"
+        assert data["messages"][0]["content"] == "请看附件"
+
+        r2 = client.post(
+            f"/api/v1/goals/{gid}/coordinator/bypass-threads/{tid}/messages/stream", headers=h_admin1,
+            json={"text": "再补充一个附件", "attachments": [script["id"]]},
+        )
+        assert r2.status_code == 200, r2.text
+        events2 = _parse_sse(r2.text)
+        assert events2[-1]["type"] == "done", events2
+        # 上一轮用户消息的附件备注在后续轮次仍然带给模型
+        joined2 = "\n".join(str(m.get("content") or "") for m in captured[1]["messages"])
+        assert joined2.count("[附件：train.py]") == 1
+        assert joined2.count("[附件：notes.md、train.py]") == 1
+        assert "再补充一个附件" in joined2
+
+    detail = client.get(
+        f"/api/v1/goals/{gid}/coordinator/bypass-threads/{tid}", headers=h_admin1,
+    ).json()
+    msgs = detail["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+    assert [a["id"] for a in msgs[2]["attachments"]] == [script["id"]]
+    # 助手消息无附件字段；context 结构完整
+    assert "attachments" not in msgs[1]
+    assert msgs[1]["context"]["tokens"] > 0
+    assert msgs[1]["context"]["limit"] == 32000
+    assert msgs[1]["context"]["context_messages"] == 1
+    assert msgs[1]["context"]["included_messages"] == 1
+    assert msgs[1]["context"]["dropped_messages"] == 0
+    assert msgs[1]["context"]["truncated"] is False
+    assert msgs[1]["context"]["percent"] > 0
+    assert msgs[1]["context"]["messages"] > 0
+
+    thread = detail["thread"]
+    assert thread["context_usage"]["tokens"] == msgs[3]["context"]["tokens"]
+    assert thread["context_usage"]["limit"] == 32000
+    assert thread["context_usage"]["truncated"] is False
+    assert thread["context_messages"] == thread["context_message_count"] == 1
+    assert thread["anchor_message"]["id"] == anchor_id
+    assert thread["anchor_message"]["role"] == "user"
+    assert thread["anchor_message"]["content"] == "锚点：请附上说明"
+    assert thread["anchor_message"]["created_at"]
+
+def test_bypass_attachment_validation_and_context_usage(client, h_admin1, h_member1, app):
+    configure_agent(client, h_admin1)
+    p, g = _goal(client, h_admin1, "旁路附件校验项目")
+    gid = g["id"]
+    ids = _seed_messages(app, client, h_admin1, gid, [("user", "锚点消息校验")])
+    anchor_id = ids[0]
+    mine = _upload(client, h_admin1, "mine.txt", b"mine\n", "text/plain")
+    member_file = _upload(client, h_member1, "member.txt", b"member\n", "text/plain")
+
+    url = f"/api/v1/goals/{gid}/coordinator/bypass-threads"
+    # 无旁路会话时返回 thread=null 与 anchor_message
+    none = client.get(url, headers=h_admin1, params={"anchor_message_id": anchor_id}).json()
+    assert none["thread"] is None and none["messages"] == []
+    assert none["anchor_message"]["id"] == anchor_id and none["anchor_message"]["content"] == "锚点消息校验"
+
+    captured = []
+    handler = _capture_handler(captured, ["回答一", "回答二"])
+    with _roles_on(app, handler):
+        payload = {"anchor_message_id": anchor_id, "text": "带附件", "attachments": [999999]}
+        assert client.post(url, headers=h_admin1, json=payload).status_code == 404
+        payload["attachments"] = [member_file["id"]]
+        assert client.post(url, headers=h_admin1, json=payload).status_code == 404
+        payload["attachments"] = [-1]
+        assert client.post(url, headers=h_admin1, json=payload).status_code == 404
+        assert client.post(
+            url, headers=h_admin1, json={"anchor_message_id": anchor_id, "text": "  "},
+        ).status_code == 422
+        assert client.post(
+            url, headers=h_admin1, json={"anchor_message_id": anchor_id, "text": "x", "attachments": "bad"},
+        ).status_code == 422
+        events = _create(client, h_admin1, gid, anchor_id, "只有文字")
+        assert events[-1]["type"] == "done"
+        data = client.get(
+            url, headers=h_admin1, params={"anchor_message_id": anchor_id},
+        ).json()
+        tid = data["thread"]["id"]
+        r_bad2 = client.post(
+            f"{url}/{tid}/messages/stream", headers=h_admin1, json={"text": "x", "attachments": [999999]},
+        )
+        assert r_bad2.status_code == 404
+        assert client.post(f"{url}/{tid}/messages/stream", headers=h_admin1, json={"text": "  "}).status_code == 422
+        # 只有附件没有文字也允许追问
+        r_ok = client.post(
+            f"{url}/{tid}/messages/stream", headers=h_admin1, json={"text": "", "attachments": [mine["id"]]},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        ev2 = _parse_sse(r_ok.text)
+        assert ev2[-1]["type"] == "done"
+        joined = "\n".join(str(m.get("content") or "") for m in captured[-1]["messages"])
+        assert "[附件：mine.txt]" in joined
+
+    fresh = client.get(f"{url}/{tid}", headers=h_admin1).json()
+    assert fresh["thread"]["context_usage"]["limit"] == 32000
+    assert fresh["messages"][-2]["attachments"][0]["filename"] == "mine.txt"
+    assert fresh["messages"][-1]["context"]["tokens"] == fresh["thread"]["context_usage"]["tokens"]

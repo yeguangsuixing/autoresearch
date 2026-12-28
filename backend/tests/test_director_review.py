@@ -1,6 +1,8 @@
-"""模型训练专家（研究总监）复盘：解析、上下文、发送、执行、原样投递、API 与定时扫描。"""
+"""模型训练专家复盘（对话事件流程）：定时/手动复盘把事件推入专家对话，专家 Agent 调用
+send_coordinator_message 发送指导并回填复盘记录；定时设置接口、due_goals 与 API 权限。"""
 
 import json
+from contextlib import contextmanager
 from datetime import timedelta
 
 import httpx
@@ -8,49 +10,44 @@ import pytest
 from sqlalchemy import select, update
 
 from app.db.base import utcnow
+from app.main import _director_review_scan_once
 from app.models import (
     CoordinatorNotice,
-    CoordinatorTodo,
     DirectorReview,
-    Experiment,
     Goal,
-    GoalChatMessage,
-    Hypothesis,
     OpsEvent,
     Project,
+    ProjectDirectorMessage,
     User,
 )
-from app.services import agent, chat_runtime, director_review, notices
+from app.services import director_review
 from tests.conftest import configure_agent, create_goal, create_project
+from tests.test_agent_llm import _sse_response, _sse_text, _sse_tool
 
 
-# ---------------------------------------------------------------- helpers
-def _chat_body(content: str, model: str = "mock-model") -> dict:
-    return {
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-    }
+def _wait_idle(timeout=6.0):
+    import time
+
+    from app.services import chat_runtime
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not chat_runtime.hub.active_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"background turns still active: {chat_runtime.hub.active_keys()}")
 
 
-def _review_json(**overrides) -> dict:
-    data = {
-        "summary": "协调者窗口内派发了 3 个同方向实验，收益递减；还需补齐对照实验。",
-        "findings": [
-            {"title": "方向重复", "evidence": "实验 #2 与 #3 均为学习率衰减", "severity": "warn"},
-            {"title": "缺少对照", "evidence": "实验 #3 无 control 关联", "severity": "critical"},
-            {"title": "坏severity", "evidence": "应被归一化为 info", "severity": "big"},
-        ],
-        "suggestions": [
-            {"priority": 2, "title": "减少重复方向", "action": "先核实方向台账再派发", "rationale": "收益递减", "expected_effect": "减少无效实验"},
-            {"priority": 1, "title": "补控制变量实验", "action": "派发一个只改学习率的对照实验", "rationale": "当前无法归因", "expected_effect": "可归因"},
-        ],
-        "coordinator_message": "你最近连续派发了相似实验（#2/#3），请先核实结果并补一个控制变量实验。",
-    }
-    data.update(overrides)
-    return data
+@contextmanager
+def _roles_on(app, handler):
+    app.state.settings.llm_agents_enabled = True
+    app.state.llm_transport = httpx.MockTransport(handler)
+    try:
+        yield
+    finally:
+        _wait_idle()
+        app.state.settings.llm_agents_enabled = False
+        app.state.llm_transport = None
 
 
 def _make_goal(client, headers, *, name="复盘目标", state="研究中"):
@@ -74,173 +71,699 @@ def _user_id(client, email="admin1@test.local"):
         return db.scalar(select(User.id).where(User.email == email))
 
 
-@pytest.fixture
-def enable_roles(app):
-    def enable():
-        app.state.settings.llm_agents_enabled = True
-    yield enable
-    app.state.settings.llm_agents_enabled = False
-
-
-@pytest.fixture
-def install_transport(app):
-    def install(handler):
-        transport = httpx.MockTransport(handler)
-        app.state.llm_transport = transport
-        return transport
-
-    yield install
-    app.state.llm_transport = None
-
-
-def _json_handler(payload: dict | str):
-    content = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-
+def _review_handler(final_text: str, message: str = "请核实实验 #1 并补一个控制变量实验。", *,
+                    send_goal_id=None, captured=None):
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_chat_body(content))
+        body = json.loads(request.content.decode("utf-8"))
+        if captured is not None:
+            captured.append(body)
+        msgs = body.get("messages") or []
+        if any(m.get("role") == "tool" for m in msgs):
+            return _sse_response(*_sse_text(final_text))
+        args = {"purpose": "向协调者发送复盘建议", "message": message}
+        if send_goal_id is not None:
+            args["goal_id"] = send_goal_id
+        return _sse_response(*_sse_tool("send_coordinator_message", args, call_id="rv1"))
 
     return handler
 
 
-# ---------------------------------------------------------------- parse_review_response
-def test_parse_review_response_standard_json_normalizes():
-    data = _review_json()
-    parsed = director_review.parse_review_response(json.dumps(data, ensure_ascii=False))
-    assert parsed["summary"] == data["summary"]
-    assert [f["severity"] for f in parsed["findings"]] == ["warn", "critical", "info"]
-    # 建议按 priority 排序、重排为 1..N
-    assert [s["title"] for s in parsed["suggestions"]] == ["补控制变量实验", "减少重复方向"]
-    assert [s["priority"] for s in parsed["suggestions"]] == [1, 2]
-    assert parsed["coordinator_message"] == data["coordinator_message"]
+def _text_handler(text: str):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _sse_response(*_sse_text(text))
+
+    return handler
+
+# ---------------------------------------------------------------- 定时复盘：对话事件 + Agent 答复
+def test_scheduled_review_pushes_event_into_director_chat_and_sends_notice(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="定时复盘事件")
+    configure_agent(client, h_admin1, model="deepseek-ai/DeepSeek-V3")
+    captured = []
+    handler = _review_handler("已复盘：协调者近期实验方向重复，建议补控制变量实验。", captured=captured)
+
+    with _roles_on(app, handler):
+        with app.state.session_factory() as db:
+            project = db.get(Project, pid)
+            goal = db.get(Goal, gid)
+            res = director_review.trigger_review_via_chat(
+                db, project, goal, trigger="scheduled", settings=app.state.settings,
+                transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True and res["reason"] == ""
+        review_dto = res["review"]
+        assert review_dto["status"] == "running" and review_dto["trigger"] == "scheduled"
+        assert review_dto["goal_id"] == gid and review_dto["project_id"] == pid
+        assert review_dto["window_minutes"] == 60
+        _wait_idle()
+
+        data = client.get(f"/api/v1/projects/{pid}/director/messages", headers=h_admin1).json()
+        msgs = data["messages"]
+        assert [m["role"] for m in msgs] == ["user", "assistant"]
+        event = msgs[0]
+        assert event["content"].startswith("【定时复盘事件】")
+        assert f"目标 #{gid}" in event["content"] and "定时复盘事件" in event["content"]
+        assert "send_coordinator_message" in event["content"]
+        assert str(gid) in event["content"]
+        assert msgs[1]["content"].startswith("已复盘：")
+        assert [t["name"] for t in msgs[1]["tools"]] == ["send_coordinator_message"]
+        assert msgs[1]["tools"][0]["ok"] is True
+        # 复盘事件消息是平台推送（user_id=None），轮次已落到专家对话表
+        with app.state.session_factory() as db:
+            row_msg = db.get(ProjectDirectorMessage, event["id"])
+            assert row_msg.user_id is None
+            asst_msg = db.get(ProjectDirectorMessage, msgs[1]["id"])
+            assert asst_msg.turn_id is not None
+
+        reviews = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin1).json()["reviews"]
+        assert len(reviews) == 1
+        review = reviews[0]
+        assert review["id"] == review_dto["id"]
+        assert review["status"] == "done" and review["trigger"] == "scheduled"
+        assert review["summary"].startswith("已复盘：")
+        assert review["sent"] is True and review["notice_id"] is not None
+        assert review["coordinator_message"] == "请核实实验 #1 并补一个控制变量实验。"
+        assert review["details"]["reply"].startswith("已复盘：")
+        assert review["details"]["coordinator_message"] == review["coordinator_message"]
+        assert review["model"] == "deepseek-ai/DeepSeek-V3"
+        assert review["turn_id"] == asst_msg.turn_id
+        assert review["finished_at"] and review["error"] == ""
+
+    # 模型收到的第一条用户消息就是复盘事件（事件以 user 角色进入专家对话）
+    assert captured
+    event_contents = [
+        str(m.get("content") or "") for m in captured[0]["messages"]
+        if m.get("role") == "user" and str(m.get("content") or "").startswith("【定时复盘事件】")
+    ]
+    assert len(event_contents) == 1
+
+    with app.state.session_factory() as db:
+        notices = [
+            r for r in db.scalars(
+                select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid).order_by(CoordinatorNotice.id)
+            ).all()
+            if (r.text or "").startswith("【模型训练专家复盘】")
+        ]
+        assert len(notices) == 1
+        assert notices[0].id == review["notice_id"]
+        assert notices[0].text == "【模型训练专家复盘】请核实实验 #1 并补一个控制变量实验。"
+        assert notices[0].state == "排队中"
+        row = db.get(DirectorReview, review["id"])
+        assert row.status == "done" and row.sent is True and row.notice_id == notices[0].id
+        events = db.scalars(
+            select(OpsEvent).where(OpsEvent.category == "strategy", OpsEvent.action == "director.review")
+        ).all()
+        assert any(e.actor == "model_expert" and e.status == "ok" for e in events)
 
 
-def test_parse_review_response_tolerates_fence_and_surrounding_text():
-    data = _review_json(coordinator_message="【模型训练专家复盘】" + "请核实 #2。")
-    fenced = "```json\n" + json.dumps(data, ensure_ascii=False) + "\n```"
-    parsed = director_review.parse_review_response("这是说明文字。\n" + fenced + "\n以上。")
-    assert parsed["summary"].startswith("协调者")
-    # 模型自带的前缀会被去掉，避免发送时重复
-    assert parsed["coordinator_message"] == "请核实 #2。"
+def test_review_without_send_coordinator_message_marks_done_not_sent(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="无需干预")
+    configure_agent(client, h_admin1)
+    reply = "协调者表现良好，实验方向清晰，无需干预。"
 
-    plain = "前文一些解释\n" + json.dumps(data, ensure_ascii=False) + "\n后文一些解释"
-    parsed2 = director_review.parse_review_response(plain)
-    assert parsed2["coordinator_message"] == "请核实 #2。"
+    with _roles_on(app, _text_handler(reply)):
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="scheduled",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True
+        _wait_idle()
 
-
-def test_parse_review_response_limits_suggestions_and_raises_on_invalid():
-    many = _review_json(suggestions=[
-        {"priority": i, "title": f"建议{i}", "action": "做点什么", "rationale": "r", "expected_effect": "e"}
-        for i in range(1, 9)
-    ])
-    parsed = director_review.parse_review_response(json.dumps(many, ensure_ascii=False))
-    assert len(parsed["suggestions"]) == 5
-    assert [s["priority"] for s in parsed["suggestions"]] == [1, 2, 3, 4, 5]
-
-    with pytest.raises(ValueError):
-        director_review.parse_review_response("完全不是 JSON")
-    with pytest.raises(ValueError):
-        director_review.parse_review_response("")
-    with pytest.raises(ValueError):
-        director_review.parse_review_response(json.dumps({"summary": "", "findings": [], "suggestions": [], "coordinator_message": ""}))
+    with app.state.session_factory() as db:
+        row = db.get(DirectorReview, res["review"]["id"])
+        assert row.status == "done" and row.sent is False and row.notice_id is None
+        assert row.coordinator_message == ""
+        assert row.summary == reply
+        assert row.details["reply"] == reply
+        assert row.details["coordinator_message"] == ""
+        assert db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all() == []
 
 
-def test_system_prompt_covers_required_dimensions():
-    prompt = director_review.REVIEW_SYSTEM_PROMPT
-    for keyword in ("协调者行为质量", "实验设计与方法", "进度与方向", "沟通与闭环", "信息不足", "coordinator_message", "JSON"):
-        assert keyword in prompt
+def test_review_manual_via_api_triggers_chat_turn(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="手动接口复盘")
+    configure_agent(client, h_admin1)
+
+    with _roles_on(app, _review_handler("手动复盘结论：实验 #2 需归因。", message="请归因实验 #2。")):
+        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["started"] is True
+        assert body["review"]["status"] == "running" and body["review"]["trigger"] == "manual"
+        assert body["review"]["goal_id"] == gid
+        _wait_idle()
+
+    msgs = client.get(f"/api/v1/projects/{pid}/director/messages", headers=h_admin1).json()["messages"]
+    assert msgs[0]["content"].startswith("【手动复盘事件】")
+    reviews = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin1).json()["reviews"]
+    assert len(reviews) == 1 and reviews[0]["status"] == "done"
+    assert reviews[0]["trigger"] == "manual" and reviews[0]["sent"] is True
+    assert reviews[0]["coordinator_message"] == "请归因实验 #2。"
+    assert reviews[0]["summary"].startswith("手动复盘结论")
+    with app.state.session_factory() as db:
+        notice = db.get(CoordinatorNotice, reviews[0]["notice_id"])
+        assert notice.text == "【模型训练专家复盘】请归因实验 #2。"
 
 
-# ---------------------------------------------------------------- build_review_context
-def test_build_review_context_window_limits_and_history(client, h_admin1, app):
-    pid, gid = _make_goal(client, h_admin1, name="上下文目标")
+def test_review_event_enqueued_while_director_turn_busy(client, h_admin1, app):
+    """专家对话正忙时复盘事件排队进入当前回合，回合结束时仍回填复盘行。"""
+    import threading
+
+    from app.services import chat_runtime
+
+    pid, gid = _make_goal(client, h_admin1, name="忙碌时的复盘")
+    configure_agent(client, h_admin1)
+    gate, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls["n"] += 1
+        if calls["n"] == 1:
+            gate.set()
+            assert release.wait(5)
+            return _sse_response(*_sse_text("普通对话答复"))
+        if any(m.get("role") == "tool" for m in body["messages"]):
+            return _sse_response(*_sse_text("已处理排队事件"))
+        return _sse_response(*_sse_tool(
+            "send_coordinator_message", {"purpose": "排队复盘", "message": "排队期间的复盘建议"}, call_id="q1",
+        ))
+
+    with _roles_on(app, handler):
+        with app.state.session_factory() as db:
+            project = db.get(Project, pid)
+        ctx = {
+            "app_state": app.state, "user_id": project.owner_id, "project_id": pid,
+            "settings": app.state.settings, "transport": app.state.llm_transport,
+        }
+        chat_runtime.hub.submit_or_enqueue(
+            ("director", pid), chat_runtime.director_turn, ctx,
+            lambda: chat_runtime.director_initial_params(pid, "先聊一下项目战略"),
+        )
+        assert gate.wait(3)
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="scheduled",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True
+        release.set()
+        _wait_idle()
+
+    with app.state.session_factory() as db:
+        row = db.get(DirectorReview, res["review"]["id"])
+        assert row.status == "done", row.error
+        assert row.sent is True and row.coordinator_message == "排队期间的复盘建议"
+        assert row.summary == "已处理排队事件"
+        notice = db.get(CoordinatorNotice, row.notice_id)
+        assert notice.text == "【模型训练专家复盘】排队期间的复盘建议"
+        # 复盘事件消息已落库（user_id=None）并标记为 sent，会话历史可见
+        qmsg = db.scalar(
+            select(ProjectDirectorMessage).where(
+                ProjectDirectorMessage.project_id == pid,
+                ProjectDirectorMessage.content.startswith("【定时复盘事件】"),
+            )
+        )
+        assert qmsg is not None and qmsg.user_id is None and qmsg.status == "sent"
+
+def test_review_llm_failure_marks_failed_without_raise(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="失败复盘")
+    configure_agent(client, h_admin1)
+
+    def failing(request):
+        return httpx.Response(500, json={"error": {"message": "upstream down"}})
+
+    with _roles_on(app, failing):
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="manual",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True
+        _wait_idle()
+
+    with app.state.session_factory() as db:
+        row = db.get(DirectorReview, res["review"]["id"])
+        assert row.status == "failed" and row.error and row.finished_at is not None
+        assert "upstream" in row.error.lower()
+        assert row.sent is False
+        assert db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all() == []
+        events = db.scalars(
+            select(OpsEvent).where(OpsEvent.category == "strategy", OpsEvent.action == "director.review")
+        ).all()
+        assert any(e.status == "error" and e.detail.get("review_id") == row.id for e in events)
+
+
+def test_review_skips_when_running_and_cleans_stale(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="并发复盘")
+    configure_agent(client, h_admin1)
     now = utcnow()
-    uid = _user_id(client)
+    with app.state.session_factory() as db:
+        existing = DirectorReview(
+            firm_id=db.get(Goal, gid).firm_id, project_id=pid, goal_id=gid,
+            trigger="manual", status="running", window_minutes=60, created_at=now - timedelta(minutes=1),
+        )
+        db.add(existing)
+        db.commit()
+        existing_id = existing.id
+    called = {"n": 0}
+
+    def handler(request):
+        called["n"] += 1
+        return _sse_response(*_sse_text("不应被调用"))
+
+    with _roles_on(app, handler):
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="manual",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is False and res["reason"] == "running"
+        assert res["review"]["id"] == existing_id
+        assert called["n"] == 0
+        with app.state.session_factory() as db:
+            assert len(db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()) == 1
+
+        # 超过 15 分钟的 running 会被清理为 failed，随后可以正常启动新一轮
+        with app.state.session_factory() as db:
+            db.execute(update(DirectorReview).where(DirectorReview.id == existing_id)
+                       .values(created_at=now - timedelta(minutes=30)))
+            db.commit()
+        with app.state.session_factory() as db:
+            res2 = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="manual",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res2["started"] is True
+        _wait_idle()
+        assert called["n"] == 1
+        with app.state.session_factory() as db:
+            old = db.get(DirectorReview, existing_id)
+            assert old.status == "failed" and "超时" in old.error
+            new_row = db.get(DirectorReview, res2["review"]["id"])
+            assert new_row.status == "done"
+
+
+def test_review_tool_message_with_other_goal_does_not_mark_review_sent(client, h_admin1, app):
+    """专家在复盘回合中给另一个目标发消息：不记为本复盘已发送，也不加复盘前缀。"""
+    pid, gid = _make_goal(client, h_admin1, name="复盘目标A")
+    other = create_goal(client, h_admin1, pid, name="其他目标B", target=[99.9, None, None], concurrency=1)
+    other_id = other["id"]
+    configure_agent(client, h_admin1)
+    state = {"n": 0}
+
+    def handler(request):
+        state["n"] += 1
+        if state["n"] == 1:
+            return _sse_response(*_sse_tool(
+                "send_coordinator_message",
+                {"purpose": "别的目标", "goal_id": other_id, "message": "给其他目标的建议"},
+                call_id="o1",
+            ))
+        return _sse_response(*_sse_text("本次无需向目标A发送建议。"))
+
+    with _roles_on(app, handler):
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="scheduled",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True
+        _wait_idle()
+
+    with app.state.session_factory() as db:
+        row = db.get(DirectorReview, res["review"]["id"])
+        assert row.status == "done" and row.sent is False and row.notice_id is None
+        assert row.summary == "本次无需向目标A发送建议。"
+        notices = [r for r in db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == other_id)).all()]
+        assert any(r.text == "【模型训练专家】给其他目标的建议" for r in notices)
+
+
+def test_review_manual_without_agent_config(client, h_admin1, app):
+    # 默认 llm_agents_enabled=False：手动触发写 failed 行并说明，定时触发直接跳过不写噪音行
+    pid, gid = _make_goal(client, h_admin1, name="未配置")
+    with app.state.session_factory() as db:
+        res = director_review.trigger_review_via_chat(
+            db, db.get(Project, pid), db.get(Goal, gid), trigger="manual", settings=app.state.settings,
+        )
+    assert res["started"] is False and res["reason"] == "agent_not_configured"
+    assert res["review"]["status"] == "failed" and "AGENT_NOT_CONFIGURED" in res["review"]["error"]
+    with app.state.session_factory() as db:
+        rows = db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()
+        assert len(rows) == 1 and rows[0].status == "failed"
+        res2 = director_review.trigger_review_via_chat(
+            db, db.get(Project, pid), db.get(Goal, gid), trigger="scheduled", settings=app.state.settings,
+        )
+        assert res2["started"] is False and res2["reason"] == "agent_not_configured"
+        assert len(db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()) == 1
+
+# ---------------------------------------------------------------- 定时设置：GET/PUT review-settings
+def test_review_settings_api_default_put_and_permissions(client, h_admin1, h_member1, h_admin2, app):
+    pid, _gid = _make_goal(client, h_admin1, name="设置项目")
+    # 项目 DTO 带 director_review_interval_minutes（默认 60）
+    r = client.get(f"/api/v1/projects/{pid}", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    assert r.json()["director_review_interval_minutes"] == 60
+
+    r = client.get(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1)
+    assert r.status_code == 200 and r.json() == {"interval_minutes": 60}
+
+    r = client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1, json={"interval_minutes": 120})
+    assert r.status_code == 200 and r.json() == {"ok": True, "interval_minutes": 120}
+    assert client.get(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1).json() == {"interval_minutes": 120}
+    assert client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()["director_review_interval_minutes"] == 120
+
+    # 0 = 关闭定时复盘
+    r = client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1, json={"interval_minutes": 0})
+    assert r.status_code == 200 and r.json() == {"ok": True, "interval_minutes": 0}
+    assert client.get(f"/api/v1/projects/{pid}", headers=h_admin1).json()["director_review_interval_minutes"] == 0
+
+    # 边界：7 天允许；负值 / 超过 7 天 / 非整数 422
+    assert client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1,
+                      json={"interval_minutes": 24 * 60 * 7}).status_code == 200
+    for bad in (-1, 24 * 60 * 7 + 1, "abc", 1.5, True, None):
+        r = client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1, json={"interval_minutes": bad})
+        assert r.status_code == 422, (bad, r.text)
+    assert client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin1, json={}).status_code == 422
+
+    # 权限：共享前成员 404；共享后成员可读不可改（403）；其他企业 404
+    assert client.get(f"/api/v1/projects/{pid}/director/review-settings", headers=h_member1).status_code == 404
+    assert client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_member1,
+                      json={"interval_minutes": 60}).status_code == 404
+    with app.state.session_factory() as db:
+        db.execute(update(Project).where(Project.id == pid).values(share=True))
+        db.commit()
+    r = client.get(f"/api/v1/projects/{pid}/director/review-settings", headers=h_member1)
+    assert r.status_code == 200 and r.json()["interval_minutes"] == 24 * 60 * 7
+    assert client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_member1,
+                      json={"interval_minutes": 60}).status_code == 403
+    assert client.get(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin2).status_code == 404
+    assert client.put(f"/api/v1/projects/{pid}/director/review-settings", headers=h_admin2,
+                      json={"interval_minutes": 60}).status_code == 404
+
+# ---------------------------------------------------------------- HTTP API
+def test_api_post_review_requires_owner_and_config(client, h_admin1, h_member1, h_admin2, app, monkeypatch):
+    pid, gid = _make_goal(client, h_admin1, name="接口触发")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    # 非所有者不能触发（未共享项目不可见 -> 404；共享后非所有者 -> 403）
+    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_member1, json={})
+    assert r.status_code == 404
+    with app.state.session_factory() as db:
+        db.execute(update(Project).where(Project.id == pid).values(share=True))
+        db.commit()
+    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_member1, json={})
+    assert r.status_code == 403
+    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin2, json={})
+    assert r.status_code == 404
+
+    calls = []
+
+    def fake_trigger(db, project, goal, **kwargs):
+        calls.append({"project_id": project.id, "goal_id": goal.id, **kwargs})
+        return {"started": True, "reason": "", "review": {"id": 7, "project_id": pid, "goal_id": gid, "status": "running"}}
+
+    monkeypatch.setattr(director_review, "trigger_review_via_chat", fake_trigger)
+    try:
+        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={"goal_id": gid, "force": True})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"started": True, "review": {"id": 7, "project_id": pid, "goal_id": gid, "status": "running"}}
+        assert calls and calls[0]["trigger"] == "manual" and calls[0]["goal_id"] == gid and calls[0]["project_id"] == pid
+
+        # 未传 goal_id 时自动选「研究中」目标
+        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1)
+        assert r.status_code == 200, r.text
+        assert calls[-1]["goal_id"] == gid
+
+        # 已有 running：返回 started=false + 已有 review
+        existing = {"id": 9, "project_id": pid, "goal_id": gid, "status": "running"}
+        monkeypatch.setattr(director_review, "trigger_review_via_chat",
+                            lambda *a, **k: {"started": False, "reason": "running", "review": existing})
+        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
+        assert r.status_code == 200 and r.json() == {"started": False, "reason": "running", "review": existing}
+
+        # 指定不属于该项目的目标 -> 404
+        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={"goal_id": 999999})
+        assert r.status_code == 404
+    finally:
+        monkeypatch.undo()
+
+    # 未配置模型 -> 409
+    app.state.settings.llm_agents_enabled = False
+    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
+    assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
+
+
+def test_api_post_review_no_active_goal_409(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="无研究中接口", state="已暂停")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
+    assert r.status_code == 409 and "研究中" in r.json()["detail"]
+    app.state.settings.llm_agents_enabled = False
+
+
+def test_api_get_reviews_filter_permission_and_order(client, h_admin1, h_member1, h_admin2, app):
+    pid, gid1 = _make_goal(client, h_admin1, name="列表目标一")
+    goal2 = create_goal(client, h_admin1, pid, name="列表目标二", target=[99.9, None, None], concurrency=1)
+    gid2 = goal2["id"]
+    now = utcnow()
+    with app.state.session_factory() as db:
+        firm_id = db.get(Project, pid).firm_id
+        db.add_all([
+            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid1, trigger="manual", status="done",
+                           window_minutes=60, summary="r1", details={"reply": "r1", "coordinator_message": "m1"},
+                           coordinator_message="m1", sent=True, notice_id=1, model="m",
+                           created_at=now - timedelta(minutes=3), finished_at=now - timedelta(minutes=2)),
+            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid2, trigger="scheduled", status="failed",
+                           window_minutes=30, summary="", details={}, coordinator_message="", sent=False,
+                           model="m", error="boom", created_at=now - timedelta(minutes=2), finished_at=now - timedelta(minutes=1)),
+            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid1, trigger="scheduled", status="done",
+                           window_minutes=60, summary="r3", details={}, coordinator_message="", sent=False,
+                           model="m", created_at=now - timedelta(minutes=1), finished_at=now),
+        ])
+        db.commit()
+
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    reviews = r.json()["reviews"]
+    assert [x["summary"] for x in reviews] == ["r3", "", "r1"]
+    assert reviews[0]["created_at"] and reviews[0]["finished_at"]
+    assert set(reviews[0].keys()) >= {
+        "id", "project_id", "goal_id", "trigger", "status", "window_minutes", "summary", "details",
+        "coordinator_message", "sent", "notice_id", "model", "error", "turn_id", "created_at", "finished_at",
+    }
+    assert reviews[1]["error"] == "boom"
+
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews?goal_id={gid2}", headers=h_admin1)
+    assert [x["goal_id"] for x in r.json()["reviews"]] == [gid2]
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews?limit=1", headers=h_admin1)
+    assert len(r.json()["reviews"]) == 1
+
+    # 权限：未共享时成员不可读；共享后成员可读，其他企业仍不可读
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_member1)
+    assert r.status_code == 404
+    with app.state.session_factory() as db:
+        db.execute(update(Project).where(Project.id == pid).values(share=True))
+        db.commit()
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_member1)
+    assert r.status_code == 200
+    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin2)
+    assert r.status_code == 404
+
+# ---------------------------------------------------------------- due_goals 定时扫描
+def _set_interval(app, project_id, minutes):
+    with app.state.session_factory() as db:
+        db.execute(update(Project).where(Project.id == project_id).values(director_review_interval_minutes=minutes))
+        db.commit()
+
+
+def test_due_goals_interval_running_agent_and_state(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="定时扫描")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        now = utcnow()
+        with app.state.session_factory() as db:
+            assert (pid, gid) in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=now,
+            )
+            goal = db.get(Goal, gid)
+            # 近期 running 复盘：跳过
+            row = DirectorReview(
+                firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled",
+                status="running", window_minutes=60, created_at=now - timedelta(minutes=1),
+            )
+            db.add(row)
+            db.commit()
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=0, settings=app.state.settings, now=now,
+            )
+            # 已完成（或失败）的最近复盘在间隔内节流；超过间隔后重新到期
+            row.status = "failed"
+            row.error = "boom"
+            row.created_at = now - timedelta(minutes=20)
+            db.commit()
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=now,
+            )
+            later = now + timedelta(minutes=50)
+            assert (pid, gid) in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=later,
+            )
+
+        # 项目级间隔生效：间隔 180 分钟 → 30 分钟后仍不到期，50 分钟后也不到；181 分钟后到期
+        _set_interval(app, pid, 180)
+        with app.state.session_factory() as db:
+            row = db.scalar(select(DirectorReview).where(DirectorReview.goal_id == gid))
+            row.created_at = now - timedelta(minutes=30)
+            db.commit()
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=now,
+            )
+            assert (pid, gid) in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=now + timedelta(minutes=151),
+            )
+
+        # 0 = 关闭定时复盘：due_goals 跳过，扫描也不启动
+        _set_interval(app, pid, 0)
+        with app.state.session_factory() as db:
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=0, settings=app.state.settings, now=now + timedelta(days=10),
+            )
+        assert _director_review_scan_once(app) == 0
+        # NULL 回退系统设置 interval_seconds
+        _set_interval(app, pid, None)
+        with app.state.session_factory() as db:
+            row = db.scalar(select(DirectorReview).where(DirectorReview.goal_id == gid))
+            row.created_at = now - timedelta(minutes=50)
+            db.commit()
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=3600, settings=app.state.settings, now=now,
+            )
+            assert (pid, gid) in director_review.due_goals(
+                db, interval_seconds=600, settings=app.state.settings, now=now,
+            )
+
+        # 属主未配置可用模型：跳过
+        with app.state.session_factory() as db:
+            settings = app.state.settings
+            settings.llm_agents_enabled = False
+            try:
+                assert (pid, gid) not in director_review.due_goals(
+                    db, interval_seconds=0, settings=settings, now=now,
+                )
+            finally:
+                settings.llm_agents_enabled = True
+
+        # 非「研究中」目标：跳过
+        _set_state(client, gid, "已暂停")
+        with app.state.session_factory() as db:
+            assert (pid, gid) not in director_review.due_goals(
+                db, interval_seconds=0, settings=app.state.settings, now=now,
+            )
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_due_goals_skips_stale_running(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="超时running")
+    configure_agent(client, h_admin1)
+    app.state.settings.llm_agents_enabled = True
+    try:
+        now = utcnow()
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, gid)
+            db.add(DirectorReview(
+                firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled",
+                status="running", window_minutes=60, created_at=now - timedelta(minutes=30),
+            ))
+            db.commit()
+            # 超过 15 分钟的 running 不算阻塞，由启动时兜底标 failed
+            assert (pid, gid) in director_review.due_goals(
+                db, interval_seconds=0, settings=app.state.settings, now=now,
+            )
+    finally:
+        app.state.settings.llm_agents_enabled = False
+
+
+def test_main_scan_once_pushes_scheduled_review_event(client, h_admin1, app):
+    pid, gid = _make_goal(client, h_admin1, name="调度扫描事件")
+    configure_agent(client, h_admin1)
+    called = []
+
+    def handler(request):
+        called.append(json.loads(request.content.decode("utf-8")))
+        if any(m.get("role") == "tool" for m in called[-1]["messages"]):
+            return _sse_response(*_sse_text("扫描复盘完成"))
+        return _sse_response(*_sse_tool(
+            "send_coordinator_message", {"purpose": "调度复盘", "message": "扫描触发的建议"}, call_id="s1",
+        ))
+
+    app.state.settings.director_review_interval_seconds = 3600
+    with _roles_on(app, handler):
+        # 最近有 20 分钟前的复盘 → 项目默认 60 分钟内不重复；改成 15 分钟间隔后到期
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, gid)
+            db.add(DirectorReview(
+                firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled",
+                status="done", window_minutes=60, summary="旧复盘", created_at=utcnow() - timedelta(minutes=20),
+                finished_at=utcnow() - timedelta(minutes=19),
+            ))
+            db.commit()
+        assert _director_review_scan_once(app) == 0
+        _set_interval(app, pid, 15)
+        assert _director_review_scan_once(app) == 1
+        _wait_idle()
+
+    with app.state.session_factory() as db:
+        rows = db.scalars(
+            select(DirectorReview).where(DirectorReview.goal_id == gid).order_by(DirectorReview.id)
+        ).all()
+        assert len(rows) == 2
+        latest = rows[-1]
+        assert latest.trigger == "scheduled" and latest.status == "done" and latest.sent is True
+        assert latest.summary == "扫描复盘完成"
+        notice = db.get(CoordinatorNotice, latest.notice_id)
+        assert notice.text == "【模型训练专家复盘】扫描触发的建议"
+        event_msg = db.scalar(
+            select(ProjectDirectorMessage).where(
+                ProjectDirectorMessage.project_id == pid, ProjectDirectorMessage.role == "user",
+            ).order_by(ProjectDirectorMessage.id.desc()).limit(1)
+        )
+        assert event_msg.content.startswith("【定时复盘事件】") and event_msg.user_id is None
+    assert called
+
+    # 关闭定时复盘后扫描不启动
+    _set_interval(app, pid, 0)
+    assert _director_review_scan_once(app) == 0
+
+
+# ---------------------------------------------------------------- 通知原样投递
+@pytest.mark.parametrize("prefix", [director_review.REVIEW_PREFIX, director_review.DIRECTOR_PREFIX])
+def test_deliver_director_notice_verbatim(client, h_admin1, app, monkeypatch, prefix):
+    from app.services import agent, chat_runtime, notices
+
+    pid, gid = _make_goal(client, h_admin1, name="原样投递")
     with app.state.session_factory() as db:
         goal = db.get(Goal, gid)
-        # 消息：1 条窗口内 + 1 条窗口外近期 + 85 条很旧（最旧的几条应被 80 条上限裁掉）
-        db.add(GoalChatMessage(firm_id=goal.firm_id, goal_id=gid, user_id=uid, role="user",
-                               content="窗口内消息-WIN", created_at=now - timedelta(minutes=5)))
-        db.add(GoalChatMessage(firm_id=goal.firm_id, goal_id=gid, user_id=uid, role="assistant",
-                               content="窗口内助手回复-ASSIST", created_at=now - timedelta(minutes=4),
-                               tools=[{"name": "get_experiments", "ok": True, "purpose": "查看实验", "summary": "3 个实验"}]))
-        db.add(GoalChatMessage(firm_id=goal.firm_id, goal_id=gid, user_id=uid, role="user",
-                               content="近期历史消息-OLD", created_at=now - timedelta(hours=2)))
-        for i in range(85):
-            db.add(GoalChatMessage(
-                firm_id=goal.firm_id, goal_id=gid, user_id=uid, role="user",
-                content=f"很旧的消息-{i}" + ("-EXCLUDED" if i == 84 else ""),
-                created_at=now - timedelta(hours=3, minutes=i),
-            ))
-        # 窗口内实验与窗口外旧实验
-        db.add(Experiment(
-            firm_id=goal.firm_id, goal_id=gid, serial=1, kind=0, slot=0, state="completed",
-            result="刷新最佳", metrics=[95.0, None, None], prev=[90.0, None, None],
-            idea={"title": "余弦退火", "change": "加入余弦退火调度"},
-            created_at=now - timedelta(minutes=20), finished_at=now - timedelta(minutes=10),
-        ))
-        db.add(Experiment(
-            firm_id=goal.firm_id, goal_id=gid, serial=2, kind=1, slot=0, state="completed",
-            result="未刷新最佳", metrics=[91.0, None, None],
-            created_at=now - timedelta(hours=5), finished_at=now - timedelta(hours=4),
-        ))
-        db.add(Experiment(
-            firm_id=goal.firm_id, goal_id=gid, serial=3, kind=2, slot=0, state="interrupted",
-            result="中断", note="显存不足", created_at=now - timedelta(minutes=15),
-            finished_at=now - timedelta(minutes=12),
-        ))
-        # 假设 / 待办
-        db.add(Hypothesis(firm_id=goal.firm_id, goal_id=gid, code="H1", statement="余弦退火能稳定后期收敛"))
-        db.add(CoordinatorTodo(firm_id=goal.firm_id, goal_id=gid, user_id=uid, content="补做学习率对照实验", status="pending", sort_id=1))
-        # 此前专家复盘与已发送通知
-        db.add(DirectorReview(
-            firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled", status="done",
-            window_minutes=60, summary="上次复盘摘要-PREV", details={},
-            coordinator_message="上次建议多关注学习率-PREVMSG", sent=True, model="m",
-            created_at=now - timedelta(hours=2), finished_at=now - timedelta(hours=2),
-        ))
-        db.add(CoordinatorNotice(
-            goal_id=gid, firm_id=goal.firm_id, text="【模型训练专家复盘】历史专家通知-PREVNOTICE",
-            state="已回复", created_at=now - timedelta(hours=2),
-        ))
+        db.add(CoordinatorNotice(goal_id=gid, firm_id=goal.firm_id,
+                                 text=prefix + "请先核实实验 #1 再决定方向", state="排队中"))
         db.commit()
-        goal = db.get(Goal, gid)
-        ctx = director_review.build_review_context(db, goal.project, goal, window_minutes=60, now=now, settings=app.state.settings)
-
-    assert len(ctx) <= director_review.CONTEXT_MAX_CHARS
-    assert "窗口内消息-WIN" in ctx
-    assert "窗口内助手回复-ASSIST" in ctx
-    assert "工具调用" in ctx and "get_experiments" in ctx
-    assert "近期历史消息-OLD" in ctx and "窗口外·历史" in ctx
-    assert "很旧的消息-0-EXCLUDED" not in ctx
-    assert "#1" in ctx and "余弦退火" in ctx and "刷新最佳" in ctx
-    assert "#2" in ctx and "窗口外·历史" in ctx
-    assert "显存不足" in ctx and "失败/中断实验" in ctx
-    assert "H1" in ctx and "余弦退火能稳定后期收敛" in ctx
-    assert "补做学习率对照实验" in ctx
-    assert "上次复盘摘要-PREV" in ctx and "上次建议多关注学习率-PREVMSG" in ctx
-    assert "历史专家通知-PREVNOTICE" in ctx
-    assert "模型训练专家复盘" in ctx
+    jobs = []
+    monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
+    monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
+                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
+    monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
+                        lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
+    notices.deliver(app.state)
+    assert len(jobs) == 1
+    key, _ctx, params = jobs[0]
+    assert key[0] == "coordinator" and key[1] == gid
+    assert params["text"] == prefix + "请先核实实验 #1 再决定方向"
+    assert "【平台事件" not in params["text"]
 
 
-def test_build_review_context_is_bounded(client, h_admin1, app):
-    pid, gid = _make_goal(client, h_admin1, name="超长上下文")
-    now = utcnow()
-    uid = _user_id(client)
-    with app.state.session_factory() as db:
-        goal = db.get(Goal, gid)
-        for i in range(80):
-            db.add(GoalChatMessage(
-                firm_id=goal.firm_id, goal_id=gid, user_id=uid, role="assistant",
-                content=f"消息{i}" + "很长" * 1000, created_at=now - timedelta(minutes=1),
-            ))
-        db.commit()
-        goal = db.get(Goal, gid)
-        ctx = director_review.build_review_context(db, goal.project, goal, window_minutes=60, now=now)
-    assert len(ctx) <= director_review.CONTEXT_MAX_CHARS
-    assert "长度限制" in ctx or len(ctx) < director_review.CONTEXT_MAX_CHARS
-
-
-# ---------------------------------------------------------------- send_to_coordinator
+# ---------------------------------------------------------------- 工具与设置辅助
 def test_send_to_coordinator_state_prefix_and_no_commit(client, h_admin1, app):
     pid, gid = _make_goal(client, h_admin1, name="发送中")
     with app.state.session_factory() as db:
@@ -270,359 +793,78 @@ def test_send_to_coordinator_state_prefix_and_no_commit(client, h_admin1, app):
         assert "已截断" in n3.text
 
 
-# ---------------------------------------------------------------- run_review
-def test_run_review_success_sends_notice_and_records_done(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="成功复盘")
-    configure_agent(client, h_admin1, model="deepseek-ai/DeepSeek-V3")
-    enable_roles()
-    transport = httpx.MockTransport(_json_handler(_review_json()))
-    res = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual", transport=transport,
-    )
-    assert res["started"] is True
-    assert res["status"] == "done"
-    assert res["sent"] is True
-    assert res["notice_id"] is not None
-    assert res["model"] == "deepseek-ai/DeepSeek-V3"
-    assert res["summary"].startswith("协调者")
-    assert res["details"]["findings"] and res["details"]["suggestions"]
-    assert res["coordinator_message"] == _review_json()["coordinator_message"]
-    assert res["finished_at"]
+def test_director_initial_params_default_goal_and_review_link(client, h_admin1, app):
+    """专家对话带当前查看目标（goal_id）时：默认发送目标 = 该目标，且自动关联该目标 running 的复盘行。"""
+    import threading
 
-    with app.state.session_factory() as db:
-        row = db.get(DirectorReview, res["id"])
-        assert row.status == "done" and row.sent is True
-        assert row.trigger == "manual" and row.window_minutes == 60
-        notice = db.get(CoordinatorNotice, row.notice_id)
-        assert notice.text == director_review.REVIEW_PREFIX + res["coordinator_message"]
-        assert notice.state == "排队中"
-        events = db.scalars(select(OpsEvent).where(OpsEvent.category == "strategy", OpsEvent.action == "director.review")).all()
-        assert any(e.actor == "model_expert" and e.status == "ok" for e in events)
+    from app.services import chat_runtime
+    from app.services import research_director_chat as director_chat
 
-
-def test_run_review_empty_coordinator_message_skips_notice(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="无需打扰")
+    pid, gid = _make_goal(client, h_admin1, name="默认目标复盘")
     configure_agent(client, h_admin1)
-    enable_roles()
-    transport = httpx.MockTransport(_json_handler(_review_json(coordinator_message="")))
-    res = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="scheduled", transport=transport,
-    )
-    assert res["started"] is True and res["status"] == "done"
-    assert res["sent"] is False and res["notice_id"] is None
-    assert res["coordinator_message"] == ""
-    with app.state.session_factory() as db:
-        assert db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all() == []
-
-
-def test_run_review_llm_failure_marks_failed_without_raise(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="失败复盘")
-    configure_agent(client, h_admin1)
-    enable_roles()
-
-    def failing(request):
-        return httpx.Response(500, json={"error": {"message": "upstream down"}})
-
-    res = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual", transport=httpx.MockTransport(failing),
-    )
-    assert res["started"] is True and res["status"] == "failed"
-    assert res["error"] and "upstream" in res["error"].lower()
-    assert res["sent"] is False
-    with app.state.session_factory() as db:
-        row = db.get(DirectorReview, res["id"])
-        assert row.status == "failed" and row.error and row.finished_at is not None
-        assert db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all() == []
-
-    # 非 JSON 回复同样写 failed，不抛异常
-    res2 = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual",
-        transport=httpx.MockTransport(_json_handler("这不是 JSON")),
-    )
-    assert res2["started"] is True and res2["status"] == "failed" and res2["error"]
-
-
-def test_run_review_skips_when_running_and_cleans_stale(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="并发复盘")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    now = utcnow()
-    with app.state.session_factory() as db:
-        existing = DirectorReview(
-            firm_id=db.get(Goal, gid).firm_id, project_id=pid, goal_id=gid,
-            trigger="manual", status="running", window_minutes=60, created_at=now - timedelta(minutes=1),
-        )
-        db.add(existing)
-        db.commit()
-        existing_id = existing.id
-    called = {"n": 0}
-
-    def handler(request):
-        called["n"] += 1
-        return httpx.Response(200, json=_chat_body(json.dumps(_review_json(), ensure_ascii=False)))
-
-    res = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual", transport=httpx.MockTransport(handler),
-    )
-    assert res["started"] is False and res["reason"] == "running"
-    assert res["review"]["id"] == existing_id
-    assert called["n"] == 0
-    with app.state.session_factory() as db:
-        assert len(db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()) == 1
-
-    # 超过 15 分钟的 running 会被清理为 failed，随后可以正常启动新一轮
-    with app.state.session_factory() as db:
-        db.execute(update(DirectorReview).where(DirectorReview.id == existing_id)
-                   .values(created_at=now - timedelta(minutes=30)))
-        db.commit()
-    res2 = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual", transport=httpx.MockTransport(handler),
-    )
-    assert res2["started"] is True and res2["status"] == "done"
-    assert called["n"] == 1
-    with app.state.session_factory() as db:
-        old = db.get(DirectorReview, existing_id)
-        assert old.status == "failed" and "超时" in old.error
-
-
-def test_run_review_manual_without_agent_config(client, h_admin1, app):
-    # 默认 llm_agents_enabled=False：手动触发写 failed 行并说明，定时触发直接跳过不写噪音行
-    pid, gid = _make_goal(client, h_admin1, name="未配置")
-    res = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="manual",
-    )
-    assert res["started"] is False and res["reason"] == "agent_not_configured"
-    assert res["status"] == "failed" and "AGENT_NOT_CONFIGURED" in res["error"]
-    with app.state.session_factory() as db:
-        rows = db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()
-        assert len(rows) == 1 and rows[0].status == "failed"
-
-    res2 = director_review.run_review(
-        app.state.session_factory, app.state.settings,
-        project_id=pid, goal_id=gid, trigger="scheduled",
-    )
-    assert res2["started"] is False and res2["reason"] == "agent_not_configured"
-    with app.state.session_factory() as db:
-        assert len(db.scalars(select(DirectorReview).where(DirectorReview.goal_id == gid)).all()) == 1
-
-
-def test_run_review_no_active_goal_and_goal_validation(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="无研究中", state="已暂停")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    res = director_review.run_review(app.state.session_factory, app.state.settings, project_id=pid, trigger="scheduled")
-    assert res["started"] is False and res["reason"] == "no_active_goal"
-    res2 = director_review.run_review(app.state.session_factory, app.state.settings, project_id=pid, goal_id=999999, trigger="manual")
-    assert res2["started"] is False and res2["reason"] == "goal_not_found"
-
-
-# ---------------------------------------------------------------- notices.deliver
-@pytest.mark.parametrize("prefix", [director_review.REVIEW_PREFIX, director_review.DIRECTOR_PREFIX])
-def test_deliver_director_notice_verbatim(client, h_admin1, app, monkeypatch, prefix):
-    pid, gid = _make_goal(client, h_admin1, name="原样投递")
     with app.state.session_factory() as db:
         goal = db.get(Goal, gid)
-        db.add(CoordinatorNotice(goal_id=gid, firm_id=goal.firm_id,
-                                 text=prefix + "请先核实实验 #1 再决定方向", state="排队中"))
-        db.commit()
-    jobs = []
-    monkeypatch.setattr(agent, "sim_agent_ready", lambda *a: True)
-    monkeypatch.setattr(chat_runtime, "coordinator_initial_params",
-                        lambda goal_id, text, *a, **k: {"text": text, "tokens": []})
-    monkeypatch.setattr(chat_runtime.hub, "submit_or_enqueue",
-                        lambda key, fn, ctx, init: (jobs.append((key, ctx, init())), "created"))
-    notices.deliver(app.state)
-    assert len(jobs) == 1
-    key, _ctx, params = jobs[0]
-    assert key[0] == "coordinator" and key[1] == gid
-    assert params["text"] == prefix + "请先核实实验 #1 再决定方向"
-    assert "【平台事件" not in params["text"]
-
-
-# ---------------------------------------------------------------- HTTP API
-def test_api_post_review_requires_owner_and_config(client, h_admin1, h_member1, h_admin2, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="接口触发")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    # 非所有者不能触发（未共享项目不可见 -> 404；共享后非所有者 -> 403）
-    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_member1, json={})
-    assert r.status_code == 404
-    with app.state.session_factory() as db:
-        db.execute(update(Project).where(Project.id == pid).values(share=True))
-        db.commit()
-    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_member1, json={})
-    assert r.status_code == 403
-    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin2, json={})
-    assert r.status_code == 404
-
-    calls = []
-
-    def fake_start(session_factory, settings, **kwargs):
-        calls.append(kwargs)
-        return {"started": True, "reason": "", "review": {"id": 7, "project_id": pid, "goal_id": gid, "status": "running"}}
-
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(director_review, "start_review_async", fake_start)
-    try:
-        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={"goal_id": gid, "force": True})
-        assert r.status_code == 200, r.text
-        assert r.json() == {"started": True, "review": {"id": 7, "project_id": pid, "goal_id": gid, "status": "running"}}
-        assert calls and calls[0]["trigger"] == "manual" and calls[0]["goal_id"] == gid and calls[0]["project_id"] == pid
-
-        # 未传 goal_id 时自动选「研究中」目标
-        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1)
-        assert r.status_code == 200, r.text
-        assert calls[-1]["goal_id"] == gid
-
-        # 已有 running：返回 started=false + 已有 review
-        existing = {"id": 9, "project_id": pid, "goal_id": gid, "status": "running"}
-        monkeypatch.setattr(director_review, "start_review_async",
-                            lambda *a, **k: {"started": False, "reason": "running", "review": existing})
-        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
-        assert r.status_code == 200 and r.json() == {"started": False, "reason": "running", "review": existing}
-
-        # 指定不属于该项目的目标 -> 404
-        r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={"goal_id": 999999})
-        assert r.status_code == 404
-    finally:
-        monkeypatch.undo()
-
-    # 未配置模型 -> 409
-    app.state.settings.llm_agents_enabled = False
-    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
-    assert r.status_code == 409 and "AGENT_NOT_CONFIGURED" in r.json()["detail"]
-
-
-def test_api_post_review_no_active_goal_409(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="无研究中接口", state="已暂停")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    r = client.post(f"/api/v1/projects/{pid}/director/review", headers=h_admin1, json={})
-    assert r.status_code == 409 and "研究中" in r.json()["detail"]
-
-
-def test_api_get_reviews_filter_permission_and_order(client, h_admin1, h_member1, h_admin2, app):
-    pid, gid1 = _make_goal(client, h_admin1, name="列表目标一")
-    # 同一项目第二个目标
-    goal2 = create_goal(client, h_admin1, pid, name="列表目标二", target=[99.9, None, None], concurrency=1)
-    gid2 = goal2["id"]
-    now = utcnow()
-    with app.state.session_factory() as db:
-        firm_id = db.get(Project, pid).firm_id
-        db.add_all([
-            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid1, trigger="manual", status="done",
-                           window_minutes=60, summary="r1", details={"suggestions": []}, coordinator_message="m1",
-                           sent=True, notice_id=1, model="m", created_at=now - timedelta(minutes=3), finished_at=now - timedelta(minutes=2)),
-            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid2, trigger="scheduled", status="failed",
-                           window_minutes=30, summary="", details={}, coordinator_message="", sent=False,
-                           model="m", error="boom", created_at=now - timedelta(minutes=2), finished_at=now - timedelta(minutes=1)),
-            DirectorReview(firm_id=firm_id, project_id=pid, goal_id=gid1, trigger="scheduled", status="done",
-                           window_minutes=60, summary="r3", details={}, coordinator_message="", sent=False,
-                           model="m", created_at=now - timedelta(minutes=1), finished_at=now),
-        ])
-        db.commit()
-
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin1)
-    assert r.status_code == 200, r.text
-    reviews = r.json()["reviews"]
-    assert [x["summary"] for x in reviews] == ["r3", "", "r1"]
-    assert reviews[0]["created_at"] and reviews[0]["finished_at"]
-    assert set(reviews[0].keys()) >= {
-        "id", "project_id", "goal_id", "trigger", "status", "window_minutes", "summary", "details",
-        "coordinator_message", "sent", "notice_id", "model", "error", "created_at", "finished_at",
-    }
-    assert reviews[1]["error"] == "boom"
-
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews?goal_id={gid2}", headers=h_admin1)
-    assert [x["goal_id"] for x in r.json()["reviews"]] == [gid2]
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews?limit=1", headers=h_admin1)
-    assert len(r.json()["reviews"]) == 1
-
-    # 权限：未共享时成员不可读；共享后成员可读，其他企业仍不可读
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_member1)
-    assert r.status_code == 404
-    with app.state.session_factory() as db:
-        db.execute(update(Project).where(Project.id == pid).values(share=True))
-        db.commit()
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_member1)
-    assert r.status_code == 200
-    r = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin2)
-    assert r.status_code == 404
-
-
-# ---------------------------------------------------------------- due_goals 定时扫描
-def test_due_goals_interval_running_agent_and_state(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="定时扫描")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    now = utcnow()
-    with app.state.session_factory() as db:
-        assert (pid, gid) in director_review.due_goals(
-            db, interval_seconds=3600, settings=app.state.settings, now=now,
-        )
-        goal = db.get(Goal, gid)
-        # 近期 running 复盘：跳过
         row = DirectorReview(
-            firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled",
-            status="running", window_minutes=60, created_at=now - timedelta(minutes=1),
+            firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="manual", status="running",
+            window_minutes=60,
         )
         db.add(row)
         db.commit()
-        assert (pid, gid) not in director_review.due_goals(
-            db, interval_seconds=0, settings=app.state.settings, now=now,
-        )
-        # 已完成（或失败）的最近复盘在间隔内节流；超过间隔后重新到期
-        row.status = "failed"
-        row.error = "boom"
-        row.created_at = now - timedelta(minutes=20)
+        review_id = row.id
+        # 无 goal_id：普通对话，不关联复盘
+        plain = chat_runtime.director_initial_params(pid, "聊聊战略")
+        assert "review_id" not in plain and "default_goal_id" not in plain
+        params = chat_runtime.director_initial_params(pid, "复盘事件文本", gid)
+        assert params["goal_id"] == gid and params["default_goal_id"] == gid
+        assert params["review_id"] == review_id
+        director_chat._pending_remove(pid, plain["tokens"] + params["tokens"])
+        db.delete(row)
         db.commit()
-        assert (pid, gid) not in director_review.due_goals(
-            db, interval_seconds=3600, settings=app.state.settings, now=now,
-        )
-        later = now + timedelta(minutes=50)
-        assert (pid, gid) in director_review.due_goals(
-            db, interval_seconds=3600, settings=app.state.settings, now=later,
-        )
 
-    # 属主未配置可用模型：跳过
-    with app.state.session_factory() as db:
-        settings = app.state.settings
-        settings.llm_agents_enabled = False
-        try:
-            assert (pid, gid) not in director_review.due_goals(
-                db, interval_seconds=0, settings=settings, now=now,
-            )
-        finally:
-            settings.llm_agents_enabled = True
+    # 未传 goal_id 的专家对话正在运行：复盘事件排队进入当前回合，
+    # send_coordinator_message 默认发给该复盘目标并回填 sent / notice_id
+    gate, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
 
-    # 非「研究中」目标：跳过
-    _set_state(client, gid, "已暂停")
-    with app.state.session_factory() as db:
-        assert (pid, gid) not in director_review.due_goals(
-            db, interval_seconds=0, settings=app.state.settings, now=now,
-        )
-
-
-def test_due_goals_skips_stale_running(client, h_admin1, app, enable_roles):
-    pid, gid = _make_goal(client, h_admin1, name="超时running")
-    configure_agent(client, h_admin1)
-    enable_roles()
-    now = utcnow()
-    with app.state.session_factory() as db:
-        goal = db.get(Goal, gid)
-        db.add(DirectorReview(
-            firm_id=goal.firm_id, project_id=pid, goal_id=gid, trigger="scheduled",
-            status="running", window_minutes=60, created_at=now - timedelta(minutes=30),
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        calls["n"] += 1
+        if calls["n"] == 1:
+            gate.set()
+            assert release.wait(5)
+            return _sse_response(*_sse_text("先正常回答用户"))
+        if any(m.get("role") == "tool" for m in body["messages"]):
+            return _sse_response(*_sse_text("默认目标复盘完成"))
+        return _sse_response(*_sse_tool(
+            "send_coordinator_message", {"purpose": "默认目标", "message": "默认目标建议"}, call_id="d1",
         ))
-        db.commit()
-        # 超过 15 分钟的 running 不算阻塞，由 run_review 启动时兜底标 failed
-        assert (pid, gid) in director_review.due_goals(
-            db, interval_seconds=0, settings=app.state.settings, now=now,
+
+    with _roles_on(app, handler):
+        with app.state.session_factory() as db:
+            project = db.get(Project, pid)
+        ctx = {
+            "app_state": app.state, "user_id": project.owner_id, "project_id": pid,
+            "settings": app.state.settings, "transport": app.state.llm_transport,
+        }
+        chat_runtime.hub.submit_or_enqueue(
+            ("director", pid), chat_runtime.director_turn, ctx,
+            lambda: chat_runtime.director_initial_params(pid, "先聊项目战略"),
         )
+        assert gate.wait(3)
+        with app.state.session_factory() as db:
+            res = director_review.trigger_review_via_chat(
+                db, db.get(Project, pid), db.get(Goal, gid), trigger="scheduled",
+                settings=app.state.settings, transport=app.state.llm_transport, app_state=app.state,
+            )
+        assert res["started"] is True and res.get("queued") is True
+        review_id = res["review"]["id"]
+        release.set()
+        _wait_idle()
+    with app.state.session_factory() as db:
+        row = db.get(DirectorReview, review_id)
+        assert row.status == "done", row.error
+        assert row.sent is True and row.coordinator_message == "默认目标建议"
+        assert row.summary == "默认目标复盘完成"
+        notice = db.get(CoordinatorNotice, row.notice_id)
+        assert notice.goal_id == gid
+        assert notice.text == "【模型训练专家复盘】默认目标建议"

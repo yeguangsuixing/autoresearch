@@ -259,6 +259,10 @@ class CoordinatorBypassMessage(Base):
     error = Column(Text, nullable=False, default="")
     context_tokens = Column(Integer, nullable=True)
     context_truncated = Column(Boolean, nullable=False, default=False)
+    # 用户消息附件（上传文件描述 [{id, filename, mime, size, url, kind}]，与主对话同格式）；旧数据为 NULL
+    attachments = Column(JSON, nullable=True)
+    # 本次回合实际送入模型的上下文信息（助手消息落库）：{tokens, limit, percent, messages, included_messages, ...}
+    context = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
 

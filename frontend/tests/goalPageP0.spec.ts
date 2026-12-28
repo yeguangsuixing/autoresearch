@@ -170,7 +170,8 @@ describe('目标详情页 P0 信息密度优化', () => {
     const strategy = wrapper.find('[data-testid="goal-strategy-panel"]')
     expect(strategy.exists()).toBe(true)
     expect(strategy.text()).toContain('研究战略')
-    expect(strategy.find('[data-testid="btn-research-strategy"]').exists()).toBe(true)
+    // 「模型训练专家生成战略」按钮已移至专家对话头部（复盘按钮右侧），战略卡片不再重复展示
+    expect(strategy.find('[data-testid="btn-research-strategy"]').exists()).toBe(false)
     // 不再挂在协调者对话面板里
     expect(chat.find('[data-testid="goal-strategy-panel"]').exists()).toBe(false)
 

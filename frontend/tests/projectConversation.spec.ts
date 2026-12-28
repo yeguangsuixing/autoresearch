@@ -76,37 +76,34 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
-describe('ProjectView 项目对话记录', () => {
-  it('展示项目对话记录，并可打开完整对话记录弹窗', async () => {
+describe('ProjectView 对话记录入口清理', () => {
+  it('项目详情页不再展示对话记录按钮与平铺的项目对话记录卡片', async () => {
     const wrapper = await mountView(projectWithMessages())
-    expect(wrapper.find('[data-testid="project-conversations-section"]').exists()).toBe(true)
-    const text = wrapper.find('[data-testid="project-messages"]').text()
-    expect(text).toContain('你好，我是 Orbit')
-    expect(text).toContain('名称：对话保留项目')
-    expect(text).toContain('资料已保存')
-    expect(wrapper.find('[data-testid="project-open-conversations"]').text()).toContain('对话记录')
-  })
-
-  it('没有对话记录时展示空态', async () => {
-    const wrapper = await mountView(projectWithMessages({ messages: [] }))
-    expect(wrapper.find('[data-testid="project-conversations-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="project-open-conversations"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-conversations-section"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-conversations-dialog"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="project-messages"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-messages-toggle"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('项目对话记录')
   })
 
-  it('超过 8 条时默认只展示最近 8 条，可展开全部', async () => {
-    const messages = Array.from({ length: 12 }, (_, i) => ({
-      id: i + 1,
-      role: i % 2 === 0 ? 'assistant' : 'user',
-      content: `消息内容-${i + 1}`,
-      created_at: '2026-12-26 10:00:00',
-    }))
-    const wrapper = await mountView(projectWithMessages({ messages }))
-    const text = wrapper.find('[data-testid="project-messages"]').text()
-    expect(text).not.toContain('消息内容-1\n')
-    expect(text).toContain('消息内容-5')
-    expect(text).not.toContain('消息内容-4')
-    expect(text).toContain('消息内容-12')
-    await wrapper.find('[data-testid="project-messages-toggle"]').trigger('click')
-    expect(wrapper.find('[data-testid="project-messages"]').text()).toContain('消息内容-1\n')
+  it('「修改」按钮保留并放大，点击后打开修改草稿对话查看对话记录', async () => {
+    vi.mocked(api.post).mockResolvedValue({ id: 77 })
+    const wrapper = await mountView(projectWithMessages())
+    const btn = wrapper.find('[data-testid="project-edit-chat"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toBe('修改')
+    expect(btn.classes()).toContain('project-edit-btn')
+    expect(btn.classes()).not.toContain('small')
+    await btn.trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/projects/1/modify-drafts', {})
+    expect(routerPush).toHaveBeenCalledWith('/chat/77')
+  })
+
+  it('项目初始注入 Prompt 快照不再展示在项目详情页', async () => {
+    const wrapper = await mountView(projectWithMessages({ brief: '初始注入 prompt 内容' }))
+    expect(wrapper.text()).not.toContain('项目初始注入 Prompt 快照')
+    expect(wrapper.text()).not.toContain('初始注入 prompt 内容')
   })
 })

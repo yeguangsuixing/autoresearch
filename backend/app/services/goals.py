@@ -34,8 +34,8 @@ from app.services.metric_schema import (
     evaluate_conditions,
     goal_metric_defs,
     goal_task_type,
-    task_type_label,
     safe_conditions,
+    task_type_label,
     version_metric_defs,
     version_task_type,
 )
@@ -980,9 +980,12 @@ def _auto_append_slots(slots: list[str], opts: dict, count: int, *, gpu_only: bo
     return added
 
 
-def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int) -> None:
-    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。"""
-    frozen = sorted(s for s in (goal.held or []) if isinstance(s, int) and s > new_n)
+def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
+    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。
+
+    已结束的历史目标（ignore_held=True）不再受冻结槽位限制：冻结只是研究中的人工干预遗留。
+    """
+    frozen = [] if ignore_held else sorted(s for s in (goal.held or []) if isinstance(s, int) and s > new_n)
     if frozen:
         raise HTTPException(
             status_code=409,
@@ -1025,7 +1028,7 @@ def _ensure_gpu_device_available(slots: list[str], opts: dict, device: str) -> N
         raise HTTPException(status_code=422, detail="模拟模式下只能选择目标已有的 GPU 设备")
 
 
-def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | None:
+def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict, *, ignore_held: bool = False) -> dict | None:
     """统一槽位增减（n = len(slots)，槽位序号 1..n 对应 slots[序号 - 1]）；无变化返回 None。
 
     纯 CPU 旧目标（slots=None）且未指定 device、也没有 GPU 可加时保持旧语义（n 按 1–50 钳制，
@@ -1111,7 +1114,7 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict) -> dict | 
             )
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
         return {"old": cur, "new": new, "slots": slots, "slot_mode": True, "added": added, "removed": []}
-    _gpu_removed_slots_guard(db, goal, new)
+    _gpu_removed_slots_guard(db, goal, new, ignore_held=ignore_held)
     removed = slots[new:]
     _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
     return {"old": cur, "new": new, "slots": slots[:new], "slot_mode": True, "added": [], "removed": removed}
@@ -1175,14 +1178,20 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     db.expire_all()
     goal = get_owned_goal(db, user, goal_id)
     _ensure_no_pending(goal)
-    if goal.held:
-        raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
-    if goal.state not in ("待开始", "研究中", "已暂停"):
-        raise _transition_error(goal, "调整槽位" if goal.slots else "调整并发")
+    if goal.archived_at is not None:
+        raise HTTPException(status_code=409, detail="已归档目标只读保留，不能调整槽位或并发")
+    # 已结束的历史目标（已终止 / 已达成 / 已修订）仍允许所有者增减槽位（例如修订后以更多槽位重新开始）：
+    # 这类目标不再派发实验，冻结槽位只是研究中人工干预的遗留，不阻止调整；仅写「仅记录」通知。
+    finished = goal.state in FINISHED_GOAL_STATES
+    if not finished:
+        if goal.held:
+            raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
+        if goal.state not in ("待开始", "研究中", "已暂停"):
+            raise _transition_error(goal, "调整槽位" if goal.slots else "调整并发")
     from app.services import notices as notices_svc
 
     opts = _gpu_resource_options(db, goal)
-    changes = _adjust_slots(db, goal, payload, opts)
+    changes = _adjust_slots(db, goal, payload, opts, ignore_held=finished)
     if changes is None:
         return goal
     old, new = changes["old"], changes["new"]
@@ -1887,6 +1896,8 @@ def archive_goal(db: Session, user: User, goal_id: int) -> dict:
 
 
 GOAL_EDITABLE_STATES = ("待开始", "研究中", "已暂停")
+# 已结束的历史目标：只读，但所有者仍可增减槽位 / 并发（修订后重新开始时生效）
+FINISHED_GOAL_STATES = ("已终止", "已达成", "已修订")
 
 
 def _test_selection_names(raw_tests) -> list[str]:

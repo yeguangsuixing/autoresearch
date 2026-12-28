@@ -4,7 +4,7 @@
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -28,10 +28,16 @@ router = APIRouter()
 
 
 class DirectorReviewBody(BaseModel):
-    """手动触发模型训练专家复盘：可选目标与 force（手动触发本身不受小时节流限制）。"""
+    """手动触发模型训练专家复盘：可选目标与 force（手动触发本身不受间隔节流限制）。"""
 
     goal_id: int | None = None
     force: bool = False
+
+
+class DirectorReviewSettingsBody(BaseModel):
+    """项目级模型训练专家定时复盘间隔（分钟）：0 表示关闭定时复盘。"""
+
+    interval_minutes: StrictInt
 
 
 # ---------- projects & drafts ----------
@@ -436,10 +442,11 @@ def director_review_trigger(
     missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    result = review_svc.start_review_async(
-        request.app.state.session_factory, settings,
-        project_id=project.id, goal_id=goal.id, trigger="manual", user_id=user.id,
-        transport=getattr(request.app.state, "llm_transport", None),
+    # 复盘以「对话事件 + 模型训练专家 Agent 答复」方式运行：把复盘事件推入专家对话，
+    # Agent 回复中调用 send_coordinator_message 时记录通知，轮次结束时回填复盘行
+    result = review_svc.trigger_review_via_chat(
+        db, project, goal, trigger="manual", settings=settings,
+        transport=getattr(request.app.state, "llm_transport", None), app_state=request.app.state,
     )
     reason = result.get("reason") or ""
     if reason == "agent_not_configured":
@@ -455,7 +462,37 @@ def director_review_trigger(
         return {"started": True, "review": result.get("review")}
     if reason == "running":
         return {"started": False, "reason": "running", "review": result.get("review")}
+    if reason == "submit_failed" and result.get("review"):
+        raise HTTPException(status_code=503, detail="启动复盘失败，请稍后重试")
     raise HTTPException(status_code=500, detail="启动复盘失败，请稍后重试")
+
+
+@router.get("/projects/{project_id}/director/review-settings")
+def director_review_settings_get(
+    project_id: int,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """项目级模型训练专家定时复盘设置（共享项目成员可读）：{"interval_minutes": N}，0 表示关闭。"""
+    from app.services import director_review as review_svc
+
+    project = proj_svc.get_project_or_404(db, user, project_id)
+    return review_svc.review_settings_dto(project)
+
+
+@router.put("/projects/{project_id}/director/review-settings")
+def director_review_settings_put(
+    project_id: int, body: DirectorReviewSettingsBody,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """保存项目级模型训练专家定时复盘设置（仅项目所有者）：{"ok": true, "interval_minutes": N}。
+    interval_minutes=0 关闭定时复盘；范围 0..10080（7 天），越界返回 422。"""
+    from app.services import director_review as review_svc
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    try:
+        return review_svc.update_review_settings(db, project, body.interval_minutes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/projects/{project_id}/director/reviews")

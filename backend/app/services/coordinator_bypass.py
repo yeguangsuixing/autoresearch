@@ -25,7 +25,7 @@ from app.models import (
 )
 from app.providers.llm import LLMError
 from app.services import agent as agent_svc
-from app.services import agent_loop_guard, chat_runtime, context, prompts
+from app.services import agent_loop_guard, chat_runtime, context, prompts, uploads
 from app.services import goals as goal_svc
 
 log = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ def _text_preview(text: str, limit: int = 200) -> str:
 
 
 def _message_dto(m: CoordinatorBypassMessage) -> dict:
-    return {
+    dto = {
         "id": m.id,
         "role": m.role,
         "content": m.content or "",
@@ -68,6 +68,12 @@ def _message_dto(m: CoordinatorBypassMessage) -> dict:
         "created_at": local_str(m.created_at) or "",
         "finished_at": local_str(m.finished_at) or "",
     }
+    atts = uploads.normalize_descriptors(getattr(m, "attachments", None))
+    if atts:
+        dto["attachments"] = atts
+    ctx = getattr(m, "context", None)
+    dto["context"] = dict(ctx) if isinstance(ctx, dict) and ctx else None
+    return dto
 
 
 def _thread_dto(db: Session, t: CoordinatorBypassThread, *, count: int | None = None) -> dict:
@@ -77,15 +83,54 @@ def _thread_dto(db: Session, t: CoordinatorBypassThread, *, count: int | None = 
                 CoordinatorBypassMessage.thread_id == t.id
             )
         ) or 0)
+    # 最近一轮的上下文占用：优先新字段 context（含 limit），旧数据回退 context_tokens/context_truncated
+    latest_ctx = db.scalar(
+        select(CoordinatorBypassMessage)
+        .where(
+            CoordinatorBypassMessage.thread_id == t.id,
+            CoordinatorBypassMessage.role == "assistant",
+            CoordinatorBypassMessage.context.isnot(None),
+        )
+        .order_by(CoordinatorBypassMessage.id.desc()).limit(1)
+    )
+    context_usage = None
+    if latest_ctx is not None and isinstance(latest_ctx.context, dict) and latest_ctx.context:
+        context_usage = dict(latest_ctx.context)
+    else:
+        legacy = db.scalar(
+            select(CoordinatorBypassMessage)
+            .where(
+                CoordinatorBypassMessage.thread_id == t.id,
+                CoordinatorBypassMessage.role == "assistant",
+                CoordinatorBypassMessage.context_tokens.isnot(None),
+            )
+            .order_by(CoordinatorBypassMessage.id.desc()).limit(1)
+        )
+        if legacy is not None:
+            context_usage = {
+                "tokens": int(legacy.context_tokens or 0),
+                "context_tokens": int(legacy.context_tokens or 0),
+                "truncated": bool(legacy.context_truncated),
+            }
+    anchor = db.get(GoalChatMessage, t.anchor_message_id)
+    anchor_message = {
+        "id": int(t.anchor_message_id),
+        "role": (anchor.role if anchor is not None else (t.anchor_role or "")),
+        "content": ((anchor.content or "") if anchor is not None else (t.anchor_preview or "")),
+        "created_at": local_str(anchor.created_at if anchor is not None else t.anchor_created_at) or "",
+    }
     return {
         "id": t.id,
         "goal_id": t.goal_id,
         "session_id": t.session_id,
         "anchor_message_id": t.anchor_message_id,
+        "anchor_message": anchor_message,
         "anchor_preview": t.anchor_preview or "",
         "anchor_role": t.anchor_role or "",
         "anchor_created_at": local_str(t.anchor_created_at) or "",
         "context_message_count": int(t.context_message_count or 0),
+        "context_messages": int(t.context_message_count or 0),
+        "context_usage": context_usage,
         "message_count": count,
         "generating": chat_runtime.hub.is_active(_hub_key(t.id)),
         "created_at": local_str(t.created_at) or "",
@@ -160,13 +205,26 @@ def _thread_messages(db: Session, thread: CoordinatorBypassThread) -> list[dict]
     return [_message_dto(r) for r in rows]
 
 
-def create_thread(db: Session, user: User, goal_id: int, anchor_message_id: int, text: str) -> tuple[CoordinatorBypassThread, CoordinatorBypassMessage]:
+def _resolve_bypass_attachments(db: Session, user: User, attachments) -> list[dict]:
+    """把请求里的 attachments（上传文件 id 列表）解析为持久化描述；与主对话同一套校验（未知/越权 404）。"""
+    if attachments is None:
+        return []
+    if not isinstance(attachments, (list, tuple)):
+        raise HTTPException(status_code=422, detail="attachments 必须是附件 id 数组")
+    if not attachments:
+        return []
+    return uploads.resolve_attachment_descriptors(db, user, list(attachments))
+
+
+def create_thread(db: Session, user: User, goal_id: int, anchor_message_id: int, text: str,
+                  attachments=None) -> tuple[CoordinatorBypassThread, CoordinatorBypassMessage]:
     """创建旁路会话并固化锚点前缀快照；首条用户消息以 running 状态落库。"""
     from app.services import coordinator as coord_svc
 
     goal = _owned_goal(db, user, goal_id)
     text = str(text or "").strip()
-    if not text:
+    atts = _resolve_bypass_attachments(db, user, attachments)
+    if not text and not atts:
         raise HTTPException(status_code=422, detail="消息不能为空")
     if len(text) > MAX_MESSAGE_CHARS:
         raise HTTPException(status_code=422, detail="消息过长")
@@ -207,6 +265,7 @@ def create_thread(db: Session, user: User, goal_id: int, anchor_message_id: int,
     db.flush()
     msg = CoordinatorBypassMessage(
         thread_id=thread.id, role="user", content=text, status="running",
+        attachments=atts or None,
     )
     db.add(msg)
     db.commit()
@@ -238,7 +297,15 @@ def get_anchor_thread(db: Session, user: User, goal_id: int, anchor_message_id: 
         ).order_by(CoordinatorBypassThread.id.desc())
     )
     if thread is None:
-        return {"thread": None, "messages": [], "session_id": session.id}
+        return {
+            "thread": None,
+            "messages": [],
+            "session_id": session.id,
+            "anchor_message": {
+                "id": anchor.id, "role": anchor.role or "", "content": anchor.content or "",
+                "created_at": local_str(anchor.created_at) or "",
+            },
+        }
     _reconcile_stale(db, thread)
     return {"thread": _thread_dto(db, thread), "messages": _thread_messages(db, thread), "session_id": session.id}
 
@@ -250,7 +317,8 @@ def get_thread(db: Session, user: User, goal_id: int, thread_id: int) -> dict:
 
 
 def start_turn(app_state, *, user_id: int, goal_id: int, thread: CoordinatorBypassThread,
-               message: CoordinatorBypassMessage, text: str, settings, transport=None):
+               message: CoordinatorBypassMessage, text: str, settings, transport=None,
+               attachments=None):
     """为已落库的 user 消息启动后台旁路生成；同一旁路会话同时只允许一个回合。"""
     key = _hub_key(thread.id)
     ctx = {
@@ -265,7 +333,8 @@ def start_turn(app_state, *, user_id: int, goal_id: int, thread: CoordinatorBypa
         rt = chat_runtime.hub.get(key)
         if rt is not None and not rt.is_closed():
             raise HTTPException(status_code=409, detail="旁路提问正在生成中，请等待本轮结束")
-        initial = lambda: {"text": text, "message_id": message.id}  # noqa: E731
+        atts = attachments if attachments is not None else getattr(message, "attachments", None)
+        initial = lambda: {"text": text, "message_id": message.id, "attachments": atts or None}  # noqa: E731
         rt, action = chat_runtime.hub.submit_or_enqueue(key, bypass_turn, ctx, initial)
         if action != "created":
             raise HTTPException(status_code=409, detail="旁路提问正在生成中，请等待本轮结束")
@@ -273,11 +342,12 @@ def start_turn(app_state, *, user_id: int, goal_id: int, thread: CoordinatorBypa
 
 
 def submit_message(db: Session, user: User, goal_id: int, thread_id: int, text: str,
-                   *, app_state, settings, transport=None):
+                   *, app_state, settings, transport=None, attachments=None):
     """向已有旁路会话追加一轮用户消息并启动生成，返回 TurnRuntime。"""
     _goal, thread = _get_thread(db, user, goal_id, thread_id)
     text = str(text or "").strip()
-    if not text:
+    atts = _resolve_bypass_attachments(db, user, attachments)
+    if not text and not atts:
         raise HTTPException(status_code=422, detail="消息不能为空")
     if len(text) > MAX_MESSAGE_CHARS:
         raise HTTPException(status_code=422, detail="消息过长")
@@ -289,6 +359,7 @@ def submit_message(db: Session, user: User, goal_id: int, thread_id: int, text: 
             raise HTTPException(status_code=409, detail="旁路提问正在生成中，请等待本轮结束")
         msg = CoordinatorBypassMessage(
             thread_id=thread.id, role="user", content=text, status="running",
+            attachments=atts or None,
         )
         db.add(msg)
         thread.updated_at = utcnow()
@@ -298,7 +369,7 @@ def submit_message(db: Session, user: User, goal_id: int, thread_id: int, text: 
     try:
         return start_turn(
             app_state, user_id=user.id, goal_id=goal_id, thread=thread,
-            message=msg, text=text, settings=settings, transport=transport,
+            message=msg, text=text, settings=settings, transport=transport, attachments=atts,
         )
     except HTTPException:
         with app_state.session_factory() as db2:
@@ -340,23 +411,37 @@ def _build_model_messages(db: Session, thread: CoordinatorBypassThread, current_
             CoordinatorBypassMessage.id <= int(current_message_id),
         ).order_by(CoordinatorBypassMessage.id.asc())
     ).all()
+    def _user_content_with_attachments(r) -> str:
+        """旁路用户消息送模型文本：正文 + 附件文件名备注（图片不内联，避免破坏纯文本预算估算）。"""
+        body = str(r.content or "")
+        atts = uploads.normalize_descriptors(getattr(r, "attachments", None))
+        if not atts:
+            return body
+        names = "、".join(str(a.get("filename") or f"附件#{a['id']}") for a in atts)
+        note = f"[附件：{names}]"
+        return (body.rstrip() + "\n" + note) if body.strip() else note
+
     bypass_items: list[dict] = []
     for r in bypass_rows:
         if r.role == "user":
             if (r.status or "") in ("queued", "cancelled"):
                 continue
-            if (r.content or "").strip():
-                bypass_items.append({"role": "user", "content": r.content})
+            content_text = _user_content_with_attachments(r)
+            if content_text.strip():
+                bypass_items.append({"role": "user", "content": content_text})
         elif r.role == "assistant":
             if (r.status or "") in ("done", "stopped") and (r.content or "").strip():
                 bypass_items.append({"role": "assistant", "content": r.content})
     if not bypass_items or bypass_items[-1]["role"] != "user":
         # 理论上当前用户消息总是最后一条；兜底确保模型收到当前问题
         last_user = next(
-            (r for r in reversed(bypass_rows) if r.role == "user" and (r.content or "").strip()), None
+            (
+                r for r in reversed(bypass_rows)
+                if r.role == "user" and _user_content_with_attachments(r).strip()
+            ), None
         )
         if last_user is not None:
-            bypass_items.append({"role": "user", "content": last_user.content})
+            bypass_items.append({"role": "user", "content": _user_content_with_attachments(last_user)})
 
     window = int(opts.get("context_tokens") or 0)
     max_out = int(opts.get("max_output_tokens") or 1200)
@@ -416,12 +501,32 @@ def _build_model_messages(db: Session, thread: CoordinatorBypassThread, current_
     )
     meta = {
         "tokens": context.input_tokens_estimate(messages),
+        "limit": window,
+        "messages": len(messages),
         "context_messages": len(snapshot),
         "included_messages": len(kept),
         "dropped_messages": dropped,
         "truncated": dropped > 0,
     }
     return messages, meta
+
+
+def _context_info(meta: dict) -> dict:
+    """把本次回合的上下文元信息规整为前端 ContextMeter 使用的 usage/context 结构。"""
+    tokens = int(meta.get("tokens") or 0)
+    limit = int(meta.get("limit") or 0)
+    return {
+        "tokens": tokens,
+        "context_tokens": tokens,
+        "limit": limit,
+        "window": limit,
+        "percent": round(tokens / limit * 100, 1) if limit > 0 else 0.0,
+        "messages": int(meta.get("messages") or 0),
+        "context_messages": int(meta.get("context_messages") or 0),
+        "included_messages": int(meta.get("included_messages") or 0),
+        "dropped_messages": int(meta.get("dropped_messages") or 0),
+        "truncated": bool(meta.get("truncated")),
+    }
 
 
 def _append_segment(segments: list[dict], kind: str, delta: str) -> None:
@@ -459,6 +564,7 @@ def bypass_turn(rt: chat_runtime.TurnRuntime, ctx: dict, params: dict):
         if msg is None or msg.thread_id != thread_id or msg.role != "user":
             msg = CoordinatorBypassMessage(
                 thread_id=thread_id, role="user", content=text, status="running",
+                attachments=uploads.normalize_descriptors(params.get("attachments")) or None,
             )
             db.add(msg)
             db.flush()
@@ -557,6 +663,7 @@ def bypass_turn(rt: chat_runtime.TurnRuntime, ctx: dict, params: dict):
         if content and not content_parts:
             _append_segment(segments, "text", content)
     status = "error" if error else ("stopped" if stopped else "done")
+    context_info = _context_info(meta)
     with app_state.session_factory() as db2:
         assistant = CoordinatorBypassMessage(
             thread_id=thread_id,
@@ -568,6 +675,7 @@ def bypass_turn(rt: chat_runtime.TurnRuntime, ctx: dict, params: dict):
             error=error or (stop_reason if stopped and stop_reason else ""),
             context_tokens=int(meta.get("tokens") or 0),
             context_truncated=bool(meta.get("truncated")),
+            context=context_info,
             finished_at=utcnow(),
         )
         db2.add(assistant)
@@ -578,15 +686,9 @@ def bypass_turn(rt: chat_runtime.TurnRuntime, ctx: dict, params: dict):
         db2.refresh(assistant)
         dto = _message_dto(assistant)
 
-    usage = {
-        "context_tokens": int(meta.get("tokens") or 0),
-        "context_messages": int(meta.get("context_messages") or 0),
-        "included_messages": int(meta.get("included_messages") or 0),
-        "dropped_messages": int(meta.get("dropped_messages") or 0),
-        "truncated": bool(meta.get("truncated")),
-    }
+    usage = dict(context_info)
     if error:
-        yield {"type": "error", "error": error, "message": dto}
+        yield {"type": "error", "error": error, "message": dto, "usage": usage}
     elif stopped:
         ev = {"type": "stopped", "message": dto, "usage": usage}
         if stop_reason:

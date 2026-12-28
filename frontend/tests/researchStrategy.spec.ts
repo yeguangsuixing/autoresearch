@@ -22,7 +22,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
-import { api } from '../src/api/client'
+import { api, getDirectorReviewSettings, listDirectorReviews } from '../src/api/client'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import ResearchView from '../src/views/ResearchView.vue'
 
@@ -206,6 +206,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
 })
+
 describe('ResearchView 模型训练专家战略', () => {
   it('加载并渲染 latest 战略：摘要、诊断、假设、当前目标方向与避免事项、后续动作', async () => {
     mockApi(overview())
@@ -235,10 +236,31 @@ describe('ResearchView 模型训练专家战略', () => {
     expect(wrapper.find('[data-testid="strategy-avoid"]').text()).toContain('避免过大学习率')
     expect(wrapper.find('[data-testid="strategy-goal-next-steps"]').text()).toContain('先跑基线对比')
     expect(wrapper.find('[data-testid="strategy-next-steps"]').text()).toContain('项目级后续动作A')
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').exists()).toBe(true)
+    // 生成按钮已移至专家对话头部（复盘按钮右侧），战略卡片不再重复展示
+    expect(wrapper.find('[data-testid="goal-strategy-panel"] [data-testid="btn-research-strategy"]').exists()).toBe(false)
+    mockDirector()
+    await openDirector(wrapper)
+    const director = wrapper.find('[data-testid="director-chat"]')
+    expect(director.exists()).toBe(true)
+    expect(director.find('[data-testid="btn-research-strategy"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
+  function mockDirector() {
+    const base = vi.mocked(api.get).getMockImplementation()!
+    vi.mocked(api.get).mockImplementation((url: string, ...rest: any[]) => {
+      if (url.startsWith('/projects/7/director/messages')) {
+        return Promise.resolve({ messages: [], generating: false, available_tools: [], system_prompt: '', agent_ready: true, can_send: true })
+      }
+      return base(url, ...rest)
+    })
+    vi.mocked(listDirectorReviews).mockResolvedValue({ reviews: [] } as any)
+    vi.mocked(getDirectorReviewSettings).mockResolvedValue({ interval_minutes: 60 } as any)
+  }
+  async function openDirector(wrapper: ReturnType<typeof mount>) {
+    await wrapper.find('[data-testid="goal-director-open"]').trigger('click')
+    await flushPromises()
+  }
   it('其他目标的 ideas 与 avoid 不显示', async () => {
     mockApi(overview())
     const wrapper = mount(ResearchView, { global: { stubs } })
@@ -252,7 +274,7 @@ describe('ResearchView 模型训练专家战略', () => {
     wrapper.unmount()
   })
 
-  it('非目标属主不显示生成按钮，但仍展示 latest 战略', async () => {
+  it('非目标属主仍展示 latest 战略；生成按钮位于专家对话头部而非战略卡片', async () => {
     mockApi(overview())
     const originalGet = vi.mocked(api.get).getMockImplementation()!
     vi.mocked(api.get).mockImplementation((url: string) => {
@@ -262,12 +284,15 @@ describe('ResearchView 模型训练专家战略', () => {
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-strategy-panel"] [data-testid="btn-research-strategy"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="strategy-summary"]').text()).toBe('项目整体战略摘要')
+    mockDirector()
+    await openDirector(wrapper)
+    expect(wrapper.find('[data-testid="director-chat"]').find('[data-testid="btn-research-strategy"]').exists()).toBe(true)
     wrapper.unmount()
   })
-  it('点击生成调用项目战略接口并轮询状态，完成后刷新 overview 并提示', async () => {
+  it('专家对话头部生成战略：调用项目战略接口并轮询状态，完成后通知 ResearchView 刷新战略概览', async () => {
     vi.mocked(api.post).mockResolvedValue({ running: true, already: false, started_at: 1, elapsed_seconds: 0, error: '', finished: false } as any)
     mockApi(overview(), {
       overviewCalls: (n) => {
@@ -298,60 +323,78 @@ describe('ResearchView 模型训练专家战略', () => {
           ? Promise.resolve({ running: true, started_at: 1, elapsed_seconds: 3, error: '', finished: false })
           : Promise.resolve({ running: false, started_at: 1, elapsed_seconds: 8, error: '', finished: true }),
     })
+    mockDirector()
 
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
     expect(wrapper.find('[data-testid="strategy-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="goal-strategy-panel"] [data-testid="btn-research-strategy"]').exists()).toBe(false)
 
-    await wrapper.find('[data-testid="btn-research-strategy"]').trigger('click')
+    // 打开专家对话窗口：生成按钮在窗口头部
+    await openDirector(wrapper)
+    const dir = wrapper.find('[data-testid="director-chat"]')
+    expect(dir.exists()).toBe(true)
+    const btn = dir.find('[data-testid="btn-research-strategy"]')
+    expect(btn.exists()).toBe(true)
+
+    // Strategy 卡片里的错误面板未显示 → 走 DirectorChatPanel 内部生成 + 轮询
+    await btn.trigger('click')
     await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/projects/7/strategy/generate', { goal_id: 4 })
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成中…')
+    expect(dir.find('[data-testid="btn-research-strategy"]').text()).toBe('生成中…')
+    expect(dir.find('[data-testid="btn-research-strategy"]').attributes('disabled')).toBeDefined()
 
+    // 第一次状态轮询：仍在运行
     runNextTimer()
     await flushPromises()
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('3s')
     expect(wrapper.find('[data-testid="strategy-empty"]').exists()).toBe(true)
 
+    // 第二次状态轮询：完成 → 按钮恢复，emit strategy-generated → ResearchView 强制刷新 overview
     runNextTimer()
     await flushPromises()
+    expect(dir.find('[data-testid="btn-research-strategy"]').text()).toBe('模型训练专家生成战略')
+    expect(dir.find('[data-testid="director-strategy-status"]').text()).toContain('战略已生成')
     expect(wrapper.find('[data-testid="research-strategy"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="research-strategy"]').text()).toContain('v4')
     expect(wrapper.findAll('[data-testid="strategy-idea"]')).toHaveLength(2)
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成战略')
     const successCalls = vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0]))
-    expect(successCalls.some((m) => m.includes('本目标 2 个候选方向'))).toBe(true)
+    expect(successCalls.some((m) => m.includes('战略已生成'))).toBe(true)
     wrapper.unmount()
   })
 
-  it('生成接口普通失败时在区块内展示错误并弹出错误提示', async () => {
+  it('专家对话头部生成接口普通失败时在对话内展示错误并弹出错误提示', async () => {
     mockApi(overview())
+    mockDirector()
     vi.mocked(api.post).mockRejectedValue(new Error('模型调用失败'))
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openDirector(wrapper)
 
-    await wrapper.find('[data-testid="btn-research-strategy"]').trigger('click')
+    const dir = wrapper.find('[data-testid="director-chat"]')
+    await dir.find('[data-testid="btn-research-strategy"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="strategy-error"]').text()).toContain('模型调用失败')
+    expect(dir.find('[data-testid="director-strategy-error"]').text()).toContain('模型调用失败')
     expect(vi.mocked(ElMessage.error).mock.calls.map((c) => String(c[0])).some((m) => m.includes('模型调用失败'))).toBe(true)
-    expect(wrapper.find('[data-testid="btn-research-strategy"]').text()).toContain('模型训练专家生成战略')
+    expect(dir.find('[data-testid="btn-research-strategy"]').text()).toBe('模型训练专家生成战略')
     wrapper.unmount()
   })
-
-  it('生成接口返回 409 时复用 warning 提示并展示错误', async () => {
+  it('专家对话头部生成接口返回 409 时复用 warning 提示并展示错误', async () => {
     mockApi(overview())
+    mockDirector()
     const err: any = new Error('未配置可用模型，请先在个人设置中配置')
     err.status = 409
     vi.mocked(api.post).mockRejectedValue(err)
     const wrapper = mount(ResearchView, { global: { stubs } })
     await flushPromises()
+    await openDirector(wrapper)
 
-    await wrapper.find('[data-testid="btn-research-strategy"]').trigger('click')
+    const dir = wrapper.find('[data-testid="director-chat"]')
+    await dir.find('[data-testid="btn-research-strategy"]').trigger('click')
     await flushPromises()
     const warnCalls = vi.mocked(ElMessage.warning).mock.calls.map((c) => String(c[0]))
     expect(warnCalls.some((m) => m.includes('未配置可用模型'))).toBe(true)
     expect(vi.mocked(ElMessage.error)).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="strategy-error"]').text()).toContain('未配置可用模型')
+    expect(dir.find('[data-testid="director-strategy-error"]').text()).toContain('未配置可用模型')
     wrapper.unmount()
   })
   it('无任何战略时显示引导文案；仅有失败记录时显示上次失败原因', async () => {

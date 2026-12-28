@@ -215,6 +215,18 @@ def project_general_envs(db: Session, project: Project) -> list[TrainingEnv]:
     ]
 
 
+def _director_review_interval_minutes(project: Project) -> int:
+    """项目生效的定时复盘间隔（分钟）：NULL 回退默认 60；0 表示关闭定时复盘。"""
+    raw = getattr(project, "director_review_interval_minutes", None)
+    if raw is None:
+        return 60
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 60
+    return max(0, val)
+
+
 def project_dto(db: Session, project: Project, user: User, with_goals: bool = True, with_messages: bool = True) -> dict:
     ver = current_version(db, project)
     owner = project.owner_id == user.id
@@ -260,6 +272,8 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "general_envs": [training_env.env_summary(e) for e in general_envs] if owner else [],
         "contract": project.contract,
         "run_command": getattr(project, "run_command", None) or "",
+        # 模型训练专家定时复盘间隔（分钟）：0 表示关闭定时复盘；未设置回退默认 60
+        "director_review_interval_minutes": _director_review_interval_minutes(project),
         "created_at": local_str(project.created_at), "updated_at": local_str(project.updated_at),
     }
     if with_goals:

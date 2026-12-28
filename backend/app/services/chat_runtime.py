@@ -1058,17 +1058,36 @@ def coordinator_compact_then_turn(rt: TurnRuntime, ctx: dict, params: dict):
 def director_initial_params(project_id: int, text: str, goal_id: int | None = None,
                             attachments: list | None = None) -> dict:
     """项目级模型训练专家新回合的初始参数：用户消息先在待写列表中登记，刷新后立即可见。"""
+    from app.db.session import get_latest_session_factory
+    from app.services import director_review as review_svc
     from app.services import research_director_chat as director_chat
 
-    return {
+    params = {
         "text": text,
         "tokens": [director_chat._pending_add(project_id, "user", text, attachments=attachments)],
         "goal_id": goal_id,
         "attachments": attachments or None,
     }
+    if goal_id is not None:
+        # goal_id 指向某个目标（用户指定当前目标 / 平台复盘事件）：本轮 send_coordinator_message
+        # 未传 goal_id 时默认发给该目标（包括排队后在 _work 中续跑的后继参数）
+        params["default_goal_id"] = goal_id
+    # 平台复盘事件：属于复盘目标的正在 running 的复盘行随之回填结果
+    sf = get_latest_session_factory() if goal_id is not None else None
+    if sf is not None:
+        try:
+            with sf() as rdb:
+                review = review_svc.active_review_for_goal(rdb, project_id, goal_id)
+            if review is not None:
+                params["review_id"] = review.id
+        except Exception:  # noqa: BLE001
+            pass
+    return params
 
 
 def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
+    from app.models import DirectorReview
+    from app.services import director_review
     from app.services import research_director_chat as director_chat
 
     app_state = ctx["app_state"]
@@ -1076,6 +1095,24 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
     goal_id = params.get("goal_id") if params.get("goal_id") is not None else ctx.get("goal_id")
     text = (params.get("text") or "").strip()
     tokens: list[int] = list(params.get("tokens") or [])
+    review_id = params.get("review_id")
+    final_text = ""
+    turn_error = ""
+    turn_model = ""
+    turn_started_at = None
+
+    def _finish_review(turn_id=None, started_at=None) -> None:
+        if review_id is None and turn_id is None:
+            return
+        try:
+            director_review.finalize_turn_review(
+                app_state.session_factory, project_id=project_id,
+                turn_id=turn_id if turn_id is not None else 0, review_id=review_id,
+                final_text=final_text, error=turn_error, model=turn_model,
+                turn_started_at=started_at or turn_started_at,
+            )
+        except Exception:  # noqa: BLE001 复盘回填失败不影响对话收尾
+            log.exception("finalize director review failed (project %s)", project_id)
 
     with app_state.session_factory() as db2:
         u = db2.get(User, ctx["user_id"])
@@ -1084,11 +1121,23 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 app_state.session_factory, "director", project_id, u.id, text,
                 resume_turn_id=params.get("resume_turn_id"),
                 edit_message_id=params.get("edit_message_id"),
+                review_id=int(review_id) if review_id is not None else None,
             )
         except Exception as exc:  # noqa: BLE001
             director_chat._pending_remove(project_id, tokens)
-            yield {"type": "error", "error": _turn_error_text(exc)}
+            turn_error = _turn_error_text(exc)
+            _finish_review()
+            yield {"type": "error", "error": turn_error}
             return
+        turn_started_at = turn.started_at or turn.created_at
+        if review_id is not None:
+            try:
+                rrow = db2.get(DirectorReview, int(review_id))
+                if rrow is not None and rrow.turn_id is None:
+                    rrow.turn_id = turn.id
+                    db2.commit()
+            except Exception:  # noqa: BLE001
+                db2.rollback()
         if tokens:
             director_chat._pending_remove(project_id, tokens)
             tokens.clear()
@@ -1147,15 +1196,31 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
                 resume=resume,
                 turn_id=turn.id, message_id=turn.user_message_id,
                 attachments=params.get("attachments") or None, app_state=app_state,
+                review_id=int(review_id) if review_id is not None else None,
             ):
                 # 同上：先结束写事务再记录事件，避免与事件写入互相等待
                 db2.commit()
                 rec.record(ev)
                 _note_turn_event(app_state, "director", ev, project_id=project_id)
+                ev_type = str((ev or {}).get("type") or "")
+                if ev_type == "done":
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    final_text = str(msg.get("content") or final_text or "")
+                    if ev.get("stopped"):
+                        turn_error = turn_error or "模型训练专家对话已停止"
+                elif ev_type == "error":
+                    turn_error = str(ev.get("error") or "模型训练专家复盘失败")
+                elif ev_type == "stopped":
+                    turn_error = turn_error or "模型训练专家对话已停止"
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    if not final_text:
+                        final_text = str(msg.get("content") or "")
                 yield ev
         except HTTPException as exc:
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            turn_error = str(exc.detail)
+            _finish_review(turn.id, turn_started_at)
             rec.record({"type": "error", "error": str(exc.detail)})
             rec.finish("error")
             yield {"type": "error", "error": str(exc.detail)}
@@ -1165,6 +1230,8 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             _notify_dialog_issue(app_state, "director", error=exc.message, project_id=project_id)
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            turn_error = f"Agent 调用失败：{exc.message}"
+            _finish_review(turn.id, turn_started_at)
             rec.record({"type": "error", "error": f"Agent 调用失败：{exc.message}"})
             rec.finish("error")
             yield {"type": "error", "error": f"Agent 调用失败：{exc.message}"}
@@ -1173,10 +1240,13 @@ def director_turn(rt: TurnRuntime, ctx: dict, params: dict):
             _notify_dialog_issue(app_state, "director", error=str(exc), project_id=project_id)
             db2.rollback()
             director_chat._pending_remove(project_id, tokens)
+            turn_error = _turn_error_text(exc)
+            _finish_review(turn.id, turn_started_at)
             rec.record({"type": "error", "error": _turn_error_text(exc)})
             rec.finish("error")
             yield {"type": "error", "error": _turn_error_text(exc)}
             return
+        _finish_review(turn.id, turn_started_at)
         rec.finish()
 
 
@@ -1235,13 +1305,24 @@ def _resume_ctx(app_state, turn) -> tuple[tuple[str, int], dict, dict] | None:
             project = db.get(Project, turn.target_id)
             if project is None or not (turn.user_text or "").strip():
                 return None
+            from app.models import DirectorReview
+
+            # 平台复盘事件轮次（重启续跑）：恢复目标与复盘行，轮次结束时继续回填复盘结果
+            review = db.scalar(
+                select(DirectorReview).where(
+                    DirectorReview.turn_id == turn.id, DirectorReview.status == "running",
+                ).order_by(DirectorReview.id.desc()).limit(1)
+            )
+            resume_goal_id = review.goal_id if review is not None else None
             ctx = {
                 "app_state": app_state, "user_id": turn.user_id or project.owner_id,
-                "project_id": project.id, "goal_id": None, "settings": app_state.settings,
+                "project_id": project.id, "goal_id": resume_goal_id, "settings": app_state.settings,
                 "transport": getattr(app_state, "llm_transport", None),
             }
             params = {
-                "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id, "goal_id": None,
+                "text": turn.user_text, "tokens": [], "resume_turn_id": turn.id,
+                "goal_id": resume_goal_id,
+                "review_id": review.id if review is not None else None,
                 "queued": [
                     {"msg_id": row.id, "text": row.content or "", "attachments": row.attachments or None}
                     for row in db.scalars(

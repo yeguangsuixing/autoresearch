@@ -15,7 +15,7 @@ vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn(), prompt: vi.fn() },
 }))
 
-import { api, streamRequest } from '../src/api/client'
+import { api, streamRequest, uploadChatFile } from '../src/api/client'
 import CoordinatorChatPanel from '../src/components/CoordinatorChatPanel.vue'
 
 const ElDialogStub = defineComponent({
@@ -174,6 +174,131 @@ describe('协调者旁路提问侧边栏', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-chat-bypass-panel"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="goal-chat-msg"]')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('旁路提问输入框：附件按钮 + 选择文件 → chips → 发送体带 attachments；上下文占用与助手消息小注展示', async () => {
+    let afterSendThread: any = null
+    const mainMessages = [
+      { id: 10, role: 'user', content: '主对话第一问', status: 'sent', created_at: '2026-12-26 10:00:00' },
+      { id: 11, role: 'assistant', content: '主对话第一答', status: 'sent', created_at: '2026-12-26 10:01:00' },
+    ]
+    const existingThread = {
+      thread: {
+        id: 55,
+        anchor_message_id: 11,
+        context_message_count: 2,
+        context_usage: {
+          context_tokens: 64000,
+          limit: 128000,
+          context_messages: 12,
+          included_messages: 8,
+          dropped_messages: 4,
+          truncated: true,
+          percent: 50,
+        },
+        anchor_message: { id: 11, role: 'assistant', content: '主对话第一答（完整原文，超过一百四十字也不截断）', created_at: '2026-12-26 10:01:00' },
+        generating: false,
+      },
+      messages: [
+        {
+          id: 101,
+          role: 'user',
+          content: '旁路问题',
+          status: 'sent',
+          created_at: '2026-12-26 10:05:00',
+          attachments: [{ id: 31, filename: 'shot.png', mime: 'image/png', size: 2048, url: '/api/v1/uploads/31', kind: 'image' }],
+        },
+        {
+          id: 102,
+          role: 'assistant',
+          content: '旁路回答',
+          reasoning: '',
+          status: 'done',
+          created_at: '2026-12-26 10:05:10',
+          context: { tokens: 64000, limit: 128000, percent: 50, messages: 12, included_messages: 8, dropped_messages: 4, truncated: true },
+        },
+      ],
+      session_id: 1,
+    }
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url.startsWith('/goals/4/coordinator/messages')) return Promise.resolve(history(mainMessages))
+      if (url.startsWith('/goals/4/coordinator/summary')) {
+        return Promise.resolve({ has_summary: false, summary: '', covered_id: null, model: '', updated_at: null, summary_tokens: 0 })
+      }
+      if (url.startsWith('/goals/4/coordinator/bypass-threads?')) return Promise.resolve(JSON.parse(JSON.stringify(existingThread)))
+      if (url === '/goals/4/coordinator/bypass-threads/55') return Promise.resolve(JSON.parse(JSON.stringify(afterSendThread || existingThread)))
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    vi.mocked(uploadChatFile).mockResolvedValue({ id: 42, filename: 'log.txt', mime: 'text/plain', size: 100, url: '/api/v1/uploads/42', kind: 'text' } as any)
+
+    const calls: { path: string; body: any }[] = []
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      calls.push({ path, body })
+      afterSendThread = JSON.parse(JSON.stringify(existingThread))
+      afterSendThread.thread.context_usage = { context_tokens: 70000, limit: 128000, context_messages: 12, included_messages: 7, dropped_messages: 5, truncated: true, percent: 54.7 }
+      afterSendThread.messages.push({ id: 202, role: 'user', content: body.text, status: 'sent', created_at: '', attachments: [{ id: 42, filename: 'log.txt', mime: 'text/plain', size: 100, url: '/api/v1/uploads/42', kind: 'text' }] })
+      cb({
+        type: 'done',
+        message: { id: 203, role: 'assistant', content: '带附件的回答', reasoning: '', status: 'done', created_at: '', context: { tokens: 70000, limit: 128000, percent: 54.7, messages: 12, included_messages: 7, dropped_messages: 5, truncated: true } },
+        usage: { context_tokens: 70000, limit: 128000, context_messages: 12, included_messages: 7, dropped_messages: 5, truncated: true, percent: 54.7 },
+      })
+      return Promise.resolve()
+    }) as any)
+
+    const wrapper = mount(CoordinatorChatPanel, {
+      props: { goalId: 4, sessionId: 1, projectId: 7, sessionTitle: '与协调者对话', isDefault: false, goalMine: true },
+      global: { stubs },
+    })
+    await flushPromises()
+    const askButtons = wrapper.findAll('[data-testid="goal-chat-bypass-ask"]')
+    await askButtons[1].trigger('click')
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="goal-chat-bypass-panel"]')
+    expect(panel.exists()).toBe(true)
+
+    // 上下文占用条：来自 thread.context_usage（used / limit / percent / 送入条数 / 省略条数）
+    const meter = panel.find('[data-testid="goal-chat-bypass-context-meter"]')
+    expect(meter.exists()).toBe(true)
+    expect(meter.text()).toContain('已用 64000 / 128000 tokens')
+    expect(meter.text()).toContain('50%')
+    expect(meter.text()).toContain('本次送入 8 条主对话历史')
+    expect(panel.find('[data-testid="goal-chat-bypass-context-truncated"]').text()).toContain('已省略较早 4 条')
+
+    // 助手消息小注
+    expect(panel.find('[data-testid="goal-chat-bypass-msg-assistant"]').text()).toContain('上下文 50%')
+
+    // 历史用户消息附件用 ChatAttachmentChips 渲染
+    expect(panel.find('[data-testid="goal-chat-bypass-msg-user"]').find('[data-testid="bypass-attachment-chip"]').exists()).toBe(true)
+    expect(panel.find('[data-testid="goal-chat-bypass-msg-user"]').text()).toContain('shot.png')
+
+    // 附件按钮存在，选择文件 → uploadChatFile → chip，可移除
+    expect(panel.find('[data-testid="goal-chat-bypass-attach"]').exists()).toBe(true)
+    const fileInput = panel.find('[data-testid="goal-chat-bypass-attach-input"]')
+    expect(fileInput.exists()).toBe(true)
+    const file = new File(['hello'], 'log.txt', { type: 'text/plain' })
+    Object.defineProperty(fileInput.element, 'files', { value: [file], configurable: true })
+    await fileInput.trigger('change')
+    await flushPromises()
+    expect(uploadChatFile).toHaveBeenCalledWith(file)
+    const chips = panel.findAll('[data-testid="goal-chat-bypass-attachment-chip"]')
+    expect(chips).toHaveLength(1)
+    expect(chips[0].text()).toContain('log.txt')
+
+    // 发送：body 带 attachments:[42]，发送后清空待发 chips
+    await panel.find('[data-testid="goal-chat-bypass-input"]').setValue('带上附件再问')
+    await panel.find('[data-testid="goal-chat-bypass-send"]').trigger('click')
+    await flushPromises()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].path).toBe('/goals/4/coordinator/bypass-threads/55/messages/stream')
+    expect(calls[0].body).toEqual({ text: '带上附件再问', attachments: [42] })
+    expect(panel.findAll('[data-testid="goal-chat-bypass-attachment-chip"]')).toHaveLength(0)
+
+    // done 事件 usage / message.context 实时更新上下文占用
+    expect(meter.text()).toContain('已用 70000 / 128000 tokens')
+    expect(meter.text()).toContain('55%')
+    expect(panel.find('[data-testid="goal-chat-bypass-context-truncated"]').text()).toContain('已省略较早 5 条')
     wrapper.unmount()
   })
 })

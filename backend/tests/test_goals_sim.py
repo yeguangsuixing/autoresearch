@@ -142,7 +142,10 @@ def test_cpu_concurrency_pause_resume_and_terminate(client, h_admin1):
     d = _wait_state(client, h_admin1, g["id"], "已终止")
     assert d["live_count"] == 0
     assert client.post(f"/api/v1/goals/{g['id']}/resume", headers=h_admin1).status_code == 409
-    assert client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1}).status_code == 409
+    # 已终止的历史目标仍允许所有者增减槽位 / 并发（不重新派发实验）
+    r = client.patch(f"/api/v1/goals/{g['id']}/concurrency", headers=h_admin1, json={"delta": 1})
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 3 and r.json()["state"] == "已终止" and r.json()["live_count"] == 0
 
 
 def test_partial_halt_freeze_slot_and_resume_with_new_dataset(client, h_admin1, app):

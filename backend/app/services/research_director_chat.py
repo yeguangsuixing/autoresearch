@@ -25,6 +25,7 @@ from app.core.events import bus
 from app.db.base import local_str, utcnow
 from app.models import (
     CoordinatorNotice,
+    DirectorReview,
     Experiment,
     Goal,
     Project,
@@ -332,7 +333,7 @@ def _effective_goal(
 
 def execute(
     db: Session, user: User, project: Project, name: str, args: dict, *,
-    current_goal_id: int | None = None,
+    current_goal_id: int | None = None, review_id: int | None = None,
 ) -> tuple[bool, str, str]:
     """执行模型训练专家工具，返回 (ok, summary, body)。项目与 actor 来自服务端而非模型参数。"""
     try:
@@ -417,7 +418,18 @@ def execute(
             }
             return True, f"目标「{goal.name}」最近 {len(exps)} 条实验", json_dumps(data)
         if name == "send_coordinator_message":
-            goal = _effective_goal(db, project, args, current_goal_id)
+            effective_goal_id = current_goal_id
+            if args.get("goal_id") is None and effective_goal_id is None:
+                # 复盘事件排队进入普通对话回合时未带当前目标：默认发给正在 running 的复盘目标
+                try:
+                    from app.services import director_review as review_svc
+
+                    active = review_svc.active_review_for_project(db, project.id)
+                    if active is not None and active.goal_id is not None:
+                        effective_goal_id = active.goal_id
+                except Exception:  # noqa: BLE001
+                    pass
+            goal = _effective_goal(db, project, args, effective_goal_id)
             raw_message = args.get("message")
             if not isinstance(raw_message, str):
                 raise ValueError("message 必须为字符串")
@@ -426,13 +438,40 @@ def execute(
                 raise ValueError("message 不能为空")
             if len(message) > COORDINATOR_MESSAGE_MAX:
                 raise ValueError(f"message 超过 {COORDINATOR_MESSAGE_MAX} 字，请精简后重试")
+            # 复盘对话中的发送：以「【模型训练专家复盘】」前缀投递，并回填复盘行 sent/notice_id
+            review = None
+            try:
+                from app.services import director_review as review_svc
+
+                if review_id is not None:
+                    review = db.get(DirectorReview, int(review_id))
+                else:
+                    review = review_svc.active_review_for_goal(db, project.id, goal.id)
+            except Exception:  # noqa: BLE001 复盘关联失败不影响正常发送
+                review = None
+            if review is not None and review.goal_id is not None and int(review.goal_id) != goal.id:
+                review = None
+            review_row_id = review.id if review is not None else None
+            prefix = "【模型训练专家复盘】" if review is not None else COORDINATOR_MESSAGE_PREFIX
             state = "排队中" if goal.state == "研究中" else "仅记录"
             notice = CoordinatorNotice(
                 goal_id=goal.id, firm_id=goal.firm_id,
-                text=COORDINATOR_MESSAGE_PREFIX + message, state=state,
+                text=prefix + message, state=state,
             )
             db.add(notice)
             db.commit()
+            if review_row_id is not None:
+                try:
+                    from app.services import director_review as review_svc
+
+                    row = db.get(DirectorReview, review_row_id)
+                    review_svc.record_review_notice(
+                        db, row, goal_id=goal.id, message=message, notice_id=notice.id,
+                    )
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    log.warning("record director review notice failed", exc_info=True)
+                    db.rollback()
             if state == "排队中":
                 note = "消息已收到，将在协调者下一轮对话中送达（不保证立即生效）"
             else:
@@ -440,6 +479,7 @@ def execute(
             data = {
                 "ok": True, "goal_id": goal.id, "notice_id": notice.id,
                 "state": state, "note": note,
+                "review": review_row_id is not None,
             }
             return True, f"已向目标「{goal.name}」协调者发送消息（{state}）", json_dumps(data)
         raise ValueError("未知工具")
@@ -1137,7 +1177,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 pending_snapshot=None, current_goal_id: int | None = None,
                 save_user_messages: bool = True, exclude_message_ids=None, resume=None,
                 turn_id: int | None = None, message_id: int | None = None,
-                attachments=None, app_state=None):
+                attachments=None, app_state=None, review_id: int | None = None):
     """与模型训练专家对话（生成器）。后台运行时模式下传入 drain / claim_done / pending_tokens。
 
     turn_id / message_id 用于把本轮助手消息关联到 ChatTurn 与用户消息，并把每次 LLM
@@ -1492,6 +1532,7 @@ def stream_chat(db: Session, user: User, project_id: int, text: str, *, settings
                 elif name in FIELDS:
                     ok, summary, body = execute(
                         db, user, project, name, args, current_goal_id=current_goal_id,
+                        review_id=review_id,
                     )
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""
