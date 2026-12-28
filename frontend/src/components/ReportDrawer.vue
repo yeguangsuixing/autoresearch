@@ -83,6 +83,28 @@
             本报告由研究协调者与执行本次实验的执行者 Agent 共同生成：协调者负责背景、假设、目标、借鉴来源与复核结论；执行者 Agent 负责改动、运行信息、训练过程和实际效果。{{ isReal ? '所有数值与日志均来自远端真实训练。' : isSim ? '所有数值与路径均为后端确定性模拟数据。' : '报告内容以后端返回为准。' }}
           </div>
 
+          <section v-if="report.conclusion" class="report-conclusion" data-testid="report-conclusion">
+            <div class="report-conclusion-head">
+              <h3>{{ report.conclusion.title || '结论速览' }}</h3>
+              <small class="muted">一页看懂：假设是否被支持、是否采纳、可信度与下一步</small>
+            </div>
+            <p class="report-conclusion-line" data-testid="report-conclusion-line">{{ report.conclusion.one_line }}</p>
+            <div class="report-conclusion-cards">
+              <div
+                v-for="(card, ci) in report.conclusion.cards || []"
+                :key="ci"
+                class="report-conclusion-card"
+                :data-testid="'report-conclusion-card-' + ci"
+              >
+                <small>{{ card[0] }}</small>
+                <b>{{ card[1] }}</b>
+              </div>
+            </div>
+            <p v-if="report.conclusion.adopt" class="muted report-conclusion-adopt" data-testid="report-conclusion-adopt">
+              <b>采纳结论：</b>{{ report.conclusion.adopt }}
+            </p>
+          </section>
+
           <div class="metricrow">
             <template v-if="report.header.live">
               <div>
@@ -194,26 +216,51 @@
               </div>
 
               <div v-else-if="b.type === 'kv'">
-                <h4 v-if="b.title">{{ b.title }}</h4>
-                <div class="kv">
-                  <div v-for="(row, rj) in b.rows" :key="rj">
-                    <span>{{ row[0] }}</span><span>{{ row[1] }}</span>
+                <details v-if="b.collapsible" class="report-detail" :data-testid="'report-detail-' + bi">
+                  <summary>{{ b.title || b.collapse_note || '展开明细' }}（{{ (b.rows || []).length }} 项）</summary>
+                  <div class="kv">
+                    <div v-for="(row, rj) in b.rows" :key="rj">
+                      <span>{{ row[0] }}</span><span>{{ row[1] }}</span>
+                    </div>
                   </div>
-                </div>
+                </details>
+                <template v-else>
+                  <h4 v-if="b.title">{{ b.title }}</h4>
+                  <div class="kv">
+                    <div v-for="(row, rj) in b.rows" :key="rj">
+                      <span>{{ row[0] }}</span><span>{{ row[1] }}</span>
+                    </div>
+                  </div>
+                </template>
               </div>
 
               <div v-else-if="b.type === 'table'">
-                <h4 v-if="b.title">{{ b.title }}</h4>
-                <div class="scroll">
-                  <table>
-                    <thead><tr><th v-for="(h, hi) in b.headers" :key="hi">{{ h }}</th></tr></thead>
-                    <tbody>
-                      <tr v-for="(row, rj) in b.rows" :key="rj">
-                        <td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
+                <details v-if="b.collapsible" class="report-detail" :data-testid="'report-detail-' + bi">
+                  <summary>{{ b.title || b.collapse_note || '展开表格' }}（{{ (b.rows || []).length }} 行）</summary>
+                  <div class="scroll">
+                    <table>
+                      <thead><tr><th v-for="(h, hi) in b.headers" :key="hi">{{ h }}</th></tr></thead>
+                      <tbody>
+                        <tr v-for="(row, rj) in b.rows" :key="rj">
+                          <td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+                <template v-else>
+                  <h4 v-if="b.title">{{ b.title }}</h4>
+                  <div class="scroll">
+                    <table>
+                      <thead><tr><th v-for="(h, hi) in b.headers" :key="hi">{{ h }}</th></tr></thead>
+                      <tbody>
+                        <tr v-for="(row, rj) in b.rows" :key="rj">
+                          <td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </template>
               </div>
 
               <div v-else-if="b.type === 'code'">
@@ -269,8 +316,14 @@
               </div>
 
               <div v-else-if="b.type === 'log'">
-                <h4>{{ b.title }}</h4>
-                <pre class="diff"><code>{{ b.lines.join('\n') }}</code></pre>
+                <details v-if="b.collapsible" class="report-detail" :data-testid="'report-detail-' + bi">
+                  <summary>{{ b.title || '训练日志' }}（{{ (b.lines || []).length }} 行）</summary>
+                  <pre class="diff"><code>{{ b.lines.join('\n') }}</code></pre>
+                </details>
+                <template v-else>
+                  <h4>{{ b.title }}</h4>
+                  <pre class="diff"><code>{{ b.lines.join('\n') }}</code></pre>
+                </template>
               </div>
 
               <div v-else-if="b.type === 'downstream'">
@@ -284,6 +337,7 @@
               </div>
 
               <div v-else-if="b.type === 'agent_report'" class="agent-report" data-testid="agent-report-block">
+                <h4 v-if="b.title">{{ b.title }}</h4>
                 <small class="muted">模型 {{ b.model }} · {{ b.latency_ms }} ms · {{ b.created_at }}（真实模型生成{{ isSim ? '，与上方确定性模拟内容分开标注' : '' }}）</small>
                 <p style="white-space: pre-wrap">{{ b.text }}</p>
                 <p v-if="b.lesson"><b>写入知识库的经验：</b>{{ b.lesson }}</p>
@@ -734,6 +788,25 @@ function sound(noise: boolean, play = true) {
 </script>
 
 <style scoped>
+.report-conclusion {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid #c9dbf5;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #f7faff, #eef4ff);
+}
+.report-conclusion-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.report-conclusion-head h3 { margin: 0; font-size: 14px; color: #17304f; }
+.report-conclusion-line { margin: 6px 0 8px; font-size: 13px; line-height: 1.55; color: #243a56; font-weight: 500; }
+.report-conclusion-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 6px; }
+.report-conclusion-card { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid #dce7f6; border-radius: 7px; background: #fff; min-width: 0; }
+.report-conclusion-card small { color: #6b7f97; font-size: 11px; }
+.report-conclusion-card b { font-size: 12px; color: #1f334d; overflow-wrap: anywhere; }
+.report-conclusion-adopt { margin: 8px 0 0; font-size: 12px; }
+.report-detail { margin: 6px 0; border: 1px solid #e3eaf4; border-radius: 8px; padding: 4px 8px; background: #fbfdff; }
+.report-detail > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: #33475f; padding: 3px 0; user-select: none; }
+.report-detail[open] > summary { margin-bottom: 4px; }
+.report-detail .kv { margin-top: 2px; }
 .redispatch-body p {
   margin: 4px 0;
   font-size: 13.5px;

@@ -150,9 +150,11 @@ def test_export_content_matches_report_including_agent_report(app, client, h_adm
 
     assert report["agent_report"] is not None
     assert data["section_count"] == len(report["sections"])
-    agent_section = next(s for s in report["sections"] if s["key"] == "agent-report")
-    assert agent_section["title"] == "执行者 Agent 回报（模型生成）"
-    assert "## 执行者 Agent 回报（模型生成）（执行者 Agent）" in content
+    assert all(sec["key"] != "agent-report" for sec in report["sections"])
+    summary_section = next(s for s in report["sections"] if s["key"] == "summary")
+    agent_block = next(b for b in summary_section["blocks"] if b.get("type") == "agent_report")
+    assert agent_block["title"] == "执行者 Agent 回报（模型生成）"
+    assert "### 执行者 Agent 回报（模型生成）" in content
     assert "模型 orbit-demo · 1234 ms · 2026-12-25 08:00:00" in content
     assert "模型回报正文：本次实验达到目标。" in content
     assert "**写入知识库的经验：**剪枝 20% 延迟下降明显" in content

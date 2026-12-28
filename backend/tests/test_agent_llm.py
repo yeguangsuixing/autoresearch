@@ -1378,8 +1378,8 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
 
         report = client.get(f"/api/v1/experiments/{exp_id}/report", headers=h_admin1).json()
         assert report["agent_report"]["report"].startswith("本次实验验证了剪枝假设")
-        section = next(s for s in report["sections"] if s["key"] == "agent-report")
-        block = section["blocks"][0]
+        summary = next(s for s in report["sections"] if s["key"] == "summary")
+        block = next(b for b in summary["blocks"] if b.get("type") == "agent_report")
         assert block["type"] == "agent_report" and block["lesson"] == "第一层剪枝 20% 延迟下降明显"
         assert block["model"] == "orbit-demo"
 
@@ -1423,12 +1423,15 @@ def test_experiment_agent_report_written_and_shown(client, h_admin1, app, instal
             exp2_id, exp2_result = exp2.id, exp2.result
         assert state["report"] is True
         report2 = client.get(f"/api/v1/experiments/{exp2_id}/report", headers=h_admin1).json()
-        assert report2["agent_report"] is None and all(s["key"] != "agent-report" for s in report2["sections"])
+        assert report2["agent_report"] is None
+        assert all(b.get("type") != "agent_report" for s in report2["sections"] for b in s.get("blocks", []))
         assert report2["experiment"]["result"] == exp2_result
         with app.state.session_factory() as db:
             entry2 = db.scalars(select(KnowledgeEntry).where(KnowledgeEntry.goal_id == g["id"], KnowledgeEntry.experiment_id == exp2_id)).first()
-            assert entry2 is not None and entry2.content.startswith("执行者 Agent 回报失败（orbit-demo）")
-            assert "report model down" in entry2.content
+            # P0：回报失败的错误信息只留在 AgentRun / 日志，不作为知识库经验正文
+            assert entry2 is not None and entry2.content
+            assert not entry2.content.startswith("执行者 Agent 回报失败")
+            assert "report model down" not in entry2.content
             failed = db.scalars(select(AgentRun).where(AgentRun.kind == "experiment", AgentRun.status == "error").order_by(AgentRun.id.desc())).first()
             assert failed is not None and "report model down" in failed.error
         detail = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()

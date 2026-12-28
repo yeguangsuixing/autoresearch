@@ -90,6 +90,7 @@ def init_schema(engine):
     _backfill_version_metric_names(engine)
     _migrate_prompt_template_roles(engine)
     _backfill_plan_versions(engine)
+    _repair_polluted_knowledge_entries(engine)
 
 
 def _backfill_plan_versions(engine) -> None:
@@ -201,6 +202,52 @@ def _backfill_version_metric_names(engine) -> None:
             ))
     except Exception:  # noqa: BLE001  旧库/无表时忽略，启动不应失败
         pass
+
+
+def _repair_polluted_knowledge_entries(engine) -> None:
+    """历史数据修复：过去会把「执行者 Agent 回报失败」调用错误写入 KnowledgeEntry.content。
+
+    这些条目的 content 不是实验经验，属于错误信息被误沉淀；启动时用实验记录重述为结果摘要
+    （有指标记指标与判定；无指标记失败/中断），并保留原记录到 marker 说明，避免误导后续研究。
+    """
+    from sqlalchemy import inspect, text
+
+    try:
+        tables = set(inspect(engine).get_table_names())
+        if "knowledge_entries" not in tables:
+            return
+        with engine.begin() as conn:
+            rows = conn.execute(text(
+                "SELECT id, content, experiment_id FROM knowledge_entries "
+                "WHERE content LIKE '执行者 Agent 回报失败%'"
+            )).fetchall()
+            if not rows:
+                return
+            for kid, content, exp_id in rows:
+                exp = None
+                if exp_id:
+                    exp = conn.execute(text(
+                        "SELECT serial, state, result, metrics, note, remote_exit FROM experiments WHERE id = :id"
+                    ), {"id": exp_id}).fetchone()
+                replacement = "本次实验未能沉淀来自模型回报的经验（原回报内容为 Agent 调用失败信息）。"
+                if exp is not None:
+                    result = exp[2] or exp[1] or "未知"
+                    note = (exp[4] or "").strip()
+                    metrics = exp[3]
+                    metrics_text = ""
+                    if metrics:
+                        metrics_text = f"；记录指标 {metrics}"
+                    if note:
+                        replacement = f"{note}{metrics_text}（判定：{result}）"
+                    else:
+                        replacement = f"实验 #{exp[0]} 判定：{result}{metrics_text}"
+                cleaned = replacement.strip()[:500] or "本次实验未记录有效经验（原回报为 Agent 调用错误）。"
+                conn.execute(
+                    text("UPDATE knowledge_entries SET content = :content WHERE id = :id"),
+                    {"content": cleaned, "id": kid},
+                )
+    except Exception:  # noqa: BLE001  修复失败不影响启动
+        log.warning("repair polluted knowledge entries failed", exc_info=True)
 
 
 def _migrate_prompt_template_roles(engine) -> None:

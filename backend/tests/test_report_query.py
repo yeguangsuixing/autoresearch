@@ -127,7 +127,8 @@ def test_report_endpoint_with_long_history(app, client, h_admin1):
     assert body["agent_report"]["report"] == "回报30"
     assert body["agent_report"]["implementation_summary"] == "摘要30"
     assert body["sections"][0]["key"] == "background"
-    assert any(s["key"] == "agent-report" for s in body["sections"])
+    summary_sec = next(s for s in body["sections"] if s["key"] == "summary")
+    assert any(b.get("type") == "agent_report" for b in summary_sec["blocks"])
     summary = next(s for s in body["sections"] if s["key"] == "summary")
     down = next(b for b in summary["blocks"] if b["type"] == "downstream")
     assert [i["serial"] for i in down["items"]] == [31, 32]

@@ -506,6 +506,14 @@ export interface ReportData {
     prev: (number | null)[]
   }
   sections: ReportSection[]
+  /** 顶部结论速览（非编号章节）：假设是否支持、关键指标、是否进入最佳、可信度与下一步 */
+  conclusion?: {
+    title?: string
+    one_line?: string
+    cards?: [string, string][]
+    adopt?: string
+    next_actions?: string[]
+  } | null
   agent_report?: {
     model: string
     report: string

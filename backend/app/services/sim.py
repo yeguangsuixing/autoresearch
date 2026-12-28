@@ -14,8 +14,8 @@ from sqlalchemy.orm import Session, load_only
 from app.db.base import local_str, to_local, utcnow
 from app.models import Checkpoint, Experiment, Goal, KnowledgeEntry, Project, TrainingEnv
 from app.services import controls, experiment_trace
+from app.services import report_insight as insight
 from app.services.contract import project_contract_blocker
-from app.services.progress import progress_info
 from app.services.dirs_data import DIRS, ERRORS
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
@@ -34,15 +34,20 @@ from app.services.metric_schema import (
     overall_from_test_metrics,
     project_metric_defs,
     project_task_type,
+    safe_conditions,
     task_type_label,
     task_type_metric_count,
     test_kind_label,
-    safe_conditions,
     version_task_type,
 )
+from app.services.progress import progress_info
 from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
+
+
+def _kv_v(rows) -> dict:
+    return {"type": "kv", "collapsible": True, "rows": rows}
 
 # 领域（指标模板）：0 视觉、1 声学、2 通用。领域由研究任务自动匹配，不再要求用户二选一。
 NAMES = [["准确率 %", "F1 %", "延迟 ms"], ["PESQ", "STOI", "RTF"], ["主指标", "次指标", "耗时 ms"]]
@@ -1131,14 +1136,19 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
     else:
         lesson = DIRS[a][exp.kind]["lesson"]
         lesson_txt = lesson["win"] if status == "刷新最佳" else (lesson["fail"] if status == "失败" else lesson["lose"])
-    if report and report.get("lesson"):
-        lesson_txt = report["lesson"]
+    # 评估者回报是否可用：调用失败/返回内容像错误信息时不写入知识库正文（错误只留在日志/运维记录）
+    evidence = insight.evaluate_evidence(report_run, goal.name, False, status, v)
+    report_lesson = insight.lesson_from_report(report)
+    if report_lesson:
+        lesson_txt = report_lesson
     elif validated_report is not None and not validated_report.get("lesson"):
         # 执行者监督回报未给出 lesson：如实记录结果摘要（不再额外调用报告 Agent）
         lesson_txt = exp.note or lesson_txt
     elif report_error and report_run is not None:
-        # 不再退回模板经验：知识库条目如实写明模型回报失败及原因
-        lesson_txt = f"执行者 Agent 回报失败（{report_run.model}）：{(report_run.error or '未知错误')[:160]}"
+        # 模型回报失败/返回内容不可用：知识库退回真实实验结果摘要，不把调用错误当经验
+        lesson_txt = exp.note or lesson_txt
+    elif report and not evidence.get("ok"):
+        lesson_txt = exp.note or lesson_txt
     elif real:
         # 真实模式且无模型回报：如实记录远端执行结果摘要
         lesson_txt = exp.note or lesson_txt
@@ -3203,10 +3213,6 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     sections = []
     sections.append({"key": "background", "title": "一、实验背景与动机", "author": "coordinator", "blocks": [
         {"type": "p", "text": bg},
-        {"type": "p", "text": (
-            f"立项摘要（实际记录）：当前最佳来源 {parent_label}；{stag_text}；{recent_text}"
-            f"本轮方向「{direction_label}」。"
-        ), "muted": True},
     ]})
     parent_refs = len([r for r in refs if r["is_parent"]])
     extra_refs = len([r for r in refs if not r["is_parent"]])
@@ -3217,7 +3223,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     )
     sections.append({"key": "references", "title": "二、借鉴的已有成果", "author": "coordinator", "blocks": [
         {"type": "p", "text": ref_intro},
-        {"type": "refs", "items": refs},
+        {"type": "refs", "items": refs, "collapsible": len(refs) > 1},
     ]})
 
     target_parts = _target_criteria_text(goal)
@@ -3287,6 +3293,15 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         + "。同一份实验结果必须同时满足以上全部要求，不能拼接不同实验的最好指标。"
     )})
     hyp_blocks.append({"type": "p", "text": f"对照来源（{parent_label}）指标：{fmt_metrics(goal, parent_vals)}。"})
+    design_info = insight.design_and_credibility(
+        exp=exp, names=names, repeats=repeat_total(goal), parent_label=parent_label,
+        parent_vals_text=fmt_metrics(goal, parent_vals), warm_flag=warm_flag,
+        direction_label=direction_label, seed=seed, live=live,
+        executed_ok=True if live else exp.metrics is not None, changes=changes, goal_guide=goal.guide or "",
+    )
+    hyp_blocks.append({"type": "kv", "title": design_info["title"], "rows": design_info["rows"]})
+    if design_info["items"]:
+        hyp_blocks.append({"type": "list", "items": design_info["items"]})
     if changes.get("available") and changes.get("summary"):
         hyp_blocks.append({
             "type": "md",
@@ -3310,10 +3325,11 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（远端训练主机；参考训练工程目录仅作只读参考）"})
     from app.services.agent import latest_experiment_report
     response = latest_experiment_report(db, goal.id, exp.serial) if db is not None and not live else None
-    summary = (response or {}).get("implementation_summary")
-    if not summary:
-        summary = "实验进行中，等待执行者回报。" if live else "未记录独立方案总结，以下为执行记录。"
-    plan_blocks.insert(0, {"type": "p", "text": f"执行者 Agent 方案总结：{summary}"})
+    summary = str((response or {}).get("implementation_summary") or "").strip()
+    if summary:
+        plan_blocks.insert(0, {"type": "p", "text": f"执行者 Agent 方案总结：{summary}"})
+    elif live:
+        plan_blocks.insert(0, {"type": "p", "text": "实验进行中，等待执行者回报方案总结。", "muted": True})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
 
     exit_text = str(exp.remote_exit) if exp.remote_exit is not None else ("—（运行中）" if live else "—")
@@ -3335,12 +3351,12 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         ["随机种子", seed or "—（未记录）"],
         ["最近轮询", _fmt_remote_time(exp.remote_check_at)],
     ]
-    run_blocks = [{"type": "kv", "rows": run_rows}]
+    run_blocks = [{"type": "kv", "rows": run_rows, "collapsible": True, "collapse_note": "运行参数明细"}]
     test_rows = _actual_test_rows(tests_src)
     if test_rows:
         run_blocks.append({
             "type": "table", "title": "测试集（实际登记）",
-            "headers": ["测试集", "类型", "路径", "说明"], "rows": test_rows,
+            "headers": ["测试集", "类型", "路径", "说明"], "rows": test_rows, "collapsible": True,
         })
     else:
         run_blocks.append({"type": "p", "text": "测试集：未登记。"})
@@ -3359,7 +3375,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     if ds_table_rows:
         run_blocks.append({
             "type": "table", "title": f"训练数据 · D{exp.dataset.get('ver', 1)} 快照",
-            "headers": ["名称 / 类别", "来源", "目录", "权重", "采样占比"], "rows": ds_table_rows,
+            "headers": ["名称 / 类别", "来源", "目录", "权重", "采样占比"], "rows": ds_table_rows, "collapsible": True,
         })
     else:
         run_blocks.append({"type": "p", "text": "训练数据快照：未记录。"})
@@ -3381,7 +3397,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             result_blocks.append({"type": "progress", "value": prog, "stage": stage, "note": progress_info(exp)["short_label"]})
         if len(curve_points) >= 2:
             result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "x_unit": curve_unit, "target": (goal.target[0] if goal.target else None)})
-        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines, "collapsible": True})
     elif exp.metrics is None:
         tail_lines = [ln for ln in (exp.remote_log or "").splitlines() if ln.strip()][-10:]
         detail = exp.note or "远端训练失败，未产生有效指标。"
@@ -3392,7 +3408,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         fail_stage = "训练结束" if exp.remote_exit is not None else "运行中 / 进程消失"
         result_blocks.append({"type": "failure", "title": "执行失败", "stage": fail_stage, "text": detail})
         result_blocks.append({"type": "p", "text": "本次实验未产生有效指标，无法与来源方案进行数值比较。"})
-        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines, "collapsible": True})
     else:
         if len(curve_points) >= 2:
             result_blocks.append({"type": "curve", "metric": main_name, "points": curve_points, "x_unit": curve_unit, "target": (goal.target[0] if goal.target else None)})
@@ -3405,14 +3421,34 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         result_blocks.append({"type": "p", "text": f"与当时历史最佳对照：实验完成前的最佳为 {fmt_metrics(goal, exp.prev or parent_vals)}，本次为 {fmt_metrics(goal, exp.metrics)}，判定为「{exp.result}」。" + ("本次结果保留在实验历史记录中，但不替换当前最佳方案。" if exp.result != "刷新最佳" else "")})
         obs_text, _ = _comparison_observation(goal, exp, parent_vals)
         result_blocks.append({"type": "p", "text": "观察与讨论：" + obs_text + "以上为远端真实训练结果。"})
-        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines})
+        result_blocks.append({"type": "log", "title": log_title, "lines": log_lines, "collapsible": True})
+    checkpoint = insight.checkpoint_info(db, exp)
+    artifact_rows = [
+        ["评估测试集", test_desc],
+        ["结果指标", fmt_metrics(goal, exp.metrics) if exp.metrics else ("实验运行中" if live else "未产生有效指标")],
+        *checkpoint["rows"],
+    ]
+    result_blocks.append({"type": "kv", "title": "产物与评估", "rows": artifact_rows})
+    if not live and (exp.metrics is None or exp.result in ("失败", "中断") or exp.state == "中断"):
+        fail_info = insight.classify_failure(exp)
+        result_blocks.append({"type": "kv", "title": fail_info["title"], "rows": fail_info["rows"]})
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
     if live:
         verdict = "实验尚在执行中。协调者将在收到执行者 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
+        live_decision = insight.decision_and_next(exp=exp, live=True, result="", downstream=[], agent_next_step="")
         summary_blocks = [
             {"type": "p", "text": "复核判定：" + verdict},
             {"type": "p", "text": f"实验结束后，协调者将自动复核指标、生成知识库条目（K-{goal.id:02d}-{exp.serial}，待生成）与后续动作建议。", "muted": True},
+            {"type": "kv", "title": "决策与下一步", "rows": [
+                ["是否采纳 / 更新最佳", live_decision["adopt"]],
+                ["下一步行动", "；".join(live_decision["next_actions"])],
+                ["需复验事项", "；".join(live_decision["verify"])],
+            ]},
         ]
+        conclusion_credibility = "进行中（实验未结束）"
+        conclusion_next = live_decision["next_actions"][0]
+        conclusion_adopt = live_decision["adopt"]
+        conclusion_next_actions = live_decision["next_actions"]
     else:
         if exp.result == "刷新最佳" and not has_baseline(exp.prev):
             verdict = f"本次指标（{fmt_metrics(goal, exp.metrics)}）是项目首个有效实验结果；此前无实测基线，已直接作为当前最佳（EXP-{exp.serial}）。"
@@ -3432,9 +3468,11 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             verdict = f"本次结果（{fmt_metrics(goal, exp.metrics)}）未超过当时最佳方案（{fmt_metrics(goal, exp.prev or parent_vals)}），未更新最佳。"
         entry = _knowledge_entry(db, exp)
         derived_kind = "正向经验" if exp.result == "刷新最佳" else ("工程 / 资源经验" if exp.result in ("失败", "中断") else "负向 / 边界经验")
+        know = insight.knowledge_info(db, exp, goal)
+        know_polluted = bool(know.get("polluted_text"))
         if entry is not None:
             lesson_type = entry.kind or derived_kind
-            lesson_txt = entry.content or ""
+            lesson_txt = (str(exp.note or "").strip() or _real_lesson_text(goal, exp)) if know_polluted else (know.get("content") or entry.content or "")
             k_code = entry.code or f"K-{goal.id:02d}-{exp.serial}"
             credibility = entry.credibility or "—（未记录）"
             written_at = _fmt_remote_time(entry.created_at) if entry.created_at else "—（未记录）"
@@ -3442,10 +3480,14 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             lesson_type = derived_kind
             lesson_txt = _real_lesson_text(goal, exp)
             k_code = f"K-{goal.id:02d}-{exp.serial}"
-            credibility = "—（未记录：无知识库条目）"
-            written_at = "—（未记录）"
+            credibility = know.get("credibility") or "—（未记录：无知识库条目）"
+            written_at = know.get("written_at") or "—（未记录）"
         down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
         down.sort(key=lambda e: e.serial)
+        agent_next = str((response or {}).get("next_step") or "").strip()
+        decision = insight.decision_and_next(
+            exp=exp, live=False, result=exp.result or exp.state or "", downstream=down, agent_next_step=agent_next,
+        )
         if exp.result == "刷新最佳":
             action = (
                 f"本次实验判定为刷新最佳，已更新 goal.top 为 EXP-{exp.serial}"
@@ -3453,14 +3495,17 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             )
         else:
             action = f"本次实验判定为「{exp.result or exp.state}」，未更新当时 goal.top；后续动作待协调者派发。"
-        evidence_text = (
-            f"知识库条目 {k_code}（{lesson_type}）"
-            if entry is not None
-            else (
+        if entry is not None:
+            evidence_text = (
+                f"知识库条目 {k_code}（{lesson_type}）"
+                if not know_polluted else
+                f"知识库条目 {k_code}（{lesson_type}）；原内容为执行者 Agent 回报失败信息，本报告不将其作为实验经验，已按实验结果摘要重述"
+            )
+        else:
+            evidence_text = (
                 "未记录知识库条目；本次为单次实验"
                 + ("，有来源方案对照" if has_baseline(exp.prev) else "，此前无实测基线")
             )
-        )
         kb_line = (
             f"知识库条目：{k_code} · {lesson_type} · 来源 EXP-{exp.serial}"
             if entry is not None
@@ -3477,10 +3522,54 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
                 ["写入时间", written_at],
                 ["约束限制", goal.guide or "无"],
             ]},
-            {"type": "p", "text": "协调者后续动作：" + action},
-            {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]
+        if know_polluted:
+            summary_blocks.append({
+                "type": "p",
+                "text": "说明：该实验的历史知识库条目原内容为「执行者 Agent 回报失败」调用错误；本报告不把它当作实验经验，已按实验结果摘要重述。错误信息仅保留在实验日志 / Agent 运行记录中。",
+                "muted": True,
+            })
+        summary_blocks.append({"type": "kv", "title": "决策与下一步", "rows": [
+            ["是否采纳 / 更新最佳", decision["adopt"]],
+            ["下一步行动", "；".join(decision["next_actions"])],
+            ["需复验事项", "；".join(decision["verify"])],
+            ["后续实验", "；".join(decision["items"])],
+        ]})
+        summary_blocks.append({"type": "p", "text": "协调者后续动作：" + action})
+        summary_blocks.append({"type": "downstream", "items": [
+            {"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"}
+            for e in down[:8]
+        ], "total": len(down)})
+        conclusion_credibility = insight._credibility_label(repeat_total(goal), exp.result or "", exp.metrics is not None)
+        if know_polluted:
+            conclusion_credibility += "；历史知识库条目原为 Agent 回报错误，已按结果摘要重述"
+        if entry is not None and not know_polluted and credibility and credibility != "—（未记录）":
+            conclusion_credibility = credibility
+        conclusion_next = agent_next or "；".join(decision["next_actions"])
+        conclusion_adopt = decision["adopt"]
+        conclusion_next_actions = decision["next_actions"]
     sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
+    result_label = exp.result or exp.state or ""
+    metrics_text = fmt_metrics(goal, exp.metrics) if exp.metrics else ("实验运行中，尚无最终指标" if live else "未产生有效指标")
+    if live:
+        best_text = "—（运行中）"
+    elif exp.result == "刷新最佳":
+        best_text = f"已更新当前最佳为 EXP-{exp.serial}"
+    else:
+        best_text = "未更新当前最佳"
+    metrics_improved = None
+    if not live and exp.metrics:
+        try:
+            _, metrics_improved = _comparison_observation(goal, exp, parent_vals)
+        except Exception:  # noqa: BLE001
+            metrics_improved = None
+    conclusion = insight.quick_summary(
+        live=live, result=result_label, direction_label=direction_label,
+        metrics_text=metrics_text, best_text=best_text, credibility=conclusion_credibility,
+        next_step=conclusion_next, metrics_improved=metrics_improved,
+    )
+    conclusion["adopt"] = conclusion_adopt
+    conclusion["next_actions"] = conclusion_next_actions
     duration = _fmt_remote_duration(exp.remote_started_at, utcnow() if live else (exp.remote_finished_at or exp.finished_at))
     return {
         "mode": "real",
@@ -3516,6 +3605,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             "test_metrics": exp.test_metrics,
         },
         "sections": sections,
+        "conclusion": conclusion,
     }
 
 
@@ -3654,7 +3744,6 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     sections = []
     sections.append({"key": "background", "title": "一、实验背景与动机", "author": "coordinator", "blocks": [
         {"type": "p", "text": bg},
-        {"type": "p", "text": f"立项摘要：连续 {stag} 次未刷新最佳；最近 {len(recent)} 次完成分布见上。协调者据此将本次任务限定在「{IDEAS[a][exp.kind]}」单一方向，避免多变量同时变化导致结论不可归因。", "muted": True},
     ]})
     extra_refs = len([r for r in refs if not r["is_parent"]])
     sections.append({"key": "references", "title": "二、借鉴的已有成果", "author": "coordinator", "blocks": [
@@ -3669,6 +3758,17 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     ] + ([{"type": "p", "text": "目标要求：" + desc(goal)}] if (goal.conditions or getattr(goal, "condition_texts", None)) else [])})
     sim_param_kv = {"type": "kv", "title": "关键超参数", "rows": [[k, str(v)] for k, v in params.items()]}
     changes = experiment_trace.actual_changes(db, exp)
+    hyp_sim = next((sec for sec in sections if sec.get("key") == "hypothesis"), None)
+    if hyp_sim is not None:
+        sim_design = insight.design_and_credibility(
+            exp=exp, names=names, repeats=repeat_total(goal), parent_label=parent_label,
+            parent_vals_text=fmt_metrics(goal, parent_vals), warm_flag=warm(goal, exp, by_serial),
+            direction_label=IDEAS[a][exp.kind], seed=str(42 + exp.serial % 500), live=live,
+            executed_ok=True if live else exp.metrics is not None, changes=changes, goal_guide=goal.guide or "",
+        )
+        hyp_sim["blocks"].append({"type": "kv", "title": sim_design["title"], "rows": sim_design["rows"]})
+        if sim_design["items"]:
+            hyp_sim["blocks"].append({"type": "list", "items": sim_design["items"]})
     if changes.get("available"):
         plan_blocks = _actual_plan_blocks(changes, where="本地", sl=sl)
     elif exp.workspace_note:
@@ -3690,8 +3790,8 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         plan_blocks.append({"type": "p", "text": f"实验工作目录：{exp.workspace}（平台创建；训练工程目录仅作只读参考）"})
     sections.append({"key": "plan", "title": "四、实验方案与具体改动", "author": "executor", "blocks": plan_blocks})
     sections.append({"key": "run", "title": "五、实验运行信息", "author": "executor", "blocks": [
-        {"type": "kv", "rows": run["rows"]},
-        {"type": "table", "title": "数据划分与本次配比", "headers": ["用途", "规模", "占比", "说明"], "rows": data_table(goal)},
+        {"type": "kv", "rows": run["rows"], "collapsible": True, "collapse_note": "运行参数明细"},
+        {"type": "table", "title": "数据划分与本次配比", "headers": ["用途", "规模", "占比", "说明"], "rows": data_table(goal), "collapsible": True},
         {"type": "p", "text": "数据配方：" + data_recipe(goal, exp), "muted": True},
         {"type": "table", "title": f"训练数据 · D{exp.dataset.get('ver', 1)} 快照", "headers": ["名称 / 类别", "来源", "目录", "权重", "采样占比"], "rows": [[f"{r[0]} / {r[1]}", ["本地", "Agent 生成", "公网"][int(r[4])], r[2], r[3], ratio(exp.dataset.get("rows", []), r)] for r in exp.dataset.get("rows", [])]},
         {"type": "code", "title": "复现命令", "text": cmd},
@@ -3726,15 +3826,30 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             + ("训练曲线后段趋于平稳，验证指标未出现发散，说明该改动在当前数据版本上有效，但仍需在后续实验中独立复验。" if exp.result == "刷新最佳" else f"该结果提示当前配置下单独调整「{IDEAS[a][exp.kind]}」的收益有限，后续应控制改动强度或与其他已验证方向组合验证。")
         )
         result_blocks.append({"type": "p", "text": "观察与讨论：" + obs})
-        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs})
+        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs, "collapsible": True})
         result_blocks.append({"type": "domain", "domain": a, "has_metrics": True})
     if live:
-        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs})
+        result_blocks.append({"type": "log", "title": "训练日志摘录（模拟）", "lines": logs, "collapsible": True})
         if a == 1:
             result_blocks.append({"type": "domain", "domain": a, "has_metrics": False})
     if not live and exp.metrics is None and a == 1:
         result_blocks.append({"type": "domain", "domain": a, "has_metrics": False})
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
+    result_sim = next((sec for sec in sections if sec.get("key") == "result"), None)
+    if result_sim is not None:
+        sim_checkpoint = insight.checkpoint_info(db, exp)
+        sim_tests = "、".join(
+            f"{test_parts(t)[0] or '未命名'}（{test_kind_label(test_kind(t))}）"
+            for t in (exp.tests or goal.tests or [])
+        ) or "未登记"
+        result_sim["blocks"].append({"type": "kv", "title": "产物与评估", "rows": [
+            ["评估测试集", sim_tests],
+            ["结果指标", fmt_metrics(goal, exp.metrics) if exp.metrics else ("实验运行中" if live else "未产生有效指标")],
+            *sim_checkpoint["rows"],
+        ]})
+        if not live and exp.metrics is None:
+            fail_info = insight.classify_failure(exp, stage_hint="训练中" if exp.serial % 3 == 0 else "数据加载 / 初始化")
+            result_sim["blocks"].append({"type": "kv", "title": fail_info["title"], "rows": fail_info["rows"]})
     if live:
         verdict = "实验尚在执行中。协调者将在收到执行者 Agent 的完整回报后复核指标、更新最佳方案并沉淀经验。"
         summary_blocks = [
@@ -3774,6 +3889,33 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]
     sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
+    sim_down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
+    sim_decision = insight.decision_and_next(
+        exp=exp, live=live, result=exp.result or exp.state or "", downstream=sim_down,
+        agent_next_step="",
+    )
+    summary_sec = next((sec for sec in sections if sec.get("key") == "summary"), None)
+    if summary_sec is not None:
+        summary_sec["blocks"].append({"type": "kv", "title": "决策与下一步", "rows": [
+            ["是否采纳 / 更新最佳", sim_decision["adopt"]],
+            ["下一步行动", "；".join(sim_decision["next_actions"])],
+            ["需复验事项", "；".join(sim_decision["verify"])],
+            ["后续实验", "；".join(sim_decision["items"])],
+        ]})
+    sim_metrics_text = fmt_metrics(goal, exp.metrics) if exp.metrics else ("实验运行中，尚无最终指标" if live else "未产生有效指标")
+    sim_best_text = (
+        "—（运行中）" if live else
+        f"已更新当前最佳为 EXP-{exp.serial}" if exp.result == "刷新最佳" else "未更新当前最佳"
+    )
+    sim_next = "；".join(sim_decision["next_actions"])
+    sim_conclusion = insight.quick_summary(
+        live=live, result=exp.result or exp.state or "", direction_label=IDEAS[a][exp.kind],
+        metrics_text=sim_metrics_text, best_text=sim_best_text,
+        credibility=("进行中（实验未结束）" if live else "中（单次实验，待复验；模拟模板）"),
+        next_step=sim_next,
+    )
+    sim_conclusion["adopt"] = sim_decision["adopt"]
+    sim_conclusion["next_actions"] = sim_decision["next_actions"]
     return {
         "mode": "sim",
         "experiment": {
@@ -3803,6 +3945,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             "test_metrics": exp.test_metrics,
         },
         "sections": sections,
+        "conclusion": sim_conclusion,
     }
 
 

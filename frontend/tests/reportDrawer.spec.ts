@@ -280,3 +280,88 @@ describe('ReportDrawer 章节 Markdown 与右侧目录', () => {
     }
   })
 })
+
+describe('ReportDrawer 结论速览与明细折叠', () => {
+  function rich() {
+    const base: any = reportData()
+    base.conclusion = {
+      title: '结论速览',
+      one_line: '方向「参数调整」本次结果：刷新最佳；关键指标 准确率 % 93.80%。',
+      cards: [
+        ['判定', '刷新最佳'],
+        ['假设是否被支持', '假设被支持（刷新当前最佳）'],
+        ['关键指标 vs 来源', '准确率 % 93.80% / F1 % 92.90%'],
+        ['是否进入当前最佳', '已更新当前最佳为 EXP-12'],
+        ['可信度 / 是否需复验', '中（单次实验，待复验）'],
+        ['下一步建议', '将当前最佳基线上移到 EXP-12'],
+      ],
+      adopt: '已采纳：已更新当前最佳（top），后续派发以本实验为父本',
+    }
+    base.sections = [
+      {
+        key: 'run', title: '五、实验运行信息', author: 'executor',
+        blocks: [
+          { type: 'kv', rows: [['执行命令', 'python train.py']], collapsible: true, collapse_note: '运行参数明细' },
+          { type: 'table', title: '测试集（实际登记）', headers: ['测试集', '类型'], rows: [['A', '准确率']], collapsible: true },
+          { type: 'p', text: '普通段落' },
+        ],
+      },
+      {
+        key: 'result', title: '六、执行过程与实际效果', author: 'executor',
+        blocks: [
+          { type: 'log', title: '远端训练日志', lines: ['epoch 1', 'epoch 2'], collapsible: true },
+          { type: 'kv', title: '产物与评估', rows: [['采用的 checkpoint', '/data/w/best.pt']] },
+        ],
+      },
+      {
+        key: 'summary', title: '七、复核结论与经验沉淀', author: 'verifier',
+        blocks: [
+          { type: 'p', text: '复核判定：刷新最佳' },
+          { type: 'agent_report', title: '执行者 Agent 回报（模型生成）', model: 'orbit-demo', latency_ms: 1200, created_at: '2026-12-25 08:00:00', text: '模型回报正文。', lesson: '经验条目', next_step: '建议复验' },
+        ],
+      },
+    ]
+    return base
+  }
+
+  it('顶部渲染结论速览卡：一句话、六张结论卡与采纳结论', async () => {
+    vi.mocked(api.get).mockResolvedValue(rich() as any)
+    const wrapper = mount(ReportDrawer, {
+      props: { modelValue: true, experimentId: 5 },
+      global: { stubs: { teleport: true, ElDialog: ElDialogStub, ExperimentOpsDialog: OpsStub, ExperimentAgentDialog: AgentStub } },
+    })
+    await flushPromises()
+    const card = wrapper.find('[data-testid="report-conclusion"]')
+    expect(card.exists()).toBe(true)
+    expect(card.find('h3').text()).toBe('结论速览')
+    expect(wrapper.find('[data-testid="report-conclusion-line"]').text()).toContain('刷新最佳')
+    const cards = wrapper.findAll('.report-conclusion-card')
+    expect(cards).toHaveLength(6)
+    expect(cards[0].text()).toContain('判定')
+    expect(cards[0].text()).toContain('刷新最佳')
+    expect(wrapper.find('[data-testid="report-conclusion-adopt"]').text()).toContain('已采纳')
+    wrapper.unmount()
+  })
+
+  it('可折叠明细块使用 details/summary，不折叠的 kv 保持常显', async () => {
+    vi.mocked(api.get).mockResolvedValue(rich() as any)
+    const wrapper = mount(ReportDrawer, {
+      props: { modelValue: true, experimentId: 5 },
+      global: { stubs: { teleport: true, ElDialog: ElDialogStub, ExperimentOpsDialog: OpsStub, ExperimentAgentDialog: AgentStub } },
+    })
+    await flushPromises()
+    const details = wrapper.findAll('details.report-detail')
+    expect(details).toHaveLength(3)
+    expect(details[0].find('summary').text()).toContain('运行参数明细（1 项）')
+    expect(details[1].find('summary').text()).toContain('测试集（实际登记）（1 行）')
+    expect(details[2].find('summary').text()).toContain('远端训练日志（2 行）')
+    // 产物与评估 kv 不可折叠，标题可见
+    const artifact = wrapper.findAll('h4').find((h) => h.text() === '产物与评估')
+    expect(artifact).toBeTruthy()
+    // agent 回报并入第七章并显示标题
+    const agentBlock = wrapper.find('[data-testid="agent-report-block"]')
+    expect(agentBlock.exists()).toBe(true)
+    expect(agentBlock.find('h4').text()).toBe('执行者 Agent 回报（模型生成）')
+    wrapper.unmount()
+  })
+})

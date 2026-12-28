@@ -47,27 +47,30 @@ def build_report_payload(db: Session, goal: Goal, exp: Experiment) -> dict:
     agent_report = agent_svc.latest_experiment_report(db, goal.id, exp.serial)
     report["agent_report"] = agent_report
     if agent_report:
-        # 追加到报告末尾，由报告抽屉按普通 section 渲染（模型生成内容，与确定性模拟章节区分）
         if not isinstance(report.get("sections"), list):
             report["sections"] = []
-        report["sections"].append(
-            {
-                "key": "agent-report",
-                "title": "执行者 Agent 回报（模型生成）",
-                "author": "executor",
-                "blocks": [
-                    {
-                        "type": "agent_report",
-                        "text": agent_report["report"],
-                        "lesson": agent_report["lesson"],
-                        "next_step": agent_report["next_step"],
-                        "model": agent_report["model"],
-                        "latency_ms": agent_report["latency_ms"],
-                        "created_at": agent_report["created_at"],
-                    }
-                ],
-            }
-        )
+        sections = report["sections"]
+        summary = next((sec for sec in sections if isinstance(sec, dict) and sec.get("key") == "summary"), None)
+        block = {
+            "type": "agent_report",
+            "title": "执行者 Agent 回报（模型生成）",
+            "text": agent_report["report"],
+            "lesson": agent_report["lesson"],
+            "next_step": agent_report["next_step"],
+            "model": agent_report["model"],
+            "latency_ms": agent_report["latency_ms"],
+            "created_at": agent_report["created_at"],
+        }
+        if summary is not None:
+            # 合并进第七章（复核结论与经验沉淀），不再单列额外章节避免重复叙述
+            blocks = summary.setdefault("blocks", [])
+            if isinstance(blocks, list):
+                blocks.append(block)
+        else:
+            sections.append({
+                "key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier",
+                "blocks": [block],
+            })
     return report
 
 
@@ -459,7 +462,8 @@ def _render_agent_report(block: dict) -> str:
     latency = block.get("latency_ms")
     latency_text = f"{latency} ms" if latency is not None else "—"
     created_at = _text(block.get("created_at")).strip() or "—"
-    lines = [f"模型 {model} · {latency_text} · {created_at}", ""]
+    title = _text(block.get("title")).strip()
+    lines = ([f"### {title}", ""] if title else []) + [f"模型 {model} · {latency_text} · {created_at}", ""]
     body = _text(block.get("text")).strip()
     if body:
         lines.extend([body, ""])
@@ -648,6 +652,32 @@ def _render_section(sec: dict, defs: list[dict]) -> str:
     return f"{heading}\n\n" + "\n\n".join(rendered_blocks)
 
 
+def _render_conclusion(report: dict) -> str:
+    """顶部结论速览：Markdown 导出与网页报告保持同一份结论卡内容。"""
+    conclusion = report.get("conclusion")
+    if not isinstance(conclusion, dict):
+        return ""
+    title = _text(conclusion.get("title")).strip() or "结论速览"
+    parts = [f"## {title}"]
+    one_line = _text(conclusion.get("one_line")).strip()
+    if one_line:
+        parts.append(f"> {one_line}")
+    cards = conclusion.get("cards") if isinstance(conclusion.get("cards"), list) else []
+    rows = []
+    for item in cards:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            rows.append([_text(item[0]).strip(), _text(item[1]).strip()])
+        elif isinstance(item, dict):
+            rows.append([_text(item.get("label")).strip(), _text(item.get("value")).strip()])
+    adopt = _text(conclusion.get("adopt")).strip()
+    if adopt:
+        rows.append(["采纳结论", adopt])
+    table = _md_table(["项目", "结论"], rows)
+    if table:
+        parts.append(table)
+    return "\n\n".join(parts)
+
+
 def render_report_markdown(report: dict) -> str:
     """把实验报告 DTO 渲染为 Markdown 文档。"""
     header = report.get("header") if isinstance(report.get("header"), dict) else {}
@@ -665,6 +695,9 @@ def render_report_markdown(report: dict) -> str:
     chunks.append(_render_header(report, is_real, is_sim))
     if header.get("unstarted"):
         chunks.append(f"> {UNSTARTED_NOTE}")
+    conclusion_md = _render_conclusion(report)
+    if conclusion_md:
+        chunks.append(conclusion_md)
     for renderer in (_render_key_metrics, _render_conditions, _render_test_metrics):
         chunk = renderer(report, defs)
         if chunk:
