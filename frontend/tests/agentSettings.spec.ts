@@ -343,6 +343,35 @@ describe('AgentSettings 多平台多模型（模型管理 / 模型用途 / 多�
     expect((wrapper.find('[data-testid="opt-role-model-coordinator"]').element as HTMLSelectElement).value).toBe('')
   })
 
+  it('「沿用默认模型」选项补充显示当前默认模型的平台与模型名，并在默认模型变更时同步', async () => {
+    const wrapper = await mountMulti()
+    await wrapper.find('[data-testid="settings-tab-purposes"]').trigger('click')
+    await flushPromises()
+    const compactKeep = wrapper.find('[data-testid="purpose-compact-keep-default"]')
+    expect(compactKeep.text()).toBe('沿用默认模型（默认：平台 A · model-a-1）')
+    // 切换默认模型后，文案同步更新
+    await wrapper.find('[data-testid="purpose-default-model"]').setValue('mdl_b1')
+    expect(compactKeep.text()).toBe('沿用默认模型（默认：平台 B · model-b-1）')
+    // 路由页签的 7 个场景下拉框都带默认模型提示
+    await wrapper.find('[data-testid="settings-tab-routing"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="opt-routing-mode"]').setValue('by_role')
+    const roleSelects = wrapper.find('[data-testid="routing-roles"]').findAll('select')
+    expect(roleSelects).toHaveLength(7)
+    for (const sel of roleSelects) {
+      expect(sel.findAll('option')[0].text()).toBe('沿用默认模型（默认：平台 B · model-b-1）')
+    }
+  })
+
+  it('未配置任何默认模型时，「沿用默认模型」选项明确提示默认未配置', async () => {
+    const wrapper = await mountReady(state({ configured: false, base_url: '', model: '', has_api_key: false, providers: undefined, purposes: undefined }))
+    await wrapper.find('[data-testid="settings-tab-routing"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="opt-routing-mode"]').setValue('by_role')
+    const firstRole = wrapper.find('[data-testid="opt-role-model-coordinator"]')
+    expect(firstRole.findAll('option')[0].text()).toBe('沿用默认模型（默认未配置）')
+  })
+
   it('按平台模型测试连接：使用已保存平台 ID / 自定义新平台参数分别发起 POST /me/agent-config/test', async () => {
     const wrapper = await mountMulti()
     vi.mocked(api.post).mockResolvedValueOnce({ ok: true, latency_ms: 23, model: 'model-b-1', reply: 'OK', error: '' } as any)
