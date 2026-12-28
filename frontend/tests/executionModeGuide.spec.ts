@@ -140,7 +140,7 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
     await nextTick()
   })
 
-  it('平台托管卡片展示执行者列并标注不参与/未激活，执行者模式卡片执行者保持激活', async () => {
+  it('平台托管卡片执行者列正常激活并标注仅准备阶段，执行者模式卡片执行者全程在线', async () => {
     const wrapper = mountGuide('platform')
     const dialog = await openGuide(wrapper)
     const pCard = dialog.querySelector('[data-testid="execution-mode-card-platform"]') as HTMLElement
@@ -152,39 +152,59 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
     expect(pActors.map((a) => a.dataset.actor)).toEqual(['协调者', '平台', '执行者', '远端训练'])
     expect(eActors.map((a) => a.dataset.actor)).toEqual(['协调者', '平台', '执行者', '远端训练'])
 
-    // 平台托管：执行者列灰显/不参与，并有未唤醒说明块
+    // 平台托管：执行者列正常激活（仅准备阶段，is-prep），生命线正常，无任何未激活/不参与标注
     const pExecutorActor = pActors.find((a) => a.dataset.actor === '执行者')!
-    expect(pExecutorActor.classList.contains('is-inactive')).toBe(true)
+    expect(pExecutorActor.classList.contains('is-prep')).toBe(true)
+    expect(pExecutorActor.classList.contains('is-inactive')).toBe(false)
     expect(pExecutorActor.classList.contains('is-agent')).toBe(false)
-    expect(pExecutorActor.textContent).toContain('执行者（不参与）')
-    const inactiveNote = pCard.querySelector('[data-testid="platform-executor-inactive"]') as HTMLElement
-    expect(inactiveNote).not.toBeNull()
-    expect(inactiveNote.textContent).toContain('不参与')
-    expect(pCard.querySelectorAll('.seq-lifeline.is-inactive').length).toBe(1)
-    // 平台托管时间线不含执行者发起/接收的动作
-    for (const label of Array.from(pCard.querySelectorAll('.seq-arrow-label'))) {
-      expect(label.textContent || '').not.toContain('执行者')
-    }
-    for (const self of Array.from(pCard.querySelectorAll('.seq-self'))) {
-      expect(self.textContent || '').not.toContain('执行者')
-    }
-    expect(pCard.textContent).toContain('执行者不介入')
-    expect(pCard.textContent).toContain('执行者不接管')
-    expect(pCard.querySelector('[data-testid="platform-mode-desc"]')!.textContent).toContain('执行者不介入')
+    expect(pExecutorActor.textContent).toContain('执行者')
+    expect(pExecutorActor.textContent).toContain('仅准备阶段')
+    const prepNote = pCard.querySelector('[data-testid="platform-executor-prep-note"]') as HTMLElement
+    expect(prepNote).not.toBeNull()
+    expect(prepNote.textContent).toContain('提交训练后会话结束')
+    expect(pCard.querySelector('[data-testid="platform-executor-inactive"]')).toBeNull()
+    expect(pCard.querySelectorAll('.seq-lifeline.is-inactive').length).toBe(0)
+    expect(pCard.querySelectorAll('.seq-lifeline').length).toBe(4)
+    // 平台托管时间线包含执行者准备阶段与提交训练动作
+    const pLabels = Array.from(pCard.querySelectorAll('.seq-arrow-label')).map((el) => el.textContent || '')
+    expect(pLabels.some((t) => t.includes('准备阶段') && t.includes('提交训练'))).toBe(true)
+    expect(pLabels.some((t) => t.includes('提交训练') && t.includes('执行者会话结束'))).toBe(true)
+    // 不出现「不参与」的错误说法
+    expect(pCard.textContent).not.toContain('不参与')
+    expect(pCard.textContent).not.toContain('未唤醒')
+    expect(pCard.textContent).not.toContain('执行者不介入')
+    expect(pCard.textContent).not.toContain('执行者不接管')
+    expect(pCard.textContent).toContain('执行者仅负责准备阶段提交训练')
+    expect(pCard.textContent).toContain('训练/评估阶段无执行者会话')
+    expect(pCard.querySelector('[data-testid="platform-mode-desc"]')!.textContent).toContain('准备阶段')
 
-    // 执行者模式：执行者列激活（紫色），无未激活标注
+    // 执行者模式：执行者列激活（紫色，全程在线），无仅准备阶段标注
     const eExecutorActor = eActors.find((a) => a.dataset.actor === '执行者')!
     expect(eExecutorActor.classList.contains('is-agent')).toBe(true)
+    expect(eExecutorActor.classList.contains('is-prep')).toBe(false)
     expect(eExecutorActor.classList.contains('is-inactive')).toBe(false)
+    expect(eExecutorActor.textContent).not.toContain('仅准备阶段')
     expect(eExecutorActor.textContent).not.toContain('不参与')
     expect(eCard.querySelector('[data-testid="platform-executor-inactive"]')).toBeNull()
     expect(eCard.querySelectorAll('.seq-lifeline.is-inactive').length).toBe(0)
+    expect(eCard.textContent).toContain('执行者会话全程保持在线')
     expect(eCard.textContent).toContain('执行者 Agent 接管')
+
+    // 图例不再出现「不参与 / 未激活」文案
+    const legend = dialog.querySelector('.exec-legend') as HTMLElement
+    expect(legend.textContent).not.toContain('不参与')
+    expect(legend.textContent).not.toContain('未激活')
+    expect(legend.textContent).toContain('执行者仅准备阶段')
+    expect(legend.textContent).toContain('执行者全程在线')
 
     // 底部选择建议补充核心差异说明
     const advice = dialog.querySelector('[data-testid="execution-mode-guide-advice"]') as HTMLElement
     expect(advice.textContent).toContain('核心差异')
-    expect(advice.textContent).toContain('没有执行者角色参与')
+    expect(advice.textContent).toContain('两种模式下执行者都参与准备阶段')
+    expect(advice.textContent).toContain('提交训练后会话结束')
+    expect(advice.textContent).toContain('全程在线')
+    expect(advice.textContent).not.toContain('没有执行者角色参与')
+    expect(advice.textContent).not.toContain('执行者不参与')
     ;(dialog.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
     await nextTick()
   })

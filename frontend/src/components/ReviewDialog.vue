@@ -44,7 +44,7 @@
       <div v-if="error" class="failure-box" role="alert">{{ error }}</div>
       <div v-if="loading && !data" class="empty">加载变更中…</div>
 
-      <div v-else-if="data" class="review-work" :class="{ 'is-loading': loading }">
+      <div v-else-if="data" ref="workEl" class="review-work" :class="{ 'is-loading': loading }" :style="{ '--files-width': filesWidth + 'px' }">
         <div class="review-files" data-testid="review-files">
           <div v-if="data.files.length" class="file-tree" role="tree" aria-label="变更文件树">
             <template v-for="node in visibleTreeNodes" :key="node.key">
@@ -89,6 +89,23 @@
           </div>
           <div v-if="!data.files.length" class="empty"><small>没有匹配的变更文件</small></div>
         </div>
+
+        <div
+          class="review-files-resizer"
+          :class="{ dragging: draggingFiles }"
+          data-testid="review-files-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整文件树宽度"
+          :aria-valuenow="filesWidth"
+          :aria-valuemin="MIN_FILES_WIDTH"
+          :aria-valuemax="maxFilesWidth"
+          tabindex="0"
+          title="拖动调整文件树宽度，双击恢复默认"
+          @pointerdown="onResizerPointerDown"
+          @keydown="onResizerKeydown"
+          @dblclick="resetFilesWidth"
+        ></div>
 
         <div v-if="data.selected" class="review-content" data-testid="review-content">
           <div class="review-file-sticky" data-testid="review-file-sticky">
@@ -148,7 +165,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { ReviewData } from '../api/types'
 import { errText } from '../utils/format'
@@ -424,6 +441,105 @@ function closeMore(e: MouseEvent) {
   const d = (e.currentTarget as HTMLElement | null)?.closest('details') as HTMLDetailsElement | null
   if (d) d.open = false
 }
+
+/* ---------- 左侧文件树宽度拖拽 ---------- */
+
+const DEFAULT_FILES_WIDTH = 300
+const MIN_FILES_WIDTH = 170
+const MIN_CONTENT_WIDTH = 320
+const MAX_FILES_RATIO = 0.55
+const RESIZER_STEP = 16
+const RESIZER_STEP_FAST = 48
+
+const filesWidth = ref(DEFAULT_FILES_WIDTH)
+const draggingFiles = ref(false)
+const workEl = ref<HTMLElement | null>(null)
+/** 最近一次测得的 .review-work 可用宽度（0 表示尚未测量，退化为 window.innerWidth） */
+const layoutWidth = ref(0)
+let dragStartX = 0
+let dragStartWidth = DEFAULT_FILES_WIDTH
+
+const effectiveLayoutWidth = computed(() => layoutWidth.value > 0 ? layoutWidth.value : (typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1200))
+const maxFilesWidth = computed(() => Math.max(
+  MIN_FILES_WIDTH,
+  Math.min(Math.floor(effectiveLayoutWidth.value * MAX_FILES_RATIO), effectiveLayoutWidth.value - MIN_CONTENT_WIDTH),
+))
+
+function measureLayout() {
+  const w = workEl.value?.getBoundingClientRect().width || 0
+  layoutWidth.value = w
+}
+function clampFilesWidth(v: number): number {
+  return Math.min(maxFilesWidth.value, Math.max(MIN_FILES_WIDTH, Math.round(v)))
+}
+function applyFilesWidth(v: number) {
+  filesWidth.value = clampFilesWidth(v)
+}
+function resetFilesWidth() {
+  applyFilesWidth(DEFAULT_FILES_WIDTH)
+}
+
+function onResizerPointerMove(e: PointerEvent) {
+  if (!draggingFiles.value) return
+  applyFilesWidth(dragStartWidth + (e.clientX - dragStartX))
+}
+function stopResizeDrag() {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onResizerPointerMove)
+    window.removeEventListener('pointerup', onResizerPointerUp)
+    window.removeEventListener('pointercancel', onResizerPointerUp)
+  }
+  if (typeof document !== 'undefined') document.body.classList.remove('review-resizing')
+  draggingFiles.value = false
+}
+function onResizerPointerUp() {
+  stopResizeDrag()
+}
+function onResizerPointerDown(e: PointerEvent) {
+  if (e.button !== undefined && e.button !== 0) return
+  measureLayout()
+  e.preventDefault()
+  draggingFiles.value = true
+  dragStartX = e.clientX
+  dragStartWidth = filesWidth.value
+  if (typeof document !== 'undefined') document.body.classList.add('review-resizing')
+  window.addEventListener('pointermove', onResizerPointerMove)
+  window.addEventListener('pointerup', onResizerPointerUp)
+  window.addEventListener('pointercancel', onResizerPointerUp)
+  try {
+    ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+  } catch { /* 忽略不支持 pointer capture 的环境 */ }
+}
+function onResizerKeydown(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  e.preventDefault()
+  measureLayout()
+  const step = e.shiftKey ? RESIZER_STEP_FAST : RESIZER_STEP
+  applyFilesWidth(filesWidth.value + (e.key === 'ArrowRight' ? step : -step))
+}
+function onWindowResize() {
+  measureLayout()
+  applyFilesWidth(filesWidth.value)
+}
+
+watch(
+  () => [props.modelValue, data.value],
+  ([open, d]) => {
+    if (!open) {
+      stopResizeDrag()
+      return
+    }
+    if (d) nextTick(() => { measureLayout(); applyFilesWidth(filesWidth.value) })
+  },
+)
+onMounted(() => {
+  window.addEventListener('resize', onWindowResize)
+  if (props.modelValue) nextTick(() => { measureLayout(); applyFilesWidth(filesWidth.value) })
+})
+onBeforeUnmount(() => {
+  stopResizeDrag()
+  window.removeEventListener('resize', onWindowResize)
+})
 
 function close() {
   emit('update:modelValue', false)
