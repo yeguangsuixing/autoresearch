@@ -3,6 +3,7 @@
     <div class="between">
       <h2 style="margin: 0">
         ◈ Orbit　/　{{ draft.kind === 'modify' ? `修改项目 · ${draft.values[0] || '项目'}` : '新建项目 · 筹备对话' }}
+        <span v-if="contractFixDraft" class="tag run" data-testid="chat-contract-fix-badge">契约修复</span>
       </h2>
       <div class="row">
         <button
@@ -20,6 +21,9 @@
     </div>
 
     <p v-if="exportError" class="failure-box" role="alert" data-testid="chat-export-error" style="margin-top: 8px">{{ exportError }}</p>
+    <p v-if="contractFixDraft" class="profile-note" data-testid="chat-contract-fix-note" style="margin-top: 8px">
+      契约修复：本对话由项目页「让 Agent 自动修复契约」发起，Agent 会检查并修复参考工程的契约脚本，并调用 validate_training_contract 自检；修复通过后请在右侧点击「确认修改」把校验结果写回项目契约。
+    </p>
 
     <div v-if="isConfirmed" class="confirm-success-banner" role="status" data-testid="chat-confirmed-banner">
       <span>{{ draft.kind === 'modify' ? '项目已更新为新配置版本。' : '项目创建成功。' }}对话记录已保留，可继续查看。</span>
@@ -666,6 +670,9 @@
               <div v-if="draftContract" class="profile-note" data-testid="chat-contract-checked-at">
                 最近校验：{{ fmtDateTime(draftContract.checked_at) || '—' }}
               </div>
+              <div v-if="contractLegacy" class="profile-note" data-testid="chat-contract-legacy">
+                当前契约按旧版规则校验通过，建议重新校验或让 Agent 修复契约。
+              </div>
               <p v-if="draftContract?.error" class="failure-box" role="alert" data-testid="chat-contract-error-detail">{{ draftContract.error }}</p>
               <ul v-if="draftContract?.checks?.length" class="contract-checks" data-testid="chat-contract-checks">
                 <li
@@ -941,6 +948,7 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import EnvFormDialog from '../components/EnvFormDialog.vue'
 import { envOptionLabel, envSelectValue, parseEnvSelectValue } from '../utils/env'
 import { errText, fmtDateTime, ratioOf, testKind, testKindLabel } from '../utils/format'
+import { isLegacyContract } from '../utils/contract'
 import { localChatTime, messageCopyText, streamSegKey, toolArgsJson as segArgsJson, appendStreamDelta } from '../utils/chatHelpers'
 import { useFollowScroll } from '../composables/useFollowScroll'
 import { usePolling } from '../utils/usePolling'
@@ -1043,6 +1051,10 @@ const contractWarning = computed(() => {
   if (c?.ok) return ''
   return '训练契约尚未通过；可先校验，或让 Agent 生成脚本后自检。'
 })
+/** 契约修复草稿（由项目页「让 Agent 自动修复契约」创建）：标题与顶部提示「契约修复」 */
+const contractFixDraft = computed(() => Boolean(draft.value?.contract_fix))
+/** 旧版规则校验通过的历史契约：仅提示建议重新校验，不阻塞项目 */
+const contractLegacy = computed(() => !!draftHasEnv.value && !!draftContract.value?.ok && isLegacyContract(draftContract.value))
 const contractChecking = ref(false)
 const contractError = ref('')
 const loading = ref(true)
@@ -2276,6 +2288,9 @@ async function load() {
     if (draft.value?.generating && !sending.value) {
       // 刷新/重开页面时后台仍在生成：重新接入 SSE 流以继续显示实时进度
       void attachStream(draft.value.id)
+    } else if (draft.value?.status === 'draft' && draft.value?.contract_fix_pending && !sending.value) {
+      // 项目页「让 Agent 自动修复契约」创建/复用的草稿：自动按现有对话流发起首轮 Agent 回复
+      void startPendingInitialTurn(draft.value)
     }
   } catch (e) {
     error.value = errText(e)
@@ -2515,6 +2530,19 @@ async function submitTurn(
   // 本轮 user 气泡的附件缩略图（pendingUser 渲染）
   pendingUserAttachments.value = echoAttachments.slice()
   await runTurnStream(draftId, `/projects/chat-drafts/${draftId}/messages/stream`, payload, echo)
+}
+
+/**
+ * 契约修复 / 初始指令草稿：后端已在 draft.messages 中预置用户指令，打开草稿后按现有对话流自动发起首轮 Agent 回复。
+ * 后端首轮对话只消费一次该指令（消费后 contract_fix_pending=false），刷新不会重复触发。
+ */
+async function startPendingInitialTurn(d: any) {
+  if (!d || d.status !== 'draft' || !d.contract_fix_pending || d.generating || sending.value || pageLocked.value) return
+  const draftId = Number(d.id)
+  if (!Number.isFinite(draftId) || draftId <= 0) return
+  // 兜底：后端仅在首轮对话中消费一次初始指令；若 409/422（例如未配置个人模型），显示错误后刷新草稿
+  const res = await runTurnStream(draftId, `/projects/chat-drafts/${draftId}/messages/stream`, {}, '')
+  if (res.failed && res.errorMessage) ElMessage.error(res.errorMessage)
 }
 
 // 页面刷新后后台仍在生成：GET 重连流会从头重放事件并继续实时推送，直到 done

@@ -49,6 +49,13 @@ class RunCommandBody(BaseModel):
     command: str = ""
 
 
+class ModifyDraftBody(BaseModel):
+    # 让项目草稿 Agent 自动修复训练契约：按项目当前契约校验结果生成修复指令并预置到修改草稿
+    auto_fix_contract: bool = False
+    # 可选初始指令（非契约修复的通用入口）；与 auto_fix_contract 同时给出时作为补充说明拼在修复指令末尾
+    message: str = ""
+
+
 # ---------- projects & drafts ----------
 
 
@@ -75,8 +82,13 @@ def list_projects(scope: str = "all", user: User = Depends(get_current_user), db
 
 
 @router.post("/projects/{project_id}/modify-drafts")
-def create_modify_draft(project_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    proj_svc.get_owned_project(db, user, project_id)
+def create_modify_draft(
+    project_id: int, request: Request, body: ModifyDraftBody | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    project = proj_svc.get_owned_project(db, user, project_id)
+    auto_fix = bool(body and body.auto_fix_contract)
+    extra = str((body.message if body else "") or "").strip()
     # 同一项目已有未完成的修改草稿时直接复用，避免重复点击产生多条草稿
     existing = db.scalar(
         select(ConversationDraft)
@@ -89,8 +101,21 @@ def create_modify_draft(project_id: int, request: Request, user: User = Depends(
         .order_by(ConversationDraft.id.desc())
     )
     if existing is not None:
+        if (auto_fix or extra) and existing.status == "draft":
+            instruction = ""
+            if auto_fix:
+                instruction = contract_svc.contract_fix_instruction(getattr(project, "contract", None))
+                if extra:
+                    instruction += "\n\n补充说明：" + extra
+            elif extra:
+                instruction = extra
+            if instruction and not proj_svc.contract_fix_pending(existing, project):
+                # 复用未完成的修改草稿：追加一条新的初始指令（契约修复或消息），已有且尚未被 Agent 消费时不重复追加
+                existing.contract_fix_prompt = instruction if auto_fix else None
+                proj_svc.prepare_initial_message(db, user, project, existing, instruction)
+                db.commit()
         return _draft_response(db, user, existing, request.app.state.settings)
-    d = proj_svc.create_draft(db, user, "modify", project_id)
+    d = proj_svc.create_draft(db, user, "modify", project_id, auto_fix_contract=auto_fix, message=extra)
     db.commit()
     return _draft_response(db, user, d, request.app.state.settings)
 

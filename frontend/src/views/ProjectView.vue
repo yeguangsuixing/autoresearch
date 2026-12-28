@@ -485,6 +485,15 @@
             :disabled="contractChecking"
             @click="checkContract"
           >{{ contractChecking ? '校验中…' : '校验契约' }}</button>
+          <button
+            v-if="project.mine && project.env_id"
+            type="button"
+            class="small"
+            data-testid="project-contract-fix"
+            :disabled="contractFixBusy || contractChecking"
+            title="创建契约修复草稿，让项目修改 Agent 检查参考工程的 orbit_metrics.py 等契约脚本，并用 validate_training_contract 自检直至通过"
+            @click="fixContractWithAgent"
+          >{{ contractFixBusy ? '创建修复任务中…' : '让 Agent 自动修复契约' }}</button>
         </div>
       </div>
       <small class="muted">参考训练工程需提供 orbit_metrics.py、orbit_eval.py，训练入口按项目节奏（epoch 或 step）保存 checkpoint（如 epoch-XXXX.pt / step-XXXXXX.pt）并追加 checkpoints.jsonl；项目创建或修改完成前应通过校验。</small>
@@ -495,6 +504,9 @@
           <div v-if="projectContract.test_env_name"><span>测试环境</span><span>{{ projectContract.test_env_name }}</span></div>
           <div><span>最近校验</span><span data-testid="project-contract-checked-at">{{ fmtDateTime(projectContract.checked_at) || '—' }}</span></div>
         </div>
+        <p v-if="contractLegacy" class="muted" style="margin: 6px 0 0" data-testid="project-contract-legacy">
+          当前契约按旧版规则校验通过，尚未按最新规则（真实执行 orbit_metrics.py 并检查训练期进度字段）校验；建议重新校验或让 Agent 自动修复契约。
+        </p>
         <p v-if="projectContract.error" class="failure-box" role="alert" data-testid="project-contract-error-detail">{{ projectContract.error }}</p>
         <ul v-if="projectContract.checks.length" class="contract-checks">
           <li
@@ -993,6 +1005,7 @@ import type {
 import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
+import { isLegacyContract } from '../utils/contract'
 import { usePolling } from '../utils/usePolling'
 import { setPageTitle } from '../utils/pageTitle'
 
@@ -1031,6 +1044,7 @@ const testChecking = ref(false)
 const testCheck = ref<ProjectTestsCheck | null>(null)
 const testCheckError = ref('')
 const contractChecking = ref(false)
+const contractFixBusy = ref(false)
 const contractError = ref('')
 const runCommandDraft = ref('')
 const runCommandSaving = ref(false)
@@ -1044,6 +1058,11 @@ const contractStatusLabel = computed(() => {
   const c = projectContract.value
   if (!c) return '未校验'
   return c.ok ? '已通过' : '未通过'
+})
+/** 旧版规则校验通过的历史契约：仅提示建议重新校验，不阻塞既有项目启动实验（门禁语义不变） */
+const contractLegacy = computed(() => {
+  const c = projectContract.value
+  return !!c && !!c.ok && isLegacyContract(c)
 })
 const envs = ref<TrainingEnv[]>([])
 const selectedEnvId = ref('')
@@ -2157,6 +2176,20 @@ async function checkContract() {
     ElMessage.error(contractError.value)
   } finally {
     contractChecking.value = false
+  }
+}
+
+async function fixContractWithAgent() {
+  if (!project.value || contractFixBusy.value || contractChecking.value) return
+  contractFixBusy.value = true
+  try {
+    // 后端创建（或复用未完成的）修改草稿并预置契约修复指令；ChatView 打开后按现有对话流自动发起 Agent 回复
+    const d = await api.post(`/projects/${project.value.id}/modify-drafts`, { auto_fix_contract: true })
+    await router.push(`/chat/${d.id}`)
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    contractFixBusy.value = false
   }
 }
 

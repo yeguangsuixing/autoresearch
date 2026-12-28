@@ -11,7 +11,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
-import { api, listTrainingEnvs, validateDraftContract } from '../src/api/client'
+import { api, listTrainingEnvs, streamRequest, validateDraftContract } from '../src/api/client'
 import ChatView from '../src/views/ChatView.vue'
 
 const ElDialogStub = defineComponent({
@@ -44,6 +44,8 @@ function draftDto(overrides: Record<string, any> = {}): any {
     task_type: 'generic',
     context: null,
     contract: null,
+    status: 'draft',
+    generating: false,
     ...overrides,
   }
 }
@@ -62,7 +64,14 @@ function contract(ok: boolean): any {
 }
 
 async function mountChat(draft: any) {
-  vi.mocked(api.get).mockResolvedValue(JSON.parse(JSON.stringify(draft)))
+  const copy = JSON.parse(JSON.stringify(draft))
+  const pid = copy.kind === 'modify' ? Number(copy.project_id || 0) : 0
+  vi.mocked(api.get).mockImplementation((url: string) => {
+  // 修改草稿会顺带读取项目初始 Prompt 快照（/projects/{id}）
+  if (pid && url === `/projects/${pid}`) return Promise.resolve({ id: pid, brief: '' } as any)
+    if (url.startsWith('/projects/chat-drafts/')) return Promise.resolve(JSON.parse(JSON.stringify(copy)))
+    return Promise.reject(new Error('unexpected GET ' + url))
+  })
   vi.mocked(listTrainingEnvs).mockResolvedValue({ items: [] } as any)
   const wrapper = mount(ChatView, {
     global: {
@@ -115,5 +124,78 @@ describe('ChatView 训练契约卡片', () => {
     expect(wrapper.find('[data-testid="chat-contract-error-detail"]').text()).toContain('缺少文件')
     expect(wrapper.find('[data-testid="chat-contract-check"]').text()).toContain('未通过')
     expect(wrapper.find('[data-testid="chat-contract-warning"]').text()).toContain('尚未通过')
+  })
+
+  it('契约修复草稿：标题与顶部提示「契约修复」，待消费指令自动发起首轮对话流', async () => {
+    const fixPrompt = '请帮我修复本项目的训练契约（契约修复任务）。'
+    let finish!: () => void
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, onEvent: (ev: any) => void) => {
+      onEvent({ type: 'text', delta: '已检查 orbit_metrics.py' })
+      return new Promise<void>((resolve) => {
+        finish = () => {
+          onEvent({
+            type: 'done',
+            draft: draftDto({
+              id: 9, kind: 'modify', project_id: 3, values: ['契约项目', '任务', '环境', '数据', '指标', '约束'],
+              env_id: 1, env: null, ready: true, changed: true, contract_fix: true, contract_fix_pending: false,
+              contract: { ...contract(true), version: 2 },
+            }),
+          })
+          resolve()
+        }
+      })
+    }) as any)
+    const wrapper = await mountChat(draftDto({
+      id: 9, kind: 'modify', project_id: 3, values: ['契约项目', '任务', '环境', '数据', '指标', '约束'],
+      env_id: null, env: null, contract_fix: true, contract_fix_pending: true, contract_fix_prompt: fixPrompt,
+      messages: [{ role: 'user', content: fixPrompt, created_at: '2026-12-28 10:00:00' }],
+      ready: true, changed: false,
+    }))
+    expect(wrapper.find('[data-testid="chat-contract-fix-badge"]').text()).toBe('契约修复')
+    expect(wrapper.find('[data-testid="chat-contract-fix-note"]').text()).toContain('契约修复')
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(streamRequest).mock.calls[0][0]).toBe('/projects/chat-drafts/9/messages/stream')
+    expect(vi.mocked(streamRequest).mock.calls[0][1]).toEqual({})
+    // 生成中：流式输出显示，且不会重复触发
+    expect(wrapper.find('[data-testid="chat-streaming"]').exists()).toBe(true)
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    finish()
+    await flushPromises()
+    // 仅契约变化（changed=true）的修改草稿可提交；契约已通过最新规则校验，无旧版提示
+    const confirmBtn = wrapper.find('[data-testid="chat-confirm"]')
+    expect(confirmBtn.attributes('disabled')).toBeUndefined()
+    expect(confirmBtn.text()).toContain('确认修改')
+    expect(wrapper.find('[data-testid="chat-contract-legacy"]').exists()).toBe(false)
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('契约修复指令已被消费（contract_fix_pending=false）时不自动发起对话', async () => {
+    const wrapper = await mountChat(draftDto({
+      id: 10, kind: 'modify', project_id: 3, values: ['契约项目', '任务', '环境', '数据', '指标', '约束'],
+      env_id: null, env: null, contract_fix: true, contract_fix_pending: false,
+      messages: [{ role: 'user', content: '请帮我修复本项目的训练契约（契约修复任务）。' }],
+      ready: true, changed: true,
+    }))
+    expect(wrapper.find('[data-testid="chat-contract-fix-badge"]').text()).toBe('契约修复')
+    expect(streamRequest).not.toHaveBeenCalled()
+  })
+
+  it('普通修改草稿不显示契约修复提示', async () => {
+    const wrapper = await mountChat(draftDto({
+      id: 11, kind: 'modify', project_id: 3, values: ['契约项目', '任务', '环境', '数据', '指标', '约束'],
+      env_id: null, env: null, ready: true, changed: false,
+    }))
+    expect(wrapper.find('[data-testid="chat-contract-fix-badge"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-contract-fix-note"]').exists()).toBe(false)
+    expect(streamRequest).not.toHaveBeenCalled()
+    // 修改草稿无变更时提交按钮禁用；契约结果变化（changed=true）后由后端 changed 放行
+    expect(wrapper.find('[data-testid="chat-confirm"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('旧版规则校验通过的契约提示按旧版规则校验，最新版不提示', async () => {
+    const legacy = await mountChat(draftDto({ contract: contract(true) }))
+    expect(legacy.find('[data-testid="chat-contract-legacy"]').exists()).toBe(true)
+    const latest = await mountChat(draftDto({ contract: { ...contract(true), version: 2 } }))
+    expect(latest.find('[data-testid="chat-contract-legacy"]').exists()).toBe(false)
   })
 })

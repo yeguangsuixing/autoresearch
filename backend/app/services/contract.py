@@ -30,6 +30,11 @@ from app.db.base import local_str, utcnow
 from app.models import Project, TrainingEnv
 from app.services import remote_ssh, training_env
 
+# 契约校验规则版本：写入校验结果 result["version"]，用于界面提示「按旧版规则校验」。
+# 1（旧静态规则，无 version 字段）；2 = 真实执行 orbit_metrics.py 并检查训练期进度字段。
+# 注意：只用于展示提示，project_contract_blocker 不因版本不同而阻塞（既有通过的项目继续放行）。
+CONTRACT_VERSION = 2
+
 METRICS_FILE = "orbit_metrics.py"
 EVAL_FILE = "orbit_eval.py"
 # 训练入口必须出现：checkpoint 索引文件 + 至少一种 checkpoint 命名（epoch- / step- / checkpoint- / ckpt-）
@@ -341,6 +346,7 @@ def validate_contract(
     """校验训练环境（以及可选测试环境）的参考工程是否满足训练契约，返回结构化结果。"""
     result: dict[str, Any] = {
         "ok": False,
+        "version": CONTRACT_VERSION,
         "checked_at": local_str(utcnow()),
         "env_id": env.id if env is not None else None,
         "env_name": env.name if env is not None else "",
@@ -466,6 +472,72 @@ def write_contract_file(env: TrainingEnv | None, settings, path: Any, content: A
 
 
 CONTRACT_MISSING_HINT = "项目训练契约尚未校验：请到项目编辑页补齐项目信息并校验训练契约后再启动实验"
+
+
+def failed_contract_checks(contract: dict[str, Any] | None) -> list[dict[str, str]]:
+    """从契约校验结果中提取未通过项（名称 / 展示名 / 原因 detail），供门禁文案与契约修复指令复用。"""
+    out: list[dict[str, str]] = []
+    if not isinstance(contract, dict):
+        return out
+    for item in contract.get("checks") or []:
+        if not isinstance(item, dict) or item.get("ok"):
+            continue
+        name = str(item.get("name") or "").strip()
+        label = str(item.get("label") or name or "").strip()
+        out.append({"name": name, "label": label or "未命名检查", "detail": str(item.get("detail") or "").strip()})
+    return out
+
+
+def contract_fix_instruction(contract: dict[str, Any] | None) -> str:
+    """生成「让项目草稿 Agent 自动修复训练契约」的初始用户指令：列出失败项详情与修复要求。"""
+    lines = [
+        "请帮我修复本项目的训练契约（契约修复任务）。",
+        "要求：只修改训练契约相关脚本（优先 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md），"
+        "不要改动训练入口脚本的训练逻辑，也不要修改测试集、数据配置或项目档案。",
+        "步骤：",
+        "1. 在项目绑定训练环境的参考训练工程目录检查 orbit_metrics.py：平台会在参考工程目录真实执行 "
+        "`python orbit_metrics.py`，要求退出码 0、stdout 每行是合法指标 JSON、非空输出必须带可推算训练期进度的字段"
+        "（epoch/total_epochs 或 step/total_steps）且指标名与项目一致；训练未开始时脚本内容也必须包含进度字段并读取训练期产物。",
+        "2. 需要修改时用 write_training_contract_file 写回参考工程（或先用 run_bash 查看参考工程文件再写回）。",
+        "3. 修改后调用 validate_training_contract 自检，若仍有未通过项继续修复，直到全部通过。",
+        "4. 最后汇报每项检查结果（名称、是否通过、未通过原因）与修改过的文件。",
+    ]
+    if not isinstance(contract, dict) or not contract:
+        lines.append("")
+        lines.append("项目当前尚未校验训练契约：请先调用 validate_training_contract 校验，并按未通过项修复。")
+        return "\n".join(lines)
+    failed = failed_contract_checks(contract)
+    if failed:
+        lines.append("")
+        lines.append("当前契约校验未通过项：")
+        for idx, item in enumerate(failed, 1):
+            name = item["name"] or item["label"]
+            detail = f"：{item['detail']}" if item["detail"] else ""
+            lines.append(f"{idx}. {item['label']}（{name}）{detail}")
+        error = str(contract.get("error") or "").strip()
+        if error:
+            lines.append(f"校验错误：{error}")
+        return "\n".join(lines)
+    if contract.get("ok"):
+        version = contract.get("version")
+        lines.append("")
+        if isinstance(version, int) and version >= CONTRACT_VERSION:
+            lines.append(
+                "当前契约显示已通过最新规则校验；请调用 validate_training_contract 复核一次，"
+                "若全部通过请直接说明无需修改。"
+            )
+        else:
+            lines.append(
+                "当前项目契约是按旧版规则校验通过的，尚未按最新规则（真实执行 orbit_metrics.py 并检查训练期进度字段）校验；"
+                "请调用 validate_training_contract 按最新规则重新校验，并按结果修复未通过项。"
+            )
+        return "\n".join(lines)
+    lines.append("")
+    lines.append("项目当前尚未校验训练契约：请调用 validate_training_contract 校验，并按未通过项修复。")
+    error = str(contract.get("error") or "").strip()
+    if error:
+        lines.append(f"校验错误：{error}")
+    return "\n".join(lines)
 
 
 def _failed_check_labels(contract: dict[str, Any]) -> list[str]:

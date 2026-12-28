@@ -162,6 +162,10 @@ class ConversationDraft(Base):
     general_env_ids = Column(JSON, nullable=True)
     # 最近一次草稿训练契约校验结果（结构同 Project.contract）
     contract = Column(JSON, nullable=True)
+    # 由「让 Agent 自动修复契约」入口创建时记录的初始修复指令（后端首轮对话自动执行，前端用于展示「契约修复」）
+    contract_fix_prompt = Column(Text, nullable=True)
+    # 待消费的初始指令（契约修复 / 初始消息）在 draft.messages 中的 0 基下标；None 表示无待消费指令（未创建或已消费）
+    contract_fix_upto = Column(Integer, nullable=True)
     kind = Column(String(20), nullable=False, default="new")  # new | modify
     values = Column(JSON, nullable=False, default=list)
     rows = Column(JSON, nullable=False, default=list)

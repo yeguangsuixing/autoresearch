@@ -10,11 +10,13 @@ vi.mock('element-plus/es/components/message-box/index', () => ({
   ElMessageBox: { confirm: vi.fn() },
 }))
 
+const routerPush = vi.hoisted(() => vi.fn())
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: '1' } }),
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: routerPush }),
 }))
 
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, listTrainingEnvs, validateProjectContract } from '../src/api/client'
 import ProjectView from '../src/views/ProjectView.vue'
 
@@ -157,6 +159,51 @@ describe('ProjectView 训练契约', () => {
     expect(wrapper.find('[data-testid="project-contract-status"]').text()).toBe('未校验')
     expect(wrapper.find('[data-testid="project-contract-empty"]').text()).toContain('尚未校验')
     expect(wrapper.findAll('[data-testid="project-contract-check"]')).toHaveLength(0)
+  })
+
+  it('契约未通过时项目属主可点击「让 Agent 自动修复契约」，创建修复草稿并跳转对话', async () => {
+    vi.mocked(api.post).mockResolvedValue({ id: 88 } as any)
+    const wrapper = mountProject(project({ mine: true, env_id: 1 }))
+    await flushPromises()
+    const btn = wrapper.find('[data-testid="project-contract-fix"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toContain('让 Agent 自动修复契约')
+    await btn.trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/projects/1/modify-drafts', { auto_fix_contract: true })
+    expect(routerPush).toHaveBeenCalledWith('/chat/88')
+  })
+
+  it('共享用户 / 未绑定训练环境时不显示契约修复按钮', async () => {
+    const shared = mountProject(project({ mine: false }))
+    await flushPromises()
+    expect(shared.find('[data-testid="project-contract-fix"]').exists()).toBe(false)
+
+    const sim = mountProject(project({ mine: true, env_id: null }))
+    await flushPromises()
+    expect(sim.find('[data-testid="project-contract-fix"]').exists()).toBe(false)
+  })
+
+  it('创建修复草稿失败时提示错误且不跳转', async () => {
+    vi.mocked(api.post).mockRejectedValue(new Error('创建失败'))
+    const wrapper = mountProject(project({ mine: true, env_id: 1 }))
+    await flushPromises()
+    await wrapper.find('[data-testid="project-contract-fix"]').trigger('click')
+    await flushPromises()
+    expect(ElMessage.error).toHaveBeenCalledWith('创建失败')
+    expect(routerPush).not.toHaveBeenCalled()
+  })
+
+  it('旧版规则校验通过的契约展示「按旧版规则校验」提示，最新版规则通过时不提示', async () => {
+    const legacy = mountProject(project({ contract: contractPayload({ ok: true }) }))
+    await flushPromises()
+    expect(legacy.find('[data-testid="project-contract-status"]').text()).toBe('已通过')
+    expect(legacy.find('[data-testid="project-contract-legacy"]').exists()).toBe(true)
+
+    const latest = mountProject(project({ contract: contractPayload({ ok: true, version: 2 }) }))
+    await flushPromises()
+    expect(latest.find('[data-testid="project-contract-status"]').text()).toBe('已通过')
+    expect(latest.find('[data-testid="project-contract-legacy"]').exists()).toBe(false)
   })
 
   it('可保存项目默认训练启动命令', async () => {

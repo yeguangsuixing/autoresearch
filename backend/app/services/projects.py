@@ -20,7 +20,7 @@ from app.models import (
     TrainingEnv,
     User,
 )
-from app.services import prompts, remote_ssh, training_env, uploads
+from app.services import contract, prompts, remote_ssh, training_env, uploads
 from app.services.metric_schema import (
     DEFAULT_METRIC_NAMES,
     DOMAIN_TASK_TYPES,
@@ -373,6 +373,86 @@ def _draft_messages_dto(messages, fallback_created_at: str | None = None) -> lis
     return out
 
 
+_CONTRACT_DIFF_IGNORED_KEYS = ("checked_at",)
+
+
+def _contract_fingerprint(contract) -> object:
+    """契约校验结果的语义指纹：忽略校验时间 checked_at（每次重新校验都会变），其余字段（ok / 未通过项 / 环境等）变化才算变化。"""
+    if not isinstance(contract, dict) or not contract:
+        return None
+    data = {k: v for k, v in contract.items() if k not in _CONTRACT_DIFF_IGNORED_KEYS}
+    try:
+        return json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 不可序列化时退化为原始值比较
+        return json.dumps(contract, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _draft_contract_changed(db: Session | None, d: ConversationDraft, project) -> bool:
+    """修改草稿的契约校验结果是否与项目现有契约不同（仅修改草稿且草稿自身做过契约校验时才算）。"""
+    draft_contract = getattr(d, "contract", None)
+    if not draft_contract:
+        return False
+    return _contract_fingerprint(draft_contract) != _contract_fingerprint(getattr(project, "contract", None))
+
+
+def _draft_effective_env_id(d: ConversationDraft, project):
+    """草稿生效的训练环境 id：优先草稿自身绑定，modify 草稿未单独绑定时回退项目绑定。"""
+    env_id = getattr(d, "env_id", None)
+    if env_id is None and project is not None:
+        env_id = getattr(project, "env_id", None)
+    return env_id
+
+
+def contract_fix_pending(d: ConversationDraft, project=None) -> bool:
+    """草稿的初始指令（契约修复 / 初始消息）是否尚未被 Agent 消费（draft_agent_turn 消费后会把 contract_fix_upto 清空）。"""
+    upto = getattr(d, "contract_fix_upto", None)
+    if getattr(d, "kind", None) != "modify" or not isinstance(upto, int):
+        return False
+    msgs = d.messages if isinstance(d.messages, list) else []
+    if upto < 0 or upto >= len(msgs):
+        return False
+    msg = msgs[upto]
+    return isinstance(msg, dict) and msg.get("role") == "user" and bool(str(msg.get("content") or "").strip())
+
+
+def take_pending_initial_message(d: ConversationDraft) -> tuple[str, int] | None:
+    """取出尚未被 Agent 消费的初始指令（内容与消息下标），并清空待消费标记（只消费一次）。"""
+    if not contract_fix_pending(d):
+        return None
+    upto = int(d.contract_fix_upto)
+    content = str(d.messages[upto].get("content") or "")
+    d.contract_fix_upto = None
+    return content, upto
+
+
+def _modify_draft_seed_messages(db: Session, project_id: int, created_at: str) -> list:
+    history = _project_conversation_seed(db, project_id)
+    return history + [{
+        "role": "assistant",
+        "content": "**修改项目**：选择档案中的一项，或输入「环境：CPU 8 核」。",
+        "created_at": created_at,
+    }]
+
+
+def prepare_initial_message(db: Session, user: User, project: Project, d: ConversationDraft, prompt: str) -> ConversationDraft:
+    """为修改草稿预置一条初始用户指令（追加到 messages 末尾，由后端首轮对话自动执行；已消费后才可再次准备）。"""
+    prompt = str(prompt or "").strip()
+    if not prompt or d.kind != "modify":
+        return d
+    if getattr(d, "contract_fix_upto", None) is not None:
+        return d
+    msgs = list(d.messages or [])
+    msgs.append({"role": "user", "content": prompt, "created_at": local_str(utcnow()) or ""})
+    d.messages = msgs
+    d.contract_fix_upto = len(msgs) - 1
+    if d.contract_fix_prompt:
+        db.add(AuditLog(
+            firm_id=user.firm_id, user_id=user.id, action="project.contract.fix",
+            detail={"project_id": project.id, "draft_id": d.id},
+        ))
+    return d
+
+
 def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: int | None = None, project=None, db=None) -> dict:
     tt = project_task_type(project) if project is not None else _draft_task_type(d)
     _, keys = resolve_task_metrics(domain, tt, d.values[4]) if domain is not None else (None, [])
@@ -408,10 +488,13 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         general_env_changed = (
             getattr(d, "general_env_ids", None) is not None and general_env_ids != project_general_ids
         )
+        # 仅训练契约校验结果变化（如 Agent 修复 orbit_metrics.py 后草稿校验通过）也视为项目变更
+        contract_changed = _draft_contract_changed(db, d, project)
         changed = bool(
             d.test_changed or d.ds_changed
             or any(d.values[i] != current_info[i] for i in range(6))
             or env_changed or test_env_changed or breed_env_changed or general_env_changed
+            or contract_changed
         )
     contract = getattr(d, "contract", None)
     if (
@@ -449,6 +532,9 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "context_summary": d.context_summary or "", "summary_upto": int(d.summary_upto or 0),
         "pending_question": getattr(d, "pending_question", None),
         "contract": contract,
+        "contract_fix": bool(str(getattr(d, "contract_fix_prompt", None) or "").strip()),
+        "contract_fix_pending": contract_fix_pending(d, project),
+        "contract_fix_prompt": str(getattr(d, "contract_fix_prompt", None) or "") or None,
     }
 
 
@@ -494,7 +580,10 @@ def _modify_draft_seed_messages(db: Session, project_id: int, created_at: str) -
     }]
 
 
-def create_draft(db: Session, user: User, kind: str, project_id: int | None = None) -> ConversationDraft:
+def create_draft(
+    db: Session, user: User, kind: str, project_id: int | None = None,
+    *, auto_fix_contract: bool = False, message: str | None = None,
+) -> ConversationDraft:
     if user.firm_id is None:
         raise HTTPException(status_code=403, detail="平台管理员不能创建项目草稿")
     if kind not in ("new", "modify"):
@@ -513,6 +602,8 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
     test_env_id = None
     breed_env_ids: list[int] = []
     general_env_ids: list[int] = []
+    contract_fix_prompt = None
+    initial_message = ""
     if kind == "modify":
         if project_id is None:
             raise HTTPException(status_code=422, detail="修改项目需要 project_id")
@@ -527,13 +618,34 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         test_env_id = project.test_env_id  # 保留项目已有的测试环境绑定
         breed_env_ids = training_env.normalize_env_ids(project.breed_env_ids)  # 复制项目当前的繁衍环境绑定
         general_env_ids = training_env.normalize_env_ids(project.general_env_ids)  # 复制项目当前的通用环境绑定
+        extra = str(message or "").strip()
+        if auto_fix_contract:
+            # 契约修复草稿：按项目当前契约校验结果生成初始修复指令
+            instruction = contract.contract_fix_instruction(getattr(project, "contract", None))
+            if extra:
+                instruction += "\n\n补充说明：" + extra
+            contract_fix_prompt = instruction
+            messages = messages + [{"role": "user", "content": instruction, "created_at": created_at}]
+            index = len(messages) - 1
+        elif extra:
+            # 通用初始指令：预置一条用户消息，草稿加载后由对话流自动发起（仅消费一次）
+            initial_message = extra
+            messages = messages + [{"role": "user", "content": extra, "created_at": created_at}]
+            index = len(messages) - 1
     d = ConversationDraft(
         firm_id=user.firm_id, user_id=user.id, project_id=project_id, env_id=env_id, test_env_id=test_env_id,
         breed_env_ids=breed_env_ids, general_env_ids=general_env_ids,
         kind=kind, values=values, rows=rows, tests=tests, messages=messages, index=index, status="draft",
+        contract_fix_prompt=contract_fix_prompt,
+        contract_fix_upto=(len(messages) - 1) if (contract_fix_prompt or initial_message) else None,
     )
     db.add(d)
     db.flush()
+    if contract_fix_prompt:
+        db.add(AuditLog(
+            firm_id=user.firm_id, user_id=user.id, action="project.contract.fix",
+            detail={"project_id": project_id, "draft_id": d.id},
+        ))
     return d
 
 
@@ -1695,9 +1807,12 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
                 if training_env.env_kind(e) == "general"
             ]
         general_env_changed = draft_general_ids is not None and draft_general_ids != project_general_ids
+        # 与 draft_dto 的 changed 同口径：仅训练契约校验结果变化（如 Agent 修复脚本后草稿校验通过）也允许提交并写回 project.contract
+        contract_changed = _draft_contract_changed(db, d, project)
         changed = bool(
             d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6))
             or env_changed or test_env_changed or breed_env_changed or general_env_changed
+            or contract_changed
         )
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
@@ -1727,7 +1842,15 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
         if draft_general_ids is not None:
             project.general_env_ids = draft_general_ids
         if d.contract:
-            project.contract = copy.deepcopy(d.contract)
+            # 草稿做过契约校验：以草稿结果为准写回 project.contract（未通过状态同样保留，门禁继续拦截启动）
+            # 若该契约是对旧训练 / 测试环境校验的（后又换环境但未重验），不写回，按换环境清空处理
+            contract_env_id = d.contract.get("env_id") if isinstance(d.contract, dict) else None
+            contract_test_env_id = d.contract.get("test_env_id") if isinstance(d.contract, dict) else None
+            stale_for_env = (
+                (env_changed and contract_env_id is not None and contract_env_id != project.env_id)
+                or (test_env_changed and contract_test_env_id is not None and contract_test_env_id != project.test_env_id)
+            )
+            project.contract = None if stale_for_env else copy.deepcopy(d.contract)
         elif env_changed or test_env_changed:
             # 训练 / 测试环境已更换且本次没有新契约：旧契约不再适用
             project.contract = None
@@ -1740,8 +1863,13 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
         db.add(ProjectMessage(project_id=project.id, user_id=user.id if m.get("role") == "user" else None,
                               role=m.get("role", "assistant"), content=content))
     d.status = "confirmed"
+    audit_detail = {"project_id": project.id, "version": ver.version, "dataset_version": ver.dataset["ver"]}
+    if d.kind == "modify" and isinstance(d.contract, dict) and d.contract:
+        # 记录本次提交写回的契约状态（未通过也记录，便于追溯）
+        audit_detail["contract_ok"] = bool(d.contract.get("ok"))
+        audit_detail["contract_checked_at"] = d.contract.get("checked_at")
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="project.create" if d.kind == "new" else "project.modify",
-                    detail={"project_id": project.id, "version": ver.version, "dataset_version": ver.dataset["ver"]}))
+                    detail=audit_detail))
     db.commit()
     db.refresh(project)
     return project_dto(db, project, user)

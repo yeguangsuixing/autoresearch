@@ -2629,6 +2629,17 @@ def draft_agent_turn(
 
     # ---- 1) 记录本轮用户消息 / 工具回答 ----
     appended_index: int | None = None
+    initial_prompt: str | None = None
+    initial_index: int | None = None
+    if answer is None and edit_message_id is None and not text:
+        # 契约修复 / 初始指令草稿的首轮对话：消息已由创建草稿时预置在 draft.messages 末尾，这里只消费一次
+        from app.services import projects as proj_svc
+
+        initial = proj_svc.take_pending_initial_message(draft)
+        if initial is not None:
+            initial_prompt, initial_index = initial
+            text = initial_prompt
+            appended_index = initial_index
     if answer is not None:
         answer_text = str(answer).strip()
         pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
@@ -2675,6 +2686,25 @@ def draft_agent_turn(
         msgs[edit_message_id] = edited
         draft.pending_question = None
         appended_index = int(edit_message_id)
+    elif initial_prompt is not None:
+        # 契约修复 / 初始指令：指令已作为用户消息预置在 msgs 中（上方已消费），这里不追加新用户消息
+        pending = draft.pending_question if isinstance(draft.pending_question, dict) else None
+        if pending:
+            # 上一轮 ask_user 未回答：在预置指令之前补齐 tool 结果，保证消息序列合法
+            skip = {
+                "role": "tool",
+                "tool_call_id": pending.get("tool_call_id") or "",
+                "name": "ask_user",
+                "content": "（用户未回答该问题，直接发送了新消息）",
+                "ui": {
+                    "name": "ask_user", "label": "提问回答", "ok": False, "summary": "用户未回答，已跳过",
+                    "purpose": pending.get("purpose") or "",
+                },
+            }
+            insert_at = initial_index if isinstance(initial_index, int) and 0 <= initial_index <= len(msgs) else len(msgs)
+            msgs.insert(insert_at, skip)
+            appended_index = insert_at + 1
+        draft.pending_question = None
     else:
         if not text:
             yield _sse_event("error", error="消息不能为空")

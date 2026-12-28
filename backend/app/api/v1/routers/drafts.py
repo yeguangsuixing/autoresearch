@@ -257,7 +257,9 @@ def draft_message_stream(draft_id: int, body: StreamMessageBody, request: Reques
     text = (body.text or "").strip()
     answer = body.answer
     question_id = body.question_id
-    if answer is None and not text:
+    initial_pending = d.kind == "modify" and proj_svc.contract_fix_pending(d)
+    if answer is None and not text and not (initial_pending and body.text is None):
+        # 契约修复 / 初始指令草稿：预置的用户指令已写入 draft.messages，后台首轮对话自动消费，允许空正文触发
         raise HTTPException(status_code=422, detail="消息不能为空")
     attachments = _resolve_attachments(db, user, body.attachments) if body.attachments else None
     if attachments and answer is not None:
@@ -402,7 +404,9 @@ def draft_message_edit_resend(
     active_rt = chat_runtime.hub.get(("draft", d.id))
     if active_rt is not None and not active_rt.is_closed():
         raise HTTPException(status_code=409, detail="正在生成中，无法编辑")
-    if any(isinstance(m, dict) and m.get("role") == "user" for m in msgs[message_id + 1:]):
+    # 契约修复 / 初始指令预置的用户消息（尚未被 Agent 消费）：允许由草稿加载自动触发，即使其后已有历史消息
+    is_initial_pending = proj_svc.contract_fix_pending(d) and int(d.contract_fix_upto) == message_id
+    if not is_initial_pending and any(isinstance(m, dict) and m.get("role") == "user" for m in msgs[message_id + 1:]):
         raise HTTPException(status_code=409, detail="仅支持编辑最后一条用户消息")
     settings = request.app.state.settings
     transport = getattr(request.app.state, "llm_transport", None)

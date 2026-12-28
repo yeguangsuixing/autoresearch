@@ -142,6 +142,8 @@ export interface ProjectContractCheck {
 
 export interface ProjectContract {
   ok: boolean
+  /** 校验规则版本（后端 contract.CONTRACT_VERSION；旧契约无此字段） */
+  version?: number
   /** 最近校验时间（东八区） */
   checked_at: string
   env_id?: number | null
