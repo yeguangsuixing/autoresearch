@@ -111,6 +111,12 @@ class Settings(BaseSettings):
     # 说明：模型上下文窗口、压缩触发比例、压缩保留条数等均在各用户的“个人 Agent 设置”中配置
     # （见 AgentConfig），这里不再提供隐藏默认值。
 
+    # 执行者 Agent 流式输出（reasoning/text）尾部重复检测命中后是否自动重试。
+    # 思考内容重复多为模型瞬态故障，重试一轮通常能恢复；不应直接放弃整个实验准备。
+    agent_stream_loop_retry_enabled: bool = True
+    # 同一条 Agent 回合内自动重试的最大次数。超限后按原 LoopGuardStop 路径失败，error 会带上重试信息。
+    agent_stream_loop_retry_max: int = 2
+
 
 @lru_cache
 def get_settings() -> Settings:
