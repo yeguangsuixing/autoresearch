@@ -213,15 +213,17 @@
           v-else-if="!msgQueued(msg)"
           class="msg chat-cv"
           :class="{
-            me: msg.role === 'user',
+            me: msg.role === 'user' && !isPlatformDirectorEvent(msg),
+            'platform-event': isPlatformDirectorEvent(msg),
             'chat-search-hit': directorSearchMatchedIndexes.has(i),
             'chat-search-current': directorSearchCurrentMessageIndex === i,
           }"
           :data-chat-index="i"
+          :data-platform-event="isPlatformDirectorEvent(msg) ? '1' : undefined"
           data-testid="director-chat-msg"
         >
           <div class="who">
-            {{ msg.role === 'user' ? '我' : '◈ 模型训练专家' }}
+            {{ msg.role === 'user' ? (isPlatformDirectorEvent(msg) ? '平台事件' : '我') : '◈ 模型训练专家' }}
             <span v-if="msgQueued(msg)" class="queued-chip" data-testid="director-chat-queued">排队中</span>
             <span v-else-if="msgPending(msg)" class="pending-chip" data-testid="director-chat-pending">保存中…</span>
             <time :datetime="msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(msg.created_at) || '时间未知' }}</time>
@@ -401,7 +403,7 @@
           data-testid="director-chat-msg"
         >
           <div class="who">
-            我
+            {{ isPlatformDirectorEvent(item.msg) ? '平台事件' : '我' }}
             <span class="queued-chip" data-testid="director-chat-queued">排队中</span>
             <time :datetime="item.msg.created_at || undefined" data-testid="director-chat-msg-time">{{ fmtDateTime(item.msg.created_at) || '时间未知' }}</time>
           </div>
@@ -644,6 +646,10 @@ interface DirectorMessage {
   queued?: boolean
   status?: string
   optimistic?: boolean
+  /** 消息发起人；平台复盘事件为 null */
+  user_id?: number | null
+  /** 平台推送的复盘事件（role=user 但非用户本人发言） */
+  is_platform?: boolean
   /** 用户消息的附件描述列表 */
   attachments?: ChatAttachment[] | null
 }
@@ -1410,14 +1416,14 @@ const lastUserMessageId = computed<number | null>(() => {
   const list = messages.value
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]
-    if (m && m.role === 'user' && m.id !== null && m.id !== undefined) return m.id
+    if (m && m.role === 'user' && !isPlatformDirectorEvent(m) && m.id !== null && m.id !== undefined) return m.id
   }
   return null
 })
 
 /** 是否存在排队中/待保存的用户消息（存在时不允许编辑重发） */
 const hasQueuedDirectorUser = computed(() =>
-  messages.value.some((m) => m.role === 'user' && (msgQueued(m) || msgPending(m))),
+  messages.value.some((m) => m.role === 'user' && !isPlatformDirectorEvent(m) && (msgQueued(m) || msgPending(m))),
 )
 
 function isEditingDirectorMsg(m: DirectorMessage): boolean {
@@ -1427,6 +1433,7 @@ function isEditingDirectorMsg(m: DirectorMessage): boolean {
 function canEditDirectorMsg(m: DirectorMessage): boolean {
   return (
     m.role === 'user' &&
+    !isPlatformDirectorEvent(m) &&
     m.id !== null &&
     m.id !== undefined &&
     m.id === lastUserMessageId.value &&
@@ -1530,7 +1537,7 @@ function loadEarlierMessages() {
 
 function directorMsgLabel(m: DirectorMessage | undefined): string {
   if (!m) return '消息'
-  if (m.role === 'user') return '我'
+  if (m.role === 'user') return isPlatformDirectorEvent(m) ? '平台事件' : '我'
   if (m.role === 'assistant') return '模型训练专家'
   if (m.role === 'system') return '系统提示'
   if (m.role === 'feedback') return '反馈'
@@ -1650,7 +1657,10 @@ function directorTimeMs(value?: string | null): number {
 
 /** 排队中的用户消息：统一显示在流式块之后（对话最底部），多条按创建时间升序 */
 const queuedMessages = computed<{ msg: DirectorMessage; index: number }[]>(() => {
-  const items = messages.value.map((msg, index) => ({ msg, index })).filter((item) => msgQueued(item.msg))
+  // 平台复盘事件（排队进入专家对话）不允许用户撤回，单独展示
+  const items = messages.value
+    .map((msg, index) => ({ msg, index }))
+    .filter((item) => msgQueued(item.msg) && !isPlatformDirectorEvent(item.msg))
   items.sort((a, b) => {
     const ta = directorTimeMs(a.msg.created_at)
     const tb = directorTimeMs(b.msg.created_at)
@@ -1821,7 +1831,10 @@ async function loadMessages(opts: { force?: boolean; skipReattach?: boolean; sil
     if (seq !== loadSeq || props.projectId !== pid) return
     if (streaming.value && !opts.force) return
     const localNotes = messages.value.filter((m) => m.role === 'system' || m.role === 'feedback')
-    messages.value = Array.isArray(res?.messages) ? res.messages : []
+    // 平台复盘事件（user_id 为空）统一带 is_platform，前端据此显示为“平台事件”而非“我”
+    messages.value = (Array.isArray(res?.messages) ? res.messages : []).map((m) =>
+      m && m.role === 'user' && m.is_platform === undefined && m.user_id === null ? { ...m, is_platform: true } : m,
+    )
     if (localNotes.length) {
       // 本地重启提示不落库：刷新历史时补回，避免 done 后提示消失
       const extra = localNotes.filter(
@@ -2268,6 +2281,14 @@ async function saveEditDirector() {
   }
 }
 
+function isPlatformDirectorEvent(m: DirectorMessage): boolean {
+  if (!m || m.role !== 'user') return false
+  if (m.is_platform === true || m.user_id === null) return true
+  if (m.optimistic || m.pending) return false
+  const text = String(m.content || '')
+  return text.startsWith('【手动复盘事件】') || text.startsWith('【定时复盘事件】')
+}
+
 function tailUserIndex(base: DirectorMessage[], content: string, claimed?: Set<number>) {
   if (!content) return -1
   let lastAssistant = -1
@@ -2410,6 +2431,8 @@ onBeforeUnmount(() => {
 .director-system-note-text { min-width: 0; overflow-wrap: anywhere; }
 .msg-actions { display: flex; align-items: center; gap: 4px; margin-top: 3px; min-height: 20px; }
 .msg.me .msg-actions { justify-content: flex-end; }
+.msg.platform-event .who { color: #4a5b8c; font-weight: 600; }
+.msg.platform-event .bubble { background: #eef3ff; border-color: #ccd9fb; }
 .msg-action-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 1px 5px; border: none; border-radius: 6px; background: transparent; color: #9aa7b8; font-size: 12px; line-height: 1.6; cursor: pointer; transition: color .15s, background .15s; }
 .msg-action-btn:hover:not(:disabled) { color: #2455cc; background: #eef4ff; }
 .msg-action-btn:disabled { opacity: .5; cursor: default; }

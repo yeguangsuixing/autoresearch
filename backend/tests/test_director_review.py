@@ -120,6 +120,8 @@ def test_scheduled_review_pushes_event_into_director_chat_and_sends_notice(clien
         msgs = data["messages"]
         assert [m["role"] for m in msgs] == ["user", "assistant"]
         event = msgs[0]
+        assert event["is_platform"] is True and event["user_id"] is None
+        assert msgs[1]["is_platform"] is False
         assert event["content"].startswith("【定时复盘事件】")
         assert f"目标 #{gid}" in event["content"] and "定时复盘事件" in event["content"]
         assert "send_coordinator_message" in event["content"]
@@ -214,6 +216,7 @@ def test_review_manual_via_api_triggers_chat_turn(client, h_admin1, app):
 
     msgs = client.get(f"/api/v1/projects/{pid}/director/messages", headers=h_admin1).json()["messages"]
     assert msgs[0]["content"].startswith("【手动复盘事件】")
+    assert msgs[0]["is_platform"] is True and msgs[0]["user_id"] is None
     reviews = client.get(f"/api/v1/projects/{pid}/director/reviews", headers=h_admin1).json()["reviews"]
     assert len(reviews) == 1 and reviews[0]["status"] == "done"
     assert reviews[0]["trigger"] == "manual" and reviews[0]["sent"] is True

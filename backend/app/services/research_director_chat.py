@@ -271,6 +271,8 @@ def _pending_list(project_id: int) -> list[dict]:
 def _message_dto(r: ProjectDirectorMessage) -> dict:
     dto = {
         "id": r.id, "role": r.role, "content": r.content or "", "reasoning": r.reasoning or "",
+        # 平台复盘事件（user_id 为空）与用户本人发言同 role=user，前端据此区别展示
+        "user_id": r.user_id, "is_platform": r.user_id is None,
         "tools": r.tools or [], "segments": _copy_segments(r.segments),
         "status": r.status or "", "pending": (r.status or "") in ("queued", "running"),
         "created_at": local_str(r.created_at) or "",
