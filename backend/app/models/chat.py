@@ -117,6 +117,37 @@ class SubagentEvent(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class DirectorReview(Base):
+    """模型训练专家（研究总监）对目标协调者的定期/手动复盘结果与发送记录。
+
+    trigger：scheduled（定时）/ manual（手动）；status：running / done / failed。
+    details 保存完整解析结果（summary / findings / suggestions / coordinator_message）。
+    新表由 create_all 自动创建，不需要 alembic。
+    """
+
+    __tablename__ = "director_reviews"
+    __table_args__ = (
+        Index("ix_director_reviews_project_goal", "project_id", "goal_id"),
+        Index("ix_director_reviews_goal_status", "goal_id", "status"),
+    )
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    goal_id = Column(Integer, ForeignKey("goals.id"), nullable=True, index=True)
+    trigger = Column(String(20), nullable=False, default="scheduled")  # scheduled | manual
+    status = Column(String(20), nullable=False, default="running")  # running | done | failed
+    window_minutes = Column(Integer, nullable=False, default=60)
+    summary = Column(Text, nullable=False, default="")
+    details = Column(JSON, nullable=True)
+    coordinator_message = Column(Text, nullable=False, default="")
+    sent = Column(Boolean, nullable=False, default=False)
+    notice_id = Column(Integer, nullable=True)
+    model = Column(String(160), nullable=False, default="")
+    error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow)
+    finished_at = Column(DateTime, nullable=True)
+
+
 class UserNotification(Base):
     """面向用户的站内通知收件箱（与目标级 CoordinatorNotice 分离）。
 

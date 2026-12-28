@@ -104,6 +104,9 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'getWikiDoc',
   'getWikiSections',
   'searchWiki',
+  // endpoints/director.ts
+  'triggerDirectorReview',
+  'listDirectorReviews',
 ]
 
 describe('helpers/mockApiClient', () => {

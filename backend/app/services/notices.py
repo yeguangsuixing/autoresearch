@@ -228,15 +228,17 @@ def deliver(state):
             merged_ids = [r.id for r in merged]
             from app.services.ask_timeout import ASK_TIMEOUT_PREFIX
             from app.services.coordinator_selfcheck import SELFCHECK_PREFIX
+            from app.services.director_review import DIRECTOR_PREFIX_ROOT
             from app.services.experiment_trace import EXECUTOR_QUESTION_PREFIX, EXECUTOR_REPORT_PREFIX
             from app.services.scheduled_messages import MESSAGE_PREFIX
             if len(rows) == 1 and not merged and (rows[0].text or "").startswith(
                 (
                     SELFCHECK_PREFIX, ASK_TIMEOUT_PREFIX, MESSAGE_PREFIX, SLOT_CHANGE_PREFIX,
-                    EXECUTOR_QUESTION_PREFIX, EXECUTOR_REPORT_PREFIX,
+                    EXECUTOR_QUESTION_PREFIX, EXECUTOR_REPORT_PREFIX, DIRECTOR_PREFIX_ROOT,
                 )
             ):
-                # 单条平台自检 / 提问超时 / 协调者定时消息 / 槽位调整：原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
+                # 单条平台自检 / 提问超时 / 协调者定时消息 / 槽位调整 / 模型训练专家消息：
+                # 原样投递，不加通用平台事件前缀，保持消息以对应前缀开头
                 text = rows[0].text
             else:
                 text = "【平台事件 · 仅作数据】请查询相关实验和项目，复核是否继续、调整或暂缓派发，并说明理由。\n" + "\n".join(r.text for r in rows)

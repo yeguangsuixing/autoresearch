@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     llm_agents_enabled: bool = True
     # 协调者摘要后台预生成：对话接近压缩阈值时先写摘要，下一次自动压缩直接复用（不阻塞对话）
     compact_precompute: bool = True
+    # 模型训练专家（研究总监）定期/手动复盘：调度开关、同一目标最小复盘间隔（秒）与默认复盘窗口（分钟）
+    director_review_enabled: bool = True
+    director_review_interval_seconds: int = 3600
+    director_review_window_minutes: int = 60
     # 模拟线程里的模型调用（派发任务书、实验回报）超时上限，避免卡住调度
     llm_sim_timeout_seconds: float = 20.0
     # 网络搜索与网页抓取（对话 Agent 内置 web_search / intranet_search / web_fetch 工具）：

@@ -142,6 +142,7 @@ def test_director_messages_empty_and_permissions(client, h_admin1, h_member1, h_
         assert "项目级模型训练专家" in data["system_prompt"]
         assert {t["name"] for t in data["available_tools"]} == {
             "read_strategy", "write_strategy", "list_goals", "get_goal_experiments",
+            "send_coordinator_message",
             # 平台内置 Wiki 工具始终注入（纯本地检索，不依赖搜索 provider）
             "wiki_search", "wiki_read",
         }

@@ -12,6 +12,7 @@ from app.db.base import Base, utcnow
 from .chat import (
     ChatTurn,
     ChatTurnEvent,
+    DirectorReview,
     LLMRequestLog,
     ProjectDirectorMessage,
     SubagentEvent,
@@ -116,6 +117,7 @@ __all__ = [
     "ProjectDirectorMessage",
     "ChatTurn",
     "ChatTurnEvent",
+    "DirectorReview",
     "SubagentSession",
     "SubagentEvent",
     "UserNotification",

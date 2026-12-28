@@ -167,6 +167,9 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     searchWiki: vi.fn(),
     getWikiSections: vi.fn(),
     getWikiDoc: vi.fn(),
+    // ---- endpoints/director.ts ----
+    triggerDirectorReview: vi.fn(),
+    listDirectorReviews: vi.fn(),
   }
 
   for (const [key, value] of Object.entries(overrides)) {

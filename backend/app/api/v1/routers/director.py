@@ -4,6 +4,7 @@
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -11,6 +12,8 @@ from app.core.deps import get_current_user, get_db
 from app.models import (
     AuditLog,
     ChatTurn,
+    DirectorReview,
+    Goal,
     LLMRequestLog,
     ProjectDirectorMessage,
     User,
@@ -22,6 +25,13 @@ from ._common import _resolve_attachments, _stop_info
 from ._models import MessageBody, StopBody
 
 router = APIRouter()
+
+
+class DirectorReviewBody(BaseModel):
+    """手动触发模型训练专家复盘：可选目标与 force（手动触发本身不受小时节流限制）。"""
+
+    goal_id: int | None = None
+    force: bool = False
 
 
 # ---------- projects & drafts ----------
@@ -391,3 +401,78 @@ def director_llm_requests(
         "requests": requests, "turn_id": data.get("turn_id"),
         "message_id": data.get("message_id"), "active": active,
     }
+
+
+# ---------- 模型训练专家复盘（研究总监定期/手动复盘并给协调者发消息） ----------
+@router.post("/projects/{project_id}/director/review")
+def director_review_trigger(
+    project_id: int, request: Request, body: DirectorReviewBody | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """手动触发模型训练专家对目标协调者近期表现的复盘（仅项目所有者）。
+
+    未指定 goal_id 时取该项目第一个「研究中」目标；已有 running 复盘时返回
+    started=false 与已有 review；未配置可用模型或无可用目标返回 409。
+    """
+    from app.services import agent as agent_svc
+    from app.services import director_review as review_svc
+
+    project = proj_svc.get_owned_project(db, user, project_id)
+    body = body or DirectorReviewBody()
+    if body.goal_id is not None:
+        goal = db.scalar(select(Goal).where(Goal.id == body.goal_id, Goal.project_id == project.id))
+        if goal is None:
+            raise HTTPException(status_code=404, detail="目标不存在")
+    else:
+        goal = db.scalar(
+            select(Goal).where(Goal.project_id == project.id, Goal.state == "研究中").order_by(Goal.id)
+        )
+        if goal is None:
+            raise HTTPException(status_code=409, detail="项目中暂无「研究中」的目标，无法复盘")
+    settings = request.app.state.settings
+    if not agent_svc.agent_roles_enabled(settings):
+        raise HTTPException(status_code=409, detail="AGENT_NOT_CONFIGURED: 未启用 Agent 模型")
+    cfg = agent_svc._cfg(db, project.owner_id)
+    missing = agent_svc.missing_config_detail(cfg, agent_svc.resolve_options(cfg, settings))
+    if missing:
+        raise HTTPException(status_code=409, detail=missing)
+    result = review_svc.start_review_async(
+        request.app.state.session_factory, settings,
+        project_id=project.id, goal_id=goal.id, trigger="manual", user_id=user.id,
+        transport=getattr(request.app.state, "llm_transport", None),
+    )
+    reason = result.get("reason") or ""
+    if reason == "agent_not_configured":
+        raise HTTPException(
+            status_code=409,
+            detail=result.get("error") or missing or "AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置",
+        )
+    if reason == "goal_not_found":
+        raise HTTPException(status_code=404, detail="目标不存在")
+    if reason == "no_active_goal":
+        raise HTTPException(status_code=409, detail="项目中暂无「研究中」的目标，无法复盘")
+    if result.get("started"):
+        return {"started": True, "review": result.get("review")}
+    if reason == "running":
+        return {"started": False, "reason": "running", "review": result.get("review")}
+    raise HTTPException(status_code=500, detail="启动复盘失败，请稍后重试")
+
+
+@router.get("/projects/{project_id}/director/reviews")
+def director_reviews(
+    project_id: int, goal_id: int | None = None, limit: int = 20,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """模型训练专家复盘记录（共享项目成员可读）；按 id 倒序，可按目标过滤。"""
+    from app.services import director_review as review_svc
+
+    project = proj_svc.get_project_or_404(db, user, project_id)
+    try:
+        lim = max(1, min(int(limit or 20), 100))
+    except (TypeError, ValueError):
+        lim = 20
+    stmt = select(DirectorReview).where(DirectorReview.project_id == project.id)
+    if goal_id is not None:
+        stmt = stmt.where(DirectorReview.goal_id == goal_id)
+    rows = db.scalars(stmt.order_by(DirectorReview.id.desc()).limit(lim)).all()
+    return {"reviews": [review_svc.director_review_dto(r) for r in rows]}

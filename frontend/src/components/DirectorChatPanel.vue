@@ -20,6 +20,84 @@
         :title="directorExportTitle"
         @click="exportChat"
       >{{ exporting ? '导出中…' : '导出对话' }}</button>
+      <button
+        type="button"
+        class="small director-review-btn"
+        data-testid="director-review-btn"
+        :disabled="!projectId || reviewStarting || reviewRunning"
+        :title="reviewBtnTitle"
+        @click="triggerReview"
+      >{{ reviewBtnText }}</button>
+    </div>
+
+    <div
+      v-if="reviewLoading || reviewRecords.length || reviewError"
+      class="director-review-panel"
+      data-testid="director-review-panel"
+    >
+      <div class="director-review-head">
+        <b>模型训练专家复盘</b>
+        <button
+          type="button"
+          class="small"
+          data-testid="director-review-toggle"
+          :aria-expanded="reviewOpen"
+          @click="reviewOpen = !reviewOpen"
+        >{{ reviewOpen ? '收起' : '展开' }}</button>
+      </div>
+      <div v-if="reviewError" class="failure-box" role="alert" data-testid="director-review-error">{{ reviewError }}</div>
+      <div v-if="reviewLoading && !reviewRecords.length" class="muted" data-testid="director-review-loading">正在加载复盘记录…</div>
+      <template v-if="reviewOpen && latestReview">
+        <div class="director-review-meta" data-testid="director-review-status">
+          <span class="director-review-tag" :class="'trigger-' + String(latestReview.trigger || '')">{{ reviewTriggerText(latestReview.trigger) }}</span>
+          <span class="director-review-tag" :class="'status-' + String(latestReview.status || '')">{{ reviewStatusText(latestReview.status) }}</span>
+          <time :datetime="latestReview.created_at || undefined">{{ fmtDateTime(latestReview.created_at) || '时间未知' }}</time>
+          <span v-if="latestReview.model" class="muted">模型：{{ latestReview.model }}</span>
+        </div>
+        <div v-if="latestReview.status === 'running'" class="muted director-review-running" data-testid="director-review-running">复盘进行中，正在分析协调者近期行为与实验…</div>
+        <div v-if="latestReview.status === 'failed'" class="failure-box" role="alert" data-testid="director-review-failed">复盘失败：{{ latestReview.error || '未知错误' }}</div>
+        <div v-if="reviewSummary" class="director-review-summary" data-testid="director-review-summary">{{ reviewSummary }}</div>
+        <div v-if="reviewFindings.length" class="director-review-section" data-testid="director-review-findings">
+          <b>发现（{{ reviewFindings.length }}）</b>
+          <ul>
+            <li v-for="(f, fi) in reviewFindings" :key="'review-f-' + fi">
+              <span class="director-review-severity" :class="severityClass(f.severity)">{{ severityText(f.severity) }}</span>
+              <span v-if="f.title" class="director-review-item-title">{{ f.title }}</span>
+              <span v-if="f.evidence" class="director-review-item-body">{{ f.evidence }}</span>
+            </li>
+          </ul>
+        </div>
+        <div v-if="reviewSuggestions.length" class="director-review-section" data-testid="director-review-suggestions">
+          <b>建议（{{ reviewSuggestions.length }}）</b>
+          <ol>
+            <li v-for="(s, si) in reviewSuggestions" :key="'review-s-' + si">
+              <span v-if="s.priority != null" class="director-review-priority">P{{ s.priority }}</span>
+              <span v-if="s.title" class="director-review-item-title">{{ s.title }}</span>
+              <span v-if="s.action" class="director-review-item-body"><em>行动：</em>{{ s.action }}</span>
+              <span v-if="s.rationale" class="director-review-item-body"><em>依据：</em>{{ s.rationale }}</span>
+              <span v-if="s.expected_effect" class="director-review-item-body"><em>预期效果：</em>{{ s.expected_effect }}</span>
+            </li>
+          </ol>
+        </div>
+        <div class="director-review-message" data-testid="director-review-message">
+          <template v-if="latestReview.sent && reviewMessage">
+            <b>已发送给协调者的消息</b>
+            <pre>{{ reviewMessage }}</pre>
+          </template>
+          <span v-else class="muted">本次复盘未向协调者发送消息</span>
+        </div>
+        <details v-if="historyReviews.length" class="director-review-history" data-testid="director-review-history">
+          <summary>历史复盘（{{ historyReviews.length }}）</summary>
+          <ul>
+            <li v-for="r in historyReviews" :key="'review-h-' + r.id">
+              <span class="director-review-tag" :class="'status-' + String(r.status || '')">{{ reviewStatusText(r.status) }}</span>
+              <span class="muted">{{ fmtDateTime(r.created_at) || '时间未知' }}</span>
+              <span>{{ reviewTriggerText(r.trigger) }}</span>
+              <span class="director-review-history-summary">{{ reviewRecordSummary(r) }}</span>
+            </li>
+          </ul>
+        </details>
+      </template>
     </div>
 
     <div v-if="messages.length" class="chat-search" data-testid="director-chat-search">
@@ -475,8 +553,9 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
-import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, streamGet, streamRequest } from '../api/client'
-import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, LlmRequestLog } from '../api/types'
+import { api, compactDirector, exportDirectorChat, getDirectorLlmRequests, getDirectorSummary, listDirectorReviews, streamGet, streamRequest, triggerDirectorReview } from '../api/client'
+import type { ChatAttachment, ChatSegment, ChatSummaryInfo, ContextUsage, DirectorReview, DirectorReviewFinding, DirectorReviewSuggestion, LlmRequestLog } from '../api/types'
+import { usePolling } from '../utils/usePolling'
 import ContextMeter from './ContextMeter.vue'
 import LlmRequestDialog from './LlmRequestDialog.vue'
 import { useLlmRequestDialog } from '../composables/useLlmRequestDialog'
@@ -838,6 +917,191 @@ function toggleSummary() {
 
 function retrySummary() {
   void loadSummary()
+}
+
+/* ---------- 模型训练专家复盘：触发 / 最近记录 / 运行中轮询 ---------- */
+
+const REVIEW_POLL_INTERVAL = 2500
+const REVIEW_LIST_LIMIT = 5
+const reviewRecords = ref<DirectorReview[]>([])
+const reviewLoading = ref(false)
+const reviewStarting = ref(false)
+const reviewError = ref('')
+const reviewOpen = ref(true)
+let reviewSeq = 0
+
+const latestReview = computed<DirectorReview | null>(() => (reviewRecords.value.length ? reviewRecords.value[0] : null))
+const historyReviews = computed<DirectorReview[]>(() => reviewRecords.value.slice(1))
+const reviewRunning = computed(() => reviewRecords.value.some((r) => r && r.status === 'running'))
+const reviewBtnText = computed(() => (reviewStarting.value ? '触发中…' : reviewRunning.value ? '复盘中…' : '复盘'))
+const reviewBtnTitle = computed(() => {
+  if (!props.projectId) return '未选择项目'
+  if (reviewStarting.value) return '正在触发复盘…'
+  if (reviewRunning.value) return '复盘进行中…'
+  return '让模型训练专家复盘协调者近期行为与实验，并给出建议'
+})
+
+function reviewDetails(r: DirectorReview | null): Record<string, any> {
+  const d = r?.details
+  return d && typeof d === 'object' ? (d as Record<string, any>) : {}
+}
+
+function reviewRecordSummary(r: DirectorReview | null): string {
+  if (!r) return ''
+  const details = reviewDetails(r)
+  const text = String(r.summary || details.summary || '').trim()
+  if (text) return text.length > 160 ? text.slice(0, 160) + '…' : text
+  if (r.status === 'failed') return String(r.error || '复盘失败')
+  if (r.status === 'running') return '复盘进行中…'
+  return '（无摘要）'
+}
+
+const reviewSummary = computed(() => reviewRecordSummary(latestReview.value))
+const reviewFindings = computed<DirectorReviewFinding[]>(() => {
+  const list = reviewDetails(latestReview.value).findings
+  return Array.isArray(list) ? list.filter((f) => f && typeof f === 'object') : []
+})
+const reviewSuggestions = computed<DirectorReviewSuggestion[]>(() => {
+  const list = reviewDetails(latestReview.value).suggestions
+  return Array.isArray(list) ? list.filter((s) => s && typeof s === 'object') : []
+})
+const reviewMessage = computed(() => {
+  const r = latestReview.value
+  if (!r) return ''
+  return String(r.coordinator_message || reviewDetails(r).coordinator_message || '').trim()
+})
+
+function reviewStatusText(status: unknown): string {
+  const s = String(status || '')
+  if (s === 'running') return '进行中'
+  if (s === 'done') return '已完成'
+  if (s === 'failed') return '失败'
+  return s || '未知状态'
+}
+
+function reviewTriggerText(trigger: unknown): string {
+  const t = String(trigger || '')
+  if (t === 'scheduled') return '定时复盘'
+  if (t === 'manual') return '手动复盘'
+  return t || '复盘'
+}
+
+function severityText(severity: unknown): string {
+  const s = String(severity || '').trim().toLowerCase()
+  if (!s) return '提示'
+  if (s === 'high' || s === 'critical' || s === '严重' || s === '高') return '高'
+  if (s === 'medium' || s === 'warning' || s === '中') return '中'
+  if (s === 'low' || s === 'info' || s === '低') return '低'
+  return String(severity)
+}
+
+function severityClass(severity: unknown): string {
+  const s = String(severity || '').trim().toLowerCase()
+  if (s === 'high' || s === 'critical' || s === '严重' || s === '高') return 'sev-high'
+  if (s === 'medium' || s === 'warning' || s === '中') return 'sev-medium'
+  if (s === 'low' || s === 'info' || s === '低') return 'sev-low'
+  return 'sev-default'
+}
+
+function normalizeReviews(res: any): DirectorReview[] {
+  const list = res && Array.isArray(res.reviews) ? res.reviews : []
+  return list.filter((r: any) => r && typeof r === 'object').slice() as DirectorReview[]
+}
+
+/** 拉取最近复盘记录；仅在最新记录仍为 running 时启动轮询 */
+async function fetchReviews(pid: number, goalId: number | null, opts: { silent?: boolean } = {}): Promise<DirectorReview[] | null> {
+  const seq = ++reviewSeq
+  if (!opts.silent) reviewLoading.value = true
+  try {
+    const res = await listDirectorReviews(pid, { goalId, limit: REVIEW_LIST_LIMIT })
+    if (seq !== reviewSeq || props.projectId !== pid || currentGoalId() !== goalId) return null
+    const list = normalizeReviews(res)
+    reviewRecords.value = list
+    if (!list.some((r) => r.status === 'running')) reviewPoll.stop()
+    return list
+  } catch (e) {
+    if (seq !== reviewSeq || props.projectId !== pid || currentGoalId() !== goalId) return null
+    reviewError.value = errText(e)
+    reviewPoll.stop()
+    return null
+  } finally {
+    if (seq === reviewSeq) reviewLoading.value = false
+  }
+}
+
+async function pollReviews(): Promise<void> {
+  const pid = props.projectId
+  if (!pid) {
+    reviewPoll.stop()
+    return
+  }
+  const goalId = currentGoalId()
+  const list = await fetchReviews(pid, goalId, { silent: true })
+  if (list && !list.some((r) => r.status === 'running')) reviewPoll.stop()
+}
+
+const reviewPoll = usePolling(pollReviews, { interval: REVIEW_POLL_INTERVAL, immediate: true })
+
+async function loadReviews() {
+  const pid = props.projectId
+  reviewSeq += 1
+  reviewRecords.value = []
+  reviewError.value = ''
+  reviewPoll.stop()
+  if (!pid) {
+    reviewLoading.value = false
+    return
+  }
+  const list = await fetchReviews(pid, currentGoalId())
+  if (list && list.some((r) => r.status === 'running') && !reviewPoll.isRunning()) reviewPoll.start()
+}
+
+async function triggerReview() {
+  const pid = props.projectId
+  if (!pid || reviewStarting.value || reviewRunning.value) return
+  const goalId = currentGoalId()
+  reviewStarting.value = true
+  reviewError.value = ''
+  reviewOpen.value = true
+  try {
+    const res = await triggerDirectorReview(pid, { goal_id: goalId ?? null })
+    if (props.projectId !== pid) return
+    if (res && res.started === false) {
+      reviewError.value = String(res.reason || '复盘未能启动')
+      reviewPoll.stop()
+      return
+    }
+    const created = res && res.review && typeof res.review === 'object' ? (res.review as DirectorReview) : null
+    if (created) {
+      reviewRecords.value = [created, ...reviewRecords.value.filter((r) => r.id !== created.id)]
+    } else {
+      await fetchReviews(pid, currentGoalId(), { silent: true })
+    }
+    if (reviewRunning.value) {
+      if (!reviewPoll.isRunning()) reviewPoll.start()
+    } else {
+      // 触发成功但后端已直接返回终态（少见）：再拉一次最新列表
+      await fetchReviews(pid, currentGoalId(), { silent: true })
+      if (reviewRunning.value && !reviewPoll.isRunning()) reviewPoll.start()
+    }
+  } catch (e) {
+    if (props.projectId === pid) {
+      reviewError.value = errText(e)
+      reviewPoll.stop()
+    }
+  } finally {
+    reviewStarting.value = false
+  }
+}
+
+function resetReviewState() {
+  reviewSeq += 1
+  reviewPoll.stop()
+  reviewRecords.value = []
+  reviewLoading.value = false
+  reviewStarting.value = false
+  reviewError.value = ''
+  reviewOpen.value = true
 }
 
 /* ---------- 消息对应的 LLM 请求弹窗（实时轮询） ---------- */
@@ -1451,6 +1715,7 @@ function resetState() {
   stoppingDirector.value = false
   cancelQueuedBusyKey.value = null
   cancelQueuedError.value = ''
+  resetReviewState()
   clearPendingAttachments()
   follow.value = true
   resetScrollTracking()
@@ -1462,7 +1727,10 @@ watch(
   (pid, old) => {
     if (pid === old) return
     resetState()
-    if (pid) void loadMessages({ force: true })
+    if (pid) {
+      void loadMessages({ force: true })
+      void loadReviews()
+    }
   },
   { immediate: true },
 )
@@ -1472,6 +1740,7 @@ watch(
   (id, old) => {
     if (id === old) return
     if (props.projectId && !streaming.value) void loadMessages({ force: true })
+    if (props.projectId) void loadReviews()
   },
 )
 
@@ -1958,4 +2227,32 @@ onBeforeUnmount(() => {
 .director-compression-details { margin-top: 5px; }
 .director-compression-details summary { cursor: pointer; color: #32588c; font-size: 12px; }
 .director-compression-details pre { margin: 5px 0 0; max-height: 200px; overflow: auto; background: #f7faff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.director-review-btn:disabled { opacity: .55; cursor: default; }
+.director-review-panel { margin-top: 8px; padding: 8px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #f8fafd; font-size: 12.5px; color: #33475f; overflow-wrap: anywhere; }
+.director-review-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.director-review-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: #52657d; }
+.director-review-tag { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px; line-height: 1.7; border: 1px solid #d9e2ee; background: #eef2f8; color: #52657d; }
+.director-review-tag.status-running { background: #eef4ff; border-color: #b9cdf0; color: #2455cc; }
+.director-review-tag.status-done { background: #eaf7ee; border-color: #b7e0c3; color: #1f6b3a; }
+.director-review-tag.status-failed { background: #fff1ef; border-color: #f0cfcd; color: #b23b32; }
+.director-review-summary { margin-top: 6px; white-space: pre-wrap; line-height: 1.6; }
+.director-review-section { margin-top: 8px; }
+.director-review-section ul, .director-review-section ol { margin: 4px 0 0; padding-left: 18px; }
+.director-review-section li { margin-bottom: 4px; line-height: 1.55; }
+.director-review-severity { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 999px; font-size: 11px; border: 1px solid #d9e2ee; }
+.director-review-severity.sev-high { background: #fff1ef; border-color: #f0cfcd; color: #b23b32; }
+.director-review-severity.sev-medium { background: #fff6e0; border-color: #f0d49a; color: #8a5a00; }
+.director-review-severity.sev-low { background: #eef4ff; border-color: #b9cdf0; color: #2455cc; }
+.director-review-severity.sev-default { background: #eef2f8; color: #52657d; }
+.director-review-priority { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 6px; font-size: 11px; background: #eef4ff; color: #2455cc; }
+.director-review-item-title { font-weight: 600; color: #1c2f4a; }
+.director-review-item-body { display: block; color: #42546c; }
+.director-review-item-body em { font-style: normal; color: #6b7c93; }
+.director-review-message { margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d8e4fb; }
+.director-review-message pre { margin: 4px 0 0; max-height: 220px; overflow: auto; background: #fff; border: 1px solid #e2e9f4; border-radius: 8px; padding: 8px; font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.director-review-history { margin-top: 8px; }
+.director-review-history summary { cursor: pointer; color: #32588c; font-size: 12px; }
+.director-review-history ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.director-review-history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 3px 0; border-top: 1px solid #eef3f9; font-size: 11.5px; }
+.director-review-history-summary { min-width: 0; overflow-wrap: anywhere; }
 </style>

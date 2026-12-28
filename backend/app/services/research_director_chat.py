@@ -4,7 +4,8 @@
 后续带压缩后的最近对话历史。生成在后台线程执行（chat_runtime hub，key=("director", project_id)），
 刷新/断连不中断；回合进行中用户继续发送的消息排队，在下一次模型请求前作为 user 消息带入。
 模型可调用只读工具（read_strategy / list_goals / get_goal_experiments），也可在用户明确要求时调用
-write_strategy 写入一版新的项目研究战略；不能启停实验或修改目标。
+write_strategy 写入一版新的项目研究战略，并可通过 send_coordinator_message 向目标协调者发送消息；
+不能启停实验或修改目标。
 """
 
 import itertools
@@ -22,7 +23,15 @@ from sqlalchemy.orm import Session
 
 from app.core.events import bus
 from app.db.base import local_str, utcnow
-from app.models import Experiment, Goal, Project, ProjectDirectorMessage, SubagentSession, User
+from app.models import (
+    CoordinatorNotice,
+    Experiment,
+    Goal,
+    Project,
+    ProjectDirectorMessage,
+    SubagentSession,
+    User,
+)
 from app.providers.llm import LLMError
 from app.services import (
     agent,
@@ -67,6 +76,9 @@ from app.services.sim import direction_name, fmt_metrics, metric_names
 log = logging.getLogger("orbit")
 
 HISTORY_LIMIT = 40
+# 模型训练专家 -> 目标协调者消息的通知前缀与单条长度上限（超长拒绝，提示精简）
+COORDINATOR_MESSAGE_PREFIX = "【模型训练专家】"
+COORDINATOR_MESSAGE_MAX = 4000
 # 工具调用详情（参数 + 输出）单条截断，避免会话消息过大
 TOOL_DETAIL_LIMIT = 2000
 # 单目标历史总结注入预算占上下文预算的比例
@@ -85,6 +97,11 @@ DIRECTOR_CHAT_ROLE_RULE = (
     "回答必须基于上下文中的项目数据（全部目标概况、当前目标研究战略、方向台账与停滞统计等），"
     "明确区分事实与推测，不编造实验、指标或结论；需要核实细节时，可调用工具 "
     "read_strategy、list_goals、get_goal_experiments。\n"
+    "当你有需要目标协调者立即知晓并执行的指导、方向纠偏、对协调者问题的回复或复盘建议时，"
+    "可调用 send_coordinator_message 把消息发给目标协调者（默认当前查看目标，可用 goal_id 指定其他目标）；"
+    "消息写入该目标协调者默认会话的投递队列，由协调者在下一回合收到，不保证立即生效；已结束目标只留痕、不触发回合。"
+    "发送前先用 read_strategy / get_goal_experiments 等核实事实并写明具体建议；"
+    "不要用它复述对话、发送重复/泛泛的提醒或纯寒暄消息，不要频繁打扰，也不要绕过用户意图擅自下达指令。\n"
     "你还可以调用 write_strategy 写入一版新的目标研究战略（生成新版本）；仅在用户明确要求或同意更新研究战略时调用，"
     "调用前先 read_strategy 了解最新战略，只传需要修改的字段或目标（未传的沿用最新版本，"
     "某目标的 ideas 传入会整体替换该目标候选思路），写入后告知用户新版本号。"
@@ -93,7 +110,8 @@ DIRECTOR_CHAT_ROLE_RULE = (
     "read_strategy / write_strategy 必须针对某个目标：默认针对当前查看目标（可用 goal_id 显式指定其他目标）；"
     "目标级写入只修改该目标的研究战略，goals 数组只包含该目标；"
     "若既没有当前查看目标也未提供 goal_id，工具会报错，应先向用户确认目标。"
-    "你不能直接启停实验或修改目标；如用户需要，也可提示用户在目标详情页点击「模型训练专家生成战略」。\n"
+    "你不能直接启停实验或修改目标；send_coordinator_message 只是给目标协调者发消息，"
+    "不会直接操作实验或目标；如用户需要，也可提示用户在目标详情页点击「模型训练专家生成战略」。\n"
     "对话为项目级共享，覆盖项目全部目标；上下文会给出用户当前查看的目标（若有，见「当前查看目标」）；"
     "用户说「这个目标/当前目标」时默认指它。读写战略涉及目标时用 goal_id 明确指明；"
     "write_strategy 未明确指定其他目标时默认写入当前查看目标，只修改用户要求的目标/字段，不要误改其他目标；"
@@ -182,6 +200,16 @@ TOOLS = [
         "查询本项目指定目标最近完成的实验列表（序号、方向、结果、状态、指标、备注、工作区改动摘要），按序号倒序；limit 默认 20，最大 50",
         {"goal_id": NUMBER, "limit": {**NUMBER, "maximum": 50}},
         ["goal_id"],
+    ),
+    _tool(
+        "send_coordinator_message",
+        "向指定目标的协调者发送一条来自模型训练专家的消息（前缀【模型训练专家】），写入该目标协调者默认会话的下一条投递："
+        "目标研究中会触发一轮协调者回合，已结束目标仅记录留痕、不触发回合。"
+        "默认发送给当前查看目标，可用 goal_id 指定其他目标。"
+        "仅用于重要指导、方向纠偏、对协调者问题的回复或复盘建议；发送前先用 read_strategy / get_goal_experiments 等核实事实，"
+        "写明具体建议；不要发送重复、泛泛或纯寒暄的消息，不要频繁打扰。message 为必填的非空字符串，最长 4000 字",
+        {"goal_id": NUMBER, "message": TEXT},
+        ["message"],
     ),
 ]
 FIELDS = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in TOOLS}
@@ -388,6 +416,32 @@ def execute(
                 ],
             }
             return True, f"目标「{goal.name}」最近 {len(exps)} 条实验", json_dumps(data)
+        if name == "send_coordinator_message":
+            goal = _effective_goal(db, project, args, current_goal_id)
+            raw_message = args.get("message")
+            if not isinstance(raw_message, str):
+                raise ValueError("message 必须为字符串")
+            message = raw_message.strip()
+            if not message:
+                raise ValueError("message 不能为空")
+            if len(message) > COORDINATOR_MESSAGE_MAX:
+                raise ValueError(f"message 超过 {COORDINATOR_MESSAGE_MAX} 字，请精简后重试")
+            state = "排队中" if goal.state == "研究中" else "仅记录"
+            notice = CoordinatorNotice(
+                goal_id=goal.id, firm_id=goal.firm_id,
+                text=COORDINATOR_MESSAGE_PREFIX + message, state=state,
+            )
+            db.add(notice)
+            db.commit()
+            if state == "排队中":
+                note = "消息已收到，将在协调者下一轮对话中送达（不保证立即生效）"
+            else:
+                note = "目标已结束，消息仅作记录留痕，不会触发协调者回合"
+            data = {
+                "ok": True, "goal_id": goal.id, "notice_id": notice.id,
+                "state": state, "note": note,
+            }
+            return True, f"已向目标「{goal.name}」协调者发送消息（{state}）", json_dumps(data)
         raise ValueError("未知工具")
     except (HTTPException, ValueError, LLMError, SQLAlchemyError) as exc:
         db.rollback()

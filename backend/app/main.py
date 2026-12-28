@@ -18,7 +18,15 @@ from app.core.config import Settings, get_settings
 from app.db.base import to_local, utcnow
 from app.db.seed import seed_demo
 from app.db.session import init_schema, make_engine, make_session_factory
-from app.services import ask_timeout, chat_turns, coordinator_selfcheck, data_breeding, notices, ops_notifications
+from app.services import (
+    ask_timeout,
+    chat_turns,
+    coordinator_selfcheck,
+    data_breeding,
+    director_review,
+    notices,
+    ops_notifications,
+)
 from app.services import storage as storage_svc
 from app.services.goals import run_tick
 from app.services.scheduler import ScheduledTask, SchedulerRegistry
@@ -65,6 +73,49 @@ def _ask_timeout_once(app: FastAPI) -> None:
     handled = ask_timeout.scan(app.state)
     if handled:
         log.info("ask timeout auto-continue queued %s goal(s)", handled)
+
+
+DIRECTOR_REVIEW_POLL_INTERVAL_SECONDS = 60.0  # 模型训练专家复盘扫描间隔（注册为 scheduler 任务 director_review）
+
+
+def _director_review_scan_once(app: FastAPI) -> int:
+    """扫描需要定时复盘的目标并异步启动（调度线程只扫描与启动，不阻塞 LLM 调用）。"""
+    settings = app.state.settings
+    try:
+        interval = max(1, int(getattr(settings, "director_review_interval_seconds", 3600) or 3600))
+    except (TypeError, ValueError):
+        interval = 3600
+    with app.state.session_factory() as db:
+        due = director_review.due_goals(db, interval_seconds=interval, settings=settings)
+    started = 0
+    for project_id, goal_id in due:
+        try:
+            res = director_review.start_review_async(
+                app.state.session_factory, settings,
+                project_id=project_id, goal_id=goal_id, trigger="scheduled",
+                transport=getattr(app.state, "llm_transport", None),
+            )
+            if res.get("started"):
+                started += 1
+        except Exception:  # noqa: BLE001 单个目标失败不影响其它目标
+            log.exception("start director review failed (project %s goal %s)", project_id, goal_id)
+    return started
+
+
+def _director_review_task(app: FastAPI) -> None:
+    try:
+        started = _director_review_scan_once(app)
+        if started:
+            log.info("model expert review started for %s goal(s)", started)
+    except Exception:  # noqa: BLE001 扫描异常记日志吞掉，不影响其它调度任务
+        log.exception("director review scan failed")
+
+
+def _director_review_enabled(app: FastAPI) -> bool:
+    settings = getattr(app.state, "settings", None)
+    if settings is not None and not getattr(settings, "director_review_enabled", True):
+        return False
+    return bool(getattr(settings, "sim_autostart", False))
 
 
 def _tick_with_notices(app: FastAPI) -> None:
@@ -249,6 +300,12 @@ def _build_scheduler(settings: Settings) -> SchedulerRegistry:
         interval=ASK_TIMEOUT_POLL_INTERVAL_SECONDS,
         run_once=_ask_timeout_task,
         enabled=sim_enabled,
+    ))
+    registry.register(ScheduledTask(
+        name="director_review",
+        interval=DIRECTOR_REVIEW_POLL_INTERVAL_SECONDS,
+        run_once=_director_review_task,
+        enabled=_director_review_enabled,
     ))
     registry.register(ScheduledTask(
         name="breeding_poll",
