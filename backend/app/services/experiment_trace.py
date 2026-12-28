@@ -665,6 +665,46 @@ def _resume_worker(session_factory, experiment_id: int, settings, transport) -> 
             result, run = agent_svc.experiment_workspace_agent(
                 db, goal, exp, idea=idea, settings=settings, transport=transport, resume=True,
             )
+            if not result and run is not None and not str(getattr(run, "error", "") or "").strip() == "":
+                # 续跑失败一次后：请求下一轮开头强制压缩上下文（缩小请求体，降低长上下文下
+                # reasoning 耗尽输出预算的概率），再把会话恢复为 running 并以完整状态续跑一次；
+                # 二次仍失败才按「准备失败」中断实验。
+                first_err = str(getattr(run, "error", "") or "执行者 Agent 执行失败").strip()[:200]
+                try:
+                    # 先恢复会话为 running（request_compact 只对 running/resuming 会话生效），
+                    # 再登记强制压缩请求，第二轮开头会领取并在发模型请求前压缩上下文
+                    with session_factory() as db2:
+                        update_session(
+                            db2,
+                            experiment_id,
+                            status="running",
+                            summary="",
+                            error="",
+                            finished_at=None,
+                        )
+                    append_event(
+                        db,
+                        experiment_id,
+                        "status",
+                        content=f"续跑失败：{first_err}；已自动压缩上下文并再次续跑（第 2 次）",
+                        meta={"kind": "resume_retry"},
+                    )
+                    request_compact(db, experiment_id)
+                except Exception:  # noqa: BLE001 标记失败不阻断后续兜底收口
+                    log.exception("schedule resume retry failed #%s", experiment_id)
+                try:
+                    with session_factory() as db3:
+                        exp_retry = db3.get(Experiment, experiment_id)
+                        goal_retry = db3.get(Goal, exp_retry.goal_id) if exp_retry is not None else None
+                        if exp_retry is not None and goal_retry is not None:
+                            result, run = agent_svc.experiment_workspace_agent(
+                                db3, goal_retry, exp_retry, idea=idea,
+                                settings=settings, transport=transport, resume=True,
+                            )
+                except Exception as retry_exc:  # noqa: BLE001 二次续跑异常：走外层兜底收口
+                    log.exception("experiment agent resume retry failed #%s", experiment_id)
+                    run = run or type("Run", (), {"error": str(retry_exc)})()
+                    result = None
             if not result:
                 # 未真正执行（开关关闭 / 未配置模型）或执行失败：收尾会话并把仍在准备的实验标为未提交
                 if run is None:
