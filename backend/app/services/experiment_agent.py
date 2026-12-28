@@ -2627,6 +2627,7 @@ def experiment_workspace_agent(
             # 停止优先（循环内部 _raise_if_stopped 抛 ExperimentAgentStopped），插队按现有逻辑处理（不计入重试）。
             stream_retry_hit = False
             stream_retry_decision = agent_loop_guard.LoopGuardDecision()
+            stream_retry_hint = None
             for _stream_attempt in range(stream_retry_max + 1) if stream_retry_enabled else range(1):
                 stream_retry_hit = False
                 reasoning = ""
@@ -2643,6 +2644,15 @@ def experiment_workspace_agent(
                         _steer_outcome(0, 0)
                         _update_ctx()
                         break
+                    # 注入一次性纠正提醒：明确上轮输出已丢弃、要求简洁直接行动，避免模型沿原轨迹再次重复
+                    stream_retry_hint = {
+                        "role": "user",
+                        "content": (
+                            "平台检测到你上一轮的输出出现了内容重复，该输出已被丢弃（不计入对话）。"
+                            "请直接继续当前任务：不要复述之前的内容，简洁给出下一步动作或工具调用。"
+                        ),
+                    }
+                    messages.append(stream_retry_hint)
                 for kind, payload in client.chat_stream(
                     messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
                     on_empty_retry=_trace_empty_retry, observer=recorder.observer,
@@ -2683,11 +2693,21 @@ def experiment_workspace_agent(
                         final = payload
                     _raise_if_stopped()
                 if stream_steered:
+                    # 重试等待期间被插队：先弹出一次性提醒（插队走现有收尾，不进入下一 attempt）
+                    if stream_retry_hint is not None:
+                        messages.remove(stream_retry_hint)
                     break
                 if not stream_retry_hit:
-                    # 本轮响应正常结束（含空响应交给后面的空内容重试）：清零连续命中计数
+                    # 本轮响应正常结束（含空响应交给后面的空内容重试）：清零连续命中计数，
+                    # 并弹出一次性重试提醒（不留在会话历史，避免污染后续轮次）
                     stream_retry_hits = 0
+                    if stream_retry_hint is not None:
+                        messages.remove(stream_retry_hint)
                     break
+                # 本次重试仍命中：弹出本 attempt 的提醒，下一 attempt 会注入新的提醒
+                if stream_retry_hint is not None:
+                    messages.remove(stream_retry_hint)
+                    stream_retry_hint = None
                 stream_retry_hits += 1
                 if _stream_attempt >= stream_retry_max or not stream_retry_enabled:
                     # 自动重试次数用尽：按原路径中止会话（error 会带 incident 路径与重试信息）
