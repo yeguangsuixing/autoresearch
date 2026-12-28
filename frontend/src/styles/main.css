@@ -296,7 +296,21 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 
 /* review dialog */
 .review-overlay{position:fixed;inset:0;background:rgba(16,32,56,.5);z-index:3000;display:flex;align-items:center;justify-content:center;padding:18px}
-.review-dialog{background:#fff;border-radius:14px;width:min(1440px,98vw);height:92vh;display:flex;flex-direction:column;padding:18px 20px;overflow:hidden}
+.review-dialog{position:fixed;background:#fff;border-radius:14px;width:min(1440px,98vw);height:92vh;display:flex;flex-direction:column;padding:18px 20px;overflow:hidden;box-sizing:border-box;box-shadow:0 24px 64px -24px rgba(16,32,56,.55);max-width:none;max-height:none}
+.review-dialog.is-maximized{border-radius:0;box-shadow:none}
+.review-dialog-header{cursor:move;touch-action:none;user-select:none}
+.review-dialog.is-maximized .review-dialog-header{cursor:default}
+.review-dialog-actions{display:flex;align-items:center;gap:6px;flex:none}
+.review-dialog-resize{position:absolute;z-index:6;touch-action:none;user-select:none}
+.review-dialog-resize-r{top:8px;right:0;bottom:10px;width:7px;cursor:ew-resize}
+.review-dialog-resize-b{left:8px;right:10px;bottom:0;height:7px;cursor:ns-resize}
+.review-dialog-resize-br{right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize}
+.review-dialog-resize-br::after{content:"";position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-right:2px solid #b9c7d9;border-bottom:2px solid #b9c7d9;border-radius:0 0 3px 0}
+.review-dialog-resize-br:hover::after{border-color:#2455cc}
+body.review-window-moving,body.review-window-moving *{cursor:move !important;user-select:none !important}
+body.review-window-resizing-ew,body.review-window-resizing-ew *{cursor:ew-resize !important;user-select:none !important}
+body.review-window-resizing-ns,body.review-window-resizing-ns *{cursor:ns-resize !important;user-select:none !important}
+body.review-window-resizing-nwse,body.review-window-resizing-nwse *{cursor:nwse-resize !important;user-select:none !important}
 .review-dialog > .between, .review-dialog > .review-tools, .review-dialog > .draft-banner, .review-dialog > .review-stats, .review-dialog > .failure-box, .review-dialog > .empty{flex:none}
 .review-work{display:grid;grid-template-columns:var(--files-width,300px) 8px minmax(0,1fr);gap:0;min-height:0;flex:1;margin-top:8px;overflow:hidden}
 .review-files{overflow:auto;min-height:0;min-width:0;border-right:1px solid #e6edf5;padding-right:8px}

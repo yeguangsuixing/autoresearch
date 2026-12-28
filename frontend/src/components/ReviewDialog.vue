@@ -1,12 +1,31 @@
 <template>
   <div v-if="modelValue" class="review-overlay" data-testid="review-overlay" @click.self="close">
-    <div class="review-dialog">
-      <div class="between">
+    <div
+      class="review-dialog"
+      :class="{ 'is-maximized': maximized, moving: movingWindow, resizing: !!resizingWindow }"
+      data-testid="review-dialog"
+      :style="dialogStyle"
+    >
+      <div
+        class="between review-dialog-header"
+        data-testid="review-dialog-header"
+        @pointerdown="onHeaderPointerDown"
+      >
         <div>
           <h2 style="margin: 0">变更审阅 <small v-if="data">· EXP-{{ data.experiment.serial }} · {{ data.experiment.kind_name }}</small></h2>
           <small class="muted">审阅 Agent 的代码与配置变更；{{ data?.note || '按片段编号，不代表源码行号' }}</small>
         </div>
-        <button class="primary" data-testid="review-back" @click="close">返回报告</button>
+        <div class="review-dialog-actions">
+          <button
+            class="icon-btn review-window-btn"
+            data-testid="review-dialog-maximize"
+            :title="maximized ? '还原' : '最大化'"
+            :aria-label="maximized ? '还原' : '最大化'"
+            :aria-pressed="maximized ? 'true' : 'false'"
+            @click="toggleMaximize"
+          >{{ maximized ? '❐' : '□' }}</button>
+          <button class="primary" data-testid="review-back" @click="close">返回报告</button>
+        </div>
       </div>
 
       <div class="row review-tools" style="margin-top: 10px">
@@ -160,6 +179,30 @@
         </div>
         <div v-else class="empty">选择左侧文件查看变更</div>
       </div>
+
+      <template v-if="!maximized">
+        <div
+          class="review-dialog-resize review-dialog-resize-r"
+          data-testid="review-dialog-resize-r"
+          aria-hidden="true"
+          title="拖动调整弹窗宽度"
+          @pointerdown="onWindowResizePointerDown('r', $event)"
+        ></div>
+        <div
+          class="review-dialog-resize review-dialog-resize-b"
+          data-testid="review-dialog-resize-b"
+          aria-hidden="true"
+          title="拖动调整弹窗高度"
+          @pointerdown="onWindowResizePointerDown('b', $event)"
+        ></div>
+        <div
+          class="review-dialog-resize review-dialog-resize-br"
+          data-testid="review-dialog-resize-br"
+          aria-hidden="true"
+          title="拖动调整弹窗宽高"
+          @pointerdown="onWindowResizePointerDown('br', $event)"
+        ></div>
+      </template>
     </div>
   </div>
 </template>
@@ -355,24 +398,6 @@ function fileTypeOf(path: string): FileTypeIcon {
   return { key: 'file', badge: '·' }
 }
 
-watch(
-  () => [props.modelValue, props.experimentId],
-  ([open]) => {
-    if (open && props.experimentId) {
-      q.value = ''
-      fileIndex.value = 0
-      page.value = 1
-      split.value = true
-      wrap.value = true
-      data.value = null
-      openSet.value = new Set()
-      collapsedDirs.value = new Set()
-      load()
-    }
-  },
-  { immediate: true },
-)
-
 async function load() {
   if (!props.experimentId) return
   const seq = ++loadSeq
@@ -520,6 +545,180 @@ function onResizerKeydown(e: KeyboardEvent) {
 function onWindowResize() {
   measureLayout()
   applyFilesWidth(filesWidth.value)
+  syncViewport()
+}
+
+/* ---------- 弹窗窗口：拖拽移动 / 调整宽高 / 最大化还原 ---------- */
+
+const MIN_WIN_WIDTH = 480
+const MIN_WIN_HEIGHT = 320
+const DEFAULT_WIN_RATIO = 0.92
+const HEADER_DRAG_IGNORE = 'button,a,input,textarea,select,summary,label,[contenteditable="true"],[data-no-drag]'
+
+type ResizeDir = 'r' | 'b' | 'br'
+interface WinGeom { left: number; top: number; width: number; height: number }
+
+const RESIZE_BODY_CLASS: Record<ResizeDir, string> = {
+  r: 'review-window-resizing-ew',
+  b: 'review-window-resizing-ns',
+  br: 'review-window-resizing-nwse',
+}
+
+const maximized = ref(false)
+const movingWindow = ref(false)
+const resizingWindow = ref<'' | ResizeDir>('')
+let winDragStart: WinGeom & { x: number; y: number } = { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0 }
+let restoreGeom: WinGeom | null = null
+
+function viewportSize(): { w: number; h: number } {
+  return {
+    w: typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1024,
+    h: typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 768,
+  }
+}
+const viewport = ref(viewportSize())
+
+function clampNumber(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v))
+}
+function defaultGeometry(): WinGeom {
+  const { w, h } = viewport.value
+  const width = clampNumber(Math.round(w * DEFAULT_WIN_RATIO), Math.min(MIN_WIN_WIDTH, w), w)
+  const height = clampNumber(Math.round(h * DEFAULT_WIN_RATIO), Math.min(MIN_WIN_HEIGHT, h), h)
+  return { left: Math.round((w - width) / 2), top: Math.round((h - height) / 2), width, height }
+}
+function clampGeometry(g: WinGeom): WinGeom {
+  const { w, h } = viewport.value
+  const width = clampNumber(Math.round(g.width), Math.min(MIN_WIN_WIDTH, w), w)
+  const height = clampNumber(Math.round(g.height), Math.min(MIN_WIN_HEIGHT, h), h)
+  const left = clampNumber(Math.round(g.left), 0, Math.max(0, w - width))
+  const top = clampNumber(Math.round(g.top), 0, Math.max(0, h - height))
+  return { left, top, width, height }
+}
+const geom = ref<WinGeom>(defaultGeometry())
+function setGeometry(g: WinGeom) {
+  geom.value = clampGeometry(g)
+}
+function resetWindowGeometry() {
+  maximized.value = false
+  restoreGeom = null
+  viewport.value = viewportSize()
+  geom.value = defaultGeometry()
+}
+function syncViewport() {
+  viewport.value = viewportSize()
+  if (maximized.value) {
+    if (restoreGeom) restoreGeom = clampGeometry(restoreGeom)
+    return
+  }
+  geom.value = clampGeometry(geom.value)
+}
+
+const dialogStyle = computed(() => {
+  if (maximized.value) {
+    const { w, h } = viewport.value
+    return { left: '0px', top: '0px', width: w + 'px', height: h + 'px' }
+  }
+  const g = geom.value
+  return { left: g.left + 'px', top: g.top + 'px', width: g.width + 'px', height: g.height + 'px' }
+})
+
+function stopWindowMove() {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onWindowMove)
+    window.removeEventListener('pointerup', stopWindowMove)
+    window.removeEventListener('pointercancel', stopWindowMove)
+  }
+  if (typeof document !== 'undefined') document.body.classList.remove('review-window-moving')
+  movingWindow.value = false
+}
+function onHeaderPointerDown(e: PointerEvent) {
+  if (e.button !== undefined && e.button !== 0) return
+  if (maximized.value) return
+  const target = e.target as HTMLElement | null
+  if (target?.closest?.(HEADER_DRAG_IGNORE)) return
+  e.preventDefault()
+  movingWindow.value = true
+  winDragStart = { x: e.clientX, y: e.clientY, ...geom.value }
+  if (typeof document !== 'undefined') document.body.classList.add('review-window-moving')
+  window.addEventListener('pointermove', onWindowMove)
+  window.addEventListener('pointerup', stopWindowMove)
+  window.addEventListener('pointercancel', stopWindowMove)
+  try {
+    ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+  } catch { /* 忽略不支持 pointer capture 的环境 */ }
+}
+function onWindowMove(e: PointerEvent) {
+  if (!movingWindow.value) return
+  const dx = e.clientX - winDragStart.x
+  const dy = e.clientY - winDragStart.y
+  setGeometry({
+    left: winDragStart.left + dx,
+    top: winDragStart.top + dy,
+    width: winDragStart.width,
+    height: winDragStart.height,
+  })
+}
+
+function stopWindowResize() {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointermove', onWindowResizeMove)
+    window.removeEventListener('pointerup', stopWindowResize)
+    window.removeEventListener('pointercancel', stopWindowResize)
+  }
+  if (typeof document !== 'undefined') {
+    for (const c of Object.values(RESIZE_BODY_CLASS)) document.body.classList.remove(c)
+  }
+  resizingWindow.value = ''
+}
+function onWindowResizePointerDown(dir: ResizeDir, e: PointerEvent) {
+  if (e.button !== undefined && e.button !== 0) return
+  if (maximized.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  resizingWindow.value = dir
+  winDragStart = { x: e.clientX, y: e.clientY, ...geom.value }
+  if (typeof document !== 'undefined') document.body.classList.add(RESIZE_BODY_CLASS[dir])
+  window.addEventListener('pointermove', onWindowResizeMove)
+  window.addEventListener('pointerup', stopWindowResize)
+  window.addEventListener('pointercancel', stopWindowResize)
+  try {
+    ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+  } catch { /* 忽略不支持 pointer capture 的环境 */ }
+}
+function onWindowResizeMove(e: PointerEvent) {
+  const dir = resizingWindow.value
+  if (!dir) return
+  const dx = e.clientX - winDragStart.x
+  const dy = e.clientY - winDragStart.y
+  const { w, h } = viewport.value
+  let width = winDragStart.width
+  let height = winDragStart.height
+  if (dir === 'r' || dir === 'br') width = winDragStart.width + dx
+  if (dir === 'b' || dir === 'br') height = winDragStart.height + dy
+  const minW = Math.min(MIN_WIN_WIDTH, w)
+  const minH = Math.min(MIN_WIN_HEIGHT, h)
+  width = clampNumber(Math.round(width), minW, Math.max(minW, w - winDragStart.left))
+  height = clampNumber(Math.round(height), minH, Math.max(minH, h - winDragStart.top))
+  geom.value = { left: winDragStart.left, top: winDragStart.top, width, height }
+}
+
+function toggleMaximize() {
+  stopWindowMove()
+  stopWindowResize()
+  if (!maximized.value) {
+    restoreGeom = { ...geom.value }
+    maximized.value = true
+  } else {
+    maximized.value = false
+    geom.value = clampGeometry(restoreGeom ? { ...restoreGeom } : defaultGeometry())
+    restoreGeom = null
+  }
+}
+
+function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !props.modelValue) return
+  close()
 }
 
 watch(
@@ -527,6 +726,8 @@ watch(
   ([open, d]) => {
     if (!open) {
       stopResizeDrag()
+      stopWindowMove()
+      stopWindowResize()
       return
     }
     if (d) nextTick(() => { measureLayout(); applyFilesWidth(filesWidth.value) })
@@ -534,12 +735,36 @@ watch(
 )
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
+  window.addEventListener('keydown', onWindowKeydown)
   if (props.modelValue) nextTick(() => { measureLayout(); applyFilesWidth(filesWidth.value) })
 })
 onBeforeUnmount(() => {
   stopResizeDrag()
+  stopWindowMove()
+  stopWindowResize()
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('keydown', onWindowKeydown)
 })
+
+/* 打开时重置状态并加载（放在窗口几何状态声明之后，避免 immediate 监听提前访问未初始化变量） */
+watch(
+  () => [props.modelValue, props.experimentId],
+  ([open]) => {
+    if (open && props.experimentId) {
+      resetWindowGeometry()
+      q.value = ''
+      fileIndex.value = 0
+      page.value = 1
+      split.value = true
+      wrap.value = true
+      data.value = null
+      openSet.value = new Set()
+      collapsedDirs.value = new Set()
+      load()
+    }
+  },
+  { immediate: true },
+)
 
 function close() {
   emit('update:modelValue', false)
@@ -702,4 +927,6 @@ function close() {
   box-shadow: 0 8px 24px -10px rgba(23, 43, 77, .35);
 }
 .more-list button { text-align: left; white-space: nowrap; }
+.review-window-btn { font-size: 14px; color: #52657d; }
+.review-window-btn:hover:not(:disabled) { color: #2455cc; }
 </style>
