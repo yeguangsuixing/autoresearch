@@ -3,9 +3,13 @@ import { computed, ref } from 'vue'
 
 export const useUiStore = defineStore('ui', () => {
   const settingsOpen = ref(false)
-  // 持久化当前设置页签（'config' | 'prompts' | 'mcp'），刷新后恢复
-  const settingsTab = ref<'config' | 'prompts' | 'mcp'>(
-    typeof localStorage !== 'undefined' && localStorage.getItem('orbit_settings_tab') === 'mcp' ? 'mcp' : 'config',
+  // 持久化当前设置页签（'config' | 'purposes' | 'routing' | 'prompts' | 'mcp' | 'usage'），刷新后恢复
+  type SettingsTab = 'config' | 'purposes' | 'routing' | 'prompts' | 'mcp' | 'usage'
+  const savedTab = typeof localStorage !== 'undefined' ? localStorage.getItem('orbit_settings_tab') : null
+  const settingsTab = ref<SettingsTab>(
+    savedTab === 'mcp' || savedTab === 'prompts' || savedTab === 'purposes' || savedTab === 'routing' || savedTab === 'usage'
+      ? savedTab
+      : 'config',
   )
   const sseConnected = ref(false)
   const lastGoalId = ref<number | null>(null)
@@ -14,7 +18,7 @@ export const useUiStore = defineStore('ui', () => {
   const runningChats = ref<Record<string, number>>({})
   const runningTotal = computed(() => Object.values(runningChats.value).reduce((sum, n) => sum + (n > 0 ? 1 : 0), 0))
 
-  function openSettings(tab: 'config' | 'prompts' | 'mcp' = 'config') {
+  function openSettings(tab: SettingsTab = 'config') {
     settingsTab.value = tab
     try { localStorage.setItem('orbit_settings_tab', tab) } catch { /* ignore */ }
     settingsOpen.value = true

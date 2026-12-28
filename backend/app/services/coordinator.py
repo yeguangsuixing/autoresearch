@@ -837,7 +837,7 @@ def list_messages(db: Session, user: User, goal_id: int, *, settings=None, sessi
               "context": None, "compression": None, "session_id": sid}
     if goal.project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
-        opts = agent.resolve_options(cfg, settings)
+        opts = agent.resolve_options(cfg, settings, role="coordinator")
         if agent_roles_enabled(settings) and not agent.missing_config_detail(cfg, opts):
             thinking = thinking_tokens_of(msgs)
             max_out = int(opts["max_output_tokens"])

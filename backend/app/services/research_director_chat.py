@@ -1134,7 +1134,7 @@ def list_messages(db: Session, user: User, project_id: int, *, settings=None, go
     }
     if project.owner_id == user.id and settings is not None:
         cfg = agent._cfg(db, user.id)
-        opts = agent.resolve_options(cfg, settings)
+        opts = agent.resolve_options(cfg, settings, role="director")
         if agent_roles_enabled(settings) and not agent.missing_config_detail(cfg, opts):
             thinking = thinking_tokens_of(msgs)
             budget, _budget_error = display_budget(

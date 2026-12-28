@@ -160,7 +160,7 @@ describe('AgentSettings 网络搜索状态', () => {
     const wrapper = await mountSettings()
     expect(wrapper.find('[data-testid="web-search-status"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="web-search-badge"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="provider-preset"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="provider-preset-0"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="save-agent"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-error"]').exists()).toBe(false)
     expect(ElMessage.error).not.toHaveBeenCalled()
@@ -170,6 +170,6 @@ describe('AgentSettings 网络搜索状态', () => {
     webToolsResponse = { provider: 'searxng', tools: [] }
     const wrapper = await mountSettings()
     expect(wrapper.find('[data-testid="web-search-status"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="provider-preset"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="provider-preset-0"]').exists()).toBe(true)
   })
 })

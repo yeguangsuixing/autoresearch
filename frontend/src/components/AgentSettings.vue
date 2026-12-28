@@ -1,7 +1,9 @@
 <template>
-  <el-dialog v-model="visible" title="个人 Agent 设置" width="min(760px, 96vw)" destroy-on-close>
+  <el-dialog v-model="visible" title="个人 Agent 设置" width="min(920px, 96vw)" destroy-on-close>
     <div class="row" style="margin-bottom: 10px">
-      <button :class="{ on: tab === 'config' }" data-testid="settings-tab-config" @click="tab = 'config'">Agent 配置</button>
+      <button :class="{ on: tab === 'config' }" data-testid="settings-tab-config" @click="tab = 'config'">模型与系统提示词</button>
+      <button :class="{ on: tab === 'purposes' }" data-testid="settings-tab-purposes" @click="tab = 'purposes'">模型用途</button>
+      <button :class="{ on: tab === 'routing' }" data-testid="settings-tab-routing" @click="switchTab('routing')">多模型路由</button>
       <button :class="{ on: tab === 'prompts' }" data-testid="settings-tab-prompts" @click="tab = 'prompts'">场景 Prompt</button>
       <button :class="{ on: tab === 'mcp' }" data-testid="settings-tab-mcp" @click="switchTab('mcp')">MCP 接入</button>
       <button :class="{ on: tab === 'usage' }" data-testid="settings-tab-usage" @click="switchTab('usage')">我的用量</button>
@@ -11,101 +13,133 @@
     <div v-if="tab === 'config'">
       <div v-if="loading" class="empty">加载中…</div>
       <form v-else autocomplete="off" novalidate @submit.prevent="saveConfig">
-        <h4 class="group-title">连接与模型</h4>
-        <label>
-          服务商预设（OpenAI 兼容）
-          <select v-model="presetId" data-testid="provider-preset" @change="applyPreset">
-            <option value="custom">自定义 / 其他 OpenAI 兼容服务</option>
-            <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }}</option>
-          </select>
-        </label>
-        <small v-if="currentPreset" class="muted" data-testid="preset-note">
-          {{ currentPreset.note }}<template v-if="currentPreset.models.length"> 模型示例：{{ currentPreset.models.join('、') }}</template>
-        </small>
-        <label>
-          API 端点 · OpenAI 兼容 Base URL
-          <input id="endpoint" v-model.trim="form.base_url" type="url" required placeholder="https://api.siliconflow.cn/v1" />
-          <small class="muted" data-testid="endpoint-hint">公网服务用 https://；本机或局域网服务可用 http://（如 http://192.168.1.10:11434/v1）。</small>
-        </label>
-        <label>
-          模型名称
-          <input id="model" v-model.trim="form.model" required placeholder="deepseek-ai/DeepSeek-V3" list="model-options" />
-          <datalist id="model-options">
-            <option v-for="m in currentPreset?.models || []" :key="m" :value="m" />
-          </datalist>
-        </label>
-        <label>
-          摘要模型（可选）
-          <input
-            id="opt-compact-model"
-            v-model="form.compact_model"
-            data-testid="opt-compact-model"
-            type="text"
-            maxlength="200"
-            placeholder="留空沿用主模型"
-          />
-          <small class="muted">用于上下文压缩与历史摘要，留空则沿用主模型</small>
-        </label>
-        <label>
-          备用模型（可选）
-          <input
-            id="opt-fallback-models"
-            v-model="form.fallback_models"
-            data-testid="opt-fallback-models"
-            type="text"
-            maxlength="600"
-            placeholder="逗号分隔，例如 qwen-plus, deepseek-chat"
-          />
-          <small class="muted">主模型遇到 429 / 5xx 等失败并重试耗尽后，按顺序降级到这些模型（同一端点与 API Key，最多 5 个）</small>
-        </label>
-        <label>
-          多模型路由
-          <select v-model="form.routing_mode" data-testid="opt-routing-mode">
-            <option value="single">统一使用主模型</option>
-            <option value="by_role">按 Agent 角色选择模型</option>
-            <option value="cost_first">成本最优（候选池中选综合单价最低）</option>
-          </select>
-          <small class="muted">
-            按角色配置时，未填写的角色沿用主模型；成本最优会在主模型、备用模型与各角色模型中按定价表选择综合单价最低的模型
-          </small>
-        </label>
-        <div v-if="form.routing_mode === 'by_role'" class="routing-roles" data-testid="routing-roles">
-          <label v-for="r in ROUTING_ROLES" :key="r.key">
-            {{ r.label }}
-            <input
-              v-model.trim="form.role_models[r.key]"
-              :data-testid="`opt-role-model-${r.key}`"
-              type="text"
-              maxlength="160"
-              :placeholder="form.model ? `沿用主模型 ${form.model}` : '沿用主模型'"
-            />
-          </label>
-        </div>
-        <label>
-          API Key <em v-if="settings.data?.has_api_key" class="tag run">已保存 {{ settings.data?.api_key_masked }}</em>
-          <input id="token" v-model="form.api_key" type="password" :placeholder="settings.data?.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，请填写服务商控制台生成的密钥'" autocomplete="new-password" />
-        </label>
-        <div class="field-action">
-          <small class="muted">保存前可先验证端点、模型与密钥是否可用。</small>
-          <button type="button" class="small" data-testid="test-agent" :disabled="testing" @click="testConnection">{{ testing ? '测试中…' : '测试连接' }}</button>
-        </div>
-        <p v-if="testResult" :class="testResult.ok ? 'ok-text' : 'error-text'" role="status" data-testid="test-result">
-          {{ testResult.ok ? `连接成功 · ${testResult.model} · ${testResult.latency_ms} ms · 回复「${testResult.reply}」` : `连接失败：${testResult.error}` }}
+        <h4 class="group-title">模型平台与模型</h4>
+        <p class="muted" data-testid="providers-hint">
+          可配置多个平台的多个模型（每个平台独立的端点与 API Key），各模型可设置自己的上下文窗口；保存前可分别测试连接。API Key 加密保存、不回显。
         </p>
-        <label>
-          模型上下文窗口（tokens）<em class="req-dot">必填</em>
-          <input
-            id="context-tokens"
-            v-model.number="form.context_tokens"
-            data-testid="context-tokens"
-            type="number"
-            min="1024"
-            step="1"
-            required
-            placeholder="请按所用模型填写，例如 32000 / 64000 / 128000"
-          />
-          <small class="muted">用于上下文预算与自动压缩；不会使用隐藏默认值，请按模型的实际上限填写。</small>
-        </label>
+        <div class="provider-list" data-testid="provider-list">
+          <section
+            v-for="(prov, pi) in form.providers"
+            :key="prov._client_id || prov.id || 'new-' + pi"
+            class="provider-card"
+            :data-testid="`provider-card-${pi}`"
+          >
+            <header class="provider-head">
+              <label class="provider-name">
+                平台名称
+                <input
+                  v-model.trim="prov.name"
+                  :data-testid="`provider-name-${pi}`"
+                  type="text"
+                  maxlength="80"
+                  placeholder="例如 硅基流动 / OpenRouter / 本地 Ollama"
+                />
+              </label>
+              <button
+                type="button"
+                class="small danger"
+                :data-testid="`provider-remove-${pi}`"
+                :disabled="form.providers.length <= 1"
+                title="移除该平台及其模型"
+                @click="removeProvider(pi)"
+              >移除平台</button>
+            </header>
+            <div class="provider-grid">
+              <label>
+                服务商预设（OpenAI 兼容）
+                <select :value="prov.preset_id || 'custom'" :data-testid="`provider-preset-${pi}`" @change="applyProviderPreset(pi, ($event.target as HTMLSelectElement).value)">
+                  <option value="custom">自定义 / 其他 OpenAI 兼容服务</option>
+                  <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </label>
+              <label>
+                API 端点 · OpenAI 兼容 Base URL
+                <input
+                  v-model.trim="prov.base_url"
+                  :data-testid="`provider-base-url-${pi}`"
+                  type="url"
+                  required
+                  placeholder="https://api.siliconflow.cn/v1"
+                />
+              </label>
+              <label>
+                API Key
+                <em v-if="prov.has_api_key" class="tag run" :data-testid="`provider-key-saved-${pi}`">已保存 {{ prov.api_key_masked }}</em>
+                <input
+                  v-model="prov.api_key"
+                  :data-testid="`provider-api-key-${pi}`"
+                  type="password"
+                  :placeholder="prov.has_api_key ? '留空表示保持现有密钥' : '首次配置必填，请填写服务商控制台生成的密钥'"
+                  autocomplete="new-password"
+                />
+              </label>
+            </div>
+            <small v-if="presetById(prov.preset_id)" class="muted" :data-testid="`preset-note-${pi}`">
+              {{ presetById(prov.preset_id)!.note }}<template v-if="presetById(prov.preset_id)!.models.length"> 模型示例：{{ presetById(prov.preset_id)!.models.join('、') }}</template>
+            </small>
+            <small class="muted" data-testid="endpoint-hint">公网服务用 https://；本机或局域网服务可用 http://（如 http://192.168.1.10:11434/v1）。</small>
+            <div class="model-list-head">
+              <b>该平台下的模型（{{ prov.models.length }}）</b>
+              <button type="button" class="small" :data-testid="`provider-add-model-${pi}`" @click="addModel(pi)">＋ 添加模型</button>
+            </div>
+            <div v-if="!prov.models.length" class="muted model-empty" :data-testid="`provider-models-empty-${pi}`">还没有模型，点击「添加模型」。</div>
+            <div
+              v-for="(md, mi) in prov.models"
+              :key="md._client_id || md.id || 'md-' + pi + '-' + mi"
+              class="model-row"
+              :data-testid="`model-row-${pi}-${mi}`"
+            >
+              <input
+                v-model.trim="md.model"
+                :data-testid="`model-name-${pi}-${mi}`"
+                type="text"
+                maxlength="160"
+                :list="`model-options-${pi}`"
+                placeholder="模型名称，例如 deepseek-ai/DeepSeek-V3"
+              />
+              <datalist :id="`model-options-${pi}`">
+                <option v-for="m in presetModels(prov)" :key="m" :value="m" />
+              </datalist>
+              <input
+                v-model.number="md.context_tokens"
+                :data-testid="`model-context-${pi}-${mi}`"
+                type="number"
+                min="1024"
+                step="1"
+                placeholder="上下文窗口 tokens（必填）"
+                title="模型上下文窗口（tokens），1024–10000000，例如 32000 / 64000 / 128000"
+              />
+              <button
+                type="button"
+                class="small danger"
+                :data-testid="`model-remove-${pi}-${mi}`"
+                :disabled="prov.models.length <= 1"
+                title="移除该模型"
+                @click="removeModel(pi, mi)"
+              >移除</button>
+              <button
+                type="button"
+                class="small"
+                :data-testid="`model-test-${pi}-${mi}`"
+                :disabled="md._testing || testing"
+                @click="testProviderModel(pi, mi)"
+              >{{ md._testing ? '测试中…' : '测试连接' }}</button>
+              <p
+                v-if="md._testResult"
+                class="model-test-result"
+                :class="md._testResult.ok ? 'ok-text' : 'error-text'"
+                :data-testid="`model-test-result-${pi}-${mi}`"
+                role="status"
+              >
+                {{ md._testResult.ok ? `连接成功 · ${md._testResult.model} · ${md._testResult.latency_ms} ms · 回复「${md._testResult.reply}」` : `连接失败：${md._testResult.error}` }}
+              </p>
+            </div>
+          </section>
+        </div>
+        <div class="field-action">
+          <small class="muted">多个平台分别保存端点与 Key；保存后在「模型用途」「多模型路由」中为各场景选择模型。</small>
+          <button type="button" class="small" data-testid="provider-add" @click="addProvider">＋ 添加模型平台</button>
+        </div>
         <p v-if="settings.data?.configured && settings.data?.context_ready === false" class="warn-box" data-testid="context-missing-note">
           当前配置尚未填写模型上下文窗口，Agent 对话 / 目标 / 协调者派发都会被拒绝（409）。请填写后保存。
         </p>
@@ -186,6 +220,108 @@
         </p>
         <small class="muted" data-testid="web-search-source-note">搜索引擎由运维平台 → 网络搜索统一配置；内网站点与您的账号凭据在本页下方维护。</small>
       </section>
+    </div>
+
+    <div v-else-if="tab === 'purposes'" data-testid="purposes-panel">
+      <h4 class="group-title">模型用途</h4>
+      <p class="muted" data-testid="purposes-hint">
+        从已配置的全部平台模型（每个平台下的模型）中，为默认模型、摘要/压缩模型与备用模型选择具体模型。保存后立即生效。
+      </p>
+      <div v-if="!modelOptions.length" class="warn-box" data-testid="purposes-empty">
+        还没有可用模型，请先在「模型与系统提示词」中添加模型平台与模型。
+      </div>
+      <form v-else autocomplete="off" class="purpose-form" data-testid="purposes-form" @submit.prevent="savePurposes">
+        <label>
+          默认模型 <em class="req-dot">必填</em>
+          <select v-model="formModelPurpose.default_model_id" data-testid="purpose-default-model">
+            <option :value="null" disabled>请选择默认模型</option>
+            <option v-for="o in modelOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
+          </select>
+          <small class="muted">各场景未单独路由时使用该模型；上下文窗口按所选模型计算。</small>
+        </label>
+        <label>
+          摘要 / 压缩模型（可选）
+          <select v-model="formModelPurpose.compact_model_id" data-testid="purpose-compact-model">
+            <option :value="null">沿用默认模型</option>
+            <option v-for="o in modelOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
+          </select>
+          <small class="muted">用于上下文压缩与历史摘要；留空沿用默认模型。</small>
+        </label>
+        <label>
+          备用模型（可选，按顺序降级）
+          <div class="fallback-list" data-testid="purpose-fallback-list">
+            <span v-if="!formModelPurpose.fallback_model_ids.length" class="muted">未配置备用模型</span>
+            <span v-for="(fid, fi) in formModelPurpose.fallback_model_ids" :key="fid" class="fallback-chip" :data-testid="`purpose-fallback-chip-${fi}`">
+              {{ modelLabel(fid) }}
+              <button
+                type="button"
+                class="link small"
+                :data-testid="`purpose-fallback-remove-${fi}`"
+                @click="removeFallback(fi)"
+              >移除</button>
+            </span>
+          </div>
+          <div class="row purpose-add-row">
+            <select v-model="fallbackPick" data-testid="purpose-fallback-pick" :disabled="!fallbackChoices.length">
+              <option value="">选择要添加的备用模型</option>
+              <option v-for="o in fallbackChoices" :key="o.id" :value="o.id">{{ o.label }}</option>
+            </select>
+            <button type="button" class="small" data-testid="purpose-fallback-add" :disabled="!fallbackPick || formModelPurpose.fallback_model_ids.length >= 5" @click="addFallback">添加备用</button>
+          </div>
+          <small class="muted">默认模型（或路由场景模型）重试耗尽后按顺序降级，支持跨平台（最多 5 个）。</small>
+        </label>
+        <div class="dialog-actions">
+          <div class="actions-right">
+            <button type="button" class="small" data-testid="settings-cancel-purposes" @click="close">取消</button>
+            <button type="submit" class="primary" data-testid="save-purposes" :disabled="savingPurposes">{{ savingPurposes ? '保存中…' : '保存模型用途' }}</button>
+          </div>
+        </div>
+        <p v-if="actionError" class="error-text" role="alert" data-testid="purposes-error">{{ actionError }}</p>
+        <p v-if="actionNotice" class="ok-text" data-testid="purposes-notice">{{ actionNotice }}</p>
+      </form>
+    </div>
+
+    <div v-else-if="tab === 'routing'" data-testid="routing-panel">
+      <h4 class="group-title">多模型路由</h4>
+      <p class="muted" data-testid="routing-hint">
+        分别为每个场景指定使用哪个平台的哪个模型；未单独选择的场景沿用默认模型。
+      </p>
+      <form autocomplete="off" class="routing-form" data-testid="routing-form" @submit.prevent="saveRouting">
+        <label>
+          <select v-model="formModelRouting.routing_mode" data-testid="opt-routing-mode" @change="onRoutingModeChange">
+            <option value="single">统一使用默认模型</option>
+            <option value="by_role">按场景选择模型</option>
+            <option value="cost_first">成本最优（候选池中选综合单价最低）</option>
+          </select>
+          <small class="muted">
+            按场景选择：每个场景可指定不同平台的不同模型；成本最优：在默认模型、备用模型与各场景模型中按定价表选择综合单价最低的模型
+          </small>
+        </label>
+        <div v-if="formModelRouting.routing_mode === 'by_role'" class="routing-roles" data-testid="routing-roles">
+          <label v-for="r in ROUTING_ROLES" :key="r.key">
+            {{ r.label }}
+            <select
+              v-model="formModelRouting.routes[r.key]"
+              :data-testid="`opt-role-model-${r.key}`"
+            >
+              <option value="">沿用默认模型</option>
+              <option v-for="o in modelOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
+            </select>
+          </label>
+        </div>
+        <div v-else class="routing-summary" data-testid="routing-routes-summary">
+          <span v-if="formModelRouting.routing_mode === 'single'">所有场景统一使用默认模型：{{ modelLabel(formModelPurpose.default_model_id) }}</span>
+          <span v-else>所有场景按定价表在默认模型、备用模型与各场景模型中自动选择综合单价最低的模型。</span>
+        </div>
+        <div class="dialog-actions">
+          <div class="actions-right">
+            <button type="button" class="small" data-testid="settings-cancel-routing" @click="close">取消</button>
+            <button type="submit" class="primary" data-testid="save-routing" :disabled="savingRouting">{{ savingRouting ? '保存中…' : '保存多模型路由' }}</button>
+          </div>
+        </div>
+        <p v-if="actionError" class="error-text" role="alert" data-testid="routing-error">{{ actionError }}</p>
+        <p v-if="actionNotice" class="ok-text" data-testid="routing-notice">{{ actionNotice }}</p>
+      </form>
     </div>
 
     <div v-else-if="tab === 'prompts'">
@@ -618,17 +754,61 @@ import { useSettingsStore } from '../stores/settings'
 import { useUiStore } from '../stores/ui'
 import { errText } from '../utils/format'
 
+/** 多平台多模型相关类型（与 /me/agent-config DTO 对应） */
+interface ProviderModelRow {
+  id: string
+  model: string
+  context_tokens: number | null
+  _client_id?: string
+  _testing?: boolean
+  _testResult?: AgentTestResult | null
+}
+interface ProviderRow {
+  id: string
+  name: string
+  preset_id: string | null
+  base_url: string
+  api_key: string
+  has_api_key: boolean
+  api_key_masked: string
+  thinking_mode: 'default' | 'on' | 'off'
+  models: ProviderModelRow[]
+  _client_id?: string
+}
+
 const visible = defineModel<boolean>({ default: false })
 const emit = defineEmits<{ (e: 'saved'): void }>()
 const settings = useSettingsStore()
 const ui = useUiStore()
 
-const tab = ref<'config' | 'prompts' | 'mcp' | 'usage'>('config')
+const tab = ref<'config' | 'purposes' | 'routing' | 'prompts' | 'mcp' | 'usage'>('config')
 const loading = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 const error = ref('')
 const testResult = ref<AgentTestResult | null>(null)
+const savingPurposes = ref(false)
+const savingRouting = ref(false)
+const actionError = ref('')
+const actionNotice = ref('')
+const fallbackPick = ref('')
+
+const formModelPurpose = reactive<{
+  default_model_id: string | null
+  compact_model_id: string | null
+  fallback_model_ids: string[]
+}>({
+  default_model_id: null,
+  compact_model_id: null,
+  fallback_model_ids: [],
+})
+const formModelRouting = reactive<{
+  routing_mode: 'single' | 'by_role' | 'cost_first'
+  routes: Record<string, string>
+}>({
+  routing_mode: 'single',
+  routes: {},
+})
 const ROUTING_ROLES = [
   { key: 'coordinator', label: '协调者' },
   { key: 'director', label: '模型训练专家' },
@@ -640,7 +820,6 @@ const ROUTING_ROLES = [
 ]
 
 const DEFAULTS = {
-  context_tokens: null as number | null,
   temperature: 0.4,
   max_output_tokens: 1600,
   timeout_seconds: 45,
@@ -648,42 +827,208 @@ const DEFAULTS = {
   max_retries: 1,
   compact_ratio: 0.8,
   compact_keep_messages: 8,
-  thinking_mode: 'default',
   max_tool_rounds: 0,
-  compact_model: '',
-  fallback_models: '',
-  routing_mode: 'single',
-  role_models: {} as Record<string, string>,
+  thinking_mode: 'default',
 }
 const form = reactive({
-  base_url: '',
-  model: '',
-  api_key: '',
   system_prompt: '',
+  providers: [] as ProviderRow[],
   ...DEFAULTS,
 })
+let clientIdSeq = 0
+function newClientId(prefix: string) {
+  clientIdSeq += 1
+  return `${prefix}_local_${Date.now()}_${clientIdSeq}`
+}
 const roles = ref<string[]>([])
 const templates = ref<string[]>(['', '', '', ''])
 const defaults = ref<string[]>(['', '', '', ''])
 const selectedRole = ref(0)
 const previewText = ref('')
 const notice = ref('')
-const presetId = ref('custom')
 
 const presets = computed<AgentPreset[]>(() => settings.presets)
-const currentPreset = computed<AgentPreset | null>(() => presets.value.find((p) => p.id === presetId.value) || null)
 
-function detectPreset(url: string) {
-  const hit = presets.value.find((p) => p.base_url === (url || '').trim())
-  presetId.value = hit ? hit.id : 'custom'
+function presetById(id: string | null | undefined): AgentPreset | null {
+  if (!id) return null
+  return presets.value.find((p) => p.id === id) || null
+}
+function presetModels(prov: ProviderRow): string[] {
+  return presetById(prov.preset_id)?.models || []
 }
 
-function applyPreset() {
-  const p = currentPreset.value
-  if (!p) return
-  form.base_url = p.base_url
-  if (p.models.length && !p.models.includes(form.model)) form.model = p.models[0]
-  testResult.value = null
+/** 检测 URL 对应的服务商预设 id（找不到返回 custom） */
+function detectPresetId(url: string): string {
+  const hit = presets.value.find((p) => p.base_url === (url || '').trim())
+  return hit ? hit.id : 'custom'
+}
+
+/** 把 /me/agent-config DTO 转为可编辑的平台/模型行（接口未返回 providers 时由旧字段合成单平台） */
+function providersFromDto(data: any): ProviderRow[] {
+  if (Array.isArray(data?.providers) && data.providers.length) {
+    return data.providers.map((p: any) => makeProviderRow(p, data))
+  }
+  if (!data?.base_url && !data?.model) return []
+  const names: string[] = []
+  const primary = String(data.model || '').trim()
+  if (primary) names.push(primary)
+  const compact = String(data.compact_model || '').trim()
+  if (compact && !names.includes(compact)) names.push(compact)
+  String(data.fallback_models || '')
+    .split(/[,，;；\n]+/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .forEach((m) => { if (!names.includes(m)) names.push(m) })
+  Object.values(data.role_models || {}).forEach((m) => { const n = String(m || '').trim(); if (n && !names.includes(n)) names.push(n) })
+  const ctx = data.context_tokens == null ? null : Number(data.context_tokens)
+  const base = String(data.base_url || '')
+  const pb = detectPresetId(base)
+  return [{
+    id: 'legacy-primary', name: '', preset_id: pb === 'custom' ? null : pb,
+    base_url: base, api_key: '', has_api_key: !!data.has_api_key, api_key_masked: String(data.api_key_masked || ''),
+    thinking_mode: (data.thinking_mode === 'on' ? 'on' : data.thinking_mode === 'off' ? 'off' : 'default') as 'default' | 'on' | 'off',
+    models: names.length
+      ? names.map((n, i) => ({
+          id: i === 0 ? 'legacy-model-primary' : `legacy-model-${i + 1}`, model: n, context_tokens: ctx,
+          _client_id: newClientId('md'), _testing: false, _testResult: null,
+        }))
+      : [{ id: 'legacy-model-primary', model: '', context_tokens: ctx, _client_id: newClientId('md'), _testing: false, _testResult: null }],
+    _client_id: newClientId('prv'),
+  }]
+}
+
+function makeProviderRow(raw: any, data: any, index = 0): ProviderRow {
+  const row = makeProviderRowBase(raw)
+  if (!row.thinking_mode || row.thinking_mode === 'default') {
+    // 旧配置单平台：沿用 AgentConfig.thinking_mode（所有平台共享的旧字段）
+    row.thinking_mode = (data?.thinking_mode === 'on' ? 'on' : data?.thinking_mode === 'off' ? 'off' : 'default')
+  }
+  if (!row.name) row.name = presetNameForUrl(row.base_url)
+  if (!row.preset_id) {
+    const pb = detectPresetId(row.base_url)
+    row.preset_id = pb === 'custom' ? null : pb
+  }
+  void index
+  return row
+}
+
+function makeProviderRowBase(raw: any): ProviderRow {
+  return {
+    id: String(raw?.id || ''),
+    name: String(raw?.name || ''),
+    preset_id: raw?.preset_id || null,
+    base_url: String(raw?.base_url || ''),
+    api_key: '',
+    has_api_key: !!raw?.has_api_key,
+    api_key_masked: String(raw?.api_key_masked || ''),
+    thinking_mode: raw?.thinking_mode === 'on' ? 'on' : raw?.thinking_mode === 'off' ? 'off' : 'default',
+    models: (Array.isArray(raw?.models) ? raw.models : []).map((m: any) => ({
+      id: String(m?.id || ''),
+      model: String(m?.model || ''),
+      context_tokens: m?.context_tokens == null ? null : Number(m.context_tokens),
+      _client_id: newClientId('md'),
+      _testing: false,
+      _testResult: null,
+    })),
+    _client_id: newClientId('prv'),
+  }
+}
+
+function presetNameForUrl(url: string): string {
+  const hit = presets.value.find((p) => p.base_url === (url || '').trim())
+  if (hit) return hit.name.replace(/（.*?）/g, '').replace(/\(.*?\)/g, '').trim()
+  try {
+    return new URL(url).hostname || '模型平台'
+  } catch {
+    return '模型平台'
+  }
+}
+
+function blankProvider(): ProviderRow {
+  return {
+    id: '', name: '', preset_id: null, base_url: '', api_key: '', has_api_key: false, api_key_masked: '',
+    thinking_mode: 'default',
+    models: [{ id: '', model: '', context_tokens: null, _client_id: newClientId('md'), _testing: false, _testResult: null }],
+    _client_id: newClientId('prv'),
+  }
+}
+
+function addProvider() {
+  form.providers.push(blankProvider())
+}
+function removeProvider(pi: number) {
+  if (form.providers.length <= 1) return
+  form.providers.splice(pi, 1)
+}
+function addModel(pi: number) {
+  const prov = form.providers[pi]
+  if (!prov) return
+  prov.models.push({ id: '', model: '', context_tokens: null, _client_id: newClientId('md'), _testing: false, _testResult: null })
+}
+function removeModel(pi: number, mi: number) {
+  const prov = form.providers[pi]
+  if (!prov || prov.models.length <= 1) return
+  prov.models.splice(mi, 1)
+}
+function applyProviderPreset(pi: number, presetIdValue: string) {
+  const prov = form.providers[pi]
+  if (!prov) return
+  if (presetIdValue === 'custom') {
+    prov.preset_id = null
+    return
+  }
+  const preset = presetById(presetIdValue)
+  if (!preset) return
+  prov.preset_id = preset.id
+  prov.base_url = preset.base_url
+  if (!prov.name) prov.name = preset.name.replace(/（.*?）/g, '').replace(/\(.*?\)/g, '').trim()
+  if (preset.models.length && prov.models.length === 1 && !prov.models[0].model) prov.models[0].model = preset.models[0]
+  prov.models.forEach((md) => { md._testResult = null })
+}
+
+/** 全部平台模型扁平选项：label = 平台名 · 模型名（含上下文窗口） */
+interface ModelOption { id: string; model: string; providerId: string; providerName: string; label: string; contextTokens: number | null }
+const modelOptions = computed<ModelOption[]>(() => {
+  const out: ModelOption[] = []
+  for (const prov of form.providers) {
+    for (const md of prov.models) {
+      if (!md.id) continue
+      const pname = prov.name || '平台'
+      const ctx = md.context_tokens ? ` · ${md.context_tokens} tokens` : ''
+      out.push({
+        id: md.id, model: md.model, providerId: prov.id, providerName: pname,
+        label: `${pname} · ${md.model}${ctx}`, contextTokens: md.context_tokens,
+      })
+    }
+  }
+  return out
+})
+function modelLabel(id: string | null | undefined): string {
+  if (!id) return ''
+  const hit = modelOptions.value.find((o) => o.id === id)
+  return hit ? hit.label : id
+}
+const fallbackChoices = computed<ModelOption[]>(() =>
+  modelOptions.value.filter(
+    (o) =>
+      o.id !== formModelPurpose.default_model_id &&
+      o.id !== formModelPurpose.compact_model_id &&
+      !formModelPurpose.fallback_model_ids.includes(o.id),
+  ),
+)
+function addFallback() {
+  const id = fallbackPick.value
+  if (!id || formModelPurpose.fallback_model_ids.length >= 5 || formModelPurpose.fallback_model_ids.includes(id)) return
+  if (id === formModelPurpose.default_model_id) return
+  formModelPurpose.fallback_model_ids.push(id)
+  fallbackPick.value = ''
+}
+function removeFallback(index: number) {
+  formModelPurpose.fallback_model_ids.splice(index, 1)
+}
+function onRoutingModeChange() {
+  actionError.value = ''
+  actionNotice.value = ''
 }
 
 watch(visible, async (open) => {
@@ -715,15 +1060,7 @@ watch(visible, async (open) => {
 })
 
 function apply(data: any) {
-  form.base_url = data.base_url || ''
-  form.model = data.model || ''
-  form.compact_model = data.compact_model || ''
-  form.fallback_models = data.fallback_models || ''
-  form.routing_mode = data.routing_mode || 'single'
-  form.role_models = { ...(data.role_models || {}) }
-  form.api_key = ''
   form.system_prompt = data.system_prompt || data.shared_rule || ''
-  form.context_tokens = data.context_tokens ?? null
   form.temperature = data.temperature ?? DEFAULTS.temperature
   form.max_output_tokens = data.max_output_tokens ?? DEFAULTS.max_output_tokens
   form.timeout_seconds = data.timeout_seconds ?? DEFAULTS.timeout_seconds
@@ -731,129 +1068,277 @@ function apply(data: any) {
   form.max_retries = data.max_retries ?? DEFAULTS.max_retries
   form.compact_ratio = data.compact_ratio ?? DEFAULTS.compact_ratio
   form.compact_keep_messages = data.compact_keep_messages ?? DEFAULTS.compact_keep_messages
-  form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
   form.max_tool_rounds = data.max_tool_rounds ?? DEFAULTS.max_tool_rounds
+  form.thinking_mode = data.thinking_mode || DEFAULTS.thinking_mode
+  if (!['default', 'on', 'off'].includes(form.thinking_mode)) form.thinking_mode = 'default'
+  form.providers = providersFromDto(data)
+  for (const prov of form.providers) {
+    if (!prov.id) prov.id = newClientId('prv')
+    for (const md of prov.models) {
+      if (!md.id) md.id = newClientId('mdl')
+    }
+  }
+  const validIds = new Set(modelOptions.value.map((o) => o.id))
+  const byName = new Map<string, string>()
+  for (const o of modelOptions.value) if (!byName.has(o.model)) byName.set(o.model, o.id)
+  const purposes = data.purposes && typeof data.purposes === 'object' ? data.purposes : {}
+  let defaultId: string | null = purposes.default_model_id || null
+  if (!defaultId || !validIds.has(defaultId)) {
+    defaultId = byName.get(String(data.model || '').trim()) || modelOptions.value[0]?.id || null
+  }
+  let compactId: string | null = purposes.compact_model_id || null
+  if (!compactId || !validIds.has(compactId)) {
+    compactId = byName.get(String(data.compact_model || '').trim()) || null
+  }
+  let fallbackIds: string[] = Array.isArray(purposes.fallback_model_ids)
+    ? purposes.fallback_model_ids.filter((id: any) => typeof id === 'string' && validIds.has(id) && id !== defaultId)
+    : []
+  if (!fallbackIds.length && data.fallback_models) {
+    fallbackIds = String(data.fallback_models)
+      .split(/[,，;；\n]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((name) => byName.get(name))
+      .filter((id): id is string => !!id && id !== defaultId)
+  }
+  formModelPurpose.default_model_id = defaultId
+  formModelPurpose.compact_model_id = compactId
+  formModelPurpose.fallback_model_ids = Array.from(new Set(fallbackIds)).slice(0, 5)
+  const routingDto = data.routing && typeof data.routing === 'object' ? data.routing : {}
+  const modeRaw = String(routingDto.routing_mode || data.routing_mode || 'single')
+  formModelRouting.routing_mode = (['single', 'by_role', 'cost_first'].includes(modeRaw) ? modeRaw : 'single') as
+    'single' | 'by_role' | 'cost_first'
+  const routesIn = routingDto.routes && typeof routingDto.routes === 'object' ? routingDto.routes : {}
+  const routes: Record<string, string> = {}
+  for (const r of ROUTING_ROLES) {
+    let mid = routesIn[r.key]
+    if (!mid && data.role_models && data.role_models[r.key]) {
+      mid = byName.get(String(data.role_models[r.key]).trim()) || ''
+    }
+    routes[r.key] = mid && validIds.has(mid) ? mid : ''
+  }
+  formModelRouting.routes = routes
   roles.value = data.roles || []
   templates.value = [...(data.templates || ['', '', '', ''])]
   defaults.value = [...(data.defaults || ['', '', '', ''])]
-  detectPreset(form.base_url)
+  fallbackPick.value = ''
+  actionError.value = ''
+  actionNotice.value = ''
 }
 
-async function testConnection() {
+async function testProviderModel(pi: number, mi: number) {
+  const prov = form.providers[pi]
+  const md = prov?.models?.[mi]
+  if (!prov || !md) return
   error.value = ''
-  testResult.value = null
-  if (!form.base_url || !form.model) {
-    error.value = '请先填写 API 端点与模型名称，再测试连接。'
+  md._testResult = null
+  if (!prov.base_url || !md.model) {
+    md._testResult = { ok: false, latency_ms: 0, model: md.model, reply: '', error: '请先填写 API 端点与模型名称，再测试连接。' }
     return
   }
-  testing.value = true
+  md._testing = true
   try {
-    testResult.value = await settings.testConfig({
-      base_url: form.base_url,
-      model: form.model,
-      api_key: form.api_key || undefined,
+    md._testResult = await settings.testConfig({
+      base_url: prov.base_url,
+      model: md.model,
+      api_key: prov.api_key || undefined,
+      provider_id: prov.id || undefined,
       thinking_mode: form.thinking_mode,
     })
   } catch (e) {
-    error.value = errText(e)
+    md._testResult = { ok: false, latency_ms: 0, model: md.model, reply: '', error: errText(e) }
   } finally {
-    testing.value = false
+    md._testing = false
   }
+}
+
+interface ResolvedModelChoice {
+  option: ModelOption
+  provider: ProviderRow
+  model: ProviderModelRow
+}
+
+function findModelChoice(id: string | null | undefined): ResolvedModelChoice | null {
+  if (!id) return null
+  for (const prov of form.providers) {
+    for (const md of prov.models) {
+      if (md.id === id) {
+        const option = modelOptions.value.find((o) => o.id === id)
+        if (option) return { option, provider: prov, model: md }
+      }
+    }
+  }
+  return null
+}
+
+/** 校验当前模型配置并构造保存载荷；失败返回错误文案（不修改外部状态） */
+function buildSavePayload(): { ok: boolean; msg?: string; payload?: Record<string, any>; defaultChoice?: ResolvedModelChoice } {
+  const providers = form.providers
+  if (!providers.length) {
+    return { ok: false, msg: '请先在「模型与系统提示词」中添加至少一个模型平台与模型。' }
+  }
+  if (!form.system_prompt.trim()) {
+    return { ok: false, msg: '公共 System Prompt 不能为空。' }
+  }
+  if (!(Number(form.compact_ratio) >= 0.3 && Number(form.compact_ratio) <= 0.95)) {
+    return { ok: false, msg: '自动压缩触发比例需在 0.3–0.95 之间。' }
+  }
+  if (!(Number(form.compact_keep_messages) >= 2 && Number(form.compact_keep_messages) <= 100)) {
+    return { ok: false, msg: '压缩后保留最近消息条数需在 2–100 之间。' }
+  }
+  if (!(Number(form.temperature) >= 0 && Number(form.temperature) <= 2)) {
+    return { ok: false, msg: '温度需在 0–2 之间。' }
+  }
+  if (!(Number(form.max_output_tokens) >= 128 && Number(form.max_output_tokens) <= 65536)) {
+    return { ok: false, msg: '最大输出 tokens 需在 128–65536 之间。' }
+  }
+  if (!(Number(form.timeout_seconds) >= 5 && Number(form.timeout_seconds) <= 600)) {
+    return { ok: false, msg: '单次请求超时需在 5–600 秒之间。' }
+  }
+  if (!(Number(form.sim_timeout_seconds) >= 5 && Number(form.sim_timeout_seconds) <= 600)) {
+    return { ok: false, msg: '后台调度超时需在 5–600 秒之间。' }
+  }
+  if (!(Number(form.max_retries) >= 0 && Number(form.max_retries) <= 5)) {
+    return { ok: false, msg: '失败重试次数需在 0–5 之间。' }
+  }
+  if (!(Number(form.max_tool_rounds) >= 0 && Number(form.max_tool_rounds) <= 200 && Number.isInteger(Number(form.max_tool_rounds)))) {
+    return { ok: false, msg: '工具调用轮次上限需在 0–200 之间的整数（0 表示不限制）。' }
+  }
+  const allIds = new Set<string>()
+  const providerPayload: any[] = []
+  let defaultChoice: ResolvedModelChoice | null = null
+  const choices = new Map<string, ResolvedModelChoice>()
+  for (const prov of providers) {
+    const providerName = prov.name.trim() || presetNameForUrl(prov.base_url)
+    if (!prov.base_url.trim()) {
+      return { ok: false, msg: `请填写平台「${providerName}」的 API 端点。` }
+    }
+    if (!prov.has_api_key && !prov.api_key.trim()) {
+      return { ok: false, msg: `请填写平台「${providerName}」的 API Key。` }
+    }
+    if (!prov.models.length) {
+      return { ok: false, msg: `平台「${providerName}」至少添加一个模型。` }
+    }
+    if (!prov.id) prov.id = newClientId('prv')
+    const seenNames = new Set<string>()
+    const modelsPayload: any[] = []
+    for (const md of prov.models) {
+      const modelName = md.model.trim()
+      if (!modelName) {
+        return { ok: false, msg: `平台「${providerName}」存在未填写模型名称的条目。` }
+      }
+      if (modelName.length > 160) {
+        return { ok: false, msg: '模型名称不能超过 160 个字符。' }
+      }
+      if (seenNames.has(modelName)) {
+        return { ok: false, msg: `平台「${providerName}」中模型重复：${modelName}` }
+      }
+      seenNames.add(modelName)
+      const ctx = Number(md.context_tokens)
+      if (!md.context_tokens || !Number.isFinite(ctx) || ctx < 1024 || ctx > 10000000) {
+        return { ok: false, msg: `模型「${modelName}」需要填写上下文窗口（tokens），需为 1024–10000000 之间的整数。` }
+      }
+      if (!md.id || allIds.has(md.id)) md.id = newClientId('mdl')
+      allIds.add(md.id)
+      const modelPayload = { id: md.id, model: modelName, context_tokens: Math.round(ctx) }
+      modelsPayload.push(modelPayload)
+      const option: ModelOption = {
+        id: md.id, model: modelName, providerId: prov.id, providerName,
+        label: `${providerName} · ${modelName} · ${Math.round(ctx)} tokens`, contextTokens: Math.round(ctx),
+      }
+      choices.set(md.id, { option, provider: prov, model: md })
+    }
+    providerPayloadEntry(providerPayload, prov, providerName, modelsPayload)
+  }
+  function providerPayloadEntry(out: any[], prov: ProviderRow, providerName: string, modelsPayload: any[]) {
+    out.push({
+      id: prov.id,
+      name: providerName,
+      preset_id: prov.preset_id || null,
+      base_url: prov.base_url.trim(),
+      api_key: prov.api_key || undefined,
+      models: modelsPayload,
+    })
+  }
+  const defaultId = formModelPurpose.default_model_id
+  if (!defaultId || !choices.has(defaultId)) {
+    return { ok: false, msg: '请在「模型用途」中选择默认模型（默认模型必须来自已配置的平台模型）。' }
+  }
+  defaultChoice = choices.get(defaultId) || null
+  const compactId = formModelPurpose.compact_model_id
+  if (compactId && !choices.has(compactId)) {
+    return { ok: false, msg: '摘要/压缩模型不存在于已配置的模型列表中，请重新选择。' }
+  }
+  const fallbackChoicesResolved: ResolvedModelChoice[] = []
+  for (const fid of formModelPurpose.fallback_model_ids) {
+    if (fid === defaultId) continue
+    const hit = choices.get(fid)
+    if (!hit) {
+      return { ok: false, msg: '备用模型不存在于已配置的模型列表中，请重新选择。' }
+    }
+    fallbackChoicesResolved.push(hit)
+  }
+  if (fallbackChoicesResolved.length > 5) {
+    return { ok: false, msg: '备用模型最多 5 个。' }
+  }
+  const routeIds: Record<string, string> = {}
+  const roleModelsNames: Record<string, string> = {}
+  for (const r of ROUTING_ROLES) {
+    const rid = formModelRouting.routes[r.key] || ''
+    if (!rid) continue
+    const hit = choices.get(rid)
+    if (!hit) {
+      return { ok: false, msg: `场景「${r.label}」选择的模型不存在于已配置的模型列表中，请重新选择。` }
+    }
+    routeIds[r.key] = rid
+    roleModelsNames[r.key] = hit.model.model.trim()
+  }
+  const compactChoice = compactId ? choices.get(compactId) || null : null
+  if (!defaultChoice) {
+    return { ok: false, msg: '请在「模型用途」中选择默认模型。' }
+  }
+  const payload: Record<string, any> = {
+    base_url: defaultChoice.provider.base_url.trim(),
+    model: defaultChoice.model.model.trim(),
+    system_prompt: form.system_prompt,
+    context_tokens: Math.round(Number(defaultChoice.model.context_tokens)),
+    temperature: Number(form.temperature),
+    max_output_tokens: Math.round(Number(form.max_output_tokens)),
+    timeout_seconds: Number(form.timeout_seconds),
+    sim_timeout_seconds: Number(form.sim_timeout_seconds),
+    max_retries: Math.round(Number(form.max_retries)),
+    compact_ratio: Number(form.compact_ratio),
+    compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
+    thinking_mode: form.thinking_mode,
+    max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
+    compact_model: compactChoice ? compactChoice.model.model.trim() : null,
+    fallback_models: fallbackChoicesResolved.length
+      ? fallbackChoicesResolved.map((t) => t.model.model.trim()).join(', ')
+      : null,
+    routing_mode: formModelRouting.routing_mode || 'single',
+    role_models: roleModelsNames,
+    providers: providerPayload,
+    purposes: {
+      default_model_id: defaultId,
+      compact_model_id: compactId || null,
+      fallback_model_ids: fallbackChoicesResolved.map((t) => t.option.id),
+    },
+    routing: { routing_mode: formModelRouting.routing_mode || 'single', routes: routeIds },
+  }
+  return { ok: true, payload, defaultChoice }
 }
 
 async function saveConfig() {
   error.value = ''
-  if (!form.base_url || !form.model || !form.system_prompt) {
-    error.value = '请填写 API 端点、模型名称与公共 System Prompt。'
-    return
-  }
-  const ctx = Number(form.context_tokens)
-  if (!form.context_tokens || !Number.isFinite(ctx) || ctx < 1024 || ctx > 10000000) {
-    error.value = '请填写模型上下文窗口（tokens），需为 1024–10000000 之间的整数，例如 32000 / 64000 / 128000。'
-    return
-  }
-  if (!(Number(form.compact_ratio) >= 0.3 && Number(form.compact_ratio) <= 0.95)) {
-    error.value = '自动压缩触发比例需在 0.3–0.95 之间。'
-    return
-  }
-  if (!(Number(form.compact_keep_messages) >= 2 && Number(form.compact_keep_messages) <= 100)) {
-    error.value = '压缩后保留最近消息条数需在 2–100 之间。'
-    return
-  }
-  if (!(Number(form.temperature) >= 0 && Number(form.temperature) <= 2)) {
-    error.value = '温度需在 0–2 之间。'
-    return
-  }
-  if (!(Number(form.max_output_tokens) >= 128 && Number(form.max_output_tokens) <= 65536)) {
-    error.value = '最大输出 tokens 需在 128–65536 之间。'
-    return
-  }
-  if (!(Number(form.timeout_seconds) >= 5 && Number(form.timeout_seconds) <= 600)) {
-    error.value = '单次请求超时需在 5–600 秒之间。'
-    return
-  }
-  if (!(Number(form.sim_timeout_seconds) >= 5 && Number(form.sim_timeout_seconds) <= 600)) {
-    error.value = '后台调度超时需在 5–600 秒之间。'
-    return
-  }
-  if (!(Number(form.max_retries) >= 0 && Number(form.max_retries) <= 5)) {
-    error.value = '失败重试次数需在 0–5 之间。'
-    return
-  }
-  if (!(Number(form.max_tool_rounds) >= 0 && Number(form.max_tool_rounds) <= 200 && Number.isInteger(Number(form.max_tool_rounds)))) {
-    error.value = '工具调用轮次上限需在 0–200 之间的整数（0 表示不限制）。'
-    return
-  }
-  const compactModel = String(form.compact_model ?? '').trim()
-  if (compactModel.length > 200) {
-    error.value = '摘要模型名称不能超过 200 个字符。'
-    return
-  }
-  const fallbackModels = Array.from(new Set(
-    String(form.fallback_models ?? '')
-      .split(/[,，;；\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean),
-  ))
-  if (fallbackModels.some((m) => m.length > 160)) {
-    error.value = '备用模型名称不能超过 160 个字符。'
-    return
-  }
-  const roleModels: Record<string, string> = {}
-  for (const r of ROUTING_ROLES) {
-    const name = String(form.role_models?.[r.key] ?? '').trim()
-    if (name.length > 160) {
-      error.value = '角色模型名称不能超过 160 个字符。'
-      return
-    }
-    if (name) roleModels[r.key] = name
-  }
-  if (!settings.data?.has_api_key && !form.api_key) {
-    error.value = '首次配置需要填写 API Key。'
+  const built = buildSavePayload()
+  if (!built.ok || !built.payload) {
+    error.value = built.msg || '配置校验失败。'
     return
   }
   saving.value = true
   try {
-    await settings.saveConfig({
-      base_url: form.base_url,
-      model: form.model,
-      api_key: form.api_key || undefined,
-      system_prompt: form.system_prompt,
-      context_tokens: Math.round(ctx),
-      temperature: Number(form.temperature),
-      max_output_tokens: Math.round(Number(form.max_output_tokens)),
-      timeout_seconds: Number(form.timeout_seconds),
-      sim_timeout_seconds: Number(form.sim_timeout_seconds),
-      max_retries: Math.round(Number(form.max_retries)),
-      compact_ratio: Number(form.compact_ratio),
-      compact_keep_messages: Math.round(Number(form.compact_keep_messages)),
-      thinking_mode: form.thinking_mode,
-      max_tool_rounds: Math.round(Number(form.max_tool_rounds ?? 0)),
-      compact_model: compactModel ? compactModel : null,
-      fallback_models: fallbackModels.length ? fallbackModels.join(', ') : null,
-      routing_mode: form.routing_mode || 'single',
-      role_models: roleModels,
-    })
+    const res = await settings.saveConfig(built.payload as any)
+    if (res) apply(res)
     ui.markSettingsSaved()
     ElMessage.success('Agent 配置已保存')
     emit('saved')
@@ -862,6 +1347,52 @@ async function saveConfig() {
     error.value = errText(e)
   } finally {
     saving.value = false
+  }
+}
+
+async function savePurposes() {
+  actionError.value = ''
+  actionNotice.value = ''
+  const built = buildSavePayload()
+  if (!built.ok || !built.payload) {
+    actionError.value = built.msg || '模型用途校验失败。'
+    return
+  }
+  savingPurposes.value = true
+  try {
+    const res = await settings.saveConfig(built.payload as any)
+    if (res) apply(res)
+    ui.markSettingsSaved()
+    actionNotice.value = '模型用途已保存'
+    ElMessage.success('模型用途已保存')
+    emit('saved')
+  } catch (e) {
+    actionError.value = errText(e)
+  } finally {
+    savingPurposes.value = false
+  }
+}
+
+async function saveRouting() {
+  actionError.value = ''
+  actionNotice.value = ''
+  const built = buildSavePayload()
+  if (!built.ok || !built.payload) {
+    actionError.value = built.msg || '多模型路由校验失败。'
+    return
+  }
+  savingRouting.value = true
+  try {
+    const res = await settings.saveConfig(built.payload as any)
+    if (res) apply(res)
+    ui.markSettingsSaved()
+    actionNotice.value = '多模型路由已保存'
+    ElMessage.success('多模型路由已保存')
+    emit('saved')
+  } catch (e) {
+    actionError.value = errText(e)
+  } finally {
+    savingRouting.value = false
   }
 }
 
@@ -1038,10 +1569,13 @@ function mcpCommandSummary(srv: MCPServer): string {
   return [command, ...args].join(' ').trim()
 }
 
-function switchTab(next: 'config' | 'prompts' | 'mcp' | 'usage') {
+function switchTab(next: 'config' | 'purposes' | 'routing' | 'prompts' | 'mcp' | 'usage') {
   tab.value = next
+  if (next === 'routing') {
+    tab.value = 'routing'
+  }
   if (next === 'mcp') {
-    ui.settingsTab = next
+    ui.settingsTab = 'mcp'
     if (!mcpLoaded.value) void loadMcpServers()
     if (!intranetLoaded.value) void loadIntranetSites()
   }
@@ -1864,10 +2398,28 @@ async function confirmDeleteIntranet(site: IntranetSite) {
 <style scoped>
 .routing-roles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 8px;
   margin: 4px 0 8px;
 }
+.provider-list { display: flex; flex-direction: column; gap: 10px; margin: 8px 0; }
+.provider-card { border: 1px solid #dfe7f2; border-radius: 10px; padding: 10px 12px; background: #fbfdff; }
+.provider-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.provider-head .provider-name { flex: 1; min-width: 0; }
+.provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 10px; }
+.model-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 4px; font-size: 13px; color: #33475f; }
+.model-empty { font-size: 12px; margin: 4px 0 6px; }
+.model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 5px 0; }
+.model-row input[type="text"] { flex: 2 1 220px; min-width: 180px; }
+.model-row input[type="number"] { flex: 1 1 150px; min-width: 130px; }
+.model-test-result { flex-basis: 100%; margin: 2px 0 0; font-size: 12px; }
+.routing-form label, .purpose-form label { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; font-size: 13px; }
+.routing-form select, .purpose-form select { width: 100%; }
+.routing-summary { margin: 6px 0 10px; padding: 8px 10px; border-radius: 8px; background: #f4f8ff; color: #33475f; font-size: 12.5px; }
+.fallback-list { display: flex; flex-wrap: wrap; gap: 6px; min-height: 24px; align-items: center; }
+.fallback-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid #c9dbf5; border-radius: 999px; background: #eef4ff; color: #1b3558; font-size: 12px; }
+.purpose-add-row { align-items: center; gap: 6px; margin-top: 4px; }
+.purpose-add-row select { flex: 1; min-width: 180px; }
 .error-text { color: #b0322c; margin-top: 8px; }
 .ok-text { color: #0b7a58; margin-top: 8px; }
 .req-dot { font-style: normal; font-size: 11px; color: #b04a20; background: #fff0e6; border-radius: 8px; padding: 1px 6px; margin-left: 6px; }

@@ -3,6 +3,29 @@ import { ref } from 'vue'
 import { api } from '../api/client'
 import type { AgentPreset, AgentTestResult } from '../api/types'
 
+export interface AgentModelEntry {
+  id: string
+  model: string
+  context_tokens: number | null
+}
+export interface AgentProviderConfig {
+  id: string
+  name: string
+  preset_id?: string | null
+  base_url: string
+  has_api_key?: boolean
+  api_key_masked?: string
+  models: AgentModelEntry[]
+}
+export interface AgentModelPurposes {
+  default_model_id?: string | null
+  compact_model_id?: string | null
+  fallback_model_ids?: string[]
+}
+export interface AgentModelRouting {
+  routing_mode?: string
+  routes?: Record<string, string | null>
+}
 export interface AgentConfigState {
   configured: boolean
   base_url: string
@@ -35,8 +58,23 @@ export interface AgentConfigState {
   fallback_models?: string | null
   /** 多模型路由：single / by_role / cost_first */
   routing_mode?: string | null
-  /** 按 Agent 角色配置的模型：{role: model} */
+  /** 按 Agent 角色配置的模型：{role: model}（旧兼容字段） */
   role_models?: Record<string, string> | null
+  /** 多平台多模型：平台列表（Key 仅脱敏） */
+  providers?: AgentProviderConfig[]
+  /** 模型用途：默认/摘要/备用模型 ID */
+  purposes?: AgentModelPurposes
+  /** 多模型路由：模式 + 各场景模型 ID */
+  routing?: AgentModelRouting
+}
+
+export interface AgentProviderPayload {
+  id?: string
+  name?: string
+  preset_id?: string | null
+  base_url: string
+  api_key?: string
+  models: AgentModelEntry[]
 }
 
 export interface AgentConfigPayload {
@@ -62,6 +100,10 @@ export interface AgentConfigPayload {
   routing_mode?: string
   /** 按 Agent 角色配置的模型：{role: model} */
   role_models?: Record<string, string>
+  /** 多平台多模型 */
+  providers?: AgentProviderPayload[]
+  purposes?: AgentModelPurposes
+  routing?: AgentModelRouting
 }
 
 export const useSettingsStore = defineStore('settings', () => {
@@ -119,7 +161,7 @@ export const useSettingsStore = defineStore('settings', () => {
     return presets.value
   }
 
-  async function testConfig(payload: { base_url?: string; model?: string; api_key?: string; thinking_mode?: string }) {
+  async function testConfig(payload: { base_url?: string; model?: string; api_key?: string; thinking_mode?: string; provider_id?: string }) {
     return api.post<AgentTestResult>('/me/agent-config/test', payload)
   }
 
