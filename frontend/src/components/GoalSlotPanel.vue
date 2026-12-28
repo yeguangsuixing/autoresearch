@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import ExecutionModeGuide from './ExecutionModeGuide.vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'
@@ -12,7 +11,7 @@ type SlotOption = NonNullable<GoalDetail['slot_options']>[number]
 
 const props = withDefaults(
   defineProps<{
-    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live' | 'gpus_per_experiment' | 'effective_concurrency'> & { execution_mode?: 'platform' | 'executor'; state?: string; archived?: boolean }
+    goal: Pick<GoalDetail, 'n' | 'slots' | 'held' | 'live' | 'gpus_per_experiment' | 'effective_concurrency'> & { state?: string; archived?: boolean }
     unfreezingSlot?: number | null
     freezingSlot?: number | null
     /** 是否展示并发/槽位步进器（所有者且目标处于可调整状态；已结束的历史目标也可增减槽位） */
@@ -30,7 +29,6 @@ const emit = defineEmits<{
   /** 无设备菜单时：{delta:±1}（±1 自动选卡/CPU）；下拉选定设备后：{delta:1, device} */
   (e: 'adjust', delta: number, device?: string): void
   (e: 'change-gpus', value: number): void
-  (e: 'change-execution-mode', value: 'platform' | 'executor'): void
 }>()
 
 /** 目标是否包含任意 GPU 槽位（混合槽位数组如 ["CPU","GPU 0"] 也算）：有 GPU 即按槽位管理并发 */
@@ -47,20 +45,12 @@ function onGpuPerChange(e: Event) {
   if (val !== gpusPerExperiment.value) emit('change-gpus', val)
 }
 
-/** 执行方式：platform=平台托管（默认）/ executor=执行者 Agent 监督训练与评估（对之后派发的实验生效） */
-const executionMode = computed<'platform' | 'executor'>(() => (props.goal.execution_mode === 'executor' ? 'executor' : 'platform'))
-function onExecutionModeChange(e: Event) {
-  const val = (e.target as HTMLSelectElement).value === 'executor' ? 'executor' : 'platform'
-  if (val !== executionMode.value) emit('change-execution-mode', val)
-}
-
 /** 已结束的历史目标（已终止 / 已达成 / 已修订）：不再派发实验；仅保留增减槽位 / 并发 */
 const historical = computed(() => {
   if (props.goal.archived) return true
   const st = props.goal.state
   return st !== undefined && ['已终止', '已达成', '已修订'].includes(st)
 })
-const canToggleExecutionMode = computed(() => props.canAdjust && !historical.value && !props.goal.live.length)
 const canFreezeSlot = computed(() => !historical.value)
 const canGpusPer = computed(() => canEditGpusPer.value && !historical.value)
 
@@ -174,7 +164,6 @@ const rows = computed(() => {
       <h3>
         实验槽位 · 共 {{ goal.n }} 个
         <template v-if="gpusPerExperiment > 1"> · 每实验 {{ gpusPerExperiment }} GPU · 可并发 {{ effectiveConcurrency }} 组</template>
-        <template v-if="executionMode === 'executor'"> · 执行者 Agent 监督</template>
       </h3>
       <div v-if="canAdjust" class="row slot-stepper-bar" data-testid="slot-stepper">
         <label v-if="hasGpuSlot && !historical" class="muted slot-gpu-per" title="修改每实验占用的 GPU 数（存在运行中实验时不可改）">
@@ -188,24 +177,6 @@ const rows = computed(() => {
             <option v-for="k in gpusPerOptions" :key="'gp-' + k" :value="k">{{ k }} GPU</option>
           </select>
         </label>
-        <label v-if="!historical" class="muted slot-exec-mode" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">
-          执行
-          <select
-            :value="executionMode"
-            :disabled="busy || !canToggleExecutionMode"
-            data-testid="goal-execution-mode"
-            @change="onExecutionModeChange"
-          >
-            <option value="platform">平台托管</option>
-            <option value="executor">执行者监督</option>
-          </select>
-        </label>
-        <ExecutionModeGuide
-          v-if="!historical"
-          :mode="executionMode"
-          trigger-test-id="goal-execution-mode-guide"
-          trigger-label="对比图"
-        />
         <span class="slot-stepper-group">
           <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
           <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
@@ -320,8 +291,7 @@ const rows = computed(() => {
   border-radius: 8px;
   background: #f8fbff;
 }
-.slot-gpu-per,
-.slot-exec-mode {
+.slot-gpu-per {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -329,8 +299,7 @@ const rows = computed(() => {
   font-size: 12px;
   white-space: nowrap;
 }
-.slot-gpu-per select,
-.slot-exec-mode select {
+.slot-gpu-per select {
   height: 26px;
   padding: 2px 6px;
   border: 1px solid #dce5ef;
@@ -339,7 +308,6 @@ const rows = computed(() => {
   font: inherit;
   font-size: 12px;
 }
-.slot-stepper-bar :deep(.exec-guide-trigger-wrap) { flex: none; }
 .slot-stepper-group {
   display: inline-flex;
   align-items: center;
