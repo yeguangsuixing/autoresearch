@@ -62,10 +62,11 @@ def collect(db, *_):
             if not g.id or obj in db.new or not any(attrs[k].history.has_changes() for k in ("state","slots","n","held")):
                 continue
             # 槽位/并发变化已由 adjust_concurrency 写入专用【槽位调整】通知（db.info 标记指向本目标）：
-            # 跳过通用的「目标状态 …，并发 …，冻结 …」通知；若 state/held 同时变化，仍照常写通用通知
+            # 跳过通用的「目标状态 …，并发 …，冻结 …」通知（冻结槽位随槽位压缩重编号也由专用事件覆盖）；
+            # 若 state 同时变化，仍照常写通用通知
             if db.info.get(SLOT_NOTICE_MARK) == g.id:
                 db.info.pop(SLOT_NOTICE_MARK, None)
-                if not attrs.state.history.has_changes() and not attrs.held.history.has_changes():
+                if not attrs.state.history.has_changes():
                     continue
             msg = f"目标状态 {g.state}，并发 {g.n}，冻结 {g.held or []}"
         else:

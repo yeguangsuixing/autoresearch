@@ -189,8 +189,8 @@ def test_gpu_remove_blocked_by_running_experiment(client, h_admin1):
     assert d["slots"] == ["GPU 0", "GPU 1"] and d["n"] == 2 and len(d["live"]) == 2
 
 
-def test_gpu_adjust_blocked_by_held_slot(client, h_admin1):
-    """有冻结槽位时：增加允许（冻结不变），减少不能移除到冻结槽位。"""
+def test_gpu_adjust_blocked_by_held_slot(client, h_admin1, app):
+    """有冻结槽位时：增加允许（冻结不变）；减少移除编号最大的未冻结槽位，冻结槽位保留并重编号。"""
     configure_agent(client, h_admin1)
     p = create_project(client, h_admin1, name="GPU 冻结项目")
     g = create_goal(client, h_admin1, p["id"], name="GPU 冻结目标", slots=["GPU 0", "GPU 1"])
@@ -203,10 +203,10 @@ def test_gpu_adjust_blocked_by_held_slot(client, h_admin1):
     )
     assert r.status_code == 200 and r.json()["held"] == [2]
 
-    # 末尾槽位 2 处于冻结：减少会移除到冻结槽位，仍拒绝
+    # 末尾槽位 2 冻结后，最大未冻结槽位是 1（上面有运行中实验）→ 仍拒绝
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "槽位 2 处于冻结状态，请先解冻后再减少槽位"
+    assert r.json()["detail"] == "槽位 1 上有运行中的实验，请先停止后再减少槽位"
 
     # 增加允许：新槽位追加在末尾，冻结槽位保持原序号不变
     r = _patch(client, h_admin1, g["id"], {"delta": 1})
@@ -221,54 +221,169 @@ def test_gpu_adjust_blocked_by_held_slot(client, h_admin1):
     body = r.json()
     assert body["n"] == 2 and body["slots"] == ["GPU 0", "GPU 1"] and body["held"] == [2]
 
-    # 再减少到 1 会移除到冻结槽位 2：拒绝
+    # 停止槽位 1 的运行中实验后，再减少会移除最大未冻结槽位 1（GPU 0），剩余槽位压缩、冻结槽位重编号为 1
+    with app.state.session_factory() as db:
+        for exp in db.scalars(select(Experiment).where(Experiment.goal_id == g["id"])).all():
+            exp.state = "interrupted"
+        db.commit()
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
-    assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "槽位 2 处于冻结状态，请先解冻后再减少槽位"
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 1 and body["slots"] == ["GPU 1"] and body["held"] == [1]
+    assert body["log"][0] == "调整槽位 2 → 1（移除 GPU 0）"
+
+    # 到达下界：仍先返回至少保留提示
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 422, r.text
+    assert "至少保留 1 个槽位" in r.json()["detail"]
 
 
 def test_held_slot_allows_adjust_non_frozen_part(client, h_admin1, app):
-    """有冻结槽位时减少非冻结末尾槽位成功；被移除的槽位中包含冻结槽位时拒绝。"""
+    """有冻结槽位时减少：移除编号最大的未冻结槽位，压缩剩余槽位并重编号冻结槽位。"""
     p = create_project(client, h_admin1, name="冻结非冻结部分项目")
     g = create_goal(client, h_admin1, p["id"], name="冻结非冻结部分目标", slots=["GPU 0", "GPU 1", "GPU 0", "GPU 1"])
     with app.state.session_factory() as db:
         db.get(Goal, g["id"]).held = [2]
         db.commit()
 
-    # n=4, held=[2]：减到 3、2 均成功，held 不变
+    # n=4, held=[2]：先移除槽位 4（GPU 1），再移除槽位 3（GPU 0），held 不变
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["n"] == 3 and body["slots"] == ["GPU 0", "GPU 1", "GPU 0"] and body["held"] == [2]
+    assert body["log"][0] == "调整槽位 4 → 3（移除 GPU 1）"
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["n"] == 2 and body["slots"] == ["GPU 0", "GPU 1"] and body["held"] == [2]
-    # 减到 1 会移除冻结槽位 2：拒绝
+    # 再减少：移除最大未冻结槽位 1（GPU 0），剩余旧槽位 2 压缩为 1，冻结槽位重编号 [1]
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
-    assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "槽位 2 处于冻结状态，请先解冻后再减少槽位"
-    assert _detail(client, h_admin1, g["id"])["held"] == [2]
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 1 and body["slots"] == ["GPU 1"] and body["held"] == [1]
+    assert body["log"][0] == "调整槽位 2 → 1（移除 GPU 0）"
 
-    # n=4, held=[2,4]：减到 3 会移除冻结槽位 4，拒绝；增加不受影响
+    # 重建 n=4, held=[2,4]：减到 3 移除槽位 3，剩余 [1,2,4]，held 重编号 [2,3]
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
+        goal.slots = ["GPU 0", "GPU 1", "GPU 0", "GPU 1"]
+        goal.n = 4
         goal.held = [2, 4]
         db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 3 and body["slots"] == ["GPU 0", "GPU 1", "GPU 1"] and body["held"] == [2, 3]
+    assert body["log"][0] == "调整槽位 4 → 3（移除 GPU 0）"
+
+    # n=4, held=[2,4]：一次减到 n=2 依次移除 3、1，剩余旧 [2,4]，held 重编号 [1,2]
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.slots = ["GPU 0", "GPU 1", "GPU 0", "GPU 1"]
+        goal.n = 4
+        goal.held = [2, 4]
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"n": 2})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 2 and body["slots"] == ["GPU 1", "GPU 1"] and body["held"] == [1, 2]
+    assert body["log"][0] == "调整槽位 4 → 2（移除 GPU 0、GPU 0）"
+
+    # 增加不受影响：held 保持
     r = _patch(client, h_admin1, g["id"], {"delta": 1})
     assert r.status_code == 200, r.text
-    assert r.json()["n"] == 3 and r.json()["held"] == [2, 4]
-    r = _patch(client, h_admin1, g["id"], {"delta": 1})
-    assert r.status_code == 200, r.text
-    assert r.json()["n"] == 4 and r.json()["held"] == [2, 4]
+    assert r.json()["n"] == 3 and r.json()["held"] == [1, 2]
+
+
+def test_held_slot_all_frozen_and_insufficient_removal_409(client, h_admin1, app):
+    """全部冻结或可移除的非冻结槽位不足时返回 409 中文提示；下界校验优先返回 422。"""
+    p = create_project(client, h_admin1, name="全部冻结项目")
+    g = create_goal(client, h_admin1, p["id"], name="全部冻结目标", slots=["GPU 0", "GPU 1"])
+    with app.state.session_factory() as db:
+        db.get(Goal, g["id"]).held = [1, 2]
+        db.commit()
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "槽位 4 处于冻结状态，请先解冻后再减少槽位"
+    assert r.json()["detail"] == "没有可减少的非冻结槽位：当前所有槽位均已冻结，请先解冻后再减少"
+    d = _detail(client, h_admin1, g["id"])
+    assert d["n"] == 2 and d["held"] == [1, 2]
+
+    # 一次减少数量超过非冻结槽位数：n=4, held=[1,2,3] 只有槽位 4 可移除，最多减少到 3
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.slots = ["GPU 0", "GPU 1", "GPU 0", "GPU 1"]
+        goal.n = 4
+        goal.held = [1, 2, 3]
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"n": 2})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "没有足够的非冻结槽位可减少（当前冻结 3 个，最多可减少到 3 个）"
     assert _detail(client, h_admin1, g["id"])["n"] == 4
+
+    # new < min_slots 时仍先返回原有 422 提示（即使全部冻结）
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.n = 1
+        goal.slots = ["GPU 0"]
+        goal.held = [1]
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 422, r.text
+    assert "至少保留 1 个槽位" in r.json()["detail"]
+
+
+def test_held_slot_removal_guard_running_and_remap(client, h_admin1, app):
+    """被移除槽位有运行中实验 → 409 且不变；压缩导致保留槽位序号变化时同步重编号运行中实验。"""
+    p = create_project(client, h_admin1, name="冻结运行项目")
+    g = create_goal(client, h_admin1, p["id"], name="冻结运行目标", slots=["GPU 0", "GPU 1", "GPU 0", "GPU 1"])
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.held = [4]
+        # 槽位 3 是非冻结槽位中的最大者，其上有运行中实验 → 拒绝
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=goal.serial + 1, kind=0,
+            slot=3, device="GPU 0", state="running", remote_status="运行中",
+        ))
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "槽位 3 上有运行中的实验，请先停止后再减少槽位"
+    d = _detail(client, h_admin1, g["id"])
+    assert d["n"] == 4 and d["slots"] == ["GPU 0", "GPU 1", "GPU 0", "GPU 1"] and d["held"] == [4]
+
+    # 数据异常：冻结槽位 4 上仍有运行中实验；移除槽位 3 后槽位 4 压缩为 3，实验引用同步重编号
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.held = [4]
+        for exp in db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all():
+            exp.state = "interrupted"
+        db.add(Experiment(
+            firm_id=goal.firm_id, goal_id=goal.id, serial=goal.serial + 2, kind=0,
+            slot=4, device="GPU 1", slot_indices=[4], devices=["GPU 1"],
+            state="running", remote_status="运行中",
+        ))
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 3 and body["slots"] == ["GPU 0", "GPU 1", "GPU 1"] and body["held"] == [3]
+    assert body["log"][0] == "调整槽位 4 → 3（移除 GPU 0）"
+    with app.state.session_factory() as db:
+        running = db.scalars(select(Experiment).where(
+            Experiment.goal_id == g["id"], Experiment.state == "running"
+        )).all()
+        assert len(running) == 1
+        assert running[0].slot == 3 and running[0].slot_indices == [3]
+        assert running[0].devices == ["GPU 1"]
+        # 已结束的历史实验 slot 记录保持原样
+        old = db.scalars(select(Experiment).where(
+            Experiment.goal_id == g["id"], Experiment.state == "interrupted"
+        )).all()
+        assert [e.slot for e in old] == [3]
 
 
 def test_cpu_legacy_held_slot_allows_adjust_non_frozen_part(client, h_admin1, app):
-    """纯 CPU 旧目标（slots=None）有冻结槽位时同样只允许增减非冻结部分。"""
+    """纯 CPU 旧目标（slots=None）有冻结槽位时同样移除最大未冻结槽位并重编号冻结槽位。"""
     p = create_project(client, h_admin1, name="CPU 冻结项目")
     g = create_goal(client, h_admin1, p["id"], name="CPU 冻结目标", concurrency=4)
     with app.state.session_factory() as db:
@@ -280,17 +395,35 @@ def test_cpu_legacy_held_slot_allows_adjust_non_frozen_part(client, h_admin1, ap
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["n"] == 5 and body["slots"] is None and body["held"] == [2]
-    # 减少非冻结末尾槽位：5 → 3 → 2 成功
+    # 减少非冻结槽位：5 → 3 移除 5、4，held 不变
     r = _patch(client, h_admin1, g["id"], {"n": 3})
     assert r.status_code == 200, r.text
     assert r.json()["n"] == 3 and r.json()["held"] == [2]
+    # 3 → 2 移除槽位 3，held 不变
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 200, r.text
     assert r.json()["n"] == 2 and r.json()["held"] == [2]
-    # 2 → 1 会移除冻结槽位 2：拒绝
+    # 2 → 1 移除最大未冻结槽位 1，冻结槽位 2 压缩重编号为 1
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["n"] == 1 and body["slots"] is None and body["held"] == [1]
+    assert body["log"][0] == "调整并发 2 → 1"
+    # 到达下界：沿用 1–50 钳制（无变化不写日志）
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 1 and r.json()["held"] == [1]
+    assert r.json()["log"][0] == "调整并发 2 → 1"
+
+    # 全部冻结：n=2, held=[1,2] 减少 → 409
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.n = 2
+        goal.held = [1, 2]
+        db.commit()
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 409, r.text
-    assert r.json()["detail"] == "槽位 2 处于冻结状态，请先解冻后再减少槽位"
+    assert r.json()["detail"] == "没有可减少的非冻结槽位：当前所有槽位均已冻结，请先解冻后再减少"
     assert _detail(client, h_admin1, g["id"])["n"] == 2
 
 
@@ -665,22 +798,11 @@ def test_mixed_remove_tail_guard_running_and_held(client, h_admin1, app):
         goal = db.get(Goal, g["id"])
         goal.held = [2]
         db.commit()
-    r = _patch(client, h_admin1, g["id"], {"delta": -1})
-    assert r.status_code == 409, r.text
-    assert "槽位 2 处于冻结状态，请先解冻后再减少槽位" in r.json()["detail"]
-
-    # 解冻并停止末尾槽位的运行中实验后：减少末尾 CPU 成功，前序 GPU 保留
-    with app.state.session_factory() as db:
-        goal = db.get(Goal, g["id"])
-        goal.held = []
-        for exp in db.scalars(select(Experiment).where(Experiment.goal_id == goal.id)).all():
-            exp.state = "interrupted"
-        db.commit()
+    # 槽位 2 冻结：移除最大未冻结槽位 1，槽位 2 压缩为 1
     r = _patch(client, h_admin1, g["id"], {"delta": -1})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["slots"] == ["GPU 0"] and body["n"] == 1
-    assert body["log"][0] == "调整槽位 2 → 1（移除 CPU）"
+    assert body["slots"] == ["CPU"] and body["n"] == 1 and body["held"] == [1]
 
 
 def test_mixed_slots_dispatch_uses_slot_devices(client, h_admin1):

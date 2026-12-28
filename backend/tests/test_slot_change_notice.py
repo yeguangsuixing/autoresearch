@@ -266,6 +266,7 @@ def test_slot_change_publishes_sse_event(client, h_admin1, app):
     assert ev["delta"] == 1 and ev["n"] == 2 and ev["old_n"] == 1
     assert ev["device"] == "GPU 0" and ev["added"] == ["GPU 0"] and ev["removed"] == []
     assert ev["devices"] == "GPU 0×2" and ev["slots"] == ["GPU 0", "GPU 0"]
+    assert ev["held"] == []
 
 
 def test_other_paths_keep_generic_notice(client, h_admin1, app):
