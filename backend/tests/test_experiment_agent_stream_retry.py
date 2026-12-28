@@ -2,7 +2,8 @@
 
 覆盖（打桩 LLMClient.chat_stream + 内存假远端，全部不访问外网）：
 - 命中思考重复 → 自动重试一次后成功：会话正常 done、事件流有 stream_retry 状态、重试后内容正常、
-  被丢弃的本轮不进 messages / 事件流、事故日志仍留痕；
+  被丢弃的本轮不进 messages / 事件流、事故日志仍留痕；重试请求的 messages 末尾带一次性 user 纠正提醒，
+  重试成功后该提醒从 messages 弹出（后续轮次不再出现）；
 - 连续命中超过上限 → 最终按原 LoopGuardStop 路径失败（error 含重试信息与 incident 路径）；
 - 关闭开关（agent_stream_loop_retry_enabled=False）→ 首次命中即按原路径失败；
 - 用户停止优先于重试：停止后立即按 stopped 收口，不再重试；
@@ -24,6 +25,7 @@ from tests.test_experiment_agent_steer import (
     _run_agent_in_thread,
     _session,
     _status_kind,
+    _tc,
 )
 
 # 触发 StreamRepetitionGuard 的重复文本：16 字符单元 * 150 次 = 2400 字符尾部重复，
@@ -49,6 +51,14 @@ def _agent_enabled(app):
     app.state.settings.llm_agents_enabled = True
 
 
+# 重试时注入的一次性 user 纠正提醒关键词
+HINT_KEY = "内容重复"
+
+
+def _has_hint(msgs: list[dict]) -> bool:
+    return any(m.get("role") == "user" and HINT_KEY in str(m.get("content") or "") for m in msgs)
+
+
 # ================================================================ 1) 命中重复 → 自动重试一次后成功
 def test_stream_retry_recovers_after_one_hit(
     client, h_admin1, app, monkeypatch,
@@ -62,15 +72,24 @@ def test_stream_retry_recovers_after_one_hit(
     def factory(idx, messages):
         seen.append([dict(m) for m in messages])
         if idx == 0:
-            # 第一次：正常开头 + 尾部重复的思考 → 命中守卫
+            # 第一次：尾部重复的思考 → 命中守卫
             def first():
                 yield "reasoning", _repeated_reasoning()
             return first()
 
         def second():
+            # 重试成功：输出一个工具调用，制造「后续轮次」以验证提醒已被弹出
+            yield "text", "先看一眼目录"
+            yield _done("先看一眼目录", tool_calls=[
+                _tc("retry-tc-1", "run_bash", {"command": "echo retry-ok", "purpose": "重试后第一个工具"}),
+            ])
+        if idx == 1:
+            return second()
+
+        def third():
             yield "text", "重试后的正常回答"
             yield _done("重试后的正常回答")
-        return second()
+        return third()
 
     _fake_stream(monkeypatch, factory)
     thread, box = _run_agent_in_thread(app, exp_id)
@@ -80,9 +99,15 @@ def test_stream_retry_recovers_after_one_hit(
     result, run = box["out"]
     assert run is not None and run.status == "ok"
     assert result["summary"] == "重试后的正常回答"
-    # 两次请求：第一次命中守卫被丢弃，第二次成功；重试请求的 messages 不含被丢弃的 assistant 内容
-    assert len(seen) == 2
+    # 三次请求：第一次命中守卫被丢弃，重试成功（带提醒），工具结果后的第三轮不再带提醒
+    assert len(seen) == 3
     assert not any(m.get("role") == "assistant" and "重复循环" in str(m.get("content") or "") for m in seen[1])
+    # 重试请求的 messages 末尾注入了一次性 user 纠正提醒
+    assert _has_hint(seen[1]), "重试请求的 messages 应包含一次性纠正提醒"
+    hint_msg = next(m for m in seen[1] if m.get("role") == "user" and HINT_KEY in str(m.get("content") or ""))
+    assert "已被丢弃" in hint_msg["content"] and "不要复述" in hint_msg["content"]
+    # 重试成功后提醒已弹出：第三轮请求的 messages 不再包含该提醒
+    assert not _has_hint(seen[2]), "重试成功后提醒应从 messages 弹出，不应出现在后续轮次"
     # 事件流：有 stream_retry 状态事件；被丢弃的本轮 reasoning 不出现在最终事件内容里
     events = _events(app, exp_id)
     retries = _status_kind(events, "stream_retry")
@@ -109,6 +134,7 @@ def test_stream_retry_exhausted_fails_with_retry_note(
 
     def factory(idx, messages):
         requests["n"] += 1
+        requests.setdefault("hints", []).append(_has_hint(list(messages)))
         # 每次请求都输出尾部重复的思考
         def always():
             yield "reasoning", _repeated_reasoning()
@@ -125,8 +151,9 @@ def test_stream_retry_exhausted_fails_with_retry_note(
     row = _session(app, exp_id)
     assert row is not None and row.status == "error"
     assert "思考内容重复" in row.error and "已自动重试 3 次仍重复" in row.error
-    # 请求次数 = 1 + 重试 2 次 = 3；事件流记录了两次重试
+    # 请求次数 = 1 + 重试 2 次 = 3；首次不带提醒，两次重试请求各带一条提醒
     assert requests["n"] == 3
+    assert requests["hints"] == [False, True, True]
     events = _events(app, exp_id)
     retries = _status_kind(events, "stream_retry")
     assert len(retries) == 2
