@@ -1,4 +1,4 @@
-﻿"""历史目标（已终止 / 已达成 / 已修订）增减槽位：所有者可调、仅记录通知、冻结遗留不阻止、归档只读、权限不变。"""
+"""历史目标（已终止 / 已达成 / 已修订）增减槽位：所有者可调、仅记录通知、冻结遗留不阻止、归档只读、权限不变。"""
 
 from __future__ import annotations
 
@@ -100,15 +100,26 @@ def test_history_goal_frozen_slots_leftover_allowed(client, h_admin1, app):
     r = _patch(client, h_admin1, g["id"], {"delta": 1, "device": "GPU 0"})
     assert r.status_code == 200, r.text
     assert r.json()["slots"] == ["GPU 0", "GPU 0"] and r.json()["n"] == 2
-    # 研究中目标仍受冻结限制
+    # 研究中目标有冻结槽位时：可增加 / 减少非冻结末尾槽位，冻结槽位保留
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
         goal.state = "研究中"
         goal.held = [1]
         db.commit()
     r = _patch(client, h_admin1, g["id"], {"delta": 1})
-    assert r.status_code == 409
-    assert r.json()["detail"] == "冻结槽位存在时不能调整并发，请先处理人工干预"
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 3 and r.json()["held"] == [1]
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 2 and r.json()["held"] == [1]
+    # 末尾槽位 2 被冻结时，减少到 1 会移除冻结槽位：仍拒绝
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.held = [2]
+        db.commit()
+    r = _patch(client, h_admin1, g["id"], {"delta": -1})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "槽位 2 处于冻结状态，请先解冻后再减少槽位"
 
 
 def test_history_goal_live_experiment_still_blocks_removal(client, h_admin1, app):

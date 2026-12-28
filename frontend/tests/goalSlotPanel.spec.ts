@@ -270,6 +270,46 @@ describe('GoalSlotPanel', () => {
   })
 
 
+  it('有冻结槽位但末尾槽位未冻结时减号可用，加号始终可用', async () => {
+    const wrapper = render({ n: 3, slots: ['GPU 0', 'GPU 1', 'GPU 0'], held: [1, 2] })
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(plus.attributes('disabled')).toBeUndefined()
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([-1])
+    await plus.trigger('click')
+    expect(wrapper.emitted('adjust')?.[1]).toEqual([1])
+  })
+
+  it('末尾槽位被冻结时减号禁用并提示，加号仍可用', async () => {
+    const wrapper = render({ n: 3, slots: ['GPU 0', 'GPU 1', 'GPU 0'], held: [3] })
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(minus.attributes('disabled')).toBeDefined()
+    expect(minus.attributes('title')).toBe('末尾槽位已冻结，请先解冻后再减少')
+    expect(minus.attributes('aria-label')).toBe('末尾槽位已冻结，请先解冻后再减少')
+    expect(plus.attributes('disabled')).toBeUndefined()
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    await plus.trigger('click')
+    expect(wrapper.emitted('adjust')?.[0]).toEqual([1])
+  })
+
+  it('每实验多 GPU 时槽位数不能减到低于每实验 GPU 数', () => {
+    const wrapper = render({
+      n: 2,
+      slots: ['GPU 0', 'GPU 1'],
+      gpus_per_experiment: 2,
+      effective_concurrency: 1,
+      held: [],
+    })
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    expect(minus.attributes('disabled')).toBeDefined()
+    expect(minus.attributes('title')).toBe('至少保留 2 个槽位')
+    expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
+  })
+
   it('历史目标（已终止等）显示步进器与历史提示，但隐藏每实验 GPU 数 / 执行方式 / 冻结解冻按钮', () => {
     const wrapper = render(
       {

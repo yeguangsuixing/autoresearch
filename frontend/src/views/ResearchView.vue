@@ -933,12 +933,12 @@ const hasBest = computed(() => !allMetricsBlank(goal.value?.best))
 
 /** 已结束的历史目标状态：不再派发实验，但所有者仍可增减槽位（如修订后以更多槽位重新开始）；冻结遗留不阻止调整 */
 const FINISHED_GOAL_STATES = ['已终止', '已达成', '已修订']
-/** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器 */
+/** 目标所有者且目标处于可调整状态时，槽位面板才展示并发/槽位步进器；有冻结槽位时仍可增减非冻结部分 */
 const canAdjustSlots = computed(() => {
   const g = goal.value
   if (!g) return false
   if (!g.mine || g.archived) return false
-  if (['待开始', '研究中', '已暂停'].includes(g.state)) return !g.held.length
+  if (['待开始', '研究中', '已暂停'].includes(g.state)) return true
   return FINISHED_GOAL_STATES.includes(g.state)
 })
 

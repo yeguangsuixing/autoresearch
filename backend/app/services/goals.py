@@ -980,17 +980,22 @@ def _auto_append_slots(slots: list[str], opts: dict, count: int, *, gpu_only: bo
     return added
 
 
-def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
-    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。
-
-    已结束的历史目标（ignore_held=True）不再受冻结槽位限制：冻结只是研究中的人工干预遗留。
-    """
+def _held_removed_slots_guard(goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
+    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能处于冻结（冻结槽位只能保留，不能随末尾移除）。"""
     frozen = [] if ignore_held else sorted(s for s in (goal.held or []) if isinstance(s, int) and s > new_n)
     if frozen:
         raise HTTPException(
             status_code=409,
             detail=f"槽位 {'、'.join(str(s) for s in frozen)} 处于冻结状态，请先解冻后再减少槽位",
         )
+
+
+def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
+    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。
+
+    已结束的历史目标（ignore_held=True）不再受冻结槽位限制：冻结只是研究中的人工干预遗留。
+    """
+    _held_removed_slots_guard(goal, new_n, ignore_held=ignore_held)
     busy = sorted({
         s for e in _exps(db, goal)
         if e.state == "running"
@@ -1055,6 +1060,9 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict, *, ignore_
         new = max(1, min(50, new))
         if new == cur:
             return None
+        if new < cur:
+            # 冻结槽位只能保留：减少不能移除到冻结槽位（冻结槽位序号 > 新并发数）
+            _held_removed_slots_guard(goal, new, ignore_held=ignore_held)
         added = ["CPU"] * (new - cur) if new > cur else []
         removed = ["CPU"] * (cur - new) if new < cur else []
         _log(goal, f"调整并发 {cur} → {new}")
@@ -1182,10 +1190,10 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
         raise HTTPException(status_code=409, detail="已归档目标只读保留，不能调整槽位或并发")
     # 已结束的历史目标（已终止 / 已达成 / 已修订）仍允许所有者增减槽位（例如修订后以更多槽位重新开始）：
     # 这类目标不再派发实验，冻结槽位只是研究中人工干预的遗留，不阻止调整；仅写「仅记录」通知。
+    # 非历史目标存在冻结槽位时也可调整非冻结部分：增加总是允许（新槽位追加在末尾）；
+    # 减少只允许移除末尾的非冻结槽位（会移除到冻结槽位时由 _adjust_slots 内的冻结校验拒绝）。
     finished = goal.state in FINISHED_GOAL_STATES
     if not finished:
-        if goal.held:
-            raise HTTPException(status_code=409, detail="冻结槽位存在时不能调整并发，请先处理人工干预")
         if goal.state not in ("待开始", "研究中", "已暂停"):
             raise _transition_error(goal, "调整槽位" if goal.slots else "调整并发")
     from app.services import notices as notices_svc

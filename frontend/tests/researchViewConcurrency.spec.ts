@@ -334,13 +334,11 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     heldWrapper.unmount()
   })
 
-  it('不属于当前用户或已归档/冻结/未结束非历史状态的目标不显示步进器', async () => {
+  it('不属于当前用户或已归档/未结束非历史状态的目标不显示步进器', async () => {
     for (const overrides of [
       { mine: false },
       { archived: true, state: '已终止' },
-      { held: [1] },
       { state: '已完成' },
-      { state: '研究中', held: [1] },
     ]) {
       const wrapper = mountView(goalDetail({ n: 2, slots: null, ...overrides }))
       await flushPromises()
@@ -351,5 +349,34 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
       expect(wrapper.find('[data-testid="btn-terminate"]').exists()).toBe(false)
       wrapper.unmount()
     }
+  })
+
+  it('有冻结槽位的非历史目标仍显示步进器：可增加，末尾槽位未冻结时可减少', async () => {
+    vi.mocked(api.patch).mockResolvedValue(goalDetail({ n: 4, slots: null, held: [2] }))
+    const wrapper = mountView(goalDetail({ state: '研究中', n: 3, slots: null, held: [2] }))
+    await flushPromises()
+    expectStepperInSlotPanel(wrapper)
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    const plus = wrapper.find('[data-testid="concurrency-plus"]')
+    expect(plus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('disabled')).toBeUndefined()
+
+    await plus.trigger('click')
+    await flushPromises()
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: 1 })
+    await minus.trigger('click')
+    await flushPromises()
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: -1 })
+    wrapper.unmount()
+
+    // 末尾槽位被冻结：减号禁用并提示，加号仍可用
+    const tailFrozen = mountView(goalDetail({ state: '研究中', n: 3, slots: null, held: [3] }))
+    await flushPromises()
+    expectStepperInSlotPanel(tailFrozen)
+    const minus2 = tailFrozen.find('[data-testid="concurrency-minus"]')
+    expect(minus2.attributes('disabled')).toBeDefined()
+    expect(minus2.attributes('title')).toBe('末尾槽位已冻结，请先解冻后再减少')
+    expect(tailFrozen.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
+    tailFrozen.unmount()
   })
 })

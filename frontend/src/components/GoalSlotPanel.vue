@@ -66,7 +66,22 @@ const canGpusPer = computed(() => canEditGpusPer.value && !historical.value)
 /** 步进器文案：含 GPU 槽位显示「槽位」，纯 CPU 显示「并发」 */
 const concurrencyWord = computed(() => (hasGpuSlot.value ? '槽位' : '并发'))
 
-const concurrencyDecreaseTitle = computed(() =>
+/** 至少保留的槽位数（与后端 _adjust_slots 的 min_slots 对齐：每实验多 GPU 时至少 gpu_per 个槽位） */
+const minSlots = computed(() => (gpusPerExperiment.value > 1 ? gpusPerExperiment.value : 1))
+/** 末尾槽位被冻结（减少总是从末尾移除，会移除到冻结槽位）；历史目标冻结遗留不阻止调整 */
+const tailSlotFrozen = computed(
+  () => !historical.value && Array.isArray(props.goal.held) && props.goal.held.includes(props.goal.n),
+)
+const canDecrease = computed(() => !tailSlotFrozen.value && props.goal.n > minSlots.value)
+
+const concurrencyDecreaseTitle = computed(() => {
+  if (tailSlotFrozen.value) return '末尾槽位已冻结，请先解冻后再减少'
+  if (props.goal.n <= minSlots.value) {
+    return gpusPerExperiment.value > 1 ? `至少保留 ${minSlots.value} 个槽位` : (hasGpuSlot.value ? concurrencyDecreaseTitleBase.value : '减少并发')
+  }
+  return concurrencyDecreaseTitleBase.value
+})
+const concurrencyDecreaseTitleBase = computed(() =>
   hasGpuSlot.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
 )
 
@@ -179,7 +194,7 @@ const rows = computed(() => {
             class="icon-btn"
             type="button"
             data-testid="concurrency-minus"
-            :disabled="busy || goal.n <= 1"
+            :disabled="busy || !canDecrease"
             :title="concurrencyDecreaseTitle"
             :aria-label="concurrencyDecreaseTitle"
             @click="emit('adjust', -1)"
