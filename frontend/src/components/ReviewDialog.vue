@@ -46,27 +46,63 @@
 
       <div v-else-if="data" class="review-work" :class="{ 'is-loading': loading }">
         <div class="review-files" data-testid="review-files">
-          <button
-            v-for="f in data.files"
-            :key="f.index"
-            :class="{ on: f.index === fileIndex }"
-            :data-testid="'review-file-' + f.index"
-            @click="selectFile(f.index)"
-          >
-            <div class="ellipsis" :title="f.path">{{ f.path }}</div>
-            <small>+{{ f.additions }} / −{{ f.deletions }} · {{ f.hunks_total }} 块</small>
-          </button>
+          <div v-if="data.files.length" class="file-tree" role="tree" aria-label="变更文件树">
+            <template v-for="node in visibleTreeNodes" :key="node.key">
+              <button
+                v-if="node.kind === 'dir'"
+                type="button"
+                class="tree-row tree-dir"
+                :class="{ collapsed: !isDirOpen(node.path) }"
+                :style="{ paddingLeft: (8 + node.depth * 14) + 'px' }"
+                :data-testid="`review-dir-${node.path}`"
+                role="treeitem"
+                :aria-expanded="isDirOpen(node.path) ? 'true' : 'false'"
+                :title="node.path"
+                @click="toggleDir(node.path)"
+              >
+                <span class="tree-chevron" aria-hidden="true">{{ isDirOpen(node.path) ? '▾' : '▸' }}</span>
+                <svg class="tree-icon folder-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path v-if="isDirOpen(node.path)" d="M1.5 4.2h4.2l1.1 1.2h7.7v7.1h-13z" />
+                  <path v-else d="M1.5 4.2h4.2l1.1 1.2h7.7v1.2h-13zM1.5 6.6h13v5.9h-13z" />
+                </svg>
+                <span class="tree-name ellipsis">{{ node.name }}</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                class="tree-row tree-file"
+                :class="{ on: node.file.index === fileIndex }"
+                :style="{ paddingLeft: (8 + node.depth * 14 + 14) + 'px' }"
+                :data-testid="'review-file-' + node.file.index"
+                role="treeitem"
+                :title="node.file.path"
+                @click="selectFile(node.file.index)"
+              >
+                <span class="file-type-icon" :class="'ft-' + fileTypeOf(node.file.path).key" aria-hidden="true">{{ fileTypeOf(node.file.path).badge }}</span>
+                <span class="tree-name ellipsis">{{ node.name }}</span>
+                <span class="tree-diff" :title="`+${node.file.additions} / −${node.file.deletions} · ${node.file.hunks_total} 个变更块`">
+                  <span class="diff-add">+{{ node.file.additions }}</span>
+                  <span class="diff-del">−{{ node.file.deletions }}</span>
+                </span>
+              </button>
+            </template>
+          </div>
           <div v-if="!data.files.length" class="empty"><small>没有匹配的变更文件</small></div>
         </div>
 
-        <div v-if="data.selected" class="review-content">
-          <div v-if="loading" class="review-loading" data-testid="review-content-loading">载入中…</div>
-          <div class="between">
-            <b data-testid="review-selected-path">{{ data.selected.path }}</b>
-            <div class="row">
-              <small>+{{ data.selected.additions }} / −{{ data.selected.deletions }} · {{ data.selected.hunks_total }} 个变更块</small>
-              <button class="icon-btn" data-testid="review-prev-file" :disabled="data.selected.index <= 0" title="上一个文件" aria-label="上一个文件" @click="selectFile(data.selected.index - 1)">‹</button>
-              <button class="icon-btn" data-testid="review-next-file" :disabled="data.selected.index >= data.files.length - 1" title="下一个文件" aria-label="下一个文件" @click="selectFile(data.selected.index + 1)">›</button>
+        <div v-if="data.selected" class="review-content" data-testid="review-content">
+          <div class="review-file-sticky" data-testid="review-file-sticky">
+            <div v-if="loading" class="review-loading" data-testid="review-content-loading">载入中…</div>
+            <div class="between review-file-head">
+              <div class="review-path-wrap">
+                <span class="file-type-icon" :class="'ft-' + fileTypeOf(data.selected.path).key" aria-hidden="true">{{ fileTypeOf(data.selected.path).badge }}</span>
+                <b class="ellipsis" data-testid="review-selected-path" :title="data.selected.path">{{ data.selected.path }}</b>
+              </div>
+              <div class="row review-file-nav">
+                <small>+{{ data.selected.additions }} / −{{ data.selected.deletions }} · {{ data.selected.hunks_total }} 个变更块</small>
+                <button class="icon-btn" data-testid="review-prev-file" :disabled="data.selected.index <= 0" title="上一个文件" aria-label="上一个文件" @click="selectFile(data.selected.index - 1)">‹</button>
+                <button class="icon-btn" data-testid="review-next-file" :disabled="data.selected.index >= data.files.length - 1" title="下一个文件" aria-label="下一个文件" @click="selectFile(data.selected.index + 1)">›</button>
+              </div>
             </div>
           </div>
 
@@ -137,6 +173,171 @@ const isSimulated = computed(() => {
   return !!d && (d.simulated === true || d.mode === 'sim')
 })
 
+/* ---------- 左侧 VS Code 风格文件树 ---------- */
+
+interface TreeFileLeaf { file: any; name: string }
+interface TreeBuildDir {
+  dirs: Map<string, TreeBuildDir>
+  files: TreeFileLeaf[]
+  name: string
+  path: string
+}
+interface TreeDirNode {
+  kind: 'dir'
+  key: string
+  name: string
+  path: string
+  depth: number
+  children: TreeEntry[]
+}
+interface TreeFileNode {
+  kind: 'file'
+  key: string
+  name: string
+  depth: number
+  file: any
+}
+type TreeEntry = TreeDirNode | TreeFileNode
+
+function makeTreeDir(name = '', path = ''): TreeBuildDir {
+  return { dirs: new Map(), files: [], name, path }
+}
+
+function buildFileTree(files: any[]): TreeEntry[] {
+  const root = makeTreeDir()
+  for (const f of files || []) {
+    const full = String(f?.path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const parts = full.split('/').filter(Boolean)
+    if (!parts.length) continue
+    let cur = root
+    let acc = ''
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i]
+      acc = acc ? `${acc}/${seg}` : seg
+      let child = cur.dirs.get(seg)
+      if (!child) {
+        child = makeTreeDir(seg, acc)
+        cur.dirs.set(seg, child)
+      }
+      cur = child
+    }
+    cur.files.push({ file: f, name: parts[parts.length - 1] || full })
+  }
+  const walk = (dir: TreeBuildDir, depth: number): TreeEntry[] => {
+    const out: TreeEntry[] = []
+    const dirs = Array.from(dir.dirs.values()).sort((a, b) => a.name.localeCompare(b.name))
+    for (const d of dirs) {
+      out.push({
+        kind: 'dir', key: `dir:${d.path}`, name: d.name, path: d.path, depth, children: walk(d, depth + 1),
+      })
+    }
+    const leaves = [...dir.files].sort((a, b) => a.name.localeCompare(b.name))
+    for (const leaf of leaves) {
+      out.push({ kind: 'file', key: `file:${leaf.file?.index ?? leaf.name}`, name: leaf.name, depth, file: leaf.file })
+    }
+    return out
+  }
+  return walk(root, 0)
+}
+
+const collapsedDirs = ref<Set<string>>(new Set())
+function isDirOpen(path: string): boolean {
+  return !collapsedDirs.value.has(path)
+}
+function toggleDir(path: string) {
+  const next = new Set(collapsedDirs.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  collapsedDirs.value = next
+}
+const fileTree = computed<TreeEntry[]>(() => buildFileTree(data.value?.files || []))
+const visibleTreeNodes = computed<TreeEntry[]>(() => {
+  const out: TreeEntry[] = []
+  const walk = (entries: TreeEntry[]) => {
+    for (const entry of entries) {
+      out.push(entry)
+      if (entry.kind === 'dir' && isDirOpen(entry.path)) walk(entry.children)
+    }
+  }
+  walk(fileTree.value)
+  return out
+})
+
+interface FileTypeIcon { key: string; badge: string }
+const FILE_TYPE_BY_EXT: Record<string, FileTypeIcon> = {
+  py: { key: 'python', badge: 'PY' },
+  pyw: { key: 'python', badge: 'PY' },
+  yaml: { key: 'yaml', badge: 'YML' },
+  yml: { key: 'yaml', badge: 'YML' },
+  json: { key: 'json', badge: '{}' },
+  jsonc: { key: 'json', badge: '{}' },
+  json5: { key: 'json', badge: '{}' },
+  md: { key: 'markdown', badge: 'MD' },
+  markdown: { key: 'markdown', badge: 'MD' },
+  txt: { key: 'text', badge: 'TXT' },
+  rst: { key: 'text', badge: 'TXT' },
+  sh: { key: 'shell', badge: 'SH' },
+  bash: { key: 'shell', badge: 'SH' },
+  zsh: { key: 'shell', badge: 'SH' },
+  ps1: { key: 'powershell', badge: 'PS' },
+  bat: { key: 'shell', badge: 'BAT' },
+  js: { key: 'js', badge: 'JS' },
+  mjs: { key: 'js', badge: 'JS' },
+  cjs: { key: 'js', badge: 'JS' },
+  jsx: { key: 'js', badge: 'JSX' },
+  ts: { key: 'ts', badge: 'TS' },
+  tsx: { key: 'ts', badge: 'TSX' },
+  vue: { key: 'vue', badge: 'V' },
+  html: { key: 'html', badge: '<>' },
+  htm: { key: 'html', badge: '<>' },
+  css: { key: 'css', badge: '#' },
+  scss: { key: 'css', badge: '#' },
+  less: { key: 'css', badge: '#' },
+  toml: { key: 'config', badge: 'CFG' },
+  ini: { key: 'config', badge: 'CFG' },
+  cfg: { key: 'config', badge: 'CFG' },
+  conf: { key: 'config', badge: 'CFG' },
+  env: { key: 'config', badge: 'ENV' },
+  log: { key: 'log', badge: 'LOG' },
+  csv: { key: 'csv', badge: 'CSV' },
+  tsv: { key: 'csv', badge: 'CSV' },
+  png: { key: 'image', badge: 'IMG' },
+  jpg: { key: 'image', badge: 'IMG' },
+  jpeg: { key: 'image', badge: 'IMG' },
+  gif: { key: 'image', badge: 'IMG' },
+  svg: { key: 'image', badge: 'SVG' },
+  webp: { key: 'image', badge: 'IMG' },
+  ipynb: { key: 'notebook', badge: 'NB' },
+  sql: { key: 'sql', badge: 'SQL' },
+  go: { key: 'go', badge: 'GO' },
+  rs: { key: 'rust', badge: 'RS' },
+  c: { key: 'cpp', badge: 'C' },
+  h: { key: 'cpp', badge: 'H' },
+  cpp: { key: 'cpp', badge: 'C++' },
+  hpp: { key: 'cpp', badge: 'C++' },
+  java: { key: 'java', badge: 'JV' },
+  pdf: { key: 'pdf', badge: 'PDF' },
+  zip: { key: 'archive', badge: 'ZIP' },
+  tar: { key: 'archive', badge: 'TAR' },
+  gz: { key: 'archive', badge: 'GZ' },
+  lock: { key: 'lock', badge: 'LCK' },
+  dockerfile: { key: 'docker', badge: 'DKR' },
+  makefile: { key: 'make', badge: 'MK' },
+}
+function fileTypeOf(path: string): FileTypeIcon {
+  const full = String(path || '').replace(/\\/g, '/')
+  const base = (full.split('/').pop() || full).toLowerCase()
+  if (FILE_TYPE_BY_EXT[base]) return FILE_TYPE_BY_EXT[base]
+  if (base.startsWith('dockerfile')) return { key: 'docker', badge: 'DKR' }
+  if (base.startsWith('makefile')) return { key: 'make', badge: 'MK' }
+  const dot = base.lastIndexOf('.')
+  if (dot >= 0) {
+    const ext = base.slice(dot + 1)
+    if (FILE_TYPE_BY_EXT[ext]) return FILE_TYPE_BY_EXT[ext]
+  }
+  return { key: 'file', badge: '·' }
+}
+
 watch(
   () => [props.modelValue, props.experimentId],
   ([open]) => {
@@ -148,6 +349,7 @@ watch(
       wrap.value = true
       data.value = null
       openSet.value = new Set()
+      collapsedDirs.value = new Set()
       load()
     }
   },
@@ -230,6 +432,107 @@ function close() {
 
 <style scoped>
 .review-tools { gap: 8px; }
+/* 右侧选中文件路径固定在滚动区域顶部 */
+.review-content { position: relative; }
+.review-file-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: #fff;
+  padding: 2px 0 7px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid #e6edf5;
+  box-shadow: 0 4px 8px -8px rgba(23, 43, 77, .25);
+}
+.review-file-sticky .review-loading { margin-bottom: 4px; }
+.review-file-head { align-items: center; gap: 10px; flex-wrap: wrap; min-height: 26px; }
+.review-path-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 260px; }
+.review-path-wrap b { min-width: 0; font-size: 13px; }
+.review-file-nav { align-items: center; gap: 6px; flex-wrap: nowrap; }
+
+/* 左侧 VS Code 风格文件树 */
+.file-tree { padding: 2px 0 6px; user-select: none; }
+.review-files .tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 24px;
+  margin: 0;
+  padding: 2px 6px 2px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #33475f;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  overflow-wrap: normal;
+  cursor: pointer;
+}
+.review-files .tree-row:hover { background: #f1f5fb; }
+.review-files .tree-row.tree-file.on { background: #e3eefc; color: #17304f; box-shadow: inset 2px 0 0 #2455cc; }
+.review-files .tree-row.tree-dir { color: #243a56; font-weight: 500; }
+.tree-chevron {
+  flex: none;
+  width: 12px;
+  font-size: 10px;
+  line-height: 1;
+  color: #7b8da3;
+  text-align: center;
+}
+.tree-icon { flex: none; width: 15px; height: 15px; }
+.folder-icon { color: #c8a24a; fill: currentColor; }
+.tree-row.tree-dir.collapsed .folder-icon { color: #d4b56d; }
+.file-type-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: #8a94a6;
+  color: #fff;
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: -.2px;
+  line-height: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow: hidden;
+}
+.file-type-icon.ft-python { background: #3572a5; }
+.file-type-icon.ft-yaml { background: #cb171e; }
+.file-type-icon.ft-json { background: #8a7a12; }
+.file-type-icon.ft-markdown { background: #519aba; }
+.file-type-icon.ft-text { background: #7f8c9f; }
+.file-type-icon.ft-shell { background: #4e8a3a; }
+.file-type-icon.ft-powershell { background: #2f6fb0; }
+.file-type-icon.ft-js { background: #9a8b13; }
+.file-type-icon.ft-ts { background: #3178c6; }
+.file-type-icon.ft-vue { background: #41b883; }
+.file-type-icon.ft-html { background: #d9622b; }
+.file-type-icon.ft-css { background: #2b6fb3; }
+.file-type-icon.ft-config { background: #6b6f7a; }
+.file-type-icon.ft-log { background: #7a6a55; }
+.file-type-icon.ft-csv { background: #2c8a62; }
+.file-type-icon.ft-image { background: #8a4fb0; }
+.file-type-icon.ft-notebook { background: #e16b1f; }
+.file-type-icon.ft-sql { background: #b5651d; }
+.file-type-icon.ft-go { background: #00a0b0; }
+.file-type-icon.ft-rust { background: #a55b2d; }
+.file-type-icon.ft-cpp { background: #00599c; }
+.file-type-icon.ft-java { background: #b07219; }
+.file-type-icon.ft-pdf { background: #b0322c; }
+.file-type-icon.ft-archive { background: #8b7b4f; }
+.file-type-icon.ft-lock { background: #666f7d; }
+.file-type-icon.ft-docker { background: #2496ed; }
+.file-type-icon.ft-make { background: #6d5b45; }
+.file-type-icon.ft-file { background: #9aa7b8; }
+.tree-name { min-width: 0; flex: 1 1 auto; }
+.tree-diff { flex: none; display: inline-flex; gap: 4px; font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .9; }
+.tree-diff .diff-add { color: #0b8a62; }
+.tree-diff .diff-del { color: #b0322c; }
 .review-search { flex: 1; min-width: 200px; }
 .icon-btn {
   display: inline-flex;
