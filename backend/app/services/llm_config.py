@@ -391,6 +391,7 @@ def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, tim
             fallback_targets=targets.get("fallback_targets") or None,
             model_targets=targets.get("model_targets") or None,
             routing_context=ctx or None,
+            verify_tls=not bool(primary.get("skip_tls_verify")),
         )
     api_key = decrypt_secret(cfg.api_key_enc, settings.fernet_secret) if cfg.api_key_enc else ""
     model = resolve_role_model(cfg, opts, role)
@@ -549,17 +550,20 @@ def test_connection(
     thinking_mode: str | None = None,
     transport=None,
     provider_id: str | None = None,
+    skip_tls_verify: bool | None = None,
 ) -> dict:
     cfg = _cfg(db, user.id)
     from app.services import model_catalog as mc
 
-    resolved = mc.resolve_provider_test_target(
+    resolved = mc.resolve_provider_test_options(
         cfg, settings, base_url=base_url, model=model, api_key=api_key, provider_id=provider_id,
     ) if cfg is not None else None
     if resolved:
-        url, mdl, key = resolved
+        url, mdl, key = resolved["base_url"], resolved["model"], resolved["api_key"]
+        skip_tls = bool(resolved["skip_tls_verify"]) if skip_tls_verify is None else bool(skip_tls_verify)
     else:
         url, mdl, key = resolve_credentials(db, user, settings, base_url=base_url, model=model, api_key=api_key)
+        skip_tls = bool(skip_tls_verify)
     opts = resolve_options(cfg, settings) if cfg else option_defaults(settings)
     mode = thinking_mode if thinking_mode is not None else thinking_mode_of(cfg)
     extra_body = thinking_extra(mode)
@@ -567,6 +571,7 @@ def test_connection(
         url, key, mdl,
         timeout=opts["timeout_seconds"], max_retries=opts["max_retries"],
         backoff_seconds=settings.llm_retry_backoff_seconds, extra_body=extra_body, transport=transport,
+        verify_tls=not skip_tls,
     )
     messages = [
         {"role": "system", "content": "你是连通性测试助手，回答必须简短。"},

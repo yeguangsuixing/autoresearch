@@ -78,6 +78,17 @@
               {{ presetById(prov.preset_id)!.note }}<template v-if="presetById(prov.preset_id)!.models.length"> 模型示例：{{ presetById(prov.preset_id)!.models.join('、') }}</template>
             </small>
             <small class="muted" data-testid="endpoint-hint">公网服务用 https://；本机或局域网服务可用 http://（如 http://192.168.1.10:11434/v1）。</small>
+            <label class="tls-skip">
+              <input
+                v-model="prov.skip_tls_verify"
+                :data-testid="`provider-skip-tls-${pi}`"
+                type="checkbox"
+              />
+              跳过 HTTPS 证书校验（信任此来源：自签名 / 内网证书）
+            </label>
+            <small class="muted" :data-testid="`provider-skip-tls-hint-${pi}`">
+              仅此平台生效，勾选后不校验证书链与域名，存在中间人风险；请仅在确认该地址可信时开启。
+            </small>
             <div class="model-list-head">
               <b>该平台下的模型（{{ prov.models.length }}）</b>
               <button type="button" class="small" :data-testid="`provider-add-model-${pi}`" @click="addModel(pi)">＋ 添加模型</button>
@@ -771,6 +782,7 @@ interface ProviderRow {
   api_key: string
   has_api_key: boolean
   api_key_masked: string
+  skip_tls_verify: boolean
   thinking_mode: 'default' | 'on' | 'off'
   models: ProviderModelRow[]
   _client_id?: string
@@ -886,6 +898,7 @@ function providersFromDto(data: any): ProviderRow[] {
   return [{
     id: 'legacy-primary', name: '', preset_id: pb === 'custom' ? null : pb,
     base_url: base, api_key: '', has_api_key: !!data.has_api_key, api_key_masked: String(data.api_key_masked || ''),
+    skip_tls_verify: false,
     thinking_mode: (data.thinking_mode === 'on' ? 'on' : data.thinking_mode === 'off' ? 'off' : 'default') as 'default' | 'on' | 'off',
     models: names.length
       ? names.map((n, i) => ({
@@ -921,6 +934,7 @@ function makeProviderRowBase(raw: any): ProviderRow {
     api_key: '',
     has_api_key: !!raw?.has_api_key,
     api_key_masked: String(raw?.api_key_masked || ''),
+    skip_tls_verify: !!raw?.skip_tls_verify,
     thinking_mode: raw?.thinking_mode === 'on' ? 'on' : raw?.thinking_mode === 'off' ? 'off' : 'default',
     models: (Array.isArray(raw?.models) ? raw.models : []).map((m: any) => ({
       id: String(m?.id || ''),
@@ -947,6 +961,7 @@ function presetNameForUrl(url: string): string {
 function blankProvider(): ProviderRow {
   return {
     id: '', name: '', preset_id: null, base_url: '', api_key: '', has_api_key: false, api_key_masked: '',
+    skip_tls_verify: false,
     thinking_mode: 'default',
     models: [{ id: '', model: '', context_tokens: null, _client_id: newClientId('md'), _testing: false, _testResult: null }],
     _client_id: newClientId('prv'),
@@ -1148,6 +1163,7 @@ async function testProviderModel(pi: number, mi: number) {
       model: md.model,
       api_key: prov.api_key || undefined,
       provider_id: prov.id || undefined,
+      skip_tls_verify: prov.skip_tls_verify,
       thinking_mode: form.thinking_mode,
     })
   } catch (e) {
@@ -1262,6 +1278,7 @@ function buildSavePayload(): { ok: boolean; msg?: string; payload?: Record<strin
       preset_id: prov.preset_id || null,
       base_url: prov.base_url.trim(),
       api_key: prov.api_key || undefined,
+      skip_tls_verify: !!prov.skip_tls_verify,
       models: modelsPayload,
     })
   }
@@ -2409,6 +2426,8 @@ async function confirmDeleteIntranet(site: IntranetSite) {
 }
 .provider-list { display: flex; flex-direction: column; gap: 10px; margin: 8px 0; }
 .provider-card { border: 1px solid #dfe7f2; border-radius: 10px; padding: 10px 12px; background: #fbfdff; }
+.tls-skip { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: #5b6b80; cursor: pointer; }
+.tls-skip input { width: auto; margin: 0; }
 .provider-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .provider-head .provider-name { flex: 1; min-width: 0; }
 .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 10px; }

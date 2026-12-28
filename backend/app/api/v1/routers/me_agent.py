@@ -82,6 +82,8 @@ class AgentTestBody(BaseModel):
     thinking_mode: str | None = None
     # 使用已保存平台的端点/Key 测试该平台下的某个模型（Key 留空时按平台 ID 取已保存密钥）
     provider_id: str | None = None
+    # 跳过该次连接测试的 HTTPS 证书校验（仅用于用户信任的自签名/内网平台）
+    skip_tls_verify: bool | None = None
 
 
 class PromptsBody(BaseModel):
@@ -329,6 +331,7 @@ def test_agent_config(
         thinking_mode=payload.thinking_mode,
         transport=getattr(request.app.state, "llm_transport", None),
         provider_id=payload.provider_id,
+        skip_tls_verify=payload.skip_tls_verify,
     )
 
 

@@ -15,6 +15,8 @@ export interface AgentProviderConfig {
   base_url: string
   has_api_key?: boolean
   api_key_masked?: string
+  /** 跳过该平台 HTTPS 证书校验（信任自签名/内网证书） */
+  skip_tls_verify?: boolean
   models: AgentModelEntry[]
 }
 export interface AgentModelPurposes {
@@ -74,6 +76,7 @@ export interface AgentProviderPayload {
   preset_id?: string | null
   base_url: string
   api_key?: string
+  skip_tls_verify?: boolean
   models: AgentModelEntry[]
 }
 
@@ -161,7 +164,7 @@ export const useSettingsStore = defineStore('settings', () => {
     return presets.value
   }
 
-  async function testConfig(payload: { base_url?: string; model?: string; api_key?: string; thinking_mode?: string; provider_id?: string }) {
+  async function testConfig(payload: { base_url?: string; model?: string; api_key?: string; thinking_mode?: string; provider_id?: string; skip_tls_verify?: boolean }) {
     return api.post<AgentTestResult>('/me/agent-config/test', payload)
   }
 

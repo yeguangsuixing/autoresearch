@@ -55,15 +55,17 @@ class _SharedHTTPClientPool:
         self._clients: OrderedDict[tuple, httpx.Client] = OrderedDict()
 
     @staticmethod
-    def _key(timeout: httpx.Timeout | None) -> tuple:
-        # httpx.Timeout 字段均可哈希（float | None），作为缓存键稳定
-        if timeout is None:
-            return (None,)
-        return tuple(getattr(timeout, name) for name in ("connect", "read", "write", "pool"))
+    def _key(timeout: httpx.Timeout | None, verify: bool = True) -> tuple:
+        # httpx.Timeout 字段均可哈希（float | None），作为缓存键稳定；
+        # verify 也进入缓存键，避免“跳过证书校验”和“严格校验”共用同一个连接池
+        base = (None,) if timeout is None else tuple(
+            getattr(timeout, name) for name in ("connect", "read", "write", "pool")
+        )
+        return (*base, bool(verify))
 
     def acquire(self, client_factory: Callable[[], httpx.Client],
-                timeout: httpx.Timeout | None) -> httpx.Client:
-        key = self._key(timeout)
+                timeout: httpx.Timeout | None, *, verify: bool = True) -> httpx.Client:
+        key = self._key(timeout, verify)
         evicted: httpx.Client | None = None
         with self._lock:
             client = self._clients.get(key)
@@ -542,6 +544,7 @@ class LLMClient:
         fallback_targets: list[dict] | None = None,
         model_targets: dict | None = None,
         routing_context: dict | None = None,
+        verify_tls: bool = True,
     ):
         self.base_url = (base_url or "").strip()
         self.api_key = api_key or ""
@@ -553,6 +556,8 @@ class LLMClient:
         self.extra_body = dict(extra_body or {})
         self.transport = transport
         self.http_client = http_client
+        # 是否校验 HTTPS 证书；False 仅用于用户明确信任的自签名/内网 HTTPS 平台
+        self.verify_tls = bool(verify_tls)
         # 多模型路由上下文（模型目录/用途/场景路由元数据；不含 Key）与各模型运行时目标（仅内存）
         self.model_targets: dict = dict(model_targets or {})
         self.routing_context: dict = dict(routing_context or {})
@@ -569,15 +574,17 @@ class LLMClient:
     def _shared_enabled(self) -> bool:
         return self.transport is None
 
-    def _get_client(self) -> httpx.Client:
+    def _get_client(self, verify_tls: bool | None = None) -> httpx.Client:
         """返回用于发送请求的 httpx.Client（线程安全、惰性创建）。
 
         - 显式传入 http_client：原样使用；
         - 注入 transport（测试 MockTransport / 自定义）：实例私有客户端，close() 时释放；
-        - 默认：进程级共享池，按 timeout 配置复用同一个 keep-alive 连接池，close() 不关闭共享客户端。
+        - 默认：进程级共享池，按 (timeout, verify_tls) 配置复用同一个 keep-alive 连接池，
+          close() 不关闭共享客户端；verify_tls=False 时仅跳过该客户端的证书校验。
         """
         if self.http_client is not None:
             return self.http_client
+        verify = self.verify_tls if verify_tls is None else bool(verify_tls)
         if self._client is None:
             with self._client_lock:
                 if self._client is None:
@@ -585,10 +592,13 @@ class LLMClient:
                     if self._shared_enabled():
                         # 进程级共享池：被关闭（如服务 shutdown / clear）后 acquire 会自动重建
                         return _SHARED_HTTP_CLIENTS.acquire(
-                            lambda: httpx.Client(timeout=timeout, transport=None, trust_env=True),
+                            lambda: httpx.Client(timeout=timeout, transport=None, trust_env=True, verify=verify),
                             timeout,
+                            verify=verify,
                         )
-                    self._client = httpx.Client(timeout=timeout, transport=self.transport, trust_env=True)
+                    self._client = httpx.Client(
+                        timeout=timeout, transport=self.transport, trust_env=True, verify=verify,
+                    )
         return self._client
 
     def close(self) -> None:
@@ -623,27 +633,28 @@ class LLMClient:
         """构造候选目标序列：首项主模型，其后按顺序为备用模型（可来自不同平台）。"""
         specs: list[dict] = []
 
-        def add(model, base_url=None, api_key=None):
+        def add(model, base_url=None, api_key=None, verify_tls=None):
             name = str(model or "").strip()
             if not name:
                 return
             url = str(self.base_url if base_url is None else base_url).strip()
             key = str(self.api_key if api_key is None else api_key)
-            sig = (url, name)
-            if any((sp["base_url"], sp["model"]) == sig for sp in specs):
+            verify = self.verify_tls if verify_tls is None else bool(verify_tls)
+            sig = (url, name, verify)
+            if any((sp["base_url"], sp["model"], sp.get("verify_tls", True)) == sig for sp in specs):
                 return
-            specs.append({"model": name, "base_url": url, "api_key": key})
+            specs.append({"model": name, "base_url": url, "api_key": key, "verify_tls": verify})
 
-        add(primary, self.base_url, self.api_key)
+        add(primary, self.base_url, self.api_key, self.verify_tls)
         if fallback_targets:
             for t in fallback_targets:
                 if isinstance(t, dict):
-                    add(t.get("model"), t.get("base_url"), t.get("api_key"))
+                    add(t.get("model"), t.get("base_url"), t.get("api_key"), t.get("verify_tls"))
                 else:
-                    add(t, self.base_url, self.api_key)
+                    add(t, self.base_url, self.api_key, self.verify_tls)
         else:
             for m in fallback_models or []:
-                add(m, self.base_url, self.api_key)
+                add(m, self.base_url, self.api_key, self.verify_tls)
         return specs
 
     def model_candidates(self) -> list[str]:
@@ -676,13 +687,13 @@ class LLMClient:
             "Accept": accept or "application/json",
         }
 
-    def _post(self, url: str, payload: dict, headers: dict | None = None) -> httpx.Response:
+    def _post(self, url: str, payload: dict, headers: dict | None = None, *, verify_tls: bool | None = None) -> httpx.Response:
         timeout = self._timeout()
         use_headers = headers if headers is not None else self._headers()
         if self.http_client is not None:
             return self.http_client.post(url, json=payload, headers=use_headers, timeout=timeout)
         # 复用同一个 httpx.Client（共享连接池 / 实例私有），响应读完后连接自动回到池里
-        return self._get_client().post(url, json=payload, headers=use_headers, timeout=timeout)
+        return self._get_client(verify_tls).post(url, json=payload, headers=use_headers, timeout=timeout)
 
     def _run_attempts(
         self,
@@ -837,10 +848,11 @@ class LLMClient:
         last_error.details = details
         raise last_error
 
-    def _chat_once(self, url: str, payload: dict, model: str | None, headers: dict | None = None):
+    def _chat_once(self, url: str, payload: dict, model: str | None, headers: dict | None = None,
+                   *, verify_tls: bool | None = None):
         """单次非流式请求：发请求并解析；失败抛带完整现场的 LLMError。成功产出 ("done", 解析结果)。"""
         try:
-            resp = self._post(url, payload, headers)
+            resp = self._post(url, payload, headers, verify_tls=verify_tls)
         except httpx.TimeoutException as exc:
             raise LLMError(
                 f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
@@ -904,7 +916,8 @@ class LLMClient:
             observer=observer,
             stream=False,
             attempt_fn=lambda spec: self._chat_once(
-                chat_url(spec["base_url"]), payload, spec["model"], self._headers_for(spec)
+                chat_url(spec["base_url"]), payload, spec["model"], self._headers_for(spec),
+                verify_tls=spec.get("verify_tls", self.verify_tls),
             ),
         ):
             if kind == "done":
@@ -1107,7 +1120,8 @@ class LLMClient:
             "usage": usage,
         }
 
-    def _stream_once(self, url: str, payload: dict, headers: dict | None = None):
+    def _stream_once(self, url: str, payload: dict, headers: dict | None = None, *,
+                     verify_tls: bool | None = None):
         timeout = self._timeout()
         use_headers = dict(headers if headers is not None else self._headers())
         use_headers["Accept"] = "text/event-stream"
@@ -1115,7 +1129,7 @@ class LLMClient:
             ctx = self.http_client.stream("POST", url, json=payload, headers=use_headers, timeout=timeout)
         else:
             # 复用同一个 httpx.Client（共享连接池 / 实例私有）；响应上下文退出后连接回到池里
-            ctx = self._get_client().stream("POST", url, json=payload, headers=use_headers)
+            ctx = self._get_client(verify_tls).stream("POST", url, json=payload, headers=use_headers)
         with ctx as resp:
             yield from self._consume_stream(resp, payload.get("model"))
 
@@ -1155,7 +1169,8 @@ class LLMClient:
             observer=observer,
             stream=True,
             attempt_fn=lambda spec: self._stream_once(
-                chat_url(spec["base_url"]), payload, self._headers_for(spec)
+                chat_url(spec["base_url"]), payload, self._headers_for(spec),
+                verify_tls=spec.get("verify_tls", self.verify_tls),
             ),
             on_empty_retry=on_empty_retry,
         )

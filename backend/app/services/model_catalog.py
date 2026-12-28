@@ -104,6 +104,7 @@ def normalize_persisted_providers(value) -> list[dict]:
             "preset_id": _clean_text(raw.get("preset_id"), 40) or None,
             "base_url": base_url,
             "api_key_enc": str(raw.get("api_key_enc") or ""),
+            "skip_tls_verify": bool(raw.get("skip_tls_verify")),
             "models": models,
         })
         if len(out) >= MAX_PROVIDERS:
@@ -139,6 +140,7 @@ def catalog_from_providers(providers: list[dict]) -> list[dict]:
             "name": _clean_text(p.get("name"), 80) or _preset_name_for_url(str(p.get("base_url") or "")),
             "preset_id": _clean_text(p.get("preset_id"), 40) or None,
             "base_url": _clean_text(p.get("base_url")),
+            "skip_tls_verify": bool(p.get("skip_tls_verify")),
             "models": models,
         })
     return out
@@ -186,6 +188,7 @@ def catalog_from_cfg(cfg, *, synthesize_legacy: bool = True) -> list[dict]:
         "name": _preset_name_for_url(base_url),
         "preset_id": None,
         "base_url": base_url,
+        "skip_tls_verify": False,
         "models": models,
     }]
 
@@ -200,6 +203,7 @@ def _find_model(catalog: list[dict], model_id: str | None) -> dict | None:
                     "id": m["id"], "provider_id": provider.get("id") or "",
                     "provider_name": provider.get("name") or "",
                     "base_url": provider.get("base_url") or "",
+                    "skip_tls_verify": bool(provider.get("skip_tls_verify")),
                     "model": m.get("model") or "",
                     "context_tokens": m.get("context_tokens"),
                 }
@@ -304,6 +308,7 @@ def providers_dto(cfg, settings) -> dict:
         providers.append({
             "id": p["id"], "name": p["name"], "preset_id": p.get("preset_id"),
             "base_url": p["base_url"],
+            "skip_tls_verify": bool(p.get("skip_tls_verify")),
             "has_api_key": bool(enc),
             "api_key_masked": mask_secret(key) if key else "",
             "models": [
@@ -366,7 +371,8 @@ def prepare_providers_for_save(raw_providers, cfg, settings) -> list[dict]:
         })
     existing_by_id.setdefault("legacy-primary", {
         "id": "legacy-primary", "name": _preset_name_for_url(legacy_base_url),
-        "base_url": legacy_base_url, "api_key_enc": legacy_key_enc, "models": legacy_models,
+        "base_url": legacy_base_url, "api_key_enc": legacy_key_enc, "skip_tls_verify": False,
+        "models": legacy_models,
     })
 
     out: list[dict] = []
@@ -433,6 +439,10 @@ def prepare_providers_for_save(raw_providers, cfg, settings) -> list[dict]:
             "preset_id": _clean_text(raw.get("preset_id"), 40) or None,
             "base_url": base_url,
             "api_key_enc": key_enc,
+            "skip_tls_verify": (
+                bool(raw.get("skip_tls_verify")) if "skip_tls_verify" in raw
+                else bool((existing or {}).get("skip_tls_verify"))
+            ),
             "models": models,
         })
     return out
@@ -608,6 +618,7 @@ def build_runtime_targets(cfg, settings, opts: dict, role: str | None = None) ->
         return None
     catalog = catalog_from_providers(providers)
     keys: dict[str, str] = {}
+    skip_tls: dict[str, bool] = {}
     for p in providers:
         enc = p.get("api_key_enc") or ""
         key = ""
@@ -617,10 +628,13 @@ def build_runtime_targets(cfg, settings, opts: dict, role: str | None = None) ->
             except Exception:  # noqa: BLE001
                 key = ""
         keys[p["id"]] = key
+        skip_tls[p["id"]] = bool(p.get("skip_tls_verify"))
 
     def _with_key(target: dict) -> dict:
         out = dict(target)
-        out["api_key"] = keys.get(target.get("provider_id") or "", "")
+        pid = target.get("provider_id") or ""
+        out["api_key"] = keys.get(pid, "")
+        out["skip_tls_verify"] = skip_tls.get(pid, bool(target.get("skip_tls_verify")))
         return out
 
     primary_target = resolve_role_target(opts, role) or _target_in_catalog(catalog, None)
@@ -634,6 +648,7 @@ def build_runtime_targets(cfg, settings, opts: dict, role: str | None = None) ->
                 "id": m["id"], "provider_id": p["id"], "provider_name": p.get("name") or "",
                 "base_url": p.get("base_url") or "", "model": m.get("model") or "",
                 "context_tokens": m.get("context_tokens"), "api_key": keys.get(p["id"], ""),
+                "skip_tls_verify": skip_tls.get(p["id"], False),
             }
     fallback_targets: list[dict] = []
     seen = {(primary["base_url"], primary["model"])}
@@ -646,7 +661,10 @@ def build_runtime_targets(cfg, settings, opts: dict, role: str | None = None) ->
         if sig in seen:
             return
         seen.add(sig)
-        fallback_targets.append({"model": full["model"], "base_url": full["base_url"], "api_key": full["api_key"]})
+        fallback_targets.append({
+            "model": full["model"], "base_url": full["base_url"], "api_key": full["api_key"],
+            "verify_tls": not bool(full.get("skip_tls_verify")),
+        })
 
     if primary.get("id") != opts.get("default_model_id"):
         _add(_target_in_catalog(catalog, opts.get("default_model_id")))
@@ -655,10 +673,10 @@ def build_runtime_targets(cfg, settings, opts: dict, role: str | None = None) ->
     return {"primary": primary, "fallback_targets": fallback_targets, "model_targets": model_targets}
 
 
-def resolve_provider_test_target(
+def resolve_provider_test_options(
     cfg, user_settings, *, base_url=None, model=None, api_key=None, provider_id=None
-) -> tuple[str, str, str] | None:
-    """连通性测试时按 provider_id 使用已保存平台的端点/Key/模型（脱敏仍不返回）。"""
+) -> dict | None:
+    """连通性测试时按 provider_id 使用已保存平台的端点/Key/模型/TLS 选项（脱敏仍不返回）。"""
     pid = str(provider_id or "").strip()
     if not pid or cfg is None:
         return None
@@ -674,7 +692,10 @@ def resolve_provider_test_target(
                 key = ""
         mdl = (model or getattr(cfg, "model", "") or "").strip()
         url = (base_url or getattr(cfg, "base_url", "") or "").strip()
-        return (url, mdl, (api_key or key).strip()) if url and mdl and (api_key or key) else None
+        final_key = (api_key or key).strip()
+        if not url or not mdl or not final_key:
+            return None
+        return {"base_url": url, "model": mdl, "api_key": final_key, "skip_tls_verify": False}
     if hit is None:
         return None
     key = str(api_key or "").strip()
@@ -687,4 +708,19 @@ def resolve_provider_test_target(
     url = str(base_url or hit.get("base_url") or "").strip()
     if not url or not mdl or not key:
         return None
-    return url, mdl, key
+    return {
+        "base_url": url, "model": mdl, "api_key": key,
+        "skip_tls_verify": bool(hit.get("skip_tls_verify")),
+    }
+
+
+def resolve_provider_test_target(
+    cfg, user_settings, *, base_url=None, model=None, api_key=None, provider_id=None
+) -> tuple[str, str, str] | None:
+    """兼容入口：仅返回 (base_url, model, api_key)。"""
+    opts = resolve_provider_test_options(
+        cfg, user_settings, base_url=base_url, model=model, api_key=api_key, provider_id=provider_id,
+    )
+    if not opts:
+        return None
+    return opts["base_url"], opts["model"], opts["api_key"]
