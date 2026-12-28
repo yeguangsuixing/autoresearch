@@ -355,7 +355,7 @@ describe('GoalSlotPanel', () => {
     expect(ElMessage.warning).not.toHaveBeenCalled()
   })
 
-  it('历史目标（已终止等）显示步进器与历史提示，但隐藏每实验 GPU 数 / 执行方式 / 冻结解冻按钮', () => {
+  it('历史目标（已终止等）显示步进器与历史提示，但隐藏每实验 GPU 数 / 冻结解冻按钮', () => {
     const wrapper = render(
       {
         state: '已终止',
@@ -377,30 +377,18 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.find('.warning').exists()).toBe(false)
   })
 
-  it('执行者监督模式：显示监督标记并可切换执行方式（抛出 change-execution-mode）', async () => {
+  it('槽位面板不再渲染执行方式控件与对比图按钮（执行方式已移至目标详情页顶部）', () => {
     const wrapper = render({ execution_mode: 'executor' }, { canAdjust: true })
-    expect(wrapper.text()).toContain('执行者 Agent 监督')
-    const select = wrapper.find('[data-testid="goal-execution-mode"]')
-    expect((select.element as HTMLSelectElement).value).toBe('executor')
-    await select.setValue('platform')
-    expect(wrapper.emitted('change-execution-mode')?.[0]).toEqual(['platform'])
-    // 未变化不改动
-    const platform = render({ execution_mode: 'platform' }, { canAdjust: true })
-    expect(platform.text()).not.toContain('执行者 Agent 监督')
-    await platform.find('[data-testid="goal-execution-mode"]').setValue('platform')
-    expect(platform.emitted('change-execution-mode')).toBeUndefined()
-    // 下拉框旁有「对比图」触发按钮，可打开两种执行方式的时序图对比
-    const guideBtn = wrapper.find('[data-testid="goal-execution-mode-guide"]')
-    expect(guideBtn.exists()).toBe(true)
-    await guideBtn.trigger('click')
-    await flushPromises()
-    await nextTick()
-    const guide = document.body.querySelector('[data-testid="execution-mode-guide"]') as HTMLElement
-    expect(guide).toBeTruthy()
-    expect(guide.querySelector('[data-testid="execution-mode-card-platform"]')).toBeTruthy()
-    expect(guide.querySelector('[data-testid="execution-mode-card-executor"]')).toBeTruthy()
-    ;(guide.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
-    await nextTick()
-    expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).toBeNull()
+    expect(wrapper.find('[data-testid="goal-execution-mode"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-execution-mode-guide"]').exists()).toBe(false)
+    expect(wrapper.find('.slot-exec-mode').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('执行者 Agent 监督')
+    expect(wrapper.text()).not.toContain('执行者监督')
+    expect(wrapper.text()).not.toContain('平台托管')
+    expect(wrapper.text()).not.toContain('对比图')
+    // 槽位步进器与每实验 GPU 数等槽位信息仍正常显示
+    expect(wrapper.find('[data-testid="slot-stepper"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="goal-gpus-per-experiment"]').exists()).toBe(true)
+    expect(wrapper.emitted('change-execution-mode')).toBeUndefined()
   })
 })

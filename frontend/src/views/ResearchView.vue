@@ -35,7 +35,28 @@
           <template v-if="goal.desc">{{ goal.desc }}　·　</template>测试集锁定：{{ goal.tests.map((t) => t[0]).join('、') }}　·　数据快照 D{{ goal.dataset_version }}
         </small>
       </div>
-      <div v-if="goal.mine" class="row">
+      <div class="row goal-head-side">
+        <div class="goal-exec-mode" data-testid="goal-execution-mode-wrap">
+          <span class="muted goal-exec-mode-label" title="执行者 Agent 监督：训练期间执行者会话保持，训练结束后由执行者检查状态、评估 checkpoint 并收口；平台保留轮询与兜底收口">执行方式</span>
+          <select
+            v-if="canChangeExecutionMode"
+            :value="executionModeValue"
+            :disabled="busy"
+            data-testid="goal-execution-mode"
+            aria-label="执行方式"
+            @change="onExecutionModeSelect"
+          >
+            <option value="platform">平台托管</option>
+            <option value="executor">执行者监督</option>
+          </select>
+          <span v-else class="goal-exec-mode-value" data-testid="goal-execution-mode-readonly">{{ executionModeLabel }}</span>
+          <ExecutionModeGuide
+            :mode="executionModeValue"
+            trigger-label="对比图"
+            trigger-test-id="goal-execution-mode-guide"
+          />
+        </div>
+        <div v-if="goal.mine" class="row">
         <template v-if="!goal.archived && !goal.held.length && ['待开始', '研究中', '已暂停'].includes(goal.state)">
           <button
             v-if="goal.state === '待开始'"
@@ -83,6 +104,7 @@
             </template>
           </el-dropdown>
         </template>
+        </div>
       </div>
     </div>
 
@@ -570,7 +592,6 @@
         @freeze="onFreezeSlot"
         @adjust="changeConcurrency"
         @change-gpus="changeGpusPerExperiment"
-        @change-execution-mode="changeExecutionMode"
       />
       <SlotTimeline :key="goal.id" :goal="goal" @open="openReport" />
     </section>
@@ -671,6 +692,7 @@ import ReportDrawer from '../components/ReportDrawer.vue'
 import ReviewDialog from '../components/ReviewDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import GoalSlotPanel from '../components/GoalSlotPanel.vue'
+import ExecutionModeGuide from '../components/ExecutionModeGuide.vue'
 import GoalHypothesesCard from '../components/GoalHypothesesCard.vue'
 import GoalConditionOverview from '../components/GoalConditionOverview.vue'
 import GoalPlanCard from '../components/GoalPlanCard.vue'
@@ -941,6 +963,20 @@ const canAdjustSlots = computed(() => {
   if (['待开始', '研究中', '已暂停'].includes(g.state)) return true
   return FINISHED_GOAL_STATES.includes(g.state)
 })
+
+/** 当前目标的执行方式（platform=平台托管（默认）/ executor=执行者 Agent 监督） */
+const executionModeValue = computed<'platform' | 'executor'>(() => (goal.value?.execution_mode === 'executor' ? 'executor' : 'platform'))
+const executionModeLabel = computed(() => (executionModeValue.value === 'executor' ? '执行者 Agent 监督' : '平台托管'))
+/** 仅所有者、未归档且目标处于可调整状态时可切换执行方式（与后端 set_execution_mode 允许状态一致） */
+const canChangeExecutionMode = computed(() => {
+  const g = goal.value
+  if (!g) return false
+  return !!g.mine && !g.archived && ['待开始', '研究中', '已暂停'].includes(g.state)
+})
+function onExecutionModeSelect(e: Event) {
+  const val = (e.target as HTMLSelectElement).value === 'executor' ? 'executor' : 'platform'
+  if (val !== executionModeValue.value) changeExecutionMode(val)
+}
 
 function remoteStatusSuffix(status?: string | null, exitCode?: number | null) {
   const label = remoteStatusLabel(status, exitCode)
@@ -2332,6 +2368,35 @@ async function confirmTerminate() {
 </script>
 
 <style scoped>
+.goal-head-side { flex-direction: column; align-items: flex-end; gap: 6px; }
+.goal-exec-mode {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+  font-size: 12px;
+}
+.goal-exec-mode-label { white-space: nowrap; }
+.goal-exec-mode select {
+  height: 26px;
+  padding: 2px 6px;
+  border: 1px solid #dce5ef;
+  border-radius: 6px;
+  background: #fff;
+  font: inherit;
+  font-size: 12px;
+}
+.goal-exec-mode-value {
+  padding: 1px 8px;
+  border: 1px solid #dce5ef;
+  border-radius: 999px;
+  background: #f4f8ff;
+  color: #33475f;
+  white-space: nowrap;
+}
+.goal-exec-mode :deep(.exec-guide-trigger-wrap) { flex: none; }
 .goal-chat-entry-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .goal-session-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .goal-session-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border: 1px solid #e2e9f4; border-radius: 10px; background: #fbfdff; }
