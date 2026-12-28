@@ -193,6 +193,15 @@ def resolve_role_model(cfg, opts: dict, role: str | None = None) -> str:
       （同价时优先靠前的候选，主模型排第一）。
     """
     primary = str(getattr(cfg, "model", "") or "").strip()
+    catalog = opts.get("model_providers") or []
+    if catalog:
+        from app.services import model_catalog as mc
+
+        target = mc.resolve_role_target(opts, role)
+        if target:
+            name = str(target.get("model") or "").strip()
+            if name:
+                return name
     mode = normalize_routing_mode(opts.get("routing_mode"))
     if mode == "by_role" and role:
         role_model = str((opts.get("role_models") or {}).get(role) or "").strip()
@@ -268,7 +277,7 @@ def option_defaults(settings) -> dict:
     }
 
 
-def resolve_options(cfg: AgentConfig | None, settings) -> dict:
+def resolve_options(cfg: AgentConfig | None, settings, role: str | None = None) -> dict:
     """把用户 Agent 配置解析为调用参数：高级项未填时取默认值，上下文窗口必须由用户填写。"""
     opts = option_defaults(settings)
     if cfg is None:
@@ -298,12 +307,41 @@ def resolve_options(cfg: AgentConfig | None, settings) -> dict:
         opts["max_retries"] = int(cfg.max_retries)
     if getattr(cfg, "max_tool_rounds", None) is not None:
         opts["max_tool_rounds"] = int(cfg.max_tool_rounds)
+    try:
+        from app.services import model_catalog as mc
+
+        if mc.has_multi_models(cfg):
+            mc.apply_options(cfg, opts, role=role)
+    except Exception:  # noqa: BLE001 旧配置/损坏数据回退原有解析
+        pass
     return opts
 
 
 def missing_config_detail(cfg: AgentConfig | None, opts: dict) -> str:
     """配置不完整时返回 409 错误文案（AGENT_NOT_CONFIGURED: ...），完整时返回空串。"""
-    if not cfg or not cfg.base_url or not cfg.model:
+    if not cfg:
+        return "AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置"
+    opts = opts or {}
+    catalog = opts.get("model_providers") or []
+    if catalog:
+        from app.services import model_catalog as mc
+
+        stored = mc.normalize_persisted_providers(getattr(cfg, "model_providers", None))
+        stored_by_id = {p["id"]: p for p in stored}
+        default_id = opts.get("default_model_id")
+        default_provider_id = None
+        for p in catalog:
+            for m in p.get("models") or []:
+                if m.get("id") == default_id:
+                    default_provider_id = p.get("id")
+        if default_provider_id is None:
+            return "AGENT_NOT_CONFIGURED: 请在 Agent 设置中配置并选择默认模型"
+        if not stored_by_id.get(default_provider_id, {}).get("api_key_enc"):
+            return "AGENT_NOT_CONFIGURED: 请先在个人 Agent 设置中填写 API Key"
+        if not opts.get("context_tokens") or int(opts["context_tokens"]) < 1024:
+            return "AGENT_NOT_CONFIGURED: 请在 Agent 设置中填写模型上下文窗口（tokens）并保存"
+        return ""
+    if not cfg.base_url or not cfg.model:
         return "AGENT_NOT_CONFIGURED: 请先完成个人 Agent 设置"
     if not cfg.api_key_enc:
         return "AGENT_NOT_CONFIGURED: 请先在个人 Agent 设置中填写 API Key"
@@ -331,6 +369,29 @@ def _disable_thinking_body(extra_body: dict | None) -> dict:
 
 
 def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, timeout: float | None = None, max_retries: int | None = None, role: str | None = None) -> LLMClient:
+    ctx = {k: v for k, v in (opts or {}).items()
+           if k in ("model_providers", "default_model_id", "compact_model_id", "fallback_model_ids", "routes")}
+    try:
+        from app.services import model_catalog as mc
+
+        targets = mc.build_runtime_targets(cfg, settings, opts, role=role) if mc.has_multi_models(cfg) else None
+    except Exception:  # noqa: BLE001
+        targets = None
+    if targets:
+        primary = targets["primary"]
+        return LLMClient(
+            primary["base_url"],
+            primary["api_key"],
+            primary["model"],
+            timeout=opts["timeout_seconds"] if timeout is None else timeout,
+            max_retries=opts["max_retries"] if max_retries is None else max_retries,
+            backoff_seconds=settings.llm_retry_backoff_seconds,
+            extra_body=thinking_extra(cfg),
+            transport=transport,
+            fallback_targets=targets.get("fallback_targets") or None,
+            model_targets=targets.get("model_targets") or None,
+            routing_context=ctx or None,
+        )
     api_key = decrypt_secret(cfg.api_key_enc, settings.fernet_secret) if cfg.api_key_enc else ""
     model = resolve_role_model(cfg, opts, role)
     fallback = [cfg.model, *(opts.get("fallback_models") or [])]
@@ -344,6 +405,7 @@ def _build_client(settings, cfg: AgentConfig, opts: dict, transport=None, *, tim
         extra_body=thinking_extra(cfg),
         transport=transport,
         fallback_models=[m for m in fallback if m and m != model] or None,
+        routing_context=ctx or None,
     )
 
 
@@ -352,7 +414,7 @@ def require_agent_client(db: Session, user_id: int, settings, transport=None, *,
     if not agent_roles_enabled(settings):
         return None
     cfg = _cfg(db, user_id)
-    opts = resolve_options(cfg, settings)
+    opts = resolve_options(cfg, settings, role=role)
     missing = missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
@@ -367,7 +429,7 @@ def get_agent_client(db: Session, user_id: int, settings, transport=None, *, tim
     cfg = _cfg(db, user_id)
     if cfg is None:
         return None
-    opts = resolve_options(cfg, settings)
+    opts = resolve_options(cfg, settings, role=role)
     if missing_config_detail(cfg, opts):
         return None
     client = _build_client(settings, cfg, opts, transport, timeout=timeout, max_retries=max_retries, role=role)
@@ -381,7 +443,7 @@ def sim_agent(settings, db: Session, user_id: int, transport=None, role: str | N
     cfg = _cfg(db, user_id)
     if cfg is None:
         return None
-    opts = resolve_options(cfg, settings)
+    opts = resolve_options(cfg, settings, role=role)
     if missing_config_detail(cfg, opts):
         return None
     cap = float(opts.get("sim_timeout_seconds") or getattr(settings, "llm_sim_timeout_seconds", 20.0) or 20.0)
@@ -486,9 +548,18 @@ def test_connection(
     api_key: str | None = None,
     thinking_mode: str | None = None,
     transport=None,
+    provider_id: str | None = None,
 ) -> dict:
-    url, mdl, key = resolve_credentials(db, user, settings, base_url=base_url, model=model, api_key=api_key)
     cfg = _cfg(db, user.id)
+    from app.services import model_catalog as mc
+
+    resolved = mc.resolve_provider_test_target(
+        cfg, settings, base_url=base_url, model=model, api_key=api_key, provider_id=provider_id,
+    ) if cfg is not None else None
+    if resolved:
+        url, mdl, key = resolved
+    else:
+        url, mdl, key = resolve_credentials(db, user, settings, base_url=base_url, model=model, api_key=api_key)
     opts = resolve_options(cfg, settings) if cfg else option_defaults(settings)
     mode = thinking_mode if thinking_mode is not None else thinking_mode_of(cfg)
     extra_body = thinking_extra(mode)

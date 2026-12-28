@@ -46,6 +46,12 @@ class AgentConfigBody(BaseModel):
     routing_mode: str | None = None
     # 按 Agent 角色配置的模型：{role: model}（不填保持原值；空对象表示清空）
     role_models: Any = None
+    # 多平台多模型：平台列表（含各平台下的模型与可选 API Key），首次保存后以它为准
+    providers: list[dict[str, Any]] | None = None
+    # 模型用途：default_model_id / compact_model_id / fallback_model_ids
+    purposes: dict[str, Any] | None = None
+    # 多模型路由：routing_mode + routes（role -> 模型 ID）
+    routing: dict[str, Any] | None = None
     # 可选调用参数（不填时用默认值，保存后回显）
     compact_ratio: float | None = None
     compact_keep_messages: int | None = None
@@ -74,6 +80,8 @@ class AgentTestBody(BaseModel):
     model: str | None = None
     api_key: str | None = None
     thinking_mode: str | None = None
+    # 使用已保存平台的端点/Key 测试该平台下的某个模型（Key 留空时按平台 ID 取已保存密钥）
+    provider_id: str | None = None
 
 
 class PromptsBody(BaseModel):
@@ -98,9 +106,15 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     templates = prompts.get_templates(db, user.id)
     db.commit()
+    from app.services import model_catalog as mc
+
     opts = agent_svc.resolve_options(cfg, request.app.state.settings)
+    if cfg is not None and mc.has_multi_models(cfg):
+        compact_display = mc.compact_model_display(cfg, opts)
+    else:
+        compact_display = opts.get("compact_model")
     option_fields = {
-        "compact_model": opts.get("compact_model"),
+        "compact_model": compact_display,
         "fallback_models": ", ".join(opts.get("fallback_models") or []),
         "routing_mode": opts.get("routing_mode") or "single",
         "role_models": opts.get("role_models") or {},
@@ -119,19 +133,25 @@ def get_agent_config(request: Request, user: User = Depends(get_current_user), d
             "system_prompt": prompts.SHARED_RULE, "roles": prompts.ROLES, "templates": templates,
             "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
             "thinking_mode": "default", "workspace_root": "",
-            "context_tokens": None, "context_ready": False, "usage_ready": False, **option_fields,
+            "context_tokens": None, "context_ready": False, "usage_ready": False,
+            "providers": [], "purposes": {"default_model_id": None, "compact_model_id": None, "fallback_model_ids": []},
+            "routing": {"routing_mode": "single", "routes": {}},
+            **option_fields,
         }
-    key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret)
+    key = decrypt_secret(cfg.api_key_enc, request.app.state.settings.fernet_secret) if cfg.api_key_enc else ""
+    has_key = bool(cfg.api_key_enc)
     missing = agent_svc.missing_config_detail(cfg, opts)
+    model_dto = mc.providers_dto(cfg, request.app.state.settings)
     return {
-        "configured": True, "base_url": cfg.base_url, "model": cfg.model, "has_api_key": True,
-        "api_key_masked": mask_secret(key), "system_prompt": prompts.system_rule(db, user.id),
+        "configured": True, "base_url": cfg.base_url, "model": cfg.model,
+        "has_api_key": has_key, "api_key_masked": mask_secret(key) if key else "",
+        "system_prompt": prompts.system_rule(db, user.id),
         "roles": prompts.ROLES, "templates": templates, "defaults": prompts.DEFAULTS, "shared_rule": prompts.SHARED_RULE,
         "thinking_mode": agent_svc.thinking_mode_of(cfg),
         "workspace_root": cfg.workspace_root or "",
         "context_tokens": cfg.context_tokens,
         "context_ready": bool(cfg.context_tokens and cfg.context_tokens >= 1024),
-        "usage_ready": not missing, **option_fields,
+        "usage_ready": not missing, **option_fields, **model_dto,
     }
 
 
@@ -202,9 +222,23 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         role_models = agent_svc.normalize_role_models(raw_roles)
     cfg = db.scalar(select(AgentConfig).where(AgentConfig.user_id == user.id))
     key_value = (body.api_key or "").strip()
-    if cfg is None and not key_value:
+    if cfg is None and not key_value and body.providers is None:
         raise HTTPException(status_code=422, detail="首次配置需要提供 API Key（离线演示可用 demo-only）")
     context_tokens = body.context_tokens if body.context_tokens is not None else (cfg.context_tokens if cfg is not None else None)
+    if context_tokens is None and body.providers is not None:
+        default_id = body.purposes.get("default_model_id") if isinstance(body.purposes, dict) else None
+        picked = None
+        for prov in body.providers or []:
+            if not isinstance(prov, dict):
+                continue
+            for item in prov.get("models") or []:
+                if isinstance(item, dict) and (default_id is None or item.get("id") == default_id):
+                    picked = item.get("context_tokens")
+                    break
+            if picked is not None:
+                break
+        if picked is not None:
+            context_tokens = picked
     if context_tokens is None:
         raise HTTPException(status_code=422, detail="请填写模型上下文窗口（tokens），例如 32000 / 64000 / 128000")
     if context_tokens < 1024 or context_tokens > 10_000_000:
@@ -246,6 +280,20 @@ def put_agent_config(body: AgentConfigBody, request: Request, user: User = Depen
         cfg.role_models = role_models or None
     if key_value:
         cfg.api_key_enc = encrypt_secret(key_value, settings.fernet_secret)
+    if body.providers is not None:
+        from app.services import model_catalog as mc
+
+        try:
+            providers_norm = mc.prepare_providers_for_save(body.providers, cfg, settings)
+            purposes_norm = mc.normalize_purposes(body.purposes, providers_norm)
+            routing_norm = mc.normalize_routing(
+                body.routing, providers_norm,
+                legacy_mode=routing_mode or cfg.routing_mode,
+                legacy_role_models=role_models if body.role_models is not None else cfg.role_models,
+            )
+            mc.apply_legacy_sync(cfg, providers_norm, purposes_norm, routing_norm)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
     prompts.get_templates(db, user.id)
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="agent.config.save", detail={"model": cfg.model, "base_url": cfg.base_url, "context_tokens": cfg.context_tokens}))
     db.commit()
@@ -280,6 +328,7 @@ def test_agent_config(
         api_key=payload.api_key,
         thinking_mode=payload.thinking_mode,
         transport=getattr(request.app.state, "llm_transport", None),
+        provider_id=payload.provider_id,
     )
 
 

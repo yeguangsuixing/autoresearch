@@ -571,11 +571,11 @@ def generate_strategy(
     project = proj_svc.get_owned_project(db, user, project_id)
     goal = get_project_goal_or_404(db, project, _require_goal_id(goal_id))
     cfg = agent._cfg(db, user.id)
-    opts = agent.resolve_options(cfg, settings)
+    opts = agent.resolve_options(cfg, settings, role="director")
     missing = agent.missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    client = agent._build_client(settings, cfg, opts, transport)
+    client = agent._build_client(settings, cfg, opts, transport, role="director")
     goals = [goal]
 
     def build(limit=None, **_kw):

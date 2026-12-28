@@ -539,6 +539,9 @@ class LLMClient:
         http_client: httpx.Client | None = None,
         fallback_models: list[str] | None = None,
         max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
+        fallback_targets: list[dict] | None = None,
+        model_targets: dict | None = None,
+        routing_context: dict | None = None,
     ):
         self.base_url = (base_url or "").strip()
         self.api_key = api_key or ""
@@ -550,11 +553,15 @@ class LLMClient:
         self.extra_body = dict(extra_body or {})
         self.transport = transport
         self.http_client = http_client
+        # 多模型路由上下文（模型目录/用途/场景路由元数据；不含 Key）与各模型运行时目标（仅内存）
+        self.model_targets: dict = dict(model_targets or {})
+        self.routing_context: dict = dict(routing_context or {})
         # 惰性创建的实例私有 httpx.Client（仅注入 transport 时使用）；默认走进程级共享池
         self._client: httpx.Client | None = None
         self._client_lock = threading.Lock()
-        # 备用模型（同一端点与 API Key）：主模型重试耗尽仍失败时按顺序降级尝试
-        self.fallback_models = self._normalize_models(self.model, fallback_models)
+        # 备用模型（旧配置：同一端点与 API Key）；fallback_targets 支持跨平台备用模型
+        self._candidate_specs = self._build_candidate_specs(self.model, fallback_models, fallback_targets)
+        self.fallback_models = [spec["model"] for spec in self._candidate_specs]
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
@@ -612,8 +619,35 @@ class LLMClient:
                 out.append(name)
         return out
 
+    def _build_candidate_specs(self, primary: str, fallback_models, fallback_targets) -> list[dict]:
+        """构造候选目标序列：首项主模型，其后按顺序为备用模型（可来自不同平台）。"""
+        specs: list[dict] = []
+
+        def add(model, base_url=None, api_key=None):
+            name = str(model or "").strip()
+            if not name:
+                return
+            url = str(self.base_url if base_url is None else base_url).strip()
+            key = str(self.api_key if api_key is None else api_key)
+            sig = (url, name)
+            if any((sp["base_url"], sp["model"]) == sig for sp in specs):
+                return
+            specs.append({"model": name, "base_url": url, "api_key": key})
+
+        add(primary, self.base_url, self.api_key)
+        if fallback_targets:
+            for t in fallback_targets:
+                if isinstance(t, dict):
+                    add(t.get("model"), t.get("base_url"), t.get("api_key"))
+                else:
+                    add(t, self.base_url, self.api_key)
+        else:
+            for m in fallback_models or []:
+                add(m, self.base_url, self.api_key)
+        return specs
+
     def model_candidates(self) -> list[str]:
-        return list(self.fallback_models or ([self.model] if self.model else []))
+        return [spec["model"] for spec in self._candidate_specs] or ([self.model] if self.model else [])
 
     def _delay(self, attempt: int, error: "LLMError | None") -> float:
         retry_after = getattr(error, "retry_after", None) if error is not None else None
@@ -633,18 +667,22 @@ class LLMClient:
         return True
 
     def _headers(self) -> dict[str, str]:
+        return self._headers_for({"api_key": self.api_key})
+
+    def _headers_for(self, spec: dict, accept: str | None = None) -> dict[str, str]:
         return {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {spec.get('api_key') or self.api_key}",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": accept or "application/json",
         }
 
-    def _post(self, url: str, payload: dict) -> httpx.Response:
+    def _post(self, url: str, payload: dict, headers: dict | None = None) -> httpx.Response:
         timeout = self._timeout()
+        use_headers = headers if headers is not None else self._headers()
         if self.http_client is not None:
-            return self.http_client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+            return self.http_client.post(url, json=payload, headers=use_headers, timeout=timeout)
         # 复用同一个 httpx.Client（共享连接池 / 实例私有），响应读完后连接自动回到池里
-        return self._get_client().post(url, json=payload, headers=self._headers(), timeout=timeout)
+        return self._get_client().post(url, json=payload, headers=use_headers, timeout=timeout)
 
     def _run_attempts(
         self,
@@ -667,7 +705,8 @@ class LLMClient:
 
         作为生成器转发出流式增量与最终结果；全部失败时抛出组装好 details 的 LLMError。
         """
-        candidates = self.model_candidates() or [self.model]
+        specs = self._candidate_specs or [{"model": self.model, "base_url": self.base_url, "api_key": self.api_key}]
+        candidates = [sp["model"] for sp in specs]
         max_attempts = len(candidates) * (self.max_retries + 1)
         accept = "text/event-stream" if stream else "application/json"
         last_error: LLMError | None = None
@@ -678,7 +717,9 @@ class LLMClient:
         cand_idx = 0
         attempt = 0
         while True:
-            candidate = candidates[cand_idx]
+            spec = specs[cand_idx]
+            candidate = spec["model"]
+            candidate_url = chat_url(spec["base_url"])
             payload["model"] = candidate
             attempt_total += 1
             attempt_no = attempt_total
@@ -687,15 +728,14 @@ class LLMClient:
             started_at = time.perf_counter()
             if first_empty is not None and on_empty_retry:
                 on_empty_retry("start", attempt_index - first_empty, (max_attempts - 1) - first_empty, "")
-            headers = self._headers()
-            headers["Accept"] = accept
+            headers = self._headers_for(spec, accept)
             _emit_observer(observer, "attempt_start", {
-                "attempt": attempt_no, "model": candidate, "url": url,
+                "attempt": attempt_no, "model": candidate, "url": candidate_url,
                 "headers": redact_headers(headers), "payload": payload, "stream": stream,
             })
             started = False
             try:
-                for kind, data in attempt_fn(candidate):
+                for kind, data in attempt_fn(spec):
                     if kind == "reasoning":
                         if data:
                             # 已向调用方推送过思考内容：后续失败不再重试，避免重复推送
@@ -722,18 +762,18 @@ class LLMClient:
                     last_error.details.setdefault(
                         "kind", "empty_content" if isinstance(exc, EmptyContentError) else "error",
                     )
-                    last_error.details.setdefault("url", url)
+                    last_error.details.setdefault("url", candidate_url)
             except httpx.TimeoutException as exc:
                 last_error = LLMError(
                     f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
                     details={"kind": "timeout", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "timeout_seconds": self.timeout, "url": url},
+                             "timeout_seconds": self.timeout, "url": candidate_url},
                 )
             except httpx.HTTPError as exc:
                 last_error = LLMError(
                     f"网络错误：{exc}", retryable=True,
                     details={"kind": "network_error", "exception_type": type(exc).__name__, "exception": repr(exc),
-                             "url": url},
+                             "url": candidate_url},
                 )
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             attempts.append(_attempt_summary(
@@ -785,10 +825,11 @@ class LLMClient:
         details.setdefault("model", candidates[cand_idx])
         if cand_idx > 0:
             details["models_tried"] = candidates[: cand_idx + 1]
-        request_headers = self._headers()
-        request_headers["Accept"] = accept
+        current_spec = specs[cand_idx]
+        current_url = chat_url(current_spec["base_url"])
+        request_headers = self._headers_for(current_spec, accept)
         details["request"] = _request_details(
-            self.base_url, candidates[cand_idx], url, payload, stream=stream, headers=request_headers,
+            current_spec["base_url"], candidates[cand_idx], current_url, payload, stream=stream, headers=request_headers,
         )
         details["attempts"] = attempts
         if "response" not in details and attempts and isinstance(attempts[-1].get("response"), dict):
@@ -796,10 +837,10 @@ class LLMClient:
         last_error.details = details
         raise last_error
 
-    def _chat_once(self, url: str, payload: dict, model: str | None):
+    def _chat_once(self, url: str, payload: dict, model: str | None, headers: dict | None = None):
         """单次非流式请求：发请求并解析；失败抛带完整现场的 LLMError。成功产出 ("done", 解析结果)。"""
         try:
-            resp = self._post(url, payload)
+            resp = self._post(url, payload, headers)
         except httpx.TimeoutException as exc:
             raise LLMError(
                 f"请求超时（{self.timeout:.0f}s）：{exc}", retryable=True,
@@ -862,7 +903,9 @@ class LLMClient:
             payload=payload,
             observer=observer,
             stream=False,
-            attempt_fn=lambda candidate: self._chat_once(url, payload, candidate),
+            attempt_fn=lambda spec: self._chat_once(
+                chat_url(spec["base_url"]), payload, spec["model"], self._headers_for(spec)
+            ),
         ):
             if kind == "done":
                 result = data
@@ -1064,15 +1107,15 @@ class LLMClient:
             "usage": usage,
         }
 
-    def _stream_once(self, url: str, payload: dict):
+    def _stream_once(self, url: str, payload: dict, headers: dict | None = None):
         timeout = self._timeout()
-        headers = self._headers()
-        headers["Accept"] = "text/event-stream"
+        use_headers = dict(headers if headers is not None else self._headers())
+        use_headers["Accept"] = "text/event-stream"
         if self.http_client is not None:
-            ctx = self.http_client.stream("POST", url, json=payload, headers=headers, timeout=timeout)
+            ctx = self.http_client.stream("POST", url, json=payload, headers=use_headers, timeout=timeout)
         else:
             # 复用同一个 httpx.Client（共享连接池 / 实例私有）；响应上下文退出后连接回到池里
-            ctx = self._get_client().stream("POST", url, json=payload, headers=headers)
+            ctx = self._get_client().stream("POST", url, json=payload, headers=use_headers)
         with ctx as resp:
             yield from self._consume_stream(resp, payload.get("model"))
 
@@ -1111,7 +1154,9 @@ class LLMClient:
             payload=payload,
             observer=observer,
             stream=True,
-            attempt_fn=lambda candidate: self._stream_once(url, payload),
+            attempt_fn=lambda spec: self._stream_once(
+                chat_url(spec["base_url"]), payload, self._headers_for(spec)
+            ),
             on_empty_retry=on_empty_retry,
         )
 

@@ -785,11 +785,11 @@ def generate_plan(db: Session, user: User, goal_id: int, settings, *, transport=
         state = controls.effective_state(goal.id, goal.state)
         raise HTTPException(status_code=409, detail=f"目标当前状态为「{state}」，不能生成 Agent 规划")
     cfg = _cfg(db, user.id)
-    opts = resolve_options(cfg, settings)
+    opts = resolve_options(cfg, settings, role="dispatch")
     missing = missing_config_detail(cfg, opts)
     if missing:
         raise HTTPException(status_code=409, detail=missing)
-    client = resolve_agent_attr("_build_client")(settings, cfg, opts, transport)
+    client = resolve_agent_attr("_build_client")(settings, cfg, opts, transport, role="dispatch")
     messages, _ctx = build_plan_messages(
         db, user, goal, settings=settings, transport=transport, client=client, cfg=cfg, opts=opts
     )
@@ -2112,14 +2112,36 @@ def _draft_rough_tokens(db: Session, user_id: int, draft, opts: dict, settings=N
 def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMClient:
     """压缩专用客户端：强制关闭深度思考，避免思考内容挤占摘要输出导致压缩失败/为空。
 
-    配置了 compact_model 时仅替换模型名（沿用同一 base_url / api_key / timeout）；
+    多平台配置下 compact_model 为模型 ID，按 llm.model_targets 选择对应平台的端点与 Key；
+    旧配置下仅替换模型名（沿用同一 base_url / api_key / timeout）；
     未配置时沿用主模型。测试替身或自定义客户端无法重建时保持原对象。
     """
     if not all(hasattr(llm, key) for key in ("base_url", "api_key", "model", "timeout")):
         # 测试替身或自定义客户端：无法重建时保持原对象（真实请求仍由调用方保证关闭思考）
         return llm
-    model = str(compact_model or "").strip() or llm.model
+    raw_ref = str(compact_model or "").strip()
     extra = _disable_thinking_body(getattr(llm, "extra_body", {}))
+    targets = getattr(llm, "model_targets", None) or {}
+    target = targets.get(raw_ref) if raw_ref else None
+    if target:
+        model = str(target.get("model") or "").strip() or llm.model
+        base_url = str(target.get("base_url") or "").strip() or llm.base_url
+        api_key = str(target.get("api_key") or "")
+        # 压缩模型失败时优先回到当前主模型（可能属于不同平台）
+        fallback_targets = [{"model": llm.model, "base_url": llm.base_url, "api_key": llm.api_key}]
+        return LLMClient(
+            base_url, api_key, model,
+            timeout=llm.timeout,
+            max_retries=0,
+            backoff_seconds=getattr(llm, "backoff_seconds", 0.5),
+            extra_body=extra,
+            transport=getattr(llm, "transport", None),
+            http_client=getattr(llm, "http_client", None),
+            fallback_targets=fallback_targets,
+            model_targets=targets,
+            routing_context=getattr(llm, "routing_context", None),
+        )
+    model = raw_ref or llm.model
     # 压缩模型失败时可降级：优先回到主模型，其次主模型配置的备用模型
     fallback = list(getattr(llm, "fallback_models", None) or [])
     if model != llm.model:
@@ -2133,6 +2155,8 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         transport=getattr(llm, "transport", None),
         http_client=getattr(llm, "http_client", None),
         fallback_models=fallback or None,
+        model_targets=targets or None,
+        routing_context=getattr(llm, "routing_context", None),
     )
 
 
