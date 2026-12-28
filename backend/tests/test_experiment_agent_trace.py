@@ -978,7 +978,7 @@ def test_workspace_agent_loop_guard_blocks_repeated_calls_and_stops(
 def test_workspace_agent_stream_repetition_guard_stops_looping_text(
     client, h_admin1, app, tmp_path, install_llm, monkeypatch, fake_remote
 ):
-    """单次响应内正文反复重复同一段落时，流式守卫应中止本轮。"""
+    """单次响应内正文反复重复同一段落时：先自动重试，重试用尽后按 LoopGuardStop 路径中止会话。"""
     monkeypatch.setenv("ORBIT_LLM_INCIDENT_DIR", str(tmp_path / "stream_loop_incidents"))
     goal_id, exp_id = _create_goal_and_exp(app, client, h_admin1, tmp_path)
     monkeypatch.setattr(app.state.settings, "llm_agents_enabled", True)
@@ -995,7 +995,14 @@ def test_workspace_agent_stream_repetition_guard_stops_looping_text(
     assert "run" in out, repr(out.get("error"))
     assert out["run"].status == "error"
     assert "重复" in out["run"].error
-    assert len(calls) == 1
+    # 默认开启流式重复软失败：首轮命中后自动重试 2 次，三次均命中才最终失败。
+    assert len(calls) == 3
     trace = client.get(f"/api/v1/experiments/{exp_id}/agent-trace", headers=h_admin1).json()
     assert trace["status"] == "error"
+    retry_events = [
+        event for event in trace["events"]
+        if event["type"] == "status" and (event.get("meta") or {}).get("kind") == "stream_retry"
+    ]
+    assert len(retry_events) == 2
+    assert [event["meta"]["attempt"] for event in retry_events] == [1, 2]
 
