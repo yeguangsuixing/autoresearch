@@ -438,6 +438,9 @@ VALIDATE_TRAINING_CONTRACT_TOOL = {
         "description": (
             "在当前草稿已绑定的训练环境上校验训练契约：参考工程根目录必须有 orbit_metrics.py 与 orbit_eval.py，"
             "训练入口脚本按项目节奏（每个 epoch 或按 step 间隔）保存 checkpoint（epoch-XXXX.pt / step-XXXXXX.pt）并追加 checkpoints.jsonl；"
+            "校验会在参考工程目录真实执行 `python orbit_metrics.py`（前置环境激活命令），检查退出码为 0、stdout 每行合法指标 JSON、"
+            "非空输出带可推算训练进度的 epoch/total_epochs 或 step/total_steps 字段且指标名与项目一致；"
+            "输出为空（训练未开始/日志不存在）时会静态检查脚本必须包含进度字段；"
             "绑定测试环境时还检查测试环境 orbit_eval.py。"
             "返回逐项检查的结构化 JSON；项目创建 / 修改完成前必须调用并通过。"
         ),

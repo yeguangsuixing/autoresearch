@@ -66,8 +66,8 @@ def _bind_test(client, headers, project_id, env_id):
     assert r.status_code == 200, r.text
 
 
-def _install_remote(monkeypatch, trees: dict[str, dict[str, str]], written: list | None = None):
-    """按参考工程目录树模拟远端 stat / listdir / read_file / write_file。"""
+def _install_remote(monkeypatch, trees: dict[str, dict[str, str]], written: list | None = None, run_result=None):
+    """按参考工程目录树模拟远端 stat / listdir / read_file / write_file / run。"""
 
     def match(path: str):
         norm = str(path or "").replace("\\", "/").rstrip("/")
@@ -109,19 +109,34 @@ def _install_remote(monkeypatch, trees: dict[str, dict[str, str]], written: list
         if written is not None:
             written.append((path, data))
 
+    def fake_run(target, command, *, timeout=20.0, max_output=200_000, stdin_text=None):
+        if callable(run_result):
+            return run_result(command, timeout)
+        if run_result is not None:
+            return run_result
+        return remote_ssh.RemoteResult(0, '{"name": "准确率 %", "value": 0.9, "epoch": 1, "total_epochs": 10}\n', "")
+
     monkeypatch.setattr(remote_ssh, "stat", fake_stat)
     monkeypatch.setattr(remote_ssh, "listdir", fake_listdir)
     monkeypatch.setattr(remote_ssh, "read_file", fake_read_file)
     monkeypatch.setattr(remote_ssh, "write_file", fake_write_file)
+    monkeypatch.setattr(remote_ssh, "run", fake_run)
 
 
 def _checks(body: dict) -> dict[str, dict]:
     return {c["name"]: c for c in body["checks"]}
 
 
+GOOD_METRICS_SCRIPT = (
+    "import json\n"
+    "with open('train.log') as f:\n"
+    "    lines = f.readlines()\n"
+    "print(json.dumps({'name': '准确率 %', 'value': 0.9, 'epoch': 1, 'total_epochs': 10}))\n"
+)
+
 GOOD_TREE = {
     "/data/ref-project": {
-        "orbit_metrics.py": "print('{\"name\": \"acc\", \"value\": 0.9}')\n",
+        "orbit_metrics.py": GOOD_METRICS_SCRIPT,
         "orbit_eval.py": "print('{\"checkpoint\": \"epoch-0001.pt\", \"epoch\": 1, \"loss\": 0.1, \"name\": \"acc\", \"value\": 0.9}')\n",
         "train.py": GOOD_TRAIN,
     }
@@ -147,6 +162,7 @@ def test_validate_contract_pass_persists_and_dto(client, h_admin1, app, monkeypa
     ]
     assert all(c["ok"] for c in body["checks"])
     assert "train.py" in checks["train_entry"]["detail"]
+    assert "进度字段可用" in checks["orbit_metrics"]["detail"] and "epoch=1/10" in checks["orbit_metrics"]["detail"]
 
     with app.state.session_factory() as db:
         assert db.get(Project, pid).contract["ok"] is True
@@ -384,7 +400,7 @@ def _contract_payload(ok: bool = True, *, error: str = "", checked_at: str = "20
 
 
 def _fake_validate(ok: bool = True, *, checked_at: str = "2026-12-24 12:00:00"):
-    def fake(*, env, test_env=None, settings=None):
+    def fake(*, env, test_env=None, settings=None, metric_names=None):
         payload = _contract_payload(ok, checked_at=checked_at)
         payload["env_id"] = env.id if env is not None else None
         payload["env_name"] = env.name if env is not None else ""
@@ -550,3 +566,129 @@ def test_validate_contract_accepts_step_checkpoint_entry(client, h_admin1, app, 
     checks = _checks(body)
     assert checks["train_entry"]["ok"] is True
     assert "train.py" in checks["train_entry"]["detail"]
+
+
+def _validate_orbit_metrics(client, headers, monkeypatch, script, run_result, *, env_overrides=None):
+    env = _create_env(client, headers, payload=dict(ENV_PAYLOAD, **(env_overrides or {})))
+    project = create_project(client, headers, name="orbit_metrics 校验项目")
+    pid = project["id"]
+    _bind(client, headers, pid, env["id"])
+    tree = {
+        "/data/ref-project": {
+            "orbit_metrics.py": script,
+            "orbit_eval.py": GOOD_TREE["/data/ref-project"]["orbit_eval.py"],
+            "train.py": GOOD_TRAIN,
+        }
+    }
+    _install_remote(monkeypatch, tree, run_result=run_result)
+    r = client.post(f"/api/v1/projects/{pid}/contract/validate", headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_orbit_metrics_execution_nonzero_exit_fails(client, h_admin1, monkeypatch):
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT,
+        remote_ssh.RemoteResult(2, "", "Traceback: boom"),
+    )
+    assert body["ok"] is False
+    check = _checks(body)["orbit_metrics"]
+    assert check["ok"] is False
+    assert "退出码 2" in check["detail"] and "boom" in check["detail"]
+
+
+def test_orbit_metrics_invalid_json_line_fails(client, h_admin1, monkeypatch):
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT,
+        remote_ssh.RemoteResult(0, "not json line\n", ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert check["ok"] is False
+    assert "第 1 行" in check["detail"] and "合法 JSON" in check["detail"]
+
+
+def test_orbit_metrics_missing_progress_fields_fails(client, h_admin1, monkeypatch):
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT,
+        remote_ssh.RemoteResult(0, '{"name": "准确率 %", "value": 0.9}\n', ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert check["ok"] is False
+    assert "进度" in check["detail"] and "total_epochs" in check["detail"]
+
+
+def test_orbit_metrics_metric_name_mismatch_fails(client, h_admin1, monkeypatch):
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT,
+        remote_ssh.RemoteResult(0, '{"name": "acc", "value": 0.9, "epoch": 1, "total_epochs": 10}\n', ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert check["ok"] is False
+    assert "指标名不在项目指标集合内" in check["detail"] and "acc" in check["detail"]
+
+
+def test_orbit_metrics_step_progress_and_activate_command(client, h_admin1, monkeypatch):
+    commands: list[tuple[str, float]] = []
+
+    def run_result(command, timeout):
+        commands.append((command, timeout))
+        return remote_ssh.RemoteResult(
+            0, '{"name": "准确率 %", "value": 0.92, "step": 500, "total_steps": 5000}\n', "",
+        )
+
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT, run_result,
+        env_overrides={"activate_cmd": "source /opt/venv/bin/activate"},
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert body["ok"] is True, body
+    assert check["ok"] is True and "step=500/5000" in check["detail"]
+    assert commands and commands[0][0] == (
+        "cd /data/ref-project && source /opt/venv/bin/activate && python orbit_metrics.py"
+    )
+    assert commands[0][1] == contract.METRICS_EXEC_TIMEOUT_SECONDS
+
+
+def test_orbit_metrics_empty_output_checks_static_progress_fields(client, h_admin1, monkeypatch):
+    bad_script = "print('no progress here')\n"
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, bad_script, remote_ssh.RemoteResult(0, "", ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert body["ok"] is False
+    assert check["ok"] is False
+    assert "当前输出为空" in check["detail"] and "total_epochs" in check["detail"]
+
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, GOOD_METRICS_SCRIPT, remote_ssh.RemoteResult(0, "", ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert body["ok"] is True, body
+    assert check["ok"] is True
+    assert "当前输出为空" in check["detail"] and "静态确认" in check["detail"]
+
+
+def test_orbit_metrics_final_only_script_fails_when_output_empty(client, h_admin1, monkeypatch):
+    final_only = (
+        "import json\n"
+        "metrics = json.load(open('best.pt.metrics.json'))\n"
+        "print(json.dumps({'name': '准确率 %', 'value': metrics['acc'], 'epoch': 10, 'total_epochs': 10}))\n"
+    )
+    body = _validate_orbit_metrics(
+        client, h_admin1, monkeypatch, final_only, remote_ssh.RemoteResult(0, "", ""),
+    )
+    check = _checks(body)["orbit_metrics"]
+    assert check["ok"] is False
+    assert "当前输出为空" in check["detail"] and "最终评估结果" in check["detail"]
+
+
+def test_validate_contract_without_training_env_does_not_execute(client, h_admin1, app, monkeypatch):
+    def fail_run(*args, **kwargs):
+        raise AssertionError("未绑定训练环境时不应执行远端命令")
+
+    monkeypatch.setattr(remote_ssh, "run", fail_run)
+    project = create_project(client, h_admin1, name="未绑定环境不执行项目")
+    r = client.post(f"/api/v1/projects/{project['id']}/contract/validate", headers=h_admin1)
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is False
+    assert "未绑定训练环境" in _checks(r.json())["training_env"]["detail"]

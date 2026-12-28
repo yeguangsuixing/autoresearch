@@ -457,11 +457,12 @@ REMOTE_WORKSPACE_RULE = """远端训练机说明（真实训练模式）：
 - 然后在实验工作目录根下创建或更新 orbit_metrics.py，使平台在实验目录执行 `python orbit_metrics.py`（前置环境激活命令、工作目录为实验目录）时，stdout 每行输出一个 JSON 对象：
   {{"name": "<指标名>", "value": <数字>, "step": <可选数字>, "total_steps": <可选数字>, "epoch": <可选数字>, "total_epochs": <可选数字>}}
 - 按训练工程实际节奏输出：epoch 型项目提供 epoch/total_epochs，step 型项目提供 step/total_steps（没有 epoch 概念就不要硬填 epoch，也不要混用两种单位）。
+- 训练进行中就必须能输出进度：进度由指标中的 epoch/total_epochs 或 step/total_steps 推算，不能只在训练结束、评估完成后才输出指标；脚本应读取训练过程中持续产生的日志 / checkpoints.jsonl / metrics 等文件，训练尚未开始或暂无数据时输出空并以 0 退出。
 - name 必须与项目指标名完全一致：{metrics}。
 {test_contract}
 - orbit_metrics.py 必须轻量、只读现有日志/输出文件：不要训练、不要依赖 GPU 或重型库、不要联网；训练进行中与训练结束后都可以运行。
 - 日志/输出文件不存在或指标尚未产出时，脚本应输出空（或只输出已有的指标项）且退出码为 0，不要抛异常或报错退出。
-- 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。"""
+- 写完 orbit_metrics.py 后，用 run_bash 执行 `python orbit_metrics.py` 验证能正常输出且无报错；若输出为空，检查日志路径与解析逻辑后重试。生成项目训练契约脚本时，平台校验会在参考工程目录真实执行 `python orbit_metrics.py`：要求退出码 0、stdout 每行合法 JSON、非空输出必须带进度字段（total_epochs/total_steps），且脚本内容本身需包含进度字段并读取训练期产物，否则校验不通过。"""
 
 DISPATCH_SCHEMA_HINT = """请以协调者身份为本次实验指派唯一实验改动，只输出如下 JSON：
 {
@@ -1808,6 +1809,33 @@ def _draft_remote_tool(env, settings, name: str, args: dict) -> tuple[bool, str,
     return _draft_remote_tool_in_scope(scope, name, args)
 
 
+def _draft_metric_keys(draft) -> list[str] | None:
+    """草稿档案推导的指标键名（供 orbit_metrics.py 输出 name 校验）；无法确定时返回 None。"""
+    values = list(getattr(draft, "values", None) or [])
+    task = str(values[1] if len(values) > 1 else "")
+    try:
+        from app.services import projects as proj_svc
+        from app.services.metric_schema import (
+            detect_task_type,
+            is_custom_metric_task,
+            metric_defs,
+            task_type_metric_count,
+        )
+
+        domain = proj_svc.detect_domain(task)
+        task_type = detect_task_type(task, domain)
+        if is_custom_metric_task(task_type):
+            defs = metric_defs(task_type)
+            return [d.get("test_metric") or d["name"] for d in defs]
+        raw = str(values[4] if len(values) > 4 else "")
+        names = [part.strip() for part in re.split(r"[、,，/]", raw) if part.strip()]
+        if len(names) == task_type_metric_count(task_type):
+            return names
+    except Exception:  # noqa: BLE001 推导失败不阻塞校验
+        return None
+    return None
+
+
 def _draft_contract_validate_result(db: Session, draft, settings) -> tuple[bool, str, dict]:
     """草稿训练契约校验：用草稿绑定的训练环境（modify 草稿回退项目绑定），测试环境同口径。"""
     env = _draft_env_for(db, draft)
@@ -1818,7 +1846,24 @@ def _draft_contract_validate_result(db: Session, draft, settings) -> tuple[bool,
             test_env = db.get(TrainingEnv, project.test_env_id)
             if test_env is not None and test_env.owner_id != draft.user_id:
                 test_env = None
-    payload = contract.validate_contract(env=env, test_env=test_env, settings=settings)
+    metric_names = _draft_metric_keys(draft)
+    if not metric_names and getattr(draft, "kind", None) == "modify" and getattr(draft, "project_id", None):
+        project = db.get(Project, draft.project_id)
+        if project is not None:
+            try:
+                from app.services.remote_exec import _metric_keys
+
+                metric_names = _metric_keys(project)
+            except Exception:  # noqa: BLE001
+                metric_names = None
+    try:
+        payload = contract.validate_contract(
+            env=env, test_env=test_env, settings=settings, metric_names=metric_names,
+        )
+    except TypeError as exc:  # 兼容只接受旧签名的测试替身 / 扩展
+        if "metric_names" not in str(exc):
+            raise
+        payload = contract.validate_contract(env=env, test_env=test_env, settings=settings)
     if env is None:
         payload["ok"] = False
         payload["error"] = "当前草稿未绑定训练环境，无法校验训练契约；请先用 bind_training_env 或 configure_training_env 绑定环境"

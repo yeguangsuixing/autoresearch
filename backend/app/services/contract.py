@@ -9,13 +9,19 @@
   checkpoint（如 ``epoch-XXXX.pt`` 或 ``step-XXXXXX.pt``），并向 ``checkpoints.jsonl`` 追加一行
   ``{"file", "epoch" 或 "step", "loss"}``。
 
-校验一律通过 ``remote_ssh`` 的 stat / read_file / listdir 访问训练环境，测试可 monkeypatch 这些函数。
+校验一律通过 ``remote_ssh`` 的 stat / read_file / listdir / run 访问训练环境，测试可 monkeypatch 这些函数。
+``orbit_metrics.py`` 在校验时会真实执行 ``python orbit_metrics.py``（工作目录为参考工程目录，自动前置
+``activate_cmd``），要求退出码为 0、stdout 每行是合法指标 JSON、非空输出必须带可推算训练期进度的字段
+（epoch/total_epochs 或 step/total_steps）；输出为空（训练尚未开始 / 日志不存在）时退回静态检查脚本内容。
 """
 
 from __future__ import annotations
 
+import json
+import math
 import posixpath
 import re
+import shlex
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -36,9 +42,21 @@ WRITE_SUFFIXES = (".py", ".md", ".yaml", ".yml", ".json")
 WRITE_MAX_BYTES = 200 * 1024
 WRITE_MAX_PATH = 300
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+# 与 remote_exec 执行 orbit_metrics.py 的超时保持一致
+METRICS_EXEC_TIMEOUT_SECONDS = 15.0
+# 输出为空时静态确认脚本包含的进度字段（训练期进度推算依赖）
+PROGRESS_FIELD_NAMES = ("total_epochs", "total_steps")
+# 静态判断脚本是否读取训练期产物（而非只读训练结束后的最终评估结果 / 最终 checkpoint）
+_TRAINING_SOURCE_MARKERS = (
+    "train.log", "metrics.jsonl", "checkpoints.jsonl", ".csv", ".jsonl", "log", "stdout", "progress",
+)
+_FINAL_ONLY_MARKERS = (
+    "best.pt", "orbit_eval", "eval_result", "test_result", "final_metrics", "final.json", "results.json",
+)
 
 CONTRACT_RULE = """训练契约（项目创建 / 修改完成前必须满足）：
 - 参考训练工程根目录必须有 orbit_metrics.py：平台会执行 `python orbit_metrics.py`，stdout 每行输出一个实验级指标 JSON，name 必须与项目指标名一致；按项目训练节奏提供 epoch/total_epochs（epoch 型）或 step/total_steps（step 型）。
+- orbit_metrics.py 必须在训练进行中（日志 / checkpoint 持续产生时）即可输出指标与进度字段，不能只在训练结束、评估完成后才输出；校验会真实执行 `python orbit_metrics.py` 并要求退出码为 0、每行合法 JSON、非空输出带进度字段（epoch+total_epochs 或 step+total_steps）；训练尚未开始导致输出为空时，脚本也必须已包含进度字段并读取训练期日志 / checkpoints.jsonl 等，否则校验不通过。
 - 参考训练工程根目录必须有 orbit_eval.py：支持 `python orbit_eval.py --checkpoint <file> --split dev|test`，每个 checkpoint 输出一行 JSON，含 checkpoint / (epoch 或 step) / loss / name / value。
 - 训练入口脚本（train.py、train_enhance.py 等）必须按项目节奏（每个 epoch 或按 step 间隔）保存 checkpoint（如 epoch-XXXX.pt 或 step-XXXXXX.pt），并向 checkpoints.jsonl 追加一行 {"file", "epoch" 或 "step", "loss"}。
 - 项目创建 / 修改完成前必须调用 validate_training_contract 校验并确保通过；缺少脚本时用 write_training_contract_file 生成或更新 orbit_metrics.py、orbit_eval.py、TRAINING_CONTRACT.md 或修正训练入口，然后再次调用 validate_training_contract 自检。
@@ -79,6 +97,199 @@ def _check_file(checks: list[dict], name: str, label: str, target, path: str) ->
         checks.append(_check(name, label, False, f"同名路径是目录，不是文件：{path}"))
         return False, ""
     checks.append(_check(name, label, True, f"已找到：{path}"))
+    return True, ""
+
+
+def _finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _point_progress(point: dict) -> tuple[str, Any, Any] | None:
+    """与 remote_exec._update_progress 同口径：返回可用于推算进度的 (单位, 当前, 总量)，否则 None。"""
+    unit = str(point.get("unit") or "").strip().lower()
+    candidates: list[tuple[str, object, object]] = []
+    if unit == "step":
+        candidates.append(("step", point.get("step"), point.get("total_steps")))
+    elif unit == "epoch":
+        candidates.append(("epoch", point.get("epoch"), point.get("total_epochs")))
+    else:
+        candidates.append(("epoch", point.get("epoch"), point.get("total_epochs")))
+        candidates.append(("step", point.get("step"), point.get("total_steps")))
+    for kind, current, total in candidates:
+        if not _finite_number(current) or not _finite_number(total):
+            continue
+        if float(total) <= 0 or float(current) < 0:
+            continue
+        return kind, current, total
+    return None
+
+
+def _static_progress_problem(text: str) -> str:
+    """静态检查 orbit_metrics.py 是否读取训练期产物并输出进度字段；返回问题描述，空串表示通过。"""
+    if not (text or "").strip():
+        return "脚本内容为空，无法验证训练期进度字段"
+    if not any(name in text for name in PROGRESS_FIELD_NAMES):
+        return (
+            "脚本内容未包含进度字段 total_epochs 或 total_steps"
+            "（epoch 型必须输出 epoch/total_epochs，step 型必须输出 step/total_steps）"
+        )
+    lower = text.lower()
+    if any(marker in lower for marker in _FINAL_ONLY_MARKERS) and not any(
+        marker in lower for marker in _TRAINING_SOURCE_MARKERS
+    ):
+        return (
+            "脚本似乎只读取训练结束后的最终评估结果 / 最终 checkpoint，"
+            "未读取训练期日志、checkpoint 索引等（如 train.log、checkpoints.jsonl、metrics.jsonl），训练期无法输出进度"
+        )
+    return ""
+
+
+def _metrics_validation_hint() -> str:
+    return (
+        "示例：{\"name\": \"准确率 %\", \"value\": 0.92, \"epoch\": 3, \"total_epochs\": 10} 或 "
+        "{\"name\": \"准确率 %\", \"value\": 0.92, \"step\": 500, \"total_steps\": 5000}；"
+        "脚本应轻量只读现有日志 / checkpoints.jsonl，训练进行中即可运行，无数据时输出空并以 0 退出"
+    )
+
+
+def _check_orbit_metrics(
+    checks: list[dict], env: TrainingEnv, target, reference_dir: str,
+    metric_names: list[str] | None = None,
+) -> tuple[bool, str]:
+    """检查 orbit_metrics.py：存在性 + 真实执行 + 输出格式 / 进度字段 / 指标名校验。
+
+    返回 (ok, 远端错误文本)；只有远端访问异常 / 文件缺失时错误文本非空（与旧 _check_file 语义一致）。
+    """
+    path = posixpath.join(reference_dir, METRICS_FILE)
+    label = "orbit_metrics.py"
+    try:
+        info = remote_ssh.stat(target, path)
+    except Exception as exc:  # noqa: BLE001
+        message = f"远端检查失败：{_err(exc)}"
+        checks.append(_check("orbit_metrics", label, False, message))
+        return False, message
+    if info is None:
+        checks.append(_check("orbit_metrics", label, False, f"缺少文件：{path}"))
+        return False, ""
+    if info.get("is_dir"):
+        checks.append(_check("orbit_metrics", label, False, f"同名路径是目录，不是文件：{path}"))
+        return False, ""
+
+    source = ""
+    source_error = ""
+    try:
+        raw = remote_ssh.read_file(target, path, max_bytes=256 * 1024)
+        source = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    except Exception as exc:  # noqa: BLE001 静态检查失败不直接判失败，按输出情况决定
+        source_error = _err(exc)
+
+    activate = (getattr(env, "activate_cmd", None) or "").strip()
+    prefix = f"{activate} && " if activate else ""
+    command = f"cd {shlex.quote(reference_dir)} && {prefix}python orbit_metrics.py"
+    try:
+        result = remote_ssh.run(target, command, timeout=METRICS_EXEC_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        message = f"orbit_metrics.py 已存在，但执行 python orbit_metrics.py 失败：{_err(exc)}；{_metrics_validation_hint()}"
+        checks.append(_check("orbit_metrics", label, False, message))
+        return False, message
+
+    if int(result.exit_code) != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:300]
+        message = (
+            f"执行 python orbit_metrics.py 退出码 {result.exit_code}"
+            + (f"：{detail}" if detail else "")
+            + f"；{_metrics_validation_hint()}"
+        )
+        checks.append(_check("orbit_metrics", label, False, message))
+        return False, ""
+
+    stdout = result.stdout or ""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    for index, line in enumerate(lines, 1):
+        try:
+            obj = json.loads(line)
+        except Exception:  # noqa: BLE001
+            problem = "不是合法 JSON"
+        else:
+            if not isinstance(obj, dict):
+                problem = "不是 JSON 对象"
+            elif not isinstance(obj.get("name"), str) or not obj["name"].strip():
+                problem = "缺少非空字符串字段 name"
+            elif not _finite_number(obj.get("value")):
+                problem = "缺少数字字段 value"
+            else:
+                problem = ""
+        if problem:
+            preview = line if len(line) <= 120 else line[:119] + "…"
+            message = (
+                f"orbit_metrics.py stdout 第 {index} 行{problem}：{preview}；"
+                f"约定 stdout 每行一个指标 JSON，{_metrics_validation_hint()}"
+            )
+            checks.append(_check("orbit_metrics", label, False, message))
+            return False, ""
+
+    from app.services.remote_exec import parse_metric_lines
+
+    points = parse_metric_lines(stdout)
+    if not lines:
+        if source_error:
+            message = (
+                f"当前输出为空（训练尚未开始或日志不存在），且无法读取脚本内容（{source_error}），"
+                f"无法验证训练期进度字段；{_metrics_validation_hint()}"
+            )
+            checks.append(_check("orbit_metrics", label, False, message))
+            return False, ""
+        problem = _static_progress_problem(source)
+        if problem:
+            message = (
+                f"当前输出为空（训练尚未开始或日志不存在），{problem}；{_metrics_validation_hint()}"
+            )
+            checks.append(_check("orbit_metrics", label, False, message))
+            return False, ""
+        detail = (
+            "当前输出为空（训练尚未开始或日志不存在），无法实际验证训练期进度；"
+            "已静态确认脚本包含进度字段（total_epochs/total_steps）并读取训练期产物，"
+            "请确保训练进行中即可输出 epoch/total_epochs 或 step/total_steps"
+        )
+        checks.append(_check("orbit_metrics", label, True, detail))
+        return True, ""
+
+    if len(points) != len(lines):
+        message = (
+            f"orbit_metrics.py stdout 有 {len(lines)} 行但仅解析出 {len(points)} 条有效指标；"
+            f"{_metrics_validation_hint()}"
+        )
+        checks.append(_check("orbit_metrics", label, False, message))
+        return False, ""
+
+    progress_points = [p for p in points if _point_progress(p) is not None]
+    if not progress_points:
+        message = (
+            f"orbit_metrics.py 输出 {len(points)} 行指标但缺少可推算训练期进度的字段："
+            "需提供 epoch 与 total_epochs（epoch 型）或 step 与 total_steps（step 型），且 total>0；"
+            f"平台训练期进度依赖这些字段，不能只在训练结束后输出无进度的指标；{_metrics_validation_hint()}"
+        )
+        checks.append(_check("orbit_metrics", label, False, message))
+        return False, ""
+
+    if metric_names:
+        allowed = [str(name).strip() for name in metric_names if str(name).strip()]
+        allowed_set = set(allowed)
+        unknown = sorted({p["name"] for p in points if p["name"] not in allowed_set})
+        if unknown:
+            message = (
+                f"orbit_metrics.py 输出的指标名不在项目指标集合内：{'、'.join(unknown)}；"
+                f"项目指标名为：{'、'.join(allowed)}；name 必须与项目指标名一致"
+            )
+            checks.append(_check("orbit_metrics", label, False, message))
+            return False, ""
+
+    kind, current, total = _point_progress(progress_points[-1])
+    detail = (
+        f"可执行校验通过：python orbit_metrics.py 退出码 0，输出 {len(points)} 行指标，"
+        f"进度字段可用（{kind}={current}/{total}）"
+    )
+    checks.append(_check("orbit_metrics", label, True, detail))
     return True, ""
 
 
@@ -123,7 +334,10 @@ def _check_entry(checks: list[dict], target, reference_dir: str) -> tuple[bool, 
     return False, ""
 
 
-def validate_contract(*, env: TrainingEnv | None, test_env: TrainingEnv | None = None, settings) -> dict[str, Any]:
+def validate_contract(
+    *, env: TrainingEnv | None, test_env: TrainingEnv | None = None, settings,
+    metric_names: list[str] | None = None,
+) -> dict[str, Any]:
     """校验训练环境（以及可选测试环境）的参考工程是否满足训练契约，返回结构化结果。"""
     result: dict[str, Any] = {
         "ok": False,
@@ -152,7 +366,7 @@ def validate_contract(*, env: TrainingEnv | None, test_env: TrainingEnv | None =
         checks.append(_check("connection", "远端连接", False, result["error"]))
         return _finish(result)
 
-    _, metrics_error = _check_file(checks, "orbit_metrics", "orbit_metrics.py", target, posixpath.join(reference_dir, METRICS_FILE))
+    _, metrics_error = _check_orbit_metrics(checks, env, target, reference_dir, metric_names=metric_names)
     if metrics_error and not result["error"]:
         result["error"] = metrics_error
     _, eval_error = _check_file(checks, "orbit_eval", "orbit_eval.py", target, posixpath.join(reference_dir, EVAL_FILE))
@@ -188,7 +402,15 @@ def validate_project_contract(db: Session, project: Project, settings) -> dict[s
     """按项目绑定的训练 / 测试环境校验训练契约，并把结果写入 ``project.contract``（由调用方提交）。"""
     env = db.get(TrainingEnv, project.env_id) if project.env_id else None
     test_env = db.get(TrainingEnv, project.test_env_id) if project.test_env_id else None
-    result = validate_contract(env=env, test_env=test_env, settings=settings)
+    metric_names: list[str] | None = None
+    if project is not None:
+        try:
+            from app.services.remote_exec import _metric_keys
+
+            metric_names = _metric_keys(project)
+        except Exception:  # noqa: BLE001 指标名推导失败不阻塞校验
+            metric_names = None
+    result = validate_contract(env=env, test_env=test_env, settings=settings, metric_names=metric_names)
     if project.test_env_id and result.get("test_env_id") is None:
         result["checks"].append(_check("test_env", "测试环境", False, "项目绑定的测试环境不存在或无权访问"))
         _finish(result)
