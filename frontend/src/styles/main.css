@@ -326,7 +326,8 @@ input::placeholder,textarea::placeholder{color:#9aa9bd}
 
 @media(max-width:900px){
   .sidebar{position:static;width:auto;padding:8px 12px;flex-direction:row;align-items:center;gap:8px;overflow:auto;white-space:nowrap}
-  .brand-sub,.side-foot{display:none}
+  .brand-sub{display:none}
+  .side-foot{margin-top:0;margin-left:auto;padding-top:0;border-top:0;flex:0 0 auto}
   .sidebar nav{display:flex;gap:4px}
   .sidebar nav button{width:auto;margin:0;padding:8px 10px;font-size:13px}
   .main{margin-left:0}

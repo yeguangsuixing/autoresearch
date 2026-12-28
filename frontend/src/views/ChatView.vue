@@ -958,6 +958,7 @@ import { useChatInput, type ChatCommand } from '../utils/useChatInput'
 import { CHAT_ATTACHMENT_ACCEPT, useChatAttachments } from '../utils/useChatAttachments'
 import ChatAttachmentChips from '../components/ChatAttachmentChips.vue'
 import ChatInputOverlays from '../components/ChatInputOverlays.vue'
+import { joinTitleParts, setPageTitle } from '../utils/pageTitle'
 
 const route = useRoute()
 const router = useRouter()
@@ -1004,6 +1005,18 @@ interface AskCallEntry extends AskDetailData {
 }
 
 const draft = ref<any>(null)
+
+// 浏览器标签页标题：修改项目草稿加载后显示「项目名称 - 项目工作区」，其余回退到路由默认标题
+const chatPageTitle = computed(() => {
+  const d = draft.value
+  if (d && d.kind === 'modify') return joinTitleParts(Array.isArray(d.values) ? d.values[0] : '', '项目工作区')
+  return ''
+})
+watch(
+  chatPageTitle,
+  (title) => setPageTitle(title || String(route.meta?.title || '项目工作区')),
+  { immediate: true },
+)
 /** 草稿是否已绑定运行环境：同时看 env 摘要与 env_id，避免 env 摘要缺失时把真实草稿误标成模拟 */
 const draftHasEnv = computed(() => {
   const d = draft.value

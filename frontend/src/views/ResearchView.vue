@@ -10,7 +10,7 @@
 
     <div class="between" style="margin-top: 12px; align-items: flex-start">
       <div>
-        <h1 style="margin: 0 0 4px" data-testid="goal-title">
+        <h1 ref="goalTitleRef" style="margin: 0 0 4px" data-testid="goal-title">
           {{ goal.project_name }} / {{ goal.name }}
           <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span>
           <button
@@ -689,6 +689,8 @@ import { graphDataSignature } from '../utils/graphSignature'
 import { useLatestRequest } from '../utils/useLatestRequest'
 import { useOrbitEvent } from '../utils/useOrbitEvent'
 import { usePolling } from '../utils/usePolling'
+import { joinTitleParts, setPageTitle } from '../utils/pageTitle'
+import { clearTopbarStickyTitle, setTopbarStickyTitle } from '../composables/useTopbarTitle'
 import ToolList from '../components/ToolList.vue'
 import CoordinatorChatPanel from '../components/CoordinatorChatPanel.vue'
 import {
@@ -714,6 +716,42 @@ const auth = useAuthStore()
 const windows = useWindowsStore()
 
 const goal = ref<GoalDetail | null>(null)
+
+/* ---------- 浏览器标签页标题 / 滚动后顶部导航栏置顶标题 ---------- */
+
+const goalTitleRef = ref<HTMLElement | null>(null)
+/** 项目名称 - 目标名称（数据未加载时为空） */
+const goalDisplayTitle = computed(() => joinTitleParts(goal.value?.project_name, goal.value?.name))
+
+function updateStickyTitle() {
+  const el = goalTitleRef.value
+  if (!el || !goalDisplayTitle.value) {
+    clearTopbarStickyTitle()
+    return
+  }
+  const topbar = typeof document !== 'undefined' ? document.querySelector('.topbar') : null
+  const topbarBottom = topbar ? topbar.getBoundingClientRect().bottom : 0
+  const rect = el.getBoundingClientRect()
+  // jsdom 等无布局环境下所有矩形均为 0：视为未滚动，避免误显示
+  const noLayout = rect.top === 0 && rect.bottom === 0 && rect.height === 0 && topbarBottom === 0
+  const hiddenUnderTopbar = !noLayout && rect.bottom <= topbarBottom
+  if (hiddenUnderTopbar) setTopbarStickyTitle(goalDisplayTitle.value)
+  else clearTopbarStickyTitle()
+}
+
+function onStickyTitleScroll() {
+  updateStickyTitle()
+}
+
+watch(
+  goalDisplayTitle,
+  (title) => {
+    setPageTitle(title || String(route.meta?.title || '研究详情'))
+    updateStickyTitle()
+  },
+  { immediate: true },
+)
+
 /** 假设账本子组件（GoalHypothesesCard）：父页面在 loadGoal/切换目标时驱动其刷新/清空 */
 const hypothesesCardRef = ref<InstanceType<typeof GoalHypothesesCard> | null>(null)
 /** 时间线与活动审计子组件（GoalEventsPanel）：页内导航切换视图、切换目标时重置 */
@@ -2283,6 +2321,9 @@ useOrbitEvent(onOrbitEvent)
 
 onMounted(() => {
   init()
+  window.addEventListener('scroll', onStickyTitleScroll, { passive: true, capture: true })
+  window.addEventListener('resize', onStickyTitleScroll)
+  void nextTick(updateStickyTitle)
   timer = window.setInterval(() => {
     if (!document.hidden && !reportOpen.value && !agentOpen.value && !subagentOpen.value && !reviewOpen.value && !reviseOpen.value && !datasetOpen.value && !editOpen.value && !guideOpen.value) {
       loadGoal()
@@ -2313,6 +2354,9 @@ watch(
 onBeforeUnmount(() => {
   stopStrategyPolling()
   if (timer) window.clearInterval(timer)
+  window.removeEventListener('scroll', onStickyTitleScroll, true)
+  window.removeEventListener('resize', onStickyTitleScroll)
+  clearTopbarStickyTitle()
   teardownGoalChatWindows()
   windows.unregister(GOAL_DIRECTOR_WINDOW_ID)
 })

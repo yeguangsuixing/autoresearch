@@ -69,16 +69,8 @@
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark">◉</span><span class="brand-name">Orbit</span>
-        <button
-          class="nav-toggle side-toggle"
-          data-testid="nav-collapse-toggle-side"
-          :aria-label="navCollapsed ? '展开菜单' : '折叠菜单'"
-          :aria-expanded="!navCollapsed"
-          :title="navCollapsed ? '展开菜单' : '折叠菜单'"
-          @click="toggleNavCollapsed"
-        >{{ navCollapsed ? '»' : '☰' }}</button>
       </div>
-      <div class="brand-sub">自主研究平台</div>
+      <div class="brand-sub">auto research platform</div>
       <nav>
         <button
           v-for="item in menu"
@@ -94,22 +86,29 @@
         </button>
       </nav>
       <footer class="side-foot">
-        <p>全栈原型 · FastAPI + Vue3</p>
-        <p>实验与 Agent 由 Orbit 后端引擎驱动</p>
+        <button
+          class="nav-toggle side-toggle"
+          data-testid="nav-collapse-toggle"
+          :aria-label="navCollapsed ? '展开菜单' : '折叠菜单'"
+          :aria-expanded="!navCollapsed"
+          :title="navCollapsed ? '展开菜单' : '折叠菜单'"
+          @click="toggleNavCollapsed"
+        >
+          <span class="side-toggle-icon" aria-hidden="true">{{ navCollapsed ? '»' : '«' }}</span>
+          <span v-if="!navCollapsed" class="side-toggle-label">折叠菜单</span>
+        </button>
       </footer>
     </aside>
     <main class="main">
       <header ref="topbarRef" class="topbar">
         <div class="topbar-left">
-          <button
-            class="nav-toggle"
-            data-testid="nav-collapse-toggle"
-            :aria-label="navCollapsed ? '展开菜单' : '折叠菜单'"
-            :aria-expanded="!navCollapsed"
-            :title="navCollapsed ? '展开菜单' : '折叠菜单'"
-            @click="toggleNavCollapsed"
-          >{{ navCollapsed ? '»' : '☰' }}</button>
-          <b class="page-title">{{ route.meta.title || '项目工作区' }}</b>
+          <b
+            v-if="stickyTopbarTitle"
+            class="page-title topbar-sticky-title"
+            data-testid="topbar-sticky-title"
+            :title="stickyTopbarTitle"
+          >{{ stickyTopbarTitle }}</b>
+          <b v-else class="page-title">{{ route.meta?.title || '项目工作区' }}</b>
         </div>
         <div class="top-actions">
           <div v-if="dockItems.length" class="window-dock" data-testid="window-dock">
@@ -396,6 +395,8 @@ import {
   type NotificationPrefs,
 } from './utils/notifyPrefs'
 import { usePolling } from './utils/usePolling'
+import { setPageTitle } from './utils/pageTitle'
+import { clearTopbarStickyTitle, useTopbarTitle } from './composables/useTopbarTitle'
 
 const pwdOpen = ref(false)
 const topbarRef = ref<HTMLElement | null>(null)
@@ -456,9 +457,23 @@ async function openDockWindow(id: string) {
   windows.restore(id)
 }
 
-const isPublic = computed(() => Boolean(route.meta.public))
+const isPublic = computed(() => Boolean(route.meta?.public))
 const menu = computed(() => buildNavMenu(auth.user))
 const activeMenu = computed(() => activeMenuForPath(route.path))
+
+/* ---------- 浏览器标签页标题 / 顶栏滚动置顶标题 ---------- */
+
+const { stickyTitle: stickyTopbarTitle } = useTopbarTitle()
+
+// 路由切换时重置顶栏置顶标题并设置默认标签页标题；数据页面加载完成后可再覆盖为更具体的名称
+watch(
+  () => [route.fullPath ?? route.path, route.meta?.title] as const,
+  () => {
+    clearTopbarStickyTitle()
+    setPageTitle(String(route.meta?.title || '项目工作区'))
+  },
+  { immediate: true },
+)
 
 let stopSse: (() => void) | null = null
 
@@ -1898,14 +1913,43 @@ async function logout() {
   align-items: center;
   gap: 8px;
 }
+.side-foot {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
 .side-toggle {
-  margin-left: auto;
-  width: 26px;
-  height: 24px;
-  font-size: 13px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #dbe6f5;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.side-toggle:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #fff;
+}
+.side-toggle-icon {
+  font-size: 15px;
+  line-height: 1;
+}
+.shell.nav-collapsed .side-foot {
+  padding-top: 8px;
 }
 .shell.nav-collapsed .side-toggle {
-  margin: 0 auto;
+  width: 100%;
+  padding: 0;
+  gap: 0;
+}
+.shell.nav-collapsed .side-toggle-label {
+  display: none;
 }
 .topbar-left {
   display: flex;
@@ -1919,6 +1963,13 @@ async function logout() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.topbar-sticky-title {
+  animation: topbar-title-in 0.16s ease-out;
+}
+@keyframes topbar-title-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 .nav-toggle {
   flex: 0 0 auto;
@@ -1951,8 +2002,7 @@ async function logout() {
 }
 .shell.nav-collapsed .brand-name,
 .shell.nav-collapsed .brand-sub,
-.shell.nav-collapsed .nav-label,
-.shell.nav-collapsed .side-foot {
+.shell.nav-collapsed .nav-label {
   display: none;
 }
 .shell.nav-collapsed .brand {
@@ -1995,6 +2045,11 @@ async function logout() {
 .window-dock-item:hover {
   background: #eef3ff;
   border-color: #c5d6f7;
+}
+@media (max-width: 900px) {
+  .side-foot .side-toggle {
+    width: auto;
+  }
 }
 </style>
 
