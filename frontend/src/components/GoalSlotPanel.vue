@@ -69,15 +69,20 @@ const concurrencyWord = computed(() => (hasGpuSlot.value ? '槽位' : '并发'))
 
 /** 至少保留的槽位数（与后端 _adjust_slots 的 min_slots 对齐：每实验多 GPU 时至少 gpu_per 个槽位） */
 const minSlots = computed(() => (gpusPerExperiment.value > 1 ? gpusPerExperiment.value : 1))
-/** 末尾槽位被冻结（减少总是从末尾移除，会移除到冻结槽位）；历史目标冻结遗留不阻止调整 */
-const tailSlotFrozen = computed(
-  () => !historical.value && Array.isArray(props.goal.held) && props.goal.held.includes(props.goal.n),
-)
-const canDecrease = computed(() => !tailSlotFrozen.value && props.goal.n > minSlots.value)
+/** 全部槽位均被冻结（非历史目标；冻结遗留不阻止历史目标减少） */
+const allSlotsFrozen = computed(() => {
+  if (historical.value) return false
+  const n = Math.max(0, Math.floor(Number(props.goal.n) || 0))
+  if (n <= 0) return false
+  const held = Array.isArray(props.goal.held) ? props.goal.held : []
+  const frozen = new Set(held.filter((s) => typeof s === 'number' && s >= 1 && s <= n))
+  return frozen.size >= n
+})
+const canDecrease = computed(() => !props.busy && props.goal.n > minSlots.value && !allSlotsFrozen.value)
 
 /** 当前不能减少槽位/并发的原因；可减少时为空字符串 */
 const decreaseBlockReason = computed(() => {
-  if (tailSlotFrozen.value) return '末尾槽位已冻结，请先解冻后再减少'
+  if (allSlotsFrozen.value) return '所有槽位均已冻结，请先解冻后再减少'
   if (props.goal.n <= minSlots.value) {
     return gpusPerExperiment.value > 1 ? `至少保留 ${minSlots.value} 个槽位` : '至少保留 1 个槽位'
   }
@@ -85,7 +90,7 @@ const decreaseBlockReason = computed(() => {
 })
 const concurrencyDecreaseTitle = computed(() => decreaseBlockReason.value || concurrencyDecreaseTitleBase.value)
 const concurrencyDecreaseTitleBase = computed(() =>
-  hasGpuSlot.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
+  hasGpuSlot.value ? '减少槽位（移除编号最大的未冻结槽位，运行中会被拒绝）' : '减少并发',
 )
 
 /** 减号点击：不可减少时不禁用按钮，而是用系统 toast 说明原因（原生 disabled 会吞掉点击） */

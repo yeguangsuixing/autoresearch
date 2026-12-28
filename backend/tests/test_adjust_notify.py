@@ -344,7 +344,7 @@ def test_other_paths_keep_generic_notice(client, h_admin1, app):
 
 
 def test_slot_mark_keeps_generic_when_state_or_held_also_changes(app):
-    """同一提交内 state/held 也变化时，通用通知照常写（标记只跳过纯槽位/并发变化）。"""
+    """同一提交内 state 也变化时通用通知照常写；标记只跳过槽位/并发及随压缩重编号的冻结槽位变化。"""
     from app.models import Firm, User
 
     with app.state.session_factory() as db:
@@ -373,6 +373,14 @@ def test_slot_mark_keeps_generic_when_state_or_held_also_changes(app):
         db.commit()
         rows = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all()
         assert len(rows) == 1  # 纯并发变化被专用事件覆盖，不补通用通知
+
+        goal = db.get(Goal, gid)
+        db.info[notices.SLOT_NOTICE_MARK] = gid
+        goal.n = 2
+        goal.held = [2]  # 随槽位压缩重编号的冻结槽位同样由专用事件覆盖
+        db.commit()
+        rows = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == gid)).all()
+        assert len(rows) == 1
 
 
 # ---------------------------------------------------------------- 原样投递

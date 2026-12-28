@@ -980,33 +980,80 @@ def _auto_append_slots(slots: list[str], opts: dict, count: int, *, gpu_only: bo
     return added
 
 
-def _held_removed_slots_guard(goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
-    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能处于冻结（冻结槽位只能保留，不能随末尾移除）。"""
-    frozen = [] if ignore_held else sorted(s for s in (goal.held or []) if isinstance(s, int) and s > new_n)
-    if frozen:
+def _valid_held(goal: Goal, cur: int) -> set[int]:
+    return {
+        s for s in (goal.held or [])
+        if isinstance(s, int) and not isinstance(s, bool) and 1 <= s <= cur
+    }
+
+
+def _plan_removed_slots(goal: Goal, cur: int, new_n: int, *, ignore_held: bool = False) -> tuple[list[int], list[int]]:
+    """计算减少槽位要移除的旧槽位序号（按移除顺序：从编号最大的未冻结槽位起逐个移除）与重编号后的冻结槽位。
+
+    非历史目标：冻结槽位保留，移除编号最大的未冻结槽位，剩余槽位压缩保留原顺序，
+    冻结槽位重编号为压缩后的新序号（旧序号减去排在它前面被移除的槽位数）。
+    历史目标（ignore_held=True）：冻结遗留不阻止也不重编号，沿用从末尾裁剪。
+    """
+    k = cur - new_n
+    if ignore_held:
+        return list(range(cur, new_n, -1)), list(goal.held or [])
+    held = _valid_held(goal, cur)
+    removable = [s for s in range(cur, 0, -1) if s not in held]
+    if k > len(removable):
+        if not removable:
+            raise HTTPException(
+                status_code=409,
+                detail="没有可减少的非冻结槽位：当前所有槽位均已冻结，请先解冻后再减少",
+            )
         raise HTTPException(
             status_code=409,
-            detail=f"槽位 {'、'.join(str(s) for s in frozen)} 处于冻结状态，请先解冻后再减少槽位",
+            detail=(
+                f"没有足够的非冻结槽位可减少（当前冻结 {len(held)} 个，"
+                f"最多可减少到 {cur - len(removable)} 个）"
+            ),
         )
+    removed = removable[:k]
+    new_held = sorted(h - sum(1 for r in removed if r < h) for h in held)
+    return removed, new_held
 
 
-def _gpu_removed_slots_guard(db: Session, goal: Goal, new_n: int, *, ignore_held: bool = False) -> None:
-    """减少槽位前校验：被移除的槽位（序号 > 新槽位数）不能还有在途实验或处于冻结。
-
-    已结束的历史目标（ignore_held=True）不再受冻结槽位限制：冻结只是研究中的人工干预遗留。
-    """
-    _held_removed_slots_guard(goal, new_n, ignore_held=ignore_held)
+def _removed_slots_running_guard(db: Session, goal: Goal, removed: list[int]) -> None:
+    """减少槽位前校验：被移除的槽位（旧序号）上不能还有运行中的实验。"""
+    removed_set = set(removed)
     busy = sorted({
         s for e in _exps(db, goal)
         if e.state == "running"
         for s in experiment_slot_indices(e)
-        if s > new_n
+        if s in removed_set
     })
     if busy:
         raise HTTPException(
             status_code=409,
             detail=f"槽位 {'、'.join(str(s) for s in busy)} 上有运行中的实验，请先停止后再减少槽位",
         )
+
+
+def _remap_running_slot_refs(db: Session, goal: Goal, removed: list[int]) -> None:
+    """压缩槽位后，把仍保留槽位上的运行中实验的 slot/slot_indices 同步重编号，避免悬空引用。
+
+    devices 与槽位顺序对齐，压缩只删除槽位而不改变保留槽位的设备标签，故 devices 不变。
+    已结束的历史实验 slot 记录保持原样不改写。
+    """
+    if not removed:
+        return
+    removed_set = set(removed)
+    for e in _exps(db, goal):
+        if e.state != "running":
+            continue
+        old = experiment_slot_indices(e)
+        if any(s in removed_set for s in old):
+            continue  # 由 _removed_slots_running_guard 拒绝
+        mapped = [s - sum(1 for r in removed if r < s) for s in old]
+        if mapped == old:
+            continue
+        e.slot = mapped[0]
+        if isinstance(e.slot_indices, list) and e.slot_indices:
+            e.slot_indices = mapped
 
 
 def _normalize_gpu_device(value) -> str:
@@ -1038,7 +1085,9 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict, *, ignore_
 
     纯 CPU 旧目标（slots=None）且未指定 device、也没有 GPU 可加时保持旧语义（n 按 1–50 钳制，
     日志「调整并发」且不改写 slots）；其余情况按统一槽位模型：增加可指定 CPU / GPU（一次一个），
-    或自动选卡（GPU 优先，到 slot_max 后剩余加 CPU，受 cpu_max 约束）；减少只从末尾移除。
+    或自动选卡（GPU 优先，到 slot_max 后剩余加 CPU，受 cpu_max 约束）；减少时非历史目标移除编号最大的
+    未冻结槽位（压缩剩余槽位并重编号冻结槽位），历史目标（ignore_held）从末尾裁剪且不改冻结遗留。
+    返回值带 "held"（调整后的冻结槽位列表）。
     不在此处改写 goal，由调用方先登记【槽位调整】通知再落库。
     """
     slots_explicit = bool(goal.slots)
@@ -1061,12 +1110,20 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict, *, ignore_
         if new == cur:
             return None
         if new < cur:
-            # 冻结槽位只能保留：减少不能移除到冻结槽位（冻结槽位序号 > 新并发数）
-            _held_removed_slots_guard(goal, new, ignore_held=ignore_held)
-        added = ["CPU"] * (new - cur) if new > cur else []
-        removed = ["CPU"] * (cur - new) if new < cur else []
+            removed_idx, new_held = _plan_removed_slots(goal, cur, new, ignore_held=ignore_held)
+            if not ignore_held:
+                _remap_running_slot_refs(db, goal, removed_idx)
+            added = []
+            removed = ["CPU"] * len(removed_idx)
+        else:
+            new_held = list(goal.held or [])
+            added = ["CPU"] * (new - cur)
+            removed = []
         _log(goal, f"调整并发 {cur} → {new}")
-        return {"old": cur, "new": new, "slots": None, "slot_mode": False, "added": added, "removed": removed}
+        return {
+            "old": cur, "new": new, "slots": None, "slot_mode": False,
+            "added": added, "removed": removed, "held": new_held,
+        }
     if "n" in payload:
         try:
             new = int(payload["n"])
@@ -1121,11 +1178,22 @@ def _adjust_slots(db: Session, goal: Goal, payload: dict, opts: dict, *, ignore_
                 slots, opts, new - cur, gpu_only=gpu_per > 1, gpu_slot_cap=_gpu_slot_cap(opts, gpu_per),
             )
         _log(goal, f"调整槽位 {cur} → {new}（新增 {'、'.join(added)}）")
-        return {"old": cur, "new": new, "slots": slots, "slot_mode": True, "added": added, "removed": []}
-    _gpu_removed_slots_guard(db, goal, new, ignore_held=ignore_held)
-    removed = slots[new:]
+        return {
+            "old": cur, "new": new, "slots": slots, "slot_mode": True,
+            "added": added, "removed": [], "held": list(goal.held or []),
+        }
+    removed_idx, new_held = _plan_removed_slots(goal, cur, new, ignore_held=ignore_held)
+    _removed_slots_running_guard(db, goal, removed_idx)
+    if not ignore_held:
+        _remap_running_slot_refs(db, goal, removed_idx)
+    removed_set = set(removed_idx)
+    removed = [slots[i - 1] for i in removed_idx]
+    new_slots = [s for i, s in enumerate(slots, 1) if i not in removed_set]
     _log(goal, f"调整槽位 {cur} → {new}（移除 {'、'.join(removed)}）")
-    return {"old": cur, "new": new, "slots": slots[:new], "slot_mode": True, "added": [], "removed": removed}
+    return {
+        "old": cur, "new": new, "slots": new_slots, "slot_mode": True,
+        "added": [], "removed": removed, "held": new_held,
+    }
 
 
 def _slot_devices_summary(slots) -> str:
@@ -1154,8 +1222,8 @@ def _slot_change_text(slot_mode: bool, old: int, new: int, slots: list, added: l
     return f"{SLOT_CHANGE_PREFIX}所有者{verb}并发：{old} → {new}（当前共 {new} 个并发槽位）"
 
 
-def _slot_change_event(old: int, new: int, slots: list, added: list, removed: list) -> dict:
-    """goal.slots.changed 事件载荷：delta、新槽位数、本次变动的设备与调整后设备汇总。"""
+def _slot_change_event(old: int, new: int, slots: list, added: list, removed: list, held: list | None = None) -> dict:
+    """goal.slots.changed 事件载荷：delta、新槽位数、本次变动的设备、调整后设备汇总与冻结槽位。"""
     return {
         "delta": new - old,
         "n": new,
@@ -1165,6 +1233,7 @@ def _slot_change_event(old: int, new: int, slots: list, added: list, removed: li
         "removed": list(removed),
         "devices": _slot_devices_summary(slots),
         "slots": list(slots),
+        "held": list(held or []),
     }
 
 
@@ -1191,7 +1260,7 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     # 已结束的历史目标（已终止 / 已达成 / 已修订）仍允许所有者增减槽位（例如修订后以更多槽位重新开始）：
     # 这类目标不再派发实验，冻结槽位只是研究中人工干预的遗留，不阻止调整；仅写「仅记录」通知。
     # 非历史目标存在冻结槽位时也可调整非冻结部分：增加总是允许（新槽位追加在末尾）；
-    # 减少只允许移除末尾的非冻结槽位（会移除到冻结槽位时由 _adjust_slots 内的冻结校验拒绝）。
+    # 减少移除编号最大的未冻结槽位（压缩剩余槽位并重编号冻结槽位），无可用非冻结槽位时拒绝。
     finished = goal.state in FINISHED_GOAL_STATES
     if not finished:
         if goal.state not in ("待开始", "研究中", "已暂停"):
@@ -1207,9 +1276,10 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     new_slots = changes["slots"]
     added = list(changes["added"])
     removed = list(changes["removed"])
+    new_held = changes.get("held")
     logical_slots = new_slots if new_slots is not None else ["CPU"] * new
-    # 先登记【槽位调整】通知，再改写 goal.slots / goal.n：notices.collect 依据 db.info 标记跳过
-    # 同一目标的通用「目标状态…并发…冻结…」通知；若 state/held 同时变化，collect 仍照常写通用通知
+    # 先登记【槽位调整】通知，再改写 goal.slots / goal.n / goal.held：notices.collect 依据 db.info 标记跳过
+    # 同一目标的通用「目标状态…并发…冻结…」通知（冻结槽位重编号已随专用事件说明）；若 state 同时变化，collect 仍照常写通用通知
     notice_text = _slot_change_text(slot_mode, old, new, logical_slots, added, removed)
     k = goal_gpu_count(goal)
     if k > 1:
@@ -1224,12 +1294,14 @@ def adjust_concurrency(db: Session, user: User, goal_id: int, payload: dict, *, 
     try:
         goal.slots = new_slots if slot_mode else None
         goal.n = new
+        if new_held is not None:
+            goal.held = new_held
         db.commit()
     finally:
         db.info.pop(notices_svc.SLOT_NOTICE_MARK, None)
     _publish(goal.firm_id, "goal.updated", goal.id)
     _publish(goal.firm_id, "goal.slots.changed", goal.id,
-             _slot_change_event(old, new, logical_slots, added, removed))
+             _slot_change_event(old, new, logical_slots, added, removed, new_held))
     return goal
 
 

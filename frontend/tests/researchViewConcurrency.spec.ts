@@ -364,7 +364,7 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     }
   })
 
-  it('有冻结槽位的非历史目标仍显示步进器：可增加，末尾槽位未冻结时可减少', async () => {
+  it('有冻结槽位的非历史目标仍显示步进器：可增加，末尾槽位冻结时仍可减少；全部冻结时提示', async () => {
     vi.mocked(api.patch).mockResolvedValue(goalDetail({ n: 4, slots: null, held: [2] }))
     const wrapper = mountView(goalDetail({ state: '研究中', n: 3, slots: null, held: [2] }))
     await flushPromises()
@@ -382,18 +382,30 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: -1 })
     wrapper.unmount()
 
-    // 末尾槽位被冻结：减号禁用并提示，加号仍可用
+    // 末尾槽位被冻结：仍可减少（移除编号最大的未冻结槽位），加号仍可用
+    vi.mocked(api.patch).mockClear()
     const tailFrozen = mountView(goalDetail({ state: '研究中', n: 3, slots: null, held: [3] }))
     await flushPromises()
     expectStepperInSlotPanel(tailFrozen)
     const minus2 = tailFrozen.find('[data-testid="concurrency-minus"]')
     expect(minus2.attributes('disabled')).toBeUndefined()
-    expect(minus2.attributes('aria-disabled')).toBe('true')
-    expect(minus2.attributes('title')).toBe('末尾槽位已冻结，请先解冻后再减少')
+    expect(minus2.attributes('aria-disabled')).toBeUndefined()
     await minus2.trigger('click')
     await flushPromises()
-    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：末尾槽位已冻结，请先解冻后再减少')
+    expect(api.patch).toHaveBeenCalledWith('/goals/4/concurrency', { delta: -1 })
     expect(tailFrozen.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
     tailFrozen.unmount()
+
+    // 所有槽位均被冻结：减号弱化并提示
+    const allFrozen = mountView(goalDetail({ state: '研究中', n: 2, slots: null, held: [1, 2] }))
+    await flushPromises()
+    expectStepperInSlotPanel(allFrozen)
+    const minus3 = allFrozen.find('[data-testid="concurrency-minus"]')
+    expect(minus3.attributes('aria-disabled')).toBe('true')
+    expect(minus3.attributes('title')).toBe('所有槽位均已冻结，请先解冻后再减少')
+    await minus3.trigger('click')
+    await flushPromises()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：所有槽位均已冻结，请先解冻后再减少')
+    allFrozen.unmount()
   })
 })
