@@ -4,7 +4,6 @@
 不要求重启后消失；真实远端实验的重启对账由 test_remote_* 覆盖。
 """
 import os
-import signal
 import socket
 import sqlite3
 import subprocess
@@ -32,16 +31,16 @@ def _start_backend(db_path: Path, port: int, log_path: Path) -> subprocess.Popen
         "ORBIT_LLM_AGENTS_ENABLED": "false",
         "ORBIT_WORKSPACE_DIR": str(db_path.parent / "workspaces"),
     })
-    log = open(log_path, "ab")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
-        cwd=str(BACKEND), env=env, stdout=log, stderr=subprocess.STDOUT,
-    )
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
+            cwd=str(BACKEND), env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
     url = f"http://127.0.0.1:{port}"
     deadline = time.time() + 90
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError("backend exited: " + log_path.read_text(errors="ignore")[-2000:])
+            raise RuntimeError("backend exited: " + log_path.read_text(encoding="utf-8", errors="ignore")[-2000:])
         try:
             if httpx.get(url + "/healthz", timeout=1).status_code == 200:
                 return proc
@@ -52,14 +51,19 @@ def _start_backend(db_path: Path, port: int, log_path: Path) -> subprocess.Popen
 
 
 def _kill(proc: subprocess.Popen) -> None:
+    """跨平台硬杀：POSIX 上 Popen.kill() 即 SIGKILL；Windows 上调用 TerminateProcess。"""
     try:
-        os.kill(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+        proc.kill()
+    except OSError:
         pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _invariants(db_path: Path) -> list[str]:

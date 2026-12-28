@@ -1028,7 +1028,8 @@ def test_experiment_workspace_agent_unbound_env_rejects_all_tools_and_never_loca
     # 服务端生成字段（runtime/context/system_prompt/user_prompt/prompt_snapshot）不出现本机 workspace 路径；
     # events.args 是模型自己发起的工具调用参数（审计记录），不在此约束内
     server_part = {k: v for k, v in trace.items() if k != "events"}
-    assert str(tmp_path) not in json.dumps(server_part, ensure_ascii=False)
+    local_needle = json.dumps(str(tmp_path), ensure_ascii=False)[1:-1]
+    assert local_needle not in json.dumps(server_part, ensure_ascii=False)
     for ev in trace["events"]:
         assert "LOCAL-SECRET-ONLY" not in json.dumps(ev, ensure_ascii=False)
 

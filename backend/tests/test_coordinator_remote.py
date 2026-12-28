@@ -200,8 +200,9 @@ def test_build_context_without_env_reports_unconfigured(client, h_admin1, app):
         train_ctx = ctx["环境"]["运行环境（训练环境）"]
         assert train_ctx["名称"] == "未配置" and "未配置" in train_ctx["状态"]
         assert "未配置" in ctx["环境"]["测试环境"]["状态"]
-        # 本机路径不会进入环境块与 scope
-        assert fake_local not in json.dumps(ctx, ensure_ascii=False, default=str)
+        # 本机路径不会进入环境块与 scope（按 JSON 转义后的形式比对，Windows 反斜杠路径同样有效）
+        local_needle = json.dumps(fake_local, ensure_ascii=False)[1:-1]
+        assert local_needle not in json.dumps(ctx, ensure_ascii=False, default=str)
         # settings 为 None 时也不崩：按不可用处理
         ctx2, scopes2 = coordinator._build_context(db, goal, goal.project.owner_id)
         assert scopes2.training_scope is None and scopes2.test_scope is None
