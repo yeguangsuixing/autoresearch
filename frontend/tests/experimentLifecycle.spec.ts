@@ -116,6 +116,30 @@ describe('ExperimentLifecycle 实验生命周期进度图', () => {
     expect(tones(sm)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'current'])
   })
 
+  it('真实训练高进度（99%）仍停在训练运行，不按百分比显示评估 / 总结', () => {
+    const r = mountLifecycle(report({
+      mode: 'real',
+      header: { live: true, status: '运行中' },
+      experiment: {
+        state: 'running', result: null, metrics: null, launch_state: 'submitted',
+        remote_status: 'running', progress: 99, stage: '训练中', workspace: '/remote/exp-6',
+      },
+    }))
+    expect(tones(r)).toEqual(['done', 'done', 'done', 'done', 'current', 'pending', 'pending'])
+  })
+
+  it('真实训练进程退出后（评估中）高亮指标评测步骤', () => {
+    const r = mountLifecycle(report({
+      mode: 'real',
+      header: { live: true, status: '运行中' },
+      experiment: {
+        state: 'running', result: null, metrics: null, launch_state: 'submitted',
+        remote_status: 'exited', remote_exit: 0, progress: 99, stage: '评估中', workspace: '/remote/exp-6',
+      },
+    }))
+    expect(tones(r)).toEqual(['done', 'done', 'done', 'done', 'done', 'current', 'pending'])
+  })
+
   it('远端训练失败且无指标：训练运行失败（红）', () => {
     const r = report({
       mode: 'real',

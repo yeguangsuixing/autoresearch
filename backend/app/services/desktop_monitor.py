@@ -18,6 +18,7 @@ from app.db.base import local_str, to_local, utcnow
 from app.models import Experiment, Goal, Project, TrainingEnv, User
 from app.services import controls
 from app.services import projects as proj_svc
+from app.services.progress import live_stage
 from app.services.sim import metric_names
 
 ACTIVE_GOAL_STATES = ("研究中", "干预中", "已暂停")
@@ -38,16 +39,6 @@ def _elapsed_seconds(start, now) -> int:
         return 0
 
 
-def _stage_of(exp: Experiment, progress: int) -> str:
-    if exp.env_id:
-        if exp.remote_started_at is None:
-            return "准备"
-        return "评估中" if progress >= 80 else "训练中"
-    if int(exp.t or 0) < 3:
-        return "准备"
-    return "评估中" if progress >= 80 else "训练中"
-
-
 def _exp_summary(goal: Goal, exp: Experiment, env_names: dict[int, str], now) -> dict:
     live = exp.state == "running"
     length = max(1, int(exp.length or 1))
@@ -65,7 +56,7 @@ def _exp_summary(goal: Goal, exp: Experiment, env_names: dict[int, str], now) ->
         "mode": "real" if exp.env_id else "sim",
         "env_id": exp.env_id,
         "env_name": env_names.get(exp.env_id, "") if exp.env_id else "",
-        "stage": _stage_of(exp, progress) if live else "",
+        "stage": live_stage(exp) or "",
         "progress": progress,
         "metrics": exp.metrics if isinstance(exp.metrics, dict) else None,
         "started_at": local_str(started),

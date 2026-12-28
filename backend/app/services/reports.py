@@ -8,6 +8,7 @@ from app.services.metric_schema import (
     goal_task_type,
     safe_conditions,
 )
+from app.services.progress import experiment_stage
 from app.services.sim import IDEAS, fmt_value
 
 
@@ -118,7 +119,7 @@ def build_graph(goal: Goal, exps: list[Experiment], mode: str) -> dict:
         cond_note = f" · 条件 {passed}/{len(results)}" if results else ""
         if is_live:
             pct = min(100, round(100 * e.t / e.length))
-            stage = "准备" if e.t < 3 else ("总结中" if e.t >= e.length - 2 else ("评估中" if e.t > e.length * 0.8 else "训练中"))
+            stage = experiment_stage(e)
             cls, st = "live", f"{stage} {pct}%"
             primary = f"{stage} {pct}%"
             title = f"EXP-{e.serial} · 运行中 {pct}% · {IDEAS[a][e.kind]}"

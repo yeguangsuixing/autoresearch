@@ -40,7 +40,7 @@ from app.services.metric_schema import (
     test_kind_label,
     version_task_type,
 )
-from app.services.progress import progress_info
+from app.services.progress import experiment_stage, live_stage, progress_info
 from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
@@ -3087,17 +3087,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     parent_vals = pad_values(parent_vals, len(names))
     total = max(1, int(exp.length or 0))
     prog = min(100, round(100 * int(exp.t or 0) / total)) if live else 100
-    if live:
-        if exp.remote_status in (None, "submitted") and int(exp.t or 0) <= 0:
-            stage = "准备"
-        elif int(exp.t or 0) >= total - 2:
-            stage = "总结中"
-        elif int(exp.t or 0) > total * 0.8:
-            stage = "评估中"
-        else:
-            stage = "训练中"
-    else:
-        stage = None
+    # 真实实验按远端真实状态推导阶段（准备 / 训练中 / 评估中），不看 t/length 百分比
+    stage = live_stage(exp) if live else None
     prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
     prior.sort(key=lambda e: e.serial, reverse=True)
     recent = prior[:8]
@@ -3652,7 +3643,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     parent_vals = parent.metrics if parent and parent.metrics else list(project.base_metrics or [])
     parent_vals = pad_values(parent_vals, len(names))
     prog = min(100, round(100 * exp.t / exp.length)) if live else 100
-    stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
+    stage = experiment_stage(exp)
     prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
     prior.sort(key=lambda e: e.serial, reverse=True)
     recent = prior[:8]
@@ -3954,12 +3945,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
     by_serial = by_serial or {e.serial: e for e in goal.experiments}
     live = exp.state == "running"
     real = bool(exp.env_id)
-    if real:
-        stage = "准备" if (exp.remote_status in (None, "submitted") and exp.t <= 0) else (
-            "总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中")
-        )
-    else:
-        stage = "准备" if exp.t < 3 else ("总结中" if exp.t >= exp.length - 2 else ("评估中" if exp.t > exp.length * 0.8 else "训练中"))
+    stage = live_stage(exp)
     cond_results = evaluate_conditions(goal.conditions or [], exp.test_metrics)
     pinfo = progress_info(exp)
     return {
@@ -3972,7 +3958,7 @@ def experiment_to_dto(goal: Goal, exp: Experiment, by_serial: dict | None = None
         "state": exp.state, "result": exp.result, "live": live,
         "t": exp.t, "length": exp.length, "progress": min(100, round(100 * exp.t / exp.length)) if live else 100,
         "progress_unit": pinfo["unit"], "progress_label": pinfo["label"],
-        "stage": stage if live else None, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
+        "stage": stage, "metrics": exp.metrics, "prev": exp.prev, "note": exp.note,
         "supervision_phase": _supervision_phase(exp) if live else "",
         "test_metrics": exp.test_metrics, "condition_results": cond_results,
         "conditions_passed": len([r for r in cond_results if r["satisfied"]]), "conditions_total": len(cond_results),

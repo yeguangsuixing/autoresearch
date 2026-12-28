@@ -83,7 +83,8 @@ def test_monitor_active_aggregates_running_experiments(app, client, h_member1):
     assert first["slot"] == 0 and first["device"] == "GPU 0" and first["mode"] == "sim"
     assert first["progress"] == 50 and first["stage"] == "训练中"
     assert first["metrics"] == {"wer": 4.1}
-    assert exps[1]["progress"] == 93 and exps[1]["stage"] == "评估中"
+    # 模拟实验沿用 t/length 阈值：t=28 / length=30 已达「总结中」区间（旧实现因阈值漂移返回评估中）
+    assert exps[1]["progress"] == 93 and exps[1]["stage"] == "总结中"
     assert first["elapsed_seconds"] >= 0
 
     failures = data["recent_failures"]

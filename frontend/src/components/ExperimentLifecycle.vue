@@ -107,9 +107,10 @@ function currentIndex(): number {
   const e = ex.value
   const launch = String(e.launch_state || '')
   if (launch === 'preparing') return e.workspace ? 2 : 1
+  // 阶段以服务端 stage 为准（真实实验按远端真实状态：准备 / 训练中 / 进程退出后评估中；
+  // 模拟实验才按进度出现评估中 / 总结中），不再用进度百分比猜测评估 / 收口
   const stage = String(e.stage || '')
-  const progress = Number(e.progress || 0)
-  if (stage === '总结中' || progress >= 98) return 6
+  if (stage === '总结中') return 6
   if (stage === '评估中') return 5
   return 4
 }

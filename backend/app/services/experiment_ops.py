@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import local_str
 from app.models import Checkpoint, Experiment, ExperimentAgentEvent, ExperimentAgentSession, TrainingEnv
-from app.services.progress import progress_info
+from app.services.progress import live_stage, progress_info
 
 
 def _iso(value) -> str | None:
@@ -60,20 +60,6 @@ def _stage(key: str, label: str, start, end, *, status: str, note: str = "") -> 
         "status": status,
         "note": note,
     }
-
-
-def _sim_stage(exp: Experiment) -> str | None:
-    if exp.state != "running":
-        return None
-    total = max(1, int(exp.length or 1))
-    t = int(exp.t or 0)
-    if exp.remote_status in (None, "submitted") and t <= 0:
-        return "准备"
-    if t >= total - 2:
-        return "总结中"
-    if t > total * 0.8:
-        return "评估中"
-    return "训练中"
 
 
 def _tool_calls(events: list[ExperimentAgentEvent]) -> list[dict]:
@@ -256,7 +242,7 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
             "id": exp.id,
             "serial": exp.serial,
             "state": exp.state,
-            "stage": _sim_stage(exp),
+            "stage": live_stage(exp),
             "progress": 100 if exp.state != "running" else min(100, round(100 * int(exp.t or 0) / max(1, int(exp.length or 1)))),
             "progress_unit": pinfo["unit"],
             "progress_label": pinfo["label"],
@@ -282,7 +268,7 @@ def ops_dto(db: Session, goal, exp: Experiment, settings=None) -> dict:
             "recorded": bool(stats),
         },
         "stages": stages,
-        "current_stage": _sim_stage(exp),
+        "current_stage": live_stage(exp),
         "tools": tools,
         "test_env_eval": (exp.remote_metrics or {}).get("test_env")
         if isinstance(exp.remote_metrics, dict) else None,

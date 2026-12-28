@@ -99,7 +99,7 @@ from app.services.metric_schema import (
     task_type_label,
     test_kind_label,
 )
-from app.services.progress import progress_label
+from app.services.progress import experiment_stage, progress_label
 from app.services.sim import IDEAS, direction_name, metric_direction, metric_names
 from app.services.test_sets import test_kind, test_parts
 
@@ -1041,16 +1041,6 @@ def _schedule_save(session_factory, db: Session | None, *, firm_id: int, goal_id
 
 
 # ---------- 实时上下文 ----------
-def _stage(exp) -> str:
-    if exp.t < 3:
-        return "准备"
-    if exp.t >= exp.length - 2:
-        return "总结中"
-    if exp.t > exp.length * 0.8:
-        return "评估中"
-    return "训练中"
-
-
 def _direction(domain: int, kind: int) -> str:
     names = IDEAS[domain] if 0 <= domain < len(IDEAS) else []
     return names[kind] if 0 <= kind < len(names) else ""
@@ -1078,7 +1068,7 @@ def _build_context(
             "实验": f"#{e.serial}", "方向": direction_name(goal, e, db),
             "设备": " + ".join(exp_devs) or e.device,
             "槽位": exp_slots[0] if len(exp_slots) == 1 else exp_slots,
-            "进度": progress_label(e), "阶段": _stage(e),
+            "进度": progress_label(e), "阶段": experiment_stage(e),
             "执行方式": (
                 "执行者 Agent 监督" if str(getattr(e, "execution_mode", "") or "") == "executor" else "平台托管"
             ),
